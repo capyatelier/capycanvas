@@ -23,6 +23,8 @@ pub(super) fn transported(style: &layer_render::DabStyle) -> bool {
 pub(super) enum Entry {
     Color,
     Coverage,
+    Display,
+    DisplayCoverage,
 }
 
 impl Entry {
@@ -30,6 +32,8 @@ impl Entry {
         match self {
             Self::Color => "transport_color",
             Self::Coverage => "transport_coverage",
+            Self::Display => "transport_display",
+            Self::DisplayCoverage => "transport_display_coverage",
         }
     }
 }
@@ -64,6 +68,11 @@ fn mixes_pigment(kind: layer_core::BlenderKind) -> bool {
     !matches!(kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter)
 }
 
+pub(super) fn modules(blender: Blender) -> impl Iterator<Item = (Entries, &'static [Entry])> {
+    [(Entries::Blend(blender), &[Entry::Color, Entry::Coverage][..])].into_iter()
+        .chain(mixes_pigment(blender.kind).then_some((Entries::BlendDisplay(blender), &[Entry::Display, Entry::DisplayCoverage][..])))
+}
+
 /// The blender kernel a style needs: it reads the paper when the kind
 /// touches paper and the brush has Texture strength, and lifts when the kind
 /// lifts and the brush sets a lift.
@@ -93,11 +102,22 @@ pub(super) fn rewritten(style: &layer_render::DabStyle, coordinate: [u32; 2], lo
 }
 
 /// The kernels a brush selection prepares for committed and predicted pages.
-pub(super) fn selected(plan: BrushPassPlan, preview: bool) -> impl Iterator<Item = Entry> {
-    [Entry::Color, Entry::Coverage].into_iter().filter(move |entry| match entry {
+pub(super) fn selected(style: &layer_render::DabStyle, plan: BrushPassPlan, preview: bool) -> impl Iterator<Item = Entry> {
+    let display = preview && mixes_pigment(style.blender.kind);
+    [Entry::Color, Entry::Coverage, Entry::Display, Entry::DisplayCoverage].into_iter().filter(move |entry| match entry {
         Entry::Color => preview || !plan.coverage,
         Entry::Coverage => plan.coverage,
+        Entry::Display => display && !plan.coverage,
+        Entry::DisplayCoverage => display && plan.coverage,
     })
+}
+
+pub(super) fn display_sized(style: &layer_render::DabStyle) -> bool {
+    transported(style) && mixes_pigment(style.blender.kind) && style.wide_on_screen
+}
+
+pub(super) fn preview_level_cap(style: &layer_render::DabStyle, [x, y]: [i64; 2]) -> u32 {
+    if transported(style) { (x | y).trailing_zeros() } else { u32::MAX }
 }
 
 fn contact_flags(style: &layer_render::DabStyle) -> u32 {
@@ -132,15 +152,17 @@ impl Pipelines {
         let mut kernels = std::collections::BTreeMap::new();
         for (contact, copies) in [0, 128, u32::MAX].into_iter().flat_map(|contact| [(contact, false), (contact, true)]) {
             for blender in blenders() {
-                let transport = dry_material::material_shader(device, Entries::Blend(blender), contact, copies, MaterialOperation::Smudge);
-                for entry in [Entry::Color, Entry::Coverage] {
-                    let outputs = match entry {
-                        Entry::Color => 0,
-                        Entry::Coverage => 1 + usize::from(matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter)),
-                    };
-                    kernels.insert((contact, copies, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells, blender.pigment), Deferred::compute(device,
-                        format!("destination material {} contact={contact:#x} copies={copies} {blender:?}", entry.name()),
-                        &pipeline_layouts[outputs], &transport, entry.name()));
+                for (entries, entry_points) in modules(blender) {
+                    let transport = dry_material::material_shader(device, entries, contact, copies, MaterialOperation::Smudge);
+                    for &entry in entry_points {
+                        let outputs = match entry {
+                            Entry::Color | Entry::Display => 0,
+                            Entry::Coverage | Entry::DisplayCoverage => 1 + usize::from(!mixes_pigment(blender.kind)),
+                        };
+                        kernels.insert((contact, copies, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells, blender.pigment), Deferred::compute(device,
+                            format!("destination material {} contact={contact:#x} copies={copies} {blender:?}", entry.name()),
+                            &pipeline_layouts[outputs], &transport, entry.name()));
+                    }
                 }
             }
         }
@@ -183,11 +205,14 @@ impl WgpuRasterizer {
         target: BrushEncodingTarget,
     ) -> Result<(), GpuRasterError> {
         let preview = target.is_preview();
+        let block = self.dry_material_block(batch);
         let copies = brush_tiles::copy_rects(batch, dabs, self.target_extent(batch.target));
         let painting = |job: &MaterialJob| copies.iter().enumerate().filter(|(_, rect)| !rect.intersect(page_rect(job.coordinate)).is_empty()).fold(0, |copies, (copy, _)| copies | 1 << copy);
-        let first_record = self.prepare_records(jobs.iter().map(|job| {
-            record([job.dabs.start, job.dabs.end - job.dabs.start, painting(job), 0], [rect_words(job.local)])
-        }), encoder)?;
+        let shown = |[x, y]: [u32; 2]| (0..9).filter(|index| x.checked_add_signed(index % 3 - 1).zip(y.checked_add_signed(index / 3 - 1))
+            .is_some_and(|(x, y)| self.reads_own_page(batch, batch_index, [x, y], target))).fold(0, |pages, index| pages | 1 << index);
+        let records = jobs.iter().map(|job| record([job.dabs.start, job.dabs.end - job.dabs.start, painting(job), if block > 1 { shown(job.coordinate) } else { 0 }],
+            [rect_words(job.local)])).collect::<Vec<_>>();
+        let first_record = self.prepare_records(records.into_iter(), encoder)?;
         let mut publications=Vec::with_capacity(jobs.len()*2);
         let mut written=Vec::with_capacity(jobs.len()*2);
         let mut dispatches = Vec::with_capacity(jobs.len());
@@ -198,7 +223,7 @@ impl WgpuRasterizer {
             let color_ticket=preview.then(||self.preview_material_version(batch,batch_index,RasterPlane::Color,job.coordinate,scene::PreviewPass::Color,&intent)).transpose()?;
             let coverage_ticket=(preview && job.coverage_index.is_some()).then(||self.preview_material_version(batch,batch_index,RasterPlane::Color,job.coordinate,scene::PreviewPass::Coverage,&intent)).transpose()?;
             let receipt=encoder.submission();
-            let delta=self.color_delta(batch,false,target,job.coordinate,job.local,&receipt);
+            let delta=self.color_delta(batch,batch_index,target,job.coordinate,job.local,&receipt);
             let layer=&mut self.paint_layers[layer_index];
             let (color_pages,coverage_pages)=if preview {
                 (&mut self.preview_layers.get_mut(&batch.target).ok_or(GpuRasterError::Invariant("prepared preview layer is missing"))?.pages, &mut self.preview_coverage_pages)
@@ -218,14 +243,16 @@ impl WgpuRasterizer {
             let held=&coverage.as_ref().unwrap_or(&destination).value().material;
             self.material_holders.hold((!preview).then_some(batch.target),job.coordinate,held);
             let (sources,_)=held.inputs(sources,|key|create_material_inputs(&self.device,&self.material_layout,self.material_records.binding().size,key));
-            let entry=if coverage.is_some() {Entry::Coverage}else {Entry::Color};
+            let entry=match (block>1,coverage.is_some()) {
+                (false,false)=>Entry::Color,(false,true)=>Entry::Coverage,(true,false)=>Entry::Display,(true,true)=>Entry::DisplayCoverage,
+            };
             let next_publications=[
                 Some(MaterialPublication {kind:MaterialOutputKind::Color,coordinate:job.coordinate,preview:color_ticket.clone(),input:intent.clone(),
                     encoding:destination.encoded(color_ticket.as_ref().map_or_else(||layer_core::raster::ContentName::fresh().into(),|ticket|ticket.version().clone())).certified(delta)}),
                 coverage.map(|write|MaterialPublication {kind:MaterialOutputKind::Coverage,coordinate:job.coordinate,preview:coverage_ticket.clone(),input:intent,
                     encoding:write.encoded(coverage_ticket.as_ref().map_or_else(||layer_core::raster::ContentName::fresh().into(),|ticket|ticket.version().clone()))}),
             ];
-            dispatches.push(Dispatch {entry,output,sources,coordinate:job.coordinate,record_offset:self.material_records.offset(record),extent:job_extent(&batch.style,job.coordinate)});
+            dispatches.push(Dispatch {entry,output,sources,coordinate:job.coordinate,record_offset:self.material_records.offset(record),extent:job_extent(&batch.style,job.coordinate).map(|side|side.div_ceil(block))});
             publications.extend(next_publications.into_iter().flatten());
         }
         self.encode_transport(encoder, batch_index, batch, &dispatches);
@@ -281,7 +308,7 @@ mod tests {
         let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let document = layer_core::Document::new(layer_core::authored::PortableId::random(), 128, 128,
             layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
-        for (preset, expected) in [(Preset::Smudge, 1), (Preset::NaturalBlender, 1), (Preset::DitherBlender, 2)] {
+        for (preset, expected) in [(Preset::Smudge, 2), (Preset::NaturalBlender, 2), (Preset::ScatterBlender, 2), (Preset::DitherBlender, 2)] {
             let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
             renderer.shader_idle(false, false);
             let brush = layer_core::default_brush(preset);
@@ -313,12 +340,14 @@ mod tests {
         assert_eq!([PAGE_SIZE % width, PAGE_SIZE % height], [0; 2]);
         for contact in [0, 128, u32::MAX] {
             for blender in blenders() {
-                let source = dry_material::material_source(Default::default(), crate::pipeline_device::float_sampling_wgsl(true),
-                    Entries::Blend(blender), contact, MaterialOperation::Smudge);
-                let module = naga::front::wgsl::parse_str(&source).unwrap();
-                for entry in [Entry::Color, Entry::Coverage] {
-                    let kernel = module.entry_points.iter().find(|e| e.name == entry.name()).unwrap();
-                    assert_eq!(kernel.workgroup_size, [width, height, 1], "{contact:#x} {entry:?} {blender:?}");
+                for (entries, entry_points) in modules(blender) {
+                    let source = dry_material::material_source(Default::default(), crate::pipeline_device::float_sampling_wgsl(true),
+                        entries, contact, MaterialOperation::Smudge);
+                    let module = naga::front::wgsl::parse_str(&source).unwrap();
+                    for entry in entry_points {
+                        let kernel = module.entry_points.iter().find(|e| e.name == entry.name()).unwrap();
+                        assert_eq!(kernel.workgroup_size, [width, height, 1], "{contact:#x} {entry:?} {blender:?}");
+                    }
                 }
             }
         }

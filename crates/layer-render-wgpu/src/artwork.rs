@@ -384,7 +384,7 @@ impl WgpuRasterizer {
             let dabs = &packet.dabs[batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize];
             brush_tiles::plan(batch, dabs, self.target_extent(batch.target))
         }).collect::<Vec<_>>();
-        let quality=scene::PreviewQuality {level:self.preview_level,contribution:self.preview_contribution,requires_base:self.preview_requires_base};
+        let quality=scene::PreviewQuality {level:self.preview_level,contribution:self.preview_contribution,requires_base:self.preview_requires_base,seeded:false};
         let declarations: Vec<_> = self.preview_layers.iter().map(|(&id, layer)| (id, layer.declaration.clone())).collect();
         let preview_targets: std::collections::BTreeSet<_> = self.preview_layers.keys().copied().collect();
         let previous=self.brush_inputs.take();
@@ -397,7 +397,7 @@ impl WgpuRasterizer {
             self.brush_inputs.as_ref().unwrap().clone().track(encoder);
             self.prepare_uploads(packet, &mut tiles, encoder)?;
             let plans=self.preview_material_plans(packet,&tiles,true)?;
-            self.prepare_preview_declaration(packet,scene::PreviewQuality {level:0,contribution:false,requires_base:true},
+            self.prepare_preview_declaration(packet,scene::PreviewQuality {level:0,contribution:false,requires_base:true,seeded:false},
                 &plans,true,None,&encoder.submission())?;
             for (index, batch) in packet.dab_batches.iter().enumerate() {
                 self.encode_brush_batch(encoder, index, batch, BrushEncodingContext {source:packet.scene,

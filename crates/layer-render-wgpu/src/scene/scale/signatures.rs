@@ -1034,7 +1034,7 @@ impl Hasher for Recipe {
 fn recipe(value:&impl Hash)->ContentStamp {let mut recipe=Recipe::new();recipe.add(value);recipe.0}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(crate) struct PreviewQuality { pub level:u32, pub contribution:bool, pub requires_base:bool }
+pub(crate) struct PreviewQuality { pub level:u32, pub contribution:bool, pub requires_base:bool, pub seeded:bool }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum PreviewStage { Seed, BeforeBatch(usize), AfterBatch(usize), BeforeFill, Final }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -1278,6 +1278,7 @@ impl PreviewDeclaration {
             PreviewStage::Seed=>false,PreviewStage::BeforeBatch(index)=>command.index<index,PreviewStage::AfterBatch(index)=>command.index<=index,PreviewStage::BeforeFill|PreviewStage::Final=>true,
         }).map(|command|command.index).max().map_or(PreviewStage::Seed,PreviewStage::AfterBatch)
     }
+    pub fn holds(&self,coordinate:[u32;2],stage:PreviewStage)->bool {self.quality.seeded || self.page_stage(coordinate,stage)!=PreviewStage::Seed}
     pub fn accept_inputs(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass,proofs:Vec<resident::Input>)->Result<(),GpuRasterError> {
         if target!=self.target {return Err(GpuRasterError::MissingPaintLayer(target));}
         let versions=proofs.iter().map(|input|input.version().clone()).collect::<Vec<_>>();
@@ -2025,7 +2026,7 @@ pub(super) mod tests {
         let held=program.clone().with_seed_inputs(seeds).unwrap();let authored=held.authored_version().unwrap();
         held.accepted.lock().unwrap().insert(AcceptedKey {plane:0,coordinate:[0;2],stage:PreviewStage::AfterBatch(0),pass:PreviewPass::Color},CapturedInputs {_proofs:Vec::new(),version:ContentVersion::derive(10,&[])});
         assert_eq!(authored.matches(&held.authored_version().unwrap()),Some(true));
-        let mut different_quality=held.clone();different_quality.quality=PreviewQuality {level:3,contribution:true,requires_base:true};
+        let mut different_quality=held.clone();different_quality.quality=PreviewQuality {level:3,contribution:true,requires_base:true,seeded:true};
         assert_eq!(authored.matches(&different_quality.authored_version().unwrap()),Some(true));
         let changed=program.with_seed_inputs(histories.iter().map(|(plane,coordinate,pass)|PreviewSeed {plane:*plane,coordinate:*coordinate,pass:*pass,versions:vec![ContentVersion::derive(11,&[])],committed:false}).collect()).unwrap();
         assert_eq!(authored.matches(&changed.authored_version().unwrap()),Some(false));

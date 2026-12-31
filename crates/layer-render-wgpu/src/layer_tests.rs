@@ -396,6 +396,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         gamma_blend: false,
         native_grain,
         grain_ceiling_mapped,
+        wide_on_screen: false,
         symmetry: None,
     }
 }
@@ -944,7 +945,7 @@ fn a_color_png_preview_declaration_is_not_reused_after_its_batch_index_changes()
     let next = FramePacket { dab_batches: &next_batches, ..first };
     let first_plans = brush_tiles::plan_packet(first, |target| first.scene.target_extent(target)).unwrap();
     let next_plans = brush_tiles::plan_packet(next, |target| next.scene.target_extent(target)).unwrap();
-    let quality = scene::PreviewQuality { level: 2, contribution: false, requires_base: true };
+    let quality = scene::PreviewQuality { level: 2, contribution: false, requires_base: true, seeded: false };
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     assert!(!r.prepare_preview_declaration(first, quality, &first_plans, true, None, &encoder.submission()).unwrap());
     let authored_before = r.preview_declaration(target(&document)).unwrap().authored_version();

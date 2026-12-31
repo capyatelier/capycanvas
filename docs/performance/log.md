@@ -180,6 +180,20 @@ measured on low and mid tiers:
   photo, three runs, peak memory: G-Pen 512 px 0.95–1.32 → 0.79–0.86 GB, 1024 px
   1.72–1.99 → 0.89–0.92 GB; least memory left on the tablet at 1024 px 100–170 →
   490–580 MB. Canvas frames/s there: 29–35 → 87–88 and below 1 → 36.
+- Wide blenders drawn ahead from real input at the shown size (2026-12-31,
+  `dca3b76a69` → `bfbe16b60d`, this change before its last rebase; TB336FU standing in
+  for the TCL, photo at Fit, medians of two or three strokes with input on time,
+  updates/s): 512 px Smudge 20.8 → 59.8, Blur 25.0 → 64.5, Bristle 28.3 → 72.7,
+  Grainy 20.2 → 57.8, Natural 9.7 → 26.7, Comb 5.8 → 16.0. At 100% zoom they gain
+  8–13%, and Smudge goes from 56.7 to 62.5. The rest ran on `8daf640fbc`, before each
+  pixel had its own paper contact, which costs Smudge, Grainy and Natural 6–8%: Soft
+  20.0 → 58.7, Sharpen 19.8 → 60.5, Hue 21.5 → 59.3, Blending Stump 20.0 → 63.2, Tissue
+  19.2 → 57.7, Crystal 23.5 → 73.0, Marbling 23.5 → 68.8, Painterly 14.5 → 47.0, Chamois
+  16.3 → 49.0, Charcoal Palm Rub 51.7 → 96.3, Watercolor Blender 58.2 → 93.1, Scatter
+  36.2 → 47.8, Dither 59.8 → 66.0, Blending Knife 3.2 → 3.3. Gap p99 falls on all of them
+  (Smudge 100 → 39 ms), but only Crystal, Marbling, Charcoal Palm Rub and Watercolor
+  Blender meet both limits. 1024 px Smudge 4.5 → 9.2, Blur 5.7 → 13.3 and Charcoal Palm
+  Rub 19.5 → 47.8 still miss. 256 px blenders and Pencil 64 px hold.
 - Fine dust under the crumbs of Charcoal Dust (2026-12-27, before → after on
   `9ca2d30bdc`; TB336FU standing in for the TCL, photo at Fit, updates/s, one run
   each): 512 px 78.4 → 25.2. The new version reaches 93.8 at 64 px but only 33.5 at

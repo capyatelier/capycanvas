@@ -765,7 +765,7 @@ impl AcceptedInputs {
         let (target,plane,coordinate)=address;
         let inputs=self.brush.as_ref().and_then(|inputs|inputs.get(&address))
             .ok_or(GpuRasterError::Invariant("brush input is not prepared"))?;
-        let predicted=preview.filter(|_|inputs.preview.is_some());
+        let predicted=preview.filter(|&stage|inputs.preview.is_some() && r.preview_declaration(target).is_none_or(|declaration|declaration.holds(coordinate,stage)));
         let family=predicted.and(inputs.preview.as_ref()).unwrap_or(&inputs.persistent);
         let read=if family.is_empty() {None}else {
             let expected=match predicted {

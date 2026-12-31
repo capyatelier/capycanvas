@@ -107,13 +107,13 @@ impl Output {
             Self::Coverage(_,slabs,rgba)|Self::PreviewCoverage(_,slabs,rgba)=>(if *rgba {wgpu::TextureFormat::Rgba32Float}else {r.device.scalar_format()},2*u64::from(*slabs)),
             Self::Wetness(_)|Self::Mask(..)=>(r.device.scalar_format(),1),
         };
-        let side=if matches!(self,Self::PreviewColor(_)) {PAGE_SIZE>>preview_level}else {PAGE_SIZE};
+        let side=if self.preview() {PAGE_SIZE>>preview_level}else {PAGE_SIZE};
         u64::from(side).pow(2)*u64::from(format.block_copy_size(None).unwrap())*count
     }
     fn storage(self)->Self {match self {Self::Mask(coordinate,_)=>Self::Mask(coordinate,0),other=>other}}
     fn preview_present(&self,r:&WgpuRasterizer,target:SourceTarget,level:u32)->bool {match self {
         Self::PreviewColor(c)=>r.preview_pages_at(target,*c).any(|page|page.primary.size().width==PAGE_SIZE>>level),
-        Self::PreviewCoverage(c,slabs,rgba)=>r.preview_coverage_pages.all_at(*c).any(|page|page.shape()==(*slabs,*rgba)),
+        Self::PreviewCoverage(c,slabs,rgba)=>r.preview_coverage_pages.all_at(*c).any(|page|page.primary.size().width==PAGE_SIZE>>level && page.shape()==(*slabs,*rgba)),
         Self::PreviewCompanion(c)=>r.preview_pages_at(target,*c).any(|page|page.secondary.is_some()),
         _=>false,
     }}
@@ -260,7 +260,7 @@ impl TargetRestore {
                 }
                 self.pages.colors.push(page);
             },
-            Output::Coverage(c,slabs,rgba)=>self.pages.coverage.push(r.create_stroke_coverage_page(c,slabs,rgba)),
+            Output::Coverage(c,slabs,rgba)=>self.pages.coverage.push(r.create_stroke_coverage_page(c,PAGE_SIZE,slabs,rgba)),
             Output::Wetness(c)=>self.pages.wetness.push(WatercolorWetnessPage {coordinate:c,
                 surface:resident::Resident::unwritten(r.create_scalar_page_surface(&r.raster_tiers.paint,"prepared wetness")),needs_clear:true}),
             Output::Companion(c)=>self.pages.companions.push((c,resident::Resident::unwritten(r.create_page_surface(&r.raster_tiers.paint,"prepared destination companion")))),
@@ -529,6 +529,7 @@ impl WgpuRasterizer {
         let outputs=self.restore_preflight.as_ref().and_then(|restore|match &restore.key {
             Key::Frame {outputs,..}=>Some(outputs.iter().copied().filter(|(_,output)|output.preview()).collect::<BTreeSet<_>>()),_=>None,
         }).unwrap_or_default();
+        self.preview_coverage_pages.retain(|page|page.primary.size().width==PAGE_SIZE>>level);
         let mut idle=None;
         for &(target,output) in &outputs {
             if output.preview_present(self,target,level) {continue;}
@@ -573,9 +574,9 @@ impl WgpuRasterizer {
             Output::PreviewColor(coordinate)=>self.preview_layers.entry(target).or_default().pages.push(LayerPage {derived:None,coordinate,
                 primary:resident::Resident::unwritten(create_page_surface(&self.device,[PAGE_SIZE>>level;2],self.device.working_format(),"prepared preview color",&self.raster_tiers.paint)),
                 secondary:None,active_secondary:false,primary_needs_clear:true,stroke_start:None}),
-            Output::PreviewCoverage(coordinate,slabs,rgba)=>self.preview_coverage_pages.push(self.create_stroke_coverage_page(coordinate,slabs,rgba)),
+            Output::PreviewCoverage(coordinate,slabs,rgba)=>self.preview_coverage_pages.push(self.create_stroke_coverage_page(coordinate,PAGE_SIZE>>level,slabs,rgba)),
             Output::PreviewCompanion(coordinate)=>{
-                let surface=resident::Resident::unwritten(self.create_page_surface(&self.raster_tiers.paint,"prepared preview companion"));
+                let surface=resident::Resident::unwritten(create_page_surface(&self.device,[PAGE_SIZE>>level;2],self.device.working_format(),"prepared preview companion",&self.raster_tiers.paint));
                 let page=prepared_raster_output(self.preview_pages_mut(target).and_then(|pages|pages.at_mut(coordinate)))?;
                 page.secondary=Some(surface);
             },_=>unreachable!(),
@@ -624,15 +625,13 @@ impl WgpuRasterizer {
                     if pass.coverage {outputs.insert((target,Output::Coverage(c,stroke_coverage_slabs(&batch.style),stable_blender(&batch.style))));}
                 }
             }
-            for coordinate in coordinates {
-                outputs.insert((target,Output::PreviewColor(*coordinate)));
+            let written=page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(target))).filter(|coordinate|coordinates.contains(coordinate));
+            for coordinate in written {
+                let rewrites=!from_persistent || outputs.contains(&(target,Output::PreviewColor(coordinate)));
+                if writes_coverage(&batch.style,from_persistent) {outputs.insert((target,Output::PreviewCoverage(coordinate,stroke_coverage_slabs(&batch.style),stable_blender(&batch.style))));}
+                if rewrites && batch.style.execution!=BrushExecution::Liquify {outputs.insert((target,Output::PreviewCompanion(coordinate)));}
             }
-            if !from_persistent {
-                for coordinate in page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(target))).filter(|coordinate|coordinates.contains(coordinate)) {
-                    if pass.coverage {outputs.insert((target,Output::PreviewCoverage(coordinate,stroke_coverage_slabs(&batch.style),stable_blender(&batch.style))));}
-                    if batch.style.execution!=BrushExecution::Liquify {outputs.insert((target,Output::PreviewCompanion(coordinate)));}
-                }
-            }
+            outputs.extend(coordinates.iter().map(|coordinate|(target,Output::PreviewColor(*coordinate))));
             let planned=match batch.kind {
                 DabBatchKind::Persistent=>Self::brush_work_planned(batch,tiles,packet.scene.target_extent(target)),
                 DabBatchKind::Preview=>!coordinates.is_empty(),

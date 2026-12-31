@@ -17,7 +17,8 @@ wet paint, which commit each sample as it arrives and have no preview. Dry
 source-over prediction uses a transparent sparse GPU overlay; dry erase,
 non-normal blend, smudge, and liquify use an exact copy-on-write branch of the
 touched sparse pages. Both paths invoke the same brush shaders as committed
-drawing.
+drawing. A blender that is wide on screen instead previews only real input, at
+the [shown size](../internals/blending.md#one-read-for-six-contacts).
 
 The committed generator is never rewound. A configurable timestamp-bounded
 suffix remains provisional, its generator is cloned from the finalized

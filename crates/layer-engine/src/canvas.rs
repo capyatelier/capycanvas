@@ -56,6 +56,7 @@ const MAX_DITHER_DABS_PER_BATCH: usize = 64;
 const MAX_DITHER_BATCH_TILE_PASSES: u32 = 512;
 const MAX_SMUDGE_TRAVEL_DIAMETERS: f32 = 0.24;
 const MAX_SMUDGE_DAMAGE_DIAMETERS_SQUARED: f32 = 4.0;
+const WIDE_ON_SCREEN_PX: f32 = 100.0;
 
 #[cfg(any(test, feature = "bench"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4829,6 +4830,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let mut style = prepare_stroke_style(&self.backend, &mut brush, tool);
                 let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false, guided);
                 let chosen_brush = size_for_view(&self.backend, ordered_context, &mut brush, &mut style, tool);
+                style.wide_on_screen = style.diameter * zoom >= WIDE_ON_SCREEN_PX;
                 style.alpha_locked = alpha_locked;
                 if brush.execution == BrushExecution::Liquify
                     && let SourceTarget::Paint(handle) = target
@@ -5418,7 +5420,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 && self.builder.last_event().is_some_and(|event| self.predicting_tools.contains(&event.tool)),
             ..active.feedback
         };
-        let feedback = if active.style.execution == BrushExecution::Liquify {
+        let real_input_only = match active.style.execution {
+            BrushExecution::Liquify => true,
+            BrushExecution::Smudge => active.style.wide_on_screen,
+            _ => false,
+        };
+        let feedback = if real_input_only {
             InstantFeedbackConfig { use_platform_prediction: false, prediction_horizon_micros: 0, ..policy }
         } else {
             policy
@@ -13365,8 +13372,47 @@ mod tests {
             sample.timestamp_ns = 1_000_000_000 + i * 4_166_667;
             input.push(sample).unwrap();
             engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_333_333).unwrap();
-            let tip = engine.backend.preview.last().map(|dab| dab.center.x);
+            let tip = engine.backend.preview.last().or(engine.backend.persistent.last()).map(|dab| dab.center.x);
             assert!(i < 30 || tip.is_some_and(|x| (x - sample.surface_position.x).abs() < 15.), "sample {i}: preview tip {tip:?}, pen {}", sample.surface_position.x);
+        }
+    }
+
+    #[test]
+    fn a_blender_wide_on_screen_at_pen_down_draws_ahead_only_what_the_pen_really_drew() {
+        let second = second_brush_test(layer_core::SecondBrushJoin::Multiply, 1., 2., 0.5, 1);
+        for (preset, on_screen, second_brush, mirrored, wide) in [
+            (DefaultBrushPreset::Smudge, 99., None, false, false),
+            (DefaultBrushPreset::Smudge, 101., None, false, true),
+            (DefaultBrushPreset::Smudge, 99., Some(second.clone()), true, false),
+            (DefaultBrushPreset::Smudge, 101., Some(second), true, true),
+            (DefaultBrushPreset::GPen, 101., None, false, true),
+        ] {
+            for later_zoom in [0.5, 2., 0.125] {
+                let (mut input, mut engine) = engine("wide on screen", 1600, 1000);
+                let zoomed = |zoom: f32| ViewState { document_to_surface: [zoom, 0., 0., zoom, 0., 0.], ..view(1600, 1000) };
+                let transform = |zoom: f32, revision| ViewTransform { revision, surface_to_document: [1. / zoom, 0., 0., 1. / zoom, 0., 0.] };
+                engine.set_view(zoomed(0.5), transform(0.5, 2));
+                let mut brush = BrushSnapshot { diameter: 2. * on_screen, second_brush: second_brush.clone(), ..default_brush(preset) };
+                brush.stabilization.strength = 0.;
+                engine.set_brush(brush).unwrap();
+                if mirrored { engine.apply_edit(rulers_edit(engine.document(), vec![mirrored_at(1500.)])).unwrap(); }
+                let blends = preset == DefaultBrushPreset::Smudge;
+                for i in 0..40u64 {
+                    let zoom = if i < 20 { 0.5 } else { later_zoom };
+                    if i == 20 { engine.set_view(zoomed(zoom), transform(zoom, 3)); }
+                    let x = 200. + i as f32 * 12.;
+                    let mut sample = event(i + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, x * zoom);
+                    (sample.view_revision, sample.surface_position.y) = (if i < 20 { 2 } else { 3 }, 400. * zoom);
+                    sample.timestamp_ns = 1_000_000_000 + i * 4_166_667;
+                    input.push(sample).unwrap();
+                    engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 16_666_667).unwrap();
+                    assert_eq!(engine.active_stroke.as_ref().unwrap().style.wide_on_screen, wide, "{preset:?} {on_screen} px, sample {i} at {zoom}");
+                    let ahead = engine.backend.preview.iter().filter(|dab| dab.center.x < 1000.).map(|dab| dab.center.x - x).fold(f32::MIN, f32::max);
+                    if i > 10 && i != 20 {
+                        assert_eq!(ahead > 1., !(wide && blends), "{preset:?} {on_screen} px, sample {i} at {zoom}: {ahead} px ahead of the pen");
+                    }
+                }
+            }
         }
     }
 
@@ -14623,10 +14669,14 @@ mod tests {
     fn a_correction_left_at_the_queue_head_keeps_the_tip() {
         let (mut producer, mut engine) = material_stroke(DefaultBrushPreset::NaturalBlender);
         let count = 1200;
+        let zoom = 0.1875;
+        engine.set_view(ViewState { document_to_surface: [zoom, 0., 0., zoom, 0., 0.], ..view(4096, 4096) },
+            ViewTransform { revision: 2, surface_to_document: [1. / zoom, 0., 0., 1. / zoom, 0., 0.] });
         for index in 0..count {
             let t = index as f32 / (count - 1) as f32;
-            let mut sample = event(index as u64 + 1, if index == 0 { PenPhase::Down } else { PenPhase::Move }, 256. + 3584. * (t * 3.).fract());
-            sample.surface_position.y = 256. + 3584. * t;
+            let mut sample = event(index as u64 + 1, if index == 0 { PenPhase::Down } else { PenPhase::Move }, zoom * (256. + 3584. * (t * 3.).fract()));
+            sample.surface_position.y = zoom * (256. + 3584. * t);
+            sample.view_revision = 2;
             sample.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
             producer.push(sample).unwrap();
             producer.push(PenEvent { pressure: 0.7, flags: SampleFlags::CORRECTION, ..sample }).unwrap();

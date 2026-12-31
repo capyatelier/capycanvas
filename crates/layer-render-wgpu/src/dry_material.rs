@@ -94,6 +94,7 @@ fn destination(start: Start) -> Cow<'static, str> {
 pub(super) enum Entries {
     Kernel(Start, Blend),
     Blend(crate::destination_material::Blender),
+    BlendDisplay(crate::destination_material::Blender),
 }
 
 pub(super) fn relief_source(flags:u32)->Cow<'static,str> {
@@ -136,6 +137,18 @@ pub(super) fn specialize_copies(source: Cow<'static, str>, copies: bool) -> Cow<
     source.replace("override CONTACT_COPIES: bool = true;", &format!("const CONTACT_COPIES: bool = {copies};")).into()
 }
 
+const SHOWN_BLOCKS: [(&str, &str); 9] = [
+    ("let original = canvas_load(world);", "let original = block_original(world);"),
+    ("canvas_load(world)", "averaged_paint(world)"),
+    ("dry_coverage(vec2<i32>(floor(fragment_position)))", "averaged_coverage(vec2<i32>(floor(fragment_position)))"),
+    ("load_neighborhood(index, coordinate);", "load_neighborhood(index, shown_texel(index, coordinate));"),
+    ("textureLoad(source_11, vec2<i32>(relative), 0)", "textureLoad(source_11, shown_texel(4, vec2<i32>(relative)), 0)"),
+    ("BLEND_PAPER && result.coverage > 0.0", "false"),
+    ("var influence = 0.0;", "contact = block_contact(world, contact);\n    var influence = 0.0;"),
+    ("influence = blended.influence;", "influence = blended.influence * block_touched;"),
+    ("blended_paint(original, paint, influence) * kept", "block_paint(original, paint, influence, kept)"),
+];
+
 pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&str,entries:Entries,flags:u32,operation:MaterialOperation)->Cow<'static,str> {
     use MaterialOperation as M;
     let kernel=matches!(entries,Entries::Kernel(..));
@@ -153,7 +166,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
             "fn material_result(p:vec4<f32>)->MaterialOutput {return pointwise_material_result(p);}"]),
         M::Mask => compose_wgsl(&[preview, include_str!("symmetry.wgsl"), include_str!("material_mask.wgsl")]),
         M::Smudge => {
-            let Entries::Blend(blender)=entries else {unreachable!("Smudge compiles its blender")};
+            let (Entries::Blend(blender) | Entries::BlendDisplay(blender))=entries else {unreachable!("Smudge compiles its blender")};
             let dither=blender.kind==layer_core::BlenderKind::Dither;
             let scatter=blender.kind==layer_core::BlenderKind::Scatter;
             let [width,height]=crate::destination_material::WORKGROUP;
@@ -179,10 +192,11 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
         Entries::Blend(blender) if blender.kind == layer_core::BlenderKind::Scatter => include_str!("material_scatter_cells.wgsl"),
         Entries::Blend(blender) if blender.cells => include_str!("material_dither_cells.wgsl"),
         Entries::Blend(..) => include_str!("material_destination.wgsl"),
+        Entries::BlendDisplay(..) => include_str!("material_destination_display.wgsl"),
     };
     let blend_kind = match entries {
         Entries::Kernel(_, blend) => blend,
-        Entries::Blend(..) => Blend::Normal,
+        Entries::Blend(..) | Entries::BlendDisplay(..) => Blend::Normal,
     };
     let blend = blend_source(blend_kind);
     let source=compose_wgsl(&[&working_color::source(space),include_str!("blend_codes.wgsl"),blend,float_sampling,
@@ -192,6 +206,12 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
     let state=matches!(entries,Entries::Blend(blender) if matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter));
     let source=if state {source.replace("var material_coverage_output: texture_storage_2d<r32float, write>",
         "var material_coverage_output: texture_storage_2d<rgba32float, write>").into()} else {source};
+    let source=if matches!(entries,Entries::BlendDisplay(..)) {
+        SHOWN_BLOCKS.iter().fold(source, |source, &(pixel, block)| {
+            debug_assert!(source.contains(pixel), "{pixel}");
+            source.replace(pixel, block).into()
+        })
+    } else {source};
     let source=if operation==M::Mask {source.replace("var material_color_output: texture_storage_2d<rgba32float,",
         "var material_color_output: texture_storage_2d<r32float,").into()} else {source};
     let absent=if kernel {0} else {64};
@@ -801,7 +821,7 @@ pub(super) fn contribution_preview_eligible(style: &layer_render::DabStyle) -> b
 }
 
 pub(super) fn reduced_preview_eligible(style: &layer_render::DabStyle) -> bool {
-    contribution_preview_eligible(style) || full_color_reduced_preview_eligible(style)
+    contribution_preview_eligible(style) || full_color_reduced_preview_eligible(style) || crate::destination_material::display_sized(style)
 }
 
 #[cfg(test)]
@@ -1314,8 +1334,8 @@ mod tests {
                         let entries: &[&str] = if operation == MaterialOperation::Deposit { &["compute_color"] } else { &["compute_color", "compute_coverage"] };
                         entries.iter().map(move |&entry| (Entries::Kernel(start, blend), operation, entry))
                     }));
-                let kernels = destination::blenders().into_iter().filter(|_| !is_blended).flat_map(|blender| [destination::Entry::Color, destination::Entry::Coverage]
-                    .map(|entry| (Entries::Blend(blender), MaterialOperation::Smudge, entry.name())));
+                let kernels = destination::blenders().into_iter().filter(|_| !is_blended).flat_map(destination::modules)
+                    .flat_map(|(entries, entry_points)| entry_points.iter().map(move |entry| (entries, MaterialOperation::Smudge, entry.name())));
                 for (entries, operation, entry) in pointwise.chain(kernels) {
                     let source = material_source(Default::default(), sampling, entries, u32::MAX, operation);
                     assert_logical_operators_grouped(&source);
@@ -1379,11 +1399,12 @@ mod tests {
                 absent(&present, &fine_completion, &format!("{preset:?} broad completion"));
             }
         }
-        use crate::destination_material::{self as destination, Entry};
+        use crate::destination_material as destination;
         for flags in [0, 128, u32::MAX] {
-            for (blender, entry) in destination::blenders().into_iter().flat_map(|blender| [Entry::Color, Entry::Coverage].map(|entry| (blender, entry))) {
-                let what = format!("{blender:?} {entry:?} {flags:#x}");
-                let present = compiled(Entries::Blend(blender), flags, MaterialOperation::Smudge, entry.name());
+            for (entries, entry) in destination::blenders().into_iter().flat_map(destination::modules)
+                .flat_map(|(entries, entry_points)| entry_points.iter().map(move |entry| (entries, entry))) {
+                let what = format!("{entries:?} {flags:#x}");
+                let present = compiled(entries, flags, MaterialOperation::Smudge, entry.name());
                 for feature in [&relief, &clone, &pointwise, &blend] { absent(&present, feature, &what); }
             }
         }

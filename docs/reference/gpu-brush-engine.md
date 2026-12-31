@@ -162,8 +162,8 @@ backtrace and one read of the canvas. [Blending and mixing
 paint](../internals/blending.md) gives the equations, the chunk limits and the
 fields. The kinds also keep these rules:
 
-- The paper variant takes eleven color taps instead of twelve, so it issues as
-  many texture reads as the paper-blind kernel. The Bristle Blender's two
+- The paper variant takes eleven color taps instead of twelve, so committing
+  issues as many texture reads as with the paper-blind kernel. The Bristle Blender's two
   jittered side samples read the nearest pixel.
 - Only the Tissue's and Chamois's lift lowers alpha, by
   `(1 − exp(−lift · exposure)) · opacity`.

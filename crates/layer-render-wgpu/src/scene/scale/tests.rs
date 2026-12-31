@@ -283,6 +283,9 @@ mod native_signed;
 #[path = "root_fragment_tests.rs"]
 mod root_fragment;
 
+#[path = "blender_tests.rs"]
+mod blenders;
+
 #[path = "moved_paint_tests.rs"]
 mod moved_paint;
 

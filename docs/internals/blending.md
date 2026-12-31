@@ -41,7 +41,11 @@ A chunk ends at six contacts, at 0.24 *D* or 128 px of travel, or when its
 bounding box exceeds 4*D*². These limits count from the start of the stroke, not
 from the frame, so the same stroke cuts into the same chunks at any frame rate.
 The unfinished chunk and the predicted contacts are drawn as a preview in as few
-passes as the 128 px and area limits allow.
+passes as the 128 px and area limits allow. A blender that is wide on screen has
+no predicted contacts, and its preview pages hold one texel per shown block: each
+pass reads the pages that an earlier pass of the frame wrote, and committed pages
+elsewhere. Paper contact is still evaluated for every pixel of the block, and each
+pixel keeps its own share of the starting paint.
 
 Each 256 px page has two `rgba32float` surfaces. The kernel reads one and writes
 every texel of the other, blended inside the damaged rectangle and copied

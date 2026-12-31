@@ -41,7 +41,10 @@
     to 31.5 (Sharpen); Smudge completes 8.5 updates/s. Natural Blender (2.3 to
     1.9) and Palette Knife (1.8 to 1.6) are slower than before the blender suite.
   - On the TCL the measured blenders complete 0.7 (Blending Knife) to 2.2
-    (Blur, Bristle) updates/s.
+    (Blur, Bristle) updates/s, from before wide blenders were drawn ahead at the
+    shown size. Since then the Lenovo Idea Tab, standing in for the TCL, completes
+    3.3 (Blending Knife) to 96.3 (Charcoal Palm Rub) at 512 px and 7.5 (Sharpen)
+    to 47.8 (Charcoal Palm Rub) at 1024 px.
   - On the MovinkPad Pro 14 (61 MP) wet brushes complete 7.7 (Loaded Oil) to 33
     (Wet Round) updates/s and the measured blenders 9.4 (Blending Knife) to 187
     (Blur); Smudge, Soft, Blur, Grainy, Blending Stump and Tissue meet 120.

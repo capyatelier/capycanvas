@@ -672,6 +672,10 @@ fn stable_blender(style: &layer_render::DabStyle) -> bool {
         && matches!(style.blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter)
 }
 
+fn writes_coverage(style: &layer_render::DabStyle, from_persistent: bool) -> bool {
+    BrushPassPlan::for_style(style).coverage && (!from_persistent || destination_material::display_sized(style))
+}
+
 fn stroke_coverage_slabs(style: &layer_render::DabStyle) -> u32 {
     1 + u32::from(ordered_dither(style))
 }
@@ -703,10 +707,6 @@ enum BrushEncodingTarget {
 impl BrushEncodingTarget {
     fn is_preview(self) -> bool {
         matches!(self, Self::Preview { .. })
-    }
-
-    fn material_source(self) -> Self {
-        if self == (Self::Preview { from_persistent: true }) { Self::Persistent } else { self }
     }
 }
 
@@ -795,7 +795,7 @@ impl page_list::Placed for WatercolorWetnessPage { fn coordinate(&self) -> [u32;
 
 impl StrokeCoveragePage {
     fn shape(&self) -> (u32, bool) {
-        (self.primary.size().height / PAGE_SIZE, self.primary.format() == wgpu::TextureFormat::Rgba32Float)
+        (self.primary.size().height / self.primary.size().width, self.primary.format() == wgpu::TextureFormat::Rgba32Float)
     }
     fn fits(&self, style: &layer_render::DabStyle) -> bool { self.shape() == (stroke_coverage_slabs(style), stable_blender(style)) }
 
@@ -2896,8 +2896,8 @@ impl WgpuRasterizer {
         )
     }
 
-    fn create_stroke_coverage_page(&self, coordinate: [u32; 2], slabs: u32, rgba: bool) -> StrokeCoveragePage {
-        let extent = [PAGE_SIZE, PAGE_SIZE * slabs];
+    fn create_stroke_coverage_page(&self, coordinate: [u32; 2], side: u32, slabs: u32, rgba: bool) -> StrokeCoveragePage {
+        let extent = [side, side * slabs];
         let format = if rgba { wgpu::TextureFormat::Rgba32Float } else { self.device.scalar_format() };
         let [primary, secondary] = ["layer stroke coverage page A", "layer stroke coverage page B"].map(|label|
             resident::Resident::unwritten(create_page_surface(&self.device, extent, format, label, &self.raster_tiers.paint)));
@@ -2914,11 +2914,9 @@ impl WgpuRasterizer {
 
     fn preview_from_persistent(&self, batches: &[DabBatch]) -> bool {
         if self.fill_preview.is_some() { return false; }
-        let mut targets = std::collections::BTreeSet::new();
-        for batch in batches.iter().filter(|batch| !batch.target.is_coverage() && preview_batch(batch) && !batch.style.is_stamp() && has_brush_work(batch)) {
-            if !targets.insert(batch.target) { return false; }
-        }
-        !targets.is_empty()
+        let previews = || batches.iter().filter(|batch| !batch.target.is_coverage() && preview_batch(batch) && !batch.style.is_stamp() && has_brush_work(batch));
+        let targets = previews().map(|batch| batch.target).collect::<std::collections::BTreeSet<_>>();
+        !targets.is_empty() && (targets.len() == previews().count() || previews().all(|batch| destination_material::display_sized(&batch.style)))
     }
 
     fn sparse_preview(batches: &[DabBatch]) -> bool {
@@ -2998,6 +2996,11 @@ impl WgpuRasterizer {
         std::array::from_fn(|i| (!stored && (!center || i == 4)).then_some([i as i32 % 3 - 1, i as i32 / 3 - 1]))
     }
 
+    fn reads_own_page(&self, batch: &DabBatch, batch_index: usize, coordinate: [u32; 2], target: BrushEncodingTarget) -> bool {
+        !target.is_preview() || self.preview_declaration(batch.target)
+            .is_some_and(|declaration| declaration.holds(coordinate, scene::PreviewStage::BeforeBatch(batch_index)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn material_bind_group(
         &mut self,
@@ -3011,12 +3014,12 @@ impl WgpuRasterizer {
         encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<bindings::MaterialSources, GpuRasterError> {
         let result=(|| {
-            let reads_preview = target.material_source().is_preview();
+            let reads_preview = target == (BrushEncodingTarget::Preview { from_persistent: false });
             let declares_preview = target.is_preview();
             let offsets = self.material_offsets(batch);
             let mut neighborhood=self.brush_inputs.take().ok_or(GpuRasterError::Invariant("brush inputs are not prepared"))?;
             #[cfg(test)] let _record=scene::sources::record_reads(&neighborhood);
-            let source_preview=reads_preview.then_some(scene::PreviewStage::BeforeBatch(batch_index));
+            let source_preview=declares_preview.then_some(scene::PreviewStage::BeforeBatch(batch_index));
             let receipt=encoder.submission();
             let retained = stable_blender(&batch.style);
             let mut history=Vec::new();
@@ -3108,7 +3111,7 @@ impl WgpuRasterizer {
                     views[slot] = page;
                 }
             }
-            let predicted_coverage = if reads_preview {
+            let predicted_coverage = if declares_preview && self.reads_own_page(batch, batch_index, coordinate, target) {
                 self.preview_coverage_pages.all_at(coordinate).find(|p| p.fits(&batch.style))
             } else {
                 None
@@ -5861,7 +5864,7 @@ impl WgpuRasterizer {
                     b.style.deform.mode != LiquifyMode::Crystals
                 } else {
                     dry_material::contribution_preview_eligible(&b.style)
-                        || (dry_material::full_color_reduced_preview_eligible(&b.style)
+                        || (dry_material::reduced_preview_eligible(&b.style)
                             && b.style.blend_space == packet.blend_space)
                 }
             });
@@ -5869,7 +5872,8 @@ impl WgpuRasterizer {
             .filter(|b| preview_batch(b) && has_brush_work(b)
                 && b.style.execution != BrushExecution::Liquify
                 && !dry_material::contribution_preview_eligible(&b.style))
-            .map(|b| reduced_preview_level_cap(b, packet.dabs))
+            .map(|b| reduced_preview_level_cap(b, packet.dabs)
+                .min(destination_material::preview_level_cap(&b.style, packet.scene.target_offset(b.target))))
             .min()
             .unwrap_or(u32::MAX);
         let preview_level = self.scale_display.as_ref().filter(|_| preview_eligible)
@@ -5923,7 +5927,7 @@ impl WgpuRasterizer {
                 }
             } else {
                 self.preview_layers.retain(|id, _| new_preview_ids.contains(id) || coverage_fill_target==Some(*id));
-                if new_preview_from_persistent { self.preview_coverage_pages.clear(); }
+                if !packet.dab_batches.iter().any(|batch| preview_batch(batch) && writes_coverage(&batch.style, new_preview_from_persistent)) { self.preview_coverage_pages.clear(); }
                 self.prepare_preview_outputs(self.preview_level)?;
             }
 
@@ -6332,7 +6336,7 @@ impl WgpuRasterizer {
         let preview_packet=FramePacket {dab_batches:original_batches,..packet};
         let preview_plans=self.preview_material_plans(preview_packet,&batch_tiles,new_preview_from_persistent)?;
         let declaration_matches=self.prepare_preview_declaration(preview_packet,scene::PreviewQuality {level:preview_level,contribution:preview_contribution,
-            requires_base:new_preview_requires_base || original_batches.iter().any(|batch|preview_batch(batch) && batch.target.is_coverage())},&preview_plans,new_preview_from_persistent,stamps.map(|stamps|(stamps,reuse_preview)),&encoder.submission())?;
+            requires_base:new_preview_requires_base || original_batches.iter().any(|batch|preview_batch(batch) && batch.target.is_coverage()),seeded:!new_preview_from_persistent},&preview_plans,new_preview_from_persistent,stamps.map(|stamps|(stamps,reuse_preview)),&encoder.submission())?;
         if reuse_preview && !declaration_matches {
             reuse_preview = false;
             dirty = dirty.union(preview_dirty).union(old_preview_damage);
@@ -6392,7 +6396,7 @@ impl WgpuRasterizer {
                     self.scene = Some(scene);
                     result?;
                 }
-                for output in self.accepted_previews(layer_id) {
+                for output in self.accepted_previews(layer_id).into_iter().filter(|_| !new_preview_from_persistent) {
                     let RasterOutput::PreviewCoverage(coordinate,slabs,rgba)=output else {continue;};
                     let batch=prepared_raster_output(packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && batch.target==layer_id
                         && BrushPassPlan::for_style(&batch.style).coverage && stroke_coverage_slabs(&batch.style)==slabs && stable_blender(&batch.style)==rgba
@@ -7696,6 +7700,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             gamma_blend: false,
             native_grain: true,
             grain_ceiling_mapped: false,
+            wide_on_screen: false,
             symmetry: None,
         }
     }

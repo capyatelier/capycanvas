@@ -456,6 +456,7 @@ pub struct DabStyle {
     pub gamma_blend: bool,
     pub native_grain: bool,
     pub grain_ceiling_mapped: bool,
+    pub wide_on_screen: bool,
     pub symmetry: Option<DabSymmetry>,
 }
 impl DabStyle {
@@ -748,6 +749,7 @@ impl DabStyle {
             gamma_blend: brush.options.as_deref().is_some_and(|o| o.gamma_blend),
             native_grain: brush.supports_native_stamp_grain(),
             grain_ceiling_mapped: brush.changes(layer_core::BrushTarget::GrainInteriorStreaks),
+            wide_on_screen: false,
             symmetry: None,
         }
     }

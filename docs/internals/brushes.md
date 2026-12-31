@@ -431,7 +431,9 @@ committed paint, material state and undo history unchanged. Real input replaces
 that preview. Predictions are not saved into the document. When the view is
 zoomed out so far that a 4×4 or 2×2 block of document pixels covers at most one
 surface pixel, dry preview paint is evaluated once per block; committed paint is
-always evaluated per pixel.
+always evaluated per pixel. Blenders at least 100 surface pixels wide when the
+stroke starts do the same, and draw their real input ahead without predicted
+contacts (`WIDE_ON_SCREEN_PX` in `canvas.rs`).
 Partial-opacity analytic prediction averages both current paint and immutable
 stroke-start paint over the same display footprint, then writes its full RGBA
 result. It cannot use the full-opacity pigment-contribution shortcut. Paper

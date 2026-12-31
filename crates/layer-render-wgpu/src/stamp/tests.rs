@@ -222,6 +222,7 @@ fn stamp_style(
         gamma_blend: false,
         native_grain: true,
         grain_ceiling_mapped: false,
+        wide_on_screen: false,
         symmetry: None,
     }
 }

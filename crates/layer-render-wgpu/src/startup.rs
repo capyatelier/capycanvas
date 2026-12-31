@@ -390,7 +390,7 @@ impl Needs {
             }
         }
         if destination_material::transported(style) {
-            self.compute.extend(destination_material::selected(plan, preview)
+            self.compute.extend(destination_material::selected(style, plan, preview)
                 .map(|entry| r.pipelines.destination_material.kernel(style, entry).clone()));
         }
     }

@@ -26,15 +26,14 @@ impl WgpuRasterizer {
         Ok(())
     }
 
-    pub(super) fn color_delta(&self,batch:&DabBatch,in_place:bool,target:BrushEncodingTarget,coordinate:[u32;2],local:PixelRect,receipt:&submission::Submission)->resident::Delta {
-        if in_place {return resident::Delta::InPlace(local);}
+    pub(super) fn color_delta(&self,batch:&DabBatch,batch_index:usize,target:BrushEncodingTarget,coordinate:[u32;2],local:PixelRect,receipt:&submission::Submission)->resident::Delta {
+        if self.in_place_dry_material(batch) {return resident::Delta::InPlace(local);}
         let style=&batch.style;
         if self.compact_preview_contribution(batch) || self.dry_material_block(batch)!=1
             || !(pointwise(style) || destination_material::transported(style)) {return resident::Delta::Unknown;}
         let written=if stable_blender(style) {destination_material::rewritten(style,coordinate,local,self.target_extent(batch.target))}else {Some(local)};
-        let other_surface_of_its_page=target.material_source()==target;
         written.zip(self.brush_inputs.as_ref().and_then(|inputs|inputs.sole_color(batch.target,coordinate)))
-            .map_or(resident::Delta::Unknown,|(written,source)|if other_surface_of_its_page {resident::Delta::reseeded(source,written,receipt)}else {resident::Delta::seeded(source,written)})
+            .map_or(resident::Delta::Unknown,|(written,source)|if self.reads_own_page(batch,batch_index,coordinate,target) {resident::Delta::reseeded(source,written,receipt)}else {resident::Delta::seeded(source,written)})
     }
 
     pub(super) fn encode_material_batch(
@@ -52,7 +51,7 @@ impl WgpuRasterizer {
             == (BrushEncodingTarget::Preview {
                 from_persistent: true,
             });
-        let plan = BrushPassPlan::for_style(&batch.style);
+        let covers = writes_coverage(&batch.style, from_persistent);
         let transported = destination_material::transported(&batch.style);
         let layer_index = self
             .paint_layers
@@ -69,12 +68,13 @@ impl WgpuRasterizer {
 
         let mut jobs = mem::take(&mut self.material_jobs);
         let mut add_job = |coordinate, local, dabs| -> Result<(), GpuRasterError> {
-            if !from_persistent && plan.coverage {
+            let reads_own_page = self.reads_own_page(batch, batch_index, coordinate, context.target);
+            if covers {
                 let output=if preview {RasterOutput::PreviewCoverage(coordinate,stroke_coverage_slabs(&batch.style),stable_blender(&batch.style))}
                     else {RasterOutput::Coverage(coordinate,stroke_coverage_slabs(&batch.style),stable_blender(&batch.style))};
                 self.accepted_raster_output(batch.target,output)?;
             }
-            if !in_place && !from_persistent {
+            if !in_place && reads_own_page {
                 self.accepted_raster_output(batch.target,if preview {RasterOutput::PreviewCompanion(coordinate)}else {RasterOutput::Companion(coordinate)})?;
             }
             let (pages, coverage_pages) = if preview {
@@ -84,7 +84,7 @@ impl WgpuRasterizer {
             };
             let page_index = prepared_raster_output(pages.index_of(coordinate))?;
             let page = &pages[page_index];
-            let coverage_index = if !from_persistent && plan.coverage {
+            let coverage_index = if covers {
                 Some(prepared_raster_output(coverage_pages.index_where(coordinate, |p| p.fits(&batch.style)))?)
             } else { None };
             let coverage = coverage_index.map(|i| &coverage_pages[i]);
@@ -95,7 +95,7 @@ impl WgpuRasterizer {
                 page_index,
                 coverage_index,
                 destination_secondary: if in_place { page.active_secondary }
-                    else { !from_persistent && !page.active_secondary },
+                    else { reads_own_page && !page.active_secondary },
                 coverage_destination_secondary: coverage.map(|p| !p.active_secondary),
             });
             Ok(())
@@ -146,7 +146,7 @@ impl WgpuRasterizer {
                 self.material_source_binding(batch,batch_index, job.coordinate, context.target, &intent, display_slot, encoder)?
             };
             let receipt=encoder.submission();
-            let delta=self.color_delta(batch,in_place,context.target,job.coordinate,job.local,&receipt);
+            let delta=self.color_delta(batch,batch_index,context.target,job.coordinate,job.local,&receipt);
             let color_ticket=preview.then(||self.preview_material_version(batch,batch_index,RasterPlane::Color,job.coordinate,scene::PreviewPass::Color,&intent)).transpose()?;
             let coverage_ticket=(preview && job.coverage_index.is_some()).then(||self.preview_material_version(batch,batch_index,RasterPlane::Color,job.coordinate,scene::PreviewPass::Coverage,&intent)).transpose()?;
             let pipelines=&self.pipelines.dry_material;
