@@ -574,7 +574,7 @@ pub(crate) fn dynamic_for(tip: crate::TipTarget, target: BrushTarget, sensor: Br
 }
 
 pub(crate) fn dynamic_of_rule(tip: crate::TipTarget, rules: &[BrushMapping], index: usize) -> Option<&'static str> {
-    let rule = rules.get(index)?;
+    let rule = rules.get(index).filter(|rule| !rule.is_constant())?;
     dynamic_for(tip, rule.target, rule.sensor, rules[..index].iter().filter(|other| is_dynamic(other, rule.target, rule.sensor)).count())
 }
 
@@ -627,7 +627,7 @@ pub(crate) fn falls_off(rule: &BrushMapping) -> bool {
 }
 
 fn is_dynamic(rule: &BrushMapping, target: BrushTarget, sensor: BrushSensor) -> bool {
-    (rule.target, rule.sensor) == (target, sensor) && !(falls_off(rule) && rule.input_max != sensor.natural_range().1)
+    (rule.target, rule.sensor) == (target, sensor) && !rule.is_constant() && !(falls_off(rule) && rule.input_max != sensor.natural_range().1)
 }
 
 pub(crate) fn dynamic_amount(brush: &BrushSnapshot, entry: &Dynamic) -> Option<f32> {
@@ -671,6 +671,22 @@ fn set_dynamic(brush: &mut BrushSnapshot, entry: &Dynamic, amount: f32) -> bool 
         None => {}
     }
     brush.mappings = mappings.into();
+    true
+}
+
+fn set_starting_value(brush: &mut BrushSnapshot, target: BrushTarget, value: f32) {
+    let mut rules = brush.mappings.to_vec();
+    let at = rules.iter().position(|rule| rule.target == target).unwrap_or(rules.len());
+    if brush.starting_value(target).is_some() { rules.remove(at); }
+    if value != 0. { rules.insert(at, BrushMapping::constant(target, BrushCombine::Replace, value)); }
+    brush.mappings = rules.into();
+}
+
+fn set_scatter(brush: &mut BrushSnapshot, target: BrushTarget, field: fn(&mut layer_core::BrushPath) -> &mut f32, value: f32) -> bool {
+    if !brush.is_stamp() { return false; }
+    let by_rule = brush.mappings.iter().any(|rule| rule.target == target && rule.combine != BrushCombine::Add);
+    *field(&mut brush.path) = if by_rule { 0. } else { value };
+    set_starting_value(brush, target, if by_rule { value } else { 0. });
     true
 }
 
@@ -2226,7 +2242,7 @@ impl Blocked {
 
 fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> Option<crate::PenInput> {
     brush.mappings.iter().take(layer_core::MAX_BRUSH_MAPPINGS)
-        .find(|m| m.combine == BrushCombine::Replace && m.when().is_empty() && crate::brush_settings::target_setting(m.target) == Some(id))
+        .find(|m| m.combine == BrushCombine::Replace && m.when().is_empty() && !m.is_starting_value() && crate::brush_settings::target_setting(m.target) == Some(id))
         .map(|m| crate::PenInput::of(m.sensor))
 }
 
@@ -2929,19 +2945,21 @@ const OWN_DEFINITIONS: &[Definition] = &[
         NumericControl::percent,
         |b| b.is_stamp().then_some(&mut b.shape.count_jitter),
     ).editor().neutral(0.0),
-    Definition::field(
+    Definition::custom(
         "scatter_along",
         MessageId::BRUSH_SETTINGS_SCATTER_ALONG,
         SettingHome::Stroke,
         || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
-        |b| b.is_stamp().then_some(&mut b.path.jitter_along),
+        |b| b.is_stamp().then(|| b.starting_value(BrushTarget::ScatterAlong).unwrap_or(b.path.jitter_along)),
+        |b, v| set_scatter(b, BrushTarget::ScatterAlong, |path| &mut path.jitter_along, v),
     ).editor().neutral(0.0),
-    Definition::field(
+    Definition::custom(
         "scatter_across",
         MessageId::BRUSH_SETTINGS_SCATTER_ACROSS,
         SettingHome::Stroke,
         || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
-        |b| b.is_stamp().then_some(&mut b.path.jitter_across),
+        |b| b.is_stamp().then(|| b.starting_value(BrushTarget::ScatterAcross).unwrap_or(b.path.jitter_across)),
+        |b, v| set_scatter(b, BrushTarget::ScatterAcross, |path| &mut path.jitter_across, v),
     ).editor().neutral(0.0),
     Definition::field(
         "scatter_bias",

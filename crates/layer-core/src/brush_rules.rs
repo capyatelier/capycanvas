@@ -151,6 +151,14 @@ impl BrushRuleScale {
 }
 
 impl BrushMapping {
+    pub fn constant(target: BrushTarget, combine: BrushCombine, value: f32) -> Self {
+        Self { sensor: BrushSensor::StrokeDistance, target, combine, output_scale: 0.0, output_bias: value, ..Self::pressure_size() }
+    }
+
+    pub fn is_constant(&self) -> bool { self.sensor == BrushSensor::StrokeDistance && self.output_scale == 0.0 && (self.input_min, self.input_max) == (0.0, 1.0) }
+
+    pub fn is_starting_value(&self) -> bool { self.target.starts_in_a_rule() && self.combine == BrushCombine::Replace && self.rule.is_none() && self.is_constant() }
+
     #[inline]
     pub fn when(&self) -> &[BrushCondition] { self.rule.as_deref().map_or(&[], |rule| &rule.when) }
     #[inline]

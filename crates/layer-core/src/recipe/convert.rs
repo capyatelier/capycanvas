@@ -81,6 +81,13 @@ fn part_of(
         texture: texture(&b, engine, on_main, picture),
         rules: rules(&b, &b.mappings, engine, on_main, left_out),
     };
+    for setting in table::settings().filter_map(|s| s.on(engine)).filter(|s| s.target.is_some_and(BrushTarget::starts_in_a_rule)) {
+        let Some(at) = part.rules.iter().position(|rule| rule.target == setting.id) else { continue };
+        let own = part.settings.get(setting.id).is_some_and(|value| *value != setting.default);
+        let Some(v) = part.rules[at].starting_value().filter(|v| !own && (setting.min..=setting.max).contains(v)) else { continue };
+        part.rules.remove(at);
+        part.settings.insert(setting.id, Value::Number(v));
+    }
     if engine == Engine::Procreate {
         for setting in table::procreate_settings().filter(|s| on_main || s.main_only.is_none()) {
             part.procreate.extend(value_of(&mut b, setting, beyond).map(|value| (setting.id, value)));

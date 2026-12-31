@@ -411,6 +411,12 @@ pub enum BrushTarget {
     ShiftAcross,
 }
 
+impl BrushTarget {
+    pub const fn starts_in_a_rule(self) -> bool {
+        matches!(self, Self::ScatterAlong | Self::ScatterAcross | Self::Hue | Self::Saturation | Self::Lightness | Self::SecondaryColor)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum BrushCombine {
@@ -2640,6 +2646,10 @@ impl BrushSnapshot {
         self.contact.is_some_and(|contact| self.aspect == 1. || contact.rectangular)
             && self.shape.amplitude_law != AmplitudeLaw::OneSided
             && ![BrushTarget::Flow, BrushTarget::Opacity, BrushTarget::Hardness, BrushTarget::Aspect].into_iter().any(|target| self.changes(target))
+    }
+
+    pub fn starting_value(&self, target: BrushTarget) -> Option<f32> {
+        self.mappings.iter().find(|rule| rule.target == target).filter(|rule| rule.is_starting_value()).map(|rule| rule.output_bias)
     }
 
     pub fn target_range(&self, target: BrushTarget) -> (f32, f32) {

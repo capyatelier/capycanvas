@@ -333,6 +333,19 @@ pub struct Rule {
     pub scale: Option<Response>,
 }
 
+impl Rule {
+    fn steady(&self) -> Option<f64> {
+        match self.effect {
+            Effect::Value(v) => Some(v),
+            Effect::Driven(_, [low, high]) => (low == high).then_some(low),
+        }
+    }
+
+    fn starting_value(&self) -> Option<f64> {
+        self.steady().filter(|_| self.how == How::Replace && self.when.is_empty() && self.scale.is_none())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Value(f64),

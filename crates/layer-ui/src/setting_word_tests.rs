@@ -156,3 +156,37 @@ fn every_word_of_a_brush_file_can_be_set_in_the_editor() {
     }
     assert!(wrong.is_empty(), "{} words:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+fn words(brush: &BrushSnapshot) -> Recipe { recipe::from_snapshot(brush, "", "", Tool::Brush, &|asset| asset.0.to_string()).recipe }
+
+fn edited(brush: &BrushSnapshot, id: &str, value: f32) -> BrushSnapshot { tool_settings::edit_value(brush, id, value).unwrap_or_else(|error| panic!("{id}: {error:?}")) }
+
+#[test]
+fn a_value_that_pen_rules_multiply_or_add_to_stays_the_settings_own() {
+    let leafield = crate::tools::defaults(Preset::Leafield);
+    assert_eq!(tool_settings::value(&leafield, "scatter_across"), Some(0.3));
+    assert!(tool_settings::blocked("scatter_across", &leafield).is_none());
+    let wider = edited(&leafield, "scatter_across", 0.5);
+    assert_eq!((tool_settings::value(&wider, "scatter_across"), wider.path.jitter_across, wider.mappings.len()), (Some(0.5), 0.0, leafield.mappings.len()));
+    assert_eq!(edited(&wider, "scatter_across", 0.3), leafield);
+    let fading = edited(&leafield, "scatter_across@distance", 0.5);
+    assert_eq!((tool_settings::value(&fading, "scatter_across"), tool_settings::value(&fading, "scatter_across@distance")), (Some(0.3), Some(0.5)));
+    assert_eq!(edited(&fading, "scatter_across@distance", 0.0), leafield);
+
+    let saved = words(&leafield);
+    let wider = recipe::updated(&saved, &leafield, &wider, &|asset| asset.0.to_string()).recipe;
+    assert_eq!(wider.main.settings.get("scatter_across"), Some(&Value::Number(0.5)));
+    assert_eq!(wider.main.rules, saved.main.rules);
+
+    let mut always = saved.clone();
+    always.main.settings.remove("scatter_across");
+    always.main.rules.push(Rule { id: "always".into(), target: "scatter_across", how: How::Replace, effect: Effect::Value(0.3), when: BTreeMap::new(), scale: None });
+    let before = compiled(&always);
+    let after = recipe::updated(&always, &before, &edited(&before, "scatter_across", 0.5), &|asset| asset.0.to_string()).recipe;
+    assert_eq!(tool_settings::value(&compiled(&after), "scatter_across"), Some(0.5));
+
+    let mut shifted = plain(Engine::Stamp, Shape::Round, TipTarget::Primary);
+    shifted.main.settings.insert("hue_shift", Value::Number(0.2));
+    assert!(tool_settings::blocked("stamp_hue_jitter", &compiled(&shifted)).is_none());
+    assert_eq!(words(&compiled(&shifted)).main.settings, shifted.main.settings);
+}

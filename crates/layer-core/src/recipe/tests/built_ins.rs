@@ -81,7 +81,7 @@ fn rules_as_compiled(brush: &mut BrushSnapshot, spoken: impl Fn(usize) -> bool) 
         BrushMapping { rule: said.map(|rule| BrushRule { key: 0, ..(*rule).clone() }.into()), ..mapping }
     };
     brush.tip_images = brush.tip_images.iter().map(|image| BrushTipImage { rules: image.rules.iter().map(compiled).collect(), ..image.clone() }).collect();
-    let mut mappings: Vec<_> = brush.mappings.iter().enumerate().filter(|(index, _)| spoken(*index)).map(|(_, mapping)| compiled(mapping)).collect();
+    let mut mappings: Vec<_> = brush.mappings.iter().enumerate().filter(|(index, mapping)| spoken(*index) || mapping.is_starting_value()).map(|(_, mapping)| compiled(mapping)).collect();
     mappings.sort_by_key(|mapping| mapping.target as u8);
     brush.mappings = mappings.into();
 }

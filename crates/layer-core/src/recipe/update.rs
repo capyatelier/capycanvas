@@ -35,6 +35,8 @@ pub fn updated(recipe: &Recipe, before: &BrushSnapshot, after: &BrushSnapshot, p
 fn put_part(out: &mut Part, old: Part, new: Part, after_tip_ids: &[Arc<str>]) {
     if old.engine == new.engine {
         put_changes(&mut out.settings, &old.settings, &new.settings);
+        out.rules.retain(|rule| rule.starting_value().is_none() || old.settings.get(rule.target) == new.settings.get(rule.target)
+            || new.rules.iter().any(|kept| same(kept, rule)));
         put_changes(&mut out.procreate, &old.procreate, &new.procreate);
         put_changes(&mut out.curves, &old.curves, &new.curves);
         if old.texture != new.texture { out.texture = new.texture; }
@@ -126,8 +128,7 @@ fn part_differences(x: &Part, y: &Part) -> Vec<String> {
 }
 
 fn same(a: &Rule, b: &Rule) -> bool {
-    let steady = |rule: &Rule| match rule.effect { Effect::Value(v) => Some(v), Effect::Driven(_, [low, high]) => (low == high).then_some(low) };
-    let effect = if steady(a).is_some() && steady(a) == steady(b) { &b.effect } else { &a.effect };
+    let effect = if a.steady().is_some() && a.steady() == b.steady() { &b.effect } else { &a.effect };
     Rule { id: b.id.clone(), effect: effect.clone(), ..a.clone() } == *b
 }
 

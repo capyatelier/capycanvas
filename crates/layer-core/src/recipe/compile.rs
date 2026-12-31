@@ -239,7 +239,7 @@ impl Compiler<'_> {
         let scattered = matches!(target, BrushTarget::ScatterAlong | BrushTarget::ScatterAcross)
             && rules.iter().any(|rule| rule.target == setting.id && rule.how != How::Add);
         if scattered { put(b, setting, Value::Number(0.0)); }
-        (scattered || matches!(setting.field, Field::Slot)).then(|| constant(target, How::Replace, v as f32))
+        (scattered || matches!(setting.field, Field::Slot)).then(|| BrushMapping::constant(target, BrushCombine::Replace, v as f32))
     }
 
     fn mappings(&self, mut rules: Vec<&Rule>, image: Option<&str>) -> Vec<BrushMapping> {
@@ -254,7 +254,7 @@ impl Compiler<'_> {
         let target = table::setting_on(part.engine, rule.target)?.target?;
         let turned = |v: f64| if target == BrushTarget::Rotation && rule.how != How::Multiply { v.to_radians() } else { v };
         let (plain, curve) = match &rule.effect {
-            Effect::Value(v) => (constant(target, rule.how, turned(*v) as f32), None),
+            Effect::Value(v) => (BrushMapping::constant(target, combine(rule.how), turned(*v) as f32), None),
             Effect::Driven(response, [low, high]) => {
                 let ([input_min, input_max], exact) = (sensed(response), curve(response));
                 let (curve, exact) = on_the_grid(response).map_or_else(|| (sampled(exact.as_ref()), exact.clone()), |curve| (curve, None));
@@ -304,11 +304,6 @@ fn combine(how: How) -> BrushCombine {
         How::Multiply => BrushCombine::Multiply,
         How::Add => BrushCombine::Add,
     }
-}
-
-fn constant(target: BrushTarget, how: How, value: f32) -> BrushMapping {
-    let sensor = BrushSensor::StrokeDistance;
-    BrushMapping { sensor, target, combine: combine(how), output_scale: 0.0, output_bias: value, ..BrushMapping::pressure_size() }
 }
 
 fn key(ids: &[&str]) -> u32 {
