@@ -3790,6 +3790,57 @@ fn a_page_still_loading_when_its_contact_ends_is_drawn_again() {
 }
 
 #[test]
+fn a_lifted_stroke_shows_each_part_as_its_pages_arrive() {
+    for divisor in [2,1] {
+        let canvas=StoredPhoto::new();let view=canvas.frame(divisor).view;
+        let mut warm=canvas.settled(divisor);let before=display_pixels(&warm);
+        for step in 0..2 {canvas.stroke(&mut warm,divisor,step,&StoredPhoto::TIPS,step==1);}
+        crate::test_support::finish_pending(&mut warm,view).unwrap();
+        let after=display_pixels(&warm);
+        let (width,page)=((StoredPhoto::EXTENT[0]/divisor) as usize,(PAGE_SIZE/divisor) as usize);
+        let part=|pixels:&[[f32;4]],column:usize|pixels.chunks(width).take(page).flat_map(|row|&row[column*page..(column+1)*page]).copied().collect::<Vec<_>>();
+        let mut r=canvas.settled(divisor);
+        let [first,last]=[[0,0],[4,0]].map(|coordinate|canvas.store(coordinate));
+        crate::test_support::evict_decoded_sources(&mut r);
+        for step in 0..2 {canvas.stroke(&mut r,divisor,step,&StoredPhoto::TIPS,step==1);}
+        first.gate.release();
+        let shown=crate::test_support::wait_until(format!("at 1/{divisor} the part whose pages arrived shows the stroke"),|| {
+            crate::test_support::pace(&mut r);
+            layer_render::CanvasRenderer::poll_pending(&mut r,view).unwrap();crate::test_support::complete(&r);
+            let shown=display_pixels(&r);let error=max_error(&part(&shown,0),&part(&after,0));
+            if error<=2f32.powi(-12) {Ok(shown)}else {Err(error)}
+        });
+        assert_eq!(r.stamp.merging_target(),Some(canvas.target),"at 1/{divisor} the stroke is still finishing");
+        assert_eq!(part(&shown,4),part(&before,4),"at 1/{divisor} the part still loading keeps its picture");
+        last.gate.release();
+        crate::test_support::finish_pending(&mut r,view).unwrap();
+        assert!(max_error(&display_pixels(&r),&after)<=2f32.powi(-12),"at 1/{divisor} the whole stroke follows");
+    }
+}
+
+#[test]
+fn a_finishing_stroke_brought_back_by_redo_shows_in_one_piece() {
+    let (canvas,divisor)=(StoredPhoto::new(),2);let view=canvas.frame(divisor).view;
+    let mut r=canvas.settled(divisor);let before=display_pixels(&r);
+    let [first,last]=[[0,0],[4,0]].map(|coordinate|canvas.store(coordinate));
+    crate::test_support::evict_decoded_sources(&mut r);
+    for step in 0..2 {canvas.stroke(&mut r,divisor,step,&StoredPhoto::TIPS,step==1);}
+    let turns=|r:&mut WgpuRasterizer,count| for _ in 0..count {
+        crate::test_support::pace(r);
+        layer_render::CanvasRenderer::poll_pending(r,view).unwrap();crate::test_support::complete(r);
+        assert_eq!(display_pixels(r),before,"the stroke waits for its last part");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    for hidden in [Some(layer_core::StrokeId(1)),None] {
+        layer_render::CanvasRenderer::set_stamp_display(&mut r,layer_render::StampDisplay {hidden});turns(&mut r,4);
+    }
+    first.gate.release();turns(&mut r,64);
+    last.gate.release();
+    crate::test_support::finish_pending(&mut r,view).unwrap();
+    assert!(max_error(&display_pixels(&r),&before)>0.01,"the whole stroke follows");
+}
+
+#[test]
 fn a_contact_ends_after_a_frame_it_could_not_compose_is_discarded() {
     let extent=[1024,512];
     let pages=page_coordinates(PixelRect::full(extent)).collect::<Vec<_>>();

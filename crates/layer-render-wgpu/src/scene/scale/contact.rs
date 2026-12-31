@@ -385,10 +385,13 @@ impl Cache {
     pub(super) fn ends_contact(&self,packet:FramePacket<'_>)->bool {
         self.gesture.as_ref().is_some_and(|contact|packet.dab_batches.iter().any(|batch|batch.stroke_end && batch.stroke_id==contact.stroke))
     }
-    pub(super) fn stroke_only(&mut self,packet:FramePacket<'_>)->bool {
+    pub(super) fn stroke_only(&mut self,r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
         let frame=self.pages.lock().unwrap().expected().cloned();
         let previous=std::mem::replace(&mut self.stroked,frame.clone());
-        self.gesture.is_some() || stroke(packet).zip(previous.zip(frame)).is_some_and(|((_,target),(previous,frame))|frame.contact_continues(&previous,target).is_some())
+        self.follows_stroke&=!r.stamp.has_hidden_display();
+        let finishing=||r.stamp.merging_target().filter(|_|self.follows_stroke && packet.dab_batches.is_empty());
+        self.gesture.is_some() || stroke(packet).map(|(_,target)|target).or_else(finishing).zip(previous.zip(frame))
+            .is_some_and(|(target,(previous,frame))|frame.contact_continues(&previous,target).is_some())
     }
     pub(super) fn edit_cells(&self,packet:FramePacket<'_>,budget:&WorkBudget)->Vec<PixelRect> {
         if !packet.dab_batches.is_empty() || budget.motion || !self.pivot_edited() {Vec::new()}else {self.wanted_cells(self.plan.bounds,packet.view)}

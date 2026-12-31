@@ -311,6 +311,7 @@ pub(crate) struct Cache {
     previewed: bool,
     gesture: Option<contact::Contact>,
     stroked: Option<Arc<SignatureFrame>>,
+    follows_stroke: bool,
     presented: pages::Accuracy,
     asked: Option<pages::Asked>,
     streaming: refinement::Streaming,
@@ -848,7 +849,7 @@ impl Cache {
             geometry,
             layer_count: layers,
             overview, preparing: Vec::new(), declaring: false, distant: false, exact_tile: None,
-            graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, neighbour: None, standing: None, parked_scene: None, complete: false, outshone: None, samples_next: true, contact: false, previewed: false, gesture: None, stroked: None, presented: pages::Accuracy::Display, asked: None,
+            graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, neighbour: None, standing: None, parked_scene: None, complete: false, outshone: None, samples_next: true, contact: false, previewed: false, gesture: None, stroked: None, follows_stroke: false, presented: pages::Accuracy::Display, asked: None,
             streaming: Default::default(), pivot_waiting: None, pivot_refusal: None, reduction_wait: None, pivot_pending: false, pivot_edit: None, pointer: None, underived: Default::default(), unabsorbed: Default::default(), cohort: Default::default(),
             paired: Vec::new(), pairing: Default::default(), staged: Vec::new(),
         }
@@ -1404,7 +1405,8 @@ impl Cache {
             else {self.select_cells(r,served,presented,presented==pages::Accuracy::Exact,&selected)?};
         let transition=selection.transition;
         if !transition {self.staged.clear();}
-        let direct=if view {self.stroke_only(packet)}else {stroking};
+        let direct=if view {self.stroke_only(r,packet)}else {stroking};
+        self.follows_stroke=direct || !transition && self.follows_stroke;
         let pages::Selection {mut copies,mut composes,held:selection_held,..}=selection;
         let halves=if view && !live {self.edit_cells(packet,budget)}else {Vec::new()};
         let pivot=if halves.is_empty() {None}else {self.pivot_allowance(r)};
