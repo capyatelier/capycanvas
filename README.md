@@ -117,18 +117,22 @@ without all of the basics (proofing, effect chains, the whole enchilada).
 
 | Area | Features |
 | --- | --- |
-| [Watercolor](https://capycanvas.art/docs/brushes/wet-media/) and [blending](https://capycanvas.art/docs/drawing/blend-liquify/) | Live watercolor with wet and dry bleed, edge darkening and lifting; oil paint with paint load, color pickup and spectral mixing. |
-| [Graphite and dry media](https://capycanvas.art/docs/brushes/dry-media/) | Pencil, charcoal, chalk, pastel and crayon on 38 papers, with tilt shading. |
-| [Inking](https://capycanvas.art/docs/illustration/ink/) | Custom taper, smoothing, lasso fill, Flat All Areas, Enclose and Fill, and reference layers. |
-| [Vector](https://capycanvas.art/docs/layers/vector/) | Pressure-sensitive vector lines, shape snapping, live shapes, editable points, vector fills and SVG export. |
-| [Custom brushes](https://capycanvas.art/docs/brushes/tip-texture/) | Brush Settings with grain texture, color jitter and tilt dynamics; brushes up to 10,000 px. |
-| [Layers](https://capycanvas.art/docs/layers/types/) and [selections](https://capycanvas.art/docs/selections/tools/) | Groups, clipping, masks, blend modes, fill layers and selection layers; lasso, color and tonal range selections and Quick Mask. |
-| [Effects](https://capycanvas.art/docs/filters/adding/) | 58 live GPU effects, including halftone, screentone, crosshatch and painterly; gradient maps, .cube LUTs and multi-layer Liquify. |
-| [Photo retouching](https://capycanvas.art/docs/retouch/dodge-burn/) | Frequency separation, dodge and burn, Healing Brush, Spot Healing Brush, Clone Stamp and on-image Curves. |
-| [HDR color](https://capycanvas.art/docs/color-management/hdr/) | sRGB to ProPhoto RGB, 16-bit and 32-bit float, HDR gain maps, EXR, Proof Colors and CMYK export. |
-| [Files from other apps](https://capycanvas.art/docs/files/open-save/) | Opens Photoshop (.psd, .psb), Clip Studio (.clip) and Procreate (.procreate) files with layers, masks and blend modes, and saves PSD. Imports brushes from Photoshop (.abr), Clip Studio (.sut, .sutg) and Procreate (.brush, .brushset). |
-| [Workspace](https://capycanvas.art/docs/customize/workspaces/) | Zen mode, movable panels and buttons, workspaces you can export, shortcut presets from Photoshop, Clip Studio, Procreate, Krita, GIMP and Affinity, and a gallery for drawings and PSDs. |
-| [Devices](https://capycanvas.art/docs/start/device-support/) | GPU-accelerated on iPad, Android, Windows, Mac, Linux and the web; pen buttons, drawing tablets and gamepads. |
+| **[Brushes](https://capycanvas.art/docs/brushes/tip-texture/)** | Import from Photoshop (.abr), Procreate (.brush, .brushset) and Clip Studio (.sut, .sutg) · Live brush editor · Custom tips and textures · Dual brushes · 150+ built-in brushes · 10,000 px brush size |
+| **[Paint](https://capycanvas.art/docs/brushes/wet-media/)** | Live watercolor with adjustable drying time · Wet-in-wet, glazing and lifting · Spectral pigment mixing · Double-loaded brushes · Oil, acrylic and gouache |
+| **[Pencil and charcoal](https://capycanvas.art/docs/brushes/dry-media/)** | Graphite, charcoal, chalk, pastel and crayon · Tilt shading · Blending stump and kneaded eraser · 38 paper textures |
+| **[Line art and flats](https://capycanvas.art/docs/illustration/ink/)** | Sumi ink and G-pens · Custom taper and smoothing · Gap-closing fill · Lasso fill · Automatic flatting · Reference layers |
+| **[Vector](https://capycanvas.art/docs/layers/vector/)** | Draw and hold for clean shapes · Thicken, thin, smooth or redraw lines · Erase up to intersection · Editable points · SVG import and export |
+| **[Layers](https://capycanvas.art/docs/layers/types/)** | 28 blend modes · Masks and clipping masks · Lock position and lock pixels · Align and distribute |
+| **[Selections](https://capycanvas.art/docs/selections/tools/)** | Selection brush that snaps to edges · Magnetic lasso · Refine Edge for hair and fur · Select by color or tone · Quick Mask |
+| **[Transform](https://capycanvas.art/docs/transform/move-transform/)** | Mesh warp · Perspective and distort · Multi-layer Liquify · Transform several layers at once |
+| **Text and comics** | 151 fonts · Vertical text and furigana · Text warp and text on a path · Speech balloons · Screentones |
+| **[Rulers](https://capycanvas.art/docs/drawing/ruler/)** | 1, 2 and 3-point perspective · Isometric and fisheye · Perspective matching from a photo · Symmetry · Ellipse and radial rulers |
+| **[Effects](https://capycanvas.art/docs/filters/adding/)** | 50+ non-destructive effects · Halftone, crosshatch and pencil sketch · Bloom and film grain · Kaleidoscope · Animated effects |
+| **[Photo](https://capycanvas.art/docs/retouch/dodge-burn/)** | Curves and adjustment layers · Frequency separation · Dodge and burn · Healing brush and clone stamp |
+| **[Color](https://capycanvas.art/docs/color-management/hdr/)** | HDR · Wide gamut · 32-bit float · Gradient maps and LUTs · Soft proofing with ICC profiles · CMYK export |
+| **[Files](https://capycanvas.art/docs/files/open-save/)** | Artwork gallery with folders and autosave · Import from Photoshop (.psd, .psb), Procreate (.procreate) and Clip Studio (.clip), with layers · Export layered PSDs |
+| **[Pen and touch](https://capycanvas.art/docs/input/pen/)** | Pressure, tilt and rotation · Apple Pencil double-tap and squeeze · Erase, blend or lasso with your finger |
+| **[Interface](https://capycanvas.art/docs/customize/workspaces/)** | Zen mode · Quick menus · Custom workspaces · Photoshop, Clip Studio, Procreate and Krita shortcuts · Same tools on phone, tablet and desktop |
 
 ## Building the engine
 
