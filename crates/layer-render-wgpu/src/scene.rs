@@ -2669,7 +2669,8 @@ impl Scene {
      accepted:&mut sources::AcceptedInputs)->Result<(),GpuRasterError> {
         let object_pages = packet.scene.order().iter().any(|owner| packet.scene.object_layer(*owner).is_some());
         for (tile,covered) in self.begin_capture(r,packet,destination,regions,output,reserved) {
-            self.capture_prepared_tile_jobs(r, packet, destination, tile, covered, output, initialized, accepted)?;
+            self.capture_prepared_tile_jobs(r, packet, destination, tile, covered, output, initialized, accepted)
+                .inspect_err(|_| if !self.ordered {self.discard_unencoded_jobs();})?;
             if preview || object_pages {
                 let result = self.encode_jobs_for(r, encoder, preview.then_some([tile[0]*PAGE_SIZE,tile[1]*PAGE_SIZE,packet.document_extent[0],packet.document_extent[1]]), accepted.decode_class());
                 if result.is_err() { self.object_results.reset_used(); self.exact_object_results.reset_used(); return result; }

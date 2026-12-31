@@ -609,4 +609,40 @@ mod tests {
             complete(&r);
         }
     }
+
+    #[test]
+    fn an_exact_capture_that_stalls_halfway_leaves_no_jobs_behind() {
+        let extent = [PAGE_SIZE; 2];
+        let mut document = super::super::tests::document_at(extent);
+        let layers = (0..17).map(|index| super::super::tests::paint_occurrence(&mut document, "Layer",
+            Some(layer_core::color::source::rgba8_source(extent, move |_, _| [index * 13, 40, 90, 128])))).collect();
+        super::super::tests::set_root_entries(&mut document, layers);
+        let frame = packet(document.scene(), extent);
+        let mut r = crate::memory::memory_tests::legacy_scene_renderer(document.composition().color);
+        submit_settled(&mut r, frame);
+        complete(&r);
+
+        let mut scene = r.scene.take().unwrap();
+        let mut cache = r.scale_display.take().unwrap();
+        let region = PixelRect::full(extent);
+        let key = cache.refinement_interest(0, region).key;
+        pages::evict_composite_pages_where(&cache, &[region], |page| page.level == 0);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut capture = |scene: &mut Scene, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, spent: bool| {
+            let mut budget = work(false);
+            if spent { budget.spend(budget.remaining()); }
+            cache.exact_capture(scene, r, frame, encoder, &mut budget, &mut Pass { started: spent, owed: false, closed: None },
+                &mut Vec::new(), &key, None, None, &|_| Class::Visible, Allowance::Fresh).unwrap()
+        };
+        assert!(matches!(capture(&mut scene, &mut r, &mut encoder, true), Outcome::Deferred), "the cell is admitted but not drawn yet");
+        drop(scene.trim_scratch(1));
+        scene.tiers.gpu.update_limit(0);
+        assert!(matches!(capture(&mut scene, &mut r, &mut encoder, false), Outcome::Waiting(_) | Outcome::Deferred), "the cell stalls on its second scratch page");
+        assert_eq!(super::super::tests::unencoded_job_counts(&scene), [0, 0], "the next unit must not encode the stalled cell's jobs");
+        scene.tiers.gpu.update_limit(u64::MAX);
+        assert!(matches!(capture(&mut scene, &mut r, &mut encoder, false), Outcome::Committed), "the cell finishes once it has room");
+        r.uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        complete(&r);
+    }
 }
