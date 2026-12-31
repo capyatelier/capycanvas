@@ -232,7 +232,7 @@ We'd love your help!
 
 - **Tell us what's broken or missing.** [Open an issue](https://github.com/capyatelier/capycanvas/issues/new). The text tool, PSD support and the gallery were all requests.
 - **Try the [beta](https://capycanvas.art/download/beta/).** It gets new features first. Tell us how it runs on your device.
-- **Send a pull request.** Coding agents are fine. We use them too. Here's [how to build the app](docs/development/README.md).
+- **Send a pull request.** Coding agents are fine. We use them too. Here's [how to build the app](docs/development/README.md#build-a-client).
 
 ## License and branding
 

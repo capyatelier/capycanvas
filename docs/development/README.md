@@ -8,19 +8,6 @@ that client and focused crate tests; you do not need every platform SDK. Read th
 and follow the rules in [`AGENTS.md`](../../AGENTS.md) and the
 [commit guide](../COMMIT_GUIDE.md).
 
-## Working here
-
-| Guide | Covers |
-| --- | --- |
-| [Environment](environment.md) | Worktrees, build directories, build profiles, test state, ports and environment variables on a shared machine. |
-| [Devices](devices.md) | The test tablets and how to reserve them, the Windows VMs and PC, Apple hardware. |
-| [Testing](testing.md) | Which checks to run for each kind of change, and known failures on `main`. |
-| [Writing](writing.md) | Where docs belong, their style, UI text and handoffs. |
-| [Publication](publication.md) | Licensing, dependencies and distribution checks. |
-| [Releasing](releasing.md) | Versions, signing, store submissions, website deployment and handling private publishing information. |
-| [GPU benchmark workloads](gpu-raster-benchmarks.md) | Offscreen GPU workloads for comparing revisions. |
-| [Stroke recording](stroke-recording.md) | Recording tablet input, replaying it for predictor comparisons, and filming strokes or the whole app. |
-
 ## Build a client
 
 Run commands from the repository root unless a guide says otherwise. Use Rust
@@ -32,7 +19,7 @@ Run commands from the repository root unless a guide says otherwise. Use Rust
 | Linux | [The ctk app on Wayland and Vulkan](linux.md). The primary UI development client. |
 | Web | [WebAssembly and WebGPU](web.md), with [static/PWA packaging](web-packaging.md). |
 | Android | [Android SDK/NDK, a Kotlin activity and Rust](android.md). |
-| macOS and iPadOS | [Xcode and the ctk app](apple.md). |
+| macOS, iPadOS and iOS | [Xcode and the ctk app](apple.md). |
 | Windows | `cargo run --locked --profile dev-perf -p layer-windows-gpu` builds and runs the client. See [Windows setup](windows.md), or [a VM from Linux](windows-vm.md). |
 
 Painting requires a hardware GPU. Building code or running model tests does not
@@ -56,6 +43,19 @@ substitute for the platform build scripts.
 New UI is written once, in the ctk crates, and appears on every client. The
 [parity audits](../ui/toolkit.md#parity-audits) pin it to the GTK app it
 replaced.
+
+## Working here
+
+| Guide | Covers |
+| --- | --- |
+| [Environment](environment.md) | Worktrees, build directories, build profiles, test state, ports and environment variables on a shared machine. |
+| [Devices](devices.md) | The test tablets and how to reserve them, the Windows VMs and PC, Apple hardware. |
+| [Testing](testing.md) | Which checks to run for each kind of change, and known failures on `main`. |
+| [Writing](writing.md) | Where docs belong, their style, UI text and handoffs. |
+| [Publication](publication.md) | Licensing, dependencies and distribution checks. |
+| [Releasing](releasing.md) | Versions, signing, store submissions, website deployment and handling private publishing information. |
+| [GPU benchmark workloads](gpu-raster-benchmarks.md) | Offscreen GPU workloads for comparing revisions. |
+| [Stroke recording](stroke-recording.md) | Recording tablet input, replaying it for predictor comparisons, and filming strokes or the whole app. |
 
 ## Work in progress
 
@@ -85,8 +85,7 @@ replaced.
   per-frame work arbiter and composition pivoted on the edit target.
 - [Vector editing roadmap](vector-roadmap.md) lists what remains of vector
   drawing for painters and the production SVG editing milestone.
-- [Text format](text-format-spec.md) fixes how Drawings will save text before
-  text ships.
+- [Text format](text-format-spec.md) defines how drawings save text.
 - [PSD and Clip Studio parity roadmap](psd-clip-parity.md) lists what still
   looks or edits differently after importing Photoshop and Clip Studio files,
   and after exporting to PSD.

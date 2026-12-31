@@ -17,7 +17,7 @@ and how much of it each shell has been qualified on.
 | Windows | `ctk-win32` | `apps/layer-windows-gpu` | Win32 windows with DirectComposition; D3D12 through wgpu. | [Windows](../development/windows.md) |
 | Android | `ctk-android` | `apps/layer-android-gpu`, with the Kotlin activity in `apps/layer-android/gpu` | Vulkan in `SurfaceView`s. | [Android](../development/android.md) |
 | Web | `ctk-web` | `apps/layer-web-gpu` | WebAssembly and WebGPU in a canvas. | [Web](../development/web.md) |
-| macOS and iPadOS | `ctk-apple` | `apps/layer-apple-gpu` | AppKit and UIKit windows; Metal in a `CAMetalLayer`. | [Apple](../development/apple.md) |
+| macOS, iPadOS and iOS | `ctk-apple` | `apps/layer-apple-gpu` | AppKit and UIKit windows; Metal in a `CAMetalLayer`. | [Apple](../development/apple.md) |
 
 ## Shell and shared code
 

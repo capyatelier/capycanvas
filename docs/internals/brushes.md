@@ -239,12 +239,12 @@ Brushes that mix paint (Smudge, the blenders except Dither, the wet oil brushes
 and Opaque Gouache) show a **Color mixing** choice in Tool Options,
 from shared Rust on every host:
 
-- **Oklab mixing**, the default of the other built-in mixing brushes, blends
+- **Oklab**, the default of the other built-in mixing brushes, blends
   evenly as the eye sees color.
-- **Paint mixing**, Opaque Gouache's default, mixes as pigments do: blue and
+- **Pigment (Kubelka–Munk)**, Opaque Gouache's default, mixes as pigments do: blue and
   yellow make green.
-- **Linear light mixing** blends as light does.
-- **Classic mixing** blends the document's encoded values, as Clip Studio Paint
+- **Linear light** blends as light does.
+- **Gamma-encoded RGB** blends the document's encoded values, as Clip Studio Paint
   does.
 
 Each preset keeps its own choice with its other edited settings. The choice does

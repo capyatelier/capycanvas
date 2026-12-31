@@ -12,6 +12,60 @@ This separation lets a new client reuse drawing behavior without recreating the
 brush engine, layer rules or preference validation. It also lets the shared code
 be tested without launching a window.
 
+## From a pen event to a frame
+
+```text
+Platform input callback
+    │ ordered pen records
+    ▼
+UiSession / CanvasEngine
+    ├── interpret the current tool and camera
+    ├── update the document
+    └── resolve brush contacts
+    │ FramePacket
+    ▼
+CanvasRenderer (implemented by WgpuRasterizer)
+    ├── update affected paint textures
+    ├── compose changed layer regions
+    └── prepare the visible canvas
+    │
+    ▼
+Platform surface and presentation
+```
+
+1. The platform collects the samples supplied by its input API, including any
+   history delivered with an event. It normalizes timestamps and pen axes and
+   preserves whether a sample is real, predicted or a correction.
+2. The shared editor decides whether the gesture paints, pans or operates another
+   tool. For a stroke, it converts input into document coordinates and places
+   brush contacts along the path. A resolved contact is called a *dab*.
+3. The engine builds a `FramePacket`, defined by `layer-render`. This packet
+   borrows the prepared batch data and a `SceneView` over typed artwork records.
+   It includes explicit source targets, document changes and affected regions. It is not a bitmap or a complete document replay
+   on every frame.
+4. `WgpuRasterizer`, in `layer-render-wgpu`, records GPU commands to draw new dabs
+   into retained source textures and update their composition. The shared viewport
+   presenter draws the canvas at the current zoom and rotation.
+5. The platform presents the result using its surface and frame scheduling rules.
+   Native integration must also handle resize, suspension and surface loss.
+
+## CPU and GPU responsibilities
+
+The CPU performs ordered, comparatively small operations: input interpretation,
+brush dynamics, document edits, layout, dependency tracking and command encoding.
+The GPU evaluates canvas pixels, including brush coverage, blending, masks,
+filters, selection masks, fills, gradients, transforms and composition; the CPU
+never processes canvas pixels. `ctk-render` draws the application's controls; the
+canvas renderer does not.
+
+`wgpu` provides access to Vulkan, Metal, D3D12 and browser WebGPU. The renderer
+requires a hardware GPU and has no CPU painting fallback. Imported image and
+brush source bytes may be retained in CPU memory for upload and project saving;
+this is different from maintaining a CPU copy of the rendered canvas.
+
+[Rendering and composition](internals/rendering.md) explains the GPU resources
+and the explicit export, thumbnail and color-sampling readbacks.
+
 ## The shared editor
 
 `Document`, in `layer-core`, owns one typed `Artwork` and transient
@@ -119,60 +173,6 @@ Retained scene caches stay on the heap through frame encoding and capture too.
 Renderer installation starts brush and document preparation before presentation.
 The first canvas frame follows normal full-document and raster admission.
 
-## From a pen event to a frame
-
-```text
-Platform input callback
-    │ ordered pen records
-    ▼
-UiSession / CanvasEngine
-    ├── interpret the current tool and camera
-    ├── update the document
-    └── resolve brush contacts
-    │ FramePacket
-    ▼
-CanvasRenderer (implemented by WgpuRasterizer)
-    ├── update affected paint textures
-    ├── compose changed layer regions
-    └── prepare the visible canvas
-    │
-    ▼
-Platform surface and presentation
-```
-
-1. The platform collects the samples supplied by its input API, including any
-   history delivered with an event. It normalizes timestamps and pen axes and
-   preserves whether a sample is real, predicted or a correction.
-2. The shared editor decides whether the gesture paints, pans or operates another
-   tool. For a stroke, it converts input into document coordinates and places
-   brush contacts along the path. A resolved contact is called a *dab*.
-3. The engine builds a `FramePacket`, defined by `layer-render`. This packet
-   borrows the prepared batch data and a `SceneView` over typed artwork records.
-   It includes explicit source targets, document changes and affected regions. It is not a bitmap or a complete document replay
-   on every frame.
-4. `WgpuRasterizer`, in `layer-render-wgpu`, records GPU commands to draw new dabs
-   into retained source textures and update their composition. The shared viewport
-   presenter draws the canvas at the current zoom and rotation.
-5. The platform presents the result using its surface and frame scheduling rules.
-   Native integration must also handle resize, suspension and surface loss.
-
-## CPU and GPU responsibilities
-
-The CPU performs ordered, comparatively small operations: input interpretation,
-brush dynamics, document edits, layout, dependency tracking and command encoding.
-The GPU evaluates canvas pixels, including brush coverage, blending, masks,
-filters, selection masks, fills, gradients, transforms and composition; the CPU
-never processes canvas pixels. `ctk-render` draws the application's controls; the
-canvas renderer does not.
-
-`wgpu` provides access to Vulkan, Metal, D3D12 and browser WebGPU. The renderer
-requires a hardware GPU and has no CPU painting fallback. Imported image and
-brush source bytes may be retained in CPU memory for upload and project saving;
-this is different from maintaining a CPU copy of the rendered canvas.
-
-[Rendering and composition](internals/rendering.md) explains the GPU resources
-and the explicit export, thumbnail and color-sampling readbacks.
-
 ## Scheduling and responsiveness
 
 Each session has one ordered owner for engine and renderer mutations. Native
@@ -266,6 +266,7 @@ Shared code lives in `crates/`, the apps for each platform in `apps/`.
 | [`layer-ui`](../crates/layer-ui/README.md) | Shared tools, commands, editor state and layout. |
 | [`layer-workspace`](../crates/layer-workspace) | Saved workspace layouts. |
 | [`layer-color`](../crates/layer-color) | Color profiles and photo codecs. |
+| [`layer-text`](../crates/layer-text) | Text shaping, font selection and layout. |
 | [`layer-render`](../crates/layer-render/README.md) | Engine-to-renderer contract. |
 | [`layer-render-wgpu`](../crates/layer-render-wgpu/README.md) | GPU painting, effects and composition. |
 | [`layer-host`](../crates/layer-host/README.md) | Storage, photo decoding and other platform services. |

@@ -5,250 +5,191 @@
 We wanted a painting engine that could keep up with large brushes, wet paint and
 layered drawings on a tablet. The ambition is 120 frames per second and beyond.
 It also has to run on Linux, Windows, Apple devices, Android and in a browser.
-That combination shaped the design: shared Rust for the editor and a shader-based
-brush and rendering stack built on `wgpu`.
+That combination shaped the design: shared Rust for the editor, and shaders built
+on `wgpu` for the brushes, layers, effects and interface.
 
-This whitepaper follows those decisions through the engine. The linked subsystem
-guides describe the implementation contracts. Current results, including the
-remaining misses, live in the [performance tables](PERFORMANCE_TARGETS.md#where-we-stand).
+This whitepaper explains the four parts shown in the README. The linked guides
+have the details, and the [performance results](PERFORMANCE_TARGETS.md#where-we-stand)
+show what's fast and what still isn't.
+
+## Tiled memory model
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/engine/memory-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/engine/memory-light.svg">
+    <img src="assets/engine/memory-light.svg" width="880" alt="Tiles on screen are in VRAM, nearby tiles are in RAM, and the rest of the image and its undo history are on disk.">
+  </picture>
+</p>
+
+A drawing can have hundreds of layers, many holding just a few marks. Reserving a
+full-canvas image for every layer would spend most of the memory on empty space.
+Paint lives in 256 × 256 pixel tiles instead, and a layer only gets tiles where
+something is painted.
+
+Open a gigapixel image and only the tiles in view go to the GPU. Worker threads
+decode them, starting nearest the center of the view. The rest stay in RAM or on
+disk until you pan to them. Zoomed out, the renderer can compose the drawing at
+the size it's shown instead of at full size.
+
+When the GPU runs short of room, something has to go. A tile that can be copied
+straight back is cheap to lose. A tile that took a whole stack of layers to
+compute isn't. The renderer weighs the work of rebuilding each tile against the
+memory it frees, and keeps the expensive ones longest.
+
+Undo works on the same tiles. A stroke saves the tiles it changed and shares the
+rest with the current drawing. Older history moves to disk. Because edited tiles
+are saved outside the GPU, the drawing and its undo history survive a driver
+reset.
+
+On a tablet the CPU and GPU share one pool of memory, so the app keeps one budget
+for both. A desktop graphics card has its own memory and gets a budget of its
+own. Budgets follow how much memory is free. Shared memory doesn't make copies
+free, though: a redundant one still costs space and bandwidth.
+
+More: [stored pixels and the viewport](internals/rendering.md#stored-pixels-and-the-viewport),
+[GPU resources](internals/rendering.md#gpu-resources-and-unified-memory) and
+[storage](internals/storage.md).
+
+## Fused shader pipeline
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/engine/pipeline-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/engine/pipeline-light.svg">
+    <img src="assets/engine/pipeline-light.svg" width="880" alt="Pen samples become dabs on the CPU. The GPU paints the touched tiles, blends them between the layers above and below, and draws the screen.">
+  </picture>
+</p>
+
+Every edit says which tiles it changed, and only those tiles are composed again.
+While you paint on a layer, the layers below it are kept as one combined image
+and the layers above it as another. When the blend modes allow it, a stroke only
+has to blend three images, however many layers there are.
+
+Filters save work differently. Levels, Curves and Color Balance each need only
+the pixel they are changing, so a chain of them can run in one shader. Each one
+hands its result to the next, along with its mask and opacity, and the image is
+written once at the end. Moving a slider changes a number the shader reads.
+Nothing is recompiled.
+
+A blur breaks the chain. It needs neighboring pixels, so the image before it has
+to be written out first, and the renderer works backward to find how much extra
+input to prepare. Filters that need the whole image cost more again.
+
+The canvas stays on the GPU from the brush to the screen. Changed tiles are copied
+back for undo and saving, and exports, thumbnails and color samples have their
+own requests. Compression runs on workers. Panning and zooming don't copy the
+canvas to the CPU.
+
+More: [incremental composition](internals/rendering.md#incremental-composition),
+[filters](internals/rendering.md#filters) and
+[shader fusion](internals/rendering.md#shader-fusion-and-intermediate-images).
 
 ## Brush engine
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/engine/brush-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/engine/brush-light.svg">
+    <img src="assets/engine/brush-light.svg" width="880" alt="The equations for dry contact in three steps, and the two linked grids of the watercolor simulation.">
+  </picture>
+</p>
 
 A small brush can stamp pixels on the CPU without much trouble. A brush thousands
 of pixels wide changes the cost. Add color pickup or wet paint and each mark
 depends on the image left by the previous one. Moving that image between the CPU
 and GPU during the stroke would spend time transferring pixels we already have.
+So the CPU reads the pen and places the brush, and shaders do everything that
+touches a pixel.
 
-We split the work at that boundary. The CPU interprets pen pressure, tilt and the
-path, then sends batches of brush contacts to the renderer. Shaders evaluate the
-pixels. `CanvasEngine` owns the input and brush rules, and `WgpuRasterizer` owns
-the GPU execution. The [render contract](../crates/layer-render/src/lib.rs)
-carries the batches and changed regions between them.
+**Pencils and chalk** press into paper that stays still. Pressure decides how far
+the tip reaches into the grain, and tilt changes the shape that touches it. The
+shader adds up the contact along the whole path under the tip, so there are no
+stamps to see. Going over the same area again deepens the same grain.
 
-For pencils, charcoal and ink, the GPU sweeps a contact footprint between poses.
-The CPU retains a new pose when the path bends or pressure and orientation change
-enough to need one. A straight, steady stroke needs fewer records.
+**Stamp brushes** repeat a textured tip along the stroke. The GPU sorts the stamps
+into small screen tiles so each pixel only tests the ones near it, and runs a
+shader built for just the features that brush uses. Zoomed out, stamps are drawn
+at a lower resolution when the error is too small to see.
 
-The paper stays still. Its height field is sampled in canvas coordinates;
-pressure determines which parts of the tooth receive pigment, while tilt changes
-the contact. Going over the same area deepens the same grain. Ink tracks the
-coverage already deposited by the current stroke and adds the increment, keeping
-successive contacts part of one continuous mark.
+**Oils, acrylics and gouache** carry paint. The tip holds a small image of its
+load, so one side can pick up blue while the other stays yellow. The Pigment
+setting mixes colors by how they absorb and scatter light, so blue and yellow
+make green.
 
-Wet brushes need another kind of state. They carry paint and read existing color,
-and those dependencies impose an order on the GPU passes. The renderer retains
-the layer pixels and brush state in textures as the stroke advances. Watercolor
-has pigment and wetness behavior, but it isn't a general fluid simulation. Each
-brush pays for the state its model needs.
+**Watercolor** runs on two grids. A coarse one solves how the water moves when the
+brush pushes it. A fine one is the paper: water spreads from cell to cell, and
+pigment settles, lifts and gathers at the drying edge. Only wet tiles run, and
+measured GPU time sets how much runs in each frame. The wash keeps moving after
+you lift the pen. Starting another stroke records the wash as it looks at that
+moment, so Undo has an exact place to return to.
 
-Prediction draws temporary contacts ahead of the last real sample. Those marks
-have replaceable preview state. Real input replaces them; predictions don't
-become committed paint or saved artwork.
+While you draw, temporary marks run ahead of the last real pen sample. Real input
+replaces them, and they never become part of the drawing.
 
-The [brush guide](internals/brushes.md) covers input, execution and replay. The
-[contact model](internals/contact-brush-engine.md#dry-media) and
-[painterly paint state](reference/painterly-paint-state.md) describe the two
-families in more detail.
+More: [brushes](internals/brushes.md),
+[dry contact](internals/contact-brush-engine.md#dry-media) and
+[wet paint](reference/painterly-paint-state.md).
 
-## Incremental composition
+## ctk
 
-Brush speed is only part of the problem. A drawing can have hundreds of layers,
-many holding just a few marks. Reserving a full-canvas image for every layer
-would spend most of the memory on empty space.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/engine/ctk-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/engine/ctk-light.svg">
+    <img src="assets/engine/ctk-light.svg" width="880" alt="Input goes to the interface or the canvas. The artwork, its blur, the glass and the controls meet in one render pass.">
+  </picture>
+</p>
 
-Paint lives in sparse 256 × 256 GPU texture pages. The renderer allocates pages
-where painting needs them, with additional coverage or material state where a
-brush requires it. Masks, composition results and filter intermediates have
-their own storage. Sparse paint pages save memory, but they don't make a large
-document free.
+We wanted the same app everywhere without building it five times. The tools,
+document rules, undo history and interface are shared Rust. `ctk`, our own
+toolkit, draws every control with shaders. Each platform adds a thin shell for
+windows, input and system services:
 
-Every edit identifies the regions it changes. The compositor tracks which
-results depend on those regions and retains the rest. A stroke updates its paint
-pages and the affected composition above them. Moving an unrelated layer can
-leave an expensive filter's cached input intact.
-
-The view has a separate job. At a reduced zoom, eligible layer stacks compose at
-the requested display resolution. At native resolution, the compositor can
-retain a bounded viewport window and reuse its overlap during a pan. These
-display results never replace the document's full-resolution backing. Export
-evaluates the artwork for its requested output.
-
-We keep the canvas in GPU resources through painting, composition and
-presentation. There is still readback: committed edits capture changed tiles for
-history and persistence, and exports, thumbnails and color samples need their
-own requests. Mapping and compression run on workers. Ordinary view movement
-doesn't copy a full canvas to the CPU.
-
-That distinction matters on tablets too. Unified memory means the processors
-share physical RAM; textures still have access rules and synchronization costs.
-A redundant copy still consumes memory and bandwidth.
-
-See [stored pixels and the viewport](internals/rendering.md#stored-pixels-and-the-viewport),
-[incremental composition](internals/rendering.md#incremental-composition) and
-[GPU resources](internals/rendering.md#gpu-resources-and-unified-memory).
-
-## Live effects
-
-An effect can process the layers below it or belong to one layer. An attached
-chain receives its owner's masked content, runs from bottom to top, then hands
-the result to the owner's opacity, blending and outer clipping. An unattached
-effect processes the lower stack through Pass Through groups, stopping at the
-nearest isolated scope.
-
-That turns composition into a dependency graph. A masked color adjustment needs
-both the original input and the adjusted result. At Normal blending, the effect
-mask and opacity determine their mix:
-
-```mermaid
-flowchart TD
-    P[Masked paint layer] --> F[Color adjustment]
-    P --> M[Mix original and adjusted color]
-    F --> M
-    E[Effect mask and opacity] --> M
-    M --> C[Owner opacity and blending]
-    B[Background] --> C
-    C --> I[Ink layer above]
-    I --> O[Output]
-```
-
-Changing the effect mask invalidates the result and its dependents. It doesn't
-require repainting the input layer. A spatial filter can also spread color and
-coverage beyond the original marks, which expands the regions the renderer must
-track.
-
-Pointwise filters only need the input at the current pixel. Compatible chains
-can run in one shader invocation, passing each result straight to the next
-operation. Ordinary aligned effect masks can be sampled there too. We avoid an
-intermediate texture write after every adjustment. Binding limits or incompatible
-operations split the chain into separate passes.
-
-A blur needs neighboring pixels. Its passes retain intermediate GPU images and
-declare how far they read beyond the output region. The renderer follows those
-dependencies upstream to prepare enough input. Some effects need the entire
-finite input domain, and memory limits still apply. The same caching idea helps,
-but a large blur has a different cost from a color adjustment.
-
-[Filters](internals/rendering.md#filters) defines the layer behavior;
-[shader fusion and intermediate images](internals/rendering.md#shader-fusion-and-intermediate-images)
-explains how the renderer executes it.
-
-## Color and original images
-
-Color storage, blending and display are separate decisions. Layer pixels use
-linear, premultiplied document RGB. SDR documents can blend in Perceptual or
-Linear light, with Perceptual as the default. Floating-point HDR documents use
-Linear light. A working space such as Display P3 or ProPhoto RGB defines the
-primaries; it doesn't decide how two layers blend.
-
-Brush mixing is a further choice. Mixing brushes offer Oklab, Linear light and
-Classic mixing independently of the document's blending. An artist can change
-how wet paint mixes without changing every layer's appearance.
-
-An HDR drawing retains values above SDR white. Its saved SDR rendition controls
-how those values appear on ordinary screens and in SDR exports, while preserving
-the HDR pixels. Showing HDR on screen also depends on the host, display and
-operating-system support.
-
-Imported photos retain source image data and their color interpretation, with
-paint stored over that base. That keeps the original available while painting
-and using live adjustments. Rasterizing or destructively resampling the source
-can replace that base, so retaining an original isn't a promise that every edit
-leaves it untouched.
-
-The `.capy` package stores authored data and lossless resources: layers, masks,
-effect settings, source images, profiles and saved selections. Built-in effects
-are identified by stable IDs and parameter values; custom effects carry their
-authored programs. GPU layouts and cached rendering results don't belong in the
-artwork. Neither do workspace preferences or undo history.
-
-The [blend-space reference](internals/rendering.md#blend-space) explains the color
-boundaries. [Editable projects](internals/documents.md#editable-projects) and the
-[package contract](reference/capy-package.md) cover what survives saving.
-
-## Native apps and shared core
-
-We wanted the same brush to behave the same way on every platform, without
-reimplementing it for each one. The editor's tools, document rules, undo history
-and UI behavior live in shared Rust, and so do the controls: one GPU UI toolkit
-draws the interface on every platform. A platform shell supplies input capture,
-window management and file access. In the browser, the core and the interface
-compile to WebAssembly.
-
-```mermaid
-flowchart TD
-    N[Native input or browser events] --> S[Shared editor and brush engine]
-    S --> F[FramePacket: contacts, scene and changed regions]
-    F --> R[wgpu renderer]
-    R --> G[Vulkan / Metal / Direct3D 12 / WebGPU]
-    G --> V[Platform surface]
-    S --> U[Changed UI state]
-    U --> W[GPU UI components]
-```
-
-`wgpu` provides the common GPU interface, and each platform has one shell
-around the toolkit:
-
-| Client | Shell | Canvas |
+| Platform | Shell | Graphics |
 | --- | --- | --- |
 | Linux | `ctk-wayland` | Vulkan on Wayland |
-| Windows | `ctk-win32` | Direct3D 12 through a DXGI swap chain |
+| Windows | `ctk-win32` | Direct3D 12 |
 | Android | `ctk-android` | Vulkan |
-| macOS and iPadOS | `ctk-apple` | Metal through CAMetalLayer |
+| macOS, iPadOS and iOS | `ctk-apple` | Metal |
 | Web | `ctk-web` | WebGPU |
 
-Input and the interface must keep running while rendering is busy. Native
-shells use ordered queues and render threads, and file encoding or image
-decoding runs off the input path. The web client schedules interactive rendering through
-browser animation callbacks. It shares the engine, but its event-loop scheduling
-is different.
+Drawing our own controls lets the canvas and the interface share one final render
+pass. A panel and the artwork behind it always belong to the same frame.
 
-Input adapters retain the pen samples supplied by the platform, including event
-history, predictions and corrections where available. Sharing the brush engine
-doesn't remove those platform differences. Nor does it prove identical latency.
-We measure that on the device.
+It also makes see-through panels readable. White text over a bright sky
+disappears, and blurring the sky doesn't bring it back. Contrast glass checks how
+bright the artwork is behind each pixel. Dark areas stay as they are. Bright ones
+are toned down until the text reads. While you pan, the blurred copy moves with
+the canvas instead of being computed again.
 
-The shared UI session applies commands and reports which parts of the interface
-changed. Those notifications let the toolkit update existing components while
-preserving active edits. Workspace changes have separate undo history from
-artwork. Focus and the accessibility tree belong to the toolkit; the shell hands
-them to the operating system.
+In the native apps, scrolling and panel animation run on their own thread, and
+file work stays off the input path. The web app has to share the browser's event
+loop. Pen history, prediction and timing also differ by platform, so we measure
+latency on each device.
 
-The [architecture guide](architecture.md) follows an input event through the
-main types. [Platform integration](platforms/README.md) covers shell differences,
-the [GPU UI toolkit](ui/toolkit.md) lists its crates and the
-[workspace guide](ui/README.md) explains shared UI behavior.
+More: [the toolkit](ui/toolkit.md), [panel transparency](ui/panel-transparency.md),
+[platform integration](platforms/README.md) and
+[how a pen event becomes a frame](architecture.md#from-a-pen-event-to-a-frame).
 
-## Extending the engine
+## Color and files
 
-A new effect is a JSON definition and WGSL shaders added to the bundled filter
-catalog, which every client embeds. The definition declares parameters, controls
-and sampling requirements; the shaders prepare any weights and apply the effect.
-This kind of effect needs no Rust kernel. There isn't an in-app shader editor,
-and adding a new brush engine is source work in `layer-engine` and
-`layer-render-wgpu`.
+SDR drawings blend in Perceptual or Linear light, and HDR drawings use Linear
+light. Mixing brushes choose separately between Oklab, Pigment, Linear light and
+Gamma-encoded RGB. HDR drawings also save an SDR version that controls how they
+look on ordinary screens. See [blend space](internals/rendering.md#blend-space).
 
-Some filters need specialized controls and parameter preparation. Curves and
-Gradient Map use Rust to prepare exact curve segments and gradient stops for
-their shaders to evaluate. Their implementation reaches beyond a JSON definition
-and shader pair.
+A `.capy` file holds the layers, masks, effect settings, source images and color
+profiles. It leaves out undo history, workspace settings and anything the GPU can
+compute again. See the [package contract](reference/capy-package.md).
 
-The [runtime filter contract](reference/runtime-filters.md#definitions-and-ownership)
-describes filter programs. For brushes, see [changing a brush](internals/brushes.md#changing-a-brush).
-The [package map](architecture.md#package-layout) links to the source entry points.
+## What we measure
 
-## Measuring the result
+Fast shaders alone don't tell us what drawing feels like. Input can wait in a
+queue, a UI update can block, or finished canvas updates can arrive unevenly. We
+measure moving frames, the gaps between them and input response on real tablets,
+alongside GPU cost. Several workloads still miss their targets, and the
+[performance results](PERFORMANCE_TARGETS.md#where-we-stand) list them.
 
-Fast shader execution alone doesn't tell us what drawing feels like. Input can
-wait in a queue, a UI update can block, or completed canvas updates can
-arrive unevenly. We measure moving frames, completion gaps and input response on
-reference hardware, alongside GPU cost.
-
-The tablet targets are 60, 90 and 120 frames per second at increasing canvas
-sizes. Brush-size requirements vary by the amount of work the brush performs.
-Passing one brush or one host doesn't qualify the others. Several workloads
-still miss their targets.
-
-[Performance targets](PERFORMANCE_TARGETS.md) records the current results;
-[measuring performance](performance/measuring.md) defines the checks. Source
-changes follow the [developer guide](development/README.md) and the
-[tests for the affected system](development/testing.md).
+To change something, start with the
+[developer guide](development/README.md#find-the-right-place-to-change).
