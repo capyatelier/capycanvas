@@ -730,6 +730,7 @@ impl GalleryScreenComponent {
             })
         });
 
+        let mut ghost_behind = Vec::new();
         let (drag_ghost, arrangement) = if self.drag.is_idle() {
             (
                 None,
@@ -738,7 +739,17 @@ impl GalleryScreenComponent {
         } else {
             let cache = self.key_cache.as_ref().unwrap();
             let ghost = self.drag.ghost().and_then(|(card_id, rect)| {
-                Some(GalleryDragGhostSpec { index: *cache.indices.get(&card_id)?, rect })
+                let index = *cache.indices.get(&card_id)?;
+                let origins = self.drag.gather_origins();
+                let need = 2usize.saturating_sub(origins.len());
+                let filler = self.drag.moving().iter().copied()
+                    .filter(|&k| k != card_id && self.drag.gather_origin(k).is_none())
+                    .take(need);
+                ghost_behind.extend(
+                    origins.iter().map(|&(k, _)| k).chain(filler)
+                        .filter_map(|k| cache.indices.get(&k).copied()),
+                );
+                Some(GalleryDragGhostSpec { index, rect, behind: &ghost_behind })
             });
             (
                 ghost,
@@ -1028,9 +1039,16 @@ impl GalleryScreenComponent {
                 GalleryItem::Stack(s) => Some(GalleryCardId::for_stack(scope, &s.path)),
                 GalleryItem::Saving(_) | GalleryItem::Importable(_) => None,
             }).collect();
-            let cell = self.item_rects.iter().find(|(placed, ..)| *placed == source).map_or(grab, |(_, cell, _)| *cell);
+            let dy = self.layout.map_or(0.0, |(_, built)| built - ctx.state().gallery_scroll.offset_y());
+            let cell = self.item_rects.iter().find(|(placed, ..)| *placed == source).map_or(grab, |(_, cell, _)| cell.translate(0.0, dy));
             self.drag_select_mode = gallery.select_mode;
-            return Some(self.step_drag(ctx, gallery, snap.acked_action_seq, GridEvent::Lift { key: source, moving, grab: cell, event }));
+            let update = self.step_drag(ctx, gallery, snap.acked_action_seq, GridEvent::Lift { key: source, moving, grab: cell, event });
+            let visible = self.layout.map(|(spec, _)| spec.scroll_viewport);
+            self.drag.gather_from(self.item_rects.iter().filter_map(|&(id, cell, preview)| {
+                let (cell, preview) = (cell.translate(0.0, dy), preview.translate(0.0, dy));
+                visible.is_none_or(|vp| !preview.intersect(vp).is_empty()).then_some((id, cell))
+            }));
+            return Some(update);
         }
         event.belongs_to(self.drag.press_id())
             .then(|| self.step_drag(ctx, gallery, snap.acked_action_seq, GridEvent::Pointer(event)))
@@ -5298,6 +5316,272 @@ mod tests {
             contact.send(&mut host, ctk::PointerPhase::Up, delete_btn);
             assert_eq!(contact.actions, vec![GalleryAction::DeleteSelected], "{source:?}");
         }
+    }
+
+    fn stack_tex(index: usize) -> u64 {
+        crate::textures::TextureNamespace::GalleryThumb.texture(500 + index as u64)
+    }
+
+    fn stack_grid_view(count: usize, selected_indices: &[usize], folder_at: Option<usize>) -> GalleryView {
+        let mut items: Vec<GalleryItem> = (0..count).map(|i| {
+            let mut item = sample_drawing(&format!("D{i}"), false, false);
+            if let GalleryItem::Drawing(d) = &mut item {
+                d.canvas_size = Some(if i % 2 == 0 { [1920, 1080] } else { [1080, 1920] });
+            }
+            item
+        }).collect();
+        if let Some(slot) = folder_at {
+            items[slot] = GalleryItem::Stack(GalleryStack {
+                name: "Studies".into(), path: "Studies".into(), count: 2,
+                cover: Some(layer_ui::gallery::GalleryThumb { id: sample_ref("FolderCover"), modified_ms: 1_700_000_000_000, bytes: 4096 }),
+                cover_size: Some([1200, 1200]), behind: Vec::new(), modified_ms: 1_700_000_000_000,
+                has_open_tab: false, has_on_this_device: false,
+            });
+        }
+        let (mut selected, mut selected_folders) = (BTreeSet::new(), BTreeSet::new());
+        for &i in selected_indices {
+            match &items[i] {
+                GalleryItem::Drawing(d) => { selected.insert(d.id.clone()); }
+                GalleryItem::Stack(s) => { selected_folders.insert(s.path.clone()); }
+                _ => {}
+            }
+        }
+        GalleryView {
+            screen: ScreenMode::Gallery, route: GalleryRoute::Root, items, select_mode: true,
+            selected, selected_folders, selected_count: selected_indices.len(), ..GalleryView::default()
+        }
+    }
+
+    fn install_stack_thumbs(host: &mut WorkspaceHost, view: &GalleryView) {
+        for (i, item) in view.items.iter().enumerate() {
+            match item {
+                GalleryItem::Drawing(d) => host.set_gallery_thumb(crate::textures::gallery_thumb_key(&d.id), sample_thumb_stamp(), stack_tex(i), d.canvas_size.unwrap_or([1920, 1080])),
+                GalleryItem::Stack(s) => if let Some(c) = &s.cover {
+                    host.set_gallery_thumb(crate::textures::gallery_thumb_key(&c.id), sample_thumb_stamp(), stack_tex(i), s.cover_size.unwrap_or([1200, 1200]));
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn stack_gallery_host(viewport: [f32; 2], view: &GalleryView) -> WorkspaceHost {
+        let mut host = gallery_host(viewport, view.clone());
+        install_stack_thumbs(&mut host, view);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+        host
+    }
+
+    fn drawn_cards(built: &crate::BuiltScene, wanted: &[u64]) -> Vec<(u64, ctk_scene::Rect, f32, Option<ctk_scene::Rect>)> {
+        built.scene.display_list.commands.iter().filter_map(|cmd| {
+            let ctk_scene::DrawCmd::Image { rect, rotation, texture_id, .. } = *cmd else { return None };
+            if !wanted.contains(&texture_id) { return None; }
+            let [cos, sin] = rotation.vector([1.0, 0.0]);
+            let clip = cmd.clip().and_then(|id| built.scene.clips.resolved(id, &built.scene.transforms)).map(|(r, _)| r);
+            Some((texture_id, rect, sin.atan2(cos).to_degrees(), clip))
+        }).collect()
+    }
+
+    fn lift_tile(host: &mut WorkspaceHost, vp: [f32; 2], scale: f32, src: ctk::PointerSource, index: usize, delta: [f32; 2], t0: u64) -> ([f32; 2], crate::BuiltScene) {
+        let grab = rect_center(gallery_part_rect(host, item_part(host, index)));
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, grab, vp, t0 - 16_000_000));
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Move, [grab[0] + delta[0], grab[1] + delta[1]], vp, t0));
+        (grab, host.build_scene(vp, scale, Some(false), t0))
+    }
+
+    fn scroll_grid(host: &mut WorkspaceHost, vp: [f32; 2], steps: u64, dy: f32, start_ns: u64, build_ns: u64) {
+        let pt = [vp[0] * 0.5, vp[1] * 0.5];
+        for s in 1..=steps { let _ = host.scroll_event(pt, [0.0, dy], start_ns + s * 8_000_000); }
+        let _ = host.build_scene(vp, 1.0, Some(false), build_ns);
+    }
+
+    fn rect_near(a: ctk_scene::Rect, b: ctk_scene::Rect, eps: f32) -> bool {
+        (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps && (a.width - b.width).abs() <= eps && (a.height - b.height).abs() <= eps
+    }
+
+    #[test]
+    fn multi_select_drag_gathers_stack_and_keeps_single_drag_and_put_back_unchanged() {
+        let (vp, mouse, pen, t0) = ([1200.0_f32, 800.0_f32], ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Pen { tool_id: 0 }, 2_016_000_000u64);
+        let texs = |cards: &[(u64, ctk_scene::Rect, f32, Option<ctk_scene::Rect>)]| cards.iter().map(|c| c.0).collect::<Vec<_>>();
+
+        let mut single_host = stack_gallery_host(vp, &stack_grid_view(6, &[0], None));
+        let (_, single_scene) = lift_tile(&mut single_host, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        let cmds = &single_scene.scene.display_list.commands;
+        let tail = &cmds[cmds.len() - 3..];
+        assert!(
+            matches!(tail[0], ctk_scene::DrawCmd::ShadowSdf { .. })
+                && matches!(tail[1], ctk_scene::DrawCmd::QuadSdf { .. })
+                && matches!(tail[2], ctk_scene::DrawCmd::Image { texture_id, rotation, .. } if texture_id == stack_tex(0) && rotation == ctk_scene::Rotation::IDENTITY)
+                && !cmds.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == ctk_scene::WHITE_TEXTURE))
+        );
+        let mut unsel = stack_gallery_host(vp, &stack_grid_view(6, &[1, 2, 3], None));
+        let _ = lift_tile(&mut unsel, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        assert!(drawn_cards(&unsel.build_scene(vp, 1.0, Some(false), t0 + 160_000_000), &[stack_tex(0), stack_tex(1), stack_tex(2), stack_tex(3)]).iter().all(|c| c.2.abs() < 0.01));
+
+        let mut two = stack_gallery_host(vp, &stack_grid_view(6, &[0, 1], None));
+        let rect1 = gallery_part_rect(&two, item_part(&two, 1));
+        let (_, scene0) = lift_tile(&mut two, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        let at0 = drawn_cards(&scene0, &[stack_tex(0), stack_tex(1)]);
+        assert_eq!(texs(&at0), vec![stack_tex(1), stack_tex(0)]);
+        assert!(rect_near(at0[0].1, rect1, 2.0) && at0[0].2.abs() < 0.01);
+        let at48 = drawn_cards(&two.build_scene(vp, 1.0, Some(false), t0 + 48_000_000), &[stack_tex(0), stack_tex(1)]);
+        let at48_again = drawn_cards(&two.build_scene(vp, 1.0, Some(false), t0 + 48_000_000), &[stack_tex(0), stack_tex(1)]);
+        assert_eq!(at48.len(), at48_again.len());
+        assert!(at48.iter().zip(&at48_again).all(|(a, b)| a.0 == b.0 && rect_near(a.1, b.1, 1e-4) && (a.2 - b.2).abs() < 1e-4));
+        assert!(at48[0].1.x < rect1.x - 10.0 && at48[0].1.x > at48[1].1.x + 5.0 && at48[0].2 < -0.5);
+        let at_end = drawn_cards(&two.build_scene(vp, 1.0, Some(false), t0 + 160_000_000), &[stack_tex(0), stack_tex(1)]);
+        assert_eq!(texs(&at_end), vec![stack_tex(1), stack_tex(0)]);
+        assert!(at_end[0].2 <= -2.9 && at_end[0].2 >= -5.1 && at_end[0].2 < at48[0].2);
+
+        for (grab_idx, source, expected) in [
+            (0usize, mouse, vec![stack_tex(2), stack_tex(1), stack_tex(0)]),
+            (2usize, pen, vec![stack_tex(1), stack_tex(0), stack_tex(2)]),
+        ] {
+            let mut host = stack_gallery_host(vp, &stack_grid_view(6, &[0, 1, 2], Some(2)));
+            let _ = lift_tile(&mut host, vp, 1.0, source, grab_idx, [16.0, 0.0], t0);
+            let settled = drawn_cards(&host.build_scene(vp, 1.0, Some(false), t0 + 160_000_000), &[stack_tex(0), stack_tex(1), stack_tex(2)]);
+            assert_eq!(texs(&settled), expected);
+            assert!(settled[0].2 >= 2.9 && settled[0].2 <= 5.1 && settled[1].2 <= -2.9 && settled[1].2 >= -5.1);
+        }
+
+        let mut twelve = stack_gallery_host(vp, &stack_grid_view(12, &(0..12).collect::<Vec<_>>(), None));
+        let all_tex: Vec<u64> = (0..12).map(stack_tex).collect();
+        let rect3 = gallery_part_rect(&twelve, item_part(&twelve, 3));
+        let (_, mid0) = lift_tile(&mut twelve, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        let at0_12 = drawn_cards(&mid0, &all_tex);
+        assert!(at0_12.len() > 3 && at0_12[..at0_12.len() - 3].iter().all(|c| c.2.abs() < 0.01));
+        let card3_48 = drawn_cards(&twelve.build_scene(vp, 1.0, Some(false), t0 + 48_000_000), &all_tex).into_iter().find(|c| c.0 == stack_tex(3)).unwrap();
+        assert!(card3_48.1.x < rect3.x - 10.0 && card3_48.2.abs() < 0.01);
+        assert_eq!(texs(&drawn_cards(&twelve.build_scene(vp, 1.0, Some(false), t0 + 160_000_000), &all_tex)), vec![stack_tex(2), stack_tex(1), stack_tex(0)]);
+
+        let mut scattered = stack_gallery_host(vp, &stack_grid_view(6, &[0, 2, 5], None));
+        let slot1_before = gallery_part_rect(&scattered, item_part(&scattered, 1));
+        let (grab_s, _) = lift_tile(&mut scattered, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        assert!(rect_near(gallery_part_rect(&scattered, item_part(&scattered, 1)), slot1_before, 1.0));
+        let _ = scattered.build_scene(vp, 1.0, Some(false), t0 + 48_000_000);
+        let slot1_mid = gallery_part_rect(&scattered, item_part(&scattered, 1));
+        let _ = scattered.build_scene(vp, 1.0, Some(false), t0 + 160_000_000);
+        assert!((slot1_mid.x - slot1_before.x).abs() > 10.0 && (gallery_part_rect(&scattered, item_part(&scattered, 1)).x - slot1_mid.x).abs() > 5.0);
+        assert!(gallery_actions(&scattered.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, grab_s, vp, t0 + 180_000_000)).ops).is_empty());
+
+        let mut red = stack_gallery_host(vp, &stack_grid_view(6, &[0, 1, 2, 3, 4], None));
+        red.set_reduced_motion(true);
+        let (_, red_scene) = lift_tile(&mut red, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        let red_cards = drawn_cards(&red_scene, &(0..5).map(stack_tex).collect::<Vec<_>>());
+        assert_eq!(texs(&red_cards), vec![stack_tex(2), stack_tex(1), stack_tex(0)]);
+        assert!(red_cards[0].2 >= 2.9 && red_cards[1].2 <= -2.9);
+    }
+
+    #[test]
+    fn multi_select_drag_scroll_origins_top_bar_clip_and_edge_scroll() {
+        let (vp, mouse, t0) = ([1200.0_f32, 800.0_f32], ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, 2_016_000_000u64);
+        let texs = |cards: &[(u64, ctk_scene::Rect, f32, Option<ctk_scene::Rect>)]| cards.iter().map(|c| c.0).collect::<Vec<_>>();
+
+        let mut pref = stack_gallery_host(vp, &stack_grid_view(32, &[0, 1, 12, 13], None));
+        scroll_grid(&mut pref, vp, 4, 100.0, 1_000_000_000, 1_200_000_000);
+        let _ = lift_tile(&mut pref, vp, 1.0, mouse, 12, [16.0, 0.0], t0);
+        assert_eq!(texs(&drawn_cards(&pref.build_scene(vp, 1.0, Some(false), t0 + 160_000_000), &[stack_tex(0), stack_tex(1), stack_tex(12), stack_tex(13)])), vec![stack_tex(0), stack_tex(13), stack_tex(12)]);
+
+        let mut above = stack_gallery_host(vp, &stack_grid_view(32, &[0, 1, 12], None));
+        scroll_grid(&mut above, vp, 4, 100.0, 1_000_000_000, 1_200_000_000);
+        let _ = lift_tile(&mut above, vp, 1.0, mouse, 12, [16.0, 0.0], t0);
+        let fanned = drawn_cards(&above.build_scene(vp, 1.0, Some(false), t0 + 160_000_000), &[stack_tex(0), stack_tex(1), stack_tex(12)]);
+        assert_eq!(texs(&fanned), vec![stack_tex(1), stack_tex(0), stack_tex(12)]);
+        assert!(fanned[0].2 >= 2.9 && fanned[1].2 <= -2.9);
+
+        let mut bar = stack_gallery_host(vp, &stack_grid_view(20, &[0, 5], None));
+        scroll_grid(&mut bar, vp, 1, 100.0, 1_050_000_000, 1_100_000_000);
+        let top_bar_bottom = layer_ui_kit::metrics::gallery::HEADER_SIZE.height();
+        let (_, bar_scene) = lift_tile(&mut bar, vp, 1.0, mouse, 5, [16.0, 0.0], t0);
+        let card0 = drawn_cards(&bar_scene, &[stack_tex(0), stack_tex(5)]).into_iter().find(|c| c.0 == stack_tex(0)).unwrap();
+        assert!(card0.1.y < top_bar_bottom && card0.3.is_some_and(|clip| clip.y >= top_bar_bottom - 0.5));
+
+        let mut edge = stack_gallery_host(vp, &stack_grid_view(32, &[0, 1, 2], None));
+        let scroll_key = layer_ui_kit::components::gallery::gallery_scroll_key();
+        let (grab_e, _) = lift_tile(&mut edge, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        let _ = edge.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [grab_e[0], vp[1] - 4.0], vp, t0 + 16_000_000));
+        let mut cur = t0 + 16_000_000;
+        for _ in 0..4 {
+            cur = edge.next_timer_ns().expect("edge scroll tick");
+            let _ = edge.tick_timers(cur);
+        }
+        let edge_cards = drawn_cards(&edge.build_scene(vp, 1.0, Some(false), cur), &[stack_tex(0), stack_tex(1), stack_tex(2)]);
+        assert!(edge.scroll_offset(scroll_key) > 10.0 && texs(&edge_cards) == vec![stack_tex(2), stack_tex(1), stack_tex(0)]);
+        assert!(edge_cards[2].1.y > vp[1] * 0.5 && edge_cards[1].1.y > 200.0);
+    }
+
+    #[test]
+    fn multi_select_drag_escape_halfway_and_snapshot_removal() {
+        let (vp, mouse, t0) = ([1200.0_f32, 800.0_f32], ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, 2_016_000_000u64);
+
+        let mut esc = stack_gallery_host(vp, &stack_grid_view(6, &[0, 2], None));
+        let [rect0, rect2] = [0, 2].map(|i| gallery_part_rect(&esc, item_part(&esc, i)));
+        let _ = lift_tile(&mut esc, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        let _ = esc.build_scene(vp, 1.0, Some(false), t0 + 48_000_000);
+        assert!(gallery_actions(&esc.key_event(&key(KEYSYM_ESCAPE), t0 + 48_000_000).ops).is_empty());
+        let _ = esc.build_scene(vp, 1.0, Some(false), t0 + 48_000_000);
+        let after_esc = gallery_part_rect(&esc, item_part(&esc, 2));
+        assert!(after_esc.x < rect2.x - 10.0 && after_esc.x > rect0.x + 10.0);
+
+        let off_vp = [1200.0_f32, 560.0_f32];
+        let mut off = stack_gallery_host(off_vp, &stack_grid_view(60, &[45, 52, 53], None));
+        scroll_grid(&mut off, off_vp, 20, 102.5, 1_000_000_000, 1_300_000_000);
+        let tile45_orig = gallery_part_rect(&off, item_part(&off, 45));
+        let _ = lift_tile(&mut off, off_vp, 1.0, mouse, 52, [16.0, 0.0], t0);
+        for s in 1..=20 { let _ = off.scroll_event([600.0, 280.0], [0.0, -102.5], t0 + s * 2_000_000); }
+        let mid_card45 = drawn_cards(&off.build_scene(off_vp, 1.0, Some(false), t0 + 48_000_000), &[stack_tex(45)]).into_iter().next().unwrap();
+        assert!(mid_card45.1.y > tile45_orig.y + 40.0);
+        let _ = off.key_event(&key(KEYSYM_ESCAPE), t0 + 48_000_000);
+        let _ = off.build_scene(off_vp, 1.0, Some(false), t0 + 48_000_000);
+        assert!((gallery_part_rect(&off, item_part(&off, 45)).y - mid_card45.1.y).abs() < 40.0);
+
+        let snap_view = stack_grid_view(6, &[0, 1, 2], None);
+        let mut snap = stack_gallery_host(vp, &snap_view);
+        let base_snap = (**snap.snapshot().unwrap()).clone();
+        let (grab_sn, _) = lift_tile(&mut snap, vp, 1.0, mouse, 0, [16.0, 0.0], t0);
+        let mut without_behind = snap_view;
+        without_behind.items.remove(1);
+        without_behind.selected.remove(&sample_ref("D1"));
+        without_behind.selected_count = 2;
+        snap.update_snapshot(gallery_snapshot(&base_snap, without_behind.clone()), t0 + 48_000_000);
+        let shrunk = drawn_cards(&snap.build_scene(vp, 1.0, Some(false), t0 + 160_000_000), &[stack_tex(0), stack_tex(1), stack_tex(2)]);
+        assert_eq!(shrunk.iter().map(|c| c.0).collect::<Vec<_>>(), vec![stack_tex(2), stack_tex(0)]);
+        let mut without_grabbed = without_behind;
+        without_grabbed.items.remove(0);
+        without_grabbed.selected.remove(&sample_ref("D0"));
+        without_grabbed.selected_count = 1;
+        snap.update_snapshot(gallery_snapshot(&base_snap, without_grabbed), t0 + 180_000_000);
+        assert!(!snap.build_scene(vp, 1.0, Some(false), t0 + 180_000_000).scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::ShadowSdf { .. })));
+        let mv = snap.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [grab_sn[0] + 32.0, grab_sn[1]], vp, t0 + 196_000_000));
+        let up = snap.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, [grab_sn[0] + 32.0, grab_sn[1]], vp, t0 + 212_000_000));
+        assert!(gallery_actions(&mv.ops).is_empty() && gallery_actions(&up.ops).is_empty() && !snap.has_active_drag());
+    }
+
+    #[test]
+    fn multi_select_drag_gathers_in_rtl_and_on_phone_width() {
+        let (vp, mouse, t0) = ([1200.0_f32, 800.0_f32], ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, 2_016_000_000u64);
+        let texs = |cards: &[(u64, ctk_scene::Rect, f32, Option<ctk_scene::Rect>)]| cards.iter().map(|c| c.0).collect::<Vec<_>>();
+
+        let mut rtl = stack_gallery_host(vp, &stack_grid_view(6, &[0, 1, 2], None));
+        rtl.set_window_chrome(ctk::WindowChromeState::default().with_rtl(true));
+        let _ = rtl.build_scene(vp, 1.0, Some(false), 1_050_000_000);
+        let rtl_rect1 = gallery_part_rect(&rtl, item_part(&rtl, 1));
+        let _ = lift_tile(&mut rtl, vp, 1.0, mouse, 0, [-60.0, 40.0], t0);
+        let rtl_end = drawn_cards(&rtl.build_scene(vp, 1.0, Some(false), t0 + 160_000_000), &[stack_tex(0), stack_tex(1), stack_tex(2)]);
+        assert_eq!(texs(&rtl_end), vec![stack_tex(2), stack_tex(1), stack_tex(0)]);
+        assert!(rtl_end[0].2 >= 2.9 && rtl_end[1].2 <= -2.9 && rtl_end[1].1.x > rtl_rect1.x + 20.0 && rtl_end[1].1.y > rtl_rect1.y + 10.0);
+
+        let (phone_vp, phone_view) = ([390.0_f32, 844.0_f32], stack_grid_view(6, &[0, 1, 2], None));
+        let mut session = test_session_with_preset(Platform::Android, [390, 844], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, phone_vp, 2.0, 1);
+        let mut phone = WorkspaceHost::with_platform(Platform::Android);
+        phone.update_snapshot(gallery_snapshot(&base, phone_view.clone()), 0);
+        install_stack_thumbs(&mut phone, &phone_view);
+        let _ = phone.build_scene(phone_vp, 2.0, Some(false), 1_000_000_000);
+        let phone_rect2 = gallery_part_rect(&phone, item_part(&phone, 2));
+        let _ = lift_tile(&mut phone, phone_vp, 2.0, ctk::PointerSource::Touch { id: 1 }, 0, [40.0, 50.0], t0);
+        let phone_end = drawn_cards(&phone.build_scene(phone_vp, 2.0, Some(false), t0 + 160_000_000), &[stack_tex(0), stack_tex(1), stack_tex(2)]);
+        assert_eq!(texs(&phone_end), vec![stack_tex(2), stack_tex(1), stack_tex(0)]);
+        assert!(phone_end[0].2 >= 2.9 && phone_end[1].2 <= -2.9 && phone_end[0].1.y < phone_rect2.y - 40.0);
     }
 
     #[test]

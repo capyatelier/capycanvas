@@ -1,7 +1,7 @@
 use ctk_scene::Rect;
 
 use crate::anim::SPRING_EPSILON;
-use crate::style::SharedElementMotion;
+use crate::style::{Lerp, SharedElementMotion};
 
 const MAX_SCRUB_VELOCITY: f32 = 20.0;
 const MAX_FRAME_STEP_NS: u64 = 33_333_333;
@@ -884,7 +884,7 @@ fn wrap_degrees(deg: f32) -> f32 {
 
 fn lerp_pose(a: HeroPose, b: HeroPose, t: f32) -> HeroPose {
     HeroPose {
-        rect: lerp_rect(a.rect, b.rect, t),
+        rect: a.rect.lerp(b.rect, t),
         degrees: wrap_degrees(a.degrees + wrap_degrees(b.degrees - a.degrees) * t),
     }
 }
@@ -960,15 +960,6 @@ fn fraction(elapsed_ns: u64, total_ns: u64) -> f32 {
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
-}
-
-fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
-    Rect::new(
-        lerp(a.x, b.x, t),
-        lerp(a.y, b.y, t),
-        lerp(a.width, b.width, t),
-        lerp(a.height, b.height, t),
-    )
 }
 
 #[cfg(test)]

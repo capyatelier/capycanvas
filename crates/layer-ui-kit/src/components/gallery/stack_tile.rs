@@ -24,8 +24,7 @@ pub struct StackCard {
     pub degrees: f32,
 }
 
-fn stack_tilts(path: &str) -> [f32; 2] {
-    let seed = ctk_scene::fnv1a_bytes(path.as_bytes());
+pub(crate) fn stack_tilts_for(seed: u64) -> [f32; 2] {
     let [least, most] = gm::STACK_TILT_DEGREES;
     std::array::from_fn(|depth| {
         let side = if depth == 0 { -1.0 } else { 1.0 };
@@ -34,16 +33,19 @@ fn stack_tilts(path: &str) -> [f32; 2] {
     })
 }
 
+pub(crate) fn stack_behind_cards(cover: Rect, tilts: [f32; 2], show: [bool; 2]) -> [Option<StackCard>; 2] {
+    let shift = cover.height * 0.5 * gm::STACK_TILT_DEGREES[0].to_radians().sin();
+    std::array::from_fn(|depth| {
+        show[depth].then(|| StackCard { rect: cover.translate(tilts[depth].signum() * shift, 0.0), degrees: tilts[depth] })
+    })
+}
+
 pub fn stack_layers(spec: &GalleryLayoutSpec, cell: Rect, stack: &GalleryStackSpec<'_>) -> StackLayers {
     let area = spec.preview_rect_for_cell(cell);
     let fit = super::fit_drawing_rect(area, stack.cover_aspect());
     let cover = Rect::new(0.0, 0.0, fit.width * gm::STACK_FRONT_SCALE, fit.height * gm::STACK_FRONT_SCALE);
-    let shift = cover.height * 0.5 * gm::STACK_TILT_DEGREES[0].to_radians().sin();
-    let tilts = stack_tilts(stack.path);
-    let behind: [Option<StackCard>; 2] = std::array::from_fn(|depth| {
-        (stack.cover.is_none() || stack.behind[depth].is_some())
-            .then(|| StackCard { rect: cover.translate(tilts[depth].signum() * shift, 0.0), degrees: tilts[depth] })
-    });
+    let tilts = stack_tilts_for(ctk_scene::fnv1a_bytes(stack.path.as_bytes()));
+    let behind = stack_behind_cards(cover, tilts, std::array::from_fn(|depth| stack.cover.is_none() || stack.behind[depth].is_some()));
     let reach = behind.iter().flatten().map(|card| Rotation::degrees(card.degrees).bounds(card.rect)).fold(cover, Rect::union);
     let scale = (area.width / reach.width).min(area.height / reach.height).min(1.0);
     let [from_x, from_y] = [reach.x + reach.width * 0.5, reach.y + reach.height * 0.5];
@@ -59,7 +61,7 @@ fn crop_to(frame: Rect, aspect: Option<f32>) -> [f32; 4] {
     [0.5 - u * 0.5, 0.5 - v * 0.5, 0.5 + u * 0.5, 0.5 + v * 0.5]
 }
 
-fn paint_card_behind<O: Copy + Eq + std::hash::Hash>(
+pub(crate) fn paint_card_behind<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     tokens: &GalleryTokens,
     card: StackCard,

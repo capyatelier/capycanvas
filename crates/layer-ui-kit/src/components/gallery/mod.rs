@@ -15,7 +15,7 @@ use ctk::a11y::{ak_rect, container_node, keyed_node, labeled_button};
 use ctk::paint::{ButtonParent, MountedButton};
 use ctk::widget::{ScrollbarPresentation, ScrollbarTrack};
 use ctk::{
-    EdgeInsets, GestureAxis, Grid, Interaction, LocalHit, MountId, PaintCtx, PartTable,
+    EdgeInsets, GestureAxis, Grid, Interaction, Lerp, LocalHit, MountId, PaintCtx, PartTable,
     ScrollAreaKey, ScrollScope, ScrollSpec, StableTransformPool, TextField, WindowChromeState,
     WindowControlButton, WindowControlLabels, WindowControlOrder, hash_key,
 };
@@ -216,9 +216,10 @@ impl GalleryItemSpec<'_> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct GalleryDragGhostSpec {
+pub struct GalleryDragGhostSpec<'a> {
     pub index: usize,
     pub rect: Rect,
+    pub behind: &'a [usize],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -306,7 +307,7 @@ pub struct GalleryScreenContent<'a> {
     pub items: &'a [GalleryItemSpec<'a>],
     pub rename: Option<GalleryRenameSpec<'a>>,
     pub drop_target: Option<usize>,
-    pub drag_ghost: Option<GalleryDragGhostSpec>,
+    pub drag_ghost: Option<GalleryDragGhostSpec<'a>>,
     pub arrangement: Option<GalleryArrangement<'a>>,
     pub scroll_key: ScrollAreaKey,
     pub scroll_offset_y: f32,
@@ -746,6 +747,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         |_tx: TransformId, _max: f32| scroll_target_hit,
     );
     let scroll_scope = guard.scope;
+    let gather_p = content.arrangement.map_or(0.0, |arrangement| {
+        arrangement.drag.gather_progress(ctx, "gallery-reflow", crate::CAPY_METRICS.motion.list().shift)
+    });
     let pad = if spec.phone { gm::GRID_PAD_PHONE } else { gm::GRID_PAD_DESKTOP };
     let local_scroll = (scroll_scope.offset_y - pad).max(0.0);
     let visible_range = spec.grid.visible_cells(content.items.len(), local_scroll, spec.scroll_viewport.height);
@@ -819,13 +823,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             let index = content.arrangement.map_or(slot, |arrangement| arrangement.item_at(slot));
             let cell = gallery_cell(ctx, &spec, content, scroll_scope.offset_y, slot, index);
             let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
-            let viewport_preview = match &content.items[index] {
-                GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => {
-                    spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio)
-                }
-                GalleryItemSpec::Stack(stack) => stack_tile::stack_layers(&spec, viewport_cell, stack).cover,
-                GalleryItemSpec::Importable(file) => tile::importable_rect(&spec, viewport_cell, file),
-            };
+            let viewport_preview = ghost_card_info(&spec, &tokens, viewport_cell, &content.items[index]).0;
             item_rects.push((index, viewport_cell, viewport_preview));
             if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index)
                 || content.arrangement.is_some_and(|arrangement| content.items[index].id().is_some_and(|id| arrangement.drag.is_lifted(id)))
@@ -911,10 +909,8 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         (Vec::new(), None)
     };
 
-    if let Some(ghost) = content.drag_ghost
-        && let Some(item) = content.items.get(ghost.index)
-    {
-        paint_drag_ghost(ctx, theme, &tokens, &spec, ghost.rect, item);
+    if let Some(ghost) = content.drag_ghost {
+        paint_drag_ghost(ctx, theme, &tokens, &spec, content, ghost, scroll_scope.offset_y, gather_p);
     }
 
     if ctx.declares_a11y() {
@@ -1029,20 +1025,47 @@ pub(crate) fn paint_pill<T, O>(
         .finish();
 }
 
+fn ghost_card_info(
+    spec: &GalleryLayoutSpec,
+    tokens: &GalleryTokens,
+    cell: Rect,
+    item: &GalleryItemSpec<'_>,
+) -> (Rect, ctk_scene::Color, Option<(u64, Option<f32>)>) {
+    match item {
+        GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => (
+            spec.drawing_rect_for_cell(cell, drawing.aspect_ratio),
+            match drawing.preview_texture {
+                Some(_) => tokens.preview_placeholder,
+                None => drawing.paper_color.map_or(tokens.preview_paper, ctk_scene::Color),
+            },
+            drawing.preview_texture.map(|texture| (texture, drawing.aspect_ratio)),
+        ),
+        GalleryItemSpec::Stack(stack) => (
+            stack_tile::stack_layers(spec, cell, stack).cover,
+            if stack.cover_texture().is_some() { tokens.preview_placeholder } else { tokens.blank_card_fill },
+            stack.cover_texture().map(|texture| (texture, stack.cover_aspect())),
+        ),
+        GalleryItemSpec::Importable(file) => (
+            tile::importable_rect(spec, cell, file),
+            if file.preview_texture.is_some() { tokens.preview_placeholder } else { tokens.blank_card_fill },
+            file.preview_texture.map(|texture| (texture, file.aspect_ratio)),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_drag_ghost<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     theme: &CapyTheme,
     tokens: &GalleryTokens,
     spec: &GalleryLayoutSpec,
-    cell: Rect,
-    item: &GalleryItemSpec<'_>,
+    content: &GalleryScreenContent<'_>,
+    ghost: GalleryDragGhostSpec<'_>,
+    scroll_y: f32,
+    gather_p: f32,
 ) {
-    let (picture, texture) = match item {
-        GalleryItemSpec::Drawing(drawing) => (spec.drawing_rect_for_cell(cell, drawing.aspect_ratio), drawing.preview_texture),
-        GalleryItemSpec::Saving(saving) => (spec.drawing_rect_for_cell(cell, saving.aspect_ratio), saving.preview_texture),
-        GalleryItemSpec::Stack(stack) => (stack_tile::stack_layers(spec, cell, stack).cover, stack.cover_texture()),
-        GalleryItemSpec::Importable(file) => (tile::importable_rect(spec, cell, file), file.preview_texture),
-    };
+    let Some(item) = content.items.get(ghost.index) else { return };
+    let (picture, _, top_picture) = ghost_card_info(spec, tokens, ghost.rect, item);
     let width = picture.width * gm::DRAG_GHOST_SCALE;
     let height = picture.height * gm::DRAG_GHOST_SCALE;
     let rect = Rect::new(picture.x + (picture.width - width) * 0.5, picture.y + (picture.height - height) * 0.5, width, height);
@@ -1050,8 +1073,53 @@ fn paint_drag_ghost<O: Copy + Eq + std::hash::Hash>(
     let shadow = ctk::ReorderCatalog::reorder_style(theme, ctx.tone).ghost_shadow;
     let overlay = ctx.begin_overlay();
     ctx.with_opacity(gm::DRAG_GHOST_OPACITY, |ctx| {
+        if !ghost.behind.is_empty() {
+            let tilts = stack_tile::stack_tilts_for(hash_key(item.id()));
+            let slots = stack_tile::stack_behind_cards(rect, tilts, [true, ghost.behind.len() >= 2]);
+            let reach = slots
+                .iter()
+                .flatten()
+                .map(|card| ctk_scene::Rotation::degrees(card.degrees).bounds(card.rect))
+                .fold(rect, Rect::union);
+            let p = gather_p.clamp(0.0, 1.0);
+            let paint_behind = |ctx: &mut PaintCtx<'_, LocalHit, O>| {
+                for (depth, &index) in ghost.behind.iter().enumerate().rev() {
+                    let Some(card_item) = content.items.get(index) else { continue };
+                    let origin_cell = content.arrangement.zip(card_item.id()).and_then(|(arrangement, id)| {
+                        let origin = arrangement.drag.gather_origin(id);
+                        let _ = arrangement.drag.cell(
+                            ctx,
+                            "gallery-reflow",
+                            id,
+                            Rect::ZERO,
+                            scroll_y,
+                            crate::CAPY_METRICS.motion.list().shift,
+                        );
+                        origin
+                    });
+                    if depth >= 2 && p >= 1.0 {
+                        continue;
+                    }
+                    let target = slots
+                        .get(depth)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(stack_tile::StackCard { rect, degrees: 0.0 });
+                    let (origin_pic, fill, pic) = ghost_card_info(spec, tokens, origin_cell.unwrap_or(ghost.rect), card_item);
+                    let from_rect = if origin_cell.is_some() { origin_pic } else { rect };
+                    let card = stack_tile::StackCard { rect: from_rect.lerp(target.rect, p), degrees: target.degrees * p };
+                    stack_tile::paint_card_behind(ctx, tokens, card, fill, pic);
+                }
+            };
+            if p < 1.0 {
+                let clip = spec.scroll_viewport.lerp(spec.scroll_viewport.union(reach), p);
+                ctx.with_clip(clip, Radii::ZERO, paint_behind);
+            } else {
+                paint_behind(ctx);
+            }
+        }
         ctx.declare(rect).radii(radii).fill(tokens.preview_paper).shadow(shadow).finish();
-        if let Some(texture) = texture {
+        if let Some((texture, _)) = top_picture {
             ctx.with_clip(rect, radii, |ctx| {
                 ctx.declare(rect).image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE).finish();
             });

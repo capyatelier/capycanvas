@@ -8,7 +8,7 @@ use crate::component::ScrollView;
 use crate::dispatch::{OptimisticValue, PointerEvent};
 use crate::paint::PaintCtx;
 use crate::reorder::{ReorderDrag, ReorderStep, SLOT_REST_NS, SpringLoad};
-use crate::style::MotionTokens;
+use crate::style::{Lerp, MotionTokens};
 use crate::tree::hash_key;
 use crate::update::Update;
 use crate::widget::ScrollBinding;
@@ -230,6 +230,7 @@ struct HeldGridDrag<K> {
     grabbed: K,
     shifted: bool,
     rest_before: Option<(Option<K>, u64)>,
+    origins: Option<Vec<(K, Rect)>>,
 }
 
 enum Reconciled<K> {
@@ -292,6 +293,44 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
         self.held.as_ref().is_some_and(|held| held.arrangement.is_moving(key))
     }
 
+    pub fn moving(&self) -> &[K] {
+        self.held.as_ref().map_or(&[], |held| held.arrangement.moving())
+    }
+
+    pub fn gather_from(&mut self, origins: impl IntoIterator<Item = (K, Rect)>) {
+        let Some(held) = self.held.as_mut() else { return };
+        if held.arrangement.moving().len() <= 1 {
+            return;
+        }
+        held.origins = Some(
+            origins
+                .into_iter()
+                .filter(|&(key, _)| key != held.grabbed && held.arrangement.is_moving(key))
+                .collect(),
+        );
+    }
+
+    pub fn is_gathering(&self) -> bool {
+        self.held.as_ref().is_some_and(|held| held.origins.is_some())
+    }
+
+    pub fn gather_origins(&self) -> &[(K, Rect)] {
+        self.held.as_ref().and_then(|held| held.origins.as_deref()).unwrap_or(&[])
+    }
+
+    pub fn gather_origin(&self, key: K) -> Option<Rect> {
+        self.gather_origins().iter().find_map(|&(k, rect)| (k == key).then_some(rect))
+    }
+
+    pub fn gather_progress<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, scope: impl Hash, shift: Transition) -> f32 {
+        let gathering = self.is_gathering();
+        ctx.transition_value(
+            hash_key(("grid-gather", scope)),
+            f32::from(u8::from(gathering)),
+            gathering.then_some(shift),
+        )
+    }
+
     pub fn ghost(&self) -> Option<(K, Rect)> {
         self.held.as_ref().map(|held| (held.grabbed, held.reorder.ghost()))
     }
@@ -350,12 +389,16 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
         if let Some(held) = self.held.as_ref()
             && held.arrangement.is_moving(key)
         {
-            return slide_rect(ctx, (scope, key), held.reorder.ghost().translate(0.0, scroll_y), None);
+            let rect = match self.gather_origin(key) {
+                Some(origin) => origin.lerp(held.reorder.ghost(), self.gather_progress(ctx, &scope, shift)),
+                None => held.reorder.ghost(),
+            };
+            return slide_rect(ctx, (&scope, key), rect.translate(0.0, scroll_y), None);
         }
-        let animate = self.held.as_ref().is_some_and(|held| held.shifted)
+        let animate = self.held.as_ref().is_some_and(|held| held.shifted || held.origins.is_some())
             || self.pending.is_pending()
             || self.landing.is_some_and(|(_, until)| ctx.now_ns() < until);
-        slide_rect(ctx, (scope, key), slot_rect, animate.then_some(shift))
+        slide_rect(ctx, (&scope, key), slot_rect, animate.then_some(shift))
     }
 
     fn base_order(&self, keys: &[K]) -> Vec<K> {
@@ -396,6 +439,11 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
             }
             if held.arrangement.order() != before_order {
                 changed = true;
+            }
+            if held.arrangement.moving().len() <= 1 {
+                held.origins = None;
+            } else if let Some(origins) = held.origins.as_mut() {
+                origins.retain(|&(key, _)| held.arrangement.is_moving(key));
             }
             if let Some((Some(target), _)) = held.rest_before
                 && !held.arrangement.rest.contains(&target)
@@ -516,6 +564,7 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
                     grabbed: key,
                     shifted: false,
                     rest_before: None,
+                    origins: None,
                 });
                 Update::consumed().with_capture().veto_tap().with_rebuild()
             }
@@ -875,6 +924,8 @@ mod tests {
         width: f32,
         rects: Vec<(u32, Rect)>,
         drops: Vec<(Vec<u32>, Option<u32>, Vec<u32>)>,
+        selection: Vec<u32>,
+        opt_in_gather: bool,
     }
 
     impl TestGrid {
@@ -886,6 +937,8 @@ mod tests {
                 width: 300.0,
                 rects: Vec::new(),
                 drops: Vec::new(),
+                selection: Vec::new(),
+                opt_in_gather: false,
             }
         }
 
@@ -934,6 +987,9 @@ mod tests {
             let scroll_y = guard.scope.offset_y;
             self.rects.clear();
             let shift = MotionTokens::DEFAULT.list().shift;
+            if self.opt_in_gather {
+                let _ = self.drag.gather_progress(out, "test-grid", shift);
+            }
             let landing = self.drag.landing(out.now_ns());
             let mut deferred = None;
             let mount = out.mount_id(&TestKey::Grid).unwrap();
@@ -980,15 +1036,27 @@ mod tests {
             let vp = Rect::from_size(ev.viewport);
             let loc = cell_locator(grid, self.width, ctx.keys.len(), [10.0, 10.0], vp, false);
             let scroll = ctx.binding.map(|b| (&mut self.scroll, b));
+            let mut lifted = false;
             let event = if self.drag.ghost().is_some() {
                 GridEvent::Pointer(ev)
             } else if ev.phase == PointerPhase::Down {
                 let Some(&id) = hit.map(|h| &h.target).filter(|&&t| t != 0) else { return Update::ignored() };
-                GridEvent::Lift { key: id, moving: vec![id], grab: hit_rect, event: ev }
+                let moving = if self.selection.contains(&id) { self.selection.clone() } else { vec![id] };
+                lifted = true;
+                GridEvent::Lift { key: id, moving, grab: hit_rect, event: ev }
             } else {
                 return Update::ignored();
             };
+            let scroll_y = scroll.as_ref().map_or(0.0, |(view, _)| view.presented_offset_y());
             let stepped = self.drag.step(event, &ctx.keys, ctx.ack, scroll, loc);
+            if lifted && self.opt_in_gather {
+                let origins: Vec<(u32, Rect)> = self
+                    .rects
+                    .iter()
+                    .map(|&(key, rect)| (key, rect.translate(0.0, -scroll_y)))
+                    .collect();
+                self.drag.gather_from(origins);
+            }
             if let Some(GridStep::Drop { moving, before, order }) = stepped.intents_iter().next().cloned() {
                 self.drag.wait_for(order.clone(), ctx.ack + 1);
                 self.drops.push((moving, before, order));
@@ -1504,5 +1572,61 @@ mod tests {
             locate_grid(&grid, bounds, viewport, keys.len(), true, trailing_slot6, scroll_y, &arr),
             GridHit::Before(None)
         );
+    }
+
+    #[test]
+    fn gather_motion_lerps_tracks_pointer_resumes_halfway_drop_and_preserves_non_opt_in() {
+        let (vp, shift) = ([320.0, 200.0], MotionTokens::DEFAULT.list().shift);
+        let rect_of = |comps: &Components<TestGrid>, id: u32| comps.get(&TestKey::Grid).unwrap().rects.iter().find(|(k, _)| *k == id).unwrap().1;
+        let near = |a: Rect, b: Rect, eps: f32| (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps && (a.width - b.width).abs() <= eps && (a.height - b.height).abs() <= eps;
+        let send = |comps: &mut Components<TestGrid>, state: &mut GridState, scene: &SceneAssembly<u32, TestKey>, phase, pos, ns| {
+            let ev = PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, ns);
+            let _ = crate::dispatch_pointer_event(comps, scene.hits.resolve_press(ev.pos, &[], Some(ev.source)), state, ev, |s, _| &mut s.ctx);
+        };
+        let setup = |opt_in: bool| {
+            let (mut comps, mut state) = grid_harness();
+            let g = comps.get_mut(&TestKey::Grid).unwrap();
+            (g.selection, g.opt_in_gather) = (vec![1, 3, 6], opt_in);
+            let scene = build_grid(&mut comps, &mut state, vp, 0);
+            (comps, state, scene)
+        };
+
+        let (mut comps, mut state, scene) = setup(true);
+        let [orig1, orig2, orig3, orig6] = [1, 2, 3, 6].map(|id| rect_of(&comps, id));
+        let (lift_ns, grab_pt, drop_ns, drop_pt) = (100_000_000u64, [orig1.x + 15.0, orig1.y + 15.0], 170_000_000u64, [orig6.x + 15.0, orig6.y + 15.0]);
+        send(&mut comps, &mut state, &scene, PointerPhase::Down, grab_pt, lift_ns);
+        let _ = build_grid(&mut comps, &mut state, vp, lift_ns);
+        assert!(near(rect_of(&comps, 3), orig3, 0.5) && near(rect_of(&comps, 6), orig6, 0.5) && near(rect_of(&comps, 2), orig2, 0.5));
+
+        let _ = build_grid(&mut comps, &mut state, vp, lift_ns + 48_000_000);
+        let (p48, ghost0) = (shift.curve.sample(48.0 / 140.0), comps.get(&TestKey::Grid).unwrap().drag.ghost().unwrap().1);
+        assert!(near(rect_of(&comps, 3), orig3.lerp(ghost0, p48), 1.0) && near(rect_of(&comps, 6), orig6.lerp(ghost0, p48), 1.0) && rect_of(&comps, 2).x > orig2.x + 1.0);
+
+        send(&mut comps, &mut state, &scene, PointerPhase::Move, drop_pt, drop_ns);
+        let _ = build_grid(&mut comps, &mut state, vp, drop_ns);
+        let (p70, ghost1, mid_3) = (shift.curve.sample(70.0 / 140.0), comps.get(&TestKey::Grid).unwrap().drag.ghost().unwrap().1, rect_of(&comps, 3));
+        assert!(near(mid_3, orig3.lerp(ghost1, p70), 1.0));
+
+        send(&mut comps, &mut state, &scene, PointerPhase::Up, drop_pt, drop_ns);
+        let drops = comps.get(&TestKey::Grid).unwrap().drops.clone();
+        assert!(drops.len() == 1 && drops[0].0 == vec![1, 3, 6] && drops[0].2 != (1..=12).collect::<Vec<_>>());
+        let _ = build_grid(&mut comps, &mut state, vp, drop_ns);
+        assert!(near(rect_of(&comps, 3), mid_3, 1.0));
+        (state.ctx.keys, state.ctx.ack) = (drops[0].2.clone(), state.ctx.ack + 1);
+        let _ = build_grid(&mut comps, &mut state, vp, drop_ns + LANDING_NS + 50_000_000);
+        assert!(!near(rect_of(&comps, 3), orig3, 2.0) && near(rect_of(&comps, 2), orig1, 0.5));
+
+        let (mut back_c, mut back_s, back_sc) = setup(true);
+        send(&mut back_c, &mut back_s, &back_sc, PointerPhase::Down, grab_pt, 10_000_000);
+        let _ = build_grid(&mut back_c, &mut back_s, vp, 10_000_000 + LANDING_NS);
+        send(&mut back_c, &mut back_s, &back_sc, PointerPhase::Up, grab_pt, 200_000_000);
+        assert!(back_c.get(&TestKey::Grid).unwrap().drops.is_empty());
+
+        let (mut plain_c, mut plain_s, plain_sc) = setup(false);
+        let plain_orig2 = rect_of(&plain_c, 2);
+        send(&mut plain_c, &mut plain_s, &plain_sc, PointerPhase::Down, grab_pt, 10_000_000);
+        let _ = build_grid(&mut plain_c, &mut plain_s, vp, 10_000_000);
+        let plain_ghost = plain_c.get(&TestKey::Grid).unwrap().drag.ghost().unwrap().1;
+        assert!(near(rect_of(&plain_c, 3), plain_ghost, 0.5) && (rect_of(&plain_c, 2).x - plain_orig2.x).abs() > 10.0);
     }
 }

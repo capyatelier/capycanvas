@@ -16,6 +16,17 @@ impl Lerp for f32 {
     fn lerp(self, other: Self, t: f32) -> Self { self + (other - self) * t }
 }
 
+impl Lerp for Rect {
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Rect::new(
+            self.x.lerp(other.x, t),
+            self.y.lerp(other.y, t),
+            self.width.lerp(other.width, t),
+            self.height.lerp(other.height, t),
+        )
+    }
+}
+
 impl Lerp for Color {
     fn lerp(self, other: Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
