@@ -86,7 +86,8 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
                 }
             }
         }
-        if contact_uniform() && MATERIAL_OPERATION != OP_CLONE && requested_alpha < 1.0 {
+        let uniform_changing = dab.texture_sign.x == 3.0;
+        if contact_uniform() && MATERIAL_OPERATION != OP_CLONE && (requested_alpha < 1.0 || uniform_changing) {
             let laid = brush_alpha(dab,footprint.y/max(selected,0.000001))*selected;
             requested_alpha = clamp(working_ratio(requested_alpha-laid,1.0-laid),0.0,1.0);
         }
@@ -133,10 +134,18 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
         let erasing = !grouped && style.operation.w != 0u;
         let erased = result * (1.0 - source_alpha);
         if source_alpha > 0.0 {
+            if uniform_changing && style.operation.w == 0u && deposited {
+                result = stored_paint(result);
+                deposited = false;
+            }
             if !deposited { deposited = true; result = deposit_paint(result); }
             let color = select(dab.color.rgb, clone_source.rgb, MATERIAL_OPERATION == OP_CLONE);
             if over_start { result = grouped_deposit(result, background, color, source_alpha); }
             else { result = source_over(result, color, source_alpha); }
+            if uniform_changing && style.operation.w == 0u {
+                result = stored_paint(result);
+                deposited = false;
+            }
         }
         result = select(result, erased, erasing);
     }

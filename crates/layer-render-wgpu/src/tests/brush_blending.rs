@@ -1704,3 +1704,100 @@ fn all_twenty_eight_brush_blend_modes_match_layers_on_ink_and_plain_stamp() {
         }
     }
 }
+
+#[test]
+fn uniform_changing_strength_200px_960px_is_smooth_and_packet_cut_independent() {
+    let extent = [1280u32, 512];
+    for rising in [true, false] {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        brush.diameter = 200.0;
+        brush.hardness = 1.0;
+        brush.flow = if rising { 0.10 } else { 1.00 };
+        brush.opacity = 1.0;
+        brush.color_rgba_linear = [0.05, 0.12, 0.65, 1.0];
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        brush.mappings = std::sync::Arc::from([]);
+        brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+
+        let mut points = Vec::with_capacity(61);
+        let mut changes = Vec::with_capacity(61);
+        for i in 0..=60u32 {
+            let t = i as f32 / 60.0;
+            let flow = if rising { 0.10 + 0.90 * t } else { 1.00 - 0.90 * t };
+            points.push(layer_core::StrokePoint {
+                position: Point { x: 120.0 + i as f32 * 16.0, y: 256.0 },
+                pressure: 1.0,
+                tilt: [0.0; 2],
+                twist: 0.0,
+                elapsed_micros: i * 4_000,
+            });
+            changes.push((i, layer_core::StrokeInk { diameter: 200.0, flow }));
+        }
+        let stroke = layer_core::Stroke::new_with_ink(
+            StrokeId(1),
+            SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            layer_core::StrokeTool::Brush,
+            brush.clone(),
+            points,
+            Some(changes.into()),
+        )
+        .unwrap();
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        let moving = dabs.iter().filter(|d| d.motion != [0., 0.]).count();
+        assert_eq!(moving, 120, "60 changes over 960 px (rising={rising}) must emit 120 moving pieces");
+        assert_eq!(dabs.len(), 121);
+        assert!(!dabs[0].is_uniform_change());
+        assert!(dabs[1..].iter().all(|d| d.is_uniform_change()));
+
+        let mut style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        style.blend_space = BlendSpace::Perceptual;
+
+        let render_ranges = |ranges: &[std::ops::Range<usize>]| -> Vec<[f64; 4]> {
+            let mut canvas = Canvas::at(DocumentColor::default(), BlendSpace::Perceptual, None, extent);
+            for (index, range) in ranges.iter().enumerate() {
+                let slice = &dabs[range.clone()];
+                let damage = slice.iter().fold(Rect::EMPTY, |r, d| r.union(d.bounds()));
+                let batch = DabBatch {
+                    stroke_id: StrokeId(1),
+                    first_dab: 0,
+                    dab_count: slice.len() as u32,
+                    stroke_start: index == 0,
+                    stroke_end: index + 1 == ranges.len(),
+                    ..crate::test_support::dab_batch(canvas.base, style.clone(), damage)
+                };
+                crate::test_support::submit_ready(&mut canvas.r, FramePacket {
+                    dabs: slice,
+                    dab_batches: &[batch],
+                    blend_space: BlendSpace::Perceptual,
+                    ..packet(canvas.document.scene(), extent)
+                }).unwrap();
+            }
+            canvas.composite()
+        };
+
+        let one_packet = render_ranges(std::slice::from_ref(&(0..dabs.len())));
+        let four_dab_ranges: Vec<_> = (0..dabs.len()).step_by(4).map(|s| s..(s + 4).min(dabs.len())).collect();
+        let four_dab = render_ranges(&four_dab_ranges);
+        let transition_cut = render_ranges(&[0..1, 1..dabs.len()]);
+        assert_eq!(one_packet.len(), four_dab.len());
+        let bits = |p: &[f64; 4]| p.map(|v| (v as f32).to_bits());
+        for (i, ((a, b), c)) in one_packet.iter().zip(&four_dab).zip(&transition_cut).enumerate() {
+            assert_eq!(bits(a), bits(b), "rising={rising} one-packet vs four-dab pixel {i} differed: {a:?} vs {b:?}");
+            assert_eq!(bits(a), bits(c), "rising={rising} one-packet vs transition-cut pixel {i} differed: {a:?} vs {c:?}");
+        }
+
+        let code = |x: usize| -> i32 { (one_packet[256 * extent[0] as usize + x][3] * 255.0).round() as i32 };
+        let mut max_step = 0i32;
+        for x in 221..1179 {
+            max_step = max_step.max((code(x) - code(x - 1)).abs());
+        }
+        assert!(max_step <= 2, "rising={rising} centerline ramp must stay within 2 codes per step, got {max_step}");
+        if rising {
+            assert!(code(224) < 35 && code(1176) >= 253, "rising ramp 0.1->1.0: {} -> {}", code(224), code(1176));
+        } else {
+            assert!(code(224) >= 253 && code(1176) < 35, "falling ramp 1.0->0.1: {} -> {}", code(224), code(1176));
+        }
+    }
+}

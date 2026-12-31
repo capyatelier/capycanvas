@@ -2816,10 +2816,15 @@ impl fmt::Display for BrushError {
 impl std::error::Error for BrushError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct StrokeInk { pub diameter: f32 }
+pub struct StrokeInk { pub diameter: f32, pub flow: f32 }
 impl StrokeInk {
-    pub fn from_brush(brush: &BrushSnapshot) -> Self { Self { diameter: brush.resolved_diameter() } }
-    pub fn lerp(self, other: Self, t: f32) -> Self { Self { diameter: self.diameter + (other.diameter - self.diameter) * t } }
+    pub fn from_brush(brush: &BrushSnapshot) -> Self { Self { diameter: brush.resolved_diameter(), flow: brush.flow.clamp(0.0, 1.0) } }
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            diameter: self.diameter + (other.diameter - self.diameter) * t,
+            flow: self.flow + (other.flow - self.flow) * t,
+        }
+    }
 }
 
 /// Bounded contact data for live dynamics, taper and late sensor corrections.
@@ -2921,6 +2926,11 @@ impl Stroke {
     pub fn peak_diameter(&self) -> f32 {
         let base = self.brush.resolved_diameter();
         self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)))
+    }
+
+    pub fn peak_flow(&self) -> f32 {
+        let base = self.brush.flow.clamp(0.0, 1.0);
+        self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.flow)))
     }
 }
 

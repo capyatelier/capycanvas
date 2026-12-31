@@ -860,18 +860,33 @@ fn generate_live_dabs(
     let mut scaled_changes = Vec::new();
     let (brush, ink_changes): (&BrushSnapshot, &[(u32, layer_core::StrokeInk)]) = match original_ink {
         Some((down, changes)) if !changes.is_empty() => {
-            let orig_peak = changes.iter().fold(down.diameter, |p, &(_, i)| p.max(i.diameter));
-            let req_peak = brush.resolved_diameter();
+            let orig_peak_d = changes.iter().fold(down.diameter, |p, &(_, i)| p.max(i.diameter));
+            let orig_peak_f = changes.iter().fold(down.flow, |p, &(_, i)| p.max(i.flow));
+            let req_peak_d = brush.resolved_diameter();
+            let req_peak_f = brush.flow.clamp(0.0, 1.0);
+            let same_d = orig_peak_d <= 0.0 || (req_peak_d - orig_peak_d).abs() <= 1e-6 * orig_peak_d;
+            let same_f = (orig_peak_f == 0.0 && req_peak_f == 0.0)
+                || (orig_peak_f > 0.0 && (req_peak_f - orig_peak_f).abs() <= 1e-6 * orig_peak_f);
             let mut down_brush = brush.clone();
-            if req_peak == orig_peak || orig_peak <= 0.0 {
+            if same_d && same_f {
                 down_brush.diameter = down.diameter;
+                down_brush.flow = down.flow;
                 (scaled_brush.insert(down_brush), changes)
             } else {
-                let scale = req_peak / orig_peak;
                 let (lo, hi) = brush.resolved_size_bounds();
-                let clamp = |d: f32| (d * scale).clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
-                down_brush.diameter = clamp(down.diameter);
-                scaled_changes.extend(changes.iter().map(|&(idx, i)| (idx, layer_core::StrokeInk { diameter: clamp(i.diameter) })));
+                let scale_d = |d: f32| {
+                    if same_d { d } else { (d * (req_peak_d / orig_peak_d)).clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER) }
+                };
+                let scale_f = |f: f32| {
+                    if same_f { f }
+                    else if orig_peak_f <= 0.0 { req_peak_f }
+                    else { (f * (req_peak_f / orig_peak_f)).clamp(0.0, 1.0) }
+                };
+                down_brush.diameter = scale_d(down.diameter);
+                down_brush.flow = scale_f(down.flow);
+                scaled_changes.extend(changes.iter().map(|&(idx, i)| {
+                    (idx, layer_core::StrokeInk { diameter: scale_d(i.diameter), flow: scale_f(i.flow) })
+                }));
                 (scaled_brush.insert(down_brush), &scaled_changes)
             }
         }
@@ -1761,8 +1776,8 @@ mod tests {
             })
             .collect();
         let changes: Arc<[(u32, layer_core::StrokeInk)]> = Arc::from([
-            (4, layer_core::StrokeInk { diameter: 8.0 }),
-            (5, layer_core::StrokeInk { diameter: 24.0 }),
+            (4, layer_core::StrokeInk { diameter: 8.0, flow: down_brush.flow }),
+            (5, layer_core::StrokeInk { diameter: 24.0, flow: down_brush.flow }),
         ]);
         let stroke = Arc::new(
             Stroke::new_with_ink(
@@ -1798,7 +1813,7 @@ mod tests {
             assert_eq!(bits(*a), bits(*b), "identity dab {i} must match bitwise");
         }
 
-        let halved_brush = BrushSnapshot { diameter: 12.0, ..down_brush };
+        let halved_brush = BrushSnapshot { diameter: 12.0, ..down_brush.clone() };
         let scaled_job = LiveEditDabJob {
             id: 93,
             target_generation: 6,
@@ -1814,5 +1829,59 @@ mod tests {
         let (scaled_dabs, _) = scaled_job.run().0.unwrap();
         assert!((scaled_dabs.first().unwrap().radii[0] * 2.0 - 4.0).abs() < 1e-3);
         assert!((scaled_dabs.last().unwrap().radii[0] * 2.0 - 12.0).abs() < 1e-3);
+
+        let mut screen_chosen = down_brush;
+        screen_chosen.options = Some(Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
+        let zoom_ctx = layer_core::OrderedStrokeContext::for_view(true, 0.33, 1.0);
+        let zoom_scale = zoom_ctx.diameter_scale(&screen_chosen);
+        let screen_down = zoom_ctx.sized(&screen_chosen).unwrap();
+        let screen_peak_doc = (24.0 * zoom_scale).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
+        let screen_changes: Arc<[(u32, layer_core::StrokeInk)]> = Arc::from([
+            (4, layer_core::StrokeInk { diameter: screen_down.resolved_diameter(), flow: screen_down.flow }),
+            (5, layer_core::StrokeInk { diameter: screen_peak_doc, flow: screen_down.flow }),
+        ]);
+        let screen_pts: Vec<_> = (0..12u32)
+            .map(|i| layer_core::StrokePoint {
+                position: layer_core::Point { x: 40.0 + i as f32 * 8.0, y: 80.0 },
+                pressure: 1.0,
+                tilt: [0.0; 2],
+                twist: 0.0,
+                elapsed_micros: i * 4_000,
+            })
+            .collect();
+        let mut screen_stroke = Stroke::new_with_ink(
+            StrokeId(951),
+            SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            StrokeTool::Brush,
+            screen_down.clone(),
+            screen_pts,
+            Some(screen_changes),
+        )
+        .unwrap();
+        screen_stroke.ordered_context = Some(zoom_ctx);
+        let screen_stroke = Arc::new(screen_stroke);
+        let mut screen_expected = Vec::new();
+        crate::brush::DabGenerator::generate(&screen_stroke, layer_core::color::RgbSpace::Srgb, &mut screen_expected);
+        let mut screen_chosen_peak = screen_chosen;
+        screen_chosen_peak.diameter = screen_peak_doc / zoom_scale;
+        let screen_resolved_peak = zoom_ctx.sized(&screen_chosen_peak).unwrap();
+        let screen_identity_job = LiveEditDabJob {
+            id: 94,
+            target_generation: 7,
+            is_settle: true,
+            stroke: screen_stroke,
+            live_holds: Arc::from([]),
+            seed_stroke_id: StrokeId(951),
+            brush: screen_resolved_peak,
+            space: layer_core::color::RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        assert_wire_matches_run("gpen_screen_size_zoom_033_identity", screen_identity_job.clone());
+        let (screen_id_dabs, _) = screen_identity_job.run().0.unwrap();
+        assert!(screen_id_dabs.iter().all(|d| !d.is_uniform_change()));
+        assert_eq!(screen_id_dabs.len(), screen_expected.len());
+        for (i, (a, b)) in screen_id_dabs.iter().zip(&screen_expected).enumerate() {
+            assert_eq!(bits(*a), bits(*b), "zoom 0.33 screen-sized identity dab {i} must match bitwise");
+        }
     }
 }

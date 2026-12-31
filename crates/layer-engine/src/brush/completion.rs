@@ -162,7 +162,10 @@ impl Path {
     }
 
     pub(super) fn push_shaped(&mut self, dab: Dab, output: &mut Vec<Dab>) {
-        if self.vertices.is_empty() && dab.motion == [0.; 2] {
+        if dab.motion == [0.; 2] {
+            if !self.vertices.is_empty() {
+                output.extend(self.finish());
+            }
             let _ = self.append(dab);
             return;
         }

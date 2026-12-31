@@ -316,12 +316,13 @@ fn the_start_follows_its_prefix_peak_and_the_end_its_running_peak() {
         direction_unwrapped: 0.,
         stroke_distance: d,
         base_diameter: None,
+        base_flow: None,
     };
     let records: Vec<_> = [(0., 0.2, 0.2), (1., 0.3, 0.9), (2., 0.5, 0.5), (8., 0.6, 0.6), (9., 0.4, 0.7), (10., 0.1, 0.4)]
         .into_iter()
         .scan(0f32, |peak, (d, pressure, interval)| {
             *peak = peak.max(interval);
-            Some(ContactRecord { pose: pose(d, pressure), variant: 0, index: 0, copy_seed: 0, copies: 1, interval, peak: *peak, reach: 0. })
+            Some(ContactRecord { pose: pose(d, pressure), variant: 0, index: 0, copy_seed: 0, copies: 1, run_start: false, interval, peak: *peak, reach: 0. })
         })
         .collect();
     let (profile, _, records) = HeldStroke::holding(&plan, records, &[]).profiled(&plan, 10., 0.);
@@ -2103,4 +2104,109 @@ fn very_long_tapered_stroke_keeps_main_freeze_bounds_and_hash() {
         }
     }
     assert_eq!(hash, 0xfa73_ca6e_0168_9ce0);
+}
+
+#[test]
+fn unchanged_flow_mapped_swept_taper_keeps_outline_preview_landing_and_saved_identical() {
+    let dab_bits = |d: Dab| {
+        [
+            d.center.x, d.center.y, d.radii[0], d.radii[1], d.rotation[0], d.rotation[1],
+            d.motion[0], d.motion[1], d.color_rgba_linear[0], d.color_rgba_linear[1],
+            d.color_rgba_linear[2], d.color_rgba_linear[3], d.flow, d.hardness,
+            d.texture_sign[0], d.texture_sign[1], d.material[0], d.material[1], d.material[2],
+            d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
+            d.contact[0], d.contact[1], d.contact[2], d.contact[3],
+            d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
+            d.dilution,
+        ]
+        .map(f32::to_bits)
+    };
+    let flow_mapping = BrushMapping {
+        sensor: BrushSensor::Pressure,
+        target: BrushTarget::Flow,
+        combine: layer_core::BrushCombine::Multiply,
+        input_min: 0.,
+        input_max: 1.,
+        output_scale: 0.75,
+        output_bias: 0.25,
+        curve: layer_core::BrushCurve::LINEAR,
+        rule: None,
+    };
+    let pts: Vec<_> = (0..60u32)
+        .map(|i| crate::test_support::point(20. + i as f32 * 6., 64., 0.15 + 0.8 * (i as f32 / 59.), i * 4_000))
+        .collect();
+    let run = |brush: &BrushSnapshot, strip_base_flow: bool| {
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(88), brush);
+        assert!(generator.begin_taper(brush));
+        let (mut held, mut fed) = (HeldStroke::default(), Vec::new());
+        for (i, &pt) in pts[..52].iter().enumerate() {
+            generator.append_committed(pt, brush, &mut fed);
+            if strip_base_flow {
+                for r in &mut generator.records { r.pose.base_flow = None; }
+            }
+            held.stage(&mut generator, fed.drain(..), i as u32 + 1);
+        }
+        held.seal();
+        let mut tip = generator.preview();
+        let mut preview = Vec::new();
+        for &pt in &pts[52..] {
+            tip.append(pt, brush, &mut preview);
+        }
+        tip.flush_contact(brush, &mut preview);
+        if strip_base_flow {
+            for r in &mut tip.records { r.pose.base_flow = None; }
+        }
+        let (mut last, mut staged, mut saved) = (tip.clone(), held.clone(), Vec::new());
+        staged.stage(&mut last, preview.iter().copied(), pts.len() as u32);
+        staged.seal();
+        staged.release(&last, brush, Release::All, |slice| saved.extend_from_slice(slice));
+        held.present(&mut tip, brush, 1., None, 0, &mut preview);
+        let outline_kept = super::taper::selection(&saved, 1., |_| 0.02);
+        let landing = landing_preview(brush, &saved, 1.);
+        (outline_kept, preview, landing, saved)
+    };
+
+    let mut gpen_plain = layer_core::default_brush(DefaultBrushPreset::GPen);
+    gpen_plain.diameter = 24.;
+    gpen_plain.flow = 0.8;
+    gpen_plain.stabilization.strength = 0.;
+    gpen_plain.taper = taper(TaperMode::Fixed, [2., 2.]);
+    let mut gpen_mapped = gpen_plain.clone();
+    let mut m = gpen_mapped.mappings.to_vec();
+    m.push(flow_mapping.clone());
+    gpen_mapped.mappings = m.into();
+
+    let (plain_kept, plain_prev, plain_land, plain_saved) = run(&gpen_plain, false);
+    let (map_kept, map_prev, map_land, map_saved) = run(&gpen_mapped, false);
+    let (none_kept, none_prev, none_land, none_saved) = run(&gpen_mapped, true);
+    assert!(map_kept.len() < 40, "Uniform flow-mapped outline must thin, got {} kept", map_kept.len());
+    assert_eq!(map_kept, plain_kept, "Uniform flow mapping must not block outline thinning");
+    assert_eq!(map_prev.len(), plain_prev.len(), "Uniform flow mapping must not block preview thinning");
+    assert_eq!(map_land.len(), plain_land.len(), "Uniform flow mapping must not block landing thinning");
+    assert_eq!(map_saved.len(), plain_saved.len());
+    assert_eq!(map_kept, none_kept);
+    assert_eq!(map_prev.iter().copied().map(dab_bits).collect::<Vec<_>>(), none_prev.iter().copied().map(dab_bits).collect::<Vec<_>>());
+    assert_eq!(map_land.iter().copied().map(dab_bits).collect::<Vec<_>>(), none_land.iter().copied().map(dab_bits).collect::<Vec<_>>());
+    assert_eq!(map_saved.iter().copied().map(dab_bits).collect::<Vec<_>>(), none_saved.iter().copied().map(dab_bits).collect::<Vec<_>>());
+    assert!(map_saved.windows(2).any(|w| w[0].flow != w[1].flow), "flow mapping must vary flow along stroke");
+
+    let mut pencil = layer_core::default_brush(DefaultBrushPreset::Pencil);
+    pencil.diameter = 24.;
+    pencil.flow = 0.8;
+    pencil.stabilization.strength = 0.;
+    pencil.taper = taper(TaperMode::Fixed, [2., 2.]);
+    let mut pm = pencil.mappings.to_vec();
+    pm.push(flow_mapping);
+    pencil.mappings = pm.into();
+    let (p_kept, p_prev, _, p_saved) = run(&pencil, false);
+    let (pn_kept, pn_prev, _, pn_saved) = run(&pencil, true);
+    assert!(p_kept.len() < 40, "Flow pencil outline must thin, got {} kept", p_kept.len());
+    assert_eq!(p_kept, pn_kept);
+    assert_eq!(p_prev.iter().copied().map(dab_bits).collect::<Vec<_>>(), pn_prev.iter().copied().map(dab_bits).collect::<Vec<_>>());
+    assert_eq!(p_saved.iter().copied().map(dab_bits).collect::<Vec<_>>(), pn_saved.iter().copied().map(dab_bits).collect::<Vec<_>>());
+    let bodies: Vec<_> = p_saved.iter().copied().filter(|d| !d.is_completion()).collect();
+    for pair in bodies.windows(2) {
+        assert_eq!(pair[1].previous_contact[0].to_bits(), pair[0].contact[0].to_bits());
+    }
 }

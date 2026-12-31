@@ -203,7 +203,7 @@ pub struct Dab {
     /// Pre-resolved horizontal and vertical tip flips, each `-1` or `1`. Dry
     /// completion contacts carry code 2 and two outward directions in
     /// `previous_contact`. Weight sets completion exposure. Dry body codes -2 and -3 select LiftOnly and MainOnly.
-    /// Second-tip hits carry code 4.
+    /// Changing Uniform contacts carry code 3. Second-tip hits carry code 4.
     pub texture_sign: [f32; 2],
     /// Resolved grain depth, pull, deposit, and deformation strength.
     pub material: [f32; 4],
@@ -280,6 +280,10 @@ impl Dab {
     }
 
     pub fn is_completion(self) -> bool { self.texture_sign[0] == 2. }
+
+    pub fn mark_uniform_change(&mut self) { self.texture_sign[0] = 3.; }
+
+    pub fn is_uniform_change(self) -> bool { self.texture_sign[0] == 3. }
 
     pub fn is_second_tip(self) -> bool { self.texture_sign[0].abs() == 4. }
 

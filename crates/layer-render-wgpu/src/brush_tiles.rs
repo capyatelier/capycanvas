@@ -136,6 +136,7 @@ impl LaidByStartPose {
         let plain = unstreaked && contact.paper == 0. && contact.edge_roughness == 0. && contact.depletion == 0.;
         let full = dab.flow * dab.color_rgba_linear[3] >= 1.;
         if style.execution != BrushExecution::Dry || style.rendering.accumulation != BrushAccumulation::Uniform
+            || dab.is_uniform_change()
             || full && !(plain && style.full_contacts_cover_end_pose) || dab.previous[0] <= 0. || dab.motion[0].powi(2) + dab.motion[1].powi(2) <= 0.000001 {
             return None;
         }

@@ -83,6 +83,7 @@ struct DynamicPoint {
     direction_unwrapped: f32,
     stroke_distance: f32,
     base_diameter: Option<f32>,
+    base_flow: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -268,6 +269,7 @@ pub struct DabGenerator {
     stabilized_ink: Option<StrokeInk>,
     sample_ink: Option<StrokeInk>,
     ink_cursor: InkCursor,
+    uniform_changing: bool,
     input: InputPipeline,
     path: OrderedPath,
     barrel_twist: bool,
@@ -341,6 +343,15 @@ pub(crate) fn can_paint(brush: &BrushSnapshot) -> bool {
     }
 }
 
+fn can_paint_dry_live(brush: &BrushSnapshot) -> bool {
+    can_paint(brush) || (brush.execution == layer_core::BrushExecution::Dry && brush.contact.is_some() && brush.resolved_opacity() > 0.)
+}
+fn is_uniform_dry(brush: &BrushSnapshot) -> bool {
+    brush.execution == layer_core::BrushExecution::Dry && brush.contact.is_some_and(|c| c.dry.is_none())
+        && brush.rendering.accumulation == layer_core::BrushAccumulation::Uniform
+}
+fn pose_flow(pose: DynamicPoint, brush: &BrushSnapshot) -> f32 { pose.base_flow.unwrap_or(brush.flow).clamp(0., 1.) }
+
 pub(crate) fn is_swept_contact(brush: &BrushSnapshot) -> bool {
     brush.contact.is_some() && brush.execution != layer_core::BrushExecution::Watercolor
 }
@@ -376,6 +387,7 @@ impl Default for DabGenerator {
             stabilized_ink: None,
             sample_ink: None,
             ink_cursor: InkCursor::default(),
+            uniform_changing: false,
             input: InputPipeline::default(),
             path: OrderedPath::default(),
             barrel_twist: false,
@@ -503,7 +515,7 @@ impl DabGenerator {
             ordered_filter::eval_response_lanes(brush.natural_curves.as_deref(), point.pressure)
         } else { [point.pressure; 5] };
         let prev_initial = self.initial_direction;
-        let mut current = self.characterize_lanes(point, lanes, None);
+        let mut current = self.characterize_lanes(point, lanes, None, None);
         if let Some(heading) = hover_heading {
             self.initial_direction = prev_initial;
             let (turns, unwrapped) = if let Some([hdx, hdy]) = heading {
@@ -528,7 +540,7 @@ impl DabGenerator {
         if brush.execution == layer_core::BrushExecution::Liquify || has_completions(brush) {
             output.push(evaluated.dab);
         } else {
-            preview.emit_contacts(evaluated, brush, &mut output, &mut damage);
+            preview.emit_contacts(evaluated, None, brush, &mut output, &mut damage);
         }
         self.last = Some(current);
         output
@@ -728,7 +740,7 @@ impl DabGenerator {
     ) -> Rect {
         let ctx = self.ordered_context();
         let Some(c) = self.last else {
-            let curr = dyn_pt(pt, lanes, 0.0, 0.0, None);
+            let curr = dyn_pt(pt, lanes, 0.0, 0.0, None, None);
             self.last = Some(curr);
             if let Some(taper) = &mut self.path.taper {
                 taper.poses.push_back(ordered_taper::PendingPose {
@@ -754,7 +766,7 @@ impl DabGenerator {
             (slot.response_lanes, slot.speed) = (lanes, speed);
             return Rect::EMPTY;
         }
-        let curr = dyn_pt(pt, lanes, speed, tail.stroke_distance + px, None);
+        let curr = dyn_pt(pt, lanes, speed, tail.stroke_distance + px, None, None);
         if ctx.plain_chords() {
             return self.step_ordered_chord(c, curr, None, brush, output);
         }
@@ -1185,12 +1197,13 @@ impl DabGenerator {
             let mut main_tip = self.preview();
             if self.opening()
                 && let Some(rest) = self.rest
+                && pose_flow(rest.pose, brush) > 0.0
             {
                 let opening = main_tip.imprint(rest.pose, brush);
                 main_tip.last_contact = Some(opening.dab);
                 main_tip.evaluation.last = Some(rest.pose);
                 output.push(opening.dab);
-                main_tip.record_contact(opening.pose, opening.variant, opening.index, 0, 1);
+                main_tip.record_contact(opening.pose, opening.variant, opening.index, 0, 1, true);
             }
             return main(&mut main_tip, false, output);
         }
@@ -1207,6 +1220,7 @@ impl DabGenerator {
         let mut main_tip = self.preview();
         if self.opening()
             && let Some(rest) = self.rest
+            && pose_flow(rest.pose, brush) > 0.0
         {
             main_tip.last_contact = Some(main_tip.imprint(rest.pose, brush).dab);
             main_tip.evaluation.last = Some(rest.pose);
@@ -1297,7 +1311,7 @@ impl DabGenerator {
         field: Option<&dyn PositionField>,
         output: &mut Vec<Dab>,
     ) -> Rect {
-        if !can_paint(brush) {
+        if !can_paint_dry_live(brush) {
             return Rect::EMPTY;
         }
         if self.is_ordered() {
@@ -1360,7 +1374,7 @@ impl DabGenerator {
         if count == 0 { return None; }
         rest.emitted = rest.emitted.saturating_add(count as u32);
         let pose = self.last.map_or_else(
-            || dyn_pt(rest.latest, [rest.latest.pressure; 5], 0., 0., None),
+            || dyn_pt(rest.latest, [rest.latest.pressure; 5], 0., 0., None, None),
             |last| DynamicPoint { point: rest.latest, speed: 0., ..last },
         );
         let mut damage = Rect::EMPTY;
@@ -1383,7 +1397,7 @@ impl DabGenerator {
         let Some(field) = field.filter(|_| has_completions(brush)) else {
             return self.append_with_field(point, brush, field, output);
         };
-        if !can_paint(brush) {
+        if !can_paint_dry_live(brush) {
             return Rect::EMPTY;
         }
         let previous = self.stabilized_input;
@@ -1507,13 +1521,13 @@ impl DabGenerator {
                 return Rect::EMPTY;
             }
             self.rest = None;
-            if self.opening() {
+            if self.opening() && pose_flow(rest.pose, brush) > 0.0 {
                 let opening = self.imprint(rest.pose, brush);
                 self.last_contact = Some(opening.dab);
                 self.evaluation.last = Some(rest.pose);
                 if self.taper.is_some() {
                     output.push(opening.dab);
-                    self.record_contact(opening.pose, opening.variant, opening.index, 0, 1);
+                    self.record_contact(opening.pose, opening.variant, opening.index, 0, 1, true);
                 } else if let Some(path) = &mut self.dry_completion {
                     path.replace_opening(opening.dab);
                 }
@@ -1605,8 +1619,8 @@ impl DabGenerator {
     fn feed_point_lanes(
         &mut self, point: StrokePoint, lanes: [f32; 5], brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
-        let base = self.sample_ink.unwrap_or_else(|| self.current_ink(brush)).diameter;
-        let current = self.characterize_lanes(point, lanes, Some(base));
+        let ink = self.sample_ink.unwrap_or_else(|| self.current_ink(brush));
+        let current = self.characterize_lanes(point, lanes, Some(ink.diameter), Some(ink.flow));
         if self.taper.is_some() && let Some(last) = self.last {
             self.interval_peak = self.interval_peak.max(last.point.pressure);
         }
@@ -1617,6 +1631,9 @@ impl DabGenerator {
                 self.init_contact_caches(brush);
             }
             self.last = Some(current);
+            if is_swept_contact(brush) && pose_flow(current, brush) <= 0.0 {
+                return damage;
+            }
             if let Some(radius) = self.landing_radius {
                 self.held_imprint = Some(current);
                 self.landing = Some((current.position(), radius));
@@ -1645,10 +1662,16 @@ impl DabGenerator {
             if watercolor_due {
                 self.distance_until_next = self.place_stamp(current, brush, output, &mut damage);
             } else if brush.plain_dry_ink_contact() {
-                self.flush_pending_before_rest(last, brush, output, &mut damage);
-                if self.speed_known
+                if pose_flow(last, brush) > 0.0 {
+                    self.flush_pending_before_rest(last, brush, output, &mut damage);
+                }
+                if pose_flow(current, brush) > 0.0
+                    && self.speed_known
                     && self.evaluation.last.is_none_or(|emitted| current.point.pressure > emitted.point.pressure + 0.02)
                 {
+                    if is_uniform_dry(brush) && !self.uniform_changing && pose_flow(current, brush) != brush.flow.clamp(0., 1.) {
+                        self.uniform_changing = true;
+                    }
                     self.place_stamp(current, brush, output, &mut damage);
                 }
             }
@@ -1693,6 +1716,32 @@ impl DabGenerator {
         damage
     }
 
+    fn break_silent_link(&mut self, output: &mut Vec<Dab>, damage: &mut Rect) {
+        if let Some(path) = &mut self.dry_completion {
+            for dab in path.finish() {
+                if !self.consume_dab_budget() { break; }
+                include_dab(damage, dab);
+                output.push(dab);
+            }
+        }
+        (self.last_contact, self.evaluation.last) = (None, None);
+    }
+
+    fn anchor_run_start(&mut self, pose: DynamicPoint, brush: &BrushSnapshot) {
+        let saved = (self.rng, self.dab_index);
+        let evaluated = self.eval_dab(pose, brush, true);
+        (self.rng, self.dab_index) = saved;
+        let mut dab = evaluated.dab;
+        connect_contact(None, &mut dab, if has_completions(brush) { ContactLink::Pose } else { self.contact_link });
+        self.last_contact = Some(dab);
+        if has_completions(brush)
+            && let Some(path) = &mut self.dry_completion
+        {
+            let _ = path.append(dab);
+        }
+        self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 0, true);
+    }
+
     /// Swept contacts already cover the space between poses. Keep modeled input
     /// vertices only when their path or pose matters, instead of inserting stamps
     /// at a pressure-dependent distance. Decisions depend on input, not frames.
@@ -1705,6 +1754,12 @@ impl DabGenerator {
         damage: &mut Rect,
     ) {
         let start = self.evaluation.last.unwrap_or(last);
+        let (start_flow, last_flow, current_flow) = (pose_flow(start, brush), pose_flow(last, brush), pose_flow(current, brush));
+        let depart_flow = if last.stroke_distance <= start.stroke_distance { last_flow } else { start_flow };
+        if depart_flow <= 0.0 && last_flow <= 0.0 && current_flow <= 0.0 {
+            self.break_silent_link(output, damage);
+            return;
+        }
         let base = brush.resolved_diameter();
         let (current_base, start_base) = (current.base_diameter.unwrap_or(base), start.base_diameter.unwrap_or(base));
         let reference = if current_base != base || start_base != base { current_base.max(start_base) } else { brush.reference_diameter() };
@@ -1722,38 +1777,76 @@ impl DabGenerator {
         } else { f64::from(tolerance) };
         let dx = f64::from(current.position().x) - f64::from(start.position().x);
         let dy = f64::from(current.position().y) - f64::from(start.position().y);
-        // Every intervening vertex lies inside the ellipse whose focal points
-        // are the endpoints and whose major axis is the traveled path length.
-        // Its minor radius bounds the error without retaining a point list.
         let error2 = (traveled * traveled - dx * dx - dy * dy).max(0.) * 0.25;
         let pressure_change = (current.point.pressure - start.point.pressure).abs()
             * reference * 0.5;
         let size_change = (current_base - start_base).abs() * 0.5;
+        let flow_changed = current_flow != start_flow || current_flow != depart_flow;
         let tilt_change = (current.point.tilt[0] - start.point.tilt[0])
             .hypot(current.point.tilt[1] - start.point.tilt[1]);
         let twist_change = (current.point.twist - start.point.twist + std::f32::consts::PI)
             .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
         let pose_changed = pressure_change > tolerance
             || size_change > tolerance
+            || flow_changed
             || tilt_change > 0.04
             || twist_change.abs() > 0.04;
-        // Keep the pose before a pressure/tilt transition just as we keep the
-        // vertex before a bend. Otherwise a release narrows an earlier span.
         if (error2 > path_tolerance.powi(2) || pose_changed)
             && last.stroke_distance > start.stroke_distance
         {
-            self.place_stamp(last, brush, output, damage);
+            if start_flow <= 0.0 && last_flow <= 0.0 {
+                self.break_silent_link(output, damage);
+            } else if last_flow > 0.0 {
+                self.place_stamp(last, brush, output, damage);
+            }
         }
 
         let start = self.evaluation.last.unwrap_or(last);
-        // Bound live spacing too: prediction can expose the pending endpoint,
-        // but committed ink must also advance when prediction is disabled.
-        // Large, steady brushes retain coarse sampling rather than emitting at
-        // the input rate. Pen-up flushes the final pending pose in finish().
-        if current.stroke_distance - start.stroke_distance >= (reference * 0.5).max(4.)
+        let depart_flow = if last.stroke_distance <= start.stroke_distance { last_flow } else { pose_flow(start, brush) };
+        if depart_flow <= 0.0 && current_flow <= 0.0 {
+            self.break_silent_link(output, damage);
+            return;
+        }
+        let span_len = (current.stroke_distance - start.stroke_distance).max(0.0);
+        let delta_flow = (current_flow - depart_flow).abs();
+        let uniform = is_uniform_dry(brush);
+        let pieces = if uniform && delta_flow > 0.0 && span_len >= 1.0 {
+            16usize.min(((f64::from(span_len) + 1e-6).floor() as usize).max(1))
+                .min(((100.0 * f64::from(delta_flow) - 1e-4).ceil().max(1.0) as usize).max(1))
+        } else { 1 };
+        if span_len >= (reference * 0.5).max(4.)
             || pose_changed
+            || self.last_contact.is_none()
         {
-            self.place_stamp(current, brush, output, damage);
+            if pieces == 1 && current_flow <= 0.0 {
+                self.break_silent_link(output, damage);
+                return;
+            }
+            if uniform && !self.uniform_changing && (flow_changed || current_flow != brush.flow.clamp(0., 1.)) {
+                self.uniform_changing = true;
+            }
+            let from = DynamicPoint { base_flow: Some(depart_flow), ..start };
+            if self.last_contact.is_none() {
+                if depart_flow <= 0.0 || has_completions(brush) { self.anchor_run_start(from, brush); }
+                else { self.place_stamp(from, brush, output, damage); }
+            }
+            if pieces > 1 {
+                let (saved, mut advanced) = ((self.rng, self.dab_index), (self.rng, self.dab_index));
+                for piece in 1..=pieces {
+                    if self.budget_exceeded { break; }
+                    let pose = if piece == pieces { current } else { interpolate(from, current, piece as f32 / pieces as f32) };
+                    if pose_flow(pose, brush) <= 0.0 {
+                        self.break_silent_link(output, damage);
+                    } else {
+                        (self.rng, self.dab_index) = saved;
+                        self.place_stamp(pose, brush, output, damage);
+                        advanced = (self.rng, self.dab_index);
+                    }
+                }
+                (self.rng, self.dab_index) = advanced;
+            } else {
+                self.place_stamp(current, brush, output, damage);
+            }
         } else if has_completions(brush)
             && let Some(path) = &mut self.dry_completion
         {
@@ -1896,9 +1989,10 @@ impl DabGenerator {
         &mut self, pose: DynamicPoint, taper: Option<ordered_taper::TaperQuery<'_>>,
         brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
     ) -> f32 {
+        let prev_pose = self.evaluation.last;
         let evaluated = self.eval_dab_taper(pose, brush, true, taper);
         let gap = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px, brush.wet_mix.mix_as_one);
-        self.emit_contacts(evaluated, brush, output, damage);
+        self.emit_contacts(evaluated, prev_pose, brush, output, damage);
         gap
     }
 
@@ -2006,7 +2100,9 @@ impl DabGenerator {
         let (Some(last), Some(dab)) = (self.last, self.last_contact) else {
             return damage;
         };
-        if (last.position().x - dab.center.x).hypot(last.position().y - dab.center.y) > 0.0001 {
+        if (last.position().x - dab.center.x).hypot(last.position().y - dab.center.y) > 0.0001
+            && pose_flow(last, brush) > 0.0
+        {
             self.place_stamp(last, brush, output, &mut damage);
         }
         damage
@@ -2046,11 +2142,11 @@ impl DabGenerator {
 
     #[cfg(test)]
     fn characterize(&mut self, point: StrokePoint) -> DynamicPoint {
-        self.characterize_lanes(point, [point.pressure; 5], None)
+        self.characterize_lanes(point, [point.pressure; 5], None, None)
     }
 
-    fn characterize_lanes(&mut self, point: StrokePoint, response_lanes: [f32; 5], base_diameter: Option<f32>) -> DynamicPoint {
-        let Some(last) = self.last else { return dyn_pt(point, response_lanes, 0.0, 0.0, base_diameter); };
+    fn characterize_lanes(&mut self, point: StrokePoint, response_lanes: [f32; 5], base_diameter: Option<f32>, base_flow: Option<f32>) -> DynamicPoint {
+        let Some(last) = self.last else { return dyn_pt(point, response_lanes, 0.0, 0.0, base_diameter, base_flow); };
         let dx = point.position.x - last.point.position.x;
         let dy = point.position.y - last.point.position.y;
         let distance = dx.hypot(dy);
@@ -2086,6 +2182,7 @@ impl DabGenerator {
             direction_unwrapped,
             stroke_distance: last.stroke_distance + distance,
             base_diameter,
+            base_flow,
         }
     }
 
@@ -2342,6 +2439,7 @@ impl DabGenerator {
             brush.supports_native_stamp_grain(), Some(grain), true, false, brush.rendering.accumulation, false,
         ));
         let contact_grain = !one_sided && grain_eligibility.is_some_and(|eg| eg.contact);
+        let base_flow = point.base_flow.unwrap_or(brush.flow);
         let (strength, opacity, grad_tilt, grain_tilt, bleed) =
             if one_sided {
                 use layer_core::TiltGateChannel as Tc;
@@ -2355,8 +2453,8 @@ impl DabGenerator {
                 let op_sp = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Speed);
                 let b_op = signed_speed_factor(op_sp, point.speed).clamp(0.0, 1.0);
                 let f_raw = if o.recursive_mixing {
-                    brush.flow * brush.opacity.clamp(0.0, 1.0).powf(2.5)
-                } else { brush.flow };
+                    base_flow * brush.opacity.clamp(0.0, 1.0).powf(2.5)
+                } else { base_flow };
                 let rest = f_raw.clamp(0.0, 1.0).powf(0.4) * t_op * b_op;
                 let op_p = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Pressure);
                 let a_op = if ctx.pressure_active() {
@@ -2393,7 +2491,7 @@ impl DabGenerator {
                     (1.0 - point.stroke_distance / (brush.path.falloff_distance * diameter).max(0.01)).clamp(0.0, 1.0)
                 } else { 1.0 };
                 let opacity = values.opacity.clamp(0.0, 1.0) * brush.stamp_opacity * falloff;
-                let applied = if contact_grain { f32::from(brush.flow > 0.0) } else { brush.flow };
+                let applied = if contact_grain { f32::from(base_flow > 0.0) } else { base_flow };
                 (applied * finite_or(values.flow, 1.).clamp(0.0, 1.0), opacity, tilt, 0.0, None)
             };
         let shaped_pressure = transfer
@@ -2455,7 +2553,7 @@ impl DabGenerator {
                 let p = point.point.pressure.clamp(0.0, 1.0);
                 let w = finite_or(values.grain_texture_width, grain.texture_width).clamp(0.05, 16.0);
                 let fill = finite_or(values.grain_fill_gaps, grain.contact_fill).clamp(0.0, 4.0);
-                let strength = if contact_grain { brush.flow.clamp(0.0, 1.0) } else { 1.0 };
+                let strength = if contact_grain { base_flow.clamp(0.0, 1.0) } else { 1.0 };
                 let raw_load = (grain.contact_gain * p).min(1.0) * fill;
                 let load_cap = if eg.paper_tooth {
                     let pt = grain.paper_tooth.clamp(0.0, 1.0).min(grain.contact_contrast);
@@ -2499,9 +2597,27 @@ impl DabGenerator {
         }
     }
 
+    fn dry_end_contact(
+        &self,
+        prev_pose: DynamicPoint,
+        curr_pose: DynamicPoint,
+        brush: &BrushSnapshot,
+        variant: u32,
+        index: u32,
+        transfer: Option<Transfer>,
+    ) -> Option<f32> {
+        let curr_flow = pose_flow(curr_pose, brush);
+        if pose_flow(prev_pose, brush) == curr_flow {
+            return None;
+        }
+        let rebased = DynamicPoint { base_flow: Some(curr_flow), ..prev_pose };
+        Some(self.evaluate_variant(&mut Evaluation::default(), rebased, brush, variant, index, transfer).dab.contact[0])
+    }
+
     fn emit_contacts(
         &mut self,
         evaluated: EvaluatedDab,
+        prev_pose: Option<DynamicPoint>,
         brush: &BrushSnapshot,
         output: &mut Vec<Dab>,
         damage: &mut Rect,
@@ -2510,12 +2626,13 @@ impl DabGenerator {
             return;
         }
         if has_completions(brush) {
-            self.emit_dry(evaluated, output, damage);
+            self.emit_dry(evaluated, prev_pose, brush, output, damage);
             return;
         }
+        let opening = self.last_contact.is_none();
         let (copy_seed, count) = self.emit_copies(&evaluated, brush, true, output, damage);
         if count > 0 {
-            self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count);
+            self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count, opening);
             if let Some(corners) = &mut self.corners && let Some(&dab) = output.last() {
                 corners.append(dab, self.records.last().copied(), f64::from(brush.corner_sharpness), &mut self.corner_points);
                 self.flush_corner_points(output, damage);
@@ -2688,7 +2805,7 @@ impl DabGenerator {
         dab.previous_contact[3] = (t_out / a_px.max(1.0)).max(0.001);
     }
 
-    fn record_contact(&mut self, pose: DynamicPoint, variant: u32, index: u32, copy_seed: u32, copies: u8) {
+    fn record_contact(&mut self, pose: DynamicPoint, variant: u32, index: u32, copy_seed: u32, copies: u8, run_start: bool) {
         if self.taper.is_none() {
             return;
         }
@@ -2700,6 +2817,7 @@ impl DabGenerator {
             index,
             copy_seed,
             copies,
+            run_start,
             interval,
             peak: self.prefix_peak,
             reach: 0.,
@@ -2826,6 +2944,9 @@ impl DabGenerator {
         } else {
             [1.0, 1.0]
         };
+        if !stamp && self.uniform_changing {
+            dab.mark_uniform_change();
+        }
         let active_tip_color = if self.allow_tip_colors && brush.active_tip_colors() {
             brush.tip_color(image as usize).filter(|color| color.is_active())
         } else {
@@ -2874,12 +2995,20 @@ impl DabGenerator {
     fn emit_dry(
         &mut self,
         evaluated: EvaluatedDab,
+        prev_pose: Option<DynamicPoint>,
+        brush: &BrushSnapshot,
         output: &mut Vec<Dab>,
         damage: &mut Rect,
     ) {
         let mut dab = evaluated.dab;
         let opening = self.last_contact.is_none();
         connect_contact(self.last_contact, &mut dab, ContactLink::Pose);
+        if !opening
+            && let Some(prev) = prev_pose
+            && let Some(contact) = self.dry_end_contact(prev, evaluated.pose, brush, evaluated.variant, evaluated.index, None)
+        {
+            dab.previous_contact[0] = contact;
+        }
         self.last_contact = Some(dab);
         if dab.motion != [0.; 2] || opening {
             let ending = self.dry_completion
@@ -2892,7 +3021,7 @@ impl DabGenerator {
                 }
                 include_dab(damage, dab);
                 output.push(dab);
-                self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1);
+                self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1, false);
             }
             for dab in ending {
                 if !self.consume_dab_budget() {
@@ -2937,14 +3066,14 @@ impl DabGenerator {
         let mut damage = Rect::EMPTY;
         let rest = self.rest.take();
         if self.opening() {
-            if let Some(mut rest) = rest {
+            if let Some(mut rest) = rest && pose_flow(rest.pose, brush) > 0.0 {
                 if let Some(peak) = rest.tap_pressure {
                     rest.pose.point.pressure = rest.pose.point.pressure.max(peak);
                 }
                 let tap = self.imprint(rest.pose, brush);
                 include_dab(&mut damage, tap.dab);
                 output.push(tap.dab);
-                self.record_contact(tap.pose, tap.variant, tap.index, 0, 1);
+                self.record_contact(tap.pose, tap.variant, tap.index, 0, 1, true);
             }
             if self.taper.is_none() {
                 self.dry_completion = Some(Default::default());
@@ -2973,7 +3102,7 @@ impl DabGenerator {
         }
         let end = self.anchor_contact(&anchor, brush);
         let end_dab = end.dab;
-        self.emit_dry(end, output, &mut damage);
+        self.emit_dry(end, self.evaluation.last, brush, output, &mut damage);
         if self.taper.is_some() {
             self.last = Some(anchor.pose);
         }
@@ -3451,6 +3580,7 @@ fn stroke_color_from_seed(space: RgbSpace, stroke_seed: u32, brush: &BrushSnapsh
         direction_unwrapped: 0.0,
         stroke_distance: 0.0,
         base_diameter: None,
+        base_flow: None,
     };
     let rgba = if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
         resolve_one_sided_color(space, &stroke_only, zero, false, 1.0, 0, stroke_seed)
@@ -3492,6 +3622,7 @@ fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f
         direction_unwrapped: mix(a.direction_unwrapped, b.direction_unwrapped, t),
         stroke_distance: mix(a.stroke_distance, b.stroke_distance, t),
         base_diameter: a.base_diameter.zip(b.base_diameter).map(|(x, y)| mix(x, y, t)).or(a.base_diameter).or(b.base_diameter),
+        base_flow: a.base_flow.zip(b.base_flow).map(|(x, y)| mix(x, y, t)).or(a.base_flow).or(b.base_flow),
     }
 }
 
@@ -3520,7 +3651,7 @@ fn ordered_interpolate(a: DynamicPoint, b: DynamicPoint, t: f32) -> DynamicPoint
     out
 }
 
-fn dyn_pt(point: StrokePoint, response_lanes: [f32; 5], speed: f32, stroke_distance: f32, base_diameter: Option<f32>) -> DynamicPoint {
+fn dyn_pt(point: StrokePoint, response_lanes: [f32; 5], speed: f32, stroke_distance: f32, base_diameter: Option<f32>, base_flow: Option<f32>) -> DynamicPoint {
     DynamicPoint {
         point,
         response_lanes,
@@ -3529,6 +3660,7 @@ fn dyn_pt(point: StrokePoint, response_lanes: [f32; 5], speed: f32, stroke_dista
         direction_unwrapped: 0.0,
         stroke_distance,
         base_diameter,
+        base_flow,
     }
 }
 

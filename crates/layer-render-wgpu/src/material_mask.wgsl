@@ -8,16 +8,16 @@ fn laid_on_mask(dab: Dab, world: vec2<f32>, field: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(brush_alpha(dab, footprint.x), brush_alpha(dab, footprint.y)) * style.canvas_opacity.z;
 }
 
-fn mask_increment(laid: vec2<f32>) -> f32 {
-    if laid.x >= 1.0 { return 1.0; }
+fn mask_increment(dab: Dab, laid: vec2<f32>) -> f32 {
+    if dab.texture_sign.x != 3.0 && laid.x >= 1.0 { return 1.0; }
     return clamp((laid.x - laid.y) / max(1.0 - laid.y, 0.000001), 0.0, 1.0);
 }
 
 struct Claims { strongest: f32, sum: f32 }
 
-fn mask_strength(laid: vec2<f32>) -> f32 {
+fn mask_strength(dab: Dab, laid: vec2<f32>) -> f32 {
     if mask_relief() { return laid.x; }
-    return mask_increment(laid) / style.canvas_opacity.z;
+    return mask_increment(dab, laid) / style.canvas_opacity.z;
 }
 
 fn idle_claims() -> Claims {
@@ -34,8 +34,8 @@ fn mask_alpha(dab: Dab, laid: vec2<f32>, claims: f32, selected: f32) -> f32 {
     if mask_relief() {
         return (1.0 - exp(-6.0 * laid.x / claims * abs(dab.flow) * dab.color.a * style.canvas_opacity.z)) * selected;
     }
-    if !CONTACT_COPIES { return mask_increment(laid * selected); }
-    return mask_increment((1.0 - pow(1.0 - laid, vec2<f32>(1.0 / claims))) * selected);
+    if !CONTACT_COPIES { return mask_increment(dab, laid * selected); }
+    return mask_increment(dab, (1.0 - pow(1.0 - laid, vec2<f32>(1.0 / claims))) * selected);
 }
 
 @compute @workgroup_size(32, 2)
@@ -61,13 +61,13 @@ fn compute_mask(@builtin(global_invocation_id) invocation: vec3<u32>) {
         var laid = vec2<f32>(0.0);
         if !preview_skips(dab, world, skip_tag) { laid = laid_on_mask(dab, world, field); }
         if claiming {
-            claims = with_claim(claims, mask_strength(laid));
+            claims = with_claim(claims, mask_strength(dab, laid));
             claiming = !last;
             at = select(at + 1u, first, last);
             continue;
         }
         if laid.x > 0.0 {
-            let share = claims.sum * symmetry_claim(claims.strongest - mask_strength(laid));
+            let share = claims.sum * symmetry_claim(claims.strongest - mask_strength(dab, laid));
             let alpha = mask_alpha(dab, laid, max(share, 1.0), selected);
             value = value * (1.0 - alpha) + select(dab.color.r * alpha, 0.0, style.operation.w != 0u);
         }
