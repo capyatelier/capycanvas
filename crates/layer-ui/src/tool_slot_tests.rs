@@ -1268,7 +1268,7 @@ fn sketch_fill_header_remembers_its_tool_opens_tools_and_takes_a_bubble() {
         let bubble = s.bubbles()[0].clone();
         let position = bubble.rings[0].arc.point(0.75);
         for phase in [ContactPhase::Down, ContactPhase::Up] {
-            s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble.id, phase, position } }).unwrap();
+            s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble.id, phase, position, contact: None } }).unwrap();
         }
         assert!((s.region_tools.texture_strength - 1.5).abs() < 0.01);
     }

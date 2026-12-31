@@ -751,15 +751,15 @@ fn proof_dial_and_queued_numeric_edits_share_cancellation_and_one_step_history()
     let original=s.engine.document().output().sdr;
     let checkpoint=s.engine.checkpoint();
     // No full-recipe snapshots: queued fields resolve against the current recipe.
-    apply(&mut s,ProofAction::Number{key:"exposure".into(),value:-0.4,phase:None,document_epoch:None}).unwrap();
-    apply(&mut s,ProofAction::Number{key:"highlight_color".into(),value:0.73,phase:None,document_epoch:None}).unwrap();
+    apply(&mut s,ProofAction::Number{key:"exposure".into(),value:-0.4,phase:None,document_epoch:None,contact:None}).unwrap();
+    apply(&mut s,ProofAction::Number{key:"highlight_color".into(),value:0.73,phase:None,document_epoch:None,contact:None}).unwrap();
     let numbers=s.engine.document().output().sdr;
     assert!((numbers.exposure+0.4).abs()<1e-6 && (numbers.highlight_color-0.73).abs()<1e-6);
     s.dispatch(UiAction::Invoke{command:CommandId::Undo}).unwrap();
     assert!((s.engine.document().output().sdr.exposure+0.4).abs()<1e-6);
     s.dispatch(UiAction::Invoke{command:CommandId::Undo}).unwrap();assert_eq!(s.engine.checkpoint(),checkpoint);
     let g=crate::parameter_pad::ParameterDialGeometry::new(256.).unwrap();let origin=g.arcs[0].point(0.5);let point=g.arcs[0].point(0.25);
-    let action=|phase,point|ProofAction::Dial{phase,size:256.,origin,point,document_epoch:None};
+    let action=|phase,point|ProofAction::Dial{phase,size:256.,origin,point,document_epoch:None,contact:None};
     apply(&mut s,action(ContactPhase::Down,origin)).unwrap();apply(&mut s,action(ContactPhase::Move,point)).unwrap();
     assert!(s.capture_artwork().is_err());
     apply(&mut s,action(ContactPhase::Cancel,point)).unwrap();assert_eq!(s.engine.checkpoint(),checkpoint);assert_eq!(s.engine.document().output().sdr,original);
@@ -804,8 +804,8 @@ fn phased_proof_controls_commit_once() {
     assert!((s.engine.document().output().sdr.exposure-0.08).abs()<1e-6);
     s.dispatch(UiAction::Invoke{command:CommandId::Undo}).unwrap();
     assert_eq!(s.engine.checkpoint(),checkpoint);
-    apply(&mut s,ProofAction::Number{key:"exposure".into(),value:1.,phase:Some(ContactPhase::Down),document_epoch:None}).unwrap();
-    apply(&mut s,ProofAction::Number{key:"exposure".into(),value:1.,phase:Some(ContactPhase::Cancel),document_epoch:None}).unwrap();
+    apply(&mut s,ProofAction::Number{key:"exposure".into(),value:1.,phase:Some(ContactPhase::Down),document_epoch:None,contact:None}).unwrap();
+    apply(&mut s,ProofAction::Number{key:"exposure".into(),value:1.,phase:Some(ContactPhase::Cancel),document_epoch:None,contact:None}).unwrap();
     assert_eq!(s.engine.checkpoint(),checkpoint);
     assert_eq!(s.engine.document().output().sdr.exposure,0.);
 }
@@ -843,11 +843,11 @@ fn stale_document_epoch_proof_actions_drop_silently_while_current_epoch_applies(
     other.exposure = -1.2;
     for action in [
         ProofAction::Mode { mode: ProofMode::Print, document_epoch: Some(stale) },
-        ProofAction::Number { key: "exposure".into(), value: -0.9, phase: None, document_epoch: Some(stale) },
+        ProofAction::Number { key: "exposure".into(), value: -0.9, phase: None, document_epoch: Some(stale), contact: None },
         ProofAction::Control { part: 3, edit: SdrControlEdit::Reset, phase: None, document_epoch: Some(stale) },
-        ProofAction::Dial { phase: ContactPhase::Down, size: 256., origin, point, document_epoch: Some(stale) },
-        ProofAction::Dial { phase: ContactPhase::Move, size: 256., origin, point, document_epoch: Some(stale) },
-        ProofAction::Dial { phase: ContactPhase::Up, size: 256., origin, point, document_epoch: Some(stale) },
+        ProofAction::Dial { phase: ContactPhase::Down, size: 256., origin, point, document_epoch: Some(stale), contact: None },
+        ProofAction::Dial { phase: ContactPhase::Move, size: 256., origin, point, document_epoch: Some(stale), contact: None },
+        ProofAction::Dial { phase: ContactPhase::Up, size: 256., origin, point, document_epoch: Some(stale), contact: None },
         ProofAction::Rendition { phase: ContactPhase::Down, recipe: other, document_epoch: Some(stale) },
         ProofAction::Rendition { phase: ContactPhase::Up, recipe: other, document_epoch: Some(stale) },
     ] {
@@ -859,7 +859,7 @@ fn stale_document_epoch_proof_actions_drop_silently_while_current_epoch_applies(
     assert_eq!(s.engine.document().output().sdr, saved_sdr);
     assert_eq!(s.engine.checkpoint(), saved_checkpoint);
 
-    apply(&mut s, ProofAction::Number { key: "exposure".into(), value: -0.5, phase: None, document_epoch: Some(current) }).unwrap();
+    apply(&mut s, ProofAction::Number { key: "exposure".into(), value: -0.5, phase: None, document_epoch: Some(current), contact: None }).unwrap();
     assert!((s.engine.document().output().sdr.exposure + 0.5).abs() < 1e-6);
     assert_ne!(s.engine.checkpoint(), saved_checkpoint);
 }

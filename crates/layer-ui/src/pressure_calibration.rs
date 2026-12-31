@@ -69,6 +69,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.pressure_calibration = self.pressure_calibration.view(&self.state.localization, self.floating_panel_scale());
         if let Some(view) = &mut self.state.pressure_calibration { view.editor.marker = marker.map(|p| [p[0], self.pressure_calibration.compiled.map(p[0])]); }
     }
+    fn finish_pressure_curve_edit(&mut self, old: Option<&PressureResponse>) {
+        if self.pressure_calibration.source() != old {
+            self.pressure_calibration.compile();
+            self.engine.set_pressure_curve(self.pressure_calibration.curve());
+        }
+        self.refresh_pressure_calibration();
+    }
     pub(crate) fn pressure_curve_action(&mut self, action: CurveEditorAction) {
         if let Some(session) = self.brush_settings.as_mut() { session.focused = false; }
         if matches!(&action, CurveEditorAction::Key { epoch, key_event, pressed: true, .. } if key_event == "Escape" && *epoch==self.pressure_calibration.epoch)
@@ -77,10 +84,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let old = self.pressure_calibration.source().cloned();
         self.pressure_calibration.action(action);
-        if self.pressure_calibration.source() != old.as_ref() {
-            self.pressure_calibration.compile(); self.engine.set_pressure_curve(self.pressure_calibration.curve());
-        }
-        self.refresh_pressure_calibration();
+        self.finish_pressure_curve_edit(old.as_ref());
+    }
+    pub(crate) fn end_pressure_calibration_contact(&mut self, id: crate::ContactId, cancel: bool) -> Option<crate::UiChange> {
+        let old = self.pressure_calibration.source().cloned();
+        if !self.pressure_calibration.end_contact(id, cancel) { return None; }
+        self.finish_pressure_curve_edit(old.as_ref());
+        Some(self.changed(crate::regions::PRESSURE_CALIBRATION, false))
     }
     pub(crate) fn pressure_action(&mut self, action: PressureCalibrationAction) -> bool {
         if self.pressure_calibration.source().is_none() { return false; }

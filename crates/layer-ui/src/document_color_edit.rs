@@ -28,6 +28,12 @@ impl ProofMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SdrGesture {
+    pub(crate) original: layer_core::color::hdr::SdrRendition,
+    pub(crate) contact: Option<ContactId>,
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     fn sdr_rendition_edit(&self, recipe: layer_core::color::hdr::SdrRendition) -> Result<Edit, String> {
         let document = self.engine.document();
@@ -94,43 +100,56 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_commands();
         Ok(self.changed(regions::COMMANDS | regions::BRUSH, true))
     }
-    pub(super) fn cancel_sdr_gesture(&mut self) -> Result<bool, String> {
-        let Some(original) = self.sdr_gesture.take() else { return Ok(false) };
-        self.engine.preview_edit(self.sdr_rendition_edit(original)?).map_err(error)?;
+    fn finish_sdr_gesture(&mut self, cancel: bool, recipe: Option<layer_core::color::hdr::SdrRendition>) -> Result<bool, String> {
+        let Some(gesture) = self.sdr_gesture.take() else { return Ok(false) };
+        let target = recipe.unwrap_or_else(|| self.engine.document().output().sdr);
+        self.engine.preview_edit(self.sdr_rendition_edit(gesture.original)?).map_err(error)?;
+        if !cancel && !self.workspace_read_only() && !self.workspace_transition && !self.rendering_suspended && target != gesture.original {
+            self.engine.apply_edit(self.sdr_rendition_edit(target)?).map_err(error)?;
+        }
         self.refresh_document();
         self.refresh_commands();
         Ok(true)
     }
-    /// Live panel editing follows the same one-contact/one-undo contract as
-    /// effect controls. Autosave/export waits until the contact finishes.
+    pub(super) fn cancel_sdr_gesture(&mut self) -> Result<bool, String> {
+        self.finish_sdr_gesture(true, None)
+    }
     pub fn edit_sdr_rendition(&mut self, phase: ContactPhase, recipe: layer_core::color::hdr::SdrRendition) -> Result<UiChange, crate::ColorFeatureError> {
+        self.edit_sdr_rendition_contact(phase, recipe, None)
+    }
+    pub(crate) fn edit_sdr_rendition_contact(&mut self, phase: ContactPhase, recipe: layer_core::color::hdr::SdrRendition, contact: Option<ContactId>) -> Result<UiChange, crate::ColorFeatureError> {
         if phase == ContactPhase::Down {
             self.require_proof_idle()?;
             if !self.engine.document().composition().color.depth.is_float() {
                 return Err(crate::ColorFeatureError::ProofHdrArtwork);
             }
-            self.sdr_gesture = Some(self.engine.document().output().sdr);
-        } else if self.sdr_gesture.is_none() {
+            self.sdr_gesture = Some(SdrGesture { original: self.engine.document().output().sdr, contact });
+        } else if !self.sdr_gesture.as_ref().is_some_and(|g| g.contact == contact) {
             return Ok(self.changed(0, false));
         }
         if phase == ContactPhase::Cancel || self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
-            self.cancel_sdr_gesture()?;
+            self.finish_sdr_gesture(true, None)?;
         } else {
             if recipe.validate().is_err() {
-                self.cancel_sdr_gesture()?;
+                self.finish_sdr_gesture(true, None)?;
                 return Err(crate::ColorFeatureError::ProofInvalidRendition);
             }
             if phase == ContactPhase::Up {
-                let original = self.sdr_gesture.take().unwrap();
-                self.engine.preview_edit(self.sdr_rendition_edit(original)?).map_err(error)?;
-                if recipe != original { self.engine.apply_edit(self.sdr_rendition_edit(recipe)?).map_err(error)?; }
+                self.finish_sdr_gesture(false, Some(recipe))?;
             } else {
                 self.engine.preview_edit(self.sdr_rendition_edit(recipe)?).map_err(error)?;
+                self.refresh_document();
+                self.refresh_commands();
             }
         }
-        self.refresh_document();
-        self.refresh_commands();
         Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::BRUSH, true))
+    }
+    pub(crate) fn end_sdr_contact_by_id(&mut self, id: ContactId, cancel: bool) -> Result<Option<UiChange>, String> {
+        if !self.sdr_gesture.as_ref().is_some_and(|g| g.contact == Some(id)) {
+            return Ok(None);
+        }
+        self.finish_sdr_gesture(cancel, None)?;
+        Ok(Some(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::BRUSH, true)))
     }
     pub fn effective_sdr_rendition(&self) -> layer_core::color::hdr::SdrRendition {
         self.engine.document().output().sdr

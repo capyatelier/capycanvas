@@ -68,7 +68,7 @@ fn curve_drag_cancel_apply_reset_and_stale_events_are_transactional() {
     let epoch = s.state.pressure_calibration.as_ref().unwrap().editor.controls.epoch;
     for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Cancel] {
         let point = if phase == ContactPhase::Down { [25.,0.] } else { [35.,20.] };
-        edit(&mut s, CurveEditorAction::Contact {epoch,phase,point,extent:[100.,100.],pick_radius:None});
+        edit(&mut s, CurveEditorAction::Contact {epoch,phase,point,extent:[100.,100.],pick_radius:None,contact:None});
     }
     assert_eq!(source(&s), original);
     calibration(&mut s, PressureCalibrationAction::Sensitivity { lighter: false });
@@ -77,7 +77,7 @@ fn curve_drag_cancel_apply_reset_and_stale_events_are_transactional() {
     assert_eq!(s.state.settings.pressure_curve, chosen);
     assert!(s.state.requests.iter().any(|r|matches!(&r.kind,HostRequestKind::SaveSettings{settings} if settings.pressure_curve==chosen)));
     s.dispatch(UiAction::Invoke { command: CommandId::PenPressure }).unwrap();
-    edit(&mut s, CurveEditorAction::Contact {epoch,phase:ContactPhase::Down,point:[0.,80.],extent:[100.,100.],pick_radius:None});
+    edit(&mut s, CurveEditorAction::Contact {epoch,phase:ContactPhase::Down,point:[0.,80.],extent:[100.,100.],pick_radius:None,contact:None});
     assert_eq!(source(&s),chosen);
     edit(&mut s, CurveEditorAction::Reset);
     assert_eq!(source(&s),PressureResponse::default());
@@ -154,7 +154,7 @@ fn a_remeasure_that_moves_a_response_utility_cancels_its_curve_contact() {
         let contact=|s:&mut UiSession<Recorder>,phase,point| {
             let (id,epoch)=(panel(s).id,panel(s).editor.controls.epoch);
             let target=if command==CommandId::PenTilt {CurveEditorTarget::Tilt{id}} else {CurveEditorTarget::Pressure{id}};
-            s.dispatch(UiAction::CurveEditor{target,action:CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None}}).unwrap();
+            s.dispatch(UiAction::CurveEditor{target,action:CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None,contact:None}}).unwrap();
         };
         invoke(&mut s,command);
         measure(&mut s,[384.,622.]);
@@ -232,7 +232,7 @@ fn dragging_outside_removes_interior_points_before_release_and_cancel_restores()
     for platform in Platform::ALL {
         let mut s=session(platform);s.dispatch(UiAction::Invoke{command:CommandId::PenPressure}).unwrap();
         let original=source(&s);let epoch=s.state.pressure_calibration.as_ref().unwrap().editor.controls.epoch;
-        let contact=|phase,point|CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None};
+        let contact=|phase,point|CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None,contact:None};
         for outside in [[25.,-25.],[25.,125.],[-25.,0.],[125.,0.]] {
             edit(&mut s,contact(ContactPhase::Down,[25.,0.]));edit(&mut s,contact(ContactPhase::Move,[25.,-24.]));
             assert_eq!(source(&s).points().len(),3);

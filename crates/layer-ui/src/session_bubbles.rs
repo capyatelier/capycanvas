@@ -116,6 +116,7 @@ struct RingContact {
     before: f32,
     at: [f32; 2],
     gesture_id: u64,
+    contact: Option<ContactId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +126,7 @@ struct WheelContact {
     part: Option<ColorWheelPart>,
     intensity: Option<f32>,
     pointer: Option<crate::PointerKind>,
+    contact: Option<ContactId>,
 }
 
 fn control_face(state: &UiState, control: ToolbarControl) -> (String, &'static str, bool, bool) {
@@ -234,7 +236,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn reset_bubbles(&mut self) -> Result<UiChange, String> {
         let mut change = if let Some(ring) = self.bubble_state.ring {
-            self.bubble_ring(ring.id, ContactPhase::Cancel, [0.; 2])?
+            self.bubble_ring(ring.id, ContactPhase::Cancel, [0.; 2], ring.contact)?
         } else { UiChange::default() };
         if let Some(restored) = self.cancel_bubble_wheel()? {
             change.regions |= restored.regions;
@@ -254,7 +256,35 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn cancel_bubble_wheel(&mut self) -> Result<Option<UiChange>, String> {
-        self.bubble_state.wheel.map(|wheel| self.bubble_color(wheel.id, ContactPhase::Cancel, wheel.part, [0.; 2], None)).transpose()
+        self.bubble_state.wheel.map(|wheel| self.bubble_color(wheel.id, ContactPhase::Cancel, wheel.part, [0.; 2], None, wheel.contact)).transpose()
+    }
+
+    fn finish_bubble_ring(&mut self, ring: RingContact, cancel: bool, sample: Option<f32>) -> Result<UiChange, String> {
+        let binding = self.bubble(ring.id).ok().cloned().and_then(|b| self.ring_binding(&b, ring.setting));
+        let (phase, value) = if cancel { (ContactPhase::Cancel, Some(ring.before)) } else { (ContactPhase::Up, sample) };
+        let mut change = self.set_ring(binding, ring.setting, phase, value, ring.gesture_id)?;
+        change.regions |= regions::BUBBLES;
+        Ok(change)
+    }
+
+    fn finish_bubble_wheel(&mut self, phase: ContactPhase) -> Result<UiChange, String> {
+        self.bubble_state.wheel = None;
+        let mut change = self.dispatch(UiAction::ColorContact { phase })?;
+        change.regions |= regions::BUBBLES;
+        Ok(change)
+    }
+
+    pub(crate) fn end_bubble_contact_by_id(&mut self, id: ContactId, cancel: bool) -> Result<Option<UiChange>, String> {
+        if let Some(ring) = self.bubble_state.ring.take_if(|r| r.contact == Some(id)) {
+            return Ok(Some(self.finish_bubble_ring(ring, cancel, None)?));
+        }
+        if self.bubble_state.wheel.as_ref().is_some_and(|w| w.contact == Some(id)) {
+            let phase = if cancel { ContactPhase::Cancel } else { ContactPhase::Up };
+            let mut change = self.finish_bubble_wheel(phase)?;
+            change.regions |= regions::BRUSH;
+            return Ok(Some(change));
+        }
+        Ok(None)
     }
 
     pub fn bubble_grab(&self, grab: BubbleGrab, held: bool) -> Option<BubbleGrab> {
@@ -829,9 +859,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             BubbleAction::Drag { grab, phase, position, viewport, velocity, drop_under } => self.drag_bubble(grab, phase, position, viewport, velocity, drop_under),
             BubbleAction::Tap { id, position } => self.tap_bubble(id, position),
-            BubbleAction::Ring { id, phase, position } => Ok(self.bubble_ring(id, phase, position)?),
-            BubbleAction::Wheel { id, phase, part, position, pointer } => Ok(self.bubble_color(id, phase, Some(part), position, pointer)?),
-            BubbleAction::Intensity { id, phase, position } => Ok(self.bubble_color(id, phase, None, position, None)?),
+            BubbleAction::Ring { id, phase, position, contact } => Ok(self.bubble_ring(id, phase, position, contact)?),
+            BubbleAction::Wheel { id, phase, part, position, pointer, contact } => Ok(self.bubble_color(id, phase, Some(part), position, pointer, contact)?),
+            BubbleAction::Intensity { id, phase, position, contact } => Ok(self.bubble_color(id, phase, None, position, None, contact)?),
             BubbleAction::SetIntensity { id, stops } => {
                 if self.bubble(id)?.source.kind() != BubbleKind::Color || self.color_bubble(self.bubble(id)?).intensity.is_none() {
                     return Err("This bubble has no intensity control".into());
@@ -1115,7 +1145,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn bubble_color(&mut self, id: u32, phase: ContactPhase, part: Option<ColorWheelPart>, position: [f32; 2], pointer: Option<crate::PointerKind>) -> Result<UiChange, String> {
+    fn bubble_color(&mut self, id: u32, phase: ContactPhase, part: Option<ColorWheelPart>, position: [f32; 2], pointer: Option<crate::PointerKind>, contact: Option<ContactId>) -> Result<UiChange, String> {
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid wheel position".into());
         }
@@ -1125,18 +1155,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             let colors = if self.selection_masks.target().is_some() { &self.selection_masks.colors } else { &self.state.colors };
             if part.is_none() && (self.color_bubble(self.bubble(id)?).intensity.is_none() || colors.slot == ColorSlot::Transparent) { return Ok(UiChange::default()); }
             let wheel = WheelContact { id, context: self.color_wheel_context(),
-                intensity: colors.hdr_depth().is_float().then(|| colors.hdr_intensity()), part, pointer };
+                intensity: colors.hdr_depth().is_float().then(|| colors.hdr_intensity()), part, pointer, contact };
             let pressed = self.dispatch(UiAction::ColorContact { phase })?;
             self.defer_publication(pressed);
             self.bubble_state.wheel = Some(wheel);
         }
-        let Some(wheel) = self.bubble_state.wheel.filter(|wheel| wheel.id == id) else { return Ok(UiChange::default()); };
+        let Some(wheel) = self.bubble_state.wheel.filter(|wheel| wheel.id == id && wheel.contact == contact) else { return Ok(UiChange::default()); };
         let phase = if wheel.context == self.color_wheel_context() { phase } else { ContactPhase::Up };
         if matches!(phase, ContactPhase::Cancel | ContactPhase::Up) {
-            self.bubble_state.wheel = None;
-            let mut change = self.dispatch(UiAction::ColorContact { phase })?;
-            change.regions |= regions::BUBBLES;
-            return Ok(change);
+            return self.finish_bubble_wheel(phase);
         }
         let action = if let Some(part) = wheel.part {
             let layout = self.color_bubble(self.bubble(id)?);
@@ -1151,18 +1178,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    fn bubble_ring(&mut self, id: u32, phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
+    fn bubble_ring(&mut self, id: u32, phase: ContactPhase, position: [f32; 2], contact: Option<ContactId>) -> Result<UiChange, String> {
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid ring position".into());
         }
         if phase == ContactPhase::Cancel {
-            let Some(ring) = self.bubble_state.ring.take() else {
-                return Ok(self.changed(regions::BUBBLES, false));
+            let Some(ring) = self.bubble_state.ring.take_if(|ring| ring.id == id && ring.contact == contact) else {
+                return Ok(if self.bubble_state.ring.is_none() { self.changed(regions::BUBBLES, false) } else { UiChange::default() });
             };
-            let binding = self.ring_binding(&self.bubble(ring.id)?.clone(), ring.setting);
-            let mut change = self.set_ring(binding, ring.setting, ContactPhase::Cancel, ring.before, ring.gesture_id)?;
-            change.regions |= regions::BUBBLES;
-            return Ok(change);
+            return self.finish_bubble_ring(ring, true, None);
         }
         let bubble = self.bubble(id)?.clone();
         let view = self.bubble_view(&bubble);
@@ -1173,7 +1197,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 rings[ring_at(&arcs, position).ok_or("No setting under the contact")?].setting
             }
             _ => match self.bubble_state.ring {
-                Some(ring) if ring.id == id => ring.setting,
+                Some(ring) if ring.id == id && ring.contact == contact => ring.setting,
                 _ => return Ok(UiChange::default()),
             },
         };
@@ -1188,13 +1212,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(ring) if phase != ContactPhase::Down => (ring.before, ring.gesture_id),
             _ => (field.value, self.edit_last_stroke.alloc_gesture_id()),
         };
-        self.bubble_state.ring = (phase != ContactPhase::Up).then_some(RingContact { id, setting, before, at: position, gesture_id });
         let value = field
             .numeric
             .resolve(field.value as f64, NumericOperation::Position { position: fraction })
             .map_err(|reason| reason.message(&self.state.localization))?
             .value as f32;
-        let mut change = self.set_ring(binding, setting, phase, value, gesture_id)?;
+        let next = RingContact { id, setting, before, at: position, gesture_id, contact };
+        if phase == ContactPhase::Up {
+            self.bubble_state.ring = None;
+            return self.finish_bubble_ring(next, false, Some(value));
+        }
+        self.bubble_state.ring = Some(next);
+        let mut change = self.set_ring(binding, setting, phase, Some(value), gesture_id)?;
         change.regions |= regions::BUBBLES;
         Ok(change)
     }
@@ -1210,7 +1239,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         binding: Option<ToolbarNumericBinding>,
         setting: &'static str,
         phase: ContactPhase,
-        value: f32,
+        value: Option<f32>,
         gesture_id: u64,
     ) -> Result<UiChange, String> {
         if self.edit_last_stroke.enabled {
@@ -1220,10 +1249,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             return self.dispatch(UiAction::ToolSettingContact {
                 id: resolved_id.into(),
                 phase,
-                value: (phase != ContactPhase::Cancel).then_some(value),
+                value: (phase != ContactPhase::Cancel).then_some(value).flatten(),
                 gesture_id,
             });
         }
+        let Some(value) = value else { return Ok(UiChange::default()); };
         self.dispatch(match binding {
             Some(ToolbarNumericBinding::BrushStrength) => UiAction::SetBrushStrength { value },
             _ => UiAction::SetToolSetting { id: setting.into(), value },
@@ -1408,10 +1438,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map(QuickMenuDropSource::ExternalControl);
         let had_overlay = self.state.customization.quick_menu_drag.is_some();
         if phase == ContactPhase::Down {
-            if let BubbleGrab::Rim { id } = grab && self.bubble_state.wheel.is_some_and(|wheel| wheel.id == id) {
-                let restored = self.cancel_bubble_wheel()?.unwrap_or_default();
-                return Ok(restored.merged(self.drag_bubble(grab, phase, position, viewport, None, drop_under)?));
-            }
             if self.bubble_state.moving() || self.workspace_drag.is_some() {
                 return Err("Another item is already moving".into());
             }

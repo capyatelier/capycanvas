@@ -142,7 +142,7 @@ pub enum ContinuousKey {
     ToolSetting(String),
     ToolSettingMove(String, u64),
     ControlMove(layer_ui::ContactId),
-    BubbleRing(u32),
+    BubbleRing(u32, Option<layer_ui::ContactId>),
     Zoom,
     Rotation,
     ColorWheel(std::mem::Discriminant<ColorWheelPart>),
@@ -157,7 +157,7 @@ pub enum ContinuousKey {
     EffectLayerOpacity(u64),
     EffectNumber(u64, String),
     GradientStopMove(layer_ui::GradientDestination, usize),
-    ProofDial(Option<u64>),
+    ProofDial(Option<u64>, Option<layer_ui::ContactId>),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -253,9 +253,10 @@ fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
                 BubbleAction::Ring {
                     id,
                     phase: ContactPhase::Move,
+                    contact,
                     ..
                 },
-        } => Some(ContinuousKey::BubbleRing(*id)),
+        } => Some(ContinuousKey::BubbleRing(*id, *contact)),
         UiAction::Navigator {
             phase: ContactPhase::Move,
             ..
@@ -330,9 +331,9 @@ impl ModelMsg for OwnerMsg {
                     Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(key))
                 }),
             OwnerMsg::DispatchProofAsync {
-                action: ProofAction::Dial { phase: ContactPhase::Move, document_epoch, .. },
+                action: ProofAction::Dial { phase: ContactPhase::Move, document_epoch, contact, .. },
                 ..
-            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial(*document_epoch))),
+            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial(*document_epoch, *contact))),
             OwnerMsg::DispatchProofAsync { .. } => Coalesce::Ordered,
             OwnerMsg::RequestThumbnails { .. } => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
             OwnerMsg::RequestGalleryThumbs(_) => Coalesce::MergeUntilBarrier(CoalesceKey::GalleryThumbs),
@@ -1749,7 +1750,7 @@ impl OwnerRuntime {
                     self.active_effect_gesture = true;
                     self.last_continuous_edit_ns = now_ns;
                 }
-                layer_ui::ControlInput::Up { .. } | layer_ui::ControlInput::Cancel { .. } => {
+                layer_ui::ControlInput::Up { .. } | layer_ui::ControlInput::Cancel { .. } | layer_ui::ControlInput::Lost { .. } => {
                     self.active_effect_gesture = false;
                 }
                 _ => {}
@@ -14884,6 +14885,7 @@ mod tests {
                         point: [10.0, 10.0],
                         extent: [100.0, 100.0],
                         pick_radius: None,
+                        contact: None,
                     },
                 },
             ),
@@ -14902,6 +14904,7 @@ mod tests {
                         point: [20.0, 20.0],
                         extent: [100.0, 100.0],
                         pick_radius: None,
+                        contact: None,
                     },
                 },
             ),
@@ -17439,12 +17442,12 @@ mod tests {
 
         let coalesced = coalesce(vec![
             OwnerMsg::DispatchProofAsync {
-                action: ProofAction::Dial { phase: ContactPhase::Move, size: 200.0, origin: [10.0, 10.0], point: [20.0, 10.0], document_epoch: Some(1) },
+                action: ProofAction::Dial { phase: ContactPhase::Move, size: 200.0, origin: [10.0, 10.0], point: [20.0, 10.0], document_epoch: Some(1), contact: None },
                 seq: 1,
                 accepted_ns: 1,
             },
             OwnerMsg::DispatchProofAsync {
-                action: ProofAction::Dial { phase: ContactPhase::Move, size: 200.0, origin: [10.0, 10.0], point: [30.0, 10.0], document_epoch: Some(2) },
+                action: ProofAction::Dial { phase: ContactPhase::Move, size: 200.0, origin: [10.0, 10.0], point: [30.0, 10.0], document_epoch: Some(2), contact: None },
                 seq: 2,
                 accepted_ns: 2,
             },

@@ -56,6 +56,7 @@ pub enum ControlInput {
     Move { id: ContactId, action: Box<UiAction> },
     Up { id: ContactId, action: Box<UiAction> },
     Cancel { id: ContactId },
+    Lost { id: ContactId },
 }
 
 impl ControlInput {
@@ -72,20 +73,21 @@ impl ControlInput {
     pub fn moved(id: ContactId, action: UiAction) -> UiAction { UiAction::Control { input: Self::Move { id, action: Box::new(action) } } }
     pub fn up(id: ContactId, action: UiAction) -> UiAction { UiAction::Control { input: Self::Up { id, action: Box::new(action) } } }
     pub fn cancel(id: ContactId) -> UiAction { UiAction::Control { input: Self::Cancel { id } } }
+    pub fn lost(id: ContactId) -> UiAction { UiAction::Control { input: Self::Lost { id } } }
     pub fn contact_id(&self) -> Option<ContactId> {
-        match self { Self::Down { id, .. } | Self::Move { id, .. } | Self::Up { id, .. } | Self::Cancel { id } => Some(*id), _ => None }
+        match self { Self::Down { id, .. } | Self::Move { id, .. } | Self::Up { id, .. } | Self::Cancel { id } | Self::Lost { id } => Some(*id), _ => None }
     }
     fn source(&self) -> Option<ControlRef> {
         match self {
             Self::Activate { source, .. } | Self::Tap { source } | Self::DoubleTap { source, .. } | Self::DoubleTapReset { source, .. }
                 | Self::OpenEditor { source } | Self::Down { source, .. } => Some(*source),
-            Self::Move { .. } | Self::Up { .. } | Self::Cancel { .. } => None,
+            Self::Move { .. } | Self::Up { .. } | Self::Cancel { .. } | Self::Lost { .. } => None,
         }
     }
     pub fn inner_action(&self) -> Option<&UiAction> {
         match self {
             Self::Activate { action, .. } | Self::DoubleTap { action, .. } | Self::Down { action, .. } | Self::Move { action, .. } | Self::Up { action, .. } => Some(action),
-            Self::Tap { .. } | Self::DoubleTapReset { .. } | Self::OpenEditor { .. } | Self::Cancel { .. } => None,
+            Self::Tap { .. } | Self::DoubleTapReset { .. } | Self::OpenEditor { .. } | Self::Cancel { .. } | Self::Lost { .. } => None,
         }
     }
 }
@@ -1267,7 +1269,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             }
             ControlInput::Down { source, id, turn, action } => self.resolve_down(*source, *id, *turn, action).map(|_| action.as_ref()),
             ControlInput::Move { id, action } | ControlInput::Up { id, action } => (self.controls.has_active_contact(*id) && is_valid_contact_payload(action)).then_some(action.as_ref()),
-            ControlInput::Tap { .. } | ControlInput::OpenEditor { .. } | ControlInput::Cancel { .. } => None,
+            ControlInput::Tap { .. } | ControlInput::OpenEditor { .. } | ControlInput::Cancel { .. } | ControlInput::Lost { .. } => None,
         }
     }
 
@@ -1299,7 +1301,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 _ => { self.controls.active_effect = None; }
             }
         } else if let Some(id) = cancel_contact {
-            extra_regions |= self.cancel_control_edit(id)?.regions;
+            extra_regions |= self.end_contact_by_id(id, true)?.regions;
         }
         let mut change = self.dispatch(action)?;
         change.regions |= extra_regions;
@@ -1307,7 +1309,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
 
     fn execute_reset_plan(&mut self, plan: ResetPlan, cancel_contact: Option<ContactId>) -> GateResult<UiChange> {
-        let extra = match cancel_contact { Some(id) => self.cancel_control_edit(id)?.regions, None => 0 };
+        let extra = match cancel_contact { Some(id) => self.end_contact_by_id(id, true)?.regions, None => 0 };
         let mut change = match plan {
             ResetPlan::Action(action) => self.dispatch(action)?,
             ResetPlan::ToggleTo { command, target, invoke } => match self.command_flags(command) {
@@ -1419,6 +1421,14 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 self.controls.record_contact(id);
                 Self::mark_admitted(self.begin_control_edit(down, id, *action))
             }
+            ControlInput::Lost { id } | ControlInput::Cancel { id } => {
+                if self.has_deferred_contact(id) {
+                    self.note_admitted_control();
+                    self.defer_control_tail(original);
+                    return Self::mark_admitted(Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)));
+                }
+                self.end_contact_by_id(id, matches!(input, ControlInput::Cancel { .. }))
+            }
             tail => {
                 let id = tail.contact_id().unwrap();
                 if tail.inner_action().is_some_and(|a| !is_valid_contact_payload(a)) { self.controls.last_tap = None; return Ok(UiChange::default()); }
@@ -1435,10 +1445,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 Self::mark_admitted(match tail {
                     ControlInput::Move { id, action } => self.step_control_edit(id, false, *action),
                     ControlInput::Up { id, action } => self.step_control_edit(id, true, *action),
-                    ControlInput::Cancel { id } => {
-                        self.controls.last_tap = None;
-                        self.cancel_control_edit(id)
-                    }
                     _ => unreachable!(),
                 })
             }
@@ -1501,21 +1507,89 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         Ok(UiChange::default())
     }
 
-    fn cancel_control_edit(&mut self, id: ContactId) -> GateResult<UiChange> {
-        let regions = if self.controls.has_active_setting(id) { self.cancel_active_setting_edit() }
-            else if self.controls.active_effect.as_ref().is_some_and(|e| e.id == id) { self.cancel_active_effect_edit() }
-            else if self.controls.active_brush_curve.take_if(|e| e.id == id).is_some() && self.cancel_active_live_curve() { regions::BRUSH }
-            else { 0 };
-        Ok(if regions != 0 { self.changed(regions, true) } else { UiChange::default() })
+    fn end_contact_by_id(&mut self, id: ContactId, cancel: bool) -> GateResult<UiChange> {
+        let result = if self.controls.has_active_setting(id) {
+            Some(if cancel {
+                let r = self.cancel_active_setting_edit();
+                Ok(if r != 0 { self.changed(r, true) } else { UiChange::default() })
+            } else {
+                self.step_setting_edit(true, None)
+            })
+        } else if self.controls.active_effect.as_ref().is_some_and(|e| e.id == id) {
+            Some(if cancel {
+                let r = self.cancel_active_effect_edit();
+                Ok(if r != 0 { self.changed(r, true) } else { UiChange::default() })
+            } else {
+                self.lose_active_effect_edit()
+            })
+        } else if let Some(edit) = self.controls.active_brush_curve.take_if(|e| e.id == id) {
+            Some(if cancel {
+                Ok(if self.cancel_active_live_curve() { self.changed(regions::BRUSH, true) } else { UiChange::default() })
+            } else {
+                match edit.target {
+                    CurveEditorTarget::BrushInput { key } => {
+                        let changed = self.finish_brush_curve_drag(key)?;
+                        Ok(if changed { self.changed(regions::BRUSH | regions::COMMANDS, true) } else { UiChange::default() })
+                    }
+                    _ => Ok(UiChange::default()),
+                }
+            })
+        } else if let Some(change) = self.end_color_contact_by_id(id, cancel)? {
+            Some(Ok(change))
+        } else if let Some(change) = self.end_bubble_contact_by_id(id, cancel)? {
+            Some(Ok(change))
+        } else if let Some(change) = self.end_sdr_contact_by_id(id, cancel)? {
+            Some(Ok(change))
+        } else if let Some(change) = self.end_pressure_calibration_contact(id, cancel) {
+            Some(Ok(change))
+        } else {
+            self.end_tilt_calibration_contact(id, cancel).map(Ok)
+        };
+        let Some(result) = result else { return Ok(UiChange::default()); };
+        if cancel { self.controls.last_tap = None; }
+        self.note_admitted_control();
+        Self::mark_admitted(result)
+    }
+
+    fn lose_active_effect_edit(&mut self) -> GateResult<UiChange> {
+        let Some(edit) = self.controls.active_effect.take() else { return Ok(UiChange::default()); };
+        let (layer, key, layer_opacity, trial_serial, is_curve) = match edit.kind {
+            EffectEditKind::ToolGradient => {
+                if self.layer_interaction.gradient_before.is_none() { return Ok(UiChange::default()); }
+                self.finish_tool_gradient_contact(None)?;
+                self.refresh_document();
+                self.refresh_commands();
+                return Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR, true));
+            }
+            EffectEditKind::EffectProperty { layer, key, layer_opacity, trial_serial } => (layer, key, layer_opacity, trial_serial, false),
+            EffectEditKind::EffectCurve { layer, key, trial_serial } => (layer, key, false, trial_serial, true),
+        };
+        if is_curve {
+            self.property_editor_mut_for(layer).end_contact();
+        }
+        if self.selection_masks.quick_property_gesture.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.finish_quick_property_gesture(None)?;
+        } else if self.effect_gesture.as_ref().is_some_and(|g| g.matches_target(layer, &key, layer_opacity, trial_serial)) {
+            self.finish_effect_gesture(None)?;
+        } else {
+            return Ok(UiChange::default());
+        }
+        self.refresh_document();
+        self.refresh_commands();
+        let r = if layer_opacity { regions::DOCUMENT | regions::COMMANDS } else { regions::SETTINGS_BAR | regions::DOCUMENT | regions::COMMANDS };
+        Ok(self.changed(r, true))
     }
 
     pub(crate) fn cancel_active_effect_edit(&mut self) -> u32 {
         let Some(edit) = self.controls.active_effect.take() else { return 0; };
-        let (layer, key, layer_opacity, trial_serial) = match edit.kind {
+        let (layer, key, layer_opacity, trial_serial, is_curve) = match edit.kind {
             EffectEditKind::ToolGradient => return if self.cancel_tool_gradient_contact() { regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR } else { 0 },
-            EffectEditKind::EffectProperty { layer, key, layer_opacity, trial_serial } => (layer, key, layer_opacity, trial_serial),
-            EffectEditKind::EffectCurve { layer, key, trial_serial } => (layer, key, false, trial_serial),
+            EffectEditKind::EffectProperty { layer, key, layer_opacity, trial_serial } => (layer, key, layer_opacity, trial_serial, false),
+            EffectEditKind::EffectCurve { layer, key, trial_serial } => (layer, key, false, trial_serial, true),
         };
+        if is_curve {
+            self.property_editor_mut_for(layer).end_contact();
+        }
         if self.effect_gesture.as_ref().is_some_and(|g| g.matches_target(layer, &key, layer_opacity, trial_serial)) && self.cancel_effect_gesture().unwrap_or(false) {
             if layer_opacity { regions::DOCUMENT } else { regions::SETTINGS_BAR | regions::DOCUMENT }
         } else { 0 }

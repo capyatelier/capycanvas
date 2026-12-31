@@ -904,10 +904,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.adjust_liquify(v)?;
                     Ok(self.changed(regions::BRUSH, true))
                 }
-                SettingEditKind::LiveBrush { preset, latest_value, engine_gesture_id, .. } => {
-                    *latest_value = v;
+                SettingEditKind::LiveBrush { preset, engine_gesture_id, .. } => {
                     let (preset, gid) = (*preset, *engine_gesture_id);
                     self.acting_on(surface, |s| s.move_live_brush_edit(true, preset, &setting_id, v, gid))?;
+                    if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { latest_value, .. }, .. }) = self.controls.active_setting.as_mut() {
+                        *latest_value = v;
+                    }
                     Ok(self.changed(regions::BRUSH, true))
                 }
                 SettingEditKind::Setting { brush_preset, .. } => {

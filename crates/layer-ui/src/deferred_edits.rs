@@ -1077,10 +1077,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.deferrable(action) && self.edits_pending(action)
     }
+    fn deferred_contact_id(action: &UiAction) -> Option<ContactId> {
+        match action {
+            UiAction::Control { input } => input.contact_id(),
+            UiAction::ScopedColorContact { scope, .. } => scope.contact(),
+            UiAction::Bubble { action: BubbleAction::Ring { contact, .. } | BubbleAction::Wheel { contact, .. } | BubbleAction::Intensity { contact, .. } } => *contact,
+            UiAction::CurveEditor { action: CurveEditorAction::Contact { contact, .. }, .. } => *contact,
+            _ => None,
+        }
+    }
     pub(crate) fn has_deferred_contact(&self, id: ContactId) -> bool {
         self.deferred_edits.iter().any(|edit| {
             !self.deferred_edit_retired(edit)
-                && matches!(&edit.input, EditInput::Action(UiAction::Control { input }) if input.contact_id() == Some(id))
+                && matches!(&edit.input, EditInput::Action(action) if Self::deferred_contact_id(action) == Some(id))
         })
     }
     pub(crate) fn defer_control_tail(&mut self, original: UiAction) {

@@ -91,9 +91,9 @@ fn chrome_motion_tracks_settled_ring_wheel_and_intensity_contacts() {
                     else if let Some(arc) = intensity { arc.point(fraction) }
                     else { [fraction * 30., -10.] };
                 let action = match kind {
-                    "ring" => BubbleAction::Ring { id, phase, position },
-                    "wheel" => BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None },
-                    _ => BubbleAction::Intensity { id, phase, position },
+                    "ring" => BubbleAction::Ring { id, phase, position, contact: None },
+                    "wheel" => BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None, contact: None },
+                    _ => BubbleAction::Intensity { id, phase, position, contact: None },
                 };
                 act(&mut s, action).unwrap();
                 if phase == ContactPhase::Down || phase == ContactPhase::Move {
@@ -343,7 +343,7 @@ fn take_ring(s: &mut UiSession<Recorder>, at: [f32; 2]) -> u32 {
 }
 
 fn wheel_contact(s: &mut UiSession<Recorder>, id: u32, phase: ContactPhase, part: ColorWheelPart, position: [f32; 2]) -> Result<UiChange, String> {
-    act(s, BubbleAction::Wheel { id, phase, part, position, pointer: None })
+    act(s, BubbleAction::Wheel { id, phase, part, position, pointer: None, contact: None })
 }
 
 fn hdr_desk(depth: layer_core::color::SampleDepth, platform: Platform) -> UiSession<Recorder> {
@@ -440,14 +440,14 @@ fn hdr_bubble_intensity_keeps_its_range_until_release() {
                     let position = arc.point(0.625);
                     let expected = arc.value(position, range);
                     for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Move, ContactPhase::Move] {
-                        act(&mut s, BubbleAction::Intensity { id, phase, position }).unwrap();
+                        act(&mut s, BubbleAction::Intensity { id, phase, position, contact: None }).unwrap();
                         assert!((s.state.colors.hdr_intensity() - expected).abs() < 0.01, "{depth:?} {platform:?} {initial} {phase:?}");
                         let packet = s.bubble_presentations().into_iter().find(|packet| packet.view.id == id).unwrap().color.unwrap();
                         assert_eq!(packet.intensity.range, range);
                         assert_eq!(packet.intensity.zero, arc.zero_tick(range));
                         assert!((packet.intensity.point[0] - position[0]).hypot(packet.intensity.point[1] - position[1]) < 0.01);
                     }
-                    act(&mut s, BubbleAction::Intensity { id, phase: ending, position }).unwrap();
+                    act(&mut s, BubbleAction::Intensity { id, phase: ending, position, contact: None }).unwrap();
                     let stops = if ending == ContactPhase::Cancel { initial } else { expected };
                     assert!((s.state.colors.hdr_intensity() - stops).abs() < 0.01);
                     let packet = s.bubble_presentations().into_iter().find(|packet| packet.view.id == id).unwrap().color.unwrap();
@@ -482,7 +482,7 @@ fn hdr_bubble_intensity_commits_cancels_and_retires_with_its_color_context() {
             assert_eq!(bubble.hit(arc.point(fraction)), Some(BubbleHit::Intensity));
             assert_eq!(transported.hit(arc.point(fraction)), bubble.hit(arc.point(fraction)));
         }
-        let change = |s: &mut UiSession<Recorder>, phase, stops: f32| act(s, BubbleAction::Intensity { id, phase, position: arc.point((stops + 2.) / 8.) }).unwrap();
+        let change = |s: &mut UiSession<Recorder>, phase, stops: f32| act(s, BubbleAction::Intensity { id, phase, position: arc.point((stops + 2.) / 8.), contact: None }).unwrap();
         change(&mut s, ContactPhase::Down, 2.);
         change(&mut s, ContactPhase::Move, 4.);
         assert_eq!(s.state.colors.hdr_intensity(), 4.);
@@ -514,14 +514,14 @@ fn hdr_bubble_intensity_commits_cancels_and_retires_with_its_color_context() {
         for (actual, expected) in presentation.intensity.ramp.last().unwrap()[..3].iter().zip(presentation.intensity.marker) {
             assert!((actual - expected).abs() < 0.001, "expanded ramp endpoint matches the selected highlight");
         }
-        act(&mut s, BubbleAction::Intensity { id, phase: ContactPhase::Down, position: arc.point((10. - low) / (high - low)) }).unwrap();
+        act(&mut s, BubbleAction::Intensity { id, phase: ContactPhase::Down, position: arc.point((10. - low) / (high - low)), contact: None }).unwrap();
         assert!((s.state.colors.hdr_intensity() - 10.).abs() < 0.01, "sampled highlights retain their expanded intensity range");
-        act(&mut s, BubbleAction::Intensity { id, phase: ContactPhase::Cancel, position: [0.; 2] }).unwrap();
+        act(&mut s, BubbleAction::Intensity { id, phase: ContactPhase::Cancel, position: [0.; 2], contact: None }).unwrap();
         assert_eq!(s.state.colors.hdr_intensity(), 12.);
         s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
         let transparent = s.state.colors.clone();
         for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up, ContactPhase::Cancel] {
-            act(&mut s, BubbleAction::Intensity { id, phase, position: arc.point(0.5) }).unwrap();
+            act(&mut s, BubbleAction::Intensity { id, phase, position: arc.point(0.5), contact: None }).unwrap();
             assert_eq!(s.state.colors, transparent, "{depth:?} {platform:?} {phase:?}");
             assert_eq!(s.engine.checkpoint(), checkpoint);
         }
@@ -620,8 +620,8 @@ fn bubble_color_continuations_retire_while_drawings_activate() {
         source.frame(0, 0).unwrap();
         let position = if intensity { view(&source, id).color.unwrap().intensity.unwrap().point(0.75) } else { [20., -10.] };
         let send = |s: &mut UiSession<Recorder>, id, phase| act(s, if intensity {
-            BubbleAction::Intensity { id, phase, position }
-        } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None } });
+            BubbleAction::Intensity { id, phase, position, contact: None }
+        } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None, contact: None } });
         send(&mut source, id, ContactPhase::Down).unwrap();
         let source_color = source.state.colors.clone();
         let source_checkpoint = source.engine.checkpoint();
@@ -672,8 +672,8 @@ fn bubble_color_continuations_cannot_edit_an_unavailable_owner() {
             let id = take_ring(&mut s, FAR);
             s.frame(0, 0).unwrap();
             let send = |s: &mut UiSession<Recorder>, phase| act(s, if intensity {
-                BubbleAction::Intensity { id, phase, position: [40., 100.] }
-            } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position: [20., -10.], pointer: None } });
+                BubbleAction::Intensity { id, phase, position: [40., 100.], contact: None }
+            } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position: [20., -10.], pointer: None, contact: None } });
             send(&mut s, ContactPhase::Down).unwrap();
             match unavailable {
                 "renderer" => { s.park_document().unwrap(); }
@@ -1272,7 +1272,7 @@ fn chooser_picks_open_the_selected_tool_halo_on_every_platform() {
                 s.bubble_stroke(PenPhase::Up, [FAR[0], FAR[1] + 80.]);
                 let ring = selected.rings[0].clone();
                 for phase in [ContactPhase::Down, ContactPhase::Up] {
-                    act(&mut s, BubbleAction::Ring { id, phase, position: ring.arc.point(0.7) }).unwrap();
+                    act(&mut s, BubbleAction::Ring { id, phase, position: ring.arc.point(0.7), contact: None }).unwrap();
                 }
                 assert!(!view(&s, id).rings.is_empty());
                 s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
@@ -1412,7 +1412,7 @@ fn the_color_picker_show_sliders_option_updates_its_geometry_and_survives_put_ba
     let id = take_control(&mut s, ToolbarControl::ColorPicker, FAR);
     assert_eq!(show_sliders(&s, id).selected, Some(true));
     let point = view(&s, id).rings[0].arc.point(0.4);
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: point }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: point, contact: None }).unwrap();
     assert!(view(&s, id).stamp.is_some());
     s.dispatch(show_sliders(&s, id).action.unwrap()).unwrap();
     assert_eq!(view(&s, id).diameter, TOOL_BUBBLE);
@@ -1436,19 +1436,19 @@ fn halo_contacts_set_values_along_their_arc() {
     let value = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|c| c.id == ring.setting).unwrap().value;
     let numeric = s.state.tool_settings.iter().find(|c| c.id == ring.setting).unwrap().numeric.clone();
     let at = |f: f64| numeric.resolve(0., NumericOperation::Position { position: f }).unwrap().value as f32;
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.2) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.2), contact: None }).unwrap();
     let dragging = view(&s, id);
     assert!(dragging.rings[0].active);
     assert!(dragging.readout.as_ref().is_some_and(|r| r.contains(ring.label.as_ref())), "the name and value show while dragging");
     assert!((value(&s) - at(0.2)).abs() < 1e-3);
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: [ring.arc.point(0.9)[0] * 3., ring.arc.point(0.9)[1] * 3.] }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: [ring.arc.point(0.9)[0] * 3., ring.arc.point(0.9)[1] * 3.], contact: None }).unwrap();
     assert!((value(&s) - at(0.9)).abs() < 1e-3, "the contact stays with its arc");
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.9) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.9), contact: None }).unwrap();
     assert!(!view(&s, id).rings[0].active && view(&s, id).readout.is_none());
-    assert!(act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: [0., 0.] }).is_err());
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.3) }).unwrap();
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: ring.arc.point(0.5) }).unwrap();
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: [0., 0.] }).unwrap();
+    assert!(act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: [0., 0.], contact: None }).is_err());
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.3), contact: None }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: ring.arc.point(0.5), contact: None }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: [0., 0.], contact: None }).unwrap();
     assert!((value(&s) - at(0.9)).abs() < 1e-3, "a cancelled contact, such as a second finger or a hold, puts the value back");
     assert!(!view(&s, id).rings[0].active);
     act(&mut s, BubbleAction::ResetRing { id, position: ring.arc.point(0.5) }).unwrap();
@@ -1471,8 +1471,8 @@ fn the_color_pickers_size_ring_sets_the_selection_tool_in_hand() {
         let (before, paint) = (field(&s).value, s.state.brush.diameter);
         let wanted = field(&s).numeric.resolve(0., NumericOperation::Position { position: 0.8 }).unwrap().value as f32;
         for (end, value) in [(ContactPhase::Cancel, before), (ContactPhase::Up, wanted)] {
-            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.8) }).unwrap();
-            act(&mut s, BubbleAction::Ring { id, phase: end, position: ring.arc.point(0.8) }).unwrap();
+            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.8), contact: None }).unwrap();
+            act(&mut s, BubbleAction::Ring { id, phase: end, position: ring.arc.point(0.8), contact: None }).unwrap();
             assert_eq!((field(&s).value, s.state.brush.diameter), (value, paint), "{setting}");
         }
     }
@@ -1493,7 +1493,7 @@ fn the_color_picker_comes_out_with_size_and_strength_always_open() {
     let pencil = take(&mut s, brush(DefaultBrushPreset::PointyPencil), [300., 300.]);
     act(&mut s, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::PointyPencil as u32, setting: "size".into() }).unwrap();
     assert!(view(&s, pencil).rings.iter().any(|r| r.setting == "size"), "a brush halo shows Size too");
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.8) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.8), contact: None }).unwrap();
     assert_ne!(size(&s), before);
     let halo = view(&s, pencil);
     assert!(halo.readout.is_none() && halo.rings.iter().all(|r| !r.active), "only the bubble being dragged shows its value");
@@ -1501,14 +1501,14 @@ fn the_color_picker_comes_out_with_size_and_strength_always_open() {
     assert_eq!(stamp.center, ring.arc.point(0.8));
     assert_eq!(stamp.color, s.state.colors.definition());
     assert!((stamp.size[0] - size(&s) * s.state.camera.zoom).abs() < 1e-3 && stamp.size[0] == stamp.size[1], "{stamp:?}");
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: ring.arc.point(0.6) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: ring.arc.point(0.6), contact: None }).unwrap();
     assert_eq!(view(&s, id).stamp.unwrap().center, ring.arc.point(0.6));
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.6) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.6), contact: None }).unwrap();
     assert!(view(&s, id).stamp.is_none(), "the dab goes with the contact");
     assert_eq!(view(&s, id).rings.len(), 2, "the sliders stay open");
     let strength = bubble.rings[0].clone();
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: strength.arc.point(0.25) }).unwrap();
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: strength.arc.point(0.25) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: strength.arc.point(0.25), contact: None }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: strength.arc.point(0.25), contact: None }).unwrap();
     let value = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
     assert!((value - 0.25).abs() < 0.011, "{value}");
     act(&mut s, BubbleAction::Tap { id, position: [0., TOOL_BUBBLE] }).unwrap();
@@ -1517,7 +1517,7 @@ fn the_color_picker_comes_out_with_size_and_strength_always_open() {
     assert!(view(&s, id).selected, "the center starts the color picker");
     let picking = view(&s, id).rings;
     assert_eq!(picking.iter().map(|r| (r.setting, r.enabled)).collect::<Vec<_>>(), [("flow", false), ("size", false)], "the sliders stay, unavailable while picking");
-    assert!(act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.5) }).is_err());
+    assert!(act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.5), contact: None }).is_err());
     let toggle = s.context_menu(ContextTarget::Bubble { id }).unwrap().sections.into_iter().flatten().find(|i| i.label == "Swap sliders").unwrap();
     assert_eq!(toggle.selected, Some(false));
     s.dispatch(toggle.action.unwrap()).unwrap();
@@ -2281,6 +2281,7 @@ fn b1_a_wheel_drag_lifts_the_ring_only_past_two_radii_and_restores_the_color_it_
     wheel_contact(&mut s, id, ContactPhase::Move, ColorWheelPart::Field, [size * 0.4, size * 0.2]).unwrap();
     assert_ne!(s.state.colors, before, "the wheel picks below the threshold");
     let grab = BubbleGrab::Rim { id };
+    wheel_contact(&mut s, id, ContactPhase::Cancel, ColorWheelPart::Field, [size * 0.4, size * 0.2]).unwrap();
     contact(&mut s, grab, ContactPhase::Down, [500. - size * 1.1, 400.]).unwrap();
     assert_eq!(s.state.colors, before, "lifting the ring restores the color the wheel changed");
     assert!(s.bubble_placements().into_iter().any(|p| p.id == id && p.lifted), "and the whole ring moves");
@@ -2476,9 +2477,9 @@ fn halo_arcs_that_shape_the_dab_show_it_under_the_contact() {
     }
     for (setting, shows) in [("hardness", true), ("spacing", false)] {
         let ring = view(&s, id).rings.into_iter().find(|r| r.setting == setting).unwrap();
-        act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4) }).unwrap();
+        act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4), contact: None }).unwrap();
         assert_eq!(view(&s, id).stamp.is_some(), shows, "{setting}");
-        act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4) }).unwrap();
+        act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4), contact: None }).unwrap();
         assert!(view(&s, id).stamp.is_none());
     }
 }
@@ -2541,7 +2542,7 @@ fn a_restored_watercolor_ring_drops_dead_wash_controls_and_keeps_live_ones() {
     let default = dilution(&restored);
     let arc = view(&restored, id).rings.into_iter().find(|r| r.setting == "dilution").unwrap().arc;
     for phase in [ContactPhase::Down, ContactPhase::Up] {
-        act(&mut restored, BubbleAction::Ring { id, phase, position: arc.point(0.9) }).unwrap();
+        act(&mut restored, BubbleAction::Ring { id, phase, position: arc.point(0.9), contact: None }).unwrap();
     }
     assert_ne!(dilution(&restored), default);
     act(&mut restored, BubbleAction::ResetRing { id, position: arc.point(0.5) }).unwrap();
@@ -2566,9 +2567,9 @@ fn taper_arcs_preview_a_fitted_tapered_line_while_dabs_keep_canvas_scale() {
     }
     let press = |s: &mut UiSession<Recorder>, setting: &str| {
         let ring = view(s, id).rings.into_iter().find(|r| r.setting == setting).unwrap();
-        act(s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4) }).unwrap();
+        act(s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4), contact: None }).unwrap();
         let preview = (view(s, id).stamp.unwrap().size, s.preview_key(), s.stamp_request().unwrap().0);
-        act(s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4) }).unwrap();
+        act(s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4), contact: None }).unwrap();
         preview
     };
     let mut dabs = Vec::new();
@@ -2600,9 +2601,9 @@ fn dry_taper_arc_previews_fitted_line() {
     s.dispatch(UiAction::SetBrushSize { value: 14. }).unwrap();
     act(&mut s, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::Pencil as u32, setting: "taper_start".into() }).unwrap();
     let ring = view(&s, id).rings.into_iter().find(|r| r.setting == "taper_start").unwrap();
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4), contact: None }).unwrap();
     let (size, key, line) = (view(&s, id).stamp.unwrap().size, s.preview_key(), s.stamp_request().unwrap().0);
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4), contact: None }).unwrap();
     assert_eq!((size, key.0), (TAPER_STAMP, crate::toolbar_preview::StampPurpose::Taper));
     let body: Vec<_> = line.dabs.iter().filter(|d| !d.is_completion()).collect();
     let width = |dab: &layer_render::Dab| dab.radii[0].min(dab.radii[1]);
@@ -2620,9 +2621,9 @@ fn paint_material_taper_arc_previews_fitted_line_at_large_size() {
     s.dispatch(UiAction::SetBrushSize { value: 100. }).unwrap();
     act(&mut s, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::Paintbrush as u32, setting: "taper_start".into() }).unwrap();
     let ring = view(&s, id).rings.into_iter().find(|r| r.setting == "taper_start").unwrap();
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4), contact: None }).unwrap();
     let (size, key, line) = (view(&s, id).stamp.unwrap().size, s.preview_key(), s.stamp_request().unwrap().0);
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4), contact: None }).unwrap();
     assert_eq!((size, key.0), (TAPER_STAMP, crate::toolbar_preview::StampPurpose::Taper));
     let width = |dab: &layer_render::Dab| dab.radii[0].min(dab.radii[1]);
     let middle = width(&line.dabs[line.dabs.len() / 2]);
@@ -2645,10 +2646,10 @@ fn taper_arc_stamps_follow_the_latest_value_one_request_at_a_time() {
     let ring = |s: &UiSession<StampRecorder>, setting| view(s, id).rings.into_iter().find(|r| r.setting == setting).unwrap();
     let taper = ring(&s, "taper_start");
     let poll = |s: &mut UiSession<StampRecorder>, known| s.toolbar_stamp(s.state.toolbar_context(), known).unwrap();
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: taper.arc.point(0.1) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: taper.arc.point(0.1), contact: None }).unwrap();
     assert!(poll(&mut s, None).is_none());
     for step in 1..=20 {
-        act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: taper.arc.point(0.1 + step as f32 * 0.04) }).unwrap();
+        act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: taper.arc.point(0.1 + step as f32 * 0.04), contact: None }).unwrap();
         assert!(poll(&mut s, None).is_none());
     }
     let requests = |s: &mut UiSession<StampRecorder>| s.renderer_mut().requests.clone();
@@ -2663,12 +2664,12 @@ fn taper_arc_stamps_follow_the_latest_value_one_request_at_a_time() {
     s.renderer_mut().complete(last.0, 9);
     let fresh = poll(&mut s, Some(stale.request_id)).unwrap();
     assert!(!fresh.pending && fresh.request_id == last.0 && fresh.alpha == [9; 4], "the next line is the final value's");
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: taper.arc.point(0.5) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: taper.arc.point(0.5), contact: None }).unwrap();
     let kept = poll(&mut s, Some(last.0)).unwrap();
     assert!(kept.pending && kept.request_id == last.0 && kept.alpha.is_empty() && view(&s, id).stamp.is_some(), "the previous line stays");
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: taper.arc.point(0.5) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: taper.arc.point(0.5), contact: None }).unwrap();
     let hardness = ring(&s, "hardness");
-    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: hardness.arc.point(0.3) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: hardness.arc.point(0.3), contact: None }).unwrap();
     assert!(poll(&mut s, None).is_none() && requests(&mut s).len() == 3, "a dab waits for the line in flight");
     let line = requests(&mut s)[2].0;
     s.renderer_mut().complete(line, 13);
@@ -2747,7 +2748,7 @@ fn restoring_workspace_cancels_bubble_contacts_before_reusing_their_ids() {
     let size = |s: &UiSession<Recorder>| ToolbarNumericBinding::BrushSize.field(&s.state).unwrap().value;
     let before = size(&s);
     let ring = view(&s, controls).rings.into_iter().find(|ring| ring.setting == "size").unwrap();
-    act(&mut s, BubbleAction::Ring { id: controls, phase: ContactPhase::Down, position: ring.arc.point(0.8) }).unwrap();
+    act(&mut s, BubbleAction::Ring { id: controls, phase: ContactPhase::Down, position: ring.arc.point(0.8), contact: None }).unwrap();
     assert_ne!(size(&s), before);
     assert!(view(&s, controls).stamp.is_some());
     s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(empty.clone()) }).unwrap();
@@ -2898,22 +2899,22 @@ fn dither_and_scatter_bubbles_expose_cell_size_and_preserve_edits_on_every_platf
             if preset == DefaultBrushPreset::DitherBlender { assert!(ring.arc.point(0.5)[0] < 0.); }
             for (fraction, expected) in [(0., 0.), (0.5, 0.09), (1., 1.)] {
                 let position = spread.arc.point(fraction);
-                act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position }).unwrap();
-                act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position }).unwrap();
+                act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position, contact: None }).unwrap();
+                act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position, contact: None }).unwrap();
                 assert!((s.engine.configured_brush().blender.reach - expected).abs() < 0.011);
             }
             let value = |s: &UiSession<Recorder>| s.engine.configured_brush().blender.cell_size;
             assert_eq!(value(&s), default_cell);
             for (fraction, expected) in [(1., 50.), (0., 1.)] {
                 let position = ring.arc.point(fraction);
-                act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position }).unwrap();
-                act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position }).unwrap();
+                act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position, contact: None }).unwrap();
+                act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position, contact: None }).unwrap();
                 assert_eq!(value(&s), expected, "{platform:?}");
             }
             s.dispatch(UiAction::SetToolSetting { id: ring.setting.into(), value: 12. }).unwrap();
-            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.5) }).unwrap();
+            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.5), contact: None }).unwrap();
             assert_ne!(value(&s), 12.);
-            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: [0.; 2] }).unwrap();
+            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: [0.; 2], contact: None }).unwrap();
             assert_eq!(value(&s), 12.);
             s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::CrystalBlender as u32 }).unwrap();
             s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
@@ -3060,8 +3061,8 @@ fn a_second_finger_ends_the_bubble_color_contact_it_rolls_back() {
         let checkpoint = s.engine.checkpoint();
         let arc = view(&s, id).color.unwrap().intensity.unwrap();
         let send = |s: &mut UiSession<Recorder>, phase, at: f32| act(s, if intensity {
-            BubbleAction::Intensity { id, phase, position: arc.point(at) }
-        } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position: [60. * at - 30., -10.], pointer: None } }).unwrap();
+            BubbleAction::Intensity { id, phase, position: arc.point(at), contact: None }
+        } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position: [60. * at - 30., -10.], pointer: None, contact: None } }).unwrap();
         let touch = |s: &mut UiSession<Recorder>, finger: u64, phase, travel: f32, ms: u64|
             s.input(UiInput::ColorTouch { surface: 9, id: finger, phase, position: [40. * finger as f32 + travel, 0.], time_ns: ms * 1_000_000 }).unwrap();
         let case = format!("{depth:?} {platform:?} intensity={intensity}");
@@ -3399,7 +3400,7 @@ fn a_color_ring_pick_queued_behind_ink_holds_the_marker_where_it_lands() {
     for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] {
         s.pen(event(&s, sequence, phase, 0.5));
     }
-    act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Down, part: ColorWheelPart::Field, position: [0., 0.], pointer: Some(PointerKind::Touch) }).unwrap();
+    act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Down, part: ColorWheelPart::Field, position: [0., 0.], pointer: Some(PointerKind::Touch), contact: None }).unwrap();
     assert!(s.holding_input() && s.state.colors.definition() == red, "the pick waits behind the ink");
     s.renderer_mut().painting_unready = false;
     for frame in 2..40 { s.frame(frame * 10_000_000, frame * 10_000_000).unwrap(); }
@@ -3418,9 +3419,9 @@ fn a_bubble_wheel_contact_publishes_its_hold_until_it_ends() {
     let hold = |s: &UiSession<Recorder>, id| s.bubble_presentations().into_iter().find(|b| b.view.id == id).and_then(|b| b.hold);
     for (pointer, field) in [(Some(PointerKind::Mouse), ColorHeld::Field), (Some(PointerKind::Pen), ColorHeld::Field), (Some(PointerKind::Touch), ColorHeld::FingerField)] {
         for (part, held) in [(ColorWheelPart::Field, field), (ColorWheelPart::Hue, ColorHeld::HueRing)] {
-            act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Down, part, position: [10., -20.], pointer }).unwrap();
+            act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Down, part, position: [10., -20.], pointer, contact: None }).unwrap();
             assert_eq!(hold(&s, id), Some(ColorHold { before, held }), "{pointer:?} {part:?}");
-            act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Cancel, part, position: [0.; 2], pointer }).unwrap();
+            act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Cancel, part, position: [0.; 2], pointer, contact: None }).unwrap();
             assert_eq!(hold(&s, id), None);
         }
     }

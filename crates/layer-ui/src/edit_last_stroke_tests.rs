@@ -421,7 +421,7 @@ fn edit_last_stroke_keeps_each_released_preview_until_its_settled_stroke_is_draw
 }
 
 fn curve_contact(epoch: u64, phase: ContactPhase, y: f32) -> crate::CurveEditorAction {
-    crate::CurveEditorAction::Contact { epoch, phase, point: [50.0, y], extent: [100.0, 100.0], pick_radius: None }
+    crate::CurveEditorAction::Contact { epoch, phase, point: [50.0, y], extent: [100.0, 100.0], pick_radius: None, contact: None }
 }
 
 fn brush_sliders(s: &UiSession<Recorder>) -> Vec<ToolSetting> {
@@ -654,6 +654,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             point: [50.0, 25.0],
             extent: [100.0, 100.0],
             pick_radius: None,
+            contact: None,
         },
     })
     .unwrap();
@@ -665,6 +666,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             point: [50.0, 15.0],
             extent: [100.0, 100.0],
             pick_radius: None,
+            contact: None,
         },
     })
     .unwrap();
@@ -678,6 +680,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             point: [50.0, 15.0],
             extent: [100.0, 100.0],
             pick_radius: None,
+            contact: None,
         },
     })
     .unwrap();
@@ -692,6 +695,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             point: [50.0, 25.0],
             extent: [100.0, 100.0],
             pick_radius: None,
+            contact: None,
         },
     })
     .unwrap();
@@ -703,6 +707,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             point: [50.0, 20.0],
             extent: [100.0, 100.0],
             pick_radius: None,
+            contact: None,
         },
     })
     .unwrap();
@@ -749,16 +754,16 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
     let moved = arc.point(0.75);
     let before_val = s.engine.configured_brush().diameter;
     let settles_before_ring = s.engine.backend().live_settle_submits;
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position: start } }).unwrap();
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, position: moved } }).unwrap();
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: moved } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position: start, contact: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, position: moved, contact: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: moved, contact: None } }).unwrap();
     live_frame(&mut s, 280_000_000);
     assert_eq!(s.engine.configured_brush().diameter, before_val);
     assert_eq!(s.engine.backend().live_settle_submits, settles_before_ring);
 
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position: start } }).unwrap();
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, position: moved } }).unwrap();
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Up, position: moved } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position: start, contact: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, position: moved, contact: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Up, position: moved, contact: None } }).unwrap();
     live_frame(&mut s, 300_000_000);
     live_frame(&mut s, 320_000_000);
     assert!(s.engine.backend().live_settle_submits > settles_before_ring);
@@ -1412,6 +1417,7 @@ fn edit_last_stroke_curve_drag_cancels_on_back_to_library_and_drops_on_pen_down(
                 point: [100.0, 100.0],
                 extent: [200.0, 200.0],
                 pick_radius: None,
+                contact: None,
             },
         })
         .unwrap();
@@ -1423,6 +1429,7 @@ fn edit_last_stroke_curve_drag_cancels_on_back_to_library_and_drops_on_pen_down(
                 point: [40.0, 20.0],
                 extent: [200.0, 200.0],
                 pick_radius: None,
+                contact: None,
             },
         })
         .unwrap();

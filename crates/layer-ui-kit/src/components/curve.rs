@@ -17,7 +17,7 @@ fn plot_point(plot: Rect, pos: [f32; 2]) -> [f32; 2] { [pos[0] - plot.x, pos[1] 
 
 pub fn curve_contact(rect: Rect, inset: f32, epoch: u64, phase: ContactPhase, pos: [f32; 2], pick_radius: Option<f32>) -> CurveEditorAction {
     let plot = rect.inset(Edges::all(inset));
-    CurveEditorAction::Contact { epoch, phase, point: plot_point(plot, pos), extent: [plot.width.max(1.0), plot.height.max(1.0)], pick_radius }
+    CurveEditorAction::Contact { epoch, phase, point: plot_point(plot, pos), extent: [plot.width.max(1.0), plot.height.max(1.0)], pick_radius, contact: None }
 }
 
 pub fn curve_remove(rect: Rect, inset: f32, epoch: u64, pos: [f32; 2], point_count: Option<usize>, first_point: Option<[f32; 2]>, pick_radius: Option<f32>) -> CurveEditorAction {

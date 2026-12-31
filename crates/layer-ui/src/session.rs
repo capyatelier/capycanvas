@@ -450,7 +450,7 @@ pub struct UiSession<R: CanvasRenderer> {
     property_editor:effects::PropertyEditorState,
     pub(crate) layer_drop_receipt: Option<std::sync::Arc<crate::LayerDropReceipt>>,
     pub(crate) layer_context_receipt: Option<std::sync::Arc<crate::LayerContextReceipt>>,
-    sdr_gesture: Option<layer_core::color::hdr::SdrRendition>,
+    sdr_gesture: Option<document_color_edit::SdrGesture>,
     last_proof_mode: Option<ProofMode>,
     proof_setup_pending: bool,
     filter_previews: filter_previews::Previews,

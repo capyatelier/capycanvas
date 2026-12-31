@@ -29,6 +29,7 @@ pub(crate) struct CalibrationHost {
     natural_width: std::cell::Cell<f32>,
     drag: Option<ctk::DirectDrag<()>>,
     points: layer_ui_kit::components::curve::CurveTapState,
+    contacts: crate::panels::PressContacts,
 }
 
 impl CalibrationHost {
@@ -286,7 +287,25 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
     let snap = ctx.snapshot_arc();
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
     update.flat_map(|event| match event {
-        FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), .. } | FormEvent::Key { item: DialogItem::Calibration(CalibrationItem::Curve), .. } =>
+        FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), press, .. } => {
+            let state = &mut ctx.state_mut().calibration;
+            curve_form_actions(&calibration.panel().editor, &event, &mut state.points).into_iter().fold(Update::consumed(), |mut update, mut action| {
+                match &mut action {
+                    CurveEditorAction::Contact { phase, contact, .. } => {
+                        *contact = press.and_then(|p| state.contacts.step(crate::panels::STREAM_CALIBRATION, *phase, p));
+                    }
+                    CurveEditorAction::RemoveAt { .. } => {
+                        if let Some(p) = press {
+                            let _ = state.contacts.take(p);
+                        }
+                    }
+                    _ => {}
+                }
+                update.push_intent(AppIntent::from(UiAction::CurveEditor { target: calibration.target(), action }));
+                update
+            })
+        }
+        FormEvent::Key { item: DialogItem::Calibration(CalibrationItem::Curve), .. } =>
             curve_form_actions(&calibration.panel().editor, &event, &mut ctx.state_mut().calibration.points).into_iter().fold(Update::consumed(), |mut update, action| {
                 update.push_intent(AppIntent::from(UiAction::CurveEditor { target: calibration.target(), action }));
                 update

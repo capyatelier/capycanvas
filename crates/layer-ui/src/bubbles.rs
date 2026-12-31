@@ -1188,13 +1188,23 @@ pub enum BubbleAction {
         drop_under: crate::DropSurface,
     },
     Tap { id: u32, position: [f32; 2] },
-    Ring { id: u32, phase: ContactPhase, position: [f32; 2] },
+    Ring {
+        id: u32, phase: ContactPhase, position: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<crate::ContactId>,
+    },
     Wheel {
         id: u32, phase: ContactPhase, part: ColorWheelPart, position: [f32; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pointer: Option<crate::PointerKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<crate::ContactId>,
     },
-    Intensity { id: u32, phase: ContactPhase, position: [f32; 2] },
+    Intensity {
+        id: u32, phase: ContactPhase, position: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<crate::ContactId>,
+    },
     SetIntensity { id: u32, stops: f32 },
     ResetRing { id: u32, position: [f32; 2] },
     Beads { id: u32, phase: ContactPhase, position: [f32; 2] },
@@ -1391,11 +1401,11 @@ impl BubbleAdjustment {
         })
     }
 
-    pub fn action(self, id: u32, phase: ContactPhase, position: [f32; 2]) -> BubbleAction {
+    pub fn action(self, id: u32, phase: ContactPhase, position: [f32; 2], contact: Option<crate::ContactId>) -> BubbleAction {
         match self {
-            Self::Ring => BubbleAction::Ring { id, phase, position },
-            Self::Wheel(part, pointer) => BubbleAction::Wheel { id, phase, part, position, pointer },
-            Self::Intensity => BubbleAction::Intensity { id, phase, position },
+            Self::Ring => BubbleAction::Ring { id, phase, position, contact },
+            Self::Wheel(part, pointer) => BubbleAction::Wheel { id, phase, part, position, pointer, contact },
+            Self::Intensity => BubbleAction::Intensity { id, phase, position, contact },
             Self::Choose => BubbleAction::Choose { id, phase, position },
             Self::Beads => BubbleAction::Beads { id, phase, position },
         }

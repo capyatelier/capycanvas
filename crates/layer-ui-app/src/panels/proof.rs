@@ -28,12 +28,12 @@ pub(crate) fn mode_button_key(mode: ProofMode) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], initial: SdrRendition, optimistic_recipe: SdrRendition, document_epoch: u64 }
+struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], initial: SdrRendition, optimistic_recipe: SdrRendition, document_epoch: u64, contact: layer_ui::ContactId }
 
 impl ProofDialDrag {
     fn local(&self, pos: [f32; 2]) -> [f32; 2] { [pos[0] - self.rect.x, pos[1] - self.rect.y] }
     fn dial_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
-        AppIntent::from(ProofAction::Dial { phase, size: self.size, origin: self.local(self.origin), point, document_epoch: Some(self.document_epoch) })
+        AppIntent::from(ProofAction::Dial { phase, size: self.size, origin: self.local(self.origin), point, document_epoch: Some(self.document_epoch), contact: Some(self.contact) })
     }
     fn advance(&mut self, pos: [f32; 2], phase: ContactPhase) -> (SdrRendition, AppIntent) {
         let pt = self.local(pos);
@@ -155,7 +155,8 @@ impl PanelModule for ProofPanel {
                             return self.commit_dial(next, Some(ctx.alloc_action_seq()), msg);
                         }
                         let next = apply_proof_dial_point(initial, *size, dp, local);
-                        let drag = ProofDialDrag { rect: hit_rect, size: *size, part: dp, origin: event.pos, initial, optimistic_recipe: next, document_epoch: *document_epoch };
+                        let contact = crate::panels::alloc_contact_id(crate::panels::STREAM_PROOF_DIAL);
+                        let drag = ProofDialDrag { rect: hit_rect, size: *size, part: dp, origin: event.pos, initial, optimistic_recipe: next, document_epoch: *document_epoch, contact };
                         self.dial_drag.insert(event.press_or_alloc(), drag);
                         self.commit_dial(next, None, drag.dial_msg(ContactPhase::Down, local)).with_capture()
                     }

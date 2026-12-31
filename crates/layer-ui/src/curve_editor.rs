@@ -36,6 +36,8 @@ pub enum CurveEditorAction {
         extent: [f32; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pick_radius: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<crate::ContactId>,
     },
     RemoveAt {
         epoch: u64,
@@ -57,7 +59,7 @@ impl CurveEditorAction {
     pub(crate) fn effect(self, layer: u64, key: &str) -> EffectAction {
         let key = key.to_string();
         match self {
-            Self::Contact { epoch, phase, point, extent, pick_radius } =>
+            Self::Contact { epoch, phase, point, extent, pick_radius, .. } =>
                 EffectAction::CurveContact { layer, key, epoch, phase, point, extent, pick_radius },
             Self::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius } =>
                 EffectAction::CurveRemoveAt { layer, key, epoch, point, extent, point_count, first_point, pick_radius },

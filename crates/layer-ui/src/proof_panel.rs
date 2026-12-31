@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProofAction {
     Reveal,
-    Number { key: String, value: f64, phase: Option<crate::ContactPhase>, #[serde(default)] document_epoch: Option<u64> },
+    Number { key: String, value: f64, phase: Option<crate::ContactPhase>, #[serde(default)] document_epoch: Option<u64>, #[serde(default)] contact: Option<crate::ContactId> },
     Control { part: u8, edit: SdrControlEdit, phase: Option<crate::ContactPhase>, #[serde(default)] document_epoch: Option<u64> },
-    Dial { phase: crate::ContactPhase, size: f32, origin: [f32; 2], point: [f32; 2], #[serde(default)] document_epoch: Option<u64> },
+    Dial { phase: crate::ContactPhase, size: f32, origin: [f32; 2], point: [f32; 2], #[serde(default)] document_epoch: Option<u64>, #[serde(default)] contact: Option<crate::ContactId> },
     Mode { mode: crate::ProofMode, #[serde(default)] document_epoch: Option<u64> },
     Rendition { phase: crate::ContactPhase, recipe: layer_core::color::hdr::SdrRendition, #[serde(default)] document_epoch: Option<u64> },
 }
@@ -66,7 +66,7 @@ pub fn apply<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>,
     }
     match action {
         ProofAction::Reveal => reveal(session).map_err(Into::into),
-        ProofAction::Number { key, value, phase, .. } => {
+        ProofAction::Number { key, value, phase, contact, .. } => {
             let mut recipe = session.effective_sdr_rendition();
             if !value.is_finite() { return Err(crate::ColorFeatureError::ProofInvalidValue); }
             match key.as_str() {
@@ -80,31 +80,31 @@ pub fn apply<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>,
                 }
                 _ => return Err("Unknown Proof value".into()),
             }
-            commit_control(session, recipe, phase)
+            commit_control(session, recipe, phase, contact)
         }
         ProofAction::Control { part, edit, phase, .. } => {
             let recipe = sdr_control(session.effective_sdr_rendition(), part, edit)?;
-            commit_control(session, recipe, phase)
+            commit_control(session, recipe, phase, None)
         }
-        ProofAction::Dial { phase, size, origin, point, .. } => {
+        ProofAction::Dial { phase, size, origin, point, contact, .. } => {
             if !origin.into_iter().chain(point).all(f32::is_finite) {
                 return Err("Invalid Proof contact".into());
             }
             let recipe = session.effective_sdr_rendition();
             let geom = crate::parameter_pad::ParameterDialGeometry::new(size).ok_or("Invalid Proof dial size")?;
-            let Some(part) = sdr_dial_part(&geom, origin) else { return session.edit_sdr_rendition(crate::ContactPhase::Cancel, recipe); };
+            let Some(part) = sdr_dial_part(&geom, origin) else { return session.edit_sdr_rendition_contact(crate::ContactPhase::Cancel, recipe, contact); };
             let recipe = sdr_dial_recipe(&geom, recipe, part, point)?;
-            session.edit_sdr_rendition(phase, recipe)
+            session.edit_sdr_rendition_contact(phase, recipe, contact)
         }
         ProofAction::Mode { mode, .. } => session.select_proof_mode(mode),
         ProofAction::Rendition { phase, recipe, .. } => session.edit_sdr_rendition(phase, recipe),
     }
 }
 
-fn commit_control<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>, recipe: layer_core::color::hdr::SdrRendition, phase: Option<crate::ContactPhase>) -> Result<crate::UiChange, crate::ColorFeatureError> {
+fn commit_control<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>, recipe: layer_core::color::hdr::SdrRendition, phase: Option<crate::ContactPhase>, contact: Option<crate::ContactId>) -> Result<crate::UiChange, crate::ColorFeatureError> {
     recipe.validate().map_err(|_| crate::ColorFeatureError::ProofInvalidRendition)?;
     if let Some(phase) = phase {
-        return session.edit_sdr_rendition(phase, recipe);
+        return session.edit_sdr_rendition_contact(phase, recipe, contact);
     }
     let down = session.edit_sdr_rendition(crate::ContactPhase::Down, recipe)?;
     Ok(down.merged(session.edit_sdr_rendition(crate::ContactPhase::Up, recipe)?))

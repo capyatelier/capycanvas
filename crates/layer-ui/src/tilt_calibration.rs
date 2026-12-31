@@ -154,6 +154,28 @@ impl<R:CanvasRenderer> UiSession<R> {
         }
         self.state.tilt_calibration=Some(Box::new(view));self.tilt_meter_changed=true;
     }
+    fn finish_tilt_curve_edit(&mut self, old: Option<&TiltResponse>, dragging: bool, cancelled: bool, reset: bool) {
+        if reset { self.tilt_calibration.axes = TiltAxes::default(); }
+        if reset || self.tilt_calibration.editor.source() != old {
+            self.tilt_calibration.unbound_response |= self.tilt_calibration.target.is_none();
+            self.tilt_calibration.unbound_axes |= reset && self.tilt_calibration.target.is_none();
+            self.tilt_calibration.editor.compile();
+            self.sync_tilt_curves();
+        }
+        if self.tilt_calibration.editor.point_drag.is_none()
+            && let Some(previous) = self.tilt_calibration.unbound_drag.take()
+            && dragging && cancelled && self.tilt_calibration.target.is_none()
+        {
+            self.tilt_calibration.unbound_response = previous;
+        }
+        if self.tilt_calibration.target.is_none() && self.tilt_calibration.editor.source().is_some()
+            && self.tilt_calibration.editor.point_drag.is_none()
+            && let Some(info) = self.tilt_calibration.last.clone()
+        {
+            self.bind_tilt_target(info);
+        }
+        self.refresh_tilt_calibration();
+    }
     pub(crate) fn tilt_curve_action(&mut self,action:CurveEditorAction) {
         if let Some(session) = self.brush_settings.as_mut() { session.focused = false; }
         if matches!(&action,CurveEditorAction::Key{epoch,key_event,pressed:true,..}if key_event=="Escape"&&*epoch==self.tilt_calibration.editor.epoch)
@@ -165,18 +187,13 @@ impl<R:CanvasRenderer> UiSession<R> {
         let unbound_response=self.tilt_calibration.unbound_response;
         let cancelled=self.tilt_calibration.editor.action(action);
         if !dragging && self.tilt_calibration.editor.point_drag.is_some() {self.tilt_calibration.unbound_drag=Some(unbound_response);}
-        if reset {self.tilt_calibration.axes=TiltAxes::default();}
-        if reset || self.tilt_calibration.editor.source()!=old.as_ref() {
-            self.tilt_calibration.unbound_response|=self.tilt_calibration.target.is_none();
-            self.tilt_calibration.unbound_axes|=reset && self.tilt_calibration.target.is_none();
-            self.tilt_calibration.editor.compile();self.sync_tilt_curves();
-        }
-        if self.tilt_calibration.editor.point_drag.is_none()
-            && let Some(previous)=self.tilt_calibration.unbound_drag.take()
-            && dragging && cancelled && self.tilt_calibration.target.is_none() {self.tilt_calibration.unbound_response=previous;}
-        if self.tilt_calibration.target.is_none() && self.tilt_calibration.editor.source().is_some()
-            && self.tilt_calibration.editor.point_drag.is_none() && let Some(info)=self.tilt_calibration.last.clone() {self.bind_tilt_target(info);}
-        self.refresh_tilt_calibration();
+        self.finish_tilt_curve_edit(old.as_ref(), dragging, cancelled, reset);
+    }
+    pub(crate) fn end_tilt_calibration_contact(&mut self, id: crate::ContactId, cancel: bool) -> Option<UiChange> {
+        let old = self.tilt_calibration.editor.source().cloned();
+        if !self.tilt_calibration.editor.end_contact(id, cancel) { return None; }
+        self.finish_tilt_curve_edit(old.as_ref(), true, cancel, false);
+        Some(self.changed(regions::TILT_CALIBRATION, false))
     }
     pub(crate) fn tilt_action(&mut self,action:TiltCalibrationAction)->bool {
         if self.tilt_calibration.editor.source().is_none(){return false;}

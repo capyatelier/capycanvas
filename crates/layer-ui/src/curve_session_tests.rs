@@ -433,8 +433,8 @@ fn curve_double_tap_uses_shared_positional_pick_across_effects_brush_and_calibra
                     let epoch = app.state.tilt_calibration.as_ref().unwrap().panel.editor.controls.epoch;
                     for pt in pts.into_iter().skip(1).take_while(|p| p[0] < 1.0) {
                         let plot = to_plot(pt);
-                        app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id }, action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: plot, extent, pick_radius: Some(CURVE_PICK_RADIUS_PRECISE) } }).unwrap();
-                        app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id }, action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Up, point: plot, extent, pick_radius: Some(CURVE_PICK_RADIUS_PRECISE) } }).unwrap();
+                        app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id }, action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: plot, extent, pick_radius: Some(CURVE_PICK_RADIUS_PRECISE), contact: None } }).unwrap();
+                        app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id }, action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Up, point: plot, extent, pick_radius: Some(CURVE_PICK_RADIUS_PRECISE), contact: None } }).unwrap();
                     }
                 }
             }
@@ -457,7 +457,7 @@ fn curve_double_tap_uses_shared_positional_pick_across_effects_brush_and_calibra
             }
         };
         let send_contact = |app: &mut UiSession<Recorder>, epoch: u64, phase: ContactPhase, point: [f32; 2], pick_radius: Option<f32>| {
-            let action = CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius };
+            let action = CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius, contact: None };
             match backend {
                 Backend::Effects => app.dispatch(UiAction::Effect { action: action.effect(layer, &key) }).unwrap(),
                 Backend::BrushInput => app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() }, action }).unwrap(),

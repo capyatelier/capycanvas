@@ -471,7 +471,7 @@ fn slider_handoff_edge_cases() {
     {
         let mut h = make_harness(Setup::Proof);
         let epoch = h.snap.document.document_file.epoch;
-        layer_ui::proof_panel::apply(&mut h.session, ProofAction::Number { key: "exposure".into(), value: 1.5, phase: None, document_epoch: Some(epoch) }).unwrap();
+        layer_ui::proof_panel::apply(&mut h.session, ProofAction::Number { key: "exposure".into(), value: 1.5, phase: None, document_epoch: Some(epoch), contact: None }).unwrap();
         h.publish();
         h.settle();
         let _ = h.build();

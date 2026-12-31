@@ -1445,14 +1445,14 @@ fn fresh_trial_curves_contact_key_levels_drag_and_select_page_route_to_trial_edi
         cid,
         0,
         curve_action(crate::CurveEditorAction::Contact {
-            epoch, phase: ContactPhase::Down, point: [100., 50.], extent: [200., 200.], pick_radius: None,
+            epoch, phase: ContactPhase::Down, point: [100., 50.], extent: [200., 200.], pick_radius: None, contact: None,
         }),
     )).unwrap();
     assert_eq!(down.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
     let up = s.dispatch(ControlInput::up(
         cid,
         curve_action(crate::CurveEditorAction::Contact {
-            epoch, phase: ContactPhase::Up, point: [100., 50.], extent: [200., 200.], pick_radius: None,
+            epoch, phase: ContactPhase::Up, point: [100., 50.], extent: [200., 200.], pick_radius: None, contact: None,
         }),
     )).unwrap();
     assert_eq!(up.regions & (regions::DOCUMENT | regions::LAYOUT), 0);

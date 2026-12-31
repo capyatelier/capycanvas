@@ -1494,6 +1494,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(original) = self.layer_interaction.gradient_before.take() else { return false };
         self.layer_interaction.gradient = original;
         self.refresh_document();
+        self.refresh_tools();
         true
     }
     pub(super) fn cancel_effect_gesture(&mut self) -> Result<bool, String> {
@@ -1544,8 +1545,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             if phase==ContactPhase::Down {self.require_idle()?;self.layer_interaction.gradient_before=Some(self.layer_interaction.gradient.clone());}
             else if self.layer_interaction.gradient_before.is_none() {return Ok(());}
             if phase==ContactPhase::Cancel || self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {self.cancel_effect_gesture()?;return Ok(());}
+            if phase==ContactPhase::Up { return self.finish_tool_gradient_contact(Some(action)); }
             if let Err(reason)=self.effect_action_ungated(action) {self.cancel_effect_gesture()?;return Err(reason);}
-            if phase==ContactPhase::Up {self.layer_interaction.gradient_before=None;}
             return Ok(());
         }
         if let EffectAction::CurveNumber{layer,key,epoch,..}=&action
@@ -1575,11 +1576,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_effect_gesture()?;
                 return Ok(());
             }
+            if phase == ContactPhase::Up { return self.finish_quick_property_gesture(Some(action)); }
             if let Err(error) = self.effect_action_ungated(action) {
                 self.cancel_effect_gesture()?;
                 return Err(error);
             }
-            if phase == ContactPhase::Up { self.selection_masks.quick_property_gesture = None; }
             return Ok(());
         }
         if phase == ContactPhase::Down {
@@ -1647,34 +1648,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             {
                 self.effect_gesture.as_mut().unwrap().latest = Some(action);
             }
-            ContactPhase::Up if is_trial => {
-                if let Err(error) = self.effect_action_ungated(action) {
-                    self.cancel_effect_gesture()?;
-                    return Err(error);
-                }
-                let gesture = self.effect_gesture.take().unwrap();
-                if gesture.detached_curve_point {
-                    self.property_editor_mut_for(layer).clear_selection(&gesture.key);
-                }
-                if let Some(trial) = self.filter_trial.as_mut() {
-                    trial.editor.commit_revision(trial.candidate.revision);
-                }
-                self.refresh_trial_properties();
+            ContactPhase::Up => {
+                self.finish_effect_gesture(Some(action))?;
             }
-            ContactPhase::Up if action.sets_path_property() => {
-                self.effect_gesture = None;
-                self.end_path_preview();
-                let committed = self.effect_action_ungated(action);
-                self.property_editor.commit_revision(self.engine.document().revision);
-                return committed;
-            }
-            ContactPhase::Up if is_text_prop => {
-                let already_shown = self.effect_gesture.take().is_some_and(|gesture| gesture.shown.as_ref() == Some(&action)) && self.text_edits.has_pending();
-                let committed = if already_shown { self.commit_pending_text_edit().map(|_| ()) } else { self.effect_action_ungated(action) };
-                self.property_editor.commit_revision(self.engine.document().revision);
-                return committed;
-            }
-            ContactPhase::Down | ContactPhase::Move | ContactPhase::Up => {
+            ContactPhase::Down | ContactPhase::Move => {
                 let earlier = self
                     .effect_gesture
                     .as_mut()
@@ -1689,21 +1666,109 @@ impl<R: CanvasRenderer> UiSession<R> {
                         return Err(error);
                     }
                 }
-                if phase == ContactPhase::Up {
-                    let gesture = self.effect_gesture.take().unwrap();
-                    if gesture.detached_curve_point {self.property_editor.clear_selection(&gesture.key);}
-                    let targets = gesture.original.targets();
-                    let edited = PropertyBaseline::capture(self.engine.document(), gesture.original.occurrence(), &targets, &gesture.key, gesture.layer_opacity)?;
-                    let changed = edited != gesture.original;
-                    let original_edit = gesture.original.edit(self.engine.document())?;
-                    self.engine.preview_edit(original_edit).map_err(error)?;
-                    if changed {
-                        self.layer_edit(edited.edit(self.engine.document())?)?;
-                    }
-                    self.property_editor.commit_revision(self.engine.document().revision);
-                }
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn finish_tool_gradient_contact(&mut self, action: Option<EffectAction>) -> Result<(), String> {
+        if self.layer_interaction.gradient_before.is_none() { return Ok(()); }
+        if self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
+            self.cancel_effect_gesture()?;
+            return Ok(());
+        }
+        if let Some(action) = action && let Err(reason) = self.effect_action_ungated(action) {
+            self.cancel_effect_gesture()?;
+            return Err(reason);
+        }
+        self.layer_interaction.gradient_before = None;
+        Ok(())
+    }
+
+    pub(crate) fn finish_quick_property_gesture(&mut self, action: Option<EffectAction>) -> Result<(), String> {
+        if self.selection_masks.quick_property_gesture.is_none() { return Ok(()); }
+        if self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
+            self.cancel_effect_gesture()?;
+            return Ok(());
+        }
+        if let Some(action) = action && let Err(error) = self.effect_action_ungated(action) {
+            self.cancel_effect_gesture()?;
+            return Err(error);
+        }
+        self.selection_masks.quick_property_gesture = None;
+        Ok(())
+    }
+
+    pub(crate) fn finish_effect_gesture(&mut self, action: Option<EffectAction>) -> Result<(), String> {
+        let Some(gesture_ref) = self.effect_gesture.as_ref() else { return Ok(()); };
+        if self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
+            self.cancel_effect_gesture()?;
+            return Ok(());
+        }
+        let layer = occurrence_token(gesture_ref.original.occurrence());
+        let is_trial = gesture_ref.is_trial();
+        let is_paths = matches!(gesture_ref.original, PropertyBaseline::Paths { .. })
+            || action.as_ref().is_some_and(EffectAction::sets_path_property);
+        let is_text_prop = matches!(gesture_ref.original, PropertyBaseline::Text { .. })
+            && !super::text_properties::is_text_outline_property(&gesture_ref.key);
+        if is_trial {
+            let last = action.or_else(|| self.effect_gesture.as_mut().and_then(|g| g.latest.take()));
+            if let Some(a) = last && let Err(error) = self.effect_action_ungated(a) {
+                self.cancel_effect_gesture()?;
+                return Err(error);
+            }
+            if let Some(gesture) = self.effect_gesture.take() {
+                if gesture.detached_curve_point {
+                    self.property_editor_mut_for(layer).clear_selection(&gesture.key);
+                }
+                if let Some(trial) = self.filter_trial.as_mut() {
+                    trial.editor.commit_revision(trial.candidate.revision);
+                }
+                self.refresh_trial_properties();
+            }
+            return Ok(());
+        }
+        if is_paths {
+            let last = self.effect_gesture.take().and_then(|mut g| action.or_else(|| g.latest.take()));
+            self.end_path_preview();
+            let committed = last.map_or(Ok(()), |a| self.effect_action_ungated(a));
+            self.property_editor.commit_revision(self.engine.document().revision);
+            return committed;
+        }
+        if is_text_prop {
+            let shown = self.effect_gesture.take().and_then(|g| g.shown);
+            let committed = match action {
+                Some(a) if !(shown.as_ref() == Some(&a) && self.text_edits.has_pending()) => self.effect_action_ungated(a),
+                _ if self.text_edits.has_pending() => self.commit_pending_text_edit().map(|_| ()),
+                _ => Ok(()),
+            };
+            self.property_editor.commit_revision(self.engine.document().revision);
+            return committed;
+        }
+        let earlier = self
+            .effect_gesture
+            .as_mut()
+            .unwrap()
+            .latest
+            .take()
+            .filter(|_| action.as_ref().is_none_or(|a| !a.sets_path_property()));
+        for a in earlier.into_iter().chain(action) {
+            if let Err(error) = self.effect_action_ungated(a) {
+                self.cancel_effect_gesture()?;
+                return Err(error);
+            }
+        }
+        let Some(gesture) = self.effect_gesture.take() else { return Ok(()) };
+        if gesture.detached_curve_point { self.property_editor.clear_selection(&gesture.key); }
+        let targets = gesture.original.targets();
+        let edited = PropertyBaseline::capture(self.engine.document(), gesture.original.occurrence(), &targets, &gesture.key, gesture.layer_opacity)?;
+        let changed = edited != gesture.original;
+        let original_edit = gesture.original.edit(self.engine.document())?;
+        self.engine.preview_edit(original_edit).map_err(error)?;
+        if changed {
+            self.layer_edit(edited.edit(self.engine.document())?)?;
+        }
+        self.property_editor.commit_revision(self.engine.document().revision);
         Ok(())
     }
 

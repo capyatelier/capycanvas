@@ -18,7 +18,8 @@ use super::{BubbleA11y, BubbleMotionFrame, BubblePart, BubbleVisualState, bubble
 pub trait BubbleBinding: Sized {
     fn tap(id: u32, local: [f32; 2]) -> Self;
     fn drag(grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>, drop_under: DropSurface) -> Self;
-    fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2]) -> Self;
+    fn alloc_adjust(_part: BubbleAdjustment) -> Option<layer_ui::ContactId> { None }
+    fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2], contact: Option<layer_ui::ContactId>) -> Self;
     fn reset(id: u32, hit: BubbleHit, local: [f32; 2]) -> Option<Self>;
     fn resize(id: u32, scale: f32) -> Self;
     fn palette(id: u32, step: i32) -> Self;
@@ -29,7 +30,7 @@ enum Contact {
     Face(BubbleHit),
     Drag,
     Rim,
-    Adjust(BubbleHit, BubbleAdjustment, Option<[f32; 2]>),
+    Adjust(BubbleHit, BubbleAdjustment, Option<[f32; 2]>, Option<layer_ui::ContactId>),
     Button(BubblePart),
     Pair { spread: f32, pinch: Option<(f32, f32)> },
 }
@@ -271,7 +272,7 @@ impl BubbleInteraction {
             (*key).and_then(|id| placements.iter().find(|p| p.id == id).map(|p| (p.center, p.displaced)))
         });
         let turning = self.contacts.values()
-            .find(|d| matches!(d.payload.contact, Contact::Adjust(_, BubbleAdjustment::Beads, _)))
+            .find(|d| matches!(d.payload.contact, Contact::Adjust(_, BubbleAdjustment::Beads, _, _)))
             .and_then(|d| d.payload.id);
         self.motion.step(bubbles, turning, now_ns, reduced);
         let live = |id: &u32| placements.iter().any(|p| p.id == *id);
@@ -422,7 +423,8 @@ impl BubbleInteraction {
                     return Update::intent(reset_intent);
                 }
                 let reset_at = I::reset(id, hit, local).map(|_| local);
-                (Contact::Adjust(hit, adjust, reset_at), Update::intent(I::adjust(id, adjust, C::Down, local)))
+                let contact = I::alloc_adjust(adjust);
+                (Contact::Adjust(hit, adjust, reset_at, contact), Update::intent(I::adjust(id, adjust, C::Down, local, contact)))
             };
             self.contacts.insert(event.press_or_alloc(), DirectDrag::press(BubblePress { id: Some(id), center, scale, contact }, pos, center, Some(event.source), event.device_ns, event.now_ns));
             return update.with_capture();
@@ -458,7 +460,7 @@ impl BubbleInteraction {
                     }
                 }
             },
-            Contact::Adjust(hit, adjust, reset_at) => {
+            Contact::Adjust(hit, adjust, reset_at, contact) => {
                 let position = local(pos, press.center, press.scale);
                 if phase == C::Move && !moving && presented.is_some_and(|b| b.view.lifts_out(hit, position)) {
                     let (radius, away) = (presented.map_or(0.0, |b| b.view.diameter * 0.5), [pos[0] - press.center[0], pos[1] - press.center[1]]);
@@ -466,17 +468,20 @@ impl BubbleInteraction {
                     drag.payload.contact = Contact::Rim;
                     drag.begin_drag([pos[0] - away[0] / len * radius, pos[1] - away[1] / len * radius], pos, pos, &spec, event.device_ns, event.now_ns);
                     *feedback = BubbleFeedback::Grabbing;
-                    return Update::intent(I::drag(BubbleGrab::Rim { id }, C::Down, pos, event.viewport, None, drop_at(pos, Some(id)))).with_rebuild().veto_tap();
+                    return Update::intent(I::adjust(id, adjust, C::Cancel, position, contact))
+                        .with_intent(I::drag(BubbleGrab::Rim { id }, C::Down, pos, event.viewport, None, drop_at(pos, Some(id))))
+                        .with_rebuild()
+                        .veto_tap();
                 }
                 if phase == C::Move {
-                    return Update::intent(I::adjust(id, adjust, C::Move, position));
+                    return Update::intent(I::adjust(id, adjust, C::Move, position, contact));
                 }
                 if phase == C::Up && event.is_double_click()
                     && let Some(reset_intent) = reset_at.and_then(|at| I::reset(id, hit, at))
                 {
-                    Update::intent(I::adjust(id, adjust, C::Cancel, position)).with_intent(reset_intent)
+                    Update::intent(I::adjust(id, adjust, C::Cancel, position, contact)).with_intent(reset_intent)
                 } else {
-                    Update::intent(I::adjust(id, adjust, phase, position))
+                    Update::intent(I::adjust(id, adjust, phase, position, contact))
                 }
             }
             Contact::Drag | Contact::Rim => {

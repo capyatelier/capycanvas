@@ -1314,6 +1314,13 @@ pub(crate) const STREAM_BRUSH_CURVE: u64 = 6;
 pub(crate) const STREAM_GRADIENT: u64 = 7;
 pub(crate) const STREAM_CURVE: u64 = 8;
 pub(crate) const STREAM_LEVELS: u64 = 9;
+pub(crate) const STREAM_PANEL_COLOR: u64 = 10;
+pub(crate) const STREAM_BUBBLE_RING: u64 = 11;
+pub(crate) const STREAM_BUBBLE_WHEEL: u64 = 12;
+pub(crate) const STREAM_BUBBLE_INTENSITY: u64 = 13;
+pub(crate) const STREAM_PROOF_DIAL: u64 = 14;
+pub(crate) const STREAM_PROOF_NUMBER: u64 = 15;
+pub(crate) const STREAM_CALIBRATION: u64 = 16;
 
 pub(crate) fn alloc_contact_id(stream: u64) -> layer_ui::ContactId {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1464,6 +1471,10 @@ pub fn handle_slider_group_pointer(
                     surface, controls, bar_reset.map(|r| r.entry_id), turn, contact, cid, action,
                 ));
             }
+            if matches!(id, SliderId::ProofNumber { .. }) {
+                let cid = sliders.contacts.step(STREAM_PROOF_NUMBER, contact, press);
+                return slider_msg_with_contact(id, contact, val, press.serial.get(), cid);
+            }
             slider_msg_with_gesture(id, contact, val, press.serial.get())
         });
     if let Some(id) = reset_id { let _ = sliders.discard_optimistic_where(|sid| sid == &id); }
@@ -1472,6 +1483,9 @@ pub fn handle_slider_group_pointer(
 pub fn cancel_slider_group(sliders: &mut AppSliderGroup, scoped: bool) -> Update<AppIntent> {
     sliders.inner.cancel(|id, _, val, press| {
         if let Some(cid) = sliders.contacts.take(press) {
+            if matches!(id, SliderId::ProofNumber { .. }) {
+                return slider_msg_with_contact(id, ContactPhase::Cancel, val, press.serial.get(), Some(cid));
+            }
             return AppIntent::from(layer_ui::ControlInput::cancel(cid));
         }
         if scoped || slider_surface(None, id).is_some() {
@@ -1789,6 +1803,9 @@ pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppIntent {
     slider_msg_with_gesture(id, phase, value, 0)
 }
 pub fn slider_msg_with_gesture(id: &SliderId, phase: ContactPhase, value: f32, gesture_id: u64) -> AppIntent {
+    slider_msg_with_contact(id, phase, value, gesture_id, None)
+}
+pub(crate) fn slider_msg_with_contact(id: &SliderId, phase: ContactPhase, value: f32, gesture_id: u64, contact: Option<layer_ui::ContactId>) -> AppIntent {
     let gesture = |a| AppIntent::from(UiAction::Effect {
         action: EffectAction::Gesture { phase, action: Box::new(a) },
     });
@@ -1806,7 +1823,7 @@ pub fn slider_msg_with_gesture(id: &SliderId, phase: ContactPhase, value: f32, g
         }),
         SliderId::GradientPosition { target, index } => gradient::position_action(target, *index, NumericOperation::Value { value: f64::from(value) }, Some(phase)),
         SliderId::ProofNumber { key, document_epoch } => AppIntent::from(ProofAction::Number {
-            key: (*key).into(), value: f64::from(value), phase: Some(phase), document_epoch: Some(*document_epoch),
+            key: (*key).into(), value: f64::from(value), phase: Some(phase), document_epoch: Some(*document_epoch), contact,
         }),
     }
 }

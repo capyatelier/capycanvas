@@ -1315,7 +1315,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut transient_changed = false;
         let mut reset = false;
         match action {
-            crate::CurveEditorAction::Contact { epoch: action_epoch, phase, point, extent, pick_radius } => {
+            crate::CurveEditorAction::Contact { epoch: action_epoch, phase, point, extent, pick_radius, .. } => {
                 if action_epoch != epoch || point.iter().any(|v| !v.is_finite()) {
                     return Ok(());
                 }
@@ -1391,18 +1391,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 (drag.moved, transient_changed) = (true, true);
                             }
                         }
-                        if phase == ContactPhase::Up
-                            && let Some(drag) = session.curve_drag.take()
-                        {
-                            if drag.preset == preset
-                                && drag.key == key
-                                && brush_settings::same_curve_points(&stored_points, &drag.baseline)
-                                && !brush_settings::same_curve_points(&drag.live_points, &drag.baseline)
-                            {
-                                commit_points = Some(drag.live_points);
-                            } else {
-                                transient_changed = true;
-                            }
+                        if phase == ContactPhase::Up {
+                            let _ = self.finish_brush_curve_drag(key)?;
+                            return Ok(());
                         }
                     }
                     ContactPhase::Cancel => {
@@ -1542,6 +1533,33 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_brush_settings();
         }
         Ok(())
+    }
+
+    pub(crate) fn finish_brush_curve_drag(&mut self, key: crate::BrushCurveKey) -> GateResult<bool> {
+        let blocked = self.rendering_suspended || self.workspace_read_only() || self.workspace_transition;
+        let Some(drag) = self.brush_settings.as_mut().and_then(|s| s.curve_drag.take_if(|d| d.key == key)) else {
+            let canceled = self.cancel_active_live_curve();
+            self.refresh_brush_settings();
+            return Ok(canceled);
+        };
+        let preset = self.state.brush.preset;
+        let changed = !blocked
+            && drag.preset == preset
+            && self.tools.curve_points(preset, key).ok().is_some_and(|stored| {
+                brush_settings::same_curve_points(&stored, &drag.baseline)
+                    && !brush_settings::same_curve_points(&drag.live_points, &drag.baseline)
+            });
+        if changed {
+            self.commit_brush_curve(preset, key, drag.live_points)?;
+        } else {
+            let _ = self.reconfigure_active_brush();
+            if self.edit_last_stroke.enabled {
+                let gid = self.edit_last_stroke.active_curve_gesture.take();
+                self.engine.cancel_live_edit_preview(gid);
+            }
+        }
+        self.refresh_brush_settings();
+        Ok(true)
     }
 
     pub(crate) fn brush_editable(&self) -> bool {

@@ -34,8 +34,17 @@ impl BubbleBinding for AppIntent {
     ) -> Self {
         Self::from(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport, velocity, drop_under } })
     }
-    fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2]) -> Self {
-        Self::from(UiAction::Bubble { action: part.action(id, phase, local) })
+    fn alloc_adjust(part: BubbleAdjustment) -> Option<layer_ui::ContactId> {
+        let stream = match part {
+            BubbleAdjustment::Ring => crate::panels::STREAM_BUBBLE_RING,
+            BubbleAdjustment::Wheel(..) => crate::panels::STREAM_BUBBLE_WHEEL,
+            BubbleAdjustment::Intensity => crate::panels::STREAM_BUBBLE_INTENSITY,
+            BubbleAdjustment::Choose | BubbleAdjustment::Beads => return None,
+        };
+        Some(crate::panels::alloc_contact_id(stream))
+    }
+    fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2], contact: Option<layer_ui::ContactId>) -> Self {
+        Self::from(UiAction::Bubble { action: part.action(id, phase, local, contact) })
     }
     fn reset(id: u32, hit: BubbleHit, local: [f32; 2]) -> Option<Self> {
         hit.reset_action(id, local).map(|action| Self::from(UiAction::Bubble { action }))
@@ -1081,7 +1090,7 @@ mod tests {
         assert!(host.has_pointer_capture());
         assert!(down.ui_actions().any(|a| matches!(
             a,
-            UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position } }
+            UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position, .. } }
                 if *id == brush_id
                     && (position[0] - p_start_local[0]).abs() < 1.0
                     && (position[1] - p_start_local[1]).abs() < 1.0
@@ -1089,7 +1098,7 @@ mod tests {
         let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, p_move, vp, 10_000_000);
         assert!(mv.ui_actions().any(|a| matches!(
             a,
-            UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, position } }
+            UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, position, .. } }
                 if *id == brush_id
                     && (position[0] - p_move_local[0]).abs() < 1.0
                     && (position[1] - p_move_local[1]).abs() < 1.0
@@ -1568,10 +1577,11 @@ mod tests {
             _ => None,
         }).collect::<Vec<_>>();
         let ended = |p: &[ContactPhase]| p.first() == Some(&ContactPhase::Down) && p.last() == Some(&ContactPhase::Up);
-        let wheel: Vec<_> = actions.iter().filter_map(|a| match a {
+        let wheel_raw: Vec<_> = actions.iter().filter_map(|a| match a {
             UiAction::Bubble { action: BubbleAction::Wheel { id: w, phase, .. } } if *w == id => Some(*phase), _ => None,
         }).collect();
-        let wheel = if wheel.last() == Some(&ContactPhase::Cancel) { Vec::new() } else { wheel };
+        let wheel_cancelled_before_rim = wheel_raw.first() == Some(&ContactPhase::Down) && wheel_raw.last() == Some(&ContactPhase::Cancel);
+        let wheel = if wheel_raw.last() == Some(&ContactPhase::Cancel) { Vec::new() } else { wheel_raw };
         let tap = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Tap { id: t, .. } } if *t == id));
         let resize = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Resize { id: r, .. } } if *r == id));
         let (moved, rim) = (phases(BubbleGrab::Bubble { id }), phases(BubbleGrab::Rim { id }));
@@ -1584,7 +1594,7 @@ mod tests {
         if quiet && menu == Some(layer_ui::ContextTarget::Bubble { id }) { return Outcome::Menu; }
         if quiet && menu == Some(layer_ui::ContextTarget::BubblePalettes { id }) { return Outcome::PalettesMenu; }
         if let [step] = steps[..] && still && !tap && menu.is_none() { return Outcome::Steps(step); }
-        if ended(&rim) && moved.is_empty() && picked && !wheel.iter().any(|p| matches!(p, ContactPhase::Up | ContactPhase::Cancel)) {
+        if ended(&rim) && moved.is_empty() && wheel_cancelled_before_rim {
             return Outcome::LiftsByRim;
         }
         if ended(&moved) && rim.is_empty() && !tap && wheel.is_empty() { return if resize { Outcome::Resizes } else { Outcome::Moves }; }

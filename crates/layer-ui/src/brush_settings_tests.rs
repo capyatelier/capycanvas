@@ -1154,7 +1154,7 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
     let epoch = pen_pressure.curve.controls.epoch;
     s.dispatch(UiAction::CurveEditor {
         target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
-        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [50.0, 20.0], extent: [100.0, 100.0], pick_radius: None },
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [50.0, 20.0], extent: [100.0, 100.0], pick_radius: None, contact: None },
     }).unwrap();
     s.dispatch(UiAction::CurveEditor {
         target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
@@ -3603,11 +3603,11 @@ fn cancelling_curve_drag_with_escape_restores_brush_history_and_redo() {
     let target = CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() };
     s.dispatch(UiAction::CurveEditor {
         target: target.clone(),
-        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 100.0], extent: [200.0, 200.0], pick_radius: None },
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 100.0], extent: [200.0, 200.0], pick_radius: None, contact: None },
     }).unwrap();
     s.dispatch(UiAction::CurveEditor {
         target: target.clone(),
-        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Move, point: [100.0, 40.0], extent: [200.0, 200.0], pick_radius: None },
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Move, point: [100.0, 40.0], extent: [200.0, 200.0], pick_radius: None, contact: None },
     }).unwrap();
     s.dispatch(UiAction::CurveEditor {
         target,
@@ -6194,7 +6194,7 @@ fn a_setting_resets_with_everything_its_pen_pop_up_holds() {
     let key = BrushCurveKey::from_response_channel(layer_core::ResponseChannel::PressureSize);
     let epoch = s.state.brush_settings.as_ref().unwrap().curve(key).unwrap().1.controls.epoch;
     for phase in [ContactPhase::Down, ContactPhase::Up] {
-        let action = CurveEditorAction::Contact { epoch, phase, point: [50.0, 10.0], extent: [100.0, 100.0], pick_radius: None };
+        let action = CurveEditorAction::Contact { epoch, phase, point: [50.0, 10.0], extent: [100.0, 100.0], pick_radius: None, contact: None };
         s.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, action }).unwrap();
     }
     let row = s.state.brush_settings.as_ref().unwrap().row("size").unwrap().clone();

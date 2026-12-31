@@ -253,6 +253,7 @@ impl PanelModule for ColorPanel {
                             .with_intent(color_contact(scope, ContactPhase::Up, None));
                     }
                     let press = event.press_or_alloc();
+                    let scope = scope.with_contact(Some(crate::panels::alloc_contact_id(crate::panels::STREAM_PANEL_COLOR)));
                     drag.action(event.pos).map_or_else(Update::consumed, |action| self.start_drag(press, scope, Some(drag), action))
                 }
                 PointerPhase::Move => {

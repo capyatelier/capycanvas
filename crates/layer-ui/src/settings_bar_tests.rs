@@ -2529,9 +2529,9 @@ fn brush_settings_bar_follows_bubble_ring_saves_per_brush_matches_halo_undo_and_
     let ring = halo_s.bubbles().into_iter().find(|b| b.id == bubble_id).unwrap().rings.into_iter().find(|r| r.setting == "smoothing_strength").unwrap();
     let p0 = ring.arc.point(0.2);
     let p1 = ring.arc.point(0.8);
-    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Down, position: p0 } }).unwrap();
-    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Move, position: p1 } }).unwrap();
-    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Up, position: p1 } }).unwrap();
+    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Down, position: p0, contact: None } }).unwrap();
+    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Move, position: p1, contact: None } }).unwrap();
+    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Up, position: p1, contact: None } }).unwrap();
 
     let smoothing_ref = bar_s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
     let cid = UiSession::<Recorder>::test_contact_id(901);

@@ -36,14 +36,14 @@ fn bubble_adjustments_keep_the_pressed_part_for_every_contact_phase() {
     let position = [12., -19.];
     for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up, ContactPhase::Cancel] {
         for (hit, wheel, expected) in [
-            (BubbleHit::Ring, None, BubbleAction::Ring { id, phase, position }),
+            (BubbleHit::Ring, None, BubbleAction::Ring { id, phase, position, contact: None }),
             (BubbleHit::Bead, None, BubbleAction::Beads { id, phase, position }),
             (BubbleHit::Item(3), None, BubbleAction::Choose { id, phase, position }),
-            (BubbleHit::Intensity, None, BubbleAction::Intensity { id, phase, position }),
-            (BubbleHit::Wheel, Some(ColorWheelPart::Hue), BubbleAction::Wheel { id, phase, part: ColorWheelPart::Hue, position, pointer: None }),
-            (BubbleHit::Wheel, Some(ColorWheelPart::Field), BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None }),
+            (BubbleHit::Intensity, None, BubbleAction::Intensity { id, phase, position, contact: None }),
+            (BubbleHit::Wheel, Some(ColorWheelPart::Hue), BubbleAction::Wheel { id, phase, part: ColorWheelPart::Hue, position, pointer: None, contact: None }),
+            (BubbleHit::Wheel, Some(ColorWheelPart::Field), BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None, contact: None }),
         ] {
-            assert_eq!(BubbleAdjustment::for_hit(hit, wheel, None).unwrap().action(id, phase, position), expected);
+            assert_eq!(BubbleAdjustment::for_hit(hit, wheel, None).unwrap().action(id, phase, position, None), expected);
         }
     }
     for hit in [BubbleHit::Face, BubbleHit::Half(0), BubbleHit::Card, BubbleHit::Pill, BubbleHit::Wheel] {

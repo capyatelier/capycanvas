@@ -39,7 +39,7 @@ impl EditableResponse for TiltResponse {
     fn sensitivity(&mut self,more:bool)->usize { self.sensitivity(more);self.points().len()-1 }
 }
 
-pub(super) struct PointDrag<R> { baseline: R, index: Option<usize>, press: [f32; 2], extent: [f32; 2] }
+pub(super) struct PointDrag<R> { baseline: R, index: Option<usize>, press: [f32; 2], extent: [f32; 2], contact: Option<crate::ContactId> }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ResponseArea { pub bounds: Bounds, pub caption_buttons: [Bounds; 2] }
@@ -179,13 +179,24 @@ impl<R: EditableResponse> Calibration<R> {
         let before = self.frame.bounds;
         self.frame.fit(extent, area);
         (self.frame.bounds != before && self.point_drag.is_some())
-            .then_some(CurveEditorAction::Contact { epoch: self.epoch, phase: ContactPhase::Cancel, point: [0.; 2], extent: [1.; 2], pick_radius: None })
+            .then_some(CurveEditorAction::Contact { epoch: self.epoch, phase: ContactPhase::Cancel, point: [0.; 2], extent: [1.; 2], pick_radius: None, contact: self.point_drag.as_ref().and_then(|drag| drag.contact) })
+    }
+    fn finish_contact(&mut self, contact: Option<crate::ContactId>, cancel: bool) -> bool {
+        let Some(drag) = self.point_drag.take_if(|drag| drag.contact == contact) else { return false };
+        if cancel && let Some(draft) = &mut self.draft {
+            *draft = drag.baseline;
+            self.selected = None;
+        }
+        true
+    }
+    pub fn end_contact(&mut self, id: crate::ContactId, cancel: bool) -> bool {
+        self.finish_contact(Some(id), cancel)
     }
     pub fn action(&mut self, action: CurveEditorAction) -> bool {
         let Some(draft) = &mut self.draft else { return false; };
         let mut cancelled=false;
         match action {
-            CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius } => {
+            CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius, contact } => {
                 if epoch != self.epoch || point.iter().any(|v| !v.is_finite()) { return false; }
                 match phase {
                     ContactPhase::Down => {
@@ -195,9 +206,12 @@ impl<R: EditableResponse> Calibration<R> {
                         let index = super::effects::curves::hit_within(&draft.points(), point, extent, radius)
                             .or_else(|| draft.insert([point[0] / extent[0], 1. - point[1] / extent[1]]));
                         self.selected = index;
-                        if let Some(index) = index { self.point_drag = Some(PointDrag { baseline, index: Some(index), press: point, extent }); }
+                        if let Some(index) = index { self.point_drag = Some(PointDrag { baseline, index: Some(index), press: point, extent, contact }); }
                     }
                     ContactPhase::Move | ContactPhase::Up => {
+                        if self.point_drag.as_ref().is_none_or(|drag| drag.contact != contact) {
+                            return false;
+                        }
                         if let Some(drag) = &mut self.point_drag && let Some(index) = drag.index {
                             let origin = drag.baseline.points().get(index).copied()
                                 .filter(|_| drag.baseline.points().len() == draft.points().len())
@@ -208,9 +222,9 @@ impl<R: EditableResponse> Calibration<R> {
                                 self.selected = None; drag.index = None;
                             }
                         }
-                        if phase == ContactPhase::Up { self.point_drag = None; }
+                        if phase == ContactPhase::Up { self.finish_contact(contact, false); }
                     }
-                    ContactPhase::Cancel => if let Some(drag) = self.point_drag.take() { *draft = drag.baseline; self.selected = None; cancelled=true; },
+                    ContactPhase::Cancel => { cancelled = self.finish_contact(contact, true); }
                 }
             }
             CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius } => {
