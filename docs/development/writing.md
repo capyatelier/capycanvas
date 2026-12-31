@@ -26,9 +26,10 @@
   before relying on it.
 - State each rule once, in the guide that owns it, and link to it from elsewhere.
 - An engine's page names its algorithms, gives their equations and constants, and
-  says what each choice replaced and what it costs. The
-  [whitepaper](../engineering.md) sets the tone and level of detail. Every new guide
-  gets a line in the [index](../README.md).
+  says what each choice replaced and what it costs. Each key part opens with a
+  diagram, drawn with [`kit.py`](../assets/engine/kit.py) in one SVG for both themes.
+  The [whitepaper](../engineering.md) sets the tone and level of detail. Every new
+  guide gets a line in the [index](../README.md).
 
 ## Style
 
