@@ -297,8 +297,9 @@ When a view's level would need a native window larger than its Scene grant
 or a texture, for example a large photo with a blur at about half zoom
 on a 4K screen, the display presents the next coarser level that fits.
 
-Below 100% the settled display reduces each layer to the view's level and
-composes there, and the working layer's below and above halves are composed the
+[Layer composition](composition.md) explains how a stack is evaluated, cut at the
+working layer and kept current. Below 100% the settled display reduces each layer
+to the view's level and composes there, and the working layer's below and above halves are composed the
 same way, so Undo, Fit and strokes do no full-resolution composition. For a
 bounded, effect-free whole view, the graph remembers which paint and mask
 occurrences lie outside the retained layers above and below the working layer.
@@ -845,8 +846,9 @@ values. Blend modes, clipping, masks, opacity and groups work on the encoded
 values directly. Scene draws convert behind a uniform; effect shaders are
 compiled once per blend space, because a branch in every filter pixel costs a
 Linear document time. Either way a Linear document runs the arithmetic it ran
-before the setting existed. Resampling stays linear: layer pixels are sampled or
-reduced first and converted after.
+before the setting existed. Transforms and placed layers are resampled in linear
+light and converted after. Reducing a layer for a zoomed-out view encodes each
+pixel first and averages the encoded values.
 
 **Writers.** These put layer pixels into the composite and encode them:
 - scene draws of layer pixels: `scene_space` in

@@ -284,8 +284,8 @@ drawn whatever the allowance. The others wait for room and show their last pixel
 
 ### Exact pages at rest
 
-After a stroke over a zoomed-out drawing, the view is composed again from document
-pixels with every filter exact, starting at the center of the view. A page's cost
+After a stroke over a zoomed-out drawing, filters that need document pixels are
+evaluated again from them, starting at the center of the view. A page's cost
 is estimated as its area times the images it reads, plus its filtered window times
 the number of passes. One page always proceeds, and the rest wait once the estimate
 exceeds the allowance.

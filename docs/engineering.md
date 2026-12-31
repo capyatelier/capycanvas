@@ -42,7 +42,8 @@ are cached, redrawing a zoomed-out view costs work in proportion to the window, 
 the document.
 
 Reducing before blending gives a slightly different answer from blending before
-reducing whenever a blend mode is nonlinear. We accept that below 100% zoom.
+reducing. Even for Normal, a texel is off by the covariance of the layer's coverage
+and the color under it. We accept that below 100% zoom.
 Views at 100% and above, exports, color samples and fills use exact
 document-resolution pixels.
 
@@ -90,7 +91,7 @@ More: [stored pixels](internals/rendering.md#stored-pixels-and-the-viewport),
   <img src="assets/engine/pipeline.svg" width="880" alt="Pen samples become dabs on the CPU. The GPU paints the touched tiles, blends them between the layers above and below, and draws the screen.">
 </p>
 
-### Layers as a balanced tree
+### Two images around the working layer
 
 A layer stack looks like a loop from bottom to top, where any edit repaints
 everything above it. Premultiplied source-over is associative, though:
@@ -99,15 +100,21 @@ everything above it. Premultiplied source-over is associative, though:
 (A over B) over (C over D)  =  A over (B over (C over D))
 ```
 
-We regroup each run of Normal layers into a balanced binary tree and cache its
-branches per tile. When those branches fit in memory, changing one layer in a run
-of *n* recomputes about log₂ *n* blends. While you paint, everything below the
-active layer is held as one image and everything above it as another. A stroke does
+The stack can therefore be cut at the layer you're working on. For each 256 px cell
+of the screen we keep one image of everything above that layer and one of everything
+below, and an edit costs two blends: `above over (layer over below)`. A stroke does
 the same work over 8 Normal layers as over 32.
 
-Blend modes, clipping, masks and group opacity can't be regrouped this way. They
-end a run and become nodes of their own, so a stack full of Multiply layers gains
-less.
+We used to cache every branch of a balanced tree over the stack, which made an edit
+to any of *n* layers cost log₂ *n* blends. With 32 layers that was up to 30 more
+images per cell. Now choosing another layer rebuilds the two, nearest the pointer
+first, while nothing else is drawing.
+
+Everything below can be in any blend mode, because it is evaluated as a whole.
+Everything above has to make sense without its backdrop. A Multiply layer or an
+adjustment there prevents the cut, and each cell a stroke touches blends the whole
+stack.
+
 Damage is tracked as separate rectangles per brush contact. Two distant touches in
 one frame don't invalidate the tiles between them.
 
@@ -150,7 +157,7 @@ latency, and a fast stroke can tear. Each damaged region is finished off screen,
 panels included, before it is copied over. Panning and zooming use the ordinary
 swapchain, because a tear across the whole picture is easy to see.
 
-More: [incremental composition](internals/rendering.md#incremental-composition),
+More: [layer composition](internals/composition.md),
 [filters](internals/filters.md),
 [blend space](internals/rendering.md#blend-space), [color](internals/color.md),
 [transforms](internals/transforms.md), [pen input](internals/stroke-input.md) and

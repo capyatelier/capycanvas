@@ -25,7 +25,7 @@ One page owns the design of each engine.
 | --- | --- |
 | [Tile storage and memory](internals/memory.md) | How tiles move between GPU, RAM and disk, and what happens when memory runs out. |
 | [Stored pixels](internals/rendering.md#stored-pixels-and-the-viewport) | Layer pages, formats, layer extents and merges. |
-| [Zoomed-out composition](rendering/display-composition.md) | Blending at screen resolution, and where it differs from exact pixels. |
+| [Display composition](rendering/display-composition.md) | Contracts for the viewport window, previews, the Navigator and refinement. |
 | [Documents and undo](internals/documents.md) | What a drawing records, and how edits and history share it. |
 | [Saving and history](internals/saving.md) | Checkpoints that survive a crash halfway through a write, undo by swapping, and the `.capy` file. |
 | [Session recovery](internals/session-recovery.md) | What a session keeps, who owns it, and how each platform restores it. |
@@ -37,7 +37,7 @@ One page owns the design of each engine.
 
 | Engine | What its page explains |
 | --- | --- |
-| [Layer composition](internals/rendering.md#incremental-composition) | Damage, cached branches and blend boundaries. |
+| [Layer composition](internals/composition.md) | Turning a stack into an expression, two images around the working layer, page names and blend equations. |
 | [Filter engine](internals/filters.md) | Fusion, region planning, local tone, pattern filters and pacing. |
 | [Filter definitions](reference/runtime-filters.md) | The format of a filter, its color spaces and its import contract. |
 | [Transforms and resampling](internals/transforms.md) | Kernels, splitting large layers, perspective, mesh warp and image objects. |

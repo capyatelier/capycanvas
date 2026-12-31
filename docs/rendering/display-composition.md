@@ -105,12 +105,10 @@ required images take priority under pressure. A first stroke prepares only its
 required level. A compact prediction cannot update
 a source level finer than its own sampling grid.
 
-The shared layer traversal builds an expression tree. Normal premultiplied
-source-over runs use associativity, with each layer's opacity applied before
-regrouping into balanced branches across the whole run. Transparent constant fills
-add no operand. Power-of-two grouping boundaries and empty layer positions
-preserve lower branches when painting starts; transparent operands require no
-image or blend pass. Group opacity, masks, clipping and non-normal blends
+The shared layer traversal builds an expression tree and cuts it at the working
+layer, as [Layer composition](../internals/composition.md) explains. Each layer's
+opacity is applied before Normal runs are regrouped. Transparent constant fills
+add no operand, and transparent operands require no image or blend pass. Group opacity, masks, clipping and non-normal blends
 remain expression boundaries. Exact and reduced composition share blend formulas
 and document-depth flags, including clipped layers and extended float colors.
 The document blend space invalidates composed branches and selects the shared
@@ -132,13 +130,11 @@ intervening pages valid. Attached effects form owner-local expression branches
 before outer blending or common-base clipping; independent owners and valid
 upstream spatial stages retain their caches. Branch images share the display
 allowance with source levels, after reserving required sources, evaluation
-scratch, command storage and presentation mips. Large unchanged branches get
-priority. No cached expression owns original image bytes or raster history.
+scratch, command storage and presentation mips. No cached expression owns original
+image bytes or raster history.
 
 Evaluation visits the child needing more scratch first, reuses completed
-branches, and writes changed pages into a stable root image. An edit in a
-balanced normal run needs logarithmically many composition operations when
-its unchanged branches fit the budget. Normal root writes from retained, full-plan
+branches, and writes changed pages into a stable root image. Normal root writes from retained, full-plan
 images with unit opacity and no conversion or preview share the existing compute
 composition pass across independent dirty regions before output mips. Scratch
 inputs, root aliases, shifted or cropped plans, opacity, other blend modes and
