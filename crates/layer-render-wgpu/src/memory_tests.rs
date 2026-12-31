@@ -487,6 +487,23 @@ fn a_lane_waits_on_the_victims_its_search_retires_and_rechecks_once_when_they_dr
 }
 
 #[test]
+fn a_spare_buffer_returned_during_a_search_is_freed_by_that_search() {
+    let mut r = renderer(Default::default(), layer_core::DeviceMemoryFacts {budget_bytes: Some(1 << 30), ..Default::default()}).unwrap();
+    let [spare, late] = [(); 2].map(|_| r.raster_buffers.take(&r.device, 32 * MIB));
+    r.raster_buffers.put(spare);
+    r.publish_memory(); r.factory.memory_budget().flush_reports(); r.refresh_memory_limits(); r.sync_raster_report();
+    let heap = r.raster_tiers.raster.heap().clone();
+    heap.evict(32 * MIB, crate::residency::Class::Fallback);
+    let (pool, late) = (r.raster_buffers.clone(), std::sync::Mutex::new(Some(late)));
+    let returned: Arc<dyn Fn() + Send + Sync> = Arc::new(move || if let Some(late) = late.lock().unwrap().take() { pool.put(late); });
+    assert!(heap.retiring().is_some_and(|batch| batch.pending_with(Some(&returned))));
+    let wanted = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used()) + 16 * MIB;
+    let admitted = r.try_group(wanted, 0, crate::frame_demand::Allowance::Fresh);
+    assert!(heap.retiring().is_none(), "the search leaves no spare buffer that only another search would free");
+    assert!(admitted.is_ok(), "the room of the late spare goes to the stroke");
+}
+
+#[test]
 fn a_private_capture_refused_beside_a_live_stroke_leaves_the_strokes_lane_alone() {
     let mut r = renderer(Default::default(), layer_core::DeviceMemoryFacts {budget_bytes: Some(1 << 30), ..Default::default()}).unwrap();
     r.publish_memory(); r.factory.memory_budget().flush_reports(); r.refresh_memory_limits(); r.sync_raster_report();

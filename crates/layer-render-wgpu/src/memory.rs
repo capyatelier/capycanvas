@@ -406,16 +406,22 @@ impl WgpuRasterizer {
             },
         }
     }
+    pub(crate) fn admit_raster(&self,tier:&Arc<crate::residency::Tier>,class:crate::residency::Class,bytes:u64)->Result<crate::residency::Reservation,crate::residency::Blocked> {
+        loop {
+            let admitted=tier.admit(class,bytes);
+            if admitted.is_ok() || !self.raster_buffers.release_evicted() {return admitted;}
+        }
+    }
     fn try_group(&mut self,raster:u64,display:u64,allowance:crate::frame_demand::Allowance)->Result<(crate::residency::Reservation,crate::residency::Reservation),crate::residency::Blocked> {
         #[cfg(test)] crate::test_support::PassCounts {raster_admissions:1,..Default::default()}.record();
         let class=crate::residency::Class::Authored;
         self.sync_raster_report();self.factory.memory_budget().flush_reports();
         let tiers=self.raster_tiers.clone();
-        let held=if allowance==crate::frame_demand::Allowance::Fresh {tiers.admitted.admit(class,raster).or_else(|blocked| {
+        let held=if allowance==crate::frame_demand::Allowance::Fresh {self.admit_raster(&tiers.admitted,class,raster).or_else(|blocked| {
             let mut encoder=submission::CommandEncoder::new(&self.device,&Default::default());
             self.evict_raster(blocked.deficit(),&[],&[],&mut encoder);
             if encoder.has_work() {self.last_submission=encoder.submit(&self.queue);}
-            tiers.admitted.admit(class,raster)
+            self.admit_raster(&tiers.admitted,class,raster)
         })} else {tiers.admitted.admit_unevicted(class,raster)}.map_err(|blocked|blocked.with(self.scene_tiers.display.wanting(class,display)))?;
         let display_tier=&self.scene_tiers.display;
         let source=if display==0 {display_tier.admit(class,0)} else {self.admit_unstopped(None,display_tier,class,display,allowance)}

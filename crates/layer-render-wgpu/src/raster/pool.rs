@@ -29,10 +29,10 @@ impl BufferPool {
             retained:crate::residency::Tier::within(raster),evicted:Default::default(),priority:Default::default()}
     }
     pub(crate) fn charge(&self,bytes:u64)->crate::residency::Charge {self.transfer.charge(bytes)}
-    pub fn release_evicted(&self) {
-        if !self.evicted.swap(false,Ordering::AcqRel) {return;}
+    pub fn release_evicted(&self)->bool {
+        if !self.evicted.swap(false,Ordering::AcqRel) {return false;}
         let retired=self.resources.lock().unwrap().extract_if(..,|(_,_,lease)|lease.evicted()).collect::<Vec<_>>();
-        drop(retired);
+        !retired.is_empty()
     }
     pub fn memory_bytes(&self) -> [u64; 2] {
         let resources=self.resources.lock().unwrap();

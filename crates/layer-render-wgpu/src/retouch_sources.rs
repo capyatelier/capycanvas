@@ -31,7 +31,7 @@ struct Page {
 }
 impl Page {
     fn admit(r:&WgpuRasterizer,class:residency::Class)->Result<residency::Reservation,residency::Blocked> {
-        r.raster_tiers.retouch.admit(class,u64::from(PAGE_SIZE).pow(2)*u64::from(r.device.working_format().block_copy_size(None).unwrap()))
+        r.admit_raster(&r.raster_tiers.retouch,class,u64::from(PAGE_SIZE).pow(2)*u64::from(r.device.working_format().block_copy_size(None).unwrap()))
     }
     fn new(r:&WgpuRasterizer,held:residency::Reservation,label:&'static str)->Self {
         let (texture,view)=create_color_target(&r.device,[PAGE_SIZE;2],label);
