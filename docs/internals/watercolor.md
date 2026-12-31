@@ -36,8 +36,8 @@ it.
 
 The pressure *q* has a range *ℓ* of 28 px at *h* = 1, 15 px at 0.3 and 6 px at
 0.1. The diagram runs the solver at those depths with a 72 px brush at 600 px/s.
-Jacobi shrinks the slowest error by 4ℓ²/(4ℓ² + Δx²) per iteration, 0.89 at *h* =
-1. After 12 iterations a quarter of that error is left, but it is nearly uniform
+Jacobi shrinks the slowest error by 4ℓ²/(4ℓ² + Δx²) per iteration, 0.89 at
+*h* = 1. After 12 iterations a quarter of that error is left, but it is nearly uniform
 across the wash and only the gradient of *q* moves water.
 
 Each dispatch runs two iterations. An 8 × 8 workgroup computes the first for its
