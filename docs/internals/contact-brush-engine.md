@@ -60,7 +60,7 @@ controls and rejected alternatives. The pose editor is not implemented.
 Dry media do not use stamp spacing, size variation or rotation variation; their
 contact path bypasses that math. Tip angle offsets the contact's orientation.
 
-Paper is the nearest [Paper layer](../development/paper.md) at or below the
+Paper is the nearest [Paper layer](paper.md) at or below the
 stroke's layer, unless the brush names a paper of its own. It is resolved at
 pen-down and kept with the stroke. Sampling depends only on document coordinates,
 so moving a layer leaves the tooth on the drawing.

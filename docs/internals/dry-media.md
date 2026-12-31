@@ -69,18 +69,14 @@ axis is the brush size.
 
 ### Paper height
 
-The height map is baked from a texture program or an imported image. A probe of
-65,536 positions finds the 0.5th and 99.5th percentiles, which become 0 and 1, and
-the distance between them is kept as the paper's relief. *S* is the brush's own
-value times Texture strength times relief / 100 µm. An image has no physical
-height and counts as 100 µm.
+The height map is [baked](paper.md#the-bake) from a texture program or an imported
+image, with 0 and 1 at its 0.5th and 99.5th percentiles and the distance between them
+kept as the paper's relief. *S* is the brush's own value times Texture strength times
+relief / 100 µm. An image has no physical height and counts as 100 µm.
 
-A texel of a built-in paper takes one sample, displaced from its center by a
-Gaussian of σ = ½ texel. Averaging several would remove the noise and also
-compress the heights. A threshold acts on their histogram, so pencil tone would
-then change with the drawing's resolution. The Sobel slope of the same map
-[lights the paper](../development/paper.md#lighting) on screen. Brushes read only
-the height.
+A texel of a built-in paper takes one displaced sample. Averaging several would
+remove the noise and also compress the heights. A threshold acts on their histogram,
+so pencil tone would then change with the drawing's resolution.
 
 ## Sweeping the tip along the path
 

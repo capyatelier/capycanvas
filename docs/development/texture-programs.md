@@ -211,8 +211,8 @@ program.
 2. **Probe.** The source is evaluated at 65,536 positions chosen by a fixed
    hash. The values are read back asynchronously and their 0.5th and 99.5th
    percentiles become `low` and `high`; `relief = high − low` micrometers.
-3. **Bake.** Fragment draws fill an R8Unorm texture in 256 × 256 pages, one page
-   group per submission, so no submission runs long. Each texel evaluates the
+3. **Bake.** Fragment draws fill an R8Unorm texture in 256 × 256 pages. The number of
+   pages per submission follows the time the last one took, between 12 and 24 ms. Each texel evaluates the
    source once, at its center plus a Gaussian offset drawn from a hash of the
    texel, and stores `(h − low) / (high − low)` clamped to `[0, 1]`. The offset
    is σ = 0.5 texel for programs; for images it depends on the shrink factor
@@ -817,7 +817,7 @@ over a soft, fibrous base.
 
 | Parameter | Unit | Range | Default |
 | --- | --- | --- | --- |
-| `cell` | mm | 6–40 | 22 |
+| `cell` | mm | 14–40 | 21 |
 | `seed` | count | 0–16777215 | 1 |
 
 Preset: Toilet. Period 64 mm. Source:

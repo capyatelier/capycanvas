@@ -6,8 +6,9 @@ Paper gives a drawing a surface. A Paper layer holds the sheet's color and its
 texture; every brush that reacts to tooth reads the height of the paper under
 the layer it paints on. Texture None keeps only the sheet color. Textures come
 from built-in [texture programs](texture-programs.md) or imported images. A small
-paper library lets artists choose, import and reuse them. Brushes own no grain
-textures.
+paper library lets artists choose, import and reuse them. A brush can also name a
+paper of its own. [Paper](../internals/paper.md) explains how surfaces are generated,
+baked and lit.
 
 This guide covers what artists see, the resolution model, the layer, brushes,
 the library, lighting, rendering, saved data and what each host has.
@@ -20,7 +21,7 @@ the library, lighting, rendering, saved data and what each host has.
 | Texture visibility, Light and Shows through paint, lighting the canvas and exports; Texture visibility in New drawing and its presets | Light and Shows through paint in New drawing |
 | One resolution per drawing, 300 ppi by default | Texture parameters in Properties and saved variations |
 | None and 38 built-in papers from eighteen programs | Portable user texture programs, shared with a portable custom-filter contract |
-| Every grain brush follows the paper | Per-brush textures |
+| Every grain brush follows the paper, or a paper of its own | |
 | Importing a paper image and an app-wide paper library | Paper that changes as it is drawn on: burnishing, sizing, absorbency |
 | A brief preview of the paper on the canvas when it changes | Non-repeating full sheets and deckle edges |
 
@@ -185,11 +186,10 @@ any other Paper bakes it into paint, as for any fill.
 
 ## Brushes
 
-- **Every grain brush follows the paper.** `BrushGrain` in
-  [`layer-core`](../../crates/layer-core/src/lib.rs) holds only Texture
-  strength; brushes have no grain asset, scale, rotation, offset jitter or
-  moving grain, and [`builtin_masks.rs`](../../crates/layer-render-wgpu/src/builtin_masks.rs)
-  has no CPU paper generators. Watercolor transport fields and mask tips are
+- **Grain brushes follow the paper** unless `BrushGrain` in
+  [`layer-core`](../../crates/layer-core/src/lib.rs) names a texture of its own,
+  with its own scale, rotation, jitter and blend mode. Imported brushes and a few
+  built-in ones, such as Chalk, do. Watercolor transport fields and mask tips are
   separate from paper. Transparent Glaze has no grain.
 - **Blenders touch the paper.** Paper-aware blenders apply the dry-media
   contact to how much they blend, so a light pass keeps the tooth and pressure
@@ -197,7 +197,8 @@ any other Paper bakes it into paint, as for any fill.
 - **Relief scales tooth.** Dry media use
   `S = contact paper × Texture strength × relief / 100 µm` in the
   [contact model](../history/brushes/dry-media-contact.md); the multiplicative
-  grain of wet and stamp brushes scales by the same factor.
+  grain of stamp brushes scales by the same factor, up to 1. Watercolor reads the
+  height with a fixed strength.
 - **Brushes read the paper in document pixels.** `paper_uv` in
   [`contact_field.wgsl`](../../crates/layer-render-wgpu/src/contact_field.wgsl)
   adds the target layer's offset, so moving a layer does not shift its tooth.
@@ -213,12 +214,6 @@ any other Paper bakes it into paint, as for any fill.
 - **Previews.** Toolbar strength and slider previews read the active drawing's
   paper; their cache key gains the paper's bake key. Catalog swatches are
   rendered on the default paper.
-
-Per-brush textures stay out of the first version. They would need non-numeric
-tool overrides (`ToolMemory` stores only numbers per setting), library
-references from brush settings and a fallback when a texture is deleted. The
-Paper layer already gives every brush the surface a painter chose; a
-deliberately stylized brush texture is the remaining case.
 
 ## Paper library
 
@@ -305,7 +300,7 @@ with Add to Library; adding it reuses an equal stored image.
   drag never queues a bake for every step. A step is submitted only after the
   previous one has completed, so a slow GPU never queues bake work ahead of
   frames.
-- **Bakes are cached in memory** by program, version, values and tile size,
+- **Bakes are cached in memory** by program, values, mapping and tile size,
   shared between drawings and released when unused. A rebake follows a change
   of texture, Size, Image Size or axis-aligned orientation, not a crop, a
   turn of an already turned sheet or a resolution-only change. A disk cache
@@ -335,8 +330,9 @@ with Add to Library; adding it reuses an equal stored image.
   not consume that interval, and the canvas render thread reports that moment to
   the session. Replacing the renderer resends the relief and preserves its
   remaining visible interval.
-- **Memory** is one byte per texel: 2.3 MB for a 128 mm watercolor tile at
-  300 ppi, 4.3 MB for a 175 mm laid or washi tile, and at most 16 MB.
+- **Memory** is one byte per texel of height and four of slope, plus a third for
+  the smaller levels. At 300 ppi a 128 mm watercolor tile takes 3 MB, and 15 MB once
+  it is lit ([table](../internals/paper.md#the-bake)).
 
 Every change to brush sampling measures the dry-media rows against a matched
 control by the [measuring rules](../performance/measuring.md). Bake time counts
@@ -354,7 +350,8 @@ composite regardless of the retained lighting values.
   `S = 1 − visibility · (slope · light direction)`, from the paper's slope at that
   point. Slopes average to zero over a sheet, so the paper keeps its tone and
   only turns lighter towards the light and darker away from it. Brightening
-  stops at the brightest channel's limit, so highlights never shift hue
+  stops at the brightest channel's limit, so highlights never shift hue, and a
+  pure white sheet gets slightly darker
   ([`paper_shade.wgsl`](../../crates/layer-render-wgpu/src/paper_shade.wgsl)).
   The blend is fixed: a multiply in linear light is how a raised sheet under
   one light changes the color reflected from it.

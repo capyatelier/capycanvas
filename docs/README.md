@@ -58,6 +58,7 @@ One page owns the design of each engine.
 | [Prediction controls](reference/instant-stroke-feedback.md) | Settings, platform mappings and acceptance criteria for the preview at the pen. |
 | [Brush settings](internals/brushes.md) | Smoothing, tapers and pressure as the brush panel offers them. |
 | [Touch gestures](internals/gestures.md) | Telling strokes from gestures, moving the view with two fingers, and ignoring a palm. |
+| [Paper](internals/paper.md) | Surfaces from programs, tiles without a seam, the bake, what a brush reads and lighting the sheet. |
 | [Dry media](internals/dry-media.md) | Pencil, charcoal and chalk: contact with the paper, an exact swept integral and passes over the same grain. |
 | [Stamp brushes](internals/stamps.md) | Buildup order, tile binning, stroke buffers and the coarse grid. |
 | [Blending and mixing](internals/blending.md) | Six contacts in one read, paint carried on the tip, exchange by distance and pigment mixing. |
@@ -88,6 +89,8 @@ One page owns the design of each engine.
 | [Authored model](reference/authored-model.md) | The typed objects the editor and the file format share. |
 | [Saving and captures](reference/project-format.md) | What each kind of save includes. |
 | [Brush recipe](reference/brush-recipe.md) | Every brush setting, its range and its default. |
+| [Paper layer and library](development/paper.md) | Its controls, drawing resolution, the paper library and saved data. |
+| [Texture programs](development/texture-programs.md) | The operators and parameters that make each paper. |
 | [Liquify contract](reference/liquify.md) | Session and history rules, input behavior and acceptance criteria. |
 | [GPU brush stages](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas, and Dither's stored state. |
 | [Shader readiness](internals/shared-shader-readiness.md) | What each feature must prepare before it draws, and what hosts must do. |
@@ -150,8 +153,6 @@ Plans describe work that may not exist yet.
 | [GPU fallbacks](development/gpu-fallbacks.md) | A fallback for each optional GPU feature the app still requires. |
 | [Memory architecture](development/memory-architecture.md) | RAM and VRAM in proportion to the view. |
 | [File format and authored graph](development/capy-format.md) | One graph behind layers and nodes. |
-| [Paper](development/paper.md) | The Paper layer, drawing resolution and the paper library. |
-| [Texture programs](development/texture-programs.md) | A shader language for paper surfaces. |
 | [Phone layout](development/phone-layout.md) · [iPhone](development/phone-layout-iphone.md) | The interface for windows under 480 px on the short side. |
 | [Illustration filters](development/illustration-filters-proposal.md) | Missing filters, their controls and GPU approaches. |
 | [Vector editing](development/vector-roadmap.md) | What remains of vector drawing and SVG editing. |
