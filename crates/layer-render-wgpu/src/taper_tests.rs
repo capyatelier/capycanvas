@@ -956,8 +956,6 @@ fn waiting_pen_up_paintbrush_keeps_end_dab_visible_with_frame_in_flight() {
         fn supports_tiled_sources(&self) -> bool { self.inner.supports_tiled_sources() }
         fn supports_raster_damage(&self) -> bool { self.inner.supports_raster_damage() }
         fn take_paint_timing(&self) -> Option<(u64, f64, bool)> { self.inner.take_paint_timing() }
-        fn evaluation_context(&self) -> layer_core::authored::EvaluationContext { self.inner.evaluation_context() }
-        fn seed_evaluation_context(&mut self, context: layer_core::authored::EvaluationContext) { self.inner.seed_evaluation_context(context); }
         fn poll_pending(&mut self, view: layer_render::ViewState) -> Result<(), Self::Error> {
             let result = self.inner.poll_pending(view);
             self.sync_held();

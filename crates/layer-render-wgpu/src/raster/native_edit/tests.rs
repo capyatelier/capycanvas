@@ -1098,7 +1098,7 @@ fn settle_completed_capture(preview_fits: bool) {
     r.set_preparation_wake(Arc::new(|| {}));
     r.wait_idle().unwrap();
     r.settling = Some(crate::artwork::PendingFrame::new(
-        Arc::new(crate::artwork::Frame::new(frame, Default::default())),
+        Arc::new(crate::artwork::Frame::new(frame)),
         frame.view,
         layer_core::StrokeId(1),
         None,

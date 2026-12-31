@@ -240,7 +240,7 @@ fn grouping_ungrouping_and_duplicating_keep_image_layer_membership_and_placement
     doc.apply(doc.ungroup_layer_edit(group).unwrap()).unwrap();
     assert_eq!((world(&doc, layer), doc.scene().parent(layer)), (moved, None), "ungrouping keeps the document position");
     assert_eq!(doc.scene().object_handle(layer),Some(original));
-    let (edit, copies) = doc.duplicate_layers_edit(&[layer]).unwrap();
+    let (edit, copies) = doc.duplicate_layers_edit(&[layer], &doc.output().context).unwrap();
     doc.apply(edit).unwrap();
     let copied=doc.scene().object_handle(copies[0]).unwrap();assert_ne!(copied,original);
     let [copy,original]=[copied,original].map(|h|doc.scene().object(h).unwrap());assert!(copy.image.same_owner(&original.image) && copy.affine==original.affine);

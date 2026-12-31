@@ -124,7 +124,7 @@ impl DetachedWorkerPool {
         };
         let (renderer, mut worker) = RenderWorker::detached(color, wake, waker);
         renderer.set_test_surface_extent([1280, 800]);
-        worker.hold_contexts();
+        worker.hold_barriers();
         worker.report_startup(*self.startup_progress.lock().unwrap());
         worker.show_drawing();
         if self.hold_presented.load(Ordering::Acquire) {
@@ -164,8 +164,8 @@ impl DetachedWorkerPool {
         for worker in workers.iter_mut() {
             worker.handle_commands();
             worker.release_held(worker.held().len().saturating_sub(1));
-            worker.release_contexts(Default::default());
-            worker.hold_contexts();
+            worker.release_barriers();
+            worker.hold_barriers();
             worker.report_startup(startup);
             worker.show_drawing();
             if held {
@@ -790,7 +790,7 @@ impl OwnerFixture {
         let detached_pool = detached_spawns.then(|| Arc::new(DetachedWorkerPool::new()));
         if detached_pool.is_some() {
             renderer.set_test_surface_extent([1280, 800]);
-            worker.hold_contexts();
+            worker.hold_barriers();
         }
         let surface_lease: Arc<dyn std::any::Any + Send + Sync> = match &detached_pool {
             Some(pool) => Arc::clone(pool) as Arc<dyn std::any::Any + Send + Sync>,
@@ -830,8 +830,8 @@ impl OwnerFixture {
     pub(super) fn deliver(&mut self) -> ctk_runtime::platform::Handled {
         self.worker.handle_commands();
         if let Some(pool) = &self.detached_pool {
-            self.worker.release_contexts(Default::default());
-            self.worker.hold_contexts();
+            self.worker.release_barriers();
+            self.worker.hold_barriers();
             pool.handle_commands();
         }
         let handled = self.body.handle();
@@ -882,8 +882,8 @@ impl OwnerFixture {
         let _ = self.body.render();
         self.worker.handle_commands();
         if let Some(pool) = &self.detached_pool {
-            self.worker.release_contexts(Default::default());
-            self.worker.hold_contexts();
+            self.worker.release_barriers();
+            self.worker.hold_barriers();
             pool.handle_commands();
         }
     }

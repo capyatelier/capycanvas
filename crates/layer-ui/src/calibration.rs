@@ -65,7 +65,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let Some(doc) = self.document_for_serial(trial_serial) else { return; };
         let mut request = ArtworkSampleRequest::new(doc, ArtworkSource::EffectInput(occurrence), position, width);
-        Arc::make_mut(&mut request.query.snapshot).context.elapsed = self.engine.animation_time();
+        Arc::make_mut(&mut request.query.snapshot).context = self.engine.evaluation_context(&doc.artwork);
         if let Some(calibration) = self.eyedropper.calibration.as_mut() {
             calibration.request = Some(request);
         }
@@ -183,7 +183,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         let original = effects::effect_baseline(document, handle)?;
         let page = histogram::tonal_page_channel(self.property_view_for(layer).page.as_deref());
         let mut query = layer_core::ArtworkQuery::new(document, if page == 0 { ArtworkSource::EffectChannels(original.occurrence) } else { ArtworkSource::EffectInput(original.occurrence) });
-        Arc::make_mut(&mut query.snapshot).context.elapsed = self.engine.animation_time();
+        Arc::make_mut(&mut query.snapshot).context = self.engine.evaluation_context(&document.artwork);
         query.validate()?;
         self.cancel_picker();
         self.yield_histogram();

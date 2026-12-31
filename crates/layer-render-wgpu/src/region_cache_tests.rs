@@ -125,8 +125,7 @@ fn region_cache_restore_keeps_all_pages_while_frame_time_advances() {
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
         loop {
             *elapsed+=1.;
-            let frame=Arc::new(artwork::Frame::new(FramePacket {time_seconds:*elapsed,..packet(document.scene(),document.composition().size)},
-                layer_core::EvaluationContext {elapsed:*elapsed,..Default::default()}));
+            let frame=Arc::new(artwork::Frame::new(FramePacket {time_seconds:*elapsed,..packet(document.scene(),document.composition().size)}));
             let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
             r.drain_image_decodes(&mut encoder).unwrap();
             r.prefetch_regions(&frame,&mut encoder,&mut crate::test_support::work(false)).unwrap();

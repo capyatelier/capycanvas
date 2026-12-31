@@ -346,7 +346,7 @@ mod tests {
         let document=layer_core::Document::from_artwork(artwork).unwrap();
         let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         r.ensure_document_metadata(extent,document.scene()).unwrap();
-        r.artwork_frame=Some(Arc::new(artwork::Frame::new(crate::test_support::packet(document.scene(),extent),document.scene().snapshot().context)));
+        r.artwork_frame=Some(Arc::new(artwork::Frame::new(crate::test_support::packet(document.scene(),extent))));
         assert!(r.start_color_sample(ColorSampleRequest {request_id:9,source:ColorSampleSource::Source(target),position:[400;2],area:layer_render::ColorSampleArea::Average5}).unwrap());
         assert!(r.color_sampler.waiting.is_some());assert!(r.paint_layers[0].pages.is_empty());
         let deadline=std::time::Instant::now()+Duration::from_secs(10);

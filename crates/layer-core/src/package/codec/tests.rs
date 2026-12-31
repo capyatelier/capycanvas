@@ -665,7 +665,7 @@ fn effect_replacement_preserves_shared_program_and_undo() {
     let mut document=crate::Document::from_artwork(editable(serialize(&prepare(&fixture(SampleDepth::U8),false)))).unwrap();
     let occurrence=document.artwork.occurrences.resolve(identity(51)).unwrap();
     let application=document.scene().effect_application(occurrence).unwrap().clone();
-    let (edit,copies)=document.duplicate_layers_edit(&[occurrence]).unwrap();document.apply(edit).unwrap();
+    let (edit,copies)=document.duplicate_layers_edit(&[occurrence],&document.output().context).unwrap();document.apply(edit).unwrap();
     document.apply(document.delete_layers_edit(&[occurrence]).unwrap()).unwrap();
     assert!(Arc::ptr_eq(&document.scene().effect_application(copies[0]).unwrap().program,&application.program));
     let before=document.artwork.clone();

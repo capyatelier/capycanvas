@@ -5092,6 +5092,133 @@ mod tests {
             "raster gradient tool paints foreground-to-background between endpoints: {raster_px:?}"
         );
     }
+
+    #[test]
+    fn clock_owner_8b_flatten_with_visible_image_object_under_warp() {
+        use layer_core::authored::{ImageObject, OccurrenceContent};
+        use layer_core::EffectValue;
+        use layer_ui::{CommandId, EffectAction, UiAction, occurrence_token};
+        let extent = [64, 64];
+        let mut doc = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+        );
+        let source = layer_core::color::source::rgba8_source(extent, |x, y| {
+            if ((x / 8) + (y / 8)).is_multiple_of(2) { [255, 255, 255, 255] } else { [0, 0, 0, 255] }
+        });
+        let (photo_occ, edit) = doc.create_object_layer_edit("Photo", ImageObject::new(source.into()), None, 0).unwrap();
+        doc.apply(edit).unwrap();
+        let gpu = layer_render_wgpu::WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let viewport = [128, 128];
+        let mut session = UiSession::from_project(Renderer(Some(Box::new(gpu))), doc, None, viewport, layer_ui::Platform::Windows).unwrap();
+        session.renderer_mut().0.as_mut().unwrap().finish_startup_catalog();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let step_to = |session: &mut UiSession<Renderer>, now_ns: u64, ready: &dyn Fn(&UiSession<Renderer>) -> bool| {
+            loop {
+                session.frame(now_ns, now_ns).unwrap();
+                session.renderer_mut().0.as_mut().unwrap().wait_idle().unwrap();
+                let gpu = session.engine().backend().0.as_ref().unwrap();
+                if gpu.has_presentable_frame()
+                    && !gpu.frame_preparation_pending()
+                    && session.frame_demand() != layer_render::FrameDemand::Work
+                    && ready(session)
+                {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "session did not settle: {}", session.rendering_diagnostics());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        session.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Select { id: occurrence_token(photo_occ), mask: false } }).unwrap();
+        session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "domain_warp".into() } }).unwrap();
+        let warp_occ = session.engine().document().working.occurrence.unwrap();
+        assert_eq!(session.engine().document().scene().order()[..2], [warp_occ, photo_occ]);
+        let warp_h = session.engine().document().scene().effect_handle(warp_occ).unwrap();
+        let warp_tok = occurrence_token(warp_occ);
+        session.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_tok, key: "animate".into(), value: EffectValue::Toggle(true) } }).unwrap();
+        session.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_tok, key: "time".into(), value: EffectValue::Number(0.) } }).unwrap();
+        session.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_tok, key: "speed".into(), value: EffectValue::Number(1.) } }).unwrap();
+
+        step_to(&mut session, 1_000_000_000, &|s| s.engine().metrics().frames >= 1);
+        step_to(&mut session, 3_500_000_000, &|s| {
+            s.engine().evaluation_context(&s.engine().document().artwork).phases.as_slice() == [(warp_h, 2.5)]
+        });
+        session.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_tok, key: "speed".into(), value: EffectValue::Number(0.) } }).unwrap();
+        let stopped_frames = session.engine().metrics().frames;
+        step_to(&mut session, 3_500_000_000, &|s| s.engine().metrics().frames > stopped_frames && !s.engine().has_pending_document_edits());
+        step_to(&mut session, 6_000_000_000, &|s| {
+            let ctx = s.engine().evaluation_context(&s.engine().document().artwork);
+            ctx.elapsed == 5.0 && ctx.phases.as_slice() == [(warp_h, 2.5)]
+        });
+        let snapshot_gpu = session.engine().backend().0.as_ref().unwrap().snapshot_gpu();
+        let doc_before = session.engine().document().clone();
+        let ctx_2_5 = session.engine().evaluation_context(&doc_before.artwork);
+        let expected_2_5 = snapshot_gpu
+            .capture_scene(doc_before.snapshot_with_context(ctx_2_5), layer_core::SceneScope::All, Default::default())
+            .unwrap()
+            .read_region([0, 0, extent[0], extent[1]])
+            .unwrap();
+        let ref_0 = snapshot_gpu
+            .capture_scene(
+                doc_before.snapshot_with_context(layer_core::EvaluationContext { elapsed: 0., phases: std::sync::Arc::default() }),
+                layer_core::SceneScope::All,
+                Default::default(),
+            )
+            .unwrap()
+            .read_region([0, 0, extent[0], extent[1]])
+            .unwrap();
+        assert!(
+            ref_0.iter().any(|p| p[0] <= 0.1 && p[3] >= 0.9) && ref_0.iter().any(|p| p[0] >= 0.9 && p[3] >= 0.9),
+            "photo checkerboard must render"
+        );
+        let diff_indices: Vec<usize> = (0..expected_2_5.len())
+            .filter(|&i| (expected_2_5[i][0] - ref_0[i][0]).abs() >= 0.5)
+            .collect();
+        assert!(diff_indices.len() >= 32, "expected >=32 differing pixels between phase 2.5 and 0, got {}", diff_indices.len());
+
+        session.dispatch(UiAction::Invoke { command: CommandId::FlattenImage }).unwrap();
+        if let Some(notice) = session.state().notice.clone() {
+            let action = notice.actions.first().map(|a| a.id);
+            session.dispatch(UiAction::Notice { id: notice.id, accept: true, action }).unwrap();
+        }
+        step_to(&mut session, 6_016_000_000, &|s| {
+            s.engine().document().scene().occurrence(warp_occ).is_none()
+                && !s.engine().has_pending_document_edits()
+                && !s.engine().raster_backing_pending()
+        });
+        let flat_occ = session.engine().document().working.occurrence.unwrap();
+        let OccurrenceContent::Paint(paint_h) = session.engine().document().scene().occurrence(flat_occ).unwrap().content else {
+            panic!("expected flattened paint layer");
+        };
+        assert!(session.engine().document().artwork.paint.get(paint_h).unwrap().base.is_some(), "flatten with image object must run through Image capture");
+        let flat_px = snapshot_gpu
+            .capture_scene(
+                session.engine().document().snapshot(),
+                layer_core::SceneScope::Members(vec![flat_occ].into()),
+                Default::default(),
+            )
+            .unwrap()
+            .read_region([0, 0, extent[0], extent[1]])
+            .unwrap();
+        let max_err = flat_px
+            .iter()
+            .zip(&expected_2_5)
+            .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
+            .fold(0f32, f32::max);
+        let max_err_0 = flat_px
+            .iter()
+            .zip(&ref_0)
+            .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
+            .fold(0f32, f32::max);
+        assert!(
+            max_err <= 0.02,
+            "flattened paint must match pre-flatten phase 2.5 (max err vs 2.5 = {max_err}, vs 0 = {max_err_0})"
+        );
+        let wrong = diff_indices.iter().filter(|&&i| (flat_px[i][0] - expected_2_5[i][0]).abs() > 0.02).count();
+        assert_eq!(wrong, 0, "{wrong} differing pixels diverged from phase 2.5 (max err vs 0 = {max_err_0})");
+    }
 }
 
 #[cfg(all(test,not(target_arch="wasm32")))]

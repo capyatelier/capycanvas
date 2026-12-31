@@ -466,6 +466,83 @@ impl EffectClock {
         self.phase
     }
 }
+
+#[derive(Clone, Default)]
+pub struct EffectClocks {
+    clocks: std::collections::HashMap<crate::authored::PortableId, (Arc<str>, EffectClock)>,
+    last_phases: Arc<Vec<(crate::authored::EffectHandle, f32)>>,
+    empty: Arc<Vec<(crate::authored::EffectHandle, f32)>>,
+}
+
+impl EffectClocks {
+    pub fn new(artwork: &crate::authored::Artwork) -> Self {
+        let mut clocks = Self::default();
+        let Some(output) = artwork.outputs.get(artwork.default_output) else { return clocks; };
+        let elapsed = if output.context.elapsed.is_finite() { output.context.elapsed } else { 0. };
+        for (handle, id, app) in artwork.effects.iter() {
+            if !app.program.time { continue; }
+            if let Some((_, phase)) = output.context.phases.iter().find(|(h, _)| *h == handle)
+                && phase.is_finite()
+            {
+                let effect = EffectView::new(&app.program, &app.values);
+                clocks.clocks.insert(id, (app.program.id.clone(), EffectClock::at(effect, elapsed, *phase)));
+            }
+        }
+        clocks
+    }
+
+    pub fn context(&self, artwork: &crate::authored::Artwork, accepted: f32, elapsed: f32) -> crate::authored::EvaluationContext {
+        let elapsed = if elapsed.is_finite() { elapsed } else { 0. };
+        let accepted = if accepted.is_finite() { accepted } else { elapsed };
+        if !artwork.effects.iter().any(|(_, _, app)| app.program.time) {
+            return crate::authored::EvaluationContext { elapsed, phases: self.empty.clone() };
+        }
+        let existing = artwork
+            .outputs
+            .get(artwork.default_output)
+            .map(|output| output.context.phases.as_slice())
+            .unwrap_or(&[]);
+        let compute = |(handle, id, app): (crate::authored::EffectHandle, crate::authored::PortableId, &crate::authored::EffectApplication)| {
+            if !app.program.time { return None; }
+            let effect = EffectView::new(&app.program, &app.values);
+            let mut clock = match self.clocks.get(&id) {
+                Some((program, clock)) if program.as_ref() == app.program.id.as_ref() => clock.clone(),
+                Some(_) => EffectClock::default(),
+                None => existing
+                    .iter()
+                    .find(|(h, _)| *h == handle)
+                    .map(|(_, phase)| *phase)
+                    .filter(|phase| phase.is_finite())
+                    .map_or_else(EffectClock::default, |phase| EffectClock::at(effect, accepted, phase)),
+            };
+            let phase = clock.advance(effect, elapsed);
+            Some((handle, if phase.is_finite() { phase } else { 0. }))
+        };
+        let phases = if self.last_phases.iter().map(|(h, p)| (*h, p.to_bits()))
+            .eq(artwork.effects.iter().filter_map(&compute).map(|(h, p)| (h, p.to_bits())))
+        {
+            self.last_phases.clone()
+        } else {
+            Arc::new(artwork.effects.iter().filter_map(compute).collect())
+        };
+        crate::authored::EvaluationContext { elapsed, phases }
+    }
+
+    pub fn accept(&mut self, artwork: &crate::authored::Artwork, context: &crate::authored::EvaluationContext) {
+        let elapsed = if context.elapsed.is_finite() { context.elapsed } else { 0. };
+        for &(handle, phase) in context.phases.iter() {
+            if let Some(id) = artwork.effects.id(handle)
+                && let Some(app) = artwork.effects.get(handle)
+                && app.program.time
+                && phase.is_finite()
+            {
+                let effect = EffectView::new(&app.program, &app.values);
+                self.clocks.insert(id, (app.program.id.clone(), EffectClock::at(effect, elapsed, phase)));
+            }
+        }
+        self.last_phases = context.phases.clone();
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectView<'a> {
     pub program: &'a EffectProgram,
@@ -1252,6 +1329,76 @@ mod tests {
             assert_eq!(captured.advance(effect, 0.), phase);
             assert_eq!(captured.advance(effect, 0.5), phase + rate * 0.5);
         }
+    }
+
+    #[test]
+    fn effect_clocks_tracks_by_portable_id_preserves_undo_and_reuses_arc() {
+        use crate::authored::{Artwork, EffectApplication, EvaluationContext, PortableId};
+
+        let make_app = |id: &str, animate: bool, time: f32, speed: Option<f32>| {
+            let program = fixture(id).program();
+            let mut inst = EffectInstance::new(program.clone());
+            inst.set("animate", EffectValue::Toggle(animate)).unwrap();
+            inst.set("time", EffectValue::Number(time)).unwrap();
+            if let Some(speed) = speed {
+                inst.set("speed", EffectValue::Number(speed)).unwrap();
+            }
+            EffectApplication::new(program, inst.values, [64, 64])
+        };
+
+        let mut empty_art = Artwork::new([64, 64]).unwrap();
+        let blur = fixture("gaussian_blur").program();
+        empty_art.effects.insert(PortableId::random(), EffectApplication::new(blur.clone(), EffectInstance::new(blur).values, [64, 64])).unwrap();
+        let empty_clocks = EffectClocks::new(&empty_art);
+        let c0 = empty_clocks.context(&empty_art, 0., 1.);
+        let c1 = empty_clocks.context(&empty_art, 1., 2.);
+        assert!(c0.phases.is_empty());
+        assert!(Arc::ptr_eq(&c0.phases, &c1.phases));
+
+        let mut art = Artwork::new([64, 64]).unwrap();
+        let warp_id = PortableId::random();
+        let warp = art.effects.insert(warp_id, make_app("domain_warp", true, 0., Some(1.))).unwrap();
+        let mut clocks = EffectClocks::new(&art);
+
+        for (elapsed, speed, expected) in [(2., 1., 2.), (2., 2., 2.), (3., 2., 4.), (3., 0., 4.), (8., 0., 4.), (8., 2., 4.), (9., 2., 6.)] {
+            *art.effects.get_mut(warp).unwrap() = make_app("domain_warp", true, 0., Some(speed));
+            let ctx = clocks.context(&art, elapsed, elapsed);
+            assert_eq!(ctx.phases.as_slice(), &[(warp, expected)]);
+            clocks.accept(&art, &ctx);
+        }
+
+        let stable = clocks.context(&art, 9., 9.);
+        assert!(Arc::ptr_eq(&stable.phases, &clocks.context(&art, 9., 9.).phases));
+
+        *art.effects.get_mut(warp).unwrap() = make_app("domain_warp", true, 0., Some(0.));
+        let frozen = clocks.context(&art, 9., 9.);
+        assert_eq!(frozen.phases.as_slice(), &[(warp, 6.)]);
+        clocks.accept(&art, &frozen);
+
+        let removed = art.effects.remove(warp).unwrap();
+        let empty_frame = clocks.context(&art, 9., 12.);
+        assert!(empty_frame.phases.is_empty());
+        clocks.accept(&art, &empty_frame);
+        art.effects.restore(warp, warp_id, removed).unwrap();
+        let restored = clocks.context(&art, 12., 15.);
+        assert_eq!(restored.phases.as_slice(), &[(warp, 6.)]);
+
+        let mut saved_art = Artwork::new([64, 64]).unwrap();
+        let saved_id = PortableId::random();
+        let saved_h = saved_art.effects.insert(saved_id, make_app("domain_warp", true, 0., Some(1.))).unwrap();
+        saved_art.outputs.get_mut(saved_art.default_output).unwrap().context =
+            EvaluationContext { elapsed: 1., phases: vec![(saved_h, 2.5)].into() };
+        let saved_clocks = EffectClocks::new(&saved_art);
+        assert_eq!(saved_clocks.context(&saved_art, 1., 1.).phases.as_slice(), &[(saved_h, 2.5)]);
+        *saved_art.effects.get_mut(saved_h).unwrap() = make_app("vhs", true, 0., Some(1.));
+        assert_eq!(saved_clocks.context(&saved_art, 1., 7.).phases.as_slice(), &[(saved_h, 7.)]);
+
+        let dup_h = saved_art.effects.insert(PortableId::random(), make_app("domain_warp", true, 0., Some(1.))).unwrap();
+        Arc::make_mut(&mut saved_art.outputs.get_mut(saved_art.default_output).unwrap().context.phases).push((dup_h, 4.));
+        let dup_before = saved_clocks.context(&saved_art, 9., 9.);
+        assert_eq!(dup_before.phases.iter().find(|(h, _)| *h == dup_h).map(|(_, p)| *p), Some(4.));
+        let dup_next = saved_clocks.context(&saved_art, 9., 10.);
+        assert_eq!(dup_next.phases.iter().find(|(h, _)| *h == dup_h).map(|(_, p)| *p), Some(5.));
     }
     #[test]
     fn image_footprints_follow_parameters_and_validate_their_bounds() {

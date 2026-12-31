@@ -157,6 +157,7 @@ impl ReferenceKey {
         *self.members == *members && self.extent == extent && self.blend_space == frame.blend_space
             && (Arc::ptr_eq(&self.scene.index,&frame.scene.index) || composition(previous)==composition(current))
             && self.members.iter().all(|&h| previous.same_occurrence(current,h,true)
+                && previous.effect_handle(h).is_none_or(|e| previous.artwork().effects.id(e) == current.artwork().effects.id(e))
                 && previous.visible(h)==current.visible(h) && previous.occurrence_offset(h)==current.occurrence_offset(h)
                 && previous.source_target(h).is_none_or(|target|previous.target_offset(target)==current.target_offset(target)))
     }
@@ -187,7 +188,18 @@ impl ReferenceCache {
     fn validate(&mut self,r:&WgpuRasterizer,frame:&artwork::Frame,members:&Arc<BTreeSet<OccurrenceHandle>>,extent:[u32;2])->Result<(),GpuRasterError> {
         if self.key.as_ref().is_some_and(|key| key.matches(frame, members, extent)) {
             let mut current = reference_frame(frame, members);
-            if let Some(previous) = &self.frame { current.time = previous.time; }
+            if let Some(previous) = &self.frame {
+                let prev = previous.scene.view();
+                let phases: Vec<_> = members.iter().filter_map(|&h| {
+                    let effect = prev.effect_handle(h)?;
+                    previous.scene.context.phases.iter().find(|(id, _)| *id == effect).copied()
+                }).collect();
+                current.time = previous.time;
+                Arc::make_mut(&mut current.scene).context = layer_core::authored::EvaluationContext {
+                    elapsed: previous.scene.context.elapsed,
+                    phases: phases.into(),
+                };
+            }
             self.frame = Some(Arc::new(current));
             return Ok(());
         }
@@ -896,9 +908,18 @@ impl WgpuRasterizer {
         let mut sources = self.retouch_sources();
         let same_stroke = sources.stroke.as_ref().is_some_and(|stroke| stroke.id == batch.stroke_id);
         if !same_stroke || !sources.cache.leased() {
-            let frame = artwork::Frame::new(packet, self.evaluation_context());
-            if sources.cache.frame.as_ref().is_some_and(|old| old.time != frame.time && old.scene.view().order().iter().any(|h|
-                references.contains(h) && old.scene.view().effect(*h).is_some_and(|effect| effect.animated()))) { sources.cache.key = None; }
+            let frame = artwork::Frame::new(packet);
+            if sources.cache.frame.as_ref().is_some_and(|old| {
+                old.scene.view().order().iter().any(|&h| {
+                    references.contains(&h)
+                        && old.scene.view().effect(h).is_some()
+                        && frame.scene.view().effect(h).is_some()
+                        && effects::effective_phase(old.scene.view(), h, old.time).to_bits()
+                            != effects::effective_phase(frame.scene.view(), h, frame.time).to_bits()
+                })
+            }) {
+                sources.cache.key = None;
+            }
             let extent = packet.document_extent;
             if sources.cache.validate(self,&frame,references,extent).and_then(|()| sources.cache.read(self,&frame,references,extent)).is_err() {
                 self.retouch=Some(sources);return false;
@@ -1002,7 +1023,7 @@ impl WgpuRasterizer {
             || retouch.stroke.as_ref().is_none_or(|s| s.id != first.stroke_id || s.target != first.target)
         {
             let capture=(|| {
-                let mut frame=artwork::Frame::new(FramePacket {dabs:&[],dab_batches:&[],..packet},self.evaluation_context());
+                let mut frame=artwork::Frame::new(FramePacket {dabs:&[],dab_batches:&[],..packet});
                 let owner=packet.scene.source_owner(first.target).ok_or(GpuRasterError::MissingPaintLayer(first.target))?;
                 frame.scope=SceneScope::Members(vec![owner].into());
                 let input=scene::Input::capture(self,frame.packet(packet.document_extent))?;

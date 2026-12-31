@@ -1,5 +1,5 @@
 use super::*;
-use layer_core::{AssetId, Point, OccurrenceHandle, SourceTarget, RasterOperation, SceneSnapshot, EvaluationContext};
+use layer_core::{AssetId, Point, OccurrenceHandle, SourceTarget, RasterOperation, SceneSnapshot};
 use layer_engine::{SampleFlags, ToolKind};
 use layer_render::{BackendError, FilterPreviewImage, FilterPreviewRequest, FramePacket, HostImage};
 
@@ -81,6 +81,7 @@ pub(crate) struct Recorder {
     pub(crate) outline_map_requests: usize,
     pub(crate) region_output: Option<layer_render::RegionOutput>,
     pub(crate) region_preparation: Option<layer_render::RegionPreparation>,
+    pub(crate) region_preparation_sends: usize,
     pub(crate) region_reply: Option<layer_render::RegionResult>,
     pub(crate) fill_preview: Option<layer_render::FillPreview>,
     pub(crate) fill_reveal: Option<layer_render::FillReveal>,
@@ -120,7 +121,6 @@ pub(crate) struct Recorder {
     pub(crate) paper_overlay: Option<layer_render::PaperOverlay>,
     pub(crate) paper_overlay_pending: bool,
     pub(crate) frame_scene: Option<SceneSnapshot>,
-    pub(crate) evaluation: EvaluationContext,
     pub(crate) rebuilds: usize,
     pub(crate) painting_unready: bool,
     pub(crate) clear_painting_unready_on_submit: bool,
@@ -173,7 +173,12 @@ impl CanvasRenderer for Recorder {
             _ => Ok(()),
         }
     }
-    fn prepare_regions(&mut self, preparation: Option<&layer_render::RegionPreparation>) { self.region_preparation=preparation.cloned(); }
+    fn prepare_regions(&mut self, preparation: Option<&layer_render::RegionPreparation>) {
+        if self.region_preparation.as_ref() != preparation {
+            self.region_preparation_sends += 1;
+            self.region_preparation = preparation.cloned();
+        }
+    }
     fn prepare_look(&mut self, request: Option<&layer_render::LookRequest>) {
         match request {
             Some(req) => {
@@ -214,8 +219,6 @@ impl CanvasRenderer for Recorder {
             false
         }
     }
-    fn evaluation_context(&self) -> EvaluationContext { self.evaluation.clone() }
-    fn seed_evaluation_context(&mut self, context: EvaluationContext) { self.evaluation = context; }
     fn set_clipping_preview(&mut self, shadows:bool, highlights:bool) {self.clipping_previews.push((shadows,highlights));}
     fn set_vector_preview(&mut self, preview: Option<layer_render::VectorPreview>) { self.vector_preview = preview; }
     fn set_vector_motion(&mut self, motion: Option<layer_render::VectorMotion>) { self.vector_motion = motion; }
@@ -439,7 +442,6 @@ impl CanvasRenderer for Recorder {
         if std::mem::take(&mut self.clear_painting_unready_on_submit) {
             self.painting_unready = false;
         }
-        self.evaluation.elapsed = packet.time_seconds;
         self.rebuilds += usize::from(packet.reset_layers);
         self.submitted_canvas_transition = Some(self.canvas_transition);
         self.frame_scene = Some(packet.scene.snapshot());

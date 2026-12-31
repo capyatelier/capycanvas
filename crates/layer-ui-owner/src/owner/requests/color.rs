@@ -1,13 +1,13 @@
 use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, Opened, Pixels, RequestId, ResultKind, Session, Tabs, requester};
 use crate::OwnerMsg;
 use ctk_runtime::platform::Outcome;
-use layer_core::{Document, authored::EvaluationContext};
+use layer_core::Document;
 use layer_render_wgpu::snapshot::CaptureControl;
 use layer_ui::{ColorChangeChoice, ColorChangeDecision, ColorWorkflow, UiChange};
 use std::sync::mpsc;
 
 pub(super) enum ColorResult {
-    Context(Result<EvaluationContext, String>),
+    Ready(Result<(), String>),
     Compared(u64, Result<Box<Compared>, String>),
 }
 
@@ -35,11 +35,11 @@ impl HostRequests {
     pub(super) fn color_step(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
         let Some(edit) = self.colors.get_mut(&id) else {
             let workflow = ColorWorkflow::begin(session, id.request)?;
-            let context = session.engine().backend().capture_context()?;
+            let barrier = session.engine().backend().await_frames()?;
             let device = session.engine().backend().snapshot_gpu()?.memory_device();
             self.colors.insert(id, ColorEdit { workflow: Box::new(workflow), device, job: None, adoption: None });
             self.running.insert(id, CaptureControl::default());
-            self.submit_async(id, move || async move { ResultKind::Color(ColorResult::Context(context.resolve().await)) });
+            self.submit_async(id, move || async move { ResultKind::Color(ColorResult::Ready(barrier.resolve().await)) });
             return Ok(0);
         };
         match session.take_color_change_decision(id.request) {
@@ -83,9 +83,9 @@ impl HostRequests {
         if let Some(mut edit) = self.colors.remove(id) { edit.cancel_job(); }
     }
 
-    pub(super) fn color_context(&mut self, id: RequestId, session: &mut Session, context: Result<EvaluationContext, String>) -> Result<UiChange, String> {
+    pub(super) fn color_ready(&mut self, id: RequestId, session: &mut Session, ready: Result<(), String>) -> Result<UiChange, String> {
+        ready?;
         let edit = self.colors.get_mut(&id).ok_or("No color change is open")?;
-        edit.workflow.context = context?;
         if edit.workflow.is_history() {
             edit.workflow.select(None, false)?;
             let regions = self.apply_color(id, session)?;

@@ -472,7 +472,7 @@ struct CapturedGalleryWrite {
     has_import_report: bool,
     has_import_notes: bool,
     mark_seen_doc: Option<PortableId>,
-    context: Option<layer_canvas_host::render_thread::ContextCapture>,
+    barrier: Option<layer_canvas_host::render_thread::FrameBarrier>,
     gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
     existing_ref: Option<GalleryRef>,
     known_fps: Vec<DestinationFingerprint>,
@@ -2868,8 +2868,8 @@ impl OwnerRuntime {
         let canvas_size = doc.composition().size;
         let has_import_report = doc.import_report().is_some();
         let has_import_notes = doc.has_import_notes();
-        let context = is_active
-            .then(|| session.engine().backend().capture_context())
+        let barrier = is_active
+            .then(|| session.engine().backend().await_frames())
             .transpose()?;
         let gpu = self.session.engine().backend().snapshot_gpu().ok().or_else(|| self.gallery.snapshot_gpu.clone());
         let known_fps = session.known_destination_fingerprints();
@@ -2919,7 +2919,7 @@ impl OwnerRuntime {
             has_import_report,
             has_import_notes,
             mark_seen_doc,
-            context,
+            barrier,
             gpu,
             existing_ref,
             known_fps,
@@ -2955,7 +2955,7 @@ impl OwnerRuntime {
             has_import_report,
             has_import_notes,
             mark_seen_doc,
-            context,
+            barrier,
             gpu,
             existing_ref,
             known_fps,
@@ -3013,13 +3013,8 @@ impl OwnerRuntime {
             || false,
             move || async move {
                 let cancelled = AtomicBool::new(false);
-                if let Some(context) = context
-                    && let Ok(resolved) = context.resolve().await
-                {
-                    let _ = layer_canvas_host::render_thread::install_context(
-                        resolved,
-                        &mut capture,
-                    );
+                if let Some(barrier) = barrier {
+                    let _ = barrier.resolve().await;
                 }
                 let preview = match gpu {
                     Some(gpu) => {

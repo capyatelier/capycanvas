@@ -3,7 +3,7 @@ use crate::{HostServices, OwnerMsg};
 use ctk_runtime::platform::{JobLane, LoopHost, MaybeSend, Outcome, ShellHandle, TurnYielder, WorkerLane};
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile, PlatformServices, ServiceError};
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
-use layer_canvas_host::render_thread::ContextCapture;
+use layer_canvas_host::render_thread::FrameBarrier;
 use layer_render::CanvasRenderer;
 use layer_host::ExportPresetStore;
 use layer_host::gallery::{LocalFiles, StagedStoreWrite};
@@ -164,7 +164,7 @@ struct PsdRepeatPrompt {
 
 struct ExportOrder {
     source: DocumentExport,
-    context: Option<ContextCapture>,
+    barrier: Option<FrameBarrier>,
     recipe: ExportRecipe,
     remember: Option<(ExportPresets, ExportPresets)>,
     psd_report: Option<layer_psd::ExportReport>,
@@ -183,10 +183,10 @@ struct SourceEdit {
     rasterize: bool,
 }
 
-async fn prepare_source(mut workflow: layer_ui::SourceWorkflow, context: Option<ContextCapture>, profile: Option<layer_core::color::ColorProfile>,
+async fn prepare_source(workflow: layer_ui::SourceWorkflow, barrier: Option<FrameBarrier>, profile: Option<layer_core::color::ColorProfile>,
     cancelled: &AtomicBool,
 ) -> Result<SourcePrepared, String> {
-    if let Some(context) = context { workflow.context = context.resolve().await?; }
+    if let Some(barrier) = barrier { barrier.resolve().await?; }
     let description = layer_color::profile_description_optional(&workflow.original.interpretation.profile)?;
     let profile = workflow.resolve_profile(profile)?;
     let (image, clipped) = workflow.prepare(profile, layer_color::photo::PhotoMemoryBudget::conversion_encode_limit(), || cancelled.load(Ordering::Relaxed))?;
@@ -405,13 +405,13 @@ async fn export_bytes(gpu: SnapshotGpu, capture: layer_core::ArtworkCapture, rec
 async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, control: CaptureControl, presets: Option<ExportPresetStore>, localization: Arc<Localizer>,
     (worker, yielder): (Option<WorkerLane>, TurnYielder),
 ) -> ResultKind {
-    let ExportOrder { mut source, context, recipe, remember, .. } = order;
+    let ExportOrder { source, barrier, recipe, remember, .. } = order;
     let cancel = localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string();
-    let installed = match context {
-        Some(context) => context.install(&mut source.capture).await,
+    let ready = match barrier {
+        Some(barrier) => barrier.resolve().await,
         None => Ok(()),
     };
-    let result = match installed {
+    let result = match ready {
         Ok(()) => match target {
             SaveTarget::Path(path) => {
                 let publish = || if control.is_cancelled() { Err(cancel) } else { Ok(()) };
@@ -1079,12 +1079,12 @@ impl HostRequests {
     fn source_step(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
         let Some(edit) = self.sources.get(&id) else {
             let workflow = layer_ui::SourceWorkflow::begin(session, id.request)?;
-            let context = session.engine().backend().capture_context()?;
+            let barrier = session.engine().backend().await_frames()?;
             let rasterize = workflow.rasterize();
             self.sources.insert(id, SourceEdit { workflow: Box::new(workflow.clone()), device: session.engine().backend().snapshot_gpu()?.memory_device(), rasterize });
             let job = CaptureControl::default();
             self.running.insert(id, job.clone());
-            self.submit_async(id, move || async move { ResultKind::SourcePrepared(prepare_source(workflow, Some(context), None, job.cancellation_flag()).await) });
+            self.submit_async(id, move || async move { ResultKind::SourcePrepared(prepare_source(workflow, Some(barrier), None, job.cancellation_flag()).await) });
             return Ok(0);
         };
         match session.take_source_decision(id.request) {
@@ -1260,7 +1260,7 @@ impl HostRequests {
                 .then(|| session.export_dialog_psd_repeat_location(request).ok().flatten())
                 .flatten();
             let order = ExportOrder {
-                source: session.export_dialog_source(request)?, context: None,
+                source: session.export_dialog_source(request)?, barrier: None,
                 recipe,
                 remember: session.export_dialog_remember_write(request).ok(),
                 psd_report,
@@ -1280,8 +1280,8 @@ impl HostRequests {
             self.request_preview(id, session);
             Ok(0)
         } else if let Some(last) = repeat {
-            let mut source = session.capture_project_export(request)?;
-            let context = session.engine().backend().capture_context()?;
+            let source = session.capture_project_export(request)?;
+            let barrier = session.engine().backend().await_frames()?;
             if last.recipe.format == ExportFormat::Psd {
                 let current_report = layer_psd::analyze_psd_export(&source.capture.artwork)
                     .map(|analysis| analysis.report)
@@ -1301,8 +1301,8 @@ impl HostRequests {
                             Err(error) => Err(error),
                         };
                         ResultKind::ExportPsdRepeat(Box::new(
-                            context
-                                .install(&mut source.capture)
+                            barrier
+                                .resolve()
                                 .await
                                 .and(presets)
                                 .and_then(|presets| {
@@ -1323,19 +1323,19 @@ impl HostRequests {
                 }
                 let order = ExportOrder {
                     source,
-                    context: Some(context),
+                    barrier: Some(barrier),
                     recipe: last.recipe,
                     remember: None,
                     psd_report: Some(current_report),
                 };
                 return self.choose_export(id, session, order, Some(last.location));
             }
-            let order = ExportOrder { source, context: Some(context),
+            let order = ExportOrder { source, barrier: Some(barrier),
                 recipe: last.recipe, remember: None, psd_report: None };
             self.choose_export(id, session, order, Some(last.location))
         } else {
-            let mut source = session.capture_project_export(request)?;
-            let context = session.engine().backend().capture_context()?;
+            let source = session.capture_project_export(request)?;
+            let barrier = session.engine().backend().await_frames()?;
             let color = source.composition().color;
             let localization = session.localization().clone();
             self.running.insert(id, CaptureControl::default());
@@ -1345,7 +1345,7 @@ impl HostRequests {
                     Ok(None) => Ok(ExportPresets::default()),
                     Err(error) => Err(error),
                 };
-                ResultKind::ExportSource(context.install(&mut source.capture).await.and(presets).and_then(|presets| {
+                ResultKind::ExportSource(barrier.resolve().await.and(presets).and_then(|presets| {
                     presets.validate_profiles(color).map_err(|error| error.preset_message(&localization))?;
                     Ok((source, presets))
                 }))
@@ -1394,7 +1394,7 @@ impl HostRequests {
 
     fn stage_export(&mut self, id: RequestId, session: &Session, chooser: Chooser) -> Result<(), String> {
         let name = match &chooser.request.mode { FileChooserMode::Save { name } => name.clone(), _ => return Err("Not an export".into()) };
-        let ExportOrder { mut source, context, recipe, remember, psd_report } = self.exports.remove(&id).ok_or("Export was not prepared")?;
+        let ExportOrder { source, barrier, recipe, remember, psd_report } = self.exports.remove(&id).ok_or("Export was not prepared")?;
         let gpu = session.engine().backend().snapshot_gpu()?;
         let presets = self.services.export_presets()?;
         let (localization, worker, yielder) = (session.localization().clone(), self.export_worker.clone(), self.worker.turn_yielder());
@@ -1402,7 +1402,7 @@ impl HostRequests {
             self.worker_jobs.insert(id, lane.clone());
         }
         self.stage(id, session, chooser, move |job| async move {
-            if let Some(context) = context { context.install(&mut source.capture).await?; }
+            if let Some(barrier) = barrier { barrier.resolve().await?; }
             let output = export_bytes(gpu, source.capture, recipe.clone(), job, worker, yielder).await.map_err(|reason| reason.message(&localization))?;
             Ok((StagedStoreWrite::stage_bytes(Some(&name), &output.bytes)?, StagedOutput::Export(Box::new(StagedExport { recipe, psd_report, remember, presets, reservations: output.reservations }))))
         });
@@ -1909,11 +1909,11 @@ impl HostRequests {
         let capture = CapturedSave::new(session, id.request, destination).and_then(|mut save| {
             save.host = host;
             let renderer = session.engine().backend();
-            Ok((save, renderer.capture_context()?, renderer.snapshot_gpu().ok()))
+            Ok((save, renderer.await_frames()?, renderer.snapshot_gpu().ok()))
         });
         self.submit_async(id, move || async move {
             let saved = match capture {
-                Ok((save, context, gpu)) => save.write_async(job.cancellation_flag(), async |capture, cancelled| package_preview(context, gpu, capture, cancelled).await).await,
+                Ok((save, barrier, gpu)) => save.write_async(job.cancellation_flag(), async |capture, cancelled| package_preview(barrier, gpu, capture, cancelled).await).await,
                 Err(error) => Err(SaveFailure::Error(error)),
             };
             ResultKind::Saved(saved, file)
@@ -2106,7 +2106,7 @@ impl HostRequests {
             ResultKind::SourcePrepared(Err(error)) if session.source_dialog().is_some() => session.source_dialog_prepared(id.request, None, Some(error)),
             ResultKind::SourcePrepared(Err(error)) => session.complete_document_request(id.request, Err(error)),
             ResultKind::SourceCompared(images, clipped) => self.source_compared(id, session, images, clipped),
-            ResultKind::Color(color::ColorResult::Context(context)) => match self.color_context(id, session, context) {
+            ResultKind::Color(color::ColorResult::Ready(ready)) => match self.color_ready(id, session, ready) {
                 Ok(change) => Ok(change),
                 Err(error) => {
                     self.forget_color(&id);
@@ -2506,18 +2506,18 @@ impl CapturedSave {
 
 pub(super) struct PackageCapture {
     project: layer_core::ArtworkCapture,
-    context: ContextCapture,
+    barrier: FrameBarrier,
     gpu: Option<SnapshotGpu>,
 }
 
 impl PackageCapture {
     pub(super) fn new(session: &Session, project: layer_core::ArtworkCapture) -> Result<Self, String> {
         let renderer = session.engine().backend();
-        Ok(Self { project, context: renderer.capture_context()?, gpu: renderer.snapshot_gpu().ok() })
+        Ok(Self { project, barrier: renderer.await_frames()?, gpu: renderer.snapshot_gpu().ok() })
     }
 
     async fn prepare(mut self, cancelled: &AtomicBool) -> Result<layer_core::package::codec::PreparedPackage, String> {
-        let preview = package_preview(self.context, self.gpu, &mut self.project, cancelled).await?;
+        let preview = package_preview(self.barrier, self.gpu, &mut self.project, cancelled).await?;
         layer_core::package::codec::PreparedPackage::prepare_async(&self.project, preview, cancelled).await
     }
 
@@ -2564,9 +2564,9 @@ pub(crate) async fn deliver_staged(file: &FileHandle, staged: StagedStoreWrite, 
     Ok(matches_chosen(file, &fp, local, worker).await != Some(false))
 }
 
-async fn package_preview(context: ContextCapture, gpu: Option<SnapshotGpu>, capture: &mut layer_core::ArtworkCapture, cancelled: &AtomicBool,
+async fn package_preview(barrier: FrameBarrier, gpu: Option<SnapshotGpu>, capture: &mut layer_core::ArtworkCapture, cancelled: &AtomicBool,
 ) -> Result<Option<layer_core::package::codec::CapturedPreview>, String> {
-    layer_canvas_host::render_thread::install_context(context.resolve().await?, capture)?;
+    barrier.resolve().await?;
     match gpu {
         Some(gpu) => {
             if gpu.capture_vector_fallbacks_async(capture, cancelled).await == VectorFallbackCapture::Cancelled {
@@ -4703,11 +4703,11 @@ mod tests {
         let lost_gpu = lost_renderer.snapshot_gpu();
         lost_renderer.renderer_factory().on_device_lost()("simulated loss".into());
         let lost_capture = layer_core::Editor::new(layer_core::Document::from_artwork(opened_no_gpu).unwrap()).capture(1, Default::default()).unwrap();
-        let context = owner.session().engine().backend().capture_context().unwrap();
+        let barrier = owner.session().engine().backend().await_frames().unwrap();
         owner.turn();
         let (lost_bytes, _) = pollster::block_on(PackageCapture {
             project: lost_capture,
-            context,
+            barrier,
             gpu: Some(lost_gpu),
         }.encode(&cancel)).unwrap();
         assert_eq!(fallback_manifest(&lost_bytes)["interpolation"], "nearest");
@@ -4720,11 +4720,11 @@ mod tests {
         let working_renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let working_gpu = working_renderer.snapshot_gpu();
         let recovery_capture = layer_core::Editor::new(layer_core::Document::from_artwork(opened_after_loss).unwrap()).capture(1, Default::default()).unwrap();
-        let context = owner.session().engine().backend().capture_context().unwrap();
+        let barrier = owner.session().engine().backend().await_frames().unwrap();
         owner.turn();
         let (gpu_bytes, _) = pollster::block_on(PackageCapture {
             project: recovery_capture,
-            context,
+            barrier,
             gpu: Some(working_gpu),
         }.encode(&cancel)).unwrap();
         assert!(fallback_manifest(&gpu_bytes).get("interpolation").is_none());

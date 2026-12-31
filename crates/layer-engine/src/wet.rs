@@ -553,7 +553,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         for index in 0..self.wet.waiting.len() {
             let waiter = &self.wet.waiting[index];
             if waiter.input > 0 || waiter.boundary.is_some() || self.active_wet_stroke(waiter.scope.as_ref()).is_some() { continue; }
-            let boundary = Boundary { document: self.document().clone(), checkpoint: self.checkpoint(), context: self.evaluation_context.clone(),
+            let boundary = Boundary { document: self.document().clone(), checkpoint: self.checkpoint(), context: self.evaluation_context(&self.document().artwork),
                 targets: self.boundary_targets(waiter.scope.as_ref()) };
             self.wet.waiting[index].boundary = Some(boundary);
         }

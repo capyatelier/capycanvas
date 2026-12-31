@@ -370,7 +370,7 @@ fn live_at(r: &mut WgpuRasterizer, scene: SceneView<'_>, level: u32, blend_space
 fn exported(r: &WgpuRasterizer, document: &Document) -> Vec<Rgba> {
     let mut capture = r
         .snapshot_gpu()
-        .capture_scene(document.snapshot_with_context(r.evaluation_context()), SceneScope::All, Default::default())
+        .capture_scene(document.snapshot(), SceneScope::All, Default::default())
         .unwrap();
     capture
         .read_region([0, 0, EXTENT[0], EXTENT[1]])

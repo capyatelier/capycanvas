@@ -119,18 +119,6 @@ impl SnapshotJob {
 
 impl WgpuRasterizer {
     pub fn start_snapshot(&self, request: layer_render::SnapshotRequest) -> Result<SnapshotJob, GpuRasterError> {
-        #[cfg(target_arch = "wasm32")]
-        let request = {
-            let mut request = request;
-            let context = self.evaluation_context();
-            let query = match &mut request {
-                layer_render::SnapshotRequest::ArtworkSample(request) => Some(&mut request.query),
-                layer_render::SnapshotRequest::ArtworkStatistics(request) => Some(&mut request.query),
-                layer_render::SnapshotRequest::LevelsStatistics(query) => Some(query), _ => None,
-            };
-            if let Some(query) = query { query.set_context(context); }
-            request
-        };
         SnapshotJob::start(self.snapshot_gpu(), request).map_err(GpuRasterError::Color)
     }
 }

@@ -258,10 +258,9 @@ impl RawRegions {
                 frame.scope = SceneScope::RawObjects(*handle);
                 Some(Arc::new(frame))
             },
-            layer_render::RegionSource::Scene {snapshot, scope} => {
-                let mut frame = (**r.artwork_frame.as_ref().ok_or(GpuRasterError::InvalidExtent)?).clone();
-                frame.scene = snapshot.clone(); frame.scope = scope.clone();
-                Some(Arc::new(frame))
+            layer_render::RegionSource::Scene { snapshot, scope } => {
+                let base = r.artwork_frame.as_ref().ok_or(GpuRasterError::InvalidExtent)?;
+                Some(Arc::new(base.with_scene(snapshot, scope.clone())))
             },
             layer_render::RegionSource::Source(_) | layer_render::RegionSource::Coverage(_) => None,
             _ => return Err(GpuRasterError::InvalidExtent),

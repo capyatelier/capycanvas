@@ -281,7 +281,7 @@
         let grid=[128u32,65];
         let mut document=Document::new(PortableId::random(),grid[0]*TILE_SIZE,grid[1]*TILE_SIZE,DocumentNames {paint:"ink".into(),paper:"paper".into()});
         let layer=document.working.occurrence.unwrap();
-        let (edit,_)=document.duplicate_layers_edit(&[layer]).unwrap();document.apply(edit).unwrap();
+        let (edit,_)=document.duplicate_layers_edit(&[layer],&document.output().context).unwrap();document.apply(edit).unwrap();
         let descriptor=RasterPlane::Color.descriptor(document.composition().color);
         let shades:Vec<_>=(0..256u32).map(|shade| {
             let mut bytes=vec![0;descriptor.byte_len([TILE_SIZE;2]).unwrap()];bytes[..4].copy_from_slice(&shade.to_le_bytes());

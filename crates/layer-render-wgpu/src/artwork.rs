@@ -68,6 +68,15 @@ impl Drop for PendingFrame {
     fn drop(&mut self) { self.fail("Healing stopped before raster capture"); }
 }
 impl Frame {
+    pub fn with_scene(&self, scene: &Arc<SceneSnapshot>, scope: SceneScope) -> Self {
+        let mut frame = self.clone();
+        let mut snapshot = (**scene).clone();
+        snapshot.context = self.scene.context.clone();
+        frame.scene = Arc::new(snapshot);
+        frame.scope = scope;
+        frame
+    }
+
     /// Selection overlays, navigation and layer labels do not alter raw artwork.
     /// Source identity and raster publication catch edits without scanning pixels.
     pub fn same_evaluation(&self, packet: FramePacket<'_>) -> bool {
@@ -84,17 +93,15 @@ impl Frame {
 
     fn same_phases(&self, packet: FramePacket<'_>) -> bool {
         let old = self.scene.view();
-        packet.scene.evaluation_context().is_none_or(|_| {
-            packet
-                .scene
-                .order()
-                .iter()
-                .filter(|h| packet.scene.effect(**h).is_some())
-                .all(|h| {
-                    effects::effective_phase(old, *h, self.time).to_bits()
-                        == effects::effective_phase(packet.scene, *h, packet.time_seconds).to_bits()
-                })
-        })
+        packet
+            .scene
+            .order()
+            .iter()
+            .filter(|h| packet.scene.effect(**h).is_some())
+            .all(|h| {
+                effects::effective_phase(old, *h, self.time).to_bits()
+                    == effects::effective_phase(packet.scene, *h, packet.time_seconds).to_bits()
+            })
     }
 
     pub fn same_preview_inputs(&self, packet: FramePacket<'_>) -> bool {
@@ -126,7 +133,12 @@ impl Frame {
             && self.same_phases(packet)
     }
 
-    pub fn new(packet: FramePacket<'_>, context: EvaluationContext) -> Self {
+    pub fn new(packet: FramePacket<'_>) -> Self {
+        let context = packet
+            .scene
+            .evaluation_context()
+            .cloned()
+            .unwrap_or_else(|| EvaluationContext { elapsed: packet.time_seconds, phases: Arc::default() });
         let mut preview_dabs = Vec::new();
         let previews = packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Preview)
             .map(|batch| {

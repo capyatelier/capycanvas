@@ -2800,7 +2800,7 @@ fn review9_invariant_random_edits_save_reopen_and_undo() {
                         }
                         7 => {
                             if vectors.len() >= 5 { continue; }
-                            ("dup_layer", editor.document().duplicate_layers_edit(&[layer]).map(|(edit, _)| edit))
+                            ("dup_layer", editor.document().duplicate_layers_edit(&[layer], &editor.document().output().context).map(|(edit, _)| edit))
                         }
                         8 => {
                             let balloons: Vec<_> = v.paths().filter(|(_, p)| p.balloon.is_some()).map(|(pos, p)| (pos, p.clone())).collect();

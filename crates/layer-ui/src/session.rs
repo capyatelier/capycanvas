@@ -13390,7 +13390,7 @@ mod tests {
         assert_live_artwork_eq(&captured, &expected);
         assert_eq!(export.capture.checkpoint.edit_checkpoint, checkpoint);
         assert_eq!(captured.output().context.elapsed, 1.5);
-        assert_eq!(export.time, 1.5);
+        assert_eq!(export.output().context.elapsed, 1.5);
         s.complete_document_request(id, Ok(true)).unwrap();
         assert!(s.state.document_file.modified);
         assert_eq!(s.engine.checkpoint(), checkpoint);

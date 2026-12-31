@@ -1559,7 +1559,7 @@ pub(crate) mod tests {
             let document=layer_core::Document::from_artwork(artwork).unwrap();
             let mut r=crate::memory::memory_tests::renderer_for_restore(&document);
             r.ensure_document_metadata(extent,document.scene()).unwrap();
-            r.artwork_frame=Some(Arc::new(crate::artwork::Frame::new(test_support::packet(document.scene(),extent),document.scene().snapshot().context)));
+            r.artwork_frame=Some(Arc::new(crate::artwork::Frame::new(test_support::packet(document.scene(),extent))));
             if native {for target in document.scene().targets() {
                 let data=document.scene().raster(target).unwrap().try_data().unwrap().unwrap();
                 r.publish_cold_raster(target,&data).unwrap();
@@ -2138,5 +2138,259 @@ pub(crate) mod tests {
         let RegionOutput::Mask(result)=test_support::prepare_raster(&mut r,|r|r.take_region().unwrap_or(Err(GpuRasterError::NotReady))).unwrap() else {panic!("expected region mask")};
         assert_eq!(result.request_id,3);
         assert!(!r.region_pending());
+    }
+
+    #[test]
+    fn clock_owner_8c_tonal_visible_fill_and_prepared_group_follow_shown_phase() {
+        use layer_core::authored::{EffectApplication, Occurrence, OccurrenceContent, PaintBase, PortableId, RecordChange};
+        use layer_core::{Document, EffectInstance, LayerBlend, Point, Selection};
+        let extent = [64, 64];
+        let build = |grouped: bool| {
+            let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+            for paper in doc.scene().constant_backdrop().to_vec() {
+                doc.artwork.occurrences.get_mut(paper).unwrap().visible = false;
+            }
+            let paint_occ = doc.working.occurrence.unwrap();
+            let OccurrenceContent::Paint(paint_h) = doc.scene().occurrence(paint_occ).unwrap().content else { unreachable!() };
+            let source = layer_core::color::source::rgba8_source(extent, |x, y| {
+                if ((x / 8) + (y / 8)).is_multiple_of(2) { [255, 255, 255, 255] } else { [0, 0, 0, 255] }
+            });
+            doc.artwork.paint.get_mut(paint_h).unwrap().base = Some(PaintBase::new(source.into()));
+            let warp_prog = crate::tests::fixture("domain_warp").program();
+            let mut warp_inst = EffectInstance::new(warp_prog);
+            warp_inst.set("animate", layer_core::EffectValue::Toggle(true)).unwrap();
+            warp_inst.set("time", layer_core::EffectValue::Number(0.)).unwrap();
+            warp_inst.set("speed", layer_core::EffectValue::Number(1.)).unwrap();
+            let eff = RecordChange::insert(&doc.artwork.effects, EffectApplication::new(warp_inst.program, warp_inst.values, extent));
+            let warp_h = eff.handle;
+            let occ = RecordChange::insert(&doc.artwork.occurrences, Occurrence::new(OccurrenceContent::Effect(warp_h), "Warp"));
+            let warp_occ = occ.handle;
+            let root_stack = doc.artwork.compositions.get(doc.artwork.root).unwrap().result;
+            let mut entries = doc.artwork.stacks.get(root_stack).unwrap().clone();
+            entries.entries.insert(0, warp_occ);
+            doc.apply(layer_core::Edit::Batch(vec![
+                layer_core::Edit::Effect(eff),
+                layer_core::Edit::Occurrence(occ),
+                layer_core::Edit::Stack(RecordChange::replace(&doc.artwork.stacks, root_stack, Some(entries)).unwrap()),
+            ])).unwrap();
+            let group_occ = if grouped {
+                let edit = doc.group_layers_edit(&[warp_occ, paint_occ], LayerBlend::Normal, "Group").unwrap();
+                doc.apply(edit).unwrap();
+                Some(doc.scene().parent(paint_occ).unwrap())
+            } else {
+                None
+            };
+            let doc = Document::from_artwork(doc.artwork).unwrap();
+            let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+            let (_input, consumer) = layer_engine::input_queue(8);
+            let engine = layer_engine::CanvasEngine::new(renderer, doc, consumer, test_support::view(extent), layer_engine::ViewTransform::IDENTITY).unwrap();
+            (engine, paint_h, warp_h, group_occ)
+        };
+        let set_speed = |engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, warp_h, speed: f32| {
+            let mut app = engine.document().artwork.effects.get(warp_h).unwrap().clone();
+            let mut inst = EffectInstance { program: app.program.clone(), values: app.values.clone() };
+            inst.set("speed", layer_core::EffectValue::Number(speed)).unwrap();
+            app.values = inst.values;
+            let edit = layer_core::Edit::Effect(RecordChange::replace(&engine.document().artwork.effects, warp_h, Some(app)).unwrap());
+            engine.apply_edit(edit).unwrap();
+        };
+
+        let render_ready = |engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, ts: u64| {
+            let before = engine.metrics().frames;
+            let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+            while engine.metrics().frames == before {
+                engine.render_frame_at(ts).unwrap();
+                assert!(std::time::Instant::now() < deadline, "frame at {ts} did not submit");
+                if engine.metrics().frames == before {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            engine.backend_mut().wait_idle().unwrap();
+        };
+
+        let (mut engine, paint_h, warp_h, _) = build(false);
+        render_ready(&mut engine, 1_000_000_000);
+        let px_0 = engine.backend_mut().readback_srgb_rgba8().unwrap();
+        render_ready(&mut engine, 3_500_000_000);
+        set_speed(&mut engine, warp_h, 0.);
+        render_ready(&mut engine, 3_500_000_000);
+        render_ready(&mut engine, 6_000_000_000);
+        let px_2_5 = engine.backend_mut().readback_srgb_rgba8().unwrap();
+        assert_eq!(engine.evaluation_context(&engine.document().artwork).phases.as_slice(), &[(warp_h, 2.5)]);
+
+        let find_pixel = |a: &[u8], b: &[u8], want_a_white: bool| -> [u32; 2] {
+            (0..extent[1]).flat_map(|y| (0..extent[0]).map(move |x| [x, y]))
+                .find(|&[x, y]| {
+                    let o = (y * extent[0] + x) as usize * 4;
+                    if want_a_white { a[o] >= 220 && b[o] <= 35 } else { a[o] <= 35 && b[o] >= 220 }
+                })
+                .expect("expected pixel differing between phases")
+        };
+        let p_white_2_5 = find_pixel(&px_2_5, &px_0, true);
+        let p_black_2_5 = find_pixel(&px_2_5, &px_0, false);
+
+        let doc = engine.document().clone();
+        let highlights = layer_core::tonal::TonalBand { name: "Highlights".into(), lower: Some(-0.5), upper: None, falloff: [0., 0.] };
+        let tonal_req = RegionRequest {
+            request_id: 1,
+            contiguous: false,
+            refinement: Default::default(),
+            selection: Some(SelectionRefinement {
+                resize: 0,
+                mode: layer_core::SelectionMode::New,
+                antialias: false,
+                feather: 0.,
+                previous: None,
+                source_to_document: layer_core::Affine::IDENTITY,
+                keep_canvas_edges: false,
+            }),
+            ..reference_query(RegionSource::Tonal(Box::new(TonalRequest {
+                source: RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+                bands: vec![highlights],
+                invert: false,
+                probe: None,
+            })))
+        };
+        let tonal_res = test_support::receive_request(engine.backend_mut(), tonal_req);
+        let tonal_sel = Selection::pixels(tonal_res.pixels);
+        assert!(tonal_sel.coverage_at(Point { x: p_white_2_5[0] as f32 + 0.5, y: p_white_2_5[1] as f32 + 0.5 }) > 0.5,
+            "tonal highlights must select pixel white at live phase 2.5");
+        assert!(tonal_sel.coverage_at(Point { x: p_black_2_5[0] as f32 + 0.5, y: p_black_2_5[1] as f32 + 0.5 }) < 0.5,
+            "tonal highlights must not select pixel black at live phase 2.5");
+
+        let fill_req = RegionRequest {
+            request_id: 2,
+            position: p_white_2_5,
+            tolerance: 0.1,
+            contiguous: true,
+            fill: Some(Default::default()),
+            refinement: RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false },
+            ..reference_query(RegionSource::visible_without_paper(doc.snapshot()))
+        };
+        let RegionOutput::Mask(fill_res) = drive_region_by_worker_wake(
+            engine.backend_mut(),
+            test_support::view(extent),
+            RegionTask::Fill {
+                request: fill_req,
+                target: SourceTarget::Paint(paint_h),
+                position: Point { x: p_white_2_5[0] as f32 + 0.5, y: p_white_2_5[1] as f32 + 0.5 },
+            },
+        ) else { panic!("expected fill mask") };
+        let fill_sel = Selection::pixels(fill_res.pixels);
+        let composite_req = RegionRequest {
+            request_id: 3,
+            position: p_white_2_5,
+            tolerance: 0.1,
+            contiguous: true,
+            fill: Some(Default::default()),
+            refinement: RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false },
+            ..reference_query(RegionSource::Composite)
+        };
+        let RegionOutput::Mask(composite_res) = drive_region_by_worker_wake(
+            engine.backend_mut(),
+            test_support::view(extent),
+            RegionTask::Fill {
+                request: composite_req,
+                target: SourceTarget::Paint(paint_h),
+                position: Point { x: p_white_2_5[0] as f32 + 0.5, y: p_white_2_5[1] as f32 + 0.5 },
+            },
+        ) else { panic!("expected composite fill mask") };
+        let composite_sel = Selection::pixels(composite_res.pixels);
+        assert!(fill_sel.coverage_at(Point { x: p_white_2_5[0] as f32 + 0.5, y: p_white_2_5[1] as f32 + 0.5 }) > 0.5);
+        assert!(fill_sel.coverage_at(Point { x: p_black_2_5[0] as f32 + 0.5, y: p_black_2_5[1] as f32 + 0.5 }) < 0.5);
+        assert_eq!(fill_sel.coverage_bounds(), composite_sel.coverage_bounds(), "visible fill must match shown composite at live phase 2.5");
+        assert!(
+            (0..extent[1]).all(|y| (0..extent[0]).all(|x| {
+                let p = Point { x: x as f32 + 0.5, y: y as f32 + 0.5 };
+                (fill_sel.coverage_at(p) > 0.5) == (composite_sel.coverage_at(p) > 0.5)
+            })),
+            "visible fill mask must match shown composite at live phase 2.5"
+        );
+
+        let (mut g_engine, _, g_warp_h, group_occ) = build(true);
+        let group_occ = group_occ.unwrap();
+        render_ready(&mut g_engine, 1_000_000_000);
+        let g_px_0 = g_engine.backend_mut().readback_srgb_rgba8().unwrap();
+        render_ready(&mut g_engine, 2_000_000_000);
+        set_speed(&mut g_engine, g_warp_h, 0.);
+        render_ready(&mut g_engine, 2_000_000_000);
+        let g_px_1 = g_engine.backend_mut().readback_srgb_rgba8().unwrap();
+        let members_set = g_engine.document().layer_subtrees(&[group_occ]);
+        let members: Arc<[layer_core::OccurrenceHandle]> = g_engine.document().scene().order().iter().copied().filter(|h| members_set.contains(h)).collect::<Vec<_>>().into();
+        assert_eq!(members.len(), 3);
+        let prep_source = RegionSource::Scene { snapshot: g_engine.document().snapshot(), scope: SceneScope::Members(members.clone()) };
+        g_engine.backend_mut().prepare_regions(Some(&RegionPreparation {
+            source: prep_source,
+            reference_count: None,
+            paper: None,
+            tolerance: 0.1,
+            refinement: Default::default(),
+            enclosed: false,
+        }));
+        let prep_deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        while !g_engine.backend().region_cache_prepared() {
+            render_ready(&mut g_engine, 2_000_000_000);
+            test_support::complete(g_engine.backend());
+            if !g_engine.backend().region_cache_prepared() {
+                assert!(std::time::Instant::now() < prep_deadline, "group source cache must finish preparing at phase 1.0");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        set_speed(&mut g_engine, g_warp_h, 1.);
+        render_ready(&mut g_engine, 2_000_000_000);
+        render_ready(&mut g_engine, 3_500_000_000);
+        set_speed(&mut g_engine, g_warp_h, 0.);
+        render_ready(&mut g_engine, 3_500_000_000);
+        render_ready(&mut g_engine, 6_000_000_000);
+        let g_px_2_5 = g_engine.backend_mut().readback_srgb_rgba8().unwrap();
+        assert_eq!(g_engine.evaluation_context(&g_engine.document().artwork).phases.as_slice(), &[(g_warp_h, 2.5)]);
+        assert_ne!(g_px_2_5, g_px_1, "phase 2.5 must differ from phase 1.0");
+        let g_white_2_5 = find_pixel(&g_px_2_5, &g_px_0, true);
+        let g_black_2_5 = find_pixel(&g_px_2_5, &g_px_0, false);
+        let g_changed_from_1 = find_pixel(&g_px_2_5, &g_px_1, true);
+        let g_not_at_1 = find_pixel(&g_px_2_5, &g_px_1, false);
+
+        let group_req = RegionRequest {
+            request_id: 4,
+            position: g_white_2_5,
+            tolerance: 0.1,
+            contiguous: true,
+            refinement: RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false },
+            ..reference_query(RegionSource::Scene { snapshot: g_engine.document().snapshot(), scope: SceneScope::Members(members.clone()) })
+        };
+        let group_res = test_support::receive_request(g_engine.backend_mut(), group_req);
+        let group_sel = Selection::pixels(group_res.pixels);
+        let g_comp_req = RegionRequest {
+            request_id: 5,
+            position: g_white_2_5,
+            tolerance: 0.1,
+            contiguous: true,
+            refinement: RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false },
+            ..reference_query(RegionSource::Composite)
+        };
+        let g_comp_res = test_support::receive_request(g_engine.backend_mut(), g_comp_req);
+        let g_comp_sel = Selection::pixels(g_comp_res.pixels);
+        assert!(group_sel.coverage_at(Point { x: g_white_2_5[0] as f32 + 0.5, y: g_white_2_5[1] as f32 + 0.5 }) > 0.5);
+        assert!(group_sel.coverage_at(Point { x: g_black_2_5[0] as f32 + 0.5, y: g_black_2_5[1] as f32 + 0.5 }) < 0.5);
+        assert!(
+            (0..extent[1]).all(|y| (0..extent[0]).all(|x| {
+                let p = Point { x: x as f32 + 0.5, y: y as f32 + 0.5 };
+                (group_sel.coverage_at(p) > 0.5) == (g_comp_sel.coverage_at(p) > 0.5)
+            })),
+            "prepared group source must follow later live phase 2.5"
+        );
+        let group_req_vs_1 = RegionRequest {
+            request_id: 6,
+            position: g_changed_from_1,
+            tolerance: 0.1,
+            contiguous: true,
+            refinement: RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false },
+            ..reference_query(RegionSource::Scene { snapshot: g_engine.document().snapshot(), scope: SceneScope::Members(members) })
+        };
+        let group_res_vs_1 = test_support::receive_request(g_engine.backend_mut(), group_req_vs_1);
+        let group_sel_vs_1 = Selection::pixels(group_res_vs_1.pixels);
+        assert!(group_sel_vs_1.coverage_at(Point { x: g_changed_from_1[0] as f32 + 0.5, y: g_changed_from_1[1] as f32 + 0.5 }) > 0.5);
+        assert!(group_sel_vs_1.coverage_at(Point { x: g_not_at_1[0] as f32 + 0.5, y: g_not_at_1[1] as f32 + 0.5 }) < 0.5);
     }
 }

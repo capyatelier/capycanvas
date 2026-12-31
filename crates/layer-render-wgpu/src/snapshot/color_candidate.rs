@@ -33,7 +33,6 @@ impl SnapshotGpu {
         #[cfg(target_arch = "wasm32")]
         self.install_browser_workers(&mut renderer);
         if let Some(wake)=&self.preparation_wake {renderer.set_preparation_wake(wake.clone());}
-        renderer.seed_evaluation_context(context.clone());
         renderer.resize_surface(view.width_px, view.height_px)?;
         let mut programs = Vec::new();
         for (_, _, application) in document.artwork.effects.iter() {
@@ -88,7 +87,7 @@ impl ColorCanvas {
             return Ok(false);
         }
         let document = &self.document;
-        let scene = document.scene();
+        let scene = document.scene().with_context(&self.context);
         if !self.analysed && scene.order().iter().any(|&h| scene.visible(h) && scene.effect(h).is_some_and(|effect| effect.program.analysis().is_some())) {
             if let Some(job) = &mut self.analysis {
                 let Some(candidate) = job.take() else { return Ok(false); };

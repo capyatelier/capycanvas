@@ -1189,13 +1189,11 @@ impl WgpuRasterizer {
     ) -> Option<(layer_render::RegionSource, Arc<artwork::Frame>, Option<SceneScope>)> {
         let base_frame = self.artwork_frame.as_ref()?;
         let (resolved, frame, scope) = match source {
-            layer_render::RegionSource::Scene { snapshot, scope } => {
-                let mut f = (**base_frame).clone();
-                let mut snap = (**snapshot).clone();
-                snap.context = base_frame.scene.context.clone();
-                f.scene = Arc::new(snap);
-                (source.clone(), Arc::new(f), Some(scope.clone()))
-            }
+            layer_render::RegionSource::Scene { snapshot, scope } => (
+                source.clone(),
+                Arc::new(base_frame.with_scene(snapshot, scope.clone())),
+                Some(scope.clone()),
+            ),
             layer_render::RegionSource::Composite => (
                 layer_render::RegionSource::Scene { snapshot: base_frame.scene.clone(), scope: SceneScope::All },
                 base_frame.clone(),

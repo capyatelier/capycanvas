@@ -131,16 +131,13 @@ impl HostRequests {
 
     pub(super) fn copy(&self, session: &mut Session, id: RequestId) {
         let capture = session.engine().backend().snapshot_gpu().and_then(|gpu| {
-            let context = session.engine().backend().capture_context()?;
-            Ok((layer_host::clipboard::ClipTask::new(session, id.request, gpu)?, context))
+            let barrier = session.engine().backend().await_frames()?;
+            Ok((layer_host::clipboard::ClipTask::new(session, id.request, gpu)?, barrier))
         });
         self.submit_async(id, move || async move {
             let copied = match capture {
-                Ok((mut task, context)) => match context.resolve().await {
-                    Ok(context) => {
-                        task.set_evaluation_context(context);
-                        task.run(layer_core::PortableId::random().to_string(), Default::default())
-                    }
+                Ok((task, barrier)) => match barrier.resolve().await {
+                    Ok(()) => task.run(layer_core::PortableId::random().to_string(), Default::default()),
                     Err(error) => Err(error),
                 },
                 Err(error) => Err(error),

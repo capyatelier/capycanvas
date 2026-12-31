@@ -294,10 +294,7 @@ impl Prepared {
             declared.vector_motion=r.composed_vector_motion().map(|(motion,_)|motion.clone());
             declared.vector_motion_edit=r.vector_motion_edit_drawn.clone().filter(|_|declared.vector_motion.is_some());
         }
-        let mut scene=packet.scene.snapshot();
-        scene.context.phases=Arc::new(packet.scene.order().iter().filter_map(|handle|packet.scene.effect_handle(*handle)
-            .map(|effect|(effect,crate::effects::Gpu::effect_time(r,packet.scene,*handle,packet.time_seconds)))).collect());
-        let mut prepared=Self::read(FramePacket {scene:scene.view(),..packet},declared,&reads)?;
+        let mut prepared=Self::read(packet,declared,&reads)?;
         let snapshot=Arc::get_mut(&mut prepared.snapshot).unwrap();snapshot.moving=r.moving_layer;
         for (handle,definition) in &mut snapshot.effects {
             if packet.scene.effect(*handle).is_some_and(|effect|effect.program.analysis().is_some()) {

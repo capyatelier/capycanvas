@@ -1593,7 +1593,7 @@ fn a_handoff_root_requested_only_by_a_bake_is_owned_and_captured() {
     let owned = RasterRevision::pending();
     let requested = request(&mut layer.clone(), &owned);
     assert!(requested.scene().source_owner(wet).is_none(), "the bake's snapshot is the only place that holds the wet layer");
-    let frame = std::sync::Arc::new(crate::artwork::Frame::new(packet(requested.scene(), EXTENT), Default::default()));
+    let frame = std::sync::Arc::new(crate::artwork::Frame::new(packet(requested.scene(), EXTENT)));
     drop(crate::artwork::PendingFrame::new(frame, packet(requested.scene(), EXTENT).view, StrokeId(1), None));
     assert!(owned.failed(), "a dropped frame fails the requested root it owned");
     let root = RasterRevision::pending();
@@ -1628,7 +1628,7 @@ fn a_frame_owns_every_pending_root_of_a_layer_and_fails_those_it_cannot_capture(
     let owned = [RasterRevision::pending(), RasterRevision::pending()];
     let requested = requesting(&owned);
     assert!(paint(&requested).raster.try_data().is_some(), "the placed layer keeps a backed root of its own");
-    let frame = std::sync::Arc::new(crate::artwork::Frame::new(packet(requested.scene(), EXTENT), Default::default()));
+    let frame = std::sync::Arc::new(crate::artwork::Frame::new(packet(requested.scene(), EXTENT)));
     drop(crate::artwork::PendingFrame::new(frame, packet(requested.scene(), EXTENT).view, StrokeId(1), None));
     assert!(owned.iter().all(RasterRevision::failed), "a dropped frame fails every pending root its snapshots request");
     let orphaned = [RasterRevision::pending(), RasterRevision::pending()];

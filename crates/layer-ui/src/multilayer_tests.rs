@@ -960,3 +960,53 @@ fn aligned_two_layer_flip_horizontal_keeps_preview_targets_and_commits_cleanly()
     s.frame(12, 12).unwrap();
     assert!(!s.operation.transforming());
 }
+
+#[test]
+fn clock_owner_8d_moving_warp_does_not_resend_region_preparation_on_time_ticks() {
+    let mut s = content_session([64, 64]);
+    let paint = s.engine.document().working.occurrence.unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "domain_warp".into() } }).unwrap();
+    let warp = s.engine.document().working.occurrence.unwrap();
+    let warp_h = s.engine.document().scene().effect_handle(warp).unwrap();
+    let warp_tok = occurrence_token(warp);
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_tok, key: "animate".into(), value: layer_core::EffectValue::Toggle(true) } }).unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_tok, key: "time".into(), value: layer_core::EffectValue::Number(0.) } }).unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_tok, key: "speed".into(), value: layer_core::EffectValue::Number(1.) } }).unwrap();
+
+    invoke(&mut s, CommandId::ColorSelect);
+    s.frame(1_000_000_000, 1_000_000_000).unwrap();
+    s.prepare_region_tools();
+    assert!(s.renderer_mut().region_preparation.is_some());
+    let sends = s.renderer_mut().region_preparation_sends;
+    let prep = s.renderer_mut().region_preparation.clone();
+    let phase_at_1s = s.engine.evaluation_context(&s.engine.document().artwork).phases[0].1;
+    for ts in [2_000_000_000u64, 3_000_000_000, 4_000_000_000] {
+        s.frame(ts, ts).unwrap();
+        s.prepare_region_tools();
+        assert_eq!(s.renderer_mut().region_preparation_sends, sends);
+        assert_eq!(s.renderer_mut().region_preparation, prep);
+    }
+    assert_eq!(s.engine.evaluation_context(&s.engine.document().artwork).phases.as_slice(), &[(warp_h, phase_at_1s + 3.)]);
+
+    s.layer_action(LayerAction::New { group: true, clipped: false }).unwrap();
+    let group = s.engine.document().working.occurrence.unwrap();
+    s.layer_action(LayerAction::Reparent { id: occurrence_token(paint), parent: Some(occurrence_token(group)), index: 0 }).unwrap();
+    s.layer_action(LayerAction::Reparent { id: occurrence_token(warp), parent: Some(occurrence_token(group)), index: 0 }).unwrap();
+    invoke(&mut s, CommandId::SelectionEditing);
+    layer(&mut s, LayerAction::Select { id: occurrence_token(group), mask: false });
+    s.frame(4_000_000_000, 4_000_000_000).unwrap();
+    s.prepare_region_tools();
+    assert!(matches!(
+        s.renderer_mut().region_preparation.as_ref().map(|p| &p.source),
+        Some(layer_render::RegionSource::Scene { scope: SceneScope::Members(_), .. })
+    ));
+    let group_sends = s.renderer_mut().region_preparation_sends;
+    let group_prep = s.renderer_mut().region_preparation.clone();
+    for ts in [5_000_000_000u64, 6_000_000_000, 7_000_000_000] {
+        s.frame(ts, ts).unwrap();
+        s.prepare_region_tools();
+        assert_eq!(s.renderer_mut().region_preparation_sends, group_sends);
+        assert_eq!(s.renderer_mut().region_preparation, group_prep);
+    }
+    assert_eq!(s.engine.evaluation_context(&s.engine.document().artwork).phases.as_slice(), &[(warp_h, phase_at_1s + 6.)]);
+}

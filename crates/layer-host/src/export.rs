@@ -299,7 +299,7 @@ impl ExportTask {
             "has_sdr_preview": self.previews.len() == 3,
             "range_blocked": self.range_blocked,
             "transparent": self.transparent,
-            "sampled_time": document.has_animated_effects().then_some(self.original.time),
+            "sampled_time": document.has_animated_effects().then_some(self.original.output().context.elapsed),
         }))
     }
 

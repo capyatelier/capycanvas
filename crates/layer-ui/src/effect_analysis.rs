@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 struct Entry { query: ArtworkQuery, ready: bool, failed: bool, animated: bool }
 impl Entry {
-    fn new(document: &Document, layer: OccurrenceHandle, time: f32) -> Self {
+    fn new(document: &Document, layer: OccurrenceHandle, context: layer_core::EvaluationContext) -> Self {
         let mut query = ArtworkQuery::new(document, ArtworkSource::EffectInput(layer));
-        Arc::make_mut(&mut query.snapshot).context.elapsed = time;
+        Arc::make_mut(&mut query.snapshot).context = context;
         let animated = layer_core::EffectInputKey::new(query.snapshot.clone(), layer).is_some_and(|key|
             key.contributors().any(|handle| key.scene().effect(handle).is_some_and(|effect| effect.animated())));
         Self { query, ready: false, failed: false, animated }
@@ -41,7 +41,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.effect_analyses.epoch != self.state.document_file.epoch { self.clear_effect_analyses()?; }
         let mut tasks = std::mem::take(&mut self.effect_analyses);
         let document = self.filter_trial.as_ref().map_or_else(|| self.engine.document(), |trial| &trial.candidate);
-        let time = self.engine.animation_time();
+        let context = self.engine.evaluation_context(&document.artwork);
+        let time = context.elapsed;
         let scene = document.scene();
         let ids: Vec<_> = scene.order().iter().copied().filter(|handle| scene.visible(*handle)
             && scene.effect(*handle).is_some_and(|effect| effect.program.analysis().is_some())).collect();
@@ -55,10 +56,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let refresh = entry.animated && entry.ready && (time - entry.query.snapshot.context.elapsed).abs() >= 0.5;
                 if source_changed || refresh {
                     incompatible |= !entry.query.matches_source_identity(document);
-                    *entry = Entry::new(document, *id, time);
+                    *entry = Entry::new(document, *id, context.clone());
                     changed = true;
                 }
-            } else { tasks.entries.push(Entry::new(document, *id, time)); changed = true; }
+            } else { tasks.entries.push(Entry::new(document, *id, context.clone())); changed = true; }
         }
         if tasks.active.as_ref().is_some_and(|query| !query.matches_source(document)
             || !ids.iter().any(|id| query.source == ArtworkSource::EffectInput(*id))) {
@@ -85,7 +86,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if tasks.active.is_none() && now.saturating_sub(tasks.started) >= 100_000_000
             && self.require_document_snapshot_idle().is_ok() && !self.engine.has_pending_document_edits()
             && let Some(entry) = tasks.entries.iter_mut().find(|entry| !entry.ready && !entry.failed) {
-            let mut query = entry.query.clone(); Arc::make_mut(&mut query.snapshot).context.elapsed = time;
+            let mut query = entry.query.clone(); Arc::make_mut(&mut query.snapshot).context = context.clone();
             if query.validate().is_ok() {
                 match self.engine.backend_mut().request_effect_analysis(query.clone()) {
                     Ok(true) => { tasks.active = Some(query); tasks.started = now; },

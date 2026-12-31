@@ -7,7 +7,7 @@ use crate::{
     platform::{CanvasPlatform, InkPresentation},
     surface::{CanvasParent, CanvasSurface, DrawableTarget, Geometry, HdrOutput, LaunchCompletion, OutputScale},
 };
-use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
+use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext}};
 use layer_render::{
     BackendError, BrushSource, BrushSourceDelta, CanvasRenderer, CursorSegment, Dab, DabBatch, FrameDemand, FramePacket, HostImage,
     InkFrame, ReadbackImage, TipOutline, ViewState,
@@ -706,54 +706,45 @@ impl Drop for ProofReply {
 }
 
 #[derive(Default)]
-struct ContextSlot {
-    value: std::sync::OnceLock<Result<EvaluationContext, String>>,
+struct BarrierSlot {
+    value: std::sync::OnceLock<Result<(), String>>,
     waker: std::sync::Mutex<Option<std::task::Waker>>,
 }
-impl ContextSlot {
-    fn complete(&self, result: Result<EvaluationContext, String>) {
+impl BarrierSlot {
+    fn complete(&self, result: Result<(), String>) {
         let waker = { let mut waker = self.waker.lock().unwrap(); let _ = self.value.set(result); waker.take() };
         if let Some(waker) = waker { waker.wake(); }
     }
 }
 
 #[derive(Clone)]
-pub struct ContextCapture(Arc<ContextSlot>);
-struct ContextRequest {value: Arc<ContextSlot>}
-impl Drop for ContextRequest {
+pub struct FrameBarrier(Arc<BarrierSlot>);
+struct BarrierRequest { value: Arc<BarrierSlot> }
+impl Drop for BarrierRequest {
     fn drop(&mut self) { self.value.complete(Err("GPU worker stopped before capture".into())); }
 }
-impl ContextCapture {
-    pub async fn resolve(self) -> Result<EvaluationContext, String> {
+impl FrameBarrier {
+    pub async fn resolve(self) -> Result<(), String> {
         std::future::poll_fn(|context| {
             let mut waker = self.0.waker.lock().unwrap();
             if let Some(result) = self.0.value.get() { std::task::Poll::Ready(result.clone()) }
             else { *waker = Some(context.waker().clone()); std::task::Poll::Pending }
         }).await
     }
-    pub async fn install(self, capture: &mut ArtworkCapture) -> Result<(), String> {
-        install_context(self.resolve().await?, capture)
-    }
-}
-pub fn install_context(mut context: EvaluationContext, capture: &mut ArtworkCapture) -> Result<(), String> {
-    context.retain_effects(&capture.artwork);
-    let artwork = Arc::make_mut(&mut capture.artwork);
-    artwork.outputs.get_mut(artwork.default_output).ok_or("Captured output unavailable")?.context = context;
-    Ok(())
 }
 impl RenderWorker {
     pub fn take_cancelled_thumbnail(&mut self) -> Option<u64> { self.cancelled_thumbnails.pop_front() }
-    pub fn capture_context(&self) -> Result<ContextCapture, String> {
+    pub fn await_frames(&self) -> Result<FrameBarrier, String> {
         if self.retirement.is_some() {
-            return Ok(ContextCapture(self.report.final_context.clone()));
+            return Ok(FrameBarrier(self.report.final_barrier.clone()));
         }
-        let value = Arc::new(ContextSlot::default());
+        let value = Arc::new(BarrierSlot::default());
         if self.failure.get().is_some() {
-            value.complete(Ok(self.evaluation_context()));
+            value.complete(Ok(()));
         } else {
-            self.send(Command::CaptureContext(ContextRequest {value: value.clone()})).map_err(error)?;
+            self.send(Command::FrameBarrier(BarrierRequest { value: value.clone() })).map_err(error)?;
         }
-        Ok(ContextCapture(value))
+        Ok(FrameBarrier(value))
     }
 }
 
@@ -1168,8 +1159,7 @@ impl Drop for TransitionReply {
 
 enum Command {
     LaunchFrame(Option<LaunchRequest>),
-    SeedContext(EvaluationContext),
-    CaptureContext(ContextRequest),
+    FrameBarrier(BarrierRequest),
     CaptureArtwork(ArtworkCaptureReply),
     CanvasTransition(layer_render::CanvasFade),
     ReducedMotion(bool),
@@ -1324,8 +1314,7 @@ pub struct PresentedReceipt {
 #[derive(Default)]
 struct FrameReport {
     fill_preview:std::sync::RwLock<Option<(u64,u64)>>,
-    context: std::sync::RwLock<EvaluationContext>,
-    final_context: Arc<ContextSlot>,
+    final_barrier: Arc<BarrierSlot>,
     pending_work: AtomicBool,
     due: std::sync::Mutex<Option<web_time::Instant>>,
     settling: AtomicBool,
@@ -1512,7 +1501,6 @@ pub struct RenderWorker {
     submit_refused: AtomicBool,
     launch_requested: Option<LaunchRequest>,
     launch_presented: Vec<LaunchRequest>,
-    context_seed: EvaluationContext,
     selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
     settling_roots: Vec<layer_core::raster::RasterRevision>,
     last_stamp_display: layer_render::StampDisplay,
@@ -1782,7 +1770,7 @@ impl RenderWorker {
         let worker_exited = exited.clone();
         let task_waker = ctk_loop::task_waker(waker.clone());
         let join = slot.start(Box::new(move || {
-            let final_context = ContextRequest { value: worker_report.final_context.clone() };
+            let final_barrier = BarrierRequest { value: worker_report.final_barrier.clone() };
             let receiver = Rc::new(CommandInbox::new(receiver, preparation.clone()));
             let worker_receiver = receiver.clone();
             let worker_reply = reply.clone();
@@ -1824,7 +1812,7 @@ impl RenderWorker {
                 ).await
             };
             let finish: WorkerFinish = Box::new(move |result, run| {
-                let _final_context = final_context;
+                let _final_barrier = final_barrier;
                 #[cfg(target_arch = "wasm32")]
                 finish_compile_pacer.stop();
                 finished_chrome.value.store(CHROME_RETIRED, Ordering::Release);
@@ -1861,7 +1849,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, views: Vec::new(), artwork_captures: 0, artwork_capture_texture: None, held_contexts: None,
+            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, views: Vec::new(), artwork_captures: 0, artwork_capture_texture: None, held_barriers: None,
             held_snapshots: None, publishes_backing: false, held_backing: None, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None, color_samples: Vec::new(),
             showing: AtomicBool::new(false), hold_presented: AtomicBool::new(false), hold_whole: AtomicBool::new(false), last_document: std::sync::Mutex::new(None),
         };
@@ -1885,7 +1873,6 @@ impl RenderWorker {
             transition: None,
             retirement: None,
             overlays: Arc::default(),
-            context_seed: EvaluationContext::default(),
             selection_overlays: Arc::default(),
             snapshot_job: None,
             analysis_job: None,
@@ -2280,7 +2267,7 @@ impl RenderWorker {
             let wake = self.wake.clone();
             crate::retirement::reap_with(thread.join, resources, self.parent.take(), move |work| wake.schedule_local(work))
         } else {
-            self.report.final_context.complete(Err("GPU worker stopped before capture".into()));
+            self.report.final_barrier.complete(Err("GPU worker stopped before capture".into()));
             drop(resources);
             let finished = crate::retirement::Retirement::default();
             finished.complete();
@@ -2409,14 +2396,6 @@ impl CanvasRenderer for RenderWorker {
         }
         if self.report.memory_refusals.load(Ordering::Acquire) != self.memory_refusals { return Err(MEMORY_REFUSED); }
         Ok(())
-    }
-    fn evaluation_context(&self) -> EvaluationContext {
-        self.report.context.try_read().map(|context| context.clone()).unwrap_or_else(|_| self.context_seed.clone())
-    }
-    fn seed_evaluation_context(&mut self, context: EvaluationContext) {
-        self.context_seed = context.clone();
-        if let Ok(mut value) = self.report.context.try_write() { *value = context.clone(); }
-        let _ = self.send(Command::SeedContext(context));
     }
     fn has_pending_submission(&self) -> bool {
         self.settling_roots.iter().any(|r| r.try_data().is_none())
@@ -3005,7 +2984,7 @@ pub struct DetachedWorker {
     views: Vec<ViewState>,
     artwork_captures: usize,
     artwork_capture_texture: Option<wgpu::Texture>,
-    held_contexts: Option<Vec<ContextRequest>>,
+    held_barriers: Option<Vec<BarrierRequest>>,
     held_snapshots: Option<Vec<(layer_render::SnapshotRequest, SnapshotReply)>>,
     publishes_backing: bool,
     held_backing: Option<Vec<Frame>>,
@@ -3031,16 +3010,16 @@ impl DetachedWorker {
         for (request, sender) in &held { let _ = sender.send(Ok(layer_render_wgpu::snapshot::SnapshotJob::finished(answer(request)))); }
         held.len()
     }
-    pub fn hold_contexts(&mut self) { self.held_contexts.get_or_insert_with(Vec::new); }
-    pub fn release_contexts(&mut self, context: EvaluationContext) -> usize {
-        let held = self.held_contexts.take().unwrap_or_default();
-        for request in &held { request.value.complete(Ok(context.clone())); }
+    pub fn hold_barriers(&mut self) { self.held_barriers.get_or_insert_with(Vec::new); }
+    pub fn release_barriers(&mut self) -> usize {
+        let held = self.held_barriers.take().unwrap_or_default();
+        for request in &held { request.value.complete(Ok(())); }
         held.len()
     }
     pub fn handle_commands(&mut self) {
         while let Ok(command) = self.commands.try_recv() {
             match command {
-                Command::CaptureContext(request) => if let Some(held) = &mut self.held_contexts { held.push(request) },
+                Command::FrameBarrier(request) => if let Some(held) = &mut self.held_barriers { held.push(request) },
                 Command::Present(Some(presentation)) => self.views.push(presentation.view),
                 Command::CaptureArtwork(reply) => {
                     self.artwork_captures += 1;
@@ -3334,7 +3313,7 @@ impl Worker {
         let mut snap_loading = None;
         let mut document_capture_warmed = false;
         let mut pending_frames: VecDeque<Box<Frame>> = VecDeque::new();
-        let mut context_capture: Option<ContextRequest> = None;
+        let mut frame_barrier: Option<BarrierRequest> = None;
         let mut park = None;
         let mut deferred: VecDeque<Command> = VecDeque::new();
         let mut selection_generation = 0;
@@ -3472,11 +3451,11 @@ impl Worker {
                 self.release_frames(report, count, admitted);
                 self.check_backing_publications();
             }
-            if context_capture.is_some() && pending_frames.is_empty() && !self.renderer.has_pending_submission() {
-                let request = context_capture.take().unwrap();
-                request.value.complete(Ok(self.renderer.evaluation_context()));
+            if frame_barrier.is_some() && pending_frames.is_empty() && !self.renderer.has_pending_submission() {
+                let request = frame_barrier.take().unwrap();
+                request.value.complete(Ok(()));
             }
-            let deferred_open = context_capture.is_none() && self.initial_completion.is_none() && document_drawn;
+            let deferred_open = frame_barrier.is_none() && self.initial_completion.is_none() && document_drawn;
             let queued = if reserve {
                 None
             } else if deferred_open && deferred.front().is_some_and(|command| command.ready_after_frames(!pending_frames.is_empty())) {
@@ -3561,11 +3540,11 @@ impl Worker {
             // Batching bounds interruption when input resumes during idle work;
             // the quiet period keeps those batches from competing every frame.
             let frame_admissible = self.can_admit_frame(
-                context_capture.is_some(),
+                frame_barrier.is_some(),
                 &pending_frames,
                 &startup_progress,
             );
-            let between_frames = !frame_admissible && self.initial_completion.is_none() && context_capture.is_none();
+            let between_frames = !frame_admissible && self.initial_completion.is_none() && frame_barrier.is_none();
             let quiet_eligible = between_frames && !self.renderer.has_pending_submission();
             let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
             let quiet_ready = queued.is_none() && quiet_eligible && self.runtime.now_ns() >= quiet;
@@ -3595,7 +3574,7 @@ impl Worker {
                         thumbnail_progress = true;
                         thumbnail_waiting = false;
                     }
-                    if context_capture.is_none() && thumbnail_ready && thumbnail_progress
+                    if frame_barrier.is_none() && thumbnail_ready && thumbnail_progress
                         && !receiver.frame_due()
                         && let Some(&(id, target)) = pending_thumbnails.front()
                     {
@@ -3671,7 +3650,7 @@ impl Worker {
                             || self.chrome_quiet_due_at(stamp)
                             || self.fade_tick_due_at(now, frames_pending),
                         submission: self.renderer.has_pending_submission(),
-                        head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
+                        head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, frame_barrier.is_some())),
                         visible: !self.hidden && self.host_frame().is_none_or(|frame| frame.visible),
                         presenting: (self.pending_present && !self.host_present_spent()) || if self.presenter.uses_glass() { !self.presenter.glass_ready() } else { !self.presenter.chrome_ready() } || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                             || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted,
@@ -3692,7 +3671,7 @@ impl Worker {
             }
             let waits_for_deferred_frame = matches!(command, Command::StampDisplay(_))
                 && deferred.iter().any(|earlier| matches!(earlier, Command::Frame(..)));
-            if (context_capture.is_some() || self.initial_completion.is_some())
+            if (frame_barrier.is_some() || self.initial_completion.is_some())
                 && (command.waits_behind_a_held_frame() || waits_for_deferred_frame)
             {
                 if let Some(presentation) = command.presentation().cloned() {
@@ -3733,7 +3712,6 @@ impl Worker {
             match command {
                 #[cfg(any(test, feature = "test-support"))]
                 Command::PendingDependency(_) => unreachable!(),
-                Command::SeedContext(context) => self.renderer.seed_evaluation_context(context),
                 Command::StampDisplay(display) => {
                     self.renderer.set_stamp_display(display);
                     if self.initial_completion.is_none()
@@ -3757,7 +3735,7 @@ impl Worker {
                     }
                     self.report_frame(report);
                 }
-                Command::CaptureContext(request) => context_capture = Some(request),
+                Command::FrameBarrier(request) => frame_barrier = Some(request),
                 Command::HdrView(rendition, preview_sdr) => {
                     if rendition.is_some() && !self.hdr_attempted { self.enable_hdr()?; }
                     self.hdr_rendition = rendition;
@@ -4019,7 +3997,7 @@ impl Worker {
         let undrawn = pending_frames.len() + std::iter::from_fn(|| receiver.try_recv().ok()).chain(deferred)
             .filter(|command| matches!(command, Command::Frame(..))).count();
         self.wake.canvas_frames_submitted(undrawn);
-        report.final_context.complete(Ok(self.renderer.evaluation_context()));
+        report.final_barrier.complete(Ok(()));
         if let Some(reply) = park {
             if let Some(transition) = self.transition.take() {
                 let mut state = transition.state.lock().unwrap();
@@ -4654,7 +4632,6 @@ impl Worker {
             wake_canvas(&self.wake, &self.presented_chrome);
         }
         if let Ok(mut key)=report.fill_preview.try_write(){*key=self.renderer.fill_preview_ready();}
-        if let Ok(mut context) = report.context.try_write() { *context = self.renderer.evaluation_context(); }
         if let Some(stroke) = self.renderer.take_retouch_miss() {
             report.retouch_miss.store(stroke.0, Ordering::Release);
         }
@@ -4750,11 +4727,11 @@ impl Worker {
     }
     fn can_admit_frame(
         &self,
-        context_capture: bool,
+        frame_barrier: bool,
         pending_frames: &VecDeque<Box<Frame>>,
         startup: &layer_render_wgpu::StartupProgress,
     ) -> bool {
-        !context_capture
+        !frame_barrier
             && self.initial_completion.is_none()
             && startup.canvas_ready
             && pending_frames.front().is_some_and(|frame| {
@@ -4774,9 +4751,9 @@ impl Worker {
     fn preparation_notices(&self) -> u64 {
         self.preparation.as_ref().map_or(0, |preparation| preparation.notices.load(Ordering::Acquire))
     }
-    fn head(&self, frame: &Frame, startup: &layer_render_wgpu::StartupProgress, context_capture: bool) -> Head {
+    fn head(&self, frame: &Frame, startup: &layer_render_wgpu::StartupProgress, frame_barrier: bool) -> Head {
         let eligible = startup.canvas_ready && (frame.dabs.is_empty() || startup.brush_ready);
-        let held = (self.initial_completion.is_some() || context_capture).then_some(Input::Gpu)
+        let held = (self.initial_completion.is_some() || frame_barrier).then_some(Input::Gpu)
             .or_else(|| (frame.waits_for_raster() && !self.renderer.raster_ready()).then_some(Input::Name))
             .or(frame.held.input(self.preparation_notices()));
         Head::of(self.renderer.can_submit(), eligible, held)

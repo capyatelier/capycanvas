@@ -1679,7 +1679,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             a @ (LayerAction::Duplicate { .. } | LayerAction::DuplicateSelected) => {
                 let doc = self.engine.document();
                 let roots = if let LayerAction::Duplicate { id } = a { vec![occurrence_handle(id)?] } else { doc.layer_roots(self.selected_layers()) };
-                let (edit, copies) = doc.duplicate_layers_edit(&roots).map_err(error)?;
+                let context = self.engine.evaluation_context(&doc.artwork);
+                let (edit, copies) = doc.duplicate_layers_edit(&roots, &context).map_err(error)?;
                 let mut candidate = doc.clone(); candidate.apply(edit.clone()).map_err(error)?;
                 let mut edits = vec![edit];
                 for id in &copies {

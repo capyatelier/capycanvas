@@ -387,7 +387,7 @@ mod tests {
         assert_eq!(doc.scene().effect(fill).unwrap().constant_color(),Some(crate::color::RgbColor::WHITE));
         assert_eq!(doc.scene().constant_backdrop(),&[fill]);
         assert_eq!(doc.scene().constant_backdrop().as_ptr(),doc.scene().children(None)[1..].as_ptr());
-        let (edit,copies)=doc.duplicate_layers_edit(&[fill]).unwrap();doc.apply(edit).unwrap();
+        let (edit,copies)=doc.duplicate_layers_edit(&[fill],&doc.output().context).unwrap();doc.apply(edit).unwrap();
         assert_eq!(doc.scene().constant_backdrop(),&[copies[0],fill]);
         doc.artwork.occurrences.get_mut(copies[0]).unwrap().blend=crate::LayerBlend::Multiply;
         assert_eq!(doc.scene().constant_backdrop(),&[fill]);

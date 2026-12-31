@@ -500,10 +500,12 @@ returns [`ArtworkCapture`](../../crates/layer-core/src/authored/artwork.rs) with
 shared immutable artwork and the captured default output context. Its
 [`CaptureCheckpoint`](../../crates/layer-core/src/authored/artwork.rs) binds `owner`, `document`, `session_generation`,
 `artwork_generation`, `working_generation` and `edit_checkpoint`.
-[`CanvasEngine::capture_artwork`](../../crates/layer-engine/src/canvas.rs) and the
-host capture barrier supply the context from the matching successful source
-submission. Capture filters removed effects from the supplied phase inventory;
-it never reconstructs integrated phases. The caller need not clone history.
+[`CanvasEngine::capture_artwork`](../../crates/layer-engine/src/canvas.rs) supplies
+the context from the engine's
+[`EffectClocks`](../../crates/layer-core/src/effects.rs), which hold the phases of
+the last successful submission by `PortableId`. The engine binds the phases a frame
+is drawn with to its scene, and the renderer never reports time. The caller need
+not clone history.
 Resources are enumerable directly from the capture, independently of ZIP writing.
 `Editor::capture_session` freezes working state, bounded Undo/Redo and the next
 edit/stroke identities at this same ordered boundary. The private
@@ -514,8 +516,7 @@ immutable payload owners. Sparse tile indexes reuse 64-entry metadata chunks,
 and immutable image descriptors are interned once across paint and object records;
 small strokes do not repeat the whole canvas/photo index in every history entry.
 Expansion checks the projected metadata size before cloning shared chunks, then
-uses the portable artwork adapters and admission limits. The captured checkpoint
-cannot change when a host installs the captured output context.
+uses the portable artwork adapters and admission limits.
 Reopening independently validates resources, working
 targets, reversible history transitions, checkpoint ordering and admission budgets before returning a
 complete editor. The manual-save checkpoint remains separate host metadata;

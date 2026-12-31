@@ -468,7 +468,7 @@ mod tests {
         assert!(doc.move_occurrence_edit(paper, 0).is_err());
         assert!(doc.group_layers_edit(&[ink, paper], LayerBlend::Normal, "Group").is_err());
         assert!(doc.validate_duplicate_layers(&[paper]).is_err());
-        assert!(doc.duplicate_layers_edit(&[ink, paper]).is_err());
+        assert!(doc.duplicate_layers_edit(&[ink, paper], &doc.output().context).is_err());
         let root = doc.composition().result;
         let reorder = Edit::Stack(RecordChange::replace(&doc.artwork.stacks, root, Some(Stack { entries: vec![paper, ink] })).unwrap());
         assert!(doc.apply(reorder).is_err());

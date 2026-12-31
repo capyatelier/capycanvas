@@ -6039,10 +6039,10 @@ mod tests {
             owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
             owner.worker.show_drawing();
             owner.settle(64);
-            owner.worker.hold_contexts();
+            owner.worker.hold_barriers();
             owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ExportDocument });
             owner.turn();
-            assert!(owner.host_requests_busy() && owner.browser_tasks() == 1, "the export waits for the canvas context as a task");
+            assert!(owner.host_requests_busy() && owner.browser_tasks() == 1, "the export waits for the canvas barrier as a task");
             let beat = Arc::new(AtomicBool::new(false));
             let heard = beat.clone();
             owner.signal(Box::new(move || heard.store(true, Ordering::Release)));
@@ -6052,7 +6052,7 @@ mod tests {
             assert!(beat.load(Ordering::Acquire), "a heartbeat runs while the export waits");
             assert!(owner.action_seq() > handled, "input runs while the export waits");
             assert!(owner.session().export_dialog().is_none());
-            assert_eq!(owner.worker.release_contexts(layer_core::EvaluationContext::default()), 1);
+            assert_eq!(owner.worker.release_barriers(), 1);
             for _ in 0..4 { owner.turn(); }
             assert_eq!(owner.browser_tasks(), 0);
             assert!(owner.session().export_dialog().is_some(), "the context reply alone completes the export source");
@@ -11860,7 +11860,7 @@ mod tests {
         let mut owner = super::fixture::OwnerFixture::with_platform([1200, 800], Some(layer_host::StorageRoots::within(&directory)), Arc::new(chooser));
         assert!(settle_until(&mut owner, |owner| owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready() && r.is_idle())));
         owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
-        owner.worker.hold_contexts();
+        owner.worker.hold_barriers();
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument });
         assert!(settle_until(&mut owner, |owner| owner.runtime().session.state().document_file.busy && owner.runtime().snapshot.progress.is_some()), "the save is in flight");
@@ -12342,8 +12342,8 @@ mod tests {
     fn settle_answering_contexts(owner: &mut super::fixture::OwnerFixture, done: impl Fn(&super::fixture::OwnerFixture) -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !done(owner) && Instant::now() < deadline {
-            owner.worker.release_contexts(layer_core::EvaluationContext::default());
-            owner.worker.hold_contexts();
+            owner.worker.release_barriers();
+            owner.worker.hold_barriers();
             owner.turn();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -12353,7 +12353,7 @@ mod tests {
     #[test]
     fn the_owner_stops_only_after_its_export_lanes_drain() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
-        owner.worker.hold_contexts();
+        owner.worker.hold_barriers();
         owner.hold_lane("capy-export-previews", true);
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ExportDocument });
         assert!(settle_answering_contexts(&mut owner, |owner| owner.session().export_dialog().is_some_and(|dialog| dialog.view.show_comparison && !dialog.view.preview_ready)),

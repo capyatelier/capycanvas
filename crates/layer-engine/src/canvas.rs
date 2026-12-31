@@ -352,7 +352,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     animation_time: f32,
     animation_seed: f32,
     effects_paused: bool,
-    evaluation_context: layer_core::authored::EvaluationContext,
+    clocks: layer_core::EffectClocks,
     metrics: EngineMetrics,
     #[cfg(any(test, feature = "bench"))]
     commit_log: std::collections::VecDeque<CommitRecord>,
@@ -440,8 +440,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let mut transforms = VecDeque::with_capacity(TRANSFORM_HISTORY);
         transforms.push_back(input_transform);
         let dab_generator = DabGenerator::new(document.composition().color.space);
-        let evaluation_context = document.output().context.clone();
-        backend.seed_evaluation_context(evaluation_context.clone());
+        let clocks = layer_core::EffectClocks::new(&document.artwork);
+        let elapsed = document.output().context.elapsed;
+        let elapsed = if elapsed.is_finite() { elapsed } else { 0. };
         Ok(Self {
             settings: ContactSettings {
                 brush: BrushSnapshot::default(), tool: StrokeTool::Brush, retouch: None,
@@ -509,10 +510,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             edited_behind_preview: false,
             raster_dirty: false,
             animation_origin_ns: None,
-            animation_time: evaluation_context.elapsed,
-            animation_seed: evaluation_context.elapsed,
+            animation_time: elapsed,
+            animation_seed: elapsed,
             effects_paused: false,
-            evaluation_context,
+            clocks,
             metrics: EngineMetrics::default(),
             #[cfg(any(test, feature = "bench"))]
             commit_log: std::collections::VecDeque::with_capacity(COMMIT_LOG_LEN),
@@ -527,6 +528,22 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     /// capturing an export so animated filters match that revision's view.
     pub fn animation_time(&self) -> f32 {
         self.animation_time
+    }
+
+    pub fn evaluation_context(&self, artwork: &layer_core::authored::Artwork) -> layer_core::authored::EvaluationContext {
+        self.clocks.context(artwork, self.animation_time, self.animation_time)
+    }
+
+    pub fn bind_context(&self, scene: &mut Arc<layer_core::SceneSnapshot>) {
+        Arc::make_mut(scene).context = self.evaluation_context(&scene.artwork);
+    }
+
+    fn bind_operation_context(&self, operation: &mut layer_core::RasterOperation) {
+        match &mut operation.kind {
+            layer_core::RasterOperationKind::Bake { scene, .. }
+            | layer_core::RasterOperationKind::FrequencyDetail { scene, .. } => self.bind_context(scene),
+            _ => {}
+        }
     }
 
     pub fn document(&self) -> &Document {
@@ -578,7 +595,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if self.raster_edit_pending() {
             return Err(DocumentError::InvalidLayerOperation("Wait for the preceding raster edit"));
         }
-        self.editor.capture(session_generation, self.evaluation_context.clone())
+        self.editor.capture(session_generation, self.evaluation_context(&self.editor.document().artwork))
     }
 
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
@@ -587,12 +604,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,retiring_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
-            scene_preview:_,next_preview_revision:_,rebuild_all:_,composite_all:_,edited_behind_preview:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
-            animation_seed:_,effects_paused:_,evaluation_context:_,metrics:_,#[cfg(any(test, feature = "bench"))] commit_log:_,admitted_pen:_,predicting_tools:_,wet:_,live_edit:_}=self;
+            scene_preview:_,next_preview_revision:_,rebuild_all:_,composite_all:_,edited_behind_preview:_,raster_dirty:_,animation_origin_ns:_,animation_time,
+            animation_seed:_,effects_paused:_,clocks,metrics:_,#[cfg(any(test, feature = "bench"))] commit_log:_,admitted_pen:_,predicting_tools:_,wet:_,live_edit:_}=self;
         if self.session_capture_pending() {
             return Err(DocumentError::InvalidLayerOperation("Wait for the preceding raster edit"));
         }
-        let artwork = editor.capture(session_generation, self.evaluation_context.clone())?;
+        let artwork = editor.capture(session_generation, clocks.context(&editor.document().artwork, *animation_time, *animation_time))?;
         editor.capture_session(artwork)
     }
 
@@ -617,9 +634,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn scene_snapshot(&self) -> Arc<layer_core::SceneSnapshot> {
-        let mut context = self.evaluation_context.clone();
-        context.retain_effects(&self.document().artwork);
-        self.document().snapshot_with_context(context)
+        self.document().snapshot_with_context(self.evaluation_context(&self.document().artwork))
     }
 
     pub fn retained_images(&self) -> Vec<layer_core::Image> {
@@ -677,6 +692,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn replace_document_idle(&mut self, document: Document) {
+        let elapsed = document.output().context.elapsed;
+        let elapsed = if elapsed.is_finite() { elapsed } else { 0. };
+        self.clocks = layer_core::EffectClocks::new(&document.artwork);
+        self.animation_origin_ns = None;
+        self.animation_time = elapsed;
+        self.animation_seed = elapsed;
         self.editor = Editor::new(document);
         self.queued_contacts.clear();
         self.ruler_overrides.clear();
@@ -728,7 +749,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         backend
             .resize_surface(self.view.width_px, self.view.height_px)
             .map_err(EngineError::Backend)?;
-        backend.seed_evaluation_context(self.evaluation_context.clone());
         self.editor.discard_liquify_maps();
         if let Some(active) = &mut self.active_stroke && let Some(context) = &mut active.style.liquify {
             let context = Arc::make_mut(context);
@@ -1682,7 +1702,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let mut batches = Vec::with_capacity(operations.len());
         let mut restores = Vec::new();
         let mut reservations = std::collections::BTreeMap::<SourceTarget, Rect>::new();
-        for (target, operation) in operations {
+        for (target, mut operation) in operations {
             let pixels = document.target_raster(target)
                 .ok_or(DocumentError::InvalidLayerOperation("Missing paint source"))?.clone();
             let blocked = !reaches_locked_sources && document.target_owner(target).is_some_and(|owner| match target {
@@ -1717,6 +1737,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 document.target_operations(target).unwrap_or_default().to_vec(),
             ));
             let index = history.len() as u32;
+            self.bind_operation_context(&mut operation);
             history.push(operation);
             reservations.entry(target).and_modify(|r| *r = r.union(damage)).or_insert(damage);
             batches.push(DabBatch {
@@ -2833,10 +2854,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.clear_liquify_preview();
         self.require_renderer_color(edit.resulting_color(self.document().composition().color))?;
         self.require_edit_handed_off(&edit)?;
-        fn source_operations(edit: &mut Edit, document: &Document, batches: &mut Vec<DabBatch>, replacements: &mut Vec<SourceTarget>) {
+        fn source_operations<B: CanvasRenderer>(
+            engine: &CanvasEngine<B>,
+            edit: &mut Edit,
+            batches: &mut Vec<DabBatch>,
+            replacements: &mut Vec<SourceTarget>,
+        ) {
             let (target, domain, raster, operations) = match edit {
                 Edit::Batch(edits) => {
-                    for edit in edits { source_operations(edit, document, batches, replacements); }
+                    for edit in edits { source_operations(engine, edit, batches, replacements); }
                     return;
                 }
                 Edit::SetRaster { target, .. } => { replacements.push(*target); return; }
@@ -2850,12 +2876,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 _ => return,
             };
-            if let Some(old) = document.target_operations(target) && operations.starts_with(old) {
+            if let Some(old) = engine.document().target_operations(target) && operations.starts_with(old) {
                 Arc::make_mut(operations).drain(..old.len());
             }
             if !operations.is_empty() {
                 *raster = layer_core::raster::RasterRevision::pending();
-                for (index, operation) in operations.iter().enumerate() {
+                for (index, operation) in Arc::make_mut(operations).iter_mut().enumerate() {
+                    engine.bind_operation_context(operation);
                     batches.push(DabBatch {
                         preview_end: None,
                         stroke_id: StrokeId(0), target,
@@ -2869,7 +2896,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         let mut operation_batches = Vec::new();
         let mut replacements = Vec::new();
-        source_operations(&mut edit, self.document(), &mut operation_batches, &mut replacements);
+        source_operations(self, &mut edit, &mut operation_batches, &mut replacements);
         self.flush_pending_edits()?;
         fn rebuild_needed(document: &Document, edit: &Edit) -> bool {
             match edit {
@@ -3182,7 +3209,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.editor.document(),
             target,
             &before,
-            self.evaluation_context.clone(),
+            self.evaluation_context(&self.editor.document().artwork),
             scene_id,
         );
         let Some(transient) = transient else {
@@ -3453,7 +3480,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.editor.document(),
                 target,
                 &before,
-                self.evaluation_context.clone(),
+                self.evaluation_context(&self.editor.document().artwork),
                 scene_id,
             ) else {
                 self.invalidate_live_edit();
@@ -3706,11 +3733,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .map(|preview| preview.scene.view())
             .or_else(|| self.live_edit.transient_scene.as_ref().map(|t| t.scene.view()))
             .unwrap_or_else(|| self.editor.document().scene());
+        let frame_context = self.clocks.context(scene.artwork(), self.animation_time, frame.time);
         let packet = FramePacket {
             time_seconds: frame.time,
             view: self.view(),
             document_extent: [self.editor.document().composition().size[0], self.editor.document().composition().size[1]],
-            scene,
+            scene: scene.with_context(&frame_context),
             inspect_mask: if full_replace { None } else { self.editor.document().working.inspect_mask },
             selection_overlays: if full_replace { None } else { Some(&self.editor.document().working.selection_overlays) },
             dabs: &self.dabs,
@@ -3865,7 +3893,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             }
         } else {
             self.animation_time = frame.time;
-            self.evaluation_context = self.backend.evaluation_context();
+            let artwork = self
+                .scene_preview
+                .as_ref()
+                .map(|preview| &preview.scene.artwork)
+                .or_else(|| self.live_edit.transient_scene.as_ref().map(|t| &t.scene.artwork))
+                .unwrap_or(&self.editor.document().artwork);
+            self.clocks.accept(artwork, &frame_context);
             (self.composite_all, self.edited_behind_preview) = (false, false);
             self.raster_dirty = false;
             self.editor.finish_raster_submission();
@@ -6944,30 +6978,213 @@ mod tests {
 
     #[test]
     fn capture_uses_successful_renderer_phases_and_seeds_replacement() {
-        use layer_core::authored::{EffectApplication, EvaluationContext, PortableId};
-        let mut document = Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
-        let program = layer_core::bundled_effect_catalog().get("gaussian_blur").unwrap().program();
-        let values = layer_core::EffectInstance::new(program.clone()).values;
-
-        let effect = document.artwork.effects.insert(PortableId::random(), EffectApplication::new(program, values, document.composition().size)).unwrap();
-        let saved = EvaluationContext {elapsed:3.,phases:vec![(effect,7.)].into()};
+        use layer_core::authored::EvaluationContext;
+        let saved = EvaluationContext { elapsed: 3., phases: Vec::new().into() };
+        let (mut document, _, effect) = doc_with_effect(make_timed_effect("domain_warp", true, 0., Some(1.)), Some(saved));
+        let saved = EvaluationContext { elapsed: 3., phases: vec![(effect, 7.)].into() };
         document.artwork.outputs.get_mut(document.artwork.default_output).unwrap().context = saved.clone();
-        let (_, mut canvas) = engine_with(RecordingRenderer::default(), document, view(64,64), TRANSFORM);
-        assert_eq!(canvas.backend().evaluation_context(), saved);
-        canvas.backend_mut().phases = vec![(effect,-2.)];
+        let document = Document::from_artwork(document.artwork).unwrap();
+        let (_, mut canvas) = engine_with(RecordingRenderer::default(), document, view(64, 64), TRANSFORM);
+        assert_eq!(canvas.scene_snapshot().context, saved);
         canvas.render_frame_at(1_000_000_000).unwrap();
+        canvas.render_frame_at(2_000_000_000).unwrap();
         let captured = canvas.capture_artwork(9).unwrap();
-        assert_eq!(captured.output().context.phases.as_slice(), &[(effect,-2.)]);
-        assert_eq!(captured.checkpoint.session_generation,9);
-        assert_eq!(captured.checkpoint.owner,canvas.document().owner);
-        assert_eq!(captured.artwork.paint,canvas.document().artwork.paint);
-        assert_eq!(canvas.document().output().context,saved);
+        assert_eq!(captured.output().context.phases.as_slice(), &[(effect, 8.)]);
+        assert_eq!(captured.checkpoint.session_generation, 9);
+        assert_eq!(captured.checkpoint.owner, canvas.document().owner);
+        assert_eq!(captured.artwork.paint, canvas.document().artwork.paint);
+        assert_eq!(canvas.document().output().context, saved);
         canvas.backend_mut().fail_submit = true;
-        assert!(canvas.render_frame_at(2_000_000_000).is_err());
-        assert_eq!(canvas.capture_artwork(9).unwrap().output().context,captured.output().context);
+        assert!(canvas.render_frame_at(3_000_000_000).is_err());
+        assert_eq!(canvas.capture_artwork(9).unwrap().output().context, captured.output().context);
         canvas.replace_backend(RecordingRenderer::default()).unwrap();
-        assert_eq!(canvas.backend().evaluation_context(),captured.output().context);
-        assert_eq!(canvas.scene_snapshot().context,captured.output().context);
+        assert_eq!(canvas.scene_snapshot().context, captured.output().context);
+        canvas.render_frame_at(4_000_000_000).unwrap();
+        let submitted = canvas.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
+        assert_eq!(submitted.phases.as_slice(), &[(effect, 10.)]);
+    }
+
+    fn make_timed_effect(id: &str, animate: bool, time: f32, speed: Option<f32>) -> layer_core::authored::EffectApplication {
+        let program = layer_core::bundled_effect_catalog().get(id).unwrap().program();
+        let mut inst = layer_core::EffectInstance::new(program.clone());
+        inst.set("animate", layer_core::EffectValue::Toggle(animate)).unwrap();
+        inst.set("time", layer_core::EffectValue::Number(time)).unwrap();
+        if let Some(speed) = speed {
+            inst.set("speed", layer_core::EffectValue::Number(speed)).unwrap();
+        }
+        layer_core::authored::EffectApplication::new(program, inst.values, [64, 64])
+    }
+
+    fn doc_with_effect(app: layer_core::authored::EffectApplication, saved: Option<layer_core::authored::EvaluationContext>) -> (Document, layer_core::authored::OccurrenceHandle, layer_core::authored::EffectHandle) {
+        use layer_core::authored::{Occurrence, OccurrenceContent, PortableId};
+        let mut document = Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let root_stack = document.composition().result;
+        let effect = document.artwork.effects.insert(PortableId::random(), app).unwrap();
+        let occ = document.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Effect(effect), "FX")).unwrap();
+        document.artwork.stacks.get_mut(root_stack).unwrap().entries.insert(0, occ);
+        if let Some(ctx) = saved {
+            document.artwork.outputs.get_mut(document.artwork.default_output).unwrap().context = ctx;
+        }
+        (Document::from_artwork(document.artwork).unwrap(), occ, effect)
+    }
+
+    fn phase_in(ctx: &layer_core::authored::EvaluationContext, h: layer_core::authored::EffectHandle) -> Option<f32> {
+        ctx.phases.iter().find(|(id, _)| *id == h).map(|(_, p)| *p)
+    }
+
+    #[test]
+    fn clock_owner_1_discarded_crt_preview_then_duplicated_stopped_warp() {
+        use layer_core::authored::{EvaluationContext, Occurrence, OccurrenceContent, PortableId};
+        for preview_program in ["crt", "domain_warp"] {
+            let (mut doc, warp_occ, warp) = doc_with_effect(make_timed_effect("domain_warp", true, 0., Some(0.)), None);
+            doc.artwork.outputs.get_mut(doc.artwork.default_output).unwrap().context =
+                EvaluationContext { elapsed: 0., phases: vec![(warp, 0.)].into() };
+            let doc = Document::from_artwork(doc.artwork).unwrap();
+            let (_, mut canvas) = engine_with(RecordingRenderer::default(), doc, view(64, 64), TRANSFORM);
+            canvas.render_frame_at(1_000_000_000).unwrap();
+
+            let mut preview_doc = canvas.document().clone();
+            let speed = (preview_program == "domain_warp").then_some(1.);
+            let preview_h = preview_doc.artwork.effects.insert(PortableId::random(), make_timed_effect(preview_program, true, 0., speed)).unwrap();
+            let preview_occ = preview_doc.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Effect(preview_h), "Preview")).unwrap();
+            let root_stack = preview_doc.composition().result;
+            preview_doc.artwork.stacks.get_mut(root_stack).unwrap().entries.insert(0, preview_occ);
+            let preview_doc = Document::from_artwork(preview_doc.artwork).unwrap();
+            canvas.set_scene_preview(Some(ScenePreview { above: preview_occ, scene: preview_doc.snapshot(), full_replace: false }));
+            canvas.render_frame_at(5_000_000_000).unwrap();
+            let preview_ctx = canvas.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("preview frame carries context");
+            assert_eq!(phase_in(preview_ctx, preview_h), Some(4.), "{preview_program}");
+
+            canvas.set_scene_preview(None);
+            let live_ctx = canvas.evaluation_context(&canvas.document().artwork);
+            let (dup_edit, dup_occs) = canvas.document().duplicate_layers_edit(&[warp_occ], &live_ctx).unwrap();
+            canvas.apply_edit(dup_edit).unwrap();
+            let OccurrenceContent::Effect(dup_warp) = canvas.document().scene().occurrence(dup_occs[0]).unwrap().content else { panic!("expected effect") };
+            assert_eq!(dup_warp, preview_h, "{preview_program}: duplicate reuses preview handle");
+
+            assert_eq!(phase_in(&canvas.capture_session(1).unwrap().artwork().output().context, dup_warp), Some(0.), "{preview_program}");
+            canvas.render_frame_at(6_000_000_000).unwrap();
+            let after = canvas.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("drawing frame carries context");
+            assert_eq!(phase_in(after, dup_warp), Some(0.), "{preview_program}");
+            assert_eq!(phase_in(&canvas.capture_session(2).unwrap().artwork().output().context, dup_warp), Some(0.), "{preview_program}");
+        }
+    }
+
+    #[test]
+    fn clock_owner_2_replaced_backend_after_3_25_keeps_clock() {
+        use layer_core::authored::EvaluationContext;
+        let (mut doc, _, effect) = doc_with_effect(make_timed_effect("domain_warp", true, 0., Some(1.)), None);
+        doc.artwork.outputs.get_mut(doc.artwork.default_output).unwrap().context =
+            EvaluationContext { elapsed: 0., phases: vec![(effect, 2.5)].into() };
+        let doc = Document::from_artwork(doc.artwork).unwrap();
+        let (_, mut canvas) = engine_with(RecordingRenderer::default(), doc, view(64, 64), TRANSFORM);
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        canvas.render_frame_at(1_750_000_000).unwrap();
+        assert_eq!(phase_in(&canvas.capture_session(1).unwrap().artwork().output().context, effect), Some(3.25));
+
+        canvas.replace_backend(RecordingRenderer::default()).unwrap();
+        assert_eq!(phase_in(&canvas.capture_session(2).unwrap().artwork().output().context, effect), Some(3.25));
+        assert_eq!(phase_in(&canvas.scene_snapshot().context, effect), Some(3.25));
+        canvas.render_frame_at(2_750_000_000).unwrap();
+        let next = canvas.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
+        assert_eq!(phase_in(next, effect), Some(4.25));
+    }
+
+    #[test]
+    fn clock_owner_4_delete_frame_undo_with_stopped_effect() {
+        use layer_core::authored::RecordChange;
+        let (doc, occ, effect) = doc_with_effect(make_timed_effect("domain_warp", true, 0., Some(1.)), None);
+        let (_, mut canvas) = engine_with(RecordingRenderer::default(), doc, view(64, 64), TRANSFORM);
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+        let stop = layer_core::Edit::Effect(RecordChange::replace(&canvas.document().artwork.effects, effect, Some(make_timed_effect("domain_warp", true, 0., Some(0.)))).unwrap());
+        canvas.apply_edit(stop).unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+        let del = canvas.document().delete_layers_edit(&[occ]).unwrap();
+        canvas.apply_edit(del).unwrap();
+        canvas.render_frame_at(10_000_000_000).unwrap();
+        canvas.undo().unwrap();
+        canvas.render_frame_at(12_000_000_000).unwrap();
+        let restored = canvas.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
+        assert_eq!(phase_in(restored, effect), Some(4.));
+    }
+
+    #[test]
+    fn clock_owner_5_held_refused_split_frames_and_program_swap() {
+        use layer_core::authored::{EvaluationContext, Occurrence, OccurrenceContent, PortableId, RecordChange};
+        let (mut doc, _, effect) = doc_with_effect(make_timed_effect("domain_warp", true, 0., Some(1.)), None);
+        doc.artwork.outputs.get_mut(doc.artwork.default_output).unwrap().context =
+            EvaluationContext { elapsed: 0., phases: vec![(effect, 2.5)].into() };
+        let doc = Document::from_artwork(doc.artwork).unwrap();
+        let (_, mut canvas) = engine_with(RecordingRenderer::default(), doc, view(64, 64), TRANSFORM);
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        canvas.render_frame_at(1_750_000_000).unwrap();
+        assert_eq!(phase_in(&canvas.capture_artwork(1).unwrap().output().context, effect), Some(3.25));
+
+        canvas.backend_mut().held = true;
+        canvas.render_frame_at(3_000_000_000).unwrap();
+        assert_eq!(phase_in(&canvas.capture_artwork(1).unwrap().output().context, effect), Some(3.25));
+        canvas.backend_mut().held = false;
+        canvas.render_frame_at(3_000_000_000).unwrap();
+        assert_eq!(phase_in(&canvas.capture_artwork(1).unwrap().output().context, effect), Some(4.5));
+
+        canvas.backend_mut().fail_submit = true;
+        assert!(canvas.render_frame_at(5_000_000_000).is_err());
+        assert_eq!(phase_in(&canvas.capture_artwork(1).unwrap().output().context, effect), Some(4.5));
+        canvas.backend_mut().fail_submit = false;
+
+        let mut split_doc = Document::new(
+            PortableId::random(),
+            2048,
+            64,
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+        );
+        let split_eff = RecordChange::insert(&split_doc.artwork.effects, make_timed_effect("domain_warp", true, 0., Some(1.)));
+        let split_eff_h = split_eff.handle;
+        let split_occ = RecordChange::insert(&split_doc.artwork.occurrences, Occurrence::new(OccurrenceContent::Effect(split_eff_h), "Warp"));
+        let root_stack = split_doc.artwork.compositions.get(split_doc.artwork.root).unwrap().result;
+        let mut entries = split_doc.artwork.stacks.get(root_stack).unwrap().clone();
+        entries.entries.insert(0, split_occ.handle);
+        split_doc.apply(layer_core::Edit::Batch(vec![
+            layer_core::Edit::Effect(split_eff),
+            layer_core::Edit::Occurrence(split_occ),
+            layer_core::Edit::Stack(RecordChange::replace(&split_doc.artwork.stacks, root_stack, Some(entries)).unwrap()),
+        ])).unwrap();
+        split_doc.artwork.outputs.get_mut(split_doc.artwork.default_output).unwrap().context =
+            EvaluationContext { elapsed: 0., phases: vec![(split_eff_h, 4.5)].into() };
+        let split_doc = Document::from_artwork(split_doc.artwork).unwrap();
+        let (_, mut split_canvas) = engine_with(RecordingRenderer::default(), split_doc, view(2048, 64), TRANSFORM);
+        split_canvas.render_frame_at(3_000_000_000).unwrap();
+        assert_eq!(phase_in(&split_canvas.capture_artwork(1).unwrap().output().context, split_eff_h), Some(4.5));
+        let plan = split_canvas.document().merge_plan(layer_core::MergeKind::Stamp).unwrap();
+        split_canvas.insert_with_operations(plan.edits, vec![(plan.target, plan.operation)], None).unwrap();
+        let before_split = split_canvas.backend().submitted_contexts.len();
+        split_canvas.render_frame_at(6_000_000_000).unwrap();
+        assert!(split_canvas.pending_frame.is_some(), "wide bake splits frame");
+        assert_eq!(phase_in(&split_canvas.scene_snapshot().context, split_eff_h), Some(4.5));
+        assert_eq!(phase_in(&split_canvas.evaluation_context(&split_canvas.document().artwork), split_eff_h), Some(4.5));
+        while split_canvas.pending_frame.is_some() {
+            split_canvas.render_frame_at(9_000_000_000).unwrap();
+        }
+        let split_phases: Vec<_> = split_canvas.backend().submitted_contexts[before_split..]
+            .iter()
+            .map(|c| phase_in(c.as_ref().expect("split part carries context"), split_eff_h))
+            .collect();
+        assert!(split_phases.len() >= 2);
+        assert!(split_phases.iter().all(|&p| p == Some(7.5)), "all split parts share one time: {split_phases:?}");
+        assert_eq!(phase_in(&split_canvas.scene_snapshot().context, split_eff_h), Some(7.5));
+        assert_eq!(phase_in(&split_canvas.capture_session(2).unwrap().artwork().output().context, split_eff_h), Some(7.5));
+
+        let (mut doc2, _, eff2) = doc_with_effect(make_timed_effect("domain_warp", true, 0., Some(1.)), None);
+        doc2.artwork.outputs.get_mut(doc2.artwork.default_output).unwrap().context =
+            EvaluationContext { elapsed: 1., phases: vec![(eff2, 2.5)].into() };
+        let doc2 = Document::from_artwork(doc2.artwork).unwrap();
+        let (_, mut canvas2) = engine_with(RecordingRenderer::default(), doc2, view(64, 64), TRANSFORM);
+        let swap = layer_core::Edit::Effect(RecordChange::replace(&canvas2.document().artwork.effects, eff2, Some(make_timed_effect("vhs", true, 0., Some(1.)))).unwrap());
+        canvas2.apply_edit(swap).unwrap();
+        canvas2.render_frame_at(1_000_000_000).unwrap();
+        let swapped = canvas2.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
+        assert_eq!(phase_in(swapped, eff2), Some(1.));
     }
 
     #[test]
@@ -7355,7 +7572,7 @@ mod tests {
         publish_root_in_next_frame: Option<layer_core::raster::RasterRevision>,
         unrelated_submission: bool,
         time_seconds: f32,
-        phases: Vec<(layer_core::authored::EffectHandle, f32)>,
+        submitted_contexts: Vec<Option<layer_core::authored::EvaluationContext>>,
         fail_submit: bool,
         refuse_memory: bool,
         refuse_queued: bool,
@@ -7434,13 +7651,6 @@ mod tests {
         }
         type Error = BackendError;
         fn is_memory_refusal(error: &Self::Error) -> bool { error.0 == MEMORY_REFUSED }
-        fn evaluation_context(&self) -> layer_core::authored::EvaluationContext {
-            layer_core::authored::EvaluationContext { elapsed:self.time_seconds, phases:self.phases.clone().into() }
-        }
-        fn seed_evaluation_context(&mut self, context: layer_core::authored::EvaluationContext) {
-            self.time_seconds = context.elapsed;
-            self.phases = context.phases.as_ref().clone();
-        }
         fn document_color(&self) -> layer_core::color::DocumentColor {
             self.color
         }
@@ -7569,6 +7779,7 @@ mod tests {
             self.packets.push((self.live_edit_frame, packet.commit_rasters, preview_dabs));
             self.restored_rasters = packet.restore_rasters.iter().map(|(target, raster)| (*target, raster.identity())).collect();
             self.time_seconds = packet.time_seconds;
+            self.submitted_contexts.push(packet.scene.evaluation_context().cloned());
             self.bake_members = packet.dab_batches.iter().filter_map(|batch| {
                 let DabBatchKind::RasterOperation(index) = batch.kind else { return None; };
                 let operation = packet.scene.operations(batch.target)?.get(index as usize)?;

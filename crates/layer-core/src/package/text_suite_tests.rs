@@ -309,7 +309,7 @@ fn done_means_1_nothing_is_lost_across_move_duplicate_copy_and_reopen() {
     let move_edit = ed1.document().vector_object_edit(l1, moved).unwrap();
     ed1.perform(move_edit).unwrap();
 
-    let (dup_edit, dup_handles) = ed1.document().duplicate_layers_edit(&[l1]).unwrap();
+    let (dup_edit, dup_handles) = ed1.document().duplicate_layers_edit(&[l1], &ed1.document().output().context).unwrap();
     ed1.perform(dup_edit).unwrap();
     assert_eq!(dup_handles.len(), 1);
 

@@ -216,12 +216,11 @@ impl Worker {
             match preparation.stage.clone() {
                 Stage::Startup => {
                     if !preparation.renderer.poll_startup().map_err(error)?.brush_ready { return Ok(false); }
-                    preparation.renderer.seed_evaluation_context(preparation.request.context.clone());
                     preparation.stage = Stage::Submit;
                 }
                 Stage::Submit => {
                     let document = &preparation.request.project;
-                    let scene = document.scene();
+                    let scene = document.scene().with_context(&preparation.request.context);
                     let restored: Vec<_> = scene.targets().filter_map(|t| scene.raster(t).map(|r| (t, r.clone()))).collect();
                     let packet = FramePacket {
                         commit_rasters: true,

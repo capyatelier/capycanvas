@@ -229,7 +229,7 @@ fn semitransparent_material_over_nontransparent_backdrop_matches_premultiplied_o
     paint_mut(&mut background).raster = RasterRevision::backed(data);
     let mut pixels = |doc: &Document| {
         crate::test_support::submit_settled(&mut renderer, FramePacket { reset_layers: true, ..packet(doc.scene(), EXTENT) });
-        let mut capture = renderer.snapshot_gpu().capture_scene(doc.snapshot_with_context(renderer.evaluation_context()),
+        let mut capture = renderer.snapshot_gpu().capture_scene(doc.snapshot(),
             layer_core::SceneScope::All, Default::default()).unwrap();
         let pixels = capture.read_region([0, 0, EXTENT[0], EXTENT[1]]).unwrap();
         assert_eq!(pixels.len(), (EXTENT[0] * EXTENT[1]) as usize);

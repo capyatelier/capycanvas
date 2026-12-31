@@ -539,7 +539,7 @@ mod tests {
         let changed=Affine64([0.,1.,-1.,0.,99.5,-8.25]);let undo=doc.apply(doc.set_image_object_affine_edit(first,changed).unwrap()).unwrap();
         assert_eq!(doc.scene().object(first).unwrap().affine,changed);assert_eq!(doc.scene().object(second).unwrap().affine,Affine64::default());
         doc.apply(undo).unwrap();assert_eq!(doc.scene().object(first).unwrap().affine,Affine64::default());
-        let (edit,copies)=doc.duplicate_layers_edit(&[layer]).unwrap();doc.apply(edit).unwrap();
+        let (edit,copies)=doc.duplicate_layers_edit(&[layer],&doc.output().context).unwrap();doc.apply(edit).unwrap();
         let copy=doc.scene().object_handle(copies[0]).unwrap();
         assert_ne!(copy,first);assert!(doc.scene().object(copy).unwrap().image.same_owner(&image));
         let undo=doc.apply(doc.delete_layers_edit(&[layer,second_layer,copies[0]]).unwrap()).unwrap();

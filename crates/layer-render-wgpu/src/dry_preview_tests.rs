@@ -371,7 +371,7 @@ fn retained_dry_preview_keys_include_captured_effect_phases() {
         time_seconds: 8.,
         ..packet(scene.with_context(&previous), [1024, 256])
     };
-    let cached = artwork::Frame::new(frame, previous.clone());
+    let cached = artwork::Frame::new(frame);
     assert!(cached.same_preview(frame));
     let updated = FramePacket {
         scene: scene.with_context(&changed),
@@ -966,7 +966,7 @@ fn a_repeated_preview_under_another_inspected_mask_is_another_frame() {
         ..dab_batch(doc.working.target.unwrap(), preset_style(DefaultBrushPreset::Pencil), ahead.bounds())
     };
     let frame = repeated(&doc, std::slice::from_ref(&ahead), std::slice::from_ref(&preview));
-    let cached = artwork::Frame::new(frame, Default::default());
+    let cached = artwork::Frame::new(frame);
     assert!(cached.same_preview(frame));
     assert!(!cached.same_preview(FramePacket { inspect_mask: doc.scene().source_owner(preview.target), ..frame }));
 }

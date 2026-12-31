@@ -152,7 +152,7 @@ fn allocated<S: SessionStorage + Send>(window: &RecoveryWindow<S>, id: u64) -> S
 
 fn capture(drawing: &SessionDrawing) -> Capture {
     let (capture, stamp) = blank_capture();
-    Capture { drawing: drawing.clone(), capture, stamp, prepare: None }
+    Capture { drawing: drawing.clone(), capture, stamp }
 }
 
 #[derive(Clone, Copy)]
@@ -652,7 +652,7 @@ fn a_clean_exit_needs_every_live_drawing_saved() {
     assert!(window.checkpoint(vec![fresh.clone()], 1, true, vec![]).is_err());
     assert!(!saved_list(&sessions, SessionLayout::WINDOWS, window.key()).clean_exit, "an uncaptured drawing is never a clean exit");
     let current = capture(&fresh);
-    window.checkpoint(vec![fresh.clone()], 1, false, vec![Capture { drawing: fresh.clone(), capture: current.capture.clone(), stamp: current.stamp.clone(), prepare: None }]).unwrap();
+    window.checkpoint(vec![fresh.clone()], 1, false, vec![Capture { drawing: fresh.clone(), capture: current.capture.clone(), stamp: current.stamp.clone() }]).unwrap();
     assert!(window.checkpoint(vec![fresh.clone()], 1, true, vec![current, capture(&fresh)]).is_err(), "two captures of one drawing are refused");
     assert!(!saved_list(&sessions, SessionLayout::WINDOWS, window.key()).clean_exit);
     let other = allocated(&window, 2);

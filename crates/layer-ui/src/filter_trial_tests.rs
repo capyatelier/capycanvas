@@ -1907,3 +1907,84 @@ fn trying_a_filter_with_selected_vector_paths_shows_the_filter_action_bar() {
         );
     }
 }
+
+#[test]
+fn clock_owner_3_trial_new_effect_scope_change_and_apply_keep_phase() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState {
+            layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+            ..WorkspaceState::default()
+        }),
+    })
+    .unwrap();
+    s.set_viewport([1280., 800.], [1280, 800]).unwrap();
+    try_filter(&mut s, "domain_warp");
+    set_trial_value(&mut s, "animate", EffectValue::Toggle(true)).unwrap();
+    set_trial_value(&mut s, "speed", EffectValue::Number(1.)).unwrap();
+    let serial = trial_serial(&s);
+    let trial_id = {
+        let trial = s.filter_trial.as_ref().unwrap();
+        trial.candidate.artwork.effects.id(trial.plan.effect).unwrap()
+    };
+    s.frame(1_000_000_000, 1_000_000_000).unwrap();
+    s.frame(3_000_000_000, 3_000_000_000).unwrap();
+    set_trial_value(&mut s, "speed", EffectValue::Number(2.)).unwrap();
+    s.frame(3_000_000_000, 3_000_000_000).unwrap();
+    s.frame(4_000_000_000, 4_000_000_000).unwrap();
+
+    set_trial_scope(&mut s, FilterScope::WholeImage).unwrap();
+    let scope_id = {
+        let trial = s.filter_trial.as_ref().unwrap();
+        trial.candidate.artwork.effects.id(trial.plan.effect).unwrap()
+    };
+    assert_eq!(scope_id, trial_id, "scope change must keep the trial effect's PortableId");
+    s.frame(5_000_000_000, 5_000_000_000).unwrap();
+
+    apply_trial(&mut s, serial).unwrap();
+    let committed_occ = s.engine.document().working.occurrence.unwrap();
+    let committed_h = s.engine.document().scene().effect_handle(committed_occ).unwrap();
+    assert_eq!(s.engine.document().artwork.effects.id(committed_h), Some(trial_id), "Apply must keep the trial effect's PortableId");
+
+    let before_next = s.capture_artwork().unwrap();
+    let phase_before = before_next.output().context.phases.iter().find(|(h, _)| *h == committed_h).map(|(_, p)| *p);
+    assert_eq!(phase_before, Some(6.), "capture right after Apply keeps phase 6.0 without jumping to elapsed*speed=8.0");
+    s.frame(6_000_000_000, 6_000_000_000).unwrap();
+    let after_next = s.capture_artwork().unwrap();
+    let phase_after = after_next.output().context.phases.iter().find(|(h, _)| *h == committed_h).map(|(_, p)| *p);
+    assert_eq!(phase_after, Some(8.));
+}
+
+#[test]
+fn clock_owner_4_duplicate_at_phase_4_stopped_and_moving() {
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1280., 800.], [1280, 800]).unwrap();
+    insert_effect(&mut s, "domain_warp");
+    let moving_occ = s.engine.document().working.occurrence.unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: occurrence_token(moving_occ), key: "animate".into(), value: EffectValue::Toggle(true) } }).unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: occurrence_token(moving_occ), key: "speed".into(), value: EffectValue::Number(1.) } }).unwrap();
+    s.frame(1_000_000_000, 1_000_000_000).unwrap();
+    s.frame(3_000_000_000, 3_000_000_000).unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: occurrence_token(moving_occ), key: "speed".into(), value: EffectValue::Number(2.) } }).unwrap();
+    s.frame(3_000_000_000, 3_000_000_000).unwrap();
+    s.frame(4_000_000_000, 4_000_000_000).unwrap();
+
+    layer(&mut s, LayerAction::DuplicateSelected);
+    let dup_moving_occ = s.engine.document().working.occurrence.unwrap();
+    let dup_moving_h = s.engine.document().scene().effect_handle(dup_moving_occ).unwrap();
+    let before = s.capture_artwork().unwrap();
+    assert_eq!(before.output().context.phases.iter().find(|(h, _)| *h == dup_moving_h).map(|(_, p)| *p), Some(4.));
+    s.frame(5_000_000_000, 5_000_000_000).unwrap();
+    let after = s.capture_artwork().unwrap();
+    assert_eq!(after.output().context.phases.iter().find(|(h, _)| *h == dup_moving_h).map(|(_, p)| *p), Some(6.));
+
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: occurrence_token(moving_occ), key: "speed".into(), value: EffectValue::Number(0.) } }).unwrap();
+    s.frame(5_000_000_000, 5_000_000_000).unwrap();
+    layer(&mut s, LayerAction::SelectRow { id: occurrence_token(moving_occ), extend: false, toggle: false });
+    layer(&mut s, LayerAction::DuplicateSelected);
+    let dup_stopped_occ = s.engine.document().working.occurrence.unwrap();
+    let dup_stopped_h = s.engine.document().scene().effect_handle(dup_stopped_occ).unwrap();
+    assert_eq!(s.capture_artwork().unwrap().output().context.phases.iter().find(|(h, _)| *h == dup_stopped_h).map(|(_, p)| *p), Some(6.));
+    s.frame(8_000_000_000, 8_000_000_000).unwrap();
+    assert_eq!(s.capture_artwork().unwrap().output().context.phases.iter().find(|(h, _)| *h == dup_stopped_h).map(|(_, p)| *p), Some(6.));
+}

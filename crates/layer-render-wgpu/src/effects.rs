@@ -12,9 +12,6 @@ pub(crate) mod resources;
 pub(super) trait Gpu {
     fn device(&self) -> &PipelineDevice;
     fn analysis_resource(&self, _occurrence: OccurrenceHandle) -> Option<Arc<resources::Resource>> { None }
-    fn effect_time(&self, scene: SceneView<'_>, occurrence: OccurrenceHandle, elapsed: f32) -> f32 {
-        effective_phase(scene,occurrence,elapsed)
-    }
 }
 fn captured_phase(scene: SceneView<'_>, occurrence: OccurrenceHandle) -> Option<f32> {
     let target=scene.effect_handle(occurrence)?;
@@ -23,16 +20,9 @@ fn captured_phase(scene: SceneView<'_>, occurrence: OccurrenceHandle) -> Option<
 pub(super) fn effective_phase(scene:SceneView<'_>,occurrence:OccurrenceHandle,elapsed:f32)->f32 {
     captured_phase(scene,occurrence).unwrap_or_else(||scene.effect(occurrence).unwrap().time_seconds(elapsed))
 }
-pub(super) type Clocks = HashMap<OccurrenceHandle, (Arc<str>, layer_core::EffectClock)>;
 impl Gpu for WgpuRasterizer {
     fn analysis_resource(&self, occurrence: OccurrenceHandle) -> Option<Arc<resources::Resource>> {
         self.effect_analyses.iter().find(|analysis| analysis.layer() == occurrence).map(|analysis| analysis.resource.clone())
-    }
-    fn effect_time(&self, scene: SceneView<'_>, occurrence: OccurrenceHandle, elapsed: f32) -> f32 {
-        if let Some(phase)=captured_phase(scene,occurrence) { return phase; }
-        let effect = scene.effect(occurrence).unwrap();
-        self.effect_clocks.get(&occurrence).filter(|(id, _)| id.as_ref() == effect.program.id.as_ref())
-            .map_or_else(|| effect.time_seconds(elapsed), |(_, clock)| clock.clone().advance(effect, elapsed))
     }
     fn device(&self) -> &PipelineDevice { &self.device }
 }
@@ -448,7 +438,7 @@ impl Effects {
                 .properties
                 .iter()
                 .zip(layers)
-                .all(|(a, layer)| *a == effect_properties(r.device(), scene, *layer, r.effect_time(scene, *layer, time), space))
+                .all(|(a, layer)| *a == effect_properties(r.device(), scene, *layer, effective_phase(scene, *layer, time), space))
             && let Some((pipeline, original_independent)) = old.pipelines.get(&stage)
         {
             return Ok(PreparedEffect {
@@ -471,7 +461,7 @@ impl Effects {
                 Ok(CachedEffect {program: application.program.clone(), values: application.values.clone(), geometry: effect_geometry(scene, h)?})
             })
             .collect::<Result<_, GpuRasterError>>()?;
-        let properties: Vec<_> = layers.iter().map(|l| effect_properties(r.device(), scene, *l, r.effect_time(scene, *l, time), space)).collect();
+        let properties: Vec<_> = layers.iter().map(|l| effect_properties(r.device(), scene, *l, effective_phase(scene, *l, time), space)).collect();
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         for (effect, properties) in effects.iter().zip(&properties) {

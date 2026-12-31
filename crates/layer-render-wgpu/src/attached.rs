@@ -39,12 +39,6 @@ impl CanvasRenderer for AttachedRenderer {
     fn shaders_need_update(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
         self.0.as_ref().is_some_and(|gpu| gpu.startup_needs_update(document, brush, transform))
     }
-    fn evaluation_context(&self) -> layer_core::authored::EvaluationContext {
-        self.0.as_deref().map(CanvasRenderer::evaluation_context).unwrap_or_default()
-    }
-    fn seed_evaluation_context(&mut self, context: layer_core::authored::EvaluationContext) {
-        if let Some(gpu) = self.0.as_deref_mut() { gpu.seed_evaluation_context(context); }
-    }
     fn document_color(&self) -> layer_core::color::DocumentColor {
         self.0.as_deref().map(CanvasRenderer::document_color).unwrap_or_default()
     }

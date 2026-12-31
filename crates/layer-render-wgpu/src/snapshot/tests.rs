@@ -618,37 +618,351 @@ fn animated_speed_edits_keep_canvas_exact_queries_and_export_in_phase() {
     let mut effect = EffectInstance::new(Arc::new(program));
     effect.set("animate", layer_core::EffectValue::Toggle(true)).unwrap();
     effect.set("speed", layer_core::EffectValue::Number(1.)).unwrap();
-    let filter = insert_effect(&mut doc,effect,0);
+    let filter = insert_effect(&mut doc, effect, 0);
+    let filter_handle = doc.scene().effect_handle(filter).unwrap();
+    let mut clocks = layer_core::EffectClocks::new(&doc.artwork);
+    let mut accepted = 0.;
     let mut live = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let mut before = None;
     for (elapsed, speed, phase) in [(2.,1.,2.),(2.,2.,2.),(3.,2.,4.),(3.,0.,4.),(8.,0.,4.),(8.,2.,4.),(9.,2.,6.)] {
-        let mut effect=effect_draft(&doc,filter);
-        effect.set("speed",layer_core::EffectValue::Number(speed)).unwrap();set_effect(&mut doc,filter,effect);
+        let mut effect = effect_draft(&doc, filter);
+        effect.set("speed", layer_core::EffectValue::Number(speed)).unwrap();
+        set_effect(&mut doc, filter, effect);
+        let ctx = clocks.context(&doc.artwork, accepted, elapsed);
         live.submit(FramePacket {
-            view: layer_render::ViewState { width_px:32, height_px:32, document_to_surface: [1.,0.,0.,1.,0.,0.], },
+            view: layer_render::ViewState { width_px: 32, height_px: 32, document_to_surface: [1., 0., 0., 1., 0., 0.] },
             time_seconds: elapsed,
             reset_layers: before.is_none(),
-            ..packet(doc.scene(), [32,32])
+            ..packet(doc.scene().with_context(&ctx), [32, 32])
         }).unwrap();
+        clocks.accept(&doc.artwork, &ctx);
+        accepted = elapsed;
+        assert_eq!(ctx.phases.as_slice(), &[(filter_handle, phase)]);
         let pixels = live.readback_srgb_rgba8().unwrap();
         if let Some((previous_time, previous_pixels)) = &before {
             if *previous_time == elapsed || speed == 0. { assert_eq!(&pixels, previous_pixels, "rate changes do not seek"); }
             else { assert_ne!(&pixels, previous_pixels, "playback advances"); }
         }
-        let mut capture = live.snapshot_gpu().capture_scene(doc.snapshot_with_context(live.evaluation_context()),SceneScope::All, Default::default()).unwrap();
-        let exported = capture.renderer.effect_clocks.get(&filter).unwrap().1.clone()
-            .advance(doc.scene().effect(filter).unwrap(),elapsed);
-        assert_eq!(exported, phase);
-        let sample = capture.preview_linear_document([32,32]).unwrap().pixels[0];
-        assert!((sample[0] - phase/10.).abs()<0.01, "export phase {sample:?}");
+        let mut capture = live.snapshot_gpu().capture_scene(doc.snapshot_with_context(ctx.clone()), SceneScope::All, Default::default()).unwrap();
+        let sample = capture.preview_linear_document([32, 32]).unwrap().pixels[0];
+        assert!((sample[0] - phase / 10.).abs() < 0.01, "export phase {sample:?}");
         let mut artwork = doc.artwork.clone();
-        artwork.outputs.get_mut(artwork.default_output).unwrap().context = live.evaluation_context();
-        let checkpoint = CaptureCheckpoint {document:artwork.id,owner:doc.owner,session_generation:0,artwork_generation:doc.revision,working_generation:0,edit_checkpoint:0};
-        let preview = live.snapshot_gpu().package_preview(&ArtworkCapture::new(Arc::new(artwork),checkpoint),&AtomicBool::new(false)).unwrap();
-        let expected = (RgbSpace::Srgb.encode(f64::from(phase/10.))*255.).round() as u8;
-        assert!(preview.preview.pixels()[0].abs_diff(expected)<=1);
-        before=Some((elapsed,pixels));
+        artwork.outputs.get_mut(artwork.default_output).unwrap().context = ctx;
+        let checkpoint = CaptureCheckpoint { document: artwork.id, owner: doc.owner, session_generation: 0, artwork_generation: doc.revision, working_generation: 0, edit_checkpoint: 0 };
+        let preview = live.snapshot_gpu().package_preview(&ArtworkCapture::new(Arc::new(artwork), checkpoint), &AtomicBool::new(false)).unwrap();
+        let expected = (RgbSpace::Srgb.encode(f64::from(phase / 10.)) * 255.).round() as u8;
+        assert!(preview.preview.pixels()[0].abs_diff(expected) <= 1);
+        before = Some((elapsed, pixels));
     }
+}
+
+#[test]
+fn clock_owner_6_color_canvas_and_query_use_stopped_warp_phase_2_5_under_levels() {
+    use layer_core::authored::{OccurrenceContent, PaintBase, RecordChange};
+    let extent = [32, 32];
+    let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    let paint_occ = doc.working.occurrence.unwrap();
+    let OccurrenceContent::Paint(paint_h) = doc.scene().occurrence(paint_occ).unwrap().content else { unreachable!() };
+    let source = layer_core::color::source::rgba8_source(extent, |x, y| {
+        if x < 12 && y < 20 { [230, 30, 40, 255] } else { [(x * 7) as u8, (y * 8) as u8, 220, 255] }
+    });
+    doc.artwork.paint.get_mut(paint_h).unwrap().base = Some(PaintBase::new(source.into()));
+    let warp_prog = crate::tests::fixture("domain_warp").program();
+    let mut warp_inst = EffectInstance::new(warp_prog);
+    warp_inst.set("animate", layer_core::EffectValue::Toggle(true)).unwrap();
+    warp_inst.set("time", layer_core::EffectValue::Number(0.)).unwrap();
+    warp_inst.set("speed", layer_core::EffectValue::Number(1.)).unwrap();
+    let warp_occ = insert_effect(&mut doc, warp_inst, 0);
+    let warp_h = doc.scene().effect_handle(warp_occ).unwrap();
+    let levels_prog = crate::tests::fixture("levels").program();
+    let levels_occ = insert_effect(&mut doc, EffectInstance::new(levels_prog), 0);
+    let doc = Document::from_artwork(doc.artwork).unwrap();
+
+    let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (_input, consumer) = layer_engine::input_queue(8);
+    let mut engine = layer_engine::CanvasEngine::new(renderer, doc, consumer, crate::test_support::view(extent), layer_engine::ViewTransform::IDENTITY).unwrap();
+    let render_ready = |engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, ts: u64| {
+        let before = engine.metrics().frames;
+        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        while engine.metrics().frames == before {
+            engine.render_frame_at(ts).unwrap();
+            assert!(std::time::Instant::now() < deadline, "frame at {ts} did not submit");
+            if engine.metrics().frames == before {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        engine.backend_mut().wait_idle().unwrap();
+    };
+    render_ready(&mut engine, 1_000_000_000);
+    render_ready(&mut engine, 3_500_000_000);
+    let mut stopped_app = engine.document().artwork.effects.get(warp_h).unwrap().clone();
+    let mut stopped_inst = EffectInstance { program: stopped_app.program.clone(), values: stopped_app.values.clone() };
+    stopped_inst.set("speed", layer_core::EffectValue::Number(0.)).unwrap();
+    stopped_app.values = stopped_inst.values;
+    let edit = layer_core::Edit::Effect(RecordChange::replace(&engine.document().artwork.effects, warp_h, Some(stopped_app)).unwrap());
+    engine.apply_edit(edit).unwrap();
+    render_ready(&mut engine, 3_500_000_000);
+    render_ready(&mut engine, 6_000_000_000);
+
+    let live_pixels = engine.backend_mut().readback_srgb_rgba8().unwrap();
+    let doc = engine.document().clone();
+    let ctx = engine.evaluation_context(&doc.artwork);
+    assert_eq!(ctx.elapsed, 5.0);
+    assert_eq!(ctx.phases.as_slice(), &[(warp_h, 2.5)]);
+
+    let gpu = engine.backend().snapshot_gpu();
+    let run_color = |context: EvaluationContext| -> Vec<u8> {
+        let mut candidate = gpu.color_canvas(doc.clone(), context, &Default::default(), crate::test_support::view(extent), Default::default()).unwrap();
+        crate::test_support::wait_until("color canvas did not finish", || if candidate.poll().unwrap() { Ok(()) } else { Err(()) });
+        candidate.take_ready().unwrap().readback_srgb_rgba8().unwrap()
+    };
+    let authored_ctx = EvaluationContext { elapsed: 5.0, phases: Arc::default() };
+    let color_at_2_5 = run_color(ctx.clone());
+    let color_at_authored = run_color(authored_ctx.clone());
+    assert_eq!(color_at_2_5, live_pixels, "ColorCanvas must render stopped warp at phase 2.5");
+    assert_ne!(color_at_2_5, color_at_authored, "phase 2.5 must differ from authored time 0.0");
+
+    let diff_pixel = (0..extent[0] * extent[1])
+        .find(|&i| {
+            let o = i as usize * 4;
+            color_at_2_5[o..o + 4] != color_at_authored[o..o + 4]
+        })
+        .expect("at least one pixel differs between phase 2.5 and 0.0");
+    let pos = [(diff_pixel % extent[0]) as f32 + 0.5, (diff_pixel / extent[0]) as f32 + 0.5];
+
+    let mut q_2_5 = layer_core::ArtworkSampleRequest::new(&doc, layer_core::ArtworkSource::EffectInput(levels_occ), pos, 1);
+    q_2_5.set_context(ctx.clone());
+    let mut q_authored = layer_core::ArtworkSampleRequest::new(&doc, layer_core::ArtworkSource::EffectInput(levels_occ), pos, 1);
+    q_authored.set_context(authored_ctx.clone());
+    let s_2_5 = pollster::block_on(gpu.artwork_sample(q_2_5, Default::default())).unwrap();
+    let s_authored = pollster::block_on(gpu.artwork_sample(q_authored, Default::default())).unwrap();
+    assert_ne!(s_2_5, s_authored, "GPU query under Levels must evaluate warp at 2.5 rather than authored 0.0");
+
+    let mut lv_2_5 = layer_core::ArtworkQuery::new(&doc, layer_core::ArtworkSource::EffectInput(levels_occ));
+    lv_2_5.set_context(ctx.clone());
+    let mut lv_authored = layer_core::ArtworkQuery::new(&doc, layer_core::ArtworkSource::EffectInput(levels_occ));
+    lv_authored.set_context(authored_ctx);
+    let mut job = engine.backend().start_snapshot(layer_render::SnapshotRequest::LevelsStatistics(lv_2_5)).unwrap();
+    let stats_2_5 = crate::test_support::wait_until("start_snapshot levels timed out", || job.take().ok_or(())).unwrap();
+    let layer_render::SnapshotResult::LevelsStatistics(stats_2_5) = stats_2_5 else { panic!("expected LevelsStatistics") };
+    let stats_authored = pollster::block_on(gpu.levels_statistics(lv_authored, Default::default())).unwrap();
+    assert_ne!(
+        (stats_2_5.minimum, stats_2_5.maximum, stats_2_5.bins),
+        (stats_authored.minimum, stats_authored.maximum, stats_authored.bins),
+        "LevelsStatistics under Levels must reflect stopped warp phase 2.5"
+    );
+
+    let mut bare_renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_ready(&mut bare_renderer, FramePacket {
+        view: crate::test_support::view(extent),
+        time_seconds: 5.0,
+        reset_layers: true,
+        composite_all: true,
+        ..packet(doc.scene().with_context(&ctx), extent)
+    }).unwrap();
+    let with_ctx_pixels = bare_renderer.readback_srgb_rgba8().unwrap();
+    assert_eq!(with_ctx_pixels, live_pixels);
+    crate::test_support::submit_ready(&mut bare_renderer, FramePacket {
+        view: crate::test_support::view(extent),
+        time_seconds: 5.0,
+        reset_layers: false,
+        composite_all: false,
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    let bare_pixels = bare_renderer.readback_srgb_rgba8().unwrap();
+    assert_eq!(bare_pixels, color_at_authored, "a bare scene after an explicit phase must redraw at authored time");
+}
+
+#[test]
+fn clock_owner_2_detach_to_none_and_reattach_preserves_clock() {
+    let extent = [16, 16];
+    let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    let mut program = (*crate::tests::fixture("domain_warp").program()).clone();
+    program.wgsl = "fn phase(c:vec4<f32>,p:vec2<f32>,b:u32)->vec4<f32>{return vec4<f32>(fract(fx_time(b)/10.),.25,.5,1.);}".into();
+    program.entry = "phase".into();
+    program.passes = Arc::new([]);
+    let mut effect = EffectInstance::new(Arc::new(program));
+    effect.set("animate", layer_core::EffectValue::Toggle(true)).unwrap();
+    effect.set("speed", layer_core::EffectValue::Number(1.)).unwrap();
+    let occ = insert_effect(&mut doc, effect, 0);
+    let effect_h = doc.scene().effect_handle(occ).unwrap();
+    doc.artwork.outputs.get_mut(doc.artwork.default_output).unwrap().context =
+        EvaluationContext { elapsed: 0., phases: vec![(effect_h, 2.5)].into() };
+    let doc = Document::from_artwork(doc.artwork).unwrap();
+
+    let render_ready = |engine: &mut layer_engine::CanvasEngine<crate::AttachedRenderer>, ts: u64| {
+        let before = engine.metrics().frames;
+        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        while engine.metrics().frames == before {
+            engine.render_frame_at(ts).unwrap();
+            assert!(std::time::Instant::now() < deadline, "frame at {ts} did not submit");
+            if engine.metrics().frames == before {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        if let Some(gpu) = engine.backend_mut().0.as_deref_mut() {
+            gpu.wait_idle().unwrap();
+        }
+    };
+
+    let gpu1 = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (_input, consumer) = layer_engine::input_queue(8);
+    let mut engine = layer_engine::CanvasEngine::new(
+        crate::AttachedRenderer(Some(Box::new(gpu1))),
+        doc.clone(),
+        consumer,
+        crate::test_support::view(extent),
+        layer_engine::ViewTransform::IDENTITY,
+    ).unwrap();
+    render_ready(&mut engine, 1_000_000_000);
+    render_ready(&mut engine, 1_750_000_000);
+    assert_eq!(engine.capture_session(1).unwrap().artwork().output().context.phases.as_slice(), &[(effect_h, 3.25)]);
+
+    engine.replace_backend(crate::AttachedRenderer(None)).unwrap();
+    assert_eq!(engine.capture_session(2).unwrap().artwork().output().context.phases.as_slice(), &[(effect_h, 3.25)]);
+    assert_eq!(engine.scene_snapshot().context.phases.as_slice(), &[(effect_h, 3.25)]);
+
+    let gpu2 = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    engine.replace_backend(crate::AttachedRenderer(Some(Box::new(gpu2)))).unwrap();
+    render_ready(&mut engine, 2_750_000_000);
+    assert_eq!(engine.capture_session(3).unwrap().artwork().output().context.phases.as_slice(), &[(effect_h, 4.25)]);
+    let px = engine.backend_mut().0.as_deref_mut().unwrap().readback_srgb_rgba8().unwrap();
+    let expected = (RgbSpace::Srgb.encode(4.25 / 10.) * 255.).round() as u8;
+    assert!(px[0].abs_diff(expected) <= 1, "reattached canvas drew phase 4.25: got {} expected {}", px[0], expected);
+
+    let mut opened_none_doc = doc;
+    opened_none_doc.artwork.outputs.get_mut(opened_none_doc.artwork.default_output).unwrap().context =
+        EvaluationContext { elapsed: 0.75, phases: vec![(effect_h, 3.25)].into() };
+    let opened_none_doc = Document::from_artwork(opened_none_doc.artwork).unwrap();
+    let (_input2, consumer2) = layer_engine::input_queue(8);
+    let mut headless = layer_engine::CanvasEngine::new(
+        crate::AttachedRenderer(None),
+        opened_none_doc.clone(),
+        consumer2,
+        crate::test_support::view(extent),
+        layer_engine::ViewTransform::IDENTITY,
+    ).unwrap();
+    assert_eq!(headless.capture_session(1).unwrap().artwork().output().context.phases.as_slice(), &[(effect_h, 3.25)]);
+    let gpu3 = WgpuRasterizer::new_native_headless(opened_none_doc.composition().color).unwrap();
+    headless.replace_backend(crate::AttachedRenderer(Some(Box::new(gpu3)))).unwrap();
+    render_ready(&mut headless, 1_000_000_000);
+    render_ready(&mut headless, 2_000_000_000);
+    assert_eq!(headless.capture_session(2).unwrap().artwork().output().context.phases.as_slice(), &[(effect_h, 4.25)]);
+}
+
+#[test]
+fn clock_owner_8a_merge_down_and_flatten_keep_live_phase_through_undo_redo() {
+    use layer_core::authored::{OccurrenceContent, PaintBase, RecordChange};
+    let extent = [64, 64];
+    let render_ready = |engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, ts: u64| {
+        let before = engine.metrics().frames;
+        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        while engine.metrics().frames == before {
+            engine.render_frame_at(ts).unwrap();
+            assert!(std::time::Instant::now() < deadline, "frame at {ts} did not submit");
+            if engine.metrics().frames == before {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        engine.backend_mut().wait_idle().unwrap();
+    };
+    let build = |saved_phase: Option<f32>| {
+        let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        let paint_occ = doc.working.occurrence.unwrap();
+        let OccurrenceContent::Paint(paint_h) = doc.scene().occurrence(paint_occ).unwrap().content else { unreachable!() };
+        let source = layer_core::color::source::rgba8_source(extent, |x, y| {
+            if ((x / 8) + (y / 8)).is_multiple_of(2) { [255, 255, 255, 255] } else { [0, 0, 0, 255] }
+        });
+        doc.artwork.paint.get_mut(paint_h).unwrap().base = Some(PaintBase::new(source.into()));
+        let warp_prog = crate::tests::fixture("domain_warp").program();
+        let mut warp_inst = EffectInstance::new(warp_prog);
+        warp_inst.set("animate", layer_core::EffectValue::Toggle(true)).unwrap();
+        warp_inst.set("time", layer_core::EffectValue::Number(0.)).unwrap();
+        warp_inst.set("speed", layer_core::EffectValue::Number(1.)).unwrap();
+        let warp_occ = insert_effect(&mut doc, warp_inst, 0);
+        let warp_h = doc.scene().effect_handle(warp_occ).unwrap();
+        if let Some(phase) = saved_phase {
+            doc.artwork.outputs.get_mut(doc.artwork.default_output).unwrap().context =
+                EvaluationContext { elapsed: 0., phases: vec![(warp_h, phase)].into() };
+        }
+        let doc = Document::from_artwork(doc.artwork).unwrap();
+        let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let (_input, consumer) = layer_engine::input_queue(8);
+        let mut engine = layer_engine::CanvasEngine::new(renderer, doc, consumer, crate::test_support::view(extent), layer_engine::ViewTransform::IDENTITY).unwrap();
+        render_ready(&mut engine, 1_000_000_000);
+        let initial_px = engine.backend_mut().readback_srgb_rgba8().unwrap();
+        let run_ns = if let Some(phase) = saved_phase {
+            1_000_000_000 + ((2.5 - phase) * 1e9) as u64
+        } else {
+            3_500_000_000
+        };
+        render_ready(&mut engine, run_ns);
+        let mut stopped_app = engine.document().artwork.effects.get(warp_h).unwrap().clone();
+        let mut stopped_inst = EffectInstance { program: stopped_app.program.clone(), values: stopped_app.values.clone() };
+        stopped_inst.set("speed", layer_core::EffectValue::Number(0.)).unwrap();
+        stopped_app.values = stopped_inst.values;
+        let edit = layer_core::Edit::Effect(RecordChange::replace(&engine.document().artwork.effects, warp_h, Some(stopped_app)).unwrap());
+        engine.apply_edit(edit).unwrap();
+        render_ready(&mut engine, run_ns);
+        render_ready(&mut engine, 6_000_000_000);
+        let live_px = engine.backend_mut().readback_srgb_rgba8().unwrap();
+        assert_eq!(engine.evaluation_context(&engine.document().artwork).phases.as_slice(), &[(warp_h, 2.5)]);
+        (engine, warp_occ, initial_px, live_px)
+    };
+    let settle = |engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, mut ts: u64| {
+        for _ in 0..16 {
+            ts += 16_000_000;
+            render_ready(engine, ts);
+            if !engine.has_pending_document_edits() && !engine.raster_backing_pending() {
+                render_ready(engine, ts + 16_000_000);
+                return engine.backend_mut().readback_srgb_rgba8().unwrap();
+            }
+        }
+        panic!("merge bake did not settle");
+    };
+    let check_pixels = |label: &str, actual: &[u8], expected: &[u8], wrong: &[u8]| {
+        let diff_indices: Vec<usize> = (0..extent[0] as usize * extent[1] as usize)
+            .filter(|&i| expected[i * 4].abs_diff(wrong[i * 4]) >= 180)
+            .collect();
+        assert!(diff_indices.len() >= 64, "{label}: need >=64 differing pixels, got {}", diff_indices.len());
+        let max_err = actual.iter().zip(expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_err <= 2, "{label}: max channel error {max_err} against live phase 2.5");
+        let wrong_matches = diff_indices.iter().filter(|&&i| actual[i * 4].abs_diff(expected[i * 4]) > 2).count();
+        assert_eq!(wrong_matches, 0, "{label}: {wrong_matches} differing pixels diverged from live phase 2.5");
+    };
+
+    for saved_phase in [None, Some(0.5)] {
+        for kind in [layer_core::MergeKind::Down, layer_core::MergeKind::Flatten] {
+            let (mut engine, warp_occ, wrong_px, live_px) = build(saved_phase);
+            engine.set_active_layer(warp_occ).unwrap();
+            let plan = engine.document().merge_plan(kind).unwrap();
+            engine.insert_with_operations(plan.edits, vec![(plan.target, plan.operation)], None).unwrap();
+            let merged_px = settle(&mut engine, 6_000_000_000);
+            let label = format!("saved={saved_phase:?} kind={kind:?}");
+            check_pixels(&format!("{label} after merge"), &merged_px, &live_px, &wrong_px);
+            engine.undo().unwrap();
+            let undo_px = settle(&mut engine, 7_000_000_000);
+            check_pixels(&format!("{label} after undo"), &undo_px, &live_px, &wrong_px);
+            engine.redo().unwrap();
+            let redo_px = settle(&mut engine, 8_000_000_000);
+            check_pixels(&format!("{label} after redo"), &redo_px, &live_px, &wrong_px);
+        }
+    }
+
+    let (mut engine, warp_occ, ref_0_px, live_px) = build(None);
+    engine.set_active_layer(warp_occ).unwrap();
+    let mut plan = engine.document().merge_plan(layer_core::MergeKind::Down).unwrap();
+    let op = plan.operation;
+    for edit in &mut plan.edits {
+        if let layer_core::Edit::Paint(change) = edit
+            && layer_core::SourceTarget::Paint(change.handle) == plan.target
+        {
+            change.value.as_mut().unwrap().operations = Arc::new(vec![op.clone()]);
+        }
+    }
+    engine.apply_edit(layer_core::Edit::Batch(plan.edits)).unwrap();
+    let apply_px = settle(&mut engine, 6_000_000_000);
+    check_pixels("apply_edit bake", &apply_px, &live_px, &ref_0_px);
 }
 
 #[test]

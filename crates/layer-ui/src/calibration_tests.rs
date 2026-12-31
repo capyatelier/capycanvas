@@ -396,3 +396,45 @@ fn ported_calibration_exposes_shared_action_and_commits_one_undo_without_changin
     assert_ne!(s.engine.checkpoint(),checkpoint);assert_eq!(*s.state.preview_colors(),paint);invoke(&mut s,CommandId::Undo);assert_eq!(s.engine.document().artwork,before.artwork);
     }
 }
+
+#[test]
+fn clock_owner_6_levels_queries_carry_stopped_warp_phase_2_5() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "domain_warp".into() } }).unwrap();
+    let warp_occ = s.engine.document().working.occurrence.unwrap();
+    let warp_h = s.engine.document().scene().effect_handle(warp_occ).unwrap();
+    let warp_layer = occurrence_token(warp_occ);
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_layer, key: "animate".into(), value: layer_core::EffectValue::Toggle(true) } }).unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_layer, key: "speed".into(), value: layer_core::EffectValue::Number(1.) } }).unwrap();
+    s.frame(1_000_000_000, 1_000_000_000).unwrap();
+    s.frame(3_500_000_000, 3_500_000_000).unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: warp_layer, key: "speed".into(), value: layer_core::EffectValue::Number(0.) } }).unwrap();
+    s.frame(3_500_000_000, 3_500_000_000).unwrap();
+    s.frame(4_000_000_000, 4_000_000_000).unwrap();
+
+    s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "levels".into() } }).unwrap();
+    s.reveal_panel(Panel::Properties).unwrap();
+    s.frame(5_000_000_000, 5_000_000_000).unwrap();
+    s.dispatch(UiAction::Effect {
+        action: EffectAction::AutoLevels {
+            layer: occurrence_token(s.engine.document().working.occurrence.unwrap()),
+            epoch: s.state.layer_properties.epoch,
+        },
+    }).unwrap();
+    s.frame(5_100_000_000, 5_100_000_000).unwrap();
+    let query = match s.engine.backend().snapshot_requests.last().unwrap() {
+        layer_render::SnapshotRequest::LevelsStatistics(query) => query,
+        other => panic!("expected LevelsStatistics, got {other:?}"),
+    };
+    assert_eq!(query.snapshot.context.phases.iter().find(|(h, _)| *h == warp_h).map(|(_, p)| *p), Some(2.5));
+
+    arm_calibration(&mut s);
+    pen_at(&mut s, 1, PenPhase::Down, [400., 400.]);
+    pen_at(&mut s, 2, PenPhase::Up, [401., 402.]);
+    s.frame(6_000_000_000, 6_000_000_000).unwrap();
+    let sample_query = match s.engine.backend().snapshot_requests.last().unwrap() {
+        layer_render::SnapshotRequest::ArtworkSample(request) => &request.query,
+        other => panic!("expected ArtworkSample, got {other:?}"),
+    };
+    assert_eq!(sample_query.snapshot.context.phases.iter().find(|(h, _)| *h == warp_h).map(|(_, p)| *p), Some(2.5));
+}

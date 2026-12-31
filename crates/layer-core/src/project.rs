@@ -258,7 +258,7 @@ mod capacity_tests {
     use crate::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey, TILE_SIZE};
     fn layer(document: &mut Document, tiles: &[RasterTile], grid: [u32; 2]) -> OccurrenceHandle {
         let source = document.working.occurrence.unwrap();
-        let (edit, created) = document.duplicate_layers_edit(&[source]).unwrap();
+        let (edit, created) = document.duplicate_layers_edit(&[source], &document.output().context).unwrap();
         document.apply(edit).unwrap();
         let target = document.scene().source_target(created[0]).unwrap();
         *document.target_raster_mut(target).unwrap() = RasterRevision::backed(RasterData { tiles: tiles.iter().enumerate().map(|(index, tile)|
@@ -299,12 +299,12 @@ mod capacity_tests {
         }
         assert_eq!(document.saved_tiles(), capacity);
         let mut editor = Editor::new(document);
-        let (duplicate, _) = editor.document().duplicate_layers_edit(&[layers[0]]).unwrap();
+        let (duplicate, _) = editor.document().duplicate_layers_edit(&[layers[0]], &editor.document().output().context).unwrap();
         assert_eq!(editor.perform(duplicate).unwrap_err().to_string(), crate::SAVE_CAPACITY_EXCEEDED);
         assert_eq!(editor.document().saved_tiles(), capacity);
         editor.perform(editor.document().delete_layers_edit(&[layers[0]]).unwrap()).unwrap();
         assert!(editor.document().saved_tiles() < capacity);
-        let (duplicate, _) = editor.document().duplicate_layers_edit(&[*layers.last().unwrap()]).unwrap();
+        let (duplicate, _) = editor.document().duplicate_layers_edit(&[*layers.last().unwrap()], &editor.document().output().context).unwrap();
         editor.perform(duplicate).unwrap();
         assert!(editor.document().saved_tiles() <= capacity);
     }

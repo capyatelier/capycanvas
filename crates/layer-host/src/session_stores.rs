@@ -44,9 +44,7 @@ impl std::future::Future for StoreReply {
         if let Some(result)=state.result.take() {Poll::Ready(result)}else {state.waker=Some(context.waker().clone());Poll::Pending}
     }
 }
-pub type CaptureInstall=Box<dyn FnOnce(&mut SessionCapture)->Result<(),String>+Send>;
-pub type CapturePreparation=std::pin::Pin<Box<dyn std::future::Future<Output=Result<CaptureInstall,String>>+Send>>;
-enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool,prepare:Option<CapturePreparation>},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),Close {mark:bool}}
+enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),Close {mark:bool}}
 struct Request {work:Work,replies:Vec<StoreReply>}
 impl Request {
     fn finish(self,result:Result<StoreResult,String>) {
@@ -308,10 +306,10 @@ impl SessionStores {
         let state=self.0.state.lock().unwrap();state.aliases.get(&id).and_then(|key|state.drawings.get(key)).is_some_and(|drawing|drawing.save_unrecorded(stamp))
     }
     pub fn checkpoint(&self,id:u64,capture:SessionCapture,stamp:SessionStamp,forced:bool)->Result<StoreReply,String> {
-        self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced,prepare:None})
+        self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced})
     }
-    pub fn checkpoint_bound(&self,binding:&DrawingStore,capture:SessionCapture,stamp:SessionStamp,forced:bool,prepare:Option<CapturePreparation>)->Result<StoreReply,String> {
-        self.request_key(binding.key(),Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced,prepare})
+    pub fn checkpoint_bound(&self,binding:&DrawingStore,capture:SessionCapture,stamp:SessionStamp,forced:bool)->Result<StoreReply,String> {
+        self.request_key(binding.key(),Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced})
     }
     pub fn pressure_bound(&self,binding:&DrawingStore,tiles:RetainedTiles)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Pressure(vec![tiles]))}
     pub fn restore_bound(&self,binding:&DrawingStore,limits:ProjectLimits)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Restore(limits))}
@@ -510,7 +508,6 @@ impl DrawingWork {
         let rejected=blocked.is_some() && matches!(request.work,Work::Checkpoint {..}|Work::Pressure(_)|Work::Import {..}|Work::ImportTiles {..}|Work::Package {..});
         let work=async {
             if rejected {return Err(layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into());}
-            if let Work::Checkpoint {capture,prepare,..}=&mut request.work && let Some(prepare)=prepare.take() {let install=prepare.await?;install(capture)?;}
             match &mut request.work {
                 Work::SampleStorage=>{
                     let facts=self.binding.storage_facts().await?;

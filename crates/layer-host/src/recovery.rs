@@ -1,4 +1,4 @@
-use crate::session_stores::{CapturePreparation, SessionStores, StoreResult};
+use crate::session_stores::{SessionStores, StoreResult};
 use layer_core::{ProjectLimits, package::session_store::{SessionStore, SweepClaim}};
 use layer_ui::session_recovery::{MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest, SessionRecovery, SessionRestore, SessionStamp};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +42,7 @@ pub struct Opening { pub set_aside: Vec<Notice>, pub unreadable: Vec<Notice>, pu
 #[derive(Debug)]
 pub struct OpenFailure { pub error: String, pub opening: Opening }
 pub struct Restored { pub drawing: SessionDrawing, pub restore: Box<SessionRestore>, pub recovered: bool }
-pub struct Capture { pub drawing: SessionDrawing, pub capture: SessionCapture, pub stamp: SessionStamp, pub prepare: Option<CapturePreparation> }
+pub struct Capture { pub drawing: SessionDrawing, pub capture: SessionCapture, pub stamp: SessionStamp }
 pub type Pending<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,11 +118,11 @@ impl CopyOps for SessionStores {
         Box::pin(async move {
             let bound = self.bindings();
             let mut saved = BTreeSet::new();
-            for Capture { drawing, capture, stamp, prepare } in captures {
+            for Capture { drawing, capture, stamp } in captures {
                 let binding = bound.iter().find(|(id, store)| *id == drawing.id && store.key() == drawing.key)
                     .map(|(_, store)| store).ok_or("A drawing is saved only into the store this window gave it")?;
                 if self.is_current(drawing.id, &stamp)
-                    || matches!(self.checkpoint_bound(binding, capture, stamp, true, prepare)?.await?, StoreResult::Checkpoint(_)) {
+                    || matches!(self.checkpoint_bound(binding, capture, stamp, true)?.await?, StoreResult::Checkpoint(_)) {
                     saved.insert(drawing.key);
                 }
             }

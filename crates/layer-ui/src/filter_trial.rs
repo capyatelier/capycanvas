@@ -431,7 +431,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let preferred = carried_scope.unwrap_or(FilterScope::Layer);
                 if preferred == FilterScope::Layer && !availability.layer_enabled() { FilterScope::WholeImage } else { preferred }
             });
-            let (plan, candidate) = self.plan_filter_trial(doc, Some(&catalog), &site, requested_scope, draft, edited)?;
+            let target = match edited {
+                Some(handle) => effects::FilterTrialTarget::Edit(handle),
+                None => effects::FilterTrialTarget::New(&catalog, None),
+            };
+            let (plan, candidate) = self.plan_filter_trial(doc, target, &site, requested_scope, draft)?;
             (site, edited, plan, candidate)
         };
         self.install_filter_trial(site, edited, plan, candidate);
@@ -462,7 +466,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let draft = effects::effect_application(doc, handle).ok_or("Missing adjustment")?.1.clone();
             let site = FilterPlanSite::capture(doc, Some(handle));
             let requested_scope = effects::row_initial_scope(doc, handle);
-            let (plan, candidate) = self.plan_filter_trial(doc, None, &site, requested_scope, draft, Some(handle))?;
+            let (plan, candidate) = self.plan_filter_trial(doc, effects::FilterTrialTarget::Edit(handle), &site, requested_scope, draft)?;
             (site, plan, candidate)
         };
         self.install_filter_trial(site, Some(handle), plan, candidate);
@@ -500,8 +504,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_commands();
     }
 
+    fn replan_filter_trial(
+        &self,
+        site: &FilterPlanSite,
+        edited: Option<OccurrenceHandle>,
+        scope: Option<FilterScope>,
+        draft: EffectApplication,
+        effect_id: Option<layer_core::PortableId>,
+    ) -> Result<(FilterPlan, Document), String> {
+        let catalog = edited.is_none().then(|| self.effect_catalog_entry(&draft.program.id)).transpose()?;
+        let target = match edited {
+            Some(handle) => effects::FilterTrialTarget::Edit(handle),
+            None => effects::FilterTrialTarget::New(catalog.as_ref().unwrap(), effect_id),
+        };
+        self.plan_filter_trial(self.engine.document(), target, site, scope, draft)
+    }
+
     pub(crate) fn set_filter_trial_scope(&mut self, serial: u64, scope: FilterScope) -> Result<u32, String> {
-        let (site, edited, draft, program_id) = {
+        let (site, edited, draft, effect_id) = {
             let Some(trial) = &self.filter_trial else { return Ok(0) };
             if trial.serial != serial {
                 return Ok(0);
@@ -519,13 +539,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(0);
             }
             let draft = trial.draft().clone();
-            let program_id = draft.program.id.clone();
-            (trial.site.clone(), trial.edited, draft, program_id)
+            let effect_id = trial.edited.is_none().then(|| trial.candidate.artwork.effects.id(trial.plan.effect)).flatten();
+            (trial.site.clone(), trial.edited, draft, effect_id)
         };
         self.clear_trial_effect_gesture();
         let _ = self.cancel_filter_handle_drag();
-        let catalog = edited.is_none().then(|| self.effect_catalog_entry(&program_id)).transpose()?;
-        let (plan, candidate) = self.plan_filter_trial(self.engine.document(), catalog.as_ref(), &site, Some(scope), draft, edited)?;
+        let (plan, candidate) = self.replan_filter_trial(&site, edited, Some(scope), draft, effect_id)?;
         self.filter_trial_plan_generation = self.filter_trial_plan_generation.wrapping_add(1).max(1);
         let had_mask = self.filter_trial.as_ref().is_some_and(|trial| trial.plan.has_mask());
         let has_mask = plan.has_mask();
@@ -603,16 +622,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(trial) = self.filter_trial.as_mut() {
                     trial.handle_drag = None;
                 }
-                let (site, edited, scope, draft, program_id) = {
+                let (site, edited, scope, draft, effect_id) = {
                     let trial = self.filter_trial.as_ref().unwrap();
                     let draft = trial.draft().clone();
-                    let program_id = draft.program.id.clone();
-                    (trial.site.clone(), trial.edited, trial.plan.scope, draft, program_id)
+                    let effect_id = trial.edited.is_none().then(|| trial.candidate.artwork.effects.id(trial.plan.effect)).flatten();
+                    (trial.site.clone(), trial.edited, trial.plan.scope, draft, effect_id)
                 };
-                let catalog = edited.is_none().then(|| self.effect_catalog_entry(&program_id)).transpose()?;
                 let remembered_paper = layer_core::paper::is_paper(&draft.program)
                     .then(|| effects::paper_choice(&draft, &self.papers));
-                let (plan, _) = self.plan_filter_trial(self.engine.document(), catalog.as_ref(), &site, scope, draft, edited)?;
+                let (plan, _) = self.replan_filter_trial(&site, edited, scope, draft, effect_id)?;
                 let Some((batch, operations)) = plan.into_commit_batch() else {
                     return Ok(self.discard_filter_trial_internal());
                 };

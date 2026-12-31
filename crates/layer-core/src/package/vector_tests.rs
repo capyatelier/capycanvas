@@ -1319,7 +1319,7 @@ fn anchor_resource_identity_is_shared_across_duplicates_and_history_and_fresh_on
 
     let mut ed = crate::Editor::new(crate::Document::from_artwork(reopened).unwrap());
     let layer = ed.document().artwork.occurrences.iter().next().unwrap().0;
-    let (dup_edit, _) = ed.document().duplicate_layers_edit(&[layer]).unwrap();
+    let (dup_edit, _) = ed.document().duplicate_layers_edit(&[layer], &ed.document().output().context).unwrap();
     ed.perform(dup_edit).unwrap();
     let dup_saved = save(&ed);
     let dup_reopened = open(dup_saved);
@@ -1803,7 +1803,7 @@ fn clear_fallback_images_have_independent_ids_and_share_within_clones_and_undo()
 
     let mut reopened = crate::Editor::new(crate::Document::from_artwork(open(stage1)).unwrap());
     let first = reopened.document().scene().order()[0];
-    let (dup_edit, _) = reopened.document().duplicate_layers_edit(&[first]).unwrap();
+    let (dup_edit, _) = reopened.document().duplicate_layers_edit(&[first], &reopened.document().output().context).unwrap();
     reopened.perform(dup_edit).unwrap();
     let added = reopened.document().scene().vector_layer(first).unwrap().insert_front(vec![Record::Path(plain_line(2, [10., 40.], [60., 40.], 10.))]);
     reopened.perform(reopened.document().vector_object_edit(first, added).unwrap()).unwrap();
@@ -1855,7 +1855,7 @@ fn whole_layer_import_remaps_anchor_and_vector_resources_while_duplicate_keeps_s
     let pasted_anchor_id = alternate.document().scene().vector_layer(imported[0]).unwrap().anchor_resource().unwrap().id();
     assert_eq!(pasted_anchor_id, orig_anchor_id);
 
-    let (dup_edit, duped) = alternate.document().duplicate_layers_edit(&[imported[0]]).unwrap();
+    let (dup_edit, duped) = alternate.document().duplicate_layers_edit(&[imported[0]], &alternate.document().output().context).unwrap();
     alternate.perform(dup_edit).unwrap();
     let dup_vec = alternate.document().scene().vector_layer(duped[0]).unwrap();
     let pasted_vec = alternate.document().scene().vector_layer(imported[0]).unwrap();

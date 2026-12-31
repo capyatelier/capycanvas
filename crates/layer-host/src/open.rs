@@ -301,7 +301,7 @@ mod tests {
             ..Default::default()
         });
         let layer=project.working.occurrence.unwrap();
-        let (edit,_)=project.duplicate_layers_edit(&[layer]).unwrap();project.apply(edit).unwrap();
+        let (edit,_)=project.duplicate_layers_edit(&[layer],&project.output().context).unwrap();project.apply(edit).unwrap();
         let checks=std::cell::Cell::new(0);
         let stop_after_validation=||{checks.set(checks.get()+1);checks.get()>1};
         assert_eq!(environment.prepare(project,stop_after_validation).err().as_deref(),Some("Document operation cancelled"));

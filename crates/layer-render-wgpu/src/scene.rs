@@ -50,8 +50,8 @@ pub(super) fn same_metadata(r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
             && scene.composition().size==packet.scene.composition().size && scene.order()==packet.scene.order()
             && (old.time==packet.time_seconds || !packet.scene.order().iter().any(|h|packet.scene.effect(*h).is_some_and(|e|e.animated())))
             && packet.scene.order().iter().all(|h|metadata::Metadata::new(scene,*h)==metadata::Metadata::new(packet.scene,*h)
-                && packet.scene.effect(*h).is_none_or(|_|effects::Gpu::effect_time(r,scene,*h,old.time).to_bits()
-                    ==effects::Gpu::effect_time(r,packet.scene,*h,packet.time_seconds).to_bits())
+                && packet.scene.effect(*h).is_none_or(|_|effects::effective_phase(scene,*h,old.time).to_bits()
+                    ==effects::effective_phase(packet.scene,*h,packet.time_seconds).to_bits())
                 && scene.paint_source(*h).zip(packet.scene.paint_source(*h)).is_none_or(|(old,new)|
                     old.domain==new.domain && old.operations==new.operations))
     })

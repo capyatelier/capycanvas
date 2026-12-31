@@ -369,7 +369,6 @@ pub fn new_drawing(width: u32, height: u32, localization: &Localizer) -> Result<
 #[derive(Clone)]
 pub struct DocumentExport {
     pub capture: ArtworkCapture,
-    pub time: f32,
 }
 impl DocumentExport {
     pub fn composition(&self) -> &layer_core::Composition { self.capture.artwork.compositions.get(self.capture.artwork.root).expect("captured composition") }
@@ -876,11 +875,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.engine.capture_artwork(self.state.document_file.epoch).map_err(error)?
             }
         };
-        let time = capture.artwork.outputs.get(capture.artwork.default_output).expect("captured output").context.elapsed;
-        Ok(DocumentExport {
-            capture,
-            time,
-        })
+        Ok(DocumentExport { capture })
     }
 
     pub fn begin_export_dialog_for(&mut self, id: u32, capabilities: crate::ExportDialogCapabilities, presets: &[u8]) -> Result<ExportDialogView, String> {
@@ -2270,21 +2265,25 @@ mod capture_tests {
     #[test]
     fn export_and_workflow_capture_actual_phases_without_authoring_them() {
         let mut session = session(Platform::Gtk);
-        crate::session::test_support::insert_effect(&mut session, "unsharp_mask");
-        session.frame(0, 0).unwrap();
+        crate::session::test_support::insert_effect(&mut session, "domain_warp");
         let occurrence = session.engine.document().working.occurrence.unwrap();
         let effect = session.engine.document().scene().effect_handle(occurrence).unwrap();
+        let layer = occurrence_token(occurrence);
+        session.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "animate".into(), value: layer_core::EffectValue::Toggle(true) } }).unwrap();
+        session.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "speed".into(), value: layer_core::EffectValue::Number(1.) } }).unwrap();
+        session.engine.render_frame_at(1_000_000_000).unwrap();
+        session.engine.render_frame_at(2_000_000_000).unwrap();
+        session.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "speed".into(), value: layer_core::EffectValue::Number(0.5) } }).unwrap();
+        session.engine.render_frame_at(2_000_000_000).unwrap();
         let authored = session.engine.document().output().context.clone();
         let checkpoint = session.engine.checkpoint();
-        let context = layer_core::EvaluationContext { elapsed: 3.5, phases: vec![(effect, 0.75)].into() };
-        session.renderer_mut().evaluation = context.clone();
-        session.engine.render_frame_at(1_000_000_000).unwrap();
+        let context = layer_core::EvaluationContext { elapsed: 3.5, phases: vec![(effect, 2.25)].into() };
         session.engine.render_frame_at(4_500_000_000).unwrap();
         invoke(&mut session, CommandId::ExportDocument);
         let request = session.files.pending.as_ref().unwrap().0;
         let export = session.capture_project_export(request).unwrap();
         assert_eq!(export.output().context, context);
-        assert_eq!(export.time, 3.5);
+        assert_eq!(export.output().context.elapsed, 3.5);
         assert_eq!(session.engine.document().output().context, authored);
         assert_eq!(session.engine.checkpoint(), checkpoint);
         session.complete_document_request(request, Ok(false)).unwrap();
@@ -2293,8 +2292,8 @@ mod capture_tests {
         let workflow = crate::ColorWorkflow::begin(&session, request).unwrap();
         assert_eq!(workflow.context, context);
         assert_eq!(workflow.original.output().context, authored);
-        session.renderer_mut().evaluation.elapsed = 9.;
-        assert_eq!(workflow.context.elapsed, 3.5);
+        session.engine.render_frame_at(10_000_000_000).unwrap();
+        assert_eq!(workflow.context, context);
         assert_eq!(session.engine.document().output().context, authored);
         assert_eq!(session.engine.checkpoint(), checkpoint);
     }

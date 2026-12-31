@@ -72,7 +72,7 @@ layouts, limits, ancillary preservation and unsupported-content outcomes.
 ## Capture, publication and recovery
 
 The ordered editor owner captures immutable artwork roots, its checkpoint and
-working generation. The renderer supplies the exact evaluation context. Pending
+working generation. The engine supplies the exact evaluation context. Pending
 raster publications retain their owners while workers await backing; failed
 backing remains a failure for all dependent snapshots. Accepted jobs, undo/redo
 and parked tabs retain resources independently of the active renderer.

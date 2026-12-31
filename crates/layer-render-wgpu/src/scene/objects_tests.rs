@@ -1139,7 +1139,7 @@ fn cold_object_reads_advance_every_finished_tile_and_the_idle_budget_per_attempt
 fn cold_query_renderer(doc: &layer_core::Document) -> WgpuRasterizer {
     let mut r = crate::memory::memory_tests::renderer_for_restore(doc);
     r.document_extent = doc.composition().size;
-    r.artwork_frame = Some(Arc::new(crate::artwork::Frame::new(packet(doc.scene(), r.document_extent), Default::default())));
+    r.artwork_frame = Some(Arc::new(crate::artwork::Frame::new(packet(doc.scene(), r.document_extent))));
     r
 }
 
@@ -1163,7 +1163,7 @@ fn cold_composite_color_sample_retries_its_frame_before_accepting_the_next_query
     assert_eq!(r.device.source_samples.stats(), before);
     assert!(!r.request_color_sample(ColorSampleRequest {request_id:101,..request}).unwrap());
     hide_objects(&mut doc, owner);
-    r.artwork_frame = Some(Arc::new(crate::artwork::Frame::new(packet(doc.scene(), r.document_extent), Default::default())));
+    r.artwork_frame = Some(Arc::new(crate::artwork::Frame::new(packet(doc.scene(), r.document_extent))));
     let first = wait_until("cold composite color query must complete", || r.take_color_sample().ok_or(())).unwrap();
     assert_eq!(first.request_id, 100);
     assert!(crate::test_support::max_error(&[first.rgba], &[[1., 0., 0., 1.]]) < 2e-5);
@@ -1214,7 +1214,7 @@ fn cancelling_a_cold_object_region_never_publishes_into_its_replacement() {
     r.cancel_region();
     assert!(!r.region_pending());
     hide_objects(&mut doc, owner);
-    r.artwork_frame = Some(Arc::new(crate::artwork::Frame::new(packet(doc.scene(), r.document_extent), Default::default())));
+    r.artwork_frame = Some(Arc::new(crate::artwork::Frame::new(packet(doc.scene(), r.document_extent))));
     let result = crate::test_support::receive_request(&mut r, RegionRequest {request_id:301,..request});
     assert_eq!(result.request_id, 301);
     assert_eq!(result.pixels.coverage_bounds(), [0, 0, 32, 32]);

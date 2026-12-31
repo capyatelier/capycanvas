@@ -242,35 +242,58 @@ fn phase_document(speed: f32) -> (Document, OccurrenceHandle, EffectHandle, Effe
 
 #[test]
 fn artwork_sample_uses_captured_animation_clock_and_explicit_batch_phase() {
-    let (mut doc, occurrence, handle, fill) = phase_document(1.);
-    let mut live=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    submit_ready(&mut live, layer_render::FramePacket {time_seconds:2.,reset_layers:true,..crate::test_support::packet(doc.scene(),[16,16])}).unwrap();
-    let frozen_gpu=live.snapshot_gpu();let mut request=ArtworkSampleRequest::new(&doc,ArtworkSource::Visible,[8.;2],1);
-    request.set_context(live.evaluation_context());
-    let mut draft=effect_draft(&doc,occurrence);draft.set("speed",layer_core::EffectValue::Number(2.)).unwrap();set_effect(&mut doc,occurrence,draft);
-    for elapsed in [2.,3.] {submit_ready(&mut live, layer_render::FramePacket {time_seconds:elapsed,..crate::test_support::packet(doc.scene(),[16,16])}).unwrap();}
-    assert_eq!(live.evaluation_context().phases.as_slice(),&[(handle,4.),(fill,0.)]);
-    let mut replacement=crate::test_support::staged_renderer(&live,doc.composition().color);
-    replacement.seed_evaluation_context(live.evaluation_context());
-    for (elapsed,phase) in [(3.,4.),(4.,6.)] {
-        submit_ready(&mut replacement, layer_render::FramePacket {time_seconds:elapsed,..crate::test_support::packet(doc.scene(),[16,16])}).unwrap();
-        assert_eq!(replacement.evaluation_context().phases.as_slice(),&[(handle,phase),(fill,0.)]);
+    let (mut doc, occurrence, handle, _) = phase_document(1.);
+    let mut clocks = layer_core::EffectClocks::new(&doc.artwork);
+    let mut accepted = 0.;
+    let mut live = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let ctx = clocks.context(&doc.artwork, accepted, 2.);
+    submit_ready(&mut live, layer_render::FramePacket { time_seconds: 2., reset_layers: true, ..crate::test_support::packet(doc.scene().with_context(&ctx), [16, 16]) }).unwrap();
+    clocks.accept(&doc.artwork, &ctx);
+    accepted = 2.;
+    let frozen_gpu = live.snapshot_gpu();
+    let mut request = ArtworkSampleRequest::new(&doc, ArtworkSource::Visible, [8.; 2], 1);
+    request.set_context(ctx);
+    let mut draft = effect_draft(&doc, occurrence);
+    draft.set("speed", layer_core::EffectValue::Number(2.)).unwrap();
+    set_effect(&mut doc, occurrence, draft);
+    for elapsed in [2., 3.] {
+        let ctx = clocks.context(&doc.artwork, accepted, elapsed);
+        submit_ready(&mut live, layer_render::FramePacket { time_seconds: elapsed, ..crate::test_support::packet(doc.scene().with_context(&ctx), [16, 16]) }).unwrap();
+        clocks.accept(&doc.artwork, &ctx);
+        accepted = elapsed;
     }
-    close(pollster::block_on(frozen_gpu.artwork_sample(request.clone(),CaptureControl::default())).unwrap(),[2.,0.25,0.5,1.]);
-    request.set_context(EvaluationContext {elapsed:2.,phases:vec![(handle,6.)].into()});
-    close(pollster::block_on(frozen_gpu.artwork_sample(request,CaptureControl::default())).unwrap(),[6.,0.25,0.5,1.]);
+    assert_eq!(clocks.context(&doc.artwork, accepted, accepted).phases.as_slice(), &[(handle, 4.)]);
+    let mut replacement = crate::test_support::staged_renderer(&live, doc.composition().color);
+    for (elapsed, phase) in [(3., 4.), (4., 6.)] {
+        let ctx = clocks.context(&doc.artwork, accepted, elapsed);
+        assert_eq!(ctx.phases.as_slice(), &[(handle, phase)]);
+        submit_ready(&mut replacement, layer_render::FramePacket { time_seconds: elapsed, ..crate::test_support::packet(doc.scene().with_context(&ctx), [16, 16]) }).unwrap();
+        clocks.accept(&doc.artwork, &ctx);
+        accepted = elapsed;
+    }
+    close(pollster::block_on(frozen_gpu.artwork_sample(request.clone(), CaptureControl::default())).unwrap(), [2., 0.25, 0.5, 1.]);
+    request.set_context(EvaluationContext { elapsed: 2., phases: vec![(handle, 6.)].into() });
+    close(pollster::block_on(frozen_gpu.artwork_sample(request, CaptureControl::default())).unwrap(), [6., 0.25, 0.5, 1.]);
 }
 
 #[test]
 fn live_scenes_forwarded_as_snapshots_keep_animating() {
-    let (doc, _, handle, fill) = phase_document(0.25);
+    let (doc, _, handle, _) = phase_document(0.25);
+    let mut clocks = layer_core::EffectClocks::new(&doc.artwork);
+    let mut accepted = 0.;
     let mut live = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let mut reds = Vec::new();
     for (elapsed, phase) in [(2., 0.5), (3., 0.75), (4., 1.)] {
-        let forwarded = doc.scene().snapshot();
-        submit_ready(&mut live, layer_render::FramePacket { time_seconds:elapsed, reset_layers:reds.is_empty(),
-            ..crate::test_support::packet(forwarded.view(), [16; 2]) }).unwrap();
-        assert_eq!(live.evaluation_context().phases.as_slice(), &[(handle, phase), (fill, 0.)]);
+        let ctx = clocks.context(&doc.artwork, accepted, elapsed);
+        assert_eq!(ctx.phases.as_slice(), &[(handle, phase)]);
+        let forwarded = doc.snapshot_with_context(ctx.clone());
+        submit_ready(&mut live, layer_render::FramePacket {
+            time_seconds: elapsed,
+            reset_layers: reds.is_empty(),
+            ..crate::test_support::packet(forwarded.view(), [16; 2])
+        }).unwrap();
+        clocks.accept(&doc.artwork, &ctx);
+        accepted = elapsed;
         reds.push(live.readback_srgb_rgba8().unwrap()[0]);
     }
     assert!(reds.windows(2).all(|pair| pair[0] < pair[1]), "displayed phase advances: {reds:?}");
@@ -278,12 +301,19 @@ fn live_scenes_forwarded_as_snapshots_keep_animating() {
 
 #[test]
 fn failed_frame_keeps_clock_rate_and_frozen_phase_ownership() {
-    let (mut doc, occurrence, handle, fill) = phase_document(1.);
+    let (mut doc, occurrence, handle, _) = phase_document(1.);
+    let mut clocks = layer_core::EffectClocks::new(&doc.artwork);
+    let mut accepted = 0.;
     let mut live = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    submit_ready(&mut live, layer_render::FramePacket { time_seconds:2., reset_layers:true,
-        ..crate::test_support::packet(doc.scene(), [16; 2]) }).unwrap();
-    let previous = live.evaluation_context();
-    assert_eq!(previous.phases.as_slice(), &[(handle, 2.), (fill, 0.)]);
+    let previous = clocks.context(&doc.artwork, accepted, 2.);
+    submit_ready(&mut live, layer_render::FramePacket {
+        time_seconds: 2.,
+        reset_layers: true,
+        ..crate::test_support::packet(doc.scene().with_context(&previous), [16; 2])
+    }).unwrap();
+    clocks.accept(&doc.artwork, &previous);
+    accepted = 2.;
+    assert_eq!(previous.phases.as_slice(), &[(handle, 2.)]);
     let frozen = doc.snapshot_with_context(previous.clone());
     let original = effect_draft(&doc, occurrence);
     let mut changed = original.clone();
@@ -292,34 +322,55 @@ fn failed_frame_keeps_clock_rate_and_frozen_phase_ownership() {
     let style = layer_render::DabStyle::for_brush(&layer_core::BrushSnapshot::default(), layer_core::StrokeTool::Brush);
     let mut batch = crate::test_support::dab_batch(SourceTarget::Paint(paint_id(&doc)), style, layer_core::Rect::from_extent([16; 2]));
     batch.dab_count = 1;
-    let error = live.submit(layer_render::FramePacket { time_seconds:3., composite_all:true, dab_batches:&[batch],
-        ..crate::test_support::packet(doc.scene(), [16; 2]) }).unwrap_err();
+    let failed_ctx = clocks.context(&doc.artwork, accepted, 3.);
+    let error = live.submit(layer_render::FramePacket {
+        time_seconds: 3.,
+        composite_all: true,
+        dab_batches: &[batch],
+        ..crate::test_support::packet(doc.scene().with_context(&failed_ctx), [16; 2])
+    }).unwrap_err();
     assert!(matches!(error, crate::GpuRasterError::InvalidDabRange));
-    assert_eq!(live.evaluation_context(), previous);
-    assert!(Arc::ptr_eq(&live.evaluation_context().phases, &previous.phases));
+    let still = clocks.context(&doc.artwork, accepted, accepted);
+    assert_eq!(still, previous);
+    assert!(Arc::ptr_eq(&still.phases, &previous.phases));
     set_effect(&mut doc, occurrence, original);
-    submit_ready(&mut live, layer_render::FramePacket { time_seconds:4., composite_all:true,
-        ..crate::test_support::packet(doc.scene(), [16; 2]) }).unwrap();
-    assert_eq!(live.evaluation_context().phases.as_slice(), &[(handle, 4.), (fill, 0.)]);
-    assert_eq!(frozen.context.phases.as_slice(), &[(handle, 2.), (fill, 0.)]);
-    let stable = live.evaluation_context();
-    submit_ready(&mut live, layer_render::FramePacket { time_seconds:4., composite_all:true,
-        ..crate::test_support::packet(doc.scene(), [16; 2]) }).unwrap();
-    assert!(Arc::ptr_eq(&stable.phases, &live.evaluation_context().phases));
+    let ctx4 = clocks.context(&doc.artwork, accepted, 4.);
+    submit_ready(&mut live, layer_render::FramePacket {
+        time_seconds: 4.,
+        composite_all: true,
+        ..crate::test_support::packet(doc.scene().with_context(&ctx4), [16; 2])
+    }).unwrap();
+    clocks.accept(&doc.artwork, &ctx4);
+    accepted = 4.;
+    assert_eq!(ctx4.phases.as_slice(), &[(handle, 4.)]);
+    assert_eq!(frozen.context.phases.as_slice(), &[(handle, 2.)]);
+    let stable = clocks.context(&doc.artwork, accepted, 4.);
+    assert!(Arc::ptr_eq(&stable.phases, &ctx4.phases));
     let mut changed = effect_draft(&doc, occurrence);
     changed.set("speed", layer_core::EffectValue::Number(4.)).unwrap();
     set_effect(&mut doc, occurrence, changed);
-    submit_ready(&mut live, layer_render::FramePacket { time_seconds:10., composite_all:true,
-        ..crate::test_support::packet(doc.scene(), [16; 2]) }).unwrap();
-    assert_eq!(live.evaluation_context().phases.as_slice(), &[(handle, 10.), (fill, 0.)]);
-    submit_ready(&mut live, layer_render::FramePacket { time_seconds:20., composite_all:true,
-        ..crate::test_support::packet(frozen.view(), [16; 2]) }).unwrap();
-    assert_eq!(live.evaluation_context().phases.as_slice(), &[(handle, 2.), (fill, 0.)]);
+    let ctx10 = clocks.context(&doc.artwork, accepted, 10.);
+    submit_ready(&mut live, layer_render::FramePacket {
+        time_seconds: 10.,
+        composite_all: true,
+        ..crate::test_support::packet(doc.scene().with_context(&ctx10), [16; 2])
+    }).unwrap();
+    clocks.accept(&doc.artwork, &ctx10);
+    assert_eq!(ctx10.phases.as_slice(), &[(handle, 10.)]);
+    submit_ready(&mut live, layer_render::FramePacket {
+        time_seconds: 20.,
+        composite_all: true,
+        ..crate::test_support::packet(frozen.view(), [16; 2])
+    }).unwrap();
     assert_eq!(frozen.context, previous);
     let frame = live.artwork_frame.as_ref().unwrap();
-    let request = ArtworkSampleRequest { query:layer_core::ArtworkQuery::from_snapshot(frame.scene.clone(), ArtworkSource::Visible, None),
-        position:[8.; 2], width:1 };
-    close(pollster::block_on(live.snapshot_gpu().artwork_sample(request, CaptureControl::default())).unwrap(), [2.,0.25,0.5,1.]);
+    assert_eq!(frame.scene.context.phases.as_slice(), &[(handle, 2.)]);
+    let request = ArtworkSampleRequest {
+        query: layer_core::ArtworkQuery::from_snapshot(frame.scene.clone(), ArtworkSource::Visible, None),
+        position: [8.; 2],
+        width: 1,
+    };
+    close(pollster::block_on(live.snapshot_gpu().artwork_sample(request, CaptureControl::default())).unwrap(), [2., 0.25, 0.5, 1.]);
 }
 
 #[test]

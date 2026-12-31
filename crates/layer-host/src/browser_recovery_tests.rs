@@ -267,7 +267,7 @@ fn blank_capture() -> (SessionCapture, SessionStamp) {
 
 fn make_capture(drawing: &SessionDrawing) -> Capture {
     let (capture, stamp) = blank_capture();
-    Capture { drawing: drawing.clone(), capture, stamp, prepare: None }
+    Capture { drawing: drawing.clone(), capture, stamp }
 }
 
 #[test]
@@ -452,7 +452,7 @@ fn browser_failed_close_publish_keeps_guard_and_freeze_until_next_confirmed_publ
     assert!(pollster::block_on(tab1.claim_drawing(&key)).unwrap().is_none(), "unconfirmed close keeps guard held");
 
     let (cap, stamp) = blank_capture();
-    let late = win0.host().copies().checkpoint_bound(&binding, cap, stamp, true, None).unwrap();
+    let late = win0.host().copies().checkpoint_bound(&binding, cap, stamp, true).unwrap();
     assert!(
         matches!(pollster::block_on(late), Ok(crate::session_stores::StoreResult::Superseded)),
         "close freeze supersedes late checkpoints without writing while W is unconfirmed"

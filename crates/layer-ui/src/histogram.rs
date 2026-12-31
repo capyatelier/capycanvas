@@ -427,8 +427,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         || !domain_matches(query, document)
                 });
             let animated = document.has_animated_effects();
+            let context = animated.then(|| self.engine.evaluation_context(&document.artwork));
             let changed = task.observed.as_ref().is_none_or(|query| {
-                !matches(query, document) || (animated && query.snapshot.context.elapsed != self.engine.animation_time())
+                !matches(query, document) || context.as_ref().is_some_and(|context| query.snapshot.context != *context)
             });
             (identity_changed, animated, changed)
         };
@@ -444,11 +445,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let mut updates = 0;
         if changed || identity_changed {
-            let mut observed = ArtworkQuery::new(
-                self.document_for_serial(trial_serial).unwrap_or_else(|| self.engine.document()),
-                source.clone(),
-            );
-            Arc::make_mut(&mut observed.snapshot).context.elapsed = self.engine.animation_time();
+            let document = self.document_for_serial(trial_serial).unwrap_or_else(|| self.engine.document());
+            let mut observed = ArtworkQuery::new(document, source.clone());
+            Arc::make_mut(&mut observed.snapshot).context = self.engine.evaluation_context(&document.artwork);
             task.observed = Some(observed);
             task.epoch = self.state.document_file.epoch;
             task.trial_serial = trial_serial;
@@ -471,7 +470,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     query.source == source && query.matches_source_identity(document) && domain_matches(query, document)
                 });
                 let current = same_identity && task.query.as_ref().is_some_and(|query| {
-                    matches(query, document) && (!animated || query.snapshot.context.elapsed == self.engine.animation_time())
+                    matches(query, document) && (!animated || query.snapshot.context == self.engine.evaluation_context(&document.artwork))
                 });
                 (same_identity, current)
             };
@@ -500,7 +499,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if admitted && !paused && !task.active && !task.settled && now.saturating_sub(task.started) >= 100_000_000
             && (!task.preview_ready || now.saturating_sub(task.changed) >= 200_000_000)
             && !self.engine.has_pending_document_edits() {
-            let mut query = task.observed.as_ref().unwrap().clone();Arc::make_mut(&mut query.snapshot).context.elapsed = self.engine.animation_time();
+            let mut query = task.observed.as_ref().unwrap().clone();
+            Arc::make_mut(&mut query.snapshot).context = self.engine.evaluation_context(&query.snapshot.artwork);
             task.preview = !task.preview_ready;
             let request = ArtworkStatisticsRequest { waveform, query: query.clone(), preview: task.preview, selection };
             if query.validate().is_err() || (request.selection && query.selection.is_none()) {

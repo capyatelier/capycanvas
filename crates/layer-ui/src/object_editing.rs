@@ -300,7 +300,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             if gesture.copy {
                 let doc = self.engine.document();
                 let selected: Vec<_> = gesture.start.iter().filter_map(|(h, _)| doc.scene().object_owner(*h)).collect();
-                let (duplicate, copies) = doc.duplicate_layers_edit(&selected).map_err(error)?;
+                let context = self.engine.evaluation_context(&doc.artwork);
+                let (duplicate, copies) = doc.duplicate_layers_edit(&selected, &context).map_err(error)?;
                 let mut candidate = doc.clone();
                 candidate.apply(duplicate.clone()).map_err(error)?;
                 let objects = copies.iter().filter_map(|h| candidate.scene().object_handle(*h)).collect::<Vec<_>>();

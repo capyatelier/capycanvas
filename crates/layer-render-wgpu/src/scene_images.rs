@@ -2,7 +2,6 @@
 //! Tiled captures feed the same filter and composition operations at any origin.
 use super::metadata::{Metadata, mask_metadata};
 use super::*;
-use crate::effects::Gpu;
 use layer_core::{SceneView,SourceTarget};
 
 #[cfg(test)]
@@ -575,7 +574,7 @@ impl Scene {
                 cached.input_valid = false;
                 cached.input_gather = None;
             }
-            let time=r.effect_time(scene,handle,packet.time_seconds);
+            let time=effects::effective_phase(scene,handle,packet.time_seconds);
             let input_scope_changed = cached.dependencies != dependencies
                 || self.images.metadata.get(&handle).is_none_or(|old|old.effect_contract.map(|v|(v.0,v.1)) != Some((effect.program.kind,effect.program.space)));
             let input_dirty = if !cached.input_valid || reset || input_scope_changed { input_bounds.into() } else { source_damage.intersect(input_bounds) };

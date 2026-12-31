@@ -1020,18 +1020,28 @@ fn select_occurrence_working(
     working
 }
 
+pub(crate) enum FilterTrialTarget<'a> {
+    Edit(OccurrenceHandle),
+    New(&'a layer_core::EffectDefinition, Option<layer_core::PortableId>),
+}
+
 fn build_new_effect_batch(
     doc: &Document,
     catalog: &layer_core::EffectDefinition,
     application: EffectApplication,
     target: EffectTarget,
     selection: Option<&layer_core::Selection>,
+    effect_id: Option<layer_core::PortableId>,
     l: &Localizer,
 ) -> Result<NewEffectBatch, String> {
     let mut stack = doc.artwork.stacks.get(target.stack).ok_or("Missing containing stack")?.clone();
     let mut edits = Vec::new();
     let mut operations = Vec::new();
-    let effect_change = RecordChange::insert(&doc.artwork.effects, application);
+    let effect_change = RecordChange {
+        handle: doc.artwork.effects.next_handle(),
+        id: effect_id.unwrap_or_else(layer_core::PortableId::random),
+        value: Some(application),
+    };
     let effect = effect_change.handle;
     edits.push(Edit::Effect(effect_change));
     let mut occurrence = Occurrence::new(OccurrenceContent::Effect(effect), resource_label(catalog.label(), l));
@@ -1937,17 +1947,20 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn plan_filter_trial(
         &self,
         doc: &Document,
-        catalog: Option<&layer_core::EffectDefinition>,
+        target: FilterTrialTarget<'_>,
         site: &FilterPlanSite,
         requested_scope: Option<FilterScope>,
         application: EffectApplication,
-        edited: Option<OccurrenceHandle>,
     ) -> Result<(FilterPlan, Document), String> {
         validate_application(&application)?;
         let l = &self.state.localization;
         let program = application.program.clone();
         let paper = layer_core::paper::is_paper(&program);
         let generator = program.kind == layer_core::EffectKind::Generator;
+        let edited = match target {
+            FilterTrialTarget::Edit(handle) => Some(handle),
+            FilterTrialTarget::New(..) => None,
+        };
         let availability = filter_scope_availability(doc, &program, site, edited, l);
         let push_edit = |candidate: &mut Document, edits: &mut Vec<Edit>, edit: Edit| -> Result<(), String> {
             if matches!(&edit, Edit::Batch(list) if list.is_empty()) {
@@ -2039,11 +2052,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 site.owner.ok_or_else(|| l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_ARTWORK_LAYER).to_string())?,
             ),
         };
-        let catalog = catalog.ok_or_else(|| l.text(MessageId::RESOURCES_ERROR_UNKNOWN_FILTER).to_string())?;
+        let FilterTrialTarget::New(catalog, effect_id) = target else { unreachable!() };
         let target = resolve_effect_placement(doc, &program, placement)?;
         let selection = (!paper).then_some(site.selection.as_ref()).flatten();
         let NewEffectBatch { edits, operations, occurrence: handle, effect } =
-            build_new_effect_batch(doc, catalog, application, target, selection, l)?;
+            build_new_effect_batch(doc, catalog, application, target, selection, effect_id, l)?;
         let mut candidate = doc.clone();
         candidate.apply(Edit::Batch(edits.clone())).map_err(error)?;
         verify_planned_scope(&candidate, handle, resolved_scope, site.owner, generator, false, l)?;
@@ -2089,7 +2102,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let selection = (!paper).then_some(doc.working.selection.as_ref()).flatten();
         let NewEffectBatch { edits, operations, .. } =
-            build_new_effect_batch(doc, catalog, application, target, selection, &self.state.localization)?;
+            build_new_effect_batch(doc, catalog, application, target, selection, None, &self.state.localization)?;
         Ok(Some(FilterInsertion::Edit(Box::new(Edit::Batch(edits)), operations)))
     }
     pub(crate) fn prepare_visible_filter(&self, program: Arc<layer_core::EffectProgram>, key: Option<Arc<dyn layer_render::PreparationKey>>) -> layer_render::FilterPreparation {

@@ -18,12 +18,15 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_opener(Arc::new(layer_core::package::session_store::NativeStoreOpener))
+    }
+    fn with_opener(opener: Arc<dyn StoreOpener>) -> Self {
         let root = std::env::temp_dir().join(format!("capy-store-coordinator-{}", PortableId::random()));
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let queued = queue.clone();
         let wakes = Arc::new(AtomicUsize::new(0)); let wake = wakes.clone();
         let activity = CompactionActivity::new();
-        let stores = SessionStores::with_opener(root.clone(), Arc::new(layer_core::package::session_store::NativeStoreOpener),
+        let stores = SessionStores::with_opener(root.clone(), opener,
             Arc::new(move |work| queued.lock().unwrap().push_back(work)),
             Arc::new(move || { wake.fetch_add(1, Ordering::SeqCst); }), native_now_ms, activity.clone());
         Self {stores, activity, queue, wakes, root}
@@ -558,9 +561,9 @@ fn coalescing_an_optional_capture_preserves_the_forced_waiter() {
 fn retirement_supersedes_queued_and_new_work_and_completes_its_reply() {
     let fixture = Fixture::new(); let (capture, stamp, retained, _) = capture();
     let binding = fixture.stores.bind(1, None).unwrap();
-    let current = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true, None).unwrap();
+    let current = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true).unwrap();
     let pressure = fixture.stores.pressure_bound(&binding, retained.clone()).unwrap();
-    let checkpoint = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true, None).unwrap();
+    let checkpoint = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true).unwrap();
     let mark = fixture.stores.close_copy(binding.key(), true).unwrap();
     assert!(matches!(pressure.try_take(), Some(Ok(StoreResult::Superseded))));
     assert!(matches!(checkpoint.try_take(), Some(Ok(StoreResult::Superseded))));
@@ -569,7 +572,7 @@ fn retirement_supersedes_queued_and_new_work_and_completes_its_reply() {
     assert!(matches!(current.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
     assert_eq!(fixture.queue.lock().unwrap().len(), 1);
     assert!(mark.try_take().is_none());
-    let late_cp = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true, None).unwrap();
+    let late_cp = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true).unwrap();
     assert!(matches!(late_cp.try_take(), Some(Ok(StoreResult::Superseded))));
     let late_pr = fixture.stores.pressure_bound(&binding, retained.clone()).unwrap();
     assert!(matches!(late_pr.try_take(), Some(Ok(StoreResult::Superseded))));
@@ -587,7 +590,7 @@ fn retirement_supersedes_queued_and_new_work_and_completes_its_reply() {
     assert_eq!(fixture.stores.bindings()[0].0, 1);
     fixture.run();
     assert!(matches!(mark.try_take(), Some(Ok(StoreResult::MarkedUnneeded))));
-    let late_after = fixture.stores.checkpoint_bound(&binding, capture, stamp, true, None).unwrap();
+    let late_after = fixture.stores.checkpoint_bound(&binding, capture, stamp, true).unwrap();
     assert!(matches!(late_after.try_take(), Some(Ok(StoreResult::Superseded))), "freeze persists until release_key");
     assert!(fixture.stores.adopt_binding(2, binding.clone()).is_err(), "freeze persists until release_key");
     fixture.stores.release_key(binding.key());
@@ -598,17 +601,50 @@ fn retirement_supersedes_queued_and_new_work_and_completes_its_reply() {
 
 #[test]
 fn an_edit_observed_during_a_held_batch_is_due_on_the_next_poll() {
-    let fixture = Fixture::new(); let (capture, stamp, _, _) = capture();
+    use layer_core::package::store_io::{DirectoryEntry, FileAccess, FileFuture, FileTransport, NativeTransport, Removal, StoreFile};
+    type Gate = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
+    struct GateTransport { inner: NativeTransport, gate: Gate }
+    impl FileTransport for GateTransport {
+        fn storage_facts(&self) -> FileFuture<'_, layer_core::package::storage_budget::StorageFacts> { self.inner.storage_facts() }
+        fn open<'a>(&'a self, name: &'a str, access: FileAccess) -> FileFuture<'a, Arc<dyn StoreFile>> {
+            if let Some((entered, resume)) = self.gate.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                resume.recv_timeout(std::time::Duration::from_secs(60)).expect("held batch gate resume");
+            }
+            self.inner.open(name, access)
+        }
+        fn list<'a>(&'a self, directory: &'a str) -> FileFuture<'a, Vec<DirectoryEntry>> { self.inner.list(directory) }
+        fn remove<'a>(&'a self, name: &'a str) -> FileFuture<'a, Removal> { self.inner.remove(name) }
+    }
+    struct TransportOpener(Gate);
+    impl StoreOpener for TransportOpener {
+        fn storage_facts<'a>(&'a self, path: &'a std::path::Path) -> FileFuture<'a, layer_core::package::storage_budget::StorageFacts> {
+            layer_core::package::session_store::NativeStoreOpener.storage_facts(path)
+        }
+        fn open<'a>(&'a self, path: &'a std::path::Path, retirement: bool) -> FileFuture<'a, Option<layer_core::package::session_store::SessionStore>> {
+            let transport = Arc::new(GateTransport { inner: NativeTransport::new(path.to_path_buf()), gate: self.0.clone() });
+            Box::pin(async move {
+                if retirement {
+                    layer_core::package::session_store::SessionStore::retirement_transport(path.to_path_buf(), transport, Arc::new(())).await
+                } else {
+                    layer_core::package::session_store::SessionStore::open_transport(path.to_path_buf(), transport, Arc::new(()), layer_core::tile_io::ReadCache::process()).await.map(Some)
+                }
+            })
+        }
+    }
+    let gate: Gate = Arc::new(Mutex::new(None));
+    let fixture = Fixture::with_opener(Arc::new(TransportOpener(gate.clone())));
+    let (capture, stamp, _, _) = capture();
     let first = fixture.stores.import(1, capture.clone(), stamp.clone()).unwrap(); fixture.run();
     assert!(matches!(first.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
     let binding = fixture.stores.bind(1, None).unwrap();
     let (batch, batch_stamp) = named(&capture, &stamp, "Held batch");
     fixture.stores.observe(1, batch_stamp.clone(), 0, true).unwrap();
     let (entered, started) = std::sync::mpsc::channel(); let (resume, proceed) = std::sync::mpsc::channel();
-    let reply = fixture.stores.checkpoint_bound(&binding, batch, batch_stamp, false,
-        Some(Box::pin(async move {entered.send(()).unwrap(); proceed.recv().unwrap(); Ok(Box::new(|_: &mut SessionCapture| Ok(())) as super::CaptureInstall)}))).unwrap();
+    *gate.lock().unwrap() = Some((entered, proceed));
+    let reply = fixture.stores.checkpoint_bound(&binding, batch, batch_stamp, false).unwrap();
     let work = fixture.pop(); let worker = std::thread::spawn(move || work.run());
-    started.recv().unwrap();
+    started.recv_timeout(std::time::Duration::from_secs(60)).expect("held batch entered");
     let (last_capture, last_stamp) = named(&capture, &stamp, "Last edit");
     assert!(!fixture.stores.observe(1, last_stamp.clone(), SessionStores::checkpoint_interval_ms(), false).unwrap());
     fixture.stores.0.state.lock().unwrap().drawings.get_mut(binding.key()).unwrap().due = Some((fixture.stores.0.clock)());
@@ -722,22 +758,18 @@ fn a_committed_checkpoint_clears_storage_failure_and_finishes_parked_pressure() 
 }
 
 #[test]
-fn stale_optional_work_skips_preparation_and_storage_but_forced_work_runs() {
+fn stale_optional_work_skips_storage_but_forced_work_runs() {
     let fixture = Fixture::new(); let (capture, stamp, _, _) = capture();
     let binding = fixture.stores.bind(1, None).unwrap();
-    let prepared = Arc::new(AtomicUsize::new(0)); let count = prepared.clone();
     fixture.stores.observe(1, stamp.clone(), 0, true).unwrap();
-    let reply = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), false,
-        Some(Box::pin(async move {Ok(Box::new(move |_: &mut SessionCapture| {count.fetch_add(1, Ordering::SeqCst); Ok(())}) as super::CaptureInstall)}))).unwrap();
+    let reply = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), false).unwrap();
     let (_, latest) = named(&capture, &stamp, "Later");
     fixture.stores.observe(1, latest, 1, true).unwrap(); fixture.run();
     assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Superseded))));
-    assert_eq!(prepared.load(Ordering::SeqCst), 0); assert!(!binding.path().exists());
-    let count = prepared.clone();
-    let reply = fixture.stores.checkpoint_bound(&binding, capture, stamp, true,
-        Some(Box::pin(async move {Ok(Box::new(move |_: &mut SessionCapture| {count.fetch_add(1, Ordering::SeqCst); Ok(())}) as super::CaptureInstall)}))).unwrap();
+    assert!(!binding.path().exists());
+    let reply = fixture.stores.checkpoint_bound(&binding, capture, stamp, true).unwrap();
     fixture.run(); assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
-    assert_eq!(prepared.load(Ordering::SeqCst), 1);
+    assert!(binding.path().exists());
 }
 
 struct ReplyWake(AtomicUsize);
@@ -974,11 +1006,21 @@ fn a_window_closed_by_its_last_reply_has_released_its_lease() {
 #[test]
 fn panicked_or_dropped_work_completes_replies_wakes_and_releases_busy_state() {
     use std::future::Future;
+    struct PanickingOpener(AtomicBool);
+    impl StoreOpener for PanickingOpener {
+        fn storage_facts<'a>(&'a self, path: &'a std::path::Path) -> layer_core::package::store_io::FileFuture<'a, layer_core::package::storage_budget::StorageFacts> {
+            layer_core::package::session_store::NativeStoreOpener.storage_facts(path)
+        }
+        fn open<'a>(&'a self, path: &'a std::path::Path, retirement: bool) -> layer_core::package::store_io::FileFuture<'a, Option<layer_core::package::session_store::SessionStore>> {
+            if self.0.swap(false, Ordering::AcqRel) { panic!("fixture opener failure"); }
+            layer_core::package::session_store::NativeStoreOpener.open(path, retirement)
+        }
+    }
     for panic in [false, true] {
-        let fixture = Fixture::new(); let (capture, stamp, retained, _) = capture();
+        let fixture = if panic { Fixture::with_opener(Arc::new(PanickingOpener(AtomicBool::new(true)))) } else { Fixture::new() };
+        let (capture, stamp, retained, _) = capture();
         let binding = fixture.stores.bind(1, None).unwrap();
-        let mut reply = fixture.stores.checkpoint_bound(&binding, capture, stamp, true,
-            Some(Box::pin(async {Ok(Box::new(|_: &mut SessionCapture| -> Result<(), String> { panic!("fixture preparation failure") }) as super::CaptureInstall)}))).unwrap();
+        let mut reply = fixture.stores.checkpoint_bound(&binding, capture, stamp, true).unwrap();
         let wake = Arc::new(ReplyWake(AtomicUsize::new(0))); let waker = Waker::from(wake.clone());
         assert!(std::pin::Pin::new(&mut reply).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
         if panic {fixture.run();}else{drop(fixture.pop());}
@@ -1308,7 +1350,7 @@ fn compaction_yields_its_queue_position_to_restore_pressure_and_checkpoint() {
     let (capture,stamp,_,_)=capture();let mut pending=Pending::default();
     let request=|work|Request {work,replies:Vec::new()};
     assert!(pending.push(request(Work::Compact)).is_empty());
-    assert!(pending.push(request(Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced:false,prepare:None})).is_empty());
+    assert!(pending.push(request(Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced:false})).is_empty());
     assert!(pending.push(request(Work::Pressure(Vec::new()))).is_empty());
     assert!(pending.push(request(Work::Restore(ProjectLimits::default()))).is_empty());
     assert!(matches!(pending.take().unwrap().work,Work::Restore(_)));

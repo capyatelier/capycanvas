@@ -186,7 +186,6 @@ impl SessionStamp {
 pub struct SessionCapture {pub editor:EditorCapture,pub state:SessionDocumentState,profiles:Vec<layer_core::color::ColorProfile>}
 impl SessionCapture {
     pub fn artwork(&self)->&ArtworkCapture {self.editor.artwork()}
-    pub fn artwork_mut(&mut self)->&mut ArtworkCapture {self.editor.artwork_mut()}
     pub fn metadata(&self)->Result<SessionMetadata,String> {
         self.state.validate()?;
         if let Some(last)=&self.state.last_export {resolve_export(last,&self.profiles)?.recipe.validate().map_err(|_|"Invalid session export recipe")?;} else if !self.profiles.is_empty() {return Err("Unused session export profile".into());}

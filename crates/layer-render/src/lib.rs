@@ -8,7 +8,7 @@
 use layer_core::{
     AntiAliasingStrength, AssetId, BrushDeform, BrushExecution, BrushGrain, BrushRendering, BrushTip,
     BrushWetMix, Point, Rect, StrokeId,
-    authored::{SourceTarget, OccurrenceHandle, SceneView, SceneSnapshot, SceneScope, EvaluationContext},
+    authored::{SourceTarget, OccurrenceHandle, SceneView, SceneSnapshot, SceneScope},
 };
 use std::fmt;
 mod outline;
@@ -2962,8 +2962,6 @@ pub trait CanvasRenderer {
         &self, _scene:SceneView<'_>, _object:layer_core::authored::ImageObjectHandle,
         _affine:layer_core::authored::Affine64, _view:ViewState,
     )->Result<(),Self::Error> {Ok(())}
-    fn evaluation_context(&self)->EvaluationContext {EvaluationContext::default()}
-    fn seed_evaluation_context(&mut self,_context:EvaluationContext) {}
     fn poll_pending(&mut self, _view: ViewState) -> Result<(), Self::Error> { Ok(()) }
     fn has_pending_submission(&self) -> bool { false }
     fn set_stamp_display(&mut self, _display: StampDisplay) {}

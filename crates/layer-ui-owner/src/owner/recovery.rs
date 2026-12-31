@@ -509,19 +509,8 @@ impl OwnerRuntime {
                 due => due?,
             };
             if !session.recovery_document().busy && (due || (clean_exit && stores.is_current(id, &stamp))) {
-                let captured = session.capture_session().and_then(|capture| {
-                    let context = (due && id == selected).then(|| session.engine().backend().capture_context()).transpose()?;
-                    Ok((capture, context))
-                });
-                match captured {
-                    Ok((capture, context)) => {
-                        let prepare = context.map(|context| Box::pin(async move {
-                            let context = context.resolve().await?;
-                            Ok(Box::new(move |capture: &mut layer_ui::SessionCapture| layer_canvas_host::render_thread::install_context(context, capture.artwork_mut()))
-                                as layer_host::session_stores::CaptureInstall)
-                        }) as layer_host::session_stores::CapturePreparation);
-                        captures.push(Capture { drawing: drawing.clone(), capture, stamp, prepare });
-                    }
+                match session.capture_session() {
+                    Ok(capture) => captures.push(Capture { drawing: drawing.clone(), capture, stamp }),
                     Err(error) => {
                         eprintln!("capy-owner recovery: {error}");
                         if clean_exit && recovery.last_error.is_none() { recovery.last_error = Some(error); }
@@ -538,7 +527,6 @@ impl OwnerRuntime {
                     drawing: drawing.clone(),
                     capture: held.capture.clone(),
                     stamp: held.stamp.clone(),
-                    prepare: None,
                 });
             }
             live.push(drawing);

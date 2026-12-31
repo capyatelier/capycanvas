@@ -243,7 +243,7 @@ fn cold_object_thumbnails_and_retouch_reads_retry_until_exact_pixels_are_ready()
     for thumbnail in [false,true] {
         let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();r.document_extent=extent;
         let packet=crate::test_support::packet(doc.scene(),extent);
-        let frame=Arc::new(Frame::new(packet,r.frame_context(packet)));r.artwork_frame=Some(frame.clone());
+        let frame=Arc::new(Frame::new(packet));r.artwork_frame=Some(frame.clone());
         if !thumbnail {
             r.prepare_retouch_sources(Some(&RetouchPreparation {execution:layer_core::BrushExecution::Clone,target:doc.scene().source_target(ink).unwrap(),
                 retouch:layer_core::Retouch {source:layer_core::RetouchSource::References,references:Arc::new([owner].into()),..Default::default()},
@@ -364,7 +364,7 @@ fn a_pending_frame_fails_only_the_roots_its_final_slice_captures() {
     let mut layer = crate::layer_tests::placement::paint_document([256; 2], "pending roots");
     crate::layer_tests::placement::paint_mut(&mut layer).raster = RasterRevision::pending();
     let root = crate::layer_tests::placement::paint(&layer).raster.clone();
-    let frame = |commit_rasters| Arc::new(Frame::new(FramePacket { commit_rasters, ..packet(layer.scene(), [256; 2]) }, Default::default()));
+    let frame = |commit_rasters| Arc::new(Frame::new(FramePacket { commit_rasters, ..packet(layer.scene(), [256; 2]) }));
     drop(PendingFrame::new(frame(false), packet(layer.scene(), [256; 2]).view, layer_core::StrokeId(1), None));
     assert!(!root.failed(), "a nonfinal slice owns no root");
     drop(PendingFrame::new(frame(true), packet(layer.scene(), [256; 2]).view, layer_core::StrokeId(1), None));

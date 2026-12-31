@@ -27,7 +27,7 @@ fn picking_is_front_to_back_through_offsets_rotation_and_excludes_hidden_or_lock
 fn delete_and_duplicate_keep_identities_shared_images_and_selection_through_undo() {
     let mut doc=fixture::document([64,64],&["Paint"]);let a=layer(&mut doc,"A",None,translate(1.,2.),0);let b=layer(&mut doc,"B",None,translate(3.,4.),1);
     let mut working=doc.working.clone();working.occurrence=Some(a);working.layer_selection=[a].into();doc.apply(Edit::Working(working)).unwrap();
-    let (edit,copies)=doc.duplicate_layers_edit(&[a]).unwrap();let undo=doc.apply(edit).unwrap();
+    let (edit,copies)=doc.duplicate_layers_edit(&[a],&doc.output().context).unwrap();let undo=doc.apply(edit).unwrap();
     let original=doc.scene().object_handle(a).unwrap();let copy=doc.scene().object_handle(copies[0]).unwrap();
     assert!(doc.scene().object(copy).unwrap().image.same_owner(&doc.scene().object(original).unwrap().image));assert_ne!(doc.artwork.objects.id(copy),doc.artwork.objects.id(original));assert_eq!(doc.scene().object(copy).unwrap().affine,translate(1.,2.));
     doc.apply(undo).unwrap();let before=doc.clone();let undo=doc.apply(doc.delete_layers_edit(&[a,b]).unwrap()).unwrap();

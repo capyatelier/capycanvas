@@ -421,13 +421,6 @@ impl SnapshotRenderer {
         #[cfg(target_arch = "wasm32")]
         gpu.install_browser_workers(&mut renderer);
 
-        for &handle in view.order() {
-            let Some(effect) = view.effect(handle) else { continue; };
-            if let Some(phase) = view.effect_handle(handle).and_then(|h| scene.context.phases.iter().find(|(target, _)| *target == h).map(|(_, phase)| *phase)) {
-                renderer.effect_clocks.insert(handle, (effect.program.id.clone(), layer_core::EffectClock::at(effect, time, phase)));
-            }
-        }
-        renderer.submitted_context = Some(scene.context.clone());
         renderer.effect_analyses = gpu.analyses.clone();
         renderer.snapshot_cancelled = Some(control.cancelled.clone());
         { renderer.snapshot_decode_wake = Some(control.decode_wake.clone()); }

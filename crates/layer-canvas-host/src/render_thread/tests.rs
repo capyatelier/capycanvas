@@ -1,28 +1,14 @@
 #[test]
-fn captured_context_publication_shares_source_roots_and_preserves_authored_output() {
-    let document = layer_ui::new_drawing(32,24,&layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
-    let mut capture = layer_host::tasks::capture_document(&document);
-    let value = Arc::new(ContextSlot::default());
-    let request = ContextRequest {value:value.clone()};
-    let context = EvaluationContext {elapsed:17.,phases:Vec::new().into()};
-    request.value.complete(Ok(context.clone()));
+fn frame_barrier_resolves_when_completed_and_fails_when_retired() {
+    let value = Arc::new(BarrierSlot::default());
+    let request = BarrierRequest { value: value.clone() };
+    request.value.complete(Ok(()));
     drop(request);
-    pollster::block_on(ContextCapture(value).install(&mut capture)).unwrap();
-    assert_eq!(capture.output().context,context);
-    assert_eq!(document.output().context.elapsed,0.);
-    assert_eq!(capture.artwork.paint,document.artwork.paint);
-    assert_eq!(capture.checkpoint.owner,document.owner);
-}
+    pollster::block_on(FrameBarrier(value).resolve()).unwrap();
 
-#[test]
-fn retired_context_capture_resolves_failure_without_changing_sources() {
-    let document = layer_ui::new_drawing(32,24,&layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
-    let mut capture = layer_host::tasks::capture_document(&document);
-    let original = capture.artwork.clone();
-    let value = Arc::new(ContextSlot::default());
-    drop(ContextRequest {value:value.clone()});
-    assert!(pollster::block_on(ContextCapture(value).install(&mut capture)).is_err());
-    assert!(Arc::ptr_eq(&capture.artwork,&original));
+    let value = Arc::new(BarrierSlot::default());
+    drop(BarrierRequest { value: value.clone() });
+    assert!(pollster::block_on(FrameBarrier(value).resolve()).is_err());
 }
 
 use super::*;
@@ -2757,32 +2743,30 @@ fn a_pan_and_undo_while_context_capture_waits_for_a_settling_stroke_show_before_
     assert!(fixture.worker.has_pending_submission() && fixture.unpublished.try_data().is_none());
     fixture.texels.lock().unwrap().as_mut().unwrap().clear();
 
-    let expected_context = fixture.worker.evaluation_context();
-    let context_capture = fixture.worker.capture_context().unwrap();
+    let barrier = fixture.worker.await_frames().unwrap();
     let panned_view = ViewState { width_px: fixture.viewport[0], height_px: fixture.viewport[1], document_to_surface: [1., 0., 0., 1., -128., 0.] };
     fixture.worker.poll_pending(panned_view).unwrap();
     fixture.gate.step();
     let pan = fixture.wait_presented_sample(|px| px[1] > 150 && px[0] < 100 && px[2] < 100);
-    let capture_pending_after_pan = context_capture.0.value.get().is_none();
+    let barrier_pending_after_pan = barrier.0.value.get().is_none();
     assert!(
-        matches!(pan, Some((_, true, true))) && capture_pending_after_pan,
-        "panned view must present before the settling stroke and capture finish (pan={pan:?} capture_pending={capture_pending_after_pan})"
+        matches!(pan, Some((_, true, true))) && barrier_pending_after_pan,
+        "panned view must present before the settling stroke and barrier finish (pan={pan:?} barrier_pending={barrier_pending_after_pan})"
     );
 
     fixture.texels.lock().unwrap().as_mut().unwrap().clear();
     fixture.worker.set_stamp_display(layer_render::StampDisplay { hidden: Some(layer_core::StrokeId(1)) });
     fixture.gate.step();
     let undo = fixture.wait_presented_sample(|px| px[2] > 150 && px[0] < 100 && px[1] < 100);
-    let capture_pending_after_undo = context_capture.0.value.get().is_none();
+    let barrier_pending_after_undo = barrier.0.value.get().is_none();
     assert!(
-        matches!(undo, Some((_, true, true))) && capture_pending_after_undo,
-        "undo StampDisplay must present before the settling stroke and capture finish (undo={undo:?} capture_pending={capture_pending_after_undo})"
+        matches!(undo, Some((_, true, true))) && barrier_pending_after_undo,
+        "undo StampDisplay must present before the settling stroke and barrier finish (undo={undo:?} barrier_pending={barrier_pending_after_undo})"
     );
 
     fixture.worker.expedite_pending_merge();
     fixture.gate.release();
-    let captured_context = pollster::block_on(context_capture.resolve()).unwrap();
-    assert_eq!(captured_context, expected_context);
+    pollster::block_on(barrier.resolve()).unwrap();
     assert!(!fixture.worker.has_pending_submission());
     let finished = fixture.unpublished.try_data().expect("stroke must publish before capture resolves").expect("stroke publication must succeed");
     assert_eq!(finished.tiles.len(), fixture.total_pages);
@@ -2793,8 +2777,8 @@ fn a_deferred_frame_followed_by_stamp_display_behind_context_capture_matches_wit
     let run_case = |with_capture: bool, reset_layers: bool| -> [u8; 4] {
         let view = ViewState { width_px: 256, height_px: 256, document_to_surface: [1., 0., 0., 1., -128., 0.] };
         let mut fixture = SettlingCaptureFixture::start(view, 8, 4);
-        let capture = if with_capture {
-            Some(fixture.worker.capture_context().unwrap())
+        let barrier = if with_capture {
+            Some(fixture.worker.await_frames().unwrap())
         } else {
             fixture.gate.release();
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -2861,8 +2845,8 @@ fn a_deferred_frame_followed_by_stamp_display_behind_context_capture_matches_wit
         fixture.worker.set_stamp_display(layer_render::StampDisplay { hidden: Some(layer_core::StrokeId(2)) });
 
         fixture.gate.release();
-        if let Some(capture) = capture {
-            let _ = pollster::block_on(capture.resolve()).unwrap();
+        if let Some(barrier) = barrier {
+            pollster::block_on(barrier.resolve()).unwrap();
         }
         let mut after_second_doc = second_doc.clone();
         let SourceTarget::Paint(handle) = fixture.target else { unreachable!() };
@@ -10304,4 +10288,107 @@ fn a_layer_change_while_a_strokes_last_frame_waits_keeps_the_canvas_and_pixels()
     let (actual_view, actual_tiles) = run_case(true);
     assert_eq!(actual_tiles, expected_tiles, "saved layer pixels must equal the run without an early layer change");
     assert_eq!(actual_view, expected_view, "rendered picture must equal the run without an early layer change");
+}
+
+#[test]
+fn clock_owner_6_render_thread_color_preparation_uses_stopped_warp_phase_2_5_under_levels() {
+    use layer_core::authored::{EffectApplication, Occurrence, OccurrenceContent, PaintBase, PortableId};
+    use layer_core::{Document, DocumentNames, EffectInstance, EffectValue};
+
+    let extent = [32, 32];
+    let mut doc = Document::new(PortableId::random(), extent[0], extent[1], DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let paint_occ = doc.working.occurrence.unwrap();
+    let OccurrenceContent::Paint(paint_h) = doc.scene().occurrence(paint_occ).unwrap().content else { unreachable!() };
+    let source = layer_core::color::source::rgba8_source(extent, |x, y| {
+        if ((x / 4) + (y / 4)) % 2 == 0 { [230, 30, 40, 255] } else { [20, 60, 230, 255] }
+    });
+    doc.artwork.paint.get_mut(paint_h).unwrap().base = Some(PaintBase::new(source.into()));
+
+    let warp_prog = layer_core::bundled_effect_catalog().get("domain_warp").unwrap().program();
+    let mut warp_inst = EffectInstance::new(warp_prog.clone());
+    warp_inst.set("animate", EffectValue::Toggle(true)).unwrap();
+    warp_inst.set("time", EffectValue::Number(0.)).unwrap();
+    warp_inst.set("speed", EffectValue::Number(0.)).unwrap();
+    let warp_h = doc.artwork.effects.insert(PortableId::random(), EffectApplication::new(warp_prog, warp_inst.values, extent)).unwrap();
+    let warp_occ = doc.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Effect(warp_h), "Warp")).unwrap();
+
+    let levels_prog = layer_core::bundled_effect_catalog().get("levels").unwrap().program();
+    let levels_inst = EffectInstance::new(levels_prog.clone());
+    let levels_h = doc.artwork.effects.insert(PortableId::random(), EffectApplication::new(levels_prog, levels_inst.values, extent)).unwrap();
+    let levels_occ = doc.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Effect(levels_h), "Levels")).unwrap();
+
+    let root = doc.composition().result;
+    let entries = &mut doc.artwork.stacks.get_mut(root).unwrap().entries;
+    entries.insert(0, warp_occ);
+    entries.insert(0, levels_occ);
+    let doc = Document::from_artwork(doc.artwork).unwrap();
+
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let ctx_2_5 = EvaluationContext { elapsed: 5.0, phases: vec![(warp_h, 2.5)].into() };
+    let ctx_0 = EvaluationContext { elapsed: 5.0, phases: vec![(warp_h, 0.0)].into() };
+
+    let render_ref = |ctx: &EvaluationContext| -> Vec<u8> {
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        r.resize_surface(extent[0], extent[1]).unwrap();
+        r.prepare_startup(&doc, &layer_core::BrushSnapshot::default(), false).unwrap();
+        r.finish_startup_catalog();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !r.poll_startup().unwrap().brush_ready {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let scene = doc.scene().with_context(ctx);
+        let restored: Vec<_> = scene.targets().filter_map(|t| scene.raster(t).map(|rv| (t, rv.clone()))).collect();
+        let packet = FramePacket {
+            commit_rasters: true,
+            time_seconds: ctx.elapsed,
+            view,
+            document_extent: extent,
+            scene,
+            inspect_mask: None,
+            selection_overlays: None,
+            dabs: &[],
+            dab_batches: &[],
+            restore_rasters: &restored,
+            stamp_publication: None,
+            reset_layers: true,
+            composite_all: true,
+            blend_space: doc.composition().blend,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let std::task::Poll::Ready(res) = r.submit_when_ready(packet, None) {
+                res.unwrap();
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        r.wait_idle().unwrap();
+        r.readback_srgb_rgba8().unwrap()
+    };
+
+    let expected = render_ref(&ctx_2_5);
+    let authored = render_ref(&ctx_0);
+    assert_ne!(expected, authored, "stopped warp at phase 2.5 must differ visually from phase 0.0");
+
+    let (mut worker, _preparation) = bound_worker(doc.composition().color);
+    let (mut owner, commands, _chrome, _reply) = channels(doc.composition().color);
+    owner.prepare_color(doc.clone(), ctx_2_5, layer_core::BrushSnapshot::default(), view).unwrap();
+    let Ok(Command::PrepareColor(request)) = commands.try_recv() else { panic!("expected PrepareColor") };
+    worker.prepare_color(*request, false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        worker.advance_color();
+        if let Some(res) = owner.poll_prepared_color() {
+            res.unwrap();
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "color preparation timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.adopt_color(1, false).unwrap();
+    worker.renderer.wait_idle().unwrap();
+    let actual = worker.renderer.readback_srgb_rgba8().unwrap();
+    assert_eq!(actual, expected, "render_thread color preparation must draw warp at phase 2.5");
 }

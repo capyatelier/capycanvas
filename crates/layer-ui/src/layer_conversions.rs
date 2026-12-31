@@ -104,10 +104,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.start_capture(capture, Publish::ClipboardCut { plan: Box::new(plan), remaining: plans, edits, operations, working: Box::new(working) })
     }
 
-    fn start_capture(&mut self, capture: ImageCapture, publish: Publish) -> Result<(), String> {
+    fn start_capture(&mut self, mut capture: ImageCapture, publish: Publish) -> Result<(), String> {
         self.require_raster_snapshot()?;
         self.cancel_auto_levels();
         self.yield_histogram();
+        self.engine.bind_context(&mut capture.scene);
         let mut pending = PendingConversion { epoch: self.state.document_file.epoch, revision: self.engine.document().revision, working: self.engine.document().working.clone(), capture, publish, submitted: false };
         pending.submitted = self.engine.backend_mut().request_snapshot(layer_render::SnapshotRequest::Image(pending.capture.clone())).map_err(error)?;
         self.conversion = Some(pending);

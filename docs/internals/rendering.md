@@ -1375,9 +1375,9 @@ Exact artwork samples use the same snapshot worker and region admission. Their
 typed source selects visible artwork, reference composition, placed layer content,
 an adjustment's input, or a substituted gesture baseline. Input scope is applied
 after region preparation, which resets composition state. Raw layer content skips
-its mask, opacity and effect stack. A request retains immutable backing and a
-frozen animation time; native snapshot handles also retain effect clocks, while
-Web serializes the captured phases to its worker.
+its mask, opacity and effect stack. A request retains immutable backing, a
+frozen animation time and the effect phases of its scene, which Web serializes to
+its worker.
 Reference composition uses the shared relationship closure, retaining referenced
 group contents, clipping bases and attached effect chains. Selection, color
 sampling and histogram queries resolve the same reference membership.

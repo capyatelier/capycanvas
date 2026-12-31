@@ -93,7 +93,7 @@ Reactivation reuses the existing renderer-replacement API, which preserves
 editor history, save checkpoints, exact raster roots, camera, selection, tools,
 color interpretation, and document-owned proof settings. Recovery ownership is
 per tab and switches with its session. Ordinary checkpoints capture every tab,
-including parked sessions and their stopped renderer's final evaluation context.
+including parked sessions.
 Async writers retain immutable captures from those owners. Activation requests a
 checkpoint without awaiting recovery writes, inactive spills or render-thread
 cleanup.

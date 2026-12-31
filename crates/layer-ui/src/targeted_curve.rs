@@ -71,7 +71,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                     let occurrence=document.scene().occurrence(mode.layer).ok_or("The adjustment was removed")?.clone();
                     let coverage=document.scene().mask(mode.layer).map(|(_,source)|source.clone());
                     let point=self.state.camera.input_transform().map(Point {x:position[0],y:position[1]});
-                    let mut query=ArtworkQuery::new(document,ArtworkSource::EffectInput(mode.layer));Arc::make_mut(&mut query.snapshot).context.elapsed=self.engine.animation_time();
+                    let mut query=ArtworkQuery::new(document,ArtworkSource::EffectInput(mode.layer));Arc::make_mut(&mut query.snapshot).context=self.engine.evaluation_context(&document.artwork);
                     let scale=self.logical_viewport.map_or(1.,|logical|self.state.camera.viewport[0] as f32/logical[0]);
                     self.targeted_curve.as_mut().unwrap().contact=Some(Contact {pointer:(kind,id),request:ArtworkSampleRequest {query,position:[point.x,point.y],width:5},expected:original,occurrence,coverage,start:position[1],current:position[1],scale,released:false,submitted:false,point:None});
                 } else if mode.contact.as_ref().is_some_and(|contact|contact.pointer==(kind,id) && !contact.released) {

@@ -530,7 +530,7 @@ impl Document {
         Ok(())
     }
 
-    pub fn duplicate_layers_edit(&self, roots: &[OccurrenceHandle]) -> Result<(Edit, Vec<OccurrenceHandle>), DocumentError> {
+    pub fn duplicate_layers_edit(&self, roots: &[OccurrenceHandle], context: &EvaluationContext) -> Result<(Edit, Vec<OccurrenceHandle>), DocumentError> {
         self.validate_duplicate_layers(roots)?;
         let scene = self.scene();
         let selected_roots=self.layer_roots(&roots.iter().copied().collect());
@@ -564,7 +564,8 @@ impl Document {
             edits.push(Edit::Stack(RecordChange::replace(&self.artwork.stacks, h, Some(stack))?));
         }
         for (h, _, output) in self.artwork.outputs.iter() {
-            let additions: Vec<_> = output.context.phases.iter().filter_map(|(h, phase)| effects.get(h).map(|copy| (*copy, *phase))).collect();
+            let source = if h == self.artwork.default_output { &context.phases } else { &output.context.phases };
+            let additions: Vec<_> = source.iter().filter_map(|(h, phase)| effects.get(h).map(|copy| (*copy, *phase))).collect();
             if !additions.is_empty() {
                 let mut output = output.clone(); Arc::make_mut(&mut output.context.phases).extend(additions);
                 edits.push(Edit::Output(RecordChange::replace(&self.artwork.outputs, h, Some(output))?));
@@ -625,7 +626,7 @@ mod tests {
         assert_eq!(doc.scene().children(Some(group)),[clip,fx,base,f::id(&doc,"Child")]);assert_eq!(doc.scene().clipping_base(clip),Some(base));doc.apply(undo).unwrap();f::restored(&before,&doc);
         let undo=doc.apply(doc.attachment_edit(base,true,false).unwrap()).unwrap();assert_eq!(doc.scene().clipping_base(clip),Some(lower));assert_eq!(doc.scene().clipping_base(base),Some(lower));doc.apply(undo).unwrap();
         let undo=doc.apply(doc.attachment_edit(fx,false,false).unwrap()).unwrap();assert_eq!(doc.scene().children(None)[0],fx);assert_eq!(doc.scene().clipping_base(clip),Some(base));doc.apply(undo).unwrap();
-        let (edit,copies)=doc.duplicate_layers_edit(&[base]).unwrap();let undo=doc.apply(edit).unwrap();let copied=copies[0];assert_eq!(doc.scene().attached_effects(copied).len(),1);assert_eq!(doc.scene().clipping_base(clip),Some(base));doc.apply(undo).unwrap();
+        let (edit,copies)=doc.duplicate_layers_edit(&[base],&doc.output().context).unwrap();let undo=doc.apply(edit).unwrap();let copied=copies[0];assert_eq!(doc.scene().attached_effects(copied).len(),1);assert_eq!(doc.scene().clipping_base(clip),Some(base));doc.apply(undo).unwrap();
         let undo=doc.apply(doc.delete_layers_edit(&[base]).unwrap()).unwrap();
         assert_eq!(doc.scene().occurrence(fx).unwrap().attachment,Attachment::None);
         assert_eq!(doc.scene().occurrence(clip).unwrap().attachment,Attachment::None);
@@ -1005,7 +1006,7 @@ mod tests {
         let still_dst_tile = dst.target_raster(dst.scene().source_target(dst_paint).unwrap()).unwrap().wait_data().unwrap().tiles.values().next().unwrap().try_backing().unwrap().unwrap();
         assert_eq!(still_dst_tile.resource_id(), tile_id);
 
-        let (dup_edit, dup_occ) = forged.duplicate_layers_edit(&[forged_occ]).unwrap();
+        let (dup_edit, dup_occ) = forged.duplicate_layers_edit(&[forged_occ], &forged.output().context).unwrap();
         forged.apply(dup_edit).unwrap();
         let SourceTarget::Paint(dup_p) = forged.scene().source_target(dup_occ[0]).unwrap() else { unreachable!() };
         let clash_tile = TileBlob::from_verified_resource(tile_id, descriptor, TileBlob::encode(descriptor, &vec![77; 256 * 256 * 4]).unwrap().memory_compressed().unwrap().unwrap()).unwrap();
@@ -1027,7 +1028,7 @@ mod tests {
         let note_id = PortableId::random();
         Arc::make_mut(&mut doc.artwork.extensions).records.insert(note_id, serde_json::json!({"id":note_id,"type":"test.note/1","ancillary":true,"copy_safe":true,"data":{"owner":{"ref":doc.artwork.occurrences.id(id).unwrap()}}}));
         let retained = doc.artwork.extensions.clone();
-        let (edit, copies) = doc.duplicate_layers_edit(&[id]).unwrap();
+        let (edit, copies) = doc.duplicate_layers_edit(&[id], &doc.output().context).unwrap();
         let copied = copies[0];
         let inverse = doc.apply(edit).unwrap();
         let copied_id = doc.artwork.occurrences.id(copied).unwrap();
@@ -1051,7 +1052,7 @@ mod tests {
         let redo = doc.apply(inverse).unwrap();
         assert!(doc.artwork.occurrences.get(copied).is_none());
         assert!(doc.artwork.paint.get(copied_paint).is_none());
-        let (_, future) = doc.duplicate_layers_edit(&[id]).unwrap();
+        let (_, future) = doc.duplicate_layers_edit(&[id], &doc.output().context).unwrap();
         assert!(future[0].index() > copied.index());
         doc.apply(redo).unwrap();
         assert_eq!(doc.artwork.occurrences.id(copied), Some(copied_id));
@@ -1079,7 +1080,7 @@ mod tests {
         let entries = Stack { entries: vec![effect.handle, paint, selected.handle] };
         doc.apply(Edit::Batch(vec![Edit::Effect(application), Edit::Occurrence(effect), Edit::SavedSelection(selection), Edit::Occurrence(selected), Edit::Stack(RecordChange::replace(&doc.artwork.stacks, stack, Some(entries)).unwrap()), Edit::Output(RecordChange::replace(&doc.artwork.outputs, output_handle, Some(output)).unwrap())])).unwrap();
         let program = doc.artwork.effects.get(app_handle).unwrap().program.clone();
-        let (edit, copies) = doc.duplicate_layers_edit(&[group_handle, paint]).unwrap();
+        let (edit, copies) = doc.duplicate_layers_edit(&[group_handle, paint], &doc.output().context).unwrap();
         assert_eq!(copies.len(), 1);
         doc.apply(edit).unwrap();
         let children = doc.scene().children(Some(copies[0]));
@@ -1127,7 +1128,7 @@ mod tests {
     fn duplicate_and_move_preserve_clipping_bases_and_keep_paper_at_the_bottom() {
         let mut doc = document();
         let base = doc.scene().order()[0]; let paper = doc.scene().order()[1];
-        let (edit, copies) = doc.duplicate_layers_edit(&[base]).unwrap(); doc.apply(edit).unwrap(); let clipped = copies[0];
+        let (edit, copies) = doc.duplicate_layers_edit(&[base], &doc.output().context).unwrap(); doc.apply(edit).unwrap(); let clipped = copies[0];
         doc.artwork.occurrences.get_mut(clipped).unwrap().attachment = crate::Attachment::Clip;
         let destination = group(&mut doc, "Group", [0, 0]);
         let inverse=doc.apply(doc.reparent_occurrence_edit(base,Some(destination),0).unwrap()).unwrap();
@@ -1138,10 +1139,10 @@ mod tests {
         let before = doc.artwork.clone();
         assert!(doc.reparent_occurrence_edit(paper, None, 0).is_err());
         assert_eq!(doc.artwork, before);
-        let (edit, copies) = doc.duplicate_layers_edit(&[clipped, base]).unwrap(); doc.apply(edit).unwrap();
+        let (edit, copies) = doc.duplicate_layers_edit(&[clipped, base], &doc.output().context).unwrap(); doc.apply(edit).unwrap();
         assert_eq!(doc.clipping_base(clipped), Some(base));
         assert_eq!(doc.clipping_base(copies[0]), Some(copies[1]));
-        let (edit, copied_base) = doc.duplicate_layers_edit(&[base]).unwrap(); doc.apply(edit).unwrap();
+        let (edit, copied_base) = doc.duplicate_layers_edit(&[base], &doc.output().context).unwrap(); doc.apply(edit).unwrap();
         assert_eq!(doc.clipping_base(clipped), Some(base));
         let before = doc.artwork.clone();
         let undo = doc.apply(doc.reparent_occurrence_edit(copied_base[0], None, doc.scene().children(None).len() - doc.relationship_roots(&[copied_base[0]]).len()).unwrap()).unwrap();
@@ -1171,7 +1172,7 @@ mod tests {
             .unwrap();
         assert!(doc.import_note(original).is_some());
 
-        let (dup_edit, copies) = doc.duplicate_layers_edit(&[original]).unwrap();
+        let (dup_edit, copies) = doc.duplicate_layers_edit(&[original], &doc.output().context).unwrap();
         let undo_dup = doc.apply(dup_edit).unwrap();
         let copy = copies[0];
         assert_eq!(

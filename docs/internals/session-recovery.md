@@ -86,8 +86,6 @@ requires the distinct `capture_session` type, which includes private history.
 The current artwork retains the last submitted frame's evaluation context.
 History restores the corresponding authored output context before an artwork
 transition, so removing an effect cannot leave a captured phase pointing to it.
-That history boundary is prepared even when the renderer supplies its final
-evaluation context after the editor snapshot has been captured.
 Working-only undo and redo retain the captured context and the same artwork
 checkpoint. This distinction applies to both archived sessions and worker
 transfers without adding an undo step or changing the live editor.

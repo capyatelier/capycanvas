@@ -1275,8 +1275,6 @@ pub struct WgpuRasterizer {
     artwork_frame: Option<Arc<artwork::Frame>>,
     settling: Option<artwork::PendingFrame>,
     device_lost: bool,
-    effect_clocks: effects::Clocks,
-    submitted_context: Option<EvaluationContext>,
     effect_analyses: Vec<Arc<effect_analysis::Prepared>>,
     analysis_job: Option<effect_analysis::Job>,
     analysis_candidate: Option<effect_analysis::Candidate>,
@@ -1675,8 +1673,6 @@ impl WgpuRasterizer {
             artwork_frame: None,
             settling: None,
             device_lost: false,
-            effect_clocks: Default::default(),
-            submitted_context: None,
             effect_analyses: Vec::new(),
             analysis_job: None,
             analysis_candidate: None,
@@ -4751,8 +4747,6 @@ impl CanvasRenderer for WgpuRasterizer {
         self.clear_preview_stamps();
     }
 
-    fn evaluation_context(&self) -> EvaluationContext { self.submitted_context.clone().unwrap_or_default() }
-    fn seed_evaluation_context(&mut self, context: EvaluationContext) { self.submitted_context = Some(context); self.effect_clocks.clear(); }
     fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
         self.submit_at(packet, web_time::Instant::now())
     }
@@ -5131,45 +5125,7 @@ impl WgpuRasterizer {
                 self.presentation.navigator = true;
             }
         }
-        if self.metrics.submissions != submitted {
-            let context = self.submitted_context.as_ref().unwrap();
-            self.effect_clocks.retain(|handle, _| packet.scene.effect(*handle).is_some());
-            for ((handle, effect), (_, phase)) in packet.scene.order().iter().filter_map(|&handle|
-                packet.scene.effect(handle).map(|effect| (handle, effect))).zip(context.phases.iter()) {
-                let clock = self.effect_clocks.entry(handle).or_insert_with(|| (effect.program.id.clone(), Default::default()));
-                if clock.0 != effect.program.id { clock.0 = effect.program.id.clone(); }
-                clock.1 = layer_core::EffectClock::at(effect, packet.time_seconds, *phase);
-            }
-        }
         Ok(())
-    }
-    fn frame_context(&self, packet: FramePacket<'_>) -> EvaluationContext {
-        let seed = self.submitted_context.as_ref().unwrap_or(&packet.scene.output().context);
-        let phases = || packet.scene.order().iter().filter_map(|&handle| {
-            let effect = packet.scene.effect(handle)?;
-            let target = packet.scene.effect_handle(handle)?;
-            let captured = packet.scene.evaluation_context().and_then(|context|
-                context.phases.iter().find(|(h, _)| *h == target).map(|(_, phase)| *phase));
-            let phase = captured.unwrap_or_else(|| {
-                let mut clock = match self.effect_clocks.get(&handle) {
-                    Some((id, clock)) if *id == effect.program.id => clock.clone(),
-                    Some(_) => Default::default(),
-                    None => seed.phases.iter().find(|(h, _)| *h == target).map_or_else(Default::default,
-                        |(_, phase)| layer_core::EffectClock::at(effect, seed.elapsed, *phase)),
-                };
-                clock.advance(effect, packet.time_seconds)
-            });
-            Some((target, phase))
-        });
-        let phases = if seed.phases.iter().map(|(h, phase)| (*h, phase.to_bits()))
-            .eq(phases().map(|(h, phase)| (h, phase.to_bits()))) {
-            seed.phases.clone()
-        } else {
-            let mut retained = Vec::with_capacity(packet.scene.artwork().effects.len());
-            retained.extend(phases());
-            Arc::new(retained)
-        };
-        EvaluationContext { elapsed: packet.time_seconds, phases }
     }
 
     fn release_presentation(&mut self, preparation_pending: impl FnOnce(&Self) -> bool) {
@@ -5370,8 +5326,6 @@ impl WgpuRasterizer {
         if let Some(t) = &mut self.transforms {
             t.begin_frame();
         }
-        let context = self.frame_context(packet);
-        let packet = FramePacket { scene: packet.scene.with_context(&context), ..packet };
         let started = self.telemetry.enabled.then(web_time::Instant::now);
         let mut cpu_phases = [0.; 6];
         self.metrics.frame_cpu_ms = [0.; 6];
@@ -5808,7 +5762,7 @@ impl WgpuRasterizer {
         )?;
         if self.stamp.merge_pending() && self.settling.is_none() {
             self.settling = Some(artwork::PendingFrame::new(
-                Arc::new(artwork::Frame::new(packet, context.clone())),
+                Arc::new(artwork::Frame::new(packet)),
                 requested_view,
                 packet.operation(),
                 self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
@@ -5897,7 +5851,7 @@ impl WgpuRasterizer {
                     }
                     if cooperative && self.stamp.merge_pending() && self.settling.is_none() {
                         self.settling = Some(artwork::PendingFrame::new(
-                            Arc::new(artwork::Frame::new(packet, context.clone())),
+                            Arc::new(artwork::Frame::new(packet)),
                             requested_view,
                             packet.operation(),
                             self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
@@ -5923,7 +5877,7 @@ impl WgpuRasterizer {
                 self.encode_heal(batch, &mut encoder, cooperative)?;
                 if cooperative && self.retouch.as_ref().is_some_and(|s| s.heal_pending()) {
                     self.settling = Some(artwork::PendingFrame::new(
-                        Arc::new(artwork::Frame::new(packet, context.clone())),
+                        Arc::new(artwork::Frame::new(packet)),
                         requested_view,
                         packet.operation(),
                         self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
@@ -5954,7 +5908,7 @@ impl WgpuRasterizer {
                 }
                 if self.settling.is_none() {
                     self.settling = Some(artwork::PendingFrame::new(
-                        Arc::new(artwork::Frame::new(painting, context.clone())), requested_view, painting.operation(),
+                        Arc::new(artwork::Frame::new(painting)), requested_view, painting.operation(),
                         self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
                     ));
                 }
@@ -5964,7 +5918,6 @@ impl WgpuRasterizer {
             self.telemetry.end(encoder.diagnostics());
             self.metrics.command_passes += encoder.pass_count();
             self.wash_work = Some(watercolor::WashWork::new(encoder, begun, timed, self.drawn, painting));
-            self.submitted_context = Some(context);
             return self.advance_wash_work();
         }
 
@@ -5989,7 +5942,6 @@ impl WgpuRasterizer {
             self.submitted(painting);
             self.telemetry.submitted(&self.queue);
             self.metrics.submissions = self.metrics.submissions.saturating_add(1);
-            self.submitted_context=Some(context);
             return Ok(());
         }
 
@@ -6057,7 +6009,7 @@ impl WgpuRasterizer {
                 Ok(commit)=>commit,
                 Err(error) if error.is_preparation_pending()=>{
                     self.settling = Some(artwork::PendingFrame::new(
-                        Arc::new(artwork::Frame::new(packet, context.clone())),
+                        Arc::new(artwork::Frame::new(packet)),
                         requested_view,
                         packet.operation(),
                         self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
@@ -6097,7 +6049,6 @@ impl WgpuRasterizer {
                 self.metrics.frame_cpu_ms = cpu_phases;
             }
             self.stamp.keep_frame_damage_for_next_commit();
-            self.submitted_context=Some(context);
             return Ok(());
         }
         trace_phase.next(c"capy.prediction");
@@ -6421,7 +6372,7 @@ impl WgpuRasterizer {
             self.transforms = Some(transforms);
             self.transform_sources = result?;
         }
-        let mut frame = artwork::Frame::new(packet, context.clone());
+        let mut frame = artwork::Frame::new(packet);
         frame.scene_preview = self.scene_preview_active;
         let frame = Arc::new(frame);
         let moving = !original_batches.is_empty()
@@ -6484,7 +6435,6 @@ impl WgpuRasterizer {
         }
         #[cfg(test)]
         test_support::observe_submitted_artwork(FramePacket {dab_batches:original_batches,..packet}, artwork_revision_before, self.artwork_revision);
-        self.submitted_context = Some(context);
         self.artwork_frame = Some(frame);
         self.step_look()?;
         self.prefetch_outline_map(busy_interactive)?;
