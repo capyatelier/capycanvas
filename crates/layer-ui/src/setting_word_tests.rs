@@ -1,7 +1,7 @@
 use crate::tool_settings::{self, words};
 use crate::{BrushCurveKey, Localizer, PenInput, TipTarget, UiLanguage};
 use layer_core::recipe::{self, Effect, Engine, How, Input, Join, Part, Picture, Recipe, Response, Rule, Second, Shape, Texture, Tip, TipImage, Tool, table::{self, Kind, Setting, Value}};
-use layer_core::{AssetId, BrushSnapshot, DefaultBrushPreset as Preset};
+use layer_core::{AssetId, BrushMapping, BrushSnapshot, DefaultBrushPreset as Preset};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PICTURE: &str = "a picture";
@@ -189,4 +189,23 @@ fn a_value_that_pen_rules_multiply_or_add_to_stays_the_settings_own() {
     shifted.main.settings.insert("hue_shift", Value::Number(0.2));
     assert!(tool_settings::blocked("stamp_hue_jitter", &compiled(&shifted)).is_none());
     assert_eq!(words(&compiled(&shifted)).main.settings, shifted.main.settings);
+}
+
+#[test]
+fn moving_a_pen_response_keeps_how_its_rule_changes_the_setting() {
+    let kept = [(Preset::Leafield, "scatter_across@pressure"), (Preset::BroadCharcoal, "angle@direction"), (Preset::Sketcher, "angle@direction")];
+    for (preset, id) in kept {
+        let brush = crate::tools::defaults(preset);
+        let entry = tool_settings::dynamic(id).unwrap();
+        let rule = |brush: &BrushSnapshot| tool_settings::rule_of(brush, &entry).unwrap().clone();
+        let how = |brush: &BrushSnapshot| (rule(brush).combine, rule(brush).when().to_vec(), brush.mappings.len());
+        let moved = edited(&brush, id, 0.25);
+        assert_eq!((how(&moved), tool_settings::value(&moved, id)), (how(&brush), Some(0.25)), "{preset:?}");
+        let back = edited(&moved, id, tool_settings::value(&brush, id).unwrap());
+        assert_eq!(how(&back), how(&brush), "{preset:?}");
+        let off = [|rule: BrushMapping| rule.output_scale, |rule: BrushMapping| rule.output_bias].map(|part| (part(rule(&back)) - part(rule(&brush))).abs());
+        assert!(off.iter().all(|off| *off < 1e-6), "{preset:?} {off:?}");
+    }
+    let shows = |preset| tool_settings::response(&crate::tools::defaults(preset), "angle", crate::PenInput::Direction);
+    assert_eq!([Preset::BroadCharcoal, Preset::Sketcher].map(shows), [Some("angle@direction"), None]);
 }

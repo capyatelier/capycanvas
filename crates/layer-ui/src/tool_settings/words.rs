@@ -468,7 +468,8 @@ pub(crate) fn curve_by(id: &str) -> Option<(PenInput, crate::BrushCurveKey)> {
 }
 
 pub(crate) fn answers(brush: &BrushSnapshot, entry: &Dynamic) -> bool {
-    !part(brush, entry.tip).is_some_and(recipe::is_procreate) || FACTS.get(entry.id).is_none_or(|fact| !fact.idle_on_procreate)
+    !rule_of(brush, entry).is_some_and(is_held)
+        && (!part(brush, entry.tip).is_some_and(recipe::is_procreate) || FACTS.get(entry.id).is_none_or(|fact| !fact.idle_on_procreate))
 }
 
 pub(crate) fn is_word(id: &str) -> bool { fact(id).is_some_and(|fact| fact.word) }

@@ -634,13 +634,18 @@ pub(crate) fn dynamic_amount(brush: &BrushSnapshot, entry: &Dynamic) -> Option<f
     let Some(rule) = rule_of(brush, entry) else { return (entry.place == 0).then_some(0.) };
     let signed = goes_below_zero(brush, entry);
     let lo = if signed { -1. } else { 0. };
-    if let Some(scale) = additive_scale(entry.target) && rule.combine == BrushCombine::Add {
-        let share = rule.output_scale / scale;
+    let scale = additive_scale(entry.target);
+    if replaces_at_times(rule) || scale.is_some() && rule.combine == BrushCombine::Add {
+        let share = rule.output_scale / scale.unwrap_or(1.);
         return Some(if signed { share } else { share.abs() }.clamp(lo, 1.));
     }
     let peak = peak(rule);
     Some(if rule.combine == BrushCombine::Multiply && peak > 0. { (rule.output_scale / peak).clamp(lo, 1.) } else { rule.output_scale.abs().min(1.) })
 }
+
+fn replaces_at_times(rule: &BrushMapping) -> bool { rule.combine == BrushCombine::Replace && !rule.when().is_empty() }
+
+pub(crate) fn is_held(rule: &BrushMapping) -> bool { replaces_at_times(rule) && rule.output_scale == 0. }
 
 fn peak(rule: &BrushMapping) -> f32 {
     rule.output_bias + rule.output_scale.max(0.)
@@ -657,15 +662,17 @@ fn set_dynamic(brush: &mut BrushSnapshot, entry: &Dynamic, amount: f32) -> bool 
     if index.is_none() && place > 0 { return false; }
     let existing = index.map(|index| mappings[index].clone());
     let natural = if sensor == BrushSensor::FadeSteps && counts_stamps(brush) { (0.0, fade_steps(brush).max(1.0)) } else { sensor.natural_range() };
-    let peak = existing.as_ref().filter(|rule| rule.combine == BrushCombine::Multiply && amount != 0.).map_or(1., peak).max(f32::EPSILON);
-    let (combine, output_scale, output_bias) = match additive_scale(target) {
-        Some(scale) => (BrushCombine::Add, scale * amount, 0.),
-        None => (BrushCombine::Multiply, peak * amount, peak * (1. - amount.max(0.))),
+    let multiplied = |peak: f32| (BrushCombine::Multiply, peak * amount, peak * (1. - amount.max(0.)));
+    let (combine, output_scale, output_bias) = match (&existing, additive_scale(target)) {
+        (Some(rule), scale) if replaces_at_times(rule) => (BrushCombine::Replace, scale.unwrap_or(1.) * amount, rule.output_bias),
+        (Some(rule), _) if rule.combine == BrushCombine::Multiply && amount != 0. => multiplied(peak(rule).max(f32::EPSILON)),
+        (_, Some(scale)) => (BrushCombine::Add, scale * amount, 0.),
+        _ => multiplied(1.),
     };
     let blank = BrushMapping { sensor, target, input_min: natural.0, input_max: natural.1, curve: BrushCurve::LINEAR, rule: None, combine, output_scale, output_bias };
     let mapping = existing.map_or_else(|| blank.clone(), |rule| BrushMapping { combine, output_scale, output_bias, ..rule });
     match index {
-        Some(index) if amount == 0. && places.len() == 1 => { mappings.remove(index); }
+        Some(index) if amount == 0. && places.len() == 1 && combine != BrushCombine::Replace => { mappings.remove(index); }
         Some(index) => mappings[index] = mapping,
         None if amount != 0. => mappings.push(mapping),
         None => {}
