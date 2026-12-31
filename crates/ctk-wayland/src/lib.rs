@@ -3,6 +3,7 @@ pub mod clock;
 mod file_chooser;
 mod frame_shadow;
 mod launch;
+mod notification;
 mod open_uri;
 mod portal_settings;
 mod services;
@@ -13,6 +14,9 @@ mod text_input;
 
 pub use a11y::AccessibilityBridge;
 pub use ctk_runtime::linux::raise_input_thread;
-pub use launch::{Launches, launch_token};
+pub use launch::{Launches, launch_token, launched_on_x11};
+pub use notification::notify;
+pub use services::preferred_languages;
 pub use shell::{WaylandEmbeddedSurface, WaylandRuntimePlatform};
 pub use single_instance::{Claim, SingleInstance};
+pub use wayland_client::Connection;

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use ctk_wayland::{Claim, Launches, SingleInstance, launch_token};
+use ctk_wayland::{Claim, Connection, Launches, SingleInstance, launch_token};
 
 fn main() {
     let token = launch_token();
@@ -25,7 +25,15 @@ fn main() {
             None
         }
     };
-    let app = match layer_linux_gpu::launch_app(layer_linux_common::storage::APP_ID, launch.window_size.unwrap_or([1200, 900]), launches) {
+    let connection = match Connection::connect_to_env() {
+        Ok(connection) => connection,
+        Err(err) => {
+            drop(instance);
+            if ctk_wayland::launched_on_x11() { layer_linux_gpu::explain_x11_session() } else { eprintln!("Failed to launch Capy Canvas GPU UI: {err}") }
+            std::process::exit(1);
+        }
+    };
+    let app = match layer_linux_gpu::launch_app(layer_linux_common::storage::APP_ID, launch.window_size.unwrap_or([1200, 900]), connection, launches) {
         Ok(app) => app,
         Err(err) => {
             eprintln!("Failed to launch Capy Canvas GPU UI: {err}");

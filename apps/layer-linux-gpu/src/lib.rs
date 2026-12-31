@@ -1,4 +1,4 @@
-use ctk_wayland::{Launches, WaylandEmbeddedSurface, WaylandRuntimePlatform};
+use ctk_wayland::{Connection, Launches, WaylandEmbeddedSurface, WaylandRuntimePlatform};
 use layer_linux_common::wayland::Parent;
 use layer_ui::ScreenInfo;
 use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, wayland_pen_device_info};
@@ -142,12 +142,21 @@ impl HostServices for LinuxHostServices {
     }
 }
 
-pub fn launch_app(app_id: &str, initial_size: [u32; 2], launches: Launches) -> Result<GpuApp, String> {
+pub fn explain_x11_session() {
+    let (_, localization) = layer_ui_owner::saved_launch_settings(&LinuxHostServices, &ctk_wayland::preferred_languages());
+    let [title, body] = layer_ui::x11_unsupported(&localization);
+    eprintln!("{title}\n{body}");
+    if let Err(error) = ctk_wayland::notify(localization.language().app_name(), layer_linux_common::storage::APP_ID, &title, &body) {
+        eprintln!("Showing this as a notification failed: {error}");
+    }
+}
+
+pub fn launch_app(app_id: &str, initial_size: [u32; 2], connection: Connection, launches: Launches) -> Result<GpuApp, String> {
     GpuApp::launch_with_platform(
         app_id,
         initial_size,
         Arc::new(LinuxHostServices),
-        Box::new(WaylandRuntimePlatform { launches }),
+        Box::new(WaylandRuntimePlatform { connection, launches }),
         |embedded: WaylandEmbeddedSurface| {
             let parent = Parent::window(embedded.display_ptr, embedded.surface_ptr)?;
             let screen = embedded.screen_extent.map(|extent| ScreenInfo {
@@ -202,7 +211,8 @@ mod desktop_entry_tests {
 
 #[cfg(test)]
 fn launch_drawing(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {
-    let app = launch_app(app_id, initial_size, Launches::new(None))?;
+    let connection = Connection::connect_to_env().map_err(|error| error.to_string())?;
+    let app = launch_app(app_id, initial_size, connection, Launches::new(None))?;
     layer_ui_driver::protocol::open_new_drawing(&app, std::time::Duration::from_secs(60))?;
     Ok(app)
 }

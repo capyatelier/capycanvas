@@ -1,9 +1,16 @@
+use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 
 pub(crate) type Activate = Arc<dyn Fn(String) + Send + Sync>;
 
 pub fn launch_token() -> Option<String> {
     ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"].into_iter().find_map(|variable| std::env::var(variable).ok().filter(|token| !token.is_empty()))
+}
+
+pub fn launched_on_x11() -> bool { is_x11(|name| std::env::var_os(name)) }
+
+fn is_x11(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    var("DISPLAY").is_some_and(|display| !display.is_empty()) && var("XDG_SESSION_TYPE").is_none_or(|session| session != "wayland")
 }
 
 enum Window {
@@ -43,6 +50,14 @@ mod tests {
                 Window::Mapping(_) => Vec::new(),
             }
         }
+    }
+
+    #[test]
+    fn an_x11_display_outside_a_wayland_session_counts_as_x11() {
+        let x11 = |vars: &[(&str, &str)]| is_x11(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()));
+        assert!(x11(&[("DISPLAY", ":0")]) && x11(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "x11")]));
+        assert!(!x11(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "wayland")]), "a Wayland session whose display was not passed on");
+        assert!(!x11(&[]) && !x11(&[("DISPLAY", "")]), "no display at all");
     }
 
     #[test]

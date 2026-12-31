@@ -180,6 +180,10 @@ pub fn gpu_unsupported(l: &Localizer, cause: &str) -> String {
     format!("{}\n\n{cause}", l.text(MessageId::COMMON_GPU_UNSUPPORTED))
 }
 
+pub fn x11_unsupported(l: &Localizer) -> [Arc<str>; 2] {
+    [MessageId::COMMON_X11_UNSUPPORTED_TITLE, MessageId::COMMON_X11_UNSUPPORTED_BODY].map(|id| l.text(id))
+}
+
 /// Immutable language context. Arguments are literal text without bidi isolation marks.
 pub struct Localizer {
     language: UiLanguage,

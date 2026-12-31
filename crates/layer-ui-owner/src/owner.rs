@@ -553,9 +553,8 @@ fn follow_system_settings(platform: &Arc<dyn ctk_runtime::services::PlatformServ
     }));
 }
 
-fn saved_launch_settings(services: &dyn HostServices, platform: &dyn ctk_runtime::services::PlatformServices) -> (Option<String>, Arc<Localizer>) {
+pub fn saved_launch_settings(services: &dyn HostServices, languages: &[String]) -> (Option<String>, Arc<Localizer>) {
     let saved = services.settings_store().ok().flatten().and_then(|store| store.read());
-    let languages = platform.system_settings().current().languages.clone();
     let preferred: Vec<&str> = languages.iter().map(String::as_str).collect();
     (saved.clone(), layer_ui::launch_localization(saved.as_deref().unwrap_or_default(), &preferred))
 }
@@ -4070,8 +4069,8 @@ impl OwnerRuntime {
         ui_tx: CapyUiSender,
         comp_tx: CompSender,
     ) -> Result<Box<Self>, String> {
-        let (saved_settings, localization) = saved_launch_settings(init.services.as_ref(), init.platform.as_ref());
         let initial_settings = init.platform.system_settings().current();
+        let (saved_settings, localization) = saved_launch_settings(init.services.as_ref(), &initial_settings.languages);
         let initial_transparency = saved_settings
             .as_deref()
             .map(|saved| layer_ui::Settings::restore_for(init.services.platform(), saved, &localization).transparency)

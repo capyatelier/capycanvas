@@ -820,7 +820,7 @@ impl OwnerFixture {
             starter_drawings,
         );
         let platform = platform_services;
-        let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
+        let (saved_settings, localization) = saved_launch_settings(&services, &platform.system_settings().current().languages);
         let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), refused: Default::default(), parked: Default::default(), worker_counts: Default::default(), browser, browser_lanes, fail_workers });
         for name in &held_lanes {
             lanes.gate(name).set(true);

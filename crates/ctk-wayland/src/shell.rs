@@ -1720,6 +1720,7 @@ pub struct WaylandEmbeddedSurface {
 }
 
 pub struct WaylandRuntimePlatform {
+    pub connection: Connection,
     pub launches: Launches,
 }
 
@@ -1745,7 +1746,7 @@ impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
         comp_tx: CompSender,
         ui_tx: ShellUiSender,
     ) -> Result<SpawnedShell<WaylandEmbeddedSurface>, String> {
-        spawn_shell_thread(config, self.launches, shared, comp_tx, ui_tx)
+        spawn_shell_thread(self.connection, config, self.launches, shared, comp_tx, ui_tx)
     }
 }
 
@@ -2434,6 +2435,7 @@ impl ShellState {
 }
 
 fn spawn_shell_thread(
+    conn: Connection,
     config: ShellLaunchConfig,
     launches: Launches,
     shared: Arc<RuntimeCore>,
@@ -2446,10 +2448,7 @@ fn spawn_shell_thread(
     let thread = std::thread::Builder::new()
         .name("ctk-shell".into())
         .spawn(move || {
-            let result = Connection::connect_to_env().map_err(|err| err.to_string()).and_then(|conn| {
-                run_shell(conn, config, launches, shared, comp_tx, ui_tx, ready_tx, content_bind_rx)
-            });
-            if let Err(err) = result {
+            if let Err(err) = run_shell(conn, config, launches, shared, comp_tx, ui_tx, ready_tx, content_bind_rx) {
                 eprintln!("ctk-shell error: {err}");
             }
         })

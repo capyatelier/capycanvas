@@ -13,7 +13,9 @@ pub(crate) enum DataRequest {
     Hovered { offer: WlDataOffer, payload: DataPayload },
 }
 
-pub(crate) fn posix_languages(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+pub fn preferred_languages() -> Vec<String> { posix_languages(|name| std::env::var(name).ok()) }
+
+fn posix_languages(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|name| var(name).filter(|value| !value.is_empty()));
     let posix = locale.as_deref().is_none_or(|locale| matches!(locale.split('.').next(), Some("C" | "POSIX")));
     let mut languages = if posix { Vec::new() } else {
@@ -33,7 +35,7 @@ pub(crate) struct WaylandServices {
 
 impl WaylandServices {
     pub(crate) fn new(data: calloop::channel::Sender<DataRequest>) -> Self {
-        let languages = posix_languages(|name| std::env::var(name).ok());
+        let languages = preferred_languages();
         let settings = Arc::new(SystemSettingsSource::new(ctk_runtime::services::SystemSettings { languages, ..Default::default() }));
         crate::portal_settings::follow(Arc::downgrade(&settings));
         Self { portal_parent: OnceLock::new(), data, selection: Mutex::default(), primary: Mutex::default(), settings }

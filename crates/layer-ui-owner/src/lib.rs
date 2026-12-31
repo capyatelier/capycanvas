@@ -37,7 +37,7 @@ pub use capy_app::{
     LaunchProbeInfo, headless_pen_device_info, screen_info,
     wayland_pen_device_info, win32_pen_device_info,
 };
-pub use owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
+pub use owner::{OwnerInit, OwnerSender, owner_channel, saved_launch_settings, start_owner_loop};
 pub use owner::observe_file_in_worker;
 pub use owner_state::{
     OwnerMsg, OwnerQuery, dark_theme_from_env, dark_theme_override_from_env,
