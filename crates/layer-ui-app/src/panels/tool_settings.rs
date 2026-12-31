@@ -5047,17 +5047,16 @@ mod tests {
 
     #[test]
     fn brush_more_menu_dots_a_changed_setting_the_panel_does_not_show() {
-        brush_more_menu_dots_spacing(layer_core::DefaultBrushPreset::WatercolorWash, false);
-        brush_more_menu_dots_spacing(layer_core::DefaultBrushPreset::Paintbrush, true);
+        brush_more_menu_dots(layer_core::DefaultBrushPreset::WatercolorWash, "hardness", false);
+        brush_more_menu_dots(layer_core::DefaultBrushPreset::Paintbrush, "spacing", true);
     }
 
-    fn brush_more_menu_dots_spacing(preset: layer_core::DefaultBrushPreset, listed: bool) {
+    fn brush_more_menu_dots(preset: layer_core::DefaultBrushPreset, id: &str, listed: bool) {
         let vp = [1366.0, 1024.0];
         let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
         s.set_viewport(vp, [1366, 1024]).unwrap();
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::SelectBrush { id: preset as u32 }]);
         let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap();
-        let id = "spacing";
         assert_eq!(s.state().tool_settings.iter().any(|t| t.id == id), listed);
         assert!(!s.state().tool_panel_settings().any(|t| t.id == id));
         let mut entries: Vec<_> = bar.entries.iter().map(|e| layer_ui::BarEntry { id: e.id.clone(), visible: e.visible }).collect();

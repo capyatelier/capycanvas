@@ -9657,9 +9657,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.paint_tool_settings(true)
         } else if let LayerCanvasTool::Figure { shape, paint } = self.layer_interaction.tool {
             let figure_width = self.editing_vector_layer().map(|_| self.vector_figure_width());
-            tool_settings::controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
-                .into_iter()
-                .filter(|c| c.id == "opacity" || (c.id == "size" && paint != FigurePaint::Fill))
+            tool_settings::figure_controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
+                .filter(|c| c.id == "opacity" || paint != FigurePaint::Fill)
                 .map(|mut c| {
                     if c.id == "size" {
                         c.label_id = MessageId::RESOURCES_PATH_WIDTH;
@@ -9669,7 +9668,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             c.value = width;
                         }
                     }
-                    c.ungrouped()
+                    c
                 })
                 .chain(self.figure_options.controls(shape, &self.state.localization))
                 .collect()
@@ -9683,10 +9682,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             if !fill { controls.retain(|c| c.id != "grain_depth"); }
             if fill {
                 controls.extend(
-                    tool_settings::controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
-                        .into_iter()
-                        .filter(|c| c.id == "opacity")
-                        .map(ToolSetting::ungrouped),
+                    tool_settings::figure_controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
+                        .filter(|c| c.id == "opacity"),
                 );
             }
             controls
@@ -9694,10 +9691,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.layer_interaction.tool,
             LayerCanvasTool::Gradient { .. } | LayerCanvasTool::LassoFill
         ) {
-            tool_settings::controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
-                .into_iter()
+            tool_settings::figure_controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
                 .filter(|c| c.id == "opacity")
-                .map(ToolSetting::ungrouped)
                 .chain(self.region_tools.controls(&self.state.localization).into_iter().filter(|c| c.id == "grain_depth"))
                 .collect()
         } else if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) || self.guide_bar_tool() && self.selected_ruler().is_some() {

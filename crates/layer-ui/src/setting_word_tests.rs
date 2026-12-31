@@ -1,6 +1,6 @@
 use crate::tool_settings::{self, words};
 use crate::{BrushCurveKey, Localizer, PenInput, TipTarget, UiLanguage};
-use layer_core::recipe::{self, Effect, Engine, How, Input, Join, Part, Picture, Recipe, Response, Rule, Second, Shape, Texture, Tip, TipImage, Tool, table::{self, Kind, Setting, Value}};
+use layer_core::recipe::{self, Effect, Engine, How, Input, Join, Part, Picture, Recipe, Response, Rule, Second, Shape, Texture, Tip, TipImage, Tool, table::{self, Fact, Kind, Need, Setting, Value}};
 use layer_core::{AssetId, BrushMapping, BrushSnapshot, DefaultBrushPreset as Preset};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,7 +89,11 @@ fn values(engine: Engine, setting: &Setting) -> Vec<Value> {
     match setting.kind() {
         Kind::Number => [least, if turns_past_half { least } else { (least + most) * 0.5 }, most].map(|v| Value::Number(whole(v))).into(),
         Kind::Switch => [false, true].map(Value::Switch).into(),
-        Kind::Choice => setting.words().iter().map(|word| Value::Word(word.id)).collect(),
+        Kind::Choice => {
+            let elsewhere = |need: &Need| matches!(need, Need::One(Fact::OnEngine(engines)) if engines & engine.bit() == 0);
+            let left_out = |word: &str| setting.word_needs.iter().any(|(id, needs)| *id == word && needs.iter().any(elsewhere));
+            setting.words().iter().map(|word| word.id).filter(|word| !left_out(word)).map(Value::Word).collect()
+        }
         Kind::Point => table::POINT_ENDS.into_iter().enumerate().flat_map(|(place, [least, most])| [least, (least + most) * 0.5, most].map(|v| {
             let Value::Point(mut point) = setting.default else { unreachable!() };
             point[place] = v;
@@ -98,18 +102,34 @@ fn values(engine: Engine, setting: &Setting) -> Vec<Value> {
     }
 }
 
-fn differences(engine: Engine, tip: TipTarget, say: impl Fn(&mut Recipe)) -> Option<String> {
+fn keep_what_shows(recipe: &mut Recipe, tested: &str) {
+    for part in [&mut recipe.main].into_iter().chain(recipe.second.as_mut().map(|second| &mut second.part)) {
+        let engine = part.engine;
+        part.settings.retain(|id, _| *id == tested || table::setting_on(engine, id).is_none_or(|setting| setting.no_control_on(engine).is_none()));
+        for value in part.settings.values_mut() {
+            if let Value::Number(number) = value { *number = format!("{number:.5e}").parse().unwrap(); }
+        }
+    }
+}
+
+fn differences(engine: Engine, tip: TipTarget, tested: &str, say: impl Fn(&mut Recipe)) -> Option<String> {
     let mut first = None;
+    let grips = table::setting_on(engine, tested).is_some_and(|setting| setting.needs.iter().any(|need| matches!(need,
+        Need::Any(ways) if ways.iter().any(|way| way.contains(&Fact::On(&["paper_grip"]))))));
     for &shape in engine.shapes() {
-        let plain = plain(engine, shape, tip);
+        let mut plain = plain(engine, shape, tip);
+        if grips { part(&mut plain, tip).settings.insert("paper_grip", Value::Number(1.0)); }
         let mut recipe = plain.clone();
         say(&mut recipe);
         let target = compiled(&recipe);
         let built = rebuilt(preset(engine), &target, &recipe, compiled(&plain));
         let words = |brush| recipe::from_snapshot(brush, "", "", recipe.tool, &|asset| asset.0.to_string()).recipe;
         let (mut wanted, mut built) = (words(&target), words(&built));
+        for recipe in [&mut wanted, &mut built] { keep_what_shows(recipe, tested); }
         if (&wanted.main, &wanted.second) == (&built.main, &built.second) {
-            if wanted != words(&compiled(&plain)) { return None; }
+            let mut plain = words(&compiled(&plain));
+            keep_what_shows(&mut plain, tested);
+            if wanted != plain { return None; }
             continue;
         }
         let told = |recipe: &mut Recipe| {
@@ -136,24 +156,24 @@ fn every_word_of_a_brush_file_can_be_set_in_the_editor() {
         let shared = table::settings().filter_map(|setting| setting.on(engine)).map(|setting| (false, setting));
         let own = table::procreate_settings().filter(|_| engine == Engine::Procreate).map(|setting| (true, *setting));
         for (own, setting) in shared.chain(own).filter(|(_, setting)| on_tip(setting.main_only)) {
-            let missing = values(engine, &setting).into_iter().find_map(|value| differences(engine, tip, |recipe| {
+            let missing = values(engine, &setting).into_iter().find_map(|value| differences(engine, tip, setting.id, |recipe| {
                 let part = part(recipe, tip);
                 if own { &mut part.procreate } else { &mut part.settings }.insert(setting.id, value);
             }));
             check(format!("{tip:?} {} {}", engine.id(), setting.id), setting.no_control_on(engine), missing);
         }
         for curve in table::CURVES.iter().filter(|curve| engine == Engine::Procreate && on_tip(curve.main_only)) {
-            check(format!("{tip:?} curve {}", curve.id), None, differences(engine, tip, |recipe| { part(recipe, tip).curves.insert(curve.id, RAMP.into()); }));
+            check(format!("{tip:?} curve {}", curve.id), None, differences(engine, tip, "", |recipe| { part(recipe, tip).curves.insert(curve.id, RAMP.into()); }));
         }
         if tip == TipTarget::Primary { continue; }
         for join in Join::ALL {
-            check(format!("{} join {join:?}", engine.id()), None, differences(engine, tip, |recipe| recipe.second.as_mut().unwrap().combine = *join));
+            check(format!("{} join {join:?}", engine.id()), None, differences(engine, tip, "", |recipe| recipe.second.as_mut().unwrap().combine = *join));
         }
         let amounts: [(_, Amount); 3] = [(&table::JOIN_STRENGTH, |second| &mut second.strength), (&table::SIZE_RATIO, |second| &mut second.size_ratio),
             (&table::SIZE_OFFSET, |second| &mut second.size_offset_px)];
         for (setting, amount) in amounts {
             let missing = [setting.min, (setting.min + setting.max) * 0.5, setting.max].into_iter()
-                .find_map(|value| differences(engine, tip, |recipe| *amount(recipe.second.as_mut().unwrap()) = value));
+                .find_map(|value| differences(engine, tip, "", |recipe| *amount(recipe.second.as_mut().unwrap()) = value));
             check(format!("{} {}", engine.id(), setting.id), None, missing);
         }
     }
@@ -247,4 +267,45 @@ fn a_fixed_change_is_shown_where_a_brush_has_or_can_use_one() {
     assert_eq!(shown(&held, "angle"), ["angle@fixed"]);
     assert!(tool_settings::blocked("angle@fixed", &held).is_some());
     assert_eq!(edited(&held, "angle@fixed", 1.0), held);
+}
+
+#[test]
+fn a_setting_that_a_tip_or_texture_leaves_without_effect_says_what_it_needs() {
+    let english = Localizer::shared(UiLanguage::English);
+    let needs = |brush: &BrushSnapshot, id: &str| tool_settings::blocked(id, brush).map(|reason| reason.text(&english).to_string());
+    let [pen, wash] = [Preset::GPen, Preset::WatercolorWash].map(crate::tools::defaults);
+    let smooth = edited(&edited(&edited(&pen, "edge_roughness", 0.0), "streak_strength", 0.0), "hardness", 1.0);
+    for (id, needed) in [("edge_scale_px", "Works when Blots is above 0 %"), ("streak_count", "Works when Streak strength is above 0 %"), ("straight_edge", "Works when Hardness is below 100 %")] {
+        assert_eq!(needs(&smooth, id).as_deref(), Some(needed));
+    }
+    let rough = edited(&edited(&edited(&smooth, "edge_roughness", 0.4), "streak_strength", 0.4), "hardness", 0.5);
+    assert!(["edge_scale_px", "streak_count", "straight_edge"].iter().all(|id| needs(&rough, id).is_none()));
+    let flat = edited(&wash, "watercolor_tip", f32::from(layer_core::WatercolorTip::Flat as u8));
+    for id in ["angle", "rotation_jitter"] {
+        assert_eq!((needs(&wash, id).as_deref(), needs(&flat, id)), (Some("Works when Brush shape is Flat or Filbert"), None));
+    }
+}
+
+#[test]
+fn ink_and_retouch_menus_leave_out_what_paints_like_another_choice() {
+    let offered = |preset, id: &str| tool_settings::choice(id).unwrap().options_for(&crate::tools::defaults(preset)).into_iter().map(|(value, _)| value).collect::<Vec<_>>();
+    for preset in [Preset::GPen, Preset::CloneStamp] { assert_eq!(offered(preset, "overlap"), [0, 1], "{preset:?}"); }
+    let [ink, stamp] = [Preset::GPen, Preset::Paintbrush].map(|preset| offered(preset, "blend_mode"));
+    assert_eq!(ink, stamp);
+}
+
+#[test]
+fn a_saved_number_never_switches_on_a_part_the_brush_has_off() {
+    let parts = |brush: &BrushSnapshot| {
+        let contact = brush.contact.unwrap_or_default();
+        (brush.execution, brush.grain.is_some(), tool_settings::second_mode_code(brush), brush.transport.is_some(), brush.blender.kind, brush.deform.mode, contact.paper, contact.edge_relative > 0.0, contact.dry.is_some())
+    };
+    for preset in Preset::ALL {
+        let mut tools = crate::tools::ToolMemory::default();
+        let plain = parts(&tools.brush(preset as u32).unwrap());
+        for id in tool_settings::every_saved_id().into_iter().filter(|id| tool_settings::choice(id).is_none()) {
+            tools.overrides.insert(preset as u32, [(id.to_owned(), 0.5)].into());
+            if let Ok(brush) = tools.brush(preset as u32) { assert_eq!(parts(&brush), plain, "{preset:?} {id}"); }
+        }
+    }
 }

@@ -477,7 +477,7 @@ fn watercolor_toolbar_bindings_edit_live_settings_and_preserve_saved_legacy_over
         s.dispatch(wrapped)
     };
     let live = ["watercolor_strength", "water_load", "pull", "watercolor_character_scale", "watercolor_edge_softness", "watercolor_capacity"];
-    for hidden in ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance", "flow", "opacity", "dilution", "paint", "spacing", "size_jitter", "rotation_jitter", "hardness", "watercolor_character"] {
+    for hidden in ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance", "flow", "dilution", "paint", "hardness", "watercolor_character"] {
         assert!(!s.state.tool_settings.iter().any(|setting| setting.id == hidden), "{hidden}");
     }
     for id in live {
@@ -536,7 +536,7 @@ fn non_brush_tools_do_not_edit_hidden_watercolor_opacity() {
         s.dispatch(UiAction::Invoke { command }).unwrap();
         let offered = s.state.tool_settings.iter().any(|setting| setting.id == "opacity");
         let edited = s.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.2 });
-        assert_eq!(edited.is_ok(), offered, "{command:?} only accepts offered controls");
+        assert!(!offered && edited.is_err(), "{command:?} only accepts offered controls");
         assert_eq!(s.dispatch(UiAction::SetBrushOpacity { value: 0.3 }).is_ok(), offered);
         s.select_brush(preset).unwrap();
         assert_eq!(s.engine.configured_brush().opacity, before.opacity, "{command:?} changed Watercolor's hidden opacity");

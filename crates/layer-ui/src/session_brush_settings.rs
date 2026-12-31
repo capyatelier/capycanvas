@@ -1996,7 +1996,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let targets = [TipTarget::Primary, TipTarget::Second];
         let default_textures = targets.map(|target| self.tools.type_texture(preset, target).unwrap_or_default());
-        let dormant_textures = targets.map(|target| tool_settings::part(brush, target).is_some_and(|part| tool_settings::takes_texture(part) && part.grain.is_none()));
+        let dormant_textures = targets.map(|target| tool_settings::part(brush, target).is_some_and(|part| tool_settings::takes_texture(part) && !tool_settings::reads_texture(part)));
         let texture_dormant = dormant_textures.contains(&true);
         let second_tip_dormant = tool_settings::waking_second_mode(self.state.brush.base, brush, stroke).is_some();
         let round_dormant = brush.is_stamp() && brush.tip != layer_core::BrushTip::AnalyticEllipse;
@@ -2009,7 +2009,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let waking = texture.clone().waking();
                 let woken = self.tools.brush_textured(preset, images.with_texture(target, &waking)).ok();
                 let grain = woken.as_ref().and_then(|woken| tool_settings::part(woken, target)?.grain.clone()).unwrap_or_default();
-                if let Some(part) = tool_settings::part_mut(&mut probe, target) { part.grain = Some(grain); }
+                if let Some(part) = tool_settings::part_mut(&mut probe, target) { waking.apply(part); part.grain = Some(grain); }
                 if let Some(part) = tool_settings::part_mut(&mut probe_defaults, target) { waking.apply(part); }
             }
             if round_dormant {

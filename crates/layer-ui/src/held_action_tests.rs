@@ -548,7 +548,7 @@ fn brush_hardness_and_opacity_keys_step_set_and_ignore_unsupported_tools() {
         invoke(&mut p, CommandId::Gradient);
         assert!(tap(&mut p, "6", Modifiers::default()).handled);
         assert!((setting(&p, "opacity") - 0.6).abs() < 1e-4, "{preset_id} gradient opacity");
-        p.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        p.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::LiquifyPush as u32 }).unwrap();
         let before = p.state.brush.clone();
         assert!(tap(&mut p, "3", Modifiers::default()).handled);
         assert!(p.state.notice.is_none() && p.state.brush == before);

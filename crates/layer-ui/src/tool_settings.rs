@@ -5,6 +5,7 @@ use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 use layer_core::{AntiAliasingStrength, BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecond, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, DefaultBrushPreset, InputFilter, LiquifyMode, MAX_BRUSH_DIAMETER, SecondBrushJoin, SecondColorSource, TaperMode, TipSecondColor, WatercolorTip, WetTransparency};
 use layer_engine::{can_sharpen, can_taper, supports_timed_emission, supports_tip_variation};
+use layer_core::recipe::Engine;
 use serde::Serialize;
 
 pub(crate) mod profiles;
@@ -360,9 +361,8 @@ impl Definition {
             "flow@random" | "opacity@random" => brush.execution != BrushExecution::Watercolor,
             "wet_edge" | "burnt_edge" => imported_stamp(brush),
             "size_jitter" | "rotation_jitter" => supports_tip_variation(brush),
-            "grain_depth" => brush.contact.is_none_or(|c| c.paper > 0.0),
+            "grain_depth" => grips_paper(brush),
             "follow_tilt" => brush.contact.is_none_or(|contact| contact.dry.is_none()),
-            "streak_count" => brush.execution == BrushExecution::Watercolor || brush.contact.is_some_and(|contact| contact.fiber_strength > 0.0),
             "paint" | "dilution" => brush.execution != BrushExecution::Smudge,
             "pull" => brush.execution != BrushExecution::Smudge || !matches!(brush.blender.kind,
                 BlenderKind::Blur | BlenderKind::Sharpen | BlenderKind::Crystal | BlenderKind::Comb | BlenderKind::Dither),
@@ -371,12 +371,7 @@ impl Definition {
         }
     }
 
-    fn panel_hidden(&self, brush: &BrushSnapshot) -> bool {
-        brush.execution == BrushExecution::Watercolor && match self.id {
-            "angle" => !chisel(brush),
-            id => WATERCOLOR_HIDDEN.contains(&id),
-        }
-    }
+    fn panel_hidden(&self, brush: &BrushSnapshot) -> bool { is_wash(brush) && WATERCOLOR_HIDDEN.contains(&self.id) }
 
     fn numeric(&self, brush: &BrushSnapshot) -> NumericControl {
         if let Access::SecondTip(own) = self.access && let Some(numeric) = of_second_tip(brush, |second| own.numeric(second)) { return numeric; }
@@ -406,8 +401,7 @@ impl Definition {
     }
 }
 
-const WATERCOLOR_HIDDEN: [&str; 9] =
-    ["flow", "opacity", "dilution", "paint", "spacing", "size_jitter", "rotation_jitter", "hardness", "watercolor_character"];
+const WATERCOLOR_HIDDEN: [&str; 5] = ["flow", "dilution", "paint", "hardness", "watercolor_character"];
 
 pub(crate) fn chisel(brush: &BrushSnapshot) -> bool {
     matches!(brush.shape.watercolor_tip, WatercolorTip::Flat | WatercolorTip::Filbert)
@@ -450,9 +444,17 @@ fn set_thinnest_line(brush: &mut BrushSnapshot, value: f32) -> bool {
     dynamic(SIZE_BY_PRESSURE).is_some_and(|entry| set_dynamic(brush, &entry, response))
 }
 
-fn relative_edge(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> {
-    brush.contact.as_mut().filter(|c| c.edge_relative > 0.0)
-}
+fn is_wash(brush: &BrushSnapshot) -> bool { brush.execution == BrushExecution::Watercolor }
+
+fn draws_ink(brush: &BrushSnapshot) -> bool { crate::BrushType::of(brush) == Some(crate::BrushType::Ink) }
+
+fn retouches(brush: &BrushSnapshot) -> bool { matches!(brush.execution, BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal) }
+
+fn ink(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> { if draws_ink(brush) { brush.contact.as_mut() } else { None } }
+
+fn wet_contact(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> { if is_wash(brush) || draws_ink(brush) { brush.contact.as_mut() } else { None } }
+
+fn has_relative_blots(brush: &BrushSnapshot) -> bool { brush.contact.is_some_and(|contact| contact.edge_relative > 0.0) }
 
 fn blender_cell_size() -> NumericControl {
     let max = f64::from(layer_core::BLENDER_CELL_SIZE_LIMIT);
@@ -839,6 +841,8 @@ impl ChoiceSetting {
     pub fn options_for(&self, brush: &BrushSnapshot) -> Vec<(u8, MessageId)> {
         if let Some(own) = own_setting(self.id).and_then(choice) { return of_second_tip(brush, |second| own.options_for(second)).unwrap_or_default(); }
         let mut options = (self.options)();
+        let current = self.value(brush);
+        options.retain(|&(value, _)| value == current || paints_with(brush, self.id, value));
         if self.id == "angle_follow" && !offers_stroke_start(brush) {
             options.retain(|(value, _)| *value != STROKE_START);
         }
@@ -852,6 +856,13 @@ impl ChoiceSetting {
             }
         }
         options
+    }
+}
+
+pub(crate) fn paints_with(brush: &BrushSnapshot, id: &str, choice: u8) -> bool {
+    brush.is_stamp() || match id {
+        "overlap" => [BrushAccumulation::Flow as u8, BrushAccumulation::Uniform as u8].contains(&choice),
+        _ => true,
     }
 }
 
@@ -891,12 +902,18 @@ pub(crate) fn panel_choice(id: &str, brush: &BrushSnapshot) -> Option<&'static s
 const PANEL_CHOICES: [&str; 6] = [TAPER, SCREEN_SIZE, ANTI_ALIASING, ANGLE_FOLLOW, GRAIN_PLACEMENT, PICKUP];
 
 pub(crate) fn reads_texture(brush: &BrushSnapshot) -> bool {
-    brush.grain.is_some() && takes_texture(brush)
+    brush.grain.is_some() && grips_paper(brush) && takes_texture(brush)
 }
 
+pub(crate) fn grips_paper(brush: &BrushSnapshot) -> bool {
+    brush.contact.is_none_or(|contact| contact.paper > 0.0 || contact.dry.is_some())
+}
+
+pub(crate) fn can_go_without_texture(brush: &BrushSnapshot) -> bool { brush.is_stamp() || draws_ink(brush) }
+
 pub(crate) fn takes_texture(brush: &BrushSnapshot) -> bool {
-    (brush.grain.is_some() || brush.is_stamp())
-        && brush.contact.is_none_or(|c| c.paper > 0.0)
+    can_go_without_texture(brush) || brush.grain.is_some()
+        && grips_paper(brush)
         && (brush.execution != BrushExecution::Smudge || brush.blender.kind.touches_paper())
 }
 
@@ -1891,6 +1908,8 @@ pub(crate) static CHOICES: std::sync::LazyLock<Vec<ChoiceSetting>> = std::sync::
 });
 
 const OWN_CHOICES: &[ChoiceSetting] = &[
+    ChoiceSetting { id: "straight_edge", label: MessageId::BRUSH_SETTINGS_EVEN_EDGE_FADE, home: SettingHome::Tip, toggle: true, applicable: |b| draws_ink(b) || retouches(b), options: Vec::new,
+        get: |b| u8::from(b.contact.is_some_and(|contact| contact.linear_edge)), set: |b, v| { b.contact.get_or_insert_default().linear_edge = v == 1; true } },
     ChoiceSetting { id: EVEN_ENDS, label: MessageId::BRUSH_SETTINGS_EVEN_ENDS, home: SettingHome::Smoothing, toggle: true, applicable: has_taper, options: Vec::new,
         get: |b| u8::from(b.fixed_auto_taper), set: |b, v| { b.fixed_auto_taper = v == 1; true } },
     ChoiceSetting { id: FOLLOW_START, label: MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_START, home: SettingHome::Tip, toggle: true, applicable: offers_stroke_start, options: Vec::new,
@@ -1914,7 +1933,7 @@ const OWN_CHOICES: &[ChoiceSetting] = &[
         label: MessageId::RESOURCES_BLEND_MODE,
         home: SettingHome::Blending,
         toggle: false,
-        applicable: BrushSnapshot::is_stamp,
+        applicable: |b| b.is_stamp() || draws_ink(b),
         options: blend_options,
         get: |b| b.rendering.blend_mode as u8,
         set: |b, v| BrushBlendMode::from_u8(v).map(|mode| b.rendering.blend_mode = mode).is_some(),
@@ -1924,7 +1943,7 @@ const OWN_CHOICES: &[ChoiceSetting] = &[
         label: MessageId::BRUSH_SETTINGS_OVERLAP,
         home: SettingHome::Blending,
         toggle: false,
-        applicable: BrushSnapshot::is_stamp,
+        applicable: |b| b.is_stamp() || draws_ink(b) || retouches(b),
         options: || OVERLAPS.iter().map(|(rule, label)| (*rule as u8, *label)).collect(),
         get: |b| b.rendering.accumulation as u8,
         set: |b, v| match v {
@@ -2120,10 +2139,10 @@ const LAYOUT: &[(&str, bool)] = &[
     ("flow", true), ("strength", true), ("watercolor_strength", true), ("spacing", true), ("spacing_jitter", true), ("scatter_across", true), ("scatter_along", true), ("spacing_offset_px", false), ("shift_across", false), ("shift_along", false), ("count", false), ("count_jitter", false),
     ("scatter_bias", false), ("timed_emission", false), ("falloff_distance", false), ("scatter_radial", false), ("run_out", false), ("tight_spacing", false),
     ("tip_picture_colors", true), ("watercolor_tip", true), ("size", true), (SCREEN_SIZE, true), (THINNEST_LINE, false), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false), (FOLLOW_START, false),
-    ("hardness", true), (ANTI_ALIASING, true), ("roundness", true), ("squash_direction", false), ("angle", true),
+    ("hardness", true), ("straight_edge", false), (ANTI_ALIASING, true), ("roundness", true), ("squash_direction", false), ("angle", true),
     ("size_jitter", true), ("rotation_jitter", true), ("flip_x", false), ("flip_y", false), ("tilt_gradation", false),
     ("height_jitter", false), ("width_jitter", false), ("min_size", false), ("max_size", false), ("older_tip_filter", false),
-    ("streak_count", false), ("tip_image_1", false), ("watercolor_ridge", false), ("point_softness", false),
+    ("streak_strength", false), ("streak_count", false), ("tip_image_1", false), ("watercolor_ridge", false), ("point_softness", false),
     ("texture_picture_colors", true), ("grain_placement", true), ("grain_mode", true), ("grain_depth", true), ("grain_fill_gaps", true), ("grain_interior_streaks", true),
     ("grain_edge_softness", true), ("grain_contact_rim_relief", true), ("grain_paper_tooth", true), ("grain_texture_width", true),
     ("grain_spread_with_pressure", false), ("grain_repeat_length", true), ("grain_scale", true), ("grain_contrast", true), ("grain_brightness", false),
@@ -2173,6 +2192,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
         EVEN_ENDS => brush.fixed_auto_taper && brush.taper.mode == TaperMode::Auto,
         COLOR_MIXING => brush.wet_mix.mix_space != ColorMixSpace::LinearRgb,
         ANTI_ALIASING => choice(id).is_some_and(|c| c.value(brush) != 1),
+        "overlap" if !brush.is_stamp() => brush.rendering.accumulation != BrushAccumulation::Uniform,
         "squash_direction" => (brush.aspect - 1.0).abs() > 1e-4,
         FOLLOW_START => brush.shape.initial_direction && get_angle_follow(brush) != STROKE_START,
         _ => choice(id).is_some_and(|c| f32::from(c.value(brush)) != words::plain(id).unwrap_or(0.0)),
@@ -2190,6 +2210,7 @@ pub(crate) fn supersedes(id: &str) -> Option<&'static str> {
         "hardness" => Some("watercolor_edge_softness"),
         "watercolor_edge_softness" => Some("hardness"),
         "watercolor_character_scale" => Some("watercolor_character"),
+        "watercolor_flow" => Some("flow"),
         "detail" => Some("spread"),
         _ => None,
     }
@@ -2212,11 +2233,18 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
         "pressure_smoothing" => brush.stabilization.filter == layer_core::InputFilter::Ordered,
         _ => true,
     });
-    first || profiles::control_profile(preset, brush).primary_rank(id).is_some()
+    first && !stays_folded(id, brush) || profiles::control_profile(preset, brush).primary_rank(id).is_some()
 }
 
-pub(crate) fn stays_folded(id: &str) -> bool {
-    matches!(id, "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_fade" | "streak_count" | "watercolor_ridge" | "point_softness") || tip_image_of(id).is_some()
+pub(crate) fn stays_folded(id: &str, brush: &BrushSnapshot) -> bool {
+    match id {
+        "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_fade" | "streak_count" | "watercolor_ridge" | "point_softness"
+        | "straight_edge" | "streak_strength" | "edge_scale_px" | "ink_depletion" | "paper_pressure" | "watercolor_flow" | "watercolor_pull_scale" => true,
+        "edge_roughness" => !has_relative_blots(brush),
+        "blend_mode" | "overlap" => !brush.is_stamp(),
+        "opacity" | "spacing" | "size_jitter" | "rotation_jitter" => is_wash(brush),
+        _ => tip_image_of(id).is_some(),
+    }
 }
 
 fn shown_only_while_set(id: &str) -> bool { matches!(tip_of(id).1, "grain_grows" | "grain_keep_size") }
@@ -2277,7 +2305,7 @@ pub(crate) fn is_in_use(id: &str, brush: &BrushSnapshot) -> bool {
     if let Some(menu) = angle_follow_of(stored).and_then(|follow| choice(follow.menu)) && current == 1.0 && menu.value(brush) != FOLLOWS_SEVERAL { return false; }
     match words::neutral(definition, brush) {
         Some(neutral) => (current - neutral).abs() > 1e-4,
-        None => true,
+        None => !stays_folded(id, brush),
     }
 }
 
@@ -2393,7 +2421,19 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
     if id == "squash_direction" { return is_round(brush).then(|| Below(if is_rectangular(brush) { MessageId::BRUSH_SETTINGS_THICKNESS } else { MessageId::BRUSH_SETTINGS_ROUNDNESS }, "100 %")); }
     if id == TAPER { return taper_blocked(brush); }
     if id == EVEN_ENDS { return taper_blocked(brush).or_else(|| (brush.taper.mode != TaperMode::Auto).then_some(Is(MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::COMMAND_TAPER_AUTO))); }
-    if id == "streak_count" && brush.contact.is_some_and(|contact| contact.fiber_strength <= 0.0) { return Some(Above(MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, "0 %")); }
+    if let Some(contact) = brush.contact {
+        let round = MessageId::BRUSH_SETTINGS_TIP_SHAPE_ROUND;
+        match id {
+            "streak_count" if contact.fiber_strength <= 0.0 =>
+                return Some(Above(if is_wash(brush) { MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER } else { MessageId::TOOL_SETTING_STREAK_STRENGTH }, "0 %")),
+            "edge_scale_px" if contact.edge_roughness <= 0.0 => return Some(Above(MessageId::TOOL_SETTING_BLOTS, "0 %")),
+            "straight_edge" if contact.rectangular => return Some(Is(MessageId::BRUSH_SETTINGS_TIP_SHAPE, round)),
+            "paper_pressure" if contact.paper <= 0.0 && contact.dry.is_none() => return Some(Above(MessageId::TOOL_SETTING_GRAIN_DEPTH, "0 %")),
+            "angle" | "rotation_jitter" if is_wash(brush) && !chisel(brush) => return Some(Says(MessageId::BRUSH_SETTINGS_WORKS_WITH_FLAT_TIPS)),
+            _ => {}
+        }
+    }
+    if id == "straight_edge" && brush.hardness >= 1.0 { return Some(Below(MessageId::TOOL_SETTING_HARDNESS, "100 %")); }
     if !brush.is_stamp() { return blocked_texture(id, brush); }
     let zero = |id: &str| value(brush, id).is_none_or(|value| value <= 0.0) && !senses(id, brush);
     match id {
@@ -2458,7 +2498,7 @@ fn has_taper(brush: &BrushSnapshot) -> bool { can_taper(brush) || taper_blocked(
 pub(crate) fn taper_blocked(brush: &BrushSnapshot) -> Option<Blocked> {
     if can_taper(brush) || brush.execution != BrushExecution::Dry || imported_stamp(brush) { return None; }
     if brush.mixes_stamp_paint() { return Some(Blocked::Says(MessageId::BRUSH_SETTINGS_WORKS_WITHOUT_MIXING)); }
-    if brush.is_stamp() && brush.rendering.blend_mode != BrushBlendMode::Normal {
+    if brush.rendering.blend_mode != BrushBlendMode::Normal && (brush.is_stamp() || brush.rendering.blend_mode != BrushBlendMode::Multiply) {
         return Some(Blocked::Is(MessageId::RESOURCES_BLEND_MODE, MessageId::RESOURCES_BLEND_NORMAL));
     }
     can_taper(&BrushSnapshot { mappings: [BrushMapping::pressure_size()].into(), ..brush.clone() })
@@ -2514,6 +2554,13 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "opacity" => MessageId::TOOL_SETTING_ABOUT_OPACITY,
         "stamp_opacity" => MessageId::TOOL_SETTING_ABOUT_DAB_OPACITY,
         EVEN_ENDS => MessageId::TOOL_SETTING_ABOUT_EVEN_ENDS,
+        "straight_edge" => MessageId::TOOL_SETTING_ABOUT_EVEN_EDGE_FADE,
+        "streak_strength" => MessageId::TOOL_SETTING_ABOUT_STREAK_STRENGTH,
+        "edge_scale_px" => MessageId::TOOL_SETTING_ABOUT_BLOT_SIZE_PIXELS,
+        "ink_depletion" => MessageId::TOOL_SETTING_ABOUT_PAINT_FADE,
+        "paper_pressure" => MessageId::TOOL_SETTING_ABOUT_FILL_SPEED,
+        "watercolor_flow" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_FLOW,
+        "watercolor_pull_scale" => MessageId::TOOL_SETTING_ABOUT_PICKUP_MULTIPLIER,
         "hardness" => MessageId::TOOL_SETTING_ABOUT_HARDNESS,
         "roundness" => MessageId::TOOL_SETTING_ABOUT_ROUNDNESS,
         "thickness" => MessageId::TOOL_SETTING_ABOUT_THICKNESS,
@@ -3035,6 +3082,10 @@ const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("flow", MessageId::TOOL_SETTING_STRENGTH, SettingHome::Stroke, NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.flow)),
     Definition::field("strength", MessageId::TOOL_SETTING_STRENGTH, SettingHome::Stroke, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify).then_some(&mut b.deform.strength)),
     Definition::custom("watercolor_strength", MessageId::TOOL_SETTING_STRENGTH, SettingHome::Stroke, NumericControl::percent, watercolor_strength, set_watercolor_strength),
+    Definition::field("watercolor_flow", MessageId::TOOL_SETTING_WATERCOLOR_FLOW, SettingHome::Stroke, NumericControl::percent, |b| is_wash(b).then_some(&mut b.flow)).editor(),
+    Definition::field("watercolor_pull_scale", MessageId::TOOL_SETTING_PICKUP_MULTIPLIER, SettingHome::Mixing,
+        || from_table(Engine::Watercolor, "watercolor_pull_scale", NumericControl::number(0.0, 4.0, 0.01, 2).unit("×")),
+        |b| if is_wash(b) { b.transport.as_mut().map(|transport| &mut transport.pull_scale) } else { None }).editor().neutral(1.0),
     Definition::field("opacity", MessageId::TOOL_SETTING_OPACITY, SettingHome::Blending, NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.opacity)),
     Definition::field("stamp_opacity", MessageId::BRUSH_SETTINGS_DAB_OPACITY, SettingHome::Blending, NumericControl::percent, |b| (!matches!(b.execution, BrushExecution::Watercolor | BrushExecution::Smudge | BrushExecution::Liquify) && !layer_core::recipe::is_procreate(b)).then_some(&mut b.stamp_opacity)).editor().neutral(1.0),
     Definition::custom("opacity@random", MessageId::BRUSH_SETTINGS_OPACITY_VARIATION, SettingHome::Blending, NumericControl::percent,
@@ -3076,10 +3127,10 @@ const OWN_DEFINITIONS: &[Definition] = &[
         NumericControl::percent,
         |b| b.is_stamp().then_some(&mut b.path.spacing_jitter),
     ).editor().neutral(0.0),
-    Definition::field("spacing_offset_px", MessageId::BRUSH_SETTINGS_EXTRA_SPACING, SettingHome::Stroke, || from_table("spacing_offset_px", NumericControl::number(0., 16., 0.1, 1).unit("px")),
+    Definition::field("spacing_offset_px", MessageId::BRUSH_SETTINGS_EXTRA_SPACING, SettingHome::Stroke, || from_table(Engine::Stamp, "spacing_offset_px", NumericControl::number(0., 16., 0.1, 1).unit("px")),
         |b| b.is_stamp().then_some(&mut b.path.spacing_offset_px)).editor().neutral(0.0),
-    Definition::field("shift_across", MessageId::BRUSH_SETTINGS_SHIFT_ACROSS, SettingHome::Stroke, || from_table("shift_across", either_way()), |b| b.is_stamp().then_some(&mut b.path.shift[1])).editor().neutral(0.0),
-    Definition::field("shift_along", MessageId::BRUSH_SETTINGS_SHIFT_ALONG, SettingHome::Stroke, || from_table("shift_along", either_way()), |b| b.is_stamp().then_some(&mut b.path.shift[0])).editor().neutral(0.0),
+    Definition::field("shift_across", MessageId::BRUSH_SETTINGS_SHIFT_ACROSS, SettingHome::Stroke, || from_table(Engine::Stamp, "shift_across", either_way()), |b| b.is_stamp().then_some(&mut b.path.shift[1])).editor().neutral(0.0),
+    Definition::field("shift_along", MessageId::BRUSH_SETTINGS_SHIFT_ALONG, SettingHome::Stroke, || from_table(Engine::Stamp, "shift_along", either_way()), |b| b.is_stamp().then_some(&mut b.path.shift[0])).editor().neutral(0.0),
     Definition::custom(
         "count",
         MessageId::BRUSH_SETTINGS_COUNT,
@@ -3174,16 +3225,22 @@ const OWN_DEFINITIONS: &[Definition] = &[
         || NumericControl { min: 0.005, soft_min: 0.005, max: 0.8, soft_max: 0.8, ..NumericControl::percent() }, |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.softness)).editor().neutral(0.1),
     Definition::field("streak_count", MessageId::TOOL_SETTING_STREAK_COUNT, SettingHome::Tip,
         || NumericControl { slider_snap: crate::NumericSliderSnap::Resolution, ..NumericControl::number(1.0, 128.0, 1.0, 0) },
-        |b| b.contact.as_mut().filter(|contact| contact.dry.is_none()).map(|contact| &mut contact.fibers)).editor().neutral(24.0),
+        |b| wet_contact(b).map(|contact| &mut contact.fibers)).editor().neutral(24.0),
     Definition::field("watercolor_ridge", MessageId::TOOL_SETTING_WATERCOLOR_RIDGE, SettingHome::Watercolor,
         || NumericControl::number(0.0, 4.0, 0.01, 2).unit("×"), |b| b.contact.as_mut().filter(|_| b.execution == BrushExecution::Watercolor).map(|contact| &mut contact.ridge)).editor().neutral(1.0),
-    Definition::field("edge_roughness", MessageId::TOOL_SETTING_BLOTS, SettingHome::Tip, NumericControl::percent, |b| relative_edge(b).map(|c| &mut c.edge_roughness)),
+    Definition::field("edge_roughness", MessageId::TOOL_SETTING_BLOTS, SettingHome::Tip, NumericControl::percent, |b| wet_contact(b).map(|c| &mut c.edge_roughness)).neutral(0.0),
+    Definition::field("edge_scale_px", MessageId::TOOL_SETTING_BLOT_SIZE, SettingHome::Tip,
+        || from_table(Engine::Ink, "edge_scale_px", NumericControl { mapping: crate::NumericMapping::Log, ..NumericControl::number(0.0, 256.0, 0.1, 1).unit("px") }),
+        |b| wet_contact(b).filter(|c| c.edge_relative == 0.0).map(|c| &mut c.edge_scale)).editor().neutral(2.0),
+    Definition::field("streak_strength", MessageId::TOOL_SETTING_STREAK_STRENGTH, SettingHome::Tip, NumericControl::percent, |b| ink(b).map(|c| &mut c.fiber_strength)).editor().neutral(0.0),
     Definition::field(
         "edge_size", MessageId::TOOL_SETTING_BLOT_SIZE, SettingHome::Tip,
         || NumericControl { min: 0.02, soft_min: 0.02, max: 1., soft_max: 0.5, ..NumericControl::percent() },
-        |b| relative_edge(b).map(|c| &mut c.edge_relative),
+        |b| b.contact.as_mut().filter(|c| c.edge_relative > 0.0).map(|c| &mut c.edge_relative),
     ),
     Definition::field("grain_depth", MessageId::TOOL_SETTING_GRAIN_DEPTH, SettingHome::Texture, NumericControl::percent, |b| b.grain.as_mut().map(|g| &mut g.depth)),
+    Definition::field("paper_pressure", MessageId::BRUSH_SETTINGS_TEXTURE_FILL_SPEED, SettingHome::Texture, NumericControl::percent,
+        |b| if b.execution == BrushExecution::Dry && (b.grain.is_some() || !draws_ink(b)) { b.contact.as_mut().map(|c| &mut c.pressure_gain) } else { None }).editor().neutral(0.65),
     Definition::field("grain_fill_gaps", MessageId::BRUSH_SETTINGS_TEXTURE_FILL_GAPS, SettingHome::Texture, || NumericControl { max: 4.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.contact_fill)).editor().neutral(1.0),
     Definition::field("grain_interior_streaks", MessageId::BRUSH_SETTINGS_TEXTURE_INTERIOR_STREAKS, SettingHome::Texture, NumericControl::percent, |b| grain(b, |g| &mut g.interior_streaks)).editor().neutral(0.0),
     Definition::field("grain_edge_softness", MessageId::BRUSH_SETTINGS_TEXTURE_EDGE_SOFTNESS, SettingHome::Texture, || NumericControl { min: 0.005, soft_min: 0.005, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.edge_softness)).editor().neutral(layer_core::DEFAULT_EDGE_SOFTNESS),
@@ -3250,6 +3307,9 @@ const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("attack", MessageId::TOOL_SETTING_ATTACK, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.attack)).editor().neutral(1.0),
     Definition::field("pull", MessageId::TOOL_SETTING_PULL, SettingHome::Mixing, NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.pull)),
     Definition::field("charge_depletion", MessageId::TOOL_SETTING_PAINT_FADE, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge_depletion)).editor().neutral(0.0),
+    Definition::field("ink_depletion", MessageId::TOOL_SETTING_PAINT_FADE, SettingHome::Stroke,
+        || NumericControl { mapping: crate::NumericMapping::LogMiddle { middle: 0.01 }, step: 0.0001, resolution: 0.0001, digits: 2, ..NumericControl::percent() },
+        |b| ink(b).map(|c| &mut c.depletion)).editor().neutral(0.0),
     Definition::field("blur", MessageId::TOOL_SETTING_BLUR, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.blur)).editor().neutral(0.0),
     Definition::field("wetness_jitter", MessageId::TOOL_SETTING_WETNESS_VARIATION, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.wetness_jitter)).editor().neutral(0.0),
     Definition::field("over_paint", MessageId::TOOL_SETTING_OVER_PAINT, SettingHome::Mixing, either_way, |b| b.is_stamp().then_some(&mut b.wet_mix.over_paint)).editor().neutral(0.0),
@@ -3275,9 +3335,9 @@ const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("edge_width", MessageId::TOOL_SETTING_EDGE_WIDTH, SettingHome::Watercolor, || NumericControl::number(0.0, 32.0, 1.0, 1).unit("px"), |b| (b.execution == BrushExecution::Watercolor).then_some(&mut b.rendering.edge_width)).neutral(0.0),
     Definition::field("water_load", MessageId::TOOL_SETTING_WATER_LOAD, SettingHome::Watercolor, NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.water_load)),
     Definition::field("watercolor_character", MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, SettingHome::Watercolor, NumericControl::percent, |b| b.contact.as_mut().filter(|_| b.execution == BrushExecution::Watercolor).map(|c| &mut c.fiber_strength)),
-    Definition::custom("watercolor_character_scale", MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, SettingHome::Watercolor, || NumericControl { max: 2., soft_max: 2., ..NumericControl::percent() }, get_watercolor_character, set_watercolor_character),
+    Definition::custom("watercolor_character_scale", MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, SettingHome::Watercolor, || NumericControl { max: 4., soft_max: 2., ..NumericControl::percent() }, get_watercolor_character, set_watercolor_character),
     Definition::custom("watercolor_edge_softness", MessageId::TOOL_SETTING_WATERCOLOR_EDGE_SOFTNESS, SettingHome::Watercolor, NumericControl::percent, get_edge_softness, set_edge_softness),
-    Definition::field("watercolor_capacity", MessageId::TOOL_SETTING_WATERCOLOR_CAPACITY, SettingHome::Watercolor, || NumericControl { min: 0.25, soft_min: 0.25, max: 4., soft_max: 4., ..NumericControl::percent() }, |b| b.transport.as_mut().map(|t| &mut t.capacity)),
+    Definition::field("watercolor_capacity", MessageId::TOOL_SETTING_WATERCOLOR_CAPACITY, SettingHome::Watercolor, || from_table(Engine::Watercolor, "watercolor_capacity", NumericControl { soft_min: 0.25, soft_max: 4., ..NumericControl::percent() }), |b| b.transport.as_mut().map(|t| &mut t.capacity)),
     Definition::field("distortion", MessageId::TOOL_SETTING_DISTORTION, SettingHome::Liquify, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.distortion)),
     Definition::field("momentum", MessageId::TOOL_SETTING_MOMENTUM, SettingHome::Liquify, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.momentum)),
     Definition::field(
@@ -3360,8 +3420,8 @@ fn turn() -> NumericControl {
     }
 }
 
-fn from_table(word: &str, control: NumericControl) -> NumericControl {
-    let word = layer_core::recipe::table::setting_on(layer_core::recipe::Engine::Stamp, word).expect("a stamp word");
+fn from_table(engine: Engine, word: &str, control: NumericControl) -> NumericControl {
+    let word = layer_core::recipe::table::setting_on(engine, word).expect("a word of the engine");
     NumericControl { min: word.min, max: word.max, soft_min: control.soft_min.max(word.min), soft_max: control.soft_max.min(word.max), ..control }
 }
 
@@ -3394,6 +3454,10 @@ pub fn shapes_dab(id: &str) -> bool {
 
 pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
     controls_that(preset, brush, localizer, |_, _| true)
+}
+
+pub(crate) fn figure_controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> impl Iterator<Item = ToolSetting> {
+    controls_that(preset, brush, localizer, |id, _| id == "size" || id == "opacity" && !stays_folded(id, brush)).into_iter().map(ToolSetting::ungrouped)
 }
 
 pub(crate) fn controls_that(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, keep: impl Fn(&str, SettingHome) -> bool) -> Vec<ToolSetting> {
@@ -3988,7 +4052,6 @@ mod tests {
         ] {
             let brush = default_brush(preset);
             let colourless = matches!(preset, DefaultBrushPreset::ClearWater | DefaultBrushPreset::LiftingBrush);
-            let chisel = matches!(preset, DefaultBrushPreset::FlatWash | DefaultBrushPreset::Filbert);
             let ctrl = controls(preset as u32, &brush, &english);
             let shown: Vec<_> = ctrl.iter().map(|control| control.id).collect();
             let mut primary = vec!["size"];
@@ -4001,7 +4064,7 @@ mod tests {
             for id in ["pull", "watercolor_character_scale", "watercolor_edge_softness", "watercolor_capacity", "smoothing_strength"] {
                 assert!(shown.contains(&id), "{preset:?} shows {id}");
             }
-            for id in WATERCOLOR_HIDDEN.into_iter().chain(dead).chain((!chisel).then_some("angle")) {
+            for id in WATERCOLOR_HIDDEN.into_iter().chain(dead) {
                 assert!(!shown.contains(&id), "{preset:?} hides {id}");
                 assert!(defined(id) && readable(id), "saved compatibility keeps {id} readable");
             }
@@ -4030,7 +4093,7 @@ mod tests {
         let flat = default_brush(DefaultBrushPreset::FlatWash);
         let as_rigger = edit(&flat, "watercolor_tip", f32::from(WatercolorTip::Rigger as u8), &english).unwrap();
         let rigger_ctrl = controls(flat_id, &as_rigger, &english);
-        assert!(!rigger_ctrl.iter().any(|c| c.id == "angle"));
+        assert!(blocked("angle", &as_rigger).is_some() && blocked("angle", &flat).is_none());
         assert_eq!(ring_defaults(flat_id, &as_rigger, &rigger_ctrl), ["water_load", "watercolor_capacity"]);
         assert!(!panel_defaults(flat_id, &as_rigger, &rigger_ctrl).contains(&"roundness"));
         let back_flat = edit(&as_rigger, "watercolor_tip", f32::from(WatercolorTip::Flat as u8), &english).unwrap();

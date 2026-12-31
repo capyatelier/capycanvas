@@ -366,7 +366,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .per_print(Target::Aspect)
             .varies(P, |s| Setting { min: 0.05, max: 20.0, means: "Flattens the tip. 1 is round, 4 and 0.25 both make it four times as wide as it is tall. The slider shows 25% for both, and 100% is round.", ..s }),
         number("angle", ALL | P, "°", -360.0, 360.0, 0.0, Degrees(|b| &mut b.angle_radians), "How far the tip is turned.")
-            .per_print(Target::Rotation).needs(&[NOT_ROUND]).no_control(C, NOT_YET),
+            .per_print(Target::Rotation).needs(&[NOT_ROUND]),
         number("follow_direction", ALL | P, "-1 to 1", -1.0, 1.0, 0.0, Number(|b| &mut b.shape.follow_direction),
             "How closely the tip turns with the stroke. Below 0 it turns the other way.")
             .needs(&[NOT_ROUND]),
@@ -377,10 +377,10 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
         switch("follow_stroke_start", S, false, Switch(|b| &mut b.shape.initial_direction), "The tip keeps the direction the stroke started in.")
             .needs(&[One(On(&["follow_direction", "scatter_along", "scatter_across", "shift_along", "shift_across"]))]),
         share("size_jitter", S | I | C | P, 0.0, Number(|b| &mut b.shape.size_jitter), "Makes each print randomly larger or smaller.")
-            .varies(P, |s| Setting { means: "Makes each print randomly smaller.", ..s }).no_control(C, NOT_YET),
+            .varies(P, |s| Setting { means: "Makes each print randomly smaller.", ..s }),
         share("rotation_jitter", S | I | C | P, 0.0, Number(|b| &mut b.shape.rotation_jitter),
             "Turns each print by a random angle. At 1 it can land any way up.")
-            .needs(&[NOT_ROUND]).no_control(C, NOT_YET),
+            .needs(&[NOT_ROUND]),
         share("flip_x", S | P, 0.0, Number(|b| &mut b.shape.flip_x_probability), "How often a print is mirrored left to right.")
             .needs(&[PICTURED]),
         share("flip_y", S | P, 0.0, Number(|b| &mut b.shape.flip_y_probability), "How often a print is mirrored top to bottom.")
@@ -389,7 +389,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
     ("Stroke", &[
         number("spacing", S | C | M | F | L | P, "× pressed width", 0.005, 10.0, 0.12, Number(|b| &mut b.spacing),
             "The gap between stamps, compared with the width of the brush.")
-            .per_stamp(Target::Spacing).no_control(C, NOT_YET),
+            .per_stamp(Target::Spacing),
         number("spacing_offset_px", S, "px", 0.0, 16.0, 0.0, Number(|b| &mut b.path.spacing_offset_px),
             "Widens every gap by the same few pixels at any brush size."),
         share("spacing_jitter", S | P, 0.0, Number(|b| &mut b.path.spacing_jitter), "Makes the gaps between stamps uneven."),
@@ -456,7 +456,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
     ("Texture", &[
         share("grain_depth", S | I | D | M | P, 1.0, Number(|b| &mut grain(b).depth), "How strongly the paper or texture shows in the stroke.")
             .per_print(Target::GrainDepth).needs(&[TEXTURED, One(Not("grain_mode", &["contact"])), Any(&[&[OnEngine(S | M)], &[On(&["paper_grip"])]])])
-            .rule_needs(&[One(Not("grain_placement", &["whole_stroke"]))]).varies(I | D | M, |s| Setting { max: 2.0, ..s }).no_control(I | D, NOT_YET),
+            .rule_needs(&[One(Not("grain_placement", &["whole_stroke"]))]).varies(I | D | M, |s| Setting { max: 2.0, ..s }),
         choice("grain_placement", S | P, "each_stamp", words!(b => grain(b).placement, GrainPlacement { "whole_stroke" PerStroke, "each_stamp" CanvasFixed, "moving" Moving, "follows_stroke" FollowsStroke }),
             "What the texture sticks to: `whole_stroke` and `each_stamp` leave it still on the canvas, `moving` carries it with the brush, `follows_stroke` runs it along the stroke.")
             .needs(&[TEXTURED]).word_needs(&[("whole_stroke", &[One(Not("grain_mode", &["contact"]))])])
@@ -525,16 +525,16 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
     ("Paint", &[
         share("flow", S | I | D | C | M | F | R | P, 0.9, Number(|b| &mut b.flow),
             "How densely each stamp covers what is under it. With Texture mode `contact` the slider is how much paint the brush carries, and rules fade the stamp.")
-            .per_print(Target::Flow).varies(P, |s| Setting { means: "How densely each stamp covers what is under it.", ..s }).no_control(C, NOT_YET),
-        share("opacity", S | I | D | C | M | F | R | P, 1.0, Number(|b| &mut b.opacity), "How solid one stroke can get, however often it crosses itself.").no_control(C, NOT_YET),
+            .per_print(Target::Flow).varies(P, |s| Setting { means: "How densely each stamp covers what is under it.", ..s }),
+        share("opacity", S | I | D | C | M | F | R | P, 1.0, Number(|b| &mut b.opacity), "How solid one stroke can get, however often it crosses itself."),
         share("stamp_opacity", S | I | D | C | R, 1.0, Number(|b| &mut b.stamp_opacity), "How solid each stamp is. Pressure and the other pen inputs fade the stroke here.")
             .per_stamp(Target::Opacity).no_control(C, SAME_AS_STRENGTH),
         choice("overlap", S | I | R | P, "build_up", words!(b => b.rendering.accumulation, BrushAccumulation { "build_up" Flow, "glaze" Uniform, "maximum" Max, "gradual" Gradual }),
             "What happens where stamps of one stroke overlap: `build_up` gets denser each time, `glaze` stays even, `maximum` keeps the strongest stamp, `gradual` gets denser more slowly.")
             .word_needs(&[("maximum", &[One(OnEngine(S))]), ("gradual", &[One(OnEngine(S))])])
-            .varies(P, |s| Setting { means: "What happens where stamps of one stroke overlap: `build_up` gets denser each time, `glaze` stays even, `maximum` keeps the strongest stamp, `gradual` gets denser more slowly, `capped` gets denser up to a limit set by how hard you press.", field: Words(words!(b => b.rendering.accumulation, BrushAccumulation { "build_up" Flow, "glaze" Uniform, "maximum" Max, "gradual" Gradual, "capped" Capped })), ..s }).no_control(I | R, NOT_YET),
+            .varies(P, |s| Setting { means: "What happens where stamps of one stroke overlap: `build_up` gets denser each time, `glaze` stays even, `maximum` keeps the strongest stamp, `gradual` gets denser more slowly, `capped` gets denser up to a limit set by how hard you press.", field: Words(words!(b => b.rendering.accumulation, BrushAccumulation { "build_up" Flow, "glaze" Uniform, "maximum" Max, "gradual" Gradual, "capped" Capped })), ..s }),
         choice("blend_mode", S | I | P, "normal", blend_words!(b => b.rendering.blend_mode), "How the stroke combines with the picture under it.")
-            .main_only(MainOnly::Picture).needs(&[PAINTS, Any(&[&[Mixes(false)], &[Is("blend_mode", &["behind"])], &[Not("wet_transparency", &["smear"])], &[On(&["mix_as_one"])]])]).no_control(I, NOT_YET),
+            .main_only(MainOnly::Picture).needs(&[PAINTS, Any(&[&[Mixes(false)], &[Is("blend_mode", &["behind"])], &[Not("wet_transparency", &["smear"])], &[On(&["mix_as_one"])]])]),
         share("charge", S | P, 1.0, Number(|b| &mut b.wet_mix.charge),
             "How much of the color on the brush is new paint. The rest is what it picked up. At 0 the brush only moves paint that is already there.")
             .per_stamp(Target::Deposit).main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS]),
@@ -553,7 +553,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             "How quickly the brush runs out of paint along the stroke. After a distance of `d` brush widths `exp(−Paint fade × d)` of it is left.")
             .main_only(MainOnly::Mixing)
             .needs(&[Any(&[&[OnEngine(I)], &[OnEngine(C | M | F)], &[NotTool(&[Tool::Eraser])]]), Any(&[&[OnEngine(I)], &[OnEngine(I | M | F)], &[Mixes(true)]]), FRESH_PAINT])
-            .varies(I, |s| Setting { field: Number(|b| &mut contact(b).depletion), ..s }).no_control(I, NOT_YET),
+            .varies(I, |s| Setting { field: Number(|b| &mut contact(b).depletion), ..s }),
         share("wetness_jitter", S | P, 0.0, Number(|b| &mut b.wet_mix.wetness_jitter),
             "Changes new paint and dilution together from stamp to stamp, by one random number.")
             .main_only(MainOnly::Mixing).needs(&[STAMP_PAINTS, STAMP_MIXES, FRESH_PAINT]),
@@ -607,20 +607,20 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
         share("paper_grip", I | D, 0.0, Number(|b| &mut contact(b).paper), "How much the paper breaks up the line.")
             .needs(&[TEXTURED]).varies(D, |s| Setting { max: 3.0, ..s }).no_control(I | D, "paint only sees it times Texture strength, which reaches every result alone"),
         share("paper_pressure", I | D, 0.65, Number(|b| &mut contact(b).pressure_gain), "How easily pressing pushes the brush into the hollows of the paper.")
-            .needs(&[Any(&[&[OnEngine(D)], &[On(&["paper_grip"])]])]).no_control(I | D, NOT_YET),
+            .needs(&[Any(&[&[OnEngine(D)], &[On(&["paper_grip"])]])]),
     ]),
     ("Ink", &[
-        share("edge_roughness", I | C, 0.0, Number(|b| &mut contact(b).edge_roughness), "How much the ink blots along the edges.").no_control(I | C, NOT_YET),
+        share("edge_roughness", I | C, 0.0, Number(|b| &mut contact(b).edge_roughness), "How much the ink blots along the edges."),
         share("edge_size", I, 0.0, Number(|b| &mut contact(b).edge_relative),
             "How big the blots are, compared with the brush. At 0 the size in pixels counts instead.")
-            .needs(&[BLOTS]).no_control(I, NOT_YET),
+            .needs(&[BLOTS]).no_control(I, "Blot size keeps the unit the brush has, percent or pixels"),
         number("edge_scale_px", I | C, "px", 0.25, 256.0, 2.0, Number(|b| &mut contact(b).edge_scale), "How big the blots are at any brush size.")
-            .needs(&[BLOTS, Any(&[&[OnEngine(C)], &[Off(&["edge_size"])]])]).no_control(I | C, NOT_YET),
+            .needs(&[BLOTS, Any(&[&[OnEngine(C)], &[Off(&["edge_size"])]])]),
         number("streak_count", I | C, "hairs", 1.0, 128.0, 24.0, Number(|b| &mut contact(b).fibers), "How many hairs leave their own streak.")
-            .needs(&[Any(&[&[OnEngine(C)], &[On(&["streak_strength"])]])]).no_control(I, NOT_YET),
-        share("streak_strength", I, 0.0, Number(|b| &mut contact(b).fiber_strength), "How clearly the streaks of the hairs show.").no_control(I, NOT_YET),
+            .needs(&[Any(&[&[OnEngine(C)], &[On(&["streak_strength"])]])]),
+        share("streak_strength", I, 0.0, Number(|b| &mut contact(b).fiber_strength), "How clearly the streaks of the hairs show."),
         switch("straight_edge", I | R, false, Switch(|b| &mut contact(b).linear_edge), "Fades a soft edge evenly from solid to clear.")
-            .needs(&[One(Tip(&[Shape::Round]))]).no_control(I | R, NOT_YET),
+            .needs(&[One(Tip(&[Shape::Round]))]),
     ]),
     ("Dry media", &[
         point("point_upright", 0, "The worn shape of the pencil point with the pencil held upright.").no_control(D, NOT_YET),
@@ -637,16 +637,15 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
     ("Watercolor", &[
         choice("watercolor_tip", C, "round", words!(b => b.shape.watercolor_tip, WatercolorTip { "round" Round, "flat" Flat, "mop" Mop, "rigger" Rigger, "filbert" Filbert }),
             "The shape of the brush hairs on the paper."),
-        share("watercolor_strength", C, 1.0, Power15(|b| &mut b.wet_mix.amount_of_paint), "How strong the color is. 0 paints with clean water.").no_control(C, NOT_YET),
+        share("watercolor_strength", C, 1.0, Power15(|b| &mut b.wet_mix.amount_of_paint), "How strong the color is. 0 paints with clean water."),
         share("watercolor_edge_softness", C, 0.0, OneMinus(|b| &mut b.hardness), "How soft the edges of the wash are."),
         share("water_load", C, 0.86, Number(|b| &mut transport(b).water_load), "How much water each stroke leaves on the paper."),
         number("watercolor_capacity", C, "×", 0.01, 16.0, 1.0, Number(|b| &mut transport(b).capacity),
-            "How much paint the hairs carry before the stroke runs dry.")
-            .no_control(C, NOT_YET),
-        number("watercolor_pull_scale", C, "×", 0.0, 4.0, 1.0, Number(|b| &mut transport(b).pull_scale), "How strongly the brush drags wet color along.").no_control(C, NOT_YET),
-        share("watercolor_character", C, 0.25, Number(|b| &mut contact(b).fiber_strength), "How clearly bristle marks show in the stroke.").no_control(C, NOT_YET),
+            "How much paint the hairs carry before the stroke runs dry."),
+        number("watercolor_pull_scale", C, "×", 0.0, 4.0, 1.0, Number(|b| &mut transport(b).pull_scale), "How strongly the brush drags wet color along."),
+        share("watercolor_character", C, 0.25, Number(|b| &mut contact(b).fiber_strength), "How clearly bristle marks show in the stroke."),
         number("watercolor_ridge", C, "×", 0.0, 4.0, 1.0, Number(|b| &mut contact(b).ridge), "How clearly the hairs leave darker lines in the wash."),
-        number("watercolor_hair_drag", C, "×", 0.0, 4.0, 1.0, Number(|b| &mut contact(b).hair_drag), "How much each hair pulls the water into streaks.").no_control(C, NOT_YET),
+        number("watercolor_hair_drag", C, "×", 0.0, 4.0, 1.0, Number(|b| &mut contact(b).hair_drag), "How much each hair pulls the water into streaks.").no_control(C, "moves wet paint too little to see"),
     ]),
     ("Blend", &[
         choice("blend_kind", M, "soft", words!(b => b.blender.kind, BlenderKind { "soft" Soft, "bristle" Bristle, "knife" Knife }),

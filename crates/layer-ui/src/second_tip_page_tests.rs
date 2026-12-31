@@ -333,6 +333,13 @@ fn the_other_engines_fold_their_authors_settings_away() {
         (DefaultBrushPreset::WatercolorWash, S::Watercolor, "watercolor_ridge", "Darker lines", 2.0),
         (DefaultBrushPreset::WatercolorWash, S::Tip, "streak_count", "Number of streaks", 60.0),
         (DefaultBrushPreset::Pencil, S::Material, "point_softness", "Point softness", 0.4),
+        (DefaultBrushPreset::GPen, S::Tip, "streak_strength", "Streak strength", 0.5),
+        (DefaultBrushPreset::GPen, S::Tip, "edge_scale_px", "Blot size", 12.0),
+        (DefaultBrushPreset::GPen, S::Stroke, "ink_depletion", "Paint fade", 0.02),
+        (DefaultBrushPreset::Pencil, S::Texture, "paper_pressure", "Fill speed", 0.5),
+        (DefaultBrushPreset::WatercolorWash, S::Stroke, "watercolor_flow", "Flow", 0.5),
+        (DefaultBrushPreset::WatercolorWash, S::Mixing, "watercolor_pull_scale", "Pickup multiplier", 2.0),
+        (DefaultBrushPreset::WatercolorWash, S::Blending, "opacity", "Opacity", 0.5),
     ] {
         let mut s = open_brush_settings(preset);
         let row = |s: &mut UiSession<Recorder>| open_page(s, section).group(section).unwrap().rows.iter().find(|row| row.setting.id == setting).cloned();

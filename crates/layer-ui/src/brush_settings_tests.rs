@@ -436,7 +436,7 @@ fn blotty_pen_blots_and_blot_size_edit_save_and_travel_in_brush_files() {
     assert_eq!((size.setting.label.as_ref(), size.default, size.basic), ("Blot size", 8. / 46., true));
     for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::FountainPen, DefaultBrushPreset::CalligraphyPen] {
         let other = open_brush_settings(preset);
-        assert!(row(&other, "edge_roughness").is_none() && row(&other, "edge_size").is_none(), "{preset:?} keeps its fixed edges");
+        assert!(!row(&other, "edge_roughness").unwrap().basic && row(&other, "edge_size").is_none(), "{preset:?} keeps its blots under More");
     }
 
     s.dispatch(UiAction::SetToolSetting { id: "edge_roughness".into(), value: 0. }).unwrap();
@@ -1512,7 +1512,13 @@ fn style_only_setting(id: &str) -> bool {
             | "watercolor_tip"
             | "watercolor_character_scale"
             | "watercolor_capacity"
+            | "watercolor_pull_scale"
             | "water_load"
+            | "straight_edge"
+            | "edge_scale_px"
+            | "streak_strength"
+            | "paper_pressure"
+            | "ink_depletion"
     )
 }
 
@@ -1538,6 +1544,24 @@ fn pick_distinct_numeric(current: f32, numeric: &crate::NumericControl) -> f32 {
         }
     }
     panic!("no distinct numeric candidate for current={current} range=[{min}, {max}]");
+}
+
+#[test]
+fn a_brush_changed_to_another_type_takes_that_types_blending() {
+    for preset in DefaultBrushPreset::ALL {
+        let brush = crate::tools::defaults(preset);
+        for to in crate::BrushType::ALL.into_iter().filter(|to| crate::BrushType::of(&brush).is_some_and(|from| from != *to)) {
+            let (own, changed) = (crate::tools::defaults(to.template_preset()).rendering, crate::brush_settings::rebase_brush_for_type(&brush, to).rendering);
+            assert_eq!((changed.blend_mode, changed.accumulation), (own.blend_mode, own.accumulation), "{preset:?} to {to:?}");
+        }
+    }
+    for (id, value, kept) in [("blend_mode", layer_core::BrushBlendMode::Behind as u8, true),
+        ("overlap", layer_core::BrushAccumulation::Gradual as u8, false), ("overlap", layer_core::BrushAccumulation::Flow as u8, true)] {
+        let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+        s.dispatch(UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: BrushType::Ink } }).unwrap();
+        assert_eq!(tool_settings::choice(id).unwrap().value(s.engine.configured_brush()) == value, kept, "{id} {value}");
+    }
 }
 
 #[test]
@@ -2261,15 +2285,21 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
 }
 
 #[test]
-fn a_stamp_without_a_texture_dims_its_texture_rows_and_keeps_their_values_through_none() {
-    use crate::{BrushSettingsAction, BrushSettingsSection};
+fn a_brush_without_a_texture_dims_its_texture_rows_and_keeps_their_values_through_none() {
     let plain = DefaultBrushPreset::ALL.into_iter()
         .find(|preset| {
             let brush = crate::tools::defaults(*preset);
             brush.is_stamp() && brush.grain.is_none() && tool_settings::takes_texture(&brush) && tool_settings::paints_color_for(*preset as u32, &brush)
         })
         .expect("a stamp brush without a texture");
+    for preset in [plain, DefaultBrushPreset::GPen, DefaultBrushPreset::TransparentGlaze] { texture_rows_wake_with_a_texture(preset); }
+}
+
+fn texture_rows_wake_with_a_texture(plain: DefaultBrushPreset) {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
     let mut s = open_brush_settings(plain);
+    let own = s.engine.configured_brush().clone();
+    let grip = |s: &UiSession<Recorder>| s.engine.configured_brush().contact.map(|contact| contact.paper);
     let id = plain as u32;
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
     let view = |s: &UiSession<Recorder>| s.state.brush_settings.clone().unwrap();
@@ -2278,15 +2308,18 @@ fn a_stamp_without_a_texture_dims_its_texture_rows_and_keeps_their_values_throug
     let start = view(&s);
     assert_eq!(selected(&start).as_deref(), Some(crate::brush_settings::NO_TEXTURE), "a brush without a texture opens at None");
     assert_eq!(depth(&start).map(|(enabled, _)| enabled), Some(false), "None dims the texture rows");
-    assert!(!start.texture_well.as_ref().unwrap().changed && s.engine.configured_brush().grain.is_none());
+    assert!(!start.texture_well.as_ref().unwrap().changed && !tool_settings::reads_texture(s.engine.configured_brush()));
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { target: crate::TipTarget::Primary, asset: None } }).unwrap();
     assert_eq!(depth(&view(&s)).map(|(enabled, _)| enabled), Some(true), "choosing a texture turns the rows on");
+    assert_eq!(grip(&s), own.contact.map(|_| 1.0), "{plain:?}: the texture shows at once");
     s.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.4 }).unwrap();
     assert_eq!(s.engine.configured_brush().grain.as_ref().map(|grain| grain.depth), Some(0.4));
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ClearTexture { target: crate::TipTarget::Primary } }).unwrap();
     let off = view(&s);
     assert_eq!((selected(&off).as_deref(), depth(&off)), (Some(crate::brush_settings::NO_TEXTURE), Some((false, 0.4))), "None dims the rows and keeps their values");
-    assert!(s.engine.configured_brush().grain.is_none() && !s.tools.textures.contains_key(&id));
+    let cleared = s.engine.configured_brush();
+    assert!(!tool_settings::reads_texture(cleared) && !s.tools.textures.contains_key(&id));
+    assert_eq!(layer_core::BrushSnapshot { grain: own.grain.clone(), ..cleared.clone() }, own);
     assert_eq!(s.tools.overrides[&id].get("grain_depth"), Some(&0.4));
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { target: crate::TipTarget::Primary, asset: None } }).unwrap();
     assert_eq!(depth(&view(&s)), Some((true, 0.4)));
@@ -4492,16 +4525,15 @@ fn every_setting_of_a_kind_of_brush_shows_on_all_of_them_or_has_a_reason_to_be_m
                     "hardness" => !round[tip as usize],
                     "anti_aliasing" => !tool_settings::Offers::of(*preset as u32, brush).has(own),
                     "corner_sharpness" => !layer_engine::can_sharpen(brush),
-                    "edge_roughness" | "edge_size" => brush.contact.is_none_or(|contact| contact.edge_relative <= 0.0),
+                    "edge_size" => brush.contact.is_none_or(|contact| contact.edge_relative <= 0.0),
+                    "edge_scale_px" => brush.contact.is_some_and(|contact| contact.edge_relative > 0.0),
                     "grain_depth" | "grain_depth@random" => !tool_settings::reads_texture(brush),
                     tool_settings::THINNEST_LINE => tool_settings::rule_of(brush, &tool_settings::dynamic(tool_settings::SIZE_BY_PRESSURE).unwrap())
                         .is_some_and(|rule| rule.curve.sample(0.0) >= rule.curve.sample(1.0)),
-                    "streak_count" => brush.contact.is_none_or(|contact| contact.fiber_strength <= 0.0),
                     own if let Some((_, index)) = tool_settings::tip_image_of(own) => match &part.tip {
                         layer_core::BrushTip::Masks { assets, order } => *order != layer_core::BrushTipOrder::Random || index >= assets.len(),
                         _ => true,
                     },
-                    "angle" => brush.execution == layer_core::BrushExecution::Watercolor && !tool_settings::chisel(brush),
                     id => !tool_settings::paints_color(brush) && (tool_settings::is_color_setting(id) || id == "watercolor_strength"),
                 };
                 if !missing_for_good { lost.entry(format!("{kind}: {id}")).or_default().push(*preset); }
@@ -4629,7 +4661,7 @@ fn strength_variation_and_fade_steps_stand_where_they_act() {
     let view = s.state.brush_settings.clone().unwrap();
     assert_eq!(shown_ids(view.group(S::Pen).unwrap()), ["fade_steps"]);
     let wash = open_brush_settings(DefaultBrushPreset::WatercolorWash).state.brush_settings.unwrap();
-    assert_eq!(shown_ids(wash.group(S::Stroke).unwrap()), ["watercolor_strength"]);
+    assert_eq!(shown_ids(wash.group(S::Stroke).unwrap()), ["watercolor_strength", "spacing", "watercolor_flow"]);
     assert!(wash.group(S::Material).is_none(), "a page with nothing on it goes away");
 }
 

@@ -122,9 +122,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   pictures, whose names it leaves out.
 - **Picture libraries.** Tip starts with Shape (Round, Image, Several images),
   the tip library and the order for several images; Round has no library. Second
-  tip has the same library with None, which turns it off. Texture, on every stamp brush and
+  tip has the same library with None, which turns it off. Texture, on every stamp and ink brush and
   wherever another brush reads one, starts with the texture library: None
-  (stamps only, saved as `SavedBrushTexture::Off`), Paper in this drawing, the
+  (stamps and ink pens only, saved as `SavedBrushTexture::Off`), Paper in this drawing, the
   built-in papers, imported images and the textures of the built-in brushes. A
   brush's texture brings its Placement and Texture mode along
   (`ToolMemory::choose_texture`). A closed library (`brush_pictures.rs`) shows

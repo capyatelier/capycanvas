@@ -1497,7 +1497,7 @@ impl ToolMemory {
     fn prune_for_type(&mut self, id: u32, target: &BrushSnapshot) {
         if let Some(values) = self.overrides.get_mut(&id) {
             let procreate = layer_core::recipe::is_procreate(target);
-            values.retain(|key, value| words::offered_in(procreate, key, *value as u8)
+            values.retain(|key, value| words::offered_in(procreate, key, *value as u8) && crate::tool_settings::paints_with(target, key, *value as u8)
                 && (crate::tool_settings::supports(target, key) || crate::tool_settings::supports_stored(target, key)));
             for (key, value) in values.iter_mut() { *value = crate::tool_settings::within(target, key, *value); }
             if values.is_empty() {
@@ -1627,7 +1627,7 @@ impl ToolMemory {
     }
     pub(crate) fn type_texture(&self, id: u32, target: crate::TipTarget) -> Result<crate::SavedBrushTexture, String> {
         let defaults = self.type_defaults(id)?;
-        Ok(crate::SavedBrushTexture::from_grain(crate::tool_settings::part(&defaults, target).and_then(|part| part.grain.as_ref())))
+        Ok(crate::SavedBrushTexture::from_grain(crate::tool_settings::part(&defaults, target).filter(|part| crate::tool_settings::grips_paper(part)).and_then(|part| part.grain.as_ref())))
     }
     pub(crate) fn texture_of(&self, id: u32, target: crate::TipTarget) -> Result<crate::SavedBrushTexture, String> {
         self.textures_for(target).get(&id).map_or_else(|| self.type_texture(id, target), |texture| Ok(texture.clone()))
@@ -2018,7 +2018,7 @@ impl ToolMemory {
         Self::apply_saved_texture(&mut current, crate::TipTarget::Second, second_texture);
         crate::tool_settings::read_old_stamp_edges(preset, &current, values);
         let asleep = |target: &crate::TipTarget| crate::tool_settings::part(&current, *target)
-            .is_some_and(|part| part.grain.is_none() && crate::tool_settings::takes_texture(part));
+            .is_some_and(|part| !crate::tool_settings::reads_texture(part) && crate::tool_settings::takes_texture(part));
         let sleeping: Vec<_> = [crate::TipTarget::Primary, crate::TipTarget::Second].into_iter().filter(asleep).collect();
         let mut dormant_grain = (!sleeping.is_empty()).then(|| {
             let mut woken = current.clone();

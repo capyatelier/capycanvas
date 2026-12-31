@@ -142,7 +142,7 @@ impl BrushSettingsFold {
         }
         let id = own.unwrap_or(id);
         match id {
-            "grain_depth" | "grain_depth@random" | "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_paper_tooth"
+            "grain_depth" | "grain_depth@random" | "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_paper_tooth" | "paper_pressure"
             | "grain_gaps_stay_empty" | "grain_depth_min" | "grain_depth_jitter" | "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_relief" | "grain_contact_rim_fade" => Self::Paint,
             _ => Self::Picture,
         }
@@ -797,11 +797,8 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
     if out.contact.is_some_and(|c| c.paper > 0.0) && out.grain.is_none() {
         out.grain = template.grain.clone();
     }
-    if tool_settings::supports(&out, "blend_mode") && tool_settings::supports(source, "blend_mode") {
-        out.rendering.blend_mode = source.rendering.blend_mode;
-    }
-    if tool_settings::supports(&out, "overlap") && tool_settings::supports(source, "overlap") {
-        out.rendering.accumulation = source.rendering.accumulation;
+    if out.is_stamp() && source.is_stamp() {
+        (out.rendering.blend_mode, out.rendering.accumulation) = (source.rendering.blend_mode, source.rendering.accumulation);
     }
     if tool_settings::supports(&out, "wet_transparency") && tool_settings::supports(source, "wet_transparency") {
         out.wet_mix.transparency = source.wet_mix.transparency;
@@ -1965,12 +1962,14 @@ impl SavedBrushTexture {
     }
 
     pub(crate) fn apply(&self, brush: &mut BrushSnapshot) {
-        if brush.is_stamp() {
-            brush.grain = (*self != Self::Off).then(|| layer_core::BrushGrain {
+        if tool_settings::can_go_without_texture(brush) {
+            let (stamps, textured) = (brush.is_stamp(), *self != Self::Off);
+            brush.grain = textured.then(|| layer_core::BrushGrain {
                 texture: self.to_asset_id(),
-                color: self.color(),
+                color: self.color().filter(|_| stamps),
                 ..brush.grain.take().unwrap_or_default()
             });
+            if let Some(contact) = &mut brush.contact { contact.paper = if !textured { 0.0 } else if contact.paper > 0.0 { contact.paper } else { 1.0 }; }
         } else if *self != Self::Off && let Some(grain) = &mut brush.grain {
             grain.texture = self.to_asset_id();
             grain.color = None;
@@ -3316,7 +3315,8 @@ pub(crate) fn view(
         let blocked = if enabled { tool_settings::blocked(id, brush).map(|reason| reason.text(localizer)) } else { Some(asleep(id, home)) };
         let works = blocked.is_none();
         let in_use = works && tool_settings::choice_in_use(id, brush);
-        let basic = tool_settings::own_texture_setting(id).is_none() && (tool_settings::choice_basic(id) && (works || !enabled) || works && settled(id));
+        let basic = tool_settings::own_texture_setting(id).is_none() && !tool_settings::stays_folded(id, brush)
+            && (tool_settings::choice_basic(id) && (works || !enabled) || works && settled(id));
         let description = blocked.unwrap_or_else(|| if id == "second_mode" && two_colors {
             localizer.text(MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_TWO_COLORS)
         } else {
@@ -3375,7 +3375,7 @@ pub(crate) fn view(
         let works = enabled && !disabled;
         let pen_sets = enabled && tool_settings::set_by_pen(setting.id, brush);
         let basic = tool_settings::own_texture_setting(setting.id).is_none() && (works || pen_sets) && (tool_settings::is_basic(setting.id, input.base_preset, brush) || pen_sets
-            || settled(setting.id) && !tool_settings::stays_folded(setting.id));
+            || settled(setting.id) && !tool_settings::stays_folded(setting.id, brush));
         let in_use = works && (tool_settings::is_in_use(setting.id, brush) || !details.inputs.is_empty());
         BrushSettingRow {
             setting: ToolSetting { details, ..setting.clone().ungrouped() },
@@ -3732,7 +3732,7 @@ pub(crate) fn view(
             localizer.format(message, &args).into()
         };
         let mut tiles = Vec::new();
-        if input.brush.is_stamp() {
+        if tool_settings::can_go_without_texture(input.brush) {
             tiles.push(BrushPictureTile::none(current_texture == SavedBrushTexture::Off, localizer.text(MessageId::RESOURCES_PAPER_NONE),
                 crate::UiAction::BrushSettings { action: BrushSettingsAction::ClearTexture { target } }));
         }
@@ -4108,7 +4108,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "watercolor_capacity" => &["capacity", "holds", "reservoir", "water", "watercolor"],
         "size_jitter" => &["jitter", "random size", "size jitter", "minimum diameter", "shape dynamics"],
         "rotation_jitter" => &["jitter", "random angle", "angle jitter", "rotation jitter"],
-        "streak_count" | "watercolor_ridge" => &["bristle", "hair", "streaks", "lines"],
+        "streak_count" | "streak_strength" | "watercolor_ridge" => &["bristle", "hair", "streaks", "lines"],
         "point_softness" => &["softness", "point", "edge", "pencil"],
         "flip_x" => &["mirror", "horizontal", "random flip"],
         "flip_y" => &["mirror", "vertical", "random flip"],
@@ -4135,7 +4135,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "light_blending" => &["luminance", "bright"],
         "recursive_mixing" => &["wet mix", "smudge"],
         "stamp_darkness_jitter" | "stroke_darkness_jitter" => &["jitter", "dark", "value", "color dynamics"],
-        "falloff_distance" => &["fall off", "falloff", "fade out", "run out", "distance"],
+        "falloff_distance" | "ink_depletion" => &["fall off", "falloff", "fade out", "run out", "distance"],
         "flow@random" => &["jitter", "flow jitter", "strength jitter", "random flow", "transfer"],
         "opacity@random" => &["jitter", "opacity jitter", "random opacity", "transfer"],
         "grain_depth@random" => &["jitter", "depth jitter", "texture jitter", "grain", "depth"],
@@ -4159,13 +4159,13 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "stroke_saturation_jitter" => &["jitter", "saturation", "color dynamics", "stroke"],
         "stroke_lightness_jitter" => &["jitter", "lightness", "brightness", "value", "stroke"],
         "stroke_secondary_jitter" => &["jitter", "sub color", "secondary", "mix", "stroke"],
-        "flow" => &["density", "flow"],
+        "flow" | "watercolor_flow" => &["density", "flow"],
         "grain_depth" => &["grain", "texture", "paper", "depth", "dry brush"],
         "grain_fill_gaps" => &["contact", "fill", "gaps", "texture", "load"],
         "grain_interior_streaks" => &["contact", "streaks", "ceiling", "interior", "bristles"],
         "grain_edge_softness" => &["contact", "edge", "softness", "width"],
         "grain_contact_rim_relief" | "grain_contact_rim_fade" => &["contact", "edge", "dry", "rim", "relief"],
-        "grain_contact_gain" => &["contact", "gain", "fill", "pressure"],
+        "grain_contact_gain" | "paper_pressure" => &["contact", "gain", "fill", "pressure"],
         "grain_contact_contrast" => &["contact", "contrast", "tooth", "height"],
         "blend_rate" => &["rate", "speed", "smudge", "strength"],
         "grain_texture_width" => &["follows stroke", "width", "span", "texture"],
@@ -4175,11 +4175,11 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "grain_start_at_stroke_start" => &["follows stroke", "phase", "start", "seed"],
         "grain_repeat_across" => &["follows stroke", "repeat", "wrap", "across"],
         "grain_gaps_stay_empty" => &["contact", "gaps", "empty", "black"],
-        "hardness" => &["softness", "edge"],
+        "hardness" | "straight_edge" => &["softness", "edge"],
         "opacity" | "stamp_opacity" => &["transparency"],
         "angle" => &["rotation", "direction"],
         "smoothing_strength" => &["stabilizer", "stabilization", "streamline"],
-        "pull" => &["pull", "pickup", "smudge", "mix"],
+        "pull" | "watercolor_pull_scale" => &["pull", "pickup", "smudge", "mix"],
         "charge_depletion" => &["depletion", "fade", "run out", "charge"],
         "wetness_jitter" => &["jitter", "wetness jitter", "random wetness"],
         "dilution" => &["water", "thin", "wet mix"],
