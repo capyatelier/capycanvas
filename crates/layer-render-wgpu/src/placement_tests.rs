@@ -497,6 +497,8 @@ fn a_direct_prediction_beside_saved_pigment_shows_the_pigment_and_edge_the_commi
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut layer = paint_document(extent, "saved wash beside a prediction");
     super::erase::authored_wash(&mut r, &mut layer, extent, [225., 128.], 75.);
+    paint_mut(&mut layer).raster = layer_core::raster::RasterRevision::pending();
+    crate::test_support::submit_committed(&mut r, packet(layer.scene(), extent)).unwrap();
     let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
     brush.opacity = 1.;
     brush.rendering.accumulation = layer_core::BrushAccumulation::Flow;
