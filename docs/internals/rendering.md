@@ -1464,41 +1464,22 @@ snapshot API streams bounded strips. Thumbnails and color sampling use separate
 bounded requests. Source bytes and immutable compressed
 tile backing are shared with save snapshots. See the [artwork capture and package contract](../reference/project-format.md).
 
-[`MemoryBudget`](../../crates/layer-core/src/memory_budget.rs) shares RAM and
-device allowances across owners. Owners report physical bytes, pins and demand;
-class order and max-min distribution assign grants. Unified GPU allocations
-count in RAM once. New-byte admission reserves headroom after pins and pending
-imports; saving and validating already-owned artwork uses structural limits.
-The renderer partitions its display owner among Scene, Objects, Mips, decoded
-GPU tiles and Other. Retention demand is capped at 608 MiB for Scene, plus the
-complete pyramid when hierarchy-eligible; Objects gets 128 MiB, Mips and decoded
-GPU tiles share 1 GiB, and decoded RAM samples get 512 MiB. Image-window work adds
-Scene planning demand without raising retention ceilings. Pins and working floors
-remain protected under pressure, except that a stroke's lane (its restore outputs
-and their display inputs, admitted as one group above every display class) may
-borrow the display's idle working reservations beyond one unit; the display keeps what the lane
-drew from them until those raster bytes are released. While the lane waits,
-display admissions stop and optional retention yields. The lane waits only for
-bytes something else can release: a retirement still draining, a raster capture
-still landing, evictable bytes of another owner, or reservations it has not yet
-borrowed. When the edit itself holds everything that could make room, its frame
-fails instead: the engine cancels the contact or withdraws the unsubmitted edit,
-the drawing keeps its last submitted pixels, the person is told once, and the
-input queued behind the frame is consumed in order. The canvas render thread drops
-the refused frame and the frames queued behind it, counts the refusal in its
-frame report, and the engine handles it at its next poll like a refused
-submission. The capture of committed pages never waits for room: when the lane
-cannot admit even its smallest window, one tile with the comparison status of
-the capture, it takes that window past the limit, because only the capture can
-unpin those pages and each window returns its bytes when it lands. Requested mips pin their roots and in-flight work.
+[Tile storage and memory](memory.md) explains the process budget, grants, eviction,
+refused work and the stroke lane. The renderer partitions its display owner among
+Scene, Objects, Mips, decoded GPU tiles and Other. Retention demand is capped at
+608 MiB for Scene, plus the complete pyramid when hierarchy-eligible; Objects gets
+128 MiB, Mips and decoded GPU tiles share 1 GiB, and decoded RAM samples get
+512 MiB. Image-window work adds Scene planning demand without raising retention
+ceilings. When an edit's frame is refused, the canvas render thread drops it and
+the frames queued behind it, counts the refusal in its frame report, and the engine
+handles it at its next poll like a refused submission. Requested mips pin their
+roots and in-flight work.
 On an idle after-present pass, the renderer checks changed reports and grants;
 released preparation, newly unpinned storage, outstanding retirement or reclaim,
 and raster or staging storage that can now shrink can require another GPU pass.
 An unchanged grant still evicts decoded CPU samples above it and
 reaps released handles, letting the next quiet pass skip the GPU encoder.
-Each memory sample charges the allocator's reserved block capacity beyond the
-owners' bytes to the device, so free space kept in allocator blocks counts as
-the renderer's. Decoded GPU tiles hold only the working set of the frame's units:
+Decoded GPU tiles hold only the working set of the frame's units:
 a recorded tile that no unit used in the current or previous frame is retired at
 the end of the frame, and an idle renderer keeps its last two frames' tiles until
 it runs again. A surface presenter charges three images of its presented size, and its

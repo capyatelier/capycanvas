@@ -23,7 +23,8 @@ One page owns the design of each engine.
 
 | Engine | What its page explains |
 | --- | --- |
-| [Tile storage and GPU memory](internals/rendering.md#stored-pixels-and-the-viewport) | Where pixels live, which formats they use and who may allocate. |
+| [Tile storage and memory](internals/memory.md) | How tiles move between GPU, RAM and disk, and what happens when memory runs out. |
+| [Stored pixels](internals/rendering.md#stored-pixels-and-the-viewport) | Layer pages, formats, layer extents and merges. |
 | [Zoomed-out composition](rendering/display-composition.md) | Blending at screen resolution, and where it differs from exact pixels. |
 | [Documents and undo](internals/documents.md) | What a drawing records, and how edits and history share it. |
 | [Session recovery](internals/session-recovery.md) | Checkpoints that survive a crash halfway through a write. |

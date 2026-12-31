@@ -63,13 +63,13 @@ evict the lowest priority, then set L to that priority
 
 A page's priority is recomputed from the current `L` each time it is used. `L` only
 rises, so an expensive page that nobody asks for is eventually overtaken by cheap
-recent ones. Pages that the current or previous frame needed for more important
-work are exempt.
+recent ones. A request can't evict a page that equal or more important work used in
+the same frame, and optional work can't evict what the previous frame needed.
 
 Every allocation goes through one ledger that can say no. Refused work waits for a
 specific release of memory instead of retrying each frame. An active stroke may
-borrow the display's idle reservations. If nothing can be freed, the stroke is
-withdrawn, the drawing keeps its last good pixels and the painter is told.
+borrow the display's idle reservations. If nothing can be freed, the stroke ends
+there. What was already drawn stays, and the painter is told.
 
 ### One budget for two kinds of hardware
 
@@ -80,7 +80,7 @@ in full and large ones split what remains. On unified memory a GPU allocation is
 charged once, against RAM. A discrete card gets a second pool with the same rules.
 
 More: [stored pixels](internals/rendering.md#stored-pixels-and-the-viewport),
-[memory budget](internals/rendering.md#gpu-resources-and-unified-memory),
+[tile storage and memory](internals/memory.md),
 [display composition](rendering/display-composition.md) and
 [session recovery](internals/session-recovery.md).
 
