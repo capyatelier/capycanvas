@@ -10421,3 +10421,98 @@ fn touch_zero_tap_does_not_end_direct_mouse_capture() {
     assert_eq!(comps.iter().next().unwrap().direct, [Down, Move, Up], "direct mouse drag must continue to Move and Up");
     assert!(!comps.has_capture(), "no capture may remain after mouse Up");
 }
+
+#[test]
+fn direct_control_veto_tap_cancels_pending_hold_while_non_vetoing_drift_still_holds() {
+    use crate::{Component, ComponentInput, Components};
+    use PointerPhase::{Down, Move, Up};
+
+    const VETO_ON_DOWN: u8 = 1;
+    const VETO_ON_MOVE: u8 = 2;
+    const PLAIN_DRIFT: u8 = 3;
+
+    #[derive(Default)]
+    struct DirectHold {
+        seen: Vec<String>,
+    }
+    impl Component for DirectHold {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            out.hit_raw(Rect::new(0., 0., 120., 120.), None, VETO_ON_DOWN);
+            out.hit_raw(Rect::new(140., 0., 120., 120.), None, VETO_ON_MOVE);
+            out.hit_raw(Rect::new(280., 0., 120., 120.), None, PLAIN_DRIFT);
+        }
+        fn holds_for_context(_: &(), _: &u8) -> bool { true }
+        fn holds_from_mouse(_: &(), _: &u8) -> bool { true }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            match input {
+                ComponentInput::LongPress(_) => {
+                    self.seen.push("Hold".into());
+                    Update::consumed()
+                }
+                ComponentInput::Pointer(event, _) => {
+                    self.seen.push(format!("{:?}", event.phase));
+                    let target = hit.map(|h| h.target);
+                    match event.phase {
+                        Down => {
+                            let u = Update::consumed().with_capture().with_long_press();
+                            if target == Some(VETO_ON_DOWN) { u.veto_tap() } else { u }
+                        }
+                        Move => {
+                            let u = Update::consumed();
+                            if target == Some(VETO_ON_MOVE) { u.veto_tap() } else { u }
+                        }
+                        Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                    }
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let mount = || {
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        components.push(DirectHold::default());
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [420., 200.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
+        components.build_scene(&(), [420., 200.], 1., &mut assembly.splice_target());
+        (components, assembly)
+    };
+    let send = |(components, assembly): &mut (Components<DirectHold>, crate::SceneAssembly<u8, u8>), source: PointerSource, phase, pos: [f32; 2], ms: u64| {
+        let ns = 1_000_000_000 + ms * 1_000_000;
+        let event = PointerEvent::from_source(source, phase, pos, [420., 200.], ns).with_device_ns(ns);
+        let hit = assembly.hits.routed_hit_scrolled(event.pos, &[]);
+        let _ = components.route_mounted_pointer(&mut (), &assembly.hits, &[], event, hit);
+    };
+
+    for source in [PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 1 }] {
+        let mut mounted = mount();
+        send(&mut mounted, source, Down, [40., 60.], 0);
+        let ticks = mounted.0.tick_gesture(&mut (), 1_000_000_000 + 2 * crate::LONG_PRESS_NS);
+        assert!(ticks.is_empty(), "{source:?}: veto_tap on Down must not arm hold");
+        send(&mut mounted, source, Move, [60., 60.], 1_100);
+        send(&mut mounted, source, Up, [60., 60.], 1_120);
+        assert_eq!(mounted.0.iter().next().unwrap().seen, ["Down", "Move", "Up"], "{source:?}: veto_tap on Down");
+
+        let mut mounted = mount();
+        send(&mut mounted, source, Down, [180., 60.], 0);
+        send(&mut mounted, source, Move, [200., 60.], 16);
+        let ticks = mounted.0.tick_gesture(&mut (), 1_000_000_000 + 2 * crate::LONG_PRESS_NS);
+        assert!(ticks.is_empty(), "{source:?}: veto_tap on Move must cancel pending hold");
+        send(&mut mounted, source, Move, [220., 60.], 1_100);
+        send(&mut mounted, source, Up, [220., 60.], 1_120);
+        assert_eq!(mounted.0.iter().next().unwrap().seen, ["Down", "Move", "Move", "Up"], "{source:?}: drag continues after veto_tap on Move");
+
+        let mut mounted = mount();
+        send(&mut mounted, source, Down, [320., 60.], 0);
+        send(&mut mounted, source, Move, [340., 60.], 16);
+        let ticks = mounted.0.tick_gesture(&mut (), 1_000_000_000 + 2 * crate::LONG_PRESS_NS);
+        assert_eq!(ticks.len(), 1, "{source:?}: non-vetoing drift inside expanded bounds must still hold");
+        assert!(mounted.0.iter().next().unwrap().seen.iter().any(|s| s == "Hold"), "{source:?}: Hold delivered without veto_tap");
+    }
+}

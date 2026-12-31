@@ -9258,6 +9258,90 @@ fn a_still_contact_on_the_layer_grip_opens_no_menu_and_then_reorders() {
 }
 
 #[test]
+fn dragging_or_swiping_a_layer_row_past_slop_inside_row_cancels_its_hold_menu() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    for _ in 0..2 { session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap(); }
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+    let mount = || {
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let rows: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::LayerRow { id, geometry, swipe, .. })) => Some((id, geometry.at_hit(*rect), swipe.can_reveal())),
+            _ => None,
+        }).collect();
+        let (id, geometry, _) = rows.iter().copied().find(|(_, _, can_reveal)| *can_reveal).expect("swipeable layer row");
+        let (target, other, _) = rows.iter().copied().find(|(other_id, _, _)| *other_id != id).expect("another layer row");
+        (host, id, geometry, target, other)
+    };
+
+    {
+        let (mut host, id, geometry, target, other) = mount();
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let start = [geometry.row.x + geometry.row.width * 0.45, geometry.row.y + geometry.row.height * 0.5];
+        let paused = [start[0] + 16.0, start[1]];
+        assert!(geometry.row.contains(start) && geometry.row.contains(paused), "mouse drag pause stays inside the row");
+        let end = [other.row.x + other.row.width * 0.5, other.row.y + other.row.height * 0.25];
+        let mut t = 1_000_000;
+        assert!(host.contact(mouse, ContactPhase::Down, start, viewport, t).consumed);
+        t += 16_000_000;
+        let _ = host.contact(mouse, ContactPhase::Move, paused, viewport, t);
+        let _ = host.build_scene(viewport, 1.0, Some(true), t);
+        t += 600_000_000;
+        let held: Vec<_> = host.tick_timers(t).into_ui_actions().collect();
+        assert!(held.is_empty() && host.active_menu_popup().is_none(), "mouse reorder drag past slop inside row must not open menu: {held:?}");
+        for step in 1..=4 {
+            t += 16_000_000;
+            let f = step as f32 / 4.0;
+            let _ = host.contact(mouse, ContactPhase::Move, [paused[0] + (end[0] - paused[0]) * f, paused[1] + (end[1] - paused[1]) * f], viewport, t);
+            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+        }
+        let up = host.contact(mouse, ContactPhase::Up, end, viewport, t + 16_000_000);
+        assert!(up.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Drop { id: s, target: d, .. } } if *s == id && *d == target)),
+            "mouse reorder drag continues and drops after pausing past hold time");
+    }
+
+    for source in [ctk::PointerSource::Pen { tool_id: 2 }, ctk::PointerSource::Touch { id: 1 }] {
+        let (mut host, id, geometry, _, _) = mount();
+        let start = [geometry.row.x + geometry.row.width * 0.75, geometry.row.y + geometry.row.height * 0.5];
+        let paused = [start[0] - 16.0, start[1]];
+        assert!(geometry.row.contains(start) && geometry.row.contains(paused), "{source:?}: swipe pause stays inside the row");
+        let further = [start[0] - 48.0, start[1]];
+        let mut t = 1_000_000;
+        assert!(host.contact(source, ContactPhase::Down, start, viewport, t).consumed);
+        t += 16_000_000;
+        let _ = host.contact(source, ContactPhase::Move, paused, viewport, t);
+        let _ = host.build_scene(viewport, 1.0, Some(true), t);
+        t += 600_000_000;
+        let held: Vec<_> = host.tick_timers(t).into_ui_actions().collect();
+        assert!(held.is_empty() && host.active_menu_popup().is_none(), "{source:?}: row swipe past slop inside row must not open menu: {held:?}");
+        t += 16_000_000;
+        let _ = host.contact(source, ContactPhase::Move, further, viewport, t);
+        let _ = host.build_scene(viewport, 1.0, Some(true), t);
+        let shifted = host.latest_layout().hits.iter().any(|(rect, hit)| {
+            matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::LayerRow { id: row_id, .. })) if row_id == id)
+                && (rect.x - geometry.row.x + 48.0).abs() < 1.0
+        });
+        assert!(shifted, "{source:?}: row swipe continues tracking after pausing past hold time");
+        let _ = host.contact(source, ContactPhase::Up, further, viewport, t + 16_000_000);
+    }
+
+    {
+        let (mut host, id, geometry, _, _) = mount();
+        let finger = ctk::PointerSource::Touch { id: 1 };
+        let body = [geometry.row.x + geometry.row.width * 0.5, geometry.row.y + geometry.row.height * 0.5];
+        let t = 1_000_000;
+        assert!(host.contact(finger, ContactPhase::Down, body, viewport, t).consumed);
+        let held = host.tick_timers(t + 600_000_000);
+        assert!(held.ui_actions().any(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == id)),
+            "a finger resting on a layer row still opens the menu");
+        let _ = host.contact(finger, ContactPhase::Up, body, viewport, t + 700_000_000);
+    }
+}
+
+#[test]
 fn blend_escape_preserves_external_edit_and_invalidates_on_editing_switch_or_disabled() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();

@@ -341,6 +341,7 @@ impl<C: Component> MountedContacts<C> {
     pub(super) fn hold_after_down(event: PointerEvent, hit: ComponentHit<C>, policy: Policy, context: bool) -> Self {
         Self::observe(event, vec![(hit, if context { GestureOffers::HOLD_DRAG } else { GestureOffers::HOLD })], policy, DirectMode::Hold)
     }
+    pub(super) fn decline_hold(&mut self) { self.recognizer.decline_hold(); }
     fn observe(event: PointerEvent, path: OfferPath<C>, policy: Policy, mode: DirectMode) -> Self {
         let mut group = Self::new(event.source, policy);
         group.direct = mode;

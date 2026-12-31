@@ -2130,7 +2130,9 @@ impl<C: Component> Components<C> {
                 self.dispatcher.mark_press_exclusive_touch(press);
             }
             let held = event.held_at(event.now_ns);
-            if is_down && !is_secondary && resp.requests_capture() && event.gesture.is_none()
+            if resp.tap_vetoed {
+                if let Some(g) = self.gestures.get_mut(press) { g.decline_hold(); }
+            } else if is_down && !is_secondary && resp.requests_capture() && event.gesture.is_none()
                 && let Some(hit) = hit.filter(|(routed, _)| crate::allows_long_press(event.source) || C::holds_from_mouse(ctx, &routed.target)) {
                 let context = C::holds_for_context(ctx, &hit.0.target);
                 if context || resp.long_press {
