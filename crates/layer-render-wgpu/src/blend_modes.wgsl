@@ -134,8 +134,11 @@ fn blend_composite(src: vec4<f32>, dst: vec4<f32>, code: u32) -> vec4<f32> {
 }
 fn blend_layer(src: vec4<f32>, dst: vec4<f32>, code: u32, clip: bool) -> vec4<f32> {
     if (bitcast<u32>(src.a)&0x7fffffffu)==0u {return dst;}
-    if (bitcast<u32>(dst.a)&0x7fffffffu)==0u {return select(src,vec4<f32>(0.),clip);}
-    if blend_mode(code)==0u {
+    let mode = blend_mode(code);
+    if (bitcast<u32>(dst.a)&0x7fffffffu)==0u {return select(src,vec4<f32>(0.),clip || mode==29u);}
+    if mode==29u {return min(dst,src+dst*(1.-src.a));}
+    if mode==30u {return select(dst+src*(1.-dst.a),dst,clip);}
+    if mode==0u {
         if clip {return vec4<f32>(src.rgb*dst.a+dst.rgb*(1.-src.a),dst.a);}
         return src+dst*(1.-src.a);
     }

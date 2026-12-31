@@ -21,7 +21,7 @@ use binning::{
     FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, FinishSecondJob, FinishSecondParams,
     PaperToothUniform, PodBytes, PreviewDab, PreviewParams,
     PromoteParams, PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED,
-    RESOLVE_BEHIND, RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
+    RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
     RESOLVE_SHARP_GRAIN, ResolveParams, SwatchReduceParams,
@@ -33,7 +33,7 @@ use binning::{
     wet_paint_load, wet_unevened,
 };
 use layer_core::{
-    BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, LayerBlend,
+    BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip,
     SourceTarget, StrokeId, color::DocumentColor,
     raster::{ContentName, ContentVersion, RasterData, RasterRevision},
 };
@@ -513,7 +513,6 @@ fn resolve_mode_flags(
     let mut f = 0u32;
     for (on, bit) in [
         (style.mode == DabMode::Erase, RESOLVE_ERASE),
-        (style.rendering.blend_mode == BrushBlendMode::Behind, RESOLVE_BEHIND),
         (
             (style.alpha_locked
                 || (wet_mix
@@ -578,9 +577,8 @@ fn is_fast_resolve_style(
         && match style.mode {
             DabMode::Erase => has_base.unwrap_or(true),
             DabMode::Paint => {
-                has_base == Some(false)
-                    || (style.rendering.blend_mode != BrushBlendMode::Behind
-                        && (blend_code & 0xff) <= 1)
+                (has_base == Some(false) && style.rendering.blend_mode != BrushBlendMode::Shade)
+                    || (blend_code & 0xff) <= 1
             }
         }
 }
@@ -2229,15 +2227,7 @@ pub(crate) struct StampEngine {
 }
 
 fn brush_blend_code(mode: BrushBlendMode, style: &DabStyle, color: DocumentColor) -> u32 {
-    let code = match mode {
-        BrushBlendMode::Shade => 29,
-        BrushBlendMode::Behind if style.ordered_stamp => 30,
-        other => LayerBlend::from(other).code(),
-    };
-    let perceptual = if style.blend_space == BlendSpace::Perceptual { 256 } else { 0 };
-    let float_flag = if color.depth.is_float() && !style.ordered_stamp { 512 } else { 0 };
-    let ordered = if style.ordered_stamp { 1024 } else { 0 };
-    code | perceptual | float_flag | ordered
+    crate::brush_blend_code(mode, style.blend_space, color.depth.is_float(), style.ordered_stamp)
 }
 
 fn resolve_blend_code(style: &DabStyle, color: DocumentColor) -> u32 {
@@ -3658,7 +3648,10 @@ impl StampEngine {
             ]
         };
 
-        let blend_code = if wet_mix && !stroke.style.wet_mix.blends_at_stroke(stroke.style.rendering.blend_mode) {
+        let blend_code = if wet_mix
+            && stroke.style.rendering.blend_mode != BrushBlendMode::Behind
+            && !stroke.style.wet_mix.blends_at_stroke(stroke.style.rendering.blend_mode)
+        {
             0
         } else {
             resolve_blend_code(&stroke.style, doc_color)
@@ -8423,7 +8416,11 @@ impl WgpuRasterizer {
         let direct = sw.style.stamp_direct_feedback(false);
         let wet_mix = sw.wet.is_some();
         let blended = sw.wet.as_ref().is_some_and(|w| w.blended);
-        let bcode = if wet_mix && !blended { 0 } else { resolve_blend_code(&sw.style, doc_color) };
+        let bcode = if wet_mix && sw.style.rendering.blend_mode != BrushBlendMode::Behind && !blended {
+            0
+        } else {
+            resolve_blend_code(&sw.style, doc_color)
+        };
         let ecode = brush_blend_code(sw.style.burnt_edge_blend, &sw.style, doc_color);
         let second_cfg = sw.second.as_ref().and_then(|_| second_field(&sw.style, false));
         let (second_color, second_params) = second_resolve_uniforms(&sw.style, sw.rgb, sw.space, second_cfg);

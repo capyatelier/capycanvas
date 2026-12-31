@@ -100,7 +100,6 @@ pub(crate) struct PaperToothUniform {
 }
 
 pub(crate) const RESOLVE_ERASE: u32 = 1;
-pub(crate) const RESOLVE_BEHIND: u32 = 2;
 pub(crate) const RESOLVE_ALPHA_LOCKED: u32 = 4;
 pub(crate) const RESOLVE_PERCEPTUAL: u32 = 8;
 pub(crate) const RESOLVE_PER_STROKE_GRAIN: u32 = 16;

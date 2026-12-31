@@ -105,15 +105,7 @@ fn source_over(destination: vec4<f32>, source_color: vec3<f32>, source_alpha: f3
             + multiplied * source_alpha;
         return vec4<f32>(rgb, source_alpha + da * (1.0 - source_alpha));
     }
-    let backdrop = working_unassociate(destination);
-    let blended = blend(source_color, backdrop, brush_blend());
-    if style.color.a > 0.5 {
-        return vec4<f32>(mix(destination.rgb, blended * da, source_alpha), da);
-    }
-    let rgb = destination.rgb * (1.0 - source_alpha)
-        + source_color * source_alpha * (1.0 - da)
-        + blended * source_alpha * da;
-    return vec4<f32>(rgb, source_alpha + da * (1.0 - source_alpha));
+    return blend_layer(vec4<f32>(source_color * source_alpha, source_alpha), destination, brush_blend(), style.color.a > 0.5);
 }
 
 fn stroke_increment(previous: f32, next: f32) -> f32 {

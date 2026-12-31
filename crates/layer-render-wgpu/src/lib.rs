@@ -6966,9 +6966,8 @@ impl StyleGpu {
             style.liquify.as_ref().and_then(|c| c.amount).unwrap_or(-1.),
             style.deform.momentum,
         ];
-        let perceptual = style.blend_space == layer_core::BlendSpace::Perceptual;
         result.render_mode = [
-            (blend_code(style.rendering.blend_mode.into(), device, style.blend_space) | u32::from(perceptual) << 8) as f32,
+            brush_blend_code(style.rendering.blend_mode, style.blend_space, device.hdr(), false) as f32,
             f32::from(style.rendering.accumulation == BrushAccumulation::Uniform),
             f32::from(style.wet_mix.mix_space as u8),
             style.deform.distortion,
@@ -7026,6 +7025,23 @@ pub(crate) fn blend_code(blend: layer_core::LayerBlend, device: &PipelineDevice,
         return 0;
     }
     blend.code() | u32::from(space == layer_core::BlendSpace::Perceptual) << 8 | u32::from(device.hdr()) << 9
+}
+
+pub(crate) fn brush_blend_code(
+    mode: BrushBlendMode,
+    space: layer_core::BlendSpace,
+    float_doc: bool,
+    ordered: bool,
+) -> u32 {
+    let code = match mode {
+        BrushBlendMode::Shade => 29,
+        BrushBlendMode::Behind => 30,
+        other => layer_core::LayerBlend::from(other).code(),
+    };
+    code
+        | u32::from(space == layer_core::BlendSpace::Perceptual) << 8
+        | u32::from(float_doc && !ordered) << 9
+        | u32::from(ordered) << 10
 }
 
 fn liquify_mode_code(mode: LiquifyMode) -> f32 {

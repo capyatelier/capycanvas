@@ -70,6 +70,15 @@ impl Canvas {
         crate::test_support::submit_ready(&mut self.r, FramePacket { reset_layers: true, blend_space: self.space, ..packet(self.document.scene(), self.extent) }).unwrap();
     }
 
+    fn set_over_blend(&mut self, blend: LayerBlend) {
+        let owner = self.document.scene().source_owner(self.over.unwrap()).unwrap();
+        let mut occurrence = self.document.artwork.occurrences.get(owner).unwrap().clone();
+        occurrence.blend = blend;
+        self.document.apply(layer_core::Edit::Occurrence(
+            layer_core::RecordChange::replace(&self.document.artwork.occurrences, owner, Some(occurrence)).unwrap(),
+        )).unwrap();
+    }
+
     /// One frame of a stroke whose contacts arrive in batches of `chunk`, and
     /// its composite.
     fn frame(&mut self, mut style: DabStyle, dabs: &[Dab], chunk: usize, kind: DabBatchKind) -> Vec<[f64; 4]> {
@@ -1448,4 +1457,250 @@ fn the_strongest_texture_never_takes_more_than_all_of_the_ink() {
         inks += usize::from(contact.dry.is_none() && strongest > 1.);
     }
     assert!(inks > 0);
+}
+
+fn behind_or_shade_expected(mode: BrushBlendMode, dst: [f64; 4], src: [f64; 4], alpha_locked: bool) -> [f64; 4] {
+    if src[3] == 0.0 { return dst; }
+    match mode {
+        BrushBlendMode::Behind if alpha_locked => dst,
+        BrushBlendMode::Behind => std::array::from_fn(|c| dst[c] + src[c] * (1.0 - dst[3])),
+        BrushBlendMode::Shade if dst[3] == 0.0 => [0.0; 4],
+        BrushBlendMode::Shade => std::array::from_fn(|c| dst[c].min(src[c] + dst[c] * (1.0 - src[3]))),
+        other => panic!("unexpected mode {other:?}"),
+    }
+}
+
+fn make_contact_dab(mut dab: Dab, has_contact: bool) -> Dab {
+    if has_contact {
+        dab.previous = [dab.radii[0], dab.radii[1], 1., 0.];
+        dab.contact = [0.8, 0., 0., 0.];
+        dab.previous_contact = dab.contact;
+    }
+    dab
+}
+
+fn assert_pixels_near(actual: &[[f64; 4]], expected: &[[f64; 4]], tol: f64, label: &str) {
+    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+        for c in 0..4 {
+            assert!((a[c] - e[c]).abs() < tol, "{label} px {i} ch {c}: {a:?} != {e:?}");
+        }
+    }
+}
+
+#[test]
+fn behind_and_shade_paint_ink_and_plain_stamps_across_states() {
+    use layer_core::{DefaultBrushPreset, Selection, SelectionPixels, StrokeTool};
+
+    let doc_color = DocumentColor { depth: SampleDepth::U16, ..Default::default() };
+    let ink_base = DabStyle::for_brush(&layer_core::default_brush(DefaultBrushPreset::GPen), StrokeTool::Brush);
+    let stamp_base = test_style(BrushExecution::Dry);
+    assert!(!ink_base.is_stamp() && stamp_base.is_stamp() && !stamp_base.stamp_wet_mix());
+
+    let paint_backdrop = |canvas: &mut Canvas| {
+        canvas.reset();
+        let target = canvas.base;
+        canvas.paint(target, test_style(BrushExecution::Dry), soft([24., 64.], [0.15, 0.35, 0.85, 1.0], 18., 1.0));
+        canvas.paint(target, test_style(BrushExecution::Dry), soft([64., 64.], [0.15, 0.35, 0.85, 0.5], 18., 1.0));
+    };
+
+    let row_words = EXTENT[0] as usize / 8;
+    let mut sel_words = vec![0u32; row_words * EXTENT[1] as usize];
+    sel_words[..row_words * 64].fill(0x4444_4444);
+    let top_half_selection = Arc::new(Selection::pixels(Arc::new(
+        SelectionPixels::new(EXTENT, [0, 0, EXTENT[0], EXTENT[1]], sel_words).unwrap(),
+    )));
+
+    let px = |x: u32, y: u32| (y * EXTENT[0] + x) as usize;
+    let (opaque_px, half_px, empty_px) = (px(24, 64), px(64, 64), px(104, 64));
+    let (sel_in, sel_out) = (px(64, 54), px(64, 74));
+
+    for space in BlendSpace::ALL {
+        let mut canvas = Canvas::new(doc_color, space, None);
+        let mut mask_doc = crate::layer_tests::placement::paint_document(EXTENT, "Mask blend");
+        let mut mask = crate::layer_tests::placement::reveal_all(EXTENT, [0; 2]);
+        mask.source.default_coverage = 0.0;
+        crate::layer_tests::placement::set_mask(&mut mask_doc, mask);
+        let mask_target = SourceTarget::Coverage(crate::layer_tests::placement::mask_snapshot(&mask_doc).target);
+        let mut mask_r = WgpuRasterizer::new_native_headless(doc_color).unwrap();
+
+        for (engine, base_style) in [("ink", &ink_base), ("plain_stamp", &stamp_base)] {
+            let has_contact = base_style.contact.is_some();
+            let dabs = [24., 64., 104.].map(|x| make_contact_dab(soft([x, 64.], [0.85, 0.2, 0.02, 0.75], 26., 0.3), has_contact));
+            for accumulation in [BrushAccumulation::Uniform, BrushAccumulation::Flow] {
+                for opacity in [1.0f32, 0.5] {
+                    let mut normal = base_style.clone();
+                    normal.rendering.accumulation = accumulation;
+                    normal.opacity = opacity;
+                    normal.rendering.blend_mode = BrushBlendMode::Normal;
+                    canvas.reset();
+                    let src_stroke = canvas.frame(normal.clone(), &dabs, 1, DabBatchKind::Persistent);
+
+                    for mode in [BrushBlendMode::Behind, BrushBlendMode::Shade] {
+                        let tag = format!("{space:?} {engine} {accumulation:?} O={opacity} {mode:?}");
+                        let mut style = normal.clone();
+                        style.rendering.blend_mode = mode;
+
+                        paint_backdrop(&mut canvas);
+                        let before = canvas.composite();
+                        let expected: Vec<_> = before.iter().zip(&src_stroke)
+                            .map(|(&dst, &src)| behind_or_shade_expected(mode, dst, src, false)).collect();
+
+                        let preview = canvas.frame(style.clone(), &dabs, dabs.len(), DabBatchKind::Preview);
+                        assert_eq!(canvas.composite(), before, "{tag}: preview cancels");
+                        assert_pixels_near(&preview, &expected, 3e-4, &format!("{tag} preview"));
+
+                        for chunk in [1, dabs.len()] {
+                            paint_backdrop(&mut canvas);
+                            let committed = canvas.frame(style.clone(), &dabs, chunk, DabBatchKind::Persistent);
+                            assert_pixels_near(&committed, &expected, 3e-4, &format!("{tag} chunk={chunk}"));
+                            assert_pixels_near(&committed, &preview, 3e-4, &format!("{tag} chunk={chunk} preview!=commit"));
+                        }
+
+                        if mode == BrushBlendMode::Behind {
+                            assert!((expected[opaque_px][0] - before[opaque_px][0]).abs() < 1e-6);
+                            assert!(expected[half_px][0] > before[half_px][0] + 0.05, "{tag} half_px");
+                            assert!(expected[empty_px][3] > 0.05, "{tag} empty_px");
+                        } else {
+                            assert!(expected[opaque_px][2] < before[opaque_px][2] - 0.05, "{tag} opaque_px");
+                            assert!((expected[opaque_px][0] - before[opaque_px][0]).abs() < 1e-6);
+                            assert!(expected[half_px][2] < before[half_px][2] - 0.01, "{tag} half_px");
+                            assert!((expected[half_px][3] - before[half_px][3]).abs() < 1e-6);
+                            assert_eq!(expected[empty_px], [0.0; 4]);
+                        }
+
+                        paint_backdrop(&mut canvas);
+                        let mut locked = style.clone();
+                        locked.alpha_locked = true;
+                        let locked_px = canvas.frame(locked, &dabs, 1, DabBatchKind::Persistent);
+                        let locked_expected: Vec<_> = before.iter().zip(&src_stroke)
+                            .map(|(&dst, &src)| behind_or_shade_expected(mode, dst, src, true)).collect();
+                        assert_pixels_near(&locked_px, &locked_expected, 3e-4, &format!("{tag} alpha_locked"));
+
+                        if opacity == 1.0 && accumulation == BrushAccumulation::Uniform {
+                            if mode == BrushBlendMode::Shade {
+                                canvas.reset();
+                                let on_empty = canvas.frame(style.clone(), &dabs, dabs.len(), DabBatchKind::Persistent);
+                                assert_pixels_near(&on_empty, &vec![[0.0; 4]; on_empty.len()], 1e-6, &format!("{tag} unallocated"));
+                            }
+
+                            paint_backdrop(&mut canvas);
+                            let mut selected = style.clone();
+                            selected.selection = Some(top_half_selection.clone());
+                            let sel_px = canvas.frame(selected, &dabs, 1, DabBatchKind::Persistent);
+                            assert_pixels_near(&[sel_px[sel_out]], &[before[sel_out]], 3e-4, &format!("{tag} sel_out"));
+                            assert_pixels_near(&[sel_px[sel_in]], &[expected[sel_in]], 3e-4, &format!("{tag} sel_in"));
+                            assert!((0..4).any(|c| (sel_px[sel_in][c] - before[sel_in][c]).abs() > 0.05), "{tag} sel_in changed");
+
+                            let erased = [BrushBlendMode::Normal, mode].map(|blend| {
+                                paint_backdrop(&mut canvas);
+                                let mut eraser = style.clone();
+                                eraser.mode = DabMode::Erase;
+                                eraser.rendering.blend_mode = blend;
+                                canvas.frame(eraser, &dabs, 1, DabBatchKind::Persistent)
+                            });
+                            assert!(erased[1][opaque_px][3] < before[opaque_px][3] - 0.1, "{tag} erase removes paint");
+                            assert_pixels_near(&erased[1], &erased[0], 3e-4, &format!("{tag} erase"));
+                        }
+                    }
+                }
+            }
+
+            let damage = dabs.iter().fold(Rect::EMPTY, |acc, d| acc.union(d.bounds()));
+            let mut mask_run = |blend: BrushBlendMode| {
+                let mut style = base_style.clone();
+                style.blend_space = space;
+                style.rendering.blend_mode = blend;
+                let batch = DabBatch {
+                    stroke_id: StrokeId(1),
+                    dab_count: dabs.len() as u32,
+                    ..crate::test_support::dab_batch(mask_target, style, damage)
+                };
+                crate::test_support::submit_settled(&mut mask_r, FramePacket {
+                    reset_layers: true,
+                    dabs: &dabs,
+                    dab_batches: &[batch],
+                    blend_space: space,
+                    ..packet(mask_doc.scene(), EXTENT)
+                });
+                crate::test_support::mask_page_bytes(&mask_r, mask_target, [0, 0])
+                    .as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>()
+            };
+            let normal_mask = mask_run(BrushBlendMode::Normal);
+            assert!(normal_mask.iter().copied().fold(0.0f32, f32::max) > 0.5);
+            for mode in [BrushBlendMode::Behind, BrushBlendMode::Shade] {
+                for (i, (a, b)) in mask_run(mode).iter().zip(&normal_mask).enumerate() {
+                    assert!((a - b).abs() < 1e-4, "{space:?} {engine} {mode:?} mask px {i}: {a} != {b}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn all_twenty_eight_brush_blend_modes_match_layers_on_ink_and_plain_stamp() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+
+    let modes: Vec<BrushBlendMode> = (0u8..28).map(|v| BrushBlendMode::from_u8(v).unwrap()).collect();
+    assert_eq!(modes.len(), 28);
+    assert!(BrushBlendMode::from_u8(28).is_none());
+
+    let doc_color = DocumentColor { depth: SampleDepth::U16, ..Default::default() };
+    let ink_base = DabStyle::for_brush(&layer_core::default_brush(DefaultBrushPreset::GPen), StrokeTool::Brush);
+    let stamp_base = test_style(BrushExecution::Dry);
+    assert!(!ink_base.is_stamp() && stamp_base.is_stamp() && !stamp_base.stamp_wet_mix());
+
+    let paint_backdrop = |canvas: &mut Canvas| {
+        canvas.reset();
+        let target = canvas.base;
+        canvas.paint(target, test_style(BrushExecution::Dry), soft([32., 32.], [0.15, 0.85, 0.35, 1.0], 26., 1.0));
+        canvas.paint(target, test_style(BrushExecution::Dry), soft([92., 32.], [0.85, 0.20, 0.65, 0.6], 26., 1.0));
+        canvas.paint(target, test_style(BrushExecution::Dry), soft([32., 92.], [0.25, 0.30, 0.80, 1.0], 26., 1.0));
+    };
+
+    for space in BlendSpace::ALL {
+        let mut brush_canvas = Canvas::new(doc_color, space, None);
+        let mut layered = Canvas::new(doc_color, space, Some(LayerBlend::Normal));
+        for (engine, base_style) in [("ink", &ink_base), ("plain_stamp", &stamp_base)] {
+            let dab = make_contact_dab(soft([64., 64.], [0.72, 0.41, 0.17, 0.8], 58., 0.3), base_style.contact.is_some());
+            let mut normal = base_style.clone();
+            normal.rendering.blend_mode = BrushBlendMode::Normal;
+
+            brush_canvas.reset();
+            let src_on_clear = brush_canvas.frame(normal.clone(), &[dab], 1, DabBatchKind::Persistent);
+
+            paint_backdrop(&mut brush_canvas);
+            let before = brush_canvas.composite();
+            let normal_over = brush_canvas.frame(normal.clone(), &[dab], 1, DabBatchKind::Persistent);
+
+            paint_backdrop(&mut layered);
+            layered.paint(layered.over.unwrap(), normal.clone(), dab);
+
+            for &mode in &modes {
+                let expected = if let Some(layer_blend) = mode.layer_blend() {
+                    layered.set_over_blend(layer_blend);
+                    layered.composite()
+                } else {
+                    before.iter().zip(&src_on_clear)
+                        .map(|(&dst, &src)| behind_or_shade_expected(mode, dst, src, false)).collect()
+                };
+
+                let mut style = normal.clone();
+                style.rendering.blend_mode = mode;
+
+                paint_backdrop(&mut brush_canvas);
+                let committed = brush_canvas.frame(style.clone(), &[dab], 1, DabBatchKind::Persistent);
+                paint_backdrop(&mut brush_canvas);
+                let preview = brush_canvas.frame(style, &[dab], 1, DabBatchKind::Preview);
+
+                if mode != BrushBlendMode::Normal {
+                    let diff = committed.iter().zip(&normal_over)
+                        .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+                        .fold(0.0f64, f64::max);
+                    assert!(diff > 0.01, "{space:?} {engine} {mode:?}: matched Normal (max diff {diff})");
+                }
+                assert_pixels_near(&committed, &expected, 3e-4, &format!("{space:?} {engine} {mode:?} committed"));
+                assert_pixels_near(&preview, &expected, 3e-4, &format!("{space:?} {engine} {mode:?} preview"));
+            }
+        }
+    }
 }

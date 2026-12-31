@@ -1352,7 +1352,7 @@ mod tests {
         let completion = names(&[include_str!("relief_completion.wgsl")], &["relief_contact"]);
         let fine_completion = names(&[include_str!("relief_completion_fine.wgsl")], &["relief_contact"]);
         let clone = names(&[include_str!("retouch_sample.wgsl"), include_str!("material_clone.wgsl")], &["clone_source_at"]);
-        let blend = names(&[include_str!("blend_modes.wgsl")], &["blend"]);
+        let blend = names(&[include_str!("blend_modes.wgsl")], &["blend_layer"]);
         let pointwise = names(&[include_str!("material_pointwise.wgsl")], &[]);
         let absent = |present: &BTreeSet<String>, feature: &BTreeSet<String>, what: &str| {
             let found: Vec<_> = present.intersection(feature).collect();

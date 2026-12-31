@@ -37,7 +37,6 @@ const ROUTE_DIRECT: u32 = 3u;
 const ROUTE_WET: u32 = 4u;
 
 const RESOLVE_ERASE: u32 = 1u;
-const RESOLVE_BEHIND: u32 = 2u;
 const RESOLVE_ALPHA_LOCKED: u32 = 4u;
 const RESOLVE_PERCEPTUAL: u32 = 8u;
 const RESOLVE_PER_STROKE_GRAIN: u32 = 16u;
@@ -242,11 +241,7 @@ fn finalize_color_out(out_lin: vec4<f32>, convert_mode: u32) -> vec4<f32> {
 
 fn composite_second_share_blended(dst: vec4<f32>, s_a: f32, mode_flags: u32) -> vec4<f32> {
     let src = vec4<f32>(params.second_color.rgb * s_a, s_a);
-    let clip = (mode_flags & RESOLVE_ALPHA_LOCKED) != 0u;
-    if (mode_flags & RESOLVE_BEHIND) != 0u {
-        return select(dst + src * (1.0 - dst.a), dst, clip);
-    }
-    return blend_layer(src, dst, params.flags.x, clip);
+    return blend_layer(src, dst, params.flags.x, (mode_flags & RESOLVE_ALPHA_LOCKED) != 0u);
 }
 
 fn composite_second_share(base: vec4<f32>, s_a: f32, mode_flags: u32) -> vec4<f32> {
@@ -272,16 +267,12 @@ fn wet_blend_encoded(base: vec4<f32>, work: vec4<f32>, blend_t: f32, mode_flags:
     let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
     let dst = select(base, working_encode(base), perceptual);
     let src = select(work * blend_t, working_encode(work * blend_t), perceptual);
-    if blend_mode(params.flags.x) == 29u {
-        return min(dst, src + dst * (1.0 - src.a));
-    }
     return blend_layer(src, dst, params.flags.x, (mode_flags & RESOLVE_ALPHA_LOCKED) != 0u);
 }
 
 fn ordered_blend_composite(src: vec4<f32>, dst: vec4<f32>, code: u32, gamma: bool) -> vec4<f32> {
     let mode = blend_mode(code);
-    if mode == 30u { return dst + src * (1.0 - dst.a); }
-    if mode == 29u { return min(dst, src + dst * (1.0 - src.a)); }
+    if mode == 29u || mode == 30u { return blend_layer(src, dst, code, false); }
     let s = clamp(src.a, 0.0, 1.0);
     let b = clamp(dst.a, 0.0, 1.0);
     let x = select(vec3<f32>(0.0), clamp(dst.rgb / dst.a, vec3<f32>(0.0), vec3<f32>(1.0)), dst.a > 0.0);
@@ -498,7 +489,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
                 return untouched_value(base, mode_flags, convert_mode);
             }
             let alpha_locked = (mode_flags & RESOLVE_ALPHA_LOCKED) != 0u;
-            let is_behind = (mode_flags & RESOLVE_BEHIND) != 0u;
+            let is_behind = blend_mode(params.flags.x) == 30u;
             if is_behind && (alpha_locked || base.a >= 1.0 - 1e-5) {
                 return untouched_value(base, mode_flags, convert_mode);
             }
@@ -632,7 +623,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         if alpha_locked && base.a <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);
         }
-        let is_behind = (mode_flags & RESOLVE_BEHIND) != 0u;
+        let is_behind = blend_mode(params.flags.x) == 30u;
         if is_behind && (alpha_locked || base.a >= 1.0 - 1e-5) {
             return untouched_value(base, mode_flags, convert_mode);
         }
@@ -763,13 +754,6 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
     var out_lin = base;
     if (mode_flags & RESOLVE_ERASE) != 0u {
         out_lin = select(base * (1.0 - a_eff), base, alpha_locked);
-    } else if (mode_flags & RESOLVE_BEHIND) != 0u {
-        if !alpha_locked {
-            let src = vec4<f32>(pigment * a_eff, a_eff);
-            let dst = select(base, working_encode(base), perceptual);
-            let mixed = dst + src * (1.0 - dst.a);
-            out_lin = select(mixed, working_decode(mixed), perceptual);
-        }
     } else {
         let src = vec4<f32>(pigment * a_eff, a_eff);
         let dst = select(base, working_encode(base), perceptual);
