@@ -75,7 +75,9 @@ arrive together (backups offer Merge or Replace), and photos go through the deco
   its own report, shown once on first open, without Compare.
 
 Format mapping and PSD/PSB export rules live in
-[PSD and Clip Studio interchange](../reference/psd-and-clip.md).
+[PSD and Clip Studio interchange](../reference/psd-and-clip.md). How the files are read,
+including the layers Photoshop puts in a TIFF, is in
+[Layered files](../internals/layered-files.md).
 
 An external file launch can arrive before a saved workspace finishes loading.
 The shared Open command stays disabled while that workspace is read only. Hosts

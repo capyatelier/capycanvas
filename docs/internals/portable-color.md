@@ -34,6 +34,55 @@ SDR-base HDR gain maps through the shared Rust reconstruction path.
 statistics. Photo admission and working codecs share channel/profile checks;
 built-in gray output becomes a gray profile before validation.
 
+## HDR gain maps
+
+<p align="center"><img src="../assets/engine/gain-map-curve.svg" width="880" alt="Along a row of pixels, the SDR base before and after compression, the gain computed from the decoded base, and the HDR signal rebuilt from both. A gain computed from the original base leaves the compression error in the HDR result."></p>
+
+An HDR JPEG or AVIF holds an SDR picture and a second image that turns it back into
+HDR. Both are usually compressed with loss, and an error in the second one multiplies
+brightness.
+
+The base is the drawing's [SDR rendition](color.md), stored in BT.2020 with the sRGB
+transfer curve. It is encoded and decoded again before the gain is computed. For each
+channel, with *H* the HDR value and *B* the decoded base, both linear:
+
+```text
+G = log₂((H + o)/(B + o))              o = 1/64
+g = (G − min)/(max − min)              stored, 0 to 1
+```
+
+The viewer multiplies the decoded base too. A ratio against it includes the base's
+compression error with the opposite sign, and the error cancels. A ratio against the
+original base would leave it in the HDR picture. The offset keeps the ratio finite in
+black. *min* and *max* are the range of *G* over the whole image, always including 0,
+and all three channels share them because the Adobe metadata written into a JPEG needs
+identical channels.
+
+Reading a file uses the general form, with values per channel:
+
+```text
+G = min + g^(1/γ) · (max − min)
+H = (B + o_base) · 2^G − o_hdr
+```
+
+We write γ = 1 and equal offsets. The metadata also carries the headroom, log₂ of the
+brightest channel value, with which a viewer can apply part of *G* on a dimmer screen.
+Import always applies all of it, and the drawing opens in HDR.
+
+The map has the full size of the base and three channels. The SDR rendition can move a
+bright red toward white, and a gain shared by all channels could not turn that back
+into red. The gain is compressed less than the base:
+
+```text
+        base               gain
+JPEG    8 bits, q          8 bits, 100, RGB, no chroma subsampling
+AVIF    12 bits, q         12 bits, 100 − ⌈(100 − q)/4⌉
+```
+
+An 8-bit map over a range of 3 stops has steps of 0.8% in brightness. Smaller maps
+from other files are sampled bilinearly. A file whose base is the HDR picture and
+whose map leads to SDR is refused.
+
 ## Available-memory budgets
 
 The shared policy uses **remaining memory**, not device model or OS categories:

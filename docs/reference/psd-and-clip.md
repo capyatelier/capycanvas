@@ -7,7 +7,9 @@ Capy Canvas imports layered Photoshop (`.psd`, `.psb`), Clip Studio Paint
 **Export image**. User-facing open, drop, batch-import, report and layer-note
 rules live in [open and import](../ui/open-and-import.md); persisted report and
 note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
-[package contract](capy-package.md#object-records-and-defaults).
+[package contract](capy-package.md#object-records-and-defaults). How the readers and the
+writer work, with the conversion equations and layered TIFF, is in
+[Layered files](../internals/layered-files.md).
 
 ## PSD and PSB import mapping
 

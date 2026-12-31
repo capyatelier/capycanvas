@@ -178,7 +178,7 @@ and the point moves to its value there. The move is limited to what rounding can
 half a pixel across the path and √½ along it. It fades out as samples get 2 to 4 px
 apart.
 
-A centered filter isn't known until later samples arrive, so the preview runs the same
+A centered filter needs samples that haven't arrived, so the preview runs the same
 stages on a copy, adds the forecast and drains them. The queues store full blocks of 64
 samples behind shared pointers, which makes the copy independent of the stroke's
 length.

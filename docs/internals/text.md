@@ -288,6 +288,8 @@ empty.
 
 ### Lines
 
+<p align="center"><img src="../assets/engine/text-lines.svg" width="880" alt="The same words broken twice. First fit fills each line and leaves a short last one. Even lines have the same number of lines, nearly equal lengths and a smaller sum of squared gaps."></p>
+
 Every place between two letters is one of four kinds: a hard break, an allowed break, an
 emergency break inside a word, or no break. The Unicode line breaks give the allowed ones.
 The composer then forbids breaks after opening brackets, before closing punctuation, before
@@ -338,6 +340,8 @@ A font may be drawn for another region. So the composer measures the ink of each
 moves it only if it clearly stands elsewhere, for a centered mark more than 0.12 em off.
 Moving every mark would shift it twice in a font that has the right form.
 
+<p align="center"><img src="../assets/engine/text-readings.svg" width="880" alt="A reading longer than its word. Half of the excess lies on each side. It reaches a little over each neighbor, and the space of the word is widened by the rest."></p>
+
 Furigana is half the size of its word, Zhuyin three tenths of its letter. A reading longer
 than its word takes half of the excess on each side. It may reach over a neighbor on the
 same line by up to half a reading em and half of that neighbor, never past the end of the
@@ -345,6 +349,8 @@ line. The rest widens the word. This is settled as each line is measured, becaus
 on the next line has no room to give.
 
 ### Shapes and balloons
+
+<p align="center"><img src="../assets/engine/text-shapes.svg" width="880" alt="A row in an oval takes the stretch that is open over its whole height, narrower than the oval at the baseline. Words laid out from the top end above the middle, and laid out again lower they are centered."></p>
 
 Outlines become polygons with an error of at most 0.35 px. The shapes of one region are
 joined, and cuts and shapes to flow around are taken away. A frame with several regions
@@ -371,6 +377,8 @@ one. Where `n` rows sit too high and `n + 1` too low, even lines may spread over
 row.
 
 ### Fitting
+
+<p align="center"><img src="../assets/engine/text-fitting.svg" width="880" alt="Six steps between 0.4 and 1. Each tries the middle of the interval and keeps the half that holds the largest size at which the words fit."></p>
 
 | Balloon setting | What changes | Range in the app | Search |
 | --- | --- | --- | --- |

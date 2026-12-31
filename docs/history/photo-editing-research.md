@@ -2151,7 +2151,7 @@ M1 to M5 open 8 of the 11 blocked journeys. M1 opens 27 for paint layers and sel
 
 | Item | Decision and reason |
 | --- | --- |
-| RAW development | Out of scope ([float32/HDR scope](../internals/float32-hdr-scope.md), [color management](../ui/color-management.md)). Use the IO-6 hand-off. |
+| RAW development | Out of scope ([float32/HDR scope](float32-hdr-scope.md), [color management](../ui/color-management.md)). Use the IO-6 hand-off. |
 | Generative fill, expand, upscale and harmonize | Conflicts with local-only processing and the no-accounts principle. Exemplar inpainting (RET-5) and optional on-device segmentation (SEL-9) cover the core demand. |
 | CMYK, Lab and Grayscale modes | Soft proofing plus CMYK/Gray ICC delivery already cover print. |
 | Layered PSD | Already on the color-management roadmap; large interoperability surface. |

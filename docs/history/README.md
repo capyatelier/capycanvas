@@ -53,6 +53,7 @@ Progress notes, validation reports and other work records are not committed
 - [Professional illustration and manga gaps](illustration-manga-gap-audit.md):
   current capabilities and recommended behavior, with detailed daily-editing and
   enclosed-region coloring priorities.
+- [32-bit float HDR layers](float32-hdr-scope.md): the scope agreed before they were built.
 - [Color palettes](color-palettes-research.md).
 - [File thumbnails for drawings](file-thumbnails-research.md): how `.capy`
   drawings can show their artwork in file managers and open dialogs on each host.

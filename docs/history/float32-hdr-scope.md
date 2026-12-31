@@ -1,6 +1,6 @@
 # Float32 HDR layers: parity scope
 
-[Editor internals](README.md)
+[Design history](README.md)
 
 The product reason is parity with image editors that support 32-bit floating
 point images. Users should be able to keep Float32 image data through ordinary

@@ -29,7 +29,8 @@ One page owns the design of each engine.
 | [Documents and undo](internals/documents.md) | What a drawing records, and how edits and history share it. |
 | [Saving and history](internals/saving.md) | Checkpoints that survive a crash halfway through a write, undo by swapping, and the `.capy` file. |
 | [Session recovery](internals/session-recovery.md) | What a session keeps, who owns it, and how each platform restores it. |
-| [PSD and Clip Studio files](reference/psd-and-clip.md) | How each layer, effect and object maps in both directions. |
+| [Layered files](internals/layered-files.md) | Reading and writing PSD, TIFF, `.clip` and `.procreate` one layer at a time, and the math that differs: gradients, curves and the white matte. |
+| [Layered file mapping](reference/psd-and-clip.md) | How each layer, effect and object maps in both directions. |
 | [Gallery](internals/gallery.md) | Noticing outside changes, unfinished folder lists, thumbnails, and flying from a tile to the canvas. |
 | [SVG](internals/svg.md) | Which parts stay editable, filter areas, retyping laid-out text, gradients and export. |
 
@@ -44,7 +45,7 @@ One page owns the design of each engine.
 | [Vector engine](internals/vectors.md) | Curve fitting, tiled coverage, crossings and faces, erasing and held shapes. |
 | [Text](internals/text.md) | The text model, how fonts, lines and balloon shapes are worked out, and rules for extending it. |
 | [Color](internals/color.md) | Encoded tiles, ICC grids, print proofs, HDR on any screen and the picker's gamut edge. |
-| [Photo codecs](internals/portable-color.md) | Formats, memory limits and ICC compatibility rules. |
+| [Photo codecs](internals/portable-color.md) | Formats, the math of HDR gain maps, memory limits and ICC compatibility rules. |
 | [Shader startup](internals/shader-startup.md) | What the app waits for, one compile queue, broader stand-in kernels and pipelines saved between runs. |
 
 ### Brushes and editing
@@ -92,7 +93,6 @@ One page owns the design of each engine.
 | [Contact brushes](internals/contact-brush-engine.md) | Preset values, pen-down, previews and shader variants of dry brushes and nibs. |
 | [Dab layout and raster rules](brush-renderer.md) | The record a dab passes to the GPU. |
 | [Photo adjustments](reference/photo-adjustments.md) | The equations behind each adjustment. |
-| [HDR layers](internals/float32-hdr-scope.md) | Which operations keep 32-bit float pixels. |
 | [Tonal selections](internals/tonal-performance.md) | How large luminance masks are stored. |
 | [Binary payloads](internals/binary-payloads.md) | Which data may never be serialized as JSON. |
 | [File locations](internals/storage.md) | Where each platform keeps drawings, settings and caches. |
