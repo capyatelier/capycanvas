@@ -148,7 +148,10 @@ answers that the rating alone lets through.
 
 Only the part of a guess that touches the stroke counts: a flood from the painted
 cells through cells the guess wants changed. A stroke on one of two identical
-objects leaves the other alone.
+objects leaves the other alone. While a selection began empty and every stroke
+added to it, the flood also crosses cells that are already selected, so a dab can
+add the rest of an object on both sides. What it reaches only that way counts in
+blocks of 2 × 2 cells, so slivers along the old outline stay as they are.
 
 ## Choosing where to look
 
@@ -168,7 +171,8 @@ that runs out on one side moves that way and tries again, at most twice.
 
 After the pen lifts, one last view fits the answer and the stroke with a 20%
 margin, at up to 768 px, if that is at least 1.4 times finer or the answer is
-still cut off. Its score gains the
+still cut off. Blocks reached across selected cells count for the fit where every
+cell is above 1. Its score gains the
 overlap with the answer before, times the square of the share of that answer it can
 see, so the close view refines the object already found and doesn't switch to a
 part of it.

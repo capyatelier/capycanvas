@@ -121,6 +121,79 @@ fn only_what_the_stroke_reaches_is_added() {
     assert!(inside(area, [1040.0, 1000.0]) && !inside(area, [1160.0, 1000.0]));
 }
 
+fn dab_on_one_end(earlier: Vec<Arc<PaintedStroke>>, dab: [f32; 2], outline: &dyn Fn([f32; 2]) -> bool) -> PaintedLooks {
+    let mut looks = PaintedLooks::begin(PAGE, earlier, true, [dab[0], dab[1], 16.0]);
+    settle(&mut looks, [outline; 4], &|[x, y]| (900.0..1100.0).contains(&x) && (900.0..1100.0).contains(&y));
+    looks
+}
+fn middle_stroke(starts_empty: bool) -> Arc<PaintedStroke> {
+    let mut middle = PaintedStroke::new(PAGE, true, [1000.0, 1000.0, 16.0]);
+    middle.starts_empty = starts_empty;
+    Arc::new(middle)
+}
+fn long_thing([x, y]: [f32; 2]) -> bool {
+    (700.0..1300.0).contains(&x) && (900.0..1100.0).contains(&y)
+}
+
+#[test]
+fn a_dab_adds_the_rest_of_the_thing_on_both_sides_of_the_selection() {
+    let island = disc([1000.0, 1250.0], 60.0);
+    let mut looks = dab_on_one_end(vec![middle_stroke(true)], [760.0, 1000.0], &|place| long_thing(place) || island(place));
+    let area = looks.area().unwrap();
+    assert!(inside(area, [720.0, 1000.0]) && inside(area, [1280.0, 1000.0]));
+    assert!(!inside(area, [1000.0, 1000.0]) && !inside(area, [1000.0, 1250.0]));
+}
+
+#[test]
+fn a_dab_stays_on_its_side_unless_everything_selected_was_added_to_one_outline() {
+    let taken_off = Arc::new(PaintedStroke::new(PAGE, false, [1000.0, 1400.0, 16.0]));
+    let split = |place: [f32; 2]| long_thing(place) && !(980.0..1020.0).contains(&place[0]);
+    let kept = [
+        ("selected with another tool", Vec::new(), false),
+        ("added to a selection from another tool", vec![middle_stroke(false)], false),
+        ("a part was taken off", vec![middle_stroke(true), taken_off], false),
+        ("the outline is broken", vec![middle_stroke(true)], true),
+    ];
+    for (case, earlier, broken) in kept {
+        let mut looks = dab_on_one_end(earlier, [760.0, 1000.0], if broken { &split } else { &long_thing });
+        let area = looks.area().unwrap();
+        assert!(inside(area, [720.0, 1000.0]) && !inside(area, [1280.0, 1000.0]), "{case}");
+    }
+}
+
+#[test]
+fn slivers_stay_and_only_a_sure_far_part_widens_the_last_look() {
+    let near = |[x, y]: [f32; 2]| {
+        let sliver = (675.0..1325.0).contains(&x) && (875.0..1125.0).contains(&y) && (x < 1300.0 || !(925.0..1075.0).contains(&y));
+        sliver || (1300.0..1400.0).contains(&x) && (975.0..1025.0).contains(&y)
+    };
+    let last_look = |far_part: f32| {
+        let mut looks = PaintedLooks::begin(PAGE, vec![middle_stroke(true)], true, [1360.0, 1000.0, 16.0]);
+        looks.lift();
+        let first = looks.next_question().unwrap();
+        let mut seen = answer(&first, [&near; 4], &long_thing);
+        seen.ratings = [1.0; 4];
+        let far = answer(&first, [&|[x, y]| (600.0..675.0).contains(&x) && (900.0..1100.0).contains(&y); 4], &nothing);
+        seen.guesses.iter_mut().zip(&far.guesses).for_each(|(guess, far)| guess.iter_mut().zip(far).filter(|(_, far)| **far > 0.0).for_each(|(guess, _)| *guess = far_part));
+        looks.answer(seen);
+        let area = looks.area().unwrap();
+        assert!(inside(area, [1390.0, 1000.0]) && !inside(area, [1000.0, 887.0]));
+        assert_eq!(inside(area, [637.0, 1000.0]), far_part > 0.0);
+        looks.next_question().unwrap().square
+    };
+    for (far_part, framed) in [(-6.0, false), (0.5, false), (6.0, true)] {
+        let square = last_look(far_part);
+        assert!(square.last && square.region[0] + square.region[2] >= 1400);
+        assert_eq!(square.region[0] <= 600, framed, "{far_part}");
+    }
+}
+
+#[test]
+fn a_dab_on_what_is_already_selected_adds_nothing() {
+    let mut looks = dab_on_one_end(vec![middle_stroke(true)], [1000.0, 960.0], &long_thing);
+    assert!(looks.area().is_none_or(|area| [720.0, 1280.0].into_iter().all(|x| !inside(area, [x, 1000.0]))));
+}
+
 #[test]
 fn taking_a_part_off_hands_on_the_part_and_not_the_rest() {
     let body = disc([1000.0, 1000.0], 100.0);

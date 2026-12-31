@@ -45,11 +45,15 @@ def touching(area, stroke):
     return reached[labels]
 
 
-def stroke_change(selected, guess, stroke, adding, painted):
+def solid(area):
+    block = np.ones((2, 2), np.uint8)
+    return cv2.dilate(cv2.erode(area.astype(np.uint8), block, borderValue=0), block, anchor=(0, 0)) > 0
+
+
+def stroke_change(selected, guess, stroke, adding, painted, only_added=False):
     wanted = (guess | painted[0].astype(bool)) & ~painted[1].astype(bool)
-    if adding:
-        return touching(wanted & ~selected, stroke & ~selected)
-    return touching(selected & ~wanted, stroke & selected)
+    change = touching(wanted & ~selected, stroke & ~selected) if adding else touching(selected & ~wanted, stroke & selected)
+    return change | solid(touching(wanted, stroke & ~selected) & ~selected) if only_added else change
 
 
 def keep_points(points, stroke, area, side=None):
@@ -152,6 +156,10 @@ def painted_reach(stroke):
     return stroke.path.min(0) - stroke.radius, stroke.path.max(0) + stroke.radius
 
 
+def worth_framing(change, stroke, guess):
+    return touching(change, stroke & change) | solid(change & (guess > STEADY))
+
+
 def views(stroke, page):
     low, high = painted_reach(stroke)
     found, side = [Square((0, 0), tuple(page), PAGE_INPUT)], max(page) / 2
@@ -217,11 +225,14 @@ class PaintedSelection:
         inside = [place for place in places if 0 <= place[0] < square.lengths[0] and 0 <= place[1] < square.lengths[1]]
         return np.array([*inside[-MOST_POINTS:], (0, 0, NOT_A_POINT)], np.float32)[None]
 
+    def touched(self, square):
+        touched = square.shrink(self.strokes[-1][1])
+        return touched > min(PAINTED_CELL, 0.99 * touched.max())
+
     @torch.inference_mode()
     def look(self, square):
-        (stroke, area), (width, height), reading = self.strokes[-1], square.grid, self.reading(square)
-        touched, selected = square.shrink(area), square.shrink(self.coverage)
-        touched = touched > min(PAINTED_CELL, 0.99 * touched.max())
+        (stroke, _), (width, height), reading = self.strokes[-1], square.grid, self.reading(square)
+        touched, selected = self.touched(square), square.shrink(self.coverage)
         marks = np.stack([square.shrink(painted) > PAINTED_CELL for painted in self.painted])
         marks[int(not stroke.adding)] |= touched
         points, given = self.points(square), np.zeros((3, *reading[1].shape[-2:]), np.float32)
@@ -230,8 +241,8 @@ class PaintedSelection:
         where, kind = torch.from_numpy(in_picture(points[..., :2], square.input / max(square.lengths))), torch.from_numpy(points[..., 2]).long()
         guesses, ratings = self.model.decode(reading, where, kind, (given[:, :1] * 2 - 1) * CERTAIN, square.input, given[:, 1:])
         guesses = guesses[..., :height, :width]
-        scores = scored(guesses, ratings, torch.from_numpy(marks)[None].float())[0].tolist()
-        return [(score, guess, stroke_change(selected > 0.5, guess > 0, touched, stroke.adding, marks)) for score, guess in zip(scores, guesses[0].numpy())]
+        scores, only_added = scored(guesses, ratings, torch.from_numpy(marks)[None].float())[0].tolist(), all(earlier.adding for earlier, _ in self.strokes)
+        return [(score, guess, stroke_change(selected > 0.5, guess > 0, touched, stroke.adding, marks, only_added)) for score, guess in zip(scores, guesses[0].numpy())]
 
     def best_of(self, square, found):
         score, guess, change = max(found, key=lambda one: (one[2].any(), one[0]))
@@ -250,7 +261,7 @@ class PaintedSelection:
                     moves += 1
             best = seen if best is None or seen[:3] > best[:3] else best
         *settled, _, square, guess, change = best
-        last = last_square(square, change, stroke, self.page)
+        last = last_square(square, worth_framing(change, self.touched(square), guess), stroke, self.page)
         if last is None:
             return square, guess, change
         before, editable = square.seen_from(last, change.astype(np.float32)), (last.shrink(self.coverage) > 0.5) != stroke.adding

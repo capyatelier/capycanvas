@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import edge
-from selecting import FINDING_INPUT, LAST_INPUT, PAGE_INPUT, PaintedSelection, Square, last_square, views
+from selecting import FINDING_INPUT, LAST_INPUT, PAGE_INPUT, PaintedSelection, Square, last_square, stroke_change, views, worth_framing
 from strokes import Stroke
 
 class KnowsColors(torch.nn.Module):
@@ -95,6 +95,23 @@ class Strokes(unittest.TestCase):
         square = views(stroke, selection.page)[0]
         shown = self.model.hints[asked].previous[: square.grid[1], : square.grid[0]]
         np.testing.assert_allclose(shown, square.shrink(finished) * 16 - 8, atol=1e-4)
+
+    def test_dab_reaches_past_the_selection_only_while_everything_was_added(self):
+        thing, selected, dab = (np.zeros((5, 30), bool) for _ in range(3))
+        thing[1:4, 2:28] = selected[1:4, 12:18] = dab[2, 4] = True
+        added = lambda only_added: stroke_change(selected, thing, dab, True, np.zeros((2, 5, 30), bool), only_added)
+        rest = thing & ~selected
+        thing[0, 12:18] = True
+        np.testing.assert_array_equal(added(True), rest)
+        self.assertFalse(added(False)[:, 18:].any())
+        self.assertTrue(added(False)[1:4, 2:12].all())
+
+    def test_only_what_the_dab_reaches_and_solid_sure_parts_are_framed(self):
+        rim, horn, far, dab = (np.zeros((12, 30), bool) for _ in range(4))
+        rim[2, 2:20] = rim[9, 2:20] = rim[2:10, 2] = horn[5, 22:28] = dab[5, 24] = far[5:7, 5:7] = True
+        change = rim | horn | far
+        np.testing.assert_array_equal(worth_framing(change, dab, np.where(change, 6.0, -6.0)), horn | far)
+        np.testing.assert_array_equal(worth_framing(change, dab, np.where(change, 0.5, -6.0)), horn)
 
     def small_subject(self):
         image = np.full((3000, 4248, 3), (70, 110, 160), np.uint8)

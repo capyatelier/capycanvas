@@ -835,6 +835,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let before = Arc::new(self.mask_coverage(target)?);
                     let doc = self.engine.document();
                     let (doc_rev, before_version) = (doc.revision, doc.working.selection.as_ref().map(|s| s.content_version().identity()));
+                    let starts_empty = doc.working.selection.is_none();
                     let earlier = doc.working.selection.as_ref().and_then(|s| self.painted_selections.marks_for(s.content_version())).unwrap_or_default();
                     let front = self.painted_selections.gestures.front_mut().unwrap();
                     front.before = Some(before);
@@ -842,7 +843,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (snap.source, snap.source_doc_revision, snap.before_version) = (Some(source), doc_rev, before_version);
                     let first_disc = snap.pending_discs[first_index];
                     snap.pending_discs.drain(..=first_index);
-                    let mut looks = painted_looks::PaintedLooks::begin(extent, earlier, snap.adding, first_disc);
+                    let mut looks = painted_looks::PaintedLooks::begin(extent, earlier, snap.adding, first_disc).starting_empty(starts_empty);
                     if !snap.pending_path.is_empty() { looks.move_to(snap.pending_path.remove(0)); }
                     snap.looks = Some(looks);
                 } else {

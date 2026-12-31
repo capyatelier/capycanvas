@@ -2317,6 +2317,32 @@ mod painted_selection_checks {
     }
 
     #[test]
+    fn snap_strokes_remember_whether_their_selection_began_empty() {
+        let mut s = snapping_session();
+        let mut tick = 2;
+        let add = |s: &mut UiSession<Recorder>, x: f32, mask_byte: u8, tick: &mut u64| {
+            lift_snap_stroke(s, x, *tick);
+            settle_snap_stroke(s, disc_at(140., 300., 90.), mask_byte, tick);
+        };
+        let began_empty = |s: &UiSession<Recorder>| {
+            let version = s.engine.document().working.selection.as_ref().unwrap().content_version();
+            s.painted_selections.marks_for(version).map(|strokes| strokes.iter().map(|stroke| stroke.starts_empty).collect::<Vec<_>>())
+        };
+        add(&mut s, 100., 255, &mut tick);
+        assert_eq!(began_empty(&s), Some(vec![true]));
+        add(&mut s, 140., 200, &mut tick);
+        assert_eq!(began_empty(&s), Some(vec![true, false]));
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(began_empty(&s), Some(vec![true]));
+
+        invoke(&mut s, CommandId::SelectAll);
+        assert_eq!(began_empty(&s), None);
+        tick += 1;
+        add(&mut s, 100., 150, &mut tick);
+        assert_eq!(began_empty(&s), Some(vec![false]));
+    }
+
+    #[test]
     fn queued_snap_stroke_tags_its_looks_with_its_own_stroke_id() {
         let mut s = snapping_session();
         let subject = disc_at(140., 300., 90.);

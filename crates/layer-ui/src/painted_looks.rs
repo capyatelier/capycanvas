@@ -162,6 +162,7 @@ fn clip_segment(a: [f32; 2], b: [f32; 2], extent: [u32; 2]) -> Option<([f32; 2],
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PaintedStroke {
     pub adding: bool,
+    pub starts_empty: bool,
     extent: [u32; 2],
     last: [f32; 2],
     segments: Vec<([f32; 2], [f32; 2])>,
@@ -174,6 +175,7 @@ impl PaintedStroke {
     pub fn new(extent: [u32; 2], adding: bool, disc: [f32; 3]) -> Self {
         let mut stroke = Self {
             adding,
+            starts_empty: false,
             extent,
             last: [disc[0], disc[1]],
             segments: Vec::new(),
@@ -281,6 +283,13 @@ impl Marks {
     }
     fn share(&self, plane: usize, cell: usize) -> f32 {
         f32::from(self.counts[cell][plane]) / (FINE * FINE) as f32
+    }
+}
+
+fn add_solid(found: &mut [bool], wanted: impl Fn(usize) -> bool, grid: [usize; 2]) {
+    for at in (grid[0]..found.len()).filter(|at| at % grid[0] > 0) {
+        let block = [at, at - 1, at - grid[0], at - grid[0] - 1];
+        if block.iter().all(|&at| wanted(at)) { block.iter().for_each(|&at| found[at] = true); }
     }
 }
 
@@ -417,6 +426,13 @@ impl PaintedLooks {
     pub fn move_to(&mut self, place: [f32; 2]) {
         self.stroke.last = place;
     }
+    pub fn starting_empty(mut self, empty: bool) -> Self {
+        self.stroke.starts_empty = empty;
+        self
+    }
+    fn only_added(&self) -> bool {
+        self.stroke.adding && self.earlier.first().is_some_and(|first| first.starts_empty) && self.earlier.iter().all(|stroke| stroke.adding)
+    }
     fn views(&self) -> Vec<Square> {
         let mut found = vec![Square::page(self.extent)];
         if self.stroke.bounds.low[0] > self.stroke.bounds.high[0] { return found; }
@@ -527,6 +543,14 @@ impl PaintedLooks {
         self.paint_area(Some(PaintSettle { source, marks: self.full_marks()?, antialias }))
     }
     pub fn settled(&self) -> bool { self.lifted && self.answered == Some(self.version) && !(self.looks_again && self.next_last.is_some()) }
+    fn worth_framing(&self, seen: &Seen) -> Vec<bool> {
+        let (square, change, guess) = (seen.answer.square, &seen.ranked.2, &seen.answer.guesses[seen.ranked.1]);
+        let (grid, touched) = (square.grid(), self.marked(self.marks.iter().find(|marks| marks.square == square).unwrap()).1);
+        let seeds: Vec<_> = touched.iter().zip(change).map(|(&touched, &changed)| touched && changed).collect();
+        let mut framed = reached(|at| change[at], &seeds, grid);
+        add_solid(&mut framed, |at| change[at] && guess[at] > STEADY, grid);
+        framed
+    }
     fn last_square(&self, square: Square, change: &[bool]) -> Option<Square> {
         let (width, cell) = (square.grid()[0], square.cell());
         let corner = |x: usize, y: usize| [square.region[0] as f32 + x as f32 * cell[0], square.region[1] as f32 + y as f32 * cell[1]];
@@ -639,9 +663,9 @@ impl PaintedLooks {
             }
         }
         if self.pending.is_empty() && let Some(winner) = self.best.take() {
-            let square = winner.answer.square;
-            let change = self.show(winner);
-            (self.answered, self.next_last) = (Some(self.started), self.last_square(square, &change));
+            let (square, framed) = (winner.answer.square, self.worth_framing(&winner));
+            self.show(winner);
+            (self.answered, self.next_last) = (Some(self.started), self.last_square(square, &framed));
             if self.started == self.version {
                 self.last_seen = self.seen_signature(asked);
             }
@@ -679,7 +703,16 @@ impl PaintedLooks {
         let (cells, adding, grid) = (answer.previous.len(), self.stroke.adding, answer.square.grid());
         let editable = |at: usize| (answer.previous[at] > 0.5) != adding;
         let seeds: Vec<_> = (0..cells).map(|at| touched[at] && editable(at)).collect();
-        let flood = |g: usize| reached(|at| ((answer.guesses[g][at] > 0.0 || marked[0][at]) && !marked[1][at]) == adding && editable(at), &seeds, grid);
+        let through_selected = self.only_added();
+        let flood = |g: usize| {
+            let wanted = |at: usize| ((answer.guesses[g][at] > 0.0 || marked[0][at]) && !marked[1][at]) == adding;
+            let mut found = reached(|at| wanted(at) && editable(at), &seeds, grid);
+            if through_selected {
+                let joined = reached(wanted, &seeds, grid);
+                add_solid(&mut found, |at| joined[at] && editable(at), grid);
+            }
+            found
+        };
         let base = |g: usize| {
             let above = |least: f32, counts: &dyn Fn(usize) -> bool| (0..cells).filter(|&at| answer.guesses[g][at] > least && counts(at)).count() as f32;
             let steady = above(STEADY, &|_| true) / above(-STEADY, &|_| true).max(1.0);
