@@ -324,6 +324,10 @@ pub fn holds_checkpoint(path: &Path) -> Result<bool, String> {
     if !metadata_optional(path)?.is_some_and(|metadata| metadata.is_dir()) { return Ok(false); }
     pollster::block_on(holds_checkpoint_io(&super::super::store_io::NativeTransport::new(path.into())))
 }
+pub fn store_hint(path: &Path) -> Result<StoreHint, String> {
+    if !metadata_optional(path)?.is_some_and(|m| m.is_dir()) { return Ok(StoreHint::Keep); }
+    pollster::block_on(store_hint_io(&super::super::store_io::NativeTransport::new(path.into())))
+}
 pub(super) fn retired_store(path: &Path) -> Result<bool, String> {
     Ok(metadata_optional(&path.join(".retired"))?.is_some())
 }

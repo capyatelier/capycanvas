@@ -179,6 +179,25 @@ impl WebStoreHost for MockTab {
         Box::pin(std::future::ready(Ok(out)))
     }
 
+    fn read_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> {
+        let dir = self.state.lock().unwrap().root.join("drawings");
+        let skip = skip.clone();
+        Box::pin(async move {
+            let mut out = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|k| k.is_dir()) { continue; }
+                    let Some(key) = entry.file_name().to_str().map(str::to_owned) else { continue };
+                    if check_store_key(&key).is_err() || skip.contains(&key) { continue; }
+                    let hint = layer_core::package::session_store::store_hint(&entry.path()).unwrap_or(StoreHint::Keep);
+                    out.push((key, hint));
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(out)
+        })
+    }
+
     fn claim_window<'a>(&'a self, key: &'a str, _transient: Option<Arc<AtomicBool>>) -> Pending<'a, Result<Option<Arc<dyn FileTransport>>, String>> {
         let out = self.acquire(&format!("windows/{key}")).map(|opt| opt.map(|(io, _)| io));
         Box::pin(std::future::ready(out))
@@ -853,6 +872,27 @@ impl WebStoreHost for MemClusterTab {
         }
         Box::pin(std::future::ready(Ok(dirs.into_iter().collect())))
     }
+    fn read_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> {
+        let state = self.state.lock().unwrap();
+        let mut dirs: BTreeSet<String> = state.disk.dirs.iter().filter_map(|d| d.strip_prefix("drawings/").map(str::to_owned)).collect();
+        for f in state.disk.files.keys() {
+            if let Some(rest) = f.strip_prefix("drawings/") && let Some((sub, _)) = rest.split_once('/') {
+                dirs.insert(sub.to_owned());
+            }
+        }
+        let mut out = Vec::new();
+        for key in dirs {
+            if check_store_key(&key).is_err() || skip.contains(&key) { continue; }
+            let prefix = format!("drawings/{key}/");
+            let members: Vec<&str> = state.disk.files.keys().filter_map(|k| k.strip_prefix(&prefix)).collect();
+            let empty_retired = members.contains(&".retired") && members.iter().all(|m| matches!(*m, ".retired" | ".lock"));
+            let retiring = (members.contains(&".retired") && !empty_retired) || members.contains(&".retiring");
+            let get = |name: &str| state.disk.files.get(&format!("{prefix}{name}")).map(|e| e.visible.as_slice());
+            let hint = layer_core::package::session_store::decode_store_hint(empty_retired, retiring, get("head.0"), get("head.1"), get("head.json"));
+            out.push((key, hint));
+        }
+        Box::pin(std::future::ready(Ok(out)))
+    }
     fn claim_window<'a>(&'a self, key: &'a str, _transient: Option<Arc<AtomicBool>>) -> Pending<'a, Result<Option<Arc<dyn FileTransport>>, String>> {
         let out = self.acquire(&format!("windows/{key}")).map(|opt| opt.map(|(io, _)| io));
         Box::pin(std::future::ready(out))
@@ -1086,4 +1126,115 @@ fn browser_startup_exhaustive_power_outcomes_preserve_invariants() {
         }
     }
     assert!(checked_cases >= 40, "expected exhaustive startup power cases, checked {checked_cases}");
+}
+
+#[test]
+fn browser_concurrent_reopen_holds_guard_through_adoption_so_second_tab_opens_alone() {
+    let cluster = MockCluster::new("reopen-guard");
+    let tab0 = cluster.tab(0);
+    let mut opening0 = Opening::default();
+    let mut win0 = pollster::block_on(start_with(tab0.clone(), tab0.stores(), &mut opening0)).unwrap();
+
+    let document = layer_core::Document::new(
+        PortableId::random(),
+        64,
+        64,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let target = document.working.target.unwrap();
+    let mut session = UiSession::new(crate::Renderer::default(), document, [256; 2], Platform::Gtk).unwrap();
+    session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+    let _ = target;
+    let fp = layer_ui::DestinationFingerprint::read(&b"shared-drawing-bytes"[..]).unwrap();
+    let loc = layer_ui::DocumentLocation { uri: "browser:shared.capy".into(), name: "Shared.capy".into() };
+    let cap = session.capture_session().unwrap();
+    let mut cap_saved = cap.clone();
+    cap_saved.state.location = Some(loc.clone());
+    cap_saved.state.destination = Some(fp.clone());
+    cap_saved.state.unpublished = false;
+
+    let key = win0.host().copies().bind(1, None).unwrap().key().to_owned();
+    let keep = crate::session_stores::KeepCapture { capture: Arc::new(cap_saved), file: fp.clone(), at_ms: 1000 };
+    win0.host().copies().put_away(1, 100, keep).unwrap();
+    let warning = pollster::block_on(win0.settle(Some(&key))).unwrap();
+    assert!(warning.is_none());
+
+    let query = crate::recovery::ReopenQuery {
+        file: fp,
+        location: Some(loc),
+        origin: None,
+        gallery_entries: BTreeSet::new(),
+    };
+    let (ticket0, restore0) = pollster::block_on(win0.reopen(query.clone())).expect("tab 0 claims kept copy");
+    assert!(restore0.editor.can_undo());
+
+    let tab1 = cluster.tab(1);
+    let mut opening1 = Opening::default();
+    let mut win1 = pollster::block_on(start_with(tab1.clone(), tab1.stores(), &mut opening1)).unwrap();
+    cluster.state.lock().unwrap().events.clear();
+    assert!(
+        pollster::block_on(win1.reopen(query.clone())).is_none(),
+        "second tab finds guard held through adoption and opens file alone"
+    );
+    assert!(
+        cluster.state.lock().unwrap().events.iter().any(|e| e == &format!("tab1:claim:drawings/{key}")),
+        "second tab attempted drawing guard and found it held by tab 0"
+    );
+
+    drop(restore0);
+    pollster::block_on(win0.end_unsaved(&ticket0)).unwrap();
+    drop(win0);
+    let (ticket1, restore1) = pollster::block_on(win1.reopen(query)).expect("second tab reopens once first cancels and closes");
+    assert!(restore1.editor.can_undo());
+    pollster::block_on(win1.end(&ticket1, Ok(1))).unwrap();
+}
+
+#[test]
+fn browser_unlisted_heads_reads_hints_when_not_adopted_while_sweep_skips() {
+    let cluster = MockCluster::new("unlisted-unadopted");
+    let tab0 = cluster.tab(0);
+    let mut opening0 = Opening::default();
+    let mut win0 = pollster::block_on(start_with(tab0.clone(), tab0.stores(), &mut opening0)).unwrap();
+
+    let document = layer_core::Document::new(
+        PortableId::random(),
+        64,
+        64,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let mut session = UiSession::new(crate::Renderer::default(), document, [256; 2], Platform::Gtk).unwrap();
+    session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+    let fp = layer_ui::DestinationFingerprint::read(&b"unadopted-reopen-bytes"[..]).unwrap();
+    let loc = layer_ui::DocumentLocation { uri: "browser:unadopted.capy".into(), name: "Unadopted.capy".into() };
+    let mut cap_saved = session.capture_session().unwrap();
+    cap_saved.state.location = Some(loc.clone());
+    cap_saved.state.destination = Some(fp.clone());
+    cap_saved.state.unpublished = false;
+
+    let key = win0.host().copies().bind(1, None).unwrap().key().to_owned();
+    let keep = crate::session_stores::KeepCapture { capture: Arc::new(cap_saved), file: fp.clone(), at_ms: 1000 };
+    win0.host().copies().put_away(1, 100, keep).unwrap();
+    assert!(pollster::block_on(win0.settle(Some(&key))).unwrap().is_none());
+
+    let gate = pollster::block_on(tab0.claim_lists_gate()).unwrap().expect("tab0 holds list gate");
+    let tab1 = cluster.tab(1);
+    let mut opening1 = Opening::default();
+    let mut win1 = pollster::block_on(start_with(tab1.clone(), tab1.stores(), &mut opening1)).unwrap();
+
+    let hints = pollster::block_on(win1.host().unlisted_heads(&BTreeSet::new())).unwrap();
+    assert!(
+        hints.iter().any(|(k, h)| k == &key && matches!(h, layer_core::package::session_store::StoreHint::Saved { .. })),
+        "unadopted BrowserHost must still read unlisted_heads hints; got {hints:?}"
+    );
+    assert!(
+        matches!(pollster::block_on(win1.host().claim_for_sweep(&key)).unwrap(), layer_core::package::session_store::SweepClaim::Missing),
+        "unadopted BrowserHost keeps claim_for_sweep returning Missing"
+    );
+
+    drop(gate);
+    drop(win0);
+    let query = crate::recovery::ReopenQuery { file: fp, location: Some(loc), origin: None, gallery_entries: BTreeSet::new() };
+    let (ticket, restored) = pollster::block_on(win1.reopen(query)).expect("unadopted BrowserHost reopens saved copy once gate and tab 0 are free");
+    assert!(restored.editor.can_undo());
+    pollster::block_on(win1.end(&ticket, Ok(1))).unwrap();
 }

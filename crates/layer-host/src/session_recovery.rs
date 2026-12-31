@@ -1,8 +1,8 @@
 use crate::recovery::{ClaimedWindow, ListCheck, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, RecoveryWindow, SessionLayout, WindowHost};
 use crate::session_stores::SessionStores;
 use layer_core::authored::PortableId;
-use layer_core::package::{session_store::{AtomicReplaceError, OwnerLock, SessionStore, SweepClaim, check_store_key, claim_sweep_path, create_directory, holds_checkpoint,
-    import_session_directories_waiting, restore_error, set_restore_error, sync_directory}, store_io::NativeTransport};
+use layer_core::package::{session_store::{AtomicReplaceError, OwnerLock, SessionStore, StoreHint, SweepClaim, check_store_key, claim_sweep_path, create_directory, holds_checkpoint,
+    import_session_directories_waiting, restore_error, set_restore_error, store_hint, sync_directory}, store_io::NativeTransport};
 use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWINGS, SessionDrawing, SessionManifest, SessionReadError, away::{AWAY_FOLDER, AwayList}};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::Arc, time::UNIX_EPOCH};
 
@@ -49,7 +49,7 @@ pub trait SessionStorage {
     fn read_claimed(&self, lease: &Self::Lease) -> Result<ClaimedManifest, String>;
     fn publish(&self, lease: &Self::Lease, manifest: &SessionManifest) -> Result<(), AtomicReplaceError>;
     fn stores(&self, lease: &Self::Lease) -> Result<SessionStores, String>;
-    fn sweep_candidates(&self, lease: &Self::Lease) -> Result<Vec<String>, String>;
+    fn unlisted_heads(&self, lease: &Self::Lease, skip: &BTreeSet<String>) -> Result<Vec<(String, StoreHint)>, String>;
     fn claim_for_sweep(&self, lease: &Self::Lease, key: &str) -> Result<SweepClaim, String>;
     fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<Self::ListGate>, String>;
     fn confirmed_list_names(&self, lease: &Self::Lease, gate: &Self::ListGate, strict: bool) -> Result<ListCheck, String>;
@@ -272,19 +272,27 @@ impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
 fn set_aside_window(root: &NativeRoot, window: &Path, list: &Path, keep: &BTreeSet<String>) -> Result<PathBuf, String> {
     let outside = root.outside()?;
     let keep = keep | &root.put_away(&window.file_name().ok_or("A saved window has no name")?.to_string_lossy(), false)?;
-    let folder = outside.join(format!("{SET_ASIDE}{}", PortableId::random()));
-    create_directory(&folder)?;
+    let (mut to_move, mut to_unretire) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(window).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
         if entry.file_name().to_str().is_some_and(|name| keep.contains(name)) {
-            match std::fs::remove_file(entry.path().join(".retiring")) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
-                _ => sync_directory(&entry.path())?,
-            }
+            to_unretire.push(entry.path());
             continue;
         }
-        std::fs::rename(entry.path(), folder.join(entry.file_name())).map_err(|e| e.to_string())?;
+        if matches!(store_hint(&entry.path())?, StoreHint::Saved { .. } | StoreHint::Unneeded) { continue; }
+        to_move.push(entry.path());
+    }
+    for path in to_unretire {
+        match std::fs::remove_file(path.join(".retiring")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+            _ => sync_directory(&path)?,
+        }
+    }
+    let folder = outside.join(format!("{SET_ASIDE}{}", PortableId::random()));
+    create_directory(&folder)?;
+    for path in to_move {
+        std::fs::rename(&path, folder.join(path.file_name().unwrap())).map_err(|e| e.to_string())?;
     }
     let kept = folder.join(format!("{SET_ASIDE}{}", list.file_name().and_then(OsStr::to_str).ok_or("A saved window list has no name")?));
     std::fs::rename(list, &kept).map_err(|e| e.to_string())?;
@@ -457,16 +465,18 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
         SessionStores::native(window.stores.clone(), Arc::new(|| {})).holding(lease.0.clone())
     }
 
-    fn sweep_candidates(&self, lease: &Self::Lease) -> Result<Vec<String>, String> {
+    fn unlisted_heads(&self, lease: &Self::Lease, skip: &BTreeSet<String>) -> Result<Vec<(String, StoreHint)>, String> {
         let window = self.owns(lease)?;
-        let mut keys = Vec::new();
+        let mut heads = Vec::new();
         for entry in std::fs::read_dir(&window.stores).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
-            if let Some(key) = entry.file_name().to_str() && check_store_key(key).is_ok() { keys.push(key.to_owned()); }
+            let Some(key) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if check_store_key(&key).is_err() || skip.contains(&key) { continue; }
+            heads.push((key, store_hint(&entry.path()).unwrap_or(StoreHint::Keep)));
         }
-        keys.sort();
-        Ok(keys)
+        heads.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(heads)
     }
 
     fn claim_for_sweep(&self, lease: &Self::Lease, key: &str) -> Result<SweepClaim, String> {
@@ -502,7 +512,9 @@ impl<S: SessionStorage + Send> WindowHost for NativeHost<S> where S::Lease: Send
     fn acquire_guard<'a>(&'a self, _key: &'a str) -> Pending<'a, Result<Option<()>, String>> { ready(Ok(Some(()))) }
     fn write_list<'a>(&'a self, manifest: &'a SessionManifest) -> Pending<'a, Result<(), String>> { ready(self.storage.publish(&self.lease, manifest).map_err(|f| f.error)) }
     fn set_restore_cause(&self, key: &str, cause: Option<&str>) -> Result<(), String> { self.storage.record_restore_cause(&self.lease, key, cause) }
-    fn sweep_candidates<'a>(&'a self) -> Pending<'a, Result<Vec<String>, String>> { ready(self.storage.sweep_candidates(&self.lease)) }
+    fn unlisted_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> {
+        ready(self.storage.unlisted_heads(&self.lease, skip))
+    }
     fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim, String>> { ready(self.storage.claim_for_sweep(&self.lease, key)) }
     fn acquire_list_gate<'a>(&'a self) -> Pending<'a, Result<Option<S::ListGate>, String>> { ready(self.storage.acquire_list_gate(&self.lease)) }
     fn confirmed_list_names<'a>(&'a self, gate: &'a S::ListGate, strict: bool) -> Pending<'a, Result<ListCheck, String>> {
@@ -525,7 +537,7 @@ fn claim_native<S: SessionStorage>(storage: &S, opening: &mut Opening) -> Result
                 Err(error) => { opening.unreadable.push(Notice { path: storage.location(&key), error }); continue; }
             };
             match saved {
-                ClaimedManifest::SetAside { .. } => set_aside = true,
+                ClaimedManifest::SetAside { .. } => { set_aside = true; spare.get_or_insert((lease, SessionManifest::default())); }
                 ClaimedManifest::Ready(saved) if !saved.drawings.is_empty() => {
                     if claimed.is_none() { claimed = Some((lease, saved)); } else { opening.others += 1; }
                 }

@@ -101,6 +101,12 @@ pub struct DocumentLocation {
     pub name: String,
 }
 impl DocumentLocation {
+    pub fn local_path(&self) -> Option<std::path::PathBuf> {
+        let uri = self.uri.as_str();
+        let local = uri.starts_with("file://") || uri.starts_with("\\\\") || std::path::Path::new(uri).is_absolute()
+            || uri.split_once(':').is_some_and(|(s, _)| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic());
+        local.then(|| std::path::PathBuf::from(uri.strip_prefix("file://").unwrap_or(uri)))
+    }
     pub(super) fn validate(&self) -> Result<(), FileFailure> {
         if self.uri.is_empty()
             || self.uri.len() > 16_384
@@ -521,6 +527,22 @@ impl DocumentFiles {
     }
 }
 
+pub(crate) fn opened_working_state(document: &Document) -> layer_core::WorkingState {
+    let scene = document.scene();
+    let occurrence = scene.order().iter().copied()
+        .find(|handle| scene.visible(*handle) && matches!(scene.source_target(*handle), Some(SourceTarget::Paint(_))))
+        .or_else(|| scene.order().iter().copied().find(|handle| matches!(scene.source_target(*handle), Some(SourceTarget::Paint(_)))))
+        .or_else(|| scene.order().first().copied());
+    let target = occurrence.and_then(|handle| scene.source_target(handle));
+    layer_core::WorkingState {
+        occurrence,
+        target,
+        layer_selection: occurrence.into_iter().collect(),
+        layer_anchor: occurrence,
+        ..layer_core::WorkingState::default()
+    }
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn retire_host_request(&mut self, id: u32) -> Result<(), String> {
         let index = self.state.requests.iter().position(|request| request.id == id).ok_or("Unknown host request")?;
@@ -611,16 +633,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             location.validate().map_err(|error| error.message(&localization))?;
         }
         if document.working.occurrence.is_none() && document.working.target.is_none() && document.working.generation == 0 {
-            let scene = document.scene();
-            let occurrence = scene.order().iter().copied()
-                .find(|handle| scene.visible(*handle) && matches!(scene.source_target(*handle), Some(SourceTarget::Paint(_))))
-                .or_else(|| scene.order().iter().copied().find(|handle| matches!(scene.source_target(*handle), Some(SourceTarget::Paint(_)))))
-                .or_else(|| scene.order().first().copied());
-            let target = occurrence.and_then(|handle| scene.source_target(handle));
-            document.working.occurrence = occurrence;
-            document.working.target = target;
-            document.working.layer_selection = occurrence.into_iter().collect();
-            document.working.layer_anchor = occurrence;
+            let opened = opened_working_state(&document);
+            document.working.occurrence = opened.occurrence;
+            document.working.target = opened.target;
+            document.working.layer_selection = opened.layer_selection;
+            document.working.layer_anchor = opened.layer_anchor;
         }
         let photo_name = location.is_none().then(|| {
             document.scene().order().iter().find_map(|handle| {
@@ -665,6 +682,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_document();
         self.refresh_commands();
         Ok(())
+    }
+
+    pub fn is_startup_drawing(&self) -> bool {
+        self.files.startup && self.state.document_file.location.is_none()
+            && !matches!(self.state.document_file.origin, DocumentOrigin::Gallery { .. })
+            && !self.state.document_file.modified && !self.engine.can_undo() && !self.engine.can_redo()
+    }
+    pub fn saved_for_away(&mut self) -> Option<DestinationFingerprint> {
+        let target = self.state.document_file.location.is_some() || matches!(self.state.document_file.origin, DocumentOrigin::Gallery { .. });
+        (target && !self.files.pending_import && self.files.pending.is_none() && !self.files_modified()
+            && (self.engine.can_undo() || self.engine.can_redo())).then(|| self.files.destination.clone()).flatten()
     }
 
     pub(super) fn refresh_file_state(&mut self) {

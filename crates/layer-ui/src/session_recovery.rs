@@ -194,10 +194,19 @@ impl SessionCapture {
     pub async fn checkpoint(&self,store:&mut layer_core::package::session_store::SessionStore,cancel:&AtomicBool)->Result<PortableId,String> {
         store.checkpoint(&self.editor,self.metadata()?,cancel).await
     }
+    pub async fn checkpoint_marked(&self,store:&mut layer_core::package::session_store::SessionStore,mark:layer_core::package::session_store::HeadMark,cancel:&AtomicBool)->Result<PortableId,String> {
+        store.checkpoint_marked(&self.editor,self.metadata()?,mark,cancel).await
+    }
 
 }
 
-pub struct SessionRestore {pub editor:layer_core::Editor,pub state:SessionDocumentState,last_export:Option<ExportRepeat>,adoption:Option<StoreAdoption>}
+struct RestoredView {
+    camera: SessionCamera,
+    guides_hidden: bool,
+    guides_unsnapped: bool,
+    active_guide: Option<SavedGuideChoice>,
+}
+pub struct SessionRestore {pub editor:layer_core::Editor,pub state:SessionDocumentState,view:Option<RestoredView>,last_export:Option<ExportRepeat>,adoption:Option<StoreAdoption>}
 #[cfg(not(target_arch="wasm32"))]
 pub type StoreAdoptionNotify=Box<dyn FnOnce(SessionStamp)+Send>;
 #[cfg(target_arch="wasm32")]
@@ -233,12 +242,26 @@ impl SessionRestore {
         let OpenSession {editor,metadata}=open;
         let (state,last_export)=Self::decode_metadata(metadata)?;
         editor.validate_checkpoint(state.saved_checkpoint).map_err(error)?;
-        Ok(Self {editor,state,last_export,adoption:None})
+        let view=Some(RestoredView {camera:state.camera.clone(),guides_hidden:state.guides_hidden,guides_unsnapped:state.guides_unsnapped,active_guide:state.active_guide});
+        Ok(Self {editor,state,view,last_export,adoption:None})
     }
     pub fn open(backing:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool)->Result<Self,String> {
         Self::from_core(layer_core::package::session::open(backing,limits,cancel)?)
     }
     pub fn document(&self)->&Document {self.editor.document()}
+    pub fn apply_opened_file(&mut self,fingerprint:DestinationFingerprint,location:Option<DocumentLocation>,origin:crate::DocumentOrigin,unsaved_name:Option<String>)->Result<(),String> {
+        let layer_core::WorkingState {generation,selection,selection_overlays,layer_selection:_,layer_anchor:_,solo_visibility,occurrence:_,target:_,inspect_mask:_,view_origin,vector_items:_}=&self.editor.document().working;
+        let mut working=super::document_files::opened_working_state(self.editor.document());
+        (working.generation,working.selection,working.solo_visibility,working.view_origin)=(*generation,selection.clone(),solo_visibility.clone(),*view_origin);
+        if working.solo_visibility.is_some() {working.selection_overlays.visibility=selection_overlays.visibility.clone();}
+        if working!=self.editor.document().working {self.editor.perform(layer_core::Edit::Working(working)).map_err(error)?;}
+        self.view=None;self.last_export=None;self.state.last_export=None;
+        (self.state.guides_hidden,self.state.guides_unsnapped,self.state.active_guide)=(false,false,None);
+        self.state.destination=Some(fingerprint);self.state.saved_checkpoint=self.editor.checkpoint();self.state.saved_rasters=None;
+        (self.state.unpublished,self.state.recovered,self.state.pending_import,self.state.pending_import_mark_seen)=(false,false,false,false);
+        (self.state.location,self.state.gallery,self.state.unsaved_name,self.state.pending_import_source)=(location,Some(origin),unsaved_name,None);
+        Ok(())
+    }
 }
 
 impl<R:CanvasRenderer> UiSession<R> {
@@ -282,15 +305,17 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.require_document_snapshot_idle()?;
         restore.state.validate()?;
         restore.editor.validate_checkpoint(restore.state.saved_checkpoint).map_err(error)?;
-        let camera=restore.state.camera.restore(&self.state.camera)?;
+        let view=restore.view.map(|view|Ok::<_,String>((view.camera.restore(&self.state.camera)?,view))).transpose()?;
         self.engine.restore_editor(restore.editor).map_err(error)?;
         self.files.saved_rasters=super::document_files::SavedRasters::restored(restore.state.saved_rasters,self.engine.document(),restore.state.saved_checkpoint,self.engine.checkpoint());
-        self.state.camera=camera;
-        self.rulers.visible = !restore.state.guides_hidden;
-        self.rulers.snapping = !restore.state.guides_unsnapped;
-        self.rulers.choice = super::rulers::GuideChoice::from_saved(restore.state.active_guide);
-        self.initial_fit=false;
-        self.restored_view=Some((restore.state.camera.clone(),self.camera_navigation_revision()));
+        if let Some((camera,view))=view {
+            self.state.camera=camera;
+            self.rulers.visible = !view.guides_hidden;
+            self.rulers.snapping = !view.guides_unsnapped;
+            self.rulers.choice = super::rulers::GuideChoice::from_saved(view.active_guide);
+            self.initial_fit=false;
+            self.restored_view=Some((view.camera,self.camera_navigation_revision()));
+        }
         self.files.saved_checkpoint=restore.state.saved_checkpoint;
         self.files.startup=false;
         let gallery_saved = matches!(restore.state.gallery, Some(crate::DocumentOrigin::Gallery { .. }));
@@ -410,7 +435,8 @@ impl SessionManifest {
                 None=>members.push(drawing),
             }
         }
-        self.reconcile(members,if active==0 {self.active}else{active},false)
+        let active=if active!=0 {active} else if self.active!=0 {self.active} else {members.first().map_or(0,|d|d.id)};
+        self.reconcile(members,active,false)
     }
     pub fn checkpoint(&self,mut drawings:Vec<SessionDrawing>,active:u64,clean_exit:bool)->Result<Self,String> {
         for drawing in &self.drawings {
@@ -524,7 +550,7 @@ pub enum RestoreChoice {Retry,Discard,Later}
 pub enum RestoreCause {Failed(String),Interrupted {previous:Option<String>}}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecoveryStep {Busy,Attempt(SessionDrawing),Choose(Vec<(SessionDrawing,RestoreCause)>),Done}
+pub enum RecoveryStep {Attempt(SessionDrawing),Choose(Vec<(SessionDrawing,RestoreCause)>),Done}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoreTicket {owner:u64,key:String,generation:u64}
@@ -545,7 +571,6 @@ pub struct SessionRecovery {
     attempted:BTreeSet<String>,
     failed:BTreeMap<String,String>,
     later:BTreeSet<String>,
-    armed:Option<u64>,
     taken:BTreeSet<u64>,
 }
 impl SessionRecovery {
@@ -570,8 +595,8 @@ impl SessionRecovery {
             && self.manifest.drawings.iter().any(|drawing|drawing.id==attempt.id && drawing.key==ticket.key)).ok_or_else(||"This restore already ended".into())
     }
     pub fn next(&self,live:&[&str])->RecoveryStep {
-        if !self.manifest.restoring.is_empty() {return RecoveryStep::Busy;}
-        let waiting=|drawing:&&SessionDrawing|!live.contains(&drawing.key.as_str()) && !self.later.contains(&drawing.key);
+        let waiting=|drawing:&&SessionDrawing|!live.contains(&drawing.key.as_str()) && !self.later.contains(&drawing.key)
+            && !self.manifest.restoring.iter().any(|attempt|attempt.id==drawing.id);
         let blocked=|drawing:&SessionDrawing|self.manifest.blocked.contains(&drawing.id);
         if let Some(drawing)=self.plan.iter().filter_map(|key|self.member(key).ok()).filter(waiting)
             .find(|drawing|!blocked(drawing) && !self.attempted.contains(&drawing.key)) {
@@ -589,21 +614,30 @@ impl SessionRecovery {
     }
     pub fn begin(&mut self,key:&str)->Result<(RestoreTicket,SessionManifest),String> {
         let id=self.member(key)?.id;
-        if !self.manifest.restoring.is_empty() {return Err("Another drawing is being restored".into());}
         self.manifest=self.manifest.begin_restore(id)?;self.failed.remove(key);self.attempted.insert(key.to_owned());
         Ok((RestoreTicket{owner:self.claim,key:key.to_owned(),generation:self.manifest.generation},self.manifest.clone()))
+    }
+    pub fn begin_reopen(&mut self,key:&str)->Result<(RestoreTicket,SessionManifest),String> {
+        layer_core::package::session_store::check_store_key(key)?;
+        if self.member(key).is_ok() {return Err("The drawing is already part of this editing session".into());}
+        if self.manifest.drawings.len()>=MAX_SESSION_DRAWINGS {return Err("Too many session drawings".into());}
+        let used:BTreeSet<_>=self.manifest.drawings.iter().map(|d|d.id).chain(self.taken.iter().copied()).collect();
+        let id=(1..=MAX_SESSION_DRAWING_ID).find(|id|!used.contains(id)).ok_or("Drawing identities are exhausted")?;
+        let mut next=self.manifest.next()?;next.drawings.push(SessionDrawing {id,key:key.to_owned()});
+        if next.active==0 {next.active=id;} next.clean_exit=false;
+        next.restoring.push(SessionRestoreAttempt {id,generation:next.generation});next.validate()?;
+        self.manifest=next;self.failed.remove(key);self.attempted.insert(key.to_owned());
+        Ok((RestoreTicket {owner:self.claim,key:key.to_owned(),generation:self.manifest.generation},self.manifest.clone()))
     }
     pub fn fail(&mut self,key:&str,cause:String)->Result<(),String> {
         self.member(key)?;self.attempted.insert(key.to_owned());self.failed.insert(key.to_owned(),cause);Ok(())
     }
     pub fn arm(&mut self,ticket:&RestoreTicket)->Result<SessionDrawing,String> {
-        self.open(ticket)?;self.armed=Some(ticket.generation);self.member(&ticket.key).cloned()
+        self.open(ticket)?;self.member(&ticket.key).cloned()
     }
-    pub fn armed(&self,ticket:&RestoreTicket)->bool {self.armed==Some(ticket.generation) && self.open(ticket).is_ok()}
     pub fn end(&mut self,ticket:&RestoreTicket,result:Result<u64,String>)->Result<SessionManifest,String> {
         let attempt=self.open(ticket)?;
         let mut manifest=self.manifest.finish_restore(attempt)?;
-        self.armed=None;
         match result {
             Ok(live)=>{self.taken.insert(live);manifest=manifest.bind_live(&[SessionDrawing {id:live,key:ticket.key.clone()}],&self.taken)?;},
             Err(cause)=>{self.failed.insert(ticket.key.clone(),cause);},
@@ -613,7 +647,7 @@ impl SessionRecovery {
     pub fn end_unsaved(&mut self,ticket:&RestoreTicket)->Result<SessionManifest,String> {
         let attempt=self.open(ticket)?;
         let manifest=self.manifest.finish_restore(attempt)?.remove(attempt.id)?;
-        self.armed=None;self.manifest=manifest;Ok(self.manifest.clone())
+        self.attempted.remove(&ticket.key);self.manifest=manifest;Ok(self.manifest.clone())
     }
     pub fn choose(&mut self,key:&str,choice:RestoreChoice)->Result<Option<SessionManifest>,String> {
         let id=self.member(key)?.id;
@@ -1088,10 +1122,10 @@ pub(crate) mod tests {
     fn restore_next(recovery:&mut SessionRecovery,live:&mut Vec<String>,result:Result<u64,String>)->SessionDrawing {
         let RecoveryStep::Attempt(drawing)=recovery.next(&live.iter().map(String::as_str).collect::<Vec<_>>()) else {panic!("expected an attempt")};
         let (ticket,begun)=recovery.begin(&drawing.key).unwrap();
-        assert_eq!(begun.restoring.len(),1);assert!(!recovery.armed(&ticket));
-        assert_eq!(recovery.arm(&ticket).unwrap(),drawing);assert!(recovery.armed(&ticket));
+        assert_eq!(begun.restoring.len(),1);
+        assert_eq!(recovery.arm(&ticket).unwrap(),drawing);
         if result.is_ok() {live.push(drawing.key.clone());}
-        let ended=recovery.end(&ticket,result).unwrap();assert!(ended.restoring.is_empty());assert!(!recovery.armed(&ticket));
+        let ended=recovery.end(&ticket,result).unwrap();assert!(ended.restoring.is_empty());assert!(recovery.arm(&ticket).is_err());
         drawing
     }
     #[test]
@@ -1117,8 +1151,8 @@ pub(crate) mod tests {
         restore_next(&mut recovery,&mut Vec::new(),Err("The GPU changed during recovery; try again.".into()));
         let RecoveryStep::Attempt(next)=recovery.next(&[]) else {panic!()};
         let (_,crashed)=recovery.begin(&next.key).unwrap();
-        assert_eq!(crashed.restoring.len(),1);assert!(recovery.begin("drawing-c").is_err());
-        assert_eq!(recovery.next(&[]),RecoveryStep::Busy);
+        assert_eq!(crashed.restoring.len(),1);assert!(recovery.begin(&next.key).is_err());
+        assert_eq!(recovery.next(&[]),RecoveryStep::Attempt(SessionDrawing{id:3,key:"drawing-c".into()}));
         let mut relaunched=SessionRecovery::claim(crashed,BTreeMap::from([(next.key.clone(),"Decoding stopped".to_owned())]),None).unwrap();
         assert_eq!(relaunched.manifest().blocked,vec![next.id]);
         assert_eq!(restore_next(&mut relaunched,&mut Vec::new(),Ok(2)).key,"drawing-b");
@@ -1139,7 +1173,7 @@ pub(crate) mod tests {
         assert_eq!(recovery.choose("drawing-b",RestoreChoice::Retry).unwrap(),None);
         let (retried,_)=recovery.begin("drawing-b").unwrap();
         assert!(recovery.end(&first,Err("late".into())).is_err());assert!(recovery.arm(&first).is_err());
-        assert!(recovery.close("drawing-b").is_err());assert!(recovery.begin("drawing-a").is_err());
+        assert!(recovery.close("drawing-b").is_err());assert!(recovery.begin("drawing-b").is_err());
         recovery.checkpoint(vec![SessionDrawing{id:2,key:"drawing-new".into()}],2,false).unwrap();
         let moved=recovery.manifest().drawings.iter().find(|drawing|drawing.key=="drawing-b").unwrap().id;
         assert_ne!(moved,2);assert_eq!(recovery.manifest().restoring[0].id,moved);
@@ -1153,7 +1187,7 @@ pub(crate) mod tests {
         let ended=recovery.end_unsaved(&ticket).unwrap();
         assert!(ended.restoring.is_empty() && ended.blocked.is_empty());assert_eq!(ended.active,3);
         assert_eq!(ended.drawings.iter().map(|drawing|drawing.key.as_str()).collect::<Vec<_>>(),["drawing-a","drawing-c"]);
-        assert!(!recovery.armed(&ticket));assert!(recovery.end_unsaved(&ticket).is_err());
+        assert!(recovery.arm(&ticket).is_err());assert!(recovery.end_unsaved(&ticket).is_err());
         assert_eq!(restore_next(&mut recovery,&mut live,Ok(1)).key,"drawing-a");
         assert_eq!(restore_next(&mut recovery,&mut live,Ok(3)).key,"drawing-c");
         assert_eq!(recovery.next(&["drawing-a","drawing-c"]),RecoveryStep::Done);
@@ -1193,7 +1227,7 @@ pub(crate) mod tests {
         let live=vec![SessionDrawing{id:6,key:"drawing-b".into()}];
         let staged=recovery.checkpoint(live.clone(),6,false).unwrap();
         assert_eq!(staged.drawings.iter().filter(|drawing|drawing.key=="drawing-b").map(|drawing|drawing.id).collect::<Vec<_>>(),vec![6]);
-        assert!(recovery.armed(&ticket));
+        assert_eq!(recovery.arm(&ticket).unwrap().id,6);
         let ended=recovery.end(&ticket,Ok(6)).unwrap();
         assert!(ended.restoring.is_empty());assert!(ended.blocked.is_empty());
         assert_eq!(recovery.checkpoint(live,6,false).unwrap().drawings.len(),3);
@@ -1334,7 +1368,7 @@ pub(crate) mod tests {
         let mut original=session(Platform::Gtk);original.frame(0,0).unwrap();
         let before=original.session_stamp();
         let mut state=original.session_document_state();state.saved_checkpoint=u64::MAX;
-        let candidate=SessionRestore{editor:layer_core::Editor::new(original.engine.document().clone()),state,last_export:None,adoption:None};
+        let candidate=SessionRestore{editor:layer_core::Editor::new(original.engine.document().clone()),state,view:None,last_export:None,adoption:None};
         assert!(original.restore_session(candidate,true,None).is_err());assert_eq!(original.session_stamp(),before);
     }
     #[cfg(not(target_arch="wasm32"))]
@@ -1549,5 +1583,360 @@ pub(crate) mod tests {
         assert!(s.recovery_document().busy && s.capture_session().is_err());
         s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase: ContactPhase::Cancel, action: Box::new(EffectAction::LayerOpacity { layer: vtok, opacity: 0.4 }) } }).unwrap();
         assert!(!s.recovery_document().busy && s.capture_session().is_ok());
+    }
+
+    #[test]
+    fn startup_drawing_saved_for_away_reopen_ticket_and_apply_opened_file_follow_rules() {
+        let mut s = session(Platform::Gtk);
+        s.mark_startup_drawing();
+        s.frame(0, 0).unwrap();
+        assert!(s.is_startup_drawing());
+        assert!(s.saved_for_away().is_none());
+
+        layer(&mut s, LayerAction::New { group: false, clipped: false });
+        s.frame(1, 1).unwrap();
+        assert!(!s.is_startup_drawing());
+        assert!(s.saved_for_away().is_none());
+
+        save(&mut s, true);
+        assert!(!s.is_startup_drawing());
+        let expected_fp = s.files.destination.clone().unwrap();
+        assert_eq!(s.saved_for_away(), Some(expected_fp.clone()));
+
+        let mut saved_blank = session(Platform::Gtk);
+        saved_blank.mark_startup_drawing();
+        saved_blank.frame(0, 0).unwrap();
+        assert!(saved_blank.is_startup_drawing());
+        save(&mut saved_blank, true);
+        assert!(!saved_blank.is_startup_drawing());
+        assert!(saved_blank.saved_for_away().is_none());
+
+        let mut restore = checkpoint(&s).load();
+        let new_loc = DocumentLocation { uri: "file:///tmp/renamed.capy".into(), name: "Renamed.capy".into() };
+        let new_origin = DocumentOrigin::Gallery { folder: crate::gallery::FolderId("default".into()), entry: crate::gallery::GalleryEntryId("Renamed.capy".into()) };
+        restore.apply_opened_file(expected_fp.clone(), Some(new_loc.clone()), new_origin.clone(), None).unwrap();
+        assert_eq!(restore.state.location, Some(new_loc.clone()));
+        assert_eq!(restore.state.gallery, Some(new_origin.clone()));
+        assert_eq!(restore.state.destination, Some(expected_fp.clone()));
+        assert!(!restore.state.unpublished);
+        assert_eq!(restore.state.saved_rasters, None);
+        let mut adopted = UiSession::from_project(Recorder::default(), restore.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+        adopted.frame(0, 0).unwrap();
+        adopted.restore_session(restore, false, Some(expected_fp)).unwrap();
+        assert!(!adopted.state.document_file.modified);
+        assert!(adopted.engine.can_undo());
+
+        let staged_empty = SessionManifest::default().stage(vec![SessionDrawing { id: 4, key: "a".into() }], 0).unwrap();
+        assert_eq!(staged_empty.active, 4);
+
+        let mut recovery = SessionRecovery::claim(SessionManifest::default(), BTreeMap::new(), None).unwrap();
+        let (ticket, list) = recovery.begin_reopen("kept-a").unwrap();
+        assert_eq!(list.drawings.len(), 1);
+        assert_eq!(list.active, list.drawings[0].id);
+        assert_eq!(list.restoring.len(), 1);
+        let cleared = recovery.end_unsaved(&ticket).unwrap();
+        assert!(cleared.drawings.is_empty());
+        assert!(cleared.restoring.is_empty());
+        let (ticket2, _) = recovery.begin_reopen("kept-a").unwrap();
+        let finished = recovery.end(&ticket2, Ok(7)).unwrap();
+        assert_eq!(finished.drawings, vec![SessionDrawing { id: 7, key: "kept-a".into() }]);
+        assert!(finished.restoring.is_empty());
+    }
+
+    #[test]
+    fn rev8_independent_tickets_and_harbor_takes_x_id_while_x_waits() {
+        let initial = SessionManifest::default()
+            .reconcile(
+                vec![
+                    SessionDrawing { id: 1, key: "x".into() },
+                    SessionDrawing { id: 2, key: "y".into() },
+                ],
+                1,
+                false,
+            )
+            .unwrap();
+        let mut recovery = SessionRecovery::claim(initial, BTreeMap::new(), None).unwrap();
+        let (ticket_x, _) = recovery.begin("x").unwrap();
+        let (ticket_h, after_h) = recovery.begin_reopen("harbor").unwrap();
+        assert_eq!(after_h.restoring.len(), 2);
+
+        let crashed = after_h.recover_interrupted().unwrap();
+        assert_eq!(crashed.blocked.len(), 2, "crash with two open attempts blocks both");
+
+        let (ticket_h2, after_h2) = recovery.begin_reopen("harbor-2").unwrap();
+        assert_eq!(after_h2.restoring.len(), 3);
+        assert_eq!(
+            recovery.next(&[]),
+            RecoveryStep::Attempt(SessionDrawing { id: 2, key: "y".into() }),
+            "next skips open attempts without Busy"
+        );
+
+        let after_harbor = recovery.end(&ticket_h, Ok(1)).unwrap();
+        assert!(after_harbor.drawings.contains(&SessionDrawing { id: 1, key: "harbor".into() }));
+        assert_eq!(after_harbor.restoring.len(), 2);
+
+        let after_x = recovery.end(&ticket_x, Ok(2)).unwrap();
+        assert!(after_x.drawings.contains(&SessionDrawing { id: 1, key: "harbor".into() }));
+        assert!(after_x.drawings.contains(&SessionDrawing { id: 2, key: "x".into() }));
+        assert_eq!(after_x.restoring.len(), 1);
+
+        let after_cancel = recovery.end_unsaved(&ticket_h2).unwrap();
+        assert!(after_cancel.restoring.is_empty());
+        assert!(!after_cancel.drawings.iter().any(|d| d.key == "harbor-2"));
+    }
+
+    #[test]
+    fn rev12_apply_opened_file_drops_saved_view_guides_and_last_export() {
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        layer(&mut s, LayerAction::New { group: false, clipped: false });
+        s.frame(1, 1).unwrap();
+        save(&mut s, true);
+        let expected_fp = s.files.destination.clone().unwrap();
+        for cmd in [CommandId::ZoomIn, CommandId::ZoomIn, CommandId::RotateRight, CommandId::FlipHorizontal, CommandId::SnapRulers, CommandId::ShowRulers] {
+            invoke(&mut s, cmd);
+        }
+        s.rulers.choice = super::rulers::GuideChoice::None;
+        let remembered = ExportRepeat {
+            recipe: ExportRecipe::web_share(),
+            location: DocumentLocation { uri: "private:export.png".into(), name: "Export.png".into() },
+            psd_report: None,
+        };
+        s.files.last_export = Some(remembered.clone());
+        s.frame(2, 2).unwrap();
+        assert!(s.state.camera.rotation != 0.0 && s.state.camera.flipped[0]);
+        assert!(!s.rulers.visible && !s.rulers.snapping);
+
+        let saved = checkpoint(&s);
+        let crashed = restore(&saved, true);
+        assert!(crashed.state.camera.rotation != 0.0 && crashed.state.camera.flipped[0]);
+        assert!(!crashed.initial_fit && crashed.restored_view.is_some());
+        assert!(!crashed.rulers.visible && !crashed.rulers.snapping && matches!(crashed.rulers.choice, super::rulers::GuideChoice::None));
+        assert_eq!(crashed.files.last_export, Some(remembered));
+        assert_eq!(crashed.state.document_file.export_uri.as_deref(), Some("private:export.png"));
+
+        let mut reopen = saved.load();
+        let new_loc = DocumentLocation { uri: "file:///tmp/reopened.capy".into(), name: "Reopened.capy".into() };
+        let new_origin = DocumentOrigin::Gallery { folder: crate::gallery::FolderId("default".into()), entry: crate::gallery::GalleryEntryId("Reopened.capy".into()) };
+        reopen.apply_opened_file(expected_fp.clone(), Some(new_loc), new_origin, None).unwrap();
+        let mut adopted = UiSession::from_project(Recorder::default(), reopen.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+        adopted.frame(0, 0).unwrap();
+        let expected_cam = adopted.state.camera.opening(adopted.engine.document().composition().size, adopted.state.camera.fit);
+        adopted.restore_session(reopen, false, Some(expected_fp)).unwrap();
+        assert_eq!(adopted.state.camera.rotation, 0.0);
+        assert_eq!(adopted.state.camera.flipped, [false, false]);
+        assert!((adopted.state.camera.zoom - expected_cam.zoom).abs() <= 1e-5 * expected_cam.zoom.max(1.0));
+        assert!(adopted.initial_fit && adopted.restored_view.is_none());
+        assert!(adopted.rulers.visible && adopted.rulers.snapping && matches!(adopted.rulers.choice, super::rulers::GuideChoice::Auto));
+        assert!(adopted.files.last_export.is_none() && adopted.state.document_file.export_uri.is_none());
+        assert!(!adopted.state.document_file.modified && adopted.engine.can_undo());
+    }
+
+    #[test]
+    fn undo_findings_reopen_clears_mask_inspection_and_paints_layer() {
+        use crate::session::test_support::pen_at;
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        let paint_occ = s.engine.document().working.occurrence.unwrap();
+        let SourceTarget::Paint(paint_h) = s.engine.document().scene().source_target(paint_occ).unwrap() else { panic!() };
+        layer(&mut s, LayerAction::AddMask { id: crate::session::occurrence_token(paint_occ), replace: false });
+        s.frame(1, 1).unwrap();
+        let mask_h = s.engine.document().scene().mask(paint_occ).unwrap().0.source;
+        save(&mut s, true);
+        let expected_fp = s.files.destination.clone().unwrap();
+        layer(&mut s, LayerAction::ShowMask { id: crate::session::occurrence_token(paint_occ), value: true });
+        s.frame(2, 2).unwrap();
+        assert_eq!(s.engine.document().working.inspect_mask, Some(paint_occ));
+        assert_eq!(s.engine.document().working.target, Some(SourceTarget::Coverage(mask_h)));
+        assert!(!s.state.document_file.modified);
+
+        let saved = checkpoint(&s);
+        let crashed = restore(&saved, true);
+        assert_eq!(crashed.engine.document().working.inspect_mask, Some(paint_occ));
+        assert_eq!(crashed.engine.document().working.target, Some(SourceTarget::Coverage(mask_h)));
+
+        let mut reopen = saved.load();
+        let loc = DocumentLocation { uri: "file:///tmp/mask.capy".into(), name: "Mask.capy".into() };
+        reopen.apply_opened_file(expected_fp.clone(), Some(loc), DocumentOrigin::External, None).unwrap();
+        let mut adopted = crate::session::test_support::launched(
+            UiSession::from_project(Recorder::default(), reopen.document().clone(), None, [500, 400], Platform::Gtk).unwrap(),
+        );
+        adopted.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+        adopted.frame(0, 0).unwrap();
+        adopted.restore_session(reopen, false, Some(expected_fp)).unwrap();
+        assert_eq!(adopted.engine.document().working.inspect_mask, None);
+        assert_eq!(adopted.engine.document().working.target, Some(SourceTarget::Paint(paint_h)));
+
+        let paint_before = adopted.engine.document().artwork.paint.get(paint_h).unwrap().raster.identity();
+        let mask_before = adopted.engine.document().artwork.coverage.get(mask_h).unwrap().raster.identity();
+        pen_at(&mut adopted, 1, layer_engine::PenPhase::Down, [100., 100.]);
+        pen_at(&mut adopted, 2, layer_engine::PenPhase::Move, [140., 120.]);
+        pen_at(&mut adopted, 3, layer_engine::PenPhase::Up, [140., 120.]);
+        adopted.frame(10, 10).unwrap();
+        assert_ne!(adopted.engine.document().artwork.paint.get(paint_h).unwrap().raster.identity(), paint_before);
+        assert_eq!(adopted.engine.document().artwork.coverage.get(mask_h).unwrap().raster.identity(), mask_before);
+        assert!(adopted.engine.can_undo());
+        invoke(&mut adopted, CommandId::Undo);
+        adopted.frame(11, 11).unwrap();
+        assert_eq!(adopted.engine.document().artwork.paint.get(paint_h).unwrap().raster.identity(), paint_before);
+        assert!(adopted.engine.can_undo());
+        invoke(&mut adopted, CommandId::Undo);
+        adopted.frame(12, 12).unwrap();
+        assert!(adopted.engine.document().scene().mask(paint_occ).is_none());
+    }
+
+    #[test]
+    fn undo_findings_reopen_working_state_matches_plain_opening_field_by_field() {
+        use crate::session::test_support::{package_bytes, rectangle};
+        use layer_core::{SelectionMaskProperties, WorkingState};
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        let lower_paint = s.engine.document().working.occurrence.unwrap();
+        layer(&mut s, LayerAction::AddMask { id: crate::session::occurrence_token(lower_paint), replace: false });
+        layer(&mut s, LayerAction::New { group: false, clipped: false });
+        invoke(&mut s, CommandId::NewSelectionLayer);
+        let sel_occ = s.engine.document().working.occurrence.unwrap();
+        let layer_core::OccurrenceContent::Selection(sel_h) = s.engine.document().scene().occurrence(sel_occ).unwrap().content else { panic!() };
+        s.frame(1, 1).unwrap();
+        save(&mut s, true);
+        let expected_fp = s.files.destination.clone().unwrap();
+
+        let bytes = package_bytes(&s.capture_artwork().unwrap());
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } =
+            layer_core::package::codec::open(backing, ProjectLimits::default(), &AtomicBool::new(false)).unwrap()
+        else { panic!() };
+        let plain_doc = Document::from_artwork(artwork).unwrap();
+        let plain = UiSession::from_project(Recorder::default(), plain_doc, None, [500, 400], Platform::Gtk).unwrap();
+
+        layer(&mut s, LayerAction::ShowMask { id: crate::session::occurrence_token(lower_paint), value: true });
+        let mut dirty = s.engine.document().working.clone();
+        dirty.layer_selection = [lower_paint, sel_occ].into();
+        dirty.layer_anchor = Some(sel_occ);
+        dirty.selection_overlays.visibility.insert(sel_occ, false);
+        dirty.selection_overlays.properties.insert(sel_h, SelectionMaskProperties { opacity: 0.35, ..Default::default() });
+        s.layer_edit(layer_core::Edit::Working(dirty)).unwrap();
+        s.frame(2, 2).unwrap();
+
+        let mut reopen = checkpoint(&s).load();
+        let loc = DocumentLocation { uri: "file:///tmp/plain.capy".into(), name: "Plain.capy".into() };
+        reopen.apply_opened_file(expected_fp.clone(), Some(loc.clone()), DocumentOrigin::External, None).unwrap();
+        let mut hit = UiSession::from_project(Recorder::default(), reopen.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+        hit.frame(0, 0).unwrap();
+        hit.restore_session(reopen, false, Some(expected_fp.clone())).unwrap();
+
+        let occ_id = |doc: &Document, h: Option<layer_core::OccurrenceHandle>| h.and_then(|h| doc.artwork.occurrences.id(h));
+        let occ_ids = |doc: &Document, set: &std::collections::BTreeSet<layer_core::OccurrenceHandle>| {
+            set.iter().filter_map(|&h| doc.artwork.occurrences.id(h)).collect::<std::collections::BTreeSet<_>>()
+        };
+        let target_id = |doc: &Document, t: Option<SourceTarget>| t.map(|t| match t {
+            SourceTarget::Paint(h) => (0u8, doc.artwork.paint.id(h)),
+            SourceTarget::Coverage(h) => (1u8, doc.artwork.coverage.id(h)),
+            SourceTarget::Selection(h) => (2u8, doc.artwork.selections.id(h)),
+        });
+
+        let hit_doc = hit.engine.document();
+        let plain_doc = plain.engine.document();
+        let WorkingState {
+            generation: hit_gen,
+            selection: hit_sel,
+            selection_overlays: hit_ov,
+            layer_selection: hit_ls,
+            layer_anchor: hit_la,
+            solo_visibility: hit_solo,
+            occurrence: hit_occ,
+            target: hit_tgt,
+            inspect_mask: hit_im,
+            view_origin: hit_vo,
+            vector_items: hit_vi,
+        } = &hit_doc.working;
+        let WorkingState {
+            generation: plain_gen,
+            selection: plain_sel,
+            selection_overlays: plain_ov,
+            layer_selection: plain_ls,
+            layer_anchor: plain_la,
+            solo_visibility: plain_solo,
+            occurrence: plain_occ,
+            target: plain_tgt,
+            inspect_mask: plain_im,
+            view_origin: plain_vo,
+            vector_items: plain_vi,
+        } = &plain_doc.working;
+        assert!(*hit_gen >= *plain_gen);
+        assert_eq!(hit_sel, plain_sel);
+        assert_eq!(hit_ov, plain_ov);
+        assert_eq!(occ_ids(hit_doc, hit_ls), occ_ids(plain_doc, plain_ls));
+        assert_eq!(occ_id(hit_doc, *hit_la), occ_id(plain_doc, *plain_la));
+        assert_eq!(hit_solo, plain_solo);
+        assert_eq!(occ_id(hit_doc, *hit_occ), occ_id(plain_doc, *plain_occ));
+        assert_eq!(target_id(hit_doc, *hit_tgt), target_id(plain_doc, *plain_tgt));
+        assert_eq!(occ_id(hit_doc, *hit_im), occ_id(plain_doc, *plain_im));
+        assert_eq!(hit_vo, plain_vo);
+        assert_eq!(hit_vi, plain_vi);
+
+        let mut with_steps = s.engine.document().working.clone();
+        with_steps.selection = Some(rectangle([4., 4., 20., 20.]));
+        with_steps.view_origin = [16, -8];
+        s.layer_edit(layer_core::Edit::Working(with_steps)).unwrap();
+        s.frame(3, 3).unwrap();
+        let mut reopen2 = checkpoint(&s).load();
+        reopen2.apply_opened_file(expected_fp.clone(), Some(loc), DocumentOrigin::External, None).unwrap();
+        let mut hit2 = UiSession::from_project(Recorder::default(), reopen2.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+        hit2.frame(0, 0).unwrap();
+        hit2.restore_session(reopen2, false, Some(expected_fp)).unwrap();
+        assert_eq!(hit2.engine.document().working.selection, Some(rectangle([4., 4., 20., 20.])));
+        assert_eq!(hit2.engine.document().working.view_origin, [16, -8]);
+        assert_eq!(hit2.engine.document().working.inspect_mask, None);
+        assert_eq!(hit2.engine.document().working.selection_overlays, Default::default());
+        assert_eq!(occ_id(hit2.engine.document(), hit2.engine.document().working.occurrence), occ_id(plain_doc, *plain_occ));
+    }
+
+    #[test]
+    fn undo_findings_reopen_with_solo_keeps_hidden_saved_selection_through_undo_redo() {
+        use layer_core::SelectionMaskProperties;
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        let paint = s.engine.document().working.occurrence.unwrap();
+        invoke(&mut s, CommandId::NewSelectionLayer);
+        let sel_occ = s.engine.document().working.occurrence.unwrap();
+        let layer_core::OccurrenceContent::Selection(sel_h) = s.engine.document().scene().occurrence(sel_occ).unwrap().content else { panic!() };
+        assert!(s.engine.document().effective_visibility(sel_occ));
+        layer(&mut s, LayerAction::Select { id: crate::session::occurrence_token(paint), mask: false });
+        layer(&mut s, LayerAction::Visibility { id: crate::session::occurrence_token(sel_occ), value: true });
+        assert!(s.engine.document().effective_visibility(sel_occ));
+        layer(&mut s, LayerAction::SoloSelected);
+        s.frame(1, 1).unwrap();
+        assert!(s.engine.document().working.solo_visibility.is_some());
+        assert!(!s.engine.document().effective_visibility(sel_occ));
+        let mut props = s.engine.document().working.clone();
+        props.selection_overlays.properties.insert(sel_h, SelectionMaskProperties { opacity: 0.4, ..Default::default() });
+        s.layer_edit(layer_core::Edit::Working(props)).unwrap();
+        save(&mut s, true);
+        let expected_fp = s.files.destination.clone().unwrap();
+
+        let mut reopen = checkpoint(&s).load();
+        let loc = DocumentLocation { uri: "file:///tmp/solo.capy".into(), name: "Solo.capy".into() };
+        reopen.apply_opened_file(expected_fp.clone(), Some(loc), DocumentOrigin::External, None).unwrap();
+        let mut adopted = crate::session::test_support::launched(
+            UiSession::from_project(Recorder::default(), reopen.document().clone(), None, [500, 400], Platform::Gtk).unwrap(),
+        );
+        adopted.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+        adopted.frame(0, 0).unwrap();
+        adopted.restore_session(reopen, false, Some(expected_fp)).unwrap();
+
+        assert!(adopted.engine.document().working.solo_visibility.is_some());
+        assert!(!adopted.engine.document().effective_visibility(sel_occ));
+        assert!(adopted.engine.document().working.selection_overlays.properties.is_empty());
+
+        invoke(&mut adopted, CommandId::Undo);
+        adopted.frame(2, 2).unwrap();
+        assert!(adopted.engine.document().working.solo_visibility.is_none());
+        assert!(adopted.engine.document().effective_visibility(sel_occ));
+
+        invoke(&mut adopted, CommandId::Redo);
+        adopted.frame(3, 3).unwrap();
+        assert!(adopted.engine.document().working.solo_visibility.is_some());
+        assert!(!adopted.engine.document().effective_visibility(sel_occ));
     }
 }

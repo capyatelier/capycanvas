@@ -77,3 +77,90 @@ fn a_checkpoint_writer_waits_for_an_existing_store_operation() {
     assert!(!binding.0.writer.lock().unwrap().busy);
     drop(binding);
 }
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn ending_a_writer_drops_the_store_before_waking_queued_takers_and_refuses_later_use() {
+    struct Directory(PathBuf);
+    impl Drop for Directory {fn drop(&mut self) {let _=std::fs::remove_dir_all(&self.0);}}
+    struct ProbeWake {path:PathBuf,woke:AtomicUsize,free_at_wake:AtomicBool}
+    impl Wake for ProbeWake {
+        fn wake(self:Arc<Self>) {self.wake_by_ref();}
+        fn wake_by_ref(self:&Arc<Self>) {
+            let free=pollster::block_on(SessionStore::try_open(&self.path)).unwrap().is_some();
+            self.free_at_wake.store(free,Ordering::SeqCst);
+            self.woke.fetch_add(1,Ordering::SeqCst);
+        }
+    }
+    let directory=Directory(std::env::temp_dir().join(format!("capy-writer-end-{}",PortableId::random())));
+    let binding=DrawingStore::new(&directory.0,Some("drawing")).unwrap();
+    let path=binding.path().to_path_buf();
+    let held=binding.clone();
+    let (entered_tx,entered_rx)=std::sync::mpsc::channel();let (release_tx,release_rx)=std::sync::mpsc::channel();
+    let worker=std::thread::spawn(move ||pollster::block_on(held.with_store(async |store| {
+        entered_tx.send(store.path.clone()).unwrap();release_rx.recv().unwrap();Ok::<_,String>(())
+    })));
+    assert_eq!(entered_rx.recv().unwrap(),path);
+    let probe=Arc::new(ProbeWake {path:path.clone(),woke:AtomicUsize::new(0),free_at_wake:AtomicBool::new(false)});
+    let waker=Waker::from(probe.clone());
+    let mut queued_store=std::pin::pin!(binding.with_store(async |_| Ok(())));
+    let mut queued_retire=std::pin::pin!(binding.with_retirement_store(async |_| Ok(())));
+    assert!(queued_store.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    assert!(queued_retire.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+    let ended=binding.end();
+    assert!(binding.is_ended());
+    drop(ended);
+    assert_eq!(probe.woke.load(Ordering::SeqCst),0);
+    assert!(pollster::block_on(SessionStore::try_open(&path)).unwrap().is_none());
+
+    release_tx.send(()).unwrap();
+    worker.join().unwrap().unwrap();
+    assert_eq!(probe.woke.load(Ordering::SeqCst),2);
+    assert!(probe.free_at_wake.load(Ordering::SeqCst));
+    assert_eq!(queued_store.as_mut().poll(&mut Context::from_waker(&waker)),Poll::Ready(Err(CLOSING_DRAWING.into())));
+    assert_eq!(queued_retire.as_mut().poll(&mut Context::from_waker(&waker)),Poll::Ready(Err(CLOSING_DRAWING.into())));
+    assert_eq!(pollster::block_on(binding.with_store(async |_| Ok(()))).unwrap_err(),CLOSING_DRAWING);
+    assert_eq!(pollster::block_on(binding.with_retirement_store(async |_| Ok(()))).unwrap_err(),CLOSING_DRAWING);
+    assert_eq!(pollster::block_on(binding.storage_facts()).unwrap_err(),CLOSING_DRAWING);
+
+    let idle=DrawingStore::new(&directory.0,Some("drawing")).unwrap();
+    pollster::block_on(idle.with_store(async |_| Ok(()))).unwrap();
+    let ended_idle=idle.end();
+    assert!(pollster::block_on(SessionStore::try_open(&path)).unwrap().is_none());
+    drop(ended_idle);
+    assert!(pollster::block_on(SessionStore::try_open(&path)).unwrap().is_some());
+    assert_eq!(pollster::block_on(idle.with_store(async |_| Ok(()))).unwrap_err(),CLOSING_DRAWING);
+}
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn ended_idle_writer_keeps_takers_pending_until_store_drops_and_path_is_free() {
+    struct Directory(PathBuf);
+    impl Drop for Directory {fn drop(&mut self) {let _=std::fs::remove_dir_all(&self.0);}}
+    struct ProbeWake {path:PathBuf,woke:AtomicUsize,free_at_wake:AtomicBool}
+    impl Wake for ProbeWake {
+        fn wake(self:Arc<Self>) {self.wake_by_ref();}
+        fn wake_by_ref(self:&Arc<Self>) {
+            let free=pollster::block_on(SessionStore::try_open(&self.path)).unwrap().is_some();
+            self.free_at_wake.store(free,Ordering::SeqCst);
+            self.woke.fetch_add(1,Ordering::SeqCst);
+        }
+    }
+    let directory=Directory(std::env::temp_dir().join(format!("capy-writer-end-idle-{}",PortableId::random())));
+    let idle=DrawingStore::new(&directory.0,Some("drawing")).unwrap();
+    let path=idle.path().to_path_buf();
+    pollster::block_on(idle.with_store(async |_| Ok(()))).unwrap();
+    let ended=idle.end();
+    let probe=Arc::new(ProbeWake {path:path.clone(),woke:AtomicUsize::new(0),free_at_wake:AtomicBool::new(false)});
+    let waker=Waker::from(probe.clone());
+    let mut taker=std::pin::pin!(idle.with_store(async |_| Ok(())));
+    assert!(taker.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    assert_eq!(probe.woke.load(Ordering::SeqCst),0);
+    assert!(pollster::block_on(SessionStore::try_open(&path)).unwrap().is_none());
+    drop(ended);
+    assert_eq!(probe.woke.load(Ordering::SeqCst),1);
+    assert!(probe.free_at_wake.load(Ordering::SeqCst));
+    assert_eq!(taker.as_mut().poll(&mut Context::from_waker(&waker)),Poll::Ready(Err(CLOSING_DRAWING.into())));
+    assert!(pollster::block_on(SessionStore::try_open(&path)).unwrap().is_some());
+}

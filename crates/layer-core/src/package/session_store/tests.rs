@@ -331,7 +331,7 @@
         let capture=editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap();
         let directory=Directory::new();let cancel=AtomicBool::new(false);
         let mut store=SessionStore::open(&directory.0).wait().unwrap();
-        let generation=store.checkpoint_within(&capture,json!({}).into(),bound,super::super::json::MAX_JSON_NODES,&cancel).wait().unwrap();
+        let generation=store.checkpoint_within(&capture,json!({}).into(),bound,super::super::json::MAX_JSON_NODES,None,&cancel).wait().unwrap();
         assert!(fs::metadata(store.generation_path(generation)).unwrap().len()<=bound);
         drop(store);
         let mut restored=SessionStore::open(&directory.0).wait().unwrap().load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
@@ -1873,7 +1873,7 @@
         let capture=original.capture_session(original.capture(1,Default::default()).unwrap()).unwrap();
         let directory=Directory::new();let cancel=AtomicBool::new(false);
         let mut store=SessionStore::open(&directory.0).wait().unwrap();
-        let generation=store.checkpoint_within(&capture,json!({}).into(),ProjectLimits::default().metadata_bytes,node_bound,&cancel).wait().unwrap();
+        let generation=store.checkpoint_within(&capture,json!({}).into(),ProjectLimits::default().metadata_bytes,node_bound,None,&cancel).wait().unwrap();
         assert!(crate::json_bytes_metrics(&fs::read(store.generation_path(generation)).unwrap()).nodes<=node_bound);
         drop(store);
         let mut restored=SessionStore::open(&directory.0).wait().unwrap().load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
@@ -2152,4 +2152,171 @@
         assert_eq!(meta_disk.0.lock().unwrap().head_flushes, flushes_paired, "confirm skips already paired slots");
         meta_disk.restart(Unflushed::Lost);
         assert_eq!(meta.read().wait().unwrap(), Some(b"v1".to_vec()));
+    }
+
+    #[test]
+    fn checkpoint_marked_writes_both_slots_reuses_exact_metadata_and_load_strict_refuses_fallback_or_partial() {
+        use super::metadata::tests::{Memory, Unflushed};
+        let cancel = AtomicBool::new(false);
+        let disk = Memory::default();
+        let open_mem = |disk: &Memory| {
+            SessionStore::open_transport(
+                PathBuf::from(format!("mem-saved-mark-{}", PortableId::random())),
+                Arc::new(disk.clone()),
+                Arc::new(()),
+                ReadCache::process(),
+            )
+            .wait()
+        };
+        let mark_a = HeadMark::Saved { at_ms: 1000, bytes: 42, sha256: "a".repeat(64) };
+        let mark_b = HeadMark::Saved { at_ms: 2000, bytes: 42, sha256: "a".repeat(64) };
+        let cap1 = capture(7);
+        let mut store = open_mem(&disk).unwrap();
+        io::create(&disk, ".retiring", b"retiring\n", &cancel).wait().unwrap();
+        let g1 = store.checkpoint_marked(&cap1.editor, cap1.metadata.clone(), mark_a.clone(), &cancel).wait().unwrap();
+        assert!(!io::marker(&disk, ".retiring").wait().unwrap());
+        let pub1 = head::read(&disk).wait().unwrap().unwrap();
+        assert!(pub1.paired);
+        assert_eq!(pub1.head.mark, Some(mark_a.clone()));
+        assert_eq!(store.mark(), Some(&mark_a));
+        assert!(!holds_checkpoint_io(&disk).wait().unwrap());
+        assert!(!is_deletable_io(&disk).wait().unwrap());
+        assert_eq!(
+            store_hint_io(&disk).wait().unwrap(),
+            StoreHint::Saved { generation: g1, at_ms: 1000, bytes: 42, sha256: "a".repeat(64) }
+        );
+
+        let gens_before = disk.0.lock().unwrap().files.keys().filter(|k| k.starts_with("generations/")).count();
+        let g1_reused = store.checkpoint_marked(&cap1.editor, cap1.metadata.clone(), mark_b.clone(), &cancel).wait().unwrap();
+        assert_eq!(g1_reused, g1);
+        assert_eq!(disk.0.lock().unwrap().files.keys().filter(|k| k.starts_with("generations/")).count(), gens_before);
+        let pub_reused = head::read(&disk).wait().unwrap().unwrap();
+        assert!(pub_reused.paired);
+        assert_eq!(pub_reused.head.mark, Some(mark_b.clone()));
+
+        let renamed = SessionMetadata::from(json!({"marker": 7, "name": "Renamed.capy"}));
+        let g2 = store.checkpoint_marked(&cap1.editor, renamed.clone(), mark_b.clone(), &cancel).wait().unwrap();
+        assert_ne!(g2, g1);
+        assert_eq!(head::read(&disk).wait().unwrap().unwrap().head.mark, Some(mark_b.clone()));
+
+        let mut document = Document::new(PortableId::random(), 256, 256, DocumentNames { paint: "ink".into(), paper: "paper".into() });
+        let target = document.working.target.unwrap();
+        *document.target_raster_mut(target).unwrap() = tile_revision(1);
+        let mut editor = Editor::new(document);
+        editor.perform(crate::Edit::SetRaster { target, revision: tile_revision(2) }).unwrap();
+        let cap_steps = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+        let g_prev = store.checkpoint(&cap_steps, json!({"step": 1}).into(), &cancel).wait().unwrap();
+        let g_cur = store.checkpoint_marked(&cap_steps, json!({"step": 2}).into(), mark_b.clone(), &cancel).wait().unwrap();
+        assert!(store.load_strict(ProjectLimits::default(), &cancel).wait().unwrap().is_some());
+        disk.0.lock().unwrap().files.get_mut(&format!("generations/{g_cur}.json")).unwrap().visible = b"corrupt".to_vec();
+        assert!(store.load_strict(ProjectLimits::default(), &cancel).wait().is_err());
+        let fallback = store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap();
+        assert_eq!(store.loaded_generation(), Some(g_prev));
+        drop(fallback);
+
+        let g_good = store.checkpoint(&cap_steps, json!({"step": 3}).into(), &cancel).wait().unwrap();
+        let pack_name = disk.0.lock().unwrap().files.keys().find(|name| name.starts_with("packs/")).unwrap().clone();
+        {
+            let mut state = disk.0.lock().unwrap();
+            let entry = state.files.get_mut(&pack_name).unwrap();
+            let mid = entry.visible.len() / 2;
+            entry.visible[mid] ^= 0xff;
+        }
+        drop(store);
+        let mut reopened = open_mem(&disk).unwrap();
+        assert!(reopened.load_strict(ProjectLimits::default(), &cancel).wait().is_err());
+        let loaded = reopened.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap();
+        assert_eq!(reopened.loaded_generation(), Some(g_good));
+        drop((loaded, reopened));
+
+        let slot2_disk = Memory::default();
+        let mut store = open_mem(&slot2_disk).unwrap();
+        let cap_a = capture(10);
+        store.checkpoint(&cap_a.editor, cap_a.metadata.clone(), &cancel).wait().unwrap();
+        let seq_before = store.sequence;
+        let flushes_before = slot2_disk.0.lock().unwrap().head_flushes;
+        slot2_disk.0.lock().unwrap().fail_next_head_flush = true;
+        assert!(store.checkpoint_marked(&cap_a.editor, cap_a.metadata.clone(), mark_a.clone(), &cancel).wait().is_err());
+        assert!(store.unflushed);
+        assert_eq!(store.sequence, seq_before);
+        let cap_b = capture(11);
+        store.checkpoint(&cap_b.editor, cap_b.metadata.clone(), &cancel).wait().unwrap();
+        assert!(!store.unflushed);
+        assert!(slot2_disk.0.lock().unwrap().head_flushes > flushes_before);
+        drop(store);
+        slot2_disk.restart(Unflushed::Lost);
+        let mut reopened = open_mem(&slot2_disk).unwrap();
+        assert_eq!(reopened.mark(), None);
+        assert_eq!(reopened.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().metadata.value["marker"], 11);
+    }
+
+    #[test]
+    fn store_hint_and_decode_store_hint_classify_every_copy_state() {
+        let cancel = AtomicBool::new(false);
+        let empty = Directory::new();
+        fs::create_dir_all(&empty.0).unwrap();
+        assert_eq!(store_hint(&empty.0).unwrap(), StoreHint::Keep);
+
+        let only_lock = Directory::new();
+        fs::create_dir_all(&only_lock.0).unwrap();
+        fs::write(only_lock.0.join(".lock"), b"").unwrap();
+        assert_eq!(store_hint(&only_lock.0).unwrap(), StoreHint::Deletable);
+
+        let retired_empty = Directory::new();
+        fs::create_dir_all(&retired_empty.0).unwrap();
+        fs::write(retired_empty.0.join(".retired"), b"").unwrap();
+        fs::write(retired_empty.0.join(".lock"), b"").unwrap();
+        assert_eq!(store_hint(&retired_empty.0).unwrap(), StoreHint::Keep);
+        assert_eq!(decode_store_hint(true, false, None, None, None), StoreHint::Keep);
+
+        fs::write(retired_empty.0.join("head.1"), b"leftover").unwrap();
+        assert_eq!(store_hint(&retired_empty.0).unwrap(), StoreHint::Deletable);
+        assert_eq!(decode_store_hint(false, true, None, None, None), StoreHint::Deletable);
+
+        let dir = Directory::new();
+        let mut store = SessionStore::open(&dir.0).wait().unwrap();
+        let cap = capture(3);
+        let g = store.checkpoint(&cap.editor, cap.metadata.clone(), &cancel).wait().unwrap();
+        assert_eq!(store_hint(&dir.0).unwrap(), StoreHint::Keep);
+
+        let mark = HeadMark::Saved { at_ms: 55, bytes: 9, sha256: "b".repeat(64) };
+        let gs = store.checkpoint_marked(&cap.editor, cap.metadata.clone(), mark, &cancel).wait().unwrap();
+        assert_eq!(gs, g);
+        assert_eq!(
+            store_hint(&dir.0).unwrap(),
+            StoreHint::Saved { generation: g, at_ms: 55, bytes: 9, sha256: "b".repeat(64) }
+        );
+        let h0 = fs::read(dir.0.join("head.0")).unwrap();
+        let h1 = fs::read(dir.0.join("head.1")).unwrap();
+        assert_eq!(
+            decode_store_hint(false, false, Some(&h0), Some(&h1), None),
+            StoreHint::Saved { generation: g, at_ms: 55, bytes: 9, sha256: "b".repeat(64) }
+        );
+
+        store.mark_unneeded().wait().unwrap();
+        assert_eq!(store_hint(&dir.0).unwrap(), StoreHint::Unneeded);
+        drop(store);
+
+        let oversized = Directory::new();
+        fs::create_dir_all(&oversized.0).unwrap();
+        fs::write(oversized.0.join("head.json"), vec![b'x'; HEAD_LEGACY_BYTES + 1]).unwrap();
+        assert_eq!(store_hint(&oversized.0).unwrap(), StoreHint::Keep);
+        assert_eq!(decode_store_hint(false, false, None, None, Some(&vec![b'x'; HEAD_LEGACY_BYTES + 1])), StoreHint::Keep);
+
+        let upgrade = Directory::new();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.0.15/session");
+        copy_fixture(&fixture, &upgrade.0);
+        fs::write(upgrade.0.join("head.1"), vec![0x5a; HEAD_SLOT_BYTES]).unwrap();
+        assert_eq!(store_hint(&upgrade.0).unwrap(), StoreHint::Keep);
+        let leg = fs::read(upgrade.0.join("head.json")).unwrap();
+        assert_eq!(decode_store_hint(false, false, None, Some(&vec![0x5a; HEAD_SLOT_BYTES]), Some(&leg)), StoreHint::Keep);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.0.join("head.1");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(store_hint(&dir.0).is_err());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }

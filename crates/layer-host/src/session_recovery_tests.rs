@@ -1,10 +1,10 @@
 use super::*;
-use crate::recovery::{Capture, Restored, SweepOutcome};
-use crate::session_stores::StoreWork;
+use crate::recovery::{Capture, ReopenQuery, Restored, SweepOutcome};
+use crate::session_stores::{CloseEnd, KeepCapture, StoreResult, StoreWork};
 use layer_core::ProjectLimits;
-use layer_core::package::{session_store::{CompactionActivity, MetadataStore, NativeStoreOpener, SessionImportError, SessionStore, SweepClaim, claim_sweep_path, import_session_directories}, storage_budget::StorageFacts,
+use layer_core::package::{session_store::{CompactionActivity, MetadataStore, NativeStoreOpener, SessionImportError, SessionStore, StoreHint, SweepClaim, claim_sweep_path, import_session_directories}, storage_budget::StorageFacts,
     store_io::{DirectoryEntry, FileAccess, FileFuture, FileTransport, NativeTransport, Removal, StoreFile}};
-use layer_ui::{Platform, UiSession, session_recovery::{MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionStamp, away::{AWAY_FOLDER, saved_names}}};
+use layer_ui::{DestinationFingerprint, DocumentLocation, DocumentOrigin, Platform, UiSession, gallery::GalleryRef, session_recovery::{MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionRestore, SessionStamp, away::{AWAY_FOLDER, saved_names}}};
 use std::{cell::RefCell, collections::VecDeque, sync::{Mutex, atomic::{AtomicBool, Ordering}, mpsc}, time::Duration};
 
 struct RecoveryWindow<S: SessionStorage + Send>(crate::recovery::RecoveryWindow<NativeHost<S>>) where S::Lease: Send, S::ListGate: Send;
@@ -28,6 +28,12 @@ impl<S: SessionStorage + Send> RecoveryWindow<S> where S::Lease: Send, S::ListGa
         pollster::block_on(self.0.checkpoint(live, active, clean_exit, captures))
     }
     fn close(&mut self, key: &str) -> Result<(), String> { pollster::block_on(self.0.close(key)) }
+    fn close_keep(&mut self, key: &str, id: u64, keep: KeepCapture) -> Result<Option<String>, String> {
+        let held_id = MAX_SESSION_DRAWING_ID - id;
+        self.stores().put_away(id, held_id, keep)?;
+        pollster::block_on(self.0.settle(Some(key)))
+    }
+    fn reopen(&mut self, query: ReopenQuery) -> Option<(RestoreTicket, Box<SessionRestore>)> { pollster::block_on(self.0.reopen(query)) }
     fn discard_set_aside(&self, list: &Path) -> Result<(), String> { pollster::block_on(self.0.discard_set_aside(list)) }
     fn take_warnings(&mut self) -> Vec<String> { self.0.take_warnings() }
 }
@@ -42,7 +48,7 @@ impl<S: SessionStorage + Sync> WindowHost for SweepHost<'_, S> where S::Lease: S
     fn copies(&self) -> &SessionStores { unreachable!() }
     fn acquire_guard<'a>(&'a self, _: &'a str) -> Pending<'a, Result<Option<()>, String>> { unreachable!() }
     fn write_list<'a>(&'a self, _: &'a SessionManifest) -> Pending<'a, Result<(), String>> { unreachable!() }
-    fn sweep_candidates<'a>(&'a self) -> Pending<'a, Result<Vec<String>, String>> { ready(self.0.sweep_candidates(self.1)) }
+    fn unlisted_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> { ready(self.0.unlisted_heads(self.1, skip)) }
     fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim, String>> { ready(self.0.claim_for_sweep(self.1, key)) }
     fn acquire_list_gate<'a>(&'a self) -> Pending<'a, Result<Option<S::ListGate>, String>> { ready(self.0.acquire_list_gate(self.1)) }
     fn confirmed_list_names<'a>(&'a self, gate: &'a S::ListGate, strict: bool) -> Pending<'a, Result<ListCheck, String>> {
@@ -56,7 +62,7 @@ trait TestCollect: SessionStorage + Sync + Sized where Self::Lease: Sync, Self::
     }
     fn collect(&self, lease: &Self::Lease, live: &BTreeSet<String>, cancel: &AtomicBool) -> Result<usize, String> {
         let mut deleted = 0;
-        for key in self.sweep_candidates(lease)? {
+        for (key, _) in self.unlisted_heads(lease, live)? {
             if cancel.load(Ordering::Acquire) { break; }
             if self.sweep_one(lease, &key, live)? == SweepOutcome::Deleted { deleted += 1; }
         }
@@ -202,7 +208,7 @@ impl SessionStorage for Scripted {
         SessionStores::with_opener(lease.0.stores.clone(), Arc::new(NativeStoreOpener), execute, Arc::new(|| {}), || 0, CompactionActivity::default())
             .holding(lease.0.clone())
     }
-    fn sweep_candidates(&self, lease: &Self::Lease) -> Result<Vec<String>, String> { self.inner.sweep_candidates(lease) }
+    fn unlisted_heads(&self, lease: &Self::Lease, skip: &BTreeSet<String>) -> Result<Vec<(String, StoreHint)>, String> { self.inner.unlisted_heads(lease, skip) }
     fn claim_for_sweep(&self, lease: &Self::Lease, key: &str) -> Result<SweepClaim, String> { self.inner.claim_for_sweep(lease, key) }
     fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<OwnerLock>, String> { self.inner.acquire_list_gate(lease) }
     fn confirmed_list_names(&self, lease: &Self::Lease, gate: &OwnerLock, strict: bool) -> Result<ListCheck, String> {
@@ -503,7 +509,7 @@ fn startup_restores_a_released_drawing_offers_a_broken_one_and_discards_it() {
                     offered.push(drawing.key.clone());
                     window.choose(&drawing.key, RestoreChoice::Discard).unwrap();
                 },
-                RecoveryStep::Busy | RecoveryStep::Done => break,
+                RecoveryStep::Done => break,
             }
         }
         assert_eq!((live, offered), (vec![good.key.clone()], vec![broken.key.clone()]), "{layout:?}");
@@ -661,7 +667,7 @@ fn a_clean_exit_needs_every_live_drawing_saved() {
     assert!(!has_head(&SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), window.key()).join(&other.key)));
     window.checkpoint(vec![fresh.clone()], 1, false, vec![capture(&fresh)]).unwrap();
     *parked.lock().unwrap() = Some(Vec::new());
-    window.stores().close_copy(&fresh.key, true).unwrap();
+    window.stores().close_copy(&fresh.key, CloseEnd::Unneeded).unwrap();
     assert!(window.checkpoint(vec![fresh.clone()], 1, true, vec![capture(&fresh)]).is_err());
     assert!(!saved_list(&sessions, SessionLayout::WINDOWS, window.key()).clean_exit, "an unsaved capture is never a clean exit");
     drop(parked.lock().unwrap().take());
@@ -691,7 +697,7 @@ fn a_published_close_is_accepted_when_cleanup_fails() {
 }
 
 #[test]
-fn a_refused_restore_end_moves_the_binding_only_once_published() {
+fn a_refused_restore_end_still_hands_over_the_binding() {
     let sessions = scratch("end");
     place(&sessions, SessionLayout::WINDOWS, "window", &released(), &[("drawing-a", &compat("1.1.0").join("drawing-a"))]);
     let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::WINDOWS, [Fault::Pass, Fault::Refused]), None).unwrap();
@@ -1052,17 +1058,19 @@ fn no_recorded_sequence_deletes_a_drawing_a_saved_list_may_name() {
 }
 
 #[test]
-fn captures_must_match_the_drawings_their_ids_are_bound_to() {
+fn captures_must_match_bound_keys_and_follow_moved_ids() {
     let sessions = scratch("swap");
     let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::WINDOWS, []), None).unwrap();
     let (a, b) = (allocated(&window, 1), allocated(&window, 2));
     window.checkpoint(vec![a.clone(), b.clone()], 1, false, vec![capture(&a), capture(&b)]).unwrap();
-    let swapped = [SessionDrawing { id: 2, key: a.key.clone() }, SessionDrawing { id: 1, key: b.key.clone() }, allocated(&window, 3)];
-    assert!(window.checkpoint(swapped.to_vec(), 2, true, swapped.iter().map(capture).collect()).is_err(), "swapped identities are refused");
-    assert_eq!(saved_list(&sessions, SessionLayout::WINDOWS, window.key()).drawings, [a.clone(), b.clone()], "nothing is staged under swapped identities");
-    let bound = window.stores().bindings().into_iter().map(|(id, store)| (id, store.key().to_owned())).collect::<BTreeMap<_, _>>();
-    assert_eq!((&bound[&1], &bound[&2]), (&a.key, &b.key), "the bindings stay as they were");
+    let unbound = [a.clone(), SessionDrawing { id: 3, key: "unbound".into() }];
+    assert!(window.checkpoint(unbound.to_vec(), 1, true, unbound.iter().map(capture).collect()).is_err(), "unbound keys are refused");
+    assert_eq!(saved_list(&sessions, SessionLayout::WINDOWS, window.key()).drawings, [a.clone(), b.clone()], "nothing is staged under unbound keys");
     assert!(!saved_list(&sessions, SessionLayout::WINDOWS, window.key()).clean_exit);
+
+    window.stores().transfer_binding(1, 99).unwrap();
+    let _blank = allocated(&window, 1);
+    window.checkpoint(vec![a.clone(), b.clone()], 1, false, vec![capture(&a), capture(&b)]).expect("queued checkpoint finds moved binding by key even after tab id reuse");
     drop(window);
     std::fs::remove_dir_all(sessions).unwrap();
 }
@@ -1093,7 +1101,7 @@ fn a_withdrawal_superseded_by_a_retire_fails_the_close(sessions: &Path) -> Vec<P
     let parked = storage.parked.clone();
     let (mut window, _) = RecoveryWindow::open(storage, None).unwrap();
     *parked.lock().unwrap() = Some(Vec::new());
-    window.stores().close_copy("first", true).unwrap();
+    window.stores().close_copy("first", CloseEnd::Unneeded).unwrap();
     assert!(window.close("first").is_err(), "a close while another mark is parked fails");
     drop(parked.lock().unwrap().take());
     drop(window);
@@ -1297,12 +1305,13 @@ fn an_unreadable_list_offers_its_drawings_and_discard_removes_only_the_list_and_
         for key in ["leaving", "one", "two"] { window.choose(key, RestoreChoice::Later).unwrap(); }
         let stores = layout.stores_path(&packed, window.key());
         drop(window);
-        let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
         assert!(opening.set_aside.is_empty(), "{layout:?}");
         assert_eq!(offered(&window), ["leaving", "one", "two"], "{layout:?} drawings left for later are offered again");
         assert!(has_head(&stores.join("one")) && has_head(&stores.join("two")) && has_head(&stores.join("leaving")), "{layout:?}");
         if !layout.per_window {
-            assert!(["torn", "corrupt"].iter().all(|store| window_stores.join(store).join(".retired").exists()), "collection resumes once the list is discarded");
+            window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+            assert!(["torn", "corrupt"].iter().all(|store| window_stores.join(store).join(".retired").exists()), "collection resumes on first checkpoint once the list is discarded");
         }
         drop(window);
         std::fs::remove_dir_all(sessions).unwrap();
@@ -1329,9 +1338,10 @@ fn a_list_set_aside_by_released_gtk_offers_only_unlisted_drawings_until_discarde
     window.discard_set_aside(&set_aside.path).unwrap();
     drop((window, held));
     retiring(&packed.join("away"));
-    let (_window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap(), None).unwrap();
+    let (mut _window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap(), None).unwrap();
     assert!(opening.set_aside.is_empty());
-    assert!(packed.join("torn").join(".retired").exists(), "collection resumes");
+    _window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    assert!(packed.join("torn").join(".retired").exists(), "collection resumes on first checkpoint");
     assert!(["lost", "foreign", "away"].iter().all(|store| has_head(&packed.join(store))));
     drop(_window);
     std::fs::remove_dir_all(sessions).unwrap();
@@ -1764,7 +1774,7 @@ fn closing_and_discarding_work_below_storage_headroom() {
             );
             stores.holding(lease.0.clone())
         }
-        fn sweep_candidates(&self, lease: &Self::Lease) -> Result<Vec<String>, String> { self.inner.sweep_candidates(lease) }
+        fn unlisted_heads(&self, lease: &Self::Lease, skip: &BTreeSet<String>) -> Result<Vec<(String, StoreHint)>, String> { self.inner.unlisted_heads(lease, skip) }
         fn claim_for_sweep(&self, lease: &Self::Lease, key: &str) -> Result<SweepClaim, String> { self.inner.claim_for_sweep(lease, key) }
         fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<Self::ListGate>, String> { self.inner.acquire_list_gate(lease) }
         fn confirmed_list_names(&self, lease: &Self::Lease, gate: &Self::ListGate, strict: bool) -> Result<ListCheck, String> {
@@ -1834,10 +1844,11 @@ fn closed_marked_copy_is_not_offered_behind_a_set_aside_list_and_sweeps_after_di
         drop(window);
     }
 
-    let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap(), None).unwrap();
+    let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap(), None).unwrap();
     assert!(opening.set_aside.is_empty());
     assert_eq!(window.next(&[]), RecoveryStep::Done);
-    assert!(packed.join(&d1.key).join(".retired").exists(), "marked copy is swept once set-aside list is discarded");
+    window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    assert!(packed.join(&d1.key).join(".retired").exists(), "marked copy is swept on first checkpoint once set-aside list is discarded");
     drop(window);
     std::fs::remove_dir_all(sessions).unwrap();
 }
@@ -1889,10 +1900,13 @@ fn oversized_legacy_head_beside_good_copies_offers_neighbors_and_discard_works()
         let win_stores = layout.stores_path(&packed, window.key());
         drop(window);
 
-        let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
         assert!(opening.set_aside.is_empty(), "{layout:?}");
         assert_eq!(offered(&window), ["one", "two"], "{layout:?}: neither good copy lost after Discard and restart");
         assert!(has_head(&win_stores.join("one")) && has_head(&win_stores.join("two")), "{layout:?}");
+        let fresh = allocated(&window, 9);
+        window.checkpoint(vec![fresh.clone()], 9, false, vec![capture(&fresh)]).unwrap();
+        window.close(&fresh.key).unwrap();
         assert!(win_stores.join("oversized").join(".retired").exists(), "{layout:?}: discarded oversized copy retired");
         drop(window);
         std::fs::remove_dir_all(sessions).unwrap();
@@ -1912,32 +1926,47 @@ fn unreadable_copy_beside_good_copies_offers_neighbors_refuses_discard_until_rea
         std::fs::set_permissions(&blocked_head, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
-        assert_eq!(offered(&window), ["one", "two"], "{layout:?}: both good copies offered despite unreadable neighbor");
-        let [set_aside] = &opening.set_aside[..] else { panic!("{layout:?}: expected set-aside list") };
-        let set_aside_path = set_aside.path.clone();
-        let blocked_after = if layout.per_window { set_aside_path.parent().unwrap().join("blocked").join("head.1") } else { blocked_head.clone() };
-        assert!(window.discard_set_aside(&set_aside_path).is_err(), "{layout:?}: Discard refused while neighbor cannot be read");
-        assert!(set_aside_path.exists(), "{layout:?}: set-aside list stays when Discard is refused");
+        if layout.per_window {
+            assert!(!opening.unreadable.is_empty(), "{layout:?}: I/O error during quarantine leaves window in place and reports unreadable");
+            assert!(opening.set_aside.is_empty(), "{layout:?}: damaged list stays in place while copy head cannot be read");
+            assert!(layout.manifest_path(&packed, "broken").exists());
+            assert!(layout.stores_path(&packed, "broken").join("blocked").exists());
+            drop(window);
 
-        std::fs::set_permissions(&blocked_after, std::fs::Permissions::from_mode(0o600)).unwrap();
-        window.discard_set_aside(&set_aside_path).expect("Discard succeeds once unreadable neighbor can be read again");
-        assert!(!set_aside_path.exists(), "{layout:?}");
-        for key in ["one", "two"] { window.choose(key, RestoreChoice::Later).unwrap(); }
-        drop(window);
-
-        let mut all_offered = BTreeSet::new();
-        let mut held = Vec::new();
-        loop {
+            std::fs::set_permissions(&blocked_head, std::fs::Permissions::from_mode(0o600)).unwrap();
             let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
-            all_offered.extend(offered(&window));
-            held.push(window);
-            if opening.others == 0 { break; }
+            let [set_aside] = &opening.set_aside[..] else { panic!("{layout:?}: expected set-aside list on retry") };
+            assert_eq!(offered(&window), ["blocked", "one", "two"], "{layout:?}: all three offered once readable");
+            window.discard_set_aside(&set_aside.path).unwrap();
+            assert!(!set_aside.path.exists(), "{layout:?}");
+            drop(window);
+        } else {
+            assert_eq!(offered(&window), ["one", "two"], "{layout:?}: both good copies offered despite unreadable neighbor");
+            let [set_aside] = &opening.set_aside[..] else { panic!("{layout:?}: expected set-aside list") };
+            let set_aside_path = set_aside.path.clone();
+            assert!(window.discard_set_aside(&set_aside_path).is_err(), "{layout:?}: Discard refused while neighbor cannot be read");
+            assert!(set_aside_path.exists(), "{layout:?}: set-aside list stays when Discard is refused");
+
+            std::fs::set_permissions(&blocked_head, std::fs::Permissions::from_mode(0o600)).unwrap();
+            window.discard_set_aside(&set_aside_path).expect("Discard succeeds once unreadable neighbor can be read again");
+            assert!(!set_aside_path.exists(), "{layout:?}");
+            for key in ["one", "two"] { window.choose(key, RestoreChoice::Later).unwrap(); }
+            drop(window);
+
+            let mut all_offered = BTreeSet::new();
+            let mut held = Vec::new();
+            loop {
+                let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+                all_offered.extend(offered(&window));
+                held.push(window);
+                if opening.others == 0 { break; }
+            }
+            for key in ["one", "two", "blocked"] {
+                assert!(all_offered.contains(key), "{layout:?}: missing {key} in {all_offered:?}");
+            }
+            drop(held);
         }
-        for key in ["one", "two", "blocked"] {
-            assert!(all_offered.contains(key), "{layout:?}: missing {key} in {all_offered:?}");
-        }
-        drop(held);
-        let _ = std::fs::set_permissions(&blocked_after, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&blocked_head, std::fs::Permissions::from_mode(0o600));
         std::fs::remove_dir_all(sessions).unwrap();
     }
 }
@@ -1948,12 +1977,14 @@ fn failed_move_in_offer_refuses_discard_and_keeps_retiring_copy_for_next_start()
     use std::os::unix::fs::PermissionsExt;
     let drawing = compat("1.1.0").join("drawing-a");
     let sessions = scratch("offer-move-fail");
-    let packed = sessions.join("packed");
     let layout = SessionLayout::WINDOWS;
-    place(&sessions, layout, "broken-a", b"{not json", &[("one", &drawing), ("blocked-a", &drawing), ("ok-a", &drawing)]);
-    place(&sessions, layout, "broken-b", b"{not json", &[("two", &drawing), ("blocked-b", &drawing), ("ok-b", &drawing)]);
-    for (win, blocked, ok) in [("broken-a", "blocked-a", "ok-a"), ("broken-b", "blocked-b", "ok-b")] {
-        let dir = layout.stores_path(&packed, win);
+    let aside_a = sessions.join("preserved-broken-a").join("preserved-session.json");
+    let aside_b = sessions.join("preserved-broken-b").join("preserved-session.json");
+    for (aside, one, blocked, ok) in [(&aside_a, "one", "blocked-a", "ok-a"), (&aside_b, "two", "blocked-b", "ok-b")] {
+        let dir = aside.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(aside, b"{not json").unwrap();
+        for name in [one, blocked, ok] { copy_tree(&drawing, &dir.join(name)); }
         retiring(&dir.join(blocked));
         std::fs::set_permissions(dir.join(blocked).join("head.1"), std::fs::Permissions::from_mode(0o000)).unwrap();
         std::fs::set_permissions(dir.join(ok).join("head.1"), std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1961,8 +1992,6 @@ fn failed_move_in_offer_refuses_discard_and_keeps_retiring_copy_for_next_start()
 
     let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
     assert_eq!(opening.set_aside.len(), 2, "expected both set-aside lists");
-    let aside_a = opening.set_aside.iter().find(|n| n.path.parent().unwrap().join("blocked-a").exists()).unwrap().path.clone();
-    let aside_b = opening.set_aside.iter().find(|n| n.path.parent().unwrap().join("blocked-b").exists()).unwrap().path.clone();
     let (dir_a, dir_b) = (aside_a.parent().unwrap(), aside_b.parent().unwrap());
     for (dir, blocked, ok) in [(dir_a, "blocked-a", "ok-a"), (dir_b, "blocked-b", "ok-b")] {
         std::fs::set_permissions(dir.join(blocked).join("head.1"), std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1993,5 +2022,587 @@ fn failed_move_in_offer_refuses_discard_and_keeps_retiring_copy_for_next_start()
         assert!(all_offered.contains(key), "missing {key} in {all_offered:?}");
     }
     drop(held);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+fn capture_with_step(location: Option<DocumentLocation>, origin: Option<DocumentOrigin>, file: &DestinationFingerprint) -> (SessionCapture, SessionStamp) {
+    let document = layer_core::Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let mut session = UiSession::new(crate::Renderer::default(), document, [256; 2], Platform::Gtk).unwrap();
+    session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+    let mut cap = session.capture_session().unwrap();
+    cap.state.location = location;
+    cap.state.gallery = origin;
+    cap.state.destination = Some(file.clone());
+    cap.state.unpublished = false;
+    let mut stamp = session.session_stamp();
+    stamp.state = cap.state.clone();
+    (cap, stamp)
+}
+
+#[cfg(unix)]
+#[test]
+fn quarantine_io_error_leaves_saved_copy_and_damaged_list_until_next_start_then_reopens_with_steps() {
+    use std::os::unix::fs::PermissionsExt;
+    let sessions = scratch("quarantine-saved-io");
+    let layout = SessionLayout::WINDOWS;
+    let fp = DestinationFingerprint::read(&b"drawing-a-bytes"[..]).unwrap();
+    let loc = DocumentLocation { uri: "file:///tmp/a.capy".into(), name: "A.capy".into() };
+    let (cap, _) = capture_with_step(Some(loc.clone()), None, &fp);
+
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+    let win_key = window.key().to_owned();
+    let a = allocated(&window, 1);
+    let keep = KeepCapture { capture: Arc::new(cap), file: fp.clone(), at_ms: 1000 };
+    assert!(window.close_keep(&a.key, a.id, keep).unwrap().is_none());
+    drop(window);
+
+    let packed = sessions.join("packed");
+    let win_dir = layout.stores_path(&packed, &win_key);
+    let a_head = win_dir.join(&a.key).join("head.1");
+    std::fs::write(layout.manifest_path(&packed, &win_key), b"{not json").unwrap();
+    std::fs::set_permissions(&a_head, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+    assert!(!opening.unreadable.is_empty());
+    assert!(opening.set_aside.is_empty());
+    assert!(layout.manifest_path(&packed, &win_key).exists());
+    assert!(win_dir.join(&a.key).exists());
+    drop(window);
+
+    std::fs::set_permissions(&a_head, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+    assert_eq!(window.key(), win_key);
+    let [set_aside] = &opening.set_aside[..] else { panic!("expected set-aside list on second start") };
+    assert!(win_dir.join(&a.key).exists(), "saved copy stays in window folder during quarantine");
+    window.discard_set_aside(&set_aside.path).unwrap();
+    assert!(!set_aside.path.exists());
+
+    let query = ReopenQuery { file: fp, location: Some(loc), origin: None, gallery_entries: BTreeSet::new() };
+    let (ticket, restored) = window.reopen(query).expect("A reopens with its steps after Discard");
+    assert!(restored.editor.can_undo());
+    window.end(&ticket, Ok(1)).unwrap();
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn reopen_ranks_same_place_newest_first_and_respects_gallery_entries() {
+    let sessions = scratch("reopen-ranking");
+    let fp = DestinationFingerprint::read(&b"gallery-art"[..]).unwrap();
+    let gallery_origin = DocumentOrigin::Gallery { folder: layer_ui::FolderId("default".into()), entry: layer_ui::gallery::GalleryEntryId("Art.capy".into()) };
+    let gallery_ref = GalleryRef { folder: layer_ui::FolderId("default".into()), entry: layer_ui::gallery::GalleryEntryId("Art.capy".into()) };
+    let outside_loc = DocumentLocation { uri: "file:///tmp/copy-art.capy".into(), name: "Copy.capy".into() };
+
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let (mut old_cap, _) = capture_with_step(None, Some(gallery_origin.clone()), &fp);
+    old_cap.state.unsaved_name = Some("old".into());
+    let (mut new_cap, _) = capture_with_step(None, Some(gallery_origin.clone()), &fp);
+    new_cap.state.unsaved_name = Some("new".into());
+    let d1 = allocated(&window, 1);
+    let d2 = allocated(&window, 2);
+    window.close_keep(&d1.key, d1.id, KeepCapture { capture: Arc::new(old_cap), file: fp.clone(), at_ms: 100 }).unwrap();
+    window.close_keep(&d2.key, d2.id, KeepCapture { capture: Arc::new(new_cap), file: fp.clone(), at_ms: 200 }).unwrap();
+
+    let copy_query = ReopenQuery {
+        file: fp.clone(),
+        location: Some(outside_loc.clone()),
+        origin: None,
+        gallery_entries: BTreeSet::from([gallery_ref.clone()]),
+    };
+    assert!(window.reopen(copy_query).is_none(), "copy opens without steps while Gallery entry still exists");
+
+    let same_query = ReopenQuery {
+        file: fp.clone(),
+        location: None,
+        origin: Some(gallery_origin),
+        gallery_entries: BTreeSet::from([gallery_ref]),
+    };
+    let (ticket, restored) = window.reopen(same_query).expect("same Gallery place reopens newest copy");
+    assert_eq!(restored.state.unsaved_name.as_deref(), Some("new"));
+    window.end(&ticket, Ok(10)).unwrap();
+
+    let renamed_query = ReopenQuery {
+        file: fp,
+        location: None,
+        origin: Some(DocumentOrigin::Gallery { folder: layer_ui::FolderId("default".into()), entry: layer_ui::gallery::GalleryEntryId("Renamed.capy".into()) }),
+        gallery_entries: BTreeSet::from([GalleryRef { folder: layer_ui::FolderId("default".into()), entry: layer_ui::gallery::GalleryEntryId("Renamed.capy".into()) }]),
+    };
+    let (ticket2, restored2) = window.reopen(renamed_query).expect("renamed Gallery entry takes remaining copy");
+    assert_eq!(restored2.state.unsaved_name.as_deref(), Some("old"));
+    window.end(&ticket2, Ok(11)).unwrap();
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn unlisted_keep_reserves_sixty_four_slots_and_settle_retries_without_blocking_clean_exit() {
+    let sessions = scratch("keep-slots");
+    let full_minus_63: Vec<SessionDrawing> = (1..=(MAX_SESSION_DRAWINGS - 63) as u64)
+        .map(|id| SessionDrawing { id, key: format!("d{id}") })
+        .collect();
+    let manifest = SessionManifest::default().reconcile(full_minus_63.clone(), 1, false).unwrap();
+    place(&sessions, SessionLayout::WINDOWS, "window", &serde_json::to_vec(&manifest).unwrap(), &[]);
+
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let fp = DestinationFingerprint::read(&b"reserve-test"[..]).unwrap();
+    let (cap, _) = capture_with_step(None, None, &fp);
+    let keep_dr = allocated(&window, 2000);
+    assert!(
+        window.close_keep(&keep_dr.key, keep_dr.id, KeepCapture { capture: Arc::new(cap), file: fp.clone(), at_ms: 10 }).is_err(),
+        "unlisted Keep refused with only 63 free slots"
+    );
+    assert_eq!(window.stores().put_aways(0).len(), 1);
+
+    let unsaved = allocated(&window, 2003);
+    window.checkpoint(vec![unsaved.clone()], unsaved.id, true, vec![capture(&unsaved)]).unwrap();
+    assert!(!listed(&window).contains(&keep_dr.key), "refused unlisted put-away never crowds out unsaved drawing");
+    assert!(listed(&window).contains(&unsaved.key));
+    assert!(window.manifest().clean_exit);
+
+    window.close("d1").unwrap();
+    window.close("d2").unwrap();
+    let query = ReopenQuery { file: fp, location: None, origin: None, gallery_entries: BTreeSet::new() };
+    let (ticket, restored) = window.reopen(query).expect("reopen settles pending put-away once 64 slots are free");
+    assert!(restored.editor.can_undo());
+    assert!(window.stores().put_aways(0).is_empty());
+    window.end(&ticket, Ok(2004)).unwrap();
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn keep_marked_with_refused_list_warns_and_immediate_reopen_confirms_list_first() {
+    let sessions = scratch("keep-w-refused");
+    let fp = DestinationFingerprint::read(&b"w-refused-bytes"[..]).unwrap();
+    let loc = DocumentLocation { uri: "file:///tmp/refused.capy".into(), name: "Refused.capy".into() };
+    let (cap, _) = capture_with_step(Some(loc.clone()), None, &fp);
+
+    let (mut window, _) = RecoveryWindow::open(
+        Scripted::open(&sessions, SessionLayout::WINDOWS, [Fault::Pass, Fault::Refused, Fault::Refused]),
+        None,
+    )
+    .unwrap();
+    let d1 = allocated(&window, 1);
+    let warning = window
+        .close_keep(&d1.key, d1.id, KeepCapture { capture: Arc::new(cap), file: fp.clone(), at_ms: 100 })
+        .expect("K marked + W refused returns Ok with warning");
+    assert!(warning.is_some());
+
+    let query = ReopenQuery { file: fp, location: Some(loc), origin: None, gallery_entries: BTreeSet::new() };
+    assert!(window.reopen(query.clone()).is_none(), "while W confirmation still fails, reopen returns None");
+    let (ticket, restored) = window.reopen(query).expect("once W confirms, immediate reopen succeeds with steps");
+    assert!(restored.editor.can_undo());
+    window.end(&ticket, Ok(2)).unwrap();
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn first_sweep_runs_on_first_checkpoint_or_remove_not_start_or_finish_attempt() {
+    let sessions = scratch("deferred-sweep");
+    let drawing = compat("1.1.0").join("drawing-a");
+    let manifest = SessionManifest::default().reconcile(vec![SessionDrawing { id: 1, key: "listed".into() }], 1, false).unwrap();
+    place(&sessions, SessionLayout::WINDOWS, "window", &serde_json::to_vec(&manifest).unwrap(), &[("listed", &drawing), ("unneeded", &drawing), ("saved", &drawing)]);
+    let stores = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), "window");
+    {
+        let mut s = pollster::block_on(SessionStore::open(&stores.join("unneeded"))).unwrap();
+        pollster::block_on(s.mark_unneeded()).unwrap();
+    }
+    {
+        let fp = DestinationFingerprint::read(&b"kept-saved"[..]).unwrap();
+        let (cap, _) = capture_with_step(None, None, &fp);
+        let mut s = pollster::block_on(SessionStore::open(&stores.join("saved"))).unwrap();
+        pollster::block_on(cap.checkpoint_marked(&mut s, layer_core::package::session_store::HeadMark::Saved { at_ms: 1, bytes: fp.bytes, sha256: fp.sha256 }, &AtomicBool::new(false))).unwrap();
+    }
+
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    assert!(has_head(&stores.join("unneeded")), "start does not sweep");
+    assert!(has_head(&stores.join("saved")));
+    let (ticket, restored) = attempt(&mut window, &[]);
+    restored.unwrap();
+    window.end(&ticket, Ok(1)).unwrap();
+    assert!(has_head(&stores.join("unneeded")), "finish_attempt does not trigger first sweep");
+    window.checkpoint(vec![SessionDrawing { id: 1, key: "listed".into() }], 1, false, Vec::new()).unwrap();
+    assert!(stores.join("unneeded").join(".retired").exists(), "first checkpoint sweeps Unneeded copy");
+    assert!(has_head(&stores.join("saved")), "sweep never deletes Saved copy");
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn reopen_checks_local_path_bytes_before_gallery_entry_name() {
+    let sessions = scratch("reopen-local-before-gallery");
+    let gallery_path = sessions.join("Art.capy");
+    let v1 = b"gallery-v1-bytes";
+    let v2 = b"gallery-v2-different-bytes";
+    std::fs::write(&gallery_path, v1).unwrap();
+    let fp1 = DestinationFingerprint::read(&v1[..]).unwrap();
+    let gallery_loc = DocumentLocation { uri: gallery_path.display().to_string(), name: "Art.capy".into() };
+    let gallery_origin = DocumentOrigin::Gallery {
+        folder: layer_ui::FolderId("default".into()),
+        entry: layer_ui::gallery::GalleryEntryId("Art.capy".into()),
+    };
+    let gallery_ref = GalleryRef {
+        folder: layer_ui::FolderId("default".into()),
+        entry: layer_ui::gallery::GalleryEntryId("Art.capy".into()),
+    };
+    let outside_loc = DocumentLocation { uri: "file:///tmp/backup-v1.capy".into(), name: "backup-v1.capy".into() };
+
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let (cap, _) = capture_with_step(Some(gallery_loc), Some(gallery_origin), &fp1);
+    let d1 = allocated(&window, 1);
+    window.close_keep(&d1.key, d1.id, KeepCapture { capture: Arc::new(cap), file: fp1.clone(), at_ms: 100 }).unwrap();
+
+    let copy_query = ReopenQuery {
+        file: fp1,
+        location: Some(outside_loc),
+        origin: None,
+        gallery_entries: BTreeSet::from([gallery_ref]),
+    };
+    assert!(window.reopen(copy_query.clone()).is_none(), "original local path still holds v1 bytes");
+
+    std::fs::write(&gallery_path, v2).unwrap();
+    let (ticket, restored) = window
+        .reopen(copy_query)
+        .expect("when local path bytes changed, copy reopens even while Gallery entry name still exists");
+    assert!(restored.editor.can_undo());
+    window.end(&ticket, Ok(2)).unwrap();
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn stored_copy_with_broken_camera_on_disk_reopens_none_without_ticket_or_binding() {
+    let sessions = scratch("reopen-broken-camera");
+    let fp = DestinationFingerprint::read(&b"broken-camera-bytes"[..]).unwrap();
+    let loc = DocumentLocation { uri: "file:///tmp/broken-camera.capy".into(), name: "broken-camera.capy".into() };
+    let (cap, _) = capture_with_step(Some(loc.clone()), None, &fp);
+    let mut meta = cap.metadata().unwrap();
+    meta.value["camera"]["zoom"] = serde_json::json!(0.0);
+
+    let stores = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), "window");
+    place(&sessions, SessionLayout::WINDOWS, "window", &serde_json::to_vec(&SessionManifest::default()).unwrap(), &[]);
+    {
+        let mut store = pollster::block_on(SessionStore::open(&stores.join("broken-cam"))).unwrap();
+        let mark = layer_core::package::session_store::HeadMark::Saved { at_ms: 100, bytes: fp.bytes, sha256: fp.sha256.clone() };
+        pollster::block_on(store.checkpoint_marked(&cap.editor, meta, mark, &AtomicBool::new(false))).unwrap();
+    }
+
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let hints = pollster::block_on(window.0.host().unlisted_heads(&BTreeSet::new())).unwrap();
+    assert!(
+        hints.iter().any(|(key, hint)| key == "broken-cam" && matches!(hint, StoreHint::Saved { .. })),
+        "broken-camera copy must be discovered as a Saved candidate"
+    );
+    let query = ReopenQuery { file: fp, location: Some(loc), origin: None, gallery_entries: BTreeSet::new() };
+    assert!(window.reopen(query).is_none(), "stored copy with broken camera on disk must be refused in reopen");
+    assert!(window.manifest().drawings.is_empty(), "refused reopen must not add drawing to W");
+    assert!(window.manifest().restoring.is_empty(), "refused reopen must leave no open ticket");
+    assert!(window.stores().bindings().is_empty(), "refused reopen must leave no store binding behind");
+    assert_eq!(window.next(&[]), RecoveryStep::Done);
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn rev12_sweep_yields_to_opening_before_discovery_and_after_current_folder() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct YieldSweepStorage {
+        inner: NativeSessionStorage,
+        unlisted_calls: Arc<AtomicUsize>,
+        sweep_calls: Arc<AtomicUsize>,
+        yield_counter: Arc<AtomicUsize>,
+        trigger_on_first_sweep: Arc<AtomicBool>,
+    }
+    impl SessionStorage for YieldSweepStorage {
+        type Lease = <NativeSessionStorage as SessionStorage>::Lease;
+        type Scan = <NativeSessionStorage as SessionStorage>::Scan;
+        type ListGate = <NativeSessionStorage as SessionStorage>::ListGate;
+        fn scan(&self) -> Result<Self::Scan, String> { self.inner.scan() }
+        fn windows(&self, scan: &Self::Scan) -> Result<Vec<String>, String> { self.inner.windows(scan) }
+        fn claim(&self, scan: &Self::Scan, key: &str) -> Result<Option<Self::Lease>, String> { self.inner.claim(scan, key) }
+        fn create(&self, key: &str) -> Result<Self::Lease, String> { self.inner.create(key) }
+        fn key<'a>(&self, lease: &'a Self::Lease) -> &'a str { self.inner.key(lease) }
+        fn location(&self, key: &str) -> PathBuf { self.inner.location(key) }
+        fn skipped_at_import(&self) -> Vec<Notice> { self.inner.skipped_at_import() }
+        fn set_aside_lists(&self) -> Vec<Notice> { self.inner.set_aside_lists() }
+        fn discard_set_aside(&self, list: &Path) -> Result<(), String> { self.inner.discard_set_aside(list) }
+        fn read_claimed(&self, lease: &Self::Lease) -> Result<ClaimedManifest, String> { self.inner.read_claimed(lease) }
+        fn publish(&self, lease: &Self::Lease, manifest: &SessionManifest) -> Result<(), AtomicReplaceError> { self.inner.publish(lease, manifest) }
+        fn stores(&self, lease: &Self::Lease) -> Result<SessionStores, String> { self.inner.stores(lease) }
+        fn unlisted_heads(&self, lease: &Self::Lease, skip: &BTreeSet<String>) -> Result<Vec<(String, StoreHint)>, String> {
+            self.unlisted_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.unlisted_heads(lease, skip)
+        }
+        fn claim_for_sweep(&self, lease: &Self::Lease, key: &str) -> Result<SweepClaim, String> {
+            let n = self.sweep_calls.fetch_add(1, Ordering::AcqRel);
+            if n == 0 && self.trigger_on_first_sweep.swap(false, Ordering::AcqRel) {
+                self.yield_counter.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.claim_for_sweep(lease, key)
+        }
+        fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<Self::ListGate>, String> { self.inner.acquire_list_gate(lease) }
+        fn confirmed_list_names(&self, lease: &Self::Lease, gate: &Self::ListGate, strict: bool) -> Result<ListCheck, String> { self.inner.confirmed_list_names(lease, gate, strict) }
+        fn restore_cause(&self, lease: &Self::Lease, drawing: &str) -> Result<Option<String>, String> { self.inner.restore_cause(lease, drawing) }
+        fn record_restore_cause(&self, lease: &Self::Lease, drawing: &str, cause: Option<&str>) -> Result<(), String> { self.inner.record_restore_cause(lease, drawing, cause) }
+    }
+
+    let sessions = scratch("rev12-sweep-yield");
+    let drawing = compat("1.1.0").join("drawing-a");
+    let keys: Vec<String> = (0..50).map(|i| format!("leftover-{i:03}")).collect();
+    let pairs: Vec<(&str, &Path)> = keys.iter().map(|k| (k.as_str(), drawing.as_path())).collect();
+    place(&sessions, SessionLayout::WINDOWS, "window", &serde_json::to_vec(&SessionManifest::default()).unwrap(), &pairs);
+    let stores_dir = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), "window");
+    for k in &keys {
+        let mut s = pollster::block_on(SessionStore::open(&stores_dir.join(k))).unwrap();
+        pollster::block_on(s.mark_unneeded()).unwrap();
+    }
+    let remaining = || keys.iter().filter(|k| has_head(&stores_dir.join(k))).count();
+    assert_eq!(remaining(), 50);
+
+    let unlisted_calls = Arc::new(AtomicUsize::new(0));
+    let sweep_calls = Arc::new(AtomicUsize::new(0));
+    let yield_counter = Arc::new(AtomicUsize::new(1));
+    let trigger = Arc::new(AtomicBool::new(false));
+    let storage = YieldSweepStorage {
+        inner: NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(),
+        unlisted_calls: Arc::clone(&unlisted_calls),
+        sweep_calls: Arc::clone(&sweep_calls),
+        yield_counter: Arc::clone(&yield_counter),
+        trigger_on_first_sweep: Arc::clone(&trigger),
+    };
+    let (mut window, _) = RecoveryWindow::open(storage, None).unwrap();
+    window.0.set_sweep_yield(Arc::clone(&yield_counter));
+
+    window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    assert_eq!(unlisted_calls.load(Ordering::Acquire), 0, "yield before discovery skips unlisted_heads and keeps first_sweep_due");
+    assert_eq!(remaining(), 50);
+
+    yield_counter.store(0, Ordering::Release);
+    trigger.store(true, Ordering::Release);
+    window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    assert_eq!(unlisted_calls.load(Ordering::Acquire), 1, "discovery runs once yield clears");
+    assert_eq!(sweep_calls.load(Ordering::Acquire), 1, "yield after first folder stops before second");
+    assert_eq!(remaining(), 49);
+
+    yield_counter.store(0, Ordering::Release);
+    window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    assert_eq!(unlisted_calls.load(Ordering::Acquire), 1, "resumed sweep uses sweep_retry without redoing discovery");
+    assert_eq!(sweep_calls.load(Ordering::Acquire), 50);
+    assert_eq!(remaining(), 0);
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn writer_ends_on_put_away_so_reopen_succeeds_twice_while_document_clone_is_held() {
+    let sessions = scratch("writer-ends-put-away");
+    let fp = DestinationFingerprint::read(&b"held-picture-file"[..]).unwrap();
+    let origin = DocumentOrigin::Gallery {
+        folder: layer_ui::FolderId("default".into()),
+        entry: layer_ui::gallery::GalleryEntryId("Held.capy".into()),
+    };
+    let gallery_ref = GalleryRef {
+        folder: layer_ui::FolderId("default".into()),
+        entry: layer_ui::gallery::GalleryEntryId("Held.capy".into()),
+    };
+    let query = ReopenQuery {
+        file: fp.clone(),
+        location: None,
+        origin: Some(origin.clone()),
+        gallery_entries: BTreeSet::from([gallery_ref]),
+    };
+
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let document = layer_core::Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let mut session = UiSession::new(crate::Renderer::default(), document, [256; 2], Platform::Gtk).unwrap();
+    session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+    let binding1 = window.stores().install_storage(1, &session).unwrap();
+    let key = binding1.key().to_owned();
+    let mut cap1 = session.capture_session().unwrap();
+    cap1.state.gallery = Some(origin.clone());
+    cap1.state.destination = Some(fp.clone());
+    cap1.state.unpublished = false;
+    let mut stamp1 = session.session_stamp();
+    stamp1.state = cap1.state.clone();
+    let d1 = SessionDrawing { id: 1, key: key.clone() };
+    window.checkpoint(vec![d1.clone()], 1, false, vec![Capture { drawing: d1, capture: cap1.clone(), stamp: stamp1 }]).unwrap();
+    let held_clone_1 = session.engine().document().clone();
+    assert!(held_clone_1.memory().storage().is_some());
+
+    window.close_keep(&key, 1, KeepCapture { capture: Arc::new(cap1), file: fp.clone(), at_ms: 100 }).unwrap();
+    let saved_gen_1 = match pollster::block_on(window.0.host().unlisted_heads(&BTreeSet::new())).unwrap().into_iter().find(|(k, _)| k == &key) {
+        Some((_, StoreHint::Saved { generation, .. })) => generation,
+        other => panic!("expected Saved hint after first put-away, got {other:?}"),
+    };
+
+    let (ticket1, restored1) = window.reopen(query.clone()).expect("first reopen must succeed while first document clone is held");
+    assert_eq!(ticket1.key(), key);
+    assert!(restored1.editor.can_undo());
+    let mut session2 = UiSession::from_project(crate::Renderer::default(), restored1.document().clone(), None, [256; 2], Platform::Gtk).unwrap();
+    let observed1 = restored1.state.destination.clone();
+    session2.restore_session(*restored1, false, observed1).unwrap();
+    window.end(&ticket1, Ok(2)).unwrap();
+    window.stores().install_storage(2, &session2).unwrap();
+    assert_eq!(
+        pollster::block_on(window.stores().bind(2, None).unwrap().with_store(async |store| Ok(store.loaded_generation()))).unwrap(),
+        Some(saved_gen_1)
+    );
+    let held_clone_2 = session2.engine().document().clone();
+    let mut cap2 = session2.capture_session().unwrap();
+    cap2.state.gallery = Some(origin);
+    cap2.state.destination = Some(fp.clone());
+    cap2.state.unpublished = false;
+
+    window.close_keep(&key, 2, KeepCapture { capture: Arc::new(cap2), file: fp, at_ms: 200 }).unwrap();
+    let saved_gen_2 = match pollster::block_on(window.0.host().unlisted_heads(&BTreeSet::new())).unwrap().into_iter().find(|(k, _)| k == &key) {
+        Some((_, StoreHint::Saved { generation, .. })) => generation,
+        other => panic!("expected Saved hint after second put-away, got {other:?}"),
+    };
+
+    let (ticket2, mut restored2) = window.reopen(query).expect("second reopen must succeed while both document clones are held");
+    assert_eq!(ticket2.key(), key);
+    assert!(restored2.editor.can_undo());
+    assert!(restored2.editor.undo().unwrap());
+    assert!(!restored2.editor.can_undo());
+    window.end(&ticket2, Ok(3)).unwrap();
+    assert_eq!(
+        pollster::block_on(window.stores().bind(3, None).unwrap().with_store(async |store| Ok(store.loaded_generation()))).unwrap(),
+        Some(saved_gen_2)
+    );
+    drop((held_clone_1, held_clone_2, session, session2, window));
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn writer_ends_on_abandoned_restore_and_cancelled_reopen_while_result_is_held() {
+    let sessions = scratch("writer-ends-abandoned");
+    let fp = DestinationFingerprint::read(&b"abandoned-restore-file"[..]).unwrap();
+    let loc = DocumentLocation { uri: "file:///tmp/abandoned.capy".into(), name: "Abandoned.capy".into() };
+    let query = ReopenQuery { file: fp.clone(), location: Some(loc.clone()), origin: None, gallery_entries: BTreeSet::new() };
+
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let (cap, stamp) = capture_with_step(Some(loc), None, &fp);
+    let d1 = allocated(&window, 1);
+    window.close_keep(&d1.key, d1.id, KeepCapture { capture: Arc::new(cap.clone()), file: fp, at_ms: 100 }).unwrap();
+
+    let (reopen_ticket, reopened) = window.reopen(query.clone()).expect("initial reopen");
+    let held_reopen = reopened.document().clone();
+    window.end_unsaved(&reopen_ticket).unwrap();
+    let (reopen_ticket_2, reopened_2) = window.reopen(query).expect("reopen after end_unsaved must succeed while previous restore is held");
+    assert!(reopened_2.editor.can_undo());
+    window.end(&reopen_ticket_2, Ok(2)).unwrap();
+
+    let d2 = SessionDrawing { id: 2, key: d1.key.clone() };
+    window.checkpoint(vec![d2.clone()], 2, false, vec![Capture { drawing: d2, capture: cap, stamp }]).unwrap();
+    drop((held_reopen, reopened, reopened_2, window));
+
+    let (mut restarted, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let (ticket_a, restored_a) = attempt(&mut restarted, &[]);
+    let restored_a = restored_a.expect("first startup restore");
+    let held_restore_a = restored_a.restore.document().clone();
+    restarted.end(&ticket_a, Err("adopt failed".into())).unwrap();
+
+    restarted.choose(&d1.key, RestoreChoice::Retry).unwrap();
+    let (ticket_b, restored_b) = attempt(&mut restarted, &[]);
+    let restored_b = restored_b.expect("retry startup restore must succeed while first restored document is held");
+    let held_restore_b = restored_b.restore.document().clone();
+    restarted.end(&ticket_b, Err("adopt failed again".into())).unwrap();
+
+    restarted.choose(&d1.key, RestoreChoice::Discard).unwrap();
+    restarted.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    let stores_dir = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), restarted.key());
+    assert!(stores_dir.join(&d1.key).join(".retired").exists(), "discarded copy must sweep even while abandoned restores are held");
+    drop((held_restore_a, held_restore_b, restored_a, restored_b, restarted));
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn closing_an_unlisted_key_waits_for_accepted_work_and_refuses_old_bindings() {
+    use std::{future::Future, task::{Context, Poll, Waker}};
+    let make_tiles = |rgba: [u8; 4]| -> layer_core::raster_storage::RetainedTiles {
+        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+        let mut doc = layer_core::Document::new(PortableId::random(), 256, 256, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let tile = Arc::new(TileBlob::encode(RasterPlane::Color.descriptor(Default::default()), &rgba.repeat(256 * 256)).unwrap());
+        *doc.target_raster_mut(doc.working.target.unwrap()).unwrap() = RasterRevision::backed(RasterData {
+            tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed_shared(tile))].into(),
+            ..Default::default()
+        });
+        layer_core::Editor::new(doc).retained_tiles()
+    };
+    let pack_bytes = |path: &Path| -> u64 {
+        std::fs::read_dir(path.join("packs")).map_or(0, |entries| {
+            entries.map(|entry| entry.unwrap().metadata().unwrap().len()).sum()
+        })
+    };
+    let sessions = scratch("unlisted-close-waits");
+    let scripted = Scripted::open(&sessions, SessionLayout::WINDOWS, []);
+    let parked = scripted.parked.clone();
+    let (mut window, _) = RecoveryWindow::open(scripted, None).unwrap();
+
+    let old_binding = window.stores().bind(1, None).unwrap();
+    let key = old_binding.key().to_owned();
+    let path = old_binding.path().to_path_buf();
+    let old_asset = window.stores().asset_writer(1).unwrap().resolve().unwrap().unwrap();
+    assert!(!window.manifest().drawings.iter().any(|d| d.key == key));
+
+    let r1 = window.stores().pressure(1, make_tiles([10, 20, 30, 255])).unwrap();
+    assert!(matches!(r1.try_take(), Some(Ok(StoreResult::Durable(bytes))) if bytes > 0));
+    assert!(pollster::block_on(SessionStore::try_open(&path)).unwrap().is_none());
+
+    *parked.lock().unwrap() = Some(Vec::new());
+    let r2 = window.stores().pressure(1, make_tiles([40, 50, 60, 255])).unwrap();
+    assert!(r2.try_take().is_none());
+    assert_eq!(parked.lock().unwrap().as_ref().unwrap().len(), 1);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut closing = std::pin::pin!(window.0.close(&key));
+        assert!(closing.as_mut().poll(&mut cx).is_pending(), "close on unlisted registered key must wait for accepted work");
+        loop {
+            let batch = std::mem::take(parked.lock().unwrap().as_mut().unwrap());
+            if batch.is_empty() { break; }
+            for work in batch { work.run(); }
+        }
+        assert!(matches!(r2.try_take(), Some(Ok(StoreResult::Durable(bytes))) if bytes > 0));
+        assert_eq!(closing.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    }
+
+    assert!(parked.lock().unwrap().as_ref().unwrap().is_empty());
+    let bytes_after_close = pack_bytes(&path);
+    let (cap, stamp) = blank_capture();
+    assert_eq!(
+        pollster::block_on(old_binding.with_store(async |_| Ok(()))).unwrap_err(),
+        layer_core::package::session_store::CLOSING_DRAWING
+    );
+    assert_eq!(
+        (old_asset.write)(make_tiles([70, 80, 90, 255]), None).err().as_deref(),
+        Some(layer_core::package::session_store::CLOSING_DRAWING)
+    );
+    assert_eq!(
+        window.stores().checkpoint_bound(&old_binding, cap, stamp, true).err().as_deref(),
+        Some(layer_core::package::session_store::CLOSING_DRAWING)
+    );
+    assert_eq!(pack_bytes(&path), bytes_after_close);
+    assert!(pollster::block_on(SessionStore::try_open(&path)).unwrap().is_some());
+
+    assert!(window.close("never-bound").is_ok());
+    assert!(parked.lock().unwrap().as_ref().unwrap().is_empty());
+
+    let kept_binding = window.stores().bind(2, None).unwrap();
+    let kept_key = kept_binding.key().to_owned();
+    {
+        let mut failed_close = std::pin::pin!(window.0.close(&kept_key));
+        assert!(failed_close.as_mut().poll(&mut cx).is_pending());
+        parked.lock().unwrap().as_mut().unwrap().clear();
+        assert!(matches!(failed_close.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+    }
+    assert!(window.stores().bindings().iter().any(|(id, store)| *id == 2 && store.key() == kept_key));
+
+    *parked.lock().unwrap() = None;
+    window.close(&kept_key).unwrap();
+    assert!(window.stores().bindings().is_empty());
+    drop(window);
     std::fs::remove_dir_all(sessions).unwrap();
 }

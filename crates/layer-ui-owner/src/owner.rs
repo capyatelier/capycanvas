@@ -953,6 +953,10 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         if id == self.selected() { Some(active) } else { self.entries.get(&id)?.parked.as_deref() }
     }
 
+    fn session_for_mut<'a>(&'a mut self, active: &'a mut UiSession<R>, id: u64) -> Option<&'a mut UiSession<R>> {
+        if id == self.selected() { Some(active) } else { self.entries.get_mut(&id)?.parked.as_deref_mut() }
+    }
+
     fn sync_snapshot(&self, session: &UiSession<R>, snap: &mut UiSnapshot, previous: Option<&UiSnapshot>) {
         let selected = self.selected();
         let state = session.state();
@@ -1026,7 +1030,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         let replace_current = startup_drawing
             || (self.startup_replaceable
                 && self.tabs.order().len() == 1
-                && !active.state().document_file.modified);
+                && active.is_startup_drawing());
         if replace_current {
             *active = incoming;
             let selected = self.tabs.selected();
@@ -1281,6 +1285,7 @@ fn close_drawing_tab_with<R: CanvasRenderer>(
 
 fn configure_incoming_session(
     incoming: &mut UiSession<RenderWorker>, previous: &UiSession<RenderWorker>, geometry: Geometry,
+    after: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let result = (|| {
         incoming.renderer_mut().finish_startup_catalog()?;
@@ -1288,7 +1293,7 @@ fn configure_incoming_session(
         incoming.defer_publication(inherited);
         incoming.renderer_mut().geometry = Some(geometry);
         incoming.renderer_mut().present_frames = true;
-        Ok(())
+        after()
     })();
     if result.is_err() { drop(incoming.renderer_mut().stop()); }
     result
@@ -1966,7 +1971,7 @@ impl OwnerRuntime {
     }
 
     fn maybe_complete_document_frame(&mut self) {
-        self.canvas_respawned &= !self.matching_presented_receipt().is_some_and(|receipt| receipt.complete);
+        self.canvas_respawned &= self.canvas_stopped() || !self.matching_presented_receipt().is_some_and(|receipt| receipt.complete);
         let Some(baseline) = self.awaiting_document_frame else {
             return;
         };
@@ -2751,7 +2756,7 @@ impl OwnerRuntime {
 
     fn has_queued_requests(&self) -> bool { self.window_close_queued || !self.queued_opens.is_empty() }
 
-    fn publish_document_close_reset(&mut self) {
+    pub(super) fn publish_document_close_reset(&mut self) {
         let reset = self.session.reset_document_close();
         self.publish_snapshot(reset, SnapshotSource::Action);
     }
@@ -2773,18 +2778,21 @@ impl OwnerRuntime {
         if self.handle_closing_last_gallery_tab(closing) {
             return;
         }
-        if self.services.platform() == layer_ui::Platform::Windows {
-            self.take_recovered_tab(closing, true);
-            self.request_window_close();
-            return;
+        let committed = self.prepare_put_away(closing).and_then(|put_away| {
+            let blank = layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone());
+            let session = self.build_project_session(blank, None, true)?;
+            let kept = put_away.map(|p| self.commit_put_away(p)).transpose()?.is_some();
+            self.adopt_built_session(session, true);
+            self.finish_active_session_swap(SwapPublish::Canvas);
+            Ok(kept)
+        });
+        match committed {
+            Ok(true) => {}
+            Ok(false) => self.take_recovered_tab(closing),
+            Err(error) => { self.publish_document_close_reset(); self.surface_host_error(error); return; }
         }
-        let blank = layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone());
-        match self.adopt_project(blank, None, true, SwapPublish::Canvas) {
-            Ok(_) => self.take_recovered_tab(closing, false),
-            Err(error) => {
-                self.publish_document_close_reset();
-                self.surface_host_error(error);
-            }
+        if self.services.platform() == layer_ui::Platform::Windows {
+            self.request_window_close();
         }
     }
 
@@ -2892,7 +2900,7 @@ impl OwnerRuntime {
             | WindowCloseState::AwaitingWorkspaceRecovery
             | WindowCloseState::Closed => {}
             WindowCloseState::AwaitingSessionCapture => {
-                if self.session.capture_waiting() {
+                if self.session.capture_waiting() || self.recovery_busy() {
                     return;
                 }
                 match self.begin_clean_exit() {
@@ -2999,7 +3007,7 @@ impl OwnerRuntime {
             && !self.requests.busy()
             && !self.gallery_has_pending_flush_writes()
             && self.workspaces.as_ref().is_none_or(WorkspaceController::suspend_settled)
-            && self.recovery.as_ref().is_none_or(|recovery| recovery.checkpointed(web_time::Instant::now()));
+            && self.recovery.as_ref().is_none_or(|recovery| recovery.checkpointed(self.now_ns()));
         if self.backgrounded && settled {
             self.shared.shell.background.release();
         }
@@ -3080,24 +3088,30 @@ impl OwnerRuntime {
         renderer.chrome = request.revision;
     }
 
-    fn stop_canvas(&mut self, error: String) -> Result<(), String> {
+    fn stop_canvas(&mut self, error: String) {
         if self.session.rendering_suspended() {
-            return Ok(());
+            return;
         }
         self.release_canvas_gpu();
         self.reset_navigator_host(true);
         ctk_runtime::platform::report_error(format_args!("capy-owner canvas stopped: {error}"));
-        let change = self.session.suspend_renderer()?;
+        if self.awaiting_document_frame.is_some() { self.set_awaiting_document_frame(None); }
+        let change = match self.session.suspend_renderer() {
+            Ok(change) => change,
+            Err(stop) => {
+                ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
+                self.surface_host_error(stop);
+                return;
+            }
+        };
         self.session.set_host_error_copy(Some(layer_ui::DocumentHostErrorCopy::Document(layer_ui::DocumentHostError::CanvasStopped)));
         self.session.raise_message_notice(layer_ui::MessageId::COMMON_CANVAS_STOPPED);
-        if self.awaiting_document_frame.is_some() { self.set_awaiting_document_frame(None); }
         self.publish_snapshot(change, SnapshotSource::Action);
         if !std::mem::replace(&mut self.canvas_respawned, true)
             && let Err(respawn) = self.restart_canvas()
         {
             ctk_runtime::platform::report_error(format_args!("capy-owner canvas respawn failed: {respawn}"));
         }
-        Ok(())
     }
 
     fn render_frame(&mut self, now_ns: u64, scheduled: Option<Scheduled>) -> Result<FrameOutcome, String> {
@@ -3121,7 +3135,10 @@ impl OwnerRuntime {
         };
         let ready = match ready {
             Ok(ready) => ready,
-            Err(error) => return self.stop_canvas(error).map(|()| FrameOutcome::Skipped),
+            Err(error) => {
+                self.stop_canvas(error);
+                return Ok(FrameOutcome::Skipped);
+            }
         };
         self.waiting_for_worker = !ready;
         self.publish_launch_progress();
@@ -3407,7 +3424,7 @@ impl OwnerRuntime {
         self.apply_live_edit_dab_change(change);
     }
 
-    fn finish_active_session_swap(&mut self, publish: SwapPublish) -> Result<(), String> {
+    pub(super) fn finish_active_session_swap(&mut self, publish: SwapPublish) {
         self.live_edit_dabs.reset_session();
         self.navigator.shown = None;
         self.navigator.forwarded = (0, 0);
@@ -3454,8 +3471,8 @@ impl OwnerRuntime {
         self.snapshot = snap;
         let _ = self.sync_host_measurements();
         let publish_now = (publish == SwapPublish::ShowOpened && self.gallery.is_enabled())
-            || ((publish == SwapPublish::Canvas || startup.is_err()) && !self.gallery.is_gallery_screen() && !self.gallery.awaits_launch_drawing());
-        if self.applied_geometry.configured && (startup.is_ok() || publish_now) {
+            || (publish == SwapPublish::Canvas && !self.gallery.is_gallery_screen() && !self.gallery.awaits_launch_drawing());
+        if self.applied_geometry.configured && startup.is_ok() {
             self.set_awaiting_document_frame(Some(self.session.engine().metrics().frames));
         } else {
             self.set_awaiting_document_frame(None);
@@ -3466,54 +3483,58 @@ impl OwnerRuntime {
                 self.show_snapshot(arc);
             }
         }
+        if let Err(error) = startup { self.stop_canvas(error); }
         if publish_now {
             if self.gallery.is_enabled() { self.show_opened_drawing(); }
             else if self.awaiting_document_frame.is_some() { self.publish_gallery_transition_now(); }
         }
-        startup
     }
 
-    fn adopt_project(
+    pub(super) fn build_session_for_project(
         &mut self,
         project: layer_core::Document,
         location: Option<DocumentLocation>,
-        startup_drawing: bool,
-        publish: SwapPublish,
-    ) -> Result<[u32; 2], String> {
-        let canvas_size = project.composition().size;
+        configure: impl FnOnce(&mut UiSession<RenderWorker>, &UiSession<RenderWorker>) -> Result<(), String>,
+    ) -> Result<Box<UiSession<RenderWorker>>, String> {
         let color = project.composition().color;
         self.release_canvas_input();
         let intent = self.canvas_switch_intent();
         let retired = self.retire_for_switch(intent);
         let renderer = self.spawn_worker_for_color(color, retired)?;
-
-        let mut session = UiSession::from_project_localized_boxed(
-            renderer,
-            project,
-            location,
-            self.physical_extent(),
-            self.services.platform(),
-            self.localization.clone(),
-        )?;
-        if startup_drawing {
-            session.mark_startup_drawing();
-        }
+        let mut session = UiSession::from_project_localized_boxed(renderer, project, location, self.physical_extent(), self.services.platform(), self.localization.clone())?;
         session.renderer_mut().finish_startup_catalog()?;
-        let inherited = session.inherit_window_and_tools(&self.session)?;
-        session.defer_publication(inherited);
+        configure(&mut session, &self.session)?;
         session.renderer_mut().geometry = Some(self.geometry());
         session.renderer_mut().present_frames = true;
+        Ok(session)
+    }
 
+    pub(super) fn adopt_built_session(&mut self, session: Box<UiSession<RenderWorker>>, startup_drawing: bool) -> u64 {
         let previous_selected = self.drawing_tabs.selected();
         let previous_identity = gallery::DocumentIdentity::of_session(&self.session);
         let incoming_identity = gallery::DocumentIdentity::of_session(&session);
-        self.drawing_tabs
-            .adopt_session(&mut self.session, session, startup_drawing, None);
+        self.drawing_tabs.adopt_session(&mut self.session, session, startup_drawing, None);
         if self.drawing_tabs.selected() == previous_selected && previous_identity != incoming_identity {
             self.clear_gallery_tab_state(previous_selected);
             self.requests.forget_file(previous_selected);
         }
-        self.finish_active_session_swap(publish)?;
+        self.drawing_tabs.selected()
+    }
+
+    fn build_project_session(&mut self, project: layer_core::Document, location: Option<DocumentLocation>, startup_drawing: bool) -> Result<Box<UiSession<RenderWorker>>, String> {
+        self.build_session_for_project(project, location, |session, current| {
+            if startup_drawing { session.mark_startup_drawing(); }
+            let inherited = session.inherit_window_and_tools(current)?;
+            session.defer_publication(inherited);
+            Ok(())
+        })
+    }
+
+    fn adopt_project(&mut self, project: layer_core::Document, location: Option<DocumentLocation>, startup_drawing: bool, publish: SwapPublish) -> Result<[u32; 2], String> {
+        let canvas_size = project.composition().size;
+        let session = self.build_project_session(project, location, startup_drawing)?;
+        self.adopt_built_session(session, startup_drawing);
+        self.finish_active_session_swap(publish);
         Ok(canvas_size)
     }
 
@@ -3548,13 +3569,13 @@ impl OwnerRuntime {
                 let retired = retire_session_for_switch(active, intent);
                 env.spawn(color, retired)
             },
-            |incoming, prev| configure_incoming_session(incoming, prev, geom),
+            |incoming, prev| configure_incoming_session(incoming, prev, geom, || Ok(())),
         )?;
         if switched {
             if flush_outgoing {
                 self.flush_outgoing_gallery_tab(outgoing);
             }
-            self.finish_active_session_swap(publish)?;
+            self.finish_active_session_swap(publish);
         }
         Ok(())
     }
@@ -3570,12 +3591,9 @@ impl OwnerRuntime {
             self.publish_snapshot(discarded, SnapshotSource::Action);
         }
         let closing = self.drawing_tabs.selected();
-        let keep_recovery = if flush_gallery {
-            self.flush_closing_gallery_tab_before_drop(closing)
-        } else {
-            self.clear_gallery_tab_state(closing);
-            false
-        };
+        let put_away = if flush_gallery && self.gallery_clean_for_put_away(closing) { self.prepare_put_away(closing)? } else { None };
+        let has_put_away = put_away.is_some();
+        let closing_gallery = (flush_gallery && !has_put_away).then(|| self.prepare_closing_gallery_tab(closing)).flatten();
         let geom = self.geometry();
         let env = WorkerSpawnEnv {
             loop_host: &self.loop_host,
@@ -3592,24 +3610,131 @@ impl OwnerRuntime {
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
         };
+        let closing_size = self.session.engine().document().composition().size;
+        let mut recovery = self.recovery.take();
         let closed = self.drawing_tabs.close_active_tab(
             &mut self.session,
             |active, color| {
                 let retired = retire_session_for_switch(active, intent);
                 env.spawn(color, retired)
             },
-            |incoming, prev| configure_incoming_session(incoming, prev, geom),
-        )?;
-        if closed {
+            |incoming, prev| configure_incoming_session(incoming, prev, geom, || {
+                put_away.map_or(Ok(()), |p| recovery.as_mut().ok_or("Session recovery stopped")?.commit_put_away(p))
+            }),
+        );
+        self.recovery = recovery;
+        if closed? {
+            let keep_recovery = has_put_away || closing_gallery.is_some_and(|p| self.commit_closing_gallery_tab(p));
+            self.preserve_departing_gallery_size(closing, Some(closing_size));
+            self.clear_gallery_tab_state(closing);
             self.requests.forget_file(closing);
-            self.finish_active_session_swap(publish)?;
+            self.finish_active_session_swap(publish);
             if keep_recovery {
                 self.checkpoint_recovery_soon();
             } else {
-                self.take_recovered_tab(closing, false);
+                self.take_recovered_tab(closing);
             }
         }
         Ok(())
+    }
+
+    fn imports_into_gallery(&self, source: Option<layer_ui::ImportSource>) -> bool {
+        matches!(source, Some(layer_ui::ImportSource::Master | layer_ui::ImportSource::Photo))
+            && self.gallery.is_enabled() && self.requests.platform().capabilities().saves_download
+    }
+
+    fn on_opened_path(&mut self, opened: OpenedPath) {
+        let query = if !self.requests.cancelled(&opened.origin) && opened.admitted(self.drawing_tabs.selected(), &self.session)
+            && let Ok(requests::Opened::Drawing(drawing)) = &opened.result && !self.imports_into_gallery(drawing.source)
+        {
+            drawing.fingerprint.clone().map(|file| layer_host::recovery::ReopenQuery {
+                file, location: drawing.location.clone(), origin: None, gallery_entries: self.gallery_entries_for_reopen(),
+            })
+        } else { None };
+        self.stop_for_reopen(query, recovery::PendingOpen::Path(Box::new(opened)), None);
+    }
+
+    pub(super) fn finish_opened_path(&mut self, opened: OpenedPath, mut reopened: Option<layer_host::recovery::Reopened>) {
+        let admitted = opened.admitted(self.drawing_tabs.selected(), &self.session);
+        let OpenedPath { result, origin, file, display_name } = opened;
+        let cancelled = self.requests.cancelled(&origin) || self.close_state != WindowCloseState::Open || self.window_close_queued;
+        let result = match result {
+            Ok(requests::Opened::Drawing(drawing)) => Ok(Some(*drawing)),
+            Ok(prompt) if !cancelled => {
+                if let Some(r) = reopened.take() { self.cancel_reopened(r.ticket); }
+                match self.requests.prompt(&mut self.drawing_tabs, &mut self.session, origin, prompt, display_name) {
+                    Ok(Some(change)) => self.publish_snapshot(change, SnapshotSource::Action),
+                    Ok(None) => self.publish_progress(),
+                    Err(error) => self.surface_host_error(error),
+                }
+                self.drain_queued_requests();
+                return;
+            }
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let mut psd_change = None;
+        let result = result.and_then(|drawing| {
+            let Some(requests::OpenedDrawing { project, location, fingerprint, psd, source }) = drawing.filter(|_| !cancelled) else { return Ok([0, 0]) };
+            if !admitted {
+                return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.localization).to_string());
+            }
+            let import = self.imports_into_gallery(source);
+            let (location, fingerprint) = if import { (None, None) } else { (location, fingerprint) };
+            let caller_publishes = self.gallery.is_enabled() && (psd.is_some() || (origin.drawing_name().is_some() && location.is_none()) || import);
+            let publish = if caller_publishes { SwapPublish::Caller } else { SwapPublish::ShowOpened };
+            let (size, _) = self.adopt_opened_project(project, reopened.take(), fingerprint.clone(), location.clone(), layer_ui::gallery::DocumentOrigin::External, publish)?;
+            if let Some(psd) = psd {
+                let stem = psd.source_name.rsplit_once('.').map_or(psd.source_name.as_str(), |(stem, _)| stem);
+                self.session.name_new_drawing(stem);
+                if self.gallery.is_enabled() {
+                    let psd_first_save = (source == Some(layer_ui::ImportSource::Psd)).then(|| psd.source_name.clone());
+                    self.on_pending_import_adopted_gallery(psd_first_save);
+                }
+                psd_change = Some(self.session.finish_psd_open(psd.source_name, psd.saved_composite));
+            } else {
+                if let Some(name) = origin.drawing_name() {
+                    self.session.name_new_drawing(name);
+                    if location.is_none() { self.on_new_drawing_adopted_gallery(); }
+                } else {
+                    if location.is_none() && let Some(name) = display_name {
+                        let stem = layer_ui::ImportedDocument::drawing_stem(&name, &self.localization);
+                        self.session.name_new_drawing(&stem);
+                    }
+                    if import { self.on_pending_import_adopted_gallery(None); }
+                }
+                psd_change = self.maybe_open_gallery_import_report(false);
+            }
+            if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
+                self.session.record_destination_fingerprint(&location, fingerprint)?;
+                if let Some(file) = file {
+                    self.requests.keep_file(self.drawing_tabs.selected(), self.session.engine().document().owner, &location, &file);
+                }
+            }
+            Ok(size)
+        });
+        if let Some(r) = reopened.take() { self.cancel_reopened(r.ticket); }
+        match self.requests.opened(&mut self.drawing_tabs, &mut self.session, origin, result) {
+            Ok(Some(change)) => {
+                let merged = match psd_change { Some(extra) => change.merged(extra), None => change };
+                self.publish_snapshot(merged, SnapshotSource::Action);
+            }
+            Ok(None) => {
+                if let Some(extra) = psd_change { self.publish_snapshot(extra, SnapshotSource::Action); } else { self.publish_progress(); }
+            }
+            Err(error) => self.surface_host_error(error),
+        }
+        self.drain_queued_requests();
+    }
+
+    pub(super) fn canvas_stopped(&self) -> bool { self.session.rendering_suspended() || self.session.engine().backend().is_retired() }
+
+    pub(super) fn restart_stopped_canvas(&mut self) {
+        self.canvas_respawned = false;
+        if let Err(err) = self.restart_canvas() {
+            self.canvas_respawned = true;
+            self.surface_host_error(err);
+        }
     }
 
     fn restart_canvas(&mut self) -> Result<(), String> {
@@ -3627,11 +3752,9 @@ impl OwnerRuntime {
         let (_, replaced) = self.session.replace_renderer(renderer)?;
         self.session.defer_publication(replaced);
         self.session.set_host_error(None);
-        let res = self.finish_active_session_swap(SwapPublish::Caller);
-        if self.gallery.is_canvas_idle() {
-            self.set_awaiting_document_frame(None);
-        }
-        res
+        self.finish_active_session_swap(SwapPublish::Caller);
+        if self.gallery.is_canvas_idle() { self.set_awaiting_document_frame(None); }
+        (!self.session.rendering_suspended()).then_some(()).ok_or_else(|| self.session.state().host_error.clone().unwrap_or_else(|| layer_ui::DocumentHostError::CanvasStopped.message(&self.localization).to_string()))
     }
 
     fn query(&self) -> OwnerQuery {
@@ -3851,14 +3974,10 @@ impl OwnerRuntime {
     }
 
     fn receive_canvas_replies(&mut self) {
-        if !self.session.rendering_suspended() && !self.session.engine().backend().is_retired() {
+        if !self.canvas_stopped() {
             match self.session.renderer_mut().ready() {
                 Ok(_) => self.publish_launch_progress(),
-                Err(error) => {
-                    if let Err(stop) = self.stop_canvas(error) {
-                        ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
-                    }
-                }
+                Err(error) => self.stop_canvas(error),
             }
         }
     }
@@ -4874,91 +4993,7 @@ impl OwnerLoopState {
                 *immediate_expedite = true;
             }
             OwnerMsg::OpenedPath(opened) => {
-                let admitted = opened.admitted(self.rt.drawing_tabs.selected(), &self.rt.session);
-                let OpenedPath { result, origin, file, display_name } = *opened;
-                let cancelled = self.rt.requests.cancelled(&origin);
-                let result = match result {
-                    Ok(requests::Opened::Drawing(drawing)) => Ok(Some(*drawing)),
-                    Ok(prompt) if !cancelled => {
-                        match self.rt.requests.prompt(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, prompt, display_name) {
-                            Ok(Some(change)) => {
-                                self.rt.publish_snapshot(change, SnapshotSource::Action);
-                            }
-                            Ok(None) => self.rt.publish_progress(),
-                            Err(error) => self.rt.surface_host_error(error),
-                        }
-                        self.rt.drain_queued_requests();
-                        *immediate_expedite = true;
-                        return;
-                    }
-                    Ok(_) => Ok(None),
-                    Err(error) => Err(error),
-                };
-                let mut psd_change = None;
-                let result = result.and_then(|drawing| {
-                    let Some(requests::OpenedDrawing { project, location, fingerprint, psd, source }) = drawing.filter(|_| !cancelled) else { return Ok([0, 0]) };
-                    if !admitted {
-                        return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
-                    }
-                    let import = matches!(source, Some(layer_ui::ImportSource::Master | layer_ui::ImportSource::Photo))
-                        && self.rt.gallery.is_enabled() && self.rt.requests.platform().capabilities().saves_download;
-                    let (location, fingerprint) = if import { (None, None) } else { (location, fingerprint) };
-                    let caller_publishes = self.rt.gallery.is_enabled() && (psd.is_some() || (origin.drawing_name().is_some() && location.is_none()) || import);
-                    let size = self.rt.adopt_project(project, location.clone(), false, if caller_publishes { SwapPublish::Caller } else { SwapPublish::ShowOpened })?;
-                    if let Some(psd) = psd {
-                        let stem = psd.source_name.rsplit_once('.').map_or(psd.source_name.as_str(), |(stem, _)| stem);
-                        self.rt.session.name_new_drawing(stem);
-                        if self.rt.gallery.is_enabled() {
-                            let psd_first_save = (source == Some(layer_ui::ImportSource::Psd))
-                                .then(|| psd.source_name.clone());
-                            self.rt.on_pending_import_adopted_gallery(psd_first_save);
-                        }
-                        psd_change = Some(self.rt.session.finish_psd_open(psd.source_name, psd.saved_composite));
-                    } else {
-                        if let Some(name) = origin.drawing_name() {
-                            self.rt.session.name_new_drawing(name);
-                            if location.is_none() {
-                                self.rt.on_new_drawing_adopted_gallery();
-                            }
-                        } else {
-                            if location.is_none()
-                                && let Some(name) = display_name
-                            {
-                                let stem = layer_ui::ImportedDocument::drawing_stem(&name, &self.rt.localization);
-                                self.rt.session.name_new_drawing(&stem);
-                            }
-                            if import {
-                                self.rt.on_pending_import_adopted_gallery(None);
-                            }
-                        }
-                        psd_change = self.rt.maybe_open_gallery_import_report(false);
-                    }
-                    if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
-                        self.rt.session.record_destination_fingerprint(&location, fingerprint)?;
-                        if let Some(file) = file {
-                            self.rt.requests.keep_file(self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner, &location, &file);
-                        }
-                    }
-                    Ok(size)
-                });
-                match self.rt.requests.opened(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, result) {
-                    Ok(Some(change)) => {
-                        let merged = match psd_change {
-                            Some(extra) => change.merged(extra),
-                            None => change,
-                        };
-                        self.rt.publish_snapshot(merged, SnapshotSource::Action);
-                    }
-                    Ok(None) => {
-                        if let Some(extra) = psd_change {
-                            self.rt.publish_snapshot(extra, SnapshotSource::Action);
-                        } else {
-                            self.rt.publish_progress();
-                        }
-                    }
-                    Err(error) => self.rt.surface_host_error(error),
-                }
-                self.rt.drain_queued_requests();
+                self.rt.on_opened_path(*opened);
                 *immediate_expedite = true;
             }
             OwnerMsg::Query(reply) => self.rt.reply_query(reply),
@@ -5077,10 +5112,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Moderate)) => {}
             OwnerMsg::RestartCanvas => {
-                self.rt.canvas_respawned = false;
-                if let Err(err) = self.rt.restart_canvas() {
-                    self.rt.surface_host_error(err);
-                }
+                self.rt.restart_stopped_canvas();
                 *immediate_expedite = true;
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -5473,8 +5505,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.sync_unsaved_work();
         self.rt.resume_restoring();
         if let Some(due) = self.rt.recovery.as_ref().and_then(|recovery| recovery.checkpoint_due()) {
-            let remaining = due.saturating_duration_since(web_time::Instant::now());
-            if remaining.is_zero() { self.rt.checkpoint_recovery(); } else { next.at(now_wait.saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)); }
+            if due <= now_wait { self.rt.checkpoint_recovery(); } else { next.at(due); }
         }
         if let Some(deadline) = self.rt.status.poll(now_wait) { next.at(deadline); }
         if !self.rt.session.state().workspace.layout.bubbles.bubbles.is_empty() && self.rt.session.bubbles_moving() {
@@ -7697,7 +7728,7 @@ mod tests {
         owner.deliver();
         let runtime = owner.runtime();
         assert!(runtime.session.workspace_read_only(), "a backgrounded window suspends its workspace store");
-        assert!(recovery_idle(runtime).is_none_or(|due| due <= web_time::Instant::now()), "a backgrounded window checkpoints its drawings now");
+        assert!(recovery_idle(runtime).is_none_or(|due| due <= runtime.now_ns()), "a backgrounded window checkpoints its drawings now");
         owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Suspended)));
         owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Inactive)));
         turn_until(&mut owner, "the workspace resumes in the foreground", &|runtime| !runtime.session.workspace_read_only());
@@ -7724,7 +7755,7 @@ mod tests {
             }
             owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
             owner.turn();
-            turn_until(&mut owner, "the background work", &|runtime| runtime.recovery.as_ref().unwrap().checkpointed(web_time::Instant::now()));
+            turn_until(&mut owner, "the background work", &|runtime| runtime.recovery.as_ref().unwrap().checkpointed(runtime.now_ns()));
             assert!(copied(owner.runtime()), "copying {copying}: the newest layer is in the recovery copy");
             drop(owner);
             let _ = std::fs::remove_dir_all(&dir);
@@ -11733,7 +11764,7 @@ mod tests {
             assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 4), "{after:?}: Later closes the prompt: {prompts:?}");
             match after {
                 After::Checkpoint => {
-                    std::thread::sleep(std::time::Duration::from_millis(layer_host::session_stores::SessionStores::checkpoint_interval_ms() + 100));
+                    owner.clock.advance_ms(layer_host::session_stores::SessionStores::checkpoint_interval_ms() + 100);
                     pump_for(&mut owner, &mut prompts, std::time::Duration::from_secs(1), |_| false);
                 }
                 After::Close => {
@@ -12304,6 +12335,7 @@ mod tests {
         owner1.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
         assert!(settle_until(&mut owner1, |o| paint_layer_count(o) == b2 + 1));
         std::thread::sleep(Duration::from_millis(layer_host::session_stores::SessionStores::checkpoint_interval_ms() + 100));
+        owner1.clock.advance_ms(layer_host::session_stores::SessionStores::checkpoint_interval_ms() + 100);
         owner1.turn();
         wait_recovery_idle(&mut owner1);
         assert!(
@@ -12345,6 +12377,17 @@ mod tests {
             owner.worker.release_barriers();
             owner.worker.hold_barriers();
             owner.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        done(owner)
+    }
+
+    fn settle_at_clock(owner: &mut super::fixture::OwnerFixture, done: impl Fn(&super::fixture::OwnerFixture) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done(owner) && Instant::now() < deadline {
+            owner.worker.release_barriers();
+            owner.worker.hold_barriers();
+            owner.step_at_clock();
             std::thread::sleep(Duration::from_millis(2));
         }
         done(owner)
@@ -18496,7 +18539,7 @@ mod tests {
         assert_eq!(reply_rx.recv().unwrap(), Ok([400, 300]));
         assert!(owner.runtime().awaiting_document_frame.is_some());
         owner.app_mut().rt.canvas_respawned = true;
-        owner.app_mut().rt.stop_canvas("simulated stop".into()).unwrap();
+        owner.app_mut().rt.stop_canvas("simulated stop".into());
         assert!(owner.runtime().awaiting_document_frame.is_none(), "suspension must clear awaiting_document_frame");
         assert!(owner.runtime().shown_snapshot.host.notice.is_some(), "suspension must publish stop UI through withholding");
     }
@@ -25683,5 +25726,1245 @@ mod tests {
                 "lift_a_first={lift_a_first}: single Undo reverts the whole opacity drag",
             );
         }
+    }
+
+    fn count_saved_stores(roots: &layer_host::StorageRoots) -> usize {
+        let mut n = 0;
+        for entry in std::fs::read_dir(roots.sessions().join("packed")).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && matches!(layer_core::package::session_store::store_hint(&entry.path()), Ok(layer_core::package::session_store::StoreHint::Saved { .. }))
+            {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn start_outside_owner(platform: layer_ui::Platform, roots: &layer_host::StorageRoots, chooser: Arc<ctk_headless::HeadlessServices>) -> super::fixture::OwnerFixture {
+        let mut owner = super::fixture::OwnerFixture::released_detached_with(platform, roots.clone(), chooser);
+        assert!(settle_at_clock(&mut owner, |o| {
+            !o.runtime().session.workspace_read_only()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_ready() && r.is_idle())
+        }));
+        owner
+    }
+
+    #[test]
+    fn step1_outside_undo_redo_after_restart_modified_elsewhere_opened_twice_and_rename_roundtrip() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-step1-outside-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_a = dir.join("a.capy");
+        let file_b = dir.join("b.capy");
+        let copy_b = dir.join("copy.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_at_clock(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_at_clock(&mut owner, |o| paint_layer_count(o) == base + 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        assert!(settle_at_clock(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_at_clock(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+        let due = owner.runtime().recovery.as_ref().and_then(|r| r.checkpoint_due()).expect("periodic checkpoint scheduled");
+        assert!(owner.clock.now_ns() < due, "closed before first checkpoint is due on owner clock");
+        assert!(owner.runtime().recovery_live_keys().is_empty(), "closed before first checkpoint");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_at_clock(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        assert_eq!(count_saved_stores(&roots), 1);
+        drop(owner);
+
+        let chooser2 = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser2.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser2.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        let mut owner2 = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser2);
+        owner2.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner2, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "a.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert_eq!(paint_layer_count(&owner2), base + 1);
+        assert!(owner2.session().command(CommandId::Undo).enabled);
+        assert!(owner2.session().command(CommandId::Redo).enabled);
+        owner2.dispatch(UiAction::Invoke { command: CommandId::Redo });
+        assert!(settle_answering_contexts(&mut owner2, |o| paint_layer_count(o) == base + 2));
+        owner2.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        assert!(settle_answering_contexts(&mut owner2, |o| paint_layer_count(o) == base + 1));
+
+        owner2.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner2, |o| {
+            o.runtime().drawing_tabs.order().len() == 2
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(!owner2.session().command(CommandId::Undo).enabled && !owner2.session().command(CommandId::Redo).enabled, "second opening of same file gets no old steps");
+        owner2.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner2, |o| o.runtime().drawing_tabs.order().len() == 1));
+        assert!(owner2.session().command(CommandId::Undo).enabled && owner2.session().command(CommandId::Redo).enabled);
+        owner2.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner2, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        drop(owner2);
+
+        std::fs::rename(&file_a, &file_b).unwrap();
+        let chooser3 = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser3.answer(FileChoice::Selected(vec![FileHandle::local(file_b.clone())]));
+        chooser3.answer(FileChoice::Selected(vec![FileHandle::local(copy_b.clone())]));
+        chooser3.answer(FileChoice::Selected(vec![FileHandle::local(file_b.clone())]));
+        let mut owner3 = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser3);
+        owner3.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner3, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "b.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner3.session().command(CommandId::Undo).enabled && owner3.session().command(CommandId::Redo).enabled);
+        owner3.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner3, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+
+        std::fs::copy(&file_b, &copy_b).unwrap();
+        owner3.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner3, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "copy.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(!owner3.session().command(CommandId::Undo).enabled, "copy opens without steps while renamed B still holds the bytes");
+        owner3.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner3, |o| paint_layer_count(o) == base));
+
+        owner3.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner3, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "b.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner3.session().command(CommandId::Undo).enabled && owner3.session().command(CommandId::Redo).enabled, "B closed without painting kept its new place and steps");
+        owner3.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner3, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        drop(owner3);
+
+        let fresh_doc = layer_core::Document::new(layer_core::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Changed".into(), paper: "Paper".into() });
+        let fresh_cap = layer_core::Editor::new(fresh_doc).capture(1, Default::default()).unwrap();
+        let fresh_pkg = layer_core::package::codec::PreparedPackage::prepare(&fresh_cap, None, &AtomicBool::new(false)).unwrap();
+        let mut fresh_bytes = Vec::new();
+        fresh_pkg.write(&mut fresh_bytes, &AtomicBool::new(false)).unwrap();
+        std::fs::write(&file_b, &fresh_bytes).unwrap();
+
+        let chooser4 = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser4.answer(FileChoice::Selected(vec![FileHandle::local(file_b)]));
+        let mut owner4 = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser4);
+        owner4.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner4, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "b.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(!owner4.session().command(CommandId::Undo).enabled && !owner4.session().command(CommandId::Redo).enabled, "externally modified file opens without old steps");
+        drop(owner4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step1_startup_saved_open_and_quit_behind_close_and_cancel_in_lane() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-step1-behind-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let startup_file = dir.join("startup.capy");
+        let other_file = dir.join("other.capy");
+
+        let other_doc = layer_core::Document::new(layer_core::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Other".into(), paper: "Paper".into() });
+        let other_cap = layer_core::Editor::new(other_doc).capture(1, Default::default()).unwrap();
+        let other_pkg = layer_core::package::codec::PreparedPackage::prepare(&other_cap, None, &AtomicBool::new(false)).unwrap();
+        let mut other_bytes = Vec::new();
+        other_pkg.write(&mut other_bytes, &AtomicBool::new(false)).unwrap();
+        std::fs::write(&other_file, &other_bytes).unwrap();
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(startup_file.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(other_file.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(startup_file.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(startup_file.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(startup_file.clone())]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let first_tab = owner.runtime().drawing_tabs.selected();
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "other.capy")
+                && !o.runtime().has_pending_document_request()
+        }));
+        assert_eq!(owner.runtime().drawing_tabs.order().len(), 2, "saved startup drawing is not replaced when another file opens");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().drawing_tabs.selected() == first_tab));
+        assert!(owner.session().command(CommandId::Undo).enabled);
+
+        owner.hold_lane("capy-recovery", true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() > 0)));
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() >= 2)));
+        owner.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "startup.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.session().command(CommandId::Undo).enabled, "opening right behind a close gets its Undo steps");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        owner.hold_lane("capy-recovery", true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() > 0)));
+        let cancel_job = owner.runtime().requests.progress(owner.runtime().drawing_tabs.selected()).expect("open request in flight").job;
+        owner.send(OwnerMsg::CancelRequest(cancel_job));
+        owner.deliver();
+        owner.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut owner, |o| !o.runtime().has_pending_document_request() && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        assert!(owner.session().state().document_file.location.is_none(), "cancelled open during lane stop opens no tab");
+        assert_eq!(count_saved_stores(&roots), 1, "cancel leaves Saved mark intact");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "startup.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.session().command(CommandId::Undo).enabled, "reopen after cancel still has Undo");
+
+        owner.hold_lane("capy-recovery", true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() > 0)));
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..20 { owner.turn(); }
+        assert_eq!(owner.runtime().close_state, WindowCloseState::AwaitingSessionCapture, "Quit waits for in-flight put-away");
+        owner.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().close_state == WindowCloseState::Closed));
+        drop(owner);
+
+        let chooser2 = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser2.answer(FileChoice::Selected(vec![FileHandle::local(startup_file)]));
+        let mut owner2 = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser2);
+        owner2.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner2, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "startup.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner2.session().command(CommandId::Undo).enabled, "Quit right behind close preserves Undo after restart");
+        drop(owner2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn step1_windows_last_tab_close_stopped_shows_blank_and_checkpoints_new_work() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-step1-win-last-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_a = dir.join("win.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Windows, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+
+        owner.app_mut().rt.gallery.state.screen = layer_ui::gallery::ScreenMode::Canvas;
+        owner.app_mut().rt.session.set_gallery_shown(false);
+        let mut other_ws = layer_workspace::SqliteStore::open(&roots.workspaces().join("workspaces.sqlite3")).unwrap();
+        let other_id = other_ws.list().unwrap().into_iter().find(|item| item.claim.is_none()).unwrap().id;
+        other_ws.claim(&other_id, layer_workspace::Owner::fresh()).unwrap();
+        let lock_dir = roots.workspaces().join("workspaces.sqlite3-locks");
+        for entry in std::fs::read_dir(&lock_dir).unwrap().flatten() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        owner.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().workspaces.as_ref().is_some_and(|w| w.manager.dirty())));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().close_state == WindowCloseState::AwaitingWorkspaceRecovery));
+        for entry in std::fs::read_dir(&lock_dir).unwrap().flatten() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        drop(other_ws);
+        owner.send(OwnerMsg::RespondWorkspaceCloseRecovery { discard: false });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.runtime().close_state == WindowCloseState::Open
+                && !o.runtime().session.workspace_read_only()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.session().state().document_file.location.is_none(), "stopped close shows blank drawing");
+        assert_eq!(paint_layer_count(&owner), base);
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        let blank_id = owner.runtime().drawing_tabs.selected();
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle() && r.is_current(blank_id, &o.session().session_stamp()))
+        }), "painting on blank after stopped Windows last-tab close is checkpointed");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "win.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.session().command(CommandId::Undo).enabled, "closed last tab reopens with its Undo");
+        drop(owner);
+        set_tree_mode(&roots.workspaces(), 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn step1_lane_refuses_dropped_nudge_window_lost_capture_fails_and_k_marked_w_refused() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("capy-step1-faults-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_a = dir.join("faults.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+
+        owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Down, id: None, value: true } });
+        assert!(settle_answering_contexts(&mut owner, |o| o.session().capture_session().is_err()));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| o.host_error().is_some()));
+        assert_eq!(paint_layer_count(&owner), base + 1, "capture failure keeps tab open");
+        assert!(!owner.session().state().document_file.close_ready);
+        owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Cancel, id: None, value: true } });
+        assert!(settle_answering_contexts(&mut owner, |o| o.session().capture_session().is_ok()));
+
+        owner.refuse_lane("capy-recovery", true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        assert!(owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready()), "dropped nudge before taking window keeps recovery usable");
+        owner.refuse_lane("capy-recovery", false);
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "faults.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.session().command(CommandId::Undo).enabled, "reopen settles put-away whose Close nudge was dropped");
+
+        let tab_id = owner.runtime().drawing_tabs.selected();
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle() && r.is_current(tab_id, &o.session().session_stamp()))
+        }));
+        let packed = roots.sessions().join("packed");
+        owner.app_mut().rt.session.set_host_error(None);
+        std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(0o500)).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        let settled = settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle()));
+        std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(settled);
+        assert!(owner.host_error().is_some(), "K marked + W refused shows one warning");
+        assert_eq!(count_saved_stores(&roots), 1, "K was marked despite W refusal");
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "faults.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.session().command(CommandId::Undo).enabled, "immediate reopen confirms W and restores steps");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+
+        owner.refuse_lane("capy-recovery", true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "faults.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(!owner.session().command(CommandId::Undo).enabled, "lane refusal opens file alone");
+        owner.refuse_lane("capy-recovery", false);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+
+        owner.app_mut().rt.session.set_host_error(None);
+        owner.app_mut().rt.checkpoint_recovery();
+        assert!(settle_at_clock(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        owner.runtime().recovery.as_ref().unwrap().drop_window();
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_at_clock(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "faults.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(!owner.session().command(CommandId::Undo).enabled, "lost window opens file alone");
+        assert!(owner.host_error().is_none(), "reopen reports nothing when window is gone");
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| !r.is_ready() && r.is_idle())));
+        assert!(owner.host_error().is_some(), "lost window marks recovery unavailable on regular job");
+        drop(owner);
+        set_tree_mode(&roots.sessions(), 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev12_reopened_outside_file_opens_fitted_unturned_with_steps_before_and_after_restart() {
+        use super::fixture::OwnerFixture;
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-rev12-outside-fitted-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_b = dir.join("view.capy");
+
+        let assert_fitted_with_steps = |owner: &OwnerFixture, label: &str| {
+            let size = owner.session().engine().document().composition().size;
+            let cam = &owner.session().state().camera;
+            let expected = cam.opening(size, cam.fit);
+            assert_eq!(cam.rotation, 0.0, "{label}: reopened file must not be turned");
+            assert_eq!(cam.flipped, [false, false], "{label}: reopened file must not be flipped");
+            assert!((cam.zoom - expected.zoom).abs() <= 1e-4 * expected.zoom.max(1.0), "{label}: expected fitted zoom {}, got {}", expected.zoom, cam.zoom);
+            assert!((cam.translation[0] - expected.translation[0]).abs() <= 0.1 && (cam.translation[1] - expected.translation[1]).abs() <= 0.1, "{label}: expected fitted translation {:?}, got {:?}", expected.translation, cam.translation);
+            assert!(owner.session().command(CommandId::Undo).enabled, "{label}: undo steps preserved");
+            assert!(owner.session().command(CommandId::Redo).enabled, "{label}: redo steps preserved");
+            assert!(owner.session().command(CommandId::ShowRulers).selected, "{label}: guides visible reset");
+            assert!(owner.session().command(CommandId::SnapRulers).selected, "{label}: guide snapping reset");
+        };
+        let zoom_and_turn = |owner: &mut OwnerFixture| {
+            for cmd in [CommandId::ZoomIn, CommandId::ZoomIn, CommandId::RotateRight, CommandId::FlipHorizontal, CommandId::SnapRulers, CommandId::ShowRulers] {
+                owner.dispatch(UiAction::Invoke { command: cmd });
+            }
+            assert!(settle_answering_contexts(owner, |o| {
+                o.session().state().camera.rotation != 0.0
+                    && o.session().state().camera.flipped[0]
+                    && !o.session().command(CommandId::ShowRulers).selected
+                    && !o.session().command(CommandId::SnapRulers).selected
+            }));
+        };
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_b.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_b.clone())]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1 && o.session().command(CommandId::Redo).enabled));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+        zoom_and_turn(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "view.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert_fitted_with_steps(&owner, "outside same run");
+
+        zoom_and_turn(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        drop(owner);
+
+        let chooser2 = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser2.answer(FileChoice::Selected(vec![FileHandle::local(file_b.clone())]));
+        let mut owner2 = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser2);
+        owner2.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner2, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "view.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert_fitted_with_steps(&owner2, "outside after restart");
+        drop(owner2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_recursive(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    fn setup_harbor_with_two_listed_drawings(
+        tag: &str,
+    ) -> (std::path::PathBuf, layer_host::StorageRoots, std::path::PathBuf, layer_core::PortableId, layer_core::PortableId, layer_core::PortableId) {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-rev8-{tag}-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let harbor = dir.join("harbor.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(harbor.clone())]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+        let harbor_id = owner.session().engine().document().artwork.id;
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        assert_eq!(count_saved_stores(&roots), 1);
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 2));
+        let x_id = owner.session().engine().document().artwork.id;
+        open_blank(&mut owner);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().drawing_tabs.order().len() == 2 && paint_layer_count(o) == base));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 3));
+        let y_id = owner.session().engine().document().artwork.id;
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().close_state == WindowCloseState::Closed));
+        drop(owner);
+        (dir, roots, harbor, harbor_id, x_id, y_id)
+    }
+
+    fn assert_harbor_front_with_x_and_y(
+        owner: &super::fixture::OwnerFixture,
+        harbor_id: layer_core::PortableId,
+        x_id: layer_core::PortableId,
+        y_id: layer_core::PortableId,
+        case: &str,
+    ) {
+        use layer_ui::CommandId;
+        assert_eq!(owner.runtime().drawing_tabs.order().len(), 3, "{case}: Harbor plus both listed drawings X and Y");
+        assert_eq!(owner.session().state().document_file.location.as_ref().map(|l| l.name.as_str()), Some("harbor.capy"), "{case}: Harbor in front");
+        assert_eq!(owner.session().engine().document().artwork.id, harbor_id, "{case}: front drawing identity is Harbor");
+        assert!(owner.session().command(CommandId::Undo).enabled, "{case}: Harbor has Undo");
+        assert!(owner.session().command(CommandId::Redo).enabled, "{case}: Harbor has Redo");
+        let ids: std::collections::BTreeSet<layer_core::PortableId> = owner.runtime().drawing_tabs.order().iter().map(|&id| {
+            owner.runtime().drawing_tabs.session_for(&owner.runtime().session, id).unwrap().engine().document().artwork.id
+        }).collect();
+        let expected: std::collections::BTreeSet<layer_core::PortableId> = [harbor_id, x_id, y_id].into_iter().collect();
+        assert_eq!(ids, expected, "{case}: Harbor, X, and Y identities all present");
+    }
+
+    #[test]
+    fn rev8_early_open_path_before_window_ready_drop_while_x_parked_and_between_next_and_attempt() {
+        use ctk_runtime::services::FileHandle;
+        let (dir, roots, harbor, harbor_id, x_id, y_id) = setup_harbor_with_two_listed_drawings("orders");
+
+        let dir_a = dir.join("case-a");
+        copy_dir_recursive(&roots.state, &dir_a.join("state"));
+        copy_dir_recursive(&roots.data, &dir_a.join("data"));
+        let roots_a = layer_host::StorageRoots::within(&dir_a);
+        let mut owner_a = super::fixture::OwnerFixture::released_detached_holding(layer_ui::Platform::Gtk, roots_a, &["capy-recovery"]);
+        assert!(settle_answering_contexts(&mut owner_a, |o| !o.runtime().session.workspace_read_only()));
+        assert!(!owner_a.runtime().recovery.as_ref().unwrap().is_ready(), "window not open yet");
+        let (reply_tx, reply_rx) = mpsc::channel();
+        owner_a.send(OwnerMsg::OpenPath(harbor.clone(), reply_tx));
+        assert!(settle_answering_contexts(&mut owner_a, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() >= 2)));
+        owner_a.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut owner_a, |o| {
+            o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle()) && o.runtime().drawing_tabs.order().len() == 3
+        }));
+        assert!(reply_rx.try_recv().unwrap().is_ok());
+        assert_harbor_front_with_x_and_y(&owner_a, harbor_id, x_id, y_id, "early OpenPath before window open");
+        drop(owner_a);
+
+        let dir_b = dir.join("case-b");
+        copy_dir_recursive(&roots.state, &dir_b.join("state"));
+        copy_dir_recursive(&roots.data, &dir_b.join("data"));
+        let roots_b = layer_host::StorageRoots::within(&dir_b);
+        let mut owner_b = super::fixture::OwnerFixture::released_detached_holding(layer_ui::Platform::Gtk, roots_b, &["capy-recovery", "capy-file-requests"]);
+        assert!(settle_answering_contexts(&mut owner_b, |o| !o.runtime().session.workspace_read_only()));
+        owner_b.send(OwnerMsg::ClassifiedFiles {
+            files: vec![(FileHandle::local(harbor.clone()), layer_host::brush_files::PrefixClass::Drawing, layer_ui::GalleryImportFileKind::Capy)],
+            drop: Some((layer_ui::FileDropTarget::Canvas, layer_core::Point { x: 100.0, y: 100.0 })),
+        });
+        assert!(settle_answering_contexts(&mut owner_b, |o| o.runtime().has_pending_document_request()));
+        owner_b.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut owner_b, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.has_waiting())), "X reply parked behind drop request");
+        owner_b.hold_lane("capy-file-requests", false);
+        assert!(settle_answering_contexts(&mut owner_b, |o| {
+            !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+                && o.runtime().drawing_tabs.order().len() == 3
+        }));
+        assert_harbor_front_with_x_and_y(&owner_b, harbor_id, x_id, y_id, "drop request while X reply is parked");
+        drop(owner_b);
+
+        let dir_c = dir.join("case-c");
+        copy_dir_recursive(&roots.state, &dir_c.join("state"));
+        copy_dir_recursive(&roots.data, &dir_c.join("data"));
+        let roots_c = layer_host::StorageRoots::within(&dir_c);
+        let mut owner_c = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, roots_c);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !owner_c.runtime().recovery.as_ref().is_some_and(|r| r.has_window()) {
+            assert!(std::time::Instant::now() < deadline, "window failed to open");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        owner_c.hold_lane("capy-recovery", true);
+        assert!(settle_answering_contexts(&mut owner_c, |o| {
+            !o.runtime().session.workspace_read_only()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_ready() && r.outstanding_jobs() == 1)
+        }), "Next queued on held recovery lane before Attempt");
+        let (reply_tx_c, reply_rx_c) = mpsc::channel();
+        owner_c.send(OwnerMsg::OpenPath(harbor, reply_tx_c));
+        assert!(settle_answering_contexts(&mut owner_c, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() == 2)));
+        owner_c.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut owner_c, |o| {
+            o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle()) && o.runtime().drawing_tabs.order().len() == 3
+        }));
+        assert!(reply_rx_c.try_recv().unwrap().is_ok());
+        assert_harbor_front_with_x_and_y(&owner_c, harbor_id, x_id, y_id, "opening between Next and Attempt");
+        drop(owner_c);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev8_window_cannot_open_delivers_file_with_one_message_and_launch_open_files_order() {
+        use ctk_runtime::services::FileHandle;
+        use layer_ui::CommandId;
+        let (dir, roots, harbor, harbor_id, x_id, y_id) = setup_harbor_with_two_listed_drawings("broken-and-launch");
+
+        let broken_dir = dir.join("broken");
+        let broken_roots = layer_host::StorageRoots::within(&broken_dir);
+        std::fs::create_dir_all(broken_roots.sessions().parent().unwrap()).unwrap();
+        std::fs::write(broken_roots.sessions(), b"not a directory").unwrap();
+        let mut broken = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, broken_roots);
+        assert!(settle_answering_contexts(&mut broken, |o| {
+            !o.runtime().session.workspace_read_only()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(broken.host_error().is_some(), "startup reports window open error once");
+        broken.app_mut().rt.session.set_host_error(None);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        broken.send(OwnerMsg::OpenPath(harbor.clone(), reply_tx));
+        assert!(settle_answering_contexts(&mut broken, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "harbor.capy")
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(reply_rx.try_recv().unwrap().is_ok());
+        assert!(!broken.session().command(CommandId::Undo).enabled, "opens without steps when window failed");
+        assert!(broken.host_error().is_none(), "reopen reports no second message");
+        drop(broken);
+
+        let mut launch = super::fixture::OwnerFixture::released_detached_holding(layer_ui::Platform::Gtk, roots, &["capy-recovery"]);
+        launch.send(OwnerMsg::OpenFiles(vec![FileHandle::local(harbor)]));
+        launch.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut launch, |o| {
+            !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+                && o.runtime().drawing_tabs.order().len() == 3
+        }));
+        assert_harbor_front_with_x_and_y(&launch, harbor_id, x_id, y_id, "launch OpenFiles order");
+        drop(launch);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev9_close_a_while_checkpoint_writing_b_recovers_only_b_and_reopens_a() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-rev9-write-b-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_a = dir.join("alpha.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+        let tab_a = owner.runtime().drawing_tabs.selected();
+        let id_a = owner.session().engine().document().artwork.id;
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle() && r.is_current(tab_a, &o.session().session_stamp()))));
+
+        open_blank(&mut owner);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().drawing_tabs.order().len() == 2 && paint_layer_count(o) == base));
+        let tab_b = owner.runtime().drawing_tabs.selected();
+        let id_b = owner.session().engine().document().artwork.id;
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 2));
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle() && r.is_current(tab_b, &o.session().session_stamp()))));
+
+        struct GateCheckpoint {
+            inner: Box<dyn layer_host::recovery::RecoverySession>,
+            entered: Arc<AtomicBool>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl layer_host::recovery::RecoverySession for GateCheckpoint {
+            fn stores(&self) -> &layer_host::session_stores::SessionStores { self.inner.stores() }
+            fn active_key(&self) -> Option<String> { self.inner.active_key() }
+            fn saved_keys(&self) -> Vec<String> { self.inner.saved_keys() }
+            fn next(&self, live: &[&str]) -> layer_ui::session_recovery::RecoveryStep { self.inner.next(live) }
+            fn begin<'a>(&'a mut self, key: &'a str) -> layer_host::recovery::Pending<'a, Result<layer_ui::session_recovery::RestoreTicket, String>> { self.inner.begin(key) }
+            fn restore<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<Option<layer_host::recovery::Restored>, String>> { self.inner.restore(ticket) }
+            fn end<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket, result: Result<u64, String>) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end(ticket, result) }
+            fn end_unsaved<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end_unsaved(ticket) }
+            fn choose<'a>(&'a mut self, key: &'a str, choice: layer_ui::session_recovery::RestoreChoice) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.choose(key, choice) }
+            fn checkpoint<'a>(&'a mut self, live: Vec<layer_ui::session_recovery::SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<layer_host::recovery::Capture>) -> layer_host::recovery::Pending<'a, Result<(), String>> {
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    assert!(!captures.is_empty(), "paused checkpoint must carry B's new layer");
+                    self.entered.store(true, Ordering::Release);
+                    rx.recv_timeout(Duration::from_secs(10)).expect("test must release held checkpoint");
+                }
+                self.inner.checkpoint(live, active, clean_exit, captures)
+            }
+            fn close<'a>(&'a mut self, key: &'a str) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.close(key) }
+            fn settle<'a>(&'a mut self, report: Option<&'a str>) -> layer_host::recovery::Pending<'a, Result<Option<String>, String>> { self.inner.settle(report) }
+            fn reopen<'a>(&'a mut self, query: layer_host::recovery::ReopenQuery) -> layer_host::recovery::Pending<'a, Option<layer_host::recovery::Reopened>> { self.inner.reopen(query) }
+            fn discard_set_aside<'a>(&'a self, list: &'a std::path::Path) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.discard_set_aside(list) }
+            fn set_put_away_cutoff(&mut self, cutoff: u64) { self.inner.set_put_away_cutoff(cutoff); }
+            fn set_sweep_yield(&mut self, counter: Arc<std::sync::atomic::AtomicUsize>) { self.inner.set_sweep_yield(counter); }
+            fn take_warnings(&mut self) -> Vec<String> { self.inner.take_warnings() }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let inner = owner.runtime().recovery.as_ref().unwrap().take_window().unwrap();
+        owner.runtime().recovery.as_ref().unwrap().replace_window(Box::new(GateCheckpoint {
+            inner,
+            entered: Arc::clone(&entered),
+            release: Mutex::new(Some(release_rx)),
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| paint_layer_count(o) == base + 3));
+        owner.app_mut().rt.backgrounded = true;
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        owner.app_mut().rt.backgrounded = false;
+        assert!(settle_until(&mut owner, |o| entered.load(Ordering::Acquire) && o.runtime().recovery.as_ref().is_some_and(|r| !r.has_window() && r.outstanding_jobs() == 1)), "checkpoint is actively waiting on B's write");
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.order() == [tab_b] && o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() == 2)));
+
+        release_tx.send(()).unwrap();
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        assert!(owner.host_error().is_none(), "no error during interleaved close: {:?}", owner.host_error());
+        drop(owner);
+
+        let chooser2 = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser2.answer(FileChoice::Selected(vec![FileHandle::local(file_a)]));
+        let mut owner2 = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser2);
+        assert_eq!(owner2.runtime().drawing_tabs.order().len(), 1, "only B recovers after restart; A stays out of W");
+        assert_eq!(owner2.session().engine().document().artwork.id, id_b);
+        assert_eq!(paint_layer_count(&owner2), base + 3);
+
+        owner2.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner2, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "alpha.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert_eq!(owner2.session().engine().document().artwork.id, id_a);
+        assert!(owner2.session().command(CommandId::Undo).enabled, "A reopens with Undo");
+        assert!(owner2.session().command(CommandId::Redo).enabled, "A reopens with Redo");
+        drop(owner2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev9_close_a_between_queue_and_run_of_checkpoint_shows_no_message() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-rev9-queue-close-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_a = dir.join("queued.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a)]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+
+        owner.hold_lane("capy-recovery", true);
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() == 1)));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() == 2)));
+        owner.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        assert!(owner.host_error().is_none(), "closing A between queueing and running of checkpoint must show no error: {:?}", owner.host_error());
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "queued.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.session().command(CommandId::Undo).enabled, "A reopens with Undo");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rev9_two_closes_queued_second_w_refused_reports_and_keeps_canvas_context() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("capy-rev9-two-closes-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_a = dir.join("first.capy");
+        let file_b = dir.join("second.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_b.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_b)]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+        let tab_a = owner.runtime().drawing_tabs.selected();
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle() && r.is_current(tab_a, &o.session().session_stamp()))));
+
+        open_blank(&mut owner);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().drawing_tabs.order().len() == 2 && paint_layer_count(o) == base));
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "domain_warp".into() } });
+        assert!(settle_at_clock(&mut owner, |o| o.session().state().layers.iter().any(|l| l.adjustment_effect)));
+        let layer_token = owner.session().state().layers.iter().find(|l| l.adjustment_effect).unwrap().id;
+        let effect_b = owner.session().engine().document().artwork.effects.iter().find(|(_, _, a)| a.program.id.as_ref() == "domain_warp").unwrap().0;
+        for (key, value) in [
+            ("animate", layer_core::EffectValue::Toggle(true)),
+            ("time", layer_core::EffectValue::Number(0.0)),
+            ("speed", layer_core::EffectValue::Number(1.0)),
+        ] {
+            let change = owner.app_mut().rt.session.dispatch(UiAction::Effect {
+                action: layer_ui::EffectAction::Set { layer: layer_token, key: key.into(), value },
+            }).unwrap();
+            owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+        }
+        assert!(owner.session().engine().document().scene().effect_by_handle(effect_b).is_some_and(|e| e.animated()));
+        owner.step_at_clock();
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_at_clock(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+        let tab_b = owner.runtime().drawing_tabs.selected();
+        owner.app_mut().rt.checkpoint_recovery_soon();
+        assert!(settle_at_clock(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle() && r.is_current(tab_b, &o.session().session_stamp()))));
+
+        owner.turn();
+        let phase_at_save = owner.session().engine().evaluation_context(&owner.session().engine().document().artwork)
+            .phases.iter().find(|&&(h, _)| h == effect_b).map(|&(_, v)| v).unwrap();
+        owner.clock.advance_ms(750);
+        owner.step_at_clock();
+        let phase_now = owner.session().engine().evaluation_context(&owner.session().engine().document().artwork)
+            .phases.iter().find(|&&(h, _)| h == effect_b).map(|&(_, v)| v).unwrap();
+        assert!((phase_now - phase_at_save - 0.75).abs() < 1e-4, "engine clock advances moving effect by 0.75 before tab switch: {phase_at_save} -> {phase_now}");
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+        assert!(settle_at_clock(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+
+        struct GateSecondSettle {
+            inner: Box<dyn layer_host::recovery::RecoverySession>,
+            calls: std::sync::atomic::AtomicUsize,
+            entered: Arc<AtomicBool>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl layer_host::recovery::RecoverySession for GateSecondSettle {
+            fn stores(&self) -> &layer_host::session_stores::SessionStores { self.inner.stores() }
+            fn active_key(&self) -> Option<String> { self.inner.active_key() }
+            fn saved_keys(&self) -> Vec<String> { self.inner.saved_keys() }
+            fn next(&self, live: &[&str]) -> layer_ui::session_recovery::RecoveryStep { self.inner.next(live) }
+            fn begin<'a>(&'a mut self, key: &'a str) -> layer_host::recovery::Pending<'a, Result<layer_ui::session_recovery::RestoreTicket, String>> { self.inner.begin(key) }
+            fn restore<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<Option<layer_host::recovery::Restored>, String>> { self.inner.restore(ticket) }
+            fn end<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket, result: Result<u64, String>) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end(ticket, result) }
+            fn end_unsaved<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end_unsaved(ticket) }
+            fn choose<'a>(&'a mut self, key: &'a str, choice: layer_ui::session_recovery::RestoreChoice) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.choose(key, choice) }
+            fn checkpoint<'a>(&'a mut self, live: Vec<layer_ui::session_recovery::SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<layer_host::recovery::Capture>) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.checkpoint(live, active, clean_exit, captures) }
+            fn close<'a>(&'a mut self, key: &'a str) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.close(key) }
+            fn settle<'a>(&'a mut self, report: Option<&'a str>) -> layer_host::recovery::Pending<'a, Result<Option<String>, String>> {
+                if self.calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                    self.entered.store(true, Ordering::Release);
+                    if let Some(rx) = self.release.lock().unwrap().take() { rx.recv_timeout(Duration::from_secs(10)).expect("test must release second settle"); }
+                }
+                self.inner.settle(report)
+            }
+            fn reopen<'a>(&'a mut self, query: layer_host::recovery::ReopenQuery) -> layer_host::recovery::Pending<'a, Option<layer_host::recovery::Reopened>> { self.inner.reopen(query) }
+            fn discard_set_aside<'a>(&'a self, list: &'a std::path::Path) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.discard_set_aside(list) }
+            fn set_put_away_cutoff(&mut self, cutoff: u64) { self.inner.set_put_away_cutoff(cutoff); }
+            fn set_sweep_yield(&mut self, counter: Arc<std::sync::atomic::AtomicUsize>) { self.inner.set_sweep_yield(counter); }
+            fn take_warnings(&mut self) -> Vec<String> { self.inner.take_warnings() }
+        }
+
+        let second_entered = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let inner = owner.runtime().recovery.as_ref().unwrap().take_window().unwrap();
+        owner.runtime().recovery.as_ref().unwrap().replace_window(Box::new(GateSecondSettle {
+            inner,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            entered: Arc::clone(&second_entered),
+            release: Mutex::new(Some(release_rx)),
+        }));
+
+        owner.hold_lane("capy-recovery", true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_at_clock(&mut owner, |o| o.runtime().drawing_tabs.order() == [tab_b] && o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() == 1)));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_at_clock(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() == 2)));
+
+        owner.hold_lane("capy-recovery", false);
+        assert!(settle_at_clock(&mut owner, |o| second_entered.load(Ordering::Acquire) && o.runtime().recovery.as_ref().is_some_and(|r| r.outstanding_jobs() == 1)), "first close finished and second close paused before settling B");
+        assert!(owner.host_error().is_none(), "first close finished cleanly");
+
+        let packed = roots.sessions().join("packed");
+        std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(0o500)).unwrap();
+        release_tx.send(()).unwrap();
+        let b_done = settle_at_clock(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle()));
+        std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(b_done);
+        assert!(owner.host_error().is_some(), "second close's own nudge must report W refusal");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_at_clock(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "second.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.session().command(CommandId::Undo).enabled, "second drawing reopens with Undo");
+        let artwork = &owner.session().engine().document().artwork;
+        let restored_b = artwork.effects.iter().find(|(_, _, a)| a.program.id.as_ref() == "domain_warp").unwrap().0;
+        let phase = artwork.outputs.get(artwork.default_output).unwrap().context.phases.iter().find(|&&(h, _)| h == restored_b).map(|&(_, v)| v);
+        assert_eq!(phase, Some(phase_now), "second drawing's moving effect phase must be preserved in its put-away copy");
+        drop(owner);
+        set_tree_mode(&roots.sessions(), 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev9_refused_put_away_commit_with_second_tab_keeps_both_editors() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-rev9-refused-commit-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_a = dir.join("tab1.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a)]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+        let tab1 = owner.runtime().drawing_tabs.selected();
+
+        open_blank(&mut owner);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().drawing_tabs.order().len() == 2 && paint_layer_count(o) == base));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 2));
+        let tab2 = owner.runtime().drawing_tabs.selected();
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab1.to_string()));
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab1));
+
+        let stores = owner.runtime().recovery.as_ref().unwrap().stores().unwrap().clone();
+        stores.bind(layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, None).unwrap();
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| o.host_error().is_some()));
+        assert_eq!(owner.runtime().drawing_tabs.order(), &[tab1, tab2], "both tabs remain open after refused commit");
+        let s1 = owner.runtime().drawing_tabs.session_for(&owner.runtime().session, tab1).expect("first tab kept its editor");
+        assert_eq!(s1.engine().document().artwork.paint.iter().count(), base + 1);
+        let s2 = owner.runtime().drawing_tabs.session_for(&owner.runtime().session, tab2).expect("second tab kept its parked editor");
+        assert_eq!(s2.engine().document().artwork.paint.iter().count(), base + 2);
+        assert!(s2.engine().backend().is_retired(), "refused commit must stop the second tab's newly created canvas");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev9_start_restore_canvas_failure_after_tab_insert_is_not_offered_again() {
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-rev9-start-fail-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        let restored_id = owner.session().engine().document().artwork.id;
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().close_state == WindowCloseState::Closed));
+        drop(owner);
+
+        let mut owner2 = super::fixture::OwnerFixture::released_detached_holding(layer_ui::Platform::Gtk, roots, &["capy-recovery"]);
+        assert!(settle_answering_contexts(&mut owner2, |o| !o.runtime().session.workspace_read_only()));
+        owner2.app_mut().rt.canvas_respawned = true;
+        owner2.disconnect_next_spawn_before_startup();
+        owner2.hold_lane("capy-recovery", false);
+        assert!(settle_answering_contexts(&mut owner2, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        assert_eq!(owner2.session().engine().document().artwork.id, restored_id, "restored drawing is in the tabs");
+        assert!(owner2.host_error().is_some(), "canvas startup failure is reported");
+        let saw_recovery_prompt = owner2.ui_messages().into_iter().any(|msg| {
+            matches!(msg, ctk_runtime::state::UiMsg::App(crate::capy_app::CapyUiEvent::SessionRecovery(Some(_)), _))
+        });
+        assert!(!saw_recovery_prompt, "already-inserted drawing must not be offered again as lost");
+        drop(owner2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev9_reopen_losing_window_reports_once_and_later_reopen_stays_silent() {
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_host::recovery::{Capture, Pending, RecoverySession, ReopenQuery, Reopened, Restored};
+        use layer_host::session_stores::SessionStores;
+        use layer_ui::CommandId;
+        use layer_ui::session_recovery::{RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing};
+
+        struct PanicOnReopen(SessionStores);
+        impl RecoverySession for PanicOnReopen {
+            fn stores(&self) -> &SessionStores { &self.0 }
+            fn next(&self, _: &[&str]) -> RecoveryStep { RecoveryStep::Done }
+            fn begin<'a>(&'a mut self, _: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { Box::pin(std::future::ready(Err("unused".into()))) }
+            fn restore<'a>(&'a mut self, _: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> { Box::pin(std::future::ready(Ok(None))) }
+            fn end<'a>(&'a mut self, _: &'a RestoreTicket, _: Result<u64, String>) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
+            fn end_unsaved<'a>(&'a mut self, _: &'a RestoreTicket) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
+            fn choose<'a>(&'a mut self, _: &'a str, _: RestoreChoice) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
+            fn checkpoint<'a>(&'a mut self, _: Vec<SessionDrawing>, _: u64, _: bool, _: Vec<Capture>) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
+            fn close<'a>(&'a mut self, _: &'a str) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
+            fn settle<'a>(&'a mut self, _: Option<&'a str>) -> Pending<'a, Result<Option<String>, String>> { Box::pin(std::future::ready(Ok(None))) }
+            fn reopen<'a>(&'a mut self, _: ReopenQuery) -> Pending<'a, Option<Reopened>> { panic!("simulated reopen window loss") }
+            fn discard_set_aside<'a>(&'a self, _: &'a std::path::Path) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
+            fn set_put_away_cutoff(&mut self, _: u64) {}
+            fn set_sweep_yield(&mut self, _: Arc<std::sync::atomic::AtomicUsize>) {}
+            fn take_warnings(&mut self) -> Vec<String> { Vec::new() }
+        }
+
+        let dir = std::env::temp_dir().join(format!("capy-rev9-reopen-lost-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file_a = dir.join("recover.capy");
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a.clone())]));
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(file_a)]));
+        let mut owner = start_outside_owner(layer_ui::Platform::Gtk, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| !o.session().state().document_file.modified && !o.session().state().document_file.busy));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+
+        let stores = owner.runtime().recovery.as_ref().unwrap().stores().unwrap().clone();
+        let _ = owner.runtime().recovery.as_ref().unwrap().take_window();
+        owner.runtime().recovery.as_ref().unwrap().replace_window(Box::new(PanicOnReopen(stores)));
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        owner.turn();
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "recover.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.host_error().is_some(), "reopen that lost the window must report recovery unavailable once");
+        assert!(!owner.runtime().recovery.as_ref().unwrap().is_ready(), "stores cleared when reopen loses window");
+
+        owner.app_mut().rt.session.set_host_error(None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base));
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        owner.turn();
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.session().state().document_file.location.as_ref().is_some_and(|l| l.name == "recover.capy")
+                && !o.runtime().has_pending_document_request()
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+        assert!(owner.host_error().is_none(), "subsequent reopen after window was already lost stays silent");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev10_windows_last_outside_discard_with_failed_canvas_start_retires_and_closes() {
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-rev10-win-last-discard-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        let mut owner = start_outside_owner(layer_ui::Platform::Windows, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        owner.app_mut().rt.checkpoint_recovery();
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        let a_id = owner.session().engine().document().artwork.id;
+
+        owner.app_mut().rt.canvas_respawned = true;
+        owner.disconnect_next_spawn_before_startup();
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| layer_ui::pending_close_confirm(&o.session().state().requests).is_some()));
+        let req = layer_ui::pending_close_confirm(&owner.session().state().requests).unwrap().0;
+        owner.send(OwnerMsg::RespondDocumentClose { id: req, decision: layer_ui::CloseDecision::Discard, reply: None });
+        assert!(
+            settle_answering_contexts(&mut owner, |o| o.runtime().close_state == WindowCloseState::Closed),
+            "Windows last-tab Discard must still close the window when the blank canvas start fails"
+        );
+        drop(owner);
+
+        let owner2 = start_outside_owner(layer_ui::Platform::Windows, &roots, Arc::new(ctk_headless::HeadlessServices::default()));
+        assert_ne!(owner2.session().engine().document().artwork.id, a_id, "discarded drawing A must not come back on next start");
+        assert_eq!(paint_layer_count(&owner2), base);
+        drop(owner2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev10_two_tabs_discard_with_failed_canvas_start_retires_closed_drawing() {
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-rev10-two-tabs-discard-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+
+        let chooser = Arc::new(ctk_headless::HeadlessServices::default());
+        let mut owner = start_outside_owner(layer_ui::Platform::Windows, &roots, chooser);
+        let base = paint_layer_count(&owner);
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 1));
+        let tab_a = owner.runtime().drawing_tabs.selected();
+        let a_id = owner.session().engine().document().artwork.id;
+
+        open_blank(&mut owner);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().drawing_tabs.order().len() == 2));
+        owner.app_mut().rt.session.set_document_origin(layer_ui::DocumentOrigin::External).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_answering_contexts(&mut owner, |o| paint_layer_count(o) == base + 2));
+        let tab_b = owner.runtime().drawing_tabs.selected();
+        let b_id = owner.session().engine().document().artwork.id;
+
+        owner.app_mut().rt.checkpoint_recovery();
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+
+        owner.app_mut().rt.canvas_respawned = true;
+        owner.disconnect_next_spawn_before_startup();
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_answering_contexts(&mut owner, |o| layer_ui::pending_close_confirm(&o.session().state().requests).is_some()));
+        let req = layer_ui::pending_close_confirm(&owner.session().state().requests).unwrap().0;
+        owner.send(OwnerMsg::RespondDocumentClose { id: req, decision: layer_ui::CloseDecision::Discard, reply: None });
+        assert!(settle_answering_contexts(&mut owner, |o| {
+            o.runtime().drawing_tabs.order() == [tab_b]
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+        }));
+
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_answering_contexts(&mut owner, |o| o.runtime().close_state == WindowCloseState::Closed));
+        drop(owner);
+
+        let owner2 = start_outside_owner(layer_ui::Platform::Windows, &roots, Arc::new(ctk_headless::HeadlessServices::default()));
+        assert_eq!(owner2.runtime().drawing_tabs.order().len(), 1, "only B must recover after restart; discarded A must be retired");
+        assert_eq!(owner2.session().engine().document().artwork.id, b_id);
+        assert_ne!(owner2.session().engine().document().artwork.id, a_id);
+        drop(owner2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

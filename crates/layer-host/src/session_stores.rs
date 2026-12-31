@@ -13,7 +13,7 @@ pub type StoreExecutor=Arc<dyn Fn(StoreWork)+Send+Sync>;
 #[cfg(target_arch="wasm32")]
 pub type StoreExecutor=Arc<dyn Fn(StoreWork)>;
 
-pub enum StoreResult {PackageCopy {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,progress:bool},Checkpoint(PortableId),Imported(Result<PortableId,layer_core::package::session_store::ImportFailure>),Durable(usize),StorageReady(bool),Restored {session:Option<Box<layer_ui::SessionRestore>>,recovered_previous:bool},MarkedUnneeded,Superseded}
+pub enum StoreResult {PackageCopy {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,progress:bool},Checkpoint(PortableId),Imported(Result<PortableId,layer_core::package::session_store::ImportFailure>),Durable(usize),StorageReady(bool),Restored {session:Option<Box<layer_ui::SessionRestore>>,recovered_previous:bool,generation:Option<PortableId>,mark:Option<layer_core::package::session_store::HeadMark>},MarkedUnneeded,Superseded}
 #[derive(Default)]
 struct ReplyState {result:Option<Result<StoreResult,String>>,waker:Option<Waker>,completion:Option<StoreCompletion>}
 #[derive(Clone,Default)]
@@ -44,7 +44,11 @@ impl std::future::Future for StoreReply {
         if let Some(result)=state.result.take() {Poll::Ready(result)}else {state.waker=Some(context.waker().clone());Poll::Pending}
     }
 }
-enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),Close {mark:bool}}
+#[derive(Clone)]
+pub struct KeepCapture {pub capture:Arc<SessionCapture>,pub file:layer_ui::DestinationFingerprint,pub at_ms:u64}
+struct PutAway {id:u64,key:String,keep:KeepCapture}
+pub enum CloseEnd<K=KeepCapture> {Keep(Box<K>),Unneeded,Release}
+enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore {limits:ProjectLimits,strict:bool},Close(CloseEnd)}
 struct Request {work:Work,replies:Vec<StoreReply>}
 impl Request {
     fn finish(self,result:Result<StoreResult,String>) {
@@ -79,9 +83,9 @@ impl Pending {
                 }
                 self.pressure=Some(request);
             },
-            Work::ImportTiles {..}|Work::SampleStorage|Work::Restore(_)|Work::Import {..}=>self.restores.push_back(request),
+            Work::ImportTiles {..}|Work::SampleStorage|Work::Restore {..}|Work::Import {..}=>self.restores.push_back(request),
             Work::Package {..}|Work::Compact=>{if let Some(previous)=self.compaction.replace(request) {return vec![previous];}},
-            Work::Close {..}=>{
+            Work::Close(..)=>{
                 self.mark=Some(request);
                 return [self.checkpoint.take(),self.pressure.take(),self.compaction.take()].into_iter().flatten().collect();
             },
@@ -91,22 +95,46 @@ impl Pending {
 use layer_core::package::storage_budget::StorageRefusal;
 type PendingPackage=(Arc<RetainedTiles>,Result<Option<layer_core::package::session_store::PackageCopy>,String>);
 struct Drawing {
-    memory:Option<layer_core::DocumentMemory>,package:Option<PendingPackage>,package_replies:Vec<StoreReply>,binding:DrawingStore,observed:Option<SessionStamp>,committed:Option<SessionStamp>,committed_at:Option<u64>,due:Option<u64>,deferred_since:Option<u64>,
+    memory:Option<layer_core::DocumentMemory>,package:Option<PendingPackage>,package_replies:Vec<StoreReply>,binding:DrawingStore,owned:bool,observed:Option<SessionStamp>,committed:Option<SessionStamp>,committed_at:Option<u64>,due:Option<u64>,deferred_since:Option<u64>,
     storage_error:Option<StorageRefusal>,next_storage_sample:u64,next_compaction:u64,sequence:u64,running:bool,inflight:Option<SessionStamp>,closing:bool,pending:Pending,
 }
-struct State {drawings:BTreeMap<String,Drawing>,aliases:BTreeMap<u64,String>,next_compaction:u64}
+struct RemovedDrawing {
+    _ended:Option<layer_core::package::session_store::EndedWriter>,
+    _drawing:Drawing,
+}
+struct State {drawings:BTreeMap<String,Drawing>,aliases:BTreeMap<u64,String>,put_aways:Vec<PutAway>,next_compaction:u64}
 impl State {
-    fn forget(&mut self,key:&str) {
-        if !self.aliases.values().any(|current|current==key) && self.drawings.get(key).is_some_and(|drawing|!drawing.running && !drawing.closing) {self.drawings.remove(key);}
+    fn forget(&mut self,key:&str)->Option<RemovedDrawing> {
+        if !self.aliases.values().any(|current|current==key) && self.drawings.get(key).is_some_and(|drawing|!drawing.running && !drawing.closing) {
+            let drawing=self.drawings.remove(key)?;
+            let ended=drawing.owned.then(||drawing.binding.end());
+            return Some(RemovedDrawing {_ended:ended,_drawing:drawing});
+        }
+        None
     }
     fn is_closing(&self,key:&str)->bool {self.drawings.get(key).is_some_and(|drawing|drawing.closing)}
     fn alias_closing(&self,id:u64)->bool {self.aliases.get(&id).is_some_and(|key|self.is_closing(key))}
+    fn transfer_alias(&mut self,from:u64,to:u64)->Result<String,String> {
+        if self.alias_closing(from) || self.alias_closing(to) {return Err(CLOSING_KEY.into());}
+        if self.aliases.contains_key(&to) {return Err("Drawing storage identity is already in use".into());}
+        let key=self.aliases.remove(&from).ok_or("Drawing storage binding is missing")?;
+        self.aliases.insert(to,key.clone());Ok(key)
+    }
 }
+impl Drop for State {
+    fn drop(&mut self) {
+        for (_,drawing) in std::mem::take(&mut self.drawings) {
+            let ended=drawing.owned.then(||drawing.binding.end());
+            drop(RemovedDrawing {_ended:ended,_drawing:drawing});
+        }
+    }
+}
+enum BindingTarget {Existing,ByKey,Supplied {binding:DrawingStore,insert:bool}}
 struct Inner {
     assets:layer_ui::AssetStore,resolver:std::sync::OnceLock<layer_ui::AssetResolver>,root:PathBuf,opener:Arc<LeasedOpener>,clock:fn()->u64,activity:CompactionActivity,state:Mutex<State>,execute:StoreExecutor,wake:Mutex<Arc<dyn Fn()+Send+Sync>>,pressure:Mutex<Option<(layer_ui::StoragePressure,u64)>>,trims:Mutex<TrimRequests>,
 }
 const LEASED_KEY:&str="A window's drawings get their stores from the window";
-const CLOSING_KEY:&str="This drawing is closing";
+const CLOSING_KEY:&str=layer_core::package::session_store::CLOSING_DRAWING;
 struct LeasedOpener {opener:Arc<dyn StoreOpener>,lease:std::sync::OnceLock<Arc<dyn Send+Sync>>}
 impl StoreOpener for LeasedOpener {
     fn storage_facts<'a>(&'a self,path:&'a std::path::Path)->layer_core::package::store_io::FileFuture<'a,layer_core::package::storage_budget::StorageFacts> {self.opener.storage_facts(path)}
@@ -123,7 +151,7 @@ impl SessionStores {
     }
     pub fn with_opener(root:PathBuf,opener:Arc<dyn StoreOpener>,execute:StoreExecutor,wake:Arc<dyn Fn()+Send+Sync>,clock:fn()->u64,activity:CompactionActivity)->Self {
         #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
-        let stores=Self(Arc::new(Inner {assets:Default::default(),resolver:Default::default(),root,opener:Arc::new(LeasedOpener {opener,lease:Default::default()}),clock,activity,state:Mutex::new(State {drawings:BTreeMap::new(),aliases:BTreeMap::new(),next_compaction:0}),execute,wake:Mutex::new(wake),pressure:Mutex::new(None),trims:Mutex::new(TrimRequests::default())}));
+        let stores=Self(Arc::new(Inner {assets:Default::default(),resolver:Default::default(),root,opener:Arc::new(LeasedOpener {opener,lease:Default::default()}),clock,activity,state:Mutex::new(State {drawings:BTreeMap::new(),aliases:BTreeMap::new(),put_aways:Vec::new(),next_compaction:0}),execute,wake:Mutex::new(wake),pressure:Mutex::new(None),trims:Mutex::new(TrimRequests::default())}));
         stores.0.resolver.set(stores.create_asset_resolver()).unwrap_or_else(|_|unreachable!());
         stores.0.assets.attach(stores.asset_resolver()).expect("new store registration");stores
     }
@@ -145,8 +173,10 @@ impl SessionStores {
         let key=binding.key().to_owned();
         if state.is_closing(&key) {return Err(CLOSING_KEY.into());}
         if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS && !state.drawings.contains_key(&key) {return Err("Too many session drawings".into());}
-        state.drawings.entry(key.clone()).or_insert_with(||Drawing::new(binding));
-        state.aliases.insert(id,key.clone());Ok(state.drawings[&key].binding.clone())
+        let drawing=state.drawings.entry(key.clone()).or_insert_with(||Drawing::new(binding));
+        drawing.owned=true;
+        let binding=drawing.binding.clone();
+        state.aliases.insert(id,key);Ok(binding)
     }
     pub fn attach_session<R:layer_render::CanvasRenderer>(&self,id:u64,session:&layer_ui::UiSession<R>,pressure:layer_ui::StoragePressure)->Result<bool,String> {
         if session.engine().document().memory().storage().is_some_and(|binding|binding.path().parent()!=Some(self.0.root.as_path())) {return Ok(false);}
@@ -182,7 +212,7 @@ impl SessionStores {
             let weak=Arc::downgrade(&stores.0);let target=binding.clone();
             Ok(layer_ui::AssetBinding {store:binding,write:Arc::new(move |tiles,memory| {
                 let stores=SessionStores(weak.upgrade().ok_or("Drawing storage owner closed")?);
-                let reply=stores.request_binding(target.key(),Some(target.clone()),Work::ImportTiles {tiles,_reservation:memory})?;
+                let reply=stores.request_binding(target.key(),BindingTarget::Supplied {binding:target.clone(),insert:true},Work::ImportTiles {tiles,_reservation:memory})?;
                 Ok(Box::pin(async move {reply.await?;Ok(())}))
             })})
         }))
@@ -194,33 +224,84 @@ impl SessionStores {
         state.aliases.extend(mapped);
     }
     pub fn release_binding(&self,id:u64) {
-        let mut state=self.0.state.lock().unwrap();
-        if state.alias_closing(id) {return;}
-        if let Some(key)=state.aliases.remove(&id) {state.forget(&key);}
+        let removed={
+            let mut state=self.0.state.lock().unwrap();
+            if state.alias_closing(id) {return;}
+            state.aliases.remove(&id).and_then(|key|state.forget(&key))
+        };
+        drop(removed);
     }
     pub fn release_key(&self,key:&str) {
-        let mut state=self.0.state.lock().unwrap();
-        state.aliases.retain(|_,current|current!=key);
-        if let Some(drawing)=state.drawings.get_mut(key) {
-            drawing.closing=false;
-            if !drawing.running {state.drawings.remove(key);}
-        }
+        let removed={
+            let mut state=self.0.state.lock().unwrap();
+            state.aliases.retain(|_,current|current!=key);
+            if let Some(drawing)=state.drawings.get_mut(key) {drawing.closing=false;}
+            state.forget(key)
+        };
+        drop(removed);
     }
-    pub fn transfer_binding(&self,from:u64,to:u64) {
+    pub fn transfer_binding(&self,from:u64,to:u64)->Result<(),String> {
+        self.0.state.lock().unwrap().transfer_alias(from,to).map(|_|())
+    }
+    pub fn put_away(&self,from:u64,to:u64,keep:KeepCapture)->Result<String,String> {
         let mut state=self.0.state.lock().unwrap();
-        if state.alias_closing(from) || state.alias_closing(to) {return;}
-        let Some(key)=state.aliases.remove(&from) else {return};
-        if let Some(previous)=state.aliases.insert(to,key) {state.forget(&previous);}
+        let key=state.transfer_alias(from,to)?;
+        state.put_aways.push(PutAway {id:to,key:key.clone(),keep});Ok(key)
+    }
+    pub(crate) fn put_aways(&self,min_id:u64)->Vec<(u64,String,KeepCapture)> {
+        self.0.state.lock().unwrap().put_aways.iter().filter(|p|p.id>=min_id).map(|p|(p.id,p.key.clone(),p.keep.clone())).collect()
+    }
+    pub(crate) fn has_key(&self,key:&str)->bool {
+        self.0.state.lock().unwrap().drawings.contains_key(key)
+    }
+    pub(crate) fn finish_put_away(&self,id:u64) {
+        let (removed,put_aways)={
+            let mut state=self.0.state.lock().unwrap();
+            let mut put_aways=Vec::new();
+            while let Some(index)=state.put_aways.iter().position(|p|p.id==id) {
+                put_aways.push(state.put_aways.remove(index));
+            }
+            let removed=(!state.alias_closing(id)).then(||state.aliases.remove(&id).and_then(|bound|state.forget(&bound))).flatten();
+            (removed,put_aways)
+        };
+        drop(removed);
+        drop(put_aways);
     }
     pub fn adopt(&self,id:u64,key:&str)->Result<DrawingStore,String> {
         if self.leased() {return Err(LEASED_KEY.into());}
         self.adopt_listed(id,key)
     }
     pub(crate) fn adopt_listed(&self,id:u64,key:&str)->Result<DrawingStore,String> {
-        let binding=DrawingStore::with_opener(&self.0.root,Some(key),self.0.opener.clone())?;
-        self.adopt_binding(id,binding)?;
-        let state=self.0.state.lock().unwrap();
-        Ok(state.drawings[&state.aliases[&id]].binding.clone())
+        layer_core::package::session_store::check_store_key(key)?;
+        self.adopt_entry(id,key.to_owned(),None)
+    }
+    fn adopt_entry(&self,id:u64,key:String,supplied:Option<DrawingStore>)->Result<DrawingStore,String> {
+        let (binding,removed)={
+            let mut state=self.0.state.lock().unwrap();
+            if state.is_closing(&key) || state.alias_closing(id) {return Err(CLOSING_KEY.into());}
+            if let Some(binding)=&supplied {
+                match state.drawings.get(&key) {
+                    Some(existing) if !existing.binding.same_store(binding)=>return Err(CLOSING_KEY.into()),
+                    None if binding.is_ended()=>return Err(CLOSING_KEY.into()),
+                    _=>{}
+                }
+            }
+            if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS && !state.drawings.contains_key(&key) {return Err("Too many session drawings".into());}
+            let drawing=match state.drawings.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry)=>entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry)=>{
+                    let binding=match supplied {Some(binding)=>binding,None=>DrawingStore::with_opener(&self.0.root,Some(&key),self.0.opener.clone())?};
+                    entry.insert(Drawing::new(binding))
+                }
+            };
+            drawing.owned=true;
+            let binding=drawing.binding.clone();
+            state.aliases.retain(|&current,current_key|current==id || current_key!=&key);
+            let removed=state.aliases.insert(id,key).and_then(|previous|state.forget(&previous));
+            (binding,removed)
+        };
+        drop(removed);
+        Ok(binding)
     }
     pub fn observe(&self,id:u64,stamp:SessionStamp,now_ms:u64,immediate:bool)->Result<bool,String> {
         self.bind(id,None)?;
@@ -302,6 +383,9 @@ impl SessionStores {
     pub fn is_current(&self,id:u64,stamp:&SessionStamp)->bool {
         let state=self.0.state.lock().unwrap();state.aliases.get(&id).and_then(|key|state.drawings.get(key)).is_some_and(|drawing|drawing.current(stamp))
     }
+    pub fn is_key_current(&self,key:&str,stamp:&SessionStamp)->bool {
+        self.0.state.lock().unwrap().drawings.get(key).is_some_and(|drawing|drawing.current(stamp))
+    }
     pub fn save_unrecorded(&self,id:u64,stamp:&SessionStamp)->bool {
         let state=self.0.state.lock().unwrap();state.aliases.get(&id).and_then(|key|state.drawings.get(key)).is_some_and(|drawing|drawing.save_unrecorded(stamp))
     }
@@ -309,28 +393,28 @@ impl SessionStores {
         self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced})
     }
     pub fn checkpoint_bound(&self,binding:&DrawingStore,capture:SessionCapture,stamp:SessionStamp,forced:bool)->Result<StoreReply,String> {
-        self.request_key(binding.key(),Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced})
+        self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced})
     }
-    pub fn pressure_bound(&self,binding:&DrawingStore,tiles:RetainedTiles)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Pressure(vec![tiles]))}
-    pub fn restore_bound(&self,binding:&DrawingStore,limits:ProjectLimits)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Restore(limits))}
+    pub fn pressure_bound(&self,binding:&DrawingStore,tiles:RetainedTiles)->Result<StoreReply,String> {
+        self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Pressure(vec![tiles]))
+    }
+    pub fn restore_bound(&self,binding:&DrawingStore,limits:ProjectLimits)->Result<StoreReply,String> {
+        self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Restore {limits,strict:false})
+    }
     pub fn adopt_binding(&self,id:u64,binding:DrawingStore)->Result<(),String> {
         if binding.path().parent()!=Some(self.0.root.as_path()) {return Err("Drawing store belongs to another session root".into());}
         if self.leased() && !std::ptr::addr_eq(Arc::as_ptr(binding.opener()),Arc::as_ptr(&self.0.opener)) {return Err("Drawing store was opened outside this window's session".into());}
-        let mut state=self.0.state.lock().unwrap();let key=binding.key().to_owned();
-        if state.is_closing(&key) || state.alias_closing(id) {return Err(CLOSING_KEY.into());}
-        if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS && !state.drawings.contains_key(&key) {return Err("Too many session drawings".into());}
-        state.drawings.entry(key.clone()).or_insert_with(||Drawing::new(binding));
-        state.aliases.retain(|&current,current_key|current==id || current_key!=&key);
-        if let Some(previous)=state.aliases.insert(id,key) {state.forget(&previous);}
-        Ok(())
+        let key=binding.key().to_owned();
+        self.adopt_entry(id,key,Some(binding)).map(|_|())
     }
     pub fn import(&self,id:u64,capture:SessionCapture,stamp:SessionStamp)->Result<StoreReply,String> {self.checkpoint(id,capture,stamp,true)}
     pub fn pressure(&self,id:u64,tiles:RetainedTiles)->Result<StoreReply,String> {self.request(id,Work::Pressure(vec![tiles]))}
-    pub fn restore(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore(limits))}
-    pub fn close_copy(&self,key:&str,mark:bool)->Result<StoreReply,String> {self.request_copy(key,Work::Close {mark})}
+    pub fn restore(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,strict:false})}
+    pub fn restore_strict(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,strict:true})}
+    pub fn close_copy(&self,key:&str,end:CloseEnd)->Result<StoreReply,String> {self.request_copy(key,Work::Close(end))}
     fn request_copy(&self,key:&str,work:Work)->Result<StoreReply,String> {
-        let binding=DrawingStore::with_opener(&self.0.root,Some(key),self.0.opener.clone())?;
-        self.request_binding(key,Some(binding),work)
+        layer_core::package::session_store::check_store_key(key)?;
+        self.request_binding(key,BindingTarget::ByKey,work)
     }
     pub fn import_legacy(&self,key:&str,expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>)->Result<StoreReply,String> {
         self.request_copy(key,Work::Import {expected,metadata,resources})
@@ -339,18 +423,37 @@ impl SessionStores {
         {let state=self.0.state.lock().unwrap();state.aliases.iter().map(|(&id,key)|(id,state.drawings[key].binding.clone())).collect()}
     }
     fn request(&self,id:u64,work:Work)->Result<StoreReply,String> {
-        let binding=self.bind(id,None)?;self.request_key(binding.key(),work)
+        let binding=self.bind(id,None)?;
+        self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},work)
     }
     fn request_key(&self,key:&str,work:Work)->Result<StoreReply,String> {
-        self.request_binding(key,None,work)
+        self.request_binding(key,BindingTarget::Existing,work)
     }
-    fn request_binding(&self,key:&str,binding:Option<DrawingStore>,work:Work)->Result<StoreReply,String> {
+    fn request_binding(&self,key:&str,target:BindingTarget,work:Work)->Result<StoreReply,String> {
         if !matches!(work,Work::Package {..}|Work::Compact|Work::SampleStorage|Work::Checkpoint {forced:false,..}) {self.0.activity.touch();}
         let reply=StoreReply::default();let request=Request {work,replies:vec![reply.clone()]};
         let mut state=self.0.state.lock().unwrap();
-        if let Some(binding)=binding {
-            if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS && !state.drawings.contains_key(key) {return Err("Too many session drawings".into());}
-            state.drawings.entry(key.to_owned()).or_insert_with(||Drawing::new(binding));
+        match target {
+            BindingTarget::Existing=>{}
+            BindingTarget::ByKey=>{
+                if !state.drawings.contains_key(key) {
+                    if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS {return Err("Too many session drawings".into());}
+                    let binding=DrawingStore::with_opener(&self.0.root,Some(key),self.0.opener.clone())?;
+                    state.drawings.insert(key.to_owned(),Drawing::new(binding));
+                }
+            }
+            BindingTarget::Supplied {binding,insert}=>{
+                match state.drawings.get(key) {
+                    Some(existing) if !existing.binding.same_store(&binding)=>return Err(CLOSING_KEY.into()),
+                    Some(_)=>{}
+                    None if binding.is_ended()=>return Err(CLOSING_KEY.into()),
+                    None if insert=>{
+                        if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS {return Err("Too many session drawings".into());}
+                        state.drawings.insert(key.to_owned(),Drawing::new(binding));
+                    }
+                    None=>return Err("Drawing store is not registered".into()),
+                }
+            }
         }
         let drawing=state.drawings.get_mut(key).ok_or("Drawing store is not registered")?;
         if drawing.closing {
@@ -358,10 +461,10 @@ impl SessionStores {
                 Work::Checkpoint {..}|Work::Pressure(_)|Work::Package {..}|Work::Compact|Work::SampleStorage=>{
                     drop(state);request.finish(Ok(StoreResult::Superseded));Ok(reply)
                 }
-                Work::ImportTiles {..}|Work::Import {..}|Work::Restore(_)|Work::Close {..}=>Err(CLOSING_KEY.into()),
+                Work::ImportTiles {..}|Work::Import {..}|Work::Restore {..}|Work::Close(..)=>Err(CLOSING_KEY.into()),
             };
         }
-        if matches!(request.work,Work::Close {..}) {drawing.closing=true;}
+        if matches!(request.work,Work::Close(..)) {drawing.closing=true;}
         if drawing.running {
             let superseded=drawing.pending.push(request);drop(state);
             for request in superseded {request.finish(Ok(StoreResult::Superseded));}
@@ -461,7 +564,7 @@ fn same_save(a:&SessionStamp,b:&SessionStamp)->bool {
         && (&a.location,&a.destination,&a.gallery)==(&b.location,&b.destination,&b.gallery)
 }
 impl Drawing {
-    fn new(binding:DrawingStore)->Self {Self {memory:None,package:None,package_replies:Vec::new(),binding,observed:None,committed:None,committed_at:None,due:None,deferred_since:None,storage_error:None,next_storage_sample:0,next_compaction:0,sequence:0,running:false,inflight:None,closing:false,pending:Pending::default()}}
+    fn new(binding:DrawingStore)->Self {Self {memory:None,package:None,package_replies:Vec::new(),binding,owned:false,observed:None,committed:None,committed_at:None,due:None,deferred_since:None,storage_error:None,next_storage_sample:0,next_compaction:0,sequence:0,running:false,inflight:None,closing:false,pending:Pending::default()}}
     fn finish_package(&mut self,result:Result<(),String>) {for reply in self.package_replies.drain(..) {reply.finish(result.clone().map(|_|StoreResult::Durable(0)));}}
     fn fail_package(&mut self,inventory:&Arc<RetainedTiles>,error:&str) {
         self.finish_package(Err(error.into()));
@@ -495,69 +598,77 @@ impl Drop for StoreWork {fn drop(&mut self) {if let Some(StoreTask::Trim(trim))=
 struct DrawingWork {stores:SessionStores,key:String,sequence:u64,binding:DrawingStore,request:Option<Request>}
 impl DrawingWork {
     pub async fn run(mut self) {
-        let mut request=self.request.take().unwrap();
-        let current=match &request.work {
+        let is_close=matches!(self.request.as_ref().unwrap().work,Work::Close(..));
+        let current=match &self.request.as_ref().unwrap().work {
             Work::Checkpoint {stamp,forced:false,..}=>self.stores.0.state.lock().unwrap().drawings.get(&self.key)
                 .is_some_and(|drawing|drawing.observed.as_ref().is_none_or(|observed|same_checkpoint(observed,stamp))),
             _=>true,
         };
         let blocked={let state=self.stores.0.state.lock().unwrap();state.drawings.get(&self.key).and_then(|drawing|drawing.storage_error.clone())};
         let mut activity=self.stores.0.activity.clone();
-        activity.set_busy(!matches!(request.work,Work::Package {..}|Work::Compact|Work::SampleStorage));
+        activity.set_busy(!matches!(self.request.as_ref().unwrap().work,Work::Package {..}|Work::Compact|Work::SampleStorage));
         let cancelled=AtomicBool::new(false);
-        let rejected=blocked.is_some() && matches!(request.work,Work::Checkpoint {..}|Work::Pressure(_)|Work::Import {..}|Work::ImportTiles {..}|Work::Package {..});
-        let work=async {
-            if rejected {return Err(layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into());}
-            match &mut request.work {
-                Work::SampleStorage=>{
-                    let facts=self.binding.storage_facts().await?;
-                    Ok(StoreResult::StorageReady(blocked.as_ref().map_or_else(||facts.available_bytes.is_some_and(|available|available>0),|refusal|refusal.allows(&facts))))
-                }
-                Work::Close {mark:false}=>Ok(StoreResult::MarkedUnneeded),
-                Work::Close {mark:true}=>Ok(self.binding.with_retirement_store(async |store|store.mark_unneeded().await.map(|()|StoreResult::MarkedUnneeded)).await?.unwrap_or(StoreResult::MarkedUnneeded)),
-                Work::Package {inventory,copy,priority}=>self.binding.with_store(async |store| {
-                    let mut copy=match copy.take() {Some(copy)=>copy,None=>layer_core::package::session_store::PackageCopy::new(inventory).await?};
-                    let before=copy.remaining();store.copy_package_step(&mut copy,&cancelled,*priority,&activity).await?;
-                    let progress=before!=copy.remaining();
-                    Ok(StoreResult::PackageCopy {inventory:inventory.clone(),copy:(!copy.complete()).then_some(copy),progress})
-                }).await,
-                Work::Checkpoint {capture,..}=>self.binding.with_store(async |store|capture.checkpoint(store,&cancelled).await.map(StoreResult::Checkpoint)).await,
-                Work::Pressure(tiles)=>self.binding.with_store(async |store| {
-                    let mut bytes=0usize;
-                    for tiles in tiles {bytes=bytes.saturating_add(store.make_durable(tiles,&cancelled).await?);}
-                    Ok(StoreResult::Durable(bytes))
-                }).await,
-                Work::Import {expected,metadata,resources}=>self.binding.with_store(async |store|match store.import_generation(*expected,metadata,resources.clone(),&cancelled).await {
-                    Err(layer_core::package::session_store::ImportFailure::Io(error))=>Err(error),result=>Ok(StoreResult::Imported(result)),
-                }).await,
-                Work::ImportTiles {tiles,..}=>self.binding.with_store(async |store|store.make_durable(tiles,&cancelled).await.map(StoreResult::Durable)).await,
-                Work::Compact=>self.binding.with_store(async |store|store.compact_step(&activity).await.map(|_|StoreResult::Durable(0))).await,
-                Work::Restore(limits)=>self.binding.with_store(async |store| {
-                    let weak=Arc::downgrade(&self.stores.0);let key=self.key.clone();
-                    let restored=store.load(*limits,&cancelled).await?;
-                    if let Some(restored)=&restored {
-                        store.withdraw_retirement().await?;
-                        restored.editor.document().memory().bind_storage(self.binding.clone())?;
+        let rejected=blocked.is_some() && matches!(self.request.as_ref().unwrap().work,Work::Checkpoint {..}|Work::Pressure(_)|Work::Import {..}|Work::ImportTiles {..}|Work::Package {..});
+        let mut result={
+            let DrawingWork {stores,key,binding,request,..}=&mut self;
+            let work=&mut request.as_mut().unwrap().work;
+            let run=async {
+                if rejected {return Err(layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into());}
+                match work {
+                    Work::SampleStorage=>{
+                        let facts=binding.storage_facts().await?;
+                        Ok(StoreResult::StorageReady(blocked.as_ref().map_or_else(||facts.available_bytes.is_some_and(|available|available>0),|refusal|refusal.allows(&facts))))
                     }
-                    let session=restored.map(layer_ui::SessionRestore::from_core).transpose()?.map(|restore|Box::new(restore.on_adopted(Box::new(move |stamp:SessionStamp| {
-                        if let Some(inner)=weak.upgrade() && let Some(drawing)=inner.state.lock().unwrap().drawings.get_mut(&key) {
-                            drawing.observed=Some(stamp.clone());drawing.committed=Some(stamp);drawing.committed_at=Some((inner.clock)());drawing.due=None;
+                    Work::Close(CloseEnd::Release)=>Ok(StoreResult::MarkedUnneeded),
+                    Work::Close(CloseEnd::Unneeded)=>Ok(binding.with_retirement_store(async |store|store.mark_unneeded().await.map(|()|StoreResult::MarkedUnneeded)).await?.unwrap_or(StoreResult::MarkedUnneeded)),
+                    Work::Close(CloseEnd::Keep(keep))=>{
+                        let mark=layer_core::package::session_store::HeadMark::Saved {at_ms:keep.at_ms,bytes:keep.file.bytes,sha256:keep.file.sha256.clone()};
+                        binding.with_store(async |store|keep.capture.checkpoint_marked(store,mark,&cancelled).await.map(|_|StoreResult::MarkedUnneeded)).await
+                    }
+                    Work::Package {inventory,copy,priority}=>binding.with_store(async |store| {
+                        let mut copy=match copy.take() {Some(copy)=>copy,None=>layer_core::package::session_store::PackageCopy::new(inventory).await?};
+                        let before=copy.remaining();store.copy_package_step(&mut copy,&cancelled,*priority,&activity).await?;
+                        let progress=before!=copy.remaining();
+                        Ok(StoreResult::PackageCopy {inventory:inventory.clone(),copy:(!copy.complete()).then_some(copy),progress})
+                    }).await,
+                    Work::Checkpoint {capture,..}=>binding.with_store(async |store|capture.checkpoint(store,&cancelled).await.map(StoreResult::Checkpoint)).await,
+                    Work::Pressure(tiles)=>binding.with_store(async |store| {
+                        let mut bytes=0usize;
+                        for tiles in tiles {bytes=bytes.saturating_add(store.make_durable(tiles,&cancelled).await?);}
+                        Ok(StoreResult::Durable(bytes))
+                    }).await,
+                    Work::Import {expected,metadata,resources}=>binding.with_store(async |store|match store.import_generation(*expected,metadata,resources.clone(),&cancelled).await {
+                        Err(layer_core::package::session_store::ImportFailure::Io(error))=>Err(error),result=>Ok(StoreResult::Imported(result)),
+                    }).await,
+                    Work::ImportTiles {tiles,..}=>binding.with_store(async |store|store.make_durable(tiles,&cancelled).await.map(StoreResult::Durable)).await,
+                    Work::Compact=>binding.with_store(async |store|store.compact_step(&activity).await.map(|_|StoreResult::Durable(0))).await,
+                    Work::Restore {limits,strict}=>binding.with_store(async |store| {
+                        let weak=Arc::downgrade(&stores.0);let key=key.clone();
+                        let restored=if *strict {store.load_strict(*limits,&cancelled).await?}else {store.load(*limits,&cancelled).await?};
+                        if let Some(restored)=&restored {
+                            if !*strict {store.withdraw_retirement().await?;}
+                            restored.editor.document().memory().bind_storage(binding.clone())?;
                         }
-                    }))));
-                    Ok(StoreResult::Restored {session,recovered_previous:store.recovered_previous()})
-                }).await,
-            }
+                        let session=restored.map(layer_ui::SessionRestore::from_core).transpose()?.map(|restore|if *strict {Box::new(restore)} else {Box::new(restore.on_adopted(Box::new(move |stamp:SessionStamp| {
+                            if let Some(inner)=weak.upgrade() && let Some(drawing)=inner.state.lock().unwrap().drawings.get_mut(&key) {
+                                drawing.observed=Some(stamp.clone());drawing.committed=Some(stamp);drawing.committed_at=Some((inner.clock)());drawing.due=None;
+                            }
+                        })))});
+                        Ok(StoreResult::Restored {session,recovered_previous:store.recovered_previous(),generation:store.generation(),mark:store.mark().cloned()})
+                    }).await,
+                }
+            };
+            #[cfg(not(target_arch="wasm32"))]
+            {if !current {drop(run);Ok(StoreResult::Superseded)}else {std::panic::AssertUnwindSafe(run).catch_unwind().await.unwrap_or_else(|_|Err("Drawing storage worker failed".into()))}}
+            #[cfg(target_arch="wasm32")]
+            {if !current {drop(run);Ok(StoreResult::Superseded)}else {run.await}}
         };
-        #[cfg(not(target_arch="wasm32"))]
-        let mut result=if !current {drop(work);Ok(StoreResult::Superseded)}else {std::panic::AssertUnwindSafe(work).catch_unwind().await.unwrap_or_else(|_|Err("Drawing storage worker failed".into()))};
-        #[cfg(target_arch="wasm32")]
-        let mut result=if !current {drop(work);Ok(StoreResult::Superseded)}else {work.await};
-        let refusal=if !rejected && !matches!(request.work,Work::SampleStorage|Work::Compact)
+        let refusal=if !rejected && !matches!(self.request.as_ref().unwrap().work,Work::SampleStorage|Work::Compact)
             && result.as_ref().is_err_and(|error|error==layer_core::package::storage_budget::STORAGE_UNAVAILABLE) {
             let epoch=layer_core::package::storage_budget::StorageBudget::process().event_epoch();
             Some(StorageRefusal {facts:self.binding.storage_facts().await.ok(),epoch})
         }else {None};
-        if let Err(error)=&result && let Work::Package {inventory,..}=&request.work
+        if let Err(error)=&result && let Work::Package {inventory,..}=&self.request.as_ref().unwrap().work
             && let Some(drawing)=self.stores.0.state.lock().unwrap().drawings.get_mut(&self.key) {
             drawing.fail_package(inventory,error);
         }
@@ -568,7 +679,7 @@ impl DrawingWork {
             }
             *progress
         },_=>false};
-        let committed=match (&request.work,&result) {(Work::Checkpoint {stamp,..},Ok(StoreResult::Checkpoint(_)))=>Some(stamp.as_ref().clone()),_=>None};
+        let committed=match (&self.request.as_ref().unwrap().work,&result) {(Work::Checkpoint {stamp,..},Ok(StoreResult::Checkpoint(_)))=>Some(stamp.as_ref().clone()),_=>None};
         let written=committed.is_some();
         {
             let mut state=self.stores.0.state.lock().unwrap();
@@ -582,38 +693,43 @@ impl DrawingWork {
             }
         }
         let storage_ready=matches!(result,Ok(StoreResult::StorageReady(true)));
-        self.complete(committed,matches!(request.work,Work::Close {..}) && result.is_err());
+        self.complete(committed,is_close && result.is_err());
         let awaited=self.stores.0.state.lock().unwrap().drawings.get(&self.key).is_some_and(|drawing|!drawing.package_replies.is_empty());
         if continue_package || awaited {self.stores.copy_package(&self.key);}
-        if matches!(request.work,Work::Package {..}) && let Err(error)=&result {
+        if matches!(self.request.as_ref().unwrap().work,Work::Package {..}) && let Err(error)=&result {
             let watched=self.stores.0.pressure.lock().unwrap().clone();if let Some((source,generation))=watched && source.is_current(generation) {source.storage_completed(Err(error.clone()));}
         }
         if written || storage_ready {
             let watched=self.stores.0.pressure.lock().unwrap().clone();
             if let Some((source,generation))=watched && source.is_current(generation) && source.error().is_some() {source.storage_completed(Ok(()));}
         }
-        let wake=(!matches!(result,Ok(StoreResult::StorageReady(false))) && !matches!(request.work,Work::Package {..}|Work::Compact)).then(||self.stores.0.wake.lock().unwrap().clone());
+        let wake=(!matches!(result,Ok(StoreResult::StorageReady(false))) && !matches!(self.request.as_ref().unwrap().work,Work::Package {..}|Work::Compact)).then(||self.stores.0.wake.lock().unwrap().clone());
+        let request=self.request.take().unwrap();
         drop(self);request.finish(result);if let Some(wake)=wake {wake();}
     }
     fn complete(&self,committed:Option<SessionStamp>,unfreeze:bool) {
-        let mut state=self.stores.0.state.lock().unwrap();
-        let next=state.drawings.get_mut(&self.key).and_then(|drawing| {
-            if drawing.sequence!=self.sequence {return None;}
-            drawing.running=false;drawing.inflight=None;if unfreeze {drawing.closing=false;}
-            if let Some(stamp)=committed {
-                if drawing.observed.as_ref().is_none_or(|observed|same_checkpoint(observed,&stamp)) {drawing.release_package_wait();}
-                drawing.committed=Some(stamp);drawing.committed_at=Some((self.stores.0.clock)());if drawing.observed.as_ref().zip(drawing.committed.as_ref()).is_some_and(|(a,b)|same_checkpoint(a,b)) {drawing.due=None;}}
-            drawing.pending.take().map(|request|self.stores.start(drawing,request))
-        });
-        if next.is_none() {state.forget(&self.key);}
-        drop(state);if let Some(next)=next {(self.stores.0.execute)(next);}
+        let (next,removed)={
+            let mut state=self.stores.0.state.lock().unwrap();
+            let next=state.drawings.get_mut(&self.key).and_then(|drawing| {
+                if drawing.sequence!=self.sequence {return None;}
+                drawing.running=false;drawing.inflight=None;if unfreeze {drawing.closing=false;}
+                if let Some(stamp)=committed {
+                    if drawing.observed.as_ref().is_none_or(|observed|same_checkpoint(observed,&stamp)) {drawing.release_package_wait();}
+                    drawing.committed=Some(stamp);drawing.committed_at=Some((self.stores.0.clock)());if drawing.observed.as_ref().zip(drawing.committed.as_ref()).is_some_and(|(a,b)|same_checkpoint(a,b)) {drawing.due=None;}}
+                drawing.pending.take().map(|request|self.stores.start(drawing,request))
+            });
+            let removed=if next.is_none() {state.forget(&self.key)}else {None};
+            (next,removed)
+        };
+        drop(removed);
+        if let Some(next)=next {(self.stores.0.execute)(next);}
     }
 }
 impl Drop for DrawingWork {
     fn drop(&mut self) {
         if let Some(request)=self.request.take() {
             if let Work::Package {inventory,..}=&request.work && let Some(drawing)=self.stores.0.state.lock().unwrap().drawings.get_mut(&self.key) {drawing.fail_package(inventory,"Drawing storage worker stopped");}
-            self.complete(None,matches!(request.work,Work::Close {..}));request.finish(Err("Drawing storage worker stopped".into()));self.stores.wake();
+            self.complete(None,matches!(request.work,Work::Close(..)));request.finish(Err("Drawing storage worker stopped".into()));self.stores.wake();
         }
     }
 }

@@ -952,3 +952,92 @@ test('OPFS thumbnail cache RPCs store headers, prioritize reads, touch mtime and
     if(originalBc)globalThis.BroadcastChannel=originalBc;else delete globalThis.BroadcastChannel;
   }
 });
+
+test('worker read_heads skips listed and empty retired dirs and caps legacy reads',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot();
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+    self:{location:{origin:'https://heads.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Array,Number,Date,Math,Error,Object,Set,Map,Boolean,
+    createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function run(operation,metadata={},buffers=[]){
+    scope.self.onmessage({data:{id:replies.length+1,request:request(operation,metadata,buffers)}});
+    await tasks.shift()();
+    return replies.at(-1);
+  }
+  const writeFile=async(dir,name,bytes)=>{
+    const h=await dir.getFileHandle(name,{create:true});
+    const w=await h.createSyncAccessHandle();w.write(bytes,{at:0});w.close();
+  };
+  const storeRoot=await opfs.getDirectoryHandle('capy-session-store',{create:true});
+  const drawings=await storeRoot.getDirectoryHandle('drawings',{create:true});
+  const live=await drawings.getDirectoryHandle('live',{create:true});
+  await writeFile(live,'head.0',Uint8Array.of(1,2,3));
+  const emptyRet=await drawings.getDirectoryHandle('retired_empty',{create:true});
+  await writeFile(emptyRet,'.retired',new Uint8Array(0));
+  await writeFile(emptyRet,'.lock',new Uint8Array(0));
+  const dirtyRet=await drawings.getDirectoryHandle('retired_dirty',{create:true});
+  await writeFile(dirtyRet,'.retired',new Uint8Array(0));
+  await writeFile(dirtyRet,'head.1',Uint8Array.of(9));
+  const retiring=await drawings.getDirectoryHandle('retiring',{create:true});
+  await writeFile(retiring,'.retiring',Uint8Array.of(1));
+  const normal=await drawings.getDirectoryHandle('normal',{create:true});
+  await writeFile(normal,'head.0',Uint8Array.of(10,11));
+  await writeFile(normal,'head.1',Uint8Array.of(12,13));
+  await writeFile(normal,'head.json',Uint8Array.of(99));
+  const upgrade=await drawings.getDirectoryHandle('upgrade',{create:true});
+  await writeFile(upgrade,'head.1',Uint8Array.of(5));
+  await writeFile(upgrade,'head.json',Uint8Array.of(7,8));
+  const oversized=await drawings.getDirectoryHandle('oversized',{create:true});
+  await writeFile(oversized,'head.json',new Uint8Array(2000));
+  const overHandle=await oversized.getFileHandle('head.json');
+  overHandle._entry.fileArrayBufferCalls=0;
+
+  const res=await run('read_heads',{skip:['live'],slot_bytes:2048,legacy_bytes:1024});
+  assert.equal(res.error,undefined);
+  const byKey=new Map(res.result.entries.map(e=>[e.key,e]));
+  assert.equal(byKey.has('live'),false);
+  assert.deepEqual({...byKey.get('retired_empty')},{key:'retired_empty',empty_retired:true,retiring:false,head0:null,head1:null,legacy:null});
+  assert.deepEqual({...byKey.get('retired_dirty')},{key:'retired_dirty',empty_retired:false,retiring:true,head0:null,head1:null,legacy:null});
+  assert.deepEqual({...byKey.get('retiring')},{key:'retiring',empty_retired:false,retiring:true,head0:null,head1:null,legacy:null});
+  assert.deepEqual(Array.from(byKey.get('normal').head0),[10,11]);
+  assert.deepEqual(Array.from(byKey.get('normal').head1),[12,13]);
+  assert.equal(byKey.get('normal').legacy,null);
+  assert.deepEqual(Array.from(byKey.get('upgrade').head1),[5]);
+  assert.deepEqual(Array.from(byKey.get('upgrade').legacy),[7,8]);
+  assert.equal(byKey.get('oversized').legacy.byteLength,1025);
+  assert.equal(overHandle._entry.fileArrayBufferCalls,0,'oversized head.json must not read file body');
+});
+
+test('worker read_heads skips unreadable folder without stopping other folders',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot();
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+    self:{location:{origin:'https://heads.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Array,Number,Date,Math,Error,Object,Set,Map,Boolean,
+    createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function run(operation,metadata={},buffers=[]){
+    scope.self.onmessage({data:{id:replies.length+1,request:request(operation,metadata,buffers)}});
+    await tasks.shift()();
+    return replies.at(-1);
+  }
+  const writeFile=async(dir,name,bytes)=>{
+    const h=await dir.getFileHandle(name,{create:true});
+    const w=await h.createSyncAccessHandle();w.write(bytes,{at:0});w.close();
+  };
+  const storeRoot=await opfs.getDirectoryHandle('capy-session-store',{create:true});
+  const drawings=await storeRoot.getDirectoryHandle('drawings',{create:true});
+  const good1=await drawings.getDirectoryHandle('good1',{create:true});
+  await writeFile(good1,'head.0',Uint8Array.of(1,2));
+  const broken=await drawings.getDirectoryHandle('broken',{create:true});
+  await writeFile(broken,'head.0',Uint8Array.of(3,4));
+  const brokenHandle=await broken.getFileHandle('head.0');
+  brokenHandle.getFile=async()=>{throw Object.assign(new Error('disk read failed'),{name:'NotReadableError'});};
+  const good2=await drawings.getDirectoryHandle('good2',{create:true});
+  await writeFile(good2,'head.1',Uint8Array.of(5,6));
+
+  const res=await run('read_heads',{skip:[],slot_bytes:2048,legacy_bytes:1024});
+  assert.equal(res.error,undefined,'unreadable folder must not fail read_heads');
+  const byKey=new Map(res.result.entries.map(e=>[e.key,e]));
+  assert.equal(byKey.has('broken'),false,'unreadable folder is omitted');
+  assert.deepEqual(Array.from(byKey.get('good1').head0),[1,2]);
+  assert.deepEqual(Array.from(byKey.get('good2').head1),[5,6]);
+});

@@ -227,7 +227,7 @@ pub(super) struct SaveDestination {
 
 impl SaveDestination {
     pub(super) fn existing(location: DocumentLocation, expected: Expected) -> Self {
-        let path = location_path(&location);
+        let path = location.local_path().unwrap_or_else(|| PathBuf::from(&location.uri));
         Self { location, target: SaveTarget::Path(path), expected: Some(expected) }
     }
 
@@ -236,10 +236,7 @@ impl SaveDestination {
             file.request_write_access().await.ok()?;
             return Some(Self { location, target: SaveTarget::Handle(file), expected: None });
         }
-        if !is_local_location(&location) {
-            return None;
-        }
-        let path = location_path(&location);
+        let path = location.local_path()?;
         (path.is_absolute() && std::fs::OpenOptions::new().write(true).open(&path).is_ok())
             .then_some(Self { location, target: SaveTarget::Path(path), expected: None })
     }
@@ -264,25 +261,9 @@ impl SaveDestination {
     }
 }
 
-pub(super) fn is_local_location(location: &DocumentLocation) -> bool {
-    let uri = location.uri.as_str();
-    if uri.starts_with("file://") || uri.starts_with("\\\\") {
-        return true;
-    }
-    if let Some((scheme, _)) = uri.split_once(':') {
-        return scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic();
-    }
-    Path::new(uri).is_absolute()
-}
-
-pub(super) fn location_path(location: &DocumentLocation) -> PathBuf {
-    PathBuf::from(location.uri.strip_prefix("file://").unwrap_or(&location.uri))
-}
-
 fn document_folder(session: &Session) -> Option<FileHandle> {
     session.state().document_file.location.as_ref()
-        .filter(|location| is_local_location(location))
-        .and_then(|location| location_path(location).parent().map(Path::to_path_buf))
+        .and_then(|location| location.local_path()?.parent().map(Path::to_path_buf))
         .filter(|folder| folder.is_absolute()).map(FileHandle::local)
 }
 
@@ -1635,7 +1616,7 @@ impl HostRequests {
                     });
                     let bound = session.save_expected().filter(|(loc, _)| Some(loc) == location.as_ref()).and_then(|(loc, expected)| {
                         kept.map(|file| SaveDestination { location: loc.clone(), target: SaveTarget::Handle(file), expected: Some(expected.clone()) })
-                            .or_else(|| is_local_location(&loc).then(|| SaveDestination::existing(loc, expected)))
+                            .or_else(|| loc.local_path().is_some().then(|| SaveDestination::existing(loc, expected)))
                     });
                     saves.push((id, bound, chooser));
                     continue;
@@ -3285,21 +3266,21 @@ mod tests {
         let (png_handle, _) = MemoryHandle::pair("content://doc/Export.png", "Export.png", &[]);
         let dest = SaveDestination::chosen(&png_handle, &localization).unwrap();
         assert_eq!(dest.extension(), "png");
-        assert!(!is_local_location(&dest.location));
+        assert!(dest.location.local_path().is_none());
         assert!(pollster::block_on(SaveDestination::writable(dest.location.clone(), None)).is_none());
 
-        assert!(is_local_location(&DocumentLocation {
+        assert!(DocumentLocation {
             uri: "file:///home/user/Art.capy".into(),
             name: "Art.capy".into(),
-        }));
-        assert!(is_local_location(&DocumentLocation {
+        }.local_path().is_some());
+        assert!(DocumentLocation {
             uri: r"C:\Users\Artist\Art.capy".into(),
             name: "Art.capy".into(),
-        }));
-        assert!(!is_local_location(&DocumentLocation {
+        }.local_path().is_some());
+        assert!(DocumentLocation {
             uri: "web-file:9/Art.capy".into(),
             name: "Art.capy".into(),
-        }));
+        }.local_path().is_none());
     }
 
     #[test]
@@ -4768,7 +4749,7 @@ mod tests {
         assert!(!owner.state().document_file.modified);
         let sibling_loc = owner.state().document_file.location.clone().unwrap();
         assert_ne!(sibling_loc.uri, FileHandle::local(&path).uri());
-        let sibling_path = location_path(&sibling_loc);
+        let sibling_path = sibling_loc.local_path().unwrap();
         assert!(sibling_path.is_file());
 
         std::fs::remove_file(&sibling_path).unwrap();

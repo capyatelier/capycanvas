@@ -7,8 +7,10 @@ modified and untitled drawings in every open window, and so does closing the las
 window. Closing a window while another stays open closes its drawings one by one,
 as closing their tabs would; Cancel stops and leaves the window open
 (`WindowClose::with_other_windows`). Explicitly closing a drawing still uses
-Save/Discard/Cancel and removes it from the next session. A successful manual save
-changes the saved checkpoint; it does not remove the drawing from the session.
+Save/Discard/Cancel and removes it from the next session. A drawing closed as saved
+keeps its undo and redo steps for the next time its file is opened. A successful
+manual save changes the saved checkpoint; it does not remove the drawing from the
+session.
 
 Drawings restored after an interrupted session or from a previous checkpoint have
 “(recovered)” in their tabs until a successful manual save, including clean drawings.
@@ -288,8 +290,8 @@ a published head; an unexplained head is preserved. Only a typed file-not-found
 error establishes absence. Cleanup never reports an error: it skips a store it
 can't claim, read or retire and leaves it for the next sweep. Lock files remain
 to avoid replacing a lock inode under another process. After readers release retired resources, cleanup removes
-the empty resource and generation directories. A closed drawing keeps only its
-directory, permanent empty lock file and empty terminal marker. These filesystem
+the empty resource and generation directories. A drawing closed without kept steps
+keeps only its directory, permanent empty lock file and empty terminal marker. These filesystem
 objects accumulate with closed drawings; artwork, history and generation files do
 not. Completed tombstones are skipped without lock claims, rewrites or directory
 synchronization. The shared store checks reachability across every window manifest and
@@ -324,8 +326,9 @@ the site's storage once when it opens.
 
 [`SessionRecovery`](../../crates/layer-ui/src/session_recovery.rs) derives every
 manifest during restore; hosts publish its snapshots and do the reading,
-preparation, adoption and dialogs. One attempt runs at a time. `begin` returns a
-ticket and a manifest with the drawing's restore marker; the host reads only after
+preparation, adoption and dialogs. A start restores one drawing after another;
+opening a file doesn't wait for that, because a ticket stands for one drawing.
+`begin` returns a ticket and a manifest with the drawing's restore marker; the host reads only after
 that publication replaced the file (`arm`), and ends the ticket on every path. The
 marker carries its publication generation, so a late completion cannot end a
 later retry of the same drawing. A start that finds unfinished markers
@@ -352,6 +355,20 @@ successfully replaced index. The latter accepts an already published explicit
 close and reports the durability error. New drawing checkpoints still require
 fully synchronized membership. Retrying an identical index synchronizes its
 directory again before acknowledging it.
+
+A drawing is put away with its steps if its tab is unchanged against its verified
+file, nothing is being written for it and it has at least one undo or redo step. Its
+checkpoint and `HeadMark::Saved`, the fingerprint of that file, are published as one
+generation, then the window list lets go of it. A marked copy is never offered as
+lost. Opening a file with the same bytes takes over the copy, preferring one saved
+at the same place. The copy supplies `selection`, Solo and the undo and redo steps;
+the view, the active layer and mask inspection start as for any opened file. If the
+bytes differ or the copy can't be read, the file opens without the steps. Every
+other close retires the drawing's store.
+
+`SessionStores` holds each put-away from the moment the tab goes until its copy is
+marked. A recovery job handles only the closes that were made before it was queued,
+so an older checkpoint can't list a closed drawing again.
 
 Save destinations include an expected fingerprint of the bytes opened or last
 successfully saved. Restoration checks the original on a worker before adoption.

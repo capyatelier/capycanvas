@@ -422,6 +422,24 @@ async function execute(request,owner,accepted) {
       }
       return {ok:true};
     }
+    case 'read_heads': {
+      let dir; try {dir=await directory('drawings',false);} catch(e){if(e.name==='NotFoundError')return {entries:[]};throw e;}
+      const skip=new Set(Array.isArray(meta.skip)?meta.skip:[]),dirs=[];
+      for await(const [key,entry] of dir.entries()) if(entry.kind==='directory'&&!skip.has(key)) dirs.push([key,entry]);
+      const readFile=async(sub,name,max)=>{try{const f=await (await sub.getFileHandle(name)).getFile();return f.size>max?new Uint8Array(max+1):new Uint8Array(await f.arrayBuffer());}
+        catch(e){if(e.name==='NotFoundError')return null;if(e.name==='TypeMismatchError')return new Uint8Array(0);throw e;}};
+      const has=async(sub,name)=>{try{await sub.getFileHandle(name);return true;}catch(e){if(e.name==='NotFoundError'||e.name==='TypeMismatchError')return false;throw e;}};
+      const entries=new Array(dirs.length);let next=0;
+      const run=async()=>{while(next<dirs.length){const i=next++,[key,sub]=dirs[i];try{
+        if(await has(sub,'.retired')){let empty=true;for await(const [n] of sub.entries()) if(n!=='.retired'&&n!=='.lock'){empty=false;break;}
+          entries[i]={key,empty_retired:empty,retiring:!empty,head0:null,head1:null,legacy:null};continue;}
+        if(await has(sub,'.retiring')){entries[i]={key,empty_retired:false,retiring:true,head0:null,head1:null,legacy:null};continue;}
+        const head0=await readFile(sub,'head.0',meta.slot_bytes),head1=await readFile(sub,'head.1',meta.slot_bytes);
+        entries[i]={key,empty_retired:false,retiring:false,head0,head1,legacy:head0===null||head1===null?await readFile(sub,'head.json',meta.legacy_bytes):null};
+      }catch{}}};
+      await Promise.all(Array.from({length:Math.min(THUMB_LIST_CONCURRENCY,dirs.length)},run));
+      return {entries:entries.filter(Boolean)};
+    }
     default: throw Error('Unknown drawing store operation');
   }
 }
@@ -452,7 +470,7 @@ async function drain() {
 function enqueue(data,port,owner) {
   try {
     const operation=data.request?.operation,accepted=sources.accept(data.request,owner);
-    const priority=operation==='read_source'||operation==='read_at'||operation==='len'||operation==='gallery-list'||operation==='gallery-read'||operation==='gallery-file'||operation==='thumb-list'||operation==='thumb-read'||operation?.startsWith('legacy-')||(operation==='open'&&data.request.metadata?.access==='read');
+    const priority=operation==='read_source'||operation==='read_at'||operation==='read_heads'||operation==='len'||operation==='gallery-list'||operation==='gallery-read'||operation==='gallery-file'||operation==='thumb-list'||operation==='thumb-read'||operation?.startsWith('legacy-')||(operation==='open'&&data.request.metadata?.access==='read');
     (priority?reads:writes).push({...data,port,owner,accepted});schedule();
   }catch(error){reply({...data,port},undefined,error);}
 }

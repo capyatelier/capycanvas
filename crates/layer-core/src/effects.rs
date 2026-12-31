@@ -445,7 +445,7 @@ pub struct EffectInstance {
 }
 /// Playback integrates elapsed time at the previous rate. Changing a speed
 /// therefore changes future motion without seeking through the animation.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct EffectClock {
     previous: Option<(f32, f32, bool)>,
     phase: f32,
@@ -467,7 +467,7 @@ impl EffectClock {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct EffectClocks {
     clocks: std::collections::HashMap<crate::authored::PortableId, (Arc<str>, EffectClock)>,
     last_phases: Arc<Vec<(crate::authored::EffectHandle, f32)>>,

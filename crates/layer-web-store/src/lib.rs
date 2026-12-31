@@ -171,6 +171,20 @@ pub async fn directories(name:&str)->Result<Vec<String>,String> {
     store_io::check_member(name)?;
     Ok(entries(call("list",serde_json::json!({"name":name}),None).await?)?.into_iter().filter(|entry|entry.directory).map(|entry|entry.name).collect())
 }
+pub async fn read_heads(skip:&std::collections::BTreeSet<String>)->Result<Vec<(String,layer_core::package::session_store::StoreHint)>,String> {
+    let skip:Vec<&str>=skip.iter().map(String::as_str).collect();
+    let list=js_sys::Reflect::get(&call("read_heads",serde_json::json!({"skip":skip,"slot_bytes":layer_core::package::session_store::HEAD_SLOT_BYTES,"legacy_bytes":layer_core::package::session_store::HEAD_LEGACY_BYTES}),None).await?,&js("entries")).map_err(error)?.dyn_into::<js_sys::Array>().map_err(error)?;
+    let bytes=|obj:&JsValue,field:&str|->Result<Option<Vec<u8>>,String> {let v=js_sys::Reflect::get(obj,&js(field)).map_err(error)?;if v.is_null()||v.is_undefined() {Ok(None)} else {Ok(Some(v.dyn_into::<js_sys::Uint8Array>().map_err(error)?.to_vec()))}};
+    let mut out=Vec::with_capacity(list.length() as usize);
+    for entry in list.iter() {
+        let key=js_sys::Reflect::get(&entry,&js("key")).map_err(error)?.as_string().ok_or("Invalid drawing head key")?;
+        if layer_core::package::session_store::check_store_key(&key).is_err() {continue;}
+        let flag=|f|js_sys::Reflect::get(&entry,&js(f)).map_err(error).ok().and_then(|v|v.as_bool()).unwrap_or(false);
+        let (h0,h1,leg)=(bytes(&entry,"head0")?,bytes(&entry,"head1")?,bytes(&entry,"legacy")?);
+        out.push((key,layer_core::package::session_store::decode_store_hint(flag("empty_retired"),flag("retiring"),h0.as_deref(),h1.as_deref(),leg.as_deref())));
+    }
+    Ok(out)
+}
 fn browser_storage_facts()->FileFuture<'static,layer_core::package::storage_budget::StorageFacts> {
     Box::pin(async move {
         let epoch=layer_core::package::storage_budget::StorageBudget::process().sample_epoch();

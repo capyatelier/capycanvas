@@ -18,7 +18,38 @@ impl Generation {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HeadMark { Unneeded }
+pub enum HeadMark { Unneeded, Saved { at_ms: u64, bytes: u64, sha256: String } }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreHint { Deletable, Unneeded, Saved { generation: PortableId, at_ms: u64, bytes: u64, sha256: String }, Keep }
+
+fn hint_from_head(head: Option<Head>) -> StoreHint {
+    match head {
+        None => StoreHint::Deletable,
+        Some(Head { current, mark: Some(HeadMark::Saved { at_ms, bytes, sha256 }), .. }) => StoreHint::Saved { generation: current.id, at_ms, bytes, sha256 },
+        Some(Head { mark: Some(HeadMark::Unneeded), .. }) => StoreHint::Unneeded,
+        Some(_) => StoreHint::Keep,
+    }
+}
+
+pub const HEAD_SLOT_BYTES: usize = head::SLOT_BYTES;
+pub const HEAD_LEGACY_BYTES: usize = head::LEGACY_BYTES;
+
+pub fn decode_store_hint(empty_retired: bool, retiring: bool, slot0: Option<&[u8]>, slot1: Option<&[u8]>, legacy: Option<&[u8]>) -> StoreHint {
+    if empty_retired { return StoreHint::Keep; }
+    if retiring { return StoreHint::Deletable; }
+    match head::decide([slot0, slot1], legacy) { head::RawHead::Ready(p) => hint_from_head(p.map(|p| p.head)), head::RawHead::Corrupt(_) => StoreHint::Keep }
+}
+
+pub async fn store_hint_io(io:&dyn super::store_io::FileTransport)->Result<StoreHint,String> {
+    let entries=io.list("").await?;
+    if entries.is_empty() {return Ok(StoreHint::Keep);}
+    if entries.iter().any(|entry|entry.name==".retired") {
+        return Ok(if entries.iter().all(|entry|matches!(entry.name.as_str(),".retired"|".lock")) {StoreHint::Keep}else {StoreHint::Deletable});
+    }
+    if entries.iter().any(|entry|entry.name==".retiring") {return Ok(StoreHint::Deletable);}
+    Ok(match head::read_or_legacy_checked(io).await? {head::HeadRead::Ready(head,_)=>hint_from_head(head),head::HeadRead::Corrupt(_)=>StoreHint::Keep})
+}
 
 pub enum SweepClaim<T = SessionStore> { Claimed(T), Missing, Busy }
 
@@ -35,11 +66,7 @@ pub async fn holds_checkpoint_io(io:&dyn super::store_io::FileTransport)->Result
     }
 }
 pub async fn is_deletable_io(io:&dyn super::store_io::FileTransport)->Result<bool,String> {
-    let entries=io.list("").await?;
-    let terminal=entries.iter().any(|entry|entry.name==".retired");
-    if entries.is_empty() || terminal && entries.iter().all(|entry|matches!(entry.name.as_str(),".retired"|".lock")) {return Ok(false);}
-    if terminal || entries.iter().any(|entry|entry.name==".retiring") {return Ok(true);}
-    Ok(matches!(head::read_or_legacy_checked(io).await?,head::HeadRead::Ready(None,_)|head::HeadRead::Ready(Some(Head {mark:Some(HeadMark::Unneeded),..}),_)))
+    Ok(matches!(store_hint_io(io).await?,StoreHint::Deletable|StoreHint::Unneeded))
 }
 
 #[cfg(not(target_arch="wasm32"))]
@@ -219,15 +246,36 @@ pub trait StoreOpener:Send+Sync {
 pub fn check_store_key(key:&str)->Result<(),String> {
     if key.is_empty() || key.len()>128 || !key.bytes().all(|byte|byte.is_ascii_alphanumeric() || byte==b'-' || byte==b'_') {Err("Invalid session drawing key".into())}else {Ok(())}
 }
+pub const CLOSING_DRAWING:&str="This drawing is closing";
 struct DrawingStoreInner {key:String,path:PathBuf,writer:Mutex<WriterSlot>,opener:Arc<dyn StoreOpener>}
+fn finish_ended(slot:&Mutex<WriterSlot>,store:Option<SessionStore>) {
+    drop(store);
+    let waiters:Vec<std::task::Waker>={
+        let mut slot=slot.lock().unwrap_or_else(|error|error.into_inner());
+        slot.busy=false;
+        slot.waiting.drain(..).map(|(_,wake)|wake).collect()
+    };
+    for wake in waiters {wake.wake();}
+}
 #[derive(Default)]
-struct WriterSlot {store:Option<SessionStore>,busy:bool,waiting:std::collections::VecDeque<(Arc<()>,std::task::Waker)>}
+struct WriterSlot {store:Option<SessionStore>,busy:bool,ended:bool,waiting:std::collections::VecDeque<(Arc<()>,std::task::Waker)>}
+#[must_use]
+pub struct EndedWriter {inner:Option<Arc<DrawingStoreInner>>,store:Option<SessionStore>}
+impl Drop for EndedWriter {
+    fn drop(&mut self) {
+        if let Some(inner)=self.inner.take() {finish_ended(&inner.writer,self.store.take());}
+    }
+}
 struct WriterLease<'a> {slot:&'a Mutex<WriterSlot>,store:Option<SessionStore>}
 struct WriterAcquire<'a> {slot:&'a Mutex<WriterSlot>,token:Option<Arc<()>>}
 impl<'a> std::future::Future for WriterAcquire<'a> {
     type Output=Result<WriterLease<'a>,String>;
     fn poll(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<Self::Output> {
         let mut state=match self.slot.lock() {Ok(state)=>state,Err(_)=>return std::task::Poll::Ready(Err("Drawing writer failed".into()))};
+        if !state.busy && state.ended {
+            if let Some(token)=self.token.take() {state.waiting.retain(|(current,_)|!Arc::ptr_eq(current,&token));}
+            return std::task::Poll::Ready(Err(CLOSING_DRAWING.into()));
+        }
         let ready=!state.busy && match &self.token {
             Some(token)=>state.waiting.front().is_some_and(|(first,_)|Arc::ptr_eq(first,token)),
             None=>state.waiting.is_empty(),
@@ -260,8 +308,12 @@ impl<'a> WriterLease<'a> {
 }
 impl Drop for WriterLease<'_> {
     fn drop(&mut self) {
-        let wake={let mut slot=self.slot.lock().unwrap_or_else(|error|error.into_inner());
-            slot.store=self.store.take();slot.busy=false;slot.waiting.front().map(|(_,wake)|wake.clone())};
+        let wake={
+            let mut slot=self.slot.lock().unwrap_or_else(|error|error.into_inner());
+            if slot.ended {drop(slot);finish_ended(self.slot,self.store.take());return;}
+            slot.store=self.store.take();slot.busy=false;
+            slot.waiting.front().map(|(_,wake)|wake.clone())
+        };
         if let Some(wake)=wake {wake.wake();}
     }
 }
@@ -276,6 +328,15 @@ impl DrawingStore {
     pub fn key(&self)->&str {&self.0.key}
     pub fn path(&self)->&Path {&self.0.path}
     pub fn opener(&self)->&Arc<dyn StoreOpener> {&self.0.opener}
+    pub fn same_store(&self,other:&Self)->bool {Arc::ptr_eq(&self.0,&other.0)}
+    pub fn is_ended(&self)->bool {self.0.writer.lock().unwrap_or_else(|error|error.into_inner()).ended}
+    pub fn end(&self)->EndedWriter {
+        let mut slot=self.0.writer.lock().unwrap_or_else(|error|error.into_inner());
+        let was_ended=std::mem::replace(&mut slot.ended,true);
+        if was_ended || slot.busy {return EndedWriter {inner:None,store:None};}
+        slot.busy=true;
+        EndedWriter {inner:Some(self.0.clone()),store:slot.store.take()}
+    }
     pub async fn with_store<T>(&self,work:impl AsyncFnOnce(&mut SessionStore)->Result<T,String>)->Result<T,String> {
         let mut writer=WriterLease::take(&self.0.writer).await?;
         if writer.store.is_none() {
@@ -305,7 +366,7 @@ impl CheckpointKey {
         Self {checkpoint:capture.captured_checkpoint,context,next:capture.next_checkpoint,stroke:capture.document.next_stroke_id,undo:capture.undo.iter().map(|(_,id)|*id).collect(),redo:capture.redo.iter().map(|(_,id)|*id).collect()}
     }
 }
-struct PublishedCapture {key:CheckpointKey,profiles:Vec<crate::color::ColorProfile>,generation:PortableId}
+struct PublishedCapture {key:CheckpointKey,profiles:Vec<crate::color::ColorProfile>,metadata:serde_json::Value,generation:PortableId}
 pub struct SessionStore {
     path: PathBuf,
     _owner: Arc<StoreOwner>,
@@ -408,24 +469,35 @@ impl SessionStore {
     }
     pub fn path(&self) -> &Path { &self.path }
     pub fn generation(&self) -> Option<PortableId> { self.head.as_ref().map(|head| head.current.id) }
+    pub fn mark(&self) -> Option<&HeadMark> { self.head.as_ref().and_then(|head| head.mark.as_ref()) }
     pub fn loaded_generation(&self) -> Option<PortableId> { self.loaded.as_ref().map(|loaded| loaded.id) }
     pub fn recovered_previous(&self) -> bool { self.loaded_generation().is_some_and(|loaded| Some(loaded) != self.generation()) }
     pub async fn checkpoint(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,cancelled:&AtomicBool)->Result<PortableId,String> {
-        self.checkpoint_within(capture,metadata,ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES,cancelled).await
+        self.checkpoint_within(capture,metadata,ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES,None,cancelled).await
     }
-    async fn checkpoint_within(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,bound:u64,node_bound:usize,cancelled:&AtomicBool)->Result<PortableId,String> {
+    pub async fn checkpoint_marked(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,mark:HeadMark,cancelled:&AtomicBool)->Result<PortableId,String> {
+        self.checkpoint_within(capture,metadata,ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES,Some(mark),cancelled).await
+    }
+    async fn checkpoint_within(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,bound:u64,node_bound:usize,mark:Option<HeadMark>,cancelled:&AtomicBool)->Result<PortableId,String> {
         let memory=capture.artwork().memory.as_ref().map(|memory|memory.weak());
-        let key=CheckpointKey::of(capture);let profiles=metadata.profiles.clone();
+        let key=CheckpointKey::of(capture);let profiles=metadata.profiles.clone();let meta_value=metadata.value.clone();
         let result=async {
         capture.validate_identity()?;let tiles=capture.retained_tiles();tiles.check_integrity()?;self.refresh_head().await?;
         if let Some(published)=&self.published_capture && published.key==key && self.loaded_generation()==Some(published.generation) && self.generation()==Some(published.generation)
             && same_profiles(&published.profiles,&metadata.profiles) {
+            if let Some(mark)=mark.clone() && !self.unflushed && published.metadata==meta_value {
+                let current=self.head.clone().unwrap();
+                let id=current.current.id;
+                let marked=Head {mark:Some(mark),..current.clone()};
+                self.publish_head(self.sequence,Some(current),marked,true).await?;
+                return Ok(id);
+            }
             let generation=self.head.as_ref().unwrap().current.clone();
             let bytes=self.generation_metadata(&generation,ProjectLimits::default().metadata_bytes).await?;
             let metadata=update_session_metadata(&bytes,&metadata.value)?;
             let roots=self.generation_roots.get(&generation.id).ok_or("Missing published generation roots")?.1.clone();
             let programs=self.programs.get(&generation.id).cloned().unwrap_or_default();
-            tiles.check_integrity()?;return self.publish_packed(metadata,roots,&programs,cancelled).await;
+            tiles.check_integrity()?;return self.publish_packed(metadata,roots,&programs,mark,cancelled).await;
         }
         for blob in capture.retained_tiles().await_blobs().await? {if blob.compressed.needs_preparation() {blob.read_compressed().await?;}}
         let draft=super::session::SessionDraft::capture(capture,metadata,bound.saturating_sub(GENERATION_ENVELOPE_BYTES),node_bound.saturating_sub(GENERATION_ENVELOPE_NODES),cancelled)?;
@@ -440,10 +512,10 @@ impl SessionStore {
         let metadata=draft.packed_metadata(&records,&extents)?;
         let roots=GenerationRoots {identities:stored.ids.iter().copied().collect(),packs:extents.into_keys().collect(),..Default::default()};
         tiles.check_integrity()?;
-        let generation=self.publish_packed(metadata,roots,&programs,cancelled).await?;
+        let generation=self.publish_packed(metadata,roots,&programs,mark,cancelled).await?;
         stored.commit()?;Ok(generation)
         }.await;
-        if let Ok(generation)=result {self.published_capture=Some(PublishedCapture {key,profiles,generation});}
+        if let Ok(generation)=result {self.published_capture=Some(PublishedCapture {key,profiles,metadata:meta_value,generation});}
         if let Some(owner)=memory.and_then(|owner|owner.upgrade()) {owner.refresh();}
         result
     }
@@ -462,37 +534,50 @@ impl SessionStore {
             }
         }Ok(extents)
     }
-    async fn publish_packed(&mut self,metadata:Vec<u8>,roots:GenerationRoots,programs:&super::TrustedPrograms,cancelled:&AtomicBool)->Result<PortableId,String> {
+    async fn publish_packed(&mut self,metadata:Vec<u8>,roots:GenerationRoots,programs:&super::TrustedPrograms,mark:Option<HeadMark>,cancelled:&AtomicBool)->Result<PortableId,String> {
         check_cancelled(cancelled)?;self.validate_layout().await?;self.refresh_head().await?;
         if io::marker(&*self._owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
         super::admit_json(&metadata,ProjectLimits::default().metadata_bytes.min(usize::MAX as u64) as usize).map_err(|error|error.to_string())?;
-        let mut reservation=super::storage_budget::reserve(&*self._owner.io,metadata.len() as u64+head::SLOT_BYTES as u64).await?;
+        let slots=if mark.is_some() {2}else {1};
+        let mut reservation=super::storage_budget::reserve(&*self._owner.io,metadata.len() as u64+slots*head::SLOT_BYTES as u64).await?;
         let generation=PortableId::random();
         let created=io::create(&*self._owner.io,&format!("generations/{generation}.json"),&metadata,cancelled).await;
         reservation.written(metadata.len() as u64)?;created?;
         let reference=Generation::new(generation,&metadata);
-        let head=Head {current:reference.clone(),previous:self.loaded.clone().or_else(||self.head.as_ref().map(|head|head.current.clone())),mark:None};
+        let head=Head {current:reference.clone(),previous:self.loaded.clone().or_else(||self.head.as_ref().map(|head|head.current.clone())),mark};
         check_cancelled(cancelled)?;
-        self.unflushed=true;
-        let published=head::publish(&*self._owner.io,self.sequence,&head).await;
-        reservation.written(head::SLOT_BYTES as u64)?;
-        match &published {
-            Ok(sequence)=>self.sequence = *sequence,
-            Err(error)=>match head::read(&*self._owner.io).await {
-                Ok(Some(current)) if current.sequence>self.sequence && current.head==head=>{
-                    if self.compaction_fallback.is_none() {self.compaction_fallback=self.head.clone();}
-                }
-                _=>return Err(error.clone()),
-            },
+        let paired=head.mark.is_some();
+        let published=self.publish_head(self.sequence,self.head.clone(),head.clone(),paired).await;
+        reservation.written(slots*head::SLOT_BYTES as u64)?;
+        if self.head.as_ref()==Some(&head) {
+            self.generation_roots.insert(generation,(reference.clone(),roots));
+            if published.is_ok() {self.loaded=Some(reference);}
+            self.programs.insert(generation,programs.clone());
+            let previous=self.head.as_ref().and_then(|head|head.previous.as_ref()).map(|previous|previous.id);
+            self.programs.retain(|id,_|*id==generation || Some(*id)==previous);
         }
-        self.generation_roots.insert(generation,(reference.clone(),roots));
-        self.head=Some(head);
-        if published.is_ok() {self.loaded=Some(reference);self.compaction_fallback=None;self.unflushed=false;}
-        self.programs.insert(generation,programs.clone());
-        let previous=self.head.as_ref().and_then(|head|head.previous.as_ref()).map(|previous|previous.id);
-        self.programs.retain(|id,_|*id==generation || Some(*id)==previous);
         published?;
         self.collect_garbage().await?;Ok(generation)
+    }
+    async fn publish_head(&mut self,base:u64,fallback:Option<Head>,head:Head,paired:bool)->Result<u64,String> {
+        if paired {super::storage_budget::remove(&*self._owner.io,".retiring").await?;}
+        self.unflushed=true;
+        let first=match head::publish(&*self._owner.io,base,&head).await {
+            Ok(sequence)=>sequence,
+            Err(error)=>{
+                if head::read(&*self._owner.io).await.ok().flatten().is_some_and(|cur|cur.sequence>base && cur.head==head) {
+                    if self.compaction_fallback.is_none() {self.compaction_fallback=fallback;}
+                    self.head=Some(head);
+                }
+                return Err(error);
+            }
+        };
+        self.head=Some(head.clone());self.sequence=first;
+        if paired {
+            if self.compaction_fallback.is_none() {self.compaction_fallback=fallback;}
+            self.sequence=head::publish(&*self._owner.io,first,&head).await?;
+        }
+        self.compaction_fallback=None;self.unflushed=false;Ok(self.sequence)
     }
     async fn store_inputs(&mut self,inputs:Vec<StoreInput>,cancelled:&AtomicBool)->Result<StoredInputs,String> {
         self.seal_compaction_output();
@@ -695,7 +780,7 @@ impl SessionStore {
         metadata["resources"]=serde_json::to_value(self.resource_values(&stored.ids).map_err(ImportFailure::Invalid)?).map_err(|error|ImportFailure::Invalid(error.to_string()))?;
         let metadata=serde_json::to_vec(&PackedGeneration {format:"capy.session.packed".into(),version:2,session:metadata,extents:extents.clone()}).map_err(|error|ImportFailure::Invalid(error.to_string()))?;
         let roots=GenerationRoots {identities:stored.ids.iter().copied().collect(),packs:extents.into_keys().collect(),..Default::default()};
-        let generation=self.publish_packed(metadata,roots,&super::TrustedPrograms::default(),cancelled).await.map_err(ImportFailure::Io)?;
+        let generation=self.publish_packed(metadata,roots,&super::TrustedPrograms::default(),None,cancelled).await.map_err(ImportFailure::Io)?;
         stored.commit().map_err(ImportFailure::Io)?;Ok(generation)
     }
     fn recover_append(&mut self,extents:&BTreeMap<PortableId,u64>) {
@@ -714,20 +799,27 @@ impl SessionStore {
     }
 
     pub async fn load(&mut self, limits: ProjectLimits, cancelled: &AtomicBool) -> Result<Option<OpenSession>, String> {
-        self.load_with_budget(limits,cancelled,crate::MemoryBudget::process()).await
+        self.load_with_budget_mode(limits,cancelled,crate::MemoryBudget::process(),false).await
+    }
+    pub async fn load_strict(&mut self, limits: ProjectLimits, cancelled: &AtomicBool) -> Result<Option<OpenSession>, String> {
+        self.load_with_budget_mode(limits,cancelled,crate::MemoryBudget::process(),true).await
     }
     pub async fn load_with_budget(&mut self,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget)->Result<Option<OpenSession>,String> {
+        self.load_with_budget_mode(limits,cancelled,budget,false).await
+    }
+    async fn load_with_budget_mode(&mut self,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,strict:bool)->Result<Option<OpenSession>,String> {
         check_cancelled(cancelled)?;
         self.validate_layout().await?;
         if io::marker(&*self._owner.io,".retired").await? { return Err("This drawing was closed and its session copy was retired".into()); }
         self.refresh_head().await?;
         let Some(head) = self.head.clone() else { return Ok(None) };
         let mut failure = None;let mut unreadable = None;
-        for generation in std::iter::once(head.current).chain(head.previous) {
+        for generation in std::iter::once(head.current).chain((!strict).then_some(head.previous).flatten()) {
             check_cancelled(cancelled)?;
-            match self.load_generation(&generation, limits, cancelled,budget.clone()).await {
+            match self.load_generation(&generation, limits, cancelled,budget.clone(),strict).await {
                 Ok(session) => {
-                    if readable_pages(&session.editor.retained_tiles(),cancelled).await? { self.loaded = Some(generation); return Ok(Some(session)); }
+                    if readable_pages(&session.editor.retained_tiles(),cancelled,strict).await? { self.loaded = Some(generation); return Ok(Some(session)); }
+                    if strict { return Err("Recovery checkpoint resources are unreadable".into()); }
                     unreadable.get_or_insert(generation);
                 }
                 Err(super::session::OpenFailure::Unsupported(message)) => return Err(message),
@@ -736,7 +828,7 @@ impl SessionStore {
             }
         }
         let Some(generation) = unreadable else { return Err(failure.unwrap_or_else(|| "Recovery checkpoint unavailable".into())) };
-        let session = self.load_generation(&generation, limits, cancelled, budget).await?;
+        let session = self.load_generation(&generation, limits, cancelled, budget, false).await?;
         self.loaded = Some(generation); Ok(Some(session))
     }
 
@@ -799,12 +891,12 @@ impl SessionStore {
         let resources=StoreResources {locations,extents,..Default::default()};
         Ok((resources,value))
     }
-    async fn load_generation(&mut self,generation:&Generation,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget)->Result<OpenSession,super::session::OpenFailure> {
+    async fn load_generation(&mut self,generation:&Generation,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,strict:bool)->Result<OpenSession,super::session::OpenFailure> {
         let (stored,mut resources,value)=self.indexed_generation(generation,limits,cancelled).await?;
         resources.prepare(&value,&budget,cancelled).await?;
         let programs=self.programs.get(&generation.id).cloned().unwrap_or_default();
         let session=loop {
-            match super::session::open_stored_parts(&stored.metadata,&resources,limits,cancelled,&programs,budget.clone()) {
+            match super::session::open_stored_parts(&stored.metadata,&resources,limits,cancelled,&programs,budget.clone(),strict) {
                 Err(super::session::OpenFailure::Uncovered)=>if let Some(admission)=&resources.admission {admission.covering(cancelled).await.map_err(super::values::DecodeError::from)?;},
                 session=>break session?,
             }
@@ -826,14 +918,8 @@ impl SessionStore {
                 let base=if self.head.is_some() {self.sequence}
                     else if seq>0 && head::flush(&*self._owner.io,seq).await.is_err() {seq-1}
                     else {seq};
-                super::storage_budget::remove(&*self._owner.io,".retiring").await?;
-                if self.compaction_fallback.is_none() {self.compaction_fallback=Some(head.clone());}
-                self.unflushed=true;
-                let marked=Head {mark:Some(HeadMark::Unneeded),..head};
-                let first=head::publish(&*self._owner.io,base,&marked).await?;
-                self.head=Some(marked.clone());self.sequence=first;
-                let second=head::publish(&*self._owner.io,first,&marked).await?;
-                self.sequence=second;self.compaction_fallback=None;self.unflushed=false;Ok(())
+                let marked=Head {mark:Some(HeadMark::Unneeded),..head.clone()};
+                self.publish_head(base,Some(head),marked,true).await?;Ok(())
             }
             head::HeadRead::Ready(None,_)=>Ok(()),
             head::HeadRead::Corrupt(_)=>{
@@ -1221,17 +1307,17 @@ async fn write_payload(file:&dyn super::store_io::StoreFile,offset:u64,input:&St
     }Ok(())
 }
 
-async fn readable_pages(tiles:&crate::raster_storage::RetainedTiles,cancelled:&AtomicBool)->Result<bool,String> {
-    async fn damaged(read:Result<crate::tile_io::ReadWait,String>)->bool {
-        match read {Ok(read)=>read.await.is_err_and(|error|crate::tile_io::damaged(&error)),Err(error)=>crate::tile_io::damaged(&error)}
+async fn readable_pages(tiles:&crate::raster_storage::RetainedTiles,cancelled:&AtomicBool,strict:bool)->Result<bool,String> {
+    async fn unreadable(read:Result<crate::tile_io::ReadWait,String>,strict:bool)->bool {
+        match read {Ok(read)=>read.await.is_err_and(|error|strict || crate::tile_io::damaged(&error)),Err(error)=>strict || crate::tile_io::damaged(&error)}
     }
     let mut reads=std::collections::VecDeque::new();
     for tile in tiles.await_blobs().await? {
         check_cancelled(cancelled)?;
         if let Some(read)=tile.read_interest().transpose() {reads.push_back(read.inspect(crate::tile_io::ReadWait::start));}
-        if reads.len()>=crate::tile_io::QUEUED_READS && damaged(reads.pop_front().unwrap()).await {return Ok(false);}
+        if reads.len()>=crate::tile_io::QUEUED_READS && unreadable(reads.pop_front().unwrap(),strict).await {return Ok(false);}
     }
-    for read in reads {if damaged(read).await {return Ok(false);}}
+    for read in reads {if unreadable(read,strict).await {return Ok(false);}}
     Ok(true)
 }
 

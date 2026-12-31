@@ -3,7 +3,7 @@ pub mod legacy_import;
 
 use crate::recovery::{ClaimedWindow, ListCheck, Notice, Opening, Pending, PublishKind, RecoveryWindow, SessionThread, WindowHost};
 use crate::session_stores::SessionStores;
-use layer_core::{PortableId, package::{session_store::{MetadataStore, SessionStore, SweepClaim, check_store_key, holds_checkpoint_io}, store_io::FileTransport}};
+use layer_core::{PortableId, package::{session_store::{MetadataStore, SessionStore, StoreHint, SweepClaim, check_store_key, holds_checkpoint_io}, store_io::FileTransport}};
 use layer_ui::session_recovery::{MAX_MANIFEST_BYTES, SessionDrawing, SessionManifest, away::AwayList, import::merge_window};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -28,6 +28,7 @@ pub struct DrawingGuard { pub io: Arc<dyn FileTransport>, pub lease: Arc<dyn Sen
 
 pub trait WebStoreHost: SessionThread + Clone + 'static {
     fn list_directories<'a>(&'a self, name: &'a str) -> Pending<'a, Result<Vec<String>, String>>;
+    fn read_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>>;
     fn claim_window<'a>(&'a self, key: &'a str, transient: Option<Arc<AtomicBool>>) -> Pending<'a, Result<Option<Arc<dyn FileTransport>>, String>>;
     fn claim_drawing<'a>(&'a self, key: &'a str) -> Pending<'a, Result<Option<DrawingGuard>, String>>;
     fn claim_lists_gate<'a>(&'a self) -> Pending<'a, Result<Option<Arc<dyn FileTransport>>, String>>;
@@ -39,6 +40,7 @@ struct BrowserWebStore;
 #[cfg(target_arch = "wasm32")]
 impl WebStoreHost for BrowserWebStore {
     fn list_directories<'a>(&'a self, name: &'a str) -> Pending<'a, Result<Vec<String>, String>> { Box::pin(transport::directories(name)) }
+    fn read_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> { Box::pin(transport::read_heads(skip)) }
     fn claim_window<'a>(&'a self, key: &'a str, transient: Option<Arc<AtomicBool>>) -> Pending<'a, Result<Option<Arc<dyn FileTransport>>, String>> {
         Box::pin(async move { transport::observed_transport(&format!("windows/{key}"), transient).await })
     }
@@ -223,8 +225,8 @@ impl<W: WebStoreHost> WindowHost for BrowserHost<W> {
     fn missing_restore(&self, key: &str) -> Result<(), String> {
         if self.imported.as_ref().map_err(Clone::clone)?.contains_key(key) { Err("The imported copy of this drawing is missing".into()) } else { Ok(()) }
     }
-    fn sweep_candidates<'a>(&'a self) -> Pending<'a, Result<Vec<String>, String>> {
-        Box::pin(async move { if !self.adopted { Ok(Vec::new()) } else { self.web.list_directories("drawings").await } })
+    fn unlisted_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> {
+        self.web.read_heads(skip)
     }
     fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim, String>> {
         Box::pin(async move {

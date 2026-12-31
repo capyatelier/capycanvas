@@ -2,11 +2,13 @@ use super::{Head,parse_head};
 use crate::package::store_io::{FileAccess,FileTransport};
 
 pub(super) const SLOT_BYTES:usize=2048;
+pub(super) const LEGACY_BYTES:usize=1024;
 const HEADER_BYTES:usize=24;
 const MAGIC:&[u8;8]=b"CAPYSH01";
 const NAMES:[&str;2]=["head.0","head.1"];
 pub(super) struct PublishedHead {pub sequence:u64,pub head:Head,pub paired:bool}
 pub(super) enum HeadRead {Ready(Option<Head>,u64),Corrupt(String)}
+pub(super) enum RawHead {Ready(Option<PublishedHead>),Corrupt(String)}
 
 fn checksum(bytes:&[u8])->u32 {
     let mut checksum=crc32fast::Hasher::new();checksum.update(&bytes[8..20]);checksum.update(&bytes[HEADER_BYTES..]);checksum.finalize()
@@ -26,38 +28,48 @@ fn encode(sequence:u64,head:&Head)->Result<Vec<u8>,String> {
     bytes[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());bytes[HEADER_BYTES..HEADER_BYTES+body.len()].copy_from_slice(&body);
     let crc=checksum(&bytes);bytes[20..24].copy_from_slice(&crc.to_le_bytes());Ok(bytes)
 }
-async fn read_raw(io:&dyn FileTransport)->Result<(Option<PublishedHead>,Option<String>,usize),String> {
-    let entries=io.list("").await?;let (mut slots,mut failure,mut count)=([None::<PublishedHead>,None::<PublishedHead>],None,0);
+pub(super) fn decide(slots:[Option<&[u8]>;2],legacy:Option<&[u8]>)->RawHead {
+    let (mut decoded,mut failure,mut count)=([None::<PublishedHead>,None::<PublishedHead>],None,0);
+    for (slot,bytes) in slots.into_iter().enumerate() {
+        let Some(bytes)=bytes else {continue;};
+        count+=1;
+        match decode(bytes,slot) {Ok(head)=>decoded[slot]=Some(head),Err(error)=>failure=Some(error)}
+    }
+    let paired=matches!(&decoded,[Some(a),Some(b)] if a.head==b.head);
+    if let Some(latest)=decoded.into_iter().flatten().max_by_key(|head|head.sequence) {
+        return RawHead::Ready(Some(PublishedHead {paired,..latest}));
+    }
+    if count<=1 && let Some(bytes)=legacy {
+        if bytes.len()>LEGACY_BYTES {return RawHead::Corrupt("Drawing head exceeds its limit".into());}
+        return match parse_head(bytes) {Ok(head)=>RawHead::Ready(Some(PublishedHead {sequence:0,head,paired:false})),Err(error)=>RawHead::Corrupt(error)};
+    }
+    failure.map_or(RawHead::Ready(None),RawHead::Corrupt)
+}
+async fn read_slots(io:&dyn FileTransport,include_legacy:bool)->Result<RawHead,String> {
+    let entries=io.list("").await?;
+    let mut slots:[Option<std::sync::Arc<[u8]>>;2]=[None,None];
     for (slot,name) in NAMES.into_iter().enumerate() {
         if !entries.iter().any(|entry|entry.name==name) {continue;}
-        count+=1;let file=io.open(name,FileAccess::Read).await?;
-        let decoded=if file.len().await?==SLOT_BYTES as u64 {decode(&file.read_at(0,SLOT_BYTES).await?,slot)}else {Err("Incomplete drawing head slot".into())};
-        match decoded {Ok(head)=>slots[slot]=Some(head),Err(error)=>failure=Some(error)}
+        let file=io.open(name,FileAccess::Read).await?;
+        slots[slot]=Some(if file.len().await?==SLOT_BYTES as u64 {file.read_at(0,SLOT_BYTES).await?}else {std::sync::Arc::from(&[][..])});
     }
-    let paired=matches!(&slots,[Some(a),Some(b)] if a.head==b.head);
-    let latest=slots.into_iter().flatten().max_by_key(|head|head.sequence).map(|head|PublishedHead {paired,..head});
-    Ok((latest,failure,count))
+    let raw=decide([slots[0].as_deref(),slots[1].as_deref()],None);
+    if !include_legacy || matches!(raw,RawHead::Ready(Some(_))) || (slots[0].is_some() && slots[1].is_some()) {return Ok(raw);}
+    let Some(entry)=entries.iter().find(|entry|entry.name=="head.json") else {return Ok(raw);};
+    if entry.directory {return Err("Drawing store member is a directory".into());}
+    let file=io.open("head.json",FileAccess::Read).await?;
+    let legacy=if file.len().await?>LEGACY_BYTES as u64 {vec![0;LEGACY_BYTES+1]}else {super::io::read_file(&*file,LEGACY_BYTES as u64).await?};
+    Ok(decide([slots[0].as_deref(),slots[1].as_deref()],Some(&legacy)))
 }
 pub(super) async fn read(io:&dyn FileTransport)->Result<Option<PublishedHead>,String> {
-    match read_raw(io).await? {(Some(head),_,_)=>Ok(Some(head)),(None,Some(error),_)=>Err(error),(None,None,_)=>Ok(None)}
+    match read_slots(io,false).await? {RawHead::Ready(head)=>Ok(head),RawHead::Corrupt(error)=>Err(error)}
 }
 pub(super) async fn read_or_legacy_checked(io:&dyn FileTransport)->Result<HeadRead,String> {
-    match read_raw(io).await? {
-        (Some(published),_,_)=>Ok(HeadRead::Ready(Some(published.head),published.sequence)),
-        (None,failure,count) if count<=1=>{
-            let entries=io.list("").await?;
-            let Some(entry)=entries.iter().find(|entry|entry.name=="head.json") else {
-                return Ok(failure.map_or(HeadRead::Ready(None,0),HeadRead::Corrupt));
-            };
-            if entry.directory {return Err("Drawing store member is a directory".into());}
-            let file=io.open("head.json",FileAccess::Read).await?;
-            if file.len().await?>1024 {return Ok(HeadRead::Corrupt("Drawing head exceeds its limit".into()));}
-            let bytes=super::io::read_file(&*file,1024).await?;
-            Ok(match parse_head(&bytes) {Ok(head)=>HeadRead::Ready(Some(head),0),Err(error)=>HeadRead::Corrupt(error)})
-        },
-        (None,Some(error),_)=>Ok(HeadRead::Corrupt(error)),
-        (None,None,_)=>Ok(HeadRead::Ready(None,0)),
-    }
+    Ok(match read_slots(io,true).await? {
+        RawHead::Ready(Some(p))=>HeadRead::Ready(Some(p.head),p.sequence),
+        RawHead::Ready(None)=>HeadRead::Ready(None,0),
+        RawHead::Corrupt(error)=>HeadRead::Corrupt(error),
+    })
 }
 pub(super) async fn read_or_legacy(io:&dyn FileTransport)->Result<(Option<Head>,u64),String> {
     match read_or_legacy_checked(io).await? {HeadRead::Ready(head,sequence)=>Ok((head,sequence)),HeadRead::Corrupt(error)=>Err(error)}

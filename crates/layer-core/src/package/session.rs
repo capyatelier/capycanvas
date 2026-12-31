@@ -13,6 +13,7 @@ pub struct EditorCapture {
     pub(crate) redo: Vec<(Edit,u64)>,
     pub(crate) next_checkpoint: u64,
     pub(crate) captured_checkpoint: CaptureCheckpoint,
+    pub(crate) clocks: Option<crate::effects::EffectClocks>,
 }
 type HistoryDocuments=Vec<(Document,u64)>;
 impl EditorCapture {
@@ -23,6 +24,10 @@ impl EditorCapture {
     }
     pub fn artwork(&self)->&ArtworkCapture {&self.artwork}
     pub fn artwork_mut(&mut self)->&mut ArtworkCapture {&mut self.artwork}
+    pub fn with_clocks(mut self, clocks: crate::effects::EffectClocks) -> Self {
+        self.clocks = Some(clocks);
+        self
+    }
     pub fn trusted_programs(&self)->Result<super::TrustedPrograms,String> {
         self.validate_identity()?;
         let mut roots=crate::RootInventory::default();roots.document(&self.document);roots.artwork(&self.artwork.artwork);
@@ -39,16 +44,28 @@ impl EditorCapture {
         active(cancel)?;self.validate_identity()?;
         let mut current=self.document.clone();
         current.artwork=(*self.artwork.artwork).clone();
-        fn history(current:&Document,entries:&[(Edit,u64)],cancel:&AtomicBool)->Result<Vec<(Document,u64)>,String> {
-            let mut document=current.clone();document.revision=0;document.working.generation=0;let mut states=Vec::with_capacity(entries.len());
+        let current_cp=self.artwork.checkpoint.edit_checkpoint;
+        let captured_output=current.artwork.outputs.get(current.artwork.default_output).ok_or("Missing session output")?.clone();
+        let elapsed=captured_output.context.elapsed;
+        let history=|entries:&[(Edit,u64)]|->Result<Vec<(Document,u64)>,String> {
+            let mut document=self.document.clone();document.revision=0;document.working.generation=0;let mut states=Vec::with_capacity(entries.len());
             for (edit,checkpoint) in entries.iter().rev() {
                 active(cancel)?;
                 match edit {Edit::SetRaster {target,revision}=>document.swap_raster(*target,revision.clone()),edit=>document.apply_history(edit.clone())}.map_err(|e|e.to_string())?;
-                states.push((document.clone(),*checkpoint));
+                let current_output=document.artwork.outputs.get(document.artwork.default_output).ok_or("Missing session output")?;
+                let next=if *checkpoint==current_cp {
+                    (*current_output!=captured_output).then(||captured_output.clone())
+                } else {
+                    self.clocks.as_ref().map(|clocks|clocks.context(&document.artwork,elapsed,elapsed))
+                        .filter(|context|*context!=current_output.context).map(|context|crate::Output {context,..current_output.clone()})
+                };
+                let mut copy=document.clone();
+                if let Some(output)=next {*copy.artwork.outputs.get_mut(copy.artwork.default_output).ok_or("Missing session output")?=output;}
+                states.push((copy,*checkpoint));
             }
             Ok(states)
-        }
-        Ok((current.clone(),history(&current,&self.undo,cancel)?,history(&current,&self.redo,cancel)?))
+        };
+        Ok((current.clone(),history(&self.undo)?,history(&self.redo)?))
     }
 }
 impl Editor {
@@ -63,14 +80,6 @@ impl Editor {
         if checkpoint.document!=artwork.id || checkpoint.owner!=*owner
             || checkpoint.artwork_generation!=*revision || checkpoint.working_generation!=working.generation
             || checkpoint.edit_checkpoint!=*edit_checkpoint {return Err(crate::DocumentError::InvalidLayerOperation("Session capture is stale"));}
-        let history=|entries:&[HistoryEntry]|->Result<Vec<(Edit,u64)>,crate::DocumentError> {
-            let mut history:Vec<_>=entries.iter().map(|e|(e.edit.clone(),e.checkpoint)).collect();
-            if let Some((edit,_))=history.iter_mut().rev().find(|(edit,_)|edit.changes_project()) {
-                let output=crate::RecordChange::replace(&artwork.outputs,artwork.default_output,Some(document.output().clone()))?;
-                *edit=Edit::Batch(vec![Edit::Output(output),edit.clone()]);
-            }
-            Ok(history)
-        };
         let mut doc_roots = crate::RootInventory::default();
         doc_roots.document(document);
         let has_unpublished = doc_roots.rasters.iter().any(|root| root.try_data().is_none())
@@ -84,8 +93,9 @@ impl Editor {
                 "Wait for the preceding raster edit",
             ));
         }
-        let undo=history(undo)?;let redo=history(redo)?;
-        Ok(EditorCapture {artwork:capture,document:document.clone(),undo,redo,next_checkpoint:*next_checkpoint,captured_checkpoint:checkpoint})
+        let undo=undo.iter().map(|e|(e.edit.clone(),e.checkpoint)).collect();
+        let redo=redo.iter().map(|e|(e.edit.clone(),e.checkpoint)).collect();
+        Ok(EditorCapture {artwork:capture,document:document.clone(),undo,redo,next_checkpoint:*next_checkpoint,captured_checkpoint:checkpoint,clocks:None})
     }
 }
 fn active(cancel:&AtomicBool)->Result<(),String> {if cancel.load(Ordering::Relaxed) {Err("Session operation cancelled".into())}else{Ok(())}}
@@ -463,15 +473,15 @@ pub fn open_parts_with_programs(metadata:&[u8],resource_pack:ImmutableBacking,li
     open_parts_checked(metadata,resource_pack,limits,cancel,programs).map_err(OpenFailure::message)
 }
 pub(crate) fn open_parts_checked(metadata:&[u8],resource_pack:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms)->Result<OpenSession,OpenFailure> {
-    open_parts_checked_with_budget(metadata, resource_pack, limits, cancel, programs, crate::MemoryBudget::process(),
-        None)
+    open_parts_checked_with_budget(metadata, resource_pack, limits, cancel, programs, crate::MemoryBudget::process(), None)
 }
-pub(crate) fn open_stored_parts(metadata:&[u8],store:&super::session_store::StoreResources,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms,budget:crate::MemoryBudget)->Result<OpenSession,OpenFailure> {
+pub(crate) fn open_stored_parts(metadata:&[u8],store:&super::session_store::StoreResources,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms,budget:crate::MemoryBudget,strict:bool)->Result<OpenSession,OpenFailure> {
     let empty=ImmutableBacking::new(Arc::new(Arc::<[u8]>::from([])))?;
-    open_parts_checked_with_budget(metadata,empty,limits,cancel,programs,budget,Some(store))
+    open_parts_checked_with_budget(metadata,empty,limits,cancel,programs,budget,Some((store,strict)))
 }
 fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms,budget:crate::MemoryBudget,
-    store:Option<&super::session_store::StoreResources>)->Result<OpenSession,OpenFailure> {
+    store:Option<(&super::session_store::StoreResources,bool)>)->Result<OpenSession,OpenFailure> {
+    let (store,strict)=store.map_or((None,false),|(store,strict)|(Some(store),strict));
     active(cancel)?;
     let value=super::parse_json(metadata,limits.metadata_bytes.min(usize::MAX as u64) as usize)?;
     validate_format(&value)?;
@@ -700,7 +710,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     layout.promote_vectors(&cur_promoted);
     let current_doc = match decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections) {
         Ok(doc) => doc,
-        Err(OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered) if !cur_promoted.is_empty() => {
+        Err(OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered) if !strict && !cur_promoted.is_empty() => {
             cache = resources::ResourceCache::default();
             decoded_selections.fill(None);
             if let (Some(a), Some(r)) = (store.and_then(|s| s.admission.as_ref()), base_reserved) { let _ = a.resize(r); }
@@ -716,7 +726,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
         for state in states {
             match decode_state(state, false, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections) {
                 Ok(doc) => { push_doc(state, doc, &mut documents, &mut owners); kept[slot] += 1; }
-                Err(OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered) => break,
+                Err(err @ (OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered)) => if strict { return Err(err); } else { break; }
                 Err(err) => return Err(err),
             }
         }
@@ -740,6 +750,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     let mut document=documents.remove(0);document.revision=record.checkpoint.artwork_generation;document.next_stroke_id=record.next_stroke_id;
     let mut editor=Editor {document,undo,redo,checkpoint:record.checkpoint.edit_checkpoint,next_checkpoint:record.next_checkpoint,ledger:Default::default(),memory_dirty:false,amends:Vec::new(),refreshes:Vec::new()};
     editor.trim_history(crate::history_budget::byte_budget(&budget));
+    if strict && (editor.undo.len()!=record.undo.len() || editor.redo.len()!=record.redo.len()) {return Err(OpenFailure::MemoryBudgetExceeded);}
     editor.document.memory=crate::DocumentMemory::new(budget,cache.admission.clone());
     editor.report_memory();
     Ok(OpenSession {editor,metadata:SessionMetadata {value:record.metadata,profiles}})
@@ -776,8 +787,7 @@ pub fn open_with_budget(source:ImmutableBacking,limits:ProjectLimits,cancel:&Ato
         }
     }
     let backing=ImmutableBacking::new(Arc::new(Pack {source:source.clone(),offset:pack.offset,length:pack.length})).map_err(str::to_string)?;
-    open_parts_checked_with_budget(&metadata,backing,limits,cancel,programs,budget,
-        None).map_err(OpenFailure::message)
+    open_parts_checked_with_budget(&metadata,backing,limits,cancel,programs,budget,None).map_err(OpenFailure::message)
 }
 
 #[cfg(test)]

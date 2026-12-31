@@ -126,14 +126,14 @@ fn start(root: &Path, layout: Layout) -> Start {
                 }
                 RecoveryStep::Choose(choices) => for (drawing, _) in choices {
                     start.prompts.push(drawing.key.clone());
-                    let discarded = reply(stores.close_copy(&drawing.key, true)).and_then(|_| {
+                    let discarded = reply(stores.close_copy(&drawing.key, CloseEnd::Unneeded)).and_then(|_| {
                         recovery.choose(&drawing.key, RestoreChoice::Discard)?.ok_or("Discard did not change the session")?.publish(&path)?;
                         stores.release_key(&drawing.key);
                         Ok(StoreResult::MarkedUnneeded)
                     });
                     if let Err(error) = discarded { start.errors.push(error); recovery.choose(&drawing.key, RestoreChoice::Later).unwrap(); }
                 },
-                RecoveryStep::Busy | RecoveryStep::Done => break,
+                RecoveryStep::Done => break,
             }
         }
         let active = recovery.manifest().active;

@@ -28,6 +28,11 @@ impl LoopWaker for DisconnectBeforeStartupWaker {
     fn wait_until(&self, _: Option<u64>) {}
 }
 
+enum SpawnDisconnect {
+    Immediately,
+    BeforeStartup,
+}
+
 pub(super) struct DetachedWorkerPool {
     workers: Mutex<Vec<DetachedWorker>>,
     hold_presented: AtomicBool,
@@ -36,7 +41,8 @@ pub(super) struct DetachedWorkerPool {
     hold_newest_frame: AtomicBool,
     presents_launches: AtomicBool,
     publishes_backing: AtomicBool,
-    disconnect_next_before_startup: AtomicBool,
+    disconnect_spawns: Mutex<std::collections::VecDeque<SpawnDisconnect>>,
+    pause_barriers: AtomicBool,
     artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
     startup_progress: Mutex<layer_render_wgpu::StartupProgress>,
     switch_intents: Mutex<Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>>>,
@@ -52,7 +58,8 @@ impl DetachedWorkerPool {
             hold_newest_frame: AtomicBool::new(false),
             presents_launches: AtomicBool::new(false),
             publishes_backing: AtomicBool::new(false),
-            disconnect_next_before_startup: AtomicBool::new(false),
+            disconnect_spawns: Mutex::new(std::collections::VecDeque::new()),
+            pause_barriers: AtomicBool::new(false),
             artwork_capture_texture: Mutex::new(None),
             startup_progress: Mutex::new(layer_render_wgpu::StartupProgress::COMPLETE),
             switch_intents: Mutex::new(Vec::new()),
@@ -60,7 +67,11 @@ impl DetachedWorkerPool {
     }
 
     pub(super) fn disconnect_next_before_startup(&self) {
-        self.disconnect_next_before_startup.store(true, Ordering::Release);
+        self.disconnect_spawns.lock().unwrap().push_back(SpawnDisconnect::BeforeStartup);
+    }
+
+    pub(super) fn disconnect_next_on_spawn(&self) {
+        self.disconnect_spawns.lock().unwrap().push_back(SpawnDisconnect::Immediately);
     }
 
     pub(super) fn take_switch_intents(&self) -> Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>> {
@@ -116,8 +127,10 @@ impl DetachedWorkerPool {
         transition: Option<layer_canvas_host::render_thread::CanvasTransition>,
     ) -> RenderWorker {
         self.switch_intents.lock().unwrap().push(transition.as_ref().map(layer_canvas_host::render_thread::CanvasTransition::intent));
-        let disconnect = self.disconnect_next_before_startup.swap(false, Ordering::AcqRel);
-        let disconnect_waker = disconnect.then(|| Arc::new(DisconnectBeforeStartupWaker(Mutex::new(None))));
+        let disconnect = self.disconnect_spawns.lock().unwrap().pop_front();
+        let disconnect_now = matches!(disconnect, Some(SpawnDisconnect::Immediately));
+        let disconnect_waker = matches!(disconnect, Some(SpawnDisconnect::BeforeStartup))
+            .then(|| Arc::new(DisconnectBeforeStartupWaker(Mutex::new(None))));
         let waker: Arc<dyn LoopWaker> = match &disconnect_waker {
             Some(w) => w.clone(),
             None => Arc::new(ManualWaker),
@@ -144,7 +157,10 @@ impl DetachedWorkerPool {
         if self.publishes_backing.load(Ordering::Acquire) {
             worker.publish_backing();
         }
-        if let Some(w) = disconnect_waker {
+        if disconnect_now {
+            worker.fail("simulated disconnect on spawn");
+            drop(worker);
+        } else if let Some(w) = disconnect_waker {
             *w.0.lock().unwrap() = Some(worker);
         } else {
             self.workers.lock().unwrap().push(worker);
@@ -157,15 +173,22 @@ impl DetachedWorkerPool {
         for worker in self.workers.lock().unwrap().iter_mut() { worker.hold_backing(held); }
     }
 
+    pub(super) fn set_pause_barriers(&self, paused: bool) {
+        self.pause_barriers.store(paused, Ordering::Release);
+    }
+
     pub(super) fn handle_commands(&self) {
         let held = self.hold_presented.load(Ordering::Acquire);
+        let pause = self.pause_barriers.load(Ordering::Acquire);
         let startup = *self.startup_progress.lock().unwrap();
         let mut workers = self.workers.lock().unwrap();
         for worker in workers.iter_mut() {
             worker.handle_commands();
             worker.release_held(worker.held().len().saturating_sub(1));
-            worker.release_barriers();
-            worker.hold_barriers();
+            if !pause {
+                worker.release_barriers();
+                worker.hold_barriers();
+            }
             worker.report_startup(startup);
             worker.show_drawing();
             if held {
@@ -195,6 +218,10 @@ impl DetachedWorkerPool {
             .iter()
             .map(DetachedWorker::artwork_captures)
             .sum()
+    }
+
+    pub(super) fn disconnect_all(&self) {
+        self.workers.lock().unwrap().clear();
     }
 
     pub(super) fn take_frames(&self) -> usize {
@@ -326,10 +353,13 @@ impl std::task::Wake for Woken {
 
 struct BrowserTask { future: ctk_runtime::platform::LocalFuture, woken: Arc<Woken> }
 
+type ParkedAsyncJobs = Arc<Mutex<Option<Vec<ctk_runtime::platform::AsyncJob>>>>;
+
 struct HeldLanes {
     inner: ctk_runtime::platform::ThreadLoopHost,
     gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>>,
     refused: Mutex<std::collections::BTreeMap<String, Arc<AtomicBool>>>,
+    parked: Mutex<std::collections::BTreeMap<String, ParkedAsyncJobs>>,
     worker_counts: Mutex<std::collections::BTreeMap<String, Arc<WorkerCount>>>,
     browser: Option<Arc<BrowserJobs>>,
     browser_lanes: Option<&'static [&'static str]>,
@@ -345,6 +375,10 @@ impl HeldLanes {
         self.refused.lock().unwrap().entry(name.to_owned()).or_default().clone()
     }
 
+    fn parked(&self, name: &str) -> ParkedAsyncJobs {
+        self.parked.lock().unwrap().entry(name.to_owned()).or_default().clone()
+    }
+
     fn worker_count(&self, name: &str) -> Arc<WorkerCount> {
         self.worker_counts.lock().unwrap().entry(name.to_owned()).or_default().clone()
     }
@@ -357,7 +391,7 @@ impl ctk_runtime::platform::LoopHost for HeldLanes {
         if let Some(browser) = &self.browser && self.browser_lanes.is_none_or(|lanes| lanes.contains(&name)) {
             return Ok(ctk_runtime::platform::serial_lane(Arc::new(BrowserLane(browser.clone(), name.to_owned()))));
         }
-        Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name), self.refused(name))))
+        Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name), self.refused(name), self.parked(name))))
     }
     fn worker_lane(&self, name: &str) -> Result<ctk_runtime::platform::WorkerLane, String> {
         if self.fail_workers { return Err("Simulated browser worker unavailable".into()); }
@@ -366,7 +400,7 @@ impl ctk_runtime::platform::LoopHost for HeldLanes {
     fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) { self.inner.exit_signal() }
 }
 
-struct HeldLane(ctk_runtime::platform::JobLane, Arc<StorageGate>, Arc<AtomicBool>);
+struct HeldLane(ctk_runtime::platform::JobLane, Arc<StorageGate>, Arc<AtomicBool>, ParkedAsyncJobs);
 
 impl ctk_runtime::platform::JobRunner for HeldLane {
     fn submit(&self, job: ctk_runtime::platform::Job) -> bool {
@@ -377,6 +411,10 @@ impl ctk_runtime::platform::JobRunner for HeldLane {
 
     fn spawn(&self, job: ctk_runtime::platform::AsyncJob) -> bool {
         if self.2.load(Ordering::Acquire) { return false; }
+        if let Some(parked) = self.3.lock().unwrap().as_mut() {
+            parked.push(job);
+            return true;
+        }
         let gate = self.1.clone();
         self.0.spawn(Box::new(move || {
             Box::pin(async move {
@@ -579,6 +617,11 @@ impl OwnerFixture {
         Self::start_with([1194, 834], Some(storage), services, Some(platform), None, StartOptions { detached_spawns: true, ..Default::default() })
     }
 
+    pub(super) fn released_detached_holding(platform: layer_ui::Platform, storage: layer_host::StorageRoots, held_lanes: &[&str]) -> Self {
+        let held_lanes = held_lanes.iter().map(|name| (*name).to_owned()).collect();
+        Self::start_with([1194, 834], Some(storage), Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(platform), None, StartOptions { detached_spawns: true, held_lanes, ..Default::default() })
+    }
+
     pub(super) fn with_platform(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn PlatformServices>) -> Self {
         Self::start(initial_logical, storage, platform, None, None)
     }
@@ -778,7 +821,7 @@ impl OwnerFixture {
         );
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
-        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), refused: Default::default(), worker_counts: Default::default(), browser, browser_lanes, fail_workers });
+        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), refused: Default::default(), parked: Default::default(), worker_counts: Default::default(), browser, browser_lanes, fail_workers });
         for name in &held_lanes {
             lanes.gate(name).set(true);
         }
@@ -827,11 +870,24 @@ impl OwnerFixture {
         Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, detached_pool, clock, ui, comp, tasks: Vec::new(), keys_handled, close_windows }
     }
 
+    pub(super) fn set_pause_barriers(&mut self, paused: bool) {
+        if let Some(pool) = &self.detached_pool {
+            pool.set_pause_barriers(paused);
+            if !paused {
+                self.worker.release_barriers();
+                self.worker.hold_barriers();
+                pool.handle_commands();
+            }
+        }
+    }
+
     pub(super) fn deliver(&mut self) -> ctk_runtime::platform::Handled {
         self.worker.handle_commands();
         if let Some(pool) = &self.detached_pool {
-            self.worker.release_barriers();
-            self.worker.hold_barriers();
+            if !pool.pause_barriers.load(Ordering::Acquire) {
+                self.worker.release_barriers();
+                self.worker.hold_barriers();
+            }
             pool.handle_commands();
         }
         let handled = self.body.handle();
@@ -873,8 +929,7 @@ impl OwnerFixture {
         count.finished.load(Ordering::Acquire) < count.submitted.load(Ordering::Acquire)
     }
 
-    pub(super) fn turn(&mut self) {
-        self.clock.advance_frame();
+    pub(super) fn step_at_clock(&mut self) {
         self.deliver();
         while self.body.has_carried() {
             self.deliver();
@@ -882,10 +937,17 @@ impl OwnerFixture {
         let _ = self.body.render();
         self.worker.handle_commands();
         if let Some(pool) = &self.detached_pool {
-            self.worker.release_barriers();
-            self.worker.hold_barriers();
+            if !pool.pause_barriers.load(Ordering::Acquire) {
+                self.worker.release_barriers();
+                self.worker.hold_barriers();
+            }
             pool.handle_commands();
         }
+    }
+
+    pub(super) fn turn(&mut self) {
+        self.clock.advance_frame();
+        self.step_at_clock();
     }
 
     pub(super) fn render_wake(&mut self) -> Option<u64> {
@@ -915,6 +977,14 @@ impl OwnerFixture {
 
     pub(super) fn refuse_lane(&self, name: &str, refused: bool) {
         self.lanes.refused(name).store(refused, Ordering::Release);
+    }
+
+    pub(super) fn park_lane_async(&self, name: &str) {
+        *self.lanes.parked(name).lock().unwrap() = Some(Vec::new());
+    }
+
+    pub(super) fn drop_parked_lane_async(&self, name: &str) -> usize {
+        self.lanes.parked(name).lock().unwrap().take().map_or(0, |jobs| jobs.len())
     }
 
     pub(super) fn close_window_count(&self) -> u64 {
@@ -1006,6 +1076,18 @@ impl OwnerFixture {
     pub(super) fn disconnect_next_spawn_before_startup(&self) {
         if let Some(pool) = &self.detached_pool {
             pool.disconnect_next_before_startup();
+        }
+    }
+
+    pub(super) fn disconnect_next_spawn_immediately(&self) {
+        if let Some(pool) = &self.detached_pool {
+            pool.disconnect_next_on_spawn();
+        }
+    }
+
+    pub(super) fn disconnect_workers(&self) {
+        if let Some(pool) = &self.detached_pool {
+            pool.disconnect_all();
         }
     }
 

@@ -610,7 +610,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return Err(DocumentError::InvalidLayerOperation("Wait for the preceding raster edit"));
         }
         let artwork = editor.capture(session_generation, clocks.context(&editor.document().artwork, *animation_time, *animation_time))?;
-        editor.capture_session(artwork)
+        Ok(editor.capture_session(artwork)?.with_clocks(clocks.clone()))
     }
 
     pub fn restore_editor(&mut self, editor: Editor) -> Result<(), DocumentError> {
@@ -7115,6 +7115,153 @@ mod tests {
         canvas.render_frame_at(12_000_000_000).unwrap();
         let restored = canvas.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
         assert_eq!(phase_in(restored, effect), Some(4.));
+    }
+
+    fn roundtrip_stored_session(canvas: &CanvasEngine<RecordingRenderer>) -> (CanvasEngine<RecordingRenderer>, usize) {
+        use layer_core::package::session_store::SessionStore;
+        use std::sync::atomic::AtomicBool;
+        fn block_on<F: std::future::Future>(future: F) -> F::Output {
+            let mut future = std::pin::pin!(future);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match future.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(out) => out,
+                std::task::Poll::Pending => panic!("native session store future must complete immediately"),
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("capy-engine-clock-session-{}", layer_core::authored::PortableId::random()));
+        let cancel = AtomicBool::new(false);
+        let capture = canvas.capture_session(1).unwrap();
+        let mut store = block_on(SessionStore::open(&dir)).unwrap();
+        block_on(store.checkpoint(&capture, serde_json::json!({}).into(), &cancel)).unwrap();
+        let gen_file = std::fs::read_dir(dir.join("generations")).unwrap().flatten()
+            .map(|e| e.path()).find(|p| p.extension().is_some_and(|ext| ext == "json")).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&gen_file).unwrap()).unwrap();
+        let output_records = record["session"]["objects"].as_array().unwrap().iter()
+            .filter(|o| o["record"]["type"] == "capy.output/2").count();
+        let opened = block_on(store.load(layer_core::ProjectLimits::default(), &cancel)).unwrap().unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_, mut fresh) = engine_with(RecordingRenderer::default(), opened.editor.document().clone(), view(64, 64), TRANSFORM);
+        fresh.restore_editor(opened.editor).unwrap();
+        (fresh, output_records)
+    }
+
+    #[test]
+    fn undo_findings_delete_stopped_warp_roundtrip_through_stored_session() {
+        use layer_core::authored::RecordChange;
+        let (doc, occ, effect) = doc_with_effect(make_timed_effect("domain_warp", true, 0., Some(1.)), None);
+        let (_, mut canvas) = engine_with(RecordingRenderer::default(), doc, view(64, 64), TRANSFORM);
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+        let stop = layer_core::Edit::Effect(RecordChange::replace(&canvas.document().artwork.effects, effect, Some(make_timed_effect("domain_warp", true, 0., Some(0.)))).unwrap());
+        canvas.apply_edit(stop).unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+        let del = canvas.document().delete_layers_edit(&[occ]).unwrap();
+        canvas.apply_edit(del).unwrap();
+        canvas.render_frame_at(10_000_000_000).unwrap();
+
+        let (mut fresh, output_records) = roundtrip_stored_session(&canvas);
+        fresh.undo().unwrap();
+        fresh.render_frame_at(12_000_000_000).unwrap();
+        let restored = fresh.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
+        assert_eq!(phase_in(restored, effect), Some(4.));
+        fresh.render_frame_at(14_000_000_000).unwrap();
+        let still = fresh.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
+        assert_eq!(phase_in(still, effect), Some(4.));
+        assert_eq!(output_records, 2, "undo states sharing the same context reuse one output record");
+    }
+
+    #[test]
+    fn undo_findings_redo_stopped_warp_roundtrip_through_stored_session() {
+        use layer_core::authored::{Occurrence, OccurrenceContent, PortableId, RecordChange};
+        let doc = Document::new(
+            PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+        );
+        let (_, mut canvas) = engine_with(RecordingRenderer::default(), doc, view(64, 64), TRANSFORM);
+        let eff = RecordChange::insert(&canvas.document().artwork.effects, make_timed_effect("domain_warp", true, 0., Some(1.)));
+        let effect = eff.handle;
+        let occ = RecordChange::insert(&canvas.document().artwork.occurrences, Occurrence::new(OccurrenceContent::Effect(effect), "Warp"));
+        let root_stack = canvas.document().composition().result;
+        let mut entries = canvas.document().artwork.stacks.get(root_stack).unwrap().clone();
+        entries.entries.insert(0, occ.handle);
+        let add = layer_core::Edit::Batch(vec![
+            layer_core::Edit::Effect(eff),
+            layer_core::Edit::Occurrence(occ),
+            layer_core::Edit::Stack(RecordChange::replace(&canvas.document().artwork.stacks, root_stack, Some(entries)).unwrap()),
+        ]);
+        canvas.apply_edit(add).unwrap();
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+        let stop = layer_core::Edit::Effect(RecordChange::replace(&canvas.document().artwork.effects, effect, Some(make_timed_effect("domain_warp", true, 0., Some(0.)))).unwrap());
+        canvas.apply_edit(stop).unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+        canvas.undo().unwrap();
+        canvas.undo().unwrap();
+        canvas.render_frame_at(10_000_000_000).unwrap();
+
+        let (mut fresh, _) = roundtrip_stored_session(&canvas);
+        fresh.redo().unwrap();
+        fresh.redo().unwrap();
+        fresh.render_frame_at(12_000_000_000).unwrap();
+        let restored = fresh.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
+        assert_eq!(phase_in(restored, effect), Some(4.));
+        fresh.render_frame_at(14_000_000_000).unwrap();
+        let still = fresh.backend().submitted_contexts.last().and_then(|c| c.as_ref()).expect("frame carries context");
+        assert_eq!(phase_in(still, effect), Some(4.));
+    }
+
+    #[test]
+    fn undo_findings_deleted_swapped_program_starts_fresh_like_live() {
+        use layer_core::authored::{EvaluationContext, RecordChange};
+        let (mut doc, occ, effect) = doc_with_effect(make_timed_effect("domain_warp", true, 0., Some(0.)), None);
+        doc.artwork.outputs.get_mut(doc.artwork.default_output).unwrap().context =
+            EvaluationContext { elapsed: 1., phases: vec![(effect, 2.5)].into() };
+        let doc = Document::from_artwork(doc.artwork).unwrap();
+        let (_, mut canvas) = engine_with(RecordingRenderer::default(), doc, view(64, 64), TRANSFORM);
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        let swap = layer_core::Edit::Effect(RecordChange::replace(&canvas.document().artwork.effects, effect, Some(make_timed_effect("vhs", true, 0., Some(1.)))).unwrap());
+        canvas.apply_edit(swap).unwrap();
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        canvas.render_frame_at(3_000_000_000).unwrap();
+        let stop_vhs = layer_core::Edit::Effect(RecordChange::replace(&canvas.document().artwork.effects, effect, Some(make_timed_effect("vhs", true, 0., Some(0.)))).unwrap());
+        canvas.apply_edit(stop_vhs).unwrap();
+        canvas.render_frame_at(3_000_000_000).unwrap();
+        let del = canvas.document().delete_layers_edit(&[occ]).unwrap();
+        canvas.apply_edit(del).unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+
+        let (mut fresh_stepped, _) = roundtrip_stored_session(&canvas);
+        let (mut fresh_direct, _) = roundtrip_stored_session(&canvas);
+
+        canvas.undo().unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+        let live_vhs = phase_in(canvas.backend().submitted_contexts.last().and_then(|c| c.as_ref()).unwrap(), effect);
+        canvas.undo().unwrap();
+        canvas.undo().unwrap();
+        canvas.render_frame_at(5_000_000_000).unwrap();
+        let live_warp = phase_in(canvas.backend().submitted_contexts.last().and_then(|c| c.as_ref()).unwrap(), effect);
+        assert_eq!(live_vhs, Some(3.));
+        assert_eq!(live_warp, Some(0.));
+
+        fresh_stepped.undo().unwrap();
+        fresh_stepped.render_frame_at(5_000_000_000).unwrap();
+        let restored_vhs = phase_in(fresh_stepped.backend().submitted_contexts.last().and_then(|c| c.as_ref()).unwrap(), effect);
+        assert_eq!(restored_vhs, live_vhs);
+        fresh_stepped.undo().unwrap();
+        fresh_stepped.undo().unwrap();
+        fresh_stepped.render_frame_at(5_000_000_000).unwrap();
+        let restored_warp = phase_in(fresh_stepped.backend().submitted_contexts.last().and_then(|c| c.as_ref()).unwrap(), effect);
+        assert_eq!(restored_warp, live_warp);
+
+        fresh_direct.undo().unwrap();
+        fresh_direct.undo().unwrap();
+        fresh_direct.undo().unwrap();
+        fresh_direct.render_frame_at(5_000_000_000).unwrap();
+        let direct_warp = phase_in(fresh_direct.backend().submitted_contexts.last().and_then(|c| c.as_ref()).unwrap(), effect);
+        assert_eq!(direct_warp, live_warp, "swapped program must not restore old frozen phase from state output");
     }
 
     #[test]
