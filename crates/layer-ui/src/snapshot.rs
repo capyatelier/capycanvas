@@ -40,7 +40,8 @@ pub struct BrushSnapshot {
     pub tool_set: ToolSetView,
     pub tool_panels: ToolPanels,
     pub tool_options: Vec<ToolOption>,
-    pub library_destinations: Vec<crate::LibrarySetDestination>,
+    pub library_destinations: Arc<crate::LibraryDestinations>,
+    pub set_list: Option<Arc<crate::SetListView>>,
 }
 
 impl BrushSnapshot {
@@ -390,10 +391,11 @@ impl UiSnapshot {
     }
 
     pub fn brush_set_menu(&self, set: crate::SetKey) -> Option<crate::ContextMenu> {
-        let loc = &self.settings.localization;
-        let row = self.brush.library_destinations.iter().find(|s| s.key == set)?;
-        let share_preferred = matches!(self.settings.platform, crate::Platform::Android | crate::Platform::Ios);
-        Some(crate::brush_library::build_set_context_menu(row, share_preferred, loc))
+        self.brush.library_destinations.set_menu(set, self.settings.platform.prefers_share(), &self.settings.localization)
+    }
+
+    pub fn tool_set_brush_menu(&self, item: &crate::ToolSetItem) -> Option<crate::ContextMenu> {
+        self.brush.library_destinations.tool_set_brush_menu(item, self.settings.platform.prefers_share(), &self.settings.localization)
     }
 
     pub fn phone_workspace_index(&self) -> Option<usize> {
@@ -590,7 +592,8 @@ impl UiSnapshot {
                 tool_set: state.tool_set.clone(),
                 tool_panels: state.tool_panels.clone(),
                 tool_options: state.tool_options(),
-                library_destinations: state.library_faces.destinations.clone(),
+                library_destinations: Arc::clone(&state.library_faces.destinations),
+                set_list: state.set_list.clone(),
             }),
             document: Arc::new(DocumentSnapshot {
                 layers: Arc::from(state.layers.clone()),
@@ -810,7 +813,8 @@ impl UiSnapshot {
                     tool_set: state.tool_set.clone(),
                     tool_panels: state.tool_panels.clone(),
                     tool_options: state.tool_options(),
-                    library_destinations: state.library_faces.destinations.clone(),
+                    library_destinations: Arc::clone(&state.library_faces.destinations),
+                set_list: state.set_list.clone(),
                 })
             } else {
                 Arc::clone(&self.brush)

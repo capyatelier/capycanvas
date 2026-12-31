@@ -25,6 +25,7 @@ mod property_nodes;
 mod reading_popover;
 mod retained;
 mod scene;
+mod set_list;
 mod targets;
 mod textures;
 mod workspace;

@@ -645,6 +645,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.editor.checkpoint()
     }
 
+    pub fn checkpoint_after(&self, waiting: usize) -> u64 {
+        waiting.checked_sub(1).map_or(self.checkpoint(), |more| self.editor.next_checkpoint().saturating_add(more as u64))
+    }
+
+    pub fn redo_checkpoint(&self) -> Option<u64> {
+        self.editor.redo_checkpoint()
+    }
+
     pub fn history_reaches(&self, checkpoint: u64) -> bool {
         self.editor.history_reaches(checkpoint)
     }

@@ -340,6 +340,7 @@ impl QuickMenuTab {
             tile_style: *tile_style,
             content: PanelContent::Toolbar { name: Some(name.title(l)), tiles: tiles.clone() },
             zen: false,
+            tool_set_rows: None,
             icon_override,
         })
     }

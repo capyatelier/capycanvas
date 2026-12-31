@@ -113,6 +113,7 @@ pub(crate) enum ComponentKey {
     BrushSettings,
     Calibration,
     Reading,
+    SetList,
     Popups,
     Panel(PanelSlot, Panel),
     Gallery,

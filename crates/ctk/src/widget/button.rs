@@ -35,6 +35,7 @@ pub struct Button<'a, C> {
     pub label: Option<&'a str>,
     pub icon: Option<&'static str>,
     pub icon_size_override: Option<f32>,
+    pub icon_turn: f32,
     pub state: Interaction,
     pub radius_override: Option<f32>,
     pub shape_override: Option<ShapeKind>,
@@ -49,6 +50,7 @@ impl<'a, C: Copy> Button<'a, C> {
             label: None,
             icon: None,
             icon_size_override: None,
+            icon_turn: 0.0,
             state: Interaction::NONE,
             radius_override: None,
             shape_override: None,
@@ -59,6 +61,7 @@ impl<'a, C: Copy> Button<'a, C> {
     pub fn label(mut self, label: &'a str) -> Self { self.label = Some(label); self }
     pub fn icon(mut self, icon: &'static str) -> Self { self.icon = Some(icon); self }
     pub fn icon_size(mut self, size: f32) -> Self { self.icon_size_override = Some(size); self }
+    pub fn icon_turn(mut self, degrees: f32) -> Self { self.icon_turn = degrees; self }
     pub fn state(mut self, state: Interaction) -> Self { self.state = state; self }
     pub fn radius(mut self, radius: f32) -> Self { self.radius_override = Some(radius); self }
     pub fn shape(mut self, shape: ShapeKind) -> Self { self.shape_override = Some(shape); self }
@@ -96,7 +99,7 @@ impl<'a, C: Copy> Button<'a, C> {
         let label_rect = match (self.icon, self.label) {
             (Some(icon), None) => {
                 let sz = icon_size.min(self.rect.width).min(self.rect.height);
-                ctx.declare(self.rect).icon(icon, style.icon_color, Some(sz)).finish();
+                ctx.declare(self.rect).icon(icon, style.icon_color, Some(sz)).atlas_rotation(self.icon_turn).finish();
                 None
             }
             (None, Some(label)) => {
@@ -121,7 +124,7 @@ impl<'a, C: Copy> Button<'a, C> {
                     sz,
                     sz,
                 );
-                ctx.declare(ir).icon(icon, style.icon_color, None).finish();
+                ctx.declare(ir).icon(icon, style.icon_color, None).atlas_rotation(self.icon_turn).finish();
                 let tx = ir.max_x() + style.gap;
                 let tr = Rect::new(
                     tx,

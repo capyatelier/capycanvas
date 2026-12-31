@@ -7336,11 +7336,12 @@ fn phone_list_drawers_clear_bottom_corners_at_scroll_end_for_brushes_filters_and
         let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
         let outer_r = sheet_radii(&built, sheet);
         scroll_to_end(&mut h, crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibrarySets.key());
+        let last = LibraryItem::Set(h.snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap().sets.last().unwrap().key);
         let last_brush_set = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
             h.host.latest_layout().parts.form_part(*hit)
-                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::NewSet)) && p.target == FormTarget::Activate)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(last)) && p.target == FormTarget::Activate)
                 .map(|_| *r)
-        }).next().expect("Brushes New Set row at scroll end");
+        }).next().expect("the last set at scroll end");
         let clearance = min_squircle_bottom_clearance(sheet, outer_r, last_brush_set, row_r);
         assert!(clearance >= pad - 0.5, "{host_name}/Brushes-sets: clearance {clearance:.2} < {pad}");
 

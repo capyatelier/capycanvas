@@ -1,4 +1,4 @@
-use crate::brush_library::{BrushLibraryReceipt, BrushOpEffect, QueuedBrushInput};
+use crate::brush_library::{BrushLibraryReceipt, BrushOpEffect, DrawingPoint, QueuedBrushInput};
 use crate::{
     CustomizationState, DockLayout, HeaderPresentation, HostRequestKind, LayoutChange, LayoutEdit,
     LayoutRead, LayoutRevision, Localizer, PanelMeasurement, Platform, ToolSlotMemory,
@@ -93,8 +93,9 @@ pub(crate) type GateResult<T> = Result<T, GateError>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BrushOpQueue {
-    pending: bool,
-    queued: VecDeque<QueuedBrushInput>,
+    pending: Option<DrawingPoint>,
+    queued: VecDeque<(DrawingPoint, QueuedBrushInput)>,
+    replayed: Option<DrawingPoint>,
     active_action: Option<UiAction>,
     deferred: bool,
 }
@@ -137,18 +138,37 @@ pub(crate) struct RuntimeLayoutMut<'a> {
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub fn has_queued_brush_input(&self) -> bool {
-        self.brush_op_queue.pending || !self.brush_op_queue.queued.is_empty()
+        self.has_pending_brush_op() || !self.brush_op_queue.queued.is_empty()
     }
 
     pub(crate) fn has_pending_brush_op(&self) -> bool {
-        self.brush_op_queue.pending
+        self.brush_op_queue.pending.is_some()
+    }
+
+    pub(crate) fn brush_op_pending_here(&self) -> bool {
+        let here = self.drawing_point();
+        self.brush_op_queue.pending.is_some_and(|at| at.meets(here) || self.brush_op_queue.queued.iter().any(|(at, _)| at.meets(here)))
+    }
+
+    pub(crate) fn drawing_point(&self) -> DrawingPoint {
+        self.brush_op_queue.replayed.unwrap_or_else(|| self.drawing_point_now())
     }
 
     pub(crate) fn pop_queued_brush_input(&mut self) -> Option<QueuedBrushInput> {
-        (!self.brush_op_queue.pending
-            && matches!(self.workspace_access, crate::WorkspaceAccess::Writable | crate::WorkspaceAccess::Closed))
-            .then(|| self.brush_op_queue.queued.pop_front())
-            .flatten()
+        let ready = !self.has_pending_brush_op()
+            && matches!(self.workspace_access, crate::WorkspaceAccess::Writable | crate::WorkspaceAccess::Closed);
+        let next = ready.then(|| self.brush_op_queue.queued.pop_front()).flatten();
+        self.brush_op_queue.replayed = next.as_ref().map(|(at, _)| *at);
+        next.map(|(_, input)| input)
+    }
+
+    pub(crate) fn move_queued_brush_inputs(&mut self, from: DrawingPoint, to: DrawingPoint) {
+        for (at, _) in self.brush_op_queue.queued.iter_mut().filter(|(at, _)| at.meets(from)) { *at = to; }
+    }
+
+    fn queue_brush_input(&mut self, input: QueuedBrushInput) {
+        let at = self.drawing_point();
+        self.brush_op_queue.queued.push_back((at, input));
     }
 
     pub(crate) fn discard_queued_brush_inputs(&mut self) -> bool {
@@ -159,7 +179,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn dispatch_workspace_completion(&mut self, action: UiAction) -> Result<UiChange, String> {
         if self.workspace_access == crate::WorkspaceAccess::Checking {
-            self.brush_op_queue.queued.push_back(QueuedBrushInput::Action(action));
+            self.queue_brush_input(QueuedBrushInput::Action(action));
             return Ok(UiChange::default());
         }
         self.dispatch(action)
@@ -167,7 +187,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn queue_or_check_workspace_input(&mut self, input: QueuedBrushInput) -> Result<bool, String> {
         if self.workspace_access == crate::WorkspaceAccess::Checking {
-            self.brush_op_queue.queued.push_back(input);
+            self.queue_brush_input(input);
             Ok(true)
         } else if self.workspace_read_only() {
             Err(self.workspace_read_only_error().into())
@@ -177,8 +197,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn queue_brush_input_if_pending(&mut self, input: QueuedBrushInput) -> bool {
-        if !self.workspace_read_only() && self.brush_op_queue.pending {
-            self.brush_op_queue.queued.push_back(input);
+        if !self.workspace_read_only() && self.has_pending_brush_op() {
+            self.queue_brush_input(input);
             true
         } else {
             false
@@ -193,7 +213,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let outer = self.brush_op_queue.active_action.is_none();
         if outer {
             self.brush_op_queue.deferred = false;
-            if !self.workspace_read_only() && self.brush_op_queue.pending {
+            if !self.workspace_read_only() && self.has_pending_brush_op() {
                 self.brush_op_queue.active_action = Some(action.clone());
             }
         }
@@ -212,11 +232,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn enter_gate(&mut self) -> GateResult<()> {
-        if !self.workspace_read_only() && self.brush_op_queue.pending {
+        if !self.workspace_read_only() && self.has_pending_brush_op() {
             if let Some(action) = self.brush_op_queue.active_action.take() {
-                self.brush_op_queue
-                    .queued
-                    .push_back(QueuedBrushInput::Action(action));
+                self.queue_brush_input(QueuedBrushInput::Action(action));
                 self.brush_op_queue.deferred = true;
             }
             return Err(GateError::Deferred);
@@ -259,7 +277,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn request_pending_brush_op(&mut self, command: WorkspaceCommand) -> GateResult<()> {
         self.enter_gate()?;
         self.request(HostRequestKind::Workspace { command })?;
-        self.brush_op_queue.pending = true;
+        self.brush_op_queue.pending = Some(self.drawing_point());
         Ok(())
     }
 
@@ -280,7 +298,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         tools: Option<tools::ToolMemory>,
         tool_slots: Option<ToolSlotMemory>,
         receipt: &BrushLibraryReceipt,
-    ) {
+    ) -> DrawingPoint {
         if let Some(mut tools) = tools {
             tools.refresh_all_compiled_curves();
             self.tools = Gated::new(tools);
@@ -297,7 +315,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             receipt.replay_committed(self.tools.inner_mut(), self.state.tool_slots.inner_mut());
         }
-        self.brush_op_queue.pending = false;
+        self.brush_op_queue.pending.take().unwrap_or_else(|| self.drawing_point())
     }
 
     pub(crate) fn sync_reload_tools(&mut self, mut tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {
@@ -307,7 +325,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn sync_reject_brush_op(&mut self) {
-        self.brush_op_queue.pending = false;
+        self.brush_op_queue.pending = None;
     }
 
     pub(crate) fn sync_restore_editing(&mut self, mut tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {

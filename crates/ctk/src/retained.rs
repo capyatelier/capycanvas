@@ -251,9 +251,8 @@ impl<K> RetiredSurface<K> {
         let reserved_elevated = subtree.layers.iter().any(|layer| {
             layer.reserved_elevated && layer.start <= surface.commands.start && layer.end >= surface.commands.end
         });
-        let resolved = resolved(&subtree.transforms);
         let base = subtree.content_damage_base.iter().fold(subtree.base_rect, |b, r| b.union(*r));
-        let bounds = commands.iter().map(|c| c.paint_world_bounds(&resolved)).filter(|r| !r.is_empty()).fold(base, |a, r| a.union(r)).expand(surface.exit.reach());
+        let bounds = base.union(subtree.painted_surface_bounds(surface)).expand(surface.exit.reach());
         Self {
             owner, key: surface.key, revision, start_ns: now_ns, base: surface.base, base_effect, exit: surface.exit, pivot: surface.pivot,
             reserved_elevated,
@@ -988,6 +987,21 @@ impl SceneAssembly<(), ()> {
 }
 
 impl<T, O> RetainedSubtree<T, O> {
+    pub(crate) fn painted_surface_bounds(&self, surface: &PaintedSurface) -> Rect {
+        let resolved = resolved(&self.transforms);
+        self.commands[surface.commands.clone()]
+            .iter()
+            .map(|c| c.paint_world_bounds(&resolved))
+            .filter(|r| !r.is_empty())
+            .fold(Rect::ZERO, Rect::union)
+    }
+
+    pub(crate) fn surface_bounds(&self, key: u64) -> Option<Rect> {
+        let surface = self.surfaces.iter().rev().find(|surface| surface.key == key)?;
+        let rect = self.painted_surface_bounds(surface);
+        (!rect.is_empty()).then_some(rect)
+    }
+
     pub(crate) fn retire_surfaces<K: Clone + PartialEq>(&self, owner: &K, live: &[PaintedSurface], now_ns: u64, retired: &mut Vec<RetiredSurface<K>>) {
         retired.retain(|surface| surface.owner != *owner || !live.iter().any(|painted| painted.key == surface.key));
         let gone = |surface: &&PaintedSurface| !live.iter().any(|painted| painted.key == surface.key);

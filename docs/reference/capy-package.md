@@ -1070,10 +1070,10 @@ kept byte for byte, up to 32 MiB a picture, and only `source` names it.
 | --- | --- |
 | `format` | Required literal `capy.brushes`. |
 | `version` | Required integer `5`. |
-| `kind` | Required `pack` or `backup`. |
+| `kind` | Required `pack`, `library` or `backup`. Importing a `library` puts its sets in a new library. |
 | `name` | Optional pack name. |
-| `sets` | Sets with `id`, `name`, `tool`, the IDs of their `brushes` in order, and optionally the built-in set whose icon they show (`origin`). |
-| `library` | Required in a backup and refused in a pack: `set_order`, `members`, `pins` and `brushes`. For each own brush, `brushes` gives the built-in it was made from (`base`) and where it came from (`meta`). For own and built-in brushes it gives unsaved `changes`, the settings shown in the tool panel (`panel`) and the size and flow for erasing (`eraser_values`). |
+| `sets` | Sets with `id`, `name`, `tool`, the IDs of their `brushes` in order, and optionally the built-in set whose icon they show (`origin`) and the tool chosen for them under Tool (`show_under`). |
+| `library` | Required in a backup and refused in a pack: `set_order`, `members`, `pins` and `brushes`. For each own brush, `brushes` gives the built-in it was made from (`base`) and where it came from (`meta`). For own and built-in brushes it gives unsaved `changes`, the settings shown in the tool panel (`panel`) and the size and flow for erasing (`eraser_values`). With more than one library it also gives `libraries`, `library_order` and `set_libraries`, the library of each set outside the first one; `main_library_name` is the first library's own name. |
 
 The whole file is refused for a member that is there twice, any other member, a
 picture whose checksum is wrong, a broken manifest, a word the manifest doesn't

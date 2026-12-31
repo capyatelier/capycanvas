@@ -10,7 +10,7 @@ fn key(parts:impl FnOnce(&mut Vec<u8>))->String {
 }
 fn setting(value:&ToolSetting)->impl Serialize+'_ {(value.id,&value.label,value.group_id,&value.group,&value.numeric,value.preview)}
 fn tool_items(items:&[ToolSetItem])->impl Serialize+'_ {items.iter().map(|item|(&item.label,item.icon,item.preview.is_some())).collect::<Vec<_>>()}
-fn tools(value:&ToolSetView)->impl Serialize+'_ {(tool_items(&value.groups),tool_items(&value.subtools))}
+fn tools(value:&ToolSetView)->impl Serialize+'_ {(tool_items(&value.groups),tool_items(&value.subtools),&value.strip)}
 fn property(value:&PropertyControl)->impl Serialize+'_ {
     let curve=value.curve.as_ref().map(|curve|(curve.coordinate_readouts,curve.control_polygon,&curve.numeric,&curve.domain,&curve.help,&curve.reset_label,
         curve.axes.iter().map(|axis|&axis.label).collect::<Vec<_>>()));
@@ -72,7 +72,7 @@ fn body(out:&mut Vec<u8>,state:&UiState,panel:Panel) {
 fn panel_identity(state:&UiState,panel:&PanelConfig)->PanelMeasurementIdentity {
     let style=(state.theme,state.localization.language());
     let tab=key(|out|write(out,&(panel.title_localized(&state.localization),panel.icon(),style)));
-    let body=key(|out|{write(out,&(&panel.content,panel.tile_style,style));body(out,state,panel.id)});
+    let body=key(|out|{write(out,&(&panel.content,panel.tile_style,panel.tool_set_rows,style));body(out,state,panel.id)});
     let height_for_width = match &panel.content {
         PanelContent::Controls { visible } if visible.as_slice() == [PanelControl::ColorWheel] =>
             Some(PanelHeightForWidth::ColorWheel { hdr: state.display_colors().has_hdr_picker() }),

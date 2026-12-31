@@ -102,6 +102,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return Ok(UiChange::default());
         }
+        if let UiAction::Invoke { command: command @ (CommandId::Undo | CommandId::Redo) } = action {
+            let redo = command == CommandId::Redo;
+            let library = self.library_step(redo).is_some();
+            let waits = !self.deferred_edits.is_empty() && self.brush_history.meets_drawing(redo, self.state.document_file.drawing);
+            if repeat && (waits || library != self.interaction.undoing_library) { return Ok(UiChange::default()); }
+            self.interaction.undoing_library = library;
+        }
         if let UiAction::Invoke { command } = action
             && let Some(mode) = navigation::command_mode(command)
         {

@@ -8,7 +8,7 @@ use crate::components::controls::paint_separator;
 use crate::components::list_row::{ListRow, ListRowLook, RowEnd, RowFold};
 use crate::{CapyButton, CapyClass, CapySeparator, CapyTheme, GalleryTokens};
 
-use super::{GalleryMount, GalleryPart, GalleryScreenContent, button_node, sidebar_width_bounds};
+use super::{GalleryMount, GalleryPart, GalleryScreenContent, button_node, sidebar_edge};
 
 const SIDEBAR_PAD_X: f32 = 10.0;
 const SIDEBAR_PAD_Y: f32 = 10.0;
@@ -244,15 +244,8 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         ctx.declare(grip).focus_ring(tokens.focus_ring(state)).finish();
         if ctx.declares_a11y() && !children.contains(&node) {
             children.push(node);
-            let [min, max] = sidebar_width_bounds(content.viewport[0]);
-            ctx.a11y_owned(None, node, controls.owner, || {
-                let mut splitter = ctk::a11y::splitter_node("gallery-sidebar-edge", grip, true);
-                splitter.set_numeric_value(f64::from(content.sidebar_width));
-                splitter.set_min_numeric_value(f64::from(min));
-                splitter.set_max_numeric_value(f64::from(max));
-                splitter.set_numeric_value_step(f64::from(gm::SIDEBAR_WIDTH_STEP));
-                splitter
-            });
+            let edge = sidebar_edge(content.sidebar_width, content.rtl, content.viewport[0]);
+            ctx.a11y_owned(None, node, controls.owner, || edge.node("gallery-sidebar-edge", grip));
         }
     }
     (parts, scrollbar_track)
@@ -317,7 +310,7 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
         rect: row, rtl, state: state.with(Interaction::SELECTED, item.active || drop_target),
         ring: drop_target.then_some(tokens.card_selected_border),
         fold: item.expanded.map(|open| RowFold { start: indent(item.depth), width: disclosure_width(content.phone), open }),
-        icon: (icon, icon_color), icon_start: disclosure_width(content.phone) + indent(item.depth),
+        icon: Some((icon, icon_color)), title_start: disclosure_width(content.phone) + indent(item.depth) + ICON_SIZE + ICON_GAP,
         title: (item.label, title_color), title_lines: 1, detail: item.subtitle,
         end: match (reconnect, count.as_deref()) {
             (Some(rect), _) => RowEnd::Taken(rect.width + m.spacing.sm * 2.0),

@@ -98,6 +98,7 @@ pub(crate) const LEAF_BRUSH_SECTIONS: &[&str] = &["overrides", "eraser_values", 
 const STRUCTURAL_COLLECTION_KEYS: &[&str] = &[
     "brushes", "sets", "layouts", "members", "hidden_sets", "hidden_brushes",
     "pins", "deleted", "deletion_epochs", "deleted_brush_uids", "deleted_set_uids",
+    "libraries", "library_order", "set_libraries", "main_library_name",
 ];
 const STRUCTURAL_COUNTER_KEYS: &[&str] = &["next_brush", "next_set", "next_deletion"];
 

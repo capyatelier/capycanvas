@@ -74,7 +74,7 @@ impl BubblesController {
     ) -> Update<AppIntent> {
         let down = (event.phase == PointerPhase::Down).then(|| bubble_down(layout, hit?)).flatten();
         let mut effect = BubbleFeedback::default();
-        let update = with_bubble_interaction(state, layout, event.viewport, Some(event.source), |interaction, live, placements, drop_at, next_action_seq| {
+        let update = with_bubble_interaction(state, layout, event.viewport, Some(event.source), |interaction, live, placements, drop_at, next_action_seq, _| {
             interaction.handle_pointer(event, down, live, layer_ui_kit::components::bubble::BubbleDropHooks { placements, drop_at, next_action_seq }, &mut effect)
         });
         match effect {
@@ -91,7 +91,7 @@ impl BubblesController {
         let Some(down) = hit.and_then(|hit| bubble_down(layout, hit)) else { return Update::consumed() };
         let settings = layout.snapshot.as_deref().map(|snap| &snap.settings.settings);
         let history = |fingers| settings?.color_history_tap(fingers).map(|action| AppIntent::from(UiAction::Color { action }));
-        with_bubble_interaction(state, layout, viewport, None, |interaction, _, placements, drop_at, next_action_seq| {
+        with_bubble_interaction(state, layout, viewport, None, |interaction, _, placements, drop_at, next_action_seq, _| {
             interaction.contact_gesture(gesture, down, viewport, history, layer_ui_kit::components::bubble::BubbleDropHooks { placements, drop_at, next_action_seq })
         })
     }
@@ -106,16 +106,17 @@ impl BubblesController {
                 &dyn Fn([f32; 2], Option<u32>) -> layer_ui::DropSurface,
                 &mut dyn FnMut() -> u64,
             >,
+            &mut crate::brush_library::BrushLibraryHost,
         ) -> R,
     ) -> R {
-        with_bubble_interaction(state, layout, viewport, source, |bubbles, live, placements, drop_at, next_action_seq| {
-            f(RowPull { bubbles, live, placements, drop_at, next_action_seq })
+        with_bubble_interaction(state, layout, viewport, source, |bubbles, live, placements, drop_at, next_action_seq, library| {
+            f(RowPull { bubbles, live, placements, drop_at, next_action_seq }, library)
         })
     }
     pub(crate) fn track_pull_in(
         state: &mut HostState, layout: &crate::host::LayoutTree, event: &PointerEvent,
     ) -> (ctk::PullStep, Update<AppIntent>) {
-        Self::with_row_pull(state, layout, event.viewport, Some(event.source), |pull| {
+        Self::with_row_pull(state, layout, event.viewport, Some(event.source), |pull, _| {
             pull.bubbles.track_pull(event, pull.live, pull.placements, pull.drop_at, pull.next_action_seq)
         })
     }
@@ -144,6 +145,7 @@ fn with_bubble_interaction<R>(
         &[layer_ui::BubblePlacement],
         &dyn Fn([f32; 2], Option<u32>) -> layer_ui::DropSurface,
         &mut dyn FnMut() -> u64,
+        &mut crate::brush_library::BrushLibraryHost,
     ) -> R,
 ) -> R {
     state.bubbles.interaction.set_work_area(bubble_work_area(
@@ -158,7 +160,7 @@ fn with_bubble_interaction<R>(
     let host_layout = &state.layout;
     let drop_at = |pos, lifted| drop_surface_for_bubble(Some(host_layout), &offsets, source, pos, lifted);
     let mut next_seq = || state.shell.next_action_seq();
-    f(&mut state.bubbles.interaction, live, placements, &drop_at, &mut next_seq)
+    f(&mut state.bubbles.interaction, live, placements, &drop_at, &mut next_seq, &mut state.brush_settings.library)
 }
 
 pub(crate) fn bubble_work_area(

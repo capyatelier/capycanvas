@@ -179,7 +179,7 @@ mod tests {
     use crate::brush_files::classify::{classify_prefix, PrefixClass, WorkspaceFileKind};
     use crate::brush_files::tests::as_recipe;
     use layer_core::DefaultBrushPreset;
-    use layer_ui::brush_library::{BrushLibraryOp, SetKey};
+    use layer_ui::brush_library::{BrushLibraryOp, LibraryKey, SetKey};
     use layer_ui::brush_pack::{BrushExportTarget, ImportPackFilePlan, PackedBrush, PortableBrushRef, RestoreBackupMode, MAX_BRUSH_JOB_BRUSHES};
     use layer_ui::{Localizer, PenInput, SavedBrushTexture, SavedBrushTip, Tool, ToolMemory, ToolSlotMemory, UiLanguage};
     use serde_json::{json, Value as Json};
@@ -256,7 +256,7 @@ mod tests {
         tools.tips.insert(own_id, SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&tip_id)));
         tools.textures.insert(own_id, SavedBrushTexture::image(layer_core::paper::paper_asset_id(&tex_id)));
         tools.set_override(DefaultBrushPreset::Pencil as u32, "size", 24.0, &loc).unwrap();
-        let set_receipt = BrushLibraryOp::NewSet { tool: Tool::Brush }
+        let set_receipt = BrushLibraryOp::NewSet { tool: Tool::Brush, library: LibraryKey::Main, keep_tool: false, brushes: Vec::new() }
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
         let set_key = set_receipt.target_set.unwrap();
@@ -265,7 +265,7 @@ mod tests {
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
         let set_uid = tools.ensure_set_uid(set_id).unwrap();
-        BrushLibraryOp::MoveBrushes { ids: vec![own_id], destination: set_key, index: None }
+        BrushLibraryOp::MoveBrushes { ids: vec![own_id], destination: set_key, index: None, family: None }
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
         BrushLibraryOp::ShowSetUnder { set: set_key, tool: Some(Tool::Airbrush) }
@@ -296,6 +296,28 @@ mod tests {
         assert_eq!(decoded_pack.pack.brushes[0].recipe.id(), Some(own_uid));
         assert_eq!(painted(decoded_pack.pack), painted(pack));
         assert_eq!(decoded_pack.pictures.into_values().collect::<BTreeSet<_>>(), [tip_png.clone(), tex_png.clone()].into());
+
+        let mut organized = tools.clone();
+        let mut apply = |op: BrushLibraryOp| op.apply(&mut organized, &mut slots, &loc).unwrap();
+        apply(BrushLibraryOp::NewLibrary { sets: vec![set_key] });
+        apply(BrushLibraryOp::NewLibrary { sets: Vec::new() });
+        let library = layer_ui::ResolvedLibrary::of(&organized).library_of(set_key);
+        for (target, makes_library, name) in [(BrushExportTarget::Library { library }, true, "New Library"), (BrushExportTarget::Set { set: set_key }, false, "Studio Inks")] {
+            let mut bytes = Vec::new();
+            write_capybrushes(&mut bytes, &organized.capture_brush_pack(&target, &loc).unwrap(), load_png).unwrap();
+            let file = read(&bytes).unwrap().pack;
+            assert_eq!((file.makes_library, file.name.as_deref(), file.sets.len(), file.brushes.len(), file.library.is_none()), (makes_library, Some(name), 1, 1, true));
+            assert_eq!(file.sets[0].show_under, Some(Tool::Airbrush), "{name}");
+            for word in ["palette knife", "blend"] {
+                let mut files = unzip(&bytes);
+                files[1].1 = change_json(&mut files[1].1, |manifest| manifest["sets"][0]["show_under"] = word.into());
+                assert_eq!(read(&zip(&files)).unwrap().pack.sets[0].show_under, None, "{word}");
+            }
+        }
+        let mut bytes = Vec::new();
+        write_capybrushes(&mut bytes, &organized.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap(), load_png).unwrap();
+        let saved = read(&bytes).unwrap().pack.library.unwrap();
+        assert_eq!((saved.libraries.len(), saved.library_order.len(), saved.set_libraries.into_values().collect::<Vec<_>>()), (2, 3, vec![library.own().unwrap()]));
 
         let backup = tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
         let mut backup_bytes = Vec::new();
@@ -352,7 +374,7 @@ mod tests {
             let op = if name == "backup" {
                 BrushLibraryOp::RestoreBackup { pack: Box::new(pack), mode: RestoreBackupMode::Replace, skipped: Vec::new() }
             } else {
-                BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: name.into(), pack, notes: Vec::new() }], skipped: Vec::new() }
+                BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: name.into(), pack, notes: Vec::new() }], skipped: Vec::new(), library: LibraryKey::Main }
             };
             op.apply(&mut tools, &mut ToolSlotMemory::default(), &loc).unwrap();
             let after = painted(&tools);
@@ -439,7 +461,7 @@ mod tests {
             let ReadBrushes { pack, skipped, .. } = read(&file).unwrap();
             assert_eq!(skipped, [], "{title}");
             let mut copies = ToolMemory::default();
-            BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: "set.capybrushes".into(), pack, notes: Vec::new() }], skipped: Vec::new() }
+            BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: "set.capybrushes".into(), pack, notes: Vec::new() }], skipped: Vec::new(), library: LibraryKey::Main }
                 .apply(&mut copies, &mut ToolSlotMemory::default(), &loc).unwrap();
             let after = layer_ui::ResolvedLibrary::of(&copies);
             let own: Vec<_> = after.all_sets().iter().copied().filter(|set| set.is_own()).collect();
@@ -598,7 +620,7 @@ mod tests {
         assert_eq!(kept.pack.brushes.iter().filter(|brush| brush.recipe.text() == text && brush.name == name(ids[0])).count(), 1);
         assert_eq!(kept.pictures, BTreeMap::from([(picture, texture)]));
         let mut copies = ToolMemory::default();
-        BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: "later.capybrushes".into(), pack: kept.pack, notes: Vec::new() }], skipped: Vec::new() }
+        BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: "later.capybrushes".into(), pack: kept.pack, notes: Vec::new() }], skipped: Vec::new(), library: LibraryKey::Main }
             .apply(&mut copies, &mut ToolSlotMemory::default(), &loc).unwrap();
         let old = tools.own_brush_uid(ids[0]).unwrap();
         let saved = serde_json::to_value(&copies).unwrap();
@@ -770,9 +792,10 @@ mod tests {
         }
         let pack = BrushPack {
             name: Some("Many Pictures".into()),
-            sets: vec![layer_ui::brush_pack::PackedSet { id: PortableId::random(), name: "Many Pictures".into(), tool: Tool::Brush, origin: None }],
+            sets: vec![layer_ui::brush_pack::PackedSet { id: PortableId::random(), name: "Many Pictures".into(), tool: Tool::Brush, origin: None, show_under: None }],
             brushes,
             library: None,
+            makes_library: false,
         };
         let mut bytes = Vec::new();
         write_capybrushes(&mut bytes, &pack, |_, name| pngs.get(name).cloned().ok_or(BrushImportRefusal::MissingAsset)).unwrap();
@@ -908,10 +931,10 @@ mod tests {
         tools.textures.insert(pb, SavedBrushTexture::Image { asset: layer_core::paper::paper_asset_id(&ga_strip_id), color: Some(PictureColor::SecondColor) });
         tools.set_override(pb, "grain_placement", f32::from(GrainPlacement::FollowsStroke as u8), &loc).unwrap();
 
-        let set_key = BrushLibraryOp::NewSet { tool: Tool::Brush }.apply(&mut tools, &mut slots, &loc).unwrap().target_set.unwrap();
+        let set_key = BrushLibraryOp::NewSet { tool: Tool::Brush, library: LibraryKey::Main, keep_tool: false, brushes: Vec::new() }.apply(&mut tools, &mut slots, &loc).unwrap().target_set.unwrap();
         let SetKey::Own(set_id) = set_key else { panic!() };
         tools.ensure_set_uid(set_id).unwrap();
-        BrushLibraryOp::MoveBrushes { ids: vec![tip_brush, ribbon_brush], destination: set_key, index: None }.apply(&mut tools, &mut slots, &loc).unwrap();
+        BrushLibraryOp::MoveBrushes { ids: vec![tip_brush, ribbon_brush], destination: set_key, index: None, family: None }.apply(&mut tools, &mut slots, &loc).unwrap();
 
         let pack = tools.capture_brush_pack(&BrushExportTarget::Set { set: set_key }, &loc).unwrap();
         let mut pack_bytes = Vec::new();
@@ -1067,6 +1090,7 @@ mod tests {
         BrushLibraryOp::ImportPack {
             files: vec![ImportPackFilePlan { source_name: "shared.capybrushes".into(), pack: decoded.pack, notes: Vec::new() }],
             skipped: Vec::new(),
+            library: LibraryKey::Main,
         }.apply(&mut shared_editing.tools, &mut shared_editing.tool_slots, &loc).unwrap();
         shared.session.restore_editing(shared_editing).unwrap();
         let imported_id = shared.session.editing_state().tools.own_brush_uids().next().unwrap().0;

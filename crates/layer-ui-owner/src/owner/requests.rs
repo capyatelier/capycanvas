@@ -1762,10 +1762,13 @@ impl HostRequests {
                     }
                     BrushLibraryHostRequest::Export { target } => {
                         let (tools, loc, target) = (session.editing_state().tools, session.localization().clone(), target.clone());
-                        let backup = matches!(target, BrushExportTarget::LibraryBackup);
-                        let (title, accept) = (loc.text(if backup { layer_ui::MessageId::BRUSH_LIBRARY_EXPORT_BACKUP } else { layer_ui::MessageId::BRUSH_LIBRARY_EXPORT_SET }), loc.text(layer_ui::MessageId::COMMON_SAVE));
+                        let (title, fallback) = match target {
+                            BrushExportTarget::LibraryBackup => (layer_ui::MessageId::BRUSH_LIBRARY_EXPORT_BACKUP, "Brushes Backup"),
+                            BrushExportTarget::Library { .. } => (layer_ui::MessageId::BRUSH_LIBRARY_EXPORT_LIBRARY, "Brushes"),
+                            BrushExportTarget::Brush { .. } | BrushExportTarget::Set { .. } => (layer_ui::MessageId::BRUSH_LIBRARY_EXPORT_SET, "Brushes"),
+                        };
+                        let (title, accept) = (loc.text(title), loc.text(layer_ui::MessageId::COMMON_SAVE));
                         self.submit_async(id, move || async move {
-                            let fallback = if backup { "Brushes Backup" } else { "Brushes" };
                             let mut name = format!("{fallback}.capybrushes");
                             let result = async {
                                 let pack = tools.capture_brush_pack(&target, &loc)?;

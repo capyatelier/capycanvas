@@ -4261,6 +4261,16 @@ fn brush_library_journey_light_and_dark() {
             );
         };
 
+        let press_undo = || {
+            headless.key_press(KeyEvent {
+                keysym: 0x007a,
+                utf8: String::new(),
+                modifiers: KeyModifiers { ctrl: true, ..Default::default() },
+            });
+            headless.advance_frame();
+            headless.sync_shell();
+        };
+
         let edit_brush_label = CommandId::EditBrush.localized_label(&snap().settings.localization).to_string();
         let edit_btn = wait_rect("Edit Brush button", &|n| {
             n.role() == Role::Button && n.label() == Some(edit_brush_label.as_str())
@@ -4331,29 +4341,36 @@ fn brush_library_journey_light_and_dark() {
             let v = s.brush_settings.as_deref().unwrap();
             (v.bounds, v.back_tooltip.to_string())
         };
+        let more_label = snap().settings.localization.text(MessageId::COMMON_MORE).to_string();
+        let more_rect = wait_rect("brush menu", &|n| n.role() == Role::Button && n.label() == Some(more_label.as_str()) && in_panel(n, panel_bounds));
+        click_point(rect_center(more_rect));
+        click_popup_row("Duplicate");
+        wait_panel("Duplicate opens the copy with its name field", &|v| v.is_some_and(|v| v.preset != first_brush) && headless.ime_state().enabled);
+        let copy = snap().brush_settings.as_deref().unwrap().preset;
         let back_rect = wait_rect("Back from drilled-in brush", &|n| {
             n.role() == Role::Button && n.label() == Some(back_tip.as_str()) && in_panel(n, panel_bounds)
         });
         click_point(rect_center(back_rect));
         wait_panel("Back returns to Library page", &|v| {
-            v.is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
+            v.is_some_and(|v| v.page == LibraryPage::Library && v.library.as_ref().is_some_and(|l| l.brushes.iter().any(|row| row.id == copy)))
+        });
+        press_undo();
+        wait_panel("Ctrl+Z after Back takes the copy back", &|v| {
+            v.is_some_and(|v| v.library.as_ref().is_some_and(|l| l.brushes.iter().all(|row| row.id != copy)))
         });
 
-        let loc = snap().settings.localization.clone();
-        let new_set_label = loc.text(MessageId::BRUSH_LIBRARY_NEW_SET).to_string();
+        let add_label = snap().settings.localization.text(MessageId::BRUSH_LIBRARY_ADD_MENU).to_string();
         let panel_bounds = snap().brush_settings.as_deref().unwrap().bounds;
-        let first_set = snap().brush_settings.as_deref().unwrap().library.as_ref().unwrap().sets[0].key;
-        let first_set_rect = wait_rect("first set row", &|n| n.author_id() == Some(format!("brush-library-set-{first_set}").as_str()));
-        headless.scroll(rect_center(first_set_rect), [0.0, 400.0]);
-        let new_set_rect = wait_rect("New Set button", &|n| {
-            n.role() == Role::Button && n.label() == Some(new_set_label.as_str()) && in_panel(n, panel_bounds)
+        let add_rect = wait_rect("add button", &|n| {
+            n.role() == Role::Button && n.label() == Some(add_label.as_str()) && in_panel(n, panel_bounds)
         });
-        click_point(rect_center(new_set_rect));
+        click_point(rect_center(add_rect));
+        click_popup_row("New Set");
         wait_panel("New Set starts inline rename", &|v| {
-            v.is_some_and(|v| v.library.as_ref().is_some_and(|l| l.renaming_set.is_some()))
+            v.is_some_and(|v| v.library.as_ref().is_some_and(|l| l.renaming.is_some()))
                 && headless.ime_state().enabled
         });
-        let new_set = snap().brush_settings.as_deref().unwrap().library.as_ref().unwrap().renaming_set.unwrap();
+        let new_set = snap().brush_settings.as_deref().unwrap().library.as_ref().unwrap().renaming_set().unwrap();
 
         headless.ime_event(ImeEvent { commit: Some("Studio Inks".into()), ..Default::default() });
         headless.press_enter();
@@ -4361,7 +4378,7 @@ fn brush_library_journey_light_and_dark() {
         wait_panel("in-place set rename commits", &|v| {
             v.is_some_and(|v| {
                 v.library.as_ref().is_some_and(|l| {
-                    l.renaming_set.is_none()
+                    l.renaming.is_none()
                         && l.active_set() == Some(new_set)
                         && l.set_title.as_ref() == "Studio Inks"
                         && l.brushes.is_empty()
@@ -4494,13 +4511,7 @@ fn brush_library_journey_light_and_dark() {
             let v = s.brush_settings.as_deref().unwrap();
             (v.bounds, v.close_tooltip.to_string())
         };
-        headless.key_press(KeyEvent {
-            keysym: 0x007a,
-            utf8: String::new(),
-            modifiers: KeyModifiers { ctrl: true, ..Default::default() },
-        });
-        headless.advance_frame();
-        headless.sync_shell();
+        press_undo();
         wait_panel("Ctrl+Z restores deleted set and both brushes", &|v| {
             v.is_some_and(|v| {
                 v.library.as_ref().is_some_and(|l| {
@@ -4568,6 +4579,40 @@ fn drop_files_on_canvas(headless: &HeadlessApp, files: Vec<std::path::PathBuf>) 
     }
 }
 
+fn wait_for_dropped_brush_import(
+    headless: &HeadlessApp,
+    timeout: Duration,
+    label: &str,
+    expected_sets: &[&str],
+    expected_brushes: &[&str],
+) -> Vec<u32> {
+    let app = headless.app();
+    let mut brush_ids = Vec::new();
+    let mut saw_show = false;
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_frame();
+        headless.sync_shell();
+        let snap = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        if app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
+        let Some(lib) = snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()) else { return false; };
+        if lib.sheet.is_some() { return false; }
+        let Some(notice) = snap.host.notice.as_ref() else { return false; };
+        if !notice.actions.iter().any(|a| a.id == layer_ui::NoticeActionId::Undo) { return false; }
+        saw_show = notice.actions.iter().any(|a| a.id == layer_ui::NoticeActionId::ShowBrushes);
+        if !expected_sets.iter().all(|name| lib.sets.iter().any(|set| set.label.as_ref() == *name)) {
+            return false;
+        }
+        let ids: Vec<u32> = expected_brushes.iter()
+            .filter_map(|name| lib.brushes.iter().find(|b| b.label.as_ref() == *name).map(|b| b.id))
+            .collect();
+        if ids.len() != expected_brushes.len() { return false; }
+        brush_ids = ids;
+        true
+    }), "{label}: dropped brush import did not open in Brushes with Undo notice");
+    assert!(!saw_show, "{label}: import notice should not offer Show when the drawer already shows it");
+    brush_ids
+}
+
 #[test]
 fn brush_library_pack_backup_and_sheets_journey() {
     use layer_core::{DefaultBrushPreset, PortableId};
@@ -4577,7 +4622,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
         PortableBrushRef, PortableSetRef, RestoreBackupMode, canonical_asset_path,
     };
     use layer_ui::paper_library::{BrushAssetKind, sha256_hex};
-    use layer_ui::{NoticeActionId, Tool};
+    use layer_ui::Tool;
 
     let tip_pixels = vec![180u8; 64];
     let tip_id = layer_core::tip_masks::tip_identity(8, 8, &tip_pixels);
@@ -4631,30 +4676,13 @@ fn brush_library_pack_backup_and_sheets_journey() {
         write_test_capybrushes(&pack_file, &pack, &[(&tip_path, &tip_png)]);
 
         drop_files_on_canvas(&headless, vec![pack_file]);
-        let mut import_notice_id = None;
-        assert!(headless.wait_until(Duration::from_secs(10), || {
-            headless.advance_frame();
-            headless.sync_shell();
-            let s = snap();
-            if sheet_of(&s).is_some() || app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
-            import_notice_id = s.host.notice.as_ref()
-                .filter(|n| n.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes) && n.actions.iter().any(|a| a.id == NoticeActionId::Undo))
-                .map(|n| n.id);
-            import_notice_id.is_some()
-        }), "{theme:?}: direct pack drop did not commit with Show + Undo notice");
-
-        app.dispatch(UiAction::Notice { id: import_notice_id.unwrap(), accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
-        let mut imported_id = None;
-        assert!(headless.wait_until(Duration::from_secs(10), || {
-            headless.advance_frame();
-            headless.sync_shell();
-            let s = snap();
-            if sheet_of(&s).is_some() { return false; }
-            imported_id = s.brush_settings.as_deref()
-                .and_then(|v| v.library.as_ref()?.brushes.iter().find(|b| b.label.as_ref() == "Sumi Wash").map(|b| b.id));
-            imported_id.is_some()
-        }), "{theme:?}: imported brush did not appear in Brushes");
-        let imported_id = imported_id.unwrap();
+        let imported_id = wait_for_dropped_brush_import(
+            &headless,
+            Duration::from_secs(10),
+            &format!("{theme:?}: direct pack drop"),
+            &[],
+            &["Sumi Wash"],
+        )[0];
         assert!(roots.papers().join("brush-assets").join(format!("src-{}.png", sha256_hex(&tip_png))).is_file());
 
         app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: imported_id } }).unwrap();
@@ -6206,8 +6234,6 @@ fn write_test_procreate_brushset(path: &std::path::Path) -> String {
 
 #[test]
 fn procreate_brushset_drop_import_sheet_and_library_journey() {
-    use layer_ui::NoticeActionId;
-
     for theme in [Theme::Light, Theme::Dark] {
         let dir = unique_workspaces_dir(&format!("p7f-procreate-{theme:?}"));
         let roots = layer_ui_owner::StorageRoots::within(&dir);
@@ -6226,7 +6252,6 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
         }));
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
-        let sheet_of = |s: &layer_ui::UiSnapshot| s.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.clone());
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             snap().settings.theme == theme
@@ -6236,31 +6261,13 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
         let stored_tip = write_test_procreate_brushset(&brushset_path);
 
         drop_files_on_canvas(&headless, vec![brushset_path]);
-        let mut import_notice_id = None;
-        assert!(headless.wait_until(Duration::from_secs(10), || {
-            headless.advance_frame();
-            headless.sync_shell();
-            let s = snap();
-            if sheet_of(&s).is_some() || app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
-            import_notice_id = s.host.notice.as_ref()
-                .filter(|n| n.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes) && n.actions.iter().any(|a| a.id == NoticeActionId::Undo))
-                .map(|n| n.id);
-            import_notice_id.is_some()
-        }), "{theme:?}: Procreate .brushset drop did not import directly with Show + Undo notice");
-
-        app.dispatch(UiAction::Notice { id: import_notice_id.unwrap(), accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
-        assert!(headless.wait_until(Duration::from_secs(10), || {
-            headless.advance_frame();
-            headless.sync_shell();
-            let s = snap();
-            sheet_of(&s).is_none()
-                && app.query_owner().is_ok_and(|q| !q.workspace_busy)
-                && s.brush_settings.as_deref().and_then(|v| v.library.as_ref()).is_some_and(|l| {
-                    l.sets.iter().any(|set| set.label.as_ref() == "Studio Procreate")
-                        && l.brushes.iter().any(|b| b.label.as_ref() == "Oil Wash")
-                        && l.brushes.iter().any(|b| b.label.as_ref() == "Bristle Dry")
-                })
-        }), "{theme:?}: Procreate .brushset did not appear in Brushes");
+        wait_for_dropped_brush_import(
+            &headless,
+            Duration::from_secs(10),
+            &format!("{theme:?}: Procreate .brushset drop"),
+            &["Studio Procreate"],
+            &["Oil Wash", "Bristle Dry"],
+        );
         let tip_path = roots.papers().join("brush-assets").join(format!("src-{stored_tip}.png"));
         assert!(tip_path.is_file());
         let tip_bytes = std::fs::read(&tip_path).unwrap();
@@ -6276,7 +6283,7 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
 fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark() {
     use layer_ui::{
         BrushLibraryAction, BrushSettingsAction, BubbleAction, BubbleGrab, DockNode, DrawerScale,
-        HeaderSize, LibraryPage, NoticeActionId, PreferenceAction, PreferenceId, PreferenceValue, TileStyle, ToolGroup,
+        HeaderSize, LibraryPage, PreferenceAction, PreferenceId, PreferenceValue, TileStyle, ToolGroup,
         ToolVariant, ToolbarControl, UiLanguage, WorkspacePreset, WorkspaceState,
     };
     use layer_core::DefaultBrushPreset;
@@ -6562,34 +6569,20 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
         let brushset_path = dir.join("studio-procreate.brushset");
         write_test_procreate_brushset(&brushset_path);
         drop_files_on_canvas(&headless, vec![brushset_path]);
-        let mut notice_id = None;
-        assert!(headless.wait_until(timeout, || {
-            headless.advance_frame();
-            headless.sync_shell();
-            let s = snap();
-            if app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
-            notice_id = s.host.notice.as_ref()
-                .filter(|n| n.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes))
-                .map(|n| n.id);
-            notice_id.is_some()
-        }), "{tag}: Procreate brushset import notice missing");
-        app.dispatch(UiAction::Notice { id: notice_id.unwrap(), accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
-        assert!(headless.wait_until(timeout, || {
-            headless.advance_frame();
-            headless.sync_shell();
-            snap().brush_settings.as_deref().and_then(|v| v.library.as_ref()).is_some_and(|l| {
-                l.brushes.iter().any(|b| b.label.as_ref() == "Oil Wash")
-                    && l.brushes.iter().any(|b| b.label.as_ref() == "Bristle Dry")
-            })
-        }), "{tag}: imported Procreate set rows did not open");
+        let imported_ids = wait_for_dropped_brush_import(
+            &headless,
+            timeout,
+            &format!("{tag}: Procreate brushset import"),
+            &[],
+            &["Oil Wash", "Bristle Dry"],
+        );
         check_rows(&headless, &format!("{tag}: imported Procreate set"), &|h| library_rows(h, &["Oil Wash", "Bristle Dry"]), 2);
         settle_swatches(&headless, 150);
         if let Some(dir) = &shots {
             write_window_png(&headless, &dir.join(format!("procreate-set-{tag}.png")));
         }
         let bristle = row_profile(&headless, "Bristle Dry").unwrap_or_else(|error| panic!("{tag}: {error}"));
-        let bristle_id = snap().brush_settings.as_deref().and_then(|v| v.library.as_ref())
-            .and_then(|l| l.brushes.iter().find(|b| b.label.as_ref() == "Bristle Dry").map(|b| b.id)).unwrap();
+        let bristle_id = imported_ids[1];
         app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: bristle_id } }).unwrap();
         check_strip(&headless, &format!("{tag}: Brush Settings strip for an imported Procreate brush"), "Bristle Dry", Some(&bristle));
         settle_swatches(&headless, 150);
@@ -9870,7 +9863,7 @@ fn brush_settings_use_picture_colors_toggles_preview_strip_in_light_and_dark() {
     use layer_core::tip_masks::{PictureKind, TipPicture};
     use layer_core::{DefaultBrushPreset, PortableId};
     use layer_ui::brush_pack::{BrushPack, PackedBrush};
-    use layer_ui::{BrushSettingsAction, BrushSettingsSection, NoticeActionId, PictureColorTarget};
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, PictureColorTarget};
 
     let side = 32u32;
     let mut tip_pixels = vec![0u8; (side * side * 4) as usize];
@@ -9928,7 +9921,7 @@ fn brush_settings_use_picture_colors_toggles_preview_strip_in_light_and_dark() {
             set: None,
             meta: Default::default(),
         }],
-        library: None,
+        library: None, makes_library: false,
     };
     let manifest_bytes = pack.manifest().unwrap();
     let brush_member = format!("brushes/{}.json", saved_recipe.id().unwrap());
@@ -9977,30 +9970,15 @@ fn brush_settings_use_picture_colors_toggles_preview_strip_in_light_and_dark() {
         let pack_file = dir.join("color-tip.capybrushes");
         std::fs::write(&pack_file, &pack_bytes).unwrap();
         drop_files_on_canvas(&headless, vec![pack_file]);
+        let brush_id = wait_for_dropped_brush_import(
+            &headless,
+            Duration::from_secs(15),
+            &format!("{theme:?}: pack drop"),
+            &[],
+            &["Red Stamp"],
+        )[0];
 
-        let mut import_notice = None;
-        assert!(headless.wait_until(Duration::from_secs(15), || {
-            headless.advance_frame();
-            headless.sync_shell();
-            let s = snap();
-            if app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
-            import_notice = s.host.notice.as_ref()
-                .filter(|n| n.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes))
-                .map(|n| n.id);
-            import_notice.is_some()
-        }), "{theme:?}: pack drop did not finish");
-
-        app.dispatch(UiAction::Notice { id: import_notice.unwrap(), accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
-        let mut brush_id = None;
-        assert!(headless.wait_until(Duration::from_secs(10), || {
-            headless.advance_frame();
-            headless.sync_shell();
-            brush_id = snap().brush_settings.as_deref()
-                .and_then(|v| v.library.as_ref()?.brushes.iter().find(|b| b.label.as_ref() == "Red Stamp").map(|b| b.id));
-            brush_id.is_some()
-        }), "{theme:?}: imported Red Stamp did not appear");
-
-        app.dispatch(UiAction::SelectBrush { id: brush_id.unwrap() }).unwrap();
+        app.dispatch(UiAction::SelectBrush { id: brush_id }).unwrap();
         app.dispatch(UiAction::SetColor { rgba: [0.05, 0.15, 0.95, 1.0] }).unwrap();
         app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
         app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Tip } }).unwrap();

@@ -1090,7 +1090,6 @@ pub struct DrawerMetrics {
     pub chip_strip_height: f32,
     pub chip_gap: f32,
     pub chip_pad_x: f32,
-    pub plus_chip_width: f32,
     pub layer_thumb_size: f32,
     pub layer_edge_inset: f32,
     pub layer_depth_step: f32,
@@ -1133,7 +1132,6 @@ impl DrawerMetrics {
         chip_strip_height: crate::metrics::brush_library::CHIP_STRIP_HEIGHT,
         chip_gap: crate::metrics::brush_library::CHIP_GAP,
         chip_pad_x: crate::metrics::brush_library::CHIP_PAD_X,
-        plus_chip_width: crate::metrics::brush_library::PLUS_CHIP_WIDTH,
         layer_thumb_size: crate::metrics::layers::THUMB_SIZE,
         layer_edge_inset: layer_ui::LAYER_EDGE_INSET,
         layer_depth_step: crate::metrics::layers::DEPTH_STEP,
@@ -1333,7 +1331,6 @@ impl CapyMetrics {
             chip_strip_height: row_h,
             chip_gap: (crate::metrics::brush_library::CHIP_GAP * k).round(),
             chip_pad_x: (crate::metrics::brush_library::CHIP_PAD_X * k).round(),
-            plus_chip_width: row_h,
             layer_thumb_size: scale.layer_thumb_size(),
             layer_edge_inset: scale.layer_edge_inset(),
             layer_depth_step: scale.layer_depth_step(),
@@ -1651,6 +1648,7 @@ pub enum CapyMenuButton {
     AlertChoice,
     VerticalChoice,
     Flat,
+    Title,
     Secondary,
 }
 
@@ -2620,6 +2618,16 @@ impl MenuButtonCatalog for CapyTheme {
                 s.metrics.text_gap = m.spacing.sm;
                 s.metrics.pad_x = m.form.flat_menu_pad;
             }
+            CapyMenuButton::Title => {
+                s.fill = self.flat_tint(state);
+                s.border = Border::NONE;
+                s.text = m.drawer.title;
+                s.dropdown_icon = "layer-chevron-down-symbolic";
+                s.chevron_color = s.text_color;
+                s.metrics.chevron_size = m.icon.chevron;
+                s.metrics.text_gap = m.spacing.xs;
+                s.metrics.pad_x = m.spacing.sm;
+            }
             CapyMenuButton::PaletteSelector => {
                 s.fill = self.flat_tint(state);
                 s.border = Border::NONE;
@@ -2791,7 +2799,7 @@ impl CapyMenuButton {
     pub fn popup(self) -> CapyMenu {
         match self {
             Self::ChoiceField | Self::VerticalChoice => CapyMenu::ChoiceList,
-            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector | Self::Flat | Self::Secondary => CapyMenu::Dropdown,
+            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector | Self::Flat | Self::Secondary | Self::Title => CapyMenu::Dropdown,
         }
     }
 }

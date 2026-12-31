@@ -406,6 +406,8 @@ pub(crate) struct Interaction {
     pub suppressed: Vec<String>,
     pub capture_suppressed: Vec<String>,
     pub spring: Option<Spring>,
+    pub undoing_library: bool,
+    pub drawer_tool: Option<(crate::Tool, crate::LayerCanvasTool)>,
     pub hold_base: Option<ToolChoice>,
     /// The current and previous tools the artist chose, ignoring holds.
     pub tools: [Option<ToolChoice>; 2],

@@ -2074,6 +2074,7 @@ impl DockLayout {
                 id,
                 hide_tab: false,
                 zen: false,
+                tool_set_rows: None,
                 tile_style: TileStyle::Small,
                 content: PanelContent::Toolbar {
                     name: None,
@@ -2899,6 +2900,7 @@ impl DockLayout {
             .find(|p| p.id == id)
             .ok_or_else(|| "Unknown panel".into())
     }
+    pub fn tool_set_rows(&self, id: Panel) -> Option<u8> { self.panel(id).ok()?.tool_set_rows }
     pub(crate) fn panel_mut(&mut self, id: Panel) -> Result<&mut PanelConfig, String> {
         self.panels
             .iter_mut()
@@ -2982,6 +2984,7 @@ impl DockLayout {
             id,
             hide_tab: false,
             zen: false,
+            tool_set_rows: None,
             tile_style: crate::TileStyle::Small,
             content: PanelContent::Toolbar {
                 name: Some(name.into()),

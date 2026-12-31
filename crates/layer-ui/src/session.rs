@@ -243,7 +243,7 @@ mod object_editing;
 pub use object_editing::{object_handle, object_token};
 pub use source_edit::SourceUse;
 pub use clipboard::{clipboard_document, clipboard_placed_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip, PlacedItem};
-pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
+pub use notices::{NOTICE_TIMEOUT_NS, NOTICE_WITH_ACTIONS_TIMEOUT_NS, Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use rulers::{GuideLook, RulerAction};
 pub(crate) use canvas_bar::brush_bar_key_id;
 pub use canvas_bar::{BRUSH_GUIDES_SETTING_ID, BarMode, LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
@@ -484,6 +484,8 @@ pub struct UiSession<R: CanvasRenderer> {
     edit_last_stroke: session_edit_last_stroke::EditLastStrokeSession,
     tip_link: Option<TipLink>,
     pending_brush_export: Option<crate::brush_pack::BrushExportTarget>,
+    set_list: Option<crate::library_destinations::SetListSession>,
+    library_reveal: crate::brush_library::LibraryReveal,
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
     active_dispatch_seq: Option<u64>,
@@ -841,6 +843,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             edit_last_stroke: Default::default(),
             tip_link: None,
             pending_brush_export: None,
+            set_list: None,
+            library_reveal: Default::default(),
             brush_pad: None,
             deferred_edits: Default::default(),
             active_dispatch_seq: None,
@@ -911,6 +915,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 tilt_calibration: None,
                 tool_slots,
                 library_faces: brush_library::LibraryFaces::default(),
+                set_list: None,
                 localization: localization.clone(),
                 soft_proof: false,
                 preview_sdr: false,
@@ -1937,14 +1942,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(reply);
                 }
                 if self.filter_trial.is_none() && self.brush_settings.as_ref().is_some_and(|session| session.undo_focus) {
-                    let naming = self.brush_settings.as_ref().is_some_and(|session| session.naming || session.renaming_set.is_some());
-                    if pressed && (!editing || (modifiers.command && !naming)) {
+                    let naming = self.brush_settings.as_ref().is_some_and(|session| session.naming || session.renaming.is_some());
+                    let settings = self.brush_settings.as_ref().is_some_and(|session| session.page == crate::LibraryPage::Brush);
+                    if pressed && ((!editing && settings) || (modifiers.command && !naming)) {
                         let chord = KeyChord::new(&key, modifiers);
                         let step = [(CommandId::Undo, BrushSettingsAction::Undo, false), (CommandId::Redo, BrushSettingsAction::Redo, true)]
                             .into_iter()
                             .find(|(command, _, _)| self.state.settings.action_keys(&UiAction::Invoke { command: *command }, self.state.platform).contains(&chord));
-                        if let Some((_, action, redo)) = step {
-                            if self.brush_history.can(redo) || self.has_pending_brush_op() {
+                        if let Some((command, action, redo)) = step {
+                            if !settings {
+                                reply.change = reply.change.merged(self.dispatch_spring(name.clone(), UiAction::Invoke { command }, repeat)?);
+                            } else if self.brush_history.can(redo) || self.has_pending_brush_op() {
                                 reply.change = reply.change.merged(self.dispatch(UiAction::BrushSettings { action })?);
                             }
                             reply.handled = true;
@@ -3132,6 +3140,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn object_tool_face(&self) -> Option<(MessageId, &'static str)> {
         self.single_vector_layer().or_else(|| self.object_target_for(LayerCanvasTool::Move)).map(|_| (MessageId::TOOL_OPERATION_OBJECT, "move"))
     }
+    pub(super) fn local_step_open(&self, redo: bool) -> bool {
+        self.text_history_ready(redo).is_some() || self.rulers.matching.is_some() || self.rulers.preview.is_some() || self.trying()
+            || self.local_transform_history(redo).is_some() || self.operation.active() || self.operation.placing() || self.objects.placing() || self.applying_mode() || self.mode_apply_pending()
+            || self.vector_paths.drafting() || self.text_edits.has_pending_commit() || self.typing.to_paths.is_some()
+    }
+
     fn command_label(&self, id: CommandId) -> std::sync::Arc<str> {
         if id == CommandId::ResetLayout && self.managed_workspace.is_some() {
             self.state.localization.text(MessageId::COMMAND_RESTORE_STARTING_LAYOUT)
@@ -3160,6 +3174,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.localization.text(label)
         } else if let Some(label) = self.object_command_label(id).or_else(|| self.vector_command_label(id)) {
             label
+        } else if let CommandId::Undo | CommandId::Redo = id && let Some((step, _)) = self.library_step(id == CommandId::Redo) {
+            let redo = id == CommandId::Redo;
+            brush_settings::step_text(if redo { MessageId::BRUSH_LIBRARY_REDO_STEP } else { MessageId::BRUSH_LIBRARY_UNDO_STEP }, self.brush_history.label(redo, step), &self.state.localization).into()
         } else if id == CommandId::MergeDown {
             self.merge_down_label()
         } else if id == CommandId::ApplyLayerMask && self.engine.document().working.occurrence
@@ -3207,11 +3224,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             })?
         } else if session.naming {
             self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })?
-        } else if session.renaming_set.is_some() {
-            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRenameSet })?
+        } else if session.renaming.is_some() {
+            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRename })?
         } else if let Some(sheet) = &session.library_sheet {
             let id = sheet.id();
             self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet { id } })?
+        } else if session.group.is_some() {
+            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::LetGo })?
         } else if session.page == crate::brush_library::LibraryPage::Library
             && (matches!(session.source, crate::brush_library::LibrarySource::Search { .. })
                 || session.picker.is_some_and(|p| self.drawer_pickers.get(&p).is_some_and(|s| !s.query.is_empty())))
@@ -3669,7 +3688,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                             || self.rulers.preview.is_some()
                             || self.text_edits.has_pending_commit()
                             || self.typing.to_paths.is_some()
-                            || can_undo)
+                            || can_undo
+                            || self.library_step(false).is_some())
                 }
             }
             CommandId::Redo => {
@@ -3688,7 +3708,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             || (!self.operation.active()
                                 && !self.objects.placing()
                                 && !self.vector_paths.drafting()
-                                && can_redo))
+                                && (can_redo || self.library_step(true).is_some())))
                 }
             }
             CommandId::SelectAll => self.require_action_idle().is_ok(),
@@ -5563,7 +5583,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         C::ToggleLayerDrawerProperties | C::SetSettingsBarPosition { .. } | C::ToggleHeaderDrawer { .. }
                         | C::SetToolOptionsStyle { .. } | C::SetSliderStyle { .. } | C::SetTileStyle { .. } | C::SetShowInZen { .. }
                         | C::RenameToolbar { .. } | C::ManageToolbars | C::SelectManagedToolbar { .. } | C::CloseToolbarManager
-                        | C::ToolbarName { .. } | C::CancelToolbar { .. } | C::SetTabStyle { .. } | C::SetTabHidden { .. }
+                        | C::ToolbarName { .. } | C::CancelToolbar { .. } | C::SetTabStyle { .. } | C::SetTabHidden { .. } | C::SetToolSetRows { .. }
                         | C::ToggleToolDrawer { .. } | C::SetColumnCollapsed { .. } | C::ToggleColumnDrawer { .. }
                         | C::SetColumnDrawers { .. } | C::SetColumnAutoHide { .. } | C::ApplyColumnStack { .. }
                         | C::CloseColumn { .. } | C::CloseExpanded | C::OpenControl { .. } | C::CloseControl
@@ -5601,6 +5621,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         ))
                 {
                     return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_ORIGINATING_TILE_IS_NOT_VISIBLE).to_string().into());
+                }
+                if let CustomizationAction::SetToolSetRows { panel, .. } = action
+                    && self.state.tool_panels.view(panel, &self.state.tool_set).strip.is_none()
+                {
+                    return Ok(brush_reset);
                 }
                 let platform = self.state.platform;
                 let before_ref = workspace_before.as_ref();
@@ -6417,8 +6442,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .and_then(|panel| layout.active_panel(panel))
                 .filter(|panel| panel.kind() == PanelKind::Content);
         }
+        let left_drawer = tool_before != (self.state.brush.tool, self.layer_interaction.tool) && !choosing_selection && !configuring_picker && !self.slot_drawer_matches();
+        let search_followed = left_drawer && self.search_follows_brush();
+        if search_followed { changed |= CUSTOMIZATION; }
         if self.state.customization.drawer.is_some()
-            && ((tool_before != (self.state.brush.tool, self.layer_interaction.tool) && !choosing_selection && !configuring_picker && !self.slot_drawer_matches())
+            && (left_drawer && !search_followed
                 || self.state.customization.expanded.is_some()
                 || (changed & LAYOUT != 0
                     && self.state.customization.drawer.as_ref().is_some_and(|d| {
@@ -8228,29 +8256,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.settings.zoom_tool.center_clicked_point ^= true;
                 Ok((SETTINGS | BRUSH | COMMANDS, false))
             }
-            CommandId::Sculpt => {
-                let id = self.tools.sculpt_in(&self.state.library_faces.resolved);
-                self.select_brush(id)?;
-                Ok((BRUSH, false))
-            }
-            CommandId::DrawingBrush => {
-                let id = self.tools.drawing_in(&self.state.library_faces.resolved);
-                self.select_brush(id)?;
-                Ok((BRUSH, false))
-            }
-            CommandId::Eraser => {
-                if self.fixed_settings_presented() {
-                    let id = self.tools.eraser_in(&self.state.library_faces.resolved);
-                    self.select_brush_preserving_recent(id, true)?;
-                } else {
-                    let id = self.tools
-                        .native_eraser_in(&self.state.library_faces.resolved)
-                        .unwrap_or(DefaultBrushPreset::Eraser as u32);
-                    self.select_brush(id)?;
-                }
-                Ok((BRUSH, false))
-            }
-            CommandId::Pen
+            CommandId::Sculpt
+            | CommandId::DrawingBrush
+            | CommandId::Eraser
+            | CommandId::Pen
             | CommandId::Pencil
             | CommandId::Brush
             | CommandId::Airbrush
@@ -8259,8 +8268,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::Clone
             | CommandId::Heal
             | CommandId::SpotHeal => {
-                let id = self.tools.tool_in(&self.state.library_faces.resolved, command.paint_tool().unwrap());
-                self.select_brush(id)?;
+                let (resolved, previous) = (&self.state.library_faces.resolved, self.state.brush.preset);
+                let sketch_eraser = command == CommandId::Eraser && self.fixed_settings_presented();
+                let id = match command {
+                    CommandId::Sculpt => self.tools.sculpt_in(resolved),
+                    CommandId::DrawingBrush => self.tools.drawing_in(resolved),
+                    CommandId::Eraser if sketch_eraser => self.tools.eraser_in(resolved),
+                    CommandId::Eraser => self.tools.native_eraser_in(resolved).unwrap_or(DefaultBrushPreset::Eraser as u32),
+                    _ => self.tools.tool_in(resolved, command.paint_tool().unwrap()),
+                };
+                self.select_brush_preserving_recent(id, sketch_eraser)?;
+                self.show_chosen_brush(previous);
                 Ok((BRUSH, false))
             }
             CommandId::LiquifyReset | CommandId::LiquifyAdjust => {
@@ -8289,6 +8307,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     self.finish_transform(false)?;
                     return Ok((BRUSH | DOCUMENT | COMMANDS, true));
+                }
+                if self.brush_op_pending_here() { self.check_session_gate()?; }
+                if let Some(step) = self.library_step(redo) {
+                    return Ok((self.apply_brush_window_step(redo, Some(step))? | BRUSH | COMMANDS | HOST, false));
                 }
                 if self.engine.history_color(redo) != self.engine.document().composition().color {
                     self.request_document(DocumentRequest::ColorHistory { redo })?;
@@ -8880,11 +8902,19 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn select_brush_for_painting(&mut self, id: u32, erasing: bool) -> GateResult<()> {
+        let previous = self.state.brush.preset;
         self.select_brush_preserving_recent(id, erasing)?;
-        if !self.temporary_tool() {
-            self.mutate_session(|m| {
-                if erasing { m.tools.record_eraser_recent(id) } else { m.tools.record_recent(id) }
-            })?;
+        self.show_chosen_brush(previous);
+        self.set_list = None;
+        if let Some(session) = self.brush_settings.as_mut() { session.group = None; }
+        if self.temporary_tool() { return Ok(()); }
+        self.mutate_session(|m| {
+            if erasing { m.tools.record_eraser_recent(id) } else { m.tools.record_recent(id) }
+        })?;
+        let resolved = ResolvedLibrary::of(&self.tools);
+        if let (Some(shown), Some(set)) = (resolved.shown_library, self.tools.effective_set(&resolved, id)) && resolved.library_of(set) != shown {
+            self.reveal_library(resolved.library_of(set))?;
+            self.refresh_tools();
         }
         Ok(())
     }
@@ -9302,6 +9332,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut view = self.current_tool_set();
         if self.layer_interaction.tool.picks_color() {
             view.groups.clear();
+            view.strip = None;
             view.subtools = [
                 (MessageId::TOOL_COLOR_PICKER, "color-picker", ColorPickerStyle::Glass),
                 (MessageId::COMMAND_EYEDROPPER, "eyedropper", ColorPickerStyle::Eyedropper),
@@ -9313,16 +9344,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.attach_brush_edit(&mut view);
         let panels = ToolPanels {
             brush_sets: ToolSetView {
-                edit: None,
                 groups: self.library_set_items(true),
-                subtools: Vec::new(),
+                ..Default::default()
             },
             sculpt_sets: ToolSetView {
-                edit: None,
                 groups: self.library_set_items(false),
-                subtools: Vec::new(),
+                ..Default::default()
             },
-            tools: ToolSetView { edit: None, groups: Vec::new(), subtools: view.subtools.clone() },
+            tools: ToolSetView { subtools: view.subtools.clone(), ..Default::default() },
         };
         let changed = self.state.tool_set != view || self.state.tool_panels != panels;
         self.state.tool_set = view;
@@ -10025,6 +10054,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !held && regions & (regions::CUSTOMIZATION | regions::LAYOUT | regions::BRUSH) != 0 {
             regions |= self.sync_brush_drawer();
         }
+        if self.refresh_set_list() { regions |= regions::BRUSH; }
         let narrow = resolved_bar.as_ref().and_then(|layout| self.state.canvas_bar.as_ref().map(|bar|
             (bar.context.kind, bar.context.kind.shortens() && layout.work_area.width < canvas_bar::CANVAS_BAR_NARROW_WIDTH)))
             .or_else(|| if regions == 0 { self.canvas_bar_retained_narrow() } else { None });
@@ -10307,7 +10337,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if changed {
             self.state.tool_choices_follow_commands();
             self.state.layer_tools.footer = self.layer_footer();
-            let drawer = self.update_slot_drawer();
+            let tool = (self.state.brush.tool, self.layer_interaction.tool);
+            let switched = self.interaction.drawer_tool.replace(tool) != Some(tool);
+            let drawer = (switched || !self.drawer_shows_other_brushes()) && self.update_slot_drawer();
             if drawer {
                 self.sync_surfaces();
             }
@@ -11730,6 +11762,7 @@ mod tests {
     }
 
     include!("brush_library_tests.rs");
+    include!("brush_libraries_tests.rs");
     include!("eraser_drawer_tests.rs");
     include!("second_tip_settings_tests.rs");
     include!("main_switch_tests.rs");

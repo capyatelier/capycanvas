@@ -40,7 +40,6 @@ pub mod brush_library {
     pub const CHIP_STRIP_HEIGHT: f32 = 34.0;
     pub const CHIP_GAP: f32 = 6.0;
     pub const CHIP_PAD_X: f32 = 10.0;
-    pub const PLUS_CHIP_WIDTH: f32 = 36.0;
     pub const ROW_GHOST: ctk_scene::Rect = ctk_scene::Rect::new(10.0, -14.0, 220.0, 32.0);
     pub const CHIP_GHOST: ctk_scene::Rect = ctk_scene::Rect::new(8.0, -14.0, 160.0, 28.0);
 }

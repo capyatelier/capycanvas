@@ -1,6 +1,6 @@
 use ctk::{
-    Button, ButtonCatalog, Checkbox, Grid, Interaction, MenuButton, MenuButtonLayout,
-    PaintCtx, SegmentedControl, SegmentedItem, Separator, SliderCatalog, Span, TypeStyle,
+    Button, ButtonCatalog, Checkbox, Grid, Interaction, MenuButton, MenuButtonLayout, OverflowCell, OverflowRows,
+    PaintCtx, SegmentedControl, SegmentedItem, Separator, SliderCatalog, Span, Splitter, TypeStyle,
     hash_key, place, with_shared_measurer,
 };
 use ctk_scene::{
@@ -20,6 +20,7 @@ use layer_ui::{
 use crate::color_shaders::{
     GradientBarDraw, GradientBarStop, GradientInterpolation, gradient_bar_cmd,
 };
+use crate::components::brush_library::fitting_place;
 use crate::components::number_row::RANGE_ROW_HEIGHT;
 use crate::metrics::{brushes as bm, tool_settings as tsm, toolbar as tbm};
 use crate::theme::{
@@ -857,10 +858,8 @@ pub fn brush_library_row_height(theme: &CapyTheme, width: f32) -> f32 {
 }
 
 pub struct BrushLibraryRowSpec<'a> {
-    pub subtitle: &'a str,
-    pub own: bool,
+    pub place: [&'a str; 2],
     pub pinned: bool,
-    pub accent_ring: bool,
     pub chevron: Option<Interaction>,
     pub swipe_offset: f32,
     pub lifted: bool,
@@ -888,6 +887,7 @@ pub struct BrushPreviewRowLayout {
     pub label_rect: Rect,
     pub dot_rect: Option<Rect>,
     pub chevron_rect: Option<Rect>,
+    pub cut: bool,
 }
 
 pub(crate) fn row_chevron_rect(theme: &CapyTheme, row: Rect, line_height: f32) -> Rect {
@@ -909,28 +909,22 @@ pub fn paint_brush_preview_row<T, O>(
 ) -> BrushPreviewRowLayout {
     let (m, c) = (&theme.metrics, &theme.palette);
     let swipe = spec.library.as_ref().map_or(0.0, |l| l.swipe_offset);
-    let row_rect = if swipe > 0.0 { spec.rect.translate(-swipe, 0.0) } else { spec.rect };
+    let row_rect = spec.rect.translate(-swipe, 0.0);
     let press_disabled = spec.state.is_disabled() || spec.unavailable || spec.library.as_ref().is_some_and(|l| l.lifted);
     let press_state = spec.state.with(Interaction::DISABLED, press_disabled);
     let paint_inner = |ctx: &mut PaintCtx<'_, T, O>| {
         ctx.press_surface(spec.key, row_rect, press_state, theme.press(), |ctx, effective| {
-            let spec = BrushPreviewRowSpec { state: spec.state.with(Interaction::PRESSED, effective.is_pressed()), ..spec };
+            let spec = BrushPreviewRowSpec { state: spec.state.with(Interaction::PRESSED, effective.is_pressed() || spec.state.is_menu_open()), ..spec };
             let selected = spec.state.contains(Interaction::SELECTED);
             let disabled = spec.state.contains(Interaction::DISABLED);
             let base_fill = if selected { c.selection } else { Color::TRANSPARENT };
             let tint = ctx.transition_value(("tool-preview", spec.key), CapyTheme::state_amount(spec.state, 0.08, 0.16), Some(m.motion.tint()));
             let row_fill = theme.tinted(base_fill, tint);
-            let accent_ring = spec.library.as_ref().is_some_and(|l| l.accent_ring);
-            let border = if accent_ring {
-                ctk::Border::new(c.accent, m.border.selected)
-            } else {
-                theme.high_contrast_border()
-            };
-            if row_fill.0[3] > 0.0 || accent_ring || theme.high_contrast {
+            if row_fill.0[3] > 0.0 || theme.high_contrast {
                 ctx.declare(row_rect)
                     .radius(m.drawer.row_radius)
                     .fill(row_fill)
-                    .border(border)
+                    .border(theme.high_contrast_border())
                     .finish();
             }
             let lib = spec.library.as_ref();
@@ -964,7 +958,7 @@ pub fn paint_brush_preview_row<T, O>(
                     let paint_strip = |ctx: &mut PaintCtx<'_, T, O>| {
                         ctx.declare(strip).radius(m.radius.xs).image(texture, [0., 0., 1., 1.], Color::WHITE.with_alpha(content_alpha)).finish();
                     };
-                    if flush_horizontal && (row_fill.0[3] > 0.0 || accent_ring || theme.high_contrast) {
+                    if flush_horizontal && (row_fill.0[3] > 0.0 || theme.high_contrast) {
                         ctx.with_clip(row_rect, Radii::uniform(m.drawer.row_radius), paint_strip);
                     } else {
                         paint_strip(ctx);
@@ -986,34 +980,27 @@ pub fn paint_brush_preview_row<T, O>(
                 trail_max_x = r.x - m.spacing.xs;
             }
 
-            let subtitle = lib.map_or("", |l| l.subtitle);
-            if !subtitle.is_empty() {
-                let sub_max_w = ((trail_max_x - lead_x) * 0.36).max(0.0);
-                if sub_max_w >= 16.0 {
-                    let sub_w = ctx.measure_text(subtitle, m.typography.caption, None).width.ceil().min(sub_max_w);
-                    let sub_lh = m.typography.caption.line_height.min(label_band_h);
-                    let sub_r = Rect::new(trail_max_x - sub_w, label_band_y + (label_band_h - sub_lh) * 0.5, sub_w, sub_lh);
-                    paint_text_styled(ctx, sub_r, subtitle, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::End, Some(1));
-                    trail_max_x = sub_r.x - m.spacing.sm;
-                }
-            }
-
-            let (own, pinned) = (lib.is_some_and(|l| l.own), lib.is_some_and(|l| l.pinned));
+            let pinned = lib.is_some_and(|l| l.pinned);
             let icon_sz = m.icon.xs.min(label_band_h);
-            let lead_w = [(spec.changed, BRUSH_SETTING_DOT_SIZE), (own, icon_sz), (pinned, icon_sz)]
+            let lead_w = [(spec.changed, BRUSH_SETTING_DOT_SIZE), (pinned, icon_sz)]
                 .iter().filter(|(shown, _)| *shown).map(|(_, w)| w + m.spacing.xs).sum::<f32>();
-            let label_w = ctx.measure_text(spec.label, name_style, None).width.ceil().min((trail_max_x - lead_x - lead_w).max(8.0));
+            let name_w = ctx.measure_text(spec.label, name_style, None).width.ceil();
+            let place = lib.and_then(|l| fitting_place(ctx, theme, l.place, trail_max_x - lead_x - lead_w - name_w - m.spacing.sm));
+            if let Some((place, width)) = place {
+                let lh = m.typography.caption.line_height.min(label_band_h);
+                let place_r = Rect::new(trail_max_x - width, label_band_y + (label_band_h - lh) * 0.5, width, lh);
+                paint_text_styled(ctx, place_r, place, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::End, Some(1));
+                trail_max_x = place_r.x - m.spacing.sm;
+            }
+            let avail_w = (trail_max_x - lead_x - lead_w).max(8.0);
+            let label_w = name_w.min(avail_w);
+            let cut = name_w > avail_w;
             let mut cursor_x = trail_max_x - label_w - lead_w;
             let dot_rect = spec.changed.then(|| {
                 let r = paint_changed_dot(ctx, theme, [cursor_x, label_band_y + (label_band_h - BRUSH_SETTING_DOT_SIZE) * 0.5]);
                 cursor_x += BRUSH_SETTING_DOT_SIZE + m.spacing.xs;
                 r
             });
-            if own {
-                let own_r = Rect::new(cursor_x, label_band_y + (label_band_h - icon_sz) * 0.5, icon_sz, icon_sz);
-                ctx.declare(own_r).icon("layer-document-edit-symbolic", c.secondary_text.with_alpha(content_alpha), None).finish();
-                cursor_x += icon_sz + m.spacing.xs;
-            }
             if pinned {
                 let pin_r = Rect::new(cursor_x, label_band_y + (label_band_h - icon_sz) * 0.5, icon_sz, icon_sz);
                 ctx.declare(pin_r).icon("layer-star-fill-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
@@ -1028,38 +1015,53 @@ pub fn paint_brush_preview_row<T, O>(
                 label_rect,
                 dot_rect,
                 chevron_rect,
+                cut,
             }
         })
     };
-    if swipe > 0.0 {
+    if swipe != 0.0 {
         ctx.with_clip(spec.rect, Radii::ZERO, paint_inner)
     } else {
         paint_inner(ctx)
     }
 }
 
-pub fn paint_tool_set_plus_chip<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    state: Interaction,
+pub fn paint_tool_set_menu_chip<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, chip: ToolSetMenuChip<'_>, state: Interaction,
 ) -> Rect {
     let (m, c) = (&theme.metrics, &theme.palette);
+    let arrow = chip.arrow_width(m);
     Button::new(CapyButton::ListRow, rect).state(state).paint(ctx, theme);
-    let fg = if state.contains(Interaction::DISABLED) { c.text.with_alpha(0.45) } else { c.text };
-    let icon_r = centered_square(rect, m.icon.md.min(rect.width - 4.0).max(10.0));
-    ctx.declare(icon_r).icon("layer-plus-symbolic", fg, None).finish();
-    icon_r
+    let (label, style) = chip.text(m);
+    let room = (rect.width - m.spacing.md * 2.0 - arrow).max(8.0);
+    let text = place(rect, Span::start(m.spacing.md, ctx.measure_text(label, style, None).width.ceil().min(room)), Span::Center { size: style.line_height });
+    paint_text_styled(ctx, text, label, style, c.text, TextAlign::Start, Some(1));
+    if arrow > 0.0 {
+        let chevron = Rect::new(text.max_x() + m.spacing.sm, rect.y, m.icon.chevron, rect.height);
+        ctx.declare(chevron).icon(m.icons.dropdown_arrow, c.text, Some(m.icon.chevron)).finish();
+    }
+    text
 }
 
-pub fn paint_tool_set_chip_drop_hint<T, O>(
+pub fn paint_tool_set_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, state: Interaction) {
+    ctx.declare(rect).focus_ring(theme.focus_ring(state)).finish();
+}
+
+pub fn paint_chip_drop_hint<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
+    class: CapyButton,
     rect: Rect,
-    after: bool,
+    position: layer_ui::LayerDropPosition,
 ) {
+    use layer_ui::LayerDropPosition as P;
     let w = theme.metrics.border.emphasis;
-    let line_x = if after { rect.max_x() - w } else { rect.x };
+    if matches!(position, P::Into | P::Attach) {
+        let radius = ctk::style::ButtonCatalog::button_style(theme, class, ctx.tone, Interaction::default()).radius;
+        ctx.declare(rect).radius(radius).border(ctk::Border::new(theme.palette.accent, w)).finish();
+        return;
+    }
+    let line_x = if position == P::Below { rect.max_x() - w } else { rect.x };
     ctx.declare(Rect::new(line_x, rect.y, w, rect.height))
         .fill(theme.palette.accent)
         .radius(theme.metrics.radius.hairline)
@@ -1558,12 +1560,24 @@ impl SubRows {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolSetMenuChip<'a> { Library(&'a str), More(&'a str) }
+
+impl<'a> ToolSetMenuChip<'a> {
+    fn text(self, m: &CapyMetrics) -> (&'a str, TypeStyle) {
+        match self {
+            Self::Library(name) => (name, m.typography.header),
+            Self::More(label) => (label, m.typography.body),
+        }
+    }
+    fn arrow_width(self, m: &CapyMetrics) -> f32 { if matches!(self, Self::Library(_)) { m.spacing.sm + m.icon.chevron } else { 0.0 } }
+}
+
 pub struct ToolSetLayout {
     pub col_widths: Vec<f32>,
     pub group_row_h: f32,
     pub group_gap: f32,
     pub groups_block_h: f32,
-    pub has_plus: bool,
     pub has_divider: bool,
     pub divider_gap: f32,
     pub groups_h: f32,
@@ -1571,6 +1585,11 @@ pub struct ToolSetLayout {
     pub sub_stride: f32,
     pub sub_count: usize,
     sub_rows: SubRows,
+    natural: Vec<f32>,
+    first_row: Vec<f32>,
+    flow: OverflowRows,
+    most_rows: usize,
+    sets_stay: bool,
 }
 
 impl ToolSetLayout {
@@ -1587,40 +1606,64 @@ impl ToolSetLayout {
         let spacing = if scaled { m.drawer.set_row_gap } else { pres.spacing };
         let gap = if scaled { m.spacing.md } else { pres.gap };
         let extra = m.icon.md + m.spacing.md * 2.0 + m.spacing.sm * 2.0;
-        let has_plus = !pres.groups_are_rows && pres.groups.iter().any(|g| g.set_key().is_some());
-        let mut natural: Vec<f32> = pres
-            .groups
-            .iter()
-            .map(|g| (measure(g.label.as_ref(), m.typography.body) + extra).max(m.control_height))
+        let library = pres.library.map(|name| {
+            let chip = ToolSetMenuChip::Library(name);
+            let (label, style) = chip.text(m);
+            measure(label, style).ceil() + chip.arrow_width(m) + m.spacing.md * 2.0
+        });
+        let selected = pres.groups.iter().position(|group| group.selected);
+        let shown = pres.rows.map_or(pres.groups.len(), |rows| {
+            pres.groups.len().min(rows.count.max(1).saturating_mul(layer_ui::TOOL_SET_COLUMNS))
+        });
+        let chips = (0..shown).map(|index| if index + 1 == shown { selected.map_or(index, |selected| selected.max(index)) } else { index });
+        let natural: Vec<f32> = library
+            .into_iter()
+            .chain(chips.map(|index| (measure(pres.groups[index].label.as_ref(), m.typography.body) + extra).max(m.control_height)))
             .collect();
-        if has_plus {
-            natural.push(if scaled { m.drawer.plus_chip_width } else { crate::metrics::brush_library::PLUS_CHIP_WIDTH });
+        let mut col_widths = tool_set_columns(width, &natural, pres.groups_are_rows);
+        if pres.rows.is_some() && natural.len() > col_widths.len() * layer_ui::TOOL_SET_ROWS {
+            let half = ((width - spacing) * 0.5).floor().max(extra + m.control_height * 2.0);
+            let fitted: Vec<f32> = natural.iter().map(|chip| chip.min(half)).collect();
+            col_widths = tool_set_columns(width, &fitted, pres.groups_are_rows);
         }
-        let col_widths = tool_set_columns(width, &natural, pres.groups_are_rows);
-        let col_count = col_widths.len().max(1);
-        let total_chips = pres.groups.len() + usize::from(has_plus);
-        let group_rows = total_chips.div_ceil(col_count);
-        let groups_block_h = if total_chips == 0 {
-            0.0
-        } else {
-            group_rows as f32 * group_height
-                + group_rows.saturating_sub(1) as f32 * spacing
-        };
-        let has_divider = total_chips > 0 && !pres.subtools.is_empty();
-        let groups_h = if has_divider {
-            groups_block_h + gap * 2.0 + m.spacing.separator
-        } else {
-            groups_block_h
-        };
         let count = pres.subtools.len();
+        let [preview_min, preview_natural] = TOOL_PREVIEW_METRICS.heights(m.control_height);
+        let place_rows = |rows| OverflowRows::place(col_widths.len(), rows, pres.library.is_some(), pres.groups.len(), selected);
+        let heights = |flow: &OverflowRows| {
+            let block = stacked(flow.rows(), group_height, spacing);
+            let divider = if block > 0.0 && count > 0 { gap * 2.0 + m.spacing.separator } else { 0.0 };
+            (block, block + divider)
+        };
+        let least = |brushes: usize| SubRows::new(&pres.subtools[..brushes.min(count)], preview_min, plain_height, spacing).total_height();
+        let fits = |rows: usize, brushes: usize| available_height.is_some_and(|height| heights(&place_rows(Some(rows))).1 + least(brushes) <= height);
+        let all_rows = place_rows(None).all_rows;
+        let max_fit = available_height.map_or(0, |height| (height / (group_height + spacing).max(1.0)).ceil().max(0.0) as usize);
+        let staying = pres.rows.filter(|_| count > 0 && all_rows > 0).and_then(|rows| {
+            (1..=rows.count.clamp(1, all_rows).min(max_fit)).rev().find(|&n| fits(n, if n > 1 { rows.whole_brushes } else { 1 }))
+        });
+        let most_rows = staying.map_or(all_rows, |rows| (rows..=all_rows).take_while(|&n| fits(n, 1)).last().unwrap_or(rows));
+        let flow = place_rows(staying.or(pres.rows.map(|rows| rows.count.clamp(1, all_rows.max(1)))));
+        let mut first_row = col_widths.clone();
+        if flow.cells.first() == Some(&OverflowCell::Lead)
+            && let (Some(library), [lead, rest @ ..]) = (library, &mut first_row[..])
+            && library > *lead
+            && !rest.is_empty()
+        {
+            let others = rest.len() as f32;
+            let room = rest.iter().sum::<f32>() / others - extra - m.control_height;
+            let each = ((library - *lead) / others).ceil().min(room.floor()).max(0.0);
+            *lead += each * others;
+            for chip in rest { *chip -= each; }
+        }
+        let (groups_block_h, groups_h) = heights(&flow);
+        let has_divider = groups_h > groups_block_h;
         let preview_count = pres.subtools.iter().filter(|i| i.preview.is_some()).count();
         let plain_count = count - preview_count;
         let gaps = count.saturating_sub(1) as f32 * spacing;
         let sub_row_h = if preview_count > 0 {
-            let [minimum, natural] = TOOL_PREVIEW_METRICS.heights(m.control_height);
             let plain_h = plain_count as f32 * plain_height;
-            available_height.map_or(natural, |height| {
-                ((height - groups_h - gaps - plain_h) / preview_count as f32).clamp(minimum, natural)
+            available_height.map_or(preview_natural, |height| {
+                ((height - groups_h - gaps - plain_h) / preview_count as f32).clamp(preview_min, preview_natural)
             })
         } else {
             plain_height
@@ -1631,7 +1674,6 @@ impl ToolSetLayout {
             group_row_h: group_height,
             group_gap: spacing,
             groups_block_h,
-            has_plus,
             has_divider,
             divider_gap: gap,
             groups_h,
@@ -1639,6 +1681,11 @@ impl ToolSetLayout {
             sub_stride: sub_row_h + spacing,
             sub_count: count,
             sub_rows,
+            natural,
+            first_row,
+            flow,
+            most_rows,
+            sets_stay: staying.is_some(),
         }
     }
 
@@ -1646,15 +1693,24 @@ impl ToolSetLayout {
         Self::compute(pres, width, None, m, measure_text_width_shared)
     }
 
-    pub fn group_cell_rect(&self, origin: Rect, idx: usize) -> Rect {
+    fn cell_rect(&self, origin: Rect, idx: usize) -> Rect {
         let cols = self.col_widths.len().max(1);
         let col = idx % cols;
         let row = idx / cols;
+        let widths = if row == 0 { &self.first_row } else { &self.col_widths };
         let x = origin.x
-            + self.col_widths[..col].iter().sum::<f32>()
+            + widths[..col].iter().sum::<f32>()
             + col as f32 * self.group_gap;
         let y = origin.y + row as f32 * (self.group_row_h + self.group_gap);
-        Rect::new(x, y, self.col_widths[col], self.group_row_h)
+        Rect::new(x, y, widths[col], self.group_row_h)
+    }
+
+    fn splitter(&self) -> Option<Splitter> {
+        let [least, most, value] = [self.flow.least_rows(), self.most_rows.max(self.flow.rows()), self.flow.rows()].map(|rows| rows as f32);
+        (self.sets_stay && most > least && self.has_divider).then_some(Splitter {
+            axis: ctk::GestureAxis::Vertical, value, range: [least, most], step: 1.0, pitch: self.group_row_h + self.group_gap,
+            double_click: Some(if value > least { least } else { least + 1.0 }),
+        })
     }
 
     pub fn divider_rect(&self, origin: Rect, m: &CapyMetrics) -> Rect {
@@ -1674,14 +1730,24 @@ impl ToolSetLayout {
     }
 }
 
+const TOOL_SET_GROUP_NODES: usize = 128;
+const TOOL_SET_SUBTOOL_NODES: usize = 512;
+
 pub struct ToolSetMounted<'a> {
     pres: ToolSetPresentation<'a>,
     pub viewport: Option<Rect>,
+    pub sets_stay: bool,
+    body: Rect,
     content: Rect,
     layout: Option<ToolSetLayout>,
     pub exposes: bool,
 }
-pub enum ToolSetPart<'a> { Choice(ToolSetChoice<'a>), Plus(Rect), Divider(Rect) }
+pub enum ToolSetPart<'a> {
+    Choice(ToolSetChoice<'a>),
+    Library { rect: Rect, name: &'a str, cut: bool },
+    More { rect: Rect, hidden: usize },
+    Divider { line: Rect, grip: Option<(Rect, Splitter)> },
+}
 #[derive(Clone, Copy)]
 pub struct ToolSetChoice<'a> {
     pub item: &'a ToolSetItem,
@@ -1689,6 +1755,7 @@ pub struct ToolSetChoice<'a> {
     group_rows: Option<bool>,
     pub rect: Option<Rect>,
     pub visible: bool,
+    pub cut: bool,
     pub has_node: bool,
     pub declares: bool,
 }
@@ -1699,7 +1766,12 @@ impl ToolSetChoice<'_> {
     pub fn node(self, loc: &Localizer, bounds: Option<Rect>) -> accesskit::Node {
         let item = self.item;
         let prefix = if self.group() { "tool-group" } else { "tool-subtool" };
-        let mut node = ctk::a11y::labeled_node(accesskit::Role::Button, format!("{prefix}-{}", self.index), item.label.as_ref(), bounds);
+        let role = if self.group() && !item.enabled && item.set_key().is_some() {
+            accesskit::Role::ListItem
+        } else {
+            accesskit::Role::Button
+        };
+        let mut node = ctk::a11y::labeled_node(role, format!("{prefix}-{}", self.index), item.label.as_ref(), bounds);
         if item.selected { node.set_state_description(loc.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
         if let Some(reason) = item.disabled_reason.as_deref() { node.set_description(reason); }
         if item.enabled && (item.set_key().is_some() || item.preview.is_some()) {
@@ -1721,7 +1793,7 @@ impl ToolSetChoice<'_> {
         } else {
             let press_state = state.with(Interaction::DISABLED, state.is_disabled() || unavailable);
             ctx.press_surface(("tool-set-choice", self.key()), rect, press_state, theme.press(), |ctx, effective| {
-                let state = state.with(Interaction::PRESSED, effective.is_pressed());
+                let state = state.with(Interaction::PRESSED, effective.is_pressed() || state.is_menu_open());
                 match self.group_rows {
                     Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
                     Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state, unavailable)),
@@ -1738,14 +1810,21 @@ impl ToolSetChoice<'_> {
 }
 impl<'a> ToolSetMounted<'a> {
     pub fn new(body: Rect, panel: Panel, pres: ToolSetPresentation<'a>, m: &CapyMetrics, measure: impl FnMut(&str, TypeStyle) -> f32) -> Self {
-        let viewport = (body.width >= bm::MIN_BODY_SIZE && body.height >= bm::MIN_BODY_SIZE).then_some(body);
+        let shown = body.width >= bm::MIN_BODY_SIZE && body.height >= bm::MIN_BODY_SIZE;
         let inset = Span::inset(m.spacing.panel_inset, bm::MIN_VIEWPORT_SIZE);
         let content = place(body, inset, inset);
-        let layout = viewport.map(|_| ToolSetLayout::compute(&pres, content.width, Some(content.height), m, measure));
-        Self { pres, viewport, content, layout, exposes: matches!(panel, Panel::Brushes | Panel::Tools) }
+        let layout = shown.then(|| ToolSetLayout::compute(&pres, content.width, Some(content.height), m, measure));
+        let sets_stay = layout.as_ref().is_some_and(|l| l.sets_stay);
+        let viewport = layout.as_ref().map(|l| {
+            let top = if sets_stay { l.divider_rect(content, m).max_y() } else { body.y };
+            Rect::new(body.x, top, body.width, body.max_y() - top)
+        });
+        Self { pres, viewport, sets_stay, body, content, layout, exposes: matches!(panel, Panel::Brushes | Panel::Tools) }
     }
     pub fn content_height(&self) -> f32 {
-        self.layout.as_ref().zip(self.viewport).map_or(0., |(l, vp)| l.content_height() + vp.height - self.content.height)
+        self.layout.as_ref().zip(self.viewport).map_or(0., |(l, vp)| {
+            self.content.y + l.content_height() + (self.body.max_y() - self.content.max_y()) - vp.y
+        })
     }
     pub fn subtool_rect(&self, index: usize) -> Option<Rect> {
         let l = self.layout.as_ref()?;
@@ -1758,36 +1837,46 @@ impl<'a> ToolSetMounted<'a> {
     pub fn list_node(&self, loc: &Localizer) -> accesskit::Node {
         ctk::a11y::labeled_node(accesskit::Role::List, "", loc.text(layer_ui::MessageId::WORKSPACE_PANEL_BRUSHES).as_ref(), self.viewport)
     }
-    pub fn visit(&self, scroll_y: f32, declares: bool, m: &CapyMetrics, mut visit: impl FnMut(ToolSetPart<'a>)) {
-        let geometry = self.layout.as_ref().zip(self.viewport);
-        for group in [true, false] {
-            let items = if group { self.pres.groups } else { self.pres.subtools };
-            let visible = geometry.map_or(0..0, |(l, vp)| if group {
-                0..if l.col_widths.is_empty() { 0 } else { items.len() }
-            } else { l.sub_rows.rows(l.groups_h + self.content.y - vp.y - scroll_y, vp.height) });
-            if !group && let Some((l, _)) = geometry && l.has_divider {
-                visit(ToolSetPart::Divider(l.divider_rect(self.content, m)));
-            }
-            let limit = if group { 128 } else { 512 };
-            let count = if self.exposes && declares { items.len().min(limit) } else { 0 };
-            for index in (0..count).chain(visible.start.max(count)..visible.end) {
-                let content = self.content;
-                let rect = geometry.and_then(|(l, _)| if group {
-                    (!l.col_widths.is_empty()).then(|| l.group_cell_rect(content, index))
-                } else { Some(l.sub_rows.row(content.width, index).translate(content.x, content.y + l.groups_h)) });
-                let paint = visible.contains(&index) && rect.is_some_and(|r| !group || ctk::in_scroll_hit_range(r.translate(0.0, -scroll_y), self.viewport.unwrap()));
-                if !paint && index >= count { continue; }
-                visit(ToolSetPart::Choice(ToolSetChoice { item: &items[index], index, group_rows: group.then_some(self.pres.groups_are_rows),
-                    rect, visible: paint, has_node: self.exposes && index < limit, declares: index < count }));
-            }
-            if group && let Some((l, vp)) = geometry && l.has_plus && !l.col_widths.is_empty() {
-                let mut rect = l.group_cell_rect(self.content, items.len());
-                let plus_w = if m.drawer.tile_scale.is_some() { m.drawer.plus_chip_width } else { crate::metrics::brush_library::PLUS_CHIP_WIDTH };
-                rect.width = plus_w.min(rect.width);
-                if declares || ctk::in_scroll_hit_range(rect.translate(0.0, -scroll_y), vp) {
-                    visit(ToolSetPart::Plus(rect));
+    pub fn visit_sets(&self, scroll_y: f32, declares: bool, m: &CapyMetrics, mut visit: impl FnMut(ToolSetPart<'a>)) {
+        let Some(l) = &self.layout else { return };
+        let lead = usize::from(self.pres.library.is_some());
+        let cells = if l.col_widths.is_empty() { &[] } else { &l.flow.cells[..] };
+        for (place, &cell) in cells.iter().enumerate() {
+            let rect = l.cell_rect(self.content, place);
+            let visible = ctk::in_scroll_hit_range(rect.translate(0.0, -scroll_y), self.body);
+            let cut = |chip: usize| l.natural.get(chip).or_else(|| l.natural.last()).is_some_and(|&w| w > rect.width);
+            match cell {
+                OverflowCell::Item(index) => {
+                    let has_node = self.exposes && (visible || index < TOOL_SET_GROUP_NODES);
+                    let declares = has_node && declares;
+                    if !visible && !declares { continue; }
+                    visit(ToolSetPart::Choice(ToolSetChoice {
+                        item: &self.pres.groups[index], index, group_rows: Some(self.pres.groups_are_rows),
+                        rect: Some(rect), visible, cut: cut(index + lead), has_node, declares,
+                    }));
                 }
+                OverflowCell::Lead if visible || declares => visit(ToolSetPart::Library { rect, name: self.pres.library.expect("a lead cell has a library"), cut: cut(0) }),
+                OverflowCell::More(hidden) if visible || declares => visit(ToolSetPart::More { rect, hidden }),
+                _ => {}
             }
+        }
+        if l.has_divider {
+            let line = l.divider_rect(self.content, m);
+            let grip = l.splitter().map(|splitter| (Rect::new(self.content.x, line.y - l.divider_gap, self.content.width, line.height + l.divider_gap * 2.0), splitter));
+            visit(ToolSetPart::Divider { line, grip });
+        }
+    }
+
+    pub fn visit_brushes(&self, scroll_y: f32, declares: bool, mut visit: impl FnMut(ToolSetChoice<'a>)) {
+        let geometry = self.layout.as_ref().zip(self.viewport);
+        let visible = geometry.map_or(0..0, |(l, vp)| l.sub_rows.rows(l.groups_h + self.content.y - vp.y - scroll_y, vp.height));
+        let count = if self.exposes && declares { self.pres.subtools.len().min(TOOL_SET_SUBTOOL_NODES) } else { 0 };
+        for index in (0..count).chain(visible.start.max(count)..visible.end) {
+            let is_visible = visible.contains(&index);
+            visit(ToolSetChoice {
+                item: &self.pres.subtools[index], index, group_rows: None, rect: self.subtool_rect(index), visible: is_visible, cut: false,
+                has_node: self.exposes && (is_visible || index < TOOL_SET_SUBTOOL_NODES), declares: index < count,
+            });
         }
     }
 }
@@ -2651,11 +2740,11 @@ mod tests {
 
     #[test]
     fn a_library_set_row_ends_its_name_before_its_chevron() {
-        use crate::components::brush_library::{RowTrailing, paint_library_set_row};
+        use crate::components::brush_library::{LibraryRow, RowLead, RowTrailing};
         let theme = CapyTheme::dark_default();
         let row = Rect::new(0.0, 0.0, 190.0, 44.0);
         let paint = |trailing| capture([200.0, 60.0], |ctx| {
-            paint_library_set_row(ctx, &theme, 1, row, "brush", "Rechteckige Auswahl mit Kanten", 1, trailing, Interaction::SELECTED, false, false, false)
+            LibraryRow { trailing, ..LibraryRow::new(row, RowLead::Icon("brush"), "Rechteckige Auswahl mit Kanten", Interaction::SELECTED) }.paint(ctx, &theme, 1)
         });
         let name_end = |cmds: &[DrawCmd]| cmds.iter().find_map(|c| if let DrawCmd::TextRun(run) = c { Some(run.rect.max_x()) } else { None }).unwrap();
         let ((none, plain), (chevron, marked)) = (paint(RowTrailing::None), paint(RowTrailing::Chevron(Interaction::NONE)));
@@ -2665,12 +2754,43 @@ mod tests {
     }
 
     #[test]
+    fn a_place_leaves_the_name_whole_and_says_less_with_less_room() {
+        let theme = CapyTheme::light_default();
+        let _ = capture([400.0, 100.0], |ctx| {
+            let width = |text: &str| ctx.measure_text(text, theme.metrics.typography.caption, None).width.ceil();
+            let place = ["Watercolor · Coast", "Watercolor"];
+            let fit = |place, room| fitting_place(ctx, &theme, place, room).map(|(text, _)| text);
+            assert_eq!(fit(place, width(place[0])), Some(place[0]));
+            assert_eq!(fit(place, width(place[0]) - 1.0), Some(place[1]));
+            assert_eq!(fitting_place(ctx, &theme, place, width(place[1]) - 1.0), Some((place[1], width(place[1]) - 1.0)));
+            assert_eq!((fit(place, width("Wate…")), fit(place, width("Wate…") - 1.0)), (Some(place[1]), None));
+            assert_eq!((fit(["Ink"; 2], width("Ink") - 1.0), fit([""; 2], 100.0)), (None, None));
+        });
+        for place in [["Watercolor · Coast", "Watercolor"], [""; 2]] {
+            for chevron in [None, Some(Interaction::NONE)] {
+                let row_h = brush_library_row_height(&theme, 176.0);
+                let (layout, name_w) = capture([200.0, row_h], |ctx| {
+                    let layout = paint_brush_preview_row(ctx, &theme, BrushPreviewRowSpec {
+                        key: 1, rect: Rect::new(0.0, 0.0, 176.0, row_h), icon: "brush", label: "Wet Watercolor", swatch: None, erase_cutout: false, changed: false,
+                        unavailable: false, state: Interaction::NONE,
+                        library: Some(BrushLibraryRowSpec {
+                            place, pinned: false, chevron, swipe_offset: 0.0, lifted: false, flush_horizontal: false, raise_preview: false,
+                        }),
+                    });
+                    (layout, ctx.measure_text("Wet Watercolor", theme.metrics.typography.body, None).width.ceil())
+                }).0;
+                assert_eq!(layout.label_rect.width, name_w, "{place:?} {chevron:?}");
+            }
+        }
+    }
+
+    #[test]
     fn brush_library_row_drops_grip_and_tool_glyph_sets_name_over_the_stroke_corner_and_shows_chevron_only_when_active() {
         for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             for scale in [None, Some(layer_ui::DrawerScale::ONE), Some(layer_ui::DrawerScale::from_tile_height(48.0)), Some(layer_ui::DrawerScale::from_tile_height(54.0)), Some(layer_ui::DrawerScale::from_tile_height(72.0))] {
                 let theme = base.for_drawer(scale);
                 let row_h = brush_library_row_height(&theme, 340.0);
-                let paint = |active: bool, own: bool, pinned: bool, subtitle: &str| {
+                let paint = |active: bool, pinned: bool, subtitle: &str| {
                     capture([380.0, row_h + 16.0], |ctx| {
                         paint_brush_preview_row(
                             ctx,
@@ -2686,10 +2806,8 @@ mod tests {
                                 unavailable: false,
                                 state: if active { Interaction::SELECTED } else { Interaction::NONE },
                                 library: Some(BrushLibraryRowSpec {
-                                    subtitle,
-                                    own,
+                                    place: [subtitle; 2],
                                     pinned,
-                                    accent_ring: false,
                                     chevron: active.then_some(Interaction::NONE),
                                     swipe_offset: 0.0,
                                     lifted: false,
@@ -2701,8 +2819,8 @@ mod tests {
                     })
                 };
 
-                let (active_layout, active_cmds) = paint(true, true, true, "Watercolor");
-                let (idle_layout, idle_cmds) = paint(false, false, false, "");
+                let (active_layout, active_cmds) = paint(true, true, "Watercolor");
+                let (idle_layout, idle_cmds) = paint(false, false, "");
 
                 assert_eq!(active_layout.icon_rect, Rect::ZERO);
                 assert_eq!(idle_layout.icon_rect, Rect::ZERO);
@@ -2733,7 +2851,6 @@ mod tests {
 
                 assert!(!active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-grip-symbolic")));
                 assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-star-fill-symbolic")));
-                assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-document-edit-symbolic")));
                 assert!(!active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "brush")));
                 assert!(!idle_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == theme.metrics.icons.submenu_arrow)));
                 assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run)
@@ -2767,10 +2884,8 @@ mod tests {
                                 unavailable: false,
                                 state: Interaction::NONE,
                                 library: Some(BrushLibraryRowSpec {
-                                    subtitle: "",
-                                    own: false,
+                                    place: [""; 2],
                                     pinned: false,
-                                    accent_ring: false,
                                     chevron: None,
                                     swipe_offset: 0.0,
                                     lifted: false,
@@ -3024,7 +3139,7 @@ mod tests {
             index: 0,
             group_rows: Some(false),
             rect: Some(Rect::new(0., 0., 120., 36.)),
-            visible: true,
+            visible: true, cut: false,
             has_node: false,
             declares: false,
         };
@@ -3732,5 +3847,115 @@ mod tests {
         let control_cmds = paint(ToolbarControl::Color);
         assert!(!control_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { .. })), "Color control tile paints ColorPair instead of symbol");
         assert!(control_cmds.iter().filter(|cmd| matches!(cmd, DrawCmd::StrokeQuad { .. })).count() >= 2, "Color control paints both color discs");
+    }
+
+    #[test]
+    fn a_library_keeps_its_name_beside_sets_that_need_more_than_the_rows_there_are() {
+        let item = |label: &str| ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: label.into(), icon: "brush",
+            action: layer_ui::UiAction::SelectBrush { id: 1 }, tap_action: None, selected: false, preview: None, changed: false,
+        };
+        let m = CapyTheme::light_default().metrics;
+        with_shared_measurer(|measurer| measurer.fonts().wait_until_ready());
+        let names = layer_ui::UiLanguage::ALL.map(|language| (layer_ui::Localizer::shared(language).text(layer_ui::MessageId::BRUSH_LIBRARY_MAIN_NAME), true));
+        for (name, whole) in names.into_iter().chain([("Everything from the winter of 2026".into(), false)]) {
+            let view = layer_ui::ToolSetView {
+                strip: Some(layer_ui::SetStrip { library: Some(std::sync::Arc::clone(&name)) }),
+                groups: ["Pencil", "Fur", "Skin and Hair Studies", "Grids", "Lace"].map(item).into(),
+                subtools: vec![item("Pencil")], ..Default::default()
+            };
+            let body = Rect::new(0.0, 0.0, 242.0, 300.0);
+            let mounted = ToolSetMounted::new(body, Panel::Brushes, view.presentation(Panel::Brushes, false, None), &m, measure_text_width_shared);
+            let mut cells = Vec::new();
+            mounted.visit_sets(0.0, false, &m, |part| match part {
+                ToolSetPart::Library { cut, rect, .. } => { assert_ne!(cut, whole, "{name}: {rect:?}"); cells.push(rect); }
+                ToolSetPart::Choice(choice) if choice.group() => cells.push(choice.rect.unwrap()),
+                ToolSetPart::More { rect, .. } => cells.push(rect),
+                _ => {}
+            });
+            let [library, beside, below, more] = cells[..] else { panic!("two rows of two chips: {cells:?}") };
+            assert_eq!((library.y, below.y, beside.max_x()), (beside.y, more.y, more.max_x()));
+            assert!(library.width >= below.width && beside.width <= more.width && beside.width >= m.icon.md + m.control_height, "only the first row makes room: {cells:?}");
+            let narrowest = ToolSetLayout::measure_shared(&view.presentation(Panel::Brushes, false, None), layer_ui::TOOL_PANEL_MIN_WIDTH - 16.0, &m);
+            assert_eq!((narrowest.col_widths.len(), narrowest.flow.rows()), (1, 2), "one column before names shrink to a letter");
+        }
+    }
+
+    #[test]
+    fn tool_set_sets_stay_while_brushes_scroll_and_handle_short_narrow_and_many_sets() {
+        let m = CapyTheme::light_default().metrics;
+        let make_set = |label: &str, selected: bool| ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: label.into(), icon: "brush",
+            action: layer_ui::UiAction::SelectBrush { id: 1 }, tap_action: None, selected, preview: None, changed: false,
+        };
+        let make_brush = |id: u32| ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: format!("Brush {id}").into(), icon: "brush",
+            action: layer_ui::UiAction::SelectBrush { id }, tap_action: None, selected: id == 1, preview: Some(id), changed: false,
+        };
+        let view = layer_ui::ToolSetView {
+            strip: Some(layer_ui::SetStrip { library: Some("Capy Library".into()) }),
+            groups: ["Pencil", "Charcoal", "Pastel", "Ink", "Marker", "Paint"].iter().enumerate().map(|(i, l)| make_set(l, i == 0)).collect(),
+            subtools: (1..=8).map(make_brush).collect(),
+            ..Default::default()
+        };
+        let measure = |text: &str, _: TypeStyle| text.chars().count() as f32 * 7.0;
+        let parts_of = |mounted: &ToolSetMounted<'_>| {
+            let (mut lib, mut sets, mut more, mut divider) = (false, Vec::new(), None, None);
+            mounted.visit_sets(0.0, false, &m, |part| match part {
+                ToolSetPart::Library { .. } => lib = true,
+                ToolSetPart::Choice(c) => sets.push((c.index, c.rect.unwrap(), c.has_node)),
+                ToolSetPart::More { hidden, .. } => more = Some(hidden),
+                ToolSetPart::Divider { line, grip } => divider = Some((line, grip)),
+            });
+            (lib, sets, more, divider)
+        };
+
+        let tall = ToolSetMounted::new(Rect::new(0.0, 0.0, 242.0, 199.0), Panel::Brushes, view.presentation(Panel::Brushes, false, None), &m, measure);
+        assert!(tall.sets_stay);
+        let (lib, sets, more, divider) = parts_of(&tall);
+        let (line, grip) = divider.unwrap();
+        assert!(lib && sets.len() == 2 && more == Some(4) && grip.is_some());
+        assert_eq!(tall.viewport.unwrap().y, line.max_y());
+        let last_brush = tall.subtool_rect(7).unwrap();
+        let expected_h = last_brush.max_y() - tall.viewport.unwrap().y + m.spacing.panel_inset;
+        assert!((tall.content_height() - expected_h).abs() < 0.01, "pinned sets must not inflate brush scroll height");
+
+        let mid = ToolSetMounted::new(Rect::new(0.0, 0.0, 242.0, 175.0), Panel::Brushes, view.presentation(Panel::Brushes, false, None), &m, measure);
+        assert!(mid.sets_stay);
+        let (lib, sets, more, _) = parts_of(&mid);
+        assert!(!lib && sets.len() == 1 && more == Some(5), "auto drops to one row and drops library when only two cells fit");
+        let mid_moved = ToolSetMounted::new(Rect::new(0.0, 0.0, 242.0, 175.0), Panel::Brushes, view.presentation(Panel::Brushes, false, Some(2)), &m, measure);
+        assert!(mid_moved.sets_stay);
+        let (lib, sets, _, _) = parts_of(&mid_moved);
+        assert!(lib && sets.len() == 2, "a saved row choice of 2 stays while one brush fits");
+
+        let short = ToolSetMounted::new(Rect::new(0.0, 0.0, 242.0, 100.0), Panel::Brushes, view.presentation(Panel::Brushes, false, None), &m, measure);
+        assert!(!short.sets_stay && short.viewport == Some(Rect::new(0.0, 0.0, 242.0, 100.0)));
+
+        let narrow = ToolSetMounted::new(Rect::new(0.0, 0.0, 120.0, 220.0), Panel::Brushes, view.presentation(Panel::Brushes, false, None), &m, measure);
+        assert!(narrow.sets_stay);
+        let (lib, sets, more, _) = parts_of(&narrow);
+        assert!(!lib && sets.len() == 1 && more == Some(5), "120 px keeps active set and N more");
+
+        let many = layer_ui::ToolSetView {
+            strip: Some(layer_ui::SetStrip { library: Some("Capy Library".into()) }),
+            groups: (0..300).map(|i| make_set(&format!("Set {i}"), i == 250)).collect(),
+            subtools: (1..=4).map(make_brush).collect(),
+            ..Default::default()
+        };
+        let mounted_many = ToolSetMounted::new(Rect::new(0.0, 0.0, 242.0, 240.0), Panel::Brushes, many.presentation(Panel::Brushes, false, None), &m, measure);
+        let (_, sets, more, _) = parts_of(&mounted_many);
+        assert!(sets.iter().any(|&(index, _, has_node)| index == 250 && has_node), "promoted set past 128 gets a node");
+        assert!(more.is_some());
+
+        let absurd = ToolSetLayout::measure_shared(&view.presentation(Panel::Brushes, false, Some(255)), 226.0, &m);
+        let all = ToolSetLayout::measure_shared(&view.presentation(Panel::Brushes, false, Some(20)), 226.0, &m);
+        assert_eq!(absurd.flow, all.flow, "untrusted saved row count caps to all rows");
+        let zero = ToolSetLayout::measure_shared(&view.presentation(Panel::Brushes, false, Some(0)), 226.0, &m);
+        assert_eq!(zero.flow.rows(), 1);
+
+        let lone = layer_ui::ToolSetView { strip: Some(layer_ui::SetStrip { library: None }), groups: Vec::new(), subtools: vec![make_brush(1)], ..Default::default() };
+        let mounted_lone = ToolSetMounted::new(Rect::new(0.0, 0.0, 242.0, 240.0), Panel::Brushes, lone.presentation(Panel::Brushes, false, None), &m, measure);
+        assert!(!mounted_lone.sets_stay && mounted_lone.viewport == Some(Rect::new(0.0, 0.0, 242.0, 240.0)));
     }
 }

@@ -326,6 +326,8 @@ pub struct PanelConfig {
     pub content: PanelContent,
     #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "crate::lenient::or_default")]
     pub zen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
+    pub tool_set_rows: Option<u8>,
     #[serde(skip)]
     pub icon_override: Option<&'static str>,
 }
@@ -400,6 +402,7 @@ impl PanelConfig {
                 id,
                 hide_tab: false,
                 zen: false,
+                tool_set_rows: None,
                 tile_style: TileStyle::Small,
                 icon_override: None,
                 content: if id == Panel::Toolbar {
@@ -649,6 +652,10 @@ pub enum CustomizationAction {
     SetTabHidden {
         panel: Panel,
         hidden: bool,
+    },
+    SetToolSetRows {
+        panel: Panel,
+        rows: u8,
     },
     ShowAllControls {
         panel: Panel,
@@ -2826,6 +2833,10 @@ impl CustomizationState {
                 layout.panel_mut(panel)?.hide_tab = hidden;
                 changed |= regions::LAYOUT;
             }
+            SetToolSetRows { panel, rows } => {
+                layout.panel_mut(panel)?.tool_set_rows = Some(rows.max(1));
+                changed |= regions::LAYOUT;
+            }
             ShowAllControls { panel } => {
                 layout.panel(panel)?;
                 if panel.kind() == PanelKind::Tiles {
@@ -3397,7 +3408,7 @@ mod tests {
 
     #[test]
     fn toolbar_admission_preserves_numeric_size_reason_and_cold_diagnostic() {
-        let panel = PanelConfig { id: Panel::Toolbar, hide_tab: false, tile_style: Default::default(), zen: false, icon_override: None, content: PanelContent::Toolbar { name: Some("literal {name} 🖌".into()), tiles: vec![ToolbarTile::new(1, ToolbarControl::Size { tenths: 0 })] } };
+        let panel = PanelConfig { id: Panel::Toolbar, hide_tab: false, tile_style: Default::default(), zen: false, tool_set_rows: None, icon_override: None, content: PanelContent::Toolbar { name: Some("literal {name} 🖌".into()), tiles: vec![ToolbarTile::new(1, ToolbarControl::Size { tenths: 0 })] } };
         let expected = crate::NumericError::Range { label: MessageId::TOOL_SETTING_SIZE.into(), min: 0.5, max: 10_000.0 };
         assert_eq!(panel.validate_admission(), Err(crate::WorkspaceValidationError::Numeric(expected.clone())));
         assert_eq!(panel.validate().unwrap_err(), expected.code());

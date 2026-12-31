@@ -1,3 +1,4 @@
+use crate::search::found;
 use crate::localization::{Localizer, MessageId};
 use crate::{tool_settings, tool_settings::words, NumericOperation, ToolOption, ToolSetting};
 use fluent_bundle::FluentArgs;
@@ -272,13 +273,16 @@ pub(crate) struct BrushSettingsSession {
     pub page: crate::brush_library::LibraryPage,
     pub source: crate::brush_library::LibrarySource,
     pub search_return_source: Option<crate::brush_library::LibrarySource>,
+    pub search_order: Vec<crate::SetKey>,
     pub browsing_tool: crate::Tool,
     pub family: Option<crate::brush_library::BrushSetFamily>,
     pub picker: Option<crate::DrawerPicker>,
     pub anchored: bool,
-    pub renaming_set: Option<crate::brush_library::SetKey>,
-    pub highlight_brush: Option<u32>,
-    pub highlight_set: Option<crate::brush_library::SetKey>,
+    pub renaming: Option<crate::brush_library::LibraryRename>,
+    pub name_before: Arc<str>,
+    pub sprung: Vec<crate::LibraryKey>,
+    pub group: Option<(crate::row_group::LibraryGroup, crate::row_group::ShownList)>,
+    pub clicked: Option<crate::row_group::GroupRow>,
     pub library_sheet: Option<crate::brush_library::BrushLibrarySheet>,
     pub section: BrushSettingsSection,
     pub query: String,
@@ -300,6 +304,10 @@ pub(crate) struct BrushSettingsSession {
     pub undo_focus: bool,
     pub settled: Option<(u32, std::collections::BTreeSet<&'static str>)>,
     pub pictures: BrushPictures,
+}
+
+impl BrushSettingsSession {
+    pub(crate) fn lists_brushes(&self) -> bool { self.picker.is_none_or(|picker| !picker.is_tool_picker()) }
 }
 
 pub(crate) type Overrides = std::collections::BTreeMap<String, f32>;
@@ -2495,7 +2503,6 @@ pub struct BrushSettingsView {
     pub back_tooltip: Arc<str>,
     pub set_label: Arc<str>,
     pub about: Vec<crate::brush_library::AboutBrushField>,
-    pub highlighted_brush: Option<u32>,
     pub library: Option<Arc<crate::brush_library::BrushLibraryView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawer_picker: Option<Arc<crate::DrawerPickerView>>,
@@ -2976,7 +2983,6 @@ pub(crate) fn unavailable_view(
         back_tooltip: localizer.text(MessageId::BRUSH_LIBRARY_BACK),
         set_label: Arc::from(""),
         about: Vec::new(),
-        highlighted_brush: None,
         library: None,
         drawer_picker: None,
         edit_last_stroke: None,
@@ -3984,23 +3990,9 @@ pub(crate) fn view(
             Vec::new()
         },
         vec![
-            crate::ContextMenuItem::command(
-                localizer.text(if input.share_preferred {
-                    MessageId::BRUSH_LIBRARY_SHARE_BRUSH
-                } else {
-                    MessageId::BRUSH_LIBRARY_EXPORT_BRUSH
-                }).to_string(),
-                crate::UiAction::BrushLibrary {
-                    action: crate::BrushLibraryAction::RequestExport {
-                        target: crate::brush_pack::BrushExportTarget::Brush { id: input.preset },
-                    },
-                },
-            ),
-            crate::brush_library::export_other_apps_menu(
+            crate::library_destinations::export_menu(
                 crate::brush_pack::BrushExportTarget::Brush { id: input.preset },
-                true,
-                localizer,
-                |action| action,
+                input.share_preferred, localizer,
             ),
         ],
         vec![item(MessageId::BRUSH_SETTINGS_RESET_ALL, BrushSettingsAction::ResetAll, input.has_changes)],
@@ -4068,7 +4060,6 @@ pub(crate) fn view(
         back_tooltip: localizer.text(MessageId::BRUSH_LIBRARY_BACK),
         set_label: input.set_label,
         about: about_fields,
-        highlighted_brush: session.highlight_brush,
         library: None,
         drawer_picker: None,
         edit_last_stroke: None,
@@ -4081,17 +4072,18 @@ pub(crate) fn undo_step_tooltip(
     localizer: &Localizer,
 ) -> String {
     if let Some(step) = history.next_label(redo) {
-        let mut args = FluentArgs::new();
-        args.set("step", step);
-        localizer.format(
-            if redo { MessageId::BRUSH_LIBRARY_REDO_STEP } else { MessageId::BRUSH_LIBRARY_UNDO_STEP },
-            &args,
-        )
+        step_text(if redo { MessageId::BRUSH_LIBRARY_REDO_STEP } else { MessageId::BRUSH_LIBRARY_UNDO_STEP }, step, localizer)
     } else {
         localizer
             .text(if redo { MessageId::BRUSH_SETTINGS_REDO } else { MessageId::BRUSH_SETTINGS_UNDO })
             .to_string()
     }
+}
+
+pub(crate) fn step_text(message: MessageId, step: &str, localizer: &Localizer) -> String {
+    let mut args = FluentArgs::new();
+    args.set("step", step);
+    localizer.format(message, &args)
 }
 
 fn words_for<'a>(id: &str) -> impl Iterator<Item = &'a str> + use<'a> {
@@ -4199,11 +4191,6 @@ fn aliases(id: &str) -> &'static [&'static str] {
         id if PictureColorTarget::for_setting(id).is_some() => &["picture", "color", "colors", "colour"],
         _ => &[],
     }
-}
-
-fn found<'a>(words: &[&str], texts: impl IntoIterator<Item = &'a str>) -> bool {
-    let text = crate::search::normalize(&texts.into_iter().collect::<Vec<_>>().join("\n"));
-    words.iter().all(|word| text.contains(word))
 }
 
 fn pen_input_of(id: &str) -> PenInput {

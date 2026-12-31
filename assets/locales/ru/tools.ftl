@@ -286,7 +286,10 @@ brush-settings-reset-all = Сбросить все изменения
 brush-settings-save-as-new = Сохранить изменения как новую кисть
 brush-settings-reset-setting = Сбросить к значению по умолчанию
 brush-settings-update-default = Обновить значения по умолчанию
-brush-settings-deleted = Кисть «{ $name }» удалена
+brush-settings-deleted = { $count ->
+    [1] Удалено: «{ $name }»
+   *[other] Удалено: { $name }
+}
 brush-settings-name-missing = Введите название кисти
 brush-settings-name-long = Название должно быть не длиннее 60 символов
 brush-settings-name-taken = Другая кисть в наборе «{ $group }» уже так называется
@@ -747,17 +750,43 @@ brush-library-search = Поиск кистей
 brush-library-new-set = Новый набор
 brush-library-imported-set = Импортированные кисти
 brush-library-set-name-taken = Набор с таким именем уже есть
+brush-library-main-name = Библиотека Капи
+brush-library-new-library = Новая библиотека
+brush-library-library-name-taken = Библиотека с таким именем уже есть
+brush-library-all-libraries = Все библиотеки
+brush-library-delete-library = Удалить библиотеку
+brush-library-merge-into = Объединить с «{ $name }»
+brush-library-move-to-library = Переместить в библиотеку
+brush-library-move-to-new-library = Переместить в новую библиотеку
+brush-library-moved = { $count ->
+    [1] «{ $name }» теперь в «{ $place }»
+   *[other] Перемещено в «{ $place }»: { $name }
+}
+brush-library-copied = { $count ->
+    [1] Копия «{ $name }» теперь в «{ $place }»
+   *[other] Скопировано в «{ $place }»: { $name }
+}
+brush-library-merged = Библиотека «{ $name }» объединена с «{ $place }»
+brush-library-search-sets = Поиск наборов
+brush-library-no-sets-match = Подходящих наборов нет
 brush-library-duplicate-set = Дублировать набор
-brush-library-show-under = Показывать в
+brush-library-show-under = Инструмент
 brush-library-delete-set = Удалить набор
-brush-library-pin = Добавить в избранное
-brush-library-unpin = Убрать из избранного
-brush-library-move-to = Переместить в…
+brush-library-pin = Закрепить в «Недавних»
+brush-library-unpin = Открепить от «Недавних»
+brush-library-move-to-set = Переместить в набор…
+brush-library-several-to-library = Переместить { $name } в библиотеку
+brush-library-several-to-new-library = Переместить { $name } в новую библиотеку
+brush-library-several-to-set = Переместить { $name } в набор…
+brush-library-pin-several = Закрепить { $name } в «Недавних»
+brush-library-unpin-several = Открепить { $name } от «Недавних»
 brush-library-show-in-set = Показать в наборе
 brush-library-undo-step = Отменить: { $step }
 brush-library-redo-step = Повторить: { $step }
+brush-library-undone = Отменено: { $step }
+brush-library-redone = Повторено: { $step }
 brush-library-tile-fallback = Набор «{ $set }» недоступен; открывается «{ $fallback }»
-brush-library-empty-set = Перетащите кисти сюда или используйте «Переместить в»
+brush-library-empty-set = Перетащите кисти сюда или используйте «Переместить в набор»
 brush-library-changed-in-other-window = Кисти изменены в другом окне
 brush-library-back = Назад к кистям
 brush-library-step-tip = Кончик для { $name }
@@ -771,12 +800,28 @@ brush-library-step-rename = Переименовать { $name }
 brush-library-step-delete = Удалить { $name }
 brush-library-step-reset = Сбросить { $name }
 brush-library-step-move = Переместить { $name }
-brush-library-step-move-many = Переместить кисти ({ $count })
+brush-library-count-brushes = { $count ->
+    [one] { $count } кисть
+    [few] { $count } кисти
+   *[other] { $count } кистей
+}
+brush-library-count-sets = { $count ->
+    [one] { $count } набор
+    [few] { $count } набора
+   *[other] { $count } наборов
+}
+brush-library-step-merge = Объединить { $name }
+brush-library-icon = Значок
+brush-library-step-icon = Значок для { $name }
+brush-library-library-deleted = { $count ->
+    [one] Библиотека «{ $name }» и { $count } набор удалены
+    [few] Библиотека «{ $name }» и { $count } набора удалены
+   *[other] Библиотека «{ $name }» и { $count } наборов удалены
+}
 brush-library-step-copy = Копировать { $name }
-brush-library-step-copy-many = Копировать кисти ({ $count })
 brush-library-step-reorder = Изменить порядок { $name }
-brush-library-step-pin = В избранное: { $name }
-brush-library-step-unpin = Убрать из избранного: { $name }
+brush-library-step-pin = Закрепить { $name }
+brush-library-step-unpin = Открепить { $name }
 brush-library-a11y-set = { $name }, { $tool }, { $position } из { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } из { $total }
 brush-library-import-skipped-one = Пропущена 1 недоступная ссылка на кисть или набор
@@ -784,14 +829,12 @@ brush-library-import-skipped-many = Пропущено недоступных с
 brush-library-no-matches = Подходящих кистей нет
 tool-picker-no-matches = Подходящих инструментов нет
 brush-library-recent-empty = Кисти, которыми вы рисуете, появятся здесь
-brush-library-new-or-manage = Новый набор или управление кистями
+tool-set-more = Ещё { $count }
 brush-library-tip-load-failed = Не удалось загрузить кончик этой кисти
 brush-library-import = Импортировать кисти…
 brush-library-importing = Импорт кистей
-brush-library-export-brush = Экспортировать кисть…
-brush-library-share-brush = Поделиться кистью…
 brush-library-export-set = Экспортировать набор…
-brush-library-share-set = Поделиться набором…
+brush-library-export-library = Экспортировать библиотеку…
 brush-library-export-backup = Создать резервную копию кистей…
 brush-library-about-maker = Автор
 brush-library-about-pack = Пакет
@@ -819,7 +862,7 @@ brush-library-notice-imported = { $count ->
 brush-library-restore-title = Восстановить кисти
 brush-library-restore-body = Выберите, как применить эту резервную копию к вашим кистям. Это можно отменить одним шагом.
 brush-library-restore-merge = Объединить с моими кистями
-brush-library-restore-merge-detail = Добавляет недостающие кисти и наборы и обновляет порядок и избранное из резервной копии.
+brush-library-restore-merge-detail = Добавляет недостающие кисти и наборы и обновляет порядок и закреплённые кисти из резервной копии.
 brush-library-restore-replace = Заменить мои кисти
 brush-library-restore-replace-detail = Полностью соответствует копии. Остальные ваши кисти сохранятся в наборе «Сохранено до восстановления».
 brush-library-restore-merge-confirm = Объединить
@@ -829,7 +872,7 @@ brush-library-step-restore = Восстановить кисти
 brush-library-notice-restored = Кисти восстановлены
 brush-library-ambiguous-uid = У двух ваших кистей одинаковый идентификатор; сделайте резервную копию и свяжитесь с поддержкой
 brush-library-drop-brushes = Импортировать кисти
-brush-library-export-other-apps = Экспорт для других программ
+brush-library-export-capy = { common-app-name }…
 brush-library-export-photoshop-abr = Photoshop (.abr)…
 brush-library-export-abr-title = Экспорт для Photoshop
 brush-library-export-abr-body = Некоторые настройки «{ $name }» не поддерживаются в файлах Photoshop .abr:
@@ -922,8 +965,8 @@ brush-library-new-brush-from-current = Новая кисть
 brush-library-add-menu = Создать или импортировать
 brush-library-share-action = Поделиться
 brush-library-export-action = Экспорт
-brush-library-pin-short = В избранное
-brush-library-unpin-short = Убрать
+brush-library-pin-short = Закрепить
+brush-library-unpin-short = Открепить
 brush-library-show-short = Показать
 tool-group-ink = Тушь
 tool-group-charcoal = Уголь
@@ -1177,6 +1220,10 @@ fonts-words-retro = пишущая машинка, винтаж
 fonts-words-pixel = моноширинный, код, терминал, mono
 fonts-a11y-note = { $name }, { $note }
 fonts-a11y-favorite = { $name }, в избранном
+fonts-add-favorite = Добавить в избранное
+fonts-remove-favorite = Убрать из избранного
+fonts-favorite-short = В избранное
+fonts-unfavorite-short = Убрать
 text-edit = Редактировать текст
 text-font = Шрифт
 text-style = Начертание

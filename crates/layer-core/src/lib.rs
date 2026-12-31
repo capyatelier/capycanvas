@@ -4249,6 +4249,12 @@ impl Editor {
     pub fn checkpoint(&self) -> u64 {
         self.checkpoint
     }
+    pub fn next_checkpoint(&self) -> u64 {
+        self.next_checkpoint
+    }
+    pub fn redo_checkpoint(&self) -> Option<u64> {
+        self.redo.last().map(|entry| entry.checkpoint)
+    }
     pub fn history_reaches(&self, checkpoint: u64) -> bool {
         self.checkpoint == checkpoint || self.undo.iter().any(|entry| entry.checkpoint == checkpoint)
     }

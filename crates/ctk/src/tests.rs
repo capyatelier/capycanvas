@@ -3657,6 +3657,131 @@ fn tooltip_reconcile_never_shows_a_tooltip_for_a_gone_target() {
 }
 
 #[test]
+fn menu_opener_marks_only_its_node_rebuilds_opener_and_clears_on_close() {
+    use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, WindowOutcome, close_menu_popup, open_menu_popup};
+    struct OpenerRow { rect: Rect, node: accesskit::NodeId, builds: usize, seen: Interaction }
+    impl crate::Component for OpenerRow {
+        type Key = ToyKey;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        type Target = ToyTarget;
+        type Msg = ToyMsg;
+        fn key(&self) -> ToyKey { ToyKey::Button }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, ToyTarget, ToyKey>) {
+            self.builds += 1;
+            self.seen = out.interaction_for_owned(&ToyKey::Button, &ToyTarget::ButtonHit(7), Some(self.node));
+            out.set_base_rect(self.rect, false);
+            out.declare(self.rect).fill(ctk_scene::Color([0.2, 0.4, 0.8, 1.0])).hit(ToyTarget::ButtonHit(7)).finish();
+        }
+    }
+    let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
+    let opener = accesskit::NodeId(2);
+    let other = accesskit::NodeId(9);
+    let mut comps = crate::Components::<OpenerRow>::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(OpenerRow { rect, node: opener, builds: 0, seen: Interaction::NONE });
+    let mount = comps.mount_id(&ToyKey::Button).unwrap();
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
+    let menu_style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::default());
+    let build = |comps: &mut crate::Components<OpenerRow>| {
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [300.0, 200.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), [300.0, 200.0], 1.0, &mut assembly.splice_target());
+    };
+    build(&mut comps);
+    let row = comps.get(&ToyKey::Button).unwrap();
+    assert_eq!((row.builds, row.seen.is_menu_open()), (1, false));
+
+    let mut out = WindowOutcome::default();
+    assert!(open_menu_popup(&mut comps, &mut shell, "m1", "m1".into(), vec![], rect, &menu_style, 10, Some((mount, Some(opener))), &mut out, |_| ()));
+    let snap = comps.interaction_snapshot();
+    let st = snap.for_node(opener);
+    assert!(st.is_menu_open() && !st.is_pressed() && !st.is_contacted());
+    assert!(!snap.for_node(other).is_menu_open());
+    build(&mut comps);
+    let row = comps.get(&ToyKey::Button).unwrap();
+    assert_eq!((row.builds, row.seen.is_menu_open()), (2, true), "opening a menu rebuilds the opener component with MENU_OPEN");
+
+    let mut out2 = WindowOutcome::default();
+    assert!(open_menu_popup(&mut comps, &mut shell, "m2", "m2".into(), vec![], rect, &menu_style, 20, Some((mount, Some(other))), &mut out2, |_| ()));
+    let snap2 = comps.interaction_snapshot();
+    assert!(!snap2.for_node(opener).is_menu_open() && snap2.for_node(other).is_menu_open());
+    build(&mut comps);
+    let row = comps.get(&ToyKey::Button).unwrap();
+    assert_eq!((row.builds, row.seen.is_menu_open()), (3, false), "switching the opener clears MENU_OPEN on the previous row");
+
+    let mut out3 = WindowOutcome::default();
+    assert!(close_menu_popup(&mut comps, &mut shell, 30, &mut out3, |_| ()));
+    assert!(!comps.interaction_snapshot().for_node(other).is_menu_open());
+    build(&mut comps);
+    let row = comps.get(&ToyKey::Button).unwrap();
+    assert_eq!((row.builds, row.seen.is_menu_open()), (4, false), "closing the menu rebuilds the opener component");
+}
+
+#[test]
+fn popover_surface_suppresses_background_tooltips_and_keeps_popover_tooltips() {
+    use crate::{Component, Components, DefaultClass, DefaultTheme, PaintCtx, SurfaceTone, TooltipCatalog};
+    struct PopupComp {
+        bg_rect: Rect,
+        pop_rect: Rect,
+        preset: Option<ctk_scene::SurfacePreset>,
+    }
+    impl Component for PopupComp {
+        type Key = ToyKey;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        type Target = ToyTarget;
+        type Msg = ToyMsg;
+        fn key(&self) -> ToyKey { ToyKey::Button }
+        fn can_reuse(&self) -> bool { false }
+        fn build(&mut self, _inputs: &mut crate::BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, ToyTarget, ToyKey>) {
+            paint.hit(self.bg_rect, ToyTarget::ButtonHit(7));
+            if let Some(preset) = self.preset {
+                let entry = ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::popover(42), preset);
+                paint.in_popup(entry, |paint| { paint.hit(self.pop_rect, ToyTarget::ButtonHit(8)); });
+            }
+        }
+    }
+    let build = |comps: &mut Components<PopupComp>| {
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [400.0, 300.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut target = assembly.splice_target();
+        comps.build_scene(&(), [400.0, 300.0], 1.0, &mut target);
+        assembly.finalize([400.0, 300.0], 0, true, 0, &mut crate::PodDamageTracker::default(), &mut crate::CompositorMotionState::default()).1
+    };
+
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
+    let bg_rect = Rect::new(10.0, 10.0, 80.0, 24.0);
+    let pop_rect = Rect::new(10.0, 44.0, 160.0, 40.0);
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(PopupComp { bg_rect, pop_rect, preset: Some(ctk_scene::SurfacePreset::POPUP_PASS_THROUGH) });
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
+
+    let pass_through = build(&mut comps);
+    assert!(shell.open_tooltip(ToyTarget::ButtonHit(7), "Background".into(), bg_rect, &style, 10));
+    assert!(!shell.reconcile_tooltip(&comps, &pass_through), "a non-modal popover keeps tooltips outside it");
+    assert!(shell.popups.tooltip().is_some());
+    let _ = shell.dispatch_hover::<PopupComp, ToyMsg>(&mut comps, &pass_through, false, Some([20.0, 20.0]), Some(mouse),
+        crate::KeyModifiers::default(), &[], 1, 20, &style, |_| Some("Background".into()));
+    assert!(shell.popups.tooltip().is_some(), "hovering beside a non-modal popover keeps tooltips working");
+
+    comps.get_mut(&ToyKey::Button).unwrap().preset = Some(ctk_scene::SurfacePreset::POPUP_MODAL);
+    let modal = build(&mut comps);
+    assert!(shell.reconcile_tooltip(&comps, &modal), "opening a modal popover closes any tooltip behind it");
+    assert!(shell.popups.tooltip().is_none());
+
+    let _ = shell.dispatch_hover::<PopupComp, ToyMsg>(&mut comps, &modal, false, Some([20.0, 20.0]), Some(mouse),
+        crate::KeyModifiers::default(), &[], 2, 30, &style, |_| Some("Background".into()));
+    assert!(!shell.popups.tick_tooltip(30 + crate::TOOLTIP_DELAY_NS + 1, &style));
+    assert!(shell.popups.tooltip().is_none(), "hovering behind a modal popover never opens a tooltip");
+
+    let _ = shell.dispatch_hover::<PopupComp, ToyMsg>(&mut comps, &modal, false, Some([20.0, 60.0]), Some(mouse),
+        crate::KeyModifiers::default(), &[], 2, 1_000_000_000, &style, |_| Some("Cut Set Name".into()));
+    assert!(shell.popups.tick_tooltip(1_000_000_000 + crate::TOOLTIP_DELAY_NS + 1, &style));
+    assert!(shell.popups.tooltip().is_some(), "hovering a cut row inside the modal popover still shows its tooltip");
+}
+
+#[test]
 fn a_held_press_keeps_its_parts_cursor_when_a_presented_frame_rederives_hover() {
     use crate::{DefaultClass, DefaultTheme, SurfaceTone, TooltipCatalog};
     let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(

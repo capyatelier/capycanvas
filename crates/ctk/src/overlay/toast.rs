@@ -29,6 +29,57 @@ pub fn measure_toast_banner(message: &str, style: &ToastStyle, max_width: f32) -
     [w, h]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimedOutcome<K> {
+    Wait(u64),
+    Close(K),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimedSurface<K> {
+    shown: Option<K>,
+    frame: Rect,
+    due_ns: Option<u64>,
+    hold_ns: u64,
+}
+
+impl<K> Default for TimedSurface<K> {
+    fn default() -> Self { Self { shown: None, frame: Rect::ZERO, due_ns: None, hold_ns: 0 } }
+}
+
+impl<K: Copy + PartialEq> TimedSurface<K> {
+    pub fn show(&mut self, key: Option<K>, duration_ns: u64, hold_ns: u64, now_ns: u64) -> Option<u64> {
+        if self.shown != key {
+            self.shown = key;
+            self.frame = Rect::ZERO;
+            self.hold_ns = hold_ns;
+            self.due_ns = key.map(|_| now_ns.saturating_add(duration_ns));
+        }
+        self.due_ns
+    }
+
+    pub fn clear(&mut self, key: K) -> Option<u64> {
+        if self.shown == Some(key) { self.due_ns = None; }
+        self.due_ns
+    }
+
+    pub fn shown(&self) -> Option<K> { self.shown }
+
+    pub fn set_frame(&mut self, frame: Rect) { self.frame = frame; }
+
+    pub fn due(&mut self, pointer: Option<[f32; 2]>, now_ns: u64) -> Option<TimedOutcome<K>> {
+        let key = self.shown.filter(|_| self.due_ns.is_some())?;
+        if pointer.is_some_and(|at| self.frame.contains(at)) {
+            let until = now_ns.saturating_add(self.hold_ns);
+            self.due_ns = Some(until);
+            Some(TimedOutcome::Wait(until))
+        } else {
+            self.due_ns = None;
+            Some(TimedOutcome::Close(key))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ToastBanner<'a, C> { pub class: C, pub rect: Rect, pub message: &'a str }
 
@@ -91,5 +142,28 @@ mod tests {
         }
         .paint(&mut PaintCtx::from_builder(&mut out), &theme);
         assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.max_lines.is_some_and(|n| n > 1))));
+    }
+
+    #[test]
+    fn timed_surface_holds_while_pointer_is_inside_and_closes_outside() {
+        let mut timed = TimedSurface::default();
+        assert_eq!(timed.show(Some(1u64), 10_000, 4_000, 100), Some(10_100));
+        let frame = Rect::new(10.0, 20.0, 120.0, 36.0);
+        timed.set_frame(frame);
+        assert_eq!(timed.show(Some(1), 10_000, 4_000, 500), Some(10_100));
+        assert_eq!(timed.due(Some([50.0, 30.0]), 10_100), Some(TimedOutcome::Wait(14_100)));
+        assert_eq!(timed.show(Some(1), 10_000, 4_000, 12_000), Some(14_100));
+        assert_eq!(timed.due(Some([200.0, 30.0]), 14_100), Some(TimedOutcome::Close(1)));
+        assert_eq!(timed.due(None, 15_000), None);
+
+        assert_eq!(timed.show(Some(2), 4_000, 4_000, 20_000), Some(24_000));
+        assert_eq!(timed.due(Some([50.0, 30.0]), 24_000), Some(TimedOutcome::Close(2)));
+
+        assert_eq!(timed.show(Some(3), 10_000, 4_000, 30_000), Some(40_000));
+        assert_eq!(timed.clear(3), None);
+        assert_eq!(timed.show(Some(3), 10_000, 4_000, 31_000), None);
+        assert_eq!(timed.due(None, 40_000), None);
+        assert_eq!(timed.show(None, 0, 0, 41_000), None);
+        assert_eq!(timed.shown(), None);
     }
 }

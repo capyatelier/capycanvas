@@ -201,7 +201,7 @@ impl<K: Copy + Eq + Hash> Arrangement<K> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridHit<K, T = ()> {
     Target(T),
-    Opens { target: T, key: u64 },
+    Opens { target: Option<T>, key: u64 },
     Before(Option<K>),
     RestBefore(Option<K>),
     Keep,
@@ -538,10 +538,10 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
                         self.landing = Some((held.grabbed, event.now_ns.saturating_add(LANDING_NS)));
                         let hit = locate(pos, scroll_y(&scroll), &held.arrangement);
                         match hit {
-                            GridHit::Target(target) | GridHit::Opens { target, .. } => {
+                            GridHit::Target(target) | GridHit::Opens { target: Some(target), .. } => {
                                 update.push_intent(GridStep::Transfer { moving: held.arrangement.moving, target });
                             }
-                            GridHit::Outside => {
+                            GridHit::Outside | GridHit::Opens { target: None, .. } => {
                                 update.push_intent(GridStep::Cancelled);
                             }
                             GridHit::Before(_) | GridHit::RestBefore(_) | GridHit::Keep => {
@@ -1440,7 +1440,7 @@ mod tests {
         let keys = [1u32, 2, 3];
         let over = |pos: [f32; 2], _: f32, _: &Arrangement<u32>| match pos[0] {
             x if x < 100. => GridHit::Keep,
-            x => GridHit::Opens { target: x as u32, key: x as u64 },
+            x => GridHit::Opens { target: (x < 200.).then_some(x as u32), key: x as u64 },
         };
         let lifted = || {
             let mut drag = GridDrag::new();
@@ -1462,6 +1462,10 @@ mod tests {
             let _ = steps(&mut drag, PointerPhase::Move, 120., 10);
             assert_eq!(steps(&mut drag, phase, 120., late).0, [last]);
         }
+        let mut drag = lifted();
+        let _ = steps(&mut drag, PointerPhase::Move, 220., 10);
+        assert!(steps(&mut drag, PointerPhase::Move, 220., 10 + crate::SPRING_LOAD_NS).0.contains(&GridStep::Open));
+        assert_eq!(steps(&mut drag, PointerPhase::Up, 220., late).0, [GridStep::Cancelled], "a target that only opens takes nothing");
     }
 
     #[test]

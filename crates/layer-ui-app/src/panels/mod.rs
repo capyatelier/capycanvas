@@ -64,9 +64,11 @@ pub(crate) enum AppIntent {
     CopyEnded,
     BrushLoadingDue,
     JobNoticeDue,
+    NoticeDue,
     OpenMenu { source: crate::popup::MenuSource, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     ShowTooltip { target: ctk::LocalHit, content: ctk::TooltipContent, anchor: Rect },
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem>, button: bool },
+    OpenSetList { anchor: Rect, opener: Option<NodeId> },
     ToggleBarDrawer { slot: layer_ui::CanvasBarSlot },
     MenuSwipeBack,
 }
@@ -99,7 +101,7 @@ pub(crate) enum PanelPart {
     ToolChoice { key: u64, action: UiAction, grab: layer_ui::BubbleGrab, source: ComponentKey },
     PaletteSwatch { palette: u64, id: u64, geometry: layer_ui_kit::components::charts::PaletteSwatchGeometry },
     PaletteName { target: palettes::NameTarget }, PaletteChoice(u64),
-    Menu { key: crate::popup::PanelMenuKey, source: crate::popup::MenuSource, node: NodeId }, Local { key: u64 }, LocalButton { key: u64 },
+    Menu { key: crate::popup::PanelMenuKey, source: crate::popup::MenuSource, node: NodeId }, Local { key: u64 }, LocalButton { key: u64 }, Splitter { key: u64, splitter: ctk::Splitter },
     ProofMode { mode: layer_ui::ProofMode, document_epoch: u64 },
     Slider {
         id: SliderId, tx: TransformId, track_offset: Rect, surface: SliderSurface,
@@ -163,7 +165,7 @@ impl PanelPart {
             Self::PaletteSwatch { id, .. } => K::Action(hash_key((2u8, *id))),
             Self::CircleAction { key, .. } => K::CircleAction(*key),
             Self::Menu { key, .. } => K::Menu(key.id),
-            Self::Local { key } | Self::LocalButton { key } => K::Local(*key),
+            Self::Local { key } | Self::LocalButton { key } | Self::Splitter { key, .. } => K::Local(*key),
             Self::ProofMode { mode, .. } => K::Local(proof::mode_button_key(*mode)),
             Self::PaletteChoice(id) => K::Local(hash_key(("palette-choice", *id))),
             Self::PaletteName { .. } => K::Local(palettes::info_row_key()),
@@ -206,7 +208,7 @@ pub(crate) fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &Cap
         Panel::Adjustments => ListPanel::adjustments_height(&AdjustmentsLayout::compute(&snap.document.adjustments, true, width, m), m),
         Panel::FilterTypes => ListPanel::filter_types_height(snap.document.filter_categories.len(), m),
         Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => {
-            let view = ToolSetPanel::view(panel, snap).presentation(panel, false);
+            let view = ToolSetPanel::view(panel, snap).presentation(panel, false, snap.layout.workspace.layout.tool_set_rows(panel));
             natural(padded(ToolSetLayout::measure_shared(&view, width, m).content_height()))
         }
         Panel::ToolSettings => natural(tool_settings::content_height(snap, width, m)),
@@ -388,10 +390,11 @@ pub(crate) struct PanelButtonOptions<'a> {
     pub has_popup: bool,
     pub context_menu: bool,
     pub icon_only: bool,
+    pub no_tip: bool,
 }
 impl Default for PanelButtonOptions<'_> {
     fn default() -> Self {
-        Self { role: accesskit::Role::Button, author_id: None, enabled: true, circle: false, hit_shape: None, cursor: None, selected: None, toggled: None, has_popup: false, context_menu: false, icon_only: false }
+        Self { role: accesskit::Role::Button, author_id: None, enabled: true, circle: false, hit_shape: None, cursor: None, selected: None, toggled: None, has_popup: false, context_menu: false, icon_only: false, no_tip: false }
     }
 }
 
@@ -460,7 +463,7 @@ pub(crate) fn bind_button_target(
         ctx.bind_control(rect, part, spec, options.hit_shape,
             |hit, world| (crate::targets::A11yBinding::PanelButton(hit), semantics(world)));
         if let Some(prev) = prev { ctx.paint.end_steer(prev); }
-        ctx.parts.declare_tip(&key, label);
+        if !options.no_tip { ctx.parts.declare_tip(&key, label); }
         if options.icon_only { ctx.parts.mark_icon_tip(&key); }
     } else if ctx.paint.scrolled_out(rect) {
         ctx.declare_scrolled(None, node, rect, || semantics(Rect::ZERO));
@@ -627,7 +630,7 @@ impl PanelModule for StandardPanel {
 }
 
 enum PanelBody {
-    Layers(Box<LayersPanel>), ToolSet(ToolSetPanel),
+    Layers(Box<LayersPanel>), ToolSet(Box<ToolSetPanel>),
     ToolSettings(Box<ToolSettingsPanel>), Standard(StandardPanel), Color(ColorPanel),
     Palettes(Box<PalettesPanel>), Properties(Box<PropertiesPanel>), Adjustments(AdjustmentsPanel),
     Navigator(NavigatorPanel), Proof(ProofPanel), Toolbar(Box<ToolbarPanel>),
@@ -637,7 +640,7 @@ macro_rules! panel_module {
         match $body {
             Self::Layers(p) => p.$access(), Self::ToolSettings(p) => p.$access(),
             Self::Properties(p) => p.$access(), Self::Toolbar(p) => p.$access(), Self::Palettes(p) => p.$access(),
-            Self::ToolSet(p) => p, Self::Standard(p) => p, Self::Color(p) => p,
+            Self::ToolSet(p) => p.$access(), Self::Standard(p) => p, Self::Color(p) => p,
             Self::Adjustments(p) => p, Self::Navigator(p) => p, Self::Proof(p) => p,
         }
     };
@@ -658,7 +661,7 @@ impl PanelBody {
         match panel {
             Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, secondary))),
             Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => {
-                Self::ToolSet(ToolSetPanel::new(panel, sk, slot == PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu)))
+                Self::ToolSet(Box::new(ToolSetPanel::new(panel, sk, slot == PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu))))
             }
             Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk, secondary, slot))),
             Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform => Self::Standard(StandardPanel::new(panel, sk)),
@@ -1066,7 +1069,7 @@ impl PanelRegistry {
                 || i.body.scrolls().any(ScrollView::has_active_drag)
         })
     }
-    pub(crate) fn sync_pending_reveals(&mut self, motion: impl Fn(ComponentKey) -> crate::drawers::SheetMotion) {
+    pub(crate) fn sync_pending_reveals(&mut self, motion: impl Fn(ComponentKey) -> layer_ui_kit::components::list_reveal::SheetMotion) {
         for instance in self.instances.values_mut() {
             let motion = motion(ComponentKey::Panel(instance.slot, instance.panel));
             match &mut instance.body {

@@ -4,9 +4,9 @@ use ctk::{Button, Interaction, PaintCtx};
 use ctk_scene::{Rect, TextAlign, TextTruncate};
 
 use crate::components::controls::{paint_row_chevron, row_chevron_rect};
-use crate::components::list_row::{ListRow, ListRowLook, RowEnd};
+use crate::components::list_row::{ListRow, ListRowLook, RowEnd, RowFold, with_dragged_row_opacity};
 use crate::metrics::brush_library as bl;
-use crate::{CapyButton, CapyTheme};
+use crate::{CAPY_ICONS, CapyButton, CapyTheme};
 
 pub struct SingleColumnPickerLayout {
     pub row_y: Vec<f32>,
@@ -39,10 +39,7 @@ pub fn picker_drawer_height(rows: &[layer_ui::DrawerPickerRow], m: &crate::CapyM
 }
 
 pub fn fill_and_shape_sheet_height(view: &layer_ui::DrawerPickerView, width: f32, m: &crate::CapyMetrics) -> f32 {
-    let side_w = (width * LibraryPhoneLayout::SIDEBAR_FRACTION)
-        .clamp(LibraryPhoneLayout::SIDEBAR_MIN, LibraryPhoneLayout::SIDEBAR_MAX)
-        .round()
-        .min(width.max(0.0));
+    let side_w = LibraryPhoneLayout::sidebar_width(width, false);
     let main_w = (width - side_w).max(0.0);
     let pad = m.drawer.padding;
     let row_w = (main_w - pad * 2.0).max(0.0);
@@ -68,8 +65,9 @@ pub struct LibraryDesktopLayout {
 }
 
 impl LibraryDesktopLayout {
-    pub fn compute(rect: Rect, theme: &CapyTheme) -> Self {
-        let side_w = theme.metrics.drawer.sidebar_width.min((rect.width * 0.42).max(120.0));
+    pub fn compute(rect: Rect, theme: &CapyTheme, libraries: bool) -> Self {
+        let inset = if libraries { LibraryRow::icon_step(theme) } else { 0.0 };
+        let side_w = (theme.metrics.drawer.sidebar_width + inset).min((rect.width * 0.42).max(120.0));
         let sidebar = Rect::new(rect.x, rect.y, side_w, rect.height);
         let main = Rect::new(sidebar.max_x(), rect.y, (rect.width - side_w).max(0.0), rect.height);
         Self { sidebar, sets_viewport: sidebar, main }
@@ -79,15 +77,13 @@ impl LibraryDesktopLayout {
 pub struct LibraryPhoneLayout;
 
 impl LibraryPhoneLayout {
-    pub const SIDEBAR_FRACTION: f32 = 0.40;
-    pub const SIDEBAR_MIN: f32 = 120.0;
-    pub const SIDEBAR_MAX: f32 = 156.0;
+    fn sidebar_width(width: f32, libraries: bool) -> f32 {
+        let (share, max) = if libraries { (0.47, 176.0) } else { (0.40, 156.0) };
+        (width * share).clamp(120.0, max).round().min(width.max(0.0))
+    }
 
-    pub fn compute(rect: Rect, _theme: &CapyTheme) -> LibraryDesktopLayout {
-        let side_w = (rect.width * Self::SIDEBAR_FRACTION)
-            .clamp(Self::SIDEBAR_MIN, Self::SIDEBAR_MAX)
-            .round()
-            .min(rect.width.max(0.0));
+    pub fn compute(rect: Rect, libraries: bool) -> LibraryDesktopLayout {
+        let side_w = Self::sidebar_width(rect.width, libraries);
         let sidebar = Rect::new(rect.x, rect.y, side_w, rect.height);
         let main = Rect::new(sidebar.max_x(), rect.y, (rect.width - side_w).max(0.0), rect.height);
         LibraryDesktopLayout { sidebar, sets_viewport: sidebar, main }
@@ -143,10 +139,36 @@ impl LibraryMainLayout {
     }
 }
 
-pub fn narrow_chip_width<T, O>(out: &PaintCtx<'_, T, O>, theme: &CapyTheme, label: &str) -> f32 {
-    let dr = &theme.metrics.drawer;
-    (out.measure_text(label, theme.metrics.typography.body, None).width.ceil() + dr.chip_pad_x * 2.0)
-        .max(56.0_f32.max(dr.chip_strip_height))
+#[derive(Clone, Copy)]
+pub enum ChipFace<'a> { Name(&'a str), Heading { name: &'a str, open: bool } }
+
+impl ChipFace<'_> {
+    pub fn width<T, O>(self, out: &PaintCtx<'_, T, O>, theme: &CapyTheme) -> f32 {
+        let dr = &theme.metrics.drawer;
+        let natural = match self {
+            Self::Name(name) => out.measure_text(name, theme.metrics.typography.body, None).width.ceil() + dr.chip_pad_x * 2.0,
+            Self::Heading { name, .. } => {
+                let gap = ctk::style::ButtonCatalog::button_style(theme, CapyButton::Chip, out.tone, Interaction::default()).gap;
+                theme.button_natural_width(CapyButton::Chip, out.tone, |text| out.measure_text(name, text, None).width.ceil()) + theme.metrics.icon.chevron + gap
+            }
+        };
+        natural.max(56.0_f32.max(dr.chip_strip_height))
+    }
+
+    pub fn cuts_label<T, O>(self, out: &PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) -> bool {
+        self.width(out, theme) > rect.width
+    }
+
+    pub fn paint<T, O>(self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, key: impl Hash, rect: Rect, state: Interaction) {
+        out.press_surface(("library-button", key), rect, state, theme.press(), |out, effective| {
+            let state = state.with(Interaction::PRESSED, effective.is_pressed() || state.is_menu_open());
+            let button = Button::new(CapyButton::Chip, rect).state(state);
+            match self {
+                Self::Name(name) => button.label(name),
+                Self::Heading { name, open } => button.label(name).icon(CAPY_ICONS.submenu_arrow).icon_size(theme.metrics.icon.chevron).icon_turn(if open { 90.0 } else { 0.0 }),
+            }.paint(out, theme);
+        });
+    }
 }
 
 pub struct LibraryEmptyLayout {
@@ -207,29 +229,11 @@ pub fn paint_library_note<T, O>(out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
     Rect::new(vp.x, vp.y + pad + height, vp.width, (vp.height - pad - height).max(0.0))
 }
 
-pub fn paint_library_button<T, O>(
-    out: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    key: impl Hash,
-    rect: Rect,
-    label: Option<&str>,
-    icon: Option<&'static str>,
-    state: Interaction,
-) {
-    out.press_surface(("library-button", key), rect, state, theme.press(), |out, state| {
-        let mut button = Button::new(CapyButton::Chip, rect).state(state);
-        if let Some(label) = label { button = button.label(label); }
-        if let Some(icon) = icon { button = button.icon(icon); }
-        button.paint(out, theme);
-    });
-}
-
-pub fn library_set_rename_field_rect(theme: &CapyTheme, row: Rect) -> Rect {
+pub fn library_row_rename_field_rect(theme: &CapyTheme, row: Rect, title_start: f32) -> Rect {
     let m = &theme.metrics;
-    let pad = m.drawer.padding;
     let field_h = m.control_height.min((row.height - 4.0).max(20.0));
-    let x = row.x + pad + m.icon.md + m.spacing.sm;
-    let w = (row.max_x() - pad - x).max(40.0);
+    let x = row.x + title_start;
+    let w = (row.max_x() - m.drawer.padding - x).max(40.0);
     Rect::new(x, row.y + (row.height - field_h) * 0.5, w, field_h)
 }
 
@@ -245,48 +249,116 @@ pub fn wrapped_library_set_row_height<T, O>(out: &PaintCtx<'_, T, O>, m: &crate:
     out.measure_text(label, m.typography.body, Some(label_width)).height.ceil() + m.spacing.sm * 2.0
 }
 
+pub fn fitting_place<'a, T, O>(out: &PaintCtx<'_, T, O>, theme: &CapyTheme, place: [&'a str; 2], room: f32) -> Option<(&'a str, f32)> {
+    let width = |text: &str| out.measure_text(text, theme.metrics.typography.caption, None).width.ceil();
+    let least = |text: &str| format!("{}…", text.chars().take(4).collect::<String>());
+    let whole = place.into_iter().map(|text| (text, width(text))).find(|&(_, width)| width <= room);
+    whole.or_else(|| (width(&least(place[1])) <= room).then_some((place[1], room))).filter(|(text, _)| !text.is_empty())
+}
+
 #[derive(Clone, Copy)]
 pub enum RowTrailing<'a> {
     None,
-    Count(&'a str),
+    Note(&'a str),
+    Place([&'a str; 2]),
     Chevron(Interaction),
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn paint_library_set_row<T, O>(
-    out: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    key: impl Hash,
-    rect: Rect,
-    icon: &'static str,
-    label: &str,
-    label_lines: u32,
-    trailing: RowTrailing<'_>,
-    state: Interaction,
-    lifted: bool,
-    accent_ring: bool,
-    drop_target: bool,
-) -> Option<Rect> {
-    let press_state = state.with(Interaction::DISABLED, state.is_disabled() || lifted || drop_target);
-    out.press_surface(("library-set-row", key), rect, press_state, theme.press(), |out, effective| {
-        let state = state.with(Interaction::PRESSED, effective.is_pressed());
-        let (m, c) = (&theme.metrics, &theme.palette);
-        let look = ListRowLook { end: if label_lines > 1 { m.spacing.sm } else { m.drawer.padding }, ..ListRowLook::library(theme) };
-        let fg = if state.contains(Interaction::DISABLED) { c.text.with_alpha(0.45) } else if lifted { c.secondary_text.with_alpha(0.6) } else { c.text };
-        let chevron = row_chevron_rect(theme, rect, look.title.line_height);
-        let end = match trailing {
+#[derive(Clone, Copy)]
+pub enum RowLead { Plain, Icon(&'static str), Fold(bool) }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RowCue { None, Lifted, Drop }
+
+pub struct LibraryRow<'a> {
+    pub rect: Rect,
+    pub inner: bool,
+    pub lead: RowLead,
+    pub label: &'a str,
+    pub lines: u32,
+    pub trailing: RowTrailing<'a>,
+    pub state: Interaction,
+    pub cue: RowCue,
+}
+
+impl<'a> LibraryRow<'a> {
+    pub fn new(rect: Rect, lead: RowLead, label: &'a str, state: Interaction) -> Self {
+        Self { rect, inner: false, lead, label, lines: 1, trailing: RowTrailing::None, state, cue: RowCue::None }
+    }
+
+    pub fn heading(rect: Rect, open: Option<bool>, label: &'a str, state: Interaction) -> Self {
+        Self::new(rect, open.map_or(RowLead::Plain, RowLead::Fold), label, state)
+    }
+
+    fn icon_step(theme: &CapyTheme) -> f32 {
+        let look = ListRowLook::library(theme);
+        look.icon_size + look.icon_gap
+    }
+
+    pub fn title_start(theme: &CapyTheme, inner: bool, lead: RowLead) -> f32 {
+        let step = Self::icon_step(theme);
+        theme.metrics.drawer.padding + if inner { step } else { 0.0 } + if matches!(lead, RowLead::Plain) { 0.0 } else { step }
+    }
+
+    fn look(&self, theme: &CapyTheme) -> (ListRowLook, f32) {
+        let mut look = ListRowLook::library(theme);
+        if self.lines > 1 { look.end = theme.metrics.spacing.sm; }
+        if !matches!(self.lead, RowLead::Icon(_)) { look.title = theme.metrics.typography.header; }
+        let title_start = Self::title_start(theme, self.inner, self.lead) - theme.metrics.drawer.padding + look.end;
+        (look, title_start)
+    }
+
+    fn end<T, O>(&self, out: &PaintCtx<'_, T, O>, theme: &CapyTheme, (look, title_start): (ListRowLook, f32), chevron: Rect) -> RowEnd<'a> {
+        let m = &theme.metrics;
+        match self.trailing {
             RowTrailing::None => RowEnd::Plain,
-            RowTrailing::Count(text) => RowEnd::Count { text, width: out.measure_text(text, look.detail, None).width.ceil().max(12.0) },
-            RowTrailing::Chevron(_) => RowEnd::Taken(rect.max_x() - chevron.x + m.spacing.xs),
+            RowTrailing::Note(text) => RowEnd::Count { text, width: out.measure_text(text, look.detail, None).width.ceil().max(12.0) },
+            RowTrailing::Place(place) => {
+                let room = self.rect.width - title_start - look.end - m.spacing.sm - out.measure_text(self.label, look.title, None).width.ceil();
+                fitting_place(out, theme, place, room).map_or(RowEnd::Plain, |(text, width)| RowEnd::Count { text, width })
+            }
+            RowTrailing::Chevron(_) => RowEnd::Taken(self.rect.max_x() - chevron.x + m.spacing.xs),
+        }
+    }
+
+    pub fn cuts_label<T, O>(&self, out: &PaintCtx<'_, T, O>, theme: &CapyTheme) -> bool {
+        let (look, title_start) = self.look(theme);
+        let chevron = row_chevron_rect(theme, self.rect, look.title.line_height);
+        let taken = match self.end(out, theme, (look, title_start), chevron) {
+            RowEnd::Plain => look.end,
+            RowEnd::Count { width, .. } => look.end + width + theme.metrics.spacing.sm,
+            RowEnd::Taken(width) => width,
         };
-        ListRow {
-            rect, rtl: false, state, ring: accent_ring.then(|| ctk::Border::new(c.accent, if drop_target { m.border.emphasis } else { m.border.selected })),
-            fold: None, icon: (icon, fg), icon_start: look.end, title: (label, fg), title_lines: label_lines, detail: None, end,
-        }.paint(out, theme, &look);
-        let RowTrailing::Chevron(state) = trailing else { return None };
-        paint_row_chevron(out, theme, chevron, state);
-        Some(chevron)
-    })
+        out.measure_text(self.label, look.title, None).width.ceil() > self.rect.width - title_start - taken
+    }
+
+    pub fn paint<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, key: impl Hash) -> Option<Rect> {
+        let Self { rect, label, lines, trailing, state, cue, .. } = *self;
+        let still = state.is_disabled() || matches!(cue, RowCue::Lifted | RowCue::Drop);
+        out.press_surface(("library-set-row", key), rect, state.with(Interaction::DISABLED, still), theme.press(), |out, effective| {
+            let state = state.with(Interaction::PRESSED, effective.is_pressed() || state.is_menu_open());
+            let (m, c) = (&theme.metrics, &theme.palette);
+            let (look, title_start) = self.look(theme);
+            let fg = if state.contains(Interaction::DISABLED) { c.text.with_alpha(0.45) } else { c.text };
+            let chevron = row_chevron_rect(theme, rect, look.title.line_height);
+            let end = self.end(out, theme, (look, title_start), chevron);
+            let icon_start = title_start - look.icon_gap - look.icon_size;
+            let row = ListRow {
+                rect, rtl: false, state,
+                ring: (cue == RowCue::Drop).then(|| ctk::Border::new(c.accent, m.border.emphasis)),
+                fold: if let RowLead::Fold(open) = self.lead { Some(RowFold { start: icon_start, width: look.icon_size, open }) } else { None },
+                icon: if let RowLead::Icon(icon) = self.lead { Some((icon, fg)) } else { None },
+                title: (label, fg), title_start, title_lines: lines, detail: None, end,
+            };
+            row.paint_frame(out, theme, &look);
+            with_dragged_row_opacity(out, theme, cue == RowCue::Lifted, |out| {
+                row.paint_content(out, theme, &look);
+                let RowTrailing::Chevron(state) = trailing else { return None };
+                paint_row_chevron(out, theme, chevron, state);
+                Some(chevron)
+            })
+        })
+    }
 }
 
 pub struct FontRowSpec<'a> {
@@ -350,7 +422,7 @@ pub fn paint_font_row<T, O>(out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, key
         out.declare(Rect::new(x + star, y, name_width.max(8.0), style.line_height)).text(spec.name, style, ink, TextAlign::Start)
             .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
     });
-    if spec.swipe_offset > 0.0 { out.with_clip(spec.rect, ctk_scene::Radii::ZERO, paint); } else { paint(out); }
+    if spec.swipe_offset != 0.0 { out.with_clip(spec.rect, ctk_scene::Radii::ZERO, paint); } else { paint(out); }
 }
 
 pub fn paint_library_error_pill<T, O>(
@@ -391,16 +463,22 @@ mod tests {
             (240.0_f32, 120.0_f32, 120.0_f32),
         ] {
             let rect = Rect::new(8.0, 20.0, width, 360.0);
-            let phone = LibraryPhoneLayout::compute(rect, &theme);
+            let phone = LibraryPhoneLayout::compute(rect, false);
             assert_eq!(phone.sidebar, Rect::new(8.0, 20.0, expected_side, 360.0));
             assert_eq!(phone.sets_viewport, phone.sidebar);
             assert_eq!(phone.main, Rect::new(8.0 + expected_side, 20.0, expected_main, 360.0));
         }
+        for (width, expected_side) in [(394.0_f32, 176.0_f32), (373.0, 175.0), (343.0, 161.0), (240.0, 120.0)] {
+            let phone = LibraryPhoneLayout::compute(Rect::new(8.0, 20.0, width, 360.0), true);
+            assert_eq!((phone.sidebar.width, phone.main.width), (expected_side, width - expected_side));
+        }
 
         let desktop_rect = Rect::new(0.0, 0.0, 600.0, 480.0);
-        let desktop = LibraryDesktopLayout::compute(desktop_rect, &theme);
+        let desktop = LibraryDesktopLayout::compute(desktop_rect, &theme, false);
         let expected_desktop_side = theme.metrics.drawer.sidebar_width.min((600.0_f32 * 0.42).max(120.0));
         assert_eq!(desktop.sidebar.width, expected_desktop_side);
         assert_eq!(desktop.main.width, 600.0 - expected_desktop_side);
+        let indented = LibraryDesktopLayout::compute(desktop_rect, &theme, true).sidebar.width - expected_desktop_side;
+        assert_eq!(indented, LibraryRow::title_start(&theme, true, RowLead::Plain) - LibraryRow::title_start(&theme, false, RowLead::Plain));
     }
 }

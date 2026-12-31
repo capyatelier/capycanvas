@@ -17,6 +17,11 @@ fn library_view(s: &UiSession<Recorder>) -> crate::BrushLibraryView {
         .expect("Brush Library view should be open")
 }
 
+fn put_set_first(s: &mut UiSession<Recorder>, set: SetKey) {
+    let before = ResolvedLibrary::of(&s.tools).all_sets().first().copied();
+    brush_library(s, BrushLibraryAction::MoveSets { sets: vec![set], library: crate::LibraryKey::Main, before }).unwrap();
+}
+
 #[test]
 fn set_key_serde_and_resolved_library_enforces_invariants_without_mutating() {
     use crate::{ResolvedLibrary, SetKey};
@@ -41,8 +46,8 @@ fn set_key_serde_and_resolved_library_enforces_invariants_without_mutating() {
     let eraser = DefaultBrushPreset::Eraser as u32;
     let own = mem.duplicate(gpen, &english).unwrap();
 
-    let set_a = mem.new_set(Tool::Brush, &english).unwrap();
-    let set_b = mem.new_set(Tool::Pen, &english).unwrap();
+    let set_a = mem.new_set(Tool::Brush, crate::LibraryKey::Main, &english).unwrap();
+    let set_b = mem.new_set(Tool::Pen, crate::LibraryKey::Main, &english).unwrap();
     mem.members.insert(set_a, vec![gpen, eraser, 99_999_999, own]);
     mem.members.insert(set_b, vec![gpen, own]);
     mem.set_order = vec![set_a, SetKey::Builtin(ToolGroup::Eraser), SetKey::Own(999)];
@@ -62,14 +67,14 @@ fn set_key_serde_and_resolved_library_enforces_invariants_without_mutating() {
 }
 
 #[test]
-fn the_side_list_keeps_recent_first_and_new_set_last_and_steps_stop_at_the_ends() {
+fn the_side_list_keeps_recent_first_and_steps_stop_at_the_ends() {
     use crate::{BrushLibraryAction, LibrarySideRow, RowSteps};
     let ends = |lib: &crate::BrushLibraryView| lib.sets.iter().map(|set| (set.movable, set.steps)).collect::<Vec<_>>();
     let mut s = open_brush_library(DefaultBrushPreset::GPen);
     let lib = library_view(&s);
     let count = lib.sets.len();
     let sets = |range: std::ops::Range<usize>| range.map(LibrarySideRow::Set);
-    assert_eq!(lib.rows, [LibrarySideRow::Recent].into_iter().chain(sets(0..count)).chain([LibrarySideRow::NewSet]).collect::<Vec<_>>());
+    assert_eq!(lib.rows, [LibrarySideRow::Recent].into_iter().chain(sets(0..count)).collect::<Vec<_>>());
     assert_eq!(ends(&lib), (0..count).map(|index| (true, RowSteps { up: index > 0, down: index + 1 < count })).collect::<Vec<_>>());
     let last = lib.brushes.len() - 1;
     assert_eq!(lib.brushes.iter().map(|row| row.steps).collect::<Vec<_>>(), (0..=last).map(|index| RowSteps { up: index > 0, down: index < last }).collect::<Vec<_>>());
@@ -199,14 +204,14 @@ fn a_kept_name_is_no_step_so_undo_takes_back_the_copy_or_the_new_set() {
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
     let row = library_view(&s).sets.iter().find(|r| r.own).unwrap().clone();
     brush_library(&mut s, BrushLibraryAction::RenameSet { set: row.key, name: row.label.to_string() }).unwrap();
-    assert!(library_view(&s).renaming_set.is_none());
+    assert!(library_view(&s).renaming.is_none());
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
     assert!(library_view(&s).sets.iter().all(|r| !r.own));
 }
 
 #[test]
 fn recent_favorites_and_command_search_follow_library_rules() {
-    use crate::{BrushLibraryAction, BrushSettingsAction, BrushSwipePolicy, CommandSearchAction, MAX_RECENT_BRUSHES};
+    use crate::{BrushLibraryAction, BrushSettingsAction, CommandSearchAction, MAX_RECENT_BRUSHES};
     let mut s = open_brush_library(DefaultBrushPreset::GPen);
     let gpen = DefaultBrushPreset::GPen as u32;
     let monoline = DefaultBrushPreset::Monoline as u32;
@@ -239,12 +244,6 @@ fn recent_favorites_and_command_search_follow_library_rules() {
     s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "Studio Inks".into() } }).unwrap();
     assert!(s.state.command_search.as_ref().unwrap().results.iter().any(|r| r.label.contains("Studio Inks")));
     s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Close }).unwrap();
-
-    let policy = BrushSwipePolicy::new(3, true, 300.0);
-    assert!(policy.can_reveal());
-    assert_eq!(policy.release(0.0, policy.reveal_width(), true), policy.reveal_width());
-    assert_eq!(policy.release(0.0, 4.0, true), 0.0);
-    assert_eq!(BrushSwipePolicy::new(0, false, 300.0).reveal_width(), 0.0);
 }
 
 #[test]
@@ -308,15 +307,11 @@ fn ctrl_z_under_selection_tool_undoes_brush_library_and_painting_returns_focus_t
     assert_eq!(s.tools.sets.len(), 1);
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
-    let rev_before_stroke = s.engine.document().revision;
-    s.input(UiInput::Pointer { id: 1, kind: PointerKind::Mouse, phase: ContactPhase::Down, button: PointerButton::Primary, position: [200.0, 200.0], time_ns: 1 }).unwrap();
-    s.input(UiInput::Pointer { id: 1, kind: PointerKind::Mouse, phase: ContactPhase::Up, button: PointerButton::Primary, position: [200.0, 200.0], time_ns: 2 }).unwrap();
-    let rev_after_stroke = s.engine.document().revision;
-    assert!(rev_after_stroke >= rev_before_stroke);
+    paint(&mut s, &mut 0);
+    assert_eq!(s.engine.undo_len(), 2);
 
     assert!(key(&mut s, "z", true, false));
-    assert_eq!(s.tools.sets.len(), 1);
-    assert_ne!(s.engine.document().revision, rev_after_stroke);
+    assert_eq!((s.tools.sets.len(), s.engine.undo_len()), (1, 1));
 }
 
 #[test]
@@ -373,7 +368,7 @@ fn lenient_restore_preserves_valid_library_entries_and_drops_malformed_siblings(
     let mut editing = EditingState::default();
     let gpen = DefaultBrushPreset::GPen as u32;
     let own = editing.tools.duplicate(gpen, &english).unwrap();
-    let own_set = editing.tools.new_set(Tool::Pen, &english).unwrap();
+    let own_set = editing.tools.new_set(Tool::Pen, crate::LibraryKey::Main, &english).unwrap();
     editing.tools.move_brushes(&[own], own_set, None, &english).unwrap();
     editing.tools.set_pin(own, true).unwrap();
     editing.tools.record_recent(own);
@@ -447,13 +442,8 @@ fn resolved_library_appends_new_builtins_places_unlisted_own_and_checks_moves() 
     let dup_b = s.state.brush.preset;
     brush_settings(&mut s, crate::BrushSettingsAction::Rename { id: dup_b, name: "Twin".into() }).unwrap();
     brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [dup_b].into(), destination: brush_own, index: None }).unwrap();
-    let before_conflict = s.tools.clone();
-    assert!(brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: [dup_a, dup_b].into(),
-        destination: SetKey::Builtin(ToolGroup::Pen),
-        index: None,
-    }).is_err());
-    assert_eq!(s.tools, before_conflict);
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [dup_a, dup_b].into(), destination: SetKey::Builtin(ToolGroup::Pen), index: None }).unwrap();
+    assert_eq!([dup_a, dup_b].map(|id| s.tools.brushes[&id].name.as_str()), ["Twin", "Twin 2"]);
 }
 
 #[test]
@@ -737,7 +727,7 @@ fn own_paint_set_first_orders_slot_drawer_slot_bubble_recalls_exact_brush_and_pa
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
     let own_set = ResolvedLibrary::of(&s.tools).sets_of(Tool::Brush).iter().copied().find(|k| k.is_own()).unwrap();
     brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [own].into(), destination: own_set, index: None }).unwrap();
-    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: own_set, to_index: 0 }).unwrap();
+    put_set_first(&mut s, own_set);
 
     s.try_mutate_session(|m| m.workspace.layout.insert_tools(
         Panel::Toolbar,
@@ -1037,7 +1027,7 @@ fn group_move_undo_restores_adjacent_order_and_ten_thousand_brush_move_uses_line
 
     let loc = Localizer::shared(UiLanguage::English);
     let mut big = crate::ToolMemory::default();
-    let big_set = big.new_set(Tool::Brush, &loc).unwrap();
+    let big_set = big.new_set(Tool::Brush, crate::LibraryKey::Main, &loc).unwrap();
     let count = 10_000usize;
     let mut members = Vec::with_capacity(count);
     for i in 0..count {
@@ -1057,6 +1047,7 @@ fn group_move_undo_restores_adjacent_order_and_ten_thousand_brush_move_uses_line
         ids: vec![moved],
         destination: big_set,
         index: Some(count),
+        family: None,
     }
     .apply(&mut big, &mut slots, &loc)
     .unwrap();
@@ -1110,9 +1101,8 @@ fn delete_brush_undo_restores_custom_set_placement_and_pins() {
 }
 
 #[test]
-fn large_selection_drop_refusal_and_destination_submenu_stay_linear() {
+fn moving_thousands_of_brushes_shares_one_list_of_ids_between_all_sets() {
     use crate::BrushLibraryAction;
-    let loc = Localizer::shared(UiLanguage::English);
     let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
     let own_set = library_view(&s).sets.iter().find(|r| r.own).unwrap().key;
@@ -1133,26 +1123,17 @@ fn large_selection_drop_refusal_and_destination_submenu_stay_linear() {
     s.refresh_tools();
     brush_library(&mut s, BrushLibraryAction::SelectSet { set: own_set }).unwrap();
 
-    let view = library_view(&s).clone();
-    assert_eq!(view.brushes.len(), count);
+    assert_eq!(library_view(&s).brushes.len(), count);
     let started = std::time::Instant::now();
-    let menu = view.destination_submenu(&ids, &loc);
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(250),
-        "destination_submenu took {:?}",
-        started.elapsed()
-    );
-    let ptrs: Vec<*const u32> = menu
-        .sections
-        .iter()
-        .flatten()
-        .filter_map(|item| match item.action.as_ref() {
-            Some(UiAction::BrushLibrary { action: BrushLibraryAction::MoveBrushes { ids, .. } }) => Some(ids.as_ptr()),
-            _ => None,
-        })
-        .collect();
+    brush_library(&mut s, BrushLibraryAction::OpenSetList { purpose: crate::SetListPurpose::MoveBrushes { ids: ids.into() } }).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(1000), "the set list took {:?}", started.elapsed());
+    let list = s.state.set_list.clone().unwrap();
+    let ptrs: Vec<*const u32> = list.rows.iter().filter_map(|row| match row.action.as_ref() {
+        Some(UiAction::BrushLibrary { action: BrushLibraryAction::MoveBrushes { ids, .. } }) => Some(ids.as_ptr()),
+        _ => None,
+    }).collect();
     assert!(ptrs.len() >= 2);
-    assert!(ptrs.windows(2).all(|w| w[0] == w[1]), "destination menu items must share one id allocation");
+    assert!(ptrs.windows(2).all(|w| w[0] == w[1]), "the rows must share one list of ids");
 }
 
 #[test]
@@ -1265,8 +1246,7 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
     assert_eq!(s.tools.brush(orig).unwrap().diameter, edited_diameter, "edited original must stay untouched");
 
     let notice = s.state.notice.clone().expect("import raises notice");
-    assert!(notice.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes));
-    assert!(notice.actions.iter().any(|a| a.id == NoticeActionId::Undo));
+    assert_eq!(notice.actions.iter().map(|a| a.id).collect::<Vec<_>>(), [NoticeActionId::Undo], "the import is in view");
 
     brush_library(&mut s, BrushLibraryAction::OpenBrush { id: imported_id }).unwrap();
     let about = &s.state.brush_settings.as_ref().unwrap().about;
@@ -1438,12 +1418,11 @@ fn abr_export_sheet_surfaces_loss_notes_and_emits_request() {
     let pencil_id = DefaultBrushPreset::Pencil as u32;
     let brush_id = view.brushes[0].id;
     let brush_menu = view.brush_menu(brush_id, &loc).expect("brush menu");
-    let other_apps = brush_menu.sections.iter().flatten().find(|i| i.label == "Export for Other Apps").expect("Export for Other Apps submenu");
-    let submenu_items: Vec<&str> = other_apps.sections.iter().flatten().map(|i| i.label.as_str()).collect();
-    assert_eq!(submenu_items, vec!["Photoshop (.abr)…"]);
-
     let set_menu = view.set_menu(SetKey::Builtin(ToolGroup::Pen), &loc).expect("set menu");
-    assert!(set_menu.sections.iter().flatten().any(|i| i.label == "Export for Other Apps"));
+    for menu in [brush_menu, set_menu] {
+        let export = menu.sections.iter().flatten().find(|item| item.label == "Export").expect("Export submenu");
+        assert_eq!(export.sections.iter().flatten().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Capy Canvas…", "Photoshop (.abr)…"]);
+    }
 
     let target = BrushExportTarget::Brush { id: pencil_id };
     brush_library(&mut s, BrushLibraryAction::PromptExportAbr { target: target.clone() }).unwrap();
@@ -1588,7 +1567,14 @@ fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages(
     brush_library(&mut s, BrushLibraryAction::SelectRecent).unwrap();
     assert!(library_view(&s).brushes.iter().all(|b| b.id != DefaultBrushPreset::Smudge as u32));
     brush_library(&mut s, BrushLibraryAction::SetSearch { query: "Liquify".into() }).unwrap();
-    assert!(library_view(&s).brushes.is_empty());
+    let elsewhere = library_view(&s).brushes.clone();
+    assert!(!elsewhere.is_empty() && elsewhere.iter().all(|brush| brush.place.as_ref().is_some_and(|place| place.shown() == ["Liquify"; 2])), "search looks past the sets of its drawer");
+    s.dispatch(UiAction::SelectBrush { id: elsewhere[0].id }).unwrap();
+    assert_eq!((s.state.brush.tool, library_view(&s).brushes.iter().find(|brush| brush.active).map(|brush| brush.id)), (Tool::Liquify, Some(elsewhere[0].id)));
+    let followed = s.state.customization.drawer.as_ref().unwrap();
+    assert_eq!((followed.brush_family(), followed.anchor), (Some(BrushSetFamily::Sculpt), crate::DrawerAnchor::Header { id: sculpt_id }), "a brush of another tool takes the open search along");
+    brush_library(&mut s, BrushLibraryAction::SetSearch { query: String::new() }).unwrap();
+    assert_eq!(library_view(&s).active_set(), Some(SetKey::Builtin(ToolGroup::Liquify)));
 
     s.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
     if s.state.customization.drawer.is_none() {
@@ -1623,7 +1609,7 @@ fn set_order_is_unified_with_scoped_reorder_undo_backup_and_legacy_upgrade() {
     }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
 
-    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Airbrush), to_index: 0 }).unwrap();
+    put_set_first(&mut s, SetKey::Builtin(ToolGroup::Airbrush));
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)[0], SetKey::Builtin(ToolGroup::Airbrush));
 
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
@@ -1638,7 +1624,7 @@ fn set_order_is_unified_with_scoped_reorder_undo_backup_and_legacy_upgrade() {
     assert_eq!(s.tools.set_order, after_step);
 
     s.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
-    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: own_paint, to_index: 0 }).unwrap();
+    put_set_first(&mut s, own_paint);
     let after_reorder = ResolvedLibrary::of(&s.tools);
     assert_eq!(after_reorder.sets_of_family(BrushSetFamily::Drawing)[0], own_paint);
 
@@ -1869,7 +1855,7 @@ fn issue_28_brush_library_state_persists_across_quit_and_reopen() {
     let copied = ResolvedLibrary::of(&s.tools).brushes_of(target_set)[0];
     brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [own_b].into(), destination: target_set, index: Some(0) }).unwrap();
     brush_library(&mut s, BrushLibraryAction::PinBrush { id: own_a }).unwrap();
-    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: target_set, to_index: 0 }).unwrap();
+    put_set_first(&mut s, target_set);
 
     let builtin_reset = DefaultBrushPreset::Airbrush as u32;
     s.dispatch(UiAction::SelectBrush { id: builtin_reset }).unwrap();
@@ -1943,7 +1929,7 @@ fn legacy_sculpt_order_survives_drawing_reorder_save_and_reload() {
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt)[..3], expected_sculpt);
 
     brush_library(&mut s, BrushLibraryAction::OpenLibrary).unwrap();
-    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Oil), to_index: 0 }).unwrap();
+    put_set_first(&mut s, SetKey::Builtin(ToolGroup::Oil));
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)[0], SetKey::Builtin(ToolGroup::Oil));
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt)[..3], expected_sculpt);
 
@@ -1960,7 +1946,7 @@ fn legacy_sculpt_order_survives_drawing_reorder_save_and_reload() {
 
 #[test]
 fn undo_set_reorder_restores_all_displaced_sets() {
-    use crate::{BrushLibraryAction, BrushSetFamily, BrushSettingsAction};
+    use crate::{BrushSetFamily, BrushSettingsAction};
     let mut s = session(Platform::Gtk);
     s.set_viewport([1280.0, 900.0], [1280, 900]).unwrap();
     s.dispatch(UiAction::RestoreWorkspace {
@@ -1980,7 +1966,7 @@ fn undo_set_reorder_restores_all_displaced_sets() {
         &initial[..3],
         &[SetKey::Builtin(ToolGroup::Pencil), SetKey::Builtin(ToolGroup::Pen), SetKey::Builtin(ToolGroup::Ink)]
     );
-    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Paint), to_index: 0 }).unwrap();
+    put_set_first(&mut s, SetKey::Builtin(ToolGroup::Paint));
     let after_first = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
     assert_eq!(after_first[0], SetKey::Builtin(ToolGroup::Paint));
     assert_eq!(after_first[1], SetKey::Builtin(ToolGroup::Pencil));
@@ -1989,7 +1975,7 @@ fn undo_set_reorder_restores_all_displaced_sets() {
     brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing), after_first.as_slice());
 
-    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Watercolor), to_index: 0 }).unwrap();
+    put_set_first(&mut s, SetKey::Builtin(ToolGroup::Watercolor));
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)[0], SetKey::Builtin(ToolGroup::Watercolor));
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing), after_first.as_slice());
@@ -2100,6 +2086,7 @@ fn automatic_set_placement_places_mixed_set_in_both_drawers_and_paint_pack_under
 
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
     let paint_pack = ResolvedLibrary::of(&s.tools).sets_of(Tool::Pen).iter().copied().find(|k| k.is_own() && *k != mixed_set).unwrap();
+    brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set: paint_pack, tool: None }).unwrap();
     let mut pack_brushes = Vec::new();
     for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::Paintbrush, DefaultBrushPreset::GPen] {
         s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
@@ -2326,11 +2313,13 @@ fn backup_replace_preserves_drawing_sculpt_and_eraser_order_including_mixed_sets
         index: None,
     }).unwrap();
 
-    let blend_pos = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt)
-        .iter().position(|&k| k == SetKey::Builtin(ToolGroup::Blend)).unwrap();
-    s.try_mutate_session(|m| m.tools.reorder_set_scoped(mixed_set, blend_pos + 1, Some(BrushSetFamily::Sculpt), None)).unwrap();
-    s.try_mutate_session(|m| m.tools.reorder_set_scoped(SetKey::Builtin(ToolGroup::Pen), 0, Some(BrushSetFamily::Drawing), None)).unwrap();
-    s.try_mutate_session(|m| m.tools.reorder_set_scoped(own_eraser, 0, None, Some(Tool::Eraser))).unwrap();
+    let resolved = ResolvedLibrary::of(&s.tools);
+    let after_blend = resolved.sets_of_family(BrushSetFamily::Sculpt).iter().copied().skip_while(|&k| k != SetKey::Builtin(ToolGroup::Blend)).nth(1);
+    let first_eraser = resolved.sets_of(Tool::Eraser).first().copied();
+    let english = &Localizer::shared(UiLanguage::English);
+    s.try_mutate_session(|m| m.tools.move_sets(&[mixed_set], crate::LibraryKey::Main, after_blend, english)).unwrap();
+    s.try_mutate_session(|m| m.tools.move_sets(&[SetKey::Builtin(ToolGroup::Pen)], crate::LibraryKey::Main, Some(SetKey::Builtin(ToolGroup::Pencil)), english)).unwrap();
+    s.try_mutate_session(|m| m.tools.move_sets(&[own_eraser], crate::LibraryKey::Main, first_eraser, english)).unwrap();
     s.refresh_tools();
 
     let expected_drawing = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
@@ -2519,9 +2508,17 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Erasers");
     assert!(library_view(&sketch).active_set().is_some_and(|k| k.is_own()));
     let erasers = library_view(&sketch);
-    assert_eq!(erasers.rows[..2], [crate::LibrarySideRow::Set(0), crate::LibrarySideRow::Recent]);
+    assert_eq!(erasers.rows[..2], [crate::LibrarySideRow::Recent, crate::LibrarySideRow::Set(0)]);
     assert!(!erasers.sets[0].movable && erasers.sets[1..].iter().all(|set| set.movable) && !erasers.sets[1].steps.up);
 
+    let show_again = |s: &mut UiSession<Recorder>| {
+        assert!(s.state.notice.as_ref().unwrap().actions.iter().all(|action| action.id == NoticeActionId::Undo), "the import is in view");
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+        for command in [CommandId::Undo, CommandId::Redo] { s.dispatch(UiAction::Invoke { command }).unwrap(); }
+        assert!(s.state.brush_settings.is_none());
+        let id = s.state.notice.as_ref().unwrap().id;
+        s.dispatch(UiAction::Notice { id, accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
+    };
     let mut closed = session(Platform::Gtk);
     assert!(closed.state.brush_settings.is_none());
     brush_library(&mut closed, BrushLibraryAction::CommitImportPack {
@@ -2533,10 +2530,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
         skipped: Vec::new(),
     }).unwrap();
     let closed_set = library_view(&closed).active_set().expect("closed import opens and selects set");
-    let show_notice = closed.state.notice.clone().expect("import notice");
-    closed.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
-    assert!(closed.state.brush_settings.is_none());
-    closed.dispatch(UiAction::Notice { id: show_notice.id, accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
+    show_again(&mut closed);
     assert_eq!(library_view(&closed).active_set(), Some(closed_set));
 
     let mut phone = session(Platform::Android);
@@ -2561,10 +2555,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     assert_eq!(phone.state.customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Sculpt));
     let phone_set = library_view(&phone).active_set().expect("phone imported set selected");
     assert!(phone_set.is_own());
-    let phone_notice = phone.state.notice.clone().expect("phone import notice");
-    phone.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
-    assert!(phone.state.brush_settings.is_none());
-    phone.dispatch(UiAction::Notice { id: phone_notice.id, accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
+    show_again(&mut phone);
     assert_eq!(library_view(&phone).active_set(), Some(phone_set));
 }
 
@@ -2670,14 +2661,14 @@ fn begin_rename_set_selects_unselected_set_including_from_recent() {
     brush_library(&mut s, BrushLibraryAction::BeginRenameSet { set: own_b }).unwrap();
     let view = library_view(&s);
     assert_eq!(view.active_set(), Some(own_b));
-    assert_eq!(view.renaming_set, Some(own_b));
+    assert_eq!(view.renaming_set(), Some(own_b));
 
     brush_library(&mut s, BrushLibraryAction::SelectRecent).unwrap();
     assert_eq!(library_view(&s).active_set(), None);
     brush_library(&mut s, BrushLibraryAction::BeginRenameSet { set: own_a }).unwrap();
     let from_recent = library_view(&s);
     assert_eq!(from_recent.active_set(), Some(own_a));
-    assert_eq!(from_recent.renaming_set, Some(own_a));
+    assert_eq!(from_recent.renaming_set(), Some(own_a));
 }
 
 #[test]
@@ -2692,6 +2683,7 @@ fn populated_set_placement_uses_fixed_tie_order_not_creation_tool() {
 
     assert_eq!(ResolvedLibrary::of(&s.tools).primary_tool_of_set(from_pen), Some(Tool::Pen));
     assert_eq!(ResolvedLibrary::of(&s.tools).primary_tool_of_set(from_pencil), Some(Tool::Pencil));
+    for set in [from_pen, from_pencil] { brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set, tool: None }).unwrap(); }
 
     let gpen = DefaultBrushPreset::GPen as u32;
     let pencil = DefaultBrushPreset::Pencil as u32;
@@ -3019,6 +3011,7 @@ fn fit_library_pictures_reimports_same_set_and_drops_originals_before_working_pi
             make_brush("Beta", 20, &tip_b, &orig_b),
         ],
         library: None,
+        makes_library: false,
     };
     let base_pictures = BTreeMap::from([
         (tip_a.clone(), tip_a_png.clone()),
@@ -3107,6 +3100,7 @@ fn brush_set_painting_as_brush(s: &mut UiSession<Recorder>) -> (crate::SetKey, u
     use crate::BrushLibraryAction;
     brush_library(s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
     let set = *crate::ResolvedLibrary::of(&s.tools).all_sets().iter().rfind(|set| set.is_own()).unwrap();
+    brush_library(s, BrushLibraryAction::ShowSetUnder { set, tool: None }).unwrap();
     let presets = [DefaultBrushPreset::Bright, DefaultBrushPreset::Scrub, DefaultBrushPreset::GPen].map(|preset| preset as u32);
     brush_library(s, BrushLibraryAction::CopyBrushes { ids: presets.into(), destination: set, index: None }).unwrap();
     let first = crate::ResolvedLibrary::of(&s.tools).brushes_of(set)[0];
@@ -3187,15 +3181,22 @@ fn a_set_shown_under_airbrush_stays_there_after_adding_brushes_saving_undo_and_a
     }
 
     brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::Set { set } }).unwrap();
-    let shared = s.tools.capture_brush_pack(&BrushExportTarget::Set { set }, &loc).unwrap();
     let own_sets = |tools: &ToolMemory| tools.sets.keys().copied().collect::<Vec<_>>();
-    let before = own_sets(&s.tools);
-    brush_library(&mut s, BrushLibraryAction::CommitImportPack {
-        files: vec![crate::brush_pack::ImportPackFilePlan { source_name: "set.capybrushes".into(), pack: shared, notes: Vec::new() }],
-        skipped: Vec::new(),
-    }).unwrap();
-    let imported = own_sets(&s.tools).into_iter().find(|id| !before.contains(id)).unwrap();
-    assert_eq!((s.tools.sets[&imported].show_under, shown(&s.tools, SetKey::Own(imported))), (None, vec![Tool::Brush]));
+    let library = ResolvedLibrary::of(&s.tools).library_of(set);
+    let SetKey::Own(own) = set else { panic!() };
+    for (target, chosen) in [(BrushExportTarget::Set { set }, true), (BrushExportTarget::Library { library }, true), (BrushExportTarget::Set { set }, false)] {
+        let mut shared = s.tools.capture_brush_pack(&target, &loc).unwrap();
+        if !chosen { shared.sets[0].show_under = None; }
+        let before = own_sets(&s.tools);
+        brush_library(&mut s, BrushLibraryAction::CommitImportPack {
+            files: vec![crate::brush_pack::ImportPackFilePlan { source_name: "set.capybrushes".into(), pack: shared, notes: Vec::new() }],
+            skipped: Vec::new(),
+        }).unwrap();
+        let name = &s.tools.sets[&own].name;
+        let imported = own_sets(&s.tools).into_iter().find(|id| !before.contains(id) && s.tools.sets[id].name.starts_with(name.as_str())).unwrap();
+        let expected = if chosen { Tool::Airbrush } else { Tool::Brush };
+        assert_eq!((s.tools.sets[&imported].show_under, shown(&s.tools, SetKey::Own(imported))), (chosen.then_some(Tool::Airbrush), vec![expected]), "{target:?}");
+    }
 
     let before = own_sets(&s.tools);
     brush_library(&mut s, BrushLibraryAction::DuplicateSet { set }).unwrap();
@@ -3217,7 +3218,7 @@ fn show_under_offers_the_drawing_tools_for_own_sets_and_leaves_blenders_in_place
     let loc = Localizer::shared(UiLanguage::English);
     let show_under = |s: &UiSession<Recorder>, set| {
         let menu = s.brush_library_set_menu(set).unwrap();
-        menu.sections.into_iter().flatten().find(|item| item.label == "Show Under")
+        menu.sections.into_iter().flatten().find(|item| item.label == "Tool")
     };
     let mut s = open_brush_library(DefaultBrushPreset::GPen);
     let (set, brush) = brush_set_painting_as_brush(&mut s);
@@ -3241,8 +3242,8 @@ fn show_under_offers_the_drawing_tools_for_own_sets_and_leaves_blenders_in_place
     assert_eq!(resolved.brush_memory_tool(&s.tools, *resolved.brushes_of(set).last().unwrap()), Some(Tool::Blend));
 
     let (blenders, empty) = (
-        s.mutate_session(|m| m.tools.new_set(Tool::Blend, &loc)).unwrap().unwrap(),
-        s.mutate_session(|m| m.tools.new_set(Tool::Blend, &loc)).unwrap().unwrap(),
+        s.mutate_session(|m| m.tools.new_set(Tool::Blend, crate::LibraryKey::Main, &loc)).unwrap().unwrap(),
+        s.mutate_session(|m| m.tools.new_set(Tool::Blend, crate::LibraryKey::Main, &loc)).unwrap().unwrap(),
     );
     brush_library(&mut s, BrushLibraryAction::CopyBrushes { ids: [smudge].into(), destination: blenders, index: None }).unwrap();
     assert!(!show_under(&s, blenders).unwrap().enabled);
@@ -3335,8 +3336,7 @@ fn a_merge_puts_each_brush_where_the_backup_had_it_and_nowhere_else() {
     assert_eq!(places(&s), [second, home, first]);
     let listed: Vec<u32> = s.tools.members.values().flatten().copied().collect();
     assert_eq!(listed.iter().collect::<std::collections::BTreeSet<_>>().len(), listed.len(), "no brush is listed in two sets");
-    let last = ResolvedLibrary::of(&s.tools).sets_of(Tool::Pen).len() - 1;
-    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: first, to_index: last }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::MoveSets { sets: vec![first], library: crate::LibraryKey::Main, before: None }).unwrap();
     assert_eq!(places(&s), [second, home, first], "changing the order of sets moves no brush");
 
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();

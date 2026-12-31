@@ -353,6 +353,10 @@ impl FocusManager {
         }
     }
 
+    pub fn menu_opener(&self) -> Option<(MountId, NodeId)> {
+        self.scopes.iter().rev().find(|scope| scope.kind == FocusScopeKind::MenuCascade)?.opener
+    }
+
     pub fn pop_scope<K: Eq + Hash + Clone>(
         &mut self,
         kind: FocusScopeKind,

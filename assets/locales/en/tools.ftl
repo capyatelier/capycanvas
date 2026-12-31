@@ -284,7 +284,9 @@ brush-settings-reset-all = Reset All Changes
 brush-settings-save-as-new = Save Changes as New Brush
 brush-settings-reset-setting = Reset to Default
 brush-settings-update-default = Update Default
-brush-settings-deleted = Deleted { $name }
+brush-settings-deleted = { $count ->
+   *[other] Deleted { $name }
+}
 brush-settings-name-missing = Enter a brush name
 brush-settings-name-long = Use a name of 60 characters or fewer
 brush-settings-name-taken = Another { $group } brush has this name
@@ -741,17 +743,41 @@ brush-library-search = Search brushes
 brush-library-new-set = New Set
 brush-library-imported-set = Imported brushes
 brush-library-set-name-taken = Another set has this name
+brush-library-main-name = Capy Library
+brush-library-new-library = New Library
+brush-library-library-name-taken = Another library has this name
+brush-library-all-libraries = All Libraries
+brush-library-delete-library = Delete Library
+brush-library-merge-into = Merge into { $name }
+brush-library-move-to-library = Move to Library
+brush-library-move-to-new-library = Move to New Library
+brush-library-moved = { $count ->
+   *[other] Moved { $name } to { $place }
+}
+brush-library-copied = { $count ->
+   *[other] Copied { $name } to { $place }
+}
+brush-library-merged = Merged { $name } into { $place }
+brush-library-search-sets = Search sets
+brush-library-no-sets-match = No sets match
 brush-library-duplicate-set = Duplicate Set
-brush-library-show-under = Show Under
+brush-library-show-under = Tool
 brush-library-delete-set = Delete Set
-brush-library-pin = Add to Favorites
-brush-library-unpin = Remove from Favorites
-brush-library-move-to = Move to…
+brush-library-pin = Pin to Recent
+brush-library-unpin = Unpin from Recent
+brush-library-move-to-set = Move to Set…
+brush-library-several-to-library = Move { $name } to Library
+brush-library-several-to-new-library = Move { $name } to New Library
+brush-library-several-to-set = Move { $name } to Set…
+brush-library-pin-several = Pin { $name } to Recent
+brush-library-unpin-several = Unpin { $name } from Recent
 brush-library-show-in-set = Show in Set
 brush-library-undo-step = Undo { $step }
 brush-library-redo-step = Redo { $step }
+brush-library-undone = Undone: { $step }
+brush-library-redone = Redone: { $step }
 brush-library-tile-fallback = { $set } is unavailable; opens { $fallback }
-brush-library-empty-set = Drag brushes here, or use Move to
+brush-library-empty-set = Drag brushes here, or use Move to Set
 brush-library-changed-in-other-window = Brushes changed in another window
 brush-library-back = Back to Brushes
 brush-library-step-tip = Tip on { $name }
@@ -765,12 +791,25 @@ brush-library-step-rename = Rename { $name }
 brush-library-step-delete = Delete { $name }
 brush-library-step-reset = Reset { $name }
 brush-library-step-move = Move { $name }
-brush-library-step-move-many = Move { $count } brushes
+brush-library-count-brushes = { $count } { $case ->
+    [title] Brushes
+   *[text] brushes
+}
+brush-library-count-sets = { $count } { $case ->
+    [title] Sets
+   *[text] sets
+}
+brush-library-step-merge = Merge { $name }
+brush-library-icon = Icon
+brush-library-step-icon = Icon on { $name }
+brush-library-library-deleted = { $count ->
+    [one] Deleted { $name } and its set
+   *[other] Deleted { $name } and its { $count } sets
+}
 brush-library-step-copy = Copy { $name }
-brush-library-step-copy-many = Copy { $count } brushes
 brush-library-step-reorder = Reorder { $name }
-brush-library-step-pin = Favorite { $name }
-brush-library-step-unpin = Unfavorite { $name }
+brush-library-step-pin = Pin { $name }
+brush-library-step-unpin = Unpin { $name }
 brush-library-a11y-set = { $name }, { $tool }, { $position } of { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } of { $total }
 brush-library-import-skipped-one = Skipped 1 unavailable brush or set reference
@@ -778,14 +817,12 @@ brush-library-import-skipped-many = Skipped { $count } unavailable brush or set 
 brush-library-no-matches = No brushes match
 tool-picker-no-matches = No tools match
 brush-library-recent-empty = Brushes you paint with appear here
-brush-library-new-or-manage = New set or manage brushes
+tool-set-more = { $count } more
 brush-library-tip-load-failed = Couldn't load this brush's tip
 brush-library-import = Import Brushes…
 brush-library-importing = Importing brushes
-brush-library-export-brush = Export Brush…
-brush-library-share-brush = Share Brush…
 brush-library-export-set = Export Set…
-brush-library-share-set = Share Set…
+brush-library-export-library = Export Library…
 brush-library-export-backup = Back Up Brushes…
 brush-library-about-maker = Maker
 brush-library-about-pack = Pack
@@ -810,7 +847,7 @@ brush-library-notice-imported = { $count ->
 brush-library-restore-title = Restore Brushes
 brush-library-restore-body = Choose how to apply this backup to your brushes. You can undo this in one step.
 brush-library-restore-merge = Merge into my brushes
-brush-library-restore-merge-detail = Adds missing brushes and sets, and updates order and favorites from the backup.
+brush-library-restore-merge-detail = Adds missing brushes and sets, and updates order and pinned brushes from the backup.
 brush-library-restore-replace = Replace my brushes
 brush-library-restore-replace-detail = Matches the backup exactly. Your other brushes are kept in “Kept from before restore”.
 brush-library-restore-merge-confirm = Merge
@@ -820,7 +857,7 @@ brush-library-step-restore = Restore Brushes
 brush-library-notice-restored = Restored Brushes
 brush-library-ambiguous-uid = Two of your brushes share an identity; make a backup and contact support
 brush-library-drop-brushes = Import brushes
-brush-library-export-other-apps = Export for Other Apps
+brush-library-export-capy = { common-app-name }…
 brush-library-export-photoshop-abr = Photoshop (.abr)…
 brush-library-export-abr-title = Export for Photoshop
 brush-library-export-abr-body = Some settings in “{ $name }” aren't supported in Photoshop .abr files:
@@ -907,8 +944,8 @@ brush-library-new-brush-from-current = New Brush
 brush-library-add-menu = New or import
 brush-library-share-action = Share
 brush-library-export-action = Export
-brush-library-pin-short = Favorite
-brush-library-unpin-short = Unfavorite
+brush-library-pin-short = Pin
+brush-library-unpin-short = Unpin
 brush-library-show-short = Show
 tool-group-ink = Ink
 tool-group-charcoal = Charcoal
@@ -1160,6 +1197,10 @@ fonts-words-retro = typewriter, vintage
 fonts-words-pixel = mono, code, terminal, digital
 fonts-a11y-note = { $name }, { $note }
 fonts-a11y-favorite = { $name }, favorite
+fonts-add-favorite = Add to Favorites
+fonts-remove-favorite = Remove from Favorites
+fonts-favorite-short = Favorite
+fonts-unfavorite-short = Unfavorite
 text-edit = Edit Text
 text-font = Font
 text-style = Style

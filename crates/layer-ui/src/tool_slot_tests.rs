@@ -1745,7 +1745,7 @@ fn saved_toolbars_and_sets_open_retired_brushes_and_show_current_names() {
     let round_watercolor = DefaultBrushPreset::WatercolorWash as u32;
     let retired: Vec<u32> = DefaultBrushPreset::ALL.into_iter().map(|preset| preset as u32).filter(|&id| tools::is_retired(id)).collect();
     let mut editing = session(Platform::Gtk).editing_state();
-    let set = editing.tools.new_set(Tool::Brush, &english).unwrap();
+    let set = editing.tools.new_set(Tool::Brush, crate::LibraryKey::Main, &english).unwrap();
     editing.tools.members.insert(set, retired.clone());
     let own = editing.tools.duplicate(round_watercolor, &english).unwrap();
     editing.tools.rename(own, "Round Wash", &english).unwrap();

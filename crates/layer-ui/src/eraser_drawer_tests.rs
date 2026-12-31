@@ -418,7 +418,7 @@ fn eraser_drawer_library_projection_and_mixed_set_reordering_preserve_hidden_mem
     let third_set = lib.sets[2].key;
 
     s.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Eraser), to_index: 2 },
+        action: BrushLibraryAction::StepSet { set: SetKey::Builtin(ToolGroup::Eraser), delta: 2 },
     }).unwrap();
     assert_eq!(
         s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets[0].key,
@@ -426,7 +426,7 @@ fn eraser_drawer_library_projection_and_mixed_set_reordering_preserve_hidden_mem
     );
 
     s.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::ReorderSet { set: third_set, to_index: 1 },
+        action: BrushLibraryAction::MoveSets { sets: vec![third_set], library: crate::LibraryKey::Main, before: Some(second_set) },
     }).unwrap();
     let sets_after = &s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets;
     assert_eq!(sets_after[0].key, SetKey::Builtin(ToolGroup::Eraser));
@@ -438,8 +438,8 @@ fn eraser_drawer_library_projection_and_mixed_set_reordering_preserve_hidden_mem
     assert!(pos_third < pos_second);
 
     s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Eraser } }).unwrap();
-    let empty_eraser_set = s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().renaming_set.unwrap();
-    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRenameSet }).unwrap();
+    let empty_eraser_set = s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().renaming_set().unwrap();
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRename }).unwrap();
     let lib_with_empty = s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap();
     assert!(lib_with_empty.sets.iter().any(|r| r.key == empty_eraser_set && r.count == 0));
 
@@ -453,13 +453,13 @@ fn eraser_drawer_library_projection_and_mixed_set_reordering_preserve_hidden_mem
 
     s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
     s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Brush } }).unwrap();
-    let mixed_set = s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().renaming_set.unwrap();
-    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRenameSet }).unwrap();
-    let dry_a = s.try_mutate_session(|m| m.tools.duplicate_into_set(charcoal, mixed_set, None, m.localization)).unwrap();
-    let wet_1 = s.try_mutate_session(|m| m.tools.duplicate_into_set(watercolor, mixed_set, None, m.localization)).unwrap();
-    let dry_b = s.try_mutate_session(|m| m.tools.duplicate_into_set(charcoal, mixed_set, None, m.localization)).unwrap();
-    let wet_2 = s.try_mutate_session(|m| m.tools.duplicate_into_set(watercolor, mixed_set, None, m.localization)).unwrap();
-    let dry_c = s.try_mutate_session(|m| m.tools.duplicate_into_set(charcoal, mixed_set, None, m.localization)).unwrap();
+    let mixed_set = s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().renaming_set().unwrap();
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRename }).unwrap();
+    let dry_a = s.try_mutate_session(|m| m.tools.copy_brushes(&[charcoal], mixed_set, None, m.localization)).unwrap()[0];
+    let wet_1 = s.try_mutate_session(|m| m.tools.copy_brushes(&[watercolor], mixed_set, None, m.localization)).unwrap()[0];
+    let dry_b = s.try_mutate_session(|m| m.tools.copy_brushes(&[charcoal], mixed_set, None, m.localization)).unwrap()[0];
+    let wet_2 = s.try_mutate_session(|m| m.tools.copy_brushes(&[watercolor], mixed_set, None, m.localization)).unwrap()[0];
+    let dry_c = s.try_mutate_session(|m| m.tools.copy_brushes(&[charcoal], mixed_set, None, m.localization)).unwrap()[0];
     s.refresh_tools();
 
     s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectSet { set: mixed_set } }).unwrap();
@@ -472,6 +472,7 @@ fn eraser_drawer_library_projection_and_mixed_set_reordering_preserve_hidden_mem
         3,
     );
 
+    let mut orders = vec![[dry_a, wet_1, dry_b, wet_2, dry_c]];
     s.dispatch(UiAction::BrushLibrary {
         action: BrushLibraryAction::ReorderBrush { id: dry_c, set: mixed_set, to_index: 0 },
     }).unwrap();
@@ -483,6 +484,21 @@ fn eraser_drawer_library_projection_and_mixed_set_reordering_preserve_hidden_mem
     }).unwrap();
     assert_eq!(visible_ids(&s), vec![dry_a, dry_c, dry_b]);
     assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(mixed_set), &[dry_a, wet_1, dry_c, wet_2, dry_b]);
+
+    for (ids, over, order) in [([dry_c, dry_b], 0, [dry_c, wet_1, dry_b, wet_2, dry_a]), ([dry_c, dry_b], 2, [dry_a, wet_1, dry_c, wet_2, dry_b])] {
+        let library = s.state().brush_settings.as_ref().unwrap().library.clone().unwrap();
+        let action = library.drop_brushes(ids.into(), Some(mixed_set), Some((over, over > 0)), false).flatten().unwrap();
+        s.dispatch(UiAction::BrushLibrary { action }).unwrap();
+        assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(mixed_set), &order, "several brushes leave the hidden ones in place too");
+        orders.push(order);
+    }
+    orders.splice(1..1, [[dry_c, wet_1, dry_a, wet_2, dry_b], [dry_a, wet_1, dry_c, wet_2, dry_b]]);
+    let mut step = |redo: bool, order: &[u32]| {
+        s.dispatch(UiAction::BrushSettings { action: if redo { crate::BrushSettingsAction::Redo } else { crate::BrushSettingsAction::Undo } }).unwrap();
+        assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(mixed_set), order, "redo: {redo}");
+    };
+    for order in orders.iter().rev().skip(1) { step(false, order); }
+    for order in &orders[1..] { step(true, order); }
 
     let moved_dry = s.try_mutate_session(|m| m.tools.duplicate(charcoal, m.localization)).unwrap();
     s.try_mutate_session(|m| m.tools.rename(moved_dry, "Charcoal Moved", m.localization)).unwrap();

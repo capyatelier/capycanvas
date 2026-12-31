@@ -11,6 +11,7 @@ macro_rules! shards {
 }
 
 mod action_inventory;
+mod brush_libraries;
 mod copy_values;
 mod font_drawer;
 mod slider_handoff;
@@ -3223,7 +3224,7 @@ fn paint_brush_captions_use_the_native_label_allocation() {
     for dark in [false, true] {
         let (frame, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
         let elements = &inv.panels["Brushes"].elements;
-        for (label, row_y) in [("G-Pen", 159.), ("Mapping Pen", 215.), ("Turnip Pen", 271.)] {
+        for (label, row_y) in [("G-Pen", 131.), ("Mapping Pen", 187.), ("Turnip Pen", 243.)] {
             let row = elements.iter().find(|e| e.kind == ElementKind::ListRow && e.text.as_deref() == Some(label)).unwrap().rect;
             assert_eq!([row[1], row[3]], [row_y, 54.], "{label}");
             let stroke = [row[0] + pad, row[1] + pad_y, row[2] - 2. * pad, row[3] - 2. * pad_y];
@@ -3254,7 +3255,7 @@ fn brush_preview_rows_use_their_natural_height_in_a_fitted_drawer_and_minimum_in
         }
         let panel = &inv.panels["Brushes"];
         let rows: Vec<_> = panel.elements.iter().filter(|row| row.kind == ElementKind::ListRow).collect();
-        let first_y = 159.;
+        let first_y = if drawer { 159. } else { 131. };
         let row_height = if drawer { 66. } else { 54. };
         assert_eq!(rows[0].text.as_deref(), Some("G-Pen"));
         assert_eq!([rows[0].rect[1], rows[0].rect[3], rows[1].rect[1]], [first_y, row_height, first_y + row_height + 2.]);
@@ -5948,12 +5949,31 @@ fn layer_reorder_drag_paints_on_the_first_sample_even_without_a_drop_target() {
     let first = host.pointer_event(ContactPhase::Move, PointerButton::Primary, outside, viewport, 2);
     assert!(first.needs_rebuild && host.has_active_drag());
     let built = host.build_scene(viewport, 1.0, Some(true), 2);
+    let dragged_label = snap.document.layers.iter().find(|l| l.id == id).unwrap().label.as_str();
+    let metrics = layer_ui_kit::CapyTheme::dark_default().metrics;
+    let drag_dim = metrics.form.drag_source_opacity;
     assert!(built.scene.display_list.commands.iter().any(|cmd| match cmd {
-        DrawCmd::QuadSdf { rect, transform, border_width, fill, .. } =>
-            (*border_width - 1.5).abs() < 0.01 && (fill[3] - 0.7).abs() < 0.01 &&
-            world_rect_of_cmd(&built.scene, *rect, *transform) == geometry.row,
+        DrawCmd::QuadSdf { rect, transform, radii, border_width, fill, .. } => {
+            let world = world_rect_of_cmd(&built.scene, *rect, *transform);
+            radii.0[0] > 0.0 && *border_width == 0.0 && fill[3] == 1.0
+                && (world.x - (geometry.row.x + metrics.spacing.sm)).abs() < 0.01
+                && world.width < geometry.row.width
+                && world.y >= geometry.row.y && world.max_y() <= geometry.row.max_y()
+        }
         _ => false,
     }), "moving off the source row immediately paints its drag ghost");
+    let dragged_text_opacities: Vec<f32> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) if run.text.as_ref() == dragged_label => {
+            let world = world_rect_of_cmd(&built.scene, run.rect, run.transform);
+            (world.y >= geometry.row.y && world.max_y() <= geometry.row.max_y())
+                .then(|| built.scene.effects.effective_opacity(run.effect))
+        }
+        _ => None,
+    }).collect();
+    assert!(dragged_text_opacities.iter().any(|&op| (op - drag_dim).abs() < 1e-6),
+        "dragged layer row contents dim to drag_source_opacity: {dragged_text_opacities:?}");
+    assert!(dragged_text_opacities.iter().any(|&op| (op - 1.0).abs() < 1e-6),
+        "drag label stays opaque: {dragged_text_opacities:?}");
 
     let (target, other) = rows.iter().copied().find(|(other, _)| *other != id).unwrap();
     let end = [other.row.x + other.row.width * 0.5, other.row.y + other.row.height * 0.25];
@@ -16688,7 +16708,7 @@ const PEN: ctk::PointerSource = ctk::PointerSource::Pen { tool_id: 0 };
 const TOUCH: ctk::PointerSource = ctk::PointerSource::Touch { id: 1 };
 type ContactStep = fn(&mut ContactRig, [f32; 2]);
 
-struct ContactRig { session: UiSession<DummyRenderer>, host: WorkspaceHost, snap: Arc<UiSnapshot>, source: ctk::PointerSource, now: u64 }
+struct ContactRig { session: UiSession<DummyRenderer>, host: WorkspaceHost, snap: Arc<UiSnapshot>, source: ctk::PointerSource, viewport: [f32; 2], now: u64 }
 
 impl ContactRig {
     const VIEWPORT: [f32; 2] = [1200., 900.];
@@ -16696,13 +16716,14 @@ impl ContactRig {
     fn painter(source: ctk::PointerSource) -> Self {
         Self::new(test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Painter), source)
     }
-    fn new(mut session: UiSession<DummyRenderer>, source: ctk::PointerSource) -> Self {
-        let snap = apply_host_measurements(&mut session, Self::VIEWPORT, 1., 1);
-        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    fn new(session: UiSession<DummyRenderer>, source: ctk::PointerSource) -> Self { Self::sized(session, Platform::Gtk, Self::VIEWPORT, source) }
+    fn sized(mut session: UiSession<DummyRenderer>, platform: Platform, viewport: [f32; 2], source: ctk::PointerSource) -> Self {
+        let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+        let mut host = WorkspaceHost::with_platform(platform);
         host.set_accessibility_active(true);
         host.update_snapshot(snap.clone(), 0);
-        host.build_scene(Self::VIEWPORT, 1., Some(true), 0);
-        Self { session, host, snap, source, now: 0 }
+        host.build_scene(viewport, 1., Some(true), 0);
+        Self { session, host, snap, source, viewport, now: 0 }
     }
     fn at(&self, control: layer_ui::ToolbarControl) -> [f32; 2] {
         let tool = self.host.target_rect(TargetQuery::HeaderTool(control)).expect("header tool");
@@ -16711,7 +16732,7 @@ impl ContactRig {
     fn drawer(&self) -> Option<layer_ui::DrawerAnchor> { self.session.state().customization.drawer.as_ref().map(|drawer| drawer.anchor) }
     fn contact(&mut self, phase: ContactPhase, at: [f32; 2]) -> Vec<UiAction> {
         self.now += 20_000_000;
-        let out = self.host.contact(self.source, phase, at, Self::VIEWPORT, self.now);
+        let out = self.host.contact(self.source, phase, at, self.viewport, self.now);
         self.apply(out)
     }
     fn wait(&mut self, ns: u64) {
@@ -16768,7 +16789,7 @@ impl ContactRig {
         loop {
             self.snap = Arc::new(self.snap.publish_session(&mut self.session, UiChange { regions: !0, ..Default::default() }, self.now));
             self.host.update_snapshot(self.snap.clone(), self.now);
-            let built = self.host.build_scene(Self::VIEWPORT, 1., Some(true), self.now).actions;
+            let built = self.host.build_scene(self.viewport, 1., Some(true), self.now).actions;
             if built.is_empty() { return actions; }
             for action in built { self.session.dispatch(action.clone()).unwrap(); actions.push(action); }
         }
@@ -20816,8 +20837,18 @@ fn brush_library_keyboard_shortcuts_and_accessible_names() {
     assert!(esc_close.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })));
 }
 
+fn tool_choice_set(part: &PanelPart) -> Option<layer_ui::SetKey> {
+    match part {
+        PanelPart::ToolChoice { grab: BubbleGrab::Variant { variant: ToolVariant::BrushSet { set } }, .. } => Some(*set),
+        PanelPart::ToolChoice { grab: BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group } }, .. } => {
+            Some(layer_ui::SetKey::Builtin(*group))
+        }
+        _ => None,
+    }
+}
+
 #[test]
-fn tool_set_plus_chip_set_menu_and_chip_drag() {
+fn a_set_chip_opens_its_menu_and_takes_a_dropped_brush() {
     use layer_ui::{BrushLibraryAction, SetKey};
     let viewport = [1440.0, 900.0];
     let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
@@ -20828,34 +20859,17 @@ fn tool_set_plus_chip_set_menu_and_chip_drag() {
     host.update_snapshot(snap.clone(), 1);
     let _ = host.build_scene(viewport, 1.0, Some(true), 400_000_000);
 
-    let plus_label = snap.settings.localization.text(layer_ui::MessageId::BRUSH_LIBRARY_NEW_OR_MANAGE);
-    let plus_rect = {
-        let tree = host.build_accessibility_tree();
-        let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(plus_label.as_ref())).expect("Tool Set plus chip a11y node");
-        let b = node.bounds().expect("plus bounds");
-        [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32]
-    };
-    let plus_pt = [plus_rect[0] + plus_rect[2] * 0.5, plus_rect[1] + plus_rect[3] * 0.5];
-    let _ = host.pointer_click(plus_pt, viewport, 500_000_000);
-    let menu = host.active_menu_popup().expect("plus chip opens menu");
-    assert!(menu.items.iter().any(|i| matches!(i.action, Some(UiAction::Invoke { command: CommandId::BrushLibrary }))));
-    let _ = host.close_menu_popup();
-
     let (brush_pt, target_chip_pt, target_set) = {
         let layout = host.latest_layout();
         let mut brush = None;
         let mut chips: Vec<(SetKey, [f32; 2])> = Vec::new();
         for (rect, hit) in layout.hits.iter() {
-            if let Some((Panel::Brushes, PanelPart::ToolChoice { action, grab, .. })) = layout.parts.panel(*hit) {
+            if let Some((Panel::Brushes, part)) = layout.parts.panel(*hit) {
                 let c = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
-                if matches!(grab, BubbleGrab::Variant { variant: ToolVariant::BrushPreset { .. } }) && brush.is_none() {
+                if matches!(part, PanelPart::ToolChoice { grab: BubbleGrab::Variant { variant: ToolVariant::BrushPreset { .. } }, .. }) && brush.is_none() {
                     brush = Some(c);
                 }
-                if let Some(set) = match action {
-                    UiAction::SelectLibrarySet { set } | UiAction::ChooseToolVariant { variant: ToolVariant::BrushSet { set }, .. } => Some(set),
-                    UiAction::SelectToolGroup { group } | UiAction::SelectBrushSet { group } | UiAction::ChooseToolVariant { variant: ToolVariant::BrushGroup { group }, .. } => Some(SetKey::Builtin(group)),
-                    _ => None,
-                } {
+                if let Some(set) = tool_choice_set(&part) {
                     chips.push((set, c));
                 }
             }
@@ -20878,6 +20892,634 @@ fn tool_set_plus_chip_set_menu_and_chip_drag() {
         "dragging brush row onto set chip moves brush: {:?}",
         drop_out.ui_actions().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn the_tool_set_lists_libraries_and_its_edge_shows_more_rows() {
+    use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_RETURN, KEYSYM_UP};
+    use layer_ui::{BrushLibraryAction, CustomizationAction, SetKey};
+    let viewport = [1440.0, 900.0];
+    let library = |action| UiAction::BrushLibrary { action };
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    for own in 1..=9 {
+        session.dispatch(library(BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush })).unwrap();
+        session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [layer_core::DefaultBrushPreset::Bright as u32].into(), destination: SetKey::Own(own), index: None })).unwrap();
+    }
+    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Bright as u32 }).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    let mut now = 400_000_000;
+    let mut publish = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, actions: Vec<UiAction>| {
+        for action in actions { session.dispatch(action).unwrap(); }
+        for _ in 0..2 {
+            now += 400_000_000;
+            host.update_snapshot(apply_host_measurements(session, viewport, 1.0, now), now);
+            let _ = host.build_scene(viewport, 1.0, Some(true), now);
+        }
+        now
+    };
+    type Shown = (Vec<(String, ctk_scene::Rect)>, Option<ctk_scene::Rect>, usize);
+    let shown = |host: &WorkspaceHost| -> Shown {
+        let layout = host.latest_layout();
+        let parts: Vec<_> = layout.hits.iter().filter_map(|(rect, hit)| layout.parts.panel(*hit).filter(|(panel, _)| *panel == Panel::Brushes).map(|(_, part)| (*rect, part))).collect();
+        let tree = host.build_accessibility_tree();
+        let named = |rect: ctk_scene::Rect| tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Button && node.bounds().is_some_and(|b| (b.x0 as f32 - rect.x).abs() < 1.0 && (b.y0 as f32 - rect.y).abs() < 1.0))
+            .and_then(|(_, node)| node.label().map(str::to_owned)).unwrap_or_default();
+        let sets = parts.iter().filter(|(_, part)| matches!(part, PanelPart::ToolChoice { grab, .. } if !matches!(grab, BubbleGrab::Variant { variant: ToolVariant::BrushPreset { .. } })));
+        let rows: std::collections::BTreeSet<_> = sets.map(|(rect, _)| rect.y as i32).collect();
+        (parts.iter().filter(|(_, part)| matches!(part, PanelPart::LocalButton { .. })).map(|(rect, _)| (named(*rect), *rect)).collect(),
+            parts.iter().find(|(_, part)| matches!(part, PanelPart::Splitter { .. })).map(|(rect, _)| *rect), rows.len())
+    };
+    let center = |rect: ctk_scene::Rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let saved = |out: &[UiAction]| out.iter().filter_map(|action| match action {
+        UiAction::Customize { action: CustomizationAction::SetToolSetRows { panel: Panel::Brushes, rows } } => Some(*rows), _ => None,
+    }).collect::<Vec<_>>();
+    let mut t = publish(&mut host, &mut session, Vec::new());
+
+    let (buttons, edge, rows) = shown(&host);
+    assert_eq!((buttons.len(), rows), (1, 2), "one library: no library button, only what is left over: {buttons:?}");
+    assert!(buttons[0].0.ends_with(" more"), "{buttons:?}");
+    let from = center(edge.unwrap());
+    for (step, phase) in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Move].into_iter().enumerate() {
+        let _ = host.pointer_event(phase, PointerButton::Primary, [from[0], from[1] + step as f32 * 16.0], viewport, t + step as u64 * 20_000_000);
+    }
+    let _ = host.build_scene(viewport, 1.0, Some(true), t + 60_000_000);
+    assert_eq!(shown(&host).2, 3, "the rows follow the drag");
+    let out: Vec<_> = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [from[0], from[1] + 32.0], viewport, t + 80_000_000).into_ui_actions().collect();
+    assert_eq!(saved(&out), [3]);
+    t = publish(&mut host, &mut session, out);
+    for (expected, start) in [(1, t), (2, t + 2_000_000_000)] {
+        let at = center(shown(&host).1.unwrap());
+        let mut out = Vec::new();
+        for (step, phase) in [ContactPhase::Down, ContactPhase::Up, ContactPhase::Down, ContactPhase::Up].into_iter().enumerate() {
+            out.extend(host.pointer_event(phase, PointerButton::Primary, at, viewport, start + step as u64 * 40_000_000).into_ui_actions());
+        }
+        assert_eq!(saved(&out).last(), Some(&expected));
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetToolSetRows { panel: Panel::Brushes, rows: expected } }).unwrap();
+        publish(&mut host, &mut session, Vec::new());
+    }
+    let tree = host.build_accessibility_tree();
+    let (node, edge) = tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Splitter && node.min_numeric_value() == Some(1.0)).expect("the edge is a splitter");
+    assert!(edge.numeric_value() == Some(2.0) && edge.max_numeric_value() > Some(3.0), "{edge:?}");
+    host.set_focused_a11y_node_keyboard(Some(*node));
+    for (keysym, rows) in [(KEYSYM_DOWN, 3), (KEYSYM_UP, 1)] {
+        let out: Vec<_> = host.key_press(&ctk::KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::default() }, ctk::KeyPhase::Down(None), 9_000_000_000).into_ui_actions().collect();
+        assert_eq!(saved(&out), [rows]);
+    }
+
+    session.dispatch(library(BrushLibraryAction::NewLibrary { sets: (2..=9).map(SetKey::Own).collect() })).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    let mut t = publish(&mut host, &mut session, Vec::new());
+    let main = shown(&host).0[0].clone();
+    assert_eq!(main.0, "Capy Library");
+    for (name, rect) in shown(&host).0 {
+        let _ = host.pointer_hover(Some(center(rect)), t);
+        t += ctk::TOOLTIP_DELAY_NS + 10_000_000;
+        let _ = host.tick_timers(t);
+        assert!(host.active_tooltip_popup().is_none(), "{name} can be read without a tooltip");
+        let _ = host.pointer_hover(None, t);
+    }
+    let out: Vec<_> = host.pointer_click(center(main.1), viewport, t).into_ui_actions().collect();
+    assert!(matches!(out[..], [UiAction::BrushLibrary { action: BrushLibraryAction::OpenSetList { purpose: layer_ui::SetListPurpose::ToolSet } }]), "{out:?}");
+    t = publish(&mut host, &mut session, out);
+    let heading = session.state().set_list.as_ref().unwrap().rows.iter().filter(|row| row.icon.is_none()).nth(1).unwrap().label.to_string();
+    let tree = host.build_accessibility_tree();
+    let row = tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Heading && node.label() == Some(heading.as_str())).and_then(|(_, node)| node.bounds()).unwrap();
+    let out: Vec<_> = host.pointer_click([(row.x0 + row.x1) as f32 * 0.5, (row.y0 + row.y1) as f32 * 0.5], viewport, t).into_ui_actions().collect();
+    publish(&mut host, &mut session, out);
+    assert_eq!(shown(&host).0[0].0, heading, "the Tool Set shows that library");
+    assert!(session.state().set_list.is_none() && session.state().brush_settings.is_none(), "without the drawer");
+
+    session.dispatch(library(BrushLibraryAction::RenameSet { set: SetKey::Own(5), name: "Waves".into() })).unwrap();
+    for (by_key, typed, set, place) in [(false, "wav", SetKey::Own(5), None), (true, "wav", SetKey::Own(5), None), (true, "g-pen", SetKey::Builtin(layer_ui::ToolGroup::Pen), Some("Pen · Capy Library"))] {
+        session.dispatch(UiAction::SelectLibrarySet { set: SetKey::Own(1) }).unwrap();
+        let mut t = publish(&mut host, &mut session, Vec::new());
+        let chip = host.build_accessibility_tree().nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Button && node.label() == Some("Capy Library")).unwrap().0;
+        let press = |host: &mut WorkspaceHost, keysym: u32, text: &str, t: u64| -> Vec<UiAction> {
+            host.key_press(&ctk::KeyPress { keysym, utf8: text.into(), modifiers: KeyModifiers::default() }, ctk::KeyPhase::Down(None), t).into_ui_actions().collect()
+        };
+        let opened = if by_key { host.set_focused_a11y_node_keyboard(Some(chip)); press(&mut host, KEYSYM_RETURN, "\r", t) }
+            else { host.pointer_click(center(shown(&host).0[0].1), viewport, t).into_ui_actions().collect() };
+        t = publish(&mut host, &mut session, opened);
+        for letter in typed.chars() {
+            let typed = press(&mut host, u32::from(letter), &letter.to_string(), t);
+            t = publish(&mut host, &mut session, typed);
+        }
+        let list = session.state().set_list.clone().unwrap();
+        let label = &list.rows.iter().find(|row| Some(row.key) == list.start()).unwrap().label;
+        let tree = host.build_accessibility_tree();
+        assert!(tree.nodes.iter().any(|(_, node)| node.role() == accesskit::Role::ListItem && node.label() == Some(&**label) && node.description() == place), "{typed}: where a brush is can be read");
+        let chosen = press(&mut host, KEYSYM_RETURN, "\r", t);
+        publish(&mut host, &mut session, chosen);
+        assert_eq!(layer_ui::ResolvedLibrary::of(&session.editing_state().tools).set_of(session.state().brush.preset), Some(set), "Enter takes what was typed");
+        assert_eq!((host.focused_a11y_node(), host.focus_visible()), (Some(chip), by_key), "the chip shows focus only to a painter who came by key");
+    }
+
+    session.dispatch(UiAction::SelectBrushSet { group: layer_ui::ToolGroup::Paint }).unwrap();
+    let t = publish(&mut host, &mut session, Vec::new());
+    let before = shown(&host);
+    let brush_rect = |host: &WorkspaceHost| {
+        let tree = host.build_accessibility_tree();
+        let first_id = session.state().tool_panel_presentation(Panel::Brushes, None).subtools[0].label.to_string();
+        let bounds = tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Button && node.label() == Some(first_id.as_str()))
+            .and_then(|(_, node)| node.bounds())?;
+        Some(ctk_scene::Rect::new(bounds.x0 as f32, bounds.y0 as f32, (bounds.x1 - bounds.x0) as f32, (bounds.y1 - bounds.y0) as f32))
+    };
+    let brush_before = brush_rect(&host).expect("a visible brush in Tool Set");
+    let _ = host.scroll_event([brush_before.x + 12.0, brush_before.y + 12.0], [0.0, 90.0], t + 10_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), t + 20_000_000);
+    let after = shown(&host);
+    assert_eq!((after.0[0].1, after.1), (before.0[0].1, before.1), "library and divider stay put while brushes scroll");
+    assert!(brush_rect(&host).is_none_or(|r| r.y < brush_before.y - 10.0), "brushes scrolled under the divider");
+    let rows_before = session.state().workspace.layout.tool_set_rows(Panel::Brushes);
+    let _ = host.build_scene([1440.0, 480.0], 1.0, Some(true), t + 40_000_000);
+    assert_eq!(session.state().workspace.layout.tool_set_rows(Panel::Brushes), rows_before, "resize never rewrites saved tool_set_rows");
+}
+
+#[test]
+fn set_list_cut_names_and_headings_show_their_full_name_as_a_tooltip() {
+    use layer_ui::{BrushLibraryAction, SetKey, SetListPurpose};
+    let viewport = [1440.0, 900.0];
+    let long_set = "Watercolors and Dry Brush Studies from Winter 2026";
+    let short_set = "Leaf";
+    let long_lib = "Studio Botanical and Landscape Collection of 2026";
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    let library = |action| UiAction::BrushLibrary { action };
+    let brush = layer_core::DefaultBrushPreset::Bright as u32;
+    session.dispatch(library(BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush })).unwrap();
+    session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [brush].into(), destination: SetKey::Own(1), index: None })).unwrap();
+    session.dispatch(library(BrushLibraryAction::RenameSet { set: SetKey::Own(1), name: long_set.into() })).unwrap();
+    session.dispatch(library(BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush })).unwrap();
+    session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [brush].into(), destination: SetKey::Own(2), index: None })).unwrap();
+    session.dispatch(library(BrushLibraryAction::RenameSet { set: SetKey::Own(2), name: short_set.into() })).unwrap();
+    session.dispatch(library(BrushLibraryAction::NewLibrary { sets: vec![SetKey::Own(1), SetKey::Own(2)] })).unwrap();
+    let own_lib = layer_ui::ResolvedLibrary::of(&session.editing_state().tools).library_of(SetKey::Own(1));
+    session.dispatch(library(BrushLibraryAction::RenameLibrary { library: own_lib, name: long_lib.into() })).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+
+    for purpose in [
+        SetListPurpose::ToolSet,
+        SetListPurpose::MoveBrushes { ids: [brush].into() },
+    ] {
+        session.dispatch(library(BrushLibraryAction::OpenSetList { purpose })).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now = 400_000_000;
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, now);
+        host.update_snapshot(snap, now);
+        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+        let tree = host.build_accessibility_tree();
+        let row_tip = |host: &mut WorkspaceHost, label: &str, t: &mut u64| -> Option<String> {
+            let bounds = tree.nodes.iter()
+                .find(|(_, node)| matches!(node.role(), accesskit::Role::ListItem | accesskit::Role::Heading) && node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("row {label:?} missing"));
+            let at = [(bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5];
+            *t += 10_000_000;
+            let _ = host.pointer_hover(Some(at), *t);
+            *t += ctk::TOOLTIP_DELAY_NS + 10_000_000;
+            let _ = host.tick_timers(*t);
+            host.active_tooltip_popup().and_then(|popup| match &popup.kind {
+                ctk::PopupKind::Tooltip(tip) => Some(tip.text.to_string()),
+                _ => None,
+            })
+        };
+        assert_eq!(row_tip(&mut host, long_set, &mut now).as_deref(), Some(long_set));
+        assert_eq!(row_tip(&mut host, short_set, &mut now), None);
+        assert_eq!(row_tip(&mut host, long_lib, &mut now).as_deref(), Some(long_lib));
+        assert_eq!(row_tip(&mut host, "Capy Library", &mut now), None);
+        session.dispatch(library(BrushLibraryAction::CloseSetList)).unwrap();
+    }
+}
+
+#[test]
+fn set_list_keeps_one_highlight_across_pointer_focus_and_arrows() {
+    use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_RETURN};
+    use ctk_scene::Rect;
+    use layer_ui::{BrushLibraryAction, SetKey, SetListPurpose};
+    let viewport = [1440.0, 900.0];
+    let library = |action| UiAction::BrushLibrary { action };
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let brush = layer_core::DefaultBrushPreset::Bright as u32;
+    for (own, name) in [(1, "Alpha"), (2, "Beta"), (3, "Gamma")] {
+        session.dispatch(library(BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush })).unwrap();
+        session.dispatch(library(BrushLibraryAction::RenameSet { set: SetKey::Own(own), name: name.into() })).unwrap();
+    }
+    session.dispatch(library(BrushLibraryAction::NewLibrary { sets: vec![SetKey::Own(1), SetKey::Own(2), SetKey::Own(3)] })).unwrap();
+    let own_lib = layer_ui::ResolvedLibrary::of(&session.editing_state().tools).library_of(SetKey::Own(1));
+    session.dispatch(library(BrushLibraryAction::RenameLibrary { library: own_lib, name: "Studio".into() })).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    let purpose = SetListPurpose::MoveBrushes { ids: [brush].into() };
+    session.dispatch(library(BrushLibraryAction::OpenSetList { purpose: purpose.clone() })).unwrap();
+
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    let mut now = 400_000_000;
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, now);
+    host.update_snapshot(snap, now);
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    now += 400_000_000;
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    let tree = host.build_accessibility_tree();
+    let find_row = |label: &str| {
+        tree.nodes.iter()
+            .find(|(_, node)| matches!(node.role(), accesskit::Role::ListItem | accesskit::Role::Heading) && node.label() == Some(label))
+            .map(|(id, node)| {
+                let b = node.bounds().unwrap();
+                (*id, Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+            })
+            .unwrap_or_else(|| panic!("row {label:?} missing"))
+    };
+    let (alpha_id, alpha) = find_row("Alpha");
+    let (_, beta) = find_row("Beta");
+    let (_, gamma) = find_row("Gamma");
+    let (_, studio) = find_row("Studio");
+    let center = |r: Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    let lit_rows = |host: &mut WorkspaceHost, t: &mut u64| {
+        *t += 400_000_000;
+        let _ = host.build_scene(viewport, 1.0, Some(true), *t);
+        *t += 400_000_000;
+        let built = host.build_scene(viewport, 1.0, Some(true), *t);
+        let has_fill = |target: Rect| {
+            built.scene.display_list.commands.iter().any(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, transform, fill, .. } if fill[3] > 0.0 => {
+                    let world = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    (world.x - target.x).abs() < 1.0 && (world.y - target.y).abs() < 1.0
+                        && (world.width - target.width).abs() < 1.0 && (world.height - target.height).abs() < 1.0
+                }
+                _ => false,
+            })
+        };
+        ["Alpha", "Beta", "Gamma"].into_iter().zip([alpha, beta, gamma])
+            .filter_map(|(name, r)| has_fill(r).then_some(name))
+            .collect::<Vec<_>>()
+    };
+
+    let _ = host.pointer_hover(Some(center(gamma)), now + 10_000_000);
+    assert_eq!(lit_rows(&mut host, &mut now), ["Gamma"]);
+
+    let focus = a11y_action(&mut host, accesskit::Action::Focus, alpha_id, None, now + 10_000_000);
+    assert!(focus.consumed);
+    assert_eq!(lit_rows(&mut host, &mut now), ["Alpha"], "accessibility focus moves the sole highlight to Alpha");
+
+    let _ = host.key_event(&ctk::KeyPress { keysym: KEYSYM_DOWN, utf8: String::new(), modifiers: KeyModifiers::default() }, now + 10_000_000);
+    let _ = host.pointer_hover(Some(center(gamma)), now + 20_000_000);
+    assert_eq!(lit_rows(&mut host, &mut now), ["Beta"], "arrow moves highlight to Beta and resting pointer on Gamma does not steal it");
+
+    let enter = host.key_event(&ctk::KeyPress { keysym: KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() }, now + 30_000_000);
+    assert!(enter.ui_actions().any(|action| matches!(
+        action,
+        UiAction::BrushLibrary { action: BrushLibraryAction::MoveBrushes { destination, .. } } if *destination == SetKey::Own(2)
+    )), "Enter picks Beta (the lit cursor), not Alpha: {:?}", enter.ui_actions().collect::<Vec<_>>());
+    for action in enter.into_ui_actions() { session.dispatch(action).unwrap(); }
+
+    session.dispatch(library(BrushLibraryAction::OpenSetList { purpose })).unwrap();
+    now += 400_000_000;
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, now);
+    host.update_snapshot(snap, now);
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    now += 400_000_000;
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    let _ = host.pointer_hover(Some(center(alpha)), now + 10_000_000);
+    assert_eq!(lit_rows(&mut host, &mut now), ["Alpha"]);
+    let _ = host.pointer_hover(Some(center(studio)), now + 10_000_000);
+    assert!(lit_rows(&mut host, &mut now).is_empty(), "moving the pointer onto a passive heading clears the highlight");
+    let enter = host.key_event(&ctk::KeyPress { keysym: KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() }, now + 20_000_000);
+    assert!(enter.ui_actions().next().is_none(), "Enter does nothing when no row is lit");
+}
+
+#[test]
+fn empty_set_is_dimmed_unclickable_plain_row_in_tool_set_and_more_list() {
+    use layer_ui::{BrushLibraryAction, SetKey, SetListPurpose};
+    let viewport = [1440.0, 900.0];
+    let library = |action| UiAction::BrushLibrary { action };
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    let bright = layer_core::DefaultBrushPreset::Bright as u32;
+    session.dispatch(library(BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush })).unwrap();
+    session.dispatch(library(BrushLibraryAction::RenameSet { set: SetKey::Own(1), name: "Filled".into() })).unwrap();
+    session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [bright].into(), destination: SetKey::Own(1), index: None })).unwrap();
+    for (own, name) in [(2, "Empty Chip"), (3, "Empty A"), (4, "Empty B"), (5, "Empty C")] {
+        session.dispatch(library(BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush })).unwrap();
+        session.dispatch(library(BrushLibraryAction::RenameSet { set: SetKey::Own(own), name: name.into() })).unwrap();
+    }
+    session.dispatch(library(BrushLibraryAction::NewLibrary { sets: (1..=5).map(SetKey::Own).collect() })).unwrap();
+    let copied = layer_ui::ResolvedLibrary::of(&session.editing_state().tools).brushes_of(SetKey::Own(1))[0];
+    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    session.dispatch(UiAction::SelectBrush { id: copied }).unwrap();
+
+    let empty_chip_item = session.state().tool_set.groups.iter().find(|g| &*g.label == "Empty Chip").expect("empty chip item");
+    assert!(!empty_chip_item.enabled && empty_chip_item.tap_action.is_none());
+
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    let mut now = 400_000_000;
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, now);
+    host.update_snapshot(snap, now);
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    let tree = host.build_accessibility_tree();
+    let (_, chip_node) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Empty Chip")).expect("Empty Chip a11y node");
+    assert_eq!(chip_node.role(), accesskit::Role::ListItem);
+    assert!(chip_node.is_disabled());
+    assert!(!chip_node.supports_action(accesskit::Action::Click));
+    let cb = chip_node.bounds().expect("Empty Chip bounds");
+    let click = host.pointer_click([(cb.x0 + cb.x1) as f32 * 0.5, (cb.y0 + cb.y1) as f32 * 0.5], viewport, now + 20_000_000);
+    assert!(click.ui_actions().next().is_none(), "clicking an empty set chip must do nothing");
+
+    session.dispatch(library(BrushLibraryAction::OpenSetList { purpose: SetListPurpose::ToolSet })).unwrap();
+    now += 200_000_000;
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, now);
+    host.update_snapshot(snap, now);
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    let tree = host.build_accessibility_tree();
+    let (_, more_node) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Empty A")).expect("Empty A in more list");
+    assert_eq!(more_node.role(), accesskit::Role::ListItem);
+    assert!(more_node.is_disabled());
+    assert!(!more_node.supports_action(accesskit::Action::Click));
+    let mb = more_node.bounds().expect("Empty A bounds");
+    let click = host.pointer_click([(mb.x0 + mb.x1) as f32 * 0.5, (mb.y0 + mb.y1) as f32 * 0.5], viewport, now + 20_000_000);
+    assert!(click.ui_actions().next().is_none(), "clicking an empty set row in N more must do nothing");
+}
+
+#[test]
+fn tool_set_chips_require_a_hold_to_reorder_while_plain_drag_pulls_bubbles_and_brush_rows_keep_immediate_drag() {
+    use layer_ui::{BrushLibraryAction, SetKey};
+    let viewport = [1440.0, 900.0];
+    let library = |action| UiAction::BrushLibrary { action };
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    let bright = layer_core::DefaultBrushPreset::Bright as u32;
+    let first = SetKey::Own(1);
+    let second = SetKey::Own(2);
+    for (set, name) in [(first, "First"), (second, "Second")] {
+        session.dispatch(library(BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush })).unwrap();
+        session.dispatch(library(BrushLibraryAction::RenameSet { set, name: name.into() })).unwrap();
+        session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [bright].into(), destination: set, index: None })).unwrap();
+    }
+    session.dispatch(library(BrushLibraryAction::NewLibrary { sets: vec![first, second] })).unwrap();
+    let brush = layer_ui::ResolvedLibrary::of(&session.editing_state().tools).brushes_of(first)[0];
+    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    session.dispatch(UiAction::SelectBrush { id: brush }).unwrap();
+
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    let mut now = 400_000_000u64;
+    let mut rev = 1u64;
+    let mut sync = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, now: &mut u64| {
+        *now += 200_000_000;
+        rev += 1;
+        host.update_snapshot(apply_host_measurements(session, viewport, 1.0, rev), *now);
+        let _ = host.build_scene(viewport, 1.0, Some(true), *now);
+    };
+    sync(&mut host, &mut session, &mut now);
+
+    let chip_rect = |host: &WorkspaceHost, target: SetKey| {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| {
+            let (Panel::Brushes, PanelPart::ToolChoice { grab: BubbleGrab::Variant { variant: ToolVariant::BrushSet { set } }, .. }) = layout.parts.panel(*hit)? else { return None };
+            (set == target).then_some(*rect)
+        }).unwrap_or_else(|| panic!("chip {target:?} missing"))
+    };
+    let brush_rect = |host: &WorkspaceHost, target: u32| {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| {
+            let (Panel::Brushes, PanelPart::ToolChoice { grab: BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } }, .. }) = layout.parts.panel(*hit)? else { return None };
+            (id == target).then_some(*rect)
+        }).unwrap_or_else(|| panic!("brush {target} missing"))
+    };
+    let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+
+    for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
+        let r0 = chip_rect(&host, first);
+        let r1 = chip_rect(&host, second);
+        let start = center(r0);
+        let end = [r1.x + r1.width * 0.8, r1.y + r1.height * 0.5];
+        let contact_id = 10 + u64::from(device);
+        now += 50_000_000;
+        let _ = send_device_contact(&mut host, device, contact_id, ContactPhase::Down, start, viewport, now);
+        for step in 1..=6 {
+            let t = step as f32 / 6.0;
+            now += 16_000_000;
+            let pos = [start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t];
+            let _ = send_device_contact(&mut host, device, contact_id, ContactPhase::Move, pos, viewport, now);
+        }
+        now += 16_000_000;
+        let up = send_device_contact(&mut host, device, contact_id, ContactPhase::Up, end, viewport, now);
+        let actions: Vec<_> = up.into_ui_actions().collect();
+        assert!(
+            !actions.iter().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::MoveSets { .. } })),
+            "{name} drag without hold must not reorder Tool Set chips: {actions:?}"
+        );
+    }
+
+    let r0 = chip_rect(&host, first);
+    let start = center(r0);
+    let canvas_pt = [viewport[0] * 0.65, viewport[1] * 0.5];
+    now += 50_000_000;
+    let mut bubble_actions = Vec::new();
+    let _ = send_device_contact(&mut host, 0, 20, ContactPhase::Down, start, viewport, now);
+    for step in 1..=8 {
+        let t = step as f32 / 8.0;
+        now += 16_000_000;
+        let pos = [start[0] + (canvas_pt[0] - start[0]) * t, start[1] + (canvas_pt[1] - start[1]) * t];
+        bubble_actions.extend(send_device_contact(&mut host, 0, 20, ContactPhase::Move, pos, viewport, now).into_ui_actions());
+    }
+    now += 16_000_000;
+    bubble_actions.extend(send_device_contact(&mut host, 0, 20, ContactPhase::Up, canvas_pt, viewport, now).into_ui_actions());
+    assert!(
+        bubble_actions.iter().any(|a| matches!(a, UiAction::Bubble { .. })),
+        "plain drag of a set chip out of Tool Set must still tear a bubble: {bubble_actions:?}"
+    );
+
+    for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
+        let order: Vec<_> = session.state().tool_set.groups.iter().filter_map(layer_ui::ToolSetItem::set_key).collect();
+        let (from_set, to_set) = (order[0], order[1]);
+        let r0 = chip_rect(&host, from_set);
+        let r1 = chip_rect(&host, to_set);
+        let start = center(r0);
+        let end = [r1.x + r1.width * 0.85, r1.y + r1.height * 0.5];
+        let contact_id = 30 + u64::from(device);
+        now += 50_000_000;
+        let _ = send_device_contact(&mut host, device, contact_id, ContactPhase::Down, start, viewport, now);
+        let due = host.next_timer_ns().unwrap_or_else(|| panic!("{name} hold timer must be armed on Tool Set chip"));
+        now = due + 1_000_000;
+        let _ = host.tick_timers(now);
+        for step in 1..=6 {
+            let t = step as f32 / 6.0;
+            now += 16_000_000;
+            let pos = [start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t];
+            let _ = send_device_contact(&mut host, device, contact_id, ContactPhase::Move, pos, viewport, now);
+        }
+        now += 16_000_000;
+        let dropped = send_device_contact(&mut host, device, contact_id, ContactPhase::Up, end, viewport, now);
+        let actions: Vec<_> = dropped.into_ui_actions().collect();
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::MoveSets { sets, .. } } if *sets == [from_set])),
+            "{name} held drag on Tool Set chip must reorder: {actions:?}"
+        );
+        for action in actions { session.dispatch(action).unwrap(); }
+        sync(&mut host, &mut session, &mut now);
+        let after: Vec<_> = session.state().tool_set.groups.iter().filter_map(layer_ui::ToolSetItem::set_key).collect();
+        assert_eq!(after[0], to_set, "{name} held drag must swap chip order");
+    }
+
+    let br = brush_rect(&host, brush);
+    let target_chip = chip_rect(&host, second);
+    let start = center(br);
+    let end = center(target_chip);
+    now += 50_000_000;
+    let _ = send_device_contact(&mut host, 0, 50, ContactPhase::Down, start, viewport, now);
+    for step in 1..=6 {
+        let t = step as f32 / 6.0;
+        now += 16_000_000;
+        let pos = [start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t];
+        let _ = send_device_contact(&mut host, 0, 50, ContactPhase::Move, pos, viewport, now);
+    }
+    now += 16_000_000;
+    let dropped = send_device_contact(&mut host, 0, 50, ContactPhase::Up, end, viewport, now);
+    let actions: Vec<_> = dropped.into_ui_actions().collect();
+    assert!(
+        actions.iter().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::MoveBrushes { destination, .. } } if *destination == second)),
+        "brush row below still drags onto a chip without a hold: {actions:?}"
+    );
+}
+
+#[test]
+fn brush_drawer_shows_tooltips_only_for_cut_names() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use crate::overlays::OverlayPart;
+    use layer_ui::{BrushLibraryAction, BrushSettingsAction, SetKey};
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+    let viewport = [1440.0, 900.0];
+    let long_lib = "Studio Botanical and Landscape Collection of 2026";
+    let long_set = "Watercolors and Dry Brush Studies from Winter 2026";
+    let long_brush = "Extraordinarily Long Textured Watercolor Bristle Brush Study";
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+    let library = |action| UiAction::BrushLibrary { action };
+    let bright = layer_core::DefaultBrushPreset::Bright as u32;
+    session.dispatch(library(BrushLibraryAction::OpenLibrary)).unwrap();
+    session.dispatch(library(BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush })).unwrap();
+    session.dispatch(library(BrushLibraryAction::RenameSet { set: SetKey::Own(1), name: long_set.into() })).unwrap();
+    session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [bright].into(), destination: SetKey::Own(1), index: None })).unwrap();
+    session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [bright].into(), destination: SetKey::Own(1), index: None })).unwrap();
+    let brushes = layer_ui::ResolvedLibrary::of(&session.editing_state().tools).brushes_of(SetKey::Own(1)).to_vec();
+    let (short_brush, cut_brush) = (brushes[0], brushes[1]);
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Rename { id: short_brush, name: "Leaf".into() } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Rename { id: cut_brush, name: long_brush.into() } }).unwrap();
+    session.dispatch(library(BrushLibraryAction::NewLibrary { sets: vec![SetKey::Own(1)] })).unwrap();
+    let own_lib = layer_ui::ResolvedLibrary::of(&session.editing_state().tools).library_of(SetKey::Own(1));
+    session.dispatch(library(BrushLibraryAction::RenameLibrary { library: own_lib, name: long_lib.into() })).unwrap();
+    session.dispatch(library(BrushLibraryAction::SelectSet { set: SetKey::Own(1) })).unwrap();
+
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    let mut now = 400_000_000u64;
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, now);
+    host.update_snapshot(snap, now);
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    now += 400_000_000;
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    let tree = host.build_accessibility_tree();
+
+    let item_tip = |host: &mut WorkspaceHost, item: LibraryItem, t: &mut u64| -> Option<String> {
+        let node = OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Library(item)), target: FormTarget::Activate }).node().unwrap();
+        let b = tree.nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("missing {item:?}"));
+        let at = [(b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5];
+        *t += 10_000_000;
+        let _ = host.pointer_hover(None, *t);
+        *t += 10_000_000;
+        let _ = host.pointer_hover(Some(at), *t);
+        *t += ctk::TOOLTIP_DELAY_NS + 10_000_000;
+        let _ = host.tick_timers(*t);
+        host.active_tooltip_popup().and_then(|popup| match &popup.kind {
+            ctk::PopupKind::Tooltip(tip) => Some(tip.text.to_string()),
+            _ => None,
+        })
+    };
+
+    assert_eq!(item_tip(&mut host, LibraryItem::Recent, &mut now), None);
+    assert_eq!(item_tip(&mut host, LibraryItem::Heading(layer_ui::LibraryKey::Main), &mut now), None);
+    assert_eq!(item_tip(&mut host, LibraryItem::Set(SetKey::Builtin(layer_ui::ToolGroup::Pencil)), &mut now), None);
+    assert_eq!(item_tip(&mut host, LibraryItem::Brush(short_brush), &mut now), None);
+    assert_eq!(item_tip(&mut host, LibraryItem::Heading(own_lib), &mut now).as_deref(), Some(long_lib));
+    assert_eq!(item_tip(&mut host, LibraryItem::Set(SetKey::Own(1)), &mut now).as_deref(), Some(long_set));
+    assert_eq!(item_tip(&mut host, LibraryItem::Brush(cut_brush), &mut now).as_deref(), Some(long_brush));
+}
+
+#[test]
+fn open_menu_marks_tool_set_and_drawer_opener_and_blocks_background_tooltip() {
+    use crate::{brush_library::LibraryItem, brush_settings::BrushItem, dialogs::DialogItem};
+    use layer_ui::{BrushLibraryAction, ResolvedLibrary, Tool};
+    use layer_ui_kit::components::form::FormTarget;
+    let viewport = [1440.0, 900.0];
+    let library = |action| UiAction::BrushLibrary { action };
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    session.dispatch(library(BrushLibraryAction::NewSet { tool: Tool::Brush })).unwrap();
+    let set = *ResolvedLibrary::of(&session.editing_state().tools).all_sets().iter().find(|set| set.is_own()).unwrap();
+    session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [layer_core::DefaultBrushPreset::Bright as u32].into(), destination: set, index: None })).unwrap();
+    session.dispatch(library(BrushLibraryAction::NewLibrary { sets: vec![set] })).unwrap();
+    session.dispatch(UiAction::SelectLibrarySet { set }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    let mut now = 400_000_000;
+    let publish = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, now: &mut u64| {
+        for _ in 0..3 {
+            *now += 400_000_000;
+            let snap = apply_host_measurements(session, viewport, 1.0, *now);
+            host.update_snapshot(snap, *now);
+            for action in host.build_scene(viewport, 1.0, Some(true), *now).actions {
+                if matches!(action, UiAction::BrushSettings { .. }) { session.dispatch(action).unwrap(); }
+            }
+        }
+    };
+    publish(&mut host, &mut session, &mut now);
+
+    let tool_set_chip = |host: &WorkspaceHost, pred: &dyn Fn(&PanelPart) -> bool| {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| {
+            layout.parts.panel(*hit)
+                .filter(|(panel, part)| *panel == Panel::Brushes && pred(part))
+                .map(|_| *rect)
+        })
+    };
+    let set_rect = tool_set_chip(&host, &|part| matches!(part, PanelPart::ToolChoice { grab, .. } if !matches!(grab, BubbleGrab::Variant { variant: ToolVariant::BrushPreset { .. } }))).unwrap();
+    let pt = [set_rect.x + set_rect.width * 0.5, set_rect.y + set_rect.height * 0.5];
+    let sec = host.secondary_click(pt, now + 10_000_000);
+    assert!(sec.consumed && host.active_menu_popup().is_some());
+    assert!(host.menu_opener_node().is_some(), "Tool Set set chip records its opener node");
+    let _ = host.pointer_hover(Some(pt), now + 30_000_000);
+    let _ = host.tick_timers(now + 30_000_000 + ctk::TOOLTIP_DELAY_NS + 10_000_000);
+    assert!(host.active_tooltip_popup().is_none(), "no background tooltip while menu is open");
+    host.dismiss_all_popups(&mut crate::UiEventOutcome::default());
+    assert_eq!(host.menu_opener_node(), None, "closing menu clears opener");
+
+    let lib_rect = tool_set_chip(&host, &|part| matches!(part, PanelPart::LocalButton { .. })).unwrap();
+    let lib_pt = [lib_rect.x + lib_rect.width * 0.5, lib_rect.y + lib_rect.height * 0.5];
+    let out: Vec<_> = host.pointer_click(lib_pt, viewport, now + 50_000_000).into_ui_actions().collect();
+    for action in out { session.dispatch(action).unwrap(); }
+    publish(&mut host, &mut session, &mut now);
+    let _ = host.pointer_hover(Some(lib_pt), now + 10_000_000);
+    let _ = host.tick_timers(now + 10_000_000 + ctk::TOOLTIP_DELAY_NS + 10_000_000);
+    assert!(host.active_tooltip_popup().is_none(), "hovering the chip behind the set-list popover never shows a tooltip");
+    session.dispatch(library(BrushLibraryAction::CloseSetList)).unwrap();
+
+    session.dispatch(library(BrushLibraryAction::OpenLibrary)).unwrap();
+    publish(&mut host, &mut session, &mut now);
+    let set_node = dialog_node(DialogItem::Brush(BrushItem::Library(LibraryItem::Set(set))), FormTarget::Activate);
+    let dpt = node_center(&mut host, set_node);
+    let sec = host.secondary_click(dpt, now + 10_000_000);
+    assert!(sec.consumed && host.active_menu_popup().is_some());
+    assert_eq!(host.menu_opener_node(), Some(set_node), "drawer set row keeps its opener node while menu is open");
+    host.dismiss_all_popups(&mut crate::UiEventOutcome::default());
+    assert_eq!(host.menu_opener_node(), None);
 }
 
 #[test]
@@ -20925,7 +21567,7 @@ fn dragging_a_set_onto_a_tool_button_shows_it_under_that_tool() {
             let start = if from_drawer {
                 node_center(&mut host, dialog_node(DialogItem::Brush(BrushItem::Library(LibraryItem::Set(set))), FormTarget::Activate))
             } else {
-                center(part_rect(&|part| matches!(part, PanelPart::ToolChoice { action: UiAction::SelectLibrarySet { set: chip }, .. } if *chip == set)).expect("set chip"))
+                center(part_rect(&|part| tool_choice_set(part) == Some(set)).expect("set chip"))
             };
             let out = host.contact(source, ContactPhase::Down, start, viewport, t);
             publish(&mut host, &mut session, out);
@@ -20952,6 +21594,77 @@ fn dragging_a_set_onto_a_tool_button_shows_it_under_that_tool() {
 }
 
 #[test]
+fn set_drop_ignores_a_toolbar_button_covered_by_a_floating_panel() {
+    use crate::{brush_library::LibraryItem, brush_settings::BrushItem, dialogs::DialogItem};
+    use ctk::PointerSource::Mouse;
+    use layer_ui::{BrushLibraryAction, DockTarget, ResolvedLibrary, SetKey, Tool, ToolbarControl};
+    use layer_ui_kit::components::form::FormTarget;
+    let viewport = [1440.0, 900.0];
+    let library = |action| UiAction::BrushLibrary { action };
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    session.dispatch(library(BrushLibraryAction::NewSet { tool: Tool::Brush })).unwrap();
+    let set = *ResolvedLibrary::of(&session.editing_state().tools).all_sets().iter().find(|set| set.is_own()).unwrap();
+    session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [layer_core::DefaultBrushPreset::Bright as u32].into(), destination: set, index: None })).unwrap();
+    session.dispatch(UiAction::SelectLibrarySet { set }).unwrap();
+    session.dispatch(library(BrushLibraryAction::OpenLibrary)).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    let mut now = 400_000_000;
+    let mut publish = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome| {
+        for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
+        for _ in 0..2 {
+            now += 400_000_000;
+            let snap = apply_host_measurements(session, viewport, 1.0, now);
+            host.update_snapshot(snap, now);
+            for action in host.build_scene(viewport, 1.0, Some(true), now).actions {
+                if matches!(action, UiAction::BrushSettings { .. }) { session.dispatch(action).unwrap(); }
+            }
+        }
+        now
+    };
+    let _ = publish(&mut host, &mut session, crate::UiEventOutcome::default());
+    let layout = host.latest_layout();
+    let airbrush = layout.hits.iter()
+        .find_map(|(rect, hit)| layout.parts.with_panel(*hit, |_, part| matches!(part, PanelPart::ToolbarTile { control: ToolbarControl::Command { command: CommandId::Airbrush }, .. })).unwrap_or(false).then_some(*rect))
+        .expect("Airbrush button");
+    let center = |rect: ctk_scene::Rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+
+    session.dispatch(UiAction::MovePanel { panel: Panel::Color, target: DockTarget::Float { position: [0.0, (airbrush.y - 60.0).max(0.0)] }, viewport }).unwrap();
+    let mut t = publish(&mut host, &mut session, crate::UiEventOutcome::default());
+
+    let source = Mouse { button: ctk::MouseButton::Primary };
+    let start = node_center(&mut host, dialog_node(DialogItem::Brush(BrushItem::Library(LibraryItem::Set(set))), FormTarget::Activate));
+    let out = host.contact(source, ContactPhase::Down, start, viewport, t);
+    t = publish(&mut host, &mut session, out);
+    for point in [[start[0] - 60.0, start[1] + 5.0], center(airbrush)] {
+        let out = host.contact(source, ContactPhase::Move, point, viewport, t);
+        t = publish(&mut host, &mut session, out);
+    }
+    assert_eq!(host.show_under_rect(), None, "covered Airbrush button must not offer a drop target");
+    let out = host.contact(source, ContactPhase::Up, center(airbrush), viewport, t);
+    let _ = publish(&mut host, &mut session, out);
+    let shown = |session: &UiSession<DummyRenderer>, set: SetKey| {
+        let tools = session.editing_state().tools;
+        layer_ui::BrushSetFamily::Drawing.tools().iter().copied().filter(|&tool| ResolvedLibrary::of(&tools).sets_of(tool).contains(&set)).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&session, set), [Tool::Brush], "dropping over the covering panel leaves the set on Brush");
+
+    session.dispatch(UiAction::MovePanel { panel: Panel::Color, target: DockTarget::Float { position: [900.0, 200.0] }, viewport }).unwrap();
+    t = publish(&mut host, &mut session, crate::UiEventOutcome::default());
+    let start = node_center(&mut host, dialog_node(DialogItem::Brush(BrushItem::Library(LibraryItem::Set(set))), FormTarget::Activate));
+    let out = host.contact(source, ContactPhase::Down, start, viewport, t);
+    t = publish(&mut host, &mut session, out);
+    for point in [[start[0] - 60.0, start[1] + 5.0], center(airbrush)] {
+        let out = host.contact(source, ContactPhase::Move, point, viewport, t);
+        t = publish(&mut host, &mut session, out);
+    }
+    assert_eq!(host.show_under_rect(), Some(airbrush), "uncovered Airbrush button takes the drop");
+    let out = host.contact(source, ContactPhase::Up, center(airbrush), viewport, t);
+    let _ = publish(&mut host, &mut session, out);
+    assert_eq!(shown(&session, set), [Tool::Airbrush]);
+}
+
+#[test]
 fn an_own_sets_chip_opens_the_sets_menu_under_every_brush_tool() {
     use layer_core::DefaultBrushPreset as Preset;
     use layer_ui::{BrushLibraryAction, BrushSettingsAction, ResolvedLibrary, Tool};
@@ -20962,6 +21675,7 @@ fn an_own_sets_chip_opens_the_sets_menu_under_every_brush_tool() {
         session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool } }).unwrap();
         let set = *ResolvedLibrary::of(&session.editing_state().tools).all_sets().iter().find(|set| set.is_own()).unwrap();
         session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CopyBrushes { ids: [preset as u32].into(), destination: set, index: None } }).unwrap();
+        session.dispatch(UiAction::SelectLibrarySet { set }).unwrap();
         session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 1), 1);
@@ -22618,7 +23332,6 @@ fn phone_blenders_chip_strip_a11y_rects_match_drawn_and_hit_rects_after_auto_scr
     for set in &lib.sets {
         rows.push((set.label.to_string(), LibraryItem::Set(set.key)));
     }
-    rows.push(("+".to_owned(), LibraryItem::NewSet));
 
     let tree = host.build_accessibility_tree();
     let layout_hits = &host.latest_layout().hits;
@@ -22753,7 +23466,7 @@ fn brush_drawer_tap_again_hold_menu_and_handleless_reorder_across_mouse_pen_and_
             assert!(host.active_menu_popup().is_some(), "stationary {name} hold on {target_name} opens menu");
             let up = send_device_contact(&mut host, device, contact_id, ContactPhase::Up, pt, viewport, now + 10_000_000);
             assert!(
-                !up.ui_actions().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::ReorderBrush { .. } | BrushLibraryAction::ReorderSet { .. } })),
+                !up.ui_actions().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::ReorderBrush { .. } | BrushLibraryAction::MoveSets { .. } })),
                 "stationary {name} hold on {target_name} must not reorder"
             );
             assert!(host.active_menu_popup().is_some(), "lifting after stationary {name} hold keeps menu open");
@@ -22804,6 +23517,7 @@ fn brush_drawer_tap_again_hold_menu_and_handleless_reorder_across_mouse_pen_and_
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
         now += 50_000_000;
         let lib_now = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().clone();
+        let after = lib_now.sets.get(2).map(|row| row.key);
         let s0 = lib_now.sets[0].key;
         let s1 = lib_now.sets[1].key;
         let r0 = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(s0))), T::Activate));
@@ -22828,7 +23542,7 @@ fn brush_drawer_tap_again_hold_menu_and_handleless_reorder_across_mouse_pen_and_
         let dropped = send_device_contact(&mut host, device, contact_id, ContactPhase::Up, end, viewport, now);
         let actions: Vec<_> = dropped.into_ui_actions().collect();
         assert!(
-            actions.iter().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::ReorderSet { set, to_index: 1 } } if *set == s0)),
+            actions.iter().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::MoveSets { sets, before, .. } } if *sets == [s0] && *before == after)),
             "{name} set reorder failed: {actions:?}"
         );
         for a in actions { session.dispatch(a).unwrap(); }
@@ -23623,11 +24337,6 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     assert_eq!(recent_chip.height, large_scale.row_height(), "narrow Large chip strip height");
     assert_eq!(first_set_chip.height, large_scale.row_height(), "narrow Large set chip height");
     assert!((first_set_chip.x - recent_chip.max_x() - (layer_ui_kit::metrics::brush_library::CHIP_GAP * large_scale.factor()).round()).abs() < 0.01, "narrow Large chip gap");
-    narrow_host.sync_scroll_offset(crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibraryChips.key(), 2000.0);
-    let _ = narrow_host.build_scene(narrow_vp, 1.0, Some(true), 820_000_000);
-    let plus_chip = node_bounds(&narrow_host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::NewSet)), T::Activate));
-    assert_eq!(plus_chip.width, large_scale.row_height(), "narrow Large add-set chip width");
-    assert_eq!(plus_chip.height, large_scale.row_height(), "narrow Large add-set chip height");
 
     let short_vp = [1600.0, 372.0];
     let mut short_session = test_session_with_preset(Platform::Windows, [short_vp[0] as u32, short_vp[1] as u32], WorkspacePreset::Painter);
@@ -26708,6 +27417,7 @@ mod scroll_default_covers {
                         let skip = match layout.parts.panel(*hit) {
                             Some((_, PP::NumericReadout { bar_track: None, .. } | PP::PaletteSwatch { .. } | PP::CurvePlot { .. } | PP::NumericDial { .. } | PP::NavigatorOverview | PP::BarReorderGrip { .. } | PP::ToolbarTile { .. })) => true,
                             Some((_, PP::Slider { vertical, .. } | PP::NumericRange { vertical, .. })) => vertical == (scroll.axis == ctk::GestureAxis::Vertical),
+                            Some((_, PP::Splitter { splitter, .. })) => splitter.axis == scroll.axis,
                             Some((_, PP::LayerRow { geometry, .. })) => geometry.at_hit(*rect).grip.is_some_and(|g| g.contains(c)),
                             Some((_, PP::ColorWheelStage { wheel, stage_size, hdr_range, context, .. })) => context.is_some()
                                 && layer_ui::ColorStageContact::owns_point(wheel.to_array(), stage_size, hdr_range.is_some(), [c[0] - rect.x, c[1] - rect.y]),
@@ -27443,11 +28153,7 @@ fn ios_control_press_bounds_eraser_and_gpen_repro() {
         }
 
         let target_chip = layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit) {
-            Some((Panel::Brushes, PP::ToolChoice {
-                action: UiAction::SelectLibrarySet { .. } | UiAction::SelectToolGroup { .. } | UiAction::SelectBrushSet { .. }
-                    | UiAction::ChooseToolVariant { variant: ToolVariant::BrushSet { .. } | ToolVariant::BrushGroup { .. }, .. },
-                ..
-            })) => {
+            Some((Panel::Brushes, part)) if tool_choice_set(&part).is_some() => {
                 Some([r.x + r.width * 0.5, r.y + r.height * 0.5])
             }
             _ => None,

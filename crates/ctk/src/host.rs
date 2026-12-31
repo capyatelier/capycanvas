@@ -477,8 +477,16 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
             && !self.last_tooltip_key.as_ref().is_some_and(|(target, _)| live(target)) && self.close_tooltip()
     }
 
+    fn tooltip_blocked(&self, popups: &[ctk_scene::SurfaceEntry], hits: &OwnedHits<T, O>, target: &T) -> bool where T: PartialEq {
+        self.popups.top_menu().is_some()
+            || popups.iter().rev()
+                .find(|entry| entry.preset == ctk_scene::SurfacePreset::POPUP_MODAL)
+                .is_some_and(|entry| hits.surface_of(target) != Some(entry.id))
+    }
+
     pub fn reconcile_tooltip<C: Component<Target = T, Key = O>>(&mut self, components: &Components<C>, hits: &OwnedHits<T, O>) -> bool where T: PartialEq {
-        self.reconcile_tooltip_with(|t| components.target_is_live(t) && hits.iter().any(|(_, hit)| hit == t))
+        let blocked = self.last_tooltip_key.as_ref().is_some_and(|(target, _)| self.tooltip_blocked(components.scene_popups(), hits, target));
+        self.reconcile_tooltip_with(|t| !blocked && components.target_is_live(t) && hits.iter().any(|(_, hit)| hit == t))
     }
 
     pub fn dismiss_all_popups<C: Component<Key = O>>(&mut self, components: &mut Components<C>) -> bool {
@@ -626,12 +634,16 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
             self.close_tooltip()
         } else if let Some((hit, rect, _)) = next {
             let target = &hit.target;
-            let same_target = self.last_tooltip_key.as_ref().is_some_and(|(prev, _)| prev == target);
-            if same_target && self.last_tooltip_key.as_ref().is_some_and(|(_, ep)| *ep == Some(tooltip_epoch)) {
-                self.popups.reanchor_tooltip(rect)
+            if self.tooltip_blocked(components.scene_popups(), hits, target) {
+                self.close_tooltip()
             } else {
-                self.last_tooltip_key = Some((target.clone(), Some(tooltip_epoch)));
-                self.popups.derive_tooltip(tooltip_for(target).filter(|tip| !tip.is_empty()).map(|tip| (tip, rect)), same_target, tooltip_style, now_ns)
+                let same_target = self.last_tooltip_key.as_ref().is_some_and(|(prev, _)| prev == target);
+                if same_target && self.last_tooltip_key.as_ref().is_some_and(|(_, ep)| *ep == Some(tooltip_epoch)) {
+                    self.popups.reanchor_tooltip(rect)
+                } else {
+                    self.last_tooltip_key = Some((target.clone(), Some(tooltip_epoch)));
+                    self.popups.derive_tooltip(tooltip_for(target).filter(|tip| !tip.is_empty()).map(|tip| (tip, rect)), same_target, tooltip_style, now_ns)
+                }
             }
         } else {
             self.last_tooltip_key = None;
@@ -717,7 +729,7 @@ where
     shell.last_tooltip_key = None;
     let scope_opener = opener.and_then(|(m, n)| n.map(|id| (m, id)));
     if had_menu {
-        components.focus_mut().replace_scope_opener(FocusScopeKind::MenuCascade, scope_opener);
+        components.replace_focus_scope_opener(FocusScopeKind::MenuCascade, scope_opener);
     } else {
         components.push_focus_scope(FocusScopeKind::MenuCascade, scope_opener);
     }

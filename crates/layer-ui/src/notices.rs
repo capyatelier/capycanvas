@@ -21,6 +21,9 @@ pub fn refusal_message(error: &str) -> Option<MessageId> {
     }
 }
 
+pub const NOTICE_TIMEOUT_NS: u64 = 4_000_000_000;
+pub const NOTICE_WITH_ACTIONS_TIMEOUT_NS: u64 = 10_000_000_000;
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Notice {
     /// Increases with every notice, so a repeated refusal is shown again.
@@ -29,6 +32,12 @@ pub struct Notice {
     pub name: String,
     pub text: String,
     pub actions: Vec<NoticeAction>,
+}
+
+impl Notice {
+    pub fn timeout_ns(&self) -> u64 {
+        if self.actions.is_empty() { NOTICE_TIMEOUT_NS } else { NOTICE_WITH_ACTIONS_TIMEOUT_NS }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,38 +558,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    pub(super) fn notify_brush_window_undo(&mut self, text: String, step_id: u64) {
-        let label = CommandId::Undo.localized_label(self.localization()).to_string();
-        let action = NoticeAction { id: NoticeActionId::Undo, label, enabled: true, accent: true, reason: None };
-        self.raise_notice(text, vec![(action, NoticeRun::UndoBrushWindow(step_id))]);
-        self.notices.window = true;
-    }
-
-    pub(super) fn notify_brush_import(&mut self, text: String, first_brush: Option<u32>, step_id: u64) {
-        let mut actions = Vec::new();
-        if let Some(id) = first_brush {
-            let show = NoticeAction {
-                id: NoticeActionId::ShowBrushes,
-                label: self.localization().text(MessageId::WORKSPACE_ACTION_SHOW).to_string(),
-                enabled: true,
-                accent: true,
-                reason: None,
-            };
-            actions.push((
-                show,
-                NoticeRun::Dispatch(Box::new(UiAction::BrushLibrary {
-                    action: crate::BrushLibraryAction::ShowInLibrary { id },
-                })),
-            ));
-        }
-        let undo = NoticeAction {
-            id: NoticeActionId::Undo,
-            label: CommandId::Undo.localized_label(self.localization()).to_string(),
-            enabled: true,
-            accent: actions.is_empty(),
-            reason: None,
-        };
-        actions.push((undo, NoticeRun::UndoBrushWindow(step_id)));
+    pub(super) fn notify_brush_step(&mut self, text: String, show: Option<crate::BrushLibraryAction>, undo: Option<u64>) {
+        let l = self.localization();
+        let show = show.map(|action| (NoticeActionId::ShowBrushes, l.text(MessageId::WORKSPACE_ACTION_SHOW), NoticeRun::Dispatch(Box::new(UiAction::BrushLibrary { action }))));
+        let undo = undo.map(|step| (NoticeActionId::Undo, CommandId::Undo.localized_label(l), NoticeRun::UndoBrushWindow(step)));
+        let actions = show.into_iter().chain(undo).enumerate().map(|(index, (id, label, run))| {
+            (NoticeAction { id, label: label.to_string(), enabled: true, accent: index == 0, reason: None }, run)
+        }).collect();
         self.raise_notice(text, actions);
         self.notices.window = true;
     }
@@ -782,7 +766,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.brush_history.latest_step_id() != Some(step_id) {
                     Ok(self.changed(0, false))
                 } else {
-                    self.apply_brush_window_step(false)
+                    self.apply_brush_window_step(false, None)
                         .map(|extra| self.changed(regions::BRUSH | regions::COMMANDS | regions::HOST | extra, false))
                 }
             }

@@ -64,9 +64,8 @@ const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 24] = [
     ("layer-ui-kit/src/components/form.rs", 18, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
 ];
 
-const APP_THRESHOLD_ALLOW: [(&str, usize, &str); 2] = [
-    ("layer-ui-app/src/host.rs", 1, "audit 2b/5: the notice timeout and canvas-bar delay move into shared policy"),
-    ("layer-ui-app/src/overlays.rs", 1, "audit 2b/5: the notice timeout and canvas-bar delay move into shared policy"),
+const APP_THRESHOLD_ALLOW: [(&str, usize, &str); 1] = [
+    ("layer-ui-app/src/host.rs", 1, "audit 2b/5: the canvas-bar delay moves into shared policy"),
 ];
 
 const RECT_LOOKUP_ALLOW: [(&str, usize, &str); 8] = [

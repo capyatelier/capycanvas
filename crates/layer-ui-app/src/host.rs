@@ -45,7 +45,7 @@ use crate::targets::{
 };
 use crate::workspace::WorkspaceController;
 
-type CapyShell = WindowShell<AppPopupKey, UiAction, LocalHit, ComponentKey>;
+pub(crate) type CapyShell = WindowShell<AppPopupKey, UiAction, LocalHit, ComponentKey>;
 
 pub(crate) const ZEN_FADE_DURATION_NS: u64 = 180_000_000;
 
@@ -382,7 +382,7 @@ impl LayoutTree {
         }, out);
     }
 }
-fn notice_timer(id: Option<u64>) -> u64 { ctk::hash_key(("notice", id)) }
+fn notice_timer() -> u64 { ctk::hash_key("notice") }
 fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
 fn quick_menu_spring_timer() -> u64 { ctk::hash_key("quick-menu-tab-spring-load") }
 fn brush_loading_timer() -> u64 { ctk::hash_key("brush-loading-bar") }
@@ -591,6 +591,7 @@ pub(crate) struct HostState {
     pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) session_recovery: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>,
     pub(crate) command_search: SearchDialogState,
+    pub(crate) set_list: ctk::SearchList<layer_ui::SetListKey>,
     pub(crate) dialogs: layer_ui_kit::components::form::FormHost<crate::dialogs::DialogItem>,
     pub(crate) brush_settings: crate::brush_settings::BrushSettingsHost,
     pub(crate) calibration: crate::calibration::CalibrationHost,
@@ -611,6 +612,7 @@ pub(crate) struct HostState {
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
+    pub(crate) notice: ctk::TimedSurface<u64>,
     pub(crate) bar_more_rects: [Cell<Option<Rect>>; 2],
     pub(crate) window_active: bool,
     pub(crate) configuration_scroll: ScrollView,
@@ -627,7 +629,7 @@ pub(crate) struct HostState {
     pub(crate) gallery_phone_sidebar_open: bool,
     pub(crate) gallery_sidebar_progress: f32,
     pub(crate) gallery_sidebar_width: f32,
-    pub(crate) gallery_sidebar_resize: Option<ctk::DirectDrag<crate::gallery::SidebarResize>>,
+    pub(crate) gallery_sidebar_resize: Option<ctk::DirectDrag<ctk::Splitter>>,
     pub(crate) gallery_sidebar_tween: ctk::style::RetainedTweens<(), f32>,
     pub(crate) gallery_scroll: ScrollView,
     pub(crate) gallery_parent_offsets: HashMap<String, f32>,
@@ -712,6 +714,7 @@ impl HostState {
             launch: Default::default(),
             workspace_close_recovery_open: false, copied: None, session_recovery: None,
             command_search: SearchDialogState::new(crate::panel_ctx::scroll_keys::OverlayScroll::CommandResults.key()).with_clear_on_escape(),
+            set_list: ctk::SearchList::new(crate::panel_ctx::scroll_keys::OverlayScroll::SetList.key()),
             dialogs: Default::default(),
             brush_settings: Default::default(),
             calibration: Default::default(),
@@ -732,6 +735,7 @@ impl HostState {
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),
+            notice: ctk::TimedSurface::default(),
             bar_more_rects: [Cell::new(None), Cell::new(None)],
             window_active: true,
             configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
@@ -844,6 +848,7 @@ impl HostState {
         self.form_hosts().into_iter().find_map(|(owner, form)| form.focused(Some(node)).map(|field| (owner, field)))
             .or_else(|| self.brush_settings.library.active_field(node).map(|field| (ComponentKey::BrushSettings, field)))
             .or_else(|| self.brush_settings.numeric_editor(node).map(|field| (ComponentKey::BrushSettings, field)))
+            .or_else(|| crate::set_list::field(&self.set_list, node).map(|field| (ComponentKey::SetList, field)))
     }
     fn form_field_mut(&mut self, node: NodeId) -> Option<&mut TextField> {
         if let Some(field) = self.brush_settings.library.active_field_mut(node) {
@@ -852,6 +857,7 @@ impl HostState {
         [&mut self.dialogs, &mut self.brush_settings.form, &mut self.calibration.form]
             .into_iter()
             .find_map(|form| form.focused_field(Some(node)))
+            .or_else(|| crate::set_list::field_mut(&mut self.set_list, node))
     }
     fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> {
         self.panels.scroll_views().chain(self.dialogs.scroll_views())
@@ -859,7 +865,7 @@ impl HostState {
             .chain(&self.brush_settings.dynamics_scroll)
             .chain(self.brush_settings.library.scroll_views())
             .chain(self.calibration.form.scroll_views())
-            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll(), self.phone.menu_nav.scroll(), &self.phone.drawer_scroll, self.command_search.results()])
+            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll(), self.phone.menu_nav.scroll(), &self.phone.drawer_scroll, self.command_search.results(), self.set_list.search().results()])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut())
@@ -867,7 +873,7 @@ impl HostState {
             .chain(&mut self.brush_settings.dynamics_scroll)
             .chain(self.brush_settings.library.scroll_views_mut())
             .chain(self.calibration.form.scroll_views_mut())
-            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll, self.command_search.results_mut()]).find(|view| view.key() == key)
+            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll, self.command_search.results_mut(), self.set_list.search_mut().results_mut()]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::held_offset_y) }
     #[cfg(test)]
@@ -1203,6 +1209,7 @@ pub(crate) fn owner_popups_in(
     if let Some(entry) = state.workspace.zoom.surface_entry(snap) {
         out.push(entry);
     }
+    out.extend(crate::set_list::surface_entry(&state.set_list, snap));
     let brush_parent = snap
         .brush_settings
         .as_deref()
@@ -1423,6 +1430,7 @@ impl WorkspaceHost {
         if let Some(generation) = self.state.workspace.zoom.generation() {
             return Some(ctk::FocusScopeId::popover(generation));
         }
+        if let Some(generation) = self.state.set_list.generation() { return Some(ctk::FocusScopeId::popover(generation)); }
         self.state
             .snapshot
             .as_deref()
@@ -1524,6 +1532,8 @@ impl WorkspaceHost {
     }
     #[cfg(test)]
     pub(crate) fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
+    #[cfg(test)]
+    pub(crate) fn menu_opener_node(&self) -> Option<accesskit::NodeId> { self.components.interaction_snapshot().menu_opener }
     #[cfg(test)]
     pub(crate) fn hovered_owner(&self) -> Option<ComponentKey> { self.components.hovered().map(|(owner, _)| *owner) }
     #[cfg(test)]
@@ -1925,10 +1935,24 @@ impl WorkspaceHost {
             out.ops.push(AppOutputOp::Action(SessionCommand::ui(UiAction::Layer { action: LayerAction::CloseOpacity { generation } })));
             changed = true;
         }
+        if self.state.set_list.dismiss(generation) {
+            self.leave_set_list();
+            out.ops.push(AppOutputOp::Action(SessionCommand::ui(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::CloseSetList })));
+            changed = true;
+        }
         out.consumed = changed;
         out.needs_rebuild = changed;
         out.a11y_changed = changed;
         out
+    }
+    fn move_focus(&mut self, node: NodeId) {
+        let by_key = self.components.focus().focus_visible();
+        self.components.set_focus_with_modality(Some(node), by_key);
+    }
+    fn leave_set_list(&mut self) {
+        if self.components.focused_owner() == Some(ComponentKey::SetList) {
+            self.move_focus(self.state.set_list.opener().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID));
+        }
     }
     pub fn dismiss_all_popups(&mut self, out: &mut UiEventOutcome) {
         let captured = self.components.captured_owner();
@@ -2517,12 +2541,14 @@ impl WorkspaceHost {
         }
         out
     }
-    fn popup_takes_keys(&self) -> bool {
-        self.active_menu_popup().is_some()
+    fn popup_takes_keys(&self) -> bool { self.popup_owner().is_some() }
+    fn popup_owner(&self) -> Option<ComponentKey> {
+        let modal = self.active_menu_popup().is_some()
             || self.state.workspace_close_recovery_open
             || self.state.session_recovery.is_some()
             || self.state.pending_close_confirm().is_some()
-            || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some() || crate::overlays::modal_open(s))
+            || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some() || crate::overlays::modal_open(s));
+        if modal { Some(ComponentKey::Popups) } else { self.state.set_list.is_open().then_some(ComponentKey::SetList) }
     }
     pub fn control_takes_key(&self, key: &KeyPress) -> bool {
         if self.state.snapshot.as_deref().is_some_and(crate::overlays::key_capture) { return false; }
@@ -2783,18 +2809,28 @@ impl WorkspaceHost {
         let snap = layout.snapshot.as_deref();
         let epoch = ctk::hash_key((snap.map(|s| (s.revision, std::mem::discriminant(&s.settings.localization.language()))), layout.maximized, layout.copied));
         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
-        self.state.shell.dispatch_hover(
+        let mut win = self.state.shell.dispatch_hover(
             &mut self.components, &layout.hits, drag, pos, source, modifiers, &self.scroll_offsets, epoch, now_ns, &style,
             |h| {
                 let loc = snap.map(|s| s.settings.localization.clone())
                     .unwrap_or_else(|| Localizer::shared(UiLanguage::English));
                 tooltip_for(&layout.parts, snap, *h, &loc, layout.maximized)
             },
-        )
+        );
+        let hovered = self.components.hovered()
+            .filter(|(owner, _)| *owner == ComponentKey::SetList)
+            .map(|(_, hit)| *hit);
+        if crate::set_list::hover(&mut self.state, &layout.parts, hovered, pos) {
+            win.needs_rebuild = true;
+        }
+        win
     }
     pub fn pointer_leave(&mut self, viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
         let focused = self.components.focused_node();
-        let win = dispatch_leave(&mut self.components, &mut self.state, viewport, now_ns, |s| CapyEventCtx::new(s, &[], focused, now_ns));
+        let mut win = dispatch_leave(&mut self.components, &mut self.state, viewport, now_ns, |s| CapyEventCtx::new(s, &[], focused, now_ns));
+        if self.state.set_list.is_open() && self.state.set_list.hover(None, None, &[]) {
+            win.needs_rebuild = true;
+        }
         self.finish_outcome(win, now_ns)
     }
 
@@ -2950,7 +2986,7 @@ impl WorkspaceHost {
         self.sync_ime_composing();
         let focused = self.focused_input_owner();
         let composing = focused.filter(|_| self.components.focus().is_ime_composing());
-        let popup = self.popup_takes_keys().then_some(ComponentKey::Popups);
+        let popup = self.popup_owner();
         let capture = self.components.captured_primary_owner();
         let priority = [composing, popup, capture];
         for (index, &owner) in priority.iter().enumerate() {
@@ -3166,7 +3202,7 @@ impl WorkspaceHost {
             let surface = self.state.layout.hits.surface_of(&hit);
             return self.open_text_edit_menu(entry.node, anchor, surface, now_ns);
         }
-        let popup = self.popup_takes_keys().then_some(ComponentKey::Popups);
+        let popup = self.popup_owner();
         let capture = self.components.captured_primary_owner();
         let priority = [composing, popup, capture];
         for (index, &owner) in priority.iter().enumerate() {
@@ -3512,6 +3548,12 @@ impl WorkspaceHost {
             }
             crate::reading_popover::ReadingSync::Keep => {}
         }
+        let pointer = self.state.retained_hover().map(|(at, ..)| at);
+        match crate::set_list::sync(&mut self.state.set_list, &next, pointer) {
+            Some(true) if self.components.focus().primary_input() == ctk::PrimaryInput::Mouse => self.move_focus(crate::set_list::search_node()),
+            Some(false) => self.leave_set_list(),
+            _ => {}
+        }
         let asks = crate::dialogs::OpenDialog::of(&next).is_some() || pending_close_confirm(&next.host.requests).is_some();
         let running = self.state.running_job.clone();
         let may_show = running.is_some() || !asks;
@@ -3520,13 +3562,14 @@ impl WorkspaceHost {
         let shown = self.state.job_notice.shown();
         if next.progress != shown { Arc::make_mut(&mut next).progress = shown; }
         ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());
-        let notice_id = |snap: &UiSnapshot| snap.host.notice.as_ref().map(|notice| notice.id);
-        let (notice, shown) = (notice_id(&next), self.state.snapshot.as_deref().and_then(notice_id));
-        if notice != shown {
-            self.components.schedule(notice_timer(shown), None);
-            self.components.schedule(notice_timer(notice), notice.map(|id| (now_ns.saturating_add(crate::overlays::NOTICE_TIMEOUT_NS),
-                ctk::Update::intent(AppIntent::from(UiAction::Notice { id, accept: false, action: None })))));
-        }
+        let notice = next.host.notice.as_ref();
+        let due = self.state.notice.show(
+            notice.map(|notice| notice.id),
+            notice.map_or(0, layer_ui::Notice::timeout_ns),
+            layer_ui::NOTICE_TIMEOUT_NS,
+            now_ns,
+        );
+        self.components.schedule(notice_timer(), due.map(|at| (at, ctk::Update::intent(AppIntent::NoticeDue))));
         for slot in layer_ui::CanvasBarSlot::ALL {
             self.schedule_bar_reveal(slot, &next, now_ns);
         }
@@ -4048,7 +4091,7 @@ impl WorkspaceHost {
                     AppIntent::Session(crate::SessionCommand::Ui { action: UiAction::DrawingTabOrder { redo }, .. }) =>
                         out.ops.push(AppOutputOp::Action(SessionCommand::DrawingTabOrderHistory { redo })),
                     AppIntent::Session(crate::SessionCommand::Ui { action: a @ UiAction::Notice { id, .. }, .. }) => {
-                        self.components.schedule(notice_timer(Some(id)), None);
+                        self.components.schedule(notice_timer(), self.state.notice.clear(id).map(|at| (at, ctk::Update::intent(AppIntent::NoticeDue))));
                         out.ops.push(ui(a));
                     }
                     AppIntent::Session(crate::SessionCommand::Ui { action: a @ UiAction::PaletteCommand { request, command: layer_ui::PaletteCommand::RenameColor { id } }, .. }) => {
@@ -4159,6 +4202,17 @@ impl WorkspaceHost {
                             out.a11y_changed = true;
                         }
                     }
+                    AppIntent::NoticeDue => {
+                        match self.state.notice.due(self.state.retained_hover().map(|(at, ..)| at), now_ns) {
+                            Some(ctk::TimedOutcome::Wait(until)) => {
+                                self.components.schedule(notice_timer(), Some((until, ctk::Update::intent(AppIntent::NoticeDue))));
+                            }
+                            Some(ctk::TimedOutcome::Close(id)) => {
+                                out.ops.push(ui(UiAction::Notice { id, accept: false, action: None }));
+                            }
+                            None => {}
+                        }
+                    }
                     AppIntent::JobNoticeDue => {
                         let latest = self.state.closing_document.as_ref().map(|closing| closing.latest.clone()).or_else(|| self.state.snapshot.clone());
                         if let Some(snap) = latest && self.present_snapshot(snap, true, now_ns) {
@@ -4167,11 +4221,16 @@ impl WorkspaceHost {
                         }
                     }
                     AppIntent::OpenMenu { source, anchor, opener } => {
+                        self.state.set_list.open_next_at(ctk::SearchListPlace { anchor, opener: opener.and_then(|(_, node)| node), surface });
                         let mut nested = WindowOutcome::default();
                         if self.open_menu_preserving_text_focus(source, anchor, now_ns, opener, &mut nested) {
                             self.state.popup_opener_surface = surface;
                             self.merge_outcome(nested, now_ns, surface, out);
                         }
+                    }
+                    AppIntent::OpenSetList { anchor, opener } => {
+                        self.state.set_list.open_next_at(ctk::SearchListPlace { anchor, opener, surface });
+                        out.ops.push(ui(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::OpenSetList { purpose: layer_ui::SetListPurpose::ToolSet } }));
                     }
                     AppIntent::ShowTooltip { target, content, anchor } => {
                         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
@@ -4220,6 +4279,9 @@ impl WorkspaceHost {
         let hovered = self.components.hovered().is_some();
         let repaint = if std::mem::take(&mut self.full_rebuild_dirty) { None } else { self.repaint.take() };
         let mut built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, repaint);
+        if let Some(id) = self.state.notice.shown() {
+            self.state.notice.set_frame(self.components.surface_bounds(("notice", id)).unwrap_or(Rect::ZERO));
+        }
         if geometry_changed
             && self.components.focus().focused_entry().is_some_and(|e| e.takes_text)
             && let Some(upd) = self.reveal_focused_entry()

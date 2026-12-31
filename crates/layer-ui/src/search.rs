@@ -14,6 +14,11 @@ pub(crate) fn normalize(text: &str) -> String {
     folded.nfkc().collect()
 }
 
+pub(crate) fn found<'a>(words: &[&str], texts: impl IntoIterator<Item = &'a str>) -> bool {
+    let text = normalize(&texts.into_iter().collect::<Vec<_>>().join("\n"));
+    words.iter().all(|word| text.contains(word))
+}
+
 pub(crate) fn ascii_key_query(text: &str) -> bool {
     let mut characters = text.chars();
     characters.next().is_some_and(|character| character.is_ascii_graphic()) && characters.next().is_none()

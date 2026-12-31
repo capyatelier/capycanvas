@@ -40,12 +40,21 @@ pub struct ListRow<'a> {
     pub state: Interaction,
     pub ring: Option<Border>,
     pub fold: Option<RowFold>,
-    pub icon: (&'static str, Color),
-    pub icon_start: f32,
+    pub icon: Option<(&'static str, Color)>,
+    pub title_start: f32,
     pub title: (&'a str, Color),
     pub title_lines: u32,
     pub detail: Option<&'a str>,
     pub end: RowEnd<'a>,
+}
+
+pub fn with_dragged_row_opacity<T, O, R>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    dragged: bool,
+    paint: impl FnOnce(&mut PaintCtx<'_, T, O>) -> R,
+) -> R {
+    if dragged { ctx.with_opacity(theme.metrics.form.drag_source_opacity, paint) } else { paint(ctx) }
 }
 
 impl ListRow<'_> {
@@ -53,16 +62,22 @@ impl ListRow<'_> {
         (if self.rtl { self.rect.max_x() - start - width } else { self.rect.x + start }, width)
     }
 
-    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, look: &ListRowLook) {
+    pub fn paint_frame<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, look: &ListRowLook) {
         let row = self.rect;
         Button::new(CapyButton::ListRow, row).radius(look.radius).state(self.state).paint(ctx, theme);
         if let Some(ring) = self.ring { ctx.declare(row).radius(look.radius).border(ring).finish(); }
+    }
 
-        let (icon_x, size) = self.span(self.icon_start, look.icon_size);
-        ctx.declare(Rect::new(icon_x, row.y + (row.height - size) * 0.5, size, size)).icon(self.icon.0, self.icon.1, Some(size)).finish();
+    pub fn paint_content<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, look: &ListRowLook) {
+        let row = self.rect;
+
+        if let Some((icon, color)) = self.icon {
+            let (x, size) = self.span(self.title_start - look.icon_gap - look.icon_size, look.icon_size);
+            ctx.declare(Rect::new(x, row.y + (row.height - size) * 0.5, size, size)).icon(icon, color, Some(size)).finish();
+        }
 
         let [near, far] = if self.rtl { [TextAlign::End, TextAlign::Start] } else { [TextAlign::Start, TextAlign::End] };
-        let text_start = self.icon_start + look.icon_size + look.icon_gap;
+        let text_start = self.title_start;
         let taken = match self.end {
             RowEnd::Plain => look.end,
             RowEnd::Count { width, .. } => look.end + width + theme.metrics.spacing.sm,
@@ -85,7 +100,7 @@ impl ListRow<'_> {
         if let RowEnd::Count { text, width } = self.end {
             let (x, width) = self.span(row.width - look.end - width, width);
             ctx.declare(Rect::new(x, top + (title_height - detail_line) * 0.5, width, detail_line))
-                .text(text, look.detail, look.detail_color, far).max_lines(Some(1)).finish();
+                .text(text, look.detail, look.detail_color, far).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
         }
         if let Some(RowFold { start, width, open }) = self.fold {
             let (x, width) = self.span(start, width);
@@ -93,5 +108,10 @@ impl ListRow<'_> {
             ctx.declare(Rect::new(x, row.y, width, row.height))
                 .icon(CAPY_ICONS.submenu_arrow, self.title.1, Some(theme.metrics.icon.chevron)).atlas_rotation(turn).finish();
         }
+    }
+
+    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, look: &ListRowLook) {
+        self.paint_frame(ctx, theme, look);
+        self.paint_content(ctx, theme, look);
     }
 }

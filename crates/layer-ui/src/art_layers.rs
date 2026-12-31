@@ -703,10 +703,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if extend {
             let visible: Vec<_> = doc.ordered_layers().iter().copied()
                 .filter(|h| !self.layer_interaction.hidden_by_group(doc, *h)).collect();
-            let end = visible.iter().position(|h| *h == handle).unwrap();
-            let start = working.layer_anchor.and_then(|h| visible.iter().position(|v| *v == h)).unwrap_or(end);
-            working.layer_selection = visible[start.min(end)..=start.max(end)].iter().copied().collect();
-            working.layer_anchor = Some(visible[start]);
+            let (rows, from) = crate::row_group::rows_between(&visible, working.layer_anchor, handle).unwrap();
+            (working.layer_selection, working.layer_anchor) = (rows.iter().copied().collect(), Some(from));
         } else {
             if working.occurrence != Some(handle) || !working.layer_selection.contains(&handle) {
                 let selected = working.layer_selection;

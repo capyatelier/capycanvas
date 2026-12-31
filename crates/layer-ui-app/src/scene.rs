@@ -41,7 +41,7 @@ pub(crate) enum CapyComponent {
     PhoneMenu(Box<crate::phone::PhoneMenuComponent>),
     PhoneScrim,
     Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
-    Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Calibration, Reading, Popups,
+    Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Calibration, Reading, SetList, Popups,
     Panel(PanelSlot, Panel), Gallery(Box<crate::gallery::GalleryScreenComponent>), TransitionHero, Launch, WindowOutline,
 }
 
@@ -70,7 +70,7 @@ impl CapyComponent {
             K::Group(id) => Self::Group(id, MountedDockSurface::default()),
             K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
             K::Drawer(id) => Self::Drawer(id, MountedDockSurface::default()), K::Bubble(id) => Self::Bubble(BubbleComponent::new(id)),
-            K::Canvas => Self::Canvas, K::BrushSettings => Self::BrushSettings, K::Calibration => Self::Calibration, K::Reading => Self::Reading, K::Popups => Self::Popups,
+            K::Canvas => Self::Canvas, K::BrushSettings => Self::BrushSettings, K::Calibration => Self::Calibration, K::Reading => Self::Reading, K::SetList => Self::SetList, K::Popups => Self::Popups,
             K::Panel(slot, panel) => Self::Panel(slot, panel),
             K::Gallery => Self::Gallery(Box::default()),
             K::TransitionHero => Self::TransitionHero,
@@ -506,8 +506,15 @@ impl Component for CapyComponent {
                             has_dc.then_some(T::CONTROL),
                         )
                     }
-                    P::ToolChoice { .. } => (Some(R::pull_out()), None),
+                    P::ToolChoice { grab, .. } => (
+                        Some(match layer_ui_kit::components::row_drag::choice_pickup(*grab) {
+                            ctk::Pickup::Hold => ctk::Pickup::Hold.offers() | R::pull_out(),
+                            ctk::Pickup::Immediate => R::pull_out(),
+                        }),
+                        None,
+                    ),
                     P::TileGrip { .. } => return L { gestures: None, tap: None, drag_keeps: Some(layer_ui::steer_quick_menu_drag()) },
+                    P::Splitter { splitter, .. } => (G::drag_control(ev.source, R::swipe_handle(splitter.axis)), Some(T::CONTROL)),
                     P::BarReorderGrip { .. } => (Some(R::grab_handle(ev.source)), None),
                     P::Action { action, .. } if matches!(action.unscoped(), layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Visibility { id: 1.., .. } }) => (R::sweep_toggle(ev.source), None),
                     p if p.is_button() || matches!(p, P::Menu { .. }) => (R::button_in_scroll(ev.source), bar_reset.map(bar_action_tap)),
@@ -553,7 +560,7 @@ impl Component for CapyComponent {
             Self::CollapsedColumn(id, _) => K::CollapsedColumn(*id), Self::Group(id, _) => K::Group(*id),
             Self::Workspace => K::Workspace, Self::DropHint => K::DropHint,
             Self::Drawer(id, _) => K::Drawer(*id), Self::Bubble(b) => K::Bubble(b.id),
-            Self::Canvas => K::Canvas, Self::BrushSettings => K::BrushSettings, Self::Calibration => K::Calibration, Self::Reading => K::Reading, Self::Popups => K::Popups,
+            Self::Canvas => K::Canvas, Self::BrushSettings => K::BrushSettings, Self::Calibration => K::Calibration, Self::Reading => K::Reading, Self::SetList => K::SetList, Self::Popups => K::Popups,
             Self::Panel(slot, p) => K::Panel(*slot, *p),
             Self::Gallery(_) => K::Gallery,
             Self::TransitionHero => K::TransitionHero,
@@ -591,6 +598,7 @@ impl Component for CapyComponent {
             Self::BrushSettings => chrome(crate::brush_settings::floating_visible(ctx)),
             Self::Calibration => chrome(crate::calibration::visible(ctx)),
             Self::Reading => chrome(crate::reading_popover::visible(ctx)),
+            Self::SetList => chrome(crate::set_list::visible(ctx)),
             Self::Popups => live(popups_overlay_visible(ctx)),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
                 let popover = ctx.frame().snapshot.and_then(|snap| ctx.state().panels.bar_editor_target(snap));
@@ -694,6 +702,7 @@ impl Component for CapyComponent {
             Self::BrushSettings => with_chrome_effect(inputs, out, crate::brush_settings::build),
             Self::Calibration => with_chrome_effect(inputs, out, crate::calibration::build),
             Self::Reading => with_chrome_effect(inputs, out, crate::reading_popover::build),
+            Self::SetList => with_chrome_effect(inputs, out, crate::set_list::build),
             Self::Popups => build_popups_overlay(inputs, out),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
                 let (effect, moving, tx) = inputs.read(|ctx| (
@@ -868,6 +877,7 @@ impl Component for CapyComponent {
             Self::BrushSettings => crate::brush_settings::accessibility_action(ctx, req),
             Self::Calibration => crate::calibration::accessibility_action(ctx, req),
             Self::Reading => crate::reading_popover::accessibility_action(ctx, req),
+            Self::SetList => crate::set_list::accessibility_action(ctx, req),
             Self::Panel(slot, panel) => a11y::panels::action_panel(*slot, *panel, ctx, req),
             Self::Gallery(g) => g.accessibility_action(ctx, req),
             _ => None,
@@ -944,6 +954,10 @@ impl CapyComponent {
             (Self::Reading, I::Key(key, _)) => crate::reading_popover::key(ctx, key),
             (Self::Reading, I::Ime(ime)) => crate::reading_popover::ime(ctx, ime),
             (Self::Reading, I::FocusLost(node)) => crate::reading_popover::focus_lost(ctx, node),
+            (Self::SetList, I::Pointer(ev, _)) => crate::set_list::pointer(ctx, hit_target, ev),
+            (Self::SetList, I::Key(key, _)) => crate::set_list::key(ctx, key),
+            (Self::SetList, I::Ime(ime)) => crate::set_list::ime(ctx, ime),
+            (Self::SetList, I::FocusLost(node)) => crate::set_list::focus_lost(ctx, node),
             (Self::Gallery(g), I::Pointer(ev, inter)) => g.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
             (Self::Gallery(g), I::SecondaryClick(ev)) => g.handle_context_menu(ctx, hit_target, hit_rect, Some(ev.pos)),
             (Self::Gallery(g), I::LongPress(ev)) => g.long_press(ctx, hit_target, hit_rect, ev.pos),
@@ -1270,7 +1284,7 @@ pub(crate) fn update_snapshot(
         .flatten();
     let phone_flags = crate::phone::PhoneFrameFlags {
         kb: components.focus().focused_takes_text(),
-        searching: state.brush_settings.library.search_open || state.brush_settings.search_open,
+        searching: state.brush_settings.library.search.is_shown() || state.brush_settings.search_open,
         popup_open: state.popups.top_menu().is_some(),
         palette_history_expanded: state.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone)),
     };
@@ -1663,7 +1677,7 @@ pub(crate) fn build_scene_inner(
     state.gallery_sidebar_progress = gallery_sidebar_progress;
     let saved_sidebar_width = layer_ui::gallery::sidebar_width(snapshot.as_deref().and_then(|s| s.settings.settings.gallery_sidebar_width));
     ctk::DirectDrag::reconcile_slot(&mut state.gallery_sidebar_resize, now_ns, snapshot.as_deref().map_or(0, |s| s.acked_action_seq));
-    let gallery_sidebar_width = state.gallery_sidebar_resize.as_ref().map_or(saved_sidebar_width, crate::gallery::SidebarResize::width);
+    let gallery_sidebar_width = ctk::Splitter::held(&state.gallery_sidebar_resize).unwrap_or(saved_sidebar_width);
     state.gallery_sidebar_width = gallery_sidebar_width;
     let zen_effect = assembly.effects.push(Some(canvas_chrome_effect), zen_opacity);
     let launch_was_covering = state.launch.covers();
@@ -1703,7 +1717,7 @@ pub(crate) fn build_scene_inner(
 
     let phone_flags = crate::phone::PhoneFrameFlags {
         kb: components.focus().focused_takes_text(),
-        searching: state.brush_settings.library.search_open || state.brush_settings.search_open,
+        searching: state.brush_settings.library.search.is_shown() || state.brush_settings.search_open,
         popup_open: state.popups.top_menu().is_some(),
         palette_history_expanded: state.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone)),
     };
@@ -2040,8 +2054,7 @@ pub(crate) fn build_scene_inner(
     let scroll_bindings = assembly.scroll_bindings(|hit| parts.scroll_key(*hit));
     state.panels.sync_rename_box();
     state.panels.sync_pending_reveals(|owner| state.phone.sheet.motion(owner, now_ns));
-    let revealed = state.command_search.sync_reveal();
-    state.apply_update(components, revealed, &mut unmount_out);
+    for revealed in [state.command_search.sync_reveal(), state.set_list.search_mut().sync_reveal()] { state.apply_update(components, revealed, &mut unmount_out); }
     let mut tile_keys = std::collections::HashSet::new();
     output.requested_tile_images.retain(|req| tile_keys.insert(req.key()));
     let mut scroll_damage = Vec::new();
@@ -2380,7 +2393,7 @@ pub(crate) fn gallery_tile_paper_rect(
 }
 
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
-    vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Reading, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
+    vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Reading, ComponentKey::SetList, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
 }
 
 fn settings_bar_translation(ctx: &CapyCtx<'_>) -> [f32; 2] {
@@ -2691,7 +2704,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     }
     keys.extend(dragged.map(ComponentKey::Group));
     keys.extend(dragged_column.map(ComponentKey::CollapsedColumn));
-    keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Reading]);
+    keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Reading, ComponentKey::SetList]);
     if phone_live_grid {
         keys.push(ComponentKey::Phone);
     }

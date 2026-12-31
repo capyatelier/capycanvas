@@ -13,6 +13,7 @@ pub mod gallery;
 pub mod header;
 pub mod launch;
 pub mod layer_row;
+pub mod list_reveal;
 pub mod list_row;
 pub mod menu;
 pub mod number_row;
@@ -24,6 +25,7 @@ pub mod progress;
 mod quick_menu_picture;
 pub mod reading_popover;
 pub mod row_drag;
+pub mod set_list;
 pub mod settings_bar_popover;
 pub mod surface;
 pub mod swipe;
@@ -38,22 +40,39 @@ pub enum ElementKind {
 }
 
 #[cfg(test)]
-struct PaintProbe<F>(Option<F>);
+pub(crate) struct PaintComp<B, T, F>(Option<F>, std::marker::PhantomData<fn(&B, T)>);
 
 #[cfg(test)]
-impl<F: FnOnce(&mut ctk::PaintCtx<'_, (), u8>)> ctk::Component for PaintProbe<F> {
+impl<B, T, F> PaintComp<B, T, F> {
+    pub(crate) fn new(f: F) -> Self { Self(Some(f), std::marker::PhantomData) }
+}
+
+#[cfg(test)]
+impl<B: 'static, T, F: FnOnce(&mut ctk::PaintCtx<'_, T, u8>, &B)> ctk::Component for PaintComp<B, T, F> {
     type Key = u8;
-    type BuildCtx<'a> = ();
+    type BuildCtx<'a> = B;
     type EventCtx<'a> = ();
-    type Target = ();
+    type Target = T;
     type Msg = ();
     fn key(&self) -> u8 { 0 }
 
-    fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut ctk::PaintCtx<'_, (), u8>) {
-        if let Some(f) = self.0.take() {
-            f(out);
-        }
+    fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, ctx: &mut ctk::PaintCtx<'_, T, u8>) {
+        if let Some(f) = self.0.take() { f(ctx, inputs.current_frame()); }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn paint_scene<B: 'static, T: Clone + PartialEq + std::hash::Hash>(
+    ctx: &B,
+    size: [f32; 2],
+    f: impl FnOnce(&mut ctk::PaintCtx<'_, T, u8>, &B),
+) -> ctk::SceneAssembly<T, u8> {
+    let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(PaintComp::new(f));
+    let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    let mut splice = asm.splice_target();
+    comps.build_scene(ctx, size, 1.0, &mut splice);
+    asm
 }
 
 #[cfg(test)]
@@ -68,12 +87,6 @@ pub(crate) fn fitted_text_width(cmds: &[ctk_scene::DrawCmd], text: &str) -> f32 
 #[cfg(test)]
 pub(crate) fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut ctk::PaintCtx<'_, (), u8>) -> R) -> (R, Vec<ctk_scene::DrawCmd>) {
     let mut out = None;
-    let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-    comps.push(PaintProbe(Some(|ctx: &mut ctk::PaintCtx<'_, (), u8>| {
-        out = Some(f(ctx));
-    })));
-    let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
-    let mut target = assembly.splice_target();
-    comps.build_scene(&(), size, 1.0, &mut target);
-    (out.unwrap(), assembly.list.commands)
+    let asm = paint_scene(&(), size, |ctx, ()| { out = Some(f(ctx)); });
+    (out.unwrap(), asm.list.commands)
 }

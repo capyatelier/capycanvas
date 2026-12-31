@@ -149,14 +149,18 @@ pub use session::tilt_calibration::{PenDeviceInfo, TiltCalibrationAction, TiltCa
 mod color;
 mod tool_settings;
 pub mod brush_library;
+mod library_destinations;
+mod row_group;
+pub use row_group::GroupRow;
+pub use library_destinations::{BrushMenuRow, LibraryDestination, LibraryDestinations, LibrarySetDestination, SetListKey, SetListPurpose, SetListRow, SetListView};
 pub use session::import_capacity_error;
 pub mod brush_pack;
 pub mod brush_recipes;
 pub use brush_library::{
     AboutBrushField, BrushHistoryPatch, BrushLibraryAction, BrushLibraryOp, BrushLibraryReceipt,
     BrushLibrarySheetView, BrushLibraryView, BrushMeta, BrushSetFamily, BrushSwipeAction,
-    BrushSwipePolicy, BrushSwipeTone, LibraryBrushRow, LibraryPage, LibrarySetDestination,
-    LibrarySetRow, LibrarySideRow, LibrarySource, OwnSet, ResolvedLibrary, RowSteps, SetKey, LIBRARY_TOOLS,
+    BrushSwipeTone, LibraryBrushRow, LibraryHeading, LibraryPage, LibraryRename, LibrarySideRow, RowPlace,
+    LibraryKey, LibrarySetRow, LibrarySource, OwnLibrary, OwnSet, ResolvedLibrary, RowMark, RowSteps, SetKey, SideDrop, LIBRARY_TOOLS,
     MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
 };
 pub use brush_pack::{
@@ -210,7 +214,7 @@ pub use tool_settings::{
 };
 pub use tools::{
     OwnBrush, Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog, brush_label_localized,
-    brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST, brush_menu, tool_set_plus_menu,
+    brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST, SetRows, SetStrip, TOOL_SET_COLUMNS, TOOL_SET_ROWS,
 };
 mod cursor;
 mod customization;
@@ -321,7 +325,7 @@ pub use layout::{
 pub use numeric::{
     NumericControl, NumericError, WorkspaceValidationError, NumericKind, NumericMapping, NumericOperation, NumericRequest, NumericSliderSnap, NumericValue,
 };
-pub use session::{Notice, NoticeAction, NoticeActionId, refusal_message};
+pub use session::{NOTICE_TIMEOUT_NS, NOTICE_WITH_ACTIONS_TIMEOUT_NS, Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use session::{GuideLook, RulerAction};
 pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
@@ -2002,6 +2006,7 @@ pub struct UiState {
     pub tool_slots: Gated<ToolSlotMemory>,
     #[serde(skip)]
     pub(crate) library_faces: brush_library::LibraryFaces,
+    pub set_list: Option<std::sync::Arc<SetListView>>,
     pub histogram: HistogramView,
     pub waveform: HistogramView,
     pub tonal_histogram: HistogramView,

@@ -42,7 +42,7 @@ pub mod scroll_keys {
     pub const SIZES: ScrollAreaKey = ScrollAreaKey(7);
     pub const PROOF: ScrollAreaKey = ScrollAreaKey(8);
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsRail, BrushSettingsSections, PenDynamics, BrushLibraryRows, BrushLibrarySets, BrushLibraryChips, Calibration, PhoneMenu, PhoneDrawer, ShortcutSheet, CommandResults }
+    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsRail, BrushSettingsSections, PenDynamics, BrushLibraryRows, BrushLibrarySets, BrushLibraryChips, Calibration, PhoneMenu, PhoneDrawer, ShortcutSheet, CommandResults, SetList }
     impl OverlayScroll {
         pub fn key(self) -> ScrollAreaKey { ScrollAreaKey(ctk::hash_key(self)) }
     }

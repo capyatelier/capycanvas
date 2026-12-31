@@ -117,6 +117,7 @@ fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
             action: BrushLibraryAction::OpenBrush { .. }
                 | BrushLibraryAction::OpenEraserBrush { .. }
                 | BrushLibraryAction::DeleteSet { .. }
+                | BrushLibraryAction::Each { .. }
                 | BrushLibraryAction::ConfirmRestoreBackupSheet { .. }
                 | BrushLibraryAction::CommitRestoreBackup { .. },
         } => true,
@@ -944,6 +945,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return false;
         }
+        if let Some(cmd @ (CommandId::Undo | CommandId::Redo)) = mode_command(action)
+            && (self.brush_op_pending_here() || self.library_step(cmd == CommandId::Redo).is_some()) { return false; }
         let action = action.unscoped();
         if self.mode_apply_pending() && matches!(mode_command(action), Some(CommandId::CancelTransform | CommandId::ResetTransform | CommandId::Undo)) { return false; }
         if self.refining_edge() && mode_command(action) == Some(CommandId::CancelTransform) { return false; }
@@ -971,12 +974,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::TransformReference { .. })))
             && !(self.deferred_edits.is_empty() && configures_brush && !detaches_live && !self.fill_waits_for_commit())
     }
+    pub(super) fn waiting_undo_steps(&self) -> (usize, usize) {
+        let publishing = self.painted_selections.busy() || self.region_tools.publishing_edit();
+        (usize::from(self.engine.stamp_display_chain().1.is_some()), usize::from(publishing || self.engine.has_pending_stroke()))
+    }
     pub(super) fn provisional_history_state(&self) -> (bool, bool, layer_render::StampDisplay) {
         let (recent, pending) = self.engine.stamp_display_chain();
         let tracked = pending.or(recent);
-        let pending_count = usize::from(pending.is_some());
         let publishing = self.painted_selections.busy() || self.region_tools.publishing_edit();
-        let extra_undo = usize::from(publishing || self.engine.has_pending_stroke());
+        let (pending_count, extra_undo) = self.waiting_undo_steps();
         let base_undo = self
             .engine
             .undo_len()
@@ -1001,6 +1007,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             match &edit.input {
                 EditInput::Action(UiAction::Invoke { command: CommandId::Undo }) => {
+                    predictable &= undo_depth != self.engine.undo_len() || !self.library_step_at_drawn_state();
                     unsure_undo |= !predictable;
                     if predictable && undo_depth > 0 {
                         undo_depth -= 1;

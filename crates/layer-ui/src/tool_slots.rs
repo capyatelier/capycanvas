@@ -84,12 +84,12 @@ impl DrawerPickerSet {
 impl DrawerPickerRow {
     pub fn favorite_action(&self, l: &Localizer) -> Option<crate::BrushSwipeAction> {
         let (DrawerPickerRowKey::Font { pick }, Some(favorite)) = (&self.key, self.favorite) else { return None };
-        let (id, label) = if favorite { ("unpin", MessageId::BRUSH_LIBRARY_UNPIN_SHORT) } else { ("pin", MessageId::BRUSH_LIBRARY_PIN_SHORT) };
+        let (id, label) = if favorite { ("unpin", MessageId::FONTS_UNFAVORITE_SHORT) } else { ("pin", MessageId::FONTS_FAVORITE_SHORT) };
         let action = UiAction::Text { action: crate::TextAction::FavoriteFont { pick: pick.clone(), favorite: !favorite } };
         Some(crate::BrushSwipeAction { id, label: l.text(label), tone: crate::BrushSwipeTone::Standard, enabled: true, action })
     }
     pub fn menu(&self, l: &Localizer) -> Option<crate::ContextMenu> {
-        let label = if self.favorite? { MessageId::BRUSH_LIBRARY_UNPIN } else { MessageId::BRUSH_LIBRARY_PIN };
+        let label = if self.favorite? { MessageId::FONTS_REMOVE_FAVORITE } else { MessageId::FONTS_ADD_FAVORITE };
         let favorite = crate::ContextMenuItem::command(l.text(label).to_string(), self.favorite_action(l)?.action);
         Some(crate::ContextMenu { title: self.item.label.to_string(), sections: vec![vec![favorite]] })
     }
@@ -1116,7 +1116,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             true,
             self.localization(),
         ));
-        if view.groups.len() == 1 { view.groups.clear(); }
+        view.drop_lone_group();
         if group == ToolControlGroup::Select {
             return self.group_tool_set(ToolControlGroup::Selection, anchor);
         }
@@ -1125,7 +1125,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let opens_set = choices_with_variants.iter().any(|(variant, _)| variant.opens_set());
         let choices: Vec<_> = choices_with_variants.into_iter().map(|(_, item)| item).collect();
         match group {
-            ToolControlGroup::Slot(_) if !opens_set => { view.groups.clear(); view.subtools = choices; },
+            ToolControlGroup::Slot(_) if !opens_set => view = ToolSetView { subtools: choices, edit: view.edit, ..Default::default() },
             ToolControlGroup::Slot(slot) => {
                 if self.layer_interaction.tool == LayerCanvasTool::Paint {
                     view.groups.retain(|item| !match item.action {
@@ -1137,9 +1137,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else if self.layer_interaction.tool.selection_tool().is_some() {
                     view.subtools.clear();
                 }
-                view.groups = choices;
+                (view.groups, view.strip) = (choices, None);
             },
-            ToolControlGroup::Selection | ToolControlGroup::Navigation => { view.groups.clear(); view.subtools = choices; },
+            ToolControlGroup::Selection | ToolControlGroup::Navigation => view = ToolSetView { subtools: choices, edit: view.edit, ..Default::default() },
             ToolControlGroup::Brush(tool) => {
                 if view.groups.is_empty() {
                     if tools::is_retouching(tool) {
@@ -1716,6 +1716,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => false,
             }
         })
+    }
+    pub(crate) fn drawer_shows_other_brushes(&self) -> bool {
+        self.state.customization.drawer.as_ref().and_then(ContentDrawer::brush_family)
+            .is_some_and(|family| !ToolControlGroup::for_brush_family(family).active(&self.state))
     }
     fn show_tool_slot_drawer(&mut self, previous: DrawerAnchor, anchor: DrawerAnchor) {
         let Some(control) = self.state.anchor_control(anchor) else { return; };

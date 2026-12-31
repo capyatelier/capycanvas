@@ -2485,3 +2485,41 @@ fn mouse_slider_drag_in_another_panel_keeps_finger_hold_menu_parent_on_drawer() 
     let _ = h.host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, row_pt, h.viewport, t + ctk::LONG_PRESS_NS + 40 * MS));
     let _ = h.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, slider_pt, h.viewport, t + ctk::LONG_PRESS_NS + 44 * MS));
 }
+
+#[test]
+fn the_set_list_closes_alone_and_leaves_the_phone_drawer_it_was_opened_in() {
+    use layer_ui::{BrushLibraryAction, BrushSettingsAction, SetKey};
+    let touch = PointerSource::Touch { id: 1 };
+    let mut h = SurfaceHarness::phone([390.0, 844.0], WorkspacePreset::Illustrator);
+    h.dispatch(UiAction::Invoke { command: CommandId::Brush });
+    h.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: layer_ui::Tool::Brush } });
+    h.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewLibrary { sets: vec![SetKey::Own(1)] } });
+    h.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close });
+    h.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Brushes } });
+    let _ = h.sync();
+    let drawer = h.surface_of(|s| matches!(s.kind, SurfaceKind::Drawer { .. })).expect("brush drawer").id();
+    let library = |h: &SurfaceHarness| rect_center(h.host.latest_layout().hits.iter()
+        .find_map(|(rect, hit)| matches!(h.host.latest_layout().parts.panel(*hit), Some((Panel::Brushes, crate::panels::PanelPart::LocalButton { .. }))).then_some(*rect)).expect("library button"));
+    let decide = |h: &SurfaceHarness, press| {
+        let decision = ctk_scene::decide_surfaces(&h.host.live_surfaces(), press);
+        [decision.all_popups(), decision.all_surfaces()].concat()
+    };
+
+    let at = library(&h);
+    let _ = h.click(touch, at);
+    assert!(h.session.state().set_list.is_some());
+    let built = h.sync();
+    let list = built.scene.hit_regions.popover().expect("set list");
+    assert_eq!(list.parent, Some(drawer));
+    let row = h.host.latest_layout().hits.iter().find_map(|(_, hit)| matches!(h.host.latest_layout().parts.form_part(*hit),
+        Some(layer_ui_kit::components::form::FormPart { item: crate::dialogs::DialogItem::SetList(layer_ui_kit::components::set_list::SetListPart::Row(_)), .. })).then_some(*hit)).expect("a row");
+    assert_eq!(h.host.latest_layout().hits.surface_of(&row), Some(list.id));
+    let press = |surface| ctk_scene::SurfacePress::control(surface, None, ctk_scene::HitPointerKind::Touch, true);
+    assert_eq!(decide(&h, press(Some(list.id))), []);
+    assert_eq!(decide(&h, press(Some(drawer))), [list.id]);
+    assert_eq!(decide(&h, ctk_scene::SurfacePress::canvas(ctk_scene::HitPointerKind::Touch)), [list.id]);
+    let out = h.host.dismiss_surfaces(&[list.id], h.now);
+    let _ = h.apply_outcome(out);
+    let _ = h.sync();
+    assert!(h.session.state().set_list.is_none() && h.has_surface(drawer));
+}

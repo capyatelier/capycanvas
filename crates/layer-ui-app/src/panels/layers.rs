@@ -275,7 +275,7 @@ pub struct LayersPanel {
     rename: InlineRename,
     revision: u64,
     pub(super) revealed: Option<(u64, Option<u64>)>,
-    reveal: crate::drawers::ListReveal<u32>,
+    reveal: layer_ui_kit::components::list_reveal::ListReveal<u32>,
 }
 
 fn layer_scoped_msg(target: LayerEditTarget, action: LayerAction) -> AppIntent {
@@ -336,7 +336,7 @@ impl LayersPanel {
         self.reveal.request(index, if previous.is_none() { open_align } else { ctk::widget::RevealAlign::Nearest });
     }
 
-    pub(super) fn sync_pending_reveal(&mut self, motion: crate::drawers::SheetMotion) {
+    pub(super) fn sync_pending_reveal(&mut self, motion: layer_ui_kit::components::list_reveal::SheetMotion) {
         self.reveal.commit(&mut self.scroll, motion);
     }
 
@@ -767,7 +767,7 @@ struct LayersPaintState<'a> {
     inline_rename: Option<(u64, &'a TextField)>,
     committed_rename: Option<(u64, &'a str)>,
     numbers: &'a NumericPanelControls,
-    reveal: (&'a crate::drawers::ListReveal<u32>, f32),
+    reveal: (&'a layer_ui_kit::components::list_reveal::ListReveal<u32>, f32),
 }
 
 fn resolve_thumbnail(ctx: &mut PanelContentContext<'_>, thumbs: &ctk::AsyncResults<(u64, u64, bool), (u64, u64)>, id: u64, rev: u64, mask: bool) -> Option<u64> {
@@ -889,7 +889,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
                 let anchor = row_r.translate(0., -scope.offset_y).intersect(list_vp);
                 if !anchor.is_empty() { opacity_anchor = Some((anchor, layer)); }
             }
-            let layout = LayerRowLayout { idx, row_r, list_node, compact, swipe, progress: swipe_progress(offset, swipe.reveal_width(), SWIPE_ACTION_WIDTH) };
+            let layout = LayerRowLayout { idx, row_r, list_node, compact, swipe, progress: swipe_progress(offset, swipe.reveal_width(), SWIPE_ACTION_WIDTH), lifted: dragging };
             if !resting { paint_layer_row_frame(&mut ctx.paint, ctx.theme, row_r, dragging, row_state); }
             let (row_rename, thumb_r) = paint_layer_row(ctx, state, layer, layout);
             if row_rename.is_some() { rename_box = row_rename; }
@@ -977,7 +977,7 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     }
 }
 
-struct LayerRowLayout { idx: usize, row_r: Rect, list_node: NodeId, compact: bool, swipe: LayerSwipePolicy, progress: f32 }
+struct LayerRowLayout { idx: usize, row_r: Rect, list_node: NodeId, compact: bool, swipe: LayerSwipePolicy, progress: f32, lifted: bool }
 
 fn row_control_key(document: u64, id: u64, control: LayerRowControl) -> u64 {
     match control {
@@ -993,7 +993,7 @@ fn mount_layer_rename(ctx: &mut PanelContentContext<'_>, id: u64, rect: Rect) {
 }
 
 fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'_>, layer: &LayerState, layout: LayerRowLayout) -> (Option<Rect>, Rect) {
-    let LayerRowLayout { idx, row_r, list_node, compact, swipe, progress } = layout;
+    let LayerRowLayout { idx, row_r, list_node, compact, swipe, progress, lifted } = layout;
     let active_rename = state.inline_rename.and_then(|(id, g)| (id == layer.id).then_some(g));
     let committed_layer;
     let layer = if active_rename.is_none()
@@ -1013,6 +1013,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     };
     let mut interaction = LayerRowInteraction::default();
     interaction.swipe_progress = progress;
+    interaction.lifted = lifted;
     interaction.row = ctx.interaction_for(&row_part, Some(row_node));
     let focus = crate::panel_ctx::MountedFocus::Button;
     let owner = ctx.component_key();

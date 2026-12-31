@@ -352,9 +352,13 @@ pub struct GalleryLayoutSpec {
     pub content_height: f32,
 }
 
-pub fn sidebar_width_bounds(viewport_width: f32) -> [f32; 2] {
+pub fn sidebar_edge(width: f32, rtl: bool, viewport_width: f32) -> ctk::Splitter {
     let min = layer_ui::gallery::SIDEBAR_MIN_WIDTH;
-    [min, layer_ui::gallery::SIDEBAR_MAX_WIDTH.min(viewport_width - gm::SIDEBAR_MIN_GRID_WIDTH).max(min)]
+    ctk::Splitter {
+        axis: ctk::GestureAxis::Horizontal, value: width, step: gm::SIDEBAR_WIDTH_STEP, pitch: if rtl { -1.0 } else { 1.0 },
+        double_click: None,
+        range: [min, layer_ui::gallery::SIDEBAR_MAX_WIDTH.min(viewport_width - gm::SIDEBAR_MIN_GRID_WIDTH).max(min)],
+    }
 }
 
 impl GalleryLayoutSpec {

@@ -45,7 +45,7 @@ use layer_ui_kit::components::phone_sheet::{
 use layer_ui_kit::{CAPY_METRICS, CapyTheme, bounds_to_rect, rect_to_bounds};
 
 use crate::hit::ComponentKey;
-use crate::drawers::SheetMotion;
+use layer_ui_kit::components::list_reveal::SheetMotion;
 use crate::host::{CapyCtx, CapyEventCtx, HostState, LayoutTree};
 use crate::overlays::OverlayPart;
 use crate::panel_ctx::{resolve_slider_fill_and_text, scroll_keys::OverlayScroll};

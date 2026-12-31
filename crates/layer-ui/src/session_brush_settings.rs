@@ -260,8 +260,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Err("Brush Settings is closed".into());
                 }
                 let redo = matches!(action, BrushSettingsAction::Redo);
-                extra_regions |= self.apply_brush_window_step(redo)? | crate::regions::COMMANDS | crate::regions::HOST;
-                if let Some(session) = self.brush_settings.as_mut() { session.pictures.lead.clear(); }
+                extra_regions |= self.apply_brush_window_step(redo, None)? | crate::regions::COMMANDS | crate::regions::HOST;
             }
             BrushSettingsAction::ShowInToolPanel { setting } => {
                 let preset = self.state.brush.preset;
@@ -294,7 +293,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 })?;
             }
             BeginRename | CancelRename => {
-                if action == BeginRename && !self.tools.brushes.contains_key(&self.state.brush.preset) { return Err("Only your own brushes can be renamed".into()); }
+                if action == BeginRename {
+                    let own = self.tools.brushes.get(&self.state.brush.preset).ok_or("Only your own brushes can be renamed")?;
+                    self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.name_before = own.name.as_str().into();
+                }
                 self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.naming = action == BeginRename;
             }
             BrushSettingsAction::Rename { id, name } => {
@@ -320,7 +322,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             if id == self.state.brush.preset {
                                 self.finish_brush_definition_edit(id)?;
                             } else {
-                                self.reconcile_library_session_after_mutation(None, None);
+                                self.reconcile_library_session_after_mutation(&Arc::clone(&self.state.library_faces.resolved), None);
                                 self.refresh_tools();
                             }
                         }
@@ -635,10 +637,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some(session) = self.brush_settings.as_mut() {
                 session.page = crate::brush_library::LibraryPage::Library;
             }
-            self.reconcile_library_session_after_mutation(None, None);
+            self.reconcile_library_session_after_mutation(&Arc::clone(&self.state.library_faces.resolved), None);
             self.on_live_brush_replaced();
         } else {
-            self.reconcile_library_session_after_mutation(None, None);
+            self.reconcile_library_session_after_mutation(&Arc::clone(&self.state.library_faces.resolved), None);
             self.select_brush_preserving_use(preset)?;
             self.on_live_brush_replaced();
         }
@@ -647,12 +649,6 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn check_brush_name(&self, id: u32, name: &str) -> Result<(), String> {
         self.tools.check_name(id, name, &self.state.localization)
-    }
-
-    pub fn brush_menu(&self, id: u32) -> Result<crate::ContextMenu, String> {
-        let localization = &self.state.localization;
-        let title = self.tools.label(id, localization).ok_or("Unknown brush")?;
-        Ok(crate::brush_menu(id, &title, self.tools.brushes.contains_key(&id), self.tools.has_changes(id), localization))
     }
 
     pub(super) fn brush_step_name(&self, id: MessageId, preset: u32) -> String {
@@ -1765,6 +1761,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn refresh_brush_settings(&mut self) {
+        self.keep_shown_library_open();
         let Some((last_viewport, dragging, collapsed_height, page, anchored)) = self
             .brush_settings
             .as_ref()
@@ -1841,16 +1838,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                 view.title = tp.title.clone();
                 view.drawer_picker = Some(Arc::new(tp));
             } else {
-                let library = self.build_brush_library_view(session_ref);
+                let mut library = self.build_brush_library_view(session_ref);
+                let group = session_ref.group.clone().filter(|(_, of)| *of == library.shown_list()).and_then(|(group, of)| Some((library.still_chosen(group)?, of)));
+                if group.is_none() && self.brush_settings.as_mut().unwrap().group.take().is_some() {
+                    library = self.build_brush_library_view(self.brush_settings.as_ref().unwrap());
+                }
                 view.title = library.eyebrow.clone();
                 view.can_undo = self.brush_history.can(false);
                 view.can_redo = self.brush_history.can(true);
-                view.highlighted_brush = session_ref.highlight_brush;
                 view.library = Some(Arc::new(library));
+                self.brush_settings.as_mut().unwrap().group = group;
             }
             self.state.brush_settings = Some(view);
             return;
         }
+        self.brush_settings.as_mut().unwrap().group = None;
         if !brush_available {
             let session = self.brush_settings.as_mut().unwrap();
             session.naming = false;

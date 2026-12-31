@@ -2,27 +2,26 @@ use std::sync::Arc;
 
 use accesskit::NodeId;
 use ctk::a11y::keyed_node;
-use ctk::{GridHit, PointerEvent, ScrollAreaKey, ScrollView, Update, drop_slot};
+use ctk::{DirectDrag, PointerEvent, ScrollAreaKey, ScrollView, Splitter, Update, drop_slot};
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
-    BubbleGrab, LayerDropPosition, Panel, SetKey, ToolSetView, ToolVariant, UiAction, UiSnapshot,
+    BubbleGrab, CustomizationAction, LayerDropPosition, MessageId, Panel, SetKey, ToolSetView, ToolVariant, UiAction, UiSnapshot,
 };
-use layer_ui_kit::CapySeparator;
+use layer_ui_kit::{CapyButton, CapySeparator};
 use layer_ui_kit::components::controls::{
-    ToolSetChoice, ToolSetMounted, ToolSetPart, paint_tool_set_chip_drop_hint, paint_tool_set_plus_chip,
+    ToolSetChoice, ToolSetMenuChip, ToolSetMounted, ToolSetPart, paint_chip_drop_hint, paint_tool_set_grip, paint_tool_set_menu_chip,
 };
-use layer_ui_kit::components::layer_row::paint_layer_drop_hint;
-use layer_ui_kit::components::row_drag::{RowGrab, RowPull, RowStep};
+use layer_ui_kit::components::row_drag::{RowGrab, RowPull, RowStep, choice_pickup};
 use layer_ui_kit::metrics::brush_library::CHIP_GHOST;
 
 use crate::a11y::{BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, TOOL_GROUP_BASE};
 use crate::brush_library::LibraryItem;
 use crate::hit::{ComponentKey, PanelSlot};
-use crate::library_drag::{DropHint, LibraryDrop, LibraryHit, LibraryRow, LibraryRowDrag, drop_hint, drop_tool_rect, show_under_hit, step_action};
+use crate::library_drag::{DropHint, Landing, LibraryDrop, LibraryRow, LibraryRowDrag, drop_hint, drop_tool_rect};
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, PanelEvent, PanelEventCtx, PanelModule, PanelPart, PanelPartKey,
-    bind_context_menu, dispatch_standard_panel_event,
+    AppIntent, PanelButtonOptions, PanelEvent, PanelEventCtx, PanelModule, PanelPart, PanelPartKey,
+    bind_panel_button, dispatch_standard_panel_event,
 };
 use crate::popup::{AppPopupKey, MenuSource, PanelMenuKey};
 use crate::targets::A11yBinding;
@@ -31,8 +30,9 @@ pub struct ToolSetPanel {
     panel: Panel,
     pub(crate) scroll: ScrollView,
     press: Option<Box<ChoicePress>>,
+    rows: Option<DirectDrag<Splitter>>,
     last_selected: Option<UiAction>,
-    reveal: crate::drawers::ListReveal<UiAction>,
+    reveal: layer_ui_kit::components::list_reveal::ListReveal<UiAction>,
     center_reveal: bool,
 }
 
@@ -42,6 +42,7 @@ impl ToolSetPanel {
             panel,
             scroll: ScrollView::new(scroll_key),
             press: None,
+            rows: None,
             last_selected: None,
             reveal: Default::default(),
             center_reveal,
@@ -51,10 +52,13 @@ impl ToolSetPanel {
     pub(super) fn show_under_rect(&self) -> Option<Rect> {
         drop_tool_rect(self.press.as_ref().map(|press| &press.drag))
     }
+    pub(super) fn shown_rows(&self, snapshot: &UiSnapshot) -> Option<u8> {
+        Splitter::held(&self.rows).map(|rows| rows as u8).or_else(|| snapshot.layout.workspace.layout.tool_set_rows(self.panel))
+    }
     pub(super) fn view(panel: Panel, snapshot: &UiSnapshot) -> &ToolSetView {
         snapshot.brush.tool_panels.view(panel, &snapshot.brush.tool_set)
     }
-    pub(super) fn sync_pending_reveal(&mut self, motion: crate::drawers::SheetMotion) {
+    pub(super) fn sync_pending_reveal(&mut self, motion: layer_ui_kit::components::list_reveal::SheetMotion) {
         self.reveal.commit(&mut self.scroll, motion);
     }
 }
@@ -73,12 +77,12 @@ impl ChoicePress {
 }
 
 impl PanelModule for ToolSetPanel {
-    fn has_extra_interaction(&self) -> bool { self.press.is_some() }
+    fn has_extra_interaction(&self) -> bool { self.press.is_some() || self.rows.is_some() }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let panel = ctx.panel;
         let view = Self::view(panel, ctx.snapshot);
-        let pres = view.presentation(panel, false);
+        let pres = view.presentation(panel, false, self.shown_rows(ctx.snapshot));
         let m = ctx.theme.metrics;
         let mounted = ToolSetMounted::new(body, panel, pres, &m, |text, style| ctx.paint.measure_text(text, style, None).width);
         let list_node = tool_node(ctx, BRUSHES_LIST_NODE_ID);
@@ -87,35 +91,41 @@ impl PanelModule for ToolSetPanel {
             ctx.declare(None, list_node, || mounted.list_node(loc));
         }
         let hint = drop_hint(self.press.as_ref().map(|press| &press.drag));
-        let draw = |ctx: &mut PanelContentContext<'_>, offset| {
+        let sets = |ctx: &mut PanelContentContext<'_>, offset| {
             let mut over = None;
-            mounted.visit(offset, ctx.declares_a11y(), &m, |part| match part {
-                ToolSetPart::Divider(rect) => ctx.separator(rect, CapySeparator::Border),
+            mounted.visit_sets(offset, ctx.declares_a11y(), &m, |part| match part {
+                ToolSetPart::Divider { line, grip } => {
+                    ctx.separator(line, CapySeparator::Border);
+                    if let Some((rect, splitter)) = grip { mount_splitter(ctx, rect, splitter); }
+                }
                 ToolSetPart::Choice(choice) => {
-                    let set = choice.item.set_key().filter(|_| choice.group() && choice.visible);
-                    if hint.is_some_and(|hint| match hint {
-                        DropHint::Into(target) => set == Some(target),
-                        DropHint::Beside { row, .. } => set.map(LibraryItem::Set) == Some(row),
-                        DropHint::Tool(_) => false,
-                    }) { over = choice.rect; }
+                    let set = choice.item.set_key().filter(|_| choice.visible);
+                    if let (Some(DropHint::Row(row, position)), Some(set)) = (hint, set) && row == LibraryItem::Set(set) { over = choice.rect.zip(Some(position)); }
                     paint_choice(ctx, choice, list_node);
                 }
-                ToolSetPart::Plus(rect) => paint_plus_chip(ctx, rect),
+                ToolSetPart::Library { rect, name, cut } => paint_menu_chip(ctx, rect, ToolSetMenuChip::Library(name), cut),
+                ToolSetPart::More { rect, hidden } => {
+                    let mut args = layer_ui::FluentArgs::new();
+                    args.set("count", hidden);
+                    let label = ctx.snapshot.settings.localization.format(MessageId::TOOL_SET_MORE, &args);
+                    paint_menu_chip(ctx, rect, ToolSetMenuChip::More(&label), false);
+                }
             });
-            match (hint, over) {
-                (Some(DropHint::Beside { after, .. }), Some(rect)) => paint_tool_set_chip_drop_hint(&mut ctx.paint, ctx.theme, rect, after),
-                (Some(_), Some(rect)) => paint_layer_drop_hint(&mut ctx.paint, ctx.theme, rect, rect, LayerDropPosition::Into),
-                _ => {}
-            }
+            if let Some((rect, position)) = over { paint_chip_drop_hint(&mut ctx.paint, ctx.theme, CapyButton::ListRow, rect, position); }
         };
+        let brushes = |ctx: &mut PanelContentContext<'_>, offset| mounted.visit_brushes(offset, ctx.declares_a11y(), |choice| paint_choice(ctx, choice, list_node));
+        if mounted.viewport.is_none() || mounted.sets_stay { sets(ctx, 0.); }
         if let Some(viewport) = mounted.viewport {
             let content_height = mounted.content_height();
             let offset_override = self.reveal.place(self.scroll.offset_y(), viewport.height, content_height, |target| {
                 let index = view.subtools.iter().position(|item| item.action == *target)?;
                 mounted.subtool_rect(index).map(|rect| (rect.y - viewport.y, rect.height))
             });
-            ctx.with_scroll_at(viewport, content_height, offset_override, |ctx, scope| draw(ctx, scope.offset_y));
-        } else { draw(ctx, 0.); }
+            ctx.with_scroll_at(viewport, content_height, offset_override, |ctx, scope| {
+                if !mounted.sets_stay { sets(ctx, scope.offset_y); }
+                brushes(ctx, scope.offset_y);
+            });
+        } else { brushes(ctx, 0.); }
         if let Some(press) = &self.press { press.drag.paint_ghost(&mut ctx.paint, ctx.theme, CHIP_GHOST); }
     }
 
@@ -123,15 +133,20 @@ impl PanelModule for ToolSetPanel {
         let scroll = &mut self.scroll;
         match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => {
+                let splitter = if let Some(PanelPart::Splitter { splitter, .. }) = part { Some(*splitter) } else { None };
+                let panel = self.panel;
+                if let Some(update) = Splitter::track(&mut self.rows, || splitter, event, || ctx.alloc_action_seq(), |rows| rows_intent(panel, rows)) { return update; }
                 let Some(press) = self.press.as_mut().filter(|press| press.drag.holds(event)) else {
                     if !event.yields_to(self.press.as_ref().map(|press| press.drag.contact()))
                         && let Some(PanelPart::ToolChoice { key, grab, source, .. }) = part
                         && let Some((_, list)) = ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source)
                         && let (row, label) = choice_row(self.panel, ctx.snapshot, *grab).unzip()
-                        && let Some(drag) = LibraryRowDrag::press(RowGrab { row, label: label.unwrap_or_default(), rect: hit_rect, list, bubble: Some(*grab) }, event, ctx.bubbles)
+                        && let Some(drag) = LibraryRowDrag::press(RowGrab { rows: row.into_iter().collect(), label: label.unwrap_or_default(), rect: hit_rect, list, bubble: Some(*grab), pickup: choice_pickup(*grab) }, event, ctx.bubbles)
                     {
+                        let carried = drag.is_carried();
                         self.press = Some(Box::new(ChoicePress { grab: *grab, choice_key: *key, source: *source, drag }));
-                        return Update::consumed().with_capture();
+                        let upd = Update::consumed().with_capture();
+                        return if carried { upd.with_capture_cursor(CursorIcon::Grabbing).with_rebuild() } else { upd };
                     }
                     return dispatch_standard_panel_event(Some(scroll), None, PanelEvent::Pointer { event, part, hit_rect, ctx });
                 };
@@ -143,7 +158,7 @@ impl PanelModule for ToolSetPanel {
                         return scroll.cancel_drag().with_release();
                     }
                 }
-                let hit = drop_at(self.panel, ctx, &press.drag, event);
+                let landing = drop_at(self.panel, ctx, &press.drag, event).unwrap_or_default();
                 let (live, placements) = ctx.snapshot.map_or((&[][..], &[][..]), |s| (&s.bubbles[..], &s.bubble_placements[..]));
                 let live_layout = ctx.live_layout;
                 let scroll_offsets = ctx.scroll_offsets;
@@ -153,15 +168,16 @@ impl PanelModule for ToolSetPanel {
                 let next_action_seq = || { *ctx.next_action_seq += 1; *ctx.next_action_seq - 1 };
                 let (step, mut update) = press.drag.step(
                     event,
-                    hit,
+                    landing.hit(),
                     false,
+                    None,
                     RowPull { bubbles: ctx.bubbles, live, placements, drop_at, next_action_seq },
                 );
                 if matches!(step, RowStep::Pulled | RowStep::Ended) { update.merge(scroll.cancel_drag()); }
                 if step.is_over() {
                     let press = self.press.take().unwrap();
                     let click = matches!(step, RowStep::Clicked).then(|| part.filter(|part| press.same_choice(part))?.button_action()).flatten();
-                    if let Some(action) = click.cloned().or_else(|| step_action(&press.drag, step)) { update.push_intent(AppIntent::from(action)); }
+                    if let Some(action) = click.cloned().or_else(|| landing.action(step)) { update.push_intent(AppIntent::from(action)); }
                 }
                 update
             }
@@ -181,7 +197,19 @@ impl PanelModule for ToolSetPanel {
                 Some(update) => update,
                 None => dispatch_standard_panel_event(Some(scroll), None, PanelEvent::ContextMenu { part, anchor, opener, ctx }),
             },
+            PanelEvent::Activate { part: PanelPart::LocalButton { key }, hit_rect, ctx } => {
+                let opener = crate::panel_ctx::panel_button_base_node(self.panel, &PanelPartKey::Local(*key)).map(|node| ctx.scoped_node(node));
+                Update::intent(AppIntent::OpenSetList { anchor: hit_rect, opener })
+            }
+            PanelEvent::Key { key, phase, now_ns, focused, hit, ctx } => {
+                let splitter = hit.and_then(|hit| ctx.parts.with_panel(hit, |_, part| if let PanelPart::Splitter { splitter, .. } = part { Some(*splitter) } else { None }).flatten());
+                match splitter.filter(|_| matches!(phase, ctk::KeyPhase::Down(_))).and_then(|splitter| splitter.key(key.keysym)) {
+                    Some(rows) => set_rows(self.panel, rows),
+                    None => dispatch_standard_panel_event(Some(scroll), None, PanelEvent::Key { key, phase, now_ns, focused, hit, ctx }),
+                }
+            }
             PanelEvent::Reconcile { snapshot, .. } => {
+                DirectDrag::reconcile_slot(&mut self.rows, 0, snapshot.acked_action_seq);
                 let view = Self::view(self.panel, snapshot);
                 let next = view.subtools.iter().find(|item| item.selected).map(|item| item.action.clone());
                 let changed = next != self.last_selected;
@@ -222,21 +250,25 @@ fn choice_row(panel: Panel, snapshot: Option<&UiSnapshot>, grab: BubbleGrab) -> 
     Some((LibraryRow::Set(group.set_key()?), group.label.to_string()))
 }
 
-fn drop_at(panel: Panel, ctx: &PanelEventCtx<'_>, drag: &LibraryRowDrag, event: &PointerEvent) -> LibraryHit {
-    let (Some(row), Some(snapshot)) = (drag.row(), ctx.snapshot) else { return GridHit::Outside };
+fn drop_at(panel: Panel, ctx: &PanelEventCtx<'_>, drag: &LibraryRowDrag, event: &PointerEvent) -> Option<Landing> {
+    let (&[row], snapshot) = (drag.rows(), ctx.snapshot?) else { return None };
     if !drag.is_inside(event) {
-        let LibraryRow::Set(set) = row else { return GridHit::Outside };
-        return show_under_hit(ctx.parts, ctx.hits, |hit| ctx.hits.rect_of(ctx.scroll_offsets, &hit), snapshot, set, event);
+        let LibraryRow::Set(set) = row else { return None };
+        return Landing::show_under(ctx.parts, ctx.hits, |hit| ctx.hits.rect_of(ctx.scroll_offsets, &hit), snapshot, &[set], event);
     }
-    let Some((part, rect)) = choice_at(ctx, event.pos) else { return GridHit::Outside };
-    let Some((index, over)) = choice_set(panel, snapshot, &part) else { return GridHit::Outside };
+    let (part, rect) = choice_at(ctx, event.pos)?;
+    let (index, over) = choice_set(panel, snapshot, &part)?;
     let set = match row {
-        LibraryRow::Brush { id, .. } => return GridHit::Target(LibraryDrop::brush_into(id, over, event.modifiers.alt)),
+        LibraryRow::Brush { id, .. } => return Some(Landing::brushes_into([id].into(), over, event.modifiers.alt)),
         LibraryRow::Set(set) => set,
+        LibraryRow::Library(_) => return None,
     };
-    let groups = &ToolSetPanel::view(panel, snapshot).groups;
-    let Some((slot, from)) = drop_slot([(index, rect)], event.pos, true).zip(groups.iter().position(|group| group.set_key() == Some(set))) else { return GridHit::Outside };
-    GridHit::Target(LibraryDrop::set_step(set, over, slot, [from, groups.len()]))
+    let after = drop_slot([(index, rect)], event.pos, true)?.after;
+    let shown: Vec<_> = ToolSetPanel::view(panel, snapshot).groups.iter().filter_map(layer_ui::ToolSetItem::set_key).collect();
+    Some(LibraryDrop {
+        hint: DropHint::Row(LibraryItem::Set(over), if after { LayerDropPosition::Below } else { LayerDropPosition::Above }),
+        action: snapshot.brush.library_destinations.place_sets(&shown, vec![set], over, after),
+    }.into())
 }
 
 fn choice_at(ctx: &PanelEventCtx<'_>, pos: [f32; 2]) -> Option<(PanelPart, Rect)> {
@@ -245,17 +277,23 @@ fn choice_at(ctx: &PanelEventCtx<'_>, pos: [f32; 2]) -> Option<(PanelPart, Rect)
     })
 }
 
-fn choice_menu_spec(panel: Panel, snapshot: &UiSnapshot, part: &PanelPart) -> Option<(u64, layer_ui::ContextMenu)> {
+fn choice_row_id(group: bool, index: usize) -> NodeId {
+    keyed_node(if group { TOOL_GROUP_BASE } else { BRUSH_ROW_BASE }, index)
+}
+
+fn choice_menu_spec(panel: Panel, snapshot: &UiSnapshot, part: &PanelPart) -> Option<(u64, NodeId, layer_ui::ContextMenu)> {
     let PanelPart::ToolChoice { grab, .. } = part else { return None };
     let view = ToolSetPanel::view(panel, snapshot);
     if let BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } } = *grab {
         view.edit.as_ref()?;
-        let menu = view.subtools.iter().find(|item| item.preview == Some(id))?.brush_menu(&snapshot.settings.localization)?;
-        return Some((ctk::hash_key(("brush-row", id)), menu));
+        let (index, item) = view.subtools.iter().enumerate().find(|(_, item)| item.preview == Some(id))?;
+        let menu = snapshot.tool_set_brush_menu(item)?;
+        return Some((ctk::hash_key(("brush-row", id)), choice_row_id(false, index), menu));
     }
-    let set = set_choice(view, *grab)?.1.set_key()?;
+    let (index, group) = set_choice(view, *grab)?;
+    let set = group.set_key()?;
     let menu = snapshot.brush_set_menu(set)?;
-    Some((ctk::hash_key(("brush-set", set)), menu))
+    Some((ctk::hash_key(("brush-set", set)), choice_row_id(true, index), menu))
 }
 
 pub(crate) fn holds_choice_menu(panel: Panel, snapshot: &UiSnapshot, part: &PanelPart) -> bool {
@@ -266,21 +304,39 @@ fn choice_menu(row: Option<(PanelPart, Rect)>, ctx: &PanelEventCtx<'_>, point: O
     let (part, bounds) = row?;
     let snapshot = ctx.snapshot?;
     let panel = ctx.parts.mounted_panel(ctx.panel_mount)?;
-    let (id, menu) = choice_menu_spec(panel, snapshot, &part)?;
+    let (id, base, menu) = choice_menu_spec(panel, snapshot, &part)?;
+    let node = if panel == Panel::Brushes { ctx.scoped_node(base) } else { keyed_node(base.0, (panel, ctx.panel_mount)) };
     let anchor = point.map_or(bounds, ctk::overlay::pointer_anchor);
     let key = PanelMenuKey::new(id, panel, snapshot);
     let source = MenuSource::Frozen(AppPopupKey::PanelContext(key), Arc::new(menu));
-    Some(Update::intent(source.open(anchor, Some((ctx.panel_mount, None)))))
+    Some(Update::intent(source.open(anchor, Some((ctx.panel_mount, Some(node))))))
 }
 
-fn paint_plus_chip(ctx: &mut PanelContentContext<'_>, rect: Rect) {
-    let key = ctk::hash_key(("tool-set-plus", ctx.panel));
-    let loc = &ctx.snapshot.settings.localization;
-    let label = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_NEW_OR_MANAGE);
-    let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), None);
-    paint_tool_set_plus_chip(&mut ctx.paint, ctx.theme, rect, state);
-    let model = layer_ui::tool_set_plus_menu(ctx.snapshot.brush.shown_tool, loc);
-    bind_context_menu(ctx, rect, key, &label, Default::default(), model);
+fn rows_intent(panel: Panel, rows: f32) -> AppIntent {
+    UiAction::Customize { action: CustomizationAction::SetToolSetRows { panel, rows: rows as u8 } }.into()
+}
+
+fn set_rows(panel: Panel, rows: f32) -> Update<AppIntent> { Update::intent(rows_intent(panel, rows)).with_consumed(true).with_rebuild() }
+
+fn paint_menu_chip(ctx: &mut PanelContentContext<'_>, rect: Rect, chip: ToolSetMenuChip<'_>, cut: bool) {
+    let (key, label) = match chip {
+        ToolSetMenuChip::Library(name) => (ctk::hash_key(("tool-set-library", ctx.panel)), name),
+        ToolSetMenuChip::More(label) => (ctk::hash_key(("tool-set-more", ctx.panel)), label),
+    };
+    let part = PanelPartKey::Local(key);
+    let state = ctx.interaction_for_part(&part, None);
+    ctx.with_inventory(|paint, theme, _| paint_tool_set_menu_chip(paint, theme, rect, chip, state));
+    bind_panel_button(ctx, rect, key, None, label, PanelButtonOptions { has_popup: true, no_tip: !cut, ..Default::default() });
+}
+
+fn mount_splitter(ctx: &mut PanelContentContext<'_>, rect: Rect, splitter: Splitter) {
+    let key = ctk::hash_key(("tool-set-rows", ctx.panel));
+    let part = PanelPart::Splitter { key, splitter };
+    let Some(node) = ctx.button_node(&part.key()) else { return };
+    let state = ctx.interaction_for_part(&part.key(), Some(node));
+    ctx.with_inventory(|paint, theme, _| paint_tool_set_grip(paint, theme, rect, state));
+    ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Numeric.control(node, ctk::CursorRole::Divider { columns: false }.icon()), None,
+        |hit, world| (A11yBinding::PanelButton(hit), splitter.node(format!("panel-splitter-{key}"), world)));
 }
 
 fn tool_node(ctx: &PanelContentContext<'_>, base: NodeId) -> NodeId {
@@ -291,7 +347,7 @@ fn tool_node(ctx: &PanelContentContext<'_>, base: NodeId) -> NodeId {
 fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, list_node: NodeId) {
     let item = choice.item;
     let key = choice.key();
-    let node = choice.has_node.then(|| tool_node(ctx, NodeId((if choice.group() { TOOL_GROUP_BASE } else { BRUSH_ROW_BASE }) + choice.index as u64)));
+    let node = choice.has_node.then(|| tool_node(ctx, choice_row_id(choice.group(), choice.index)));
     let grab = BubbleGrab::for_choice(&item.action);
     let mut mounted = false;
     let resolved_action = item.enabled.then(|| ctx.snapshot.controls.wrap_tool_choice(item.tap_action().clone())).flatten();
@@ -314,7 +370,7 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
                 } else { ctx.push_part_cursor(rect, CursorIcon::Default, part); }
             } else { ctx.push_action_hit(rect, key, action); }
         }
-        if let Some(tip) = item.disabled_reason.as_deref().or(item.tooltip.as_deref()) {
+        if let Some(tip) = item.disabled_reason.as_deref().or(item.tooltip.as_deref()).or(choice.cut.then_some(&*item.label)) {
             let tip_key = if resolved_action.is_some() {
                 PanelPartKey::Action(key)
             } else {
@@ -329,7 +385,7 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
         if let Some(action) = resolved_action && !mounted { ctx.bind_a11y(id, A11yBinding::Action(action)); }
         let parent = (!choice.group()).then_some(list_node);
         let loc = &ctx.snapshot.settings.localization;
-        if let Some(rect) = choice.rect { ctx.declare_scrolled(parent, id, rect, || choice.node(loc, None)); }
+        if let Some(rect) = choice.rect { ctx.declare_scrolled(parent, id, rect, || choice.node(loc, Some(rect))); }
         else { ctx.declare(parent, id, || choice.node(loc, None)); }
     }
 }
@@ -355,30 +411,26 @@ mod tests {
         let view = ToolSetView {
             groups: vec![make_group("Inking"), make_group("Painting"), make_group("日本語")],
             subtools: vec![make_brush(1), make_brush(2), make_brush(3)],
-            edit: None,
+            ..Default::default()
         };
         assert_eq!(view.subtools[0].tap_action(), &UiAction::Invoke { command: CommandId::EditBrush });
-        let pres = view.presentation(Panel::Brushes, false);
+        let pres = view.presentation(Panel::Brushes, false, None);
         let layout = layer_ui_kit::components::controls::ToolSetLayout::measure_shared(&pres, 226.0, &layer_ui_kit::CAPY_METRICS);
         assert!(!layout.col_widths.is_empty());
         assert!((layout.col_widths.iter().sum::<f32>() + (layout.col_widths.len() - 1) as f32 * 2.0 - 226.0).abs() <= 1.0);
         let mut view = view;
         view.subtools = (1..=80).map(make_brush).collect();
         let mounted = ToolSetMounted::new(Rect::new(10., 20., 242., 180.), Panel::Brushes,
-            view.presentation(Panel::Brushes, false), &layer_ui_kit::CAPY_METRICS, |_, _| 80.);
+            view.presentation(Panel::Brushes, false, None), &layer_ui_kit::CAPY_METRICS, |_, _| 80.);
         assert_eq!(mounted.viewport, Some(Rect::new(10., 20., 242., 180.)), "the list scrolls under the whole body like GTK's scrolled window");
         let mut top = Vec::new();
-        mounted.visit(0., false, &layer_ui_kit::CAPY_METRICS, |part| {
-            if let ToolSetPart::Choice(choice) = part && !choice.group() && choice.visible { top.push(choice.rect.unwrap()); }
-        });
+        mounted.visit_brushes(0., false, |choice| if choice.visible { top.push(choice.rect.unwrap()); });
         assert_eq!([top[0].x, top[0].width], [18., 226.]);
         assert!(top.iter().any(|r| r.max_y() > 192. && r.y < 200.), "a row peeks into the bottom padding");
         let mut rows = Vec::new();
-        mounted.visit(400., true, &layer_ui_kit::CAPY_METRICS, |part| {
-            if let ToolSetPart::Choice(choice) = part && !choice.group() {
-                assert!(choice.declares && choice.has_node);
-                rows.push((choice.index, choice.rect.unwrap(), choice.visible));
-            }
+        mounted.visit_brushes(400., true, |choice| {
+            assert!(choice.declares && choice.has_node);
+            rows.push((choice.index, choice.rect.unwrap(), choice.visible));
         });
         assert_eq!(rows.len(), 80);
         assert!(rows.windows(2).all(|r| r[1].0 == r[0].0 + 1 && (r[1].1.y - r[0].1.y - 56.).abs() < 0.01));
@@ -386,9 +438,7 @@ mod tests {
         let visible: Vec<_> = rows.iter().filter(|r| r.2).map(|r| r.0).collect();
         assert!((1..=12).contains(&visible.len()));
         let mut paint_only = Vec::new();
-        mounted.visit(400., false, &layer_ui_kit::CAPY_METRICS, |part| {
-            if let ToolSetPart::Choice(choice) = part && !choice.group() { paint_only.push(choice.index); }
-        });
+        mounted.visit_brushes(400., false, |choice| paint_only.push(choice.index));
         assert_eq!(paint_only, visible);
 
     }
@@ -405,10 +455,41 @@ mod tests {
             action: UiAction::SelectBrush { id: 1 },
             tap_action: None, selected: true, preview: Some(1), changed: false,
         };
-        let view = ToolSetView { groups: vec![group], subtools: vec![subtool], edit: None };
-        let pres = view.presentation(Panel::Tools, false);
+        let view = ToolSetView { groups: vec![group], subtools: vec![subtool], ..Default::default() };
+        let pres = view.presentation(Panel::Tools, false, None);
         assert_eq!(pres.groups.len(), 1);
         assert_eq!(pres.subtools.len(), 1);
         assert!(!pres.groups_are_rows);
+    }
+
+    #[test]
+    fn narrow_tool_set_without_set_strip_exposes_no_draggable_divider() {
+        let item = |lbl: &str| ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: lbl.into(), icon: "brush",
+            action: UiAction::Invoke { command: CommandId::Figure },
+            tap_action: None, selected: false, preview: None, changed: false,
+        };
+        let view = ToolSetView {
+            groups: ["Straight line", "Rectangle", "Ellipse", "Polygon"].into_iter().map(item).collect(),
+            subtools: vec![item("Paint")],
+            ..Default::default()
+        };
+        assert!(view.strip.is_none());
+        let mounted = ToolSetMounted::new(
+            Rect::new(0., 0., 180., 320.),
+            Panel::Brushes,
+            view.presentation(Panel::Brushes, false, None),
+            &layer_ui_kit::CAPY_METRICS,
+            |text, _| text.len() as f32 * 8.0,
+        );
+        let mut divider_grips = 0;
+        let mut dividers = 0;
+        mounted.visit_sets(0., false, &layer_ui_kit::CAPY_METRICS, |part| {
+            if let ToolSetPart::Divider { grip, .. } = part {
+                dividers += 1;
+                if grip.is_some() { divider_grips += 1; }
+            }
+        });
+        assert_eq!((dividers, divider_grips), (1, 0));
     }
 }

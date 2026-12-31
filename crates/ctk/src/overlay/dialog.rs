@@ -1056,6 +1056,14 @@ impl SearchDialogState {
         update
     }
 
+    pub fn paint_results<K: Eq + Hash, T, O, C: Copy, Th: ScrollbarCatalog<Class = C>, R>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, area: DialogScrollArea<'_, K, C>, selected: Option<(f32, f32)>, target: T,
+        content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect, f32) -> R,
+    ) -> R {
+        let offset = self.results_offset(selected, area.viewport.height, area.content_height);
+        self.results.paint_at(ctx, theme, area, offset, target, |ctx, rect| content(ctx, rect, offset))
+    }
+
     fn results_offset(&self, selected: Option<(f32, f32)>, viewport: f32, content: f32) -> f32 {
         let offset = self.results.offset_y();
         let resized = self.body_height.replace(viewport) != viewport;
@@ -1311,10 +1319,9 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
                 let step = self.row_h + self.row_gap;
                 let viewport = layout.body;
                 let content_height = (rows as f32 * step - self.row_gap).max(0.0);
-                let offset = self.state.results_offset(self.selected.map(|index| (index as f32 * step, self.row_h)), viewport.height, content_height);
                 let scroll = &self.results;
                 let area = DialogScrollArea { pool: scroll.pool, key: scroll.key.clone(), class: scroll.class, viewport, content_height, scrollbars: scroll.scrollbars };
-                let result_ids = self.state.results.paint_at(ctx, theme, area, offset, scroll.hit, |ctx, content| {
+                let result_ids = self.state.paint_results(ctx, theme, area, self.selected.map(|index| (index as f32 * step, self.row_h)), scroll.hit, |ctx, content, _| {
                     let mut result_ids = Vec::new();
                     for idx in 0..rows {
                         let row = Rect::new(content.x, content.y + idx as f32 * step, content.width, self.row_h);

@@ -548,7 +548,7 @@ fn browser_transactions_match_sqlite_contract() {
             operation_id: "contract-new-set".into(),
             owner: other.clone(),
             op: StructuralOp::Brush {
-                op: Box::new(layer_ui::BrushLibraryOp::NewSet { tool: layer_ui::Tool::Brush }),
+                op: Box::new(layer_ui::BrushLibraryOp::NewSet { tool: layer_ui::Tool::Brush, library: layer_ui::LibraryKey::Main, keep_tool: false, brushes: Vec::new() }),
                 language: layer_ui::UiLanguage::English,
             },
             now: 32018,
@@ -568,6 +568,7 @@ fn browser_transactions_match_sqlite_contract() {
                     ids: vec![own_id],
                     destination: own_set,
                     index: None,
+                    family: None,
                 }),
                 language: layer_ui::UiLanguage::English,
             },

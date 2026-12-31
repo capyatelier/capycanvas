@@ -1105,7 +1105,7 @@ fn a_medium_with_one_brush_still_fans_it() {
     for platform in Platform::ALL {
         let mut s = session(platform);
         s.set_viewport(VIEW, [1200, 900]).unwrap();
-        let extra_set = s.try_mutate_session(|m| m.tools.new_set(Tool::Eraser, m.localization)).unwrap();
+        let extra_set = s.try_mutate_session(|m| m.tools.new_set(Tool::Eraser, crate::LibraryKey::Main, m.localization)).unwrap();
         let move_ids: Vec<u32> = tools::brush_ids()
             .filter(|&id| tools::group(id) == ToolGroup::Eraser && id != DefaultBrushPreset::Eraser as u32)
             .collect();

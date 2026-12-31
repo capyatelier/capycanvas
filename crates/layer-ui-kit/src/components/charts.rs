@@ -2616,14 +2616,9 @@ mod tests {
             assert_eq!(swap_item.rect.x - bg_item.rect.max_x(), gap, "k={k} swap gap");
 
             let paint_with_theme = |item: ColorPanelItem| {
-                let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-                comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
+                super::super::paint_scene(&theme, [600., 600.], |ctx: &mut PaintCtx<'_, (), u8>, t| {
                     item.paint(ctx, t, &colors, 0., SdrRendition::default(), false, Interaction::NONE);
-                })));
-                let mut asm = SceneAssembly::new(TransformTree::new(), [600., 600.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
-                let mut splice = asm.splice_target();
-                comps.build_scene(&theme, [600., 600.], 1., &mut splice);
-                asm.list.commands
+                }).list.commands
             };
 
             for (item, name) in [(edit_item, "document-edit-symbolic"), (swap_item, "layer-color-swap-symbolic")] {
@@ -2655,13 +2650,9 @@ mod tests {
             .unwrap();
             assert_eq!(stage.rect.width, stage_size);
             let readout = stage.buttons(&colors).into_iter().find(|i| matches!(i.kind, ColorPanelButton::Readout)).unwrap();
-            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-            comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
+            let asm = super::super::paint_scene(&large_theme, [600., 600.], |ctx: &mut PaintCtx<'_, (), u8>, t| {
                 readout.paint(ctx, t, &colors, 0., SdrRendition::default(), false, Interaction::NONE);
-            })));
-            let mut asm = SceneAssembly::new(TransformTree::new(), [600., 600.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
-            let mut splice = asm.splice_target();
-            comps.build_scene(&large_theme, [600., 600.], 1., &mut splice);
+            });
             let label = colors.readout_label();
             asm.list.commands.iter().find_map(|c| match c {
                 DrawCmd::TextRun(run) if run.text.as_ref() == label => Some(run.font_size),
@@ -2885,21 +2876,6 @@ mod tests {
         assert!(rects.primary.width >= content_width * 0.50);
     }
 
-    struct TestComp<F>(Option<F>);
-    impl<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)> Component for TestComp<F> {
-        type Key = u8;
-        type BuildCtx<'a> = CapyTheme;
-        type EventCtx<'a> = ();
-        type Target = ();
-        type Msg = ();
-        fn key(&self) -> u8 { 0 }
-
-        fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, (), u8>) {
-            let theme = inputs.current_frame();
-            if let Some(f) = self.0.take() { f(ctx, theme); }
-        }
-    }
-
     type WheelFill = ([f32; 2], f32, [f32; 4], Option<ctk_scene::ClipId>);
 
     fn wheel_fills(commands: Vec<DrawCmd>) -> Vec<WheelFill> {
@@ -3018,13 +2994,7 @@ mod tests {
     }
 
     fn paint_with<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)>(f: F) -> Vec<DrawCmd> {
-        let theme = CapyTheme::dark_default();
-        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-        comps.push(TestComp(Some(f)));
-        let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
-        let mut splice = asm.splice_target();
-        comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
-        asm.list.commands
+        super::super::paint_scene(&CapyTheme::dark_default(), [400.0, 400.0], f).list.commands
     }
 
     #[test]

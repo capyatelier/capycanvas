@@ -20,7 +20,6 @@ use crate::{
     scene::CapyComponent,
 };
 
-pub(crate) const NOTICE_TIMEOUT_NS: u64 = 4_000_000_000;
 pub type OverlayPart = layer_ui_kit::components::header::overlays::OverlayPart<UiAction, DialogItem>;
 
 pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
@@ -1448,7 +1447,7 @@ mod tests {
     use ctk::MouseButton;
     use ctk_scene::DrawCmd;
     use layer_ui::{
-        CommandId, Notice, NoticeAction, Platform, Theme, UiSession,
+        CommandId, NOTICE_TIMEOUT_NS, Notice, NoticeAction, Platform, Theme, UiSession,
     };
 
     use crate::tests::{DummyRenderer, snapshot_of, test_session_for_viewport};
@@ -1642,6 +1641,37 @@ mod tests {
         assert!(!host.tick_timers(NOTICE_TIMEOUT_NS - 1).ui_actions().any(is_decline));
         assert!(host.tick_timers(NOTICE_TIMEOUT_NS).ui_actions().any(is_decline));
         assert!(!host.tick_timers(NOTICE_TIMEOUT_NS + 1).ui_actions().any(is_decline));
+    }
+
+    #[test]
+    fn a_notice_with_a_button_stays_longer_and_the_pointer_over_it_holds_it() {
+        use ctk::{MouseButton, PointerEvent, PointerPhase};
+        use layer_ui::{NoticeAction, NoticeActionId};
+        const S: u64 = 1_000_000_000;
+        let viewport = [1400.0, 900.0];
+        for in_gallery in [false, true] {
+            let mut session = make_session();
+            let mut snap = snapshot_of(&mut session);
+            if in_gallery { snap.gallery = Arc::new(layer_ui::gallery::GalleryView { screen: layer_ui::gallery::ScreenMode::Gallery, ..Default::default() }); }
+            let undo = NoticeAction { id: NoticeActionId::Undo, label: "Undo".into(), accent: false, enabled: true, reason: None };
+            Arc::make_mut(&mut snap.host).notice = Some(Notice { id: 17, name: "Notice".into(), text: "Deleted Rocks".into(), actions: vec![undo] });
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            host.update_snapshot(Arc::new(snap), 0);
+            let _ = host.build_scene(viewport, 1.0, Some(false), 1);
+            let _ = host.build_scene(viewport, 1.0, Some(false), S);
+            let text = host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == a11y::CANVAS_NOTICE_TEXT_NODE_ID).and_then(|(_, node)| node.bounds()).unwrap();
+            let over = |host: &mut WorkspaceHost, on: bool, now| {
+                let at = if on { [text.x0 as f32 + 6.0, ((text.y0 + text.y1) * 0.5) as f32] } else { [700.0, 300.0] };
+                host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, at, viewport, now));
+            };
+            let goes = |host: &mut WorkspaceHost, now| host.tick_timers(now).ui_actions().any(|action| matches!(action, UiAction::Notice { id: 17, accept: false, action: None }));
+            assert!(!goes(&mut host, 9 * S));
+            over(&mut host, true, 9 * S);
+            for second in 10..40 { assert!(!goes(&mut host, second * S), "{second}"); }
+            over(&mut host, false, 40 * S);
+            assert!((40..=44).any(|second| goes(&mut host, second * S)));
+        }
     }
 
     #[test]

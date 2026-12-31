@@ -1,4 +1,5 @@
 mod flex;
+mod overflow;
 mod scroll;
 
 pub use ctk_scene::Size;
@@ -6,6 +7,7 @@ pub use flex::{
     Flex, Grid, Main, Span, fit_strip, grid_nav, place, resize_rect_by_edges, strip_natural_width,
     wrap,
 };
+pub use overflow::{OverflowCell, OverflowRows};
 pub use scroll::{ListRow, ListRowScope, ListRows, MAX_POOLED_VISIBLE_ROWS, ScrollExtent, VirtualList, visible_rows};
 
 #[cfg(test)]

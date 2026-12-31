@@ -510,12 +510,15 @@ impl<M, A> PopupModel<M, A> {
 
     pub fn step_interactive(&self, current: Option<usize>, forward: bool) -> Option<usize> {
         let column = current.and_then(|index| self.items.get(index)).map(|item| item.rect.x);
-        let enabled = || self.items.iter().filter(|item| item.is_interactive() && column.is_none_or(|x| item.rect.x == x)).map(|i| i.index);
-        if forward {
-            enabled().find(|&idx| current.is_none_or(|c| idx > c)).or_else(|| enabled().next())
-        } else {
-            enabled().rev().find(|&idx| current.is_none_or(|c| idx < c)).or_else(|| enabled().next_back())
-        }
+        step_among(|| self.items.iter().filter(|item| item.is_interactive() && column.is_none_or(|x| item.rect.x == x)).map(|i| i.index), current, forward)
+    }
+}
+
+pub(super) fn step_among<I: DoubleEndedIterator<Item = usize>>(rows: impl Fn() -> I, current: Option<usize>, forward: bool) -> Option<usize> {
+    if forward {
+        rows().find(|&row| current.is_none_or(|at| row > at)).or_else(|| rows().next())
+    } else {
+        rows().rev().find(|&row| current.is_none_or(|at| row < at)).or_else(|| rows().next_back())
     }
 }
 

@@ -62,7 +62,7 @@ fn library(manifest: BrushArchiveManifest) -> (UiSession<Trace>, u32) {
     let mut slots = ToolSlotMemory::default();
     let localizer = Localizer::shared(UiLanguage::English);
     let files = vec![ImportPackFilePlan { pack: manifest.into_pack().unwrap(), source_name: "Card.brush".into(), notes: vec![] }];
-    BrushLibraryOp::ImportPack { files, skipped: vec![] }.apply(&mut memory, &mut slots, &localizer).unwrap();
+    BrushLibraryOp::ImportPack { files, skipped: vec![], library: Default::default() }.apply(&mut memory, &mut slots, &localizer).unwrap();
     let id = memory.own_brush_uids().next().unwrap().0;
     let mut session = UiSession::new(Trace::default(), document(), [512,256], Platform::Gtk).unwrap();
     session.apply_tools_reload(memory, slots).unwrap();

@@ -29,6 +29,7 @@ use crate::property_nodes::PropertyTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DialogItem {
+    SetList(layer_ui_kit::components::set_list::SetListPart),
     Header(DialogHeaderAction),
     Name, Width, Height, Link, Unit, Orientation, Resolution, Resolutions, Space, Depth, Blending,
     Presets, Preview, Paper, PaperColor,

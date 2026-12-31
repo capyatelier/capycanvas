@@ -2,14 +2,14 @@ use std::hash::Hash;
 
 use accesskit::{Action, NodeId, Role};
 use ctk::a11y::{FocusPriority, labeled_node};
-use ctk::{Border, Flex, Interaction, Main, PaintCtx, Span, TextField, TextFieldView, place};
+use ctk::{Flex, Interaction, Main, PaintCtx, Span, TextField, TextFieldView, place};
 use ctk_scene::{Color, Edges, FillStyle, IconId, Radii, Rect, StrokeAlign, TextAlign, TextTruncate};
 pub use layer_ui::LayerRowControl;
 use layer_ui::{LayerConnection, LayerDropPosition, LayerRelationKind, LayerState, Localizer, MessageId, NativeCaption};
 
 use crate::CapyMetrics;
 use crate::metrics::layers as lm;
-use crate::theme::{CapyTextInput, CapyTheme, LIST_ROW_TINT};
+use crate::theme::{CapyMenu, CapyTextInput, CapyTheme, LIST_ROW_TINT};
 
 pub const LAYER_TYPE_BADGE_SIZE: f32 = 14.0;
 pub const LAYER_TYPE_BADGE_ICON: f32 = 12.0;
@@ -261,6 +261,7 @@ pub struct LayerRowInteraction {
     pub row: Interaction,
     pub rename: Interaction,
     pub swipe_progress: f32,
+    pub lifted: bool,
     controls: [Interaction; 7],
 }
 
@@ -444,61 +445,63 @@ impl<'a> LayerRowView<'a> {
                 element(E::Button, rect, Some(&loc.text(control.label(layer))));
             }
         }
-        let visible = layer.visible && !layer.visibility_blocked;
-        paint_layer_icon(ctx, theme, slots.eye, if visible { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" },
-            ic.md, if layer.visibility_blocked { Tone::Blocked } else { Tone::Row }, interaction.get(C::Visibility));
-        if !slots.sel.is_empty() {
-            paint_layer_icon(ctx, theme, slots.sel, layer.selection_icon, ic.md,
-                Tone::Row, interaction.get(C::Selection));
-        }
+        super::list_row::with_dragged_row_opacity(ctx, theme, interaction.lifted, |ctx| {
+            let visible = layer.visible && !layer.visibility_blocked;
+            paint_layer_icon(ctx, theme, slots.eye, if visible { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" },
+                ic.md, if layer.visibility_blocked { Tone::Blocked } else { Tone::Row }, interaction.get(C::Visibility));
+            if !slots.sel.is_empty() {
+                paint_layer_icon(ctx, theme, slots.sel, layer.selection_icon, ic.md,
+                    Tone::Row, interaction.get(C::Selection));
+            }
 
-        let wants_thumb = self.wants_thumbnail();
-        if wants_thumb { element(E::CustomDrawing, slots.thumb, None); }
-        let folder_icon = layer.group.then_some(if layer.collapsed { "layer-folder-symbolic" } else { "layer-folder-open-symbolic" });
-        paint_layer_thumbnail(ctx, theme, &LayerThumbSpec {
-            rect: slots.thumb, texture_id: thumbnail,
-            fill_color: layer.fill_color.as_ref().map(|fc| crate::theme::srgb_from_rgb_color(fc.color)),
-            fallback_icon: (!wants_thumb).then(|| folder_icon.or(layer.content_icon.as_deref())).flatten(),
-            editing: layer.content_selected,
-            ring: (layer.id, C::Content),
-            type_badge_icon: wants_thumb.then(|| folder_icon.or_else(|| (!layer.selection_layer).then_some(layer.content_icon.as_deref()).flatten())).flatten(),
-            pass_through_icon: layer.pass_through.then_some("layer-group-pass-through-symbolic"),
-            import_note: layer.import_note_label.is_some(),
-            state: interaction.get(C::Content),
+            let wants_thumb = self.wants_thumbnail();
+            if wants_thumb { element(E::CustomDrawing, slots.thumb, None); }
+            let folder_icon = layer.group.then_some(if layer.collapsed { "layer-folder-symbolic" } else { "layer-folder-open-symbolic" });
+            paint_layer_thumbnail(ctx, theme, &LayerThumbSpec {
+                rect: slots.thumb, texture_id: thumbnail,
+                fill_color: layer.fill_color.as_ref().map(|fc| crate::theme::srgb_from_rgb_color(fc.color)),
+                fallback_icon: (!wants_thumb).then(|| folder_icon.or(layer.content_icon.as_deref())).flatten(),
+                editing: layer.content_selected,
+                ring: (layer.id, C::Content),
+                type_badge_icon: wants_thumb.then(|| folder_icon.or_else(|| (!layer.selection_layer).then_some(layer.content_icon.as_deref()).flatten())).flatten(),
+                pass_through_icon: layer.pass_through.then_some("layer-group-pass-through-symbolic"),
+                import_note: layer.import_note_label.is_some(),
+                state: interaction.get(C::Content),
+            });
+            if let Some(label) = layer.import_note_label.as_deref() {
+                element(E::Icon, layer_import_note_badge_rect_sized(slots.thumb, self.import_note_badge_size), Some(label));
+            }
+            if let Some(r) = slots.load {
+                let icon = "layer-selection-load-symbolic";
+                paint_layer_icon(ctx, theme, r, icon, ic.md, Tone::Row, interaction.get(C::Load));
+            }
+            if let Some((link, mask)) = slots.mask {
+                let icon = if layer.mask_linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
+                paint_layer_icon(ctx, theme, link, icon, ic.xs, Tone::Row, interaction.get(C::Link));
+                element(E::CustomDrawing, mask, None);
+                paint_layer_mask_thumbnail(ctx, theme, mask, mask_thumbnail, (layer.id, C::Mask), layer.mask_selected, !layer.mask_enabled, interaction.get(C::Mask));
+            }
+            if let Some(r) = slots.paper {
+                paint_paper_tile(ctx, theme, r, None, (layer.id, C::Paper), layer.content_selected && !wants_thumb, interaction.get(C::Paper));
+            }
+            let grip_alpha = GRIP_DIM * (1.0 - interaction.swipe_progress.clamp(0.0, 1.0));
+            if let Some(r) = slots.grip.filter(|_| grip_alpha > 0.0) {
+                let ink = theme.palette.view_foreground;
+                ctx.declare(r).icon("layer-grip-symbolic", ink.with_alpha(ink.0[3] * grip_alpha), Some(ic.md)).finish();
+            }
+            if let Some(icon) = layer_lock_icon(layer) {
+                ctx.declare(slots.lock).icon(icon, theme.palette.secondary_text, Some(ic.chevron)).finish();
+            }
+            if let (Some(field), Some(r)) = (self.rename, self.rename_box) {
+                TextFieldView { class: CapyTextInput::Field, field, rect: r, state: interaction.rename | Interaction::FOCUSED, placeholder: None, invalid: false }
+                    .paint(ctx, theme);
+                element(E::TextRun, r, Some(field.text()));
+            } else {
+                paint_layer_title(ctx, theme, self.title, &layer.label, self.subtitle_rect, self.subtitle.as_deref());
+                element(E::TextRun, self.title, Some(&layer.label));
+                if let Some(sub) = self.subtitle_rect { element(E::TextRun, sub, self.subtitle.as_deref()); }
+            }
         });
-        if let Some(label) = layer.import_note_label.as_deref() {
-            element(E::Icon, layer_import_note_badge_rect_sized(slots.thumb, self.import_note_badge_size), Some(label));
-        }
-        if let Some(r) = slots.load {
-            let icon = "layer-selection-load-symbolic";
-            paint_layer_icon(ctx, theme, r, icon, ic.md, Tone::Row, interaction.get(C::Load));
-        }
-        if let Some((link, mask)) = slots.mask {
-            let icon = if layer.mask_linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
-            paint_layer_icon(ctx, theme, link, icon, ic.xs, Tone::Row, interaction.get(C::Link));
-            element(E::CustomDrawing, mask, None);
-            paint_layer_mask_thumbnail(ctx, theme, mask, mask_thumbnail, (layer.id, C::Mask), layer.mask_selected, !layer.mask_enabled, interaction.get(C::Mask));
-        }
-        if let Some(r) = slots.paper {
-            paint_paper_tile(ctx, theme, r, None, (layer.id, C::Paper), layer.content_selected && !wants_thumb, interaction.get(C::Paper));
-        }
-        let grip_alpha = GRIP_DIM * (1.0 - interaction.swipe_progress.clamp(0.0, 1.0));
-        if let Some(r) = slots.grip.filter(|_| grip_alpha > 0.0) {
-            let ink = theme.palette.view_foreground;
-            ctx.declare(r).icon("layer-grip-symbolic", ink.with_alpha(ink.0[3] * grip_alpha), Some(ic.md)).finish();
-        }
-        if let Some(icon) = layer_lock_icon(layer) {
-            ctx.declare(slots.lock).icon(icon, theme.palette.secondary_text, Some(ic.chevron)).finish();
-        }
-        if let (Some(field), Some(r)) = (self.rename, self.rename_box) {
-            TextFieldView { class: CapyTextInput::Field, field, rect: r, state: interaction.rename | Interaction::FOCUSED, placeholder: None, invalid: false }
-                .paint(ctx, theme);
-            element(E::TextRun, r, Some(field.text()));
-        } else {
-            paint_layer_title(ctx, theme, self.title, &layer.label, self.subtitle_rect, self.subtitle.as_deref());
-            element(E::TextRun, self.title, Some(&layer.label));
-            if let Some(sub) = self.subtitle_rect { element(E::TextRun, sub, self.subtitle.as_deref()); }
-        }
     }
 }
 
@@ -587,12 +590,6 @@ pub fn paint_layer_row_frame<T, O>(
         ctx.declare(rect)
             .fill(if dragging { fill.with_alpha(fill.0[3] * 0.7) } else { fill })
             .radii(Radii::ZERO)
-            .finish();
-    }
-    if dragging {
-        ctx.declare(rect)
-            .radii(Radii::ZERO)
-            .stroke(c.accent.with_alpha(0.7), 1.5, 0.0, StrokeAlign::Inside)
             .finish();
     }
 }
@@ -1080,49 +1077,44 @@ pub fn paint_layer_drag_ghost<T, O>(
     rect: Rect,
     label: &str,
 ) {
-    let c = &theme.palette;
-    let radii = Radii::uniform(theme.metrics.radius.sm);
-    ctx.declare(rect)
-        .fill(c.surface.with_alpha(0.7))
-        .radii(radii)
-        .border(Border::new(c.accent.with_alpha(0.7), 1.5))
+    let inset = theme.metrics.spacing.sm;
+    let rect = Rect::new(rect.x + inset, rect.y, (rect.width - inset * 2.0).max(0.0), rect.height);
+    let style = theme.with_opaque_panels().popup_menu_style(CapyMenu::Context, None);
+    let pad_x = style.item_pad_x;
+    let line_h = style.text.line_height;
+    let text_w = ctx.measure_text(label, style.text, None).width.ceil();
+    let width = (text_w + pad_x * 2.0).min(rect.width).max(pad_x * 2.0);
+    let height = (line_h + style.pad_y * 2.0).min(rect.height).max(line_h);
+    let pill = Rect::new(rect.x, rect.y + (rect.height - height) * 0.5, width, height);
+    let radius = style.surface.radius.min(pill.width.min(pill.height) * 0.5);
+    ctx.declare(pill)
+        .shape(style.surface_shape)
+        .radius(radius)
+        .fill(style.surface.tint)
+        .border(style.surface.border)
+        .shadow(style.surface.shadow)
         .finish();
-    ctx.declare(rect.inset(Edges::all(6.0)))
-        .text(label, theme.metrics.typography.label, c.text.with_alpha(0.7), TextAlign::Start)
+    let text_r = Rect::new(pill.x + pad_x, pill.y + (pill.height - line_h) * 0.5, (pill.width - pad_x * 2.0).max(0.0), line_h);
+    ctx.declare(text_r)
+        .text(label, style.text, style.text_color, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
         .finish();
 }
 
 #[cfg(test)]
 mod tests {
-    use ctk::{Component, Components, Interaction, PaintCtx, SceneAssembly};
+    use ctk::{Components, Interaction, PaintCtx, SceneAssembly};
     use ctk_scene::{DrawCmd, Radii, Rect, StrokeAlign, TransformTree};
 
     use super::*;
 
-    struct TestComp<F>(Option<F>);
-    impl<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)> Component for TestComp<F> {
-        type Key = u8;
-        type BuildCtx<'a> = CapyTheme;
-        type EventCtx<'a> = ();
-        type Target = ();
-        type Msg = ();
-        fn key(&self) -> u8 { 0 }
-
-        fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, (), u8>) {
-            let theme = inputs.current_frame();
-            if let Some(f) = self.0.take() { f(ctx, theme); }
-        }
+    fn paint_scene_with<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)>(f: F) -> SceneAssembly<(), u8> {
+        super::super::paint_scene(&CapyTheme::dark_default(), [400.0, 400.0], f)
     }
 
     fn paint_with<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)>(f: F) -> Vec<DrawCmd> {
-        let theme = CapyTheme::dark_default();
-        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-        comps.push(TestComp(Some(f)));
-        let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
-        let mut splice = asm.splice_target();
-        comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
-        asm.list.commands
+        paint_scene_with(f).list.commands
     }
 
     fn group_row(id: u64) -> LayerState {
@@ -1221,6 +1213,125 @@ mod tests {
             }
             other => panic!("expected QuadSdf, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn drag_ghost_uses_menu_surface_fitted_to_words_and_dragged_row_has_no_blue_frame() {
+        let theme = CapyTheme::dark_default();
+        let rect = Rect::new(20.0, 40.0, 220.0, 44.0);
+        let dragged_row = paint_with(|ctx, t| paint_layer_row_frame(ctx, t, rect, true, Interaction::SELECTED));
+        assert!(!dragged_row.iter().any(|cmd| matches!(cmd, DrawCmd::StrokeQuad { .. })), "no blue border around dragged layer row");
+
+        let ghost = paint_with(|ctx, t| paint_layer_drag_ghost(ctx, t, rect, "Paint"));
+        let style = theme.with_opaque_panels().popup_menu_style(CapyMenu::Context, None);
+        assert!(!ghost.iter().any(|cmd| matches!(cmd, DrawCmd::Popover { .. } | DrawCmd::GlassPanel { .. })), "drag label paints no moving glass");
+        assert!(ghost.iter().any(|cmd| matches!(cmd, DrawCmd::ShadowSdf { blur_radius, .. } if *blur_radius == style.surface.shadow.blur_radius)), "drag label keeps the menu shadow");
+        let quad = ghost.iter().find_map(|cmd| if let DrawCmd::QuadSdf { rect, radii, shape, fill, border_color, .. } = cmd {
+            Some((*rect, *radii, *shape, *fill, *border_color))
+        } else { None }).expect("drag ghost paints an opaque menu surface");
+        assert!(quad.0.width < rect.width, "width fits the words: {:?}", quad.0);
+        assert!(quad.1.0[0] > 0.0 && quad.2 == style.surface_shape, "menu surface has rounded squircle corners");
+        assert_eq!(quad.3, style.surface.tint.0, "drag label uses the opaque menu fill");
+        assert_eq!(quad.3[3], 1.0, "drag label fill is opaque");
+        assert_ne!(quad.4, theme.palette.accent.with_alpha(0.7).0, "no blue border on drag label");
+        let text = ghost.iter().find_map(|cmd| if let DrawCmd::TextRun(run) = cmd { Some(run) } else { None }).expect("drag label text");
+        assert_eq!(text.color, style.text_color.0, "drag label text is opaque menu text");
+        assert_eq!(text.color[3], 1.0, "drag label text alpha is opaque");
+
+        let layer = LayerState { has_thumbnail: true, group: false, ..group_row(7) };
+        let normal = paint_scene_with(|ctx, t| {
+            let view = LayerRowView::new(rect, &layer, &t.metrics, None, None);
+            view.paint(ctx, t, None, &LayerRowInteraction::default(), Some(5), None, |_, _, _| {});
+        });
+        let dragged = paint_scene_with(|ctx, t| {
+            let view = LayerRowView::new(rect, &layer, &t.metrics, None, None);
+            view.paint(ctx, t, None, &LayerRowInteraction { lifted: true, ..Default::default() }, Some(5), None, |_, _, _| {});
+        });
+        let set_lifted = paint_scene_with(|ctx, t| {
+            use crate::components::brush_library::{LibraryRow, RowCue, RowLead, RowTrailing};
+            let mut row = LibraryRow::new(rect, RowLead::Icon("brush"), "Pen", Interaction::PRESSED);
+            row.trailing = RowTrailing::Note("12");
+            row.cue = RowCue::Lifted;
+            row.paint(ctx, t, 9u32);
+        });
+        let dim = theme.metrics.form.drag_source_opacity;
+        assert!(!normal.list.commands.is_empty());
+        assert!(normal.list.commands.iter().all(|cmd| normal.effects.effective_opacity(cmd.effect()) == 1.0));
+        assert!(!dragged.list.commands.is_empty());
+        assert!(dragged.list.commands.iter().all(|cmd| (dragged.effects.effective_opacity(cmd.effect()) - dim).abs() < 1e-6),
+            "every dragged layer row content command uses drag_source_opacity");
+        assert!(set_lifted.list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })
+            && set_lifted.effects.effective_opacity(cmd.effect()) == 1.0), "lifted set row frame stays full opacity");
+        let set_content_opacities: Vec<_> = set_lifted.list.commands.iter()
+            .filter(|cmd| !matches!(cmd, DrawCmd::QuadSdf { .. }))
+            .map(|cmd| set_lifted.effects.effective_opacity(cmd.effect()))
+            .collect();
+        assert!(!set_content_opacities.is_empty());
+        assert!(set_content_opacities.iter().all(|&op| (op - dim).abs() < 1e-6),
+            "lifted set row contents use the same drag_source_opacity");
+    }
+
+    #[test]
+    fn only_library_rows_brushes_and_tool_set_chips_reflect_menu_open_state() {
+        use crate::components::brush_library::{ChipFace, LibraryRow, RowLead};
+        use crate::components::controls::{BrushPreviewRowSpec, ToolSetChoice, paint_brush_preview_row};
+        use crate::CapyButton;
+        let rect = Rect::new(0.0, 0.0, 180.0, 36.0);
+
+        for (state, dragging) in [(Interaction::NONE, false), (Interaction::SELECTED, false), (Interaction::SELECTED, true)] {
+            assert_eq!(
+                paint_with(|ctx, t| paint_layer_row_frame(ctx, t, rect, dragging, state)),
+                paint_with(|ctx, t| paint_layer_row_frame(ctx, t, rect, dragging, state | Interaction::MENU_OPEN)),
+                "Layers row draws identically with MENU_OPEN"
+            );
+        }
+        for class in [CapyButton::Standard, CapyButton::Secondary, CapyButton::Ghost, CapyButton::ListRow, CapyButton::Chip] {
+            assert_eq!(
+                paint_with(|ctx, t| { ctk::Button::new(class, rect).label("File").state(Interaction::NONE).paint(ctx, t); }),
+                paint_with(|ctx, t| { ctk::Button::new(class, rect).label("File").state(Interaction::MENU_OPEN).paint(ctx, t); }),
+                "ordinary button {class:?} draws identically with MENU_OPEN"
+            );
+        }
+
+        assert_ne!(
+            paint_with(|ctx, t| { LibraryRow::new(rect, RowLead::Icon("brush"), "Pencil", Interaction::NONE).paint(ctx, t, 1u32); }),
+            paint_with(|ctx, t| { LibraryRow::new(rect, RowLead::Icon("brush"), "Pencil", Interaction::MENU_OPEN).paint(ctx, t, 1u32); }),
+            "library set row draws pressed look with MENU_OPEN"
+        );
+        assert_ne!(
+            paint_with(|ctx, t| ChipFace::Name("Pencil").paint(ctx, t, 2u32, rect, Interaction::NONE)),
+            paint_with(|ctx, t| ChipFace::Name("Pencil").paint(ctx, t, 2u32, rect, Interaction::MENU_OPEN)),
+            "narrow library chip draws pressed look with MENU_OPEN"
+        );
+        let brush = |state| BrushPreviewRowSpec {
+            key: 3, rect: Rect::new(0.0, 0.0, 180.0, 54.0), icon: "brush", label: "G-Pen", swatch: None,
+            erase_cutout: false, changed: false, unavailable: false, state, library: None,
+        };
+        assert_ne!(
+            paint_with(|ctx, t| { paint_brush_preview_row(ctx, t, brush(Interaction::NONE)); }),
+            paint_with(|ctx, t| { paint_brush_preview_row(ctx, t, brush(Interaction::MENU_OPEN)); }),
+            "brush preview row draws pressed look with MENU_OPEN"
+        );
+        let item = layer_ui::ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: "Pencil".into(), icon: "brush",
+            action: layer_ui::UiAction::SelectBrush { id: 1 }, tap_action: None, selected: false, preview: None, changed: false,
+        };
+        let view = layer_ui::ToolSetView { groups: vec![item.clone()], subtools: vec![item], ..Default::default() };
+        let mounted = crate::components::controls::ToolSetMounted::new(
+            Rect::new(0.0, 0.0, 240.0, 200.0), layer_ui::Panel::Brushes,
+            view.presentation(layer_ui::Panel::Brushes, false, None),
+            &CapyTheme::dark_default().metrics, |_, _| 60.0,
+        );
+        let mut chip = None;
+        mounted.visit_sets(0.0, false, &CapyTheme::dark_default().metrics, |part| {
+            if let crate::components::controls::ToolSetPart::Choice(c) = part { chip = Some(c); }
+        });
+        let chip: ToolSetChoice<'_> = chip.unwrap();
+        assert_ne!(
+            paint_with(|ctx, t| chip.paint(ctx, t, Interaction::NONE, None, |_, _, _| {})),
+            paint_with(|ctx, t| chip.paint(ctx, t, Interaction::MENU_OPEN, None, |_, _, _| {})),
+            "Tool Set chip draws pressed look with MENU_OPEN"
+        );
     }
 
     #[test]
@@ -1381,8 +1492,7 @@ mod tests {
         for dark in [false, true] {
             let theme = if dark { CapyTheme::dark_default() } else { CapyTheme::light_default() };
             let thumb = Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
-            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-            comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
+            let asm = super::super::paint_scene(&theme, [400.0, 400.0], |ctx: &mut PaintCtx<'_, (), u8>, t| {
                 paint_layer_thumbnail(ctx, t, &LayerThumbSpec {
                     rect: thumb,
                     texture_id: Some(7),
@@ -1395,10 +1505,7 @@ mod tests {
                     import_note: true,
                     state: Interaction::default(),
                 });
-            })));
-            let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
-            let mut splice = asm.splice_target();
-            comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
+            });
             let badge = layer_import_note_badge_rect(thumb);
             assert!(asm.list.commands.iter().any(|c| matches!(
                 c,
@@ -1423,7 +1530,7 @@ mod tests {
         let run = |state: Interaction, reduced: bool| {
             let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.set_reduced_motion(reduced);
-            comps.push(TestComp(Some(move |ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
+            comps.push(super::super::PaintComp::new(move |ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
                 paint_layer_thumbnail(ctx, t, &LayerThumbSpec {
                     rect: r0, texture_id: Some(7), fill_color: None, fallback_icon: None,
                     editing: false, ring: (1, LayerRowControl::Content), type_badge_icon: None,
@@ -1431,7 +1538,7 @@ mod tests {
                 });
                 paint_layer_mask_thumbnail(ctx, t, r1, Some(8), (1, LayerRowControl::Mask), false, false, state);
                 paint_paper_tile(ctx, t, r2, None, (1, LayerRowControl::Paper), false, state);
-            })));
+            }));
             let mut asm = SceneAssembly::new(TransformTree::new(), [200.0, 80.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&theme, ([200.0, 80.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
             let mut motion = CompositorMotionState::new();
@@ -1507,12 +1614,7 @@ mod tests {
             theme: &CapyTheme,
             paint: impl FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme),
         ) -> Option<(Radii, ctk_scene::ShapeKind)> {
-            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-            comps.push(TestComp(Some(paint)));
-            let mut asm = SceneAssembly::new(TransformTree::new(), [600.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
-            let mut splice = asm.splice_target();
-            comps.build_scene(theme, [600.0, 600.0], 1.0, &mut splice);
-            asm.list.commands.into_iter().find_map(|cmd| match cmd {
+            super::super::paint_scene(theme, [600.0, 600.0], paint).list.commands.into_iter().find_map(|cmd| match cmd {
                 DrawCmd::QuadSdf { radii, shape, .. } => Some((radii, shape)),
                 _ => None,
             })

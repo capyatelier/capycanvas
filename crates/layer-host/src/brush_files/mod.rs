@@ -664,7 +664,7 @@ fn finish_import(
     manifest.validate().map_err(manifest_refusal)?;
     imported.notes.clone_from(&notes);
     imported.pack.name.clone_from(&manifest.name);
-    imported.pack.sets = manifest.sets.iter().map(|set| PackedSet { id: set.uid, name: set.name.clone(), tool: set.tool, origin: set.origin }).collect();
+    imported.pack.sets = manifest.sets.iter().map(|set| PackedSet { id: set.uid, name: set.name.clone(), tool: set.tool, origin: set.origin, show_under: None }).collect();
     for (told, brush) in imported.pack.brushes.iter_mut().zip(&manifest.brushes) {
         told.set = manifest.sets.iter().position(|set| brush.set == Some(PortableSetRef::Own(set.uid)));
         told.meta = BrushMeta { source_file: None, ..brush.meta.clone().unwrap_or_default() };

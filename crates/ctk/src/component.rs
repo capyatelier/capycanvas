@@ -464,6 +464,7 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
             contact: self.contact().cloned(),
             focused_node: focus.focused(),
             focus_visible: focus.focus_visible(),
+            menu_opener: focus.menu_opener().map(|(_, node)| node),
         }
     }
 }
@@ -1079,8 +1080,28 @@ impl<C: Component> Components<C> {
         (Some(next), upd)
     }
 
+    fn bump_menu_opener(&mut self, prev: Option<(MountId, NodeId)>) {
+        let next = self.focus.menu_opener();
+        if prev == next { return; }
+        for (mount, node) in [prev, next].into_iter().flatten() {
+            if let Some(owner) = self.mounts.key_of(mount).cloned() {
+                self.interaction.bump(&owner);
+                self.interaction.bump_focus(&owner);
+            }
+            self.bump_focus_owners(Some(node));
+        }
+    }
+
     pub fn push_focus_scope(&mut self, kind: FocusScopeKind, opener: Option<(MountId, NodeId)>) {
+        let prev = self.focus.menu_opener();
         self.focus.push_scope(kind, opener);
+        self.bump_menu_opener(prev);
+    }
+
+    pub fn replace_focus_scope_opener(&mut self, kind: FocusScopeKind, opener: Option<(MountId, NodeId)>) {
+        let prev = self.focus.menu_opener();
+        self.focus.replace_scope_opener(kind, opener);
+        self.bump_menu_opener(prev);
     }
 
     pub fn pop_focus_scope<'p>(
@@ -1088,7 +1109,9 @@ impl<C: Component> Components<C> {
         ctx: &mut C::EventCtx<'p>,
         kind: FocusScopeKind,
     ) -> (bool, Update<C::Msg>) {
+        let prev = self.focus.menu_opener();
         let (target, popped) = self.focus.pop_scope_target(kind, &self.mounts);
+        self.bump_menu_opener(prev);
         if !popped {
             return (false, Update::ignored());
         }
@@ -1445,6 +1468,16 @@ impl<C: Component> Components<C> {
 
     pub fn publish_input_receipts(&self, regions: &mut ctk_scene::HitTestRegions) {
         regions.3 = self.pen_surfaces.iter().copied().collect();
+    }
+
+    pub fn surface_bounds(&self, key: impl Hash) -> Option<Rect> {
+        let key = crate::hash_key(("surface", key));
+        self.entries.iter().rev().find_map(|component| {
+            let cache = self.caches.get(&component.key())?;
+            if !cache.last_visible { return None; }
+            let [dx, dy] = cache.last_translation;
+            cache.subtree.surface_bounds(key).map(|rect| rect.translate(dx, dy))
+        })
     }
 
     pub fn scene_popups(&self) -> &[ctk_scene::SurfaceEntry] {

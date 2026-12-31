@@ -408,7 +408,7 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let mut tools = layer_ui::ToolMemory::default();
     let files = vec![layer_ui::brush_pack::ImportPackFilePlan { source_name: "Sketching".into(), pack: manifest.into_pack().unwrap(), notes: Vec::new() }];
-    layer_ui::BrushLibraryOp::ImportPack { files, skipped: Vec::new() }.apply(&mut tools, &mut Default::default(), &loc).unwrap();
+    layer_ui::BrushLibraryOp::ImportPack { files, skipped: Vec::new(), library: Default::default() }.apply(&mut tools, &mut Default::default(), &loc).unwrap();
     let set = layer_ui::SetKey::Own(tools.own_set_uids().next().unwrap().0);
     let pack = tools.capture_abr_pack(&layer_ui::BrushExportTarget::Set { set }, &loc).unwrap();
     let loss = abr_export_loss_notes(&pack, &loc);

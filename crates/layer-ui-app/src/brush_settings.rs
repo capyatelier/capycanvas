@@ -15,7 +15,7 @@ use layer_ui_kit::components::form::{
     BrushTypeFooter, Form, FormBinding, FormBlock, FormLibrary, FormPicture, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, SectionCollapse, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, TitleButton, mount_panel, mount_panel_with_body}};
 use layer_ui_kit::components::number_row::{MountedNumericControl, NumericControlPolicy};
 use layer_ui_kit::CapyButton;
 
@@ -59,7 +59,7 @@ pub(crate) struct BrushSettingsHost {
     last_preset: Option<u32>,
     last_page: Option<LibraryPage>,
     last_section: Option<(u32, BrushSettingsSection, bool)>,
-    section_reveal: crate::drawers::ListReveal<()>,
+    section_reveal: layer_ui_kit::components::list_reveal::ListReveal<()>,
     drag: Option<ctk::DirectDrag<()>>,
     curve_points: layer_ui_kit::components::curve::CurveTapState,
     active_contact: crate::panels::ActiveContact<BrushItem>,
@@ -87,7 +87,7 @@ impl BrushSettingsHost {
         self.dynamics_more = false;
         self.touched_response = None;
     }
-    pub(crate) fn flush_reveals(&mut self, motion: crate::drawers::SheetMotion) {
+    pub(crate) fn flush_reveals(&mut self, motion: layer_ui_kit::components::list_reveal::SheetMotion) {
         self.library.flush_reveals(motion);
         self.section_reveal.commit(self.form.strip_scroll_mut(), motion);
     }
@@ -97,11 +97,11 @@ impl BrushSettingsHost {
     pub(crate) fn retained_key(&self) -> BrushSettingsRetainedKey {
         BrushSettingsRetainedKey {
             search_open: self.search_open,
-            library_search_open: self.library.search_open,
+            library_search_open: self.library.search.is_shown(),
             dynamics: self.dynamics.open_key(),
             dynamics_more: self.dynamics_more,
             editing: self.numeric.editing_id().copied(),
-            typed: [self.library.search_field().revision(), self.library.rename.revision(), self.numeric.editor().map_or(0, ctk::TextField::revision), self.form.typed_revision()],
+            typed: [self.library.search.field().revision(), self.library.rename.revision(), self.numeric.editor().map_or(0, ctk::TextField::revision), self.form.typed_revision()],
             form_contact: self.form.has_contact(),
             library_scrolls: self.library.scroll_views().map(ctk::ScrollView::revision),
             form_scrolls: self.form.scroll_views().map(ctk::ScrollView::revision),
@@ -156,8 +156,8 @@ fn field_values(view: &BrushSettingsView) -> Vec<(DialogItem, FormValue<'_>)> {
 pub(crate) fn naming_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId> {
     let view = view(snap)?;
     if view.page == LibraryPage::Library {
-        return crate::brush_library::item_node(LibraryItem::SetRename, FormTarget::Field)
-            .filter(|_| view.library.as_ref().is_some_and(|lib| lib.renaming_set.is_some()));
+        return crate::brush_library::item_node(LibraryItem::Rename, FormTarget::Field)
+            .filter(|_| view.library.as_ref().is_some_and(|lib| lib.renaming.is_some()));
     }
     view.naming.then(|| OverlayPart::Form(part(BrushItem::Name, FormTarget::Field)).node()).flatten()
 }
@@ -769,8 +769,10 @@ fn paint_panel(
     }).flatten();
     if let Some((title, lib_search, add)) = library_header {
         let compact = view.narrow;
+        let lib = view.library.as_deref();
+        let name_field = lib.and_then(|lib| state.brush_settings.library.title_field(lib));
         let add_tip = add.map(|tip| loc.text(tip));
-        let search_open = lib_search.is_some() && state.brush_settings.library.search_open;
+        let search_open = lib_search.is_some() && state.brush_settings.library.search.is_shown();
         let search_clear = search_open.then(|| tool(
             BrushItem::SearchToggle,
             view.close_tooltip.as_ref(),
@@ -797,14 +799,15 @@ fn paint_panel(
             title,
             title_tooltip: "",
             title_part: None,
-            name: None,
-            name_error: None,
-            rename: None,
+            name: name_field.map(|field| (crate::brush_library::form_part(LibraryItem::Rename, FormTarget::Field), field)),
+            name_error: name_field.and_then(|field| lib?.name_check.as_ref()?.error(&field.value())),
+            title_button: lib.filter(|lib| lib.destinations.has_libraries() && name_field.is_none())
+                .map(|_| TitleButton::Menu(crate::brush_library::form_part(LibraryItem::Title, FormTarget::Activate))),
             search: search_open
                 .then(|| {
                     lib_search.as_deref().map(|hint| (
                         crate::brush_library::form_part(LibraryItem::Search, FormTarget::Field),
-                        state.brush_settings.library.search_field(),
+                        state.brush_settings.library.search.field(),
                         hint,
                     ))
                 })
@@ -880,8 +883,7 @@ fn paint_panel(
         class: CapyButton::Standard,
         enabled: true,
     });
-    let strip_offset = |offset, viewport, content, selected| crate::brush_library::reveal_scroll(
-        &state.brush_settings.section_reveal, offset, viewport, content, |()| selected);
+    let strip_offset = |offset, viewport, content, selected| state.brush_settings.section_reveal.scroll(offset, viewport, content, |()| selected);
     let panel = FloatingPanel {
         bounds, narrow: view.narrow || view.phone, modal: view.dialog.modal,
         start,
@@ -890,7 +892,7 @@ fn paint_panel(
         title_part: view.available.then(|| part(BrushItem::Grip, FormTarget::Label)),
         name: name_field.map(|field| (part(BrushItem::Name, FormTarget::Field), field)),
         name_error,
-        rename: (view.own && !view.naming).then(|| part(BrushItem::Name, FormTarget::Activate)),
+        title_button: (view.own && !view.naming).then(|| TitleButton::Rename(part(BrushItem::Name, FormTarget::Activate))),
         search: search_open
             .then(|| form.field(item(BrushItem::Search)).map(|field| (part(BrushItem::Search, FormTarget::Field), field, search.as_ref())))
             .flatten(),
@@ -1528,7 +1530,7 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
     let Some(view) = snap.brush_settings.as_deref() else { return Update::consumed() };
     if matches!(part.item, DialogItem::Brush(BrushItem::SearchToggle)) {
         if view.page == LibraryPage::Library {
-            return crate::brush_library::toggle_search(ctx, &snap, view);
+            return crate::brush_library::toggle_search(ctx, view);
         }
         let open = !ctx.state().brush_settings.search_open;
         ctx.state_mut().brush_settings.search_open = open;

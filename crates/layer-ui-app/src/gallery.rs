@@ -4,8 +4,8 @@ use std::sync::Arc;
 use accesskit::{Action, ActionRequest};
 use layer_ui::GalleryKey;
 use ctk::text_edit::{
-    ImeEvent, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_PAGE_DOWN,
-    KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SPACE, KeyPress,
+    ImeEvent, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_KP_ENTER, KEYSYM_PAGE_DOWN,
+    KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_SPACE, KeyPress,
 };
 use ctk::widget::ScrollbarTrack;
 use ctk::{
@@ -168,31 +168,6 @@ pub(crate) fn gesture_offers(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SidebarResize {
-    from: f32,
-    min: f32,
-    max: f32,
-    sign: f32,
-}
-
-impl SidebarResize {
-    fn begin(width: f32, rtl: bool, viewport_width: f32) -> Self {
-        let [min, max] = layer_ui_kit::components::gallery::sidebar_width_bounds(viewport_width);
-        Self { from: width, min, max, sign: if rtl { -1.0 } else { 1.0 } }
-    }
-
-    fn stepped(width: f32, rtl: bool, viewport_width: f32, toward: f32) -> f32 {
-        let resize = Self::begin(width, rtl, viewport_width);
-        (width + resize.sign * toward * layer_ui_kit::metrics::gallery::SIDEBAR_WIDTH_STEP).clamp(resize.min, resize.max)
-    }
-
-    pub(crate) fn width(drag: &ctk::DirectDrag<Self>) -> f32 {
-        let resize = drag.payload;
-        (resize.from + resize.sign * drag.delta()[0]).clamp(resize.min, resize.max).round()
-    }
-}
-
 fn handle_sidebar_resize(
     ctx: &mut CapyEventCtx<'_>,
     part: Option<GalleryPart>,
@@ -200,16 +175,11 @@ fn handle_sidebar_resize(
 ) -> Option<Update<AppIntent>> {
     let rtl = ctx.state().window_chrome.chrome().rtl;
     let state = ctx.state_mut();
-    let width = state.gallery_sidebar_width;
-    let start = || (part == Some(GalleryPart::SidebarDivider)).then(|| (SidebarResize::begin(width, rtl, event.viewport[0]), event.pos));
-    let step = ctk::DirectDrag::track_slot(&mut state.gallery_sidebar_resize, start, event, || state.shell.next_action_seq())?;
-    let width = state.gallery_sidebar_resize.as_ref().map_or(width, SidebarResize::width);
-    Some(match step {
-        ctk::DirectStep::Down => Update::consumed().with_capture().with_rebuild(),
-        ctk::DirectStep::Move => Update::consumed().with_rebuild(),
-        ctk::DirectStep::Up(_) => Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_release().with_rebuild(),
-        ctk::DirectStep::Cancel => Update::consumed().with_release().with_rebuild(),
-    })
+    let edge = layer_ui_kit::components::gallery::sidebar_edge(state.gallery_sidebar_width, rtl, event.viewport[0]);
+    ctk::Splitter::track(
+        &mut state.gallery_sidebar_resize, || (part == Some(GalleryPart::SidebarDivider)).then_some(edge), event,
+        || state.shell.next_action_seq(), |width| AppIntent::from(UiAction::GallerySidebarWidth { width }),
+    )
 }
 
 pub(crate) type SidebarExpansion = HashMap<(Option<FolderId>, String), bool>;
@@ -1430,10 +1400,9 @@ impl GalleryScreenComponent {
         }
         let rtl = ctx.state().window_chrome.chrome().rtl;
         if ctx.focused() == Some(GalleryPart::SidebarDivider.node())
-            && let Some(toward) = match key.keysym { KEYSYM_LEFT => Some(-1.0), KEYSYM_RIGHT => Some(1.0), _ => None }
             && let Some((spec, _)) = self.layout
+            && let Some(width) = layer_ui_kit::components::gallery::sidebar_edge(ctx.state().gallery_sidebar_width, rtl, spec.viewport.width).key(key.keysym)
         {
-            let width = SidebarResize::stepped(ctx.state().gallery_sidebar_width, rtl, spec.viewport.width, toward);
             return Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_rebuild();
         }
         let current = self.focused_item_index(ctx, gallery);

@@ -475,12 +475,17 @@ fn complete_editing(english:&Localizer)->EditingState {
     let own2 = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
     let own3 = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
     editing.tools.delete(own3).unwrap();
-    let own_set = editing.tools.new_set(Tool::Brush, english).unwrap();
-    let deleted_set = editing.tools.new_set(Tool::Brush, english).unwrap();
+    let own_set = editing.tools.new_set(Tool::Brush, crate::LibraryKey::Main, english).unwrap();
+    let deleted_set = editing.tools.new_set(Tool::Brush, crate::LibraryKey::Main, english).unwrap();
     if let crate::SetKey::Own(sid) = deleted_set { editing.tools.ensure_set_uid(sid); }
-    editing.tools.delete_set(deleted_set).unwrap();
-    editing.tools.reorder_set(own_set, 0).unwrap();
+    editing.tools.delete_sets(&[deleted_set], english).unwrap();
+    editing.tools.move_sets(&[own_set], crate::LibraryKey::Main, Some(crate::SetKey::Builtin(crate::ToolGroup::Pencil)), english).unwrap();
     editing.tools.move_brushes(&[own2], own_set, None, english).unwrap();
+    let library = editing.tools.add_library("Coast".into());
+    editing.tools.put_in_library(own_set, library);
+    editing.tools.main_library_name = Some("Desk".into());
+    editing.tools.folded_libraries.insert(library);
+    editing.tools.shown_library = Some(library);
     editing.tools.set_pin(own, true).unwrap();
     editing.tools.record_recent(own);
     for slot in ToolSlotId::ALL {editing.tool_slots.choices.insert(slot,*slot.variants().last().unwrap());}
@@ -914,7 +919,7 @@ fn beta_brush_library_json_survives_upgrade_without_writing_on_read() {
 
     let next_brush = restored.tools.duplicate(gpen, &english).unwrap();
     assert!(next_brush >= next_brush_counter, "expected {next_brush} >= {next_brush_counter}");
-    let next_set = restored.tools.new_set(Tool::Brush, &english).unwrap();
+    let next_set = restored.tools.new_set(Tool::Brush, crate::LibraryKey::Main, &english).unwrap();
     assert_eq!(next_set, crate::SetKey::Own(next_set_counter));
 
     std::fs::remove_dir_all(&dir).unwrap();

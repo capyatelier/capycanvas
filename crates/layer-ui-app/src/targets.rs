@@ -121,13 +121,14 @@ impl ScenePartTables {
         }
     }
     pub(crate) fn show_under_target(
-        &self, hits: &SceneHits, rect_of: impl Fn(LocalHit) -> Option<Rect>, snap: &layer_ui::UiSnapshot, set: layer_ui::SetKey, pos: [f32; 2],
+        &self, hits: &SceneHits, rect_of: impl Fn(LocalHit) -> Option<Rect>, snap: &layer_ui::UiSnapshot, sets: &[layer_ui::SetKey], pos: [f32; 2],
     ) -> Option<(layer_ui::Tool, Rect)> {
-        snap.brush.library_destinations.iter().find(|row| row.key == set && row.can_show_under)?;
-        hits.iter_entries().find_map(|(_, _, _, &hit)| {
-            let layer_ui::ToolbarControl::Command { command } = self.toolbar_control(hit, snap)? else { return None };
+        let destinations = &snap.brush.library_destinations;
+        if !sets.iter().all(|&set| destinations.set(set).is_some_and(|row| row.can_show_under)) { return None; }
+        ctk::drop_target_at(hits, &[], pos, |hit| {
+            let layer_ui::ToolbarControl::Command { command } = self.toolbar_control(hit.target, snap)? else { return None };
             let tool = command.paint_tool().filter(|tool| layer_ui::BrushSetFamily::Drawing.tools().contains(tool))?;
-            Some((tool, rect_of(hit).filter(|rect| rect.contains(pos))?))
+            Some((tool, rect_of(hit.target).filter(|rect| rect.contains(pos))?))
         })
     }
     pub(crate) fn header(&self, hit: LocalHit) -> Option<HeaderPart> {

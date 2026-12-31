@@ -42,6 +42,7 @@ impl Platform {
     pub fn apple_pencil(self) -> bool {
         matches!(self, Self::Ios)
     }
+    pub fn prefers_share(self) -> bool { matches!(self, Self::Android | Self::Ios) }
     pub fn touch_primary(self) -> bool {
         matches!(self, Self::Ios | Self::Android)
     }

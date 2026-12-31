@@ -352,14 +352,21 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   the remembered tools and sets to the base brush, and the notice's Undo puts
   the brush back.
 - **Own sets.** A set sits under the tool most of its drawing brushes use, or the
-  one chosen with Show Under in its menu (`OwnSet::show_under`). Its brushes
+  one chosen with Tool in its menu (`OwnSet::show_under`). Its brushes
   paint the same either way.
+- **Libraries.** Every set is in one library. The first, Capy Library, always
+  exists and holds every set without an entry in `ToolMemory::set_libraries`;
+  with no other library, nothing about libraries is shown. `ResolvedLibrary`
+  answers which sets and brushes exist and where, and every change is a
+  `BrushLibraryOp` that returns its undo step. Undo and Redo walk these steps
+  and the drawing's in the order they were made.
 - **Undo and focus.** Undo and Redo in the header step through this brush's
   changes made in the editor; a slider drag is one step and choosing another
   brush starts a new history. Undo, Redo and Esc shortcuts follow focus
   (`BrushSettingsAction::Focus`): after interacting with the panel, Ctrl+Z
   undoes brush edits and Esc closes the panel; after painting on the canvas,
-  Ctrl+Z undoes the document stroke and canvas shortcuts work normally.
+  Ctrl+Z takes back what was done last, a stroke or a change to the library,
+  and canvas shortcuts work normally.
 - **Narrow windows and phones.** Below 560 px of free width, the sidebar becomes
   a sideways-scrolling chip row inside the panel and Engine moves to the end of
   Main on Settings, while search expands in the header on both pages.

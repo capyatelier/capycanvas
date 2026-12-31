@@ -163,6 +163,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn mark_path_brushes(&self, mut view: ToolSetView) -> ToolSetView {
         for item in view.groups.iter_mut().chain(&mut view.subtools) {
             if let Some(reason) = self.path_brush_refusal(&item.action) { item.disabled_reason = Some(reason); }
+            if let Some(set) = item.set_key() {
+                item.tap_action = self.brush_for_shown_tool(&[set]);
+                if item.disabled_reason.is_none() { item.enabled = item.tap_action.is_some(); }
+            }
         }
         view
     }
@@ -180,7 +184,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let hidden_groups = view.groups.iter().any(|item| item.disabled_reason.is_some());
         if !expanded && hidden_groups {
             view.groups.retain(|item| item.disabled_reason.is_none());
-            if view.groups.len() == 1 { view.groups.clear(); }
+            view.drop_lone_group();
         } else if expanded && hidden_groups {
             let (mut usable_groups, other_groups): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut view.groups).into_iter().partition(|item| item.disabled_reason.is_none());

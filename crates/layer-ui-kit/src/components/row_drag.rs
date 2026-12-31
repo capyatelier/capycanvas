@@ -1,19 +1,28 @@
 use std::hash::Hash;
 
-use ctk::{GestureIntent, GridDrag, GridEvent, GridHit, GridStep, PaintCtx, PointerEvent, PullStep, Update};
+use ctk::{GestureIntent, GridDrag, GridEvent, GridHit, GridStep, PaintCtx, Pickup, PointerEvent, PullStep, ScrollBinding, ScrollView, Update};
 use ctk_scene::Rect;
-use layer_ui::{BubbleGrab, BubblePlacement, BubblePresentation, DropSurface};
+use layer_ui::{BubbleGrab, BubblePlacement, BubblePresentation, DropSurface, ToolVariant};
 
 use crate::CapyTheme;
 use crate::components::bubble::{BubbleBinding, BubbleInteraction};
 use crate::components::layer_row::paint_layer_drag_ghost;
 
+pub fn choice_pickup(grab: BubbleGrab) -> Pickup {
+    if matches!(grab, BubbleGrab::Variant { variant: ToolVariant::BrushGroup { .. } | ToolVariant::BrushSet { .. } }) {
+        Pickup::Hold
+    } else {
+        Pickup::Immediate
+    }
+}
+
 pub struct RowGrab<K> {
-    pub row: Option<K>,
+    pub rows: Vec<K>,
     pub label: String,
     pub rect: Rect,
     pub list: Rect,
     pub bubble: Option<BubbleGrab>,
+    pub pickup: Pickup,
 }
 
 pub struct RowPull<'a, D, F> {
@@ -39,25 +48,31 @@ pub struct RowDrag<K, T> {
     carried: GridDrag<K>,
     target: Option<T>,
     pulled: bool,
+    reorders: bool,
 }
 
 impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
     fn new(grab: RowGrab<K>, event: &PointerEvent, bubbles: &mut BubbleInteraction) -> Self {
+        let reorders = grab.pickup == Pickup::Immediate || grab.pickup.lifts(event);
         if let Some(bubble) = grab.bubble { bubbles.press_pull(bubble, event, grab.list); }
-        Self { grab, contact: event.source, origin: event.pos, point: event.pos, carried: GridDrag::new(), target: None, pulled: false }
+        Self { grab, contact: event.source, origin: event.pos, point: event.pos, carried: GridDrag::new(), target: None, pulled: false, reorders }
     }
 
     pub fn press(grab: RowGrab<K>, event: &PointerEvent, bubbles: &mut BubbleInteraction) -> Option<Self> {
-        event.phase.starts_contact().then(|| Self::new(grab, event, bubbles))
+        if !event.phase.starts_contact() { return None; }
+        let mut drag = Self::new(grab, event, bubbles);
+        if drag.grab.pickup == Pickup::Hold && drag.reorders { drag.carry(event); }
+        Some(drag)
     }
 
     pub fn lift(grab: RowGrab<K>, event: &PointerEvent, bubbles: &mut BubbleInteraction) -> Self {
         let mut drag = Self::new(grab, event, bubbles);
+        drag.reorders = true;
         drag.carry(event);
         drag
     }
 
-    pub fn row(&self) -> Option<K> { self.grab.row }
+    pub fn rows(&self) -> &[K] { &self.grab.rows }
     pub fn target(&self) -> Option<&T> { self.target.as_ref() }
     pub fn point(&self) -> [f32; 2] { self.point }
     pub fn is_pulled(&self) -> bool { self.pulled }
@@ -68,8 +83,8 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
     pub fn is_inside(&self, event: &PointerEvent) -> bool { self.grab.list.contains(event.pos) }
 
     fn carry(&mut self, event: &PointerEvent) {
-        if let Some(key) = self.grab.row {
-            let _ = self.carried.step::<()>(GridEvent::Lift { key, moving: vec![key], grab: self.grab.rect, event }, &[key], 0, None, |_, _, _| GridHit::Keep);
+        if let [key, ..] = self.grab.rows[..] {
+            let _ = self.carried.step::<()>(GridEvent::Lift { key, moving: self.grab.rows.clone(), grab: self.grab.rect, event }, &self.grab.rows, 0, None, |_, _, _| GridHit::Keep);
         }
     }
 
@@ -78,6 +93,7 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
         event: &PointerEvent,
         hit: GridHit<K, T>,
         carries_outside: bool,
+        scroll: Option<(&mut ScrollView, ScrollBinding)>,
         pull: RowPull<'_, impl Fn([f32; 2], Option<u32>) -> DropSurface, impl FnOnce() -> u64>,
     ) -> (RowStep<T>, Update<I>) {
         if !self.holds(event) || event.phase.starts_contact() { return (RowStep::Held, Update::consumed()); }
@@ -85,17 +101,18 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
         let inside = self.is_inside(event);
         let moved = self.is_carried() || self.pulled || event.moved_past(self.origin)
             || matches!(event.gesture, Some(GestureIntent::Drag(_) | GestureIntent::Hold));
-        let hit = if moved && !(self.pulled && inside) { hit } else { GridHit::Outside };
-        self.target = match &hit { GridHit::Target(target) | GridHit::Opens { target, .. } => Some(target.clone()), _ => None };
+        let hit = if moved && !(self.pulled && inside) && (!inside || self.reorders) { hit } else { GridHit::Outside };
+        self.target = match &hit { GridHit::Target(target) | GridHit::Opens { target: Some(target), .. } => Some(target.clone()), _ => None };
         let leaves = self.grab.bubble.is_some() && (self.pulled || !inside && !carries_outside);
         let lands = self.target.is_some() && event.phase.ends_contact();
         if self.target.is_some() && !self.is_carried() && (lands || !leaves) { self.carry(event); }
-        if !lands && (leaves || !self.is_carried()) { self.follow(event, pull) } else { self.reorder(event, hit, pull.bubbles) }
+        if !lands && (leaves || !self.is_carried()) { self.follow(event, pull) } else { self.reorder(event, hit, scroll, pull.bubbles) }
     }
 
-    fn reorder<I: BubbleBinding>(&mut self, event: &PointerEvent, hit: GridHit<K, T>, bubbles: &mut BubbleInteraction) -> (RowStep<T>, Update<I>) {
-        let keys = self.grab.row.as_slice();
-        let carried = self.carried.step(GridEvent::Pointer(event), keys, 0, None, |_, _, _| hit);
+    fn reorder<I: BubbleBinding>(
+        &mut self, event: &PointerEvent, hit: GridHit<K, T>, scroll: Option<(&mut ScrollView, ScrollBinding)>, bubbles: &mut BubbleInteraction,
+    ) -> (RowStep<T>, Update<I>) {
+        let carried = self.carried.step(GridEvent::Pointer(event), &self.grab.rows, 0, scroll, |_, _, _| hit);
         let step = match carried.intents_iter().next() {
             Some(GridStep::Open) => RowStep::Open,
             Some(GridStep::Transfer { target, .. }) => RowStep::Dropped(target.clone()),

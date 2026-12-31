@@ -330,7 +330,6 @@ fn brush_settings_undo_steps_back_through_edits_and_a_slider_drag_is_one_step() 
     assert!(view(&s).can_undo, "window history stays available after selecting another brush");
     step(&mut s, BrushSettingsAction::Undo);
     assert_eq!(s.state.brush.preset, eraser, "undoing another brush leaves the active brush active");
-    assert_eq!(view(&s).highlighted_brush, Some(spray));
     assert!(!s.tools.overrides.get(&spray).is_some_and(|m| m.contains_key("size_jitter")));
     assert_eq!(s.tools.overrides.get(&spray).and_then(|m| m.get("spacing")).copied(), Some(0.5));
 }
@@ -570,7 +569,7 @@ fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
     };
     assert_eq!(menu(&s), [
         vec![("Duplicate".into(), true), ("Save Changes as New Brush".into(), false)],
-        vec![("Export Brush…".into(), true), ("Export for Other Apps".into(), true)],
+        vec![("Export".into(), true)],
         vec![("Reset All Changes".into(), false)],
     ]);
     s.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
@@ -578,7 +577,7 @@ fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
     assert_eq!(menu(&s), [
         vec![("Duplicate".into(), true), ("Save Changes as New Brush".into(), true)],
         vec![("Rename…".into(), true), ("Update Default".into(), true), ("Delete".into(), true)],
-        vec![("Export Brush…".into(), true), ("Export for Other Apps".into(), true)],
+        vec![("Export".into(), true)],
         vec![("Reset All Changes".into(), true)],
     ]);
 }
@@ -4156,6 +4155,7 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
         let imported = crate::brush_pack::apply_import_pack(
             &mut state.tools,
             &[ImportPackFilePlan { source_name: "marker.capybrushes".into(), pack: parsed.into_pack().unwrap(), notes: vec![] }],
+            crate::LibraryKey::Main,
             &english,
         ).unwrap();
         let own_id = imported.created_brushes[0];

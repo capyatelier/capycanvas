@@ -42,11 +42,13 @@ impl<K: Clone + PartialEq + Hash, P: Copy> SwipeReveal<K, P> {
         self.held = Some(HeldSwipe { contact: event.source, press_x: event.pos[0], origin, policy });
     }
 
-    pub fn step<I>(&mut self, event: &PointerEvent, offset: fn(P, f32, f32) -> f32, release: fn(P, f32, f32, bool) -> f32) -> Update<I> {
+    pub fn step<I>(
+        &mut self, event: &PointerEvent, offset: fn(P, f32, f32) -> f32, release: fn(P, f32, f32, bool) -> (f32, bool), pulled: impl FnOnce(K) -> Option<I>,
+    ) -> Update<I> {
         let (Some(HeldSwipe { contact, press_x, origin, policy }), Some((key, shown))) = (self.held, self.open.clone()) else { return Update::ignored() };
         if contact != event.source { return Update::ignored(); }
         let at = offset(policy, origin, event.pos[0] - press_x);
-        let rest = match event.phase {
+        let (rest, pull) = match event.phase {
             PointerPhase::Down => return Update::consumed(),
             PointerPhase::Move => {
                 self.track(key, at);
@@ -55,8 +57,10 @@ impl<K: Clone + PartialEq + Hash, P: Copy> SwipeReveal<K, P> {
             PointerPhase::Up => release(policy, origin, at, true),
             PointerPhase::Cancel | PointerPhase::Leave => release(policy, origin, shown, false),
         };
-        self.settle(key, rest);
-        Update::consumed().with_release().with_a11y_changed()
+        self.settle(key.clone(), rest);
+        let mut update = Update::consumed().with_release().with_a11y_changed();
+        if let Some(intent) = pull.then_some(key).and_then(pulled) { update.push_intent(intent); }
+        update
     }
 
     pub fn offset(&self, key: &K) -> f32 {
@@ -120,25 +124,29 @@ mod tests {
 
     const REVEAL: f32 = 80.0;
 
-    fn offset(limit: f32, origin: f32, travel: f32) -> f32 { (origin - travel).clamp(0.0, limit) }
-    fn release(limit: f32, _: f32, at: f32, lifted: bool) -> f32 { if lifted && at > limit * 0.5 { limit } else { 0.0 } }
+    fn offset(limit: f32, origin: f32, travel: f32) -> f32 { (origin - travel).clamp(-limit, limit) }
+    fn release(limit: f32, _: f32, at: f32, lifted: bool) -> (f32, bool) { (if lifted && at > limit * 0.5 { limit } else { 0.0 }, lifted && at < limit * -0.5) }
     fn touch(id: u64, phase: PointerPhase, x: f32) -> PointerEvent { PointerEvent::touch(id, phase, [x, 20.0], [400.0, 600.0], 0) }
 
     #[test]
     fn a_held_swipe_follows_its_own_contact_and_rests_open_or_closed() {
-        for (end, travel, rest) in [(PointerPhase::Up, 60.0, REVEAL), (PointerPhase::Up, 20.0, 0.0), (PointerPhase::Cancel, 60.0, 0.0)] {
+        for (end, travel, rest, pulled) in [
+            (PointerPhase::Up, 60.0, REVEAL, None), (PointerPhase::Up, 20.0, 0.0, None), (PointerPhase::Cancel, 60.0, 0.0, None),
+            (PointerPhase::Up, -60.0, 0.0, Some(7)), (PointerPhase::Up, -20.0, 0.0, None), (PointerPhase::Cancel, -60.0, 0.0, None),
+        ] {
             let mut swipe = SwipeReveal::default();
-            assert!(!swipe.step::<()>(&touch(1, PointerPhase::Move, 200.0), offset, release).consumed);
+            assert!(!swipe.step(&touch(1, PointerPhase::Move, 200.0), offset, release, Some).consumed);
             swipe.press(7u32, &touch(1, PointerPhase::Down, 200.0), REVEAL, offset);
             assert!(swipe.is_held());
-            let _ = swipe.step::<()>(&touch(2, PointerPhase::Move, 100.0), offset, release);
+            let _ = swipe.step(&touch(2, PointerPhase::Move, 100.0), offset, release, Some);
             assert_eq!(swipe.offset(&7), 0.0);
-            let moved = swipe.step::<()>(&touch(1, PointerPhase::Move, 200.0 - travel), offset, release);
+            let moved = swipe.step(&touch(1, PointerPhase::Move, 200.0 - travel), offset, release, Some);
             assert!(moved.consumed && !moved.releases_capture());
             assert_eq!(swipe.offset(&7), travel);
-            let ended = swipe.step::<()>(&touch(1, end, 200.0 - travel), offset, release);
+            let ended = swipe.step(&touch(1, end, 200.0 - travel), offset, release, Some);
             assert!(ended.releases_capture() && !swipe.is_held());
             assert_eq!(swipe.offset(&7), rest, "{end:?} {travel}");
+            assert_eq!(ended.into_intents().next(), pulled, "{end:?} {travel}");
         }
     }
 

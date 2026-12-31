@@ -283,7 +283,7 @@ fn run_concurrent_idempotency_queue_and_older_reload_suite<S: RawStoreInspect>(
     assert_ne!(copy_a, copy_b);
 
     let resend_op = StructuralOp::Brush {
-        op: Box::new(BrushLibraryOp::NewSet { tool: Tool::Pencil }),
+        op: Box::new(BrushLibraryOp::NewSet { tool: Tool::Pencil, library: layer_ui::LibraryKey::Main, keep_tool: false, brushes: Vec::new() }),
         language: UiLanguage::English,
     };
     let op_id = new_id();
@@ -303,7 +303,7 @@ fn run_concurrent_idempotency_queue_and_older_reload_suite<S: RawStoreInspect>(
     let reuse_err = pollster::block_on(a.controller.manager.apply_structural_op_with_id(
         op_id,
         StructuralOp::Brush {
-            op: Box::new(BrushLibraryOp::NewSet { tool: Tool::Eraser }),
+            op: Box::new(BrushLibraryOp::NewSet { tool: Tool::Eraser, library: layer_ui::LibraryKey::Main, keep_tool: false, brushes: Vec::new() }),
             language: UiLanguage::English,
         },
         2_700,
@@ -549,6 +549,10 @@ fn run_leaf_guards_and_malformed_known_fields_suite<S: RawStoreInspect>(
         Some(vec!["/tools/pins".to_string()]),
         Some(vec!["/tools/layouts/pen".to_string()]),
         Some(vec!["/tools/sets/16777216".to_string()]),
+        Some(vec!["/tools/libraries".to_string()]),
+        Some(vec!["/tools/library_order".to_string()]),
+        Some(vec!["/tools/set_libraries/own:1".to_string()]),
+        Some(vec!["/tools/main_library_name".to_string()]),
         None,
     ] {
         let mut bad = CommitBatch::prepare(a.controller.manager.owner.clone(), Vec::new()).unwrap();
@@ -632,7 +636,7 @@ fn run_crash_recovery_suite<S: RawStoreInspect>(store: S, platform: Platform) {
         operation_id: new_id(),
         owner: crashed_owner,
         op: StructuralOp::Brush {
-            op: Box::new(BrushLibraryOp::NewSet { tool: Tool::Pen }),
+            op: Box::new(BrushLibraryOp::NewSet { tool: Tool::Pen, library: layer_ui::LibraryKey::Main, keep_tool: false, brushes: Vec::new() }),
             language: UiLanguage::English,
         },
         now: 1_500,
@@ -1260,15 +1264,16 @@ fn run_saved_brush_change_suite<S: RawStoreInspect>(store: S, platform: Platform
         win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
         win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetAll });
     };
+    let undone = |win: &ControllerWindow<S>| win.host.session.state().notice.as_ref().map(|notice| notice.text.starts_with("Undone: "));
     let (hardness, _) = paint(&a);
     save(&mut a, "hardness", 0.4);
     save(&mut b, "spacing", 0.5);
     undo_and_reset(&mut a);
-    assert_eq!((paint(&a), a.host.session.state().notice.is_some()), ((hardness, 0.5), false), "undo keeps what the other window saved");
+    assert_eq!((paint(&a), undone(&a)), ((hardness, 0.5), Some(true)), "undo keeps what the other window saved");
     save(&mut a, "hardness", 0.4);
     save(&mut b, "hardness", 0.6);
     undo_and_reset(&mut a);
-    assert_eq!((paint(&a), a.host.session.state().notice.is_some()), ((0.6, 0.5), true), "undo leaves a value the other window saved later");
+    assert_eq!((paint(&a), undone(&a)), ((0.6, 0.5), Some(false)), "undo leaves a value the other window saved later");
 }
 
 #[test]
@@ -2017,7 +2022,7 @@ fn sqlite_store_reader_loads_beta_brush_library_without_modifying_bytes() {
 
     let mut mutable = (*tools).clone();
     assert!(mutable.duplicate(gpen, &loc).unwrap() >= next_brush);
-    assert_eq!(mutable.new_set(Tool::Brush, &loc).unwrap(), SetKey::Own(next_set));
+    assert_eq!(mutable.new_set(Tool::Brush, layer_ui::LibraryKey::Main, &loc).unwrap(), SetKey::Own(next_set));
     assert_eq!(store.raw_editing_json().as_deref(), Some(before.as_str()));
 }
 
@@ -2403,4 +2408,55 @@ fn run_delete_of_a_set_another_window_filled<S: RawStoreInspect>(store: S, platf
 fn a_set_another_window_filled_is_not_deleted_unseen_on_sqlite_and_browser() {
     run_delete_of_a_set_another_window_filled(SqliteTestStore::new("delete-unseen-brushes"), Platform::Gtk);
     run_delete_of_a_set_another_window_filled(BrowserTestStore::new(), Platform::Web);
+}
+
+fn run_brush_libraries_suite<S: RawStoreInspect>(store: S, platform: Platform) {
+    let library_of = |window: &ControllerWindow<S>, set| ResolvedLibrary::of(&window.editing().tools).library_of(set);
+    let library_action = |action| UiAction::BrushLibrary { action };
+    let catch_up = |window: &mut ControllerWindow<S>| {
+        pollster::block_on(window.controller.manager.reload_tools()).unwrap();
+        window.pump();
+    };
+    let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
+    let mut b = ControllerWindow::open(store.clone(), platform, 2_000);
+    for window in [&mut a, &mut b] { window.dispatch(library_action(BrushLibraryAction::OpenLibrary)); }
+    a.dispatch(library_action(BrushLibraryAction::NewSet { tool: Tool::Pen }));
+    let set = *ResolvedLibrary::of(&a.editing().tools).all_sets().iter().find(|set| set.is_own()).unwrap();
+    let before = a.editing().tools;
+
+    a.dispatch(library_action(BrushLibraryAction::NewLibrary { sets: vec![set] }));
+    let coast = library_of(&a, set);
+    assert!(!coast.is_main());
+    a.dispatch(library_action(BrushLibraryAction::RenameLibrary { library: coast, name: "Coast".into() }));
+    a.dispatch(library_action(BrushLibraryAction::FoldLibrary { library: coast, folded: true }));
+    a.flush_save();
+    catch_up(&mut b);
+    assert_eq!(library_of(&b, set), coast);
+    let reopened = ControllerWindow::open(store.clone(), platform, 3_000);
+    let resolved = ResolvedLibrary::of(&reopened.editing().tools);
+    assert_eq!((resolved.library_label(&reopened.editing().tools, coast, &Localizer::shared(UiLanguage::English)).as_ref(), resolved.folded_libraries.contains(&coast)), ("Coast", true));
+
+    a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
+    a.flush_save();
+    assert_eq!(library_of(&a, set), layer_ui::LibraryKey::Main);
+    assert_eq!(ResolvedLibrary::of(&a.editing().tools), ResolvedLibrary::of(&before), "creation, move and name are one step");
+    let saved: serde_json::Value = serde_json::from_str(&store.raw_editing_json().unwrap()).unwrap();
+    for key in ["libraries", "library_order", "set_libraries", "main_library_name"] { assert!(saved["tools"].get(key).is_none(), "{key}: {}", saved["tools"]); }
+    a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo });
+    assert_eq!(library_of(&a, set), coast);
+
+    catch_up(&mut b);
+    let brushes = ResolvedLibrary::of(&b.editing().tools).brushes_of(set).into();
+    b.dispatch(library_action(BrushLibraryAction::DeleteLibrary { library: coast, sets: vec![set], brushes }));
+    a.dispatch(library_action(BrushLibraryAction::MoveSets { sets: vec![SetKey::Builtin(layer_ui::ToolGroup::Pen)], library: coast, before: None }));
+    assert!(!ResolvedLibrary::of(&a.editing().tools).has_library(coast) && a.host.session.state().notice.is_some());
+    b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
+    catch_up(&mut a);
+    assert_eq!((library_of(&a, set), library_of(&b, set)), (coast, coast));
+}
+
+#[test]
+fn brush_libraries_are_shared_by_windows_and_undone_in_one_step_on_sqlite_and_browser() {
+    run_brush_libraries_suite(SqliteTestStore::new("brush-libraries"), Platform::Gtk);
+    run_brush_libraries_suite(BrowserTestStore::new(), Platform::Web);
 }

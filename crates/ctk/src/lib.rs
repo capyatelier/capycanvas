@@ -27,6 +27,7 @@ pub mod reorder;
 pub mod retained;
 pub mod scroll_swipe;
 pub mod settle;
+pub mod splitter;
 pub mod style;
 pub mod swipe;
 pub mod text_edit;
@@ -50,6 +51,7 @@ pub use contact_gestures::{EDGE_REACH, EdgeAxes, EdgeGrab, EdgeGrabProgress, Edg
 pub use async_results::{AsyncResult, AsyncResults};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, FirstStopFling, GlideSpec, ReleaseHandoff, SCROLL_FLING_MAX, SettleSpec, SnapPoints, SwipeStep};
+pub use splitter::Splitter;
 pub use scroll_swipe::{GlideSource, SCROLL_GESTURE_GAP_NS, ScrollCoast, ScrollGesture, ScrollPacket, ScrollStep, ScrollSwipe};
 pub use drag::{
     DirectDrag, DirectGlides, DirectStep, DirectSwipe, PageSwipeTrack, PullDragStep,
@@ -94,7 +96,7 @@ pub use host::{
 };
 pub use interaction::{Interaction, InteractionSnapshot};
 pub use layout::{
-    Flex, Grid, ListRow, ListRowScope, ListRows, MAX_POOLED_VISIBLE_ROWS, Main, ScrollExtent, Size, Span, VirtualList, fit_strip,
+    Flex, Grid, ListRow, ListRowScope, ListRows, MAX_POOLED_VISIBLE_ROWS, Main, OverflowCell, OverflowRows, ScrollExtent, Size, Span, VirtualList, fit_strip,
     grid_nav, place, resize_rect_by_edges, strip_natural_width, visible_rows, wrap,
 };
 pub use motion::{
@@ -108,8 +110,8 @@ pub use overlay::{
     AlertContent, AlertSpacing, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
     DialogKey, DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageSlideClock, PageStack, PageSwipe, Presented, StackCover, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, MenuTouchAction, PopupA11yIds,
     MorphFace, MorphSample, PopupFade, PopupGroup, PopupItemLayout, PopupItemSpec, PopupPicture, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, RectMorph, HeroPose, ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample, next_popover_id,
-    SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, SearchResultsScroll, SurfaceMorph, TOOLTIP_DELAY_NS,
-    ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
+    SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchList, SearchListEvent, SearchListPlace, SearchResult, SearchResultsScroll, SurfaceMorph, TOOLTIP_DELAY_NS,
+    TimedOutcome, TimedSurface, ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
 };
 pub use paint::{
     ActiveScroll, Element, GlassArcSpec, GlassRailSpec, MotionContent, MotionStandIn, PaintCtx, RetainedLayerScope, RingArcSpec,
@@ -157,13 +159,14 @@ pub use widget::number_field::{
     NumericDialBegin, NumericFieldBegin, NumericRangeBegin,
 };
 pub use widget::{
+    SearchToggle,
     AxisSlider, Button, Checkbox, CompactSlider, Dial, DialOutcome, DialState, DialStyle,
     DockTabBar, DockTabItem, DocumentTabBar, EqualTabStrip, GripDots, IconButton, LabeledSlider,
     LabeledSliderLayout, LinearNumberPolicy, MenuBar, MenuButton, MenuButtonLayout,
     NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PaintedButton, PillStrip,
     RANGE_SLIDER_INSET, READOUT_PAD_X, RangeSlider, RangeSliderLayout, RangeSliderOutcome,
     RangeSliderState, RangeSliderStyle, ScrollAreaKey, ScrollBinding, Scrollbar, ScrubDrag,
-    SegmentedControl, SegmentedItem, SegmentedOptions, SelectionModel, Separator, SheetColumn, SliderRowSlots, TabBar, TextField,
+    SegmentedControl, SegmentedItem, SegmentedOptions, Separator, SheetColumn, SliderRowSlots, TabBar, TextField,
     TextFieldEvent, TextFieldKind, TextFieldView, TextInput, ToggleSwitch, connected_radii, slider_thumb_offset,
 };
 pub use window_chrome::{

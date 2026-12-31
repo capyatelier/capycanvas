@@ -23,7 +23,7 @@ use layer_ui::{PhoneLayout, PhoneSheetKind, PhoneSheetPolicy, RestoreChoice};
 use ctk_scene::{Radii, Rect, TransformId};
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
-use crate::{CapyButton, CapyClass, CapyDialog, CapyTextInput, CapyTheme, bounds_to_rect, rect_to_bounds};
+use crate::{CapyButton, CapyClass, CapyDialog, CapyMenuButton, CapyTextInput, CapyTheme, bounds_to_rect, rect_to_bounds};
 use crate::metrics::brush_settings_header as bsh;
 
 const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
@@ -562,6 +562,9 @@ pub struct FloatingToggleBar<'a, I> {
 
 pub type StripOffset<'a> = dyn Fn(f32, f32, f32, Option<(f32, f32)>) -> f32 + 'a;
 
+#[derive(Clone, Copy)]
+pub enum TitleButton<I> { Rename(FormPart<I>), Menu(FormPart<I>) }
+
 pub struct FloatingPanel<'a, I, K> {
     pub id: a11y::FloatingPanelId,
     pub bounds: Rect,
@@ -574,7 +577,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub title_part: Option<FormPart<I>>,
     pub name: Option<(FormPart<I>, &'a ctk::TextField)>,
     pub name_error: Option<&'a str>,
-    pub rename: Option<FormPart<I>>,
+    pub title_button: Option<TitleButton<I>>,
     pub search: Option<(FormPart<I>, &'a ctk::TextField, &'a str)>,
     pub search_clear: Option<PageButton<'a, I>>,
     pub grip: FormPart<I>,
@@ -615,6 +618,14 @@ impl<O: Copy, A, I: Hash> FloatingBodyMount<'_, O, A, I> {
         let overlay = OverlayPart::Form(part);
         let node = overlay.node().expect("form parts have nodes");
         (self.controls.tipped_hit(overlay, tip), node)
+    }
+    pub fn form_hit_no_tip(&mut self, part: FormPart<I>) -> (LocalHit, NodeId) {
+        let overlay = OverlayPart::Form(part);
+        let node = overlay.node().expect("form parts have nodes");
+        (self.controls.hit(overlay), node)
+    }
+    pub fn declare_form_tip(&mut self, part: FormPart<I>, tip: &str) {
+        self.controls.parts.declare_tip(&OverlayPart::<A, I>::Form(part).key(), tip);
     }
 }
 
@@ -1704,11 +1715,12 @@ where
         PanelHost::Embedded { grip: Some(rect), .. } => Some((rect, controls.hit(OverlayPart::Form(panel.grip)))),
         _ => None,
     };
-    let rename = panel.rename.map(|part| {
+    let title_button = panel.title_button.map(|button| {
+        let (TitleButton::Rename(part) | TitleButton::Menu(part)) = button;
         let part = OverlayPart::<A, I>::Form(part);
-        (part.node().expect("form parts have nodes"), controls.tipped_hit(part, panel.title_tooltip))
+        (button, part.node().expect("form parts have nodes"), controls.tipped_hit(part, panel.title_tooltip))
     });
-    let title_hover = panel.rename.is_none().then_some(panel.title_part).flatten().filter(|_| !panel.title_tooltip.is_empty())
+    let title_hover = panel.title_button.is_none().then_some(panel.title_part).flatten().filter(|_| !panel.title_tooltip.is_empty())
         .map(|part| controls.tipped_hit(OverlayPart::Form(part), panel.title_tooltip));
     let name = panel.name.map(|(part, field)| (field, OverlayPart::<A, I>::Form(part).node().expect("form parts have nodes"), controls.hit(OverlayPart::Form(part))));
     let header_search = panel.search.map(|(part, field, placeholder)| {
@@ -1896,17 +1908,30 @@ where
                         mount.declare(ctx, field, "", panel.title, invalid);
                     }
                     None if !panel.title.is_empty() => {
-                        if let Some((node, hit)) = rename {
-                            let width = ctx.measure_text(panel.title, heading, None).width.ceil().min(title.width);
-                            let target = Rect::new(title.x, title.y, width, title.height);
-                            ctk::paint::MountedControl { hit, spec: ctk::paint::MountedFocus::Button.control(node, ctk_scene::CursorIcon::Text),
-                                shape: ctk::paint::MountedHitShape::Rect }.bind(ctx, owner, target, rect);
-                            if ctx.declares_a11y() {
-                                ctx.a11y_owned(Some(dialog), node, owner, || ctk::a11y::action_button(panel.title, target));
+                        let width = ctx.measure_text(panel.title, heading, None).width.ceil().min(title.width);
+                        match title_button {
+                            Some((TitleButton::Menu(_), node, hit)) => {
+                                let menu = ctk::MenuButtonCatalog::menu_button_style(theme, CapyMenuButton::Title, ctx.tone, Interaction::NONE).metrics;
+                                let height = m.control_height.min(rect.height);
+                                let natural = menu.natural_width(false, width, height);
+                                let button = Rect::new(title.x - menu.pad_x, rect.y + (rect.height - height) * 0.5, natural.min(right - title.x + menu.pad_x), height);
+                                let state = ctk::paint::MountedButton { hit, node, enabled: true }.bind(ctx, owner, button, ctk::paint::ButtonParent::Node(dialog), || {
+                                    let mut described = ctk::a11y::action_button(panel.title, button);
+                                    described.set_has_popup(accesskit::HasPopup::Menu);
+                                    described
+                                });
+                                ctk::MenuButton { class: CapyMenuButton::Title, rect: button, icon: None, label: panel.title, state }.paint(ctx, theme);
+                                return;
                             }
-                        } else if let Some(hit) = title_hover {
-                            let width = ctx.measure_text(panel.title, heading, None).width.ceil().min(title.width);
-                            ctx.hit(Rect::new(title.x, title.y, width, title.height), hit);
+                            Some((TitleButton::Rename(_), node, hit)) => {
+                                let target = Rect::new(title.x, title.y, width, title.height);
+                                ctk::paint::MountedControl { hit, spec: ctk::paint::MountedFocus::Button.control(node, ctk_scene::CursorIcon::Text),
+                                    shape: ctk::paint::MountedHitShape::Rect }.bind(ctx, owner, target, rect);
+                                if ctx.declares_a11y() {
+                                    ctx.a11y_owned(Some(dialog), node, owner, || ctk::a11y::action_button(panel.title, target));
+                                }
+                            }
+                            None => if let Some(hit) = title_hover { ctx.hit(Rect::new(title.x, title.y, width, title.height), hit); },
                         }
                         ctx.declare(title).text(panel.title, heading, style.heading_color, ctk_scene::TextAlign::Start)
                             .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
@@ -3179,7 +3204,7 @@ mod tests {
                             title_part: None,
                             name: Some((FormPart { item: 1u8, target: crate::components::form::FormTarget::Field }, &field)),
                             name_error: error,
-                            rename: None,
+                            title_button: None,
                             search: None,
                             search_clear: None,
                             grip: FormPart { item: 2u8, target: crate::components::form::FormTarget::Activate },
@@ -3404,7 +3429,7 @@ mod tests {
                     title_part: None,
                     name: None,
                     name_error: None,
-                    rename: None,
+                    title_button: None,
                     search: None,
                     search_clear: None,
                     grip: FormPart { item: 1u8, target: crate::components::form::FormTarget::Activate },
