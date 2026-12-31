@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::time::Duration;
 
-use zbus::blocking::{Proxy, connection::Builder};
+use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::Value;
 
 use crate::file_chooser::{DESKTOP, PATH};
@@ -13,7 +12,7 @@ const UNTIL_DISMISSED: i32 = 0;
 
 pub fn notify(app_name: &str, icon: &str, title: &str, body: &str) -> Result<(), String> {
     let show = || {
-        let connection = Builder::session()?.method_timeout(Duration::from_secs(10)).build()?;
+        let connection = Connection::session()?;
         let hints = HashMap::from([("urgency", Value::from(CRITICAL))]);
         let shown: zbus::Result<u32> = Proxy::new(&connection, NOTIFICATIONS, NOTIFICATIONS_PATH, NOTIFICATIONS)?
             .call("Notify", &(app_name, 0u32, icon, title, body, Vec::<&str>::new(), hints, UNTIL_DISMISSED));
@@ -28,7 +27,7 @@ pub fn notify(app_name: &str, icon: &str, title: &str, body: &str) -> Result<(),
 mod tests {
     use super::*;
     use std::sync::mpsc::{Sender, channel};
-    use zbus::zvariant::OwnedValue;
+    use zbus::{blocking::connection::Builder, zvariant::OwnedValue};
 
     type Shown = (&'static str, String, String, OwnedValue);
 
