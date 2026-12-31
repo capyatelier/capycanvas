@@ -406,8 +406,8 @@ Implemented now:
   strokes, sampled without uploads or waits during contact
   ([retouching sources](../internals/brushes.md#retouching-sources)), the
   Clone Stamp pass that reads them per page ([Clone Stamp](../internals/brushes.md#clone-stamp)),
-  and pen-up healing in the stroke's last submission
-  ([Healing Brush and Spot Healing Brush](../internals/brushes.md#healing-brush-and-spot-healing-brush));
+  and healing in bounded batches after pen-up
+  ([Healing and cloning](../internals/healing.md));
 - GPU memory/page metrics through the C ABI;
 - incremental damage composition;
 - explicit RGBA8 export readback;
