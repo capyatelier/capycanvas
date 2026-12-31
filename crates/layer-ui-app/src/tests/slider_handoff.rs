@@ -122,7 +122,7 @@ struct Located { drag: Drag, text_area: Rect, phone_a11y: Option<usize>, visual:
 #[derive(Clone, Copy)]
 enum Setup {
     Illus, Phone, Zoom, Brush, BrushPenPop, BrushPenSec, TsPenPop, Tonal,
-    SettingsBar, LayersPop, Sizes, Config(Panel), PropsEffect, PropsPaper, Gradient, Proof, Prefs,
+    SettingsBar, LayersPop, Sizes, PropsEffect, PropsPaper, Gradient, Proof, Prefs,
 }
 
 fn horiz(tr: Rect, a: f32, b: f32) -> Drag {
@@ -201,9 +201,12 @@ fn make_harness(kind: Setup) -> ReproHarness {
             if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::Sizes) {
                 h.dispatch_and_publish(UiAction::SelectPanelTab { group, panel: Panel::Sizes });
             }
-            h.dispatch_and_publish(UiAction::Customize { action: CustomizationAction::SetControlVisible { panel: Panel::Sizes, control: PanelControl::BrushSize, visible: true } });
+            let mut ws = h.session.state().workspace.clone();
+            if let layer_ui::PanelContent::Controls { visible } = &mut ws.layout.panels.iter_mut().find(|p| p.id == Panel::Sizes).unwrap().content {
+                visible.insert(0, PanelControl::BrushSize);
+            }
+            h.dispatch_and_publish(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
         }
-        Setup::Config(panel) => h.dispatch_and_publish(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel } }),
         Setup::PropsEffect | Setup::PropsPaper => {
             if matches!(kind, Setup::PropsEffect) {
                 h.dispatch_and_publish(UiAction::Effect { action: EffectAction::Insert { effect: "gaussian_blur".into() } });
@@ -293,9 +296,6 @@ fn number_drags() -> &'static [Case] {
         Case { name: "sizes_brush_size", setup: Setup::Sizes, locate: |h| loc_panel(h, Panel::Sizes, &SliderId::ToolSetting("size"), false), expected: |h| brush_val(&h.snap, "size") },
         Case { name: "toolbar_brush_size", setup: Setup::Illus, locate: |h| { let (hr, tr) = h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit)? { (_, PanelPart::Slider { id: SliderId::ToolbarSize(_), track_offset, .. }) => Some((*r, track_offset.translate(r.x, r.y))), _ => None }).unwrap(); Located { drag: if tr.height > tr.width { let cx = hr.x + hr.width * 0.5; Drag::Mouse([cx, tr.max_y() - tr.height * 0.3], [cx, tr.max_y() - tr.height * 0.55], [cx, tr.max_y() - tr.height * 0.78]) } else { horiz(tr, 0.3, 0.78) }, text_area: hr.expand(36.0), phone_a11y: None, visual: Visual::None } }, expected: |h| { let b = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap(); fmt_variants(&b.field.numeric, b.field.value) } },
         Case { name: "toolbar_brush_strength", setup: Setup::Illus, locate: |h| { let (hr, tr) = h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit)? { (_, PanelPart::Slider { id: SliderId::ToolbarStrength(_), track_offset, .. }) => Some((*r, track_offset.translate(r.x, r.y))), _ => None }).unwrap(); Located { drag: if tr.height > tr.width { let cx = hr.x + hr.width * 0.5; Drag::Mouse([cx, tr.max_y() - tr.height * 0.3], [cx, tr.max_y() - tr.height * 0.55], [cx, tr.max_y() - tr.height * 0.78]) } else { horiz(tr, 0.3, 0.78) }, text_area: hr.expand(36.0), phone_a11y: None, visual: Visual::None } }, expected: |h| { let b = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap(); fmt_variants(&b.field.numeric, b.field.value) } },
-        Case { name: "config_brush_size", setup: Setup::Config(Panel::Brushes), locate: |h| loc_panel(h, Panel::Brushes, &SliderId::Configuration(PanelControl::BrushSize), false), expected: |h| brush_val(&h.snap, "size") },
-        Case { name: "config_brush_opacity", setup: Setup::Config(Panel::Brushes), locate: |h| loc_panel(h, Panel::Brushes, &SliderId::Configuration(PanelControl::BrushOpacity), false), expected: |h| brush_val(&h.snap, "opacity") },
-        Case { name: "config_layer_opacity", setup: Setup::Config(Panel::Layers), locate: |h| loc_panel(h, Panel::Layers, &SliderId::Configuration(PanelControl::LayerOpacity), false), expected: |h| fmt_variants(&NumericControl::percent(), h.snap.document.layers.iter().find(|l| l.editing).unwrap().opacity) },
         Case { name: "properties_track", setup: Setup::PropsEffect, locate: |h| loc_panel(h, Panel::Properties, &SliderId::LayerProperty { layer: h.snap.document.layer_properties.layer.unwrap(), key: "sigma".into() }, false), expected: |h| { let (_, n, v) = find_panel_readout(&h.host, Panel::Properties, &SliderId::LayerProperty { layer: h.snap.document.layer_properties.layer.unwrap(), key: "sigma".into() }).unwrap(); fmt_variants(&n, v) } },
         Case { name: "properties_readout_scrub", setup: Setup::PropsEffect, locate: |h| loc_panel(h, Panel::Properties, &SliderId::LayerProperty { layer: h.snap.document.layer_properties.layer.unwrap(), key: "sigma".into() }, true), expected: |h| { let (_, n, v) = find_panel_readout(&h.host, Panel::Properties, &SliderId::LayerProperty { layer: h.snap.document.layer_properties.layer.unwrap(), key: "sigma".into() }).unwrap(); fmt_variants(&n, v) } },
         Case { name: "properties_dial", setup: Setup::PropsPaper, locate: |h| { let r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| matches!(h.host.latest_layout().parts.panel(*hit), Some((Panel::Properties, PanelPart::NumericDial { .. }))).then_some(*r)).unwrap(); let c = [r.x + r.width * 0.5, r.y + r.height * 0.5]; let rad = r.width.min(r.height) * 0.35; Located { drag: Drag::Mouse([c[0] + rad, c[1]], [c[0], c[1] + rad], [c[0] - rad, c[1]]), text_area: r.expand(64.0), phone_a11y: None, visual: Visual::None } }, expected: |h| { let (id, n) = h.host.latest_layout().hits.iter().find_map(|(_, hit)| match h.host.latest_layout().parts.panel(*hit)? { (Panel::Properties, PanelPart::NumericDial { id, numeric, .. }) => Some((id, numeric)), _ => None }).unwrap(); let SliderId::LayerProperty { key, .. } = id else { unreachable!() }; let v = h.snap.document.layer_properties.controls.iter().find_map(|c| (c.key == key).then_some(match c.value { EffectValue::Number(v) => Some(v), _ => None }).flatten()).unwrap(); fmt_variants(&n, v) } },

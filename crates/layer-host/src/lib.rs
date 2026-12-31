@@ -1009,15 +1009,11 @@ impl NativeHost {
                 position: [f32; 2],
                 tabs: Vec<layer_ui::TabHit>,
                 item: layer_ui::DockItem,
-                #[serde(default)]
-                expansion: Option<layer_ui::PanelExpansion>,
             },
             Drop {
                 position: [f32; 2],
                 tabs: Vec<layer_ui::TabHit>,
                 item: layer_ui::DockItem,
-                #[serde(default)]
-                expansion: Option<layer_ui::PanelExpansion>,
             },
             Drawer { #[serde(flatten)] query: layer_ui::DrawerFrameQuery },
             DrawerMeasure { column: Option<u32>, #[serde(default)] tiles: Vec<layer_ui::DrawerTileMeasurement> },
@@ -1034,15 +1030,6 @@ impl NativeHost {
             },
             Navigator {
                 viewport: [f32; 2],
-            },
-            Expansion {
-                panel: layer_ui::Panel,
-                heights: [f32; 2],
-                progress: f32,
-                #[serde(default)]
-                from: Option<layer_ui::PanelExpansion>,
-                #[serde(default)]
-                closing: bool,
             },
         }
         let result = match serde_json::from_value(query).map_err(|e| e.to_string())? {
@@ -1244,17 +1231,15 @@ impl NativeHost {
                 position,
                 tabs,
                 item,
-                expansion,
             } => {
-                let drop = self.workspace_drop(position, &tabs, item, expansion);
+                let drop = self.workspace_drop(position, &tabs, item);
                 json!({"drop": drop, "tab": self.session.tab_drag_preview(position)})
             }
             Query::Drop {
                 position,
                 tabs,
                 item,
-                expansion,
-            } => self.workspace_drop(position, &tabs, item, expansion),
+            } => self.workspace_drop(position, &tabs, item),
             Query::Drawer { mut query } => {
                 query.viewport.get_or_insert(self.logical);
                 json!(self.session.drawer_frame_for(query))
@@ -1290,24 +1275,6 @@ impl NativeHost {
                     viewport
                 ))
             }
-            Query::Expansion {
-                panel,
-                heights,
-                progress,
-                from,
-                closing,
-            } => {
-                let layout = &self.session.state().workspace.layout;
-                let end = layout.expanded_panel(
-                    self.logical,
-                    panel,
-                    heights,
-                    if closing { 0.0 } else { 1.0 },
-                );
-                let from =
-                    from.or_else(|| layout.expanded_panel(self.logical, panel, heights, 0.0));
-                end.zip(from).map_or(Value::Null, |(end, from)| json!(end.interpolate_from(from, progress)))
-            }
         };
         Ok(result)
     }
@@ -1317,10 +1284,9 @@ impl NativeHost {
         position: [f32; 2],
         tabs: &[layer_ui::TabHit],
         item: layer_ui::DockItem,
-        expansion: Option<layer_ui::PanelExpansion>,
     ) -> Value {
         self.session
-            .drop_hint(self.logical, position, tabs, item, expansion)
+            .drop_hint(self.logical, position, tabs, item)
             .map_or(Value::Null, |hint| {
                 let action = item.move_action(hint.target.clone(), self.logical);
                 let mut value = json!(hint);
@@ -3719,35 +3685,6 @@ mod tests {
             .placed_column_widths(&host.session.layout_resolve_input(), narrow_vp).unwrap()[0];
         assert!(narrow_width < layer_ui::DrawerScale::from_tile_height(72.).color_drawer_width());
         assert_eq!(narrow_open["placement"]["bounds"]["width"], narrow_width);
-    }
-
-    #[test]
-    fn expansion_retains_presented_geometry_on_resize_and_close() {
-        use layer_ui::{CustomizationAction, Panel};
-        let mut host = NativeHost::new(layer_ui::Platform::Windows).unwrap();
-        host.resize(1600, 1000, 1.).unwrap();
-        let revision = host.session.engine().document().revision;
-        for panel in [Panel::Sizes, Panel::Layers] {
-            host.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel } }).unwrap();
-            let placement = host.query(json!({"type":"expansion","panel":panel,"heights":[0,420],"progress":1})).unwrap();
-            assert_eq!(placement["configuration"]["width"], 380.);
-            host.resize(1000, 700, 1.).unwrap();
-            let resized = host.query(json!({"type":"expansion","panel":panel,"heights":[0,420],"from":placement,"progress":0})).unwrap();
-            assert_eq!(resized["bounds"], placement["bounds"]);
-            assert_eq!(resized["preview"], placement["preview"]);
-            host.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded }).unwrap();
-            assert!(host.session.state().customization.expanded.is_none());
-            for progress in [0., 1.] {
-                let result = host.query(json!({"type":"expansion","panel":panel,"heights":[0,420],"from":placement,"progress":progress,"closing":true})).unwrap();
-                if progress == 0. { assert_eq!(result["bounds"], placement["bounds"]); }
-                else {
-                    let layout = host.session.layout([1000., 700.]);
-                    assert_eq!(result["bounds"], json!(layout.groups.iter().find(|g| g.panels.contains(&panel)).unwrap().bounds));
-                }
-            }
-            host.resize(1600, 1000, 1.).unwrap();
-        }
-        assert_eq!(host.session.engine().document().revision, revision);
     }
 
     #[test]

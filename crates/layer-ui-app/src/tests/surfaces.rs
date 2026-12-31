@@ -426,20 +426,6 @@ fn painted_shell_equals_hit_surface_across_kinds_and_motion() {
     h.now += 500 * MS;
     let _ = h.sync();
 
-    let sizes_group = h.session.state().workspace.layout.panel_group(Panel::Sizes).unwrap();
-    h.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Sizes } });
-    let built_exp = h.sync();
-    let exp_id = h.surface_of(|s| s.kind == SurfaceKind::ExpandedPanel { group: sizes_group }).expect("expanded panel").id();
-    let tab_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
-        matches!(h.host.latest_layout().parts.workspace(*hit), Some(WorkspacePart::PanelTab { group, .. }) if group == sizes_group).then_some(*r)
-    }).expect("expanded panel tab");
-    let mut so = Vec::new();
-    h.host.latest_layout().scroll_hit_offsets(None, None, &mut so);
-    assert_ne!(h.host.latest_layout().hits.resolve_press(rect_center(tab_rect), &so, Some(mouse)).surface(), Some(exp_id));
-    let _ = built_exp;
-    h.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded });
-    let _ = h.sync();
-
     h.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
     h.now += 500 * MS;
     let _ = h.sync();
@@ -996,24 +982,6 @@ fn real_presses_action_and_surviving_surfaces() {
     );
 
     let mut h = SurfaceHarness::desktop(vp, WorkspacePreset::Illustrator);
-    let sizes_group = h.session.state().workspace.layout.panel_group(Panel::Sizes).unwrap();
-    h.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Sizes } });
-    let _ = h.sync();
-    let exp_id = h.surface_of(|s| s.kind == SurfaceKind::ExpandedPanel { group: sizes_group }).expect("expanded panel").id();
-    let tab_rects: Vec<Rect> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
-        matches!(h.host.latest_layout().parts.workspace(*hit), Some(WorkspacePart::PanelTab { group, .. }) if group == sizes_group).then_some(*r)
-    }).collect();
-    assert!(!tab_rects.is_empty());
-    let _ = h.click(mouse, rect_center(tab_rects[0]));
-    assert!(h.has_surface(exp_id), "clicking a tab keeps ExpandedPanel open");
-    let exp = h.host.latest_layout().expansion.as_ref().expect("expansion").0;
-    let preview = layer_ui_kit::bounds_to_rect(exp.preview).translate(exp.bounds.x, exp.bounds.y);
-    let max_tab_x = tab_rects.iter().map(|r| r.max_x()).fold(preview.x, f32::max);
-    let gap_pt = [(max_tab_x + preview.max_x()) * 0.5, preview.y + 8.0];
-    assert!(max_tab_x + 4.0 < preview.max_x(), "expanded panel header has empty gap: {max_tab_x} vs {}", preview.max_x());
-    let _ = h.click(mouse, gap_pt);
-    assert!(!h.has_surface(exp_id), "clicking expanded panel header gap closes ExpandedPanel");
-
     let color_tile = h.session.state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
         .find(|t| t.control == ToolbarControl::Color).unwrap().id;
     let eraser_tile = h.session.state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
@@ -1337,12 +1305,6 @@ fn every_declared_surface_kind_binds_its_body_in_built_scene() {
     h.dispatch(UiAction::CloseSurfaces { ids: vec![qm_id] });
 
     let group = h.session.state().workspace.layout.panel_group(Panel::Layers).unwrap();
-    h.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Layers } });
-    let built = h.sync();
-    let exp_id = h.surface_of(|s| s.kind == SurfaceKind::ExpandedPanel { group }).unwrap().id();
-    assert_body_wins(&h.host, &built, exp_id, "ExpandedPanel");
-    h.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded });
-
     h.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group, collapsed: true } });
     let _ = h.sync();
     let col = h.session.state().workspace.layout.collapsed_column_for_group(group).unwrap();

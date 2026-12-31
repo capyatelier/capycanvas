@@ -62,7 +62,6 @@ pub const fn steer_header_switch() -> SteerKey { SteerKey::hashed(0x15, b"header
 pub const fn steer_fonts() -> SteerKey { SteerKey::hashed(0x16, b"fonts") }
 pub const fn steer_column_stack(stack: u32) -> SteerKey { SteerKey::hashed(0x17, &stack.to_le_bytes()) }
 pub const fn steer_column_divider(open_column: u32) -> SteerKey { SteerKey::hashed(0x18, &open_column.to_le_bytes()) }
-pub const fn steer_panel_tab(group: u32) -> SteerKey { SteerKey::hashed(0x19, &group.to_le_bytes()) }
 pub const fn steer_bubble(id: u32) -> SteerKey { SteerKey::hashed(0x1a, &id.to_le_bytes()) }
 pub const fn steer_quick_menu_drag() -> SteerKey { SteerKey::hashed(0x1b, b"quick-menu-drag") }
 
@@ -86,7 +85,6 @@ pub enum SurfaceKind {
     QuickMenu { menu: u32 },
     ColumnDrawer { column: u32, stack: u32, group: u32 },
     ColumnStack { stack: u32, open_column: u32 },
-    ExpandedPanel { group: u32 },
     ZenPeek { edge: Edge },
     BubblePart { bubble: u32, part: BubbleSurfacePart },
 }
@@ -156,7 +154,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let group = layout.panel_group(panel)?;
         let (col, edge) = (layout.collapsed_column_for_group(group), layout.group_edge(group));
         let id = self.surfaces.current().iter().find_map(|s| match s.kind {
-            SurfaceKind::ExpandedPanel { group: g } | SurfaceKind::ColumnDrawer { group: g, .. } if g == group => Some(s.id()),
+            SurfaceKind::ColumnDrawer { group: g, .. } if g == group => Some(s.id()),
             SurfaceKind::ColumnStack { open_column, .. } if col == Some(open_column) => Some(s.id()),
             SurfaceKind::ZenPeek { edge: e } if self.state.workspace.zen_mode && edge == Some(e) => Some(s.id()),
             _ => None,
@@ -209,12 +207,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     })?;
                     if closed { changed |= regions::LAYOUT | regions::CUSTOMIZATION; }
                 }
-                SurfaceKind::ExpandedPanel { group }
-                    if self.state.customization.expanded.is_some_and(|p| self.state.workspace.layout.panel_group(p) == Some(group)) =>
-                {
-                    self.state.customization.expanded = None;
-                    changed |= regions::LAYOUT | regions::CUSTOMIZATION;
-                }
                 SurfaceKind::ZenPeek { edge } if self.zen_peek.edge() == Some(edge) => {
                     self.zen_peek = ZenPeek::default();
                     changed |= regions::LAYOUT;
@@ -244,7 +236,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let zen_peek_edge = (!phone && self.state.workspace.zen_mode).then(|| self.zen_peek.edge()).flatten();
         if !phone && zen_peek_edge.is_none() && self.state.customization.drawer.is_none()
             && self.state.customization.quick_menu.is_none() && self.state.customization.column_drawers.is_empty()
-            && self.state.customization.expanded.is_none() && self.bubble_state.open_chooser().is_none()
+            && self.bubble_state.open_chooser().is_none()
             && self.bubble_state.open_pill().is_none() && self.bubble_state.open_card().is_none()
             && layout.column_stacks.iter().all(|s| s.open_column.is_none())
         {
@@ -271,16 +263,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let parent = (col_edge.is_some() && col_edge == zen_peek_edge).then_some(zen_id).flatten();
                 let preset = if auto_hide && !columns_locked { SurfacePreset::BlocksMouseAndFinger } else { SurfacePreset::Explicit };
                 self.surfaces.push(SurfaceKind::ColumnDrawer { column, stack, group }, parent, preset, SteerKeys::two(steer_column_stack(stack), steer_column_divider(column)));
-            }
-            if let Some(panel) = self.state.customization.expanded && let Some(group) = layout.panel_group(panel) {
-                let (col, edge) = (layout.collapsed_column_for_group(group), layout.group_edge(group));
-                let parent = self.surfaces.scratch.iter().find_map(|s| match s.kind {
-                    SurfaceKind::ColumnDrawer { group: g, .. } if g == group => Some(s.id()),
-                    SurfaceKind::ColumnStack { open_column, .. } if col == Some(open_column) => Some(s.id()),
-                    SurfaceKind::ZenPeek { edge: e } if edge == Some(e) && zen_peek_edge == Some(e) => Some(s.id()),
-                    _ => None,
-                });
-                self.surfaces.push(SurfaceKind::ExpandedPanel { group }, parent, SurfacePreset::BlocksAll, SteerKeys::one(steer_panel_tab(group)));
             }
         }
         if let Some(qm) = self.state.customization.quick_menu.as_ref().and_then(|d| d.quick_menu.as_ref()) {

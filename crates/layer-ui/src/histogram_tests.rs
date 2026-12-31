@@ -122,11 +122,10 @@ fn histogram_retained_panel_configurations_publish_only_supported_host_controls(
         let restored:WorkspaceState=serde_json::from_slice(&serialized).unwrap();assert_eq!(durable_workspace(&restored),durable_workspace(&workspace));
         assert!(workspace.layout.panels.iter().any(|config|config.id==Panel::Histogram));
         for config in &workspace.layout.panels {
-            let copy=crate::customization::PanelCopy::new(&s.state,config);
-            let view=crate::customization::panel_view(&s.state,config.id,&copy).unwrap();
-            let actual:Vec<_>=view.controls.iter().map(|control|control.control).collect();
-            let expected=PanelControl::available(config.id);
-            assert_eq!(actual,expected,"{platform:?} {:?}",config.id);
+            if let crate::PanelContent::Controls { visible } = &config.content {
+                let expected = PanelControl::available(config.id);
+                assert!(visible.iter().all(|control| expected.contains(control)), "{platform:?} {:?}", config.id);
+            }
         }
         assert_eq!(serde_json::to_vec(&s.state.workspace).unwrap(),serialized);
     }

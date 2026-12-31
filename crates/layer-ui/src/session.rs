@@ -1237,9 +1237,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Some(copy.manager.as_ref().unwrap().2.as_ref().clone())
     }
-    pub fn panel_configuration(&self) -> Option<PanelView> {
-        self.panel_view(self.state.customization.expanded?).ok()
-    }
     pub fn panel_view(&self, panel: Panel) -> Result<PanelView, String> {
         let copy = self.panel_copy.iter().find(|(id, _)| *id == panel).map(|(_, copy)| copy).ok_or("Unknown panel")?;
         customization::panel_view(&self.state, panel, copy)
@@ -2369,7 +2366,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if self.state.customization.drawer.as_ref().is_some_and(&mut drawer_changed)
             || self.state.customization.column_drawers.iter().any(&mut drawer_changed)
-            || self.state.customization.expanded.is_some_and(changed)
         {
             return true;
         }
@@ -2500,7 +2496,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                             drag.position,
                             &self.workspace_drag_tabs,
                             drag.original,
-                            None,
                         )
                     })
                     .flatten(),
@@ -2857,7 +2852,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut torn = None;
         if phase == ContactPhase::Up {
             if drag.moved
-                && let Some(hint) = self.drop_hint(viewport, position, &self.workspace_drag_tabs, item, None)
+                && let Some(hint) = self.drop_hint(viewport, position, &self.workspace_drag_tabs, item)
             {
                 self.try_mutate_session(|m| m.workspace.layout.move_item(viewport, drag.item, hint.target))?;
             } else if let Some(grab) = self.tile_dropped_outside_its_toolbar(drag.item, drag.moved, position, viewport) {
@@ -2923,7 +2918,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         position: [f32; 2],
         tabs: &[TabHit],
         item: DockItem,
-        expansion: Option<PanelExpansion>,
     ) -> Option<DropHint> {
         let item = self
             .workspace_drag
@@ -2955,24 +2949,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             let layout = &self.state.workspace.layout;
             resolved.groups.retain(|g| g.floating || layout.shows_in_zen(g.id));
             resolved.dividers.clear();
-        }
-        if let Some(expansion) = expansion
-            && expansion.bounds.contains(position[0], position[1])
-        {
-            let mut preview = expansion.preview;
-            preview.x += expansion.bounds.x;
-            preview.y += expansion.bounds.y;
-            // The configuration column is not a docking destination.
-            if !preview.contains(position[0], position[1]) {
-                return None;
-            }
-            let index = resolved
-                .groups
-                .iter()
-                .position(|g| g.id == expansion.group)?;
-            let mut group = resolved.groups.remove(index);
-            group.bounds = preview;
-            resolved.groups.push(group);
         }
         // Moving a complete floating group must not target its own tab area.
         let source_group = match item {
@@ -3290,7 +3266,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(Some(change));
         }
         if self.state.customization.drawer.is_some()
-            || self.state.customization.expanded.is_some()
             || !self.state.customization.column_drawers.is_empty()
         {
             let columns: Vec<_> = self.state.customization.column_drawers.iter()
@@ -5208,7 +5183,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     let mut regions = self.finish_filter_trial(filter_trial::FilterTrialEnd::Discard)?;
                     if self.state.customization.drawer.as_ref().is_some_and(|d| d.picker == Some(DrawerPicker::Filters)) {
-                        self.state.customization.expanded = None;
                         self.state.customization.drawer = None;
                         regions |= CUSTOMIZATION | LAYOUT;
                     }
@@ -5578,7 +5552,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     match &action {
                         C::Header { .. } | C::SetPanelVisible { .. } | C::AddPanel { .. } | C::RestoreBuiltinToolbar { .. }
                         | C::DuplicateToolbar { .. } | C::DeleteToolbar { .. } | C::ConfirmToolbar { .. } | C::RemoveTool { .. }
-                        | C::ConfirmTools { .. } | C::ShowAllControls { .. } | C::SetControlVisible { .. }
+                        | C::ConfirmTools { .. }
                         | C::SetBarSettings { .. } | C::ResetBarSettings { .. } => true,
                         C::ToggleLayerDrawerProperties | C::SetSettingsBarPosition { .. } | C::ToggleHeaderDrawer { .. }
                         | C::SetToolOptionsStyle { .. } | C::SetSliderStyle { .. } | C::SetTileStyle { .. } | C::SetShowInZen { .. }
@@ -5586,7 +5560,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         | C::ToolbarName { .. } | C::CancelToolbar { .. } | C::SetTabStyle { .. } | C::SetTabHidden { .. } | C::SetToolSetRows { .. }
                         | C::ToggleToolDrawer { .. } | C::SetColumnCollapsed { .. } | C::ToggleColumnDrawer { .. }
                         | C::SetColumnDrawers { .. } | C::SetColumnAutoHide { .. } | C::ApplyColumnStack { .. }
-                        | C::CloseColumn { .. } | C::CloseExpanded | C::OpenControl { .. } | C::CloseControl
+                        | C::CloseColumn { .. } | C::CloseExpanded
                         | C::NewToolbar { .. } | C::InsertTools { .. } | C::PickerName { .. } | C::PickerSearch { .. }
                         | C::PickerSelect { .. } | C::PickerInsertBefore { .. } | C::CancelTools { .. } => false,
                     }
@@ -6085,11 +6059,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !self.mutate_session(|m| m.workspace.layout.select_tab(group, panel).unwrap_or(false))? {
                     return Ok(UiChange::default());
                 }
-                if let Some(previous) = self.state.customization.expanded {
-                    self.state.customization.expanded =
-                        (self.state.workspace.layout.panel_group(previous) == Some(group))
-                            .then_some(panel);
-                }
                 (LAYOUT | CUSTOMIZATION, false)
             }
             UiAction::MoveTile {
@@ -6433,21 +6402,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_tonal();
             }
         }
-        if changed & LAYOUT != 0 {
-            let layout = &self.state.workspace.layout;
-            self.state.customization.expanded = self
-                .state
-                .customization
-                .expanded
-                .and_then(|panel| layout.active_panel(panel))
-                .filter(|panel| panel.kind() == PanelKind::Content);
-        }
         let left_drawer = tool_before != (self.state.brush.tool, self.layer_interaction.tool) && !choosing_selection && !configuring_picker && !self.slot_drawer_matches();
         let search_followed = left_drawer && self.search_follows_brush();
         if search_followed { changed |= CUSTOMIZATION; }
         if self.state.customization.drawer.is_some()
             && (left_drawer && !search_followed
-                || self.state.customization.expanded.is_some()
                 || (changed & LAYOUT != 0
                     && self.state.customization.drawer.as_ref().is_some_and(|d| {
                         let layout = &self.state.workspace.layout;
@@ -10924,13 +10883,11 @@ mod tests {
         let id = s.state.workspace.layout.header.entries().find(|entry|
             matches!(entry.item, HeaderItem::Tool { control: ToolbarControl::Color })).unwrap().id;
         s.state.customization.drawer = Some(ContentDrawer::for_header(&s.state.workspace.layout, id).unwrap());
-        s.state.customization.expanded = Some(Panel::Layers);
         assert!(s.state.customization.has_drawer());
         assert!(!s.chrome_in_motion(false));
         assert!(s.chrome_in_motion(true));
         assert!(!s.chrome_in_motion(false));
         s.state.customization.drawer = None;
-        s.state.customization.expanded = None;
         s.begin_workspace_transition().unwrap();
         assert!(s.chrome_in_motion(false));
         s.end_workspace_transition();
@@ -16714,7 +16671,10 @@ mod tests {
             match owner {
                 1 => { chrome(&mut s, ChromeEvent::Refresh, ChromeFacts { popup_open: true, ..Default::default() }); }
                 2 => { invoke(&mut s, CommandId::Settings); }
-                3 => { customize(&mut s, CustomizationAction::ShowAllControls { panel: Panel::Brushes }); }
+                3 => {
+                    let tile = s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter().find(|t| t.control == ToolbarControl::Color).unwrap().id;
+                    s.dispatch(UiAction::ActivateTile { panel: Panel::Toolbar, tile }).unwrap();
+                }
                 4 => { invoke(&mut s, CommandId::Eyedropper); }
                 5 => { invoke(&mut s, CommandId::Crop); assert!(s.cropping()); }
                 _ => (),
@@ -16834,16 +16794,17 @@ mod tests {
     fn native_editor_escape_preserves_popups_and_drawers() {
         for platform in Platform::ALL {
             let mut s = session(platform);
-            customize(&mut s, CustomizationAction::ShowAllControls { panel: Panel::Brushes });
-            assert!(s.state.customization.expanded.is_some());
+            let color_tile = s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter().find(|t| t.control == ToolbarControl::Color).unwrap().id;
+            s.dispatch(UiAction::ActivateTile { panel: Panel::Toolbar, tile: color_tile }).unwrap();
+            assert!(s.state.customization.drawer.is_some());
             let reply = key(&mut s, "Escape", true, false, true);
             assert!(!reply.handled);
             assert!(!reply.dismiss_popups);
-            assert_eq!(s.state.customization.expanded, Some(Panel::Brushes));
+            assert!(s.state.customization.drawer.is_some());
             key(&mut s, "Escape", false, false, true);
             let reply = key(&mut s, "Escape", true, false, false);
             assert!(reply.handled && reply.dismiss_popups);
-            assert!(s.state.customization.expanded.is_none());
+            assert!(s.state.customization.drawer.is_none());
             key(&mut s, "Escape", false, false, false);
             s.dispatch(UiAction::DoubleClickPanelHandle { group: 5, viewport: [1200., 900.] }).unwrap();
             let column = s.state.workspace.layout.collapsed_column_for_group(5).unwrap();
@@ -17938,15 +17899,17 @@ mod tests {
                         assert_eq!(hide.selected, Some(!hidden));
                         if hidden {
                             assert!(menu.sections.iter().flatten().any(|i| i.label
-                                == "Configure Brush size panel…"
+                                == "Hide Brush size panel"
                                 && matches!(
                                     i.action,
                                     Some(UiAction::Customize {
-                                        action: CustomizationAction::ShowAllControls {
-                                            panel: Panel::Sizes
+                                        action: CustomizationAction::SetPanelVisible {
+                                            panel: Panel::Sizes,
+                                            visible: false,
                                         }
                                     })
                                 )));
+                            assert!(!menu.sections.iter().flatten().any(|i| i.label.contains("Configure")));
                         }
                     }
                     let source = find_group(&app, viewport, |g| g.id == group);
@@ -18261,28 +18224,6 @@ mod tests {
     }
 
     #[test]
-    fn configure_from_collapsed_column_reveals_the_ordinary_panel() {
-        let mut s = session(Platform::Gtk);
-        let viewport = [1200., 900.];
-        s.dispatch(UiAction::DoubleClickPanelHandle { group: 5, viewport })
-            .unwrap();
-        customize(&mut s, CustomizationAction::ToggleColumnDrawer {
-            group: 5,
-            panel: Panel::Brushes,
-        });
-        customize(&mut s, CustomizationAction::ShowAllControls { panel: Panel::Brushes });
-        assert_eq!(s.state.customization.expanded, Some(Panel::Brushes));
-        assert!(s.state.customization.column_drawers.is_empty());
-        assert!(s.state.workspace.layout.collapsed.is_empty());
-        assert!(
-            s.layout(viewport)
-                .groups
-                .iter()
-                .any(|g| g.active == Panel::Brushes)
-        );
-    }
-
-    #[test]
     fn collapsed_drawer_pins_revealed_total_zen_but_explicit_zen_closes_it() {
         let mut s = session(Platform::Gtk);
         s.mutate_session(|m| {
@@ -18343,7 +18284,7 @@ mod tests {
                         _ => c.empty.y + 5.,
                     },
                 ];
-                let hint = s.drop_hint(viewport, point, &[], item, None).unwrap();
+                let hint = s.drop_hint(viewport, point, &[], item).unwrap();
                 match (&hint.target, slot) {
                     (DockTarget::Tab { group: 5, .. }, 0) => {}
                     (
@@ -18447,7 +18388,7 @@ mod tests {
                     ];
                     drag(&mut s, ContactPhase::Move, point);
                     assert_eq!(
-                        s.drop_hint(viewport, point, &[], item, None)
+                        s.drop_hint(viewport, point, &[], item)
                             .unwrap()
                             .target,
                         DockTarget::BesideBand { band: band.id }
@@ -18572,7 +18513,7 @@ mod tests {
                                 x + sign * distance as f32,
                                 divider.bounds.y + divider.bounds.height * fraction,
                             ];
-                            let hint = s.drop_hint(viewport, point, &[], item, None).unwrap_or_else(|| {
+                            let hint = s.drop_hint(viewport, point, &[], item).unwrap_or_else(|| {
                                 panic!("missing column target: right={right}, structure={structure}, collapsed={collapsed}, distance={distance}, fraction={fraction}")
                             });
                             assert_eq!(hint.bounds.height, divider.bounds.height);
@@ -18580,7 +18521,7 @@ mod tests {
                     }
                     let y = divider.bounds.y + divider.bounds.height * 0.5;
                     assert!(
-                        s.drop_hint(viewport, [x + sign * 90., y], &[], item, None)
+                        s.drop_hint(viewport, [x + sign * 90., y], &[], item)
                             .is_none()
                     );
                     let grip = r.collapsed.iter().find(|c| c.id == column).unwrap().grip;
@@ -18635,7 +18576,7 @@ mod tests {
         drag(&mut s, ContactPhase::Move, [600., 400.]);
         assert_eq!(s.state.workspace, original);
         assert!(
-            s.drop_hint(viewport, [600., 400.], &[], item, None)
+            s.drop_hint(viewport, [600., 400.], &[], item)
                 .is_none()
         );
         drag(&mut s, ContactPhase::Up, [600., 400.]);
@@ -18644,7 +18585,7 @@ mod tests {
         let point = [right.x - 2., right.y + 200.];
         drag(&mut s, ContactPhase::Down, start);
         drag(&mut s, ContactPhase::Move, point);
-        assert!(s.drop_hint(viewport, point, &[], item, None).is_some());
+        assert!(s.drop_hint(viewport, point, &[], item).is_some());
         drag(&mut s, ContactPhase::Up, point);
         let moved = s.state.workspace.clone();
         assert!(moved.layout.floating.is_empty());
@@ -19292,13 +19233,11 @@ mod tests {
         assert_eq!(d.dismissal, DrawerDismissal::Explicit);
         assert!(crate::session::surfaces::decide_canvas_mouse(s.open_surfaces()).is_empty());
         assert_eq!(s.state.customization.column_drawers.len(), 2);
-        // Re-selecting the active drawer tab never opens configuration.
         s.dispatch(UiAction::SelectPanelTab {
             group: 8,
             panel: Panel::Properties,
         })
         .unwrap();
-        assert!(s.state.customization.expanded.is_none());
         open(&mut s, 8, Panel::Properties);
         assert_eq!(s.state.customization.column_drawers.len(), 1);
         open(&mut s, 6, Panel::Sizes);
@@ -19489,7 +19428,7 @@ mod tests {
                 s.drag_workspace(item, ContactPhase::Down, press, viewport, tabs.as_slice().into(), DropSurface::Canvas).unwrap();
                 let point = [press[0] + direction * 70., press[1]];
                 s.drag_workspace(item, ContactPhase::Move, point, viewport, tabs.as_slice().into(), DropSurface::Canvas).unwrap();
-                assert!(s.drop_hint(viewport, point, &tabs, item, None).is_some(), "{platform:?} {direction}");
+                assert!(s.drop_hint(viewport, point, &tabs, item).is_some(), "{platform:?} {direction}");
                 assert!(s.workspace_update().drag.unwrap().drop_hint.is_some(), "{platform:?} {direction}");
                 s.begin_tab_drag(&tabs, bounds);
                 let presentation = s.workspace_update().drag.unwrap();
@@ -19571,7 +19510,7 @@ mod tests {
                 let release = [press[0] + delta, press[1]];
                 assert_eq!(s.tab_drag_preview(release).unwrap().insertion, insertion);
                 assert_eq!(
-                    s.drop_hint(viewport, release, &tabs, item, None)
+                    s.drop_hint(viewport, release, &tabs, item)
                         .map(|hint| hint.target),
                     Some(DockTarget::Tab {
                         group,
@@ -19964,7 +19903,7 @@ mod tests {
             assert!(drag(&mut app, ContactPhase::Down, [600.0, 450.0]).chrome_hidden);
             assert!(drag(&mut app, ContactPhase::Move, point).chrome_hidden);
             assert!(
-                app.drop_hint(viewport, point, &[], item, None).is_none(),
+                app.drop_hint(viewport, point, &[], item).is_none(),
                 "{point:?}"
             );
             assert!(drag(&mut app, ContactPhase::Up, point).chrome_hidden);
@@ -20006,7 +19945,7 @@ mod tests {
         ] {
             assert!(drag(&mut app, ContactPhase::Move, point).chrome_hidden);
             assert_eq!(
-                app.drop_hint(viewport, point, &[], item, None)
+                app.drop_hint(viewport, point, &[], item)
                     .unwrap()
                     .target,
                 DockTarget::Tab {
@@ -20064,14 +20003,13 @@ mod tests {
                 DockItem::Panel {
                     panel: Panel::Sizes
                 },
-                None
             )
             .is_none()
         );
         for edge in [[40., 450.], [1160., 450.], [600., 6.], [600., 898.]] {
             assert!(drag(&mut app, ContactPhase::Down, center).chrome_hidden);
             assert!(drag(&mut app, ContactPhase::Move, edge).chrome_hidden);
-            assert!(app.drop_hint(viewport, edge, &[], DockItem::Panel { panel: Panel::Sizes }, None).is_none());
+            assert!(app.drop_hint(viewport, edge, &[], DockItem::Panel { panel: Panel::Sizes }).is_none());
             assert!(drag(&mut app, ContactPhase::Move, center).chrome_hidden);
             assert!(drag(&mut app, ContactPhase::Up, center).chrome_hidden);
             assert!(!app.interaction.keep_chrome_until_contact);
@@ -20500,7 +20438,6 @@ mod tests {
                 ],
                 &[],
                 item,
-                None,
             )
             .unwrap();
         assert_eq!(
@@ -20514,11 +20451,11 @@ mod tests {
             .unwrap();
         assert!(app.state.workspace.layout.validate().is_ok());
         assert!(
-            app.drop_hint(viewport, [f32::NAN, 10.0], &[], item, None)
+            app.drop_hint(viewport, [f32::NAN, 10.0], &[], item)
                 .is_none()
         );
         assert!(
-            app.drop_hint(viewport, [-1.0, 10.0], &[], item, None)
+            app.drop_hint(viewport, [-1.0, 10.0], &[], item)
                 .is_none()
         );
         assert!(
@@ -20527,7 +20464,6 @@ mod tests {
                 [1000.0, 400.0],
                 &[],
                 DockItem::Group { group: u32::MAX },
-                None
             )
             .is_none()
         );
@@ -21321,50 +21257,9 @@ mod tests {
         );
     }
     #[test]
-    fn panel_configuration_keeps_compact_preview_live_without_changing_docking() {
+    fn restore_workspace_closes_open_picker() {
         let mut app = session(Platform::Gtk);
         let before = app.state.workspace.clone();
-        assert_eq!(
-            app.panel_view(Panel::Brushes)
-                .unwrap()
-                .controls
-                .iter()
-                .filter(|c| c.visible_in_panel)
-                .count(),
-            1
-        );
-        customize(&mut app, CustomizationAction::ShowAllControls { panel: Panel::Brushes });
-        assert_eq!(app.state.workspace, before);
-        assert_eq!(
-            app.panel_view(Panel::Brushes)
-                .unwrap()
-                .controls
-                .iter()
-                .filter(|c| c.visible_in_panel)
-                .count(),
-            1
-        );
-        app.dispatch(UiAction::SetBrushOpacity { value: 0.4 })
-            .unwrap();
-        assert_eq!(app.state.brush.opacity, 0.4);
-        customize(&mut app, CustomizationAction::SetControlVisible {
-            panel: Panel::Brushes,
-            control: PanelControl::BrushOpacity,
-            visible: true,
-        });
-        customize(&mut app, CustomizationAction::CloseExpanded);
-        assert_eq!(
-            app.panel_view(Panel::Brushes)
-                .unwrap()
-                .controls
-                .iter()
-                .filter(|c| c.visible_in_panel)
-                .map(|c| c.control)
-                .collect::<Vec<_>>(),
-            [PanelControl::Brushes, PanelControl::BrushOpacity]
-        );
-        assert_eq!(app.state.workspace.layout.bands, before.layout.bands);
-        // Restoring a workspace closes transient inspectors/pickers atomically.
         customize(&mut app, CustomizationAction::NewToolbar { group: Some(8) });
         app.dispatch(UiAction::RestoreWorkspace {
             workspace: Box::new(before),
@@ -21374,67 +21269,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_panel_dismissal_is_core_policy_and_never_paints() {
-        let mut app = session(Platform::Gtk);
-        invoke(&mut app, CommandId::ZenMode);
-        let open = |app: &mut UiSession<Recorder>| {
-            customize(app, CustomizationAction::ShowAllControls { panel: Panel::Sizes });
-        };
-        open(&mut app);
-        let exp_id = app.open_surfaces().iter().find(|o| matches!(o.kind, crate::SurfaceKind::ExpandedPanel { .. })).unwrap().id();
-        assert!(contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), contact_gestures::SurfacePress::control(Some(exp_id), None, contact_gestures::TapDevice::Mouse, true)).is_empty());
-        assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
-        let outside = contact_gestures::CanvasSurfacePlan::from_entries(&crate::session::surfaces::entries_of(app.open_surfaces()), &[]).unwrap();
-        assert!(outside.mouse.blocks_target && outside.touch.blocks_target && outside.pen.blocks_target);
-        let change = app.close_surfaces(&outside.mouse.surface_down).unwrap();
-        assert!(!app.interaction.hidden, "closing a drawer must not also hide the workspace");
-        assert_ne!(change.regions & regions::CUSTOMIZATION, 0);
-        assert!(app.state.customization.expanded.is_none());
-        assert!(
-            !chrome(
-                &mut app,
-                ChromeEvent::Motion,
-                ChromeFacts::default()
-            )
-            .chrome_hidden
-        );
-        assert!(
-            !chrome(
-                &mut app,
-                ChromeEvent::Refresh,
-                ChromeFacts::default()
-            )
-            .chrome_hidden
-        );
-        let second = app
-            .input(pointer_input(1, ContactPhase::Down, PointerKind::Mouse, PointerButton::Primary, [600.0, 600.0], 1_000_000_000))
-            .unwrap();
-        assert!(second.handled && second.chrome_hidden && !second.paint);
-        open(&mut app);
-        let header_gap = contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), contact_gestures::SurfacePress::control(None, None, contact_gestures::TapDevice::Mouse, true));
-        assert!(!header_gap.surface_down.is_empty());
-        app.close_surfaces(&header_gap.surface_down).unwrap();
-        assert!(app.state.customization.expanded.is_none());
-        open(&mut app);
-        let reply = app
-            .input(UiInput::Key {
-                latin: None,
-                key: "escape".into(),
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::default(),
-                editing: true,
-                divider: None,
-            })
-            .unwrap();
-        assert!(!reply.handled && !reply.dismiss_popups);
-        assert!(app.state.customization.expanded.is_some());
-        key(&mut app, "Escape", false, false, true);
-        assert!(key(&mut app, "Escape", true, false, false).handled);
-        assert!(app.state.customization.expanded.is_none());
-    }
-    #[test]
-    fn panel_tab_selection_is_idempotent_and_preserves_open_configuration() {
+    fn panel_tab_selection_is_idempotent() {
         for platform in Platform::ALL {
             let mut app = session(platform);
             let group = app.state.workspace.layout.panel_group(Panel::Layers).unwrap();
@@ -21447,36 +21282,18 @@ mod tests {
                 viewport: [1200.0, 900.0],
             })
             .unwrap();
-            let activate = |app: &mut UiSession<Recorder>, panel| {
-                app.dispatch(UiAction::SelectPanelTab { group, panel })
-                    .unwrap();
-            };
             app.dispatch(UiAction::SelectPanelTab {
                 group,
                 panel: Panel::Sizes,
             })
             .unwrap();
-            assert!(app.state.customization.expanded.is_none());
             let revision = app.state.revision;
-            activate(&mut app, Panel::Sizes);
+            app.dispatch(UiAction::SelectPanelTab {
+                group,
+                panel: Panel::Sizes,
+            })
+            .unwrap();
             assert_eq!(app.state.revision, revision);
-            customize(&mut app, CustomizationAction::ShowAllControls { panel: Panel::Sizes });
-            assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
-            let tab_press = contact_gestures::SurfacePress::control(None, Some(crate::SteerTarget::keep(crate::steer_panel_tab(group))), contact_gestures::TapDevice::Mouse, true);
-            assert!(contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), tab_press).is_empty());
-            assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
-            activate(&mut app, Panel::Layers);
-            assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
-            assert!(contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), tab_press).is_empty());
-            assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
-            activate(&mut app, Panel::Layers);
-            assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
-            activate(&mut app, Panel::Sizes);
-            activate(&mut app, Panel::Sizes);
-            assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
-            let header_gap = contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), contact_gestures::SurfacePress::control(None, None, contact_gestures::TapDevice::Mouse, true));
-            app.close_surfaces(&header_gap.surface_down).unwrap();
-            assert!(app.state.customization.expanded.is_none());
             let saved = app.state.workspace.clone();
             app.dispatch(UiAction::SelectPanelTab {
                 group,
@@ -21484,30 +21301,7 @@ mod tests {
             })
             .unwrap();
             assert_eq!(app.state.workspace, saved);
-            assert!(app.state.customization.expanded.is_none());
         }
-    }
-
-    #[test]
-    fn expanded_configuration_tracks_the_selected_tab_after_docking() {
-        let mut app = session(Platform::Gtk);
-        customize(&mut app, CustomizationAction::ShowAllControls { panel: Panel::Sizes });
-        assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
-        app.dispatch(UiAction::MovePanel {
-            panel: Panel::Layers,
-            target: DockTarget::Tab {
-                group: 6,
-                index: None,
-            },
-            viewport: [1200.0, 900.0],
-        })
-        .unwrap();
-        assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
-        customize(&mut app, CustomizationAction::SetPanelVisible {
-            panel: Panel::Layers,
-            visible: false,
-        });
-        assert!(app.state.customization.expanded.is_none());
     }
     #[test]
     fn gtk_android_and_web_switch_eligible_toolbar_drawers_on_the_first_click() {
@@ -21720,10 +21514,6 @@ mod tests {
             s.state.customization.drawer.as_ref().unwrap().columns,
             [vec![Panel::Color, Panel::Palettes]]
         );
-        customize(&mut s, CustomizationAction::ShowAllControls { panel: Panel::Sizes });
-        assert!(s.state.customization.drawer.is_none());
-        activate(&mut s, 6);
-        assert!(s.state.customization.expanded.is_none());
         let plan = contact_gestures::CanvasSurfacePlan::from_entries(&crate::session::surfaces::entries_of(s.open_surfaces()), &[]).unwrap();
         assert!(plan.mouse.blocks_target && plan.touch.blocks_target && !plan.pen.blocks_target);
         s.close_surfaces(&plan.mouse.surface_down).unwrap();
@@ -21805,7 +21595,7 @@ mod tests {
         assert!(app.dispatch(UiAction::ActivateTile { panel: Panel::Toolbar, tile }).is_err());
     }
     #[test]
-    fn tiles_toggle_drawers_and_explicit_color_open_is_idempotent() {
+    fn tiles_toggle_drawers() {
         let mut app = session(Platform::Gtk);
         let tile = |app: &UiSession<Recorder>, control| {
             app.state
@@ -21830,25 +21620,8 @@ mod tests {
                 })
                 .unwrap();
                 assert_eq!(app.state.customization.drawer.is_some(), open);
-                assert!(app.state.customization.control.is_none());
             }
         }
-        for _ in 0..2 {
-            customize(&mut app, CustomizationAction::OpenControl {
-                control: PanelControl::BrushColor,
-            });
-            assert_eq!(
-                app.state.customization.control,
-                Some(PanelControl::BrushColor)
-            );
-        }
-        app.dispatch(UiAction::ActivateTile {
-            panel: Panel::Toolbar,
-            tile: sizes,
-        })
-        .unwrap();
-        assert!(app.state.customization.control.is_none());
-        assert!(app.state.customization.drawer.is_some());
     }
 
     #[test]

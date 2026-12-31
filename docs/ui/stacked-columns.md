@@ -208,8 +208,8 @@ stay flat; partial corner overlaps and gaps retain smooth curves without seams,
 flashes or changes to the tab bar's own rounded outline. Verify the first tile
 has no top padding and its prepend target lives in the gap above it.
 
-Move panels into and out of tab groups, switch open members, scroll, close and
-reopen, and enter and leave panel configuration. Missing or retired allocations
+Move panels into and out of tab groups, switch open members, scroll, and close and
+reopen columns. Missing or retired allocations
 must clear their joins, unrelated corners must keep their original shape, and
 every remaining divider must stay draggable. Repeat after GPU recovery.
 

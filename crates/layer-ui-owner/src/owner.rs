@@ -24703,32 +24703,24 @@ mod tests {
         assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == zen_id || s.id() == col_id), "pinch leaves both closed");
         assert!((h.owner.session().camera().zoom - cam0).abs() > 0.01, "pinch still navigates");
 
-        let (zen_id, col_id) = open_zen_and_col(&mut h);
-        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Brushes } });
-        h.settle();
-        let pen_down = h.send_pen(PenPhase::Down, canvas_a, 0.6);
-        assert!(pen_down.is_none(), "blocked pen contact does not reach canvas");
-        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == zen_id || s.id() == col_id), "blocked pen Down commits Down closes at once");
-        let _ = h.send_pen(PenPhase::Cancel, canvas_a, 0.0);
-
-        h.owner.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
-        h.settle();
-        let layers_group = h.owner.session().state().workspace.layout.panel_group(Panel::Layers).unwrap();
-        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Layers } });
-        h.owner.dispatch(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Open { menu: layer_ui::STARTER_QUICK_MENU_ID, tab: None, origin: Some([760.0, 440.0]) } });
-        h.settle();
-        let exp_id = h.owner.session().open_surfaces().iter()
-            .find(|s| s.kind == SurfaceKind::ExpandedPanel { group: layers_group })
-            .expect("expanded Layers panel").id();
-        let qm_id = h.owner.session().open_surfaces().iter()
+        let mut ph = PhoneRouterHarness::new(false, [844, 390]);
+        ph.owner.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::Menu });
+        ph.owner.dispatch(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Open { menu: layer_ui::STARTER_QUICK_MENU_ID, tab: None, origin: Some([620.0, 200.0]) } });
+        ph.settle();
+        let menu_id = ph.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::PhoneMenu)
+            .expect("PhoneMenu (BlocksAll)").id();
+        let qm_id = ph.owner.session().open_surfaces().iter()
             .find(|s| matches!(s.kind, SurfaceKind::QuickMenu { .. }))
             .expect("QuickMenu (PenAtPress)").id();
-        let pen_down = h.send_pen(PenPhase::Down, canvas_a, 0.6);
-        assert!(pen_down.is_none(), "expanded panel blocks pen from reaching canvas");
-        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == qm_id), "blocked pen Down closes PenAtPress QuickMenu at once");
-        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == exp_id), "Up-timed BlocksAll expanded panel waits for pen lift");
-        let _ = h.send_pen(PenPhase::Cancel, canvas_a, 0.0);
-        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == exp_id), "pen Cancel drops only the Up close");
+        let phone_canvas = [260.0, 120.0];
+        assert!(ph.shared.ui.presented_hits().regions.opaque_hit_for(phone_canvas, ctk_scene::HitPointerKind::Pen).is_none(), "phone_canvas hits open canvas");
+        let pen_down = ph.send_pen(PenPhase::Down, phone_canvas, 0.6);
+        assert!(pen_down.is_none(), "BlocksAll surface blocks pen from reaching canvas");
+        assert!(!ph.owner.session().open_surfaces().iter().any(|s| s.id() == qm_id), "blocked pen Down closes PenAtPress QuickMenu at once");
+        assert!(ph.owner.session().open_surfaces().iter().any(|s| s.id() == menu_id), "Up-timed BlocksAll surface waits for pen lift");
+        let _ = ph.send_pen(PenPhase::Cancel, phone_canvas, 0.0);
+        assert!(ph.owner.session().open_surfaces().iter().any(|s| s.id() == menu_id), "pen Cancel drops only the Up close");
     }
 
     #[test]

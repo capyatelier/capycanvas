@@ -404,7 +404,7 @@ impl MountedDockSurface {
                                 self.panel_output.inventory_panel(f.want_inventory && !animating, panel, body);
                                 out.with_surface_motion(animating, |out| {
                                     paint_mounted_panel(s, f, &panel_theme, out, PanelSlot::Drawer(id), panel, (body, radii),
-                                        drawer_parent, snapshot, None, None, &mut self.panel_output);
+                                        drawer_parent, snapshot, None, &mut self.panel_output);
                                 });
                             });
                         }
@@ -534,7 +534,7 @@ impl MountedDockSurface {
                             let paint_body = |out: &mut CapyPaintCtx<'_>, panel_output: &mut crate::panel_ctx::PanelRenderOutput, panel: Panel, body: ctk_scene::Rect| {
                                 panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
                                 let end_inset = if out.active_scroll().is_none() && body.max_y() >= panel_content.max_y() - 0.5 { drawer_rects.end_inset } else { 0.0 };
-                                crate::panel_ctx::paint_mounted_panel_with(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, (body, ctk_scene::Radii::ZERO), TOOL_DRAWER_NODE_ID, snapshot, None, None, None, end_inset, panel_output);
+                                crate::panel_ctx::paint_mounted_panel_with(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, (body, ctk_scene::Radii::ZERO), TOOL_DRAWER_NODE_ID, snapshot, None, None, end_inset, panel_output);
                             };
                             let paint_drawer_bodies = |out: &mut CapyPaintCtx<'_>, table: &mut ctk::PartTable<WorkspacePart>, panel_output: &mut crate::panel_ctx::PanelRenderOutput| {
                                 if clip_to_visible && bodies.columns.len() == 2 {

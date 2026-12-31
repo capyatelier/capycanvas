@@ -131,11 +131,9 @@ picker's availability rules.
   row is selected. **Saved Toolbars** opens the reusable toolbar library.
   Rust owns these lists, copy, selection, eligibility and actions; hosts only
   render them. Manager selection is transient, not saved workspace data.
-- A built-in-panel tab or body opens **Configure Tool Set panel…** and
-  **Hide Tool Set panel** (using its actual
+- A built-in-panel tab or body opens **Hide Tool Set panel** (using its actual
   name). A toolbar tab has the toolbar options below. Pressing a tab selects it
-  immediately; configuration opens through its context menu. Inputs retain native
-  behavior.
+  immediately. Inputs retain native behavior.
 - Empty tab-header space and the group grip target the whole tab group:
   **Automatic** (default), **Icons and active tab name**, **Icons and names**, **Names only**, **Icons only**,
   **Add built-in panel** / **Add Toolbar** submenus,
@@ -156,16 +154,14 @@ picker's availability rules.
 - A lone built-in panel also offers **Show tab bar**, checked when visible, in
   a separate section in both its panel and group menus. This is independent of
   the group's display style. Unchecking it replaces the header with a 20px bottom-center drag strip using
-  the horizontal grip glyph. The strip's menu includes that panel's Configure
-  and Hide actions; configuration opens the same live two-column drawer.
+  the horizontal grip glyph. The strip's menu includes that panel's Hide action.
   Tearing off a single panel hides its tab immediately. Docking a lone floating
   built-in panel shows its tab again, including when it was floated in an earlier
   drag. There is no saved pre-floating hide flag. Merging into a group clears the
   flag and adopts that group's display style. Dropping on the canvas
   keeps the tab hidden; the menu can show it again. Moving an already-floating
   panel preserves its current choice. Multi-tab groups always show their tabs.
-- Toolbars have no configuration column: `toolbar_options_localized` lists every
-  option in the menu. Empty ribbon space, the grip and the tab of a toolbar offer
+- `toolbar_options_localized` lists every toolbar option in the menu. Empty ribbon space, the grip and the tab of a toolbar offer
   **Add Tools…**, tile style, rename, duplicate, **Show in Zen mode** and hide. A
   ribbon tile offers its own items, **Remove Tool** and **Insert Tools…** first,
   then the same options. Choosing a tile style keeps the menu open so sizes can be
@@ -194,33 +190,6 @@ picker's availability rules.
   the [drag and reorder convention](drag-and-reorder.md). Secondary click and
   touch/pen holds open the same menu, and the deepest applicable target wins.
   Menus inside text inputs remain native.
-- **Configure <name> panel…** raises the existing tab group and animates its bounds
-  into a two-column layout. The original column remains a live preview of the
-  compact panel; a wider configuration column opens on the canvas-facing side.
-  Its controls edit the same Rust state, and visibility checkboxes immediately
-  show/hide controls in the preview. Existing preview widgets stay parented;
-  there is no popover, duplicate tab bar, scaled text or second settings model.
-  Outside tap, a tap on empty header space, or Escape reverses
-  the animation without changing saved docking. Tapping another tab switches
-  the preview and configuration without closing the drawer, animating any size
-  change from the currently displayed bounds. Dismissal consumes
-  the contact rather than activating another control. There is no close button.
-  In Zen mode, dismissing the drawer keeps the other panels visible through
-  motion/leave; a subsequent canvas-center tap can hide chrome. Both dismissal
-  taps are consumed rather than depositing ink.
-- The columns share the height needed by the taller content, never reducing the
-  original panel height. The configuration column starts below the original
-  tabs, aligned with the preview's content area; their bottoms align. Expansion
-  uses squared internal seams. A concave tab-to-column transition appears only
-  when opening left with the first tab active, where the content colors match;
-  right-opening drawers and later tabs have a flat join against the tab strip.
-  Exposed outer corners stay rounded, so the surface reads as one panel.
-  It is constrained to the window; oversized content scrolls. Left/right panels
-  preserve their preview width. Top/bottom
-  panels form a compact two-column arrangement growing down/up, anchored to the
-  nearest side. Neighboring panels, the reserved dock slot and canvas fit stay
-  unchanged. Controls remain 11pt throughout the animation. An open drawer has
-  a stronger shadow around the combined surface, not between its columns.
 - Toolbar creation and insertion use one searchable multi-select picker with
   icons, descriptions and explicit confirmation/cancel. Creation also asks for
   a trimmed, case-insensitively unique name. Invalid names leave the draft open.
@@ -359,8 +328,8 @@ Brush Sizes uses 36 × 44 tiles and the Small toolbar's 2 px spacing, six across
 in the standard column, with no slider by default. Its 40 presets span
 0.7–2000 px. The preview is centred in the tile's upper square and fades behind
 the regular-weight, full-size number below. Wider columns fit more tiles; narrower columns wrap them.
-Enable Brush Size in the panel configuration to show its slider; the drawer uses
-the same controls.
+Saved workspaces that enabled Brush Size keep the slider; presets remain shown
+whenever the slider is absent so the panel is never empty.
 
 - Built-in panel identities remain stable. Custom toolbar identities are allocated
   independently of their editable display names and can be docked/tabbed exactly
@@ -390,14 +359,13 @@ the same controls.
   buttons; control values and execution remain in the existing Rust session.
   Saved toolbars validate their panel configuration directly, with unique nonzero
   tile IDs that leave room for the allocator.
-- Built-in-panel control catalogs define allowed controls and compact defaults.
-  The configuration column shows that catalog, including hidden controls. This is
-  metadata for native controls, not a generic widget-tree abstraction.
+- Built-in-panel control catalogs define allowed controls and compact defaults
+  for saved workspaces.
 - Missing configuration in older workspaces receives the original defaults.
   Restore validates references, IDs, names, controls, active tabs and allocator
   state before changing the live workspace. Reset Layout must preserve custom
   toolbars and their contents rather than orphaning them.
-- Picker drafts and expanded/context targets are transient UI state, never part
+- Picker drafts and context targets are transient UI state, never part
   of saved layouts. Closing/canceling does not partially insert/create anything.
 - Context-menu contents, picker validation/search/selection, control visibility,
   and tile drop targets are generated/validated by Rust, not duplicated in hosts.
@@ -459,12 +427,6 @@ the stable workspace, so replacing a tab or grip during tear-off cannot cancel
 the gesture; Rust handles every phase, including sizing cycles, history,
 snapping and Zen visibility. Disabled command buttons stay inside an enabled
 drag and context target, so they can still be removed or moved.
-
-The expanded configuration drawer draws one shadow around both columns, without
-darkening the internal seam. Content heights
-are measured on layout changes, not every animation frame; interpolation and
-placement stay in Rust. Switching tabs animates from the displayed bounds, and
-docking into an expanded group keeps its configuration on the active tab.
 
 Content fitting belongs to a tab group: its preferred height is the largest
 measured minimum height among its pages, so selecting a shorter page does not

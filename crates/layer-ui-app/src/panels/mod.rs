@@ -1,4 +1,4 @@
-pub mod adjustments; pub mod color; pub(crate) mod configuration; pub mod filter_types; pub mod histogram;
+pub mod adjustments; pub mod color; pub mod filter_types; pub mod histogram;
 pub mod layers; pub mod navigator; pub mod palettes; pub mod proof; pub mod properties;
 pub mod sizes; pub mod stats; pub mod tool_set; pub mod tool_settings; pub mod toolbar;
 mod text_input;
@@ -1411,7 +1411,6 @@ fn slider_surface(ctx_surface: Option<layer_ui::ControlSurface>, id: &SliderId) 
         SliderId::LayerProperty { .. } => ctx_surface.or(Some(layer_ui::ControlSurface::LayerProperties)),
         SliderId::LayerOpacity(_) => Some(layer_ui::ControlSurface::LayerProperties),
         SliderId::GradientPosition { target, .. } => ctx_surface.or(matches!(target, layer_ui::GradientDestination::Effect { .. }).then_some(layer_ui::ControlSurface::LayerProperties)),
-        SliderId::Configuration(layer_ui::PanelControl::BrushSize | layer_ui::PanelControl::BrushOpacity) => Some(layer_ui::ControlSurface::Toolbar),
         _ => None,
     }
 }
@@ -1762,8 +1761,6 @@ pub(crate) fn pointer_to_contact(phase: PointerPhase) -> ContactPhase {
 fn slider_direct_msg(id: &SliderId, value: f32) -> AppIntent {
     match id {
         SliderId::ToolSetting(name) => AppIntent::from(UiAction::SetToolSetting { id: (*name).into(), value }),
-        SliderId::Configuration(layer_ui::PanelControl::BrushSize) => AppIntent::from(UiAction::SetToolSetting { id: "size".into(), value }),
-        SliderId::Configuration(layer_ui::PanelControl::BrushOpacity) => AppIntent::from(UiAction::SetToolSetting { id: "opacity".into(), value }),
         SliderId::LayerOpacity(id) => AppIntent::from(UiAction::Effect { action: EffectAction::LayerOpacity { layer: *id, opacity: value } }),
         SliderId::LayerProperty { layer, key } => AppIntent::from(UiAction::Effect {
             action: EffectAction::Number {
@@ -1790,10 +1787,6 @@ pub fn slider_msg_with_gesture(id: &SliderId, phase: ContactPhase, value: f32, g
         SliderId::ToolbarStrength(_) => AppIntent::from(UiAction::SetBrushStrength { value }),
         SliderId::ToolSetting(id) => AppIntent::from(UiAction::ToolSettingContact {
             id: (*id).into(), phase, value: Some(value), gesture_id,
-        }),
-        SliderId::Configuration(layer_ui::PanelControl::LayerOpacity) => AppIntent::from(UiAction::SetLayerOpacity { id: None, opacity: value }),
-        SliderId::Configuration(control) => AppIntent::from(UiAction::ToolSettingContact {
-            id: if *control == layer_ui::PanelControl::BrushOpacity { "opacity" } else { "size" }.into(), phase, value: Some(value), gesture_id,
         }),
         SliderId::LayerOpacity(l) => gesture(EffectAction::LayerOpacity { layer: *l, opacity: value }),
         SliderId::LayerProperty { layer, key } => gesture(EffectAction::Number {

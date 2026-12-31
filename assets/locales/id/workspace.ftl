@@ -332,31 +332,23 @@ workspace-tile-style-medium-labeled = Ubin Sedang Berlabel
 
 workspace-tile-style-labeled = Ubin Besar Berlabel
 
-workspace-control-brushes = Set Alat
 
 workspace-control-color-wheel = Roda warna
 
 workspace-control-brush-size = Ukuran kuas
 
-workspace-control-size-presets = Prasetel ukuran
 
 workspace-control-brush-opacity = Opasitas kuas
 
-workspace-control-brush-color = Warna kuas
 
-workspace-control-layers = Lapisan
 
 workspace-control-layer-actions = Tindakan lapisan
 
 workspace-control-layer-opacity = Opasitas lapisan
 
-workspace-control-adjustments = Filter
 
-workspace-control-properties = Properti
 
-workspace-control-stats = Diagnostik
 
-workspace-control-navigator = Navigator
 
 workspace-tool-description-search-commands = Perintah
 
@@ -819,7 +811,6 @@ workspace-tool-clip-to-layer-below-description = Tampilkan lapisan aktif hanya p
 workspace-tool-swap-colors-description = Tukar warna latar depan dan latar belakang
 workspace-tool-previous-tool-description = Kembali ke alat atau kuas sebelumnya
 
-workspace-configure-menu = Atur { $name }…
 
 workspace-hide-menu = Sembunyikan { $name }
 
@@ -864,9 +855,7 @@ workspace-add-tools-menu = Tambah Alat…
 workspace-show-tab-bar-menu = Tampilkan bilah tab
 
 
-workspace-panel-configuration-hint = Pilih kontrol yang ditampilkan dalam panel.
 
-workspace-configure-title = Atur { $name }
 
 workspace-picker-header-title = Tambah Alat ke Bilah Judul
 
@@ -1120,7 +1109,6 @@ workspace-refusal-workspace-preferences-changed-in-another-window = Preferensi r
 workspace-refusal-workspace-save-is-already-in-progress = Penyimpanan ruang kerja sedang berlangsung.
 
 
-workspace-refusal-customization-choose-a-built-in-panel = Pilih panel bawaan
 
 workspace-refusal-customization-choose-a-toolbar = Pilih bilah alat
 
@@ -1128,7 +1116,6 @@ workspace-refusal-customization-choose-tool-options = Pilih opsi alat
 
 workspace-refusal-customization-column-settings-require-a-top-level-column = Pengaturan kolom memerlukan kolom tingkat atas
 
-workspace-refusal-customization-control-does-not-belong-to-this-panel = Kontrol bukan milik panel ini
 
 workspace-refusal-customization-only-a-lone-built-in-panel-can-hide-its-tab = Hanya panel bawaan tunggal yang dapat menyembunyikan tabnya
 
@@ -1164,7 +1151,6 @@ workspace-refusal-customization-toolbar-names-exhausted = Nama bilah alat habis
 
 workspace-refusal-customization-unknown-column = Kolom tidak dikenal
 
-workspace-refusal-customization-unsupported-tool-popup = Popup alat tidak didukung
 
 workspace-refusal-toolbar-name-collision = Panel sudah menggunakan nama ini
 

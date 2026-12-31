@@ -286,7 +286,7 @@ fn member_trailing_edges_append_groups_without_taking_grips() {
                     assert_eq!(bottom + WORKSPACE_SPACING, c.grip.y);
                 }
                 let hint = s
-                    .drop_hint(STACK_VIEW, [x, bottom + offset], &[], item, None)
+                    .drop_hint(STACK_VIEW, [x, bottom + offset], &[], item)
                     .unwrap();
                 assert_eq!(
                     hint.target,
@@ -299,7 +299,7 @@ fn member_trailing_edges_append_groups_without_taking_grips() {
                 assert_eq!(hint.bounds.y + 1.5, bottom);
                 assert!(hint.bounds.y + hint.bounds.height <= c.grip.y);
                 assert!(matches!(
-                    s.drop_hint(STACK_VIEW, [x, bottom - 8.], &[], item, None)
+                    s.drop_hint(STACK_VIEW, [x, bottom - 8.], &[], item)
                         .unwrap()
                         .target,
                     DockTarget::Tab { .. }
@@ -310,7 +310,6 @@ fn member_trailing_edges_append_groups_without_taking_grips() {
                         [x, c.grip.y + c.grip.height * 0.5],
                         &[],
                         item,
-                        None
                     )
                     .unwrap()
                     .target,
@@ -599,7 +598,7 @@ fn gtk_stack_member_targets_preserve_tabs_dividers_and_other_hosts() {
         (center(below.grip), right),
         (center(below.empty), right),
     ] {
-        let hint = s.drop_hint(STACK_VIEW, point, &[], item, None).unwrap();
+        let hint = s.drop_hint(STACK_VIEW, point, &[], item).unwrap();
         assert_eq!(
             hint.target,
             DockTarget::StackColumn {
@@ -608,18 +607,18 @@ fn gtk_stack_member_targets_preserve_tabs_dividers_and_other_hosts() {
             }
         );
     }
-    assert_eq!(s.drop_hint(STACK_VIEW, gap, &[], item, None).unwrap().target,
+    assert_eq!(s.drop_hint(STACK_VIEW, gap, &[], item).unwrap().target,
         DockTarget::Split { group: below.groups[0].group, edge: Edge::Top });
     let icon = center(above.groups[0].icons[0].bounds);
     assert!(matches!(
-        s.drop_hint(STACK_VIEW, icon, &[], item, None)
+        s.drop_hint(STACK_VIEW, icon, &[], item)
             .unwrap()
             .target,
         DockTarget::Tab { .. }
     ));
     let divider = center(above.groups[1].divider);
     assert!(matches!(
-        s.drop_hint(STACK_VIEW, divider, &[], item, None)
+        s.drop_hint(STACK_VIEW, divider, &[], item)
             .unwrap()
             .target,
         DockTarget::Split {
@@ -644,7 +643,6 @@ fn gtk_stack_member_targets_preserve_tabs_dividers_and_other_hosts() {
                 panel: Panel::Toolbar,
                 tile
             },
-            None
         )
         .is_none()
     );
@@ -684,10 +682,10 @@ fn first_groups_accept_drops_above_each_member_without_padding() {
                     let first = column.groups.first().unwrap();
                     let x = column.bounds.x + TILE_SIZE * 0.5;
                     assert_eq!(first.bounds.y, column.bounds.y);
-                    let hint = s.drop_hint(STACK_VIEW, [x, column.bounds.y - 3.], &[], item, None).unwrap();
+                    let hint = s.drop_hint(STACK_VIEW, [x, column.bounds.y - 3.], &[], item).unwrap();
                     assert_eq!(hint.target, DockTarget::Split { group: first.group, edge: Edge::Top });
                     assert_eq!(hint.bounds.y, column.bounds.y);
-                    assert!(matches!(s.drop_hint(STACK_VIEW, [x, first.bounds.y + 1.], &[], item, None).unwrap().target,
+                    assert!(matches!(s.drop_hint(STACK_VIEW, [x, first.bounds.y + 1.], &[], item).unwrap().target,
                         DockTarget::Tab { group, .. } if group == first.group));
                     assert!(resolved.drop_hint(x, column.bounds.y - 3., &[], false).is_none());
                     let before = crate::durable_layout(&s.state.workspace.layout);

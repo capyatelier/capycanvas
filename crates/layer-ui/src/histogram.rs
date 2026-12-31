@@ -233,9 +233,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn panel_is_presented(&self, panel: Panel) -> bool {
         if self.rendering_suspended { return false; }
         let layout = &self.state.workspace.layout;
-        self.state.customization.expanded == Some(panel)
-            || (self.phone_layout().is_none() && layout.active_panel(panel) == Some(panel) && layout.panel_group(panel).is_none_or(|group|
-                layout.collapsed_column_for_group(group).is_none_or(|column| layout.column_stack(column).open_column == Some(column))))
+        (self.phone_layout().is_none() && layout.active_panel(panel) == Some(panel) && layout.panel_group(panel).is_none_or(|group|
+            layout.collapsed_column_for_group(group).is_none_or(|column| layout.column_stack(column).open_column == Some(column))))
             || self.state.customization.drawer.iter().chain(self.state.customization.column_drawers.iter())
                 .any(|drawer| if drawer.layer_properties == Some(true) {
                     panel == Panel::Properties

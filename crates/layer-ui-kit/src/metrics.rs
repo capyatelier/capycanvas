@@ -6,15 +6,6 @@ pub mod panel {
     pub const MIN_BODY_EXTENT: f32 = 4.0;
 }
 
-pub mod configuration {
-    pub const MARGIN: f32 = 12.0;
-    pub const GAP: f32 = 12.0;
-    pub const ROW_SPACING: f32 = 6.0;
-    pub const JOIN: f32 = 8.0;
-    pub const COMMAND_GAP: f32 = 2.0;
-    pub const COMMAND_COLUMNS: [usize; 2] = [2, 6];
-}
-
 pub mod adjustments {
     pub const CARD_VERTICAL_PADDING: f32 = 3.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;

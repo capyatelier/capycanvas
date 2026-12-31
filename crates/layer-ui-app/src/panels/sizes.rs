@@ -15,7 +15,9 @@ use crate::panels::{bind_panel_button, PanelButtonOptions};
 
 pub(super) fn sizes_visibility(snapshot: &layer_ui::UiSnapshot) -> (bool, bool) {
     let cfg = snapshot.layout.workspace.layout.panel(Panel::Sizes).ok();
-    (cfg.is_some_and(|c| c.shows(PanelControl::BrushSize)), cfg.is_none_or(|c| c.shows(PanelControl::SizePresets)))
+    let slider = cfg.is_some_and(|c| c.shows(PanelControl::BrushSize));
+    let presets = cfg.is_none_or(|c| c.shows(PanelControl::SizePresets)) || !slider;
+    (slider, presets)
 }
 
 pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
@@ -50,4 +52,59 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
             bind_panel_button(ctx, r, key, UiAction::SetBrushSize { value: preset.value }, &format!("{label} px"), PanelButtonOptions { enabled, author_id: Some(&format!("size-preset-{label}")), ..Default::default() });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WorkspaceHost;
+    use crate::panels::PanelPart;
+    use crate::tests::{apply_host_measurements, test_session_with_preset};
+    use layer_ui::{CustomizationAction, PanelContent, Platform, WorkspacePreset, WorkspaceState};
+
+    #[test]
+    fn saved_sizes_visibility_keeps_slider_never_empties_panel_and_roundtrips_bytes() {
+        let viewport = [1440.0_f32, 900.0_f32];
+        let cases = [
+            (vec![PanelControl::BrushSize, PanelControl::SizePresets], (true, true)),
+            (vec![PanelControl::SizePresets], (false, true)),
+            (vec![PanelControl::BrushSize], (true, false)),
+            (Vec::new(), (false, true)),
+        ];
+        for (visible, expected) in cases {
+            let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+            session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Sizes, visible: true } }).unwrap();
+            let group = session.state().workspace.layout.panel_group(Panel::Sizes).unwrap();
+            session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Sizes }).unwrap();
+
+            let mut saved = session.state().workspace.clone();
+            saved.layout.panels.iter_mut().find(|p| p.id == Panel::Sizes).unwrap().content = PanelContent::Controls { visible: visible.clone() };
+            let saved_bytes = serde_json::to_vec(&saved).unwrap();
+            let saved_visible_bytes = serde_json::to_vec(&saved.layout.panel(Panel::Sizes).unwrap().content).unwrap();
+
+            let restored: WorkspaceState = serde_json::from_slice(&saved_bytes).unwrap();
+            restored.validate().unwrap();
+            session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(restored) }).unwrap();
+
+            let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+            assert_eq!(sizes_visibility(&snap), expected, "visible={visible:?}");
+
+            let mut host = WorkspaceHost::new();
+            host.set_reduced_motion(true);
+            host.update_snapshot(snap, 0);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+            let has_slider = host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+                host.latest_layout().parts.panel(*hit),
+                Some((Panel::Sizes, PanelPart::Slider { id: SliderId::ToolSetting("size"), .. }))
+            ));
+            let has_preset = host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+                host.latest_layout().parts.panel(*hit),
+                Some((Panel::Sizes, PanelPart::Action { action: UiAction::SetBrushSize { .. }, .. }))
+            ));
+            assert_eq!((has_slider, has_preset), expected, "painted parts for visible={visible:?}");
+
+            let resaved_visible_bytes = serde_json::to_vec(&session.state().workspace.layout.panel(Panel::Sizes).unwrap().content).unwrap();
+            assert_eq!(resaved_visible_bytes, saved_visible_bytes, "resaved visible list changed for {visible:?}");
+        }
+    }
 }

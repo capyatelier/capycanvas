@@ -273,8 +273,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 obstacles.push(bounds);
             }
         }
-        if let Some(panel)=customization.expanded
-            && let Some(expansion)=self.state.workspace.layout.expanded_panel(viewport,panel,[0.;2],1.) {obstacles.push(expansion.bounds);}
         Some(place_response_calibration(area,&obstacles,extent,viewport))
     }
 }

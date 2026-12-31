@@ -75,7 +75,6 @@ fn dock_tab_items<T, O>(
 
 fn dock_tab_bar<'a, S, I>(
     theme: &CapyTheme, frame: &DockTabFrame<'_>, items: &'a [DockTabItem<S, I>], scroll_offset: f32, focus_nodes: &'a [NodeId],
-    tab_steer: Option<ctk_scene::SteerTarget>,
 ) -> DockTabBar<'a, CapyTabBar, S, I> {
     let m = &theme.metrics;
     DockTabBar {
@@ -83,7 +82,7 @@ fn dock_tab_bar<'a, S, I>(
         rect: dock_tab_strip_rect(frame.rect, m), radii: frame.radii, top_radius: m.radius.surface, foot_radius: TAB_FOOT_RADIUS,
         grip_size: [m.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height], grip_icon: TAB_GRIP_ICON,
         grip_color: Some(tab_grip_color(theme)), glass_mode: frame.glass,
-        dragging: frame.dragging, scroll_offset, items, focus_nodes, tab_steer,
+        dragging: frame.dragging, scroll_offset, items, focus_nodes,
     }
 }
 
@@ -115,16 +114,15 @@ pub struct DockTabNodes<F> {
 
 pub fn paint_dock_tabs<O: Copy + Eq + std::hash::Hash>(
     slides: &mut TabSlideTracker<Panel>, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, frame: DockTabFrame<'_>,
-    scroll_and_steer: (f32, Option<ctk_scene::SteerTarget>),
+    scroll_offset: f32,
     nodes: Option<DockTabNodes<impl Fn(Panel) -> NodeId>>,
     binding: (O, impl FnMut(usize) -> LocalHit, Option<(LocalHit, LocalHit)>),
 ) -> DockTabAllocation {
-    let (scroll_offset, tab_steer) = scroll_and_steer;
     let (owner, mut tab_hit, grip) = binding;
     let items = dock_tab_items(ctx, theme, &frame, slides);
     let mut tab_hits = Vec::with_capacity(items.len());
     let focus_nodes: Vec<NodeId> = nodes.as_ref().filter(|_| ctx.interactive).map_or_else(Vec::new, |nodes| frame.panels.iter().map(|panel| (nodes.node_for)(*panel)).collect());
-    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes, tab_steer).paint_with_icons(ctx, theme, owner, (|index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, grip),
+    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes).paint_with_icons(ctx, theme, owner, (|index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, grip),
             |ctx, icon, bounds, tint, state| icon.paint_at(ctx, theme, bounds, tint, state));
     if nodes.is_some() && ctx.interactive {
         for (index, hit) in tab_hits.iter().enumerate() {
@@ -254,14 +252,6 @@ fn dock_panel_shell_with_style<T, O>(
             .finish();
     }
     body_rect
-}
-
-pub fn split_header_body_radii(radii: Radii, tabs_visible: bool) -> (Radii, Radii) {
-    if tabs_visible {
-        (Radii::new(radii.0[0], radii.0[1], 0.0, 0.0), Radii::new(0.0, 0.0, radii.0[2], radii.0[3]))
-    } else {
-        (Radii::ZERO, radii)
-    }
 }
 
 pub struct PanelShellNode<'a> { pub parent: NodeId, pub node: NodeId, pub author: String, pub label: &'a str }

@@ -16,7 +16,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::surface::{
     DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail,
-    bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, split_header_body_radii, status_bubble_pill,
+    bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, status_bubble_pill,
 };
 use layer_ui_kit::components::controls::{ToolbarButton, tile_radii};
 use layer_ui_kit::components::dock::{ColumnGive, DockTabSnapshot, DockTabScroll, DockTabInput, MountedDockTabStrip, DockLayoutMotion, DockMotionId};
@@ -1234,8 +1234,7 @@ pub(crate) fn paint_mounted_tabs(tabs: &mut MountedDockTabStrip, state: &HostSta
         },
         node_for: |panel| a11y::panel_tab_node_id(group, panel),
     });
-    let tab_steer = (!quick_menu).then(|| ctk_scene::SteerTarget::keep(layer_ui::steer_panel_tab(group)));
-    tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs, tab_steer }, nodes,
+    tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs }, nodes,
         (surface.key, |index| surface.register(if quick_menu {
             WorkspacePart::QuickMenuTab {
                 menu: layer_ui::quick_menu_id_from_tab_group(group).unwrap_or(group),
@@ -1266,45 +1265,24 @@ impl MountedDockSurface {
         let (Some(snapshot), Some(layout)) = (f.snapshot, f.effective_layout) else { return };
         let interactive = !f.zen_hidden || g.zen_kept;
         let effect = if g.zen_kept { f.canvas_chrome_effect } else { f.zen_effect };
-        let expansion_moving = s.expansion.moving() && f.expansion.is_some_and(|(e, _)| e.group == g.id);
-        let external_motion = expansion_moving || (f.zen_fading && !g.zen_kept) || f.splice_moved.contains(&ComponentKey::Group(g.id));
+        let external_motion = (f.zen_fading && !g.zen_kept) || f.splice_moved.contains(&ComponentKey::Group(g.id));
         let content_moving = (f.zen_hidden && !g.zen_kept)
             || s.workspace.group_content_moving(g, snapshot, translation, elevated, external_motion);
         let glass = if elevated { GlassMode::ElevatedBlur } else { GlassMode::CanvasBlur };
-        let configuration = f.expansion.filter(|(e, view)| e.group == g.id && view.id == g.active);
-        let (rect, outer) = configuration.map_or((rect, rect), |(e, _)| (bounds_to_rect(e.preview).translate(e.bounds.x, e.bounds.y), bounds_to_rect(e.bounds)));
         let presented = rect.translate(translation[0], translation[1]);
         let radii = f.drawers.iter().filter_map(|d| match d.anchor {
             layer_ui::DrawerAnchor::Tile { panel, .. } if panel == g.active => d.source(), _ => None,
         }).fold(concentric_window_radii(presented, Radii(g.corner_radii), f.viewport, f.chrome.outer_corner_radius),
             |r, source| r.squared(source.corners(layer_ui_kit::theme::rect_to_bounds(presented))));
-        let joined = configuration.map(|presented| {
-            let e = presented.0;
-            let config = bounds_to_rect(e.configuration).translate(e.bounds.x, e.bounds.y);
-            let (config_radii, preview_square) = layer_ui_kit::components::panel_configuration::joined_radii(&f.theme, &e);
-            (config, config_radii, presented, preview_square)
-        });
-        let radii = joined.map_or(radii, |(.., corners)| radii.squared(corners));
-        let theme = &if joined.is_some() { f.theme.with_opaque_panels() } else { f.theme };
+        let theme = &f.theme;
         let (gid, active, slot) = (g.id, g.active, PanelSlot::Group(g.id));
-        let docked_floating = joined.is_none() && layout.group_band(gid).is_some_and(|band| band.alignment.is_some());
+        let docked_floating = layout.group_band(gid).is_some_and(|band| band.alignment.is_some());
         let cls = if elevated { CapySurface::PanelElevated } else if docked_floating { CapySurface::HeaderWorkspaces } else { CapySurface::Panel };
         let group_node_id = NodeId(a11y::PANEL_GROUP_BASE + u64::from(gid));
         let loc = &snapshot.settings.localization;
         let cutouts = f.bridges.group_cutouts(gid);
         compose_surface(out, s, ComponentKey::Group(gid), PropertyTarget::Group(gid), effect, |out, surface| {
             let body = dock_panel_shell(out, theme, cls, (rect, radii), glass, g.tabs_visible, &cutouts);
-            if let Some((config, config_radii, (expansion, _), _)) = joined {
-                let visible = config.intersect(outer);
-                if !visible.is_empty() {
-                    dock_panel_shell(out, theme, cls, (visible, config_radii), glass, false, &[]);
-                    if expansion.concave_join {
-                        out.with_clip(outer, Radii::ZERO, |out| {
-                            layer_ui_kit::components::panel_configuration::paint_join(out, theme, rect, config);
-                        });
-                    }
-                }
-            }
             let shell_label = active.localized_label(loc);
             let shell_node = PanelShellNode {
                 parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: shell_label.as_ref(),
@@ -1336,7 +1314,7 @@ impl MountedDockSurface {
                 panel_output.inventory_panel(f.want_inventory, active, rect);
                 out.with_surface_motion(content_moving, |out| {
                     paint_mounted_panel(s, f, theme, out, slot, active, (body, radii), group_node_id, snapshot,
-                        Some((layout, g)), joined.map(|(config, _, view, _)| (view, config)), panel_output);
+                        Some((layout, g)), panel_output);
                 });
                 if let Some(grip) = footer_grip {
                     panel_grip(out, theme, grip, g.axis == Axis::Vertical);
@@ -1344,57 +1322,21 @@ impl MountedDockSurface {
                 }
                 out.stamp_owner(ComponentKey::Workspace);
             };
-            if let Some((config, config_radii, ..)) = joined {
-                let visible = config.intersect(outer);
-                let (header_radii, body_radii) = split_header_body_radii(radii, g.tabs_visible);
-                out.a11y(Some(shell_node.parent), shell_node.node, || {
-                    ctk::a11y::labeled_node(accesskit::Role::Group, shell_node.author, shell_node.label, Some(outer))
-                });
-                if g.tabs_visible {
-                    let header = Rect { height: (body.y - rect.y).max(0.0), ..rect };
-                    surface.bind_body(
-                        out, crate::hit::SURFACE_SLOT_PRIMARY, (header, header_radii),
-                        interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }),
-                        None,
-                        |out, surface, header_region| out.with_hit_parent(header_region, |out| out.with_clip(header, header_radii, |out| out.with_interactive(interactive, |out| {
-                            paint_tabs(&mut self.tabs, out, surface);
-                            out.stamp_owner(ComponentKey::Workspace);
-                        }))),
-                    );
-                } else {
-                    self.tabs.clear();
-                }
-                surface.bind_body(
-                    out, crate::hit::SURFACE_SLOT_EXPANDED, (body, body_radii),
-                    interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }),
-                    None,
-                    |out, surface, body_region| {
-                        if !visible.is_empty() {
-                            let config_hit = interactive.then(|| surface.register(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }));
-                            bind_panel_shell(out, crate::hit::SURFACE_SLOT_EXPANDED, visible, config_radii, config_hit, ComponentKey::Group(gid), None, |_, _| {});
-                        }
-                        out.with_hit_parent(body_region, |out| out.with_clip(outer, Radii::ZERO, |out| out.with_interactive(interactive, |out| {
-                            paint_body_contents(&mut self.panel_output, out, surface);
-                        })));
-                    },
-                );
-            } else {
-                surface.bind_body(
-                    out, crate::hit::SURFACE_SLOT_PRIMARY, (outer, radii),
-                    interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }),
-                    Some(shell_node),
-                    |out, surface, body_region| {
-                        out.with_hit_parent(body_region, |out| out.with_clip(outer, radii, |out| out.with_interactive(interactive, |out| {
-                            paint_tabs(&mut self.tabs, out, surface);
-                            paint_body_contents(&mut self.panel_output, out, surface);
-                        })));
-                        if interactive && g.floating {
-                            register_resize_handles(out, surface, rect, radii, ResizeTarget::Floating { group: gid });
-                        }
-                    },
-                );
-            }
-            out.set_base_rect(outer, elevated);
+            surface.bind_body(
+                out, crate::hit::SURFACE_SLOT_PRIMARY, (rect, radii),
+                interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }),
+                Some(shell_node),
+                |out, surface, body_region| {
+                    out.with_hit_parent(body_region, |out| out.with_clip(rect, radii, |out| out.with_interactive(interactive, |out| {
+                        paint_tabs(&mut self.tabs, out, surface);
+                        paint_body_contents(&mut self.panel_output, out, surface);
+                    })));
+                    if interactive && g.floating {
+                        register_resize_handles(out, surface, rect, radii, ResizeTarget::Floating { group: gid });
+                    }
+                },
+            );
+            out.set_base_rect(rect, elevated);
         });
     }
 }

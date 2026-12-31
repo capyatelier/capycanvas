@@ -2134,7 +2134,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(FilterInsertion::Edit(edit, operations)) => self.layer_edit_with(*edit, operations)?,
             None => return Ok(0),
         }
-        self.state.customization.expanded = None;
         if let Some(drawer) = self.state.customization.drawer.as_mut().filter(|d| d.layer_properties.is_some()) {
             drawer.layer_properties = Some(true);
             return Ok(regions::CUSTOMIZATION);

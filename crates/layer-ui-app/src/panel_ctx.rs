@@ -117,9 +117,9 @@ pub(crate) fn paint_mounted_panel<'a>(
     s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
     slot: PanelSlot, panel: Panel, (body, surface_radii): (Rect, Radii), a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
-    configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>, output: &mut PanelRenderOutput,
+    output: &mut PanelRenderOutput,
 ) {
-    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, surface_radii), a11y_parent, snapshot, group, configuration, None, 0.0, output);
+    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, surface_radii), a11y_parent, snapshot, group, None, 0.0, output);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,7 +128,7 @@ pub(crate) fn paint_mounted_panel_in_phone_sheet<'a>(
     slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, phone_sheet: PhoneSheetPanelContext<'a>, output: &mut PanelRenderOutput,
 ) {
-    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, Radii::ZERO), a11y_parent, snapshot, None, None, Some(phone_sheet), 0.0, output);
+    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, Radii::ZERO), a11y_parent, snapshot, None, Some(phone_sheet), 0.0, output);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -136,7 +136,6 @@ pub(crate) fn paint_mounted_panel_with<'a>(
     s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
     slot: PanelSlot, panel: Panel, (body, surface_radii): (Rect, Radii), a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
-    configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>,
     phone_sheet: Option<PhoneSheetPanelContext<'a>>, end_inset: f32, output: &mut PanelRenderOutput,
 ) {
     let panel_key = ComponentKey::Panel(slot, panel);
@@ -201,12 +200,6 @@ pub(crate) fn paint_mounted_panel_with<'a>(
                 pctx.panel_clip = body;
                 paint_layer_card_footer(&mut pctx, &card, &layout);
             }
-        }
-        if let Some((presented, area)) = configuration {
-            pctx.panel_clip = area;
-            pctx.scroll_state = Some(&s.configuration_scroll);
-            pctx.slider_overrides = Some(&s.configuration_sliders);
-            crate::panels::configuration::paint(&mut pctx, presented, area);
         }
     }
     if group.is_some() {
@@ -799,7 +792,6 @@ fn slider_presentation(id: &SliderId, snap: &UiSnapshot) -> (String, String, boo
         SliderId::ToolSetting(name) => (format!("tool-setting-{name}"), snap.tool_setting(name)
             .map_or_else(|| (*name).to_owned(), |setting| setting.label.to_string()), true),
         SliderId::LayerOpacity(_) => ("layer-opacity".into(), text(MessageId::RESOURCES_OPACITY), true),
-        SliderId::Configuration(control) => (format!("configure-slider-{control:?}"), control.localized_label(&snap.settings.localization).to_string(), true),
         SliderId::ToolbarSize(tool) => (format!("toolbar-size-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE), false),
         SliderId::ToolbarStrength(tool) => (format!("toolbar-strength-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_OPACITY), false),
         SliderId::LayerProperty { layer, key } => {

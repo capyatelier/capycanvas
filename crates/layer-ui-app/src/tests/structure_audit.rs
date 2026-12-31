@@ -21,11 +21,8 @@ const POLICY_SCROLL_STEP: (f32, f32) = (0.0, 200.0);
 const POLICY_DIALOG_VIEWPORT: (f32, f32) = (1440.0, 900.0);
 const POLICY_PAGE_VIEWPORT: (f32, f32) = (1440.0, 4000.0);
 const POLICY_PANEL_VIEWPORT: (f32, f32) = (1440.0, 1600.0);
-const POLICY_SHORT_VIEWPORT: (f32, f32) = (1440.0, 480.0);
 const POLICY_PROBE_HALF: f32 = 2.0;
 const POLICY_PROBE_SIZE: f32 = 4.0;
-
-const GTK_CONFIGURATION_FIELDS: [&str; 8] = ["BrushSize", "BrushOpacity", "BrushColor", "Brushes", "Layers", "LayerOpacity", "SizePresets", "LayerActions"];
 
 const GTK_PANEL_SOURCES: [(Panel, &str); 19] = [
     (Panel::Toolbar, "workspace.rs:1424"), (Panel::Commands, "workspace_drawer.rs:425"), (Panel::Brushes, "tool_panels.rs:59"),
@@ -914,49 +911,6 @@ fn panel_scene(panel: Panel) -> Option<(ClaimScene, Arc<UiSnapshot>, [f32; 2])> 
     Some((ClaimScene::Audit(name), apply_host_measurements(&mut session, viewport, 1., 9), viewport))
 }
 
-fn configured_scene(panel: Panel, viewport: [f32; 2]) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
-    let name: &'static str = Box::leak(format!("configure-{panel:?}-{}", viewport[1]).into_boxed_str());
-    audit_scene(name, Platform::Gtk, viewport, |session| {
-        let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel, visible: true } });
-        let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel } });
-    }, |_| {})
-}
-
-fn configuration_rows(audit: &mut Audit) {
-    for panel in Panel::ALL {
-        let expected: Vec<_> = layer_ui::PanelControl::available(panel).iter().filter(|control| GTK_CONFIGURATION_FIELDS.contains(&format!("{control:?}").as_str())).collect();
-        if expected.is_empty() { continue; }
-        audit.rows += 1;
-        let (scene, snap, viewport) = configured_scene(panel, [POLICY_DIALOG_VIEWPORT.0, POLICY_DIALOG_VIEWPORT.1]);
-        let rig = ClaimRig { scenes: vec![(scene, snap, viewport)], scale: 1.0, policy: ctk::GesturePolicy::logical(1.) };
-        let mut host = rig.host(scene);
-        host.set_accessibility_active(true);
-        host.build_scene(viewport, 1.0, Some(true), 700_000_000);
-        let tree = host.build_accessibility_tree();
-        let missing: Vec<_> = expected.iter().filter(|control| {
-            let id = format!("configure-{panel:?}-{control:?}");
-            !tree.nodes.iter().any(|(_, node)| node.author_id() == Some(id.as_str()))
-        }).collect();
-        println!("AUDIT panels CONFIGURE | {panel:?} | gtk fields {expected:?} | ctk missing {missing:?}");
-        if !missing.is_empty() {
-            audit.fail(&format!("{panel:?} configuration shows each control's live field"), "workspace_customization.rs:1333", format!("ctk shows no field for {missing:?}"));
-        }
-    }
-    audit.rows += 1;
-    let (scene, snap, viewport) = configured_scene(Panel::Sizes, [POLICY_SHORT_VIEWPORT.0, POLICY_SHORT_VIEWPORT.1]);
-    let rig = ClaimRig { scenes: vec![(scene, snap, viewport)], scale: 1.0, policy: ctk::GesturePolicy::logical(1.) };
-    let host = rig.host(scene);
-    let layout = host.latest_layout();
-    let column = layout.expansion.as_ref().map(|(expansion, _)| {
-        let c = expansion.configuration;
-        Rect::new(expansion.bounds.x + c.x, expansion.bounds.y + c.y, c.width, c.height)
-    });
-    let scrolls = column.is_some_and(|column| layout.scroll_bindings.iter().any(|(_, binding)| binding.viewport_rect.intersect(column) == binding.viewport_rect && binding.max_scroll_y > 0.0));
-    if !scrolls {
-        audit.fail("the configuration column scrolls when its content is taller than the window", "workspace_customization.rs:867", "ctk binds no scroll area over the configuration column");
-    }
-}
-
 #[test]
 fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
     use crate::panels::PanelPart as P;
@@ -982,7 +936,6 @@ fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
             audit.fail(&format!("{panel:?} content is mounted"), gtk_ref, "ctk mounts a body with no interactive part");
         }
     }
-    configuration_rows(&mut audit);
 
     let rig = claim_rig();
     let (snap, _) = rig.scene(Workspace);

@@ -214,7 +214,6 @@ pub(crate) struct LayoutTree {
     pub(crate) resolved: Option<Arc<ResolvedLayout>>,
     pub(crate) bridges: Arc<layer_ui_kit::components::surface::PanelBridgeLayout>,
     pub(crate) drawers: Arc<[crate::drawers::PresentedDrawer]>,
-    pub(crate) expansion: Option<layer_ui_kit::components::panel_configuration::PresentedExpansion>,
     pub(crate) header_geometry: Option<Arc<HeaderGeometry>>,
     pub(crate) optimistic_layout: Option<Arc<DockLayout>>,
     pub(crate) scroll_bindings: Arc<ScrollBindings>,
@@ -321,7 +320,6 @@ impl Default for LayoutTree {
             resolved: None,
             bridges: Arc::default(),
             drawers: Arc::default(),
-            expansion: None,
             header_geometry: None,
             optimistic_layout: None,
             scroll_bindings: Arc::default(),
@@ -582,7 +580,6 @@ pub(crate) struct HostState {
     pub(crate) workspace: WorkspaceController,
     pub(crate) drawer_transitions: HashMap<DrawerId, crate::drawers::DrawerTransition>,
     pub(crate) drawer_swipe: Option<crate::drawers::DrawerSwipe>,
-    pub(crate) expansion: layer_ui_kit::components::panel_configuration::ExpansionMotion,
     pub(crate) bubbles: BubblesController, pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
@@ -615,8 +612,6 @@ pub(crate) struct HostState {
     pub(crate) notice: ctk::TimedSurface<u64>,
     pub(crate) bar_more_rects: [Cell<Option<Rect>>; 2],
     pub(crate) window_active: bool,
-    pub(crate) configuration_scroll: ScrollView,
-    pub(crate) configuration_sliders: crate::panels::AppSliderGroup,
     pub(crate) demand: RefCell<crate::panel_ctx::PanelRenderOutput>,
     pub(crate) retained_demand: RefCell<HashMap<ComponentKey, crate::panel_ctx::PanelRenderOutput>>,
     pub(crate) screen_switch: ctk::ScreenSwitch,
@@ -685,7 +680,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.settings_bar_morph.is_animating() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.settings_bar_motion.is_settling() || self.settings_bar_morph.is_animating() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
     }
     pub(crate) fn is_hidden_open_for(&self, key: Option<layer_ui::gallery::DrawingKey>) -> bool {
         self.screen_switch.hides_live_canvas() && self.gallery_flight.is_some_and(|f| {
@@ -707,7 +702,7 @@ impl HostState {
             shell,
             parts_builder: crate::targets::ScenePartBuilder::default(),
             snapshot: None, platform, layout: Arc::default(),
-            panels: PanelRegistry::new(), workspace: WorkspaceController::new(), drawer_transitions: HashMap::new(), drawer_swipe: None, expansion: Default::default(),
+            panels: PanelRegistry::new(), workspace: WorkspaceController::new(), drawer_transitions: HashMap::new(), drawer_swipe: None,
             bubbles: BubblesController::new(), panel_vectors: PanelVectorCache::default(),
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
@@ -738,8 +733,6 @@ impl HostState {
             notice: ctk::TimedSurface::default(),
             bar_more_rects: [Cell::new(None), Cell::new(None)],
             window_active: true,
-            configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
-            configuration_sliders: crate::panels::AppSliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
             demand: RefCell::default(),
             retained_demand: RefCell::default(),
             screen_switch: ctk::ScreenSwitch::new(ctk::ScreenTarget::Primary),
@@ -865,7 +858,7 @@ impl HostState {
             .chain(&self.brush_settings.dynamics_scroll)
             .chain(self.brush_settings.library.scroll_views())
             .chain(self.calibration.form.scroll_views())
-            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll(), self.phone.menu_nav.scroll(), &self.phone.drawer_scroll, self.command_search.results(), self.set_list.search().results()])
+            .chain([&self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll(), self.phone.menu_nav.scroll(), &self.phone.drawer_scroll, self.command_search.results(), self.set_list.search().results()])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut())
@@ -873,7 +866,7 @@ impl HostState {
             .chain(&mut self.brush_settings.dynamics_scroll)
             .chain(self.brush_settings.library.scroll_views_mut())
             .chain(self.calibration.form.scroll_views_mut())
-            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll, self.command_search.results_mut(), self.set_list.search_mut().results_mut()]).find(|view| view.key() == key)
+            .chain([&mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll, self.command_search.results_mut(), self.set_list.search_mut().results_mut()]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::held_offset_y) }
     #[cfg(test)]
@@ -922,7 +915,6 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) snapshot: Option<&'a UiSnapshot>, pub(crate) effective_layout: Option<&'a DockLayout>,
     pub(crate) resolved: Option<&'a ResolvedLayout>,
     pub(crate) drawers: &'a [crate::drawers::PresentedDrawer],
-    pub(crate) expansion: Option<&'a layer_ui_kit::components::panel_configuration::PresentedExpansion>,
     pub(crate) bridges: &'a layer_ui_kit::components::surface::PanelBridgeLayout,
     pub(crate) splice_moved: &'a [ComponentKey],
     pub(crate) header_geometry: Option<&'a HeaderGeometry>,
@@ -1176,18 +1168,6 @@ impl<'a> CapyEventCtx<'a> {
         }
     }
     pub(crate) fn now_ns(&self) -> u64 { self.now_ns }
-    pub(crate) fn with_configuration_sliders(
-        &mut self, mount: MountId,
-        f: impl FnOnce(&mut crate::panels::AppSliderGroup, &mut PanelEventCtx<'_>) -> ctk::Update<AppIntent>,
-    ) -> ctk::Update<AppIntent> {
-        let hit_layout = self.origin.as_deref().unwrap_or(&self.layout);
-        let state = &mut *self.state;
-        let area = crate::bubbles::bubble_work_area(state.snapshot.as_deref(), hit_layout.resolved.as_deref(), hit_layout.viewport);
-        state.bubbles.interaction.set_work_area(area);
-        let snap = presented_snapshot_in(state.has_presented_scene, state.snapshot.as_deref(), hit_layout);
-        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), Some(layer_ui::ControlSurface::Toolbar), None, snap, state.snapshot.as_deref(), Some(&state.layout), hit_layout, mount, self.scroll_offsets, None, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
-        f(&mut state.configuration_sliders, &mut ctx)
-    }
     pub(crate) fn with_panel(
         &mut self, mount: MountId,
         f: impl FnOnce(&mut dyn PanelModule, &mut PanelEventCtx<'_>) -> ctk::Update<AppIntent>,
@@ -2553,8 +2533,7 @@ impl WorkspaceHost {
     pub fn on_compositor_settled(&mut self, now_ns: u64) -> bool {
         let motion = self.state.motion.clear_active();
         let drawers = crate::drawers::settle_drawer_transitions(&mut self.state, now_ns);
-        let expansion = self.state.expansion.settle(now_ns);
-        motion || drawers || expansion
+        motion || drawers
     }
     pub fn set_session_recovery(&mut self, prompt: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>) -> bool {
         let changed = self.state.session_recovery != prompt;
@@ -3712,9 +3691,6 @@ impl WorkspaceHost {
         }
         if workspace_changed || toolbar_context_changed {
             toolbar_changed |= self.state.panels.invalidate_brush_context();
-            toolbar_changed |= self.state.configuration_sliders.discard_optimistic_where(|id| {
-                matches!(id, crate::SliderId::Configuration(layer_ui::PanelControl::BrushSize | layer_ui::PanelControl::BrushOpacity))
-            });
         } else if modal_opened {
             toolbar_changed |= self.state.panels.dismiss_all_toolbar_previews();
         }

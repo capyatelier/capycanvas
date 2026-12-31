@@ -730,7 +730,6 @@ fn proof_reveal_preserves_placement_and_opens_a_collapsed_drawer_idempotently() 
         assert_eq!(layout.panel_group(Panel::Color),Some(group));
         assert_eq!(layout.active_panel(Panel::Proof),Some(Panel::Proof));
         crate::proof_panel::reveal(&mut s).unwrap();
-        assert!(s.state.customization.expanded.is_none(),"Reopening must not toggle expanded controls");
         s.dispatch(UiAction::Customize {action:CustomizationAction::SetColumnCollapsed {group,collapsed:true}}).unwrap();
         let column=s.state.workspace.layout.collapsed_column_for_group(group).unwrap();
         s.dispatch(UiAction::Customize {action:CustomizationAction::SetColumnDrawers {column,drawers:true}}).unwrap();

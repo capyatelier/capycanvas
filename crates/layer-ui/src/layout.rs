@@ -64,7 +64,6 @@ pub struct PanelControlMetrics {
     pub tab_grip_height: f32,
     pub drawer_layers_min_height: f32,
     pub drawer_filters_min_height: f32,
-    pub configuration_width: f32,
     pub panel_shadow_blur: f32,
     pub panel_shadow_offset: f32,
     pub panel_shadow_opacity: f32,
@@ -109,7 +108,6 @@ pub const PANEL_CONTROL_METRICS: PanelControlMetrics = PanelControlMetrics {
     tab_grip_height: 24.,
     drawer_layers_min_height: 360.,
     drawer_filters_min_height: 440.,
-    configuration_width: PANEL_CONFIGURATION_WIDTH,
     panel_shadow_blur: 8.,
     panel_shadow_offset: 2.,
     panel_shadow_opacity: 0.16,
@@ -1963,33 +1961,6 @@ pub struct ResolvedLayout {
     pub compact_edges: Vec<CompactEdgeStrip>,
 }
 
-/// Transient two-column presentation; coordinates of the columns are local to
-/// `bounds`. Hosts supply measured content heights and an animation fraction.
-/// No saved docking dimensions, neighbor allocations or canvas fit are changed.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct PanelExpansion {
-    pub group: u32,
-    pub bounds: Bounds,
-    pub preview: Bounds,
-    pub configuration: Bounds,
-    /// Only the first active tab reaches the left edge with the content color.
-    /// Other joins meet the darker tab strip and must stay flat.
-    pub concave_join: bool,
-}
-impl PanelExpansion {
-    pub fn interpolate_from(self, from: Self, progress: f32) -> Self {
-        Self {
-            bounds: self.bounds.interpolate_from(from.bounds, progress),
-            preview: self.preview.interpolate_from(from.preview, progress),
-            configuration: self
-                .configuration
-                .interpolate_from(from.configuration, progress),
-            ..self
-        }
-    }
-}
-
-pub const PANEL_CONFIGURATION_WIDTH: f32 = 380.0;
 pub const PANEL_EXPANSION_MS: u32 = 200;
 
 impl DockLayout {
@@ -2186,99 +2157,6 @@ impl DockLayout {
             .chain(self.floating.iter().map(|f| &f.root))
             .find_map(|root| root.group_for(panel))
             .map(|(_, active)| active)
-    }
-
-    pub fn expanded_panel(
-        &self,
-        viewport: [f32; 2],
-        panel: Panel,
-        content_heights: [f32; 2],
-        progress: f32,
-    ) -> Option<PanelExpansion> {
-        if !viewport
-            .into_iter()
-            .chain(content_heights)
-            .chain([progress])
-            .all(f32::is_finite)
-            || viewport[0] < 1.0
-            || viewport[1] < 1.0
-        {
-            return None;
-        }
-        let edge = self
-            .bands
-            .iter()
-            .find(|b| b.root.group_for(panel).is_some())
-            .map(|b| b.edge);
-        let resolved = self.resolved(viewport);
-        let group = resolved.groups.iter().find(|g| g.panels.contains(&panel))?;
-        let docked = group.bounds;
-        let gap = crate::WORKSPACE_SPACING;
-        let available = Bounds {
-            x: gap,
-            y: crate::HEADER_HEIGHT,
-            width: (viewport[0] - gap * 2.0).max(1.0),
-            height: (self.workspace_height(viewport[1]) - crate::HEADER_HEIGHT - gap).max(1.0),
-        };
-        let preview_width = docked.width.min(available.width * 0.5);
-        let config_width = PANEL_CONFIGURATION_WIDTH.min(available.width - preview_width);
-        let tab_height = if group.tabs_visible {
-            TAB_BAR_HEIGHT
-        } else {
-            0.0
-        };
-        let width = preview_width + config_width;
-        let height = docked
-            .height
-            .max(content_heights[0])
-            .max(content_heights[1] + tab_height)
-            .min(available.height);
-        let config_left = edge == Some(Edge::Right)
-            || (edge.is_none() && docked.x + docked.width * 0.5 > viewport[0] * 0.5);
-        let x = if config_left {
-            docked.x + docked.width - width
-        } else {
-            docked.x
-        };
-        let end = Bounds {
-            x: x.clamp(available.x, available.x + available.width - width),
-            y: docked.y.clamp(available.y, available.y + available.height - height),
-            width,
-            height,
-        };
-        let p = progress.clamp(0.0, 1.0);
-        let mix = |a, b| a + (b - a) * p;
-        let bounds = Bounds {
-            x: mix(docked.x, end.x),
-            y: mix(docked.y, end.y),
-            width: mix(docked.width, end.width),
-            height: mix(docked.height, end.height),
-        };
-        let preview_width = mix(docked.width, preview_width);
-        let revealed = (bounds.width - preview_width).max(0.0);
-        Some(PanelExpansion {
-            group: group.id,
-            bounds,
-            concave_join: config_left
-                && group.tabs_visible
-                && group.panels.first() == Some(&group.active),
-            preview: Bounds {
-                x: if config_left { revealed } else { 0.0 },
-                y: 0.0,
-                width: preview_width,
-                height: bounds.height,
-            },
-            configuration: Bounds {
-                x: if config_left {
-                    revealed - config_width
-                } else {
-                    preview_width
-                },
-                y: tab_height,
-                width: config_width,
-                height: (bounds.height - tab_height).max(0.0),
-            },
-        })
     }
 }
 
@@ -6011,7 +5889,6 @@ mod tests {
         assert_eq!(tools.last().unwrap().control, ToolbarControl::Color);
         let settings_group = layout.panel_group(Panel::ToolSettings).unwrap();
         assert_eq!(layout.panel(Panel::ToolSettings).unwrap().canonical_title(), "Tool");
-        assert_eq!(crate::PanelControl::ToolSettings.canonical_label().as_ref(), "Tool");
         let DockNode::Tabs { panels, active, .. } = layout.node(settings_group).unwrap() else {
             panic!("Tool tab group");
         };
@@ -7742,141 +7619,6 @@ mod tests {
     }
 
     #[test]
-    fn expanded_columns_open_inward_and_only_grow_to_content() {
-        let mut layout = DockLayout::default();
-        let viewport = [1200.0, 900.0];
-        for edge in [Edge::Left, Edge::Right] {
-            layout.bands = vec![DockBand {
-                alignment: None,
-                id: 3,
-                edge,
-                extent: 0.,
-                root: DockNode::Tabs {
-                    tab_style: crate::TabStyle::default(),
-                    id: 5,
-                    panels: vec![Panel::Sizes],
-                    active: Panel::Sizes,
-                },
-            }];
-            let before = layout.clone();
-            let normal = layout.resolved(viewport);
-            let docked = normal.groups[0].bounds;
-            let start = layout
-                .expanded_panel(viewport, Panel::Sizes, [340.0, 480.0], 0.0)
-                .unwrap();
-            let end = layout
-                .expanded_panel(viewport, Panel::Sizes, [340.0, 480.0], 1.0)
-                .unwrap();
-            let middle = layout
-                .expanded_panel(viewport, Panel::Sizes, [340.0, 480.0], 0.5)
-                .unwrap();
-            assert_eq!(start.bounds, docked);
-            assert_eq!(end.bounds.height, docked.height.max(480.0 + TAB_BAR_HEIGHT));
-            assert_eq!(
-                middle.bounds.height,
-                (docked.height + end.bounds.height) * 0.5
-            );
-            assert_eq!(
-                end.preview.height,
-                end.configuration.height + TAB_BAR_HEIGHT
-            );
-            assert_eq!(end.configuration.y, TAB_BAR_HEIGHT);
-            assert_eq!(
-                end.bounds.width,
-                end.preview.width + end.configuration.width
-            );
-            assert_eq!(end.preview.width, docked.width);
-            if edge == Edge::Right {
-                assert_eq!(end.configuration.x, 0.0);
-                assert!(end.concave_join);
-            }
-            if edge == Edge::Left {
-                assert_eq!(end.preview.x, 0.0);
-                assert!(!end.concave_join);
-            }
-            assert!(end.bounds.x >= 6.0 && end.bounds.y >= crate::HEADER_HEIGHT);
-            assert!(end.bounds.x + end.bounds.width <= viewport[0] - 6.0);
-            assert!(end.bounds.y + end.bounds.height <= viewport[1] - 6.0);
-            assert_eq!(layout, before);
-            for small in [[640.0, 480.0], [320.0, 400.0]] {
-                let expanded = layout
-                    .expanded_panel(small, Panel::Sizes, [2000.0; 2], 1.0)
-                    .unwrap();
-                assert!(expanded.bounds.x + expanded.bounds.width <= small[0]);
-                assert!(expanded.bounds.y + expanded.bounds.height <= small[1]);
-            }
-        }
-        assert!(
-            layout
-                .expanded_panel(viewport, Panel::Sizes, [f32::NAN, 10.0], 1.0)
-                .is_none()
-        );
-        layout.bands[0].edge = Edge::Right;
-        layout.bands[0].root = DockNode::Tabs {
-            tab_style: crate::TabStyle::default(),
-            id: 5,
-            panels: vec![Panel::Layers, Panel::Sizes],
-            active: Panel::Sizes,
-        };
-        assert!(
-            !layout
-                .expanded_panel(viewport, Panel::Sizes, [300.0, 400.0], 1.0)
-                .unwrap()
-                .concave_join
-        );
-    }
-    #[test]
-    fn tab_size_changes_interpolate_from_the_presented_bounds() {
-        let layout = DockLayout {
-            bands: vec![DockBand {
-                alignment: None,
-                id: 3,
-                edge: Edge::Right,
-                extent: 160.0,
-                root: DockNode::Tabs {
-                    tab_style: crate::TabStyle::default(),
-                    id: 5,
-                    panels: vec![Panel::Layers, Panel::Sizes],
-                    active: Panel::Sizes,
-                },
-            }],
-            ..DockLayout::default()
-        };
-        let shape = |height, progress| {
-            layout
-                .expanded_panel([1200.0, 900.0], Panel::Sizes, [240.0, height], progress)
-                .unwrap()
-        };
-        let from = shape(320.0, 1.0);
-        let to = shape(480.0, 1.0);
-        let check = |actual: PanelExpansion, expected: PanelExpansion| {
-            assert_eq!(actual.bounds, expected.bounds);
-            assert_eq!(actual.preview, expected.preview);
-            assert_eq!(actual.configuration, expected.configuration);
-        };
-        check(to.interpolate_from(from, 0.0), from);
-        check(to.interpolate_from(from, 1.0), to);
-        let middle = to.interpolate_from(from, 0.5);
-        assert_eq!(
-            middle.bounds.height,
-            (from.bounds.height + to.bounds.height) * 0.5
-        );
-        assert_eq!(middle.bounds.y, (from.bounds.y + to.bounds.y) * 0.5);
-        assert_eq!(
-            middle.preview.height,
-            middle.configuration.height + TAB_BAR_HEIGHT
-        );
-        // Switching again or closing midway must start exactly at this frame.
-        let next = shape(280.0, 1.0);
-        check(next.interpolate_from(middle, 0.0), middle);
-        let closing = shape(280.0, 0.0);
-        check(closing.interpolate_from(middle, 0.0), middle);
-        check(closing.interpolate_from(middle, 1.0), closing);
-        for progress in [0.0, 0.25, 0.5, 1.0] {
-            check(from.interpolate_from(from, progress), from);
-        }
-    }
-    #[test]
     fn clipped_ribbons_keep_tiles_but_only_offer_visible_drop_slots() {
         for axis in [Axis::Horizontal, Axis::Vertical] {
             for standalone in [false, true] {
@@ -8755,10 +8497,6 @@ mod tests {
                 .find(|f| f.root.id() == group)
                 .unwrap();
             assert!(floating.position[1] + floating.height.unwrap() <= bottom + 0.001);
-            let expanded = layout
-                .expanded_panel(viewport, Panel::Layers, [5000., 5000.], 1.)
-                .unwrap();
-            assert!(expanded.bounds.y + expanded.bounds.height <= bottom + 0.001);
         }
     }
 

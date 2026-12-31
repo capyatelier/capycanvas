@@ -809,9 +809,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             let group = option_setting_id(&option).map(hash_of);
             option_resets.push(group.zip(builder.push_option_grouped(tool_target, group, &option, self.option_reset_plan(&option))));
         }
-        if self.panel_configuration().is_some() {
-            for id in ["size", "opacity"] { if self.state.tool_settings.iter().any(|s| s.id == id) { builder.push_setting(tool_target, id); } }
-        }
         (Some(builder), pair, option_resets)
     }
 

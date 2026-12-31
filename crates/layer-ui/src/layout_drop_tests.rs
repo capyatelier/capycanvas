@@ -34,10 +34,10 @@ fn upper_bodies_snap_to_tab_slots_in_first_lower_and_floating_groups() {
             for (index, fraction) in [(0, 0.1), (1, 0.5), (2, 0.85)] {
                 let x = b.x + b.width * fraction;
                 let tab = s
-                    .drop_hint(VIEW, [x, b.y + 18.], &tabs, item, None)
+                    .drop_hint(VIEW, [x, b.y + 18.], &tabs, item)
                     .unwrap();
                 for y in [b.y + TAB_BAR_HEIGHT + 1., boundary - 1.] {
-                    let hint = s.drop_hint(VIEW, [x, y], &tabs, item, None).unwrap();
+                    let hint = s.drop_hint(VIEW, [x, y], &tabs, item).unwrap();
                     assert_eq!(
                         hint.target,
                         DockTarget::Tab {
@@ -56,7 +56,6 @@ fn upper_bodies_snap_to_tab_slots_in_first_lower_and_floating_groups() {
                     [b.x + b.width * 0.5, boundary + 1.],
                     &tabs,
                     item,
-                    None,
                 )
                 .unwrap();
             assert_eq!(
@@ -101,7 +100,7 @@ fn menubar_prepends_every_column_payload_on_both_sides() {
                 };
                 let x = bounds.x + bounds.width * 0.5;
                 for y in [1., HEADER_HEIGHT * 0.5, HEADER_HEIGHT - 1.] {
-                    let hint = s.drop_hint(VIEW, [x, y], &[], item, None).unwrap();
+                    let hint = s.drop_hint(VIEW, [x, y], &[], item).unwrap();
                     assert_eq!(
                         hint.target,
                         if collapsed && y >= bounds.y - WORKSPACE_SPACING && !matches!(item, DockItem::Column { .. }) {
@@ -121,7 +120,7 @@ fn menubar_prepends_every_column_payload_on_both_sides() {
                     assert!(hint.bounds.height <= 3.);
                     assert_eq!(hint.bounds.y, bounds.y);
                 }
-                let hint = s.drop_hint(VIEW, [x, 24.], &[], item, None).unwrap();
+                let hint = s.drop_hint(VIEW, [x, 24.], &[], item).unwrap();
                 s.dispatch(item.move_action(hint.target, VIEW)).unwrap();
                 let layout = &s.state.workspace.layout;
                 layout.validate().unwrap();
@@ -179,7 +178,7 @@ fn group_body_prepends_and_highlights_content_while_tabs_keep_insertion_lines() 
         };
         for y in [b.y + b.height * 0.4, b.y + b.height * 0.5] {
             let hint = s
-                .drop_hint(VIEW, [b.x + b.width * 0.5, y], &[], item, None)
+                .drop_hint(VIEW, [b.x + b.width * 0.5, y], &[], item)
                 .unwrap();
             assert_eq!(
                 hint.target,
@@ -207,7 +206,7 @@ fn group_body_prepends_and_highlights_content_while_tabs_keep_insertion_lines() 
             },
         };
         let hint = s
-            .drop_hint(VIEW, [b.x + 5., b.y + 18.], &[tab], item, None)
+            .drop_hint(VIEW, [b.x + 5., b.y + 18.], &[tab], item)
             .unwrap();
         assert_eq!(
             hint.target,
@@ -223,7 +222,6 @@ fn group_body_prepends_and_highlights_content_while_tabs_keep_insertion_lines() 
                 [b.x + b.width * 0.5, b.y + b.height * 0.5],
                 &[],
                 item,
-                None,
             )
             .unwrap();
         s.dispatch(item.move_action(hint.target, VIEW)).unwrap();
@@ -322,7 +320,7 @@ fn menubar_targets_follow_native_header_height_without_taking_the_tab_strip() {
         let b = r.groups.iter().find(|g| g.id == 5).unwrap().bounds;
         let x = b.x + b.width * 0.5;
         assert_eq!(
-            s.drop_hint(VIEW, [x, height - 1.], &[], item, None)
+            s.drop_hint(VIEW, [x, height - 1.], &[], item)
                 .unwrap()
                 .target,
             DockTarget::Split {
@@ -331,7 +329,7 @@ fn menubar_targets_follow_native_header_height_without_taking_the_tab_strip() {
             }
         );
         assert!(matches!(
-            s.drop_hint(VIEW, [x, height + 1.], &[], item, None)
+            s.drop_hint(VIEW, [x, height + 1.], &[], item)
                 .unwrap()
                 .target,
             DockTarget::Tab { group: 5, .. }

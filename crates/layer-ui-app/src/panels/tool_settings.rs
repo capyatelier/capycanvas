@@ -1760,7 +1760,11 @@ mod tests {
         use layer_ui::{CustomizationAction, PanelControl};
         let (mut s, mut host) = build_host();
         s.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Sizes, visible: true } }).unwrap();
-        s.dispatch(UiAction::Customize { action: CustomizationAction::SetControlVisible { panel: Panel::Sizes, control: PanelControl::BrushSize, visible: true } }).unwrap();
+        let mut ws = s.state().workspace.clone();
+        if let layer_ui::PanelContent::Controls { visible } = &mut ws.layout.panels.iter_mut().find(|p| p.id == Panel::Sizes).unwrap().content {
+            visible.insert(0, PanelControl::BrushSize);
+        }
+        s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
         let group = s.state().workspace.layout.panel_group(Panel::Sizes).unwrap();
         s.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Sizes }).unwrap();
         let show = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, step: u64| {

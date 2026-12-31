@@ -118,7 +118,7 @@ the text color) and `highlight`
 | --- | --- |
 | `settings` | Every dialog, sheet and alert |
 | `surround` | Cards over the canvas, such as the image drop label, and the popover outline |
-| `panel` | Popover menus and scroll shades, the panel configuration list; libadwaita's popover is its reference |
+| `panel` | Popover menus and scroll shades; libadwaita's popover is its reference |
 
 The ctk theme binds every role in `CapyPalette::from_palette`. Apple binds row
 dividers, dialog and menu separators and the popover outline; its native

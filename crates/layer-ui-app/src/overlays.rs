@@ -74,9 +74,6 @@ fn notice_avoid_rects(ctx: &CapyCtx<'_>) -> Vec<Bounds> {
     {
         avoid.push(cal);
     }
-    if let Some((expanded, _)) = f.expansion {
-        avoid.push(expanded.bounds);
-    }
     avoid
 }
 

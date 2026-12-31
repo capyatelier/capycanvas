@@ -17,7 +17,6 @@ pub mod list_reveal;
 pub mod list_row;
 pub mod menu;
 pub mod number_row;
-pub mod panel_configuration;
 mod panel_drawings;
 pub mod panel_layout;
 pub mod phone_sheet;

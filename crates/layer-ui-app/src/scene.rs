@@ -673,7 +673,6 @@ impl Component for CapyComponent {
             Self::Drawer(id, _) if slot == crate::hit::SURFACE_SLOT_PRIMARY => drawer_surface(snap, *id),
             Self::Bridges => find(&|s| matches!(s.kind, K::ColumnStack { open_column, .. } if open_column == slot.0)).or_else(|| zen_surface(snap, layout.column_edge(slot.0))),
             Self::CollapsedColumn(column, _) if slot == crate::hit::SURFACE_SLOT_PRIMARY => zen_surface(snap, layout.column_edge(*column)),
-            Self::Group(group, _) if slot == crate::hit::SURFACE_SLOT_EXPANDED => find(&|s| s.kind == K::ExpandedPanel { group: *group }),
             Self::Group(group, _) if slot == crate::hit::SURFACE_SLOT_PRIMARY => group_container_surface(snap, *group),
             Self::Bubble(b) => {
                 let part = match slot { crate::hit::BUBBLE_SLOT_CHOOSER => B::Chooser, crate::hit::BUBBLE_SLOT_PILL => B::Pill, crate::hit::BUBBLE_SLOT_CARD => B::Card, _ => return None };
@@ -1011,14 +1010,7 @@ impl CapyComponent {
                                 part.is_button().then(|| part.clone())
                             }).flatten())
                         } else { part(down_hit) };
-                        let mut update = if ctx.state().configuration_sliders.holds(ev)
-                            || matches!(p.as_ref(), Some(crate::panels::PanelPart::Slider { id: crate::SliderId::Configuration(_), .. }))
-                        {
-                            ctx.with_configuration_sliders(mount, |sliders, pc| crate::panels::handle_slider_group_pointer(sliders, ev, p.as_ref(), hit_rect, pc)
-                                .unwrap_or_else(Update::ignored))
-                        } else {
-                            ctx.with_panel(mount, |v, pc| v.event(PanelEvent::Pointer { event: ev, part: p.as_ref(), hit_rect, ctx: pc }))
-                        };
+                        let mut update = ctx.with_panel(mount, |v, pc| v.event(PanelEvent::Pointer { event: ev, part: p.as_ref(), hit_rect, ctx: pc }));
                         if !update.consumed && let Some(hit) = hit_target
                             && ctx.parts().with_panel(hit, |_, part| part.is_button()) == Some(true)
                         {
@@ -1217,7 +1209,6 @@ pub(crate) fn update_snapshot(
     }
     if state.snapshot.as_deref().is_some_and(|prev| prev.document.document_file.epoch != next.document.document_file.epoch) {
         let _ = state.workspace.zoom.clear_sliders();
-        let _ = state.configuration_sliders.discard_optimistic_where(|id| matches!(id, crate::SliderId::Configuration(layer_ui::PanelControl::LayerOpacity)));
     }
     let ws_rec = state.workspace.reconcile(now_ns, next.acked_action_seq);
     let bubble_reconciled = state.bubbles.interaction.reconcile(next.acked_action_seq);
@@ -1296,8 +1287,6 @@ pub(crate) fn update_snapshot(
     }
     let prev = state.snapshot.clone();
     crate::phone::install_menu_page(state, components, prev.as_deref(), &next, next_phone.as_ref(), now_ns, reduced_motion);
-    state.expansion.sync(next.panel_configuration.as_ref(), &next.layout.workspace.layout, now_ns, state.motion.reduced_motion());
-    let _ = state.configuration_sliders.reconcile(next.acked_action_seq);
     let dialog = crate::dialogs::OpenDialog::of(&next);
     let vp = state.last_viewport;
     let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), vp, layer_ui::Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] }, layer_ui::DialogRole::Editor).single_pane();
@@ -1760,7 +1749,6 @@ pub(crate) fn build_scene_inner(
             (inv.viewport, inv.scale, inv.work_area) = (viewport, scale, [w.x, w.y, w.width, w.height]);
         }
         motion_settled |= settle_drawer_transitions(state, now_ns);
-        motion_settled |= state.expansion.settle(now_ns);
         if resolved.phone.is_some()
             && state.phone.sheet.active() != crate::phone::active_sheet_in(snap)
         {
@@ -1905,9 +1893,6 @@ pub(crate) fn build_scene_inner(
         }
     }
 
-    let expansion = if repaint.is_some() { state.layout.expansion.clone() } else {
-        effective_layout.and_then(|layout| state.expansion.presented(layout, &theme, viewport, now_ns))
-    };
     let mut splice_moved = Vec::new();
     if components.has_capture() {
         if let Some(resolved) = resolved_owned.as_deref().or(state.layout.resolved.as_deref())
@@ -1972,7 +1957,7 @@ pub(crate) fn build_scene_inner(
         layer_ui::Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] }
     };
     let frame = BuildFrameCtx {
-        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges, splice_moved: &splice_moved,
+        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, bridges: &bridges, splice_moved: &splice_moved,
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_fading, zen_hidden, launch, optimistic_sdr, viewport, usable_viewport, dialog_visible, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
@@ -2216,7 +2201,7 @@ pub(crate) fn build_scene_inner(
         .unwrap_or(0);
     state.layout = Arc::new(crate::host::LayoutTree {
         theme: Some(theme),
-        hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
+        hits: Arc::new(hits), parts, tabs, bridges, drawers, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, insets: chrome.insets, usable_viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, sampled_transform_offsets: None,
@@ -2520,7 +2505,7 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
                     });
                     crate::panel_ctx::paint_mounted_panel(
                         s, &BuildFrameCtx { settings_bar: Some((*rect, fit)), ..*f }, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
-                        (*rect, ctk_scene::Radii::ZERO), a11y::SETTINGS_BAR_NODE_ID, snapshot, None, None, &mut output,
+                        (*rect, ctk_scene::Radii::ZERO), a11y::SETTINGS_BAR_NODE_ID, snapshot, None, &mut output,
                     );
                 }
                 crate::host::SettingsBarFace::WorkspaceName { rect, names, active, landscape } => {
@@ -2562,7 +2547,7 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
                 out.with_focus_scope(ctk::FocusScopeId::popover(generation), ctk::FocusScopeKind::Popover, |out| {
                     crate::panel_ctx::paint_mounted_panel(
                         s, f, &f.theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
-                        (opener, ctk_scene::Radii::ZERO), a11y_parent, snap, None, None, &mut output,
+                        (opener, ctk_scene::Radii::ZERO), a11y_parent, snap, None, &mut output,
                     );
                 });
             }));
@@ -2668,12 +2653,10 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.push(ComponentKey::Bridges);
     let dragged_column = state.workspace.dragged_column(res);
     keys.extend(res.collapsed.iter().filter(|c| Some(c.id) != dragged_column).map(|c| ComponentKey::CollapsedColumn(c.id)));
-    let raised = state.expansion.panel().and_then(|panel| snap.layout.workspace.layout.panel_group(panel)).filter(|id| res.groups.iter().any(|g| g.id == *id));
-    let dragged = state.workspace.dragged_group_id(res, snap).filter(|id| Some(*id) != raised);
+    let dragged = state.workspace.dragged_group_id(res, snap);
     let ordered = state.workspace.ordered_group_ids(res, state.workspace.drag_presentation(snap));
-    keys.extend(ordered.filter(|id| Some(*id) != raised && Some(*id) != dragged).map(ComponentKey::Group));
+    keys.extend(ordered.filter(|id| Some(*id) != dragged).map(ComponentKey::Group));
     keys.push(ComponentKey::Workspace);
-    keys.extend(raised.map(ComponentKey::Group));
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
     keys.push(ComponentKey::Canvas);
     let phone_reading_docked = state.reading.is_open()
@@ -2773,8 +2756,7 @@ pub(crate) fn panel_slot_surface(snap: &UiSnapshot, slot: PanelSlot) -> Option<c
     let find = |pred: &dyn Fn(&layer_ui::OpenSurface) -> bool| snap.open_surfaces.iter().find(|s| pred(s)).map(|s| s.id());
     match slot {
         PanelSlot::Drawer(id) => drawer_surface(snap, id),
-        PanelSlot::Group(group) => find(&|s| s.kind == K::ExpandedPanel { group })
-            .or_else(|| group_container_surface(snap, group)),
+        PanelSlot::Group(group) => group_container_surface(snap, group),
         PanelSlot::Bubble(id) => find(&|s| s.kind == K::BubblePart { bubble: id, part: B::Card }),
         PanelSlot::SettingsBarPopover => find(&|s| matches!(s.kind, K::PhoneBarSheet { .. })),
         PanelSlot::SettingsBar => None,

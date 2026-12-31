@@ -207,33 +207,6 @@ crate::variants! {
     }
 }
 impl PanelControl {
-    pub fn canonical_label(self) -> std::sync::Arc<str> {
-        self.localized_label(&Localizer::shared(UiLanguage::English))
-    }
-    pub fn localized_label(self, localization: &Localizer) -> std::sync::Arc<str> {
-        match self {
-            Self::Brushes => localization.text(MessageId::WORKSPACE_CONTROL_BRUSHES),
-            Self::BrushSets => Panel::BrushSets.localized_label(localization),
-            Self::FilterTypes => Panel::FilterTypes.localized_label(localization),
-            Self::SculptSets => Panel::SculptSets.localized_label(localization),
-            Self::Tools => Panel::Tools.localized_label(localization),
-            Self::ToolSettings => Panel::ToolSettings.localized_label(localization),
-            Self::ColorWheel => localization.text(MessageId::WORKSPACE_CONTROL_COLOR_WHEEL),
-            Self::BrushSize => localization.text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE),
-            Self::SizePresets => localization.text(MessageId::WORKSPACE_CONTROL_SIZE_PRESETS),
-            Self::BrushOpacity => localization.text(MessageId::WORKSPACE_CONTROL_BRUSH_OPACITY),
-            Self::BrushColor => localization.text(MessageId::WORKSPACE_CONTROL_BRUSH_COLOR),
-            Self::Layers => localization.text(MessageId::WORKSPACE_CONTROL_LAYERS),
-            Self::LayerActions => localization.text(MessageId::WORKSPACE_CONTROL_LAYER_ACTIONS),
-            Self::LayerOpacity => localization.text(MessageId::WORKSPACE_CONTROL_LAYER_OPACITY),
-            Self::Adjustments => localization.text(MessageId::WORKSPACE_CONTROL_ADJUSTMENTS),
-            Self::Properties => localization.text(MessageId::WORKSPACE_CONTROL_PROPERTIES),
-            Self::Stats => localization.text(MessageId::WORKSPACE_CONTROL_STATS),
-            Self::Navigator => localization.text(MessageId::WORKSPACE_CONTROL_NAVIGATOR),
-            Self::Histogram => localization.text(MessageId::NATIVE_COLOR_HISTOGRAM),
-            Self::Waveform => localization.text(MessageId::RESOURCES_WAVEFORM),
-        }
-    }
     pub fn available(panel: Panel) -> &'static [Self] {
         match panel {
             Panel::BrushSets => &[Self::BrushSets],
@@ -657,9 +630,6 @@ pub enum CustomizationAction {
         panel: Panel,
         rows: u8,
     },
-    ShowAllControls {
-        panel: Panel,
-    },
     ToggleToolDrawer {
         anchor: TileAnchor,
     },
@@ -686,15 +656,6 @@ pub enum CustomizationAction {
         column: u32,
     },
     CloseExpanded,
-    SetControlVisible {
-        panel: Panel,
-        control: PanelControl,
-        visible: bool,
-    },
-    OpenControl {
-        control: PanelControl,
-    },
-    CloseControl,
     NewToolbar {
         group: Option<u32>,
     },
@@ -1110,13 +1071,7 @@ impl DockLayout {
         Ok(ContextMenu { title, sections })
     }
     fn panel_actions(&self, panel: &PanelConfig, localization: &Localizer) -> Vec<ContextMenuItem> {
-        vec![
-            ContextMenuItem::edit(
-                customization_text(localization, MessageId::WORKSPACE_CONFIGURE_MENU, &[("name", panel.menu_name(localization))]),
-                CustomizationAction::ShowAllControls { panel: panel.id },
-            ),
-            self.hide_item(panel.id, localization),
-        ]
+        vec![self.hide_item(panel.id, localization)]
     }
     fn column_sections(&self, group: Option<u32>, localization: &Localizer) -> Vec<Vec<ContextMenuItem>> {
         let Some(group) = group else { return Vec::new(); };
@@ -1947,13 +1902,6 @@ pub struct ToolPickerView {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct PanelControlView {
-    pub control: PanelControl,
-    pub label: std::sync::Arc<str>,
-    pub visible_in_panel: bool,
-    pub commands: Vec<(CommandId, std::sync::Arc<str>)>,
-}
-#[derive(Clone, Debug, Serialize)]
 pub struct TileView {
     pub slider_style: crate::ToolbarSliderStyle,
     pub menu: bool,
@@ -1979,10 +1927,6 @@ pub struct PanelView {
     pub title: String,
     pub icon: &'static str,
     pub tile_style: TileStyle,
-    pub expanded: bool,
-    pub configuration_title: String,
-    pub configuration_hint: std::sync::Arc<str>,
-    pub controls: Vec<PanelControlView>,
     pub tiles: Vec<TileView>,
 }
 
@@ -1991,7 +1935,6 @@ pub(crate) struct PanelCopy {
     pub tile_style: TileStyle,
     pub library_revision: u64,
     pub title: std::sync::Arc<str>,
-    pub configuration_title: std::sync::Arc<str>,
     tiles: Vec<(u32, ToolChoice, std::sync::Arc<str>)>,
 }
 impl PanelCopy {
@@ -2005,7 +1948,6 @@ impl PanelCopy {
             content: config.content.clone(), tile_style: config.tile_style,
             library_revision: state.library_faces.revision,
             title: config.title_localized(localization).into(),
-            configuration_title: customization_text(localization, MessageId::WORKSPACE_CONFIGURE_TITLE, &[("name", config.menu_name(localization))]).into(),
             tiles,
         }
     }
@@ -2112,18 +2054,7 @@ pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Opt
 }
 
 pub(crate) fn panel_view(state: &UiState, panel: Panel, copy: &PanelCopy) -> Result<PanelView, String> {
-    let localization = &state.localization;
     let config = state.workspace.layout.panel(panel)?;
-    let expanded = state.customization.expanded == Some(panel);
-    let controls = PanelControl::available(panel)
-        .iter()
-        .map(|&control| PanelControlView {
-            control,
-            label: control.localized_label(localization),
-            visible_in_panel: config.shows(control),
-            commands: if control == PanelControl::LayerActions { CommandId::LAYERS.iter().map(|&command| (command, command.localized_label(localization))).collect() } else { Vec::new() },
-        })
-        .collect();
     let tiles = config
         .tiles()
         .iter()
@@ -2137,10 +2068,6 @@ pub(crate) fn panel_view(state: &UiState, panel: Panel, copy: &PanelCopy) -> Res
         title: copy.title.to_string(),
         icon: config.icon(),
         tile_style: config.tile_style,
-        expanded,
-        configuration_title: copy.configuration_title.to_string(),
-        configuration_hint: localization.text(MessageId::WORKSPACE_PANEL_CONFIGURATION_HINT),
-        controls,
         tiles,
     })
 }
@@ -2456,7 +2383,6 @@ pub struct CustomizationState {
     /// A single preview baseline, not an editor undo stack. Never persisted.
     #[serde(skip)]
     pub(crate) header_original: Option<(HeaderLayout, CanvasInfoLayout)>,
-    pub expanded: Option<Panel>,
     pub drawer: Option<ContentDrawer>,
     pub column_drawers: Vec<ContentDrawer>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2468,7 +2394,6 @@ pub struct CustomizationState {
     #[serde(skip)]
     pub(crate) column_drawer_bounds: Vec<ColumnDrawerMeasurement>,
     pub picker: Option<ToolPicker>,
-    pub control: Option<PanelControl>,
     pub toolbar_prompt: Option<ToolbarPrompt>,
     pub toolbar_manager: Option<ToolbarManager>,
 }
@@ -2513,8 +2438,7 @@ impl CustomizationState {
         }
     }
     pub fn has_drawer(&self) -> bool {
-        self.expanded.is_some()
-            || self.drawer.is_some()
+        self.drawer.is_some()
             || !self.column_drawers.is_empty()
             || self.quick_menu.is_some()
     }
@@ -2522,9 +2446,7 @@ impl CustomizationState {
         self.has_drawer() || self.blocks_shortcuts()
     }
     pub(crate) fn blocks_shortcuts(&self) -> bool {
-        self.expanded.is_some()
-            || self.picker.is_some()
-            || self.control.is_some()
+        self.picker.is_some()
             || self.toolbar_prompt.is_some()
             || self.toolbar_manager.is_some()
     }
@@ -2561,9 +2483,7 @@ impl CustomizationState {
             .drawer
             .as_ref()
             .is_some_and(|d| d.anchor == drawer.anchor);
-        self.expanded = None;
         self.picker = None;
-        self.control = None;
         self.toolbar_manager = None;
         self.drawer = None;
         Ok((!close).then_some(drawer))
@@ -2617,7 +2537,6 @@ impl CustomizationState {
             action,
             NewToolbar { .. }
                 | InsertTools { .. }
-                | OpenControl { .. }
                 | RenameToolbar { .. }
                 | DuplicateToolbar { .. }
                 | DeleteToolbar { .. }
@@ -2772,7 +2691,6 @@ impl CustomizationState {
                     title
                 };
                 self.picker = None;
-                self.control = None;
                 if !matches!(operation, ToolbarOperation::Delete) {
                     self.toolbar_manager = None;
                 }
@@ -2837,31 +2755,11 @@ impl CustomizationState {
                 layout.panel_mut(panel)?.tool_set_rows = Some(rows.max(1));
                 changed |= regions::LAYOUT;
             }
-            ShowAllControls { panel } => {
-                layout.panel(panel)?;
-                if panel.kind() == PanelKind::Tiles {
-                    return Err("Choose a panel".into());
-                }
-                let group = layout.panel_group(panel).ok_or_else(|| localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_PANEL_IS_NOT_DOCKED).to_string())?;
-                // Configuration extends an ordinary panel, not the compact
-                // column's content drawer. Reveal its normal source first.
-                if let Some(column) = layout.collapsed_column_for_group(group) {
-                    layout.set_column_collapsed(column, false, viewport)?;
-                }
-                layout.select_tab(group, panel)?;
-                self.picker = None;
-                self.control = None;
-                self.toolbar_manager = None;
-                self.expanded = Some(panel);
-                self.drawer = None;
-                changed |= regions::LAYOUT;
-            }
             ToggleToolDrawer { .. } | ToggleHeaderDrawer { .. } => {
                 unreachable!("handled by UiSession::open_drawer")
             }
             SetColumnCollapsed { group, collapsed } => {
                 layout.set_column_collapsed(group, collapsed, viewport)?;
-                self.expanded = None;
                 changed |= regions::LAYOUT;
             }
             ToggleColumnDrawer { group, panel } => {
@@ -2875,7 +2773,6 @@ impl CustomizationState {
                     layout.column_stack_mut(column).open_column = (!close).then_some(column);
                     self.column_drawers.retain(|d| !matches!(d.anchor, DrawerAnchor::Column { column: id, .. }
                         if layout.column_stack(id).column == settings.column));
-                    self.expanded = None;
                     self.drawer = None;
                     return Ok(changed | regions::LAYOUT);
                 }
@@ -2901,7 +2798,6 @@ impl CustomizationState {
                     }
                     self.column_drawers.push(next);
                 }
-                self.expanded = None;
                 self.drawer = None;
                 changed |= regions::LAYOUT;
             }
@@ -2952,36 +2848,8 @@ impl CustomizationState {
                 changed |= regions::LAYOUT;
             }
             CloseExpanded => {
-                self.expanded = None;
                 self.drawer = None;
             }
-            SetControlVisible {
-                panel,
-                control,
-                visible: show,
-            } => {
-                if !PanelControl::available(panel).contains(&control) {
-                    return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_CONTROL_DOES_NOT_BELONG_TO_THIS_PANEL).to_string());
-                }
-                let PanelContent::Controls { visible } = &mut layout.panel_mut(panel)?.content
-                else {
-                    return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_CHOOSE_A_BUILT_IN_PANEL).to_string());
-                };
-                visible.retain(|c| *c != control);
-                if show {
-                    visible.push(control);
-                }
-                // Catalog order is the native-control order, independent of click order.
-                visible.sort_by_key(|c| PanelControl::available(panel).iter().position(|p| p == c));
-                changed |= regions::LAYOUT;
-            }
-            OpenControl { control } => {
-                if control != PanelControl::BrushColor {
-                    return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_UNSUPPORTED_TOOL_POPUP).to_string());
-                }
-                self.control = Some(control);
-            }
-            CloseControl => self.control = None,
             NewToolbar { group } => {
                 if let Some(group) = group {
                     layout.group_panels(group)?;
@@ -2995,8 +2863,6 @@ impl CustomizationState {
                     }
                     suffix = suffix.checked_add(1).ok_or_else(|| localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_TOOLBAR_NAMES_EXHAUSTED).to_string())?;
                 };
-                self.expanded = None;
-                self.control = None;
                 self.toolbar_manager = None;
                 self.picker = Some(ToolPicker {
                     id: crate::next_dialog_id(),
@@ -3014,8 +2880,6 @@ impl CustomizationState {
                 if before.is_some_and(|id| !p.tiles().iter().any(|t| t.id == id)) {
                     return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TARGET_TOOL_NO_LONGER_EXISTS).to_string());
                 }
-                self.expanded = None;
-                self.control = None;
                 self.toolbar_manager = None;
                 self.picker = Some(ToolPicker {
                     id: crate::next_dialog_id(),
@@ -3844,7 +3708,14 @@ mod tests {
                 .sections
                 .iter()
                 .flatten()
-                .any(|i| i.label == "Configure Tool Set panel…")
+                .any(|i| i.label == "Hide Tool Set panel")
+        );
+        assert!(
+            !panel
+                .sections
+                .iter()
+                .flatten()
+                .any(|i| i.label.contains("Configure"))
         );
         assert!(!panel.sections.iter().flatten().any(|i| matches!(
             i.action,
@@ -3894,6 +3765,54 @@ mod tests {
                 }, Platform::Gtk)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn no_builtin_panel_menu_offers_configure_and_hide_remains() {
+        let mut layout = DockLayout::default();
+        for panel in Panel::ALL.into_iter().filter(|p| p.kind() == PanelKind::Content) {
+            if layout.panel_group(panel).is_none() {
+                layout.set_panel_visible(panel, true).unwrap();
+            }
+            let panel_menu = layout.context_menu_on(ContextTarget::Panel { panel }, Platform::Gtk).unwrap();
+            let items: Vec<_> = panel_menu.sections.iter().flatten().collect();
+            assert!(
+                !items.iter().any(|i| i.label.contains("Configure")),
+                "{panel:?} tab menu still offers Configure: {items:?}"
+            );
+            assert!(
+                items.iter().any(|i| matches!(
+                    i.action,
+                    Some(UiAction::Customize {
+                        action: CustomizationAction::SetPanelVisible { panel: target, visible: false }
+                    }) if target == panel
+                )),
+                "{panel:?} tab menu lost Hide: {items:?}"
+            );
+
+            let mut lone = DockLayout::default();
+            if lone.panel_group(panel).is_none() {
+                lone.set_panel_visible(panel, true).unwrap();
+            }
+            lone.move_panel(VIEWPORT, panel, DockTarget::Float { position: [200.0, 200.0] }).unwrap();
+            let group = lone.panel_group(panel).unwrap();
+            lone.panel_mut(panel).unwrap().hide_tab = true;
+            let body_menu = lone.context_menu_on(ContextTarget::Group { group }, Platform::Gtk).unwrap();
+            let body_items: Vec<_> = body_menu.sections.iter().flatten().collect();
+            assert!(
+                !body_items.iter().any(|i| i.label.contains("Configure")),
+                "{panel:?} body menu still offers Configure: {body_items:?}"
+            );
+            assert!(
+                body_items.iter().any(|i| matches!(
+                    i.action,
+                    Some(UiAction::Customize {
+                        action: CustomizationAction::SetPanelVisible { panel: target, visible: false }
+                    }) if target == panel
+                )),
+                "{panel:?} body menu lost Hide: {body_items:?}"
+            );
+        }
     }
 
     #[test]

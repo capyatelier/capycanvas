@@ -4899,14 +4899,16 @@ fn routing_a_second_press_on_a_held_calibration_grip_moves_nothing() {
 
 #[test]
 fn routing_layers_opacity_and_brush_settings_size() {
-    use layer_ui::{CustomizationAction, Panel, PanelControl};
+    use layer_ui::Panel;
 
     for release_mouse_first in [true, false] {
         let vp = [1600.0, 1000.0];
         let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
-        h.session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Brushes } }).unwrap();
         if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::Layers) {
             let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Layers });
+        }
+        if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::ToolSettings) {
+            let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::ToolSettings });
         }
         sync_repro_host(&mut h);
         let layer_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
@@ -4918,11 +4920,11 @@ fn routing_layers_opacity_and_brush_settings_size() {
         }).expect("Layers Opacity slider");
         let brush_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
             h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
-                PanelPart::Slider { id: crate::SliderId::Configuration(PanelControl::BrushSize), track_offset, .. }
-                    if panel == Panel::Brushes => Some(track_offset.translate(r.x, r.y)),
+                PanelPart::Slider { id: crate::SliderId::ToolSetting("size"), track_offset, .. }
+                    if panel == Panel::ToolSettings => Some(track_offset.translate(r.x, r.y)),
                 _ => None,
             }).flatten()
-        }).expect("expanded Brushes Size slider");
+        }).expect("Tool Settings Size slider");
 
         let l0 = [layer_r.x + layer_r.width * 0.80, layer_r.y + layer_r.height * 0.5];
         let l1 = [layer_r.x + layer_r.width * 0.30, l0[1]];
@@ -4954,14 +4956,16 @@ fn routing_layers_opacity_and_brush_settings_size() {
 
 #[test]
 fn routing_color_wheel_and_brush_settings_size() {
-    use layer_ui::{CustomizationAction, Panel, PanelControl};
+    use layer_ui::Panel;
 
     for release_mouse_first in [true, false] {
         let vp = [1600.0, 1000.0];
         let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
-        h.session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Brushes } }).unwrap();
         if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::Color) {
             let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Color });
+        }
+        if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::ToolSettings) {
+            let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::ToolSettings });
         }
         sync_repro_host(&mut h);
         let (wheel_pos0, wheel_pos1, wheel_pos2) = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
@@ -4978,11 +4982,11 @@ fn routing_color_wheel_and_brush_settings_size() {
         }).expect("Color wheel stage");
         let brush_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
             h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
-                PanelPart::Slider { id: crate::SliderId::Configuration(PanelControl::BrushSize), track_offset, .. }
-                    if panel == Panel::Brushes => Some(track_offset.translate(r.x, r.y)),
+                PanelPart::Slider { id: crate::SliderId::ToolSetting("size"), track_offset, .. }
+                    if panel == Panel::ToolSettings => Some(track_offset.translate(r.x, r.y)),
                 _ => None,
             }).flatten()
-        }).expect("expanded Brushes Size slider");
+        }).expect("Tool Settings Size slider");
         let b0 = [brush_r.x + brush_r.width * 0.25, brush_r.y + brush_r.height * 0.5];
         let b1 = [brush_r.x + brush_r.width * 0.75, b0[1]];
         let initial_color = h.session.state().brush.color;
@@ -5898,71 +5902,6 @@ fn mouse_toolbar_size_and_finger_color_panel_or_gradient_bar_opacity_work_togeth
     assert!(final_stop > mid_stop + 0.15, "gradient stop must keep moving after finger lifts Opacity: mid={mid_stop} -> final={final_stop}");
     assert!((final_opacity - initial_opacity).abs() > 0.05,
         "settings bar Opacity must commit: {initial_opacity} -> {final_opacity} (rect={bar_opacity:?}, slider={bar_is_slider})");
-}
-
-#[test]
-fn mouse_expanded_brush_size_blocks_finger_expanded_brush_opacity() {
-    use layer_ui::{CustomizationAction, Panel, PanelControl};
-
-    let vp = [1600.0, 1000.0];
-    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
-    h.session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Brushes } }).unwrap();
-    sync_repro_host(&mut h);
-    let brush_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
-        h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
-            PanelPart::Slider { id: crate::SliderId::Configuration(PanelControl::BrushSize), track_offset, .. }
-                if panel == Panel::Brushes => Some(track_offset.translate(r.x, r.y)),
-            _ => None,
-        }).flatten()
-    }).expect("expanded Brushes Size slider");
-    let opacity_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
-        h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
-            PanelPart::Slider { id: crate::SliderId::Configuration(PanelControl::BrushOpacity), track_offset, .. }
-                if panel == Panel::Brushes => Some(track_offset.translate(r.x, r.y)),
-            _ => None,
-        }).flatten()
-    }).expect("expanded Brushes Opacity slider");
-    let opacity_val = |h: &ReproHarness| h.session.state().tool_settings.iter().find(|s| s.id == "opacity").unwrap().value;
-    let initial_size = h.session.state().brush.diameter;
-    let initial_opacity = opacity_val(&h);
-
-    let apply = |h: &mut ReproHarness, out: crate::UiEventOutcome| {
-        for a in out.into_ui_actions() {
-            h.dispatch_user(a);
-        }
-    };
-    let b0 = [brush_r.x + brush_r.width * 0.25, brush_r.y + brush_r.height * 0.5];
-    let b1 = [brush_r.x + brush_r.width * 0.55, b0[1]];
-    let b2 = [brush_r.x + brush_r.width * 0.85, b0[1]];
-    let o0 = [opacity_r.x + opacity_r.width * 0.80, opacity_r.y + opacity_r.height * 0.5];
-    let o1 = [opacity_r.x + opacity_r.width * 0.20, o0[1]];
-
-    h.now += 10 * MS;
-    let d_m = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, b0, vp, h.now));
-    apply(&mut h, d_m);
-    h.now += 10 * MS;
-    let m1 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, b1, vp, h.now));
-    apply(&mut h, m1);
-    let mid_size = h.session.state().brush.diameter;
-    assert!((mid_size - initial_size).abs() > 1.0, "mouse must adjust expanded Brushes Size: {initial_size} -> {mid_size}");
-
-    let d_t = h.touch(1, PointerPhase::Down, o0, 10);
-    apply(&mut h, d_t);
-    let m_t = h.touch(1, PointerPhase::Move, o1, 10);
-    apply(&mut h, m_t);
-    let u_t = h.touch(1, PointerPhase::Up, o1, 10);
-    apply(&mut h, u_t);
-
-    h.now += 10 * MS;
-    let m2 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, b2, vp, h.now));
-    apply(&mut h, m2);
-    h.now += 10 * MS;
-    let u_m = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, b2, vp, h.now));
-    apply(&mut h, u_m);
-    let final_size = h.session.state().brush.diameter;
-    let final_opacity = opacity_val(&h);
-    assert!(final_size > mid_size + 1.0, "expanded Brushes Size must continue moving after finger hits Brushes Opacity: {mid_size} -> {final_size}");
-    assert!((final_opacity - initial_opacity).abs() < 1e-4, "expanded Brushes Opacity must stay unchanged while shared configuration slider is held: {initial_opacity} -> {final_opacity}");
 }
 
 #[test]

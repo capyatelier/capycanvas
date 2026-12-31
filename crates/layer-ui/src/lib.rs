@@ -53,7 +53,7 @@ pub use session::surfaces::{
     BubbleSurfacePart, DropSurface, OpenSurface, PopupPressState, SteerKey, SteerKeys, SteerTarget,
     SurfaceEntry, SurfaceId, SurfaceKind, SurfaceOwner, SurfacePreset, steer_bubble,
     steer_column_divider, steer_column_stack, steer_fonts, steer_header_switch, steer_header_tool,
-    steer_bar_strip, steer_panel_switch, steer_panel_tab, steer_phone_bar,
+    steer_bar_strip, steer_panel_switch, steer_phone_bar,
     steer_quick_menu_drag, steer_tile,
 };
 mod dialog_presentation;
@@ -293,7 +293,7 @@ pub use layer_core::PortableId;
 pub use cursor::{BrushOutline, CanvasCursor, CanvasSystemCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,
     workspace_name_valid, workspace_name_validation, ContextMenu, ContextMenuItem, ContextTarget, CustomizationAction, CustomizationState,
-    PanelConfig, PanelContent, PanelControl, PanelControlView, PanelView, TabPresentation,
+    PanelConfig, PanelContent, PanelControl, PanelView, TabPresentation,
     PhoneGridInsertPreview, TabStyle, TileStyle, TileView, ToolChoice, ToolPickerView, ToolbarManagerView, ToolbarPromptView, ToolbarTile,
     canonical_tool_choice, tool_choice_localized,
 };
@@ -308,8 +308,8 @@ pub use layout::{
     ColumnIcon, ColumnStack, CompactEdgeStrip, Divider, DockBand, DockItem,
     DividerDrag, DividerGive, DockLayout, DockNode, DockTarget, LayoutOrigin, LayoutResolveInput, Edge, EdgeAlignment, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS,
     EDGE_GRAB_DISTANCE, quick_menu_edge_grab_at, FloatingGroup, FloatingResizeHandle,
-    FloatingToolbarLayout, GroupPlacement, PANEL_CONFIGURATION_WIDTH, PANEL_EXPANSION_MS, Panel,
-    NoticePlacement, PanelExpansion, PanelMeasurement, PanelScrollMeasurement, ResizeEdge, ResolvedLayout,
+    FloatingToolbarLayout, GroupPlacement, PANEL_EXPANSION_MS, Panel,
+    NoticePlacement, PanelMeasurement, PanelScrollMeasurement, ResizeEdge, ResolvedLayout,
     SettingsBarPosition, SettingsPresentation, WorkspacePreset,
 };
 pub use layer_render::CAPY_CORNER_CURVE;
