@@ -32,15 +32,23 @@ pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     }) || ctx.state().file_drop.current().is_some_and(|hint| hint.label.is_some())
 }
 
-pub(crate) fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
-    if let Some(AppPopupKey::CanvasBarMenu { id, .. }) = state.popups.open_menu_key() {
-        return Some(*id);
+pub(crate) fn open_canvas_menu_popup(state: &HostState) -> Option<CanvasBarMenuId> {
+    match state.popups.open_menu_key() {
+        Some(AppPopupKey::CanvasBarMenu { id, .. }) => Some(*id),
+        _ => None,
     }
-    let snap = state.snapshot.as_deref()?;
-    let command_drawer = state.panels.bar_editor_target(snap)
-        .is_some_and(|(_, t)| matches!(t, crate::panels::tool_settings::BarPopoverTarget::Drawer { slot: layer_ui::CanvasBarSlot::Command, .. }))
-        || snap.active_phone_sheet == Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Command });
-    command_drawer.then_some(CanvasBarMenuId::More)
+}
+
+pub(crate) fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
+    let command_drawer = state.snapshot.as_deref().is_some_and(|snap| {
+        state.panels.bar_editor_target(snap)
+            .is_some_and(|(_, t)| matches!(t, crate::panels::tool_settings::BarPopoverTarget::Drawer { slot: layer_ui::CanvasBarSlot::Command, .. }))
+            || snap.active_phone_sheet == Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Command })
+    });
+    if command_drawer {
+        return Some(CanvasBarMenuId::More);
+    }
+    open_canvas_menu_popup(state)
 }
 
 fn notice_avoid_rects(ctx: &CapyCtx<'_>) -> Vec<Bounds> {

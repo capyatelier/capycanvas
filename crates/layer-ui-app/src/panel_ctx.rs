@@ -171,7 +171,7 @@ pub(crate) fn paint_mounted_panel_with<'a>(
                 crate::panels::tool_settings::BarPopoverTarget::CommandGroup { context, group } => Some((context, group)),
                 crate::panels::tool_settings::BarPopoverTarget::Drawer { .. } => None,
             }),
-            open_canvas_menu: crate::overlays::open_canvas_menu(s),
+            open_canvas_menu: crate::overlays::open_canvas_menu_popup(s),
             phone_sheet,
             end_inset,
         };

@@ -735,7 +735,7 @@ impl Component for CapyComponent {
                     let loading_lang = matches!(ctx.state().settings_bar_morph.shown(), Some(crate::host::SettingsBarFace::Loading { .. }))
                         .then(|| ctx.frame().snapshot.map(|s| s.settings.settings.language));
                     let scrollbars = ctx.frame().scrollbars.clone();
-                    let open_menu = crate::overlays::open_canvas_menu(ctx.state());
+                    let open_menu = crate::overlays::open_canvas_menu_popup(ctx.state());
                     let popover_rev = ctx.state().panels.mount_for(PanelSlot::SettingsBarPopover, Panel::ToolSettings)
                         .map(|m| ctx.state().panels.state_revision(m));
                     let settings_key = has_settings.then(|| {

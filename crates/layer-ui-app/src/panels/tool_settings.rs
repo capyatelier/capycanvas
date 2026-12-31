@@ -10706,4 +10706,102 @@ mod tests {
         assert!(refreshed_out.rect.x >= out0.rect.max_x() - 1.0);
         assert_eq!(refreshed_out.pointer, None, "refreshed selection list submenu draws no pointer triangle");
     }
+
+    #[test]
+    fn selection_bar_more_stays_lit_while_list_submenu_is_open() {
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let sync_sel = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<layer_ui::UiSnapshot>, rev: &mut u64, acts: Vec<UiAction>| {
+            sync_sketch(s, host, snap, rev, vp, acts);
+            if let Some(shown) = s.canvas_bar_presentation().copied() {
+                sync_sketch(s, host, snap, rev, vp, [UiAction::RevealCanvasBar { context: shown.context, hold: shown.hold }]);
+            }
+            *rev += 500_000_000;
+            host.build_scene(vp, 1.0, Some(true), *rev)
+        };
+        let click_a11y = |host: &mut WorkspaceHost, author: &str, t: u64| {
+            let (node, _) = a11y_bounds(host, author).unwrap_or_else(|| panic!("missing {author}"));
+            host.apply_accessibility_action(accesskit::ActionRequest {
+                action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
+            }, t)
+        };
+        let bar_expanded = |host: &WorkspaceHost, author: &str| {
+            host.build_accessibility_tree().nodes.into_iter()
+                .find(|(_, n)| n.author_id() == Some(author))
+                .unwrap_or_else(|| panic!("missing bar node {author}"))
+                .1.is_expanded()
+        };
+        let quad_lit = |scene: &ctk_scene::SceneTransaction, rect: Rect| {
+            scene.display_list.commands.iter().any(|c| match c {
+                ctk_scene::DrawCmd::QuadSdf { rect: r, fill, .. } => {
+                    (r.x - rect.x).abs() < 1.0 && (r.y - rect.y).abs() < 1.0
+                        && (r.width - rect.width).abs() < 1.0 && (r.height - rect.height).abs() < 1.0
+                        && fill[3] > 0.0
+                }
+                _ => false,
+            })
+        };
+
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+            UiAction::Invoke { command: CommandId::ZoomOut },
+            UiAction::Invoke { command: CommandId::ZoomOut },
+            UiAction::Invoke { command: CommandId::SelectAll },
+        ]);
+
+        let _ = click_a11y(&mut host, "canvas-bar-more", rev + 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 2);
+        rev += 500_000_000;
+        let s1 = host.build_scene(vp, 1.0, Some(true), rev);
+        let (_, more_r) = a11y_bounds(&mut host, "canvas-bar-more").expect("bar More");
+        let (_, bar_copy_r) = a11y_bounds(&mut host, "canvas-bar-menu-copy").expect("bar Copy");
+        let (_, row_copy_r) = a11y_bounds(&mut host, "settings-bar-popover-copy").expect("list Copy row");
+        let (_, row_mask_r) = a11y_bounds(&mut host, "settings-bar-popover-mask").expect("list Mask row");
+        assert_eq!(bar_expanded(&host, "canvas-bar-more"), Some(true));
+        assert_eq!(bar_expanded(&host, "canvas-bar-menu-copy"), Some(false));
+        assert!(quad_lit(&s1.scene, more_r) && !quad_lit(&s1.scene, bar_copy_r));
+        assert!(!quad_lit(&s1.scene, row_copy_r) && !quad_lit(&s1.scene, row_mask_r));
+
+        let _ = click_a11y(&mut host, "settings-bar-popover-copy", rev + 1);
+        rev += 500_000_000;
+        let s2 = host.build_scene(vp, 1.0, Some(true), rev);
+        assert_eq!(bar_expanded(&host, "canvas-bar-more"), Some(true), "⋮ stays lit while Copy submenu is open");
+        assert_eq!(bar_expanded(&host, "canvas-bar-menu-copy"), Some(false), "bar Copy button stays unlit for list submenu");
+        assert!(quad_lit(&s2.scene, more_r) && !quad_lit(&s2.scene, bar_copy_r));
+        assert!(quad_lit(&s2.scene, row_copy_r) && !quad_lit(&s2.scene, row_mask_r));
+
+        let _ = click_a11y(&mut host, "settings-bar-popover-mask", rev + 1);
+        rev += 500_000_000;
+        let s3 = host.build_scene(vp, 1.0, Some(true), rev);
+        assert_eq!(bar_expanded(&host, "canvas-bar-more"), Some(true));
+        assert_eq!(bar_expanded(&host, "canvas-bar-menu-copy"), Some(false));
+        assert!(quad_lit(&s3.scene, row_mask_r) && !quad_lit(&s3.scene, row_copy_r));
+
+        let esc = key_press(KEYSYM_ESCAPE, "");
+        let _ = host.key_event(&esc, rev + 1);
+        rev += 500_000_000;
+        let s4 = host.build_scene(vp, 1.0, Some(true), rev);
+        assert!(host.active_menu_popup().is_none() && a11y_bounds(&mut host, "settings-bar-reset").is_some());
+        assert_eq!(bar_expanded(&host, "canvas-bar-more"), Some(true));
+        assert!(quad_lit(&s4.scene, more_r));
+        assert!(!quad_lit(&s4.scene, row_copy_r) && !quad_lit(&s4.scene, row_mask_r));
+
+        let _ = host.key_event(&esc, rev + 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 2);
+        rev += 500_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), rev);
+        assert!(a11y_bounds(&mut host, "settings-bar-reset").is_none());
+
+        let bar_copy_pt = [bar_copy_r.x + bar_copy_r.width * 0.5, bar_copy_r.y + bar_copy_r.height * 0.5];
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, bar_copy_pt, vp, rev + 1));
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, bar_copy_pt, vp, rev + 2));
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 3);
+        rev += 500_000_000;
+        let s5 = host.build_scene(vp, 1.0, Some(true), rev);
+        assert!(host.active_menu_popup().is_some());
+        assert_eq!(bar_expanded(&host, "canvas-bar-menu-copy"), Some(true));
+        assert_eq!(bar_expanded(&host, "canvas-bar-more"), Some(false));
+        assert!(quad_lit(&s5.scene, bar_copy_r) && !quad_lit(&s5.scene, more_r));
+    }
 }
