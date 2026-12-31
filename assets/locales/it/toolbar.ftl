@@ -62,3 +62,4 @@ toolbar-layer-count = { $count ->
     }
 toolbar-edit-shape = Modifica forma
 toolbar-snap-objects = Aggancia oggetti
+toolbar-bar-full = La barra è piena

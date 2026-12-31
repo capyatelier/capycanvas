@@ -64,3 +64,4 @@ toolbar-layer-count = { $count ->
     }
 toolbar-edit-shape = Изменить фигуру
 toolbar-snap-objects = Привязка объектов
+toolbar-bar-full = Панель заполнена

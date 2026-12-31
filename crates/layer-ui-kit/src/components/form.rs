@@ -271,6 +271,7 @@ pub struct OrderedListGeometry {
     pub pitch: f32,
     pub count: usize,
     pub midpoint_after: bool,
+    pub gap: Option<(usize, f32)>,
 }
 
 pub struct OrderedListDrag {
@@ -291,6 +292,19 @@ impl OrderedListDrag {
 
     fn slot(&self, y: f32) -> usize {
         let g = self.geometry;
+        let y = match g.gap {
+            Some((cut, advance)) if cut >= g.first => {
+                let gap_top = g.origin_y + (cut - g.first) as f32 * g.pitch;
+                if y <= gap_top {
+                    y
+                } else if y < gap_top + advance {
+                    gap_top
+                } else {
+                    y - advance
+                }
+            }
+            _ => y,
+        };
         let pos = (y - g.origin_y) / g.pitch;
         let slot = if g.midpoint_after {
             (pos + 0.5).floor() + g.first as f32
@@ -4033,7 +4047,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let grab = rows.iter().find(|(index, _)| *index == from)?.1;
         let (&(first, top), &(last, bottom)) = (rows.first()?, rows.last()?);
         let pitch = (bottom.max_y() - top.y) / (last + 1 - first) as f32;
-        let geometry = OrderedListGeometry { origin_y: top.y, first, pitch, count, midpoint_after: false };
+        let geometry = OrderedListGeometry { origin_y: top.y, first, pitch, count, midpoint_after: false, gap: None };
         self.drag = Some((item, OrderedListDrag::pickup(from, event, grab, geometry)));
         Some(Update::consumed().with_capture().with_rebuild())
     }
@@ -5024,7 +5038,7 @@ mod tests {
     fn ordered_list_drag_preserves_midpoint_rounding_for_both_hosts() {
         let grab = Rect::new(0.0, 0.0, 200.0, 40.0);
         let down = PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, [10.0, 20.0], [400.0, 400.0], 1);
-        let form_geo = OrderedListGeometry { origin_y: 0.0, first: 0, pitch: 40.0, count: 4, midpoint_after: false };
+        let form_geo = OrderedListGeometry { origin_y: 0.0, first: 0, pitch: 40.0, count: 4, midpoint_after: false, gap: None };
         let bar_geo = OrderedListGeometry { midpoint_after: true, ..form_geo };
         let mut form_drag = OrderedListDrag::pickup(0, &down, grab, form_geo);
         let mut bar_drag = OrderedListDrag::pickup(0, &down, grab, bar_geo);

@@ -764,8 +764,9 @@ impl Component for CapyComponent {
                     let popover_key = ctx.frame().snapshot.and_then(|s| ctx.state().panels.bar_editor_target(s).map(|(g, target)| {
                         let slot = target.slot();
                         let opener = ctx.state().bar_more_rect(slot).map(|r| r.to_array().map(f32::to_bits));
+                        let overflow = crate::panels::tool_settings::bar_overflow_line(s, slot, ctx.frame().settings_bar.map(|(_, fit)| fit));
                         (g, target, s.revision, ctx.frame().usable_viewport.to_array().map(f32::to_bits),
-                            s.controls.surface_revision(slot.control_surface()), opener)
+                            s.controls.surface_revision(slot.control_surface()), opener, overflow)
                     }));
                     let is_phone = ctx.frame().resolved.is_some_and(|r| r.phone.is_some());
                     (face_key, loading_lang, ctx.frame().theme, scrollbars, open_menu, popover_rev, settings_key, popover_key, is_phone)
@@ -2580,6 +2581,9 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
             s.layout.workspace.layout.phone_tool_settings_bar(s.layout.phone.preset),
             crate::phone::filter_try_bar(s).map(|b| (b.context, b.key.clone(), b.items.len(), b.completion.len())),
         ))
+    });
+    let _overflow = inputs.read(move |ctx| {
+        crate::panels::tool_settings::bar_overflow_line(sheet_snap(ctx, kind)?, slot, ctx.frame().settings_bar.map(|(_, fit)| fit))
     });
     let _layout_ext = inputs.read(move |ctx| {
         crate::phone::sheet_retained_key(ctx, &phone, kind, ctx.state().phone.keyboard_focused)

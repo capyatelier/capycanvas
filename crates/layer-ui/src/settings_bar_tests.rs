@@ -660,12 +660,13 @@ fn settings_bar_publishes_hidden_entries_menus_custom_actions_and_reserves_wides
     };
     let wide = fit_settings_bar_in(&bar, &measure, 900., false);
     let slider_count = wide.items.iter().filter(|e| matches!(e.id.as_str(), "opacity" | "tolerance" | "edge_offset" | "grain_depth")).count();
-    assert_eq!(slider_count, 3, "at most three ordinary sliders fit on the bar; surplus stays in ⋮");
-    assert!(!wide.items.iter().any(|e| e.id == "grain_depth"));
+    assert_eq!(slider_count, 4, "all four ordinary sliders fit on a wide bar: {:?}", wide.items);
+    assert!(wide.items.iter().any(|e| e.id == "grain_depth"));
 
     let shrunk = fit_settings_bar_in(&bar, &measure, 360., true);
     let shrunk_sliders = shrunk.items.iter().filter(|e| matches!(e.id.as_str(), "opacity" | "tolerance" | "edge_offset" | "grain_depth")).count();
-    assert_eq!(shrunk_sliders, 3, "shrinking fits all three sliders on 360 px without paging: {:?}", shrunk.items);
+    assert_eq!(shrunk_sliders, 3, "shrinking fits three sliders in prefix order on 360 px: {:?}", shrunk.items);
+    assert_eq!(shrunk.items.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["opacity", "tolerance", "edge_offset"]);
 
     let narrow = fit_settings_bar_in(&bar, &measure, 260., true);
     let narrow_sliders = narrow.items.iter().filter(|e| matches!(e.id.as_str(), "opacity" | "tolerance" | "edge_offset" | "grain_depth")).count();
@@ -4003,4 +4004,89 @@ fn command_bar_with_registered_key_and_rows_shares_offers_menus_resets_and_phone
     assert_eq!(phone.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings }));
     phone.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
     assert_eq!(phone.state.active_phone_sheet(), None, "hiding tool settings bar closes settings owner sheet");
+}
+
+#[test]
+fn five_sliders_fit_on_wide_bar_and_overflow_line_marks_exact_prefix() {
+    let mut s = sketch_session();
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }).unwrap();
+    let default_bar = s.state.settings_bar.as_ref().expect("pencil settings bar").clone();
+    let key = default_bar.key.as_deref().unwrap().to_owned();
+    let bar_ids: Vec<&str> = default_bar.items.iter().filter_map(|i| i.setting_id()).collect();
+    let entry_vis: Vec<&str> = default_bar.entries.iter().filter(|e| e.visible && e.item.is_some()).map(|e| e.id.as_str()).collect();
+    assert_eq!(bar_ids, entry_vis, "unsaved brush bar and list share one order");
+
+    let slider_ids: Vec<String> = default_bar.entries.iter()
+        .filter(|e| e.item.as_ref().and_then(|i| i.setting.as_ref()).is_some_and(|st| matches!(st.face, CanvasBarFace::ScalarGlyph | CanvasBarFace::ScalarName)))
+        .map(|e| e.id.clone())
+        .take(5)
+        .collect();
+    assert_eq!(slider_ids.len(), 5, "pencil exposes at least five sliders: {slider_ids:?}");
+    let entries: Vec<BarEntry> = slider_ids.iter().map(|id| BarEntry { id: id.clone(), visible: true }).collect();
+    customize(&mut s, CustomizationAction::SetBarSettings { key: key.clone(), entries });
+    let bar = s.state.settings_bar.as_ref().unwrap().clone();
+    let measure = CanvasBarMeasure {
+        context: bar.context,
+        label: 0.,
+        items: vec![140.; bar.items.len()],
+        completion: Vec::new(),
+        more: 36.,
+        height: 36.,
+        gap: TILE_GAP,
+        padding: 0.,
+    };
+    let wide = fit_settings_bar_in(&bar, &measure, 1000., false);
+    assert_eq!(wide.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), slider_ids.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(bar.overflow_line_index(|id| wide.items.iter().any(|r| r.id == id)), None);
+
+    let narrow = fit_settings_bar_in(&bar, &measure, 360., false);
+    assert_eq!(narrow.items.len(), 3);
+    assert_eq!(bar.overflow_line_index(|id| narrow.items.iter().any(|r| r.id == id)), Some(3));
+
+    let gapped = vec![
+        BarEntry { id: slider_ids[0].clone(), visible: true },
+        BarEntry { id: slider_ids[1].clone(), visible: false },
+        BarEntry { id: slider_ids[2].clone(), visible: false },
+        BarEntry { id: slider_ids[3].clone(), visible: true },
+        BarEntry { id: slider_ids[4].clone(), visible: true },
+    ];
+    customize(&mut s, CustomizationAction::SetBarSettings { key, entries: gapped });
+    let gbar = s.state.settings_bar.as_ref().unwrap().clone();
+    let gmeasure = CanvasBarMeasure { items: vec![140.; gbar.items.len()], context: gbar.context, ..measure };
+    let one_fit = fit_settings_bar_in(&gbar, &gmeasure, 180., false);
+    assert_eq!(one_fit.items.len(), 1);
+    assert_eq!(gbar.overflow_line_index(|id| one_fit.items.iter().any(|r| r.id == id)), Some(1));
+
+    let mut f = sketch_session();
+    f.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "selective_color".into() } }).unwrap();
+    let sc = f.state.settings_bar.as_ref().expect("selective color bar").clone();
+    let sc_measure = CanvasBarMeasure {
+        context: sc.context,
+        label: 0.,
+        items: vec![120.; sc.items.len()],
+        completion: vec![36.; sc.completion.len()],
+        more: 36.,
+        height: 36.,
+        gap: TILE_GAP,
+        padding: 0.,
+    };
+    let phone_sc = fit_settings_bar_in(&sc, &sc_measure, 360., true);
+    assert!(!phone_sc.items.iter().any(|r| r.id == "black"));
+    assert_eq!(sc.overflow_line_index(|id| phone_sc.items.iter().any(|r| r.id == id)), Some(4));
+
+    let mut sc_with_bottom: Vec<BarEntry> = sc.entries.iter().map(|e| BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+    let extra_idx = sc_with_bottom.iter().position(|e| !e.visible).expect("a hidden bottom control");
+    sc_with_bottom[extra_idx].visible = true;
+    customize(&mut f, CustomizationAction::SetBarSettings { key: "filter/selective_color".into(), entries: sc_with_bottom });
+    let sc2 = f.state.settings_bar.as_ref().unwrap().clone();
+    let sc2_measure = CanvasBarMeasure {
+        context: sc2.context,
+        items: sc2.items.iter().map(|i| if i.setting_id() == Some("filter-scope") { 72. } else if i.setting.as_ref().is_some_and(|st| st.row == CanvasBarRow::Bottom) { 36. } else { 120. }).collect(),
+        completion: vec![36.; sc2.completion.len()],
+        ..sc_measure
+    };
+    let phone_sc2 = fit_settings_bar_in(&sc2, &sc2_measure, 360., true);
+    assert!(!phone_sc2.items.iter().any(|r| r.id == "black"));
+    assert!(phone_sc2.items.iter().any(|r| r.id == sc2.entries[extra_idx].id));
+    assert_eq!(sc2.overflow_line_index(|id| phone_sc2.items.iter().any(|r| r.id == id)), None);
 }

@@ -209,6 +209,7 @@ fn phone_settings_bar_natural_extent(
         tool_key,
         count,
         options.touch_targets,
+        options.overflow_at,
         [
             options.bottom_extra.to_bits(),
             base.open.width.to_bits(),

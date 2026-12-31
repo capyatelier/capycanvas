@@ -156,7 +156,7 @@ pub(crate) enum PanelPart {
         shape: ColorShape, hdr_range: Option<[f32; 2]>, hdr_sensitive: bool, context: Option<layer_ui::ColorEditContext>,
     },
     TileGrip { group: u32, panel: Panel, tx: TransformId },
-    BarReorderGrip { id: u64, index: usize, row_top: f32, pitch: f32, count: usize, node: accesskit::NodeId },
+    BarReorderGrip { id: u64, index: usize, list_top: f32, pitch: f32, count: usize, gap: Option<(usize, f32)>, node: accesskit::NodeId },
     BarSettingReset { entry_id: u64 },
     PhoneSheetFilterAction { context: layer_ui::CanvasBarContext, target: layer_ui_kit::components::header::PhoneFooterTarget, enabled: bool },
 }

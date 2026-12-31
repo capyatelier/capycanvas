@@ -59,3 +59,4 @@ toolbar-editing-mask = กำลังแก้ไขมาสก์ { $name }
 toolbar-layer-count = { $count } เลเยอร์
 toolbar-edit-shape = แก้ไขรูปทรง
 toolbar-snap-objects = ดูดติดวัตถุ
+toolbar-bar-full = แถบเต็มแล้ว

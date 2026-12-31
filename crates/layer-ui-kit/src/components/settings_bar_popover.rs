@@ -23,11 +23,13 @@ pub struct SettingsBarRowDecoration<'a> {
 #[derive(Clone, Copy, Default)]
 pub struct SettingsBarPopoverOptions<'a> {
     pub touch_targets: bool, pub edit: Option<SettingsBarEditAction<'a>>, pub bottom_extra: f32, pub keep_clear: Option<Rect>,
+    pub overflow_at: Option<usize>,
 }
 
 pub struct SettingsBarPopover {
     pub outline: ctk_scene::PopupOutline, pub reset: Rect, pub list: Rect, pub edit: Option<Rect>, edit_icon_only: bool,
     pub body_height: f32, pub pitch: f32, row_height: f32, touch_targets: bool,
+    overflow_at: Option<usize>, overflow_height: f32, overflow_advance: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -58,10 +60,13 @@ impl SettingsBarPopover {
         Rect::new(rect.x - (w - rect.width) * 0.5, rect.y - (h - rect.height) * 0.5, w, h)
     }
 
-    fn metrics(m: &CapyMetrics, count: usize, options: SettingsBarPopoverOptions<'_>) -> (f32, f32, f32) {
+    fn metrics(m: &CapyMetrics, count: usize, options: SettingsBarPopoverOptions<'_>) -> (f32, f32, f32, f32, f32) {
         let (row_height, pitch) = (m.control_height + m.spacing.sm + 2.0, m.control_height + m.spacing.md + 2.0);
-        let content_height = if count == 0 { 0.0 } else { count as f32 * pitch - (pitch - row_height) };
-        (row_height, pitch, content_height + options.bottom_extra.max(0.0))
+        let overflow_height = m.typography.caption.line_height.max(18.0);
+        let overflow_advance = overflow_height + (pitch - row_height);
+        let overflow_extra = if options.overflow_at.is_some_and(|cut| cut < count) { overflow_advance } else { 0.0 };
+        let content_height = if count == 0 { 0.0 } else { count as f32 * pitch - (pitch - row_height) + overflow_extra };
+        (row_height, pitch, content_height + options.bottom_extra.max(0.0), overflow_height, overflow_advance)
     }
 
     pub fn natural_height(m: &CapyMetrics, header: SettingsBarHeader, pad_bottom: f32, count: usize, options: SettingsBarPopoverOptions<'_>) -> f32 {
@@ -105,7 +110,7 @@ impl SettingsBarPopover {
         title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions<'_>,
     ) -> Self {
         let m = &theme.metrics;
-        let (row_height, pitch, body_height) = Self::metrics(m, count, options);
+        let (row_height, pitch, body_height, overflow_height, overflow_advance) = Self::metrics(m, count, options);
         let centered = |height: f32| c.y + header.top + (header.height - height) * 0.5;
         let button_y = centered(m.control_height);
         let reset_w = theme.button_natural_width(crate::CapyButton::Ghost, ctx.tone, |s| ctx.measure_text(reset_label, s, None).width.ceil());
@@ -125,7 +130,12 @@ impl SettingsBarPopover {
         paint_text_styled(ctx, heading, title, header.title, theme.palette.text, TextAlign::Start, Some(1));
         let body_y = c.y + header.total();
         let list = Rect::new(c.x + list_pad_x, body_y, (c.width - list_pad_x * 2.0).max(0.0), (c.max_y() - body_y - pad_bottom).max(0.0));
-        Self { outline: ctk_scene::PopupOutline::rectangular(c), reset, list, edit, edit_icon_only, body_height, pitch, row_height, touch_targets: options.touch_targets }
+        let overflow_at = options.overflow_at.filter(|&cut| cut < count);
+        Self {
+            outline: ctk_scene::PopupOutline::rectangular(c), reset, list, edit, edit_icon_only,
+            body_height, pitch, row_height, touch_targets: options.touch_targets,
+            overflow_at, overflow_height, overflow_advance,
+        }
     }
 
     pub fn paint_edit<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, edit: SettingsBarEditAction<'_>, state: Interaction) {
@@ -148,8 +158,44 @@ impl SettingsBarPopover {
         ctk::Checkbox { class: crate::CapyCheckbox::Compact, rect, checked, label: None, state }.paint(ctx, theme);
     }
 
+    pub fn overflow_gap(&self) -> Option<(usize, f32)> {
+        self.overflow_at.map(|cut| (cut, self.overflow_advance))
+    }
+
+    pub fn overflow_line_rect(&self) -> Option<Rect> {
+        self.overflow_at.map(|cut| Rect::new(self.list.x, self.list.y + cut as f32 * self.pitch, self.list.width, self.overflow_height))
+    }
+
+    pub fn paint_overflow_line<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, label: &str) -> Option<Rect> {
+        let rect = self.overflow_line_rect()?;
+        let style = theme.metrics.typography.caption;
+        let color = theme.palette.standalone_accent;
+        let pad_x = theme.metrics.spacing.sm;
+        let gap = theme.metrics.spacing.sm;
+        let text_w = ctx.measure_text(label, style, None).width.ceil().min((rect.width - pad_x * 2.0).max(0.0));
+        let text_x = rect.x + (rect.width - text_w) * 0.5;
+        let text_y = rect.y + (rect.height - style.line_height) * 0.5;
+        let line_h = 1.5;
+        let line_y = (rect.y + (rect.height - line_h) * 0.5).round();
+        let left_w = (text_x - gap - (rect.x + pad_x)).max(0.0);
+        if left_w > 0.0 {
+            ctx.declare(Rect::new(rect.x + pad_x, line_y, left_w, line_h)).fill(color).finish();
+        }
+        let right_x = text_x + text_w + gap;
+        let right_w = (rect.max_x() - pad_x - right_x).max(0.0);
+        if right_w > 0.0 {
+            ctx.declare(Rect::new(right_x, line_y, right_w, line_h)).fill(color).finish();
+        }
+        paint_text_styled(ctx, Rect::new(text_x, text_y, text_w, style.line_height), label, style, color, TextAlign::Center, Some(1));
+        Some(rect)
+    }
+
+    fn row_y(&self, idx: usize) -> f32 {
+        self.list.y + idx as f32 * self.pitch + if self.overflow_at.is_some_and(|cut| idx >= cut) { self.overflow_advance } else { 0.0 }
+    }
+
     pub fn row(&self, theme: &CapyTheme, idx: usize, has_icon: bool, has_reset: bool) -> SettingsBarPopoverRow {
-        Self::columns(theme, Rect::new(self.list.x, self.list.y + idx as f32 * self.pitch, self.list.width, self.row_height), has_icon, has_reset)
+        Self::columns(theme, Rect::new(self.list.x, self.row_y(idx), self.list.width, self.row_height), has_icon, has_reset)
     }
 
     fn columns(theme: &CapyTheme, row: Rect, has_icon: bool, has_reset: bool) -> SettingsBarPopoverRow {
@@ -182,7 +228,11 @@ impl SettingsBarPopover {
 
     #[allow(clippy::too_many_arguments)]
     pub fn paint_drag_feedback<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, from_idx: usize, to_idx: usize, offset: [f32; 2], scroll_y: f32, label: &str) {
-        let insert_y = (self.list.y + to_idx as f32 * self.pitch - scroll_y).clamp(self.list.y, self.list.max_y());
+        let gap = match self.overflow_at {
+            Some(cut) if to_idx > cut || (to_idx == cut && from_idx >= cut) => self.overflow_advance,
+            _ => 0.0,
+        };
+        let insert_y = (self.list.y + to_idx as f32 * self.pitch + gap - scroll_y).clamp(self.list.y, self.list.max_y());
         let ghost = self.row(theme, from_idx, false, false).row.translate(offset[0], offset[1] - scroll_y);
         super::form::paint_reorder_feedback(ctx, theme, self.list, insert_y, ghost, label);
     }
@@ -260,5 +310,49 @@ mod tests {
         let mid_opts = SettingsBarPopoverOptions { keep_clear: Some(mid_usable), ..ordinary };
         let mid_size = SettingsBarPopover::layout(&theme, mid_opener, mid_usable, 20, mid_opts);
         assert_eq!(mid_size.height, six);
+    }
+
+    #[test]
+    fn overflow_line_places_between_rows_and_drag_skips_it() {
+        let theme = CapyTheme::light_default();
+        let vp = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        let opener = Rect::new(500.0, 740.0, 36.0, 36.0);
+        let plain = SettingsBarPopoverOptions::default();
+        let with_line = SettingsBarPopoverOptions { overflow_at: Some(2), ..plain };
+        let (popup, cmds) = capture([1280.0, 800.0], |ctx| {
+            let p = SettingsBarPopover::paint(ctx, &theme, opener, vp, "Pencil", "Reset", 5, with_line);
+            p.paint_overflow_line(ctx, &theme, "Bar is full");
+            p
+        });
+        let r1 = popup.row(&theme, 1, true, false).row;
+        let r2 = popup.row(&theme, 2, true, false).row;
+        let line = popup.overflow_line_rect().expect("overflow line rect");
+        assert!(line.y > r1.max_y() && line.max_y() < r2.y, "line {line:?} sits between row 1 {r1:?} and row 2 {r2:?}");
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Bar is full")));
+        let h_plain = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), SettingsBarPopover::PAD_Y, 5, plain);
+        let h_line = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), SettingsBarPopover::PAD_Y, 5, with_line);
+        assert!((h_line - h_plain - popup.overflow_gap().unwrap().1).abs() < 0.01);
+
+        let geo = crate::components::form::OrderedListGeometry {
+            origin_y: popup.list.y,
+            first: 0,
+            pitch: popup.pitch,
+            count: 5,
+            midpoint_after: true,
+            gap: popup.overflow_gap(),
+        };
+        let r3 = popup.row(&theme, 3, true, false).row;
+        let mut scroll = ctk::ScrollView::new(ctk::ScrollAreaKey(1));
+        let down = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, [r3.x + 10.0, r3.y + r3.height * 0.5], [1280.0, 800.0], 1);
+        let mut drag = crate::components::form::OrderedListDrag::pickup(3, &down, r3, geo);
+        let over_line = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Move, [r3.x + 10.0, line.y + line.height * 0.5], [1280.0, 800.0], 2);
+        let _ = drag.track::<()>( &over_line, &mut scroll);
+        assert_eq!(drag.state().to, 2);
+        let over_r1 = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Move, [r3.x + 10.0, r1.y + 4.0], [1280.0, 800.0], 3);
+        let _ = drag.track::<()>( &over_r1, &mut scroll);
+        assert_eq!(drag.state().to, 1);
+        let over_r4 = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Move, [r3.x + 10.0, popup.row(&theme, 4, true, false).row.max_y() - 2.0], [1280.0, 800.0], 4);
+        let _ = drag.track::<()>( &over_r4, &mut scroll);
+        assert_eq!(drag.state().to, 5);
     }
 }

@@ -237,7 +237,7 @@ pub struct SettingsBarFit {
 }
 
 pub const BRUSH_GUIDES_SETTING_ID: &str = "brush-guides";
-const MAX_ORDINARY_SLIDERS: usize = 3;
+const DEFAULT_FILTER_SLIDERS: usize = 3;
 pub(crate) const TWO_ROW_OUTER_PADDING: f32 = 4.;
 pub(crate) const TWO_ROW_GAP: f32 = 2.;
 const LEVELS_PLOT_HEIGHT: f32 = 76.;
@@ -253,8 +253,6 @@ fn is_ordinary_slider(face: CanvasBarFace) -> bool {
     matches!(face, CanvasBarFace::ScalarGlyph | CanvasBarFace::ScalarName)
 }
 
-const NEEDS_FULL_WIDTH: &[&str] = &["text-style", "text-bend-reset"];
-
 pub fn fit_settings_bar_in(
     bar: &CanvasBarView,
     measure: &CanvasBarMeasure,
@@ -266,7 +264,7 @@ pub fn fit_settings_bar_in(
     let gap = measure.gap.max(0.);
     let bottom_height = measure.height.max(0.);
     let more_width = measure.more.max(0.);
-    let (mut scope_natural, mut slots, mut upper_slots, mut sliders_kept) = (None, Vec::new(), Vec::new(), 0usize);
+    let (mut scope_natural, mut slots, mut upper_slots) = (None, Vec::new(), Vec::new());
     for (index, item) in bar.items.iter().enumerate() {
         let Some(setting) = item.setting.as_ref() else { continue };
         let natural = measure.items.get(index).copied().unwrap_or(0.);
@@ -275,10 +273,6 @@ pub fn fit_settings_bar_in(
         } else if setting.row == CanvasBarRow::Upper {
             upper_slots.push(UpperSlot { id: setting.id.as_str(), face: setting.face, natural });
         } else {
-            if is_ordinary_slider(setting.face) {
-                if sliders_kept >= MAX_ORDINARY_SLIDERS { continue; }
-                sliders_kept += 1;
-            }
             let (min, compact_w) = match setting.face {
                 CanvasBarFace::ScalarGlyph => ((natural * 0.65).clamp(68., 120.).min(natural), None),
                 CanvasBarFace::ScalarName => ((natural * 0.62).clamp(84., 120.).min(natural), None),
@@ -320,7 +314,9 @@ pub fn fit_settings_bar_in(
             slots.iter().map(|s| s.width).sum::<f32>() + gap * (slots.len() - 1) as f32 + if reserved > 0. { gap + reserved } else { 0. }
         }
     };
-    if total_w_for(&slots, false) > inner_limit { slots.retain(|s| !NEEDS_FULL_WIDTH.contains(&s.id)); }
+    if !bar.has_drawer() && total_w_for(&slots, false) > inner_limit {
+        slots.retain(|s| s.id != "text-bend-reset");
+    }
     let shed = |slots: &mut [Slot<'_>], excess: f32, floor_of: &dyn Fn(&Slot<'_>) -> f32| {
         let slack: f32 = slots.iter().map(|s| (s.width - floor_of(s)).max(0.)).sum();
         if slack > 0. {
@@ -1605,7 +1601,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let saved = own
             .or_else(|| (base != preset).then(|| self.state.workspace.layout.bar_settings.get(&format!("brush/{base}"))).flatten())
             .map(Vec::as_slice);
-        let (resolved, mut options, ring_ids) = self.brush_bar_entries(saved);
+        let (resolved, mut options) = self.brush_bar_entries(saved);
         let entries: Vec<SettingsBarEntry> = resolved
             .into_iter()
             .map(|entry| {
@@ -1621,13 +1617,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !entries.iter().any(|e| e.item.is_some()) {
             return None;
         }
-        let mut items: Vec<CanvasBarItem> = if saved.is_some() {
-            entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect()
-        } else {
-            ring_ids.iter()
-                .filter_map(|&id| entries.iter().find(|e| e.id == id && e.visible).and_then(|e| e.item.clone()))
-                .collect()
-        };
+        let mut items: Vec<CanvasBarItem> = entries
+            .iter()
+            .filter(|e| e.visible)
+            .filter_map(|e| e.item.clone())
+            .collect();
         if self.brush_guides_active() {
             items.push(self.brush_guides_bar_item());
         }
@@ -1635,7 +1629,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(SettingsBarSource { key: Some(key), mode: BarMode::Standard, label, items, entries, completion: Vec::new(), resettable })
     }
 
-    fn brush_bar_entries(&self, saved: Option<&[BarEntry]>) -> (Vec<BarEntry>, Vec<ToolOption>, Vec<&'static str>) {
+    fn brush_bar_entries(&self, saved: Option<&[BarEntry]>) -> (Vec<BarEntry>, Vec<ToolOption>) {
         let ring_ids: Vec<&'static str> = self.brush_ring_settings().iter().map(|s| s.id).collect();
         let panel_ids: Vec<&'static str> = panel_row_setting_ids(&self.state.tool_settings_panel())
             .into_iter()
@@ -1647,10 +1641,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 options.push(ToolOption::Numeric(setting));
             }
         }
-        let mut defaults: Vec<(&str, bool)> = panel_ids.iter().map(|&id| (id, saved.is_none() && ring_ids.contains(&id))).collect();
-        for &id in &ring_ids {
+        let mut defaults: Vec<(&str, bool)> = ring_ids.iter().map(|&id| (id, saved.is_none())).collect();
+        for &id in &panel_ids {
             if !defaults.iter().any(|(d, _)| *d == id) {
-                defaults.push((id, saved.is_none()));
+                defaults.push((id, false));
             }
         }
         for entry in saved.unwrap_or_default() {
@@ -1670,7 +1664,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => None,
             }));
         }
-        (entries, options, ring_ids)
+        (entries, options)
     }
 
     pub(super) fn bind_typing_properties(&self, entries: &mut [SettingsBarEntry], phone: bool) {
@@ -1783,7 +1777,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let hidden = (program.time && matches!(pkey, "speed" | "time"))
                             || is_spatial_hidden(program_id, pkey)
                             || matches!(program_id, "paper" | "gradient_fill" | "white_balance" | "black_white");
-                        let vis = if hidden || visible_numbers >= MAX_ORDINARY_SLIDERS {
+                        let vis = if hidden || visible_numbers >= DEFAULT_FILTER_SLIDERS {
                             false
                         } else {
                             visible_numbers += 1;

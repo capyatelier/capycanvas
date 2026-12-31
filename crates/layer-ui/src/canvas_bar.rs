@@ -499,6 +499,25 @@ impl CanvasBarView {
         self.key.as_deref().is_some_and(is_settings_bar_key) && self.entries.iter().any(|entry| entry.item.is_some())
     }
 
+    pub fn overflow_line_index(&self, is_placed: impl Fn(&str) -> bool) -> Option<usize> {
+        let mut last_placed = None;
+        let mut saw_missing = false;
+        for (vis_idx, entry) in self.entries.iter().filter(|e| e.item.is_some()).enumerate() {
+            if !entry.visible {
+                continue;
+            }
+            if is_placed(&entry.id) {
+                if saw_missing {
+                    return None;
+                }
+                last_placed = Some(vis_idx);
+            } else {
+                saw_missing = true;
+            }
+        }
+        saw_missing.then(|| last_placed.map_or(0, |idx| idx + 1))
+    }
+
     pub fn move_entry(&self, from: usize, to: usize) -> Option<UiAction> {
         let key = self.key.as_deref()?;
         if from == to {
@@ -1765,10 +1784,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             let label = self.state.settings_bar_title(key);
-            let hide_hardness = phone && key == "select/brush" && self.snap_selection_active();
+            if phone && key == "select/brush" && self.snap_selection_active()
+                && let Some(entry) = entries.iter_mut().find(|e| e.id == "selection_brush_hardness")
+            {
+                entry.item = None;
+                entry.reset = None;
+            }
             let mut items: Vec<_> = entries
                 .iter()
-                .filter(|e| e.visible && !(hide_hardness && e.id == "selection_brush_hardness"))
+                .filter(|e| e.visible)
                 .filter_map(|e| e.item.clone())
                 .collect();
             if key == "vector_eraser" && self.has_brush_guides() {

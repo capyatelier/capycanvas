@@ -62,3 +62,4 @@ toolbar-layer-count = { $count ->
     }
 toolbar-edit-shape = Form bearbeiten
 toolbar-snap-objects = Objekte einrasten
+toolbar-bar-full = Leiste ist voll

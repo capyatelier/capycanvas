@@ -59,3 +59,4 @@ toolbar-editing-mask = Đang sửa mặt nạ { $name }
 toolbar-layer-count = { $count } lớp
 toolbar-edit-shape = Sửa hình dạng
 toolbar-snap-objects = Bắt dính đối tượng
+toolbar-bar-full = Thanh đã đầy

@@ -131,3 +131,4 @@ toolbar-layer-count = { $count } lapisan
 
 toolbar-edit-shape = Edit bentuk
 toolbar-snap-objects = Lekatkan objek
+toolbar-bar-full = Bilah penuh

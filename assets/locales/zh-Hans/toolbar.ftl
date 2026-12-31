@@ -59,3 +59,4 @@ toolbar-editing-mask = 正在编辑{ $name }的蒙版
 toolbar-layer-count = { $count } 个图层
 toolbar-edit-shape = 编辑形状
 toolbar-snap-objects = 吸附对象
+toolbar-bar-full = 该栏已满

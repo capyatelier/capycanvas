@@ -1337,8 +1337,14 @@ fn the_typing_bar_and_the_tool_offer_the_same_choices() {
     ));
     assert!(bar.items.iter().any(|item| matches!(&item.option, ToolOption::Numeric(field) if field.id == "size")));
     let measure = CanvasBarMeasure { items: vec![110., 118., 72., 36.], completion: vec![36.; 2], more: 32., height: 36., gap: 4., ..measure(bar, 0.) };
-    let shown = |width| fit_settings_bar_in(bar, &measure, width, true).items.into_iter().map(|item| item.id.to_string()).collect::<Vec<_>>();
-    assert_eq!(shown(344.), ["text-font", "size", "text-align"], "a phone keeps Align and leaves B and I to Aa");
+    let fit = |width| fit_settings_bar_in(bar, &measure, width, true);
+    let shown = |width| fit(width).items.into_iter().map(|item| item.id.to_string()).collect::<Vec<_>>();
+    let phone_fit = fit(344.);
+    assert_eq!(shown(344.), ["text-font", "size", "text-style", "text-align"]);
+    assert!(phone_fit.items.iter().find(|i| i.id == "text-style").unwrap().compact);
+    let tight_fit = fit(300.);
+    assert_eq!(shown(300.), ["text-font", "size", "text-style"]);
+    assert_eq!(bar.overflow_line_index(|id| tight_fit.items.iter().any(|r| r.id == id)), Some(3));
     assert_eq!(shown(700.), ["text-font", "size", "text-style", "text-align"]);
     let done = bar.completion.iter().find(|item| item.accent).expect("Done");
     let ToolOption::Choice { items, .. } = &done.option else { panic!("a button") };

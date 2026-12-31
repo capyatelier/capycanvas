@@ -91,13 +91,43 @@ pub(crate) fn settings_bar_phone_bottom_extra(metrics: &layer_ui_kit::CapyMetric
     (corner_r - metrics.radius.control - margin - metrics.drawer.padding).max(0.0)
 }
 
+pub(crate) fn bar_overflow_line(
+    snap: &layer_ui::UiSnapshot,
+    slot: CanvasBarSlot,
+    live_fit: Option<&layer_ui::SettingsBarFit>,
+) -> Option<usize> {
+    let bar = snap.bar_view(slot)?;
+    match slot {
+        CanvasBarSlot::Settings => {
+            let fit = live_fit.or_else(|| {
+                snap.bar_presentation(slot)
+                    .filter(|p| p.context == bar.context && p.layout.is_some())
+                    .and_then(|_| snap.settings_bar_fit.as_ref().as_ref())
+            })?;
+            bar.overflow_line_index(|id| fit.items.iter().any(|r| r.id == id))
+        }
+        CanvasBarSlot::Command => {
+            let shown = snap.bar_presentation(slot)
+                .filter(|p| p.context == bar.context)
+                .and_then(|p| p.layout)?
+                .items;
+            bar.overflow_line_index(|id| bar.items.iter().take(shown).any(|item| item.setting_id() == Some(id)))
+        }
+    }
+}
+
 pub(crate) fn settings_bar_popover_spec(
     snap: &layer_ui::UiSnapshot,
     slot: CanvasBarSlot,
     bottom_extra: f32,
 ) -> Option<(&str, usize, SettingsBarPopoverOptions<'_>)> {
     let bar = snap.bar_view(slot)?;
-    let options = SettingsBarPopoverOptions { touch_targets: snap.settings.platform.touch_primary(), bottom_extra, ..Default::default() };
+    let options = SettingsBarPopoverOptions {
+        touch_targets: snap.settings.platform.touch_primary(),
+        bottom_extra,
+        overflow_at: bar_overflow_line(snap, slot, None),
+        ..Default::default()
+    };
     Some((bar.key.as_deref()?, applicable_bar_entries(bar).len(), options))
 }
 
@@ -481,7 +511,13 @@ impl ToolSettingsPanel {
         let rows = applicable_bar_entries(bar);
         let edit_brush = (slot == CanvasBarSlot::Settings).then(|| settings_bar_edit_brush(ctx.snapshot, tool_key)).flatten();
         let edit = edit_brush.map(|cmd| SettingsBarEditAction { icon: cmd.icon, label: &cmd.label, changed: cmd.changed });
-        let mut options = SettingsBarPopoverOptions { touch_targets: ctx.snapshot.settings.platform.touch_primary(), edit, ..Default::default() };
+        let overflow_at = bar_overflow_line(ctx.snapshot, slot, ctx.settings_bar_fit);
+        let mut options = SettingsBarPopoverOptions {
+            touch_targets: ctx.snapshot.settings.platform.touch_primary(),
+            edit,
+            overflow_at,
+            ..Default::default()
+        };
         let phone_sheet = ctx.phone_sheet;
         let popup_prev = phone_sheet
             .is_none()
@@ -540,7 +576,9 @@ impl ToolSettingsPanel {
         }
         let drag_id = self.bar_drag.as_ref().map(|(id, _)| *id);
         let total = rows.len();
+        let full_label = loc.text(layer_ui::MessageId::TOOLBAR_BAR_FULL);
         ctx.with_scroll(popup.list, popup.body_height, |ctx, _| {
+            popup.paint_overflow_line(&mut ctx.paint, ctx.theme, &full_label);
             for (vis_idx, &(full_idx, entry, item)) in rows.iter().enumerate() {
                 let row_id = hash_key(entry.id.as_str());
                 let icon = item.icon;
@@ -656,9 +694,10 @@ impl ToolSettingsPanel {
                 let part = PanelPart::BarReorderGrip {
                     id: row_id,
                     index: vis_idx,
-                    row_top: row.row.y,
+                    list_top: popup.list.y,
                     pitch: popup.pitch,
                     count: total,
+                    gap: popup.overflow_gap(),
                     node: grip_node,
                 };
                 let grip_cursor = ctk::CursorRole::Handle { lifted: self.bar_drag.is_some() }.icon();
@@ -1088,14 +1127,15 @@ impl PanelModule for ToolSettingsPanel {
                 }
                 return update;
             }
-            if let Some(PanelPart::BarReorderGrip { id, index, row_top, pitch, count, node }) = part {
+            if let Some(PanelPart::BarReorderGrip { id, index, list_top, pitch, count, gap, node }) = part {
                 if !ev.yields_to(self.bar_drag.as_ref().map(|(_, drag)| drag.press_id())) && ctk::Pickup::Immediate.lifts(ev) {
                     let geometry = OrderedListGeometry {
-                        origin_y: row_top - (*index as f32) * pitch,
+                        origin_y: *list_top,
                         first: 0,
                         pitch: *pitch,
                         count: *count,
                         midpoint_after: true,
+                        gap: *gap,
                     };
                     let drag = OrderedListDrag::pickup(*index, ev, *hit_rect, geometry);
                     self.bar_drag = Some((*id, drag));
@@ -9806,7 +9846,7 @@ mod tests {
         ]);
         let bar_on = s.state().settings_bar.as_ref().expect("phone settings bar with snap on");
         assert!(!bar_on.items.iter().any(|i| i.setting_id() == Some("selection_brush_hardness")));
-        assert!(bar_on.entries.iter().any(|e| e.id == "selection_brush_hardness" && e.item.is_some()));
+        assert!(bar_on.entries.iter().any(|e| e.id == "selection_brush_hardness" && e.item.is_none()));
 
         sync_host_at(&mut s, &mut host, &mut snap, &mut t, phone_vp, vec![
             UiAction::Invoke { command: CommandId::SelectionSnap },
@@ -9827,5 +9867,97 @@ mod tests {
             .find(|i| i.setting_id() == Some("selection_brush_hardness"))
             .expect("Hardness stays on desktop bar with snap on");
         assert!(matches!(&hardness.option, layer_ui::ToolOption::Numeric(f) if f.details.disabled));
+    }
+
+    #[test]
+    fn bar_full_line_follows_eye_drag_resize_and_rotation_and_skips_keyboard_move() {
+        let find_full_line = |host: &mut WorkspaceHost, vp: [f32; 2], t: u64| {
+            let built = host.build_scene(vp, 1.0, Some(true), t);
+            built.scene.display_list.commands.iter().find_map(|c| match c {
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == "Bar is full" => Some(run.rect),
+                _ => None,
+            })
+        };
+
+        let wide_vp = [1280.0, 800.0];
+        let narrow_vp = [440.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host_on(Platform::Windows, wide_vp);
+        s.set_viewport(wide_vp, [1280, 800]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, wide_vp, [
+            UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 },
+        ]);
+        let bar = snap.bar_view(CanvasBarSlot::Settings).unwrap();
+        let key = bar.key.as_deref().unwrap().to_owned();
+        let sliders: Vec<String> = bar.entries.iter()
+            .filter(|e| e.item.as_ref().and_then(|i| i.setting.as_ref()).is_some_and(|st| matches!(st.face, CanvasBarFace::ScalarGlyph | CanvasBarFace::ScalarName)))
+            .map(|e| e.id.clone())
+            .take(5)
+            .collect();
+        assert_eq!(sliders.len(), 5);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, wide_vp, [
+            UiAction::Customize {
+                action: CustomizationAction::SetBarSettings {
+                    key: key.clone(),
+                    entries: sliders.iter().map(|id| BarEntry { id: id.clone(), visible: true }).collect(),
+                },
+            },
+        ]);
+        let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").unwrap();
+        let open = click_center(&mut host, more_r, 100);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, wide_vp, open.into_ui_actions());
+        rev += 10_000_000;
+        assert!(find_full_line(&mut host, wide_vp, rev).is_none(), "all five sliders fit on wide bar");
+
+        let resize_ch = s.set_viewport(narrow_vp, [440, 800]).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut s, resize_ch, rev));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, []);
+        rev += 10_000_000;
+        let line_narrow = find_full_line(&mut host, narrow_vp, rev).expect("Bar is full shown after narrowing window");
+        let fit_count = snap.settings_bar_fit.as_ref().as_ref().unwrap().items.len();
+        assert!(fit_count < 5);
+        let (_, last_fit_eye) = a11y_bounds(&mut host, &format!("settings-bar-eye-{}", sliders[fit_count - 1])).unwrap();
+        let (_, first_drop_eye) = a11y_bounds(&mut host, &format!("settings-bar-eye-{}", sliders[fit_count])).unwrap();
+        assert!(line_narrow.y > last_fit_eye.max_y() && line_narrow.max_y() < first_drop_eye.y);
+
+        let moved = step_bar_entry(snap.bar_view(CanvasBarSlot::Settings).unwrap(), hash_key(sliders[fit_count].as_str()), -1).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, [moved]);
+        let reordered: Vec<&str> = snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter().take(fit_count + 1).map(|e| e.id.as_str()).collect();
+        assert_eq!(reordered[fit_count - 1], sliders[fit_count].as_str());
+
+        let (_, eye0) = a11y_bounds(&mut host, &format!("settings-bar-eye-{}", sliders[0])).unwrap();
+        let hide0 = click_center(&mut host, eye0, 200);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, hide0.into_ui_actions());
+        let (_, eye1) = a11y_bounds(&mut host, &format!("settings-bar-eye-{}", sliders[1])).unwrap();
+        let hide1 = click_center(&mut host, eye1, 300);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, hide1.into_ui_actions());
+        let (_, eye2) = a11y_bounds(&mut host, &format!("settings-bar-eye-{}", sliders[2])).unwrap();
+        let hide2 = click_center(&mut host, eye2, 400);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, hide2.into_ui_actions());
+        rev += 10_000_000;
+        assert!(find_full_line(&mut host, narrow_vp, rev).is_none(), "hiding rows until rest fit removes line at once");
+
+        let portrait = [360.0, 760.0];
+        let landscape = [760.0, 360.0];
+        let (mut ps, mut phost, mut psnap, mut pt) = preset_host(Platform::Android, layer_ui::WorkspacePreset::Painter, portrait);
+        sync_host_at(&mut ps, &mut phost, &mut psnap, &mut pt, portrait, vec![
+            UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 },
+            UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
+            UiAction::Customize {
+                action: CustomizationAction::SetBarSettings {
+                    key,
+                    entries: sliders.iter().map(|id| BarEntry { id: id.clone(), visible: true }).collect(),
+                },
+            },
+            UiAction::Phone { action: layer_ui::PhoneAction::SettingsBar { context: None, sheet: None } },
+        ]);
+        pt += 1_000_000_000;
+        assert!(find_full_line(&mut phost, portrait, pt).is_some(), "phone portrait sheet shows Bar is full");
+        let rot_ch = ps.set_viewport(landscape, [760, 360]).unwrap();
+        pt += 1;
+        psnap = Arc::new(psnap.publish_session(&mut ps, rot_ch, pt));
+        sync_host_at(&mut ps, &mut phost, &mut psnap, &mut pt, landscape, vec![]);
+        pt += 1_000_000_000;
+        assert!(find_full_line(&mut phost, landscape, pt).is_none(), "rotating to landscape widens bar and clears line at once");
     }
 }
