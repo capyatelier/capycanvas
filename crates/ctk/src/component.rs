@@ -188,6 +188,7 @@ pub trait Component: Sized {
     ) -> Option<R> { None }
     fn takes_wheel(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn takes_secondary_press(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
+    fn has_running_edit(_ctx: &Self::EventCtx<'_>, _press: PressId) -> bool { false }
     fn opened_popup(_ctx: &Self::EventCtx<'_>, _ops: &[crate::UpdateOp<Self::Msg>]) -> bool { false }
     fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, _target: &Self::Target) -> Option<&'a mut ScrollView> { None }
     fn can_reuse(&self) -> bool { true }
@@ -579,6 +580,12 @@ struct HeldPointer {
     layout: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PressMotion {
+    origin: [f32; 2],
+    moved: bool,
+}
+
 pub struct Components<C: Component> {
     entries: Vec<C>,
     popups: Vec<ctk_scene::SurfaceEntry>,
@@ -593,12 +600,13 @@ pub struct Components<C: Component> {
     fallback_focus: Option<NodeId>,
     mounted_focus: Option<NodeId>,
     pruned_focus_owner: Option<(C::Key, NodeId)>,
-    dispatcher: InputDispatcher<C::Key>,
+    pub(crate) dispatcher: InputDispatcher<C::Key>,
     gesture_policy: contact_gestures::Policy,
     double_click: DoubleClickPolicy,
     display_density: crate::DisplayDensity,
     gestures: PressMap<gestures::MountedContacts<C>>,
     captions: PressMap<gestures::CaptionHandle>,
+    press_motion: PressMap<PressMotion>,
     pen_down: Vec<u64>,
     suppressed_touches: Vec<u64>,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
@@ -622,7 +630,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), popups: Vec::new(), popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: PressMap::new(), captions: PressMap::new(), pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointers: PressMap::new(), precise_scroll: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: PressMap::new(), captions: PressMap::new(), press_motion: PressMap::new(), pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointers: PressMap::new(), precise_scroll: None, interaction: InteractionState::default(),
             build_snapshot: Arc::new(InteractionSnapshot::empty()), scratch_presses: Vec::new(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false, last_transforms: Vec::new(), corner_curve,
@@ -689,6 +697,49 @@ impl<C: Component> Components<C> {
             },
             PointerSource::Mouse { .. } => PointerAdmission::Allow,
         }
+    }
+
+    pub fn end_pointer_admission(&mut self, source: PointerSource) {
+        match source {
+            PointerSource::Touch { id } => self.suppressed_touches.retain(|&k| k != id),
+            PointerSource::Pen { tool_id } => self.pen_down.retain(|&k| k != tool_id),
+            PointerSource::Mouse { .. } => {}
+        }
+        if let Some(key) = source.tap_device_and_id() {
+            self.interaction.drained_taps.retain(|&k| k != key);
+        }
+    }
+
+    pub(crate) fn observe_press_motion(&mut self, press: PressId, event: &PointerEvent) {
+        match event.phase {
+            PointerPhase::Down => {
+                if !self.press_motion.contains(press) {
+                    if self.press_motion.len() > 64 {
+                        self.prune_press_motion();
+                    }
+                    self.press_motion.insert(press, PressMotion { origin: event.pos, moved: false });
+                }
+            }
+            PointerPhase::Move | PointerPhase::Up => {
+                if let Some(motion) = self.press_motion.get_mut(press) {
+                    motion.moved |= event.moved_past(motion.origin);
+                }
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {}
+        }
+    }
+
+    pub fn press_moved(&self, press: PressId) -> bool {
+        self.press_motion.get(press).is_some_and(|motion| motion.moved)
+    }
+
+    pub fn prune_press_motion(&mut self) {
+        let dispatcher = &self.dispatcher;
+        let gestures = &self.gestures;
+        let captions = &self.captions;
+        self.press_motion.retain(|press, _| {
+            dispatcher.has_press_capture(press) || gestures.contains(press) || captions.contains(press)
+        });
     }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
@@ -770,12 +821,9 @@ impl<C: Component> Components<C> {
     ) -> (Update<C::Msg>, CaptureTransition) {
         let mut cancel_upd = Update::ignored();
         let mut transition = CaptureTransition::Unchanged;
-        let to_cancel: Vec<PressId> = self
-            .dispatcher
-            .captured_presses()
-            .filter(|(_, owner)| !keys.iter().any(|k| k == *owner))
-            .map(|(press, _)| press)
-            .collect();
+        let to_cancel = self.collect_presses(|_, owner| {
+            owner.is_some_and(|o| !keys.iter().any(|k| k == o))
+        });
         for press in to_cancel {
             let (upd, tr) = self.cancel_press_now(press, ctx, now_ns);
             cancel_upd.merge(upd);
@@ -973,7 +1021,8 @@ impl<C: Component> Components<C> {
         self.caches.get(key).map(|cache| cache.subtree.revision)
     }
     pub fn has_mounted_contact(&self) -> bool { self.gestures.values().any(|g| !g.is_direct()) }
-    pub fn holds_for_drag(&self) -> bool { self.gestures.values().any(|g| g.held_for_drag()) }
+    pub fn press_held_for_drag(&self, press: PressId) -> bool { self.gestures.get(press).is_some_and(gestures::MountedContacts::held_for_drag) }
+    pub(crate) fn has_any_press(&self) -> bool { self.dispatcher.has_capture() || !self.gestures.is_empty() }
     pub fn has_mounted_contact_for(&self, press: PressId) -> bool { self.gestures.get(press).is_some_and(|g| !g.is_direct()) }
     pub fn has_mounted_contact_in(&self, lane: ContactLane) -> bool { self.gestures.iter().any(|(p, g)| p.lane() == lane && !g.is_direct()) }
     pub fn has_capture(&self) -> bool { self.has_mounted_contact() || self.dispatcher.has_capture() }
@@ -1739,6 +1788,9 @@ impl<C: Component> Components<C> {
             .with_double_click(self.double_click)
             .with_display_density(self.display_density)
             .with_presses(self.dispatcher.presses());
+        if let Some(press) = press {
+            self.observe_press_motion(press, &event);
+        }
         let event = self.dropped_adjustment(press, &event).unwrap_or(event);
         if let Some(drained) = self.consume_drained_tap(&event) {
             if let Some(press) = event.press_id() { self.sync_contact(press); }
@@ -2277,9 +2329,7 @@ impl<C: Component> Components<C> {
                 transition = CaptureTransition::Cancelled(mounted.source);
             }
         }
-        if transition != CaptureTransition::Unchanged {
-            self.interaction.take_pressed(press);
-        }
+        self.interaction.take_pressed(press);
         self.interaction.clear_contact(press);
         resp.resolve_initial_focus(self.focus.primary_input());
         if let Some(node) = resp.last_focus() {
@@ -2295,7 +2345,7 @@ impl<C: Component> Components<C> {
         self.cancel_press_with(press, ctx, now_ns, now_ns, false)
     }
 
-    fn collect_presses(&self, mut pred: impl FnMut(PressId, Option<&C::Key>) -> bool) -> Vec<PressId> {
+    pub(crate) fn collect_presses(&self, mut pred: impl FnMut(PressId, Option<&C::Key>) -> bool) -> Vec<PressId> {
         let mut presses: Vec<PressId> = self.dispatcher.captured_presses()
             .filter(|&(press, owner)| pred(press, Some(owner)))
             .map(|(press, _)| press)
@@ -2695,14 +2745,16 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
         changed
     }
 
-    pub fn cancel<Msg>(&mut self, mut make_msg: impl FnMut(&Id, PointerPhase, f32, PressId) -> Msg) -> Update<Msg> {
+    pub fn cancel<Msg>(&mut self, mut make_msg: impl FnMut(&Id, PointerPhase, f32, PressId) -> Option<Msg>) -> Update<Msg> {
         let cancelled = self.controller.cancel_all();
         if cancelled.is_empty() {
             return Update::ignored();
         }
         let mut upd = Update::consumed().with_release().with_rebuild();
         for (press, id, initial_value) in cancelled {
-            upd.push_intent(make_msg(&id, PointerPhase::Cancel, initial_value, press));
+            if let Some(msg) = make_msg(&id, PointerPhase::Cancel, initial_value, press) {
+                upd.push_intent(msg);
+            }
         }
         upd
     }
@@ -2713,7 +2765,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
         hit: Option<SliderHit<'_, Id, Meta>>,
         alloc_seq: impl FnOnce() -> u64,
         mut resolve: impl FnMut(&Meta, f32, f32) -> f32,
-        make_msg: impl FnOnce(&Id, PointerPhase, f32, PressId) -> Msg,
+        make_msg: impl FnOnce(&Id, PointerPhase, f32, PressId) -> Option<Msg>,
     ) -> Option<Update<Msg>>
     where
         Id: Clone,
@@ -2732,11 +2784,11 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                     press, hit.id.clone(), initial, initial_fill, drag,
                     |frac| resolve(hit.meta, initial, frac),
                 );
-                Some(
-                    Update::intent(make_msg(hit.id, PointerPhase::Down, next, press))
-                        .with_capture()
-                        .with_rebuild(),
-                )
+                let mut resp = Update::consumed().with_capture().with_rebuild();
+                if let Some(msg) = make_msg(hit.id, PointerPhase::Down, next, press) {
+                    resp.push_intent(msg);
+                }
+                Some(resp)
             }
             PointerPhase::Move => {
                 let press = self.controller.resolve(event)?;
@@ -2747,7 +2799,9 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                         metas.get(id).map_or(cur, |meta| resolve(meta, cur, frac))
                     })
                 {
-                    resp.push_intent(make_msg(&id, PointerPhase::Move, next, press));
+                    if let Some(msg) = make_msg(&id, PointerPhase::Move, next, press) {
+                        resp.push_intent(msg);
+                    }
                     resp.rebuild = true;
                 }
                 Some(resp)
@@ -2759,20 +2813,22 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                     self.controller.end_drag(press, event, alloc_seq(), |id, cur, frac| {
                         metas.get(id).map_or(cur, |meta| resolve(meta, cur, frac))
                     })?;
-                Some(
-                    Update::intent(make_msg(&id, PointerPhase::Up, next, press))
-                        .with_release()
-                        .with_rebuild(),
-                )
+                let mut resp = Update::consumed().with_release().with_rebuild();
+                if let Some(msg) = make_msg(&id, PointerPhase::Up, next, press) {
+                    resp.push_intent(msg);
+                } else {
+                    self.controller.optimistic.remove(&id);
+                }
+                Some(resp)
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 let press = self.controller.resolve(event)?;
                 let (id, initial_value) = self.controller.cancel_press(press)?;
-                Some(
-                    Update::intent(make_msg(&id, PointerPhase::Cancel, initial_value, press))
-                        .with_release()
-                        .with_rebuild(),
-                )
+                let mut resp = Update::consumed().with_release().with_rebuild();
+                if let Some(msg) = make_msg(&id, PointerPhase::Cancel, initial_value, press) {
+                    resp.push_intent(msg);
+                }
+                Some(resp)
             }
         }
     }

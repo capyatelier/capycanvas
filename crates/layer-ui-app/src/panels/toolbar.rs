@@ -25,7 +25,7 @@ use crate::a11y::{slider_node_id, toolbar_tile_node_id};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
 use crate::panels::{
-    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelEventCtx, PanelModule, PanelPart, PanelPartKey,
+    AppIntent, NumericPanelControls, PanelEvent, PanelEventCtx, PanelModule, PanelPart, PanelPartKey, PanelSliderGroup,
     bind_button_target, bind_painted_panel_button, bind_panel_button, PanelButtonOptions,
 };
 
@@ -37,7 +37,7 @@ fn brush_slider_id(tile: BrushSliderTile) -> SliderId {
 }
 
 pub struct ToolbarPanel {
-    pub(crate) sliders: AppSliderGroup,
+    pub(crate) sliders: PanelSliderGroup,
     controls: NumericPanelControls,
     tiles: ToolbarInteraction,
     gradient: super::gradient::GradientEditor,
@@ -45,7 +45,6 @@ pub struct ToolbarPanel {
 
 struct ToolbarInteraction {
     brush_slider: BrushSliderState<super::BrushRailTarget>,
-    contacts: super::PressContacts,
     preview_generation: u64,
     extra_rev: u64,
 }
@@ -55,7 +54,7 @@ impl ToolbarPanel {
         self.controls.state.has_active_drag() || self.tiles.brush_slider.is_dragging()
     }
     pub fn new(panel: Panel, secondary: Option<ctk::MountId>) -> Self {
-        let sliders = AppSliderGroup::with_filter(|id| {
+        let sliders = ctk::SliderGroup::with_filter(|id| {
             matches!(
                 id,
                 SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) | SliderId::ToolSetting(_)
@@ -66,7 +65,6 @@ impl ToolbarPanel {
             controls: NumericPanelControls::new(panel, secondary).with_surface(ControlSurface::Toolbar),
             tiles: ToolbarInteraction {
                 brush_slider: BrushSliderState::new(),
-                contacts: super::PressContacts::default(),
                 preview_generation: 0,
                 extra_rev: 0,
             },
@@ -121,12 +119,11 @@ impl ToolbarPanel {
         let had_drag = self.has_toolbar_contact() || self.controls.state.editing_id().is_some();
         let had_preview = self.tiles.brush_slider.shows_preview();
         let _ = self.tiles.brush_slider.cancel();
-        self.tiles.contacts.clear();
         let _ = self.controls.state.cancel();
-        self.controls.clear_contacts();
-        let _ = super::cancel_slider_group(&mut self.sliders, true);
-        let _ = self.gradient.cancel();
-        let _ = self.gradient.event(&PanelEvent::KeyEnd(ctk::KeyEnd::Cancel));
+        self.controls.clear_bar_resets();
+        let _ = super::cancel_slider_group(&mut self.sliders, None);
+        self.gradient.clear_drag();
+        let _ = self.gradient.event(&mut PanelEvent::KeyEnd(ctk::KeyEnd::Cancel));
         let changed = self.sliders.discard_optimistic_where(|id| {
             matches!(id, SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) | SliderId::ToolSetting(_))
         });
@@ -309,7 +306,7 @@ impl ToolbarInteraction {
 
 
     fn handle_brush_slider_pointer(
-        &mut self, sliders: &mut AppSliderGroup, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
+        &mut self, sliders: &mut PanelSliderGroup, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
     ) -> Option<Update<AppIntent>> {
         let swipe = self.brush_slider.preview_swipe_pointer(event);
         if swipe != ctk::SwipeStep::Ignored {
@@ -353,7 +350,7 @@ impl ToolbarInteraction {
                 &snap.settings.localization,
             ) else { return Some(Update::consumed()); };
             self.preview_generation = ctk::next_popover_id();
-            let contact_id = self.contacts.begin(super::STREAM_TOOLBAR_SLIDER, press);
+            let contact_id = ctx.edits.begin(super::STREAM_TOOLBAR_SLIDER, press);
             let initial = match change {
                 BrushSliderEvent::Updated { value: next, .. } => Some(next),
                 _ => None,
@@ -375,7 +372,7 @@ impl ToolbarInteraction {
         let press = self.brush_slider.resolve(event)?;
         let (tile, target @ (setting_id, _)) = self.brush_slider.target_for(press)?;
         let ended = event.phase != PointerPhase::Move;
-        let contact_id = if ended { self.contacts.take(press) } else { self.contacts.get(press) };
+        let contact_id = ctx.edits.get(press);
         let mut out = Update::consumed();
         let change = match event.phase {
             PointerPhase::Move => self.brush_slider.move_pointer(press, event.pos),
@@ -396,6 +393,8 @@ impl ToolbarInteraction {
                         AppIntent::from(ControlInput::moved(contact_id, action))
                     };
                     out.merge(sliders.set_value(id, value, commit.then(|| ctx.alloc_action_seq()), msg));
+                } else if commit {
+                    let _ = sliders.discard_optimistic_where(|sid| sid == &id);
                 }
                 self.bump_rev();
             }
@@ -780,7 +779,7 @@ mod tests {
                     pos: position, modifiers: Default::default(), now_ns: 2_000_000_003 };
                 assert!(host.secondary_click_for_scene(event, 0, None).popup_changed);
                 check_menu(&host);
-                assert!(host.close_menu_popup());
+                assert!(host.close_menu_popup().needs_rebuild);
             }
             let source = ctk::PointerSource::Touch { id: 9 };
             host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, pos, vp, 3_000_000_000));
@@ -2615,14 +2614,22 @@ mod tests {
         t += 16 * MS;
         let bm = host.dispatch_pointer(PointerEvent::from_source(PointerSource::Touch { id: 22 }, PointerPhase::Move, [knob[0], knob[1] - 50.0], vp, t).with_device_ns(t));
         for a in bd.into_ui_actions().chain(bm.into_ui_actions()) { session.dispatch(a).unwrap(); }
-        assert!(session.state().brush.diameter > 45.0 && host.has_pointer_capture());
+        let dragged = session.state().brush.diameter;
+        assert!(dragged > 45.0 && host.has_pointer_capture());
         let mut blur_out = crate::UiEventOutcome::default();
         host.dismiss_all_popups(&mut blur_out);
-        for a in blur_out.into_ui_actions() { session.dispatch(a).unwrap(); }
+        let blur_acts: Vec<_> = blur_out.into_ui_actions().collect();
+        assert_eq!(
+            blur_acts.iter().filter(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Lost { .. } })).count(),
+            1,
+            "docked blur emits one Lost: {blur_acts:?}"
+        );
+        assert!(!blur_acts.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } })), "docked blur must not emit Cancel: {blur_acts:?}");
+        for a in blur_acts { session.dispatch(a).unwrap(); }
         let _ = session.input(layer_ui::UiInput::Blur).unwrap();
         let _ = publish(&mut session, &mut host);
         assert!(!host.has_pointer_capture(), "docked blur releases capture");
-        assert!((session.state().brush.diameter - 30.0).abs() < 1e-2, "docked blur rolls back drag");
+        assert!((session.state().brush.diameter - dragged).abs() < 1e-2, "docked blur keeps dragged value {dragged}, got {}", session.state().brush.diameter);
     }
 
     #[test]

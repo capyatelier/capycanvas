@@ -1334,12 +1334,6 @@ pub(crate) fn open_menu(
             out.needs_rebuild = true;
         }
         state.popups.prefer_submenu_pages(pages);
-        if let Some(lane) = state.phone.cancel_pager_for_popup() {
-            let mut ev_ctx = CapyEventCtx::new(state, &[], components.focused_node(), input_ns);
-            let (upd, tr) = components.cancel_lane_now(lane, &mut ev_ctx, input_ns);
-            state.apply_capture_transition(tr, None, out);
-            state.apply_update(components, upd, out);
-        }
     }
     opened
 }
@@ -1720,7 +1714,7 @@ mod tests {
         host.update_snapshot(Arc::new(snapshot_of(&mut session)), 0);
         let _ = host.build_scene([1440.0, 900.0], 1.0, Some(true), 1_000);
         let anchor = Rect::new(96.0, 11.0, 40.0, 26.0);
-        assert!(host.open_menu_popup(ApplicationMenu::Edit, anchor, 1_000));
+        assert!(host.open_menu_popup(ApplicationMenu::Edit, anchor, 1_000).needs_rebuild);
         let popup = host.active_menu_popup().unwrap();
         assert_eq!(popup.items.len(), 23);
         assert_eq!(popup.separator_ys.len(), 4);
@@ -1732,7 +1726,7 @@ mod tests {
         assert_eq!(placed.x, (anchor.x + (anchor.width - placed.width) * 0.5).max(0.0));
         for height in [768.0, 600.0] {
             let _ = host.build_scene([1440.0, height], 1.0, Some(true), 2_000);
-            assert!(host.open_menu_popup(ApplicationMenu::Edit, anchor, 2_000));
+            assert!(host.open_menu_popup(ApplicationMenu::Edit, anchor, 2_000).needs_rebuild);
             let placed = host.active_menu_popup().unwrap().placed_rect(Rect::new(0.0, 0.0, 1440.0, height));
             assert!(placed.y >= 0.0 && placed.max_y() <= height, "{placed:?} in {height}");
         }
@@ -1756,7 +1750,7 @@ mod tests {
         let mut host = WorkspaceHost::new();
         host.update_snapshot(Arc::new(dark_snap), 0);
         let _ = host.build_scene([1200.0, 800.0], 1.0, Some(true), 1_000);
-        assert!(host.open_menu_popup(ApplicationMenu::File, Rect::new(20.0, 40.0, 50.0, 26.0), 1_000));
+        assert!(host.open_menu_popup(ApplicationMenu::File, Rect::new(20.0, 40.0, 50.0, 26.0), 1_000).needs_rebuild);
         let dark_scene = host.menu_scene(Some(true), 1.0).unwrap();
 
         host.update_snapshot(Arc::new(light_snap), 2_000);
@@ -1818,7 +1812,7 @@ mod tests {
         assert!(host.active_menu_popup().is_some_and(|m| !m.items.is_empty()));
         host.build_scene([1400.0, 900.0], 1.0, Some(false), BAR_READY_NS + 3_001);
         assert_eq!(host.build_accessibility_tree().nodes.iter().find(|(n, _)| n == id).unwrap().1.is_expanded(), Some(true));
-        assert!(host.close_menu_popup());
+        assert!(host.close_menu_popup().needs_rebuild);
         let (more, _) = node("canvas-bar-more");
         let out = host.apply_accessibility_action(accesskit::ActionRequest {
             action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *more, data: None,
@@ -1916,7 +1910,7 @@ mod tests {
         assert!(items.iter().any(|i| i.label.contains("Mask: reveal") && !i.enabled));
         let tree = host.build_accessibility_tree();
         assert!(!tree.nodes.iter().find(|(n, _)| n == mask).unwrap().1.is_disabled());
-        assert!(host.close_menu_popup());
+        assert!(host.close_menu_popup().needs_rebuild);
 
         session.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Lock { id, value: false } }).unwrap();
         session.dispatch(UiAction::Invoke { command: CommandId::SaveSelectionLayer }).unwrap();

@@ -403,7 +403,7 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
     let mut session = test_session();
     let mut host = WorkspaceHost::new();
     let snap0 = snap_from(&mut session, None, 0);
-    assert!(host.update_snapshot(snap0.clone(), 0));
+    assert!(host.update_snapshot(snap0.clone(), 0).needs_rebuild);
 
     let built0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
     assert!(built0.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::GlassPanel { mode: GlassMode::CanvasBlur, .. })));
@@ -1160,7 +1160,7 @@ fn panel_tab_secondary_click_and_long_press_open_its_contact_menu() {
     };
     assert!(host.secondary_click(point, 1).popup_changed);
     opened(&host);
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
 
     assert!(host.touch_event(7, ContactPhase::Down, point, viewport, 10).consumed);
     let due = host.next_timer_ns().expect("touch hold on the tab");
@@ -2966,7 +2966,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     assert!(a11y_action(&mut host, accesskit::Action::Click, opener, None, 16).consumed);
     let second = host.build_scene(viewport, 1.25, Some(true), 17).scene.hit_regions.popover().unwrap();
     assert_ne!(first.id, second.id);
-    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 19));
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 19).needs_rebuild);
     let menu = host.build_scene(viewport, 1.25, Some(true), 19).scene.hit_regions.4.expect("in-window menu");
     assert!(!host.dismiss_menu(menu.generation + 99).consumed);
     assert!(host.dismiss_menu(menu.generation).consumed);
@@ -5073,13 +5073,13 @@ fn a_fading_menu_keeps_presses_off_the_canvas_and_leaves_the_controls_beneath_li
         _ => None,
     }).expect("New tile");
     let close = layer_ui_kit::CAPY_METRICS.motion.popup().close.as_nanos() as u64;
-    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(372., 30., 40., 18.), 1_000_000_000));
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(372., 30., 40., 18.), 1_000_000_000).needs_rebuild);
     let menu = host.build_scene(viewport, 1.0, Some(false), 1_400_000_000).scene.hit_regions.4.expect("in-window menu");
     let pane = menu.panes[0].outline.rect;
     let canvas = [pane.x + pane.width * 0.5, pane.y + pane.height * 0.5];
     assert!(pane.contains(new_tile), "the menu covers the New tile");
     let close_at = 2_000_000_000;
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
     let _ = host.build_scene(viewport, 1.0, Some(false), close_at);
     let mid = close_at + close / 2;
     let fading = host.build_scene(viewport, 1.0, Some(false), mid);
@@ -5109,12 +5109,12 @@ fn touch_menu_popup_does_not_leak_captured_touch() {
     let first = host.touch_event(1, ContactPhase::Down, mc, viewport, 1_000_000);
     assert!(first.popup_changed);
     assert!(host.active_menu_popup().is_some());
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
 
     let second = host.touch_event(2, ContactPhase::Down, mc, viewport, 2_000_000);
     assert!(second.popup_changed);
     assert!(host.active_menu_popup().is_some());
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
 
     let slider = host.target_arr(TargetQuery::SizeSlider).expect("slider:size");
     let sc = [slider[0] + slider[2] * 0.5, slider[1] + slider[3] * 0.5];
@@ -5139,7 +5139,7 @@ fn document_only_opacity_update_uses_partial_damage_rects() {
         })
         .unwrap();
     let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 1));
-    assert!(host.update_snapshot(snap1.clone(), 10_000_000));
+    assert!(host.update_snapshot(snap1.clone(), 10_000_000).needs_rebuild);
     let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
 
     let c2 = session
@@ -5149,7 +5149,7 @@ fn document_only_opacity_update_uses_partial_damage_rects() {
         })
         .unwrap();
     let snap2 = Arc::new(snap1.publish_session(&mut session, c2, 2));
-    assert!(host.update_snapshot(snap2, 20_000_000));
+    assert!(host.update_snapshot(snap2, 20_000_000).needs_rebuild);
     let built2 = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
     assert!(!built2.scene.full_redraw);
     assert!(!built2.scene.dirty_rects.is_empty());
@@ -5271,10 +5271,10 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
         layer_ui::ApplicationMenu::File,
         ctk_scene::Rect::new(12.0, 8.0, 48.0, 24.0),
         52_000_000,
-    ));
+    ).needs_rebuild);
     assert!(!host.has_pointer_capture());
     assert!(!host.has_active_drag());
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
 
     let after_popup = host.touch_event(4, ContactPhase::Down, s0, viewport, 60_000_000);
     assert!(after_popup.consumed);
@@ -5350,7 +5350,7 @@ fn retained_subtrees_rebuild_only_affected_panels_on_document_opacity_change() {
         })
         .unwrap();
     let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 1));
-    assert!(host.update_snapshot(snap1, 10_000_000));
+    assert!(host.update_snapshot(snap1, 10_000_000).needs_rebuild);
     let built1 = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
 
     assert!(!built1.scene.full_redraw);
@@ -7919,7 +7919,7 @@ fn command_search_composition_precedes_a_native_menu_on_escape() {
     let now = h.tick();
     assert!(h.host.ime_event(&ctk::ImeEvent { preedit: Some("青".into()), ..Default::default() }, now).ime_changed);
     let anchor = h.host.ime_state().cursor_rect;
-    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::File, anchor, now + 1));
+    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::File, anchor, now + 1).needs_rebuild);
     let preedit = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
     assert!(preedit.consumed && preedit.ime_changed);
     assert_eq!(
@@ -8337,7 +8337,7 @@ fn theme_switch_after_first_build_rebuilds_header_and_panels_with_full_redraw() 
 
     session.dispatch(UiAction::SetTheme { theme: Some(layer_ui::Theme::Dark) }).unwrap();
     let dark_snap = snap_from(&mut session, Some(&light_snap), 2);
-    assert!(host.update_snapshot(dark_snap, 2_000));
+    assert!(host.update_snapshot(dark_snap, 2_000).needs_rebuild);
     let dark_scene = host.build_scene([1600.0, 1000.0], 1.0, None, 2_000);
     assert!(dark_scene.scene.full_redraw);
     assert!(host.header_revision() > header_rev_0);
@@ -8374,7 +8374,7 @@ fn unrelated_layout_tab_switch_does_not_rebuild_untouched_panel_groups() {
 
     let c1 = session.dispatch(UiAction::SelectPanelTab { group: target_id, panel: next_panel }).unwrap();
     let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 2));
-    assert!(host.update_snapshot(snap1, 10_000_000));
+    assert!(host.update_snapshot(snap1, 10_000_000).needs_rebuild);
     let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
     let revs1 = host.group_revisions();
     assert!(revs1[&target_id] > revs0[&target_id], "switched group must rebuild");
@@ -9129,14 +9129,14 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     let _ = host.pointer_hover(Some([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5]), 5_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::Grab);
 
-    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, grip, 6_000_000));
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, grip, 6_000_000).needs_rebuild);
     assert_eq!(host.desired_cursor(), CursorIcon::Grab, "opening a menu leaves the pointer on its opener");
     let row = host.active_menu_popup().unwrap().items.iter().find(|i| i.is_interactive()).unwrap().rect;
     host.popup_pointer_motion(host.menu_row_center(row), 6_500_000);
     assert_eq!(host.desired_cursor(), CursorIcon::Default);
     host.pointer_hover(Some([edge.x + edge.width * 0.5, edge.y + edge.height * 0.5]), 7_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::Default, "a grabbing menu keeps the arrow on the main surface, as GTK does");
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
     host.pointer_hover(Some([edge.x + edge.width * 0.5, edge.y + edge.height * 0.5]), 8_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::ColResize, "the divider cursor returns once the menu closes");
 }
@@ -9263,7 +9263,7 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
     assert!(!host.has_active_drag());
 
     let _ = host.pen_event_with_tool(42, ContactPhase::Up, pt, viewport, due + 5_000_000);
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
 
     let sec = host.secondary_click_for_scene(SecondaryClickEvent {
         source: PointerSource::Mouse { button: ctk::MouseButton::Secondary },
@@ -9674,7 +9674,7 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         layer_ui::ApplicationMenu::File,
         ctk_scene::Rect::new(10.0, 10.0, 60.0, 24.0),
         520_000_000,
-    ));
+    ).needs_rebuild);
     let esc_key = KeyPress {
         keysym: ctk::text_edit::KEYSYM_ESCAPE,
         utf8: String::new(),
@@ -9709,10 +9709,10 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     }
 
     let file_anchor = host.target_rect(TargetQuery::Menu(layer_ui::ApplicationMenu::File)).unwrap();
-    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_anchor, 700_000_000));
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_anchor, 700_000_000).needs_rebuild);
     assert!(host.key_event(&esc_key, 701_000_000).popup_changed);
     assert!(host.active_menu_popup().is_none());
-    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_anchor, 705_000_000));
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_anchor, 705_000_000).needs_rebuild);
     assert!(host.active_menu_popup().is_some());
 }
 
@@ -9843,7 +9843,7 @@ fn all_menu_bar_headings_mount_the_live_labels_shortcuts_and_enabled_commands() 
     for key in layer_ui::ApplicationMenu::ALL {
         let model = h.session.application_menu(key);
         let rect = h.host.target_rect(TargetQuery::Menu(key)).unwrap();
-        assert!(h.host.open_menu_popup(key, rect, 10));
+        assert!(h.host.open_menu_popup(key, rect, 10).needs_rebuild);
         let menu = h.host.active_menu_popup().unwrap();
         let expected: Vec<_> = model.sections.iter().flatten().collect();
         assert_eq!(menu.items.len(), expected.len(), "{key:?}");
@@ -9880,7 +9880,7 @@ fn short_menu_reveals_keyboard_and_accessibility_rows_without_changing_the_surfa
     let mut h = A11yHarness::windows();
     h.viewport = [800.0, 260.0];
     let _ = h.host.build_scene(h.viewport, 1.0, Some(false), 1);
-    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Edit, ctk_scene::Rect::new(80.0, 10.0, 45.0, 22.0), 2));
+    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Edit, ctk_scene::Rect::new(80.0, 10.0, 45.0, 22.0), 2).needs_rebuild);
     let (generation, surface) = h.host.menu_placement().unwrap();
     let bounds = h.host.target_rect(TargetQuery::PopupMenu).unwrap();
     assert!(bounds.y >= 32.0 && bounds.max_y() <= h.viewport[1]);
@@ -9909,7 +9909,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     use ctk_scene::Rect;
     let mut h = A11yHarness::windows();
     let anchor = Rect::new(1510.0, 32.0, 42.0, 24.0);
-    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Image, anchor, 1));
+    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Image, anchor, 1).needs_rebuild);
     let (generation, root_surface) = h.host.menu_placement().unwrap();
     let root_bounds = h.host.target_rect(TargetQuery::PopupMenu).unwrap();
     let root = h.host.active_menu_popup().unwrap();
@@ -10202,7 +10202,7 @@ fn tab_switch_within_group_unmounts_hidden_panel_and_retires_focus_popup_and_a11
     );
     host.record_submitted_scene(2);
     host.ack_scene_presented_retaining(2, 1);
-    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, blend, 21_000_000));
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, blend, 21_000_000).needs_rebuild);
     assert!(host.build_scene(viewport, 1.0, Some(true), 21_500_000).chrome.is_some_and(|(_, facts, _)| facts.popup_open));
     let menu = host.active_menu_popup().unwrap().id;
     let stale = host.secondary_click_for_scene(ctk::SecondaryClickEvent {
@@ -10211,7 +10211,7 @@ fn tab_switch_within_group_unmounts_hidden_panel_and_retires_focus_popup_and_a11
     }, 1, None);
     assert!(!stale.consumed && !stale.popup_changed && stale.ops.is_empty());
     assert_eq!(host.active_menu_popup().unwrap().id, menu);
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
     let stale_click = host.apply_accessibility_action(
         accesskit::ActionRequest {
             action: accesskit::Action::Click,
@@ -10532,7 +10532,7 @@ fn increased_contrast_changes_live_control_borders_and_focus_ring_in_rendered_sc
     let _ = session.dispatch(UiAction::SystemContrastChanged { high_contrast: true });
     let snap_hc = snap_from(&mut session, Some(host.snapshot().unwrap()), 2);
     assert!(snap_hc.settings.high_contrast);
-    assert!(host.update_snapshot(snap_hc, 20_000_000));
+    assert!(host.update_snapshot(snap_hc, 20_000_000).needs_rebuild);
     let hc = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
     let (_, hc_border_w) = find_quad_at(&hc.scene, blend).expect("hc blend quad");
     let (hc_ring_color, hc_ring_w) = find_focus_ring_around(&hc.scene, blend).expect("hc focus ring");
@@ -10543,7 +10543,7 @@ fn increased_contrast_changes_live_control_borders_and_focus_ring_in_rendered_sc
     let _ = session.dispatch(UiAction::SystemContrastChanged { high_contrast: false });
     let snap_off = snap_from(&mut session, Some(host.snapshot().unwrap()), 3);
     assert!(!snap_off.settings.high_contrast);
-    assert!(host.update_snapshot(snap_off, 30_000_000));
+    assert!(host.update_snapshot(snap_off, 30_000_000).needs_rebuild);
     let off = host.build_scene(viewport, 1.0, Some(true), 30_000_000);
     let (_, off_border_w) = find_quad_at(&off.scene, blend).expect("off blend quad");
     let (_, off_ring_w) = find_focus_ring_around(&off.scene, blend).expect("off focus ring");
@@ -10642,7 +10642,7 @@ fn snapshot_begin_rename_focuses_editor_for_ime_and_enter_commit() {
 
     let _ = session.dispatch(UiAction::Layer { action: LayerAction::BeginRename { id: layer_id } });
     let snap1 = snap_from(&mut session, Some(&snap0), 2);
-    assert!(host.update_snapshot(snap1, 10_000_000));
+    assert!(host.update_snapshot(snap1, 10_000_000).needs_rebuild);
     let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_RENAME_NODE_ID));
 
@@ -10684,7 +10684,7 @@ fn programmatic_brush_selection_snaps_without_animating_ui_frames() {
 
     let _ = session.dispatch(UiAction::SelectBrush { id: 1 });
     let snap1 = snap_from(&mut session, Some(&snap0), 2);
-    assert!(host.update_snapshot(snap1, 10_000_000));
+    assert!(host.update_snapshot(snap1, 10_000_000).needs_rebuild);
     let built1 = host.build_scene(viewport, 1.0, Some(false), 10_000_000);
     assert!(!built1.animating);
 }
@@ -11070,7 +11070,7 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
     let sec = host.secondary_click(pt1, 1_000_000);
     deliver_layer_context_request(&mut host, &mut session, sec, layer_1, 1_000_001);
     let _ = assert_row1_destructive_actions(&host);
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
 
     let _ = host.pen_event_with_tool(7, ContactPhase::Down, pt1, viewport, 10_000_000);
     let due = host.next_timer_ns().expect("long-press timer armed");
@@ -11121,7 +11121,7 @@ fn stationary_pen_hold_preserves_blend_and_opacity_capture_while_layer_row_opens
     let blend_up = host.pen_event_with_tool(11, ContactPhase::Up, blend_pt, viewport, down_ns + LONG_PRESS_NS + 60_000_000);
     assert!(blend_up.popup_changed && host.active_menu_popup().is_some(), "physical Up must open blend menu");
     assert!(!host.has_pointer_capture());
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
 
     let slider_rect = host.target_rect(TargetQuery::LayerOpacitySlider).expect("opacity slider");
     let slider_pt = [slider_rect.x + slider_rect.width * 0.4, slider_rect.y + slider_rect.height * 0.5];
@@ -11239,7 +11239,7 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
         ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: removed_item, data: None }, 12_100_000,
     );
     assert!(!stale.consumed && stale.ui_actions().next().is_none());
-    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::Edit, menu_rect, 12_200_000));
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::Edit, menu_rect, 12_200_000).needs_rebuild);
     let item_node = menu_item(&mut host);
     assert_ne!(item_node, removed_item);
     let picked2 = host.apply_accessibility_action(
@@ -11373,7 +11373,7 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
 
     let _ = session.dispatch(UiAction::Layer { action: LayerAction::BeginRename { id: layer_id } }).unwrap();
     let snap1 = with_drawer(snap_from(&mut session, Some(&base_snap), 2));
-    assert!(host.update_snapshot(Arc::clone(&snap1), 600_000_000));
+    assert!(host.update_snapshot(Arc::clone(&snap1), 600_000_000).needs_rebuild);
     let _ = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
 
     let tree1 = host.build_accessibility_tree();
@@ -11720,7 +11720,7 @@ fn palette_footer_opens_searchable_mounted_choices_and_returns_focus_after_selec
     h.click(add);
     assert!(h.host.active_menu_popup().unwrap().items.iter().any(|item| matches!(item.action,
         Some(UiAction::PaletteCommand { command: layer_ui::PaletteCommand::ImportPalette, .. }))));
-    assert!(h.host.close_menu_popup());
+    assert!(h.host.close_menu_popup().needs_rebuild);
     h.host.build_scene(h.viewport, 1., Some(true), 15_000_000);
     h.set_val(search, accesskit::ActionData::Value("no such palette here".into()));
     let frame = h.host.build_scene(h.viewport, 1., Some(true), 20_000_000);
@@ -11734,7 +11734,7 @@ fn palette_footer_opens_searchable_mounted_choices_and_returns_focus_after_selec
     h.a11y(accesskit::Action::ShowContextMenu, row, None);
     assert!(h.host.active_menu_popup().unwrap().items.iter().any(|item| matches!(item.action,
         Some(UiAction::PaletteCommand { command: layer_ui::PaletteCommand::RenamePalette { id }, .. }) if id == other.id)));
-    assert!(h.host.close_menu_popup());
+    assert!(h.host.close_menu_popup().needs_rebuild);
     h.host.build_scene(h.viewport, 1., Some(true), 40_000_000);
     let center = rect_center(non_empty_bounds(h.tree().invocable(&format!("palette-choice-{}", other.id)).1));
     h.pointer(ContactPhase::Down, center);
@@ -12100,7 +12100,7 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     assert_eq!(session.state().layer_tools.editing_layer.as_ref().unwrap().id, target);
     let model = receipt.layer_context_receipt.as_ref().unwrap();
     assert_eq!(model.target.layer, target);
-    assert!(host.update_snapshot(receipt.clone(), 2_000_000));
+    assert!(host.update_snapshot(receipt.clone(), 2_000_000).needs_rebuild);
     let popup = host.active_menu_popup().expect("clicked layer context menu");
     assert!(popup.items.iter().any(|item| model.menu.sections.iter().flatten().any(|entry| item.label == entry.label)));
     assert!(popup.items.iter().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::Delete { id } }) if *id == target)));
@@ -12457,12 +12457,39 @@ fn p6_gradient_journey(panel: Panel) {
     let after = p6_gradient_value(&session, panel);
     assert_eq!(after.stops.len(), 3);
     assert!((after.stops[1].position - 0.65).abs() < 0.02);
-    for (phase, fraction) in [(ContactPhase::Down, 0.25), (ContactPhase::Move, 0.30), (ContactPhase::Cancel, 0.30)] {
-        now += 1_000_000;
-        let out = host.pointer_event(phase, PointerButton::Primary, point(fraction), viewport, now);
-        apply(&mut host, &mut session, &mut snapshot, out, now);
+    now += 1_000_000;
+    let c_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point(0.25), viewport, now);
+    let cancel_id = c_down.ui_actions().find_map(|a| match a {
+        UiAction::Control { input: layer_ui::ControlInput::Down { id, .. } } => Some(*id),
+        _ => None,
+    }).expect("gradient Down ID");
+    apply(&mut host, &mut session, &mut snapshot, c_down, now);
+    now += 1_000_000;
+    let c_move = host.pointer_event(ContactPhase::Move, PointerButton::Primary, point(0.30), viewport, now);
+    apply(&mut host, &mut session, &mut snapshot, c_move, now);
+    now += 1_000_000;
+    let c_end = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, point(0.30), viewport, now);
+    let lost_ids: Vec<_> = c_end.ui_actions().filter_map(|a| match a {
+        UiAction::Control { input: layer_ui::ControlInput::Lost { id } } => Some(*id),
+        _ => None,
+    }).collect();
+    assert_eq!(lost_ids, vec![cancel_id], "physical Cancel after moving emits one Lost for the gradient contact");
+    apply(&mut host, &mut session, &mut snapshot, c_end, now);
+    let after_lost = p6_gradient_value(&session, panel);
+    assert_eq!(after_lost.stops.len(), 4, "moved gradient contact keeps its new stop on physical Cancel");
+    assert!((after_lost.stops[1].position - 0.30).abs() < 0.02);
+    assert!(!session.dispatch(layer_ui::ControlInput::lost(cancel_id)).unwrap().control_admitted, "no gradient contact left open");
+    assert!(!host.has_pointer_capture());
+    if panel == Panel::Properties {
+        session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    } else {
+        session.dispatch(target.edit_action(GradientEdit::remove_stop(1), None)).unwrap();
     }
-    assert_eq!(p6_gradient_value(&session, panel), after, "cancel restores gradient contact baseline");
+    now += 1_000_000;
+    snapshot = snap_from(&mut session, Some(&snapshot), host.next_action_seq());
+    host.update_snapshot(snapshot.clone(), now);
+    host.build_scene(viewport, 1.0, Some(true), now);
+    assert_eq!(p6_gradient_value(&session, panel), after, "baseline restored for following gradient checks");
     let tree = host.build_accessibility_tree();
     let (stop, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-stop-") && id.ends_with("-1"))).expect("interior stop accessible");
     now += 1_000_000;
@@ -12721,13 +12748,13 @@ fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_ret
     assert!(tree.nodes.iter().find(|(id, _)| *id == opener).unwrap().1.supports_action(accesskit::Action::ShowContextMenu));
     let opened = a11y_action(&mut host, accesskit::Action::ShowContextMenu, opener, None, 2_100_000);
     assert!(opened.ui_actions().next().is_none() && host.active_menu_popup().is_some());
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
     host.build_scene(viewport, 1.0, Some(true), 2_200_000);
     for (keysym, shift) in [(ctk::text_edit::KEYSYM_MENU, false), (ctk::text_edit::KEYSYM_F10, true)] {
         let key = KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { shift, ..Default::default() } };
         let opened = host.key_event(&key, 2_300_000);
         assert!(opened.ui_actions().next().is_none() && host.active_menu_popup().is_some());
-        assert!(host.close_menu_popup());
+        assert!(host.close_menu_popup().needs_rebuild);
         host.build_scene(viewport, 1.0, Some(true), 2_400_000);
         assert_eq!(host.focused_a11y_node(), Some(opener));
     }
@@ -16033,7 +16060,7 @@ fn sketch_drawer_category_taps_replace_the_mounted_brushes_without_reopening() {
                     }
                     if change.regions != 0 {
                         *snap = Arc::new(snap.publish_session(session, change, host.next_action_seq()));
-                        assert!(host.update_snapshot(snap.clone(), *now));
+                        assert!(host.update_snapshot(snap.clone(), *now).needs_rebuild);
                     }
                 }
                 actions
@@ -17808,7 +17835,7 @@ fn p3_9_the_session_learns_a_menu_closed_on_the_next_frame_however_it_closed() {
     host.update_snapshot(snap, 1);
     host.build_scene(viewport, 1.0, Some(true), 2);
     let popup_open = |built: &crate::BuiltScene| built.chrome.as_ref().map(|(_, facts, _)| facts.popup_open);
-    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 3));
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 3).needs_rebuild);
     assert_eq!(popup_open(&host.build_scene(viewport, 1.0, Some(true), 4)), Some(true), "an opened menu is reported with the frame");
     assert_eq!(popup_open(&host.build_scene(viewport, 1.0, Some(true), 5)), None, "an unchanged fact is not reported again");
     host.dismiss_all_popups(&mut crate::UiEventOutcome::default());
@@ -17849,7 +17876,7 @@ fn g3_the_popup_fact_the_session_saw_equals_host_state_after_every_way_a_menu_cl
         if let Some((_, facts, _)) = host.build_scene(viewport, 1.0, Some(true), *t).chrome { *seen = facts.popup_open; }
         assert_eq!(*seen, host.popup_open(), "after {step} the session's popup fact matches host state");
     };
-    let open = |host: &mut WorkspaceHost, t: u64| assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), t));
+    let open = |host: &mut WorkspaceHost, t: u64| assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), t).needs_rebuild);
     type Close = fn(&mut WorkspaceHost, u64) -> crate::UiEventOutcome;
     let closes: [(&str, Close); 6] = [
         ("dismiss all", |host, _| { let mut out = crate::UiEventOutcome::default(); host.dismiss_all_popups(&mut out); out }),
@@ -19359,7 +19386,7 @@ fn a_toolbar_menu_opens_clear_of_the_toolbar_and_stays_clear_while_its_buttons_r
                 show(&mut host, &mut session);
                 check(&host, "resized");
             }
-            assert!(host.close_menu_popup());
+            assert!(host.close_menu_popup().needs_rebuild);
         }
     }
 }
@@ -22066,7 +22093,7 @@ fn every_non_bubble_circle_corner_draw_command_is_a_true_circle_or_pill() {
             let snap = snap_from(&mut session, None, 1);
             host.update_snapshot(snap, 0);
             let _ = host.build_scene(viewport, 1.0, Some(dark), 0);
-            assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(40.0, 4.0, 40.0, 28.0), 10));
+            assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(40.0, 4.0, 40.0, 28.0), 10).needs_rebuild);
             let popup = host
                 .menu_scene(Some(dark), 1.0)
                 .expect("open File popup menu scene");
@@ -26177,7 +26204,7 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let release = host.popup_touch(ctk::PointerSource::Touch { id: 77 }, ctk::PointerPhase::Up, dry_pt, hold_due + 20_000_000, hold_due + 20_000_000);
     assert!(release.ops.is_empty(), "releasing touch hold on menu item must not choose the item");
     assert!(host.active_menu_popup().is_some(), "menu stays open after touch-hold tooltip");
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
 
     let mut float_session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Painter);
     float_session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();

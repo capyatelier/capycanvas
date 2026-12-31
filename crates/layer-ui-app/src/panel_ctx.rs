@@ -4,7 +4,7 @@ use accesskit::{Node, NodeId};
 use ctk::a11y::keyed_node;
 use ctk::{
     Interaction, LocalHit, MountId, PaintCtx,
-    PartTable, ScrollScope, ScrollSpec, ScrollView,
+    PartTable, ScrollScope, ScrollSpec, ScrollView, SliderGroup,
     StableTransformPool,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TransformId};
@@ -23,7 +23,7 @@ use crate::a11y::{slider_input_node_id, slider_node_id};
 use crate::hit::{ComponentKey, PanelSlot};
 use crate::host::{BuildFrameCtx, HostState};
 use crate::inventory::{ElementKind, PanelInventory, WorkspaceInventory};
-use crate::panels::{AppSliderGroup, PanelPart, PanelPartKey, PanelSharedData, navigator::NavigatorOverviewSpec};
+use crate::panels::{PanelPart, PanelPartKey, PanelSharedData, navigator::NavigatorOverviewSpec};
 use crate::retained::CapyPaintCtx;
 use crate::targets::A11yBinding;
 use crate::{SliderId, property_nodes::PropertyTarget};
@@ -266,7 +266,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) drawers: &'a [crate::drawers::PresentedDrawer],
     pub group: Option<(&'a DockLayout, &'a GroupPlacement)>, pub theme: &'a CapyTheme,
     pub optimistic_sdr: Option<SdrRendition>, pub(crate) scroll_state: Option<&'a ScrollView>,
-    pub(crate) slider_overrides: Option<&'a AppSliderGroup>, pub allocator: &'a StableTransformPool<PropertyTarget>,
+    pub(crate) slider_overrides: Option<&'a SliderGroup<SliderId, NumericControl>>, pub allocator: &'a StableTransformPool<PropertyTarget>,
     pub a11y_parent: NodeId, pub output: &'a mut PanelRenderOutput,
     pub(crate) panel_clip: Rect, pub(crate) inner_content_clip: Option<Rect>, pub viewport: [f32; 2], pub(crate) usable_viewport: Rect, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) file_drop: Option<layer_ui::LayerDropHint>,

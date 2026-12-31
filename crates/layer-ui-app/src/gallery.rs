@@ -1761,7 +1761,7 @@ mod tests {
         let mut g = (*snap.gallery).clone();
         g.flight = Some(GalleryFlight { ready: true, ..flight });
         snap.gallery = Arc::new(g);
-        host.update_snapshot(Arc::new(snap), now_ns)
+        host.update_snapshot(Arc::new(snap), now_ns).needs_rebuild
     }
 
     fn owner_answers(host: &mut WorkspaceHost, base: &UiSnapshot, view: GalleryView, now_ns: u64) {
@@ -1788,7 +1788,7 @@ mod tests {
             }
         }
         snap.acked_action_seq = snap.acked_action_seq.max(seq);
-        host.update_snapshot(Arc::new(snap), now_ns);
+        let _ = host.update_snapshot(Arc::new(snap), now_ns);
     }
 
     fn gallery_actions(ops: &[AppOutputOp]) -> Vec<GalleryAction> {
@@ -6261,7 +6261,7 @@ mod tests {
     fn prepare_glass(host: &mut WorkspaceHost, prepared: bool, now_ns: u64) -> bool {
         let mut snap = (**host.snapshot().unwrap()).clone();
         snap.glass_prepared = prepared;
-        host.update_snapshot(Arc::new(snap), now_ns)
+        host.update_snapshot(Arc::new(snap), now_ns).needs_rebuild
     }
 
     #[test]
@@ -7207,7 +7207,7 @@ mod tests {
             assert!(!down.consumed, "reduced={reduced}");
             let mut snap = (**host.snapshot().unwrap()).clone();
             Arc::make_mut(&mut snap.gallery).flight.as_mut().unwrap().interrupted = true;
-            assert!(host.update_snapshot(Arc::new(snap), dissolve_t + 4_000_000));
+            assert!(host.update_snapshot(Arc::new(snap), dissolve_t + 4_000_000).needs_rebuild);
             let after = host.build_scene(viewport, 1.0, Some(true), dissolve_t + 4_000_000);
             assert!(!after.hides_live_canvas && !host.screen_switch().is_animating(), "reduced={reduced}: interrupted dissolve clears the preview immediately");
         }

@@ -545,7 +545,7 @@ fn fingers_reach_every_action_as_soon_as_the_pen_is_away_and_the_finger_switch_s
     session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Select { id: added_id, mask: false } }).unwrap();
     publish(&mut session, &mut snap, &mut app, &shared, &mut seq, 1_000 * ms);
 
-    assert!(app.host.open_menu_popup(layer_ui::ApplicationMenu::Layer, ctk_scene::Rect::new(row_a[0], row_a[1], 1.0, 1.0), 2_000 * ms));
+    assert!(app.host.open_menu_popup(layer_ui::ApplicationMenu::Layer, ctk_scene::Rect::new(row_a[0], row_a[1], 1.0, 1.0), 2_000 * ms).needs_rebuild);
     republish_scene(&mut app, &shared, &mut seq, 2_010 * ms);
     let menu_tree = app.build_frame_a11y(None);
     let menu_center = |pred: &dyn Fn(&accesskit::Node) -> bool, msg: &str| {

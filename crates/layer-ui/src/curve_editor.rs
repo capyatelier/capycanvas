@@ -48,6 +48,8 @@ pub enum CurveEditorAction {
         first_point: Option<[f32; 2]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pick_radius: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<crate::ContactId>,
     },
     Key { epoch: u64, key_event: String, pressed: bool, repeat: bool, modifiers: Modifiers },
     Number { epoch: u64, axis: CurveAxis, operation: NumericOperation },
@@ -61,7 +63,7 @@ impl CurveEditorAction {
         match self {
             Self::Contact { epoch, phase, point, extent, pick_radius, .. } =>
                 EffectAction::CurveContact { layer, key, epoch, phase, point, extent, pick_radius },
-            Self::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius } =>
+            Self::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius, .. } =>
                 EffectAction::CurveRemoveAt { layer, key, epoch, point, extent, point_count, first_point, pick_radius },
             Self::Key { epoch, key_event, pressed, repeat, modifiers } => EffectAction::CurveKey { layer, key, epoch, key_event, pressed, repeat, modifiers },
             Self::Number { epoch, axis, operation } => EffectAction::CurveNumber { layer, key, epoch, axis, operation },

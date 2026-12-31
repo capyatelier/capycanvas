@@ -684,6 +684,36 @@ pub fn cancel_active_capture<C, S, PK, PM>(
     cancel_active_capture_with(components, state, now_ns, false, out, make_ctx);
 }
 
+pub fn cancel_press_capture<C, S, PK, PM>(
+    components: &mut Components<C>, state: &mut S, press: crate::PressId, now_ns: u64,
+    out: &mut WindowOutcome<C::Msg>, make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
+    run_capture_cancel(components, state, out, |c, ctx| c.cancel_press_now(press, ctx, now_ns), make_ctx);
+}
+
+fn cancel_captures_for_menu<C, S, PK, PM>(
+    components: &mut Components<C>, state: &mut S, now_ns: u64,
+    out: &mut WindowOutcome<C::Msg>, make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
+    if !components.has_any_press() { return; }
+    run_capture_cancel(
+        components,
+        state,
+        out,
+        |c, ctx| {
+            let presses = c.collect_presses(|press, _| {
+                !(c.press_held_for_drag(press) || (c.press_moved(press) && C::has_running_edit(ctx, press)))
+            });
+            if presses.is_empty() {
+                (Update::ignored(), CaptureTransition::Unchanged)
+            } else {
+                c.cancel_presses_now(&presses, ctx, now_ns)
+            }
+        },
+        make_ctx,
+    );
+}
+
 pub fn cancel_matching_captures<C, S, PK, PM>(
     components: &mut Components<C>, state: &mut S, now_ns: u64,
     mut matches: impl FnMut(&S, &C::Key, Option<MountId>) -> bool,
@@ -716,7 +746,7 @@ where
     C::Target: Clone + PartialEq + Hash,
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
-    if !components.holds_for_drag() { cancel_active_capture(components, state, input_ns, out, make_ctx); }
+    cancel_captures_for_menu(components, state, input_ns, out, make_ctx);
     let shell = state.as_mut();
     let had_menu = shell.popups.top_menu().is_some();
     shell.popups.open_menu(key, title, sections, anchor, style, input_ns);
@@ -760,7 +790,10 @@ where
     C::Target: Clone + PartialEq + Hash,
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
-    cancel_active_capture(components, state, now_ns, out, &mut make_ctx);
+    if state.as_mut().popups.top_menu().is_none() {
+        return false;
+    }
+    cancel_captures_for_menu(components, state, now_ns, out, &mut make_ctx);
     let closed = {
         let shell = state.as_mut();
         components.clear_hover_for(&shell.popup_key);
@@ -1196,11 +1229,13 @@ where
         out.a11y_changed = true;
     }
     components.fill_interaction_snapshot(&mut shell.before_interaction);
+    components.observe_press_motion(press, &down);
     let (mut upd, mut transition) = {
         let mut ctx = make_ctx(state, scrolls);
         components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), down, Some(binding.clone()), Vec::new())
     };
     if components.has_press_capture(press) {
+        components.observe_press_motion(press, &moved);
         let (step, next_tr) = {
             let mut ctx = make_ctx(state, scrolls);
             components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), moved, None, Vec::new())

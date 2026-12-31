@@ -1437,6 +1437,59 @@ fn steer7_landscape_filter_footer_expand_popup_cancels_pager_and_tablet_inset() 
         "opening popup cancels held pager swipe and prevents workspace switch"
     );
 
+    let mut ph2 = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    ph2.configure_two_workspaces();
+    let grid2 = ph2.layout().grid;
+    let start2 = [grid2.x + grid2.width * 0.5, grid2.y + grid2.height * 0.5];
+    let _ = ph2.touch(61, PointerPhase::Down, start2, 2);
+    let _ = ph2.touch(61, PointerPhase::Move, [start2[0] - 48.0, start2[1]], 16);
+    let pager_press = ph2.host.components.active_press(PointerSource::Touch { id: 61 }).expect("pager press");
+    let phone_layout = ph2.layout();
+    ph2.host.state.phone.sync_snapshot(
+        Some(&ph2.snap),
+        &ph2.snap,
+        Some(&phone_layout),
+        crate::phone::PhoneFrameFlags { kb: false, searching: false, popup_open: true, palette_history_expanded: false },
+        ph2.now,
+        true,
+        |_| {},
+    );
+    assert_eq!(ph2.host.state.phone.take_invalidated_presses(), vec![pager_press]);
+
+    let mut ph3 = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    ph3.configure_two_workspaces();
+    let grid3 = ph3.layout().grid;
+    let start3 = [grid3.x + grid3.width * 0.5, grid3.y + grid3.height * 0.5];
+    let size_rect = ph3.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+        matches!(ph3.host.latest_layout().parts.phone(*hit), Some(PhonePart::Slider(0))).then_some(*r)
+    }).last().expect("phone size rail");
+    let size_p0 = PhoneHarness::center(size_rect);
+    let size_p1 = [size_p0[0], size_p0[1] - 40.0];
+    let size_p2 = [size_p0[0], size_p0[1] - 80.0];
+    let _ = ph3.touch(71, PointerPhase::Down, start3, 2);
+    let _ = ph3.touch(71, PointerPhase::Move, [start3[0] - 48.0, start3[1]], 16);
+    let press_a = ph3.host.components.active_press(PointerSource::Touch { id: 71 }).expect("touch A press");
+    let pen_src = PointerSource::Pen { tool_id: 72 };
+    ph3.now += 10 * MS;
+    let b_down = ph3.host.dispatch_pointer(PointerEvent::from_source(pen_src, PointerPhase::Down, size_p0, ph3.viewport, ph3.now).with_device_ns(ph3.now));
+    ph3.now += 10 * MS;
+    let b_start = ph3.host.dispatch_pointer(PointerEvent::from_source(pen_src, PointerPhase::Move, size_p1, ph3.viewport, ph3.now).with_device_ns(ph3.now));
+    let id_b = b_down.ui_actions().chain(b_start.ui_actions()).find_map(|a| match a {
+        UiAction::Control { input: layer_ui::ControlInput::Down { id, .. } } => Some(*id),
+        _ => None,
+    }).expect("B Down ID");
+    let press_b = ph3.host.components.active_press(pen_src).expect("B press");
+    let mut cancel_out = crate::UiEventOutcome::default();
+    let _ = ph3.host.cancel_invalidated_presses(vec![press_a], ph3.now, &mut cancel_out);
+    assert!(!ph3.host.components.has_press_capture(press_a));
+    assert!(ph3.host.components.has_press_capture(press_b));
+    ph3.now += 10 * MS;
+    let b_move = ph3.host.dispatch_pointer(PointerEvent::from_source(pen_src, PointerPhase::Move, size_p2, ph3.viewport, ph3.now).with_device_ns(ph3.now));
+    assert!(b_move.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Move { id, .. } } if *id == id_b)));
+    ph3.now += 10 * MS;
+    let b_up = ph3.host.dispatch_pointer(PointerEvent::from_source(pen_src, PointerPhase::Up, size_p2, ph3.viewport, ph3.now).with_device_ns(ph3.now));
+    assert!(b_up.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Up { id, .. } } if *id == id_b)));
+
     let tablet_vp = [1024.0, 768.0];
     let mut tab_session = test_session_with_preset(Platform::Android, [1024, 768], WorkspacePreset::Illustrator);
     let mut tab_snap = apply_host_measurements(&mut tab_session, tablet_vp, 1.0, 1);
@@ -11653,14 +11706,22 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
     assert!(!h.host.has_pointer_capture() && (h.snap.brush.brush.diameter - 28.0).abs() < 1e-2, "Escape mid-drag rolls back");
 
     begin_drag(&mut h, 66, 30.0);
+    let dragged = h.snap.brush.brush.diameter;
+    assert!(dragged > 45.0, "expected dragged size > 45, got {dragged}");
     let mut blur_out = crate::UiEventOutcome::default();
     h.host.dismiss_all_popups(&mut blur_out);
     let blur_acts: Vec<_> = blur_out.into_ui_actions().collect();
+    assert_eq!(
+        blur_acts.iter().filter(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Lost { .. } })).count(),
+        1,
+        "blur emits one Lost: {blur_acts:?}"
+    );
+    assert!(!blur_acts.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } })), "blur must not emit Cancel: {blur_acts:?}");
     h.apply(blur_acts);
     let _ = h.session.input(layer_ui::UiInput::Blur).unwrap();
     h.publish();
     assert!(!h.host.has_pointer_capture(), "blur releases rail capture");
-    assert!((h.snap.brush.brush.diameter - 30.0).abs() < 1e-2, "blur rolls back held drag to 30.0 (got {})", h.snap.brush.brush.diameter);
+    assert!((h.snap.brush.brush.diameter - dragged).abs() < 1e-2, "blur keeps dragged value {dragged} (got {})", h.snap.brush.brush.diameter);
 
     begin_drag(&mut h, 67, 32.0);
     h.viewport = [869.0, 411.0];
@@ -18595,6 +18656,72 @@ fn a_menu_back_swipe_across_a_viewport_resize_takes_the_page_at_the_new_width() 
                 "dark {dark}, resized {resized}: one Back to Main with the menu open, sent {sent:?}, open {open}, at Main {root}");
         }
     }
+
+    let wide = [490.0, 844.0];
+    let narrow = [470.0, 844.0];
+    let mut session = test_session_with_preset(Platform::Android, [490, 844], WorkspacePreset::Painter);
+    let color_grab = session.state().workspace.layout.panels.iter().find_map(|cfg| {
+        let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+        let tile = tiles.iter().find(|t| t.control == ToolbarControl::Color)?;
+        Some(layer_ui::BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+    }).expect("color tile");
+    for (phase, pos) in [
+        (layer_ui::ContactPhase::Down, [60.0, 200.0]),
+        (layer_ui::ContactPhase::Move, [245.0, 420.0]),
+        (layer_ui::ContactPhase::Up, [245.0, 420.0]),
+    ] {
+        let _ = session.dispatch(UiAction::Bubble {
+            action: layer_ui::BubbleAction::Drag {
+                grab: color_grab,
+                phase,
+                position: pos,
+                viewport: wide,
+                velocity: None,
+                drop_under: layer_ui::DropSurface::Canvas,
+            },
+        });
+    }
+    let bubble_id = session.state().workspace.layout.bubbles.bubbles.last().expect("color bubble").id;
+    let mut snap = apply_host_measurements(&mut session, wide, 1.0, 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Android);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(wide, 1.0, Some(false), 16 * MS);
+    let center = snap.bubble_placements.iter().find(|p| p.id == bubble_id).expect("bubble placement").center;
+    let view = &snap.bubbles.iter().find(|b| b.view.id == bubble_id).expect("bubble view").view;
+    let sz = view.color.expect("color bubble").wheel_size();
+    let wheel_pt = [center[0] + sz * 0.44, center[1]];
+    let outside_pt = [center[0] + view.diameter * 1.5, center[1]];
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    for (t, phase, pt) in [(32, PointerPhase::Down, wheel_pt), (48, PointerPhase::Move, outside_pt)] {
+        let out = host.dispatch_pointer(PointerEvent::from_source(mouse, phase, pt, wide, t * MS).with_device_ns(t * MS));
+        for action in out.into_ui_actions() { let _ = session.dispatch(action); }
+    }
+    assert!(host.has_pointer_capture(), "bubble rim drag must be captured before crossing phone line");
+    assert!(host.active_menu_popup().is_none(), "no menu open");
+
+    session.set_viewport(narrow, [470, 844]).unwrap();
+    snap = snap_from(&mut session, Some(&snap), 2);
+    host.update_snapshot(snap.clone(), 64 * MS);
+    let crossed = host.build_scene(narrow, 1.0, Some(false), 64 * MS);
+    assert!(
+        crossed.actions.iter().any(|a| matches!(
+            a,
+            UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab: layer_ui::BubbleGrab::Rim { id }, phase: layer_ui::ContactPhase::Cancel, .. } } if *id == bubble_id
+        )),
+        "crossing 480 phone line with no menu open must cancel active bubble rim drag: {:?}",
+        crossed.actions
+    );
+    for action in crossed.actions { let _ = session.dispatch(action); }
+    assert!(!host.has_pointer_capture(), "bubble rim capture must end across phone line");
+    let next_move = host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Move, [outside_pt[0] + 30.0, outside_pt[1] + 20.0], narrow, 80 * MS).with_device_ns(80 * MS));
+    assert!(
+        !next_move.ui_actions().any(|a| matches!(
+            a,
+            UiAction::Bubble { action: layer_ui::BubbleAction::Drag { phase: layer_ui::ContactPhase::Move, .. } }
+        )),
+        "Move after phone-line crossing must not move the bubble: {:?}",
+        next_move.ui_actions().collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -19193,7 +19320,7 @@ fn disabled_and_enabled_toolbar_tiles_open_edit_menu_anchored_to_tile_without_ru
                 "{name} {label}: popover anchor must equal pressed tile rect",
             );
             let _ = h.touch(touch_id, PointerPhase::Up, center, 16);
-            assert!(h.host.close_menu_popup());
+            assert!(h.host.close_menu_popup().needs_rebuild);
         }
     }
 
@@ -19330,7 +19457,7 @@ fn disabled_and_enabled_toolbar_tiles_open_edit_menu_anchored_to_tile_without_ru
         let _ = host.dispatch_pointer(PointerEvent::from_source(
             PointerSource::Touch { id: 21 }, PointerPhase::Up, center, vp, now + 16 * MS,
         ));
-        assert!(host.close_menu_popup());
+        assert!(host.close_menu_popup().needs_rebuild);
         assert!(
             host.latest_layout().hits.iter().any(|(_, hit)| matches!(
                 host.latest_layout().parts.panel(*hit),

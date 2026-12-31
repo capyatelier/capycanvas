@@ -34,15 +34,6 @@ impl BubbleBinding for AppIntent {
     ) -> Self {
         Self::from(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport, velocity, drop_under } })
     }
-    fn alloc_adjust(part: BubbleAdjustment) -> Option<layer_ui::ContactId> {
-        let stream = match part {
-            BubbleAdjustment::Ring => crate::panels::STREAM_BUBBLE_RING,
-            BubbleAdjustment::Wheel(..) => crate::panels::STREAM_BUBBLE_WHEEL,
-            BubbleAdjustment::Intensity => crate::panels::STREAM_BUBBLE_INTENSITY,
-            BubbleAdjustment::Choose | BubbleAdjustment::Beads => return None,
-        };
-        Some(crate::panels::alloc_contact_id(stream))
-    }
     fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2], contact: Option<layer_ui::ContactId>) -> Self {
         Self::from(UiAction::Bubble { action: part.action(id, phase, local, contact) })
     }
@@ -83,8 +74,17 @@ impl BubblesController {
     ) -> Update<AppIntent> {
         let down = (event.phase == PointerPhase::Down).then(|| bubble_down(layout, hit?)).flatten();
         let mut effect = BubbleFeedback::default();
-        let update = with_bubble_interaction(state, layout, event.viewport, Some(event.source), |interaction, live, placements, drop_at, next_action_seq, _| {
-            interaction.handle_pointer(event, down, live, layer_ui_kit::components::bubble::BubbleDropHooks { placements, drop_at, next_action_seq }, &mut effect)
+        let update = with_bubble_interaction(state, layout, event.viewport, Some(event.source), |interaction, live, placements, drop_at, next_action_seq, _, edits| {
+            let adjust_contact = |press, part, phase| {
+                let stream = match part {
+                    BubbleAdjustment::Ring => crate::panels::STREAM_BUBBLE_RING,
+                    BubbleAdjustment::Wheel(..) => crate::panels::STREAM_BUBBLE_WHEEL,
+                    BubbleAdjustment::Intensity => crate::panels::STREAM_BUBBLE_INTENSITY,
+                    BubbleAdjustment::Choose | BubbleAdjustment::Beads => return Some(None),
+                };
+                edits.step(stream, phase, press).map(Some)
+            };
+            interaction.handle_pointer(event, down, live, layer_ui_kit::components::bubble::BubbleDropHooks { placements, drop_at, next_action_seq }, adjust_contact, &mut effect)
         });
         match effect {
             BubbleFeedback::None => {}
@@ -100,7 +100,7 @@ impl BubblesController {
         let Some(down) = hit.and_then(|hit| bubble_down(layout, hit)) else { return Update::consumed() };
         let settings = layout.snapshot.as_deref().map(|snap| &snap.settings.settings);
         let history = |fingers| settings?.color_history_tap(fingers).map(|action| AppIntent::from(UiAction::Color { action }));
-        with_bubble_interaction(state, layout, viewport, None, |interaction, _, placements, drop_at, next_action_seq, _| {
+        with_bubble_interaction(state, layout, viewport, None, |interaction, _, placements, drop_at, next_action_seq, _, _| {
             interaction.contact_gesture(gesture, down, viewport, history, layer_ui_kit::components::bubble::BubbleDropHooks { placements, drop_at, next_action_seq })
         })
     }
@@ -118,7 +118,7 @@ impl BubblesController {
             &mut crate::brush_library::BrushLibraryHost,
         ) -> R,
     ) -> R {
-        with_bubble_interaction(state, layout, viewport, source, |bubbles, live, placements, drop_at, next_action_seq, library| {
+        with_bubble_interaction(state, layout, viewport, source, |bubbles, live, placements, drop_at, next_action_seq, library, _| {
             f(RowPull { bubbles, live, placements, drop_at, next_action_seq }, library)
         })
     }
@@ -155,6 +155,7 @@ fn with_bubble_interaction<R>(
         &dyn Fn([f32; 2], Option<u32>) -> layer_ui::DropSurface,
         &mut dyn FnMut() -> u64,
         &mut crate::brush_library::BrushLibraryHost,
+        &mut crate::host::RunningEdits,
     ) -> R,
 ) -> R {
     state.bubbles.interaction.set_work_area(bubble_work_area(
@@ -169,7 +170,7 @@ fn with_bubble_interaction<R>(
     let host_layout = &state.layout;
     let drop_at = |pos, lifted| drop_surface_for_bubble(Some(host_layout), &offsets, source, pos, lifted);
     let mut next_seq = || state.shell.next_action_seq();
-    f(&mut state.bubbles.interaction, live, placements, &drop_at, &mut next_seq, &mut state.brush_settings.library)
+    f(&mut state.bubbles.interaction, live, placements, &drop_at, &mut next_seq, &mut state.brush_settings.library, &mut state.running_edits)
 }
 
 pub(crate) fn bubble_work_area(
@@ -958,23 +959,24 @@ mod tests {
             drop_at: |_, _| layer_ui::DropSurface::Canvas,
             next_action_seq: move || seq,
         };
-        let down = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(1, PointerPhase::Down, [100., 100.], [240., 240.], 0), input(Some(face)), bubbles, hooks(1), &mut effect);
+        let no_edit = |_, _, _| Some(None);
+        let down = interaction.handle_pointer::<AppIntent, _, _, _>(&PointerEvent::touch(1, PointerPhase::Down, [100., 100.], [240., 240.], 0), input(Some(face)), bubbles, hooks(1), no_edit, &mut effect);
         assert!(down.consumed && down.ops.is_empty());
         let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, ids, |_, _| Interaction::HOVER);
         assert_eq!(visual(&interaction).face, Interaction::PRESSED);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 0, false);
-        let moved = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(1, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 1., 100.], [240., 240.], 1), input(None), bubbles, hooks(1), &mut effect);
+        let moved = interaction.handle_pointer::<AppIntent, _, _, _>(&PointerEvent::touch(1, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 1., 100.], [240., 240.], 1), input(None), bubbles, hooks(1), no_edit, &mut effect);
         assert_eq!(moved.ops.len(), 2);
         assert!(visual(&interaction).lifted && effect == BubbleFeedback::Grabbing);
         assert_eq!(visual(&interaction).face, Interaction::NONE);
         let release_pos = [100. + PULL_OUT_THRESHOLD + 11., 100.];
-        let _ = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(1, PointerPhase::Move, release_pos, [240., 240.], 2), input(None), bubbles, hooks(1), &mut effect);
+        let _ = interaction.handle_pointer::<AppIntent, _, _, _>(&PointerEvent::touch(1, PointerPhase::Move, release_pos, [240., 240.], 2), input(None), bubbles, hooks(1), no_edit, &mut effect);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 2, false);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 60_000_001, false);
         assert!(visual(&interaction).lift_scale > 1.);
         assert!(visual(&interaction).lift_scale < layer_ui_kit::components::bubble::BUBBLE_LIFTED_SCALE);
-        let up = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
-            input(None), bubbles, hooks(8), &mut effect);
+        let up = interaction.handle_pointer::<AppIntent, _, _, _>(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
+            input(None), bubbles, hooks(8), no_edit, &mut effect);
         assert!(up.consumed && up.ops.len() == 1);
         assert!(!interaction.has_active_interaction(), "a released drag is no live contact");
         let session_center = snapshot.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
@@ -985,9 +987,9 @@ mod tests {
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 9, &[], 62_000_000, true);
         assert_eq!(visual(&interaction).lift_scale, 1.);
         assert!(!interaction.has_layout_motion());
-        let again = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(2, PointerPhase::Down, [100., 100.], [240., 240.], 70_000_000), input(Some(face)), bubbles, hooks(9), &mut effect);
+        let again = interaction.handle_pointer::<AppIntent, _, _, _>(&PointerEvent::touch(2, PointerPhase::Down, [100., 100.], [240., 240.], 70_000_000), input(Some(face)), bubbles, hooks(9), no_edit, &mut effect);
         assert!(again.consumed);
-        let dragged = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(2, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 5., 100.], [240., 240.], 71_000_000), input(None), bubbles, hooks(9), &mut effect);
+        let dragged = interaction.handle_pointer::<AppIntent, _, _, _>(&PointerEvent::touch(2, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 5., 100.], [240., 240.], 71_000_000), input(None), bubbles, hooks(9), no_edit, &mut effect);
         assert_eq!(dragged.ops.len(), 2, "the next drag on the face moves the bubble although the last release was never acked");
         assert!(interaction.has_active_interaction());
     }

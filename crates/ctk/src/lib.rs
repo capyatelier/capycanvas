@@ -89,7 +89,7 @@ pub use hit::{
     ScrollBindings, SurfaceShape, SurfaceSlot, in_scroll_hit_range, select_scrollable_index,
 };
 pub use host::{
-    EdgeClaim, EventOutcome, PressSurfaces, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, SCROLLBAR_FADE_NS, ScrollbarReveal, TimerDispatch, WindowOutcome, WindowShell, cancel_active_capture, cancel_matching_captures, close_menu_popup,
+    EdgeClaim, EventOutcome, PressSurfaces, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, SCROLLBAR_FADE_NS, ScrollbarReveal, TimerDispatch, WindowOutcome, WindowShell, cancel_active_capture, cancel_matching_captures, cancel_press_capture, close_menu_popup,
     dispatch_accessibility_action, dispatch_bound_pointer_begin, dispatch_component_input, dispatch_leave, dispatch_wheel,
     dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, hover_popup_group, open_menu_popup,
     popup_pointer_click, popup_touch_action, step_popup_group,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP};
 use ctk::{
-    ContactLane, DeclaredLiveTranslation, DirectionalClaim, GestureAxis, GestureOffers,
+    DeclaredLiveTranslation, DirectionalClaim, GestureAxis, GestureOffers,
     Interaction, KeyPress, LocalHit, PageSlideClock, PageSwipeTrack, Pickup, PointerEvent,
     PointerPhase, ReorderDrag, ReorderStep, RoutedHit, ScrollView, SettleSpec, SheetMotionMode,
     SheetTrack, SheetTrackStep, SwipeClaimStart, SwipeDirection, SwipeStep, Update,
@@ -96,7 +96,7 @@ pub(crate) struct PhoneSheetHost {
     chain_revision: Option<u64>,
     held_sheet_serial: Option<u64>,
     dismissing: Option<u64>,
-    held_lane: Option<ContactLane>,
+    held_press: Option<ctk::PressId>,
     last_kb_expanded: bool,
     last_policy: Option<PhoneSheetPolicy>,
     stop_before_search: Option<usize>,
@@ -121,7 +121,7 @@ impl Default for PhoneSheetHost {
             chain_revision: None,
             held_sheet_serial: None,
             dismissing: None,
-            held_lane: None,
+            held_press: None,
             last_kb_expanded: false,
             last_policy: None,
             stop_before_search: None,
@@ -249,7 +249,7 @@ impl PhoneSheetHost {
     pub(crate) fn held_sheet_serial(&self) -> Option<u64> { self.held_sheet_serial }
     fn clear_hold(&mut self) -> Option<u64> {
         self.chain_revision = None;
-        self.held_lane = None;
+        self.held_press = None;
         self.held_sheet_serial.take()
     }
     fn sample_inputs(&self, phone: &PhoneLayout, kind: PhoneSheetKind, kb: bool, now_ns: u64) -> (PhoneSheetPolicy, f32, f32) {
@@ -268,9 +268,9 @@ impl PhoneSheetHost {
     }
     pub(crate) fn cancel_held_before_replace(
         &mut self, phone: Option<&PhoneLayout>, kb: bool, now_ns: u64, reduced: bool,
-    ) -> Option<ContactLane> {
+    ) -> Option<ctk::PressId> {
         if !self.track.is_held() {
-            return self.held_lane.take();
+            return self.held_press.take();
         }
         if let Some(source) = self.track.contact() {
             let spec = phone.zip(self.active).map_or_else(
@@ -279,9 +279,9 @@ impl PhoneSheetHost {
             );
             let _ = self.track.cancel_owned(&spec, source, now_ns, reduced);
         }
-        let lane = self.held_lane;
+        let press = self.held_press;
         let _ = self.clear_hold();
-        lane
+        press
     }
     pub(crate) fn retiring_kind(&self) -> Option<PhoneSheetKind> { self.retiring.as_ref().map(|(k, _)| *k) }
     pub(crate) fn has_motion(&self, now_ns: u64) -> bool {
@@ -739,7 +739,7 @@ impl PhoneSheetHost {
             let (axis, sign) = edge_sheet_axis_sign(policy.edge);
             if !self.track.begin_grip(kind, ev, axis, sign) { return Update::ignored(); }
             self.held_sheet_serial = presented_serial;
-            self.held_lane = Some(ContactLane::of(ev.source));
+            self.held_press = Some(ev.press_or_alloc());
             return Update::consumed().with_capture().with_rebuild();
         }
         match self.track.grip_pointer(&spec, ev, reduced) {
@@ -772,7 +772,7 @@ pub(crate) struct PhonePagerHost {
     last_switch_seq: u64,
     pending: bool,
     pub(crate) name_bar: RefCell<WorkspaceNameBarState>,
-    held_lane: Option<ContactLane>,
+    held_press: Option<ctk::PressId>,
     adoption_serial: Option<u64>,
     landscape: bool,
     stride: f32,
@@ -795,7 +795,7 @@ impl PhonePagerHost {
             count,
             active,
         );
-        (self.held_lane, self.adoption_serial) = (Some(start.lane), Some(adoption_serial));
+        (self.held_press, self.adoption_serial) = (Some(press), Some(adoption_serial));
         let initial = PageSwipeTrack::sample(&self.track, start.now_ns);
         let initial = match (active == 0, active + 1 >= count) {
             (true, true) => 0.0,
@@ -819,7 +819,7 @@ impl PhonePagerHost {
         );
         match self.track.pointer(&phone_pager_settle_spec(count, active, self.stride), ev, phone_pager_along(self.landscape, ev.pos), reduced) {
             SwipeStep::Released { target, .. } => {
-                self.held_lane = None;
+                self.held_press = None;
                 let adoption_serial = self.adoption_serial.take();
                 let mut upd = Update::consumed().with_release().with_rebuild();
                 let next_i = if target < -1.0 {
@@ -837,7 +837,7 @@ impl PhonePagerHost {
                 upd
             }
             SwipeStep::Cancelled => {
-                (self.held_lane, self.adoption_serial) = (None, None);
+                (self.held_press, self.adoption_serial) = (None, None);
                 SwipeStep::Cancelled.update()
             }
             step => step.update(),
@@ -887,7 +887,7 @@ impl PhonePagerHost {
     fn reset(&mut self) {
         self.track.snap_home();
         self.pending = false;
-        (self.held_lane, self.adoption_serial) = (None, None);
+        (self.held_press, self.adoption_serial) = (None, None);
         self.name_bar.borrow_mut().hide();
     }
 }
@@ -937,7 +937,7 @@ impl MenuBack {
 struct PhoneMenuSwipeHost {
     track: PageSwipeTrack<u64>,
     back: Option<MenuBack>,
-    held_lane: Option<ContactLane>,
+    held_press: Option<ctk::PressId>,
     width: f32,
 }
 
@@ -945,7 +945,7 @@ impl PhoneMenuSwipeHost {
     #[allow(clippy::too_many_arguments)]
     fn begin(&mut self, key: u64, press: ctk::PressId, back: MenuBack, width: f32, rtl: bool, initial: f32, start: SwipeClaimStart, pickup_now_ns: u64) {
         let width = width.max(1.0);
-        (self.back, self.width, self.held_lane) = (Some(back), width, Some(start.lane));
+        (self.back, self.width, self.held_press) = (Some(back), width, Some(press));
         self.track.press_owned(key, press, start.origin[0], SwipeDirection::from_rtl_back(rtl).sign(), initial.clamp(0.0, width), start.device_ns, pickup_now_ns);
     }
     fn send_back(&mut self, ack_floor: u64) -> Option<(PhoneMenuRoute, u64)> {
@@ -964,12 +964,12 @@ impl PhoneMenuSwipeHost {
     fn step(&mut self, now_ns: u64) -> bool {
         if self.back.as_ref().is_some_and(|back| back.sent.is_some()) { return false; }
         let d = self.track.finish(now_ns);
-        if !self.track.is_active() { (self.back, self.held_lane) = (None, None); }
+        if !self.track.is_active() { (self.back, self.held_press) = (None, None); }
         d
     }
     fn clear_active(&mut self) {
         self.track.snap_home();
-        (self.back, self.held_lane) = (None, None);
+        (self.back, self.held_press) = (None, None);
     }
 }
 
@@ -1024,11 +1024,10 @@ pub(crate) struct PhoneHostState {
     pub(crate) menu_nav: ctk::InlineMenuNav,
     pub(crate) drawer_scroll: ScrollView,
     pub(crate) sliders: PhoneEdgeSliderController<crate::panels::BrushRailTarget>,
-    slider_contacts: crate::panels::PressContacts,
     pub(crate) rail_reveal: RailReveal,
     slider_optimistic: [ctk::OptimisticValue<f32>; 2],
     slider_preview_generation: u64,
-    reorder_held_lane: Option<ContactLane>,
+    reorder_held_press: Option<ctk::PressId>,
     reorder_cancel_gen: u64,
     name_bar_viewport: [f32; 2],
     menu_page: Option<ctk::PageSlide>,
@@ -1036,7 +1035,7 @@ pub(crate) struct PhoneHostState {
     pub(crate) quick_menu_drag_ghost: Option<Rect>,
     pub(crate) tool_preview: Option<crate::overlays::ToolPreviewDrag>,
     pub(crate) keyboard_focused: bool,
-    invalidated_lanes: [bool; ContactLane::COUNT],
+    invalidated_presses: Vec<ctk::PressId>,
     last_toolbar_gen: u64,
     last_toolbar_ctx: Option<ToolbarContext>,
     last_workspace_id: Option<String>,
@@ -1058,11 +1057,10 @@ impl PhoneHostState {
             menu_nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()),
             drawer_scroll: ScrollView::new(OverlayScroll::PhoneDrawer.key()),
             sliders: PhoneEdgeSliderController::new(),
-            slider_contacts: crate::panels::PressContacts::default(),
             rail_reveal: RailReveal::Withheld,
             slider_optimistic: Default::default(),
             slider_preview_generation: 0,
-            reorder_held_lane: None,
+            reorder_held_press: None,
             reorder_cancel_gen: 0,
             name_bar_viewport: [0.0; 2],
             menu_page: None,
@@ -1070,7 +1068,7 @@ impl PhoneHostState {
             quick_menu_drag_ghost: None,
             tool_preview: None,
             keyboard_focused: false,
-            invalidated_lanes: [false; ContactLane::COUNT],
+            invalidated_presses: Vec::new(),
             last_toolbar_gen: 0,
             last_toolbar_ctx: None,
             last_workspace_id: None,
@@ -1167,8 +1165,8 @@ impl PhoneHostState {
         handoff: &mut impl FnMut(Option<ctk::PageSwipeHandoff>),
     ) {
         let Some(back) = self.menu_swipe.back.take() else { return };
-        if self.menu_swipe.track.is_held() { self.mark_lane(self.menu_swipe.held_lane); }
-        self.menu_swipe.held_lane = None;
+        if self.menu_swipe.track.is_held() { self.mark_press(self.menu_swipe.held_press); }
+        self.menu_swipe.held_press = None;
         self.follow_menu_swipe_at(now_ns);
         if let Some(phone) = phone { self.sheet.release_menu_link(phone, self.keyboard_focused, now_ns, reduced); }
         let same_sheet = next.filter(|next| next.sheet == back.from.sheet);
@@ -1218,24 +1216,14 @@ impl PhoneHostState {
         changed
     }
 
-    pub(crate) fn take_invalidated_lanes(&mut self) -> [bool; ContactLane::COUNT] {
-        std::mem::replace(&mut self.invalidated_lanes, [false; ContactLane::COUNT])
+    pub(crate) fn take_invalidated_presses(&mut self) -> Vec<ctk::PressId> {
+        std::mem::take(&mut self.invalidated_presses)
     }
 
-    fn mark_lane(&mut self, lane: Option<ContactLane>) {
-        if let Some(lane) = lane {
-            self.invalidated_lanes[lane.index()] = true;
+    fn mark_press(&mut self, press: Option<ctk::PressId>) {
+        if let Some(press) = press && !self.invalidated_presses.contains(&press) {
+            self.invalidated_presses.push(press);
         }
-    }
-
-    pub(crate) fn cancel_pager_for_popup(&mut self) -> Option<ContactLane> {
-        if !self.pager.track.is_held() { return None; }
-        let lane = self.pager.held_lane;
-        if let Some(lane) = lane {
-            self.invalidated_lanes[lane.index()] = false;
-        }
-        self.pager.reset();
-        lane
     }
 
     pub(crate) fn slider_preview_generation(&self) -> u64 {
@@ -1319,22 +1307,21 @@ impl PhoneHostState {
         self.last_turn_generation = next.phone_turn_generation;
         let reset = active_phone != self.last_phone_active || (active_phone && next_landscape != self.last_landscape) || turned;
         if reset {
-            let sheet_lane = self.sheet.cancel_held_before_replace(phone, flags.kb, now_ns, reduced);
-            self.mark_lane(sheet_lane);
-            self.mark_lane(self.pager.held_lane);
-            self.mark_lane(self.menu_swipe.held_lane);
-            for lane in self.sliders.held_lanes() {
-                self.invalidated_lanes[lane.index()] = true;
+            let sheet_press = self.sheet.cancel_held_before_replace(phone, flags.kb, now_ns, reduced);
+            self.mark_press(sheet_press);
+            self.mark_press(self.pager.held_press);
+            self.mark_press(self.menu_swipe.held_press);
+            for press in self.sliders.held_presses().collect::<Vec<_>>() {
+                self.mark_press(Some(press));
             }
-            self.mark_lane(self.reorder_held_lane);
-            self.reorder_held_lane = None;
+            self.mark_press(self.reorder_held_press);
+            self.reorder_held_press = None;
             self.reorder_cancel_gen = self.reorder_cancel_gen.wrapping_add(1);
             self.tile_editing = false;
             self.pager.reset();
             handoff(None);
             self.menu_swipe.clear_active();
             let _ = self.sliders.cancel(now_ns, reduced);
-            self.slider_contacts.clear();
             self.slider_optimistic = Default::default();
         }
         (self.last_phone_active, self.last_landscape, self.phone_sheet_geom) = (
@@ -1354,8 +1341,8 @@ impl PhoneHostState {
                 || self.sheet.held_sheet_serial().is_some_and(|s| s != next.layout.phone.sheet_serial)
                 || self.sheet.chain_revision().is_some_and(|rev| next.phone_sheet_edge_revision != Some(rev)))
         {
-            let sheet_lane = self.sheet.cancel_held_before_replace(phone, flags.kb, now_ns, reduced);
-            self.mark_lane(sheet_lane);
+            let sheet_press = self.sheet.cancel_held_before_replace(phone, flags.kb, now_ns, reduced);
+            self.mark_press(sheet_press);
         }
         let next_instance = MenuInstance::of(next);
         let held = self.menu_swipe.track.is_held();
@@ -1394,20 +1381,20 @@ impl PhoneHostState {
             && self.pager.track.is_held()
             && !pager_eligible_parts(self, next, phone, flags.popup_open)
         {
-            self.mark_lane(self.pager.held_lane);
+            self.mark_press(self.pager.held_press);
             self.pager.reset();
         }
         let workspace_changed = self.last_workspace_id != next.layout.workspace_id;
         let adoption_changed = self.last_adoption_serial != next.workspace_adoption_serial;
         if workspace_changed || adoption_changed || next.layout.phone.hidden {
-            if self.tile_editing || self.reorder_held_lane.is_some() {
-                self.mark_lane(self.reorder_held_lane);
-                self.reorder_held_lane = None;
+            if self.tile_editing || self.reorder_held_press.is_some() {
+                self.mark_press(self.reorder_held_press);
+                self.reorder_held_press = None;
                 self.reorder_cancel_gen = self.reorder_cancel_gen.wrapping_add(1);
                 self.tile_editing = false;
             }
             if workspace_changed && self.pager.track.is_held() {
-                self.mark_lane(self.pager.held_lane);
+                self.mark_press(self.pager.held_press);
                 self.pager.reset();
             }
             self.last_adoption_serial = next.workspace_adoption_serial;
@@ -1436,11 +1423,10 @@ impl PhoneHostState {
             self.last_toolbar_ctx = Some(next.brush.toolbar_context);
             self.last_workspace_id = next.layout.workspace_id.clone();
             if self.sliders.is_dragging() {
-                for lane in self.sliders.held_lanes() {
-                    self.invalidated_lanes[lane.index()] = true;
+                for press in self.sliders.held_presses().collect::<Vec<_>>() {
+                    self.mark_press(Some(press));
                 }
                 let _ = self.sliders.cancel(now_ns, reduced);
-                self.slider_contacts.clear();
             } else {
                 let _ = self.sliders.dismiss_preview(now_ns, reduced);
             }
@@ -1876,7 +1862,7 @@ impl ctk::ScrollParent<AppIntent> for PhoneSheetScrollParent<'_> {
         }
         self.sheet.chain_revision = Some(self.revision);
         self.sheet.held_sheet_serial = self.presented_serial;
-        self.sheet.held_lane = Some(event.press_or_alloc().lane());
+        self.sheet.held_press = Some(event.press_or_alloc());
         true
     }
 
@@ -2291,7 +2277,7 @@ impl PhoneComponent {
             self.reorder = None;
             ctx.state_mut().phone.tile_editing = false;
             ctx.state_mut().phone.quick_menu_drag_ghost = None;
-            ctx.state_mut().phone.reorder_held_lane = None;
+            ctx.state_mut().phone.reorder_held_press = None;
             return Some(Update::consumed().with_release().with_rebuild());
         }
         let (_, _, _, occupied, empty) = phone.grid_for_count(tiles.len());
@@ -2378,7 +2364,7 @@ impl PhoneComponent {
                 self.reorder = None;
                 ctx.state_mut().phone.tile_editing = false;
                 ctx.state_mut().phone.quick_menu_drag_ghost = None;
-                ctx.state_mut().phone.reorder_held_lane = None;
+                ctx.state_mut().phone.reorder_held_press = None;
                 if !dropped_in_qm && let Some(to) = drop_to && to != from {
                     let remaining: Vec<u32> = tiles.iter().filter(|t| t.id != tile_id).map(|t| t.id).collect();
                     upd.push_intent(AppIntent::from(UiAction::Phone {
@@ -2395,7 +2381,7 @@ impl PhoneComponent {
             let ghost = drag.ghost();
             self.reorder = Some((drag, from, cancel_gen));
             ctx.state_mut().phone.tile_editing = true;
-            ctx.state_mut().phone.reorder_held_lane = Some(ContactLane::of(event.source));
+            ctx.state_mut().phone.reorder_held_press = Some(event.press_or_alloc());
             let mut upd = Update::consumed().with_capture().with_rebuild();
             if quick_menu_open && let Some(control) = control_for(tile_id) {
                 let under = ctx.state().drop_surface_at(event.pos, Some(event.source), crate::host::DraggedSurface::PhoneBar);
@@ -2615,20 +2601,18 @@ impl PhoneSlidersComponent {
                 PointerPhase::Cancel | PointerPhase::Leave => (ctx.state_mut().phone.sliders.cancel_press(press, event.now_ns, reduced), true),
                 PointerPhase::Down => (BrushSliderEvent::None, false),
             };
-            let contact_id = if released {
-                ctx.state_mut().phone.slider_contacts.take(press)
-            } else {
-                ctx.state_mut().phone.slider_contacts.get(press)
-            };
+            let contact_id = ctx.state().running_edits.get(press);
             let mut out = if released { Update::consumed().with_release().with_rebuild() } else { Update::consumed().with_rebuild() };
             match result {
                 BrushSliderEvent::Updated { value, commit, dragged, .. } => {
                     if dragged { out = out.veto_tap(); }
-                    let seq = commit.then(|| ctx.state_mut().shell.next_action_seq());
-                    ctx.state_mut().phone.slider_optimistic[idx].set(value, seq);
                     if let Some(contact_id) = contact_id {
+                        let seq = commit.then(|| ctx.state_mut().shell.next_action_seq());
+                        ctx.state_mut().phone.slider_optimistic[idx].set(value, seq);
                         let phase = if commit { ContactPhase::Up } else { ContactPhase::Move };
                         out.push_intent(crate::panels::wrap_contact_tail(Some(contact_id), phase, phone_contact(setting_id, phase, Some(value))));
+                    } else if commit {
+                        ctx.state_mut().phone.slider_optimistic[idx].clear();
                     }
                 }
                 BrushSliderEvent::Reset { value } => {
@@ -2684,7 +2668,7 @@ impl PhoneSlidersComponent {
             event, index, phone.sliders_peek, spec, &bookmarks, &snap.settings.localization, reduced,
         ) else { return Update::consumed(); };
         ctx.state_mut().phone.slider_preview_generation = ctk::next_popover_id();
-        let contact_id = ctx.state_mut().phone.slider_contacts.begin(crate::panels::STREAM_PHONE_SLIDER, press);
+        let contact_id = ctx.state_mut().running_edits.begin(crate::panels::STREAM_PHONE_SLIDER, press);
         let initial = match change {
             BrushSliderEvent::Updated { value: next, .. } => {
                 ctx.state_mut().phone.slider_optimistic[index].set(next, None);
@@ -3044,12 +3028,12 @@ pub(crate) fn handle_phone_menu_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<
         ctx.state_mut().phone.sync_menu_swipe_height(event.now_ns);
         return match step {
             SwipeStep::Released { .. } if back => {
-                ctx.state_mut().phone.menu_swipe.held_lane = None;
+                ctx.state_mut().phone.menu_swipe.held_press = None;
                 Update::intent(AppIntent::MenuSwipeBack).with_release().with_rebuild()
             }
             SwipeStep::Released { .. } | SwipeStep::Cancelled => {
                 let ms = &mut ctx.state_mut().phone.menu_swipe;
-                (ms.held_lane, ms.back) = (None, None);
+                (ms.held_press, ms.back) = (None, None);
                 step.update()
             }
             step => step.update(),

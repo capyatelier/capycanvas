@@ -21,12 +21,12 @@ struct StopDrag {
     origin: [f32; 2],
     dragged: bool,
     tap_color: Option<GradientColorTarget>,
-    control_contact: Option<ContactId>,
 }
 
 impl StopDrag {
-    fn contact_msg(&self, phase: ContactPhase, x: f32) -> AppIntent {
-        super::wrap_contact_tail(self.control_contact, phase, self.target.edit_action(self.contact.moved_edit(x - self.origin[0]), Some(phase)))
+    fn contact_msg(&self, edits: &crate::host::RunningEdits, phase: ContactPhase, x: f32) -> Option<AppIntent> {
+        let cid = edits.get(self.press)?;
+        Some(super::wrap_contact_tail(Some(cid), phase, self.target.edit_action(self.contact.moved_edit(x - self.origin[0]), Some(phase))))
     }
 }
 
@@ -68,28 +68,38 @@ impl GradientEditor {
         self.held.take().map(|held| held.edit(0., phase))
     }
 
-    pub fn cancel(&mut self) -> Update<AppIntent> {
-        self.drag.take().map_or_else(Update::ignored, |d| Update::intent(d.contact_msg(ContactPhase::Cancel, d.origin[0])).with_release())
+    pub fn clear_drag(&mut self) {
+        self.drag = None;
     }
 
-    pub fn pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect, ctx: &PanelEventCtx<'_>) -> Option<Update<AppIntent>> {
+    pub fn cancel(&mut self, edits: &crate::host::RunningEdits) -> Update<AppIntent> {
+        self.drag.take().map_or_else(Update::ignored, |d| {
+            let mut upd = Update::consumed().with_release();
+            if let Some(msg) = d.contact_msg(edits, ContactPhase::Cancel, d.origin[0]) {
+                upd.push_intent(msg);
+            }
+            upd
+        })
+    }
+
+    pub fn pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect, ctx: &mut PanelEventCtx<'_>) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
                 let Some(PanelPart::GradientBar { target, positions, can_add, node, tap_color, .. }) = part else { return None; };
                 if self.drag.as_ref().is_some_and(|d| event.yields_to(d.press)) { return Some(Update::consumed()); }
                 let Some(contact) = GradientTrack::new(rect.width).begin(positions.iter().copied(), event.pos[0] - rect.x, *can_add) else { return Some(Update::consumed()); };
-                let (control_contact, intent) = super::begin_panel_contact(ctx, super::STREAM_GRADIENT, target.edit_action(contact.initial_edit(), Some(ContactPhase::Down)));
+                let press = event.press_or_alloc();
+                let intent = super::begin_press_contact(ctx, super::STREAM_GRADIENT, press, target.edit_action(contact.initial_edit(), Some(ContactPhase::Down)));
                 let tap_color = tap_color.as_ref()
                     .filter(|_| contact.existing_stop().is_some())
                     .map(|base| color_target(target, contact.index, base));
                 self.drag = Some(StopDrag {
-                    press: event.press_or_alloc(),
+                    press,
                     target: target.clone(),
                     contact,
                     origin: event.pos,
                     dragged: false,
                     tap_color,
-                    control_contact,
                 });
                 let mut update = self.end_key(ctk::KeyEnd::Cancel).unwrap_or_default();
                 update.merge(Update::intent(intent).with_capture().with_focus(*node));
@@ -100,25 +110,28 @@ impl GradientEditor {
                     d.dragged = true;
                 }
                 if d.dragged || d.tap_color.is_none() {
-                    Update::intent(d.contact_msg(ContactPhase::Move, event.pos[0]))
+                    d.contact_msg(ctx.edits, ContactPhase::Move, event.pos[0]).map_or_else(Update::consumed, Update::intent)
                 } else {
                     Update::consumed()
                 }
             }),
             PointerPhase::Up => self.drag.take_if(|d| event.belongs_to(d.press)).map(|mut d| {
+                let mut update = Update::consumed().with_release();
                 if !d.dragged && let Some(color_target) = d.tap_color.take() {
-                    let mut update = Update::intent(d.contact_msg(ContactPhase::Up, d.origin[0])).with_release();
+                    if let Some(msg) = d.contact_msg(ctx.edits, ContactPhase::Up, d.origin[0]) {
+                        update.push_intent(msg);
+                    }
                     update.push_intent(UiAction::GradientColorMenu { target: color_target }.into());
-                    update
-                } else {
-                    Update::intent(d.contact_msg(ContactPhase::Up, event.pos[0])).with_release()
+                } else if let Some(msg) = d.contact_msg(ctx.edits, ContactPhase::Up, event.pos[0]) {
+                    update.push_intent(msg);
                 }
+                update
             }),
-            PointerPhase::Cancel | PointerPhase::Leave => self.drag.as_ref().is_some_and(|d| event.belongs_to(d.press)).then(|| self.cancel()),
+            PointerPhase::Cancel | PointerPhase::Leave => self.drag.as_ref().is_some_and(|d| event.belongs_to(d.press)).then(|| self.cancel(ctx.edits)),
         }
     }
 
-    pub fn event(&mut self, event: &PanelEvent<'_, '_>) -> Option<Update<AppIntent>> {
+    pub fn event(&mut self, event: &mut PanelEvent<'_, '_>) -> Option<Update<AppIntent>> {
         use ctk::text_edit::{
             KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_LEFT,
             KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SPACE,
@@ -127,8 +140,8 @@ impl GradientEditor {
             PanelEvent::KeyEnd(end) => self.end_key(*end),
             PanelEvent::FocusLost(node, _) if self.held_key(*node).is_some() => self.end_key(ctk::KeyEnd::Cancel),
             PanelEvent::Pointer { event, part, hit_rect, ctx } => self.pointer(event, *part, *hit_rect, ctx),
-            PanelEvent::Key { key, .. } if key.keysym == KEYSYM_ESCAPE =>
-                self.end_key(ctk::KeyEnd::Cancel).or_else(|| self.dragging().then(|| self.cancel())),
+            PanelEvent::Key { key, ctx, .. } if key.keysym == KEYSYM_ESCAPE =>
+                self.end_key(ctk::KeyEnd::Cancel).or_else(|| self.dragging().then(|| self.cancel(ctx.edits))),
             PanelEvent::Key { key, phase, now_ns, hit, ctx, .. } => {
                 let repeats_held = *phase == ctk::KeyPhase::Repeat && self.held.as_ref().is_some_and(|h| h.key.press.keysym == key.keysym);
                 if !repeats_held && key.modifiers.chorded() { return None; }

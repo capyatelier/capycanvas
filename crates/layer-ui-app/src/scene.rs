@@ -210,6 +210,9 @@ impl Component for CapyComponent {
                 .and_then(|p| p.capture.as_ref())
                 .is_some_and(layer_ui::ShortcutCapture::accepts_secondary_click)
     }
+    fn has_running_edit(ctx: &CapyEventCtx<'_>, press: ctk::PressId) -> bool {
+        ctx.state().running_edits.has(press)
+    }
     fn opened_popup(_ctx: &CapyEventCtx<'_>, ops: &[ctk::UpdateOp<AppIntent>]) -> bool {
         ops.iter().any(|op| matches!(op,
             ctk::UpdateOp::Intent(AppIntent::OpenMenu { .. })
@@ -1136,6 +1139,7 @@ pub(crate) fn decide_gallery_flight(local: FlightLocal, incoming: FlightIncoming
 
 pub(crate) fn update_snapshot(
     state: &mut HostState, components: &mut Components<CapyComponent>, mut next: Arc<UiSnapshot>, now_ns: u64,
+    menu_out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     use layer_ui::gallery::{GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target, ScreenMode};
     let had_snapshot = state.snapshot.is_some();
@@ -1491,8 +1495,7 @@ pub(crate) fn update_snapshot(
     if HostState::glass_prepared(&next) { state.screen_switch.note_chrome_ready(now_ns); }
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {
-        let mut out = ctk::WindowOutcome::default();
-        close_menu_in(components, state, now_ns, &mut out);
+        close_menu_in(components, state, now_ns, menu_out);
     }
 
     let previous = state.snapshot.replace(next);
@@ -2026,8 +2029,10 @@ pub(crate) fn build_scene_inner(
     let crossed_phone_line = was_phone.zip(resolved_owned.as_ref().map(|r| r.phone.is_some())).is_some_and(|(was, is)| was != is);
     if let Some(snap) = snapshot.as_deref()
         && (crossed_phone_line || !is_active_menu_valid_in(state, components.mounts(), snap, &assembly.hits, &parts))
+        && !close_menu_in(components, state, now_ns, &mut unmount_out)
+        && crossed_phone_line
     {
-        close_menu_in(components, state, now_ns, &mut unmount_out);
+        ctk::cancel_active_capture(components, state, now_ns, &mut unmount_out, crate::host::empty_event_ctx);
     }
     let menu_class = state.popups.open_menu_key().map(crate::popup::AppPopupKey::menu_class).unwrap_or_default();
     let menu_content_block = components.mounts().get(&ComponentKey::Popups).map(|mount| (ComponentKey::Popups, LocalHit::probe(mount, 0)));
@@ -2154,7 +2159,7 @@ pub(crate) fn build_scene_inner(
         Some(last) if last == &header => last.clone(),
         _ => header,
     });
-    let (mut actions, mut effects) = (Vec::new(), Vec::new());
+    let (mut actions, mut proof_actions, mut effects) = (Vec::new(), Vec::new(), Vec::new());
     actions.extend(edge_move);
     if let (Some(header), Some(snap)) = (&header_geom, snapshot.as_deref()) {
         let model = &snap.layout.workspace.layout;
@@ -2237,6 +2242,7 @@ pub(crate) fn build_scene_inner(
     for op in unmount_out.ops {
         match op {
             ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui { action: a, .. })) => actions.push(a),
+            ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Proof(p))) => proof_actions.push(p),
             ctk::UpdateOp::Effect(e) => effects.push(e),
             _ => {}
         }
@@ -2247,7 +2253,7 @@ pub(crate) fn build_scene_inner(
         a11y_changed: motion_settled || unmount_out.a11y_changed,
         animating: state.is_animating(components),
         hides_live_canvas: switch_sample.hide_live_canvas || launch_opaque || startup_backdrop,
-        glass_still, actions, effects, chrome: None,
+        glass_still, actions, proof_actions, effects, chrome: None,
         blurs_artwork,
     }
 }

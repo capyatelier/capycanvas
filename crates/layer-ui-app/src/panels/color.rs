@@ -88,12 +88,12 @@ impl ColorPanel {
         Update::intent(menu.open(anchor, Some((ctx.panel_mount, Some(node))))).with_focus(node)
     }
 
-    fn start_drag(&mut self, press: PressId, scope: ColorContactScope, drag: Option<ColorStageContact>, action: ColorAction) -> Update<AppIntent> {
+    fn start_drag(&mut self, press: PressId, scope: ColorContactScope, cid: layer_ui::ContactId, drag: Option<ColorStageContact>, action: ColorAction) -> Update<AppIntent> {
         self.drag.insert(press, (scope, drag));
         self.pending_release_seq = None;
-        Update::intent(color_contact(scope, ContactPhase::Down, Some(action))).with_capture()
+        Update::intent(color_contact(scope.with_contact(Some(cid)), ContactPhase::Down, Some(action))).with_capture()
     }
-    fn cancel_press(&mut self, event: &ctk::PointerEvent) -> Update<AppIntent> {
+    fn cancel_press(&mut self, event: &ctk::PointerEvent, edits: &crate::host::RunningEdits) -> Update<AppIntent> {
         if let Some(press) = self.pressed_slot.resolve(event) {
             let _ = self.pressed_slot.take(press);
         }
@@ -101,7 +101,11 @@ impl ColorPanel {
             && let Some((scope, _)) = self.drag.take(press)
         {
             self.pending_release_seq = None;
-            return Update::intent(color_contact(scope, ContactPhase::Cancel, None)).with_release();
+            let mut upd = Update::consumed().with_release();
+            if let Some(cid) = edits.get(press) {
+                upd.push_intent(color_contact(scope.with_contact(Some(cid)), ContactPhase::Cancel, None));
+            }
+            return upd;
         }
         Update::ignored()
     }
@@ -156,7 +160,7 @@ impl PanelModule for ColorPanel {
             });
         }
 
-        let hold = snapshot.color_hold.as_ref().filter(|(scope, _)| self.drag.values().any(|(held, _)| held == scope)).map(|(_, hold)| hold);
+        let hold = snapshot.color_hold.as_ref().filter(|(scope, _)| self.drag.values().any(|(held, _)| *held == scope.with_contact(None))).map(|(_, hold)| hold);
         let hold = ColorWheelHold { key: ctk::hash_key(("color-panel-wheel", ctx.panel_mount)), hold };
         let caption = stage.paint_picker(&mut ctx.paint, ctx.theme, colors, headroom, rendition, ev, hdr_range, hold);
         ctx.record(ElementKind::CustomDrawing, wheel_r, None);
@@ -253,16 +257,20 @@ impl PanelModule for ColorPanel {
                             .with_intent(color_contact(scope, ContactPhase::Up, None));
                     }
                     let press = event.press_or_alloc();
-                    let scope = scope.with_contact(Some(crate::panels::alloc_contact_id(crate::panels::STREAM_PANEL_COLOR)));
-                    drag.action(event.pos).map_or_else(Update::consumed, |action| self.start_drag(press, scope, Some(drag), action))
+                    drag.action(event.pos).map_or_else(Update::consumed, |action| {
+                        let cid = ctx.edits.begin(crate::panels::STREAM_PANEL_COLOR, press);
+                        self.start_drag(press, scope, cid, Some(drag), action)
+                    })
                 }
                 PointerPhase::Move => {
                     if self.pressed_slot.resolve(event).is_some() { return Update::consumed(); }
-                    match self.drag.resolve(event).and_then(|press| self.drag.get(press).copied()) {
-                        Some((scope, Some(drag))) => drag.action(event.pos).map_or_else(Update::consumed, |action|
-                            Update::intent(color_contact(scope, ContactPhase::Move, Some(action)))),
-                        Some((_, None)) => Update::consumed(),
-                        None => Update::ignored(),
+                    let Some(press) = self.drag.resolve(event) else { return Update::ignored(); };
+                    let Some((scope, drag)) = self.drag.get(press).copied() else { return Update::ignored(); };
+                    let Some(cid) = ctx.edits.get(press) else { return Update::consumed(); };
+                    match drag {
+                        Some(drag) => drag.action(event.pos).map_or_else(Update::consumed, |action|
+                            Update::intent(color_contact(scope.with_contact(Some(cid)), ContactPhase::Move, Some(action)))),
+                        None => Update::consumed(),
                     }
                 }
                 PointerPhase::Up => {
@@ -282,6 +290,10 @@ impl PanelModule for ColorPanel {
                     let Some((scope, drag)) = self.drag.take(press) else {
                         return Update::ignored();
                     };
+                    let Some(cid) = ctx.edits.get(press) else {
+                        return Update::consumed().with_release();
+                    };
+                    let scope = scope.with_contact(Some(cid));
                     self.pending_release_seq = Some(ctx.alloc_action_seq());
                     if event.is_double_click() && drag.is_some_and(|d| d.kind() == ColorContactKind::Intensity) {
                         return Update::intent(color_contact(scope, ContactPhase::Move, Some(ColorAction::HdrIntensity { stops: 0.0 })))
@@ -290,7 +302,7 @@ impl PanelModule for ColorPanel {
                     }
                     Update::intent(color_contact(scope, ContactPhase::Up, None)).with_release()
                 }
-                PointerPhase::Cancel | PointerPhase::Leave => self.cancel_press(event),
+                PointerPhase::Cancel | PointerPhase::Leave => self.cancel_press(event, ctx.edits),
             },
             PanelEvent::SecondaryClick { event, part, hit_rect, ctx } => self.context_menu(part, hit_rect, Some(event.pos), ctx),
             PanelEvent::LongPress { event, part, hit_rect, ctx } => {

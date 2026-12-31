@@ -532,7 +532,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
             Some(SliderHit { id: &1, track, vertical: false, value: 20.0, meta: &meta }),
             || { let s = seq; seq += 1; s },
             |(lo, hi), _, frac| lo + (hi - lo) * frac,
-            |id, phase, v, _| (*id, phase, v),
+            |id, phase, v, _| Some((*id, phase, v)),
         )
         .expect("slider down");
     assert_eq!(resp.capture, CaptureAction::Request);
@@ -546,7 +546,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
             None,
             || 0,
             |_, v, _| v,
-            |id, phase, v, _| (*id, phase, v),
+            |id, phase, v, _| Some((*id, phase, v)),
         )
         .expect("slider cancel");
     assert_eq!(cancel.capture, CaptureAction::Release);
@@ -8798,7 +8798,7 @@ fn slider_group_drag_ignores_other_contacts_and_allows_same_contact_restart() {
         hit(0.0),
         || 1,
         |_, _, f| f,
-        |id, phase, v, _| (*id, phase, v),
+        |id, phase, v, _| Some((*id, phase, v)),
     );
     assert!(down.is_some_and(|u| u.consumed) && group.is_dragging());
     let after_mouse = group.optimistic_value(&1).unwrap();
@@ -8810,7 +8810,7 @@ fn slider_group_drag_ignores_other_contacts_and_allows_same_contact_restart() {
             hit(after_mouse),
             || 2,
             |_, _, f| f,
-            |id, phase, v, _| (*id, phase, v),
+            |id, phase, v, _| Some((*id, phase, v)),
         );
         if phase == PointerPhase::Down {
             assert!(foreign.is_some_and(|u| u.consumed && u.capture == CaptureAction::None && u.ops.is_empty()), "touch Down on held slider must refuse without capturing");
@@ -8827,7 +8827,7 @@ fn slider_group_drag_ignores_other_contacts_and_allows_same_contact_restart() {
         hit(after_mouse),
         || 3,
         |_, _, f| f,
-        |id, phase, v, _| (*id, phase, v),
+        |id, phase, v, _| Some((*id, phase, v)),
     );
     assert!(restart.is_some_and(|u| u.consumed) && group.is_dragging());
     assert!((group.optimistic_value(&1).unwrap() - 0.5).abs() < 1e-3);
@@ -8836,7 +8836,7 @@ fn slider_group_drag_ignores_other_contacts_and_allows_same_contact_restart() {
         None,
         || 4,
         |_, _, f| f,
-        |id, phase, v, _| (*id, phase, v),
+        |id, phase, v, _| Some((*id, phase, v)),
     );
     assert!(up.is_some_and(|u| u.consumed) && !group.is_dragging());
     assert!((group.optimistic_value(&1).unwrap() - 0.75).abs() < 1e-3);
@@ -9803,7 +9803,7 @@ fn ordinary_paint_clip_over_scrolled_slider_keeps_full_track_value_and_blocks_hi
             Some(SliderHit { id: &1, track: rect, vertical: false, value: 0.0, meta: &meta }),
             || 1,
             |(lo, hi), _, frac| lo + (hi - lo) * frac,
-            |_, _, v, _| v,
+            |_, _, v, _| Some(v),
         )?;
         resp.intents_vec().into_iter().next()
     };
@@ -9916,22 +9916,22 @@ fn reused_touch_id_gets_distinct_press_serial_and_rejects_stale_press_events() {
     let p1 = crate::PressId::alloc(touch);
     let d1 = PointerEvent::from_source(touch, PointerPhase::Down, [70.0, 32.0], vp, 1).with_press_id(Some(p1));
     let u1 = PointerEvent::from_source(touch, PointerPhase::Up, [70.0, 32.0], vp, 2).with_press_id(Some(p1));
-    let out1 = group.handle_pointer(&d1, hit(0.0), || 1, |_, _, f| f, |_, _, _, p| p).unwrap();
+    let out1 = group.handle_pointer(&d1, hit(0.0), || 1, |_, _, f| f, |_, _, _, p| Some(p)).unwrap();
     press_serials.push(out1.intents_iter().next().copied().unwrap());
-    let _ = group.handle_pointer(&u1, None, || 2, |_, _, f| f, |_, _, _, p| p);
+    let _ = group.handle_pointer(&u1, None, || 2, |_, _, f| f, |_, _, _, p| Some(p));
     assert!(!group.is_dragging());
 
     let p2 = crate::PressId::alloc(touch);
     assert!(p2.serial > p1.serial);
     let d2 = PointerEvent::from_source(touch, PointerPhase::Down, [120.0, 32.0], vp, 3).with_press_id(Some(p2));
-    let out2 = group.handle_pointer(&d2, hit(0.25), || 3, |_, _, f| f, |_, _, _, p| p).unwrap();
+    let out2 = group.handle_pointer(&d2, hit(0.25), || 3, |_, _, f| f, |_, _, _, p| Some(p)).unwrap();
     press_serials.push(out2.intents_iter().next().copied().unwrap());
     assert_eq!(press_serials, vec![p1, p2]);
     let value_after_d2 = group.optimistic_value(&1).unwrap();
 
     for phase in [PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel] {
         let stale = PointerEvent::from_source(touch, phase, [200.0, 32.0], vp, 4).with_press_id(Some(p1));
-        assert!(group.handle_pointer(&stale, None, || 4, |_, _, f| f, |_, _, _, p| p).is_none());
+        assert!(group.handle_pointer(&stale, None, || 4, |_, _, f| f, |_, _, _, p| Some(p)).is_none());
         assert!(group.is_dragging());
         assert_eq!(group.optimistic_value(&1), Some(value_after_d2));
     }
@@ -10017,6 +10017,80 @@ fn cancel_matching_captures_only_cancels_matching_owner_and_preserves_other_pres
             (1, PointerPhase::Cancel),
             (2, PointerPhase::Move),
             (2, PointerPhase::Up),
+        ]
+    );
+}
+
+#[test]
+fn cancel_press_capture_cancels_only_target_touch_press_while_sibling_touch_keeps_id() {
+    type TouchEvents = Arc<std::sync::Mutex<Vec<(u8, PointerPhase, Option<crate::PressId>)>>>;
+    struct TouchComp {
+        key: u8,
+        events: TouchEvents,
+    }
+    impl Component for TouchComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { self.key }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<()> {
+            let crate::ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            self.events.lock().unwrap().push((self.key, ev.phase, ev.press_id()));
+            match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+
+    let vp = [400.0, 200.0];
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut comps: Components<TouchComp> = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.sync_order(&[1, 2], |k| TouchComp { key: *k, events: Arc::clone(&log) });
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(Rect::new(0.0, 0.0, 100.0, 100.0), true, None, 1, 1);
+    hits.push(Rect::new(200.0, 0.0, 100.0, 100.0), true, None, 2, 2);
+
+    let mut shell: crate::WindowShell<(), (), u8, u8> =
+        crate::WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let src_a = PointerSource::Touch { id: 1 };
+    let src_b = PointerSource::Touch { id: 2 };
+    let press_a = crate::PressId::alloc(src_a);
+    let press_b = crate::PressId::alloc(src_b);
+    let down_a = PointerEvent::from_source(src_a, PointerPhase::Down, [50.0, 50.0], vp, 1_000_000).with_press_id(Some(press_a));
+    let down_b = PointerEvent::from_source(src_b, PointerPhase::Down, [250.0, 50.0], vp, 2_000_000).with_press_id(Some(press_b));
+    let _ = comps.dispatcher.start_capture(press_a, 1, &down_a);
+    let _ = comps.dispatcher.start_capture(press_b, 2, &down_b);
+    assert!(comps.has_press_capture(press_a) && comps.has_press_capture(press_b));
+
+    let mut inputs = crate::retained::InputLayouts::<u8>::default();
+    inputs.capture_for(press_a, 1, Arc::new(1));
+    inputs.capture_for(press_b, 1, Arc::new(2));
+
+    let mut out = crate::WindowOutcome::default();
+    crate::cancel_press_capture(&mut comps, &mut shell, press_a, 3_000_000, &mut out, |_| ());
+    inputs.retain_captures(|p| comps.has_press_capture(p));
+
+    assert!(!comps.has_press_capture(press_a));
+    assert!(comps.has_press_capture(press_b));
+    assert_eq!(inputs.captured_for(press_a), None);
+    assert_eq!(inputs.captured_for(press_b).map(|l| **l), Some(2));
+
+    let mv_b = PointerEvent::from_source(src_b, PointerPhase::Move, [260.0, 50.0], vp, 4_000_000);
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(mv_b.pos, &[], Some(src_b)), &mut shell, mv_b, |_, _| ());
+    let up_b = PointerEvent::from_source(src_b, PointerPhase::Up, [260.0, 50.0], vp, 5_000_000);
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(up_b.pos, &[], Some(src_b)), &mut shell, up_b, |_, _| ());
+    assert!(!comps.has_press_capture(press_b));
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            (1, PointerPhase::Cancel, Some(press_a)),
+            (2, PointerPhase::Move, Some(press_b)),
+            (2, PointerPhase::Up, Some(press_b)),
         ]
     );
 }

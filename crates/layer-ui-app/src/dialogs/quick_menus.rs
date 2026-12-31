@@ -600,7 +600,7 @@ mod tests {
                 m.sync([quick_menu(QuickMenuAction::DeleteMenu { menu: extra_id })]);
                 let _ = m.click(D::QuickMenuNew, FormTarget::Toggle(0));
                 let restore_action = m.host.active_menu_popup().unwrap().items[0].action.clone().unwrap();
-                assert!(m.host.close_menu_popup());
+                assert!(m.host.close_menu_popup().needs_rebuild);
                 m.sync([restore_action]);
                 assert!(!m.session.preferences().unwrap().quick_menus.can_restore_starter);
 
@@ -1042,7 +1042,7 @@ mod tests {
 
         let _ = m.click(D::QuickMenuNew, FormTarget::Toggle(0));
         let restore = m.host.active_menu_popup().unwrap().items[0].action.clone().unwrap();
-        assert!(m.host.close_menu_popup());
+        assert!(m.host.close_menu_popup().needs_rebuild);
         m.sync([restore]);
         assert!(!m.session.preferences().unwrap().quick_menus.can_restore_starter);
         assert!(m.session.preferences().unwrap().quick_menus.menus.iter().any(|menu| menu.id == custom_id), "other menus kept");

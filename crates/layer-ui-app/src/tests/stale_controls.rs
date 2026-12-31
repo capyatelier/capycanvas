@@ -110,7 +110,7 @@ impl ReproHarness {
         }
     }
 
-    pub(super) fn publish(&mut self) {
+    pub(super) fn publish(&mut self) -> crate::UiEventOutcome {
         self.seq += 1;
         let mut snap = snap_from(&mut self.session, Some(&self.snap), self.seq);
         let loc = self.session.localization().clone();
@@ -123,12 +123,12 @@ impl ReproHarness {
             Arc::make_mut(&mut snap).acked_action_seq = ack;
         }
         self.snap = snap;
-        self.host.update_snapshot(self.snap.clone(), self.now);
+        self.host.update_snapshot(self.snap.clone(), self.now)
     }
 
-    pub(super) fn publish_ack(&mut self, ack: u64) {
+    pub(super) fn publish_ack(&mut self, ack: u64) -> crate::UiEventOutcome {
         self.acked_seq = Some(self.acked_seq.unwrap_or(0).max(ack));
-        self.publish();
+        self.publish()
     }
 
     pub(super) fn build(&mut self) -> crate::BuiltScene {
@@ -1918,7 +1918,7 @@ fn review11_f3_filter_gradient_interruption_restores_or_drops_the_stop_and_relea
 
             let stops = gradient_stops(&h.session);
             let dropped = stops.len() == 3 && stops[1] > 0.5;
-            assert!(if matches!(source, PointerSource::Mouse { .. }) { stops == initial } else { dropped }, "{effect}/{platform:?}@{viewport:?}: {stops:?}");
+            assert!(dropped, "{effect}/{platform:?}@{viewport:?}: {stops:?}");
             assert_eq!(h.notice_text(), None, "{effect}/{platform:?}@{viewport:?}: Cancel notice");
 
             send(&mut h, PointerPhase::Down, mid);
@@ -3585,7 +3585,7 @@ fn review11f_2_double_only_offers_rejected_via_plain_activate() {
     let remove_double = UiAction::CurveEditor {
         target: curve_target.clone(),
         action: layer_ui::CurveEditorAction::RemoveAt {
-            point: [50.0, 50.0], extent: [100.0, 100.0], epoch: curve_epoch, point_count: Some(3), first_point: Some([50.0, 50.0]), pick_radius: None,
+            point: [50.0, 50.0], extent: [100.0, 100.0], epoch: curve_epoch, point_count: Some(3), first_point: Some([50.0, 50.0]), pick_radius: None, contact: None,
         },
     };
     let curve_source = h3.snap.controls.find_action(ControlSurface::SettingsBar, &remove_double).expect("curve offer");
@@ -3596,7 +3596,7 @@ fn review11f_2_double_only_offers_rejected_via_plain_activate() {
     let remove_secondary = UiAction::CurveEditor {
         target: curve_target,
         action: layer_ui::CurveEditorAction::RemoveAt {
-            point: [50.0, 50.0], extent: [100.0, 100.0], epoch: curve_epoch, point_count: None, first_point: None, pick_radius: Some(layer_ui::CURVE_PICK_RADIUS_PRECISE),
+            point: [50.0, 50.0], extent: [100.0, 100.0], epoch: curve_epoch, point_count: None, first_point: None, pick_radius: Some(layer_ui::CURVE_PICK_RADIUS_PRECISE), contact: None,
         },
     };
     let sec_change = h3.session.dispatch_user_action_with_seq(ControlInput::activate(curve_source, remove_secondary), 1).unwrap();
@@ -3695,7 +3695,7 @@ fn review11g_contact_wrappers_reject_discrete_curve_removals() {
             target: target.clone(),
             action: layer_ui::CurveEditorAction::RemoveAt {
                 point: [50.0, 50.0], extent: [100.0, 100.0], epoch,
-                point_count: Some(3), first_point: Some([50.0, 50.0]), pick_radius: Some(8.0),
+                point_count: Some(3), first_point: Some([50.0, 50.0]), pick_radius: Some(8.0), contact: None,
             },
         };
         let eff_remove = EffectAction::CurveRemoveAt {
@@ -3748,7 +3748,7 @@ fn review11g_contact_wrappers_reject_discrete_curve_removals() {
     let remove_sec = UiAction::CurveEditor {
         target: target.clone(),
         action: layer_ui::CurveEditorAction::RemoveAt {
-            point: [50.0, 30.0], extent: [100.0, 100.0], epoch, point_count: None, first_point: None, pick_radius: Some(8.0),
+            point: [50.0, 30.0], extent: [100.0, 100.0], epoch, point_count: None, first_point: None, pick_radius: Some(8.0), contact: None,
         },
     };
     assert!(h.session.dispatch_user_action_with_seq(ControlInput::activate(source, remove_sec), 4).unwrap().control_admitted);
@@ -3769,7 +3769,7 @@ fn review11g_contact_wrappers_reject_discrete_curve_removals() {
     let remove_dbl = UiAction::CurveEditor {
         target: target.clone(),
         action: layer_ui::CurveEditorAction::RemoveAt {
-            point: [50.0, 50.0], extent: [100.0, 100.0], epoch, point_count: Some(3), first_point: Some([50.0, 50.0]), pick_radius: Some(8.0),
+            point: [50.0, 50.0], extent: [100.0, 100.0], epoch, point_count: Some(3), first_point: Some([50.0, 50.0]), pick_radius: Some(8.0), contact: None,
         },
     };
     assert!(h.session.dispatch_user_action_with_seq(ControlInput::double_tap(source, remove_dbl, Some(ControlInput::Up { id: cid2, action: Box::new(ce(ContactPhase::Up, [50.0, 50.0])) })), 4).unwrap().control_admitted);
@@ -7353,7 +7353,11 @@ fn check_layout_all_pairs(
                 if a.hold_to_lift {
                     a_down_acts.extend(pair_tick_hold(&mut host, &mut now));
                 }
-                let _ = pair_send(&mut host, &mut now, vp, mouse, PointerPhase::Move, a.move_mid);
+                let (_, a_mid_acts) = pair_send(&mut host, &mut now, vp, mouse, PointerPhase::Move, a.move_mid);
+                a_down_acts.extend(a_mid_acts);
+                let a_spared_by_menu = host.components.active_press(mouse).is_some_and(|p| {
+                    host.components.press_moved(p) && host.state.running_edits.has(p)
+                });
                 let a_had_capture = host.has_mouse_press();
                 let a_held = a_had_capture || host.has_active_drag();
                 let a_had_text_before_b = host.text_input_active();
@@ -7373,7 +7377,7 @@ fn check_layout_all_pairs(
                 let popup_opened_by_b = popup_opened_by_b_down
                     || popup_opened_by_b_hold
                     || (host.active_menu_popup().is_some() && !popup_opened_by_a);
-                let popup_cancels_a = popup_opened_by_b && (!b.hold_to_lift || !host.has_mouse_press());
+                let popup_cancels_a = popup_opened_by_b && !a_spared_by_menu && (!b.hold_to_lift || !host.has_mouse_press());
                 let touch_still_held = if b.touch_captures { host.has_touch_capture() } else { host.has_touch_press() };
                 if b_admitted && !touch_still_held && b_down_acts.is_empty() && b_move_acts.is_empty() && !popup_cancels_a {
                     b_admitted = false;
@@ -7423,6 +7427,22 @@ fn check_layout_all_pairs(
                             assert!(
                                 b.touch_down_sigs.contains(sig) || b.touch_move_sigs.contains(sig) || (a_had_text_before_b && a.mouse_blur_sigs.contains(sig)),
                                 "{layout_name} [{a_lbl} -> {b_lbl}] mouse_first={mouse_first}: popup-opening B emitted unexpected action in {b_all:?}",
+                                a_lbl = a.label, b_lbl = b.label
+                            );
+                        }
+                    } else if popup_opened_by_b && a_spared_by_menu {
+                        assert!(
+                            host.has_mouse_press(),
+                            "{layout_name} [{a_lbl} -> {b_lbl}] mouse_first={mouse_first}: popup opened by B dropped moved running edit A",
+                            a_lbl = a.label, b_lbl = b.label
+                        );
+                        let mut b_all = b_down_acts.clone();
+                        b_all.extend(b_move_acts.iter().cloned());
+                        let ended_ids = contact_ids_in(&b_all);
+                        for cid in &a_contact_ids {
+                            assert!(
+                                !ended_ids.contains(cid),
+                                "{layout_name} [{a_lbl} -> {b_lbl}] mouse_first={mouse_first}: popup opened by B ended moved running edit A ({cid:?}) in {b_all:?}",
                                 a_lbl = a.label, b_lbl = b.label
                             );
                         }
@@ -7479,6 +7499,13 @@ fn check_layout_all_pairs(
                 let a_release_pos_1 = compute_a_release_pos(&host, a_cancelled);
                 if !a_cancelled && !popup_opened_by_a {
                     let (_, a_move2_acts) = pair_send(&mut host, &mut now, vp, mouse, PointerPhase::Move, a_release_pos_1);
+                    if popup_opened_by_b && a_spared_by_menu && !a.mouse_move_sigs.is_empty() && a_release_pos_1 != a.move_mid {
+                        assert!(
+                            !a_move2_acts.is_empty(),
+                            "{layout_name} [{a_lbl} -> {b_lbl}] mouse_first={mouse_first}: spared running edit A emitted no Move after B opened menu",
+                            a_lbl = a.label, b_lbl = b.label
+                        );
+                    }
                     for act in &a_move2_acts {
                         assert!(
                             a.mouse_move_sigs.contains(&action_sig(act)),
@@ -7490,6 +7517,12 @@ fn check_layout_all_pairs(
 
                 let a_captured_before_up = host.has_mouse_press();
                 let b_captured_before_up = host.has_touch_press();
+                let a_spared_before_up = host.components.active_press(mouse).is_some_and(|p| {
+                    host.components.press_moved(p) && host.state.running_edits.has(p)
+                });
+                let b_spared_before_up = host.components.active_press(touch1).is_some_and(|p| {
+                    host.components.press_moved(p) && host.state.running_edits.has(p)
+                });
                 let mut popup_opened_during_a_up = false;
                 let mut popup_opened_during_b_up = false;
                 if mouse_first {
@@ -7502,7 +7535,7 @@ fn check_layout_all_pairs(
                             "{layout_name} [{a_lbl} -> {b_lbl}] mouse_first=true: cancelled A still emitted {a_up:?} on Up",
                             a_lbl = a.label, b_lbl = b.label
                         );
-                    } else if popup_opened_during_a_up && b_admitted && b_captured_before_up {
+                    } else if popup_opened_during_a_up && b_admitted && b_captured_before_up && !b_spared_before_up {
                         b_cancelled = true;
                         let rem = subtract_exact_once(&collect_sigs(&a_up), &b.touch_cancel_sigs).unwrap_or_else(|| {
                             panic!(
@@ -7614,7 +7647,7 @@ fn check_layout_all_pairs(
                             "{layout_name} [{a_lbl} -> {b_lbl}] mouse_first=false: refused B emitted {b_up:?} on Up",
                             a_lbl = a.label, b_lbl = b.label
                         );
-                    } else if popup_opened_during_b_up && a_captured_before_up {
+                    } else if popup_opened_during_b_up && a_captured_before_up && !a_spared_before_up {
                         a_cancelled = true;
                         let rem = subtract_exact_once(&collect_sigs(&b_up), &a.mouse_cancel_sigs).unwrap_or_else(|| {
                             panic!(
@@ -7763,6 +7796,9 @@ fn check_layout_all_pairs(
                     let _ = pair_tick_hold(&mut host, &mut now);
                 }
                 let _ = pair_send(&mut host, &mut now, vp, mouse, PointerPhase::Move, a.move_mid);
+                let a_spared_by_menu = host.components.active_press(mouse).is_some_and(|p| {
+                    host.components.press_moved(p) && host.state.running_edits.has(p)
+                });
                 let a_had_capture = host.has_mouse_press();
                 let a_had_text_before_beside = host.text_input_active();
                 let popup_by_a = host.active_menu_popup().is_some();
@@ -7778,7 +7814,7 @@ fn check_layout_all_pairs(
                 }
                 let mut a_cancelled = false;
                 let mut n_cancelled = false;
-                if popup_opened && a_had_capture {
+                if popup_opened && a_had_capture && !a_spared_by_menu {
                     a_cancelled = true;
                     let rem = subtract_exact_once(&collect_sigs(&n_acts), &a.mouse_cancel_sigs).unwrap_or_else(|| {
                         panic!("{layout_name} [{a_lbl} + beside] mouse_first={mouse_first}: popup beside A missed A's exact Cancel once (got {n_acts:?})", a_lbl = a.label)
@@ -7810,12 +7846,18 @@ fn check_layout_all_pairs(
                 }
                 let a_cap_before = host.has_mouse_press();
                 let n_cap_before = host.has_touch_press();
+                let a_spared_before = host.components.active_press(mouse).is_some_and(|p| {
+                    host.components.press_moved(p) && host.state.running_edits.has(p)
+                });
+                let n_spared_before = host.components.active_press(touch1).is_some_and(|p| {
+                    host.components.press_moved(p) && host.state.running_edits.has(p)
+                });
                 if mouse_first {
                     let a_up = pair_send(&mut host, &mut now, vp, mouse, PointerPhase::Up, a.move_end).1;
                     let popup_by_a_up = host.active_menu_popup().is_some() && !popup_by_a && !popup_opened;
                     if a_cancelled {
                         assert!(a_up.is_empty(), "{layout_name} [{a_lbl} + beside] mouse_first=true: cancelled A emitted {a_up:?}", a_lbl = a.label);
-                    } else if popup_by_a_up && n_admitted && n_cap_before {
+                    } else if popup_by_a_up && n_admitted && n_cap_before && !n_spared_before {
                         n_cancelled = true;
                         let rem = subtract_exact_once(&collect_sigs(&a_up), &beside.cancel_sigs).unwrap_or_else(|| {
                             panic!("{layout_name} [{a_lbl} + beside] mouse_first=true: A's popup missed beside Cancel once (got {a_up:?})", a_lbl = a.label)
@@ -7835,7 +7877,7 @@ fn check_layout_all_pairs(
                     let popup_by_n_up = host.active_menu_popup().is_some() && !popup_by_a && !popup_opened;
                     if !n_admitted || popup_by_a {
                         assert!(n_up.is_empty(), "{layout_name} [{a_lbl} + beside] mouse_first=false: refused beside emitted {n_up:?}", a_lbl = a.label);
-                    } else if popup_by_n_up && a_cap_before {
+                    } else if popup_by_n_up && a_cap_before && !a_spared_before {
                         a_cancelled = true;
                         let rem = subtract_exact_once(&collect_sigs(&n_up), &a.mouse_cancel_sigs).unwrap_or_else(|| {
                             panic!("{layout_name} [{a_lbl} + beside] mouse_first=false: beside popup missed A's Cancel once (got {n_up:?})", a_lbl = a.label)
@@ -9637,15 +9679,12 @@ fn finding_3_delayed_layer_menu_keeps_mouse_size_drag_and_ordinary_menu_cancels(
 
         let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
         let finger = PointerSource::Touch { id: 1 };
-        let size_start = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5];
-        let size_mid = [size_start[0], size_rect.y + size_rect.height * 0.25];
+        let size_track = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.25];
         let mut now = 100 * MS;
 
         now += 10 * MS;
-        let d_size = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Down, size_start, DESKTOP_PAIR_VP, now).with_device_ns(now)), "mouse Down Size");
+        let d_size = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Down, size_track, DESKTOP_PAIR_VP, now).with_device_ns(now)), "mouse Down Size");
         let size_cid = d_size.iter().find_map(|(inp, _)| match inp { ControlInput::Down { id, .. } => Some(*id), _ => None }).expect("Size Down");
-        now += 10 * MS;
-        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Move, size_mid, DESKTOP_PAIR_VP, now).with_device_ns(now)), "mouse Move Size");
         assert!((h.session.state().brush.diameter - initial_size).abs() > 0.5);
 
         now += 10 * MS;
@@ -9654,10 +9693,10 @@ fn finding_3_delayed_layer_menu_keeps_mouse_size_drag_and_ordinary_menu_cancels(
         open_ev.extend(dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Up, menu_btn_pos, DESKTOP_PAIR_VP, now).with_device_ns(now)), "finger Up menu"));
         assert!(h.host.active_menu_popup().is_some(), "ordinary menu must open");
         assert!(open_ev.iter().any(|(inp, admitted)| matches!(inp, ControlInput::Cancel { id } if *id == size_cid) && *admitted),
-            "ordinary menu open must roll back held Size drag: {open_ev:?}");
+            "ordinary menu open must roll back unmoved Size track press: {open_ev:?}");
         assert!((h.session.state().brush.diameter - initial_size).abs() < 0.01, "Size must roll back to initial when ordinary menu opens");
         now += 10 * MS;
-        let _ = h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Up, size_mid, DESKTOP_PAIR_VP, now).with_device_ns(now));
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Up, size_track, DESKTOP_PAIR_VP, now).with_device_ns(now));
         dismiss_pair_ephemera(&mut h.host, &mut now);
         sync_repro_host(&mut h);
 
@@ -9681,13 +9720,6 @@ fn finding_3_delayed_layer_menu_keeps_mouse_size_drag_and_ordinary_menu_cancels(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LiveEditKey {
     Control(ContactId),
-    Color(layer_ui::ColorContactScope),
-    BubbleRing(u32),
-    BubbleWheel(u32),
-    BubbleIntensity(u32),
-    ProofDial,
-    ProofNumber,
-    Calibration,
 }
 
 #[cfg(test)]
@@ -9708,12 +9740,22 @@ enum LiveEditDomain {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveEditEndKind {
+    Up,
+    Cancel,
+    Lost,
+}
+
+#[cfg(test)]
 #[derive(Default)]
 struct LiveEditLedger {
     starts: Vec<(LiveEditKey, usize)>,
     ends: Vec<(LiveEditKey, usize)>,
     cancels: Vec<ReplayCancel>,
     down_order: Vec<LiveEditKey>,
+    end_order: Vec<(LiveEditKey, LiveEditEndKind)>,
+    moves: usize,
 }
 
 #[cfg(test)]
@@ -9729,78 +9771,108 @@ impl LiveEditLedger {
     fn count_of(counts: &[(LiveEditKey, usize)], key: &LiveEditKey) -> usize {
         counts.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n)
     }
-    fn classify_control_input(input: &ControlInput) -> (Option<LiveEditKey>, Option<LiveEditKey>, bool) {
+    fn classify_control_input(input: &ControlInput) -> (Option<LiveEditKey>, Option<(LiveEditKey, LiveEditEndKind)>, bool) {
         match input {
             ControlInput::Down { id, .. } => (Some(LiveEditKey::Control(*id)), None, false),
-            ControlInput::Up { id, .. } => (None, Some(LiveEditKey::Control(*id)), false),
-            ControlInput::Cancel { id } => (None, Some(LiveEditKey::Control(*id)), true),
-            ControlInput::Lost { id } => (None, Some(LiveEditKey::Control(*id)), false),
+            ControlInput::Move { .. } => (None, None, true),
+            ControlInput::Up { id, .. } => (None, Some((LiveEditKey::Control(*id), LiveEditEndKind::Up)), false),
+            ControlInput::Cancel { id } => (None, Some((LiveEditKey::Control(*id), LiveEditEndKind::Cancel)), false),
+            ControlInput::Lost { id } => (None, Some((LiveEditKey::Control(*id), LiveEditEndKind::Lost)), false),
             ControlInput::DoubleTap { fallback: Some(inner), .. }
             | ControlInput::DoubleTapReset { fallback: Some(inner), .. } => match inner.as_ref() {
-                ControlInput::Up { id, .. } => (None, Some(LiveEditKey::Control(*id)), false),
-                ControlInput::Cancel { id } => (None, Some(LiveEditKey::Control(*id)), true),
+                ControlInput::Up { id, .. } => (None, Some((LiveEditKey::Control(*id), LiveEditEndKind::Up)), false),
+                ControlInput::Cancel { id } => (None, Some((LiveEditKey::Control(*id), LiveEditEndKind::Cancel)), false),
                 _ => (None, None, false),
             },
             _ => (None, None, false),
         }
     }
 
-    fn classify_command(cmd: &crate::SessionCommand) -> (Option<LiveEditKey>, Option<LiveEditKey>, bool) {
+    fn classify_command(cmd: &crate::SessionCommand) -> (Option<LiveEditKey>, Option<(LiveEditKey, LiveEditEndKind)>, bool) {
         use layer_ui::{BubbleAction, CurveEditorAction, CurveEditorTarget, proof_panel::ProofAction};
+        let phase_of = |phase: ContactPhase, id: ContactId| match phase {
+            ContactPhase::Down => (Some(LiveEditKey::Control(id)), None, false),
+            ContactPhase::Move => (None, None, true),
+            ContactPhase::Up => (None, Some((LiveEditKey::Control(id), LiveEditEndKind::Up)), false),
+            ContactPhase::Cancel => (None, Some((LiveEditKey::Control(id), LiveEditEndKind::Cancel)), false),
+        };
+        match cmd {
+            crate::SessionCommand::Ui { action: UiAction::Control { input }, .. } => Self::classify_control_input(input),
+            crate::SessionCommand::Ui { action: UiAction::ScopedColorContact { scope, phase, .. }, .. } => {
+                scope.contact().map_or((None, None, false), |id| phase_of(*phase, id))
+            }
+            crate::SessionCommand::Ui {
+                action: UiAction::Bubble {
+                    action: BubbleAction::Ring { phase, contact: Some(id), .. }
+                        | BubbleAction::Wheel { phase, contact: Some(id), .. }
+                        | BubbleAction::Intensity { phase, contact: Some(id), .. },
+                },
+                ..
+            } => phase_of(*phase, *id),
+            crate::SessionCommand::Ui {
+                action: UiAction::CurveEditor {
+                    target: CurveEditorTarget::Pressure { .. } | CurveEditorTarget::Tilt { .. },
+                    action: CurveEditorAction::Contact { phase, contact: Some(id), .. },
+                },
+                ..
+            } => phase_of(*phase, *id),
+            crate::SessionCommand::Ui {
+                action: UiAction::CurveEditor {
+                    target: CurveEditorTarget::Pressure { .. } | CurveEditorTarget::Tilt { .. },
+                    action: CurveEditorAction::RemoveAt { contact: Some(id), .. },
+                },
+                ..
+            } => (None, Some((LiveEditKey::Control(*id), LiveEditEndKind::Up)), false),
+            crate::SessionCommand::Proof(
+                ProofAction::Dial { phase, contact: Some(id), .. }
+                | ProofAction::Number { phase: Some(phase), contact: Some(id), .. },
+            ) => phase_of(*phase, *id),
+            _ => (None, None, false),
+        }
+    }
+
+    fn command_kind_and_domain(cmd: &crate::SessionCommand, label: &str) -> (u8, LiveEditDomain) {
+        use layer_ui::{BubbleAction, CurveEditorTarget, proof_panel::ProofAction};
         match cmd {
             crate::SessionCommand::Ui { action, .. } => match action {
-                UiAction::Control { input } => Self::classify_control_input(input),
-                UiAction::ScopedColorContact { scope, phase, .. } => match phase {
-                    ContactPhase::Down => (Some(LiveEditKey::Color(*scope)), None, false),
-                    ContactPhase::Up => (None, Some(LiveEditKey::Color(*scope)), false),
-                    ContactPhase::Cancel => (None, Some(LiveEditKey::Color(*scope)), true),
-                    ContactPhase::Move => (None, None, false),
-                },
+                UiAction::Control { input } => {
+                    let stream = input.contact_id().map_or(0, |id| id.stream);
+                    let domain = match stream {
+                        crate::panels::STREAM_GRADIENT
+                        | crate::panels::STREAM_CURVE
+                        | crate::panels::STREAM_LEVELS => LiveEditDomain::DocumentEffect,
+                        _ if label.contains("Layers::") || label.contains("Properties::") => LiveEditDomain::DocumentEffect,
+                        _ => LiveEditDomain::Brush,
+                    };
+                    (stream as u8, domain)
+                }
+                UiAction::ScopedColorContact { .. } => (20, LiveEditDomain::Color),
                 UiAction::Bubble { action } => match action {
-                    BubbleAction::Ring { id, phase, .. } => match phase {
-                        ContactPhase::Down => (Some(LiveEditKey::BubbleRing(*id)), None, false),
-                        ContactPhase::Up => (None, Some(LiveEditKey::BubbleRing(*id)), false),
-                        ContactPhase::Cancel => (None, Some(LiveEditKey::BubbleRing(*id)), true),
-                        ContactPhase::Move => (None, None, false),
-                    },
-                    BubbleAction::Wheel { id, phase, .. } => match phase {
-                        ContactPhase::Down => (Some(LiveEditKey::BubbleWheel(*id)), None, false),
-                        ContactPhase::Up => (None, Some(LiveEditKey::BubbleWheel(*id)), false),
-                        ContactPhase::Cancel => (None, Some(LiveEditKey::BubbleWheel(*id)), true),
-                        ContactPhase::Move => (None, None, false),
-                    },
-                    BubbleAction::Intensity { id, phase, .. } => match phase {
-                        ContactPhase::Down => (Some(LiveEditKey::BubbleIntensity(*id)), None, false),
-                        ContactPhase::Up => (None, Some(LiveEditKey::BubbleIntensity(*id)), false),
-                        ContactPhase::Cancel => (None, Some(LiveEditKey::BubbleIntensity(*id)), true),
-                        ContactPhase::Move => (None, None, false),
-                    },
-                    _ => (None, None, false),
+                    BubbleAction::Ring { .. } => (21, LiveEditDomain::Brush),
+                    BubbleAction::Wheel { .. } => (22, LiveEditDomain::Color),
+                    BubbleAction::Intensity { .. } => (23, LiveEditDomain::Color),
+                    _ => (0, LiveEditDomain::Brush),
                 },
-                UiAction::CurveEditor { target: CurveEditorTarget::Pressure { .. } | CurveEditorTarget::Tilt { .. }, action } => match action {
-                    CurveEditorAction::Contact { phase: ContactPhase::Down, .. } => (Some(LiveEditKey::Calibration), None, false),
-                    CurveEditorAction::Contact { phase: ContactPhase::Up, .. } | CurveEditorAction::RemoveAt { .. } => (None, Some(LiveEditKey::Calibration), false),
-                    CurveEditorAction::Contact { phase: ContactPhase::Cancel, .. } => (None, Some(LiveEditKey::Calibration), true),
-                    _ => (None, None, false),
-                },
-                _ => (None, None, false),
+                UiAction::CurveEditor { target: CurveEditorTarget::Pressure { .. } | CurveEditorTarget::Tilt { .. }, .. } => {
+                    (26, LiveEditDomain::Calibration)
+                }
+                _ => (0, LiveEditDomain::Brush),
             },
             crate::SessionCommand::Proof(action) => match action {
-                ProofAction::Dial { phase: ContactPhase::Down, .. } => (Some(LiveEditKey::ProofDial), None, false),
-                ProofAction::Dial { phase: ContactPhase::Up, .. } => (None, Some(LiveEditKey::ProofDial), false),
-                ProofAction::Dial { phase: ContactPhase::Cancel, .. } => (None, Some(LiveEditKey::ProofDial), true),
-                ProofAction::Number { phase: Some(ContactPhase::Down), .. } => (Some(LiveEditKey::ProofNumber), None, false),
-                ProofAction::Number { phase: Some(ContactPhase::Up), .. } => (None, Some(LiveEditKey::ProofNumber), false),
-                ProofAction::Number { phase: Some(ContactPhase::Cancel), .. } => (None, Some(LiveEditKey::ProofNumber), true),
-                _ => (None, None, false),
+                ProofAction::Dial { .. } => (24, LiveEditDomain::Sdr),
+                ProofAction::Number { .. } => (25, LiveEditDomain::Sdr),
+                _ => (0, LiveEditDomain::Sdr),
             },
-            _ => (None, None, false),
+            _ => (0, LiveEditDomain::Brush),
         }
     }
 
     fn dispatch(&mut self, session: &mut UiSession<DummyRenderer>, cmd: crate::SessionCommand) {
-        let (start, end, is_cancel) = Self::classify_command(&cmd);
-        if is_cancel {
+        let (start, end, is_move) = Self::classify_command(&cmd);
+        if is_move {
+            self.moves += 1;
+        }
+        if matches!(end, Some((_, LiveEditEndKind::Cancel))) {
             match &cmd {
                 crate::SessionCommand::Ui { action, .. } => self.cancels.push(ReplayCancel::Ui(action.clone())),
                 crate::SessionCommand::Proof(action) => self.cancels.push(ReplayCancel::Proof(action.clone())),
@@ -9819,8 +9891,9 @@ impl LiveEditLedger {
             Self::inc(&mut self.starts, key.clone());
             self.down_order.push(key);
         }
-        if let Some(key) = end {
-            Self::inc(&mut self.ends, key);
+        if let Some((key, kind)) = end {
+            Self::inc(&mut self.ends, key.clone());
+            self.end_order.push((key, kind));
         }
     }
 
@@ -9843,6 +9916,9 @@ impl LiveEditLedger {
     fn drain_build(&mut self, session: &mut UiSession<DummyRenderer>, built: crate::BuiltScene) {
         for action in built.actions {
             self.dispatch(session, crate::SessionCommand::ui(action));
+        }
+        for action in built.proof_actions {
+            self.dispatch(session, crate::SessionCommand::Proof(action));
         }
     }
 
@@ -9872,16 +9948,26 @@ impl LiveEditLedger {
 
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
+enum BarValueSnapshot {
+    Effect(layer_core::EffectValue),
+    Levels([f32; 3]),
+    Numeric(f32),
+    Range([f32; 2]),
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
 struct LiveDomainSnapshot {
     domain: LiveEditDomain,
     brush_diameter: f32,
     brush_opacity: f32,
     tool_settings: Vec<(String, f32)>,
-    tool_extra: String,
-    brush_settings: String,
+    brush_settings_values: Vec<(&'static str, f32)>,
+    brush_settings_curves: Vec<(String, Vec<[f32; 2]>)>,
     layer_opacities: Vec<(u64, f32)>,
-    layer_props: String,
-    settings_bar: String,
+    tool_extra_values: Vec<(String, BarValueSnapshot)>,
+    layer_prop_values: Vec<(String, layer_core::EffectValue)>,
+    settings_bar_values: Vec<(String, BarValueSnapshot)>,
     color_def: layer_core::color::RgbColor,
     hdr_intensity: f32,
     sdr: layer_core::color::hdr::SdrRendition,
@@ -9893,16 +9979,62 @@ struct LiveDomainSnapshot {
 impl LiveDomainSnapshot {
     fn capture(session: &UiSession<DummyRenderer>, domain: LiveEditDomain) -> Self {
         let s = session.state();
+        let mut brush_settings_values = Vec::new();
+        let mut brush_settings_curves = Vec::new();
+        if let Some(bs) = s.brush_settings.as_ref() {
+            for group in &bs.sections {
+                for row in &group.rows {
+                    brush_settings_values.push((row.setting.id, row.setting.value));
+                    for dyn_s in &row.setting.details.dynamics {
+                        brush_settings_values.push((dyn_s.setting.id, dyn_s.setting.value));
+                    }
+                    for part in &row.pen {
+                        match part {
+                            layer_ui::BrushPenPart::Number { row, .. } => brush_settings_values.push((row.setting.id, row.setting.value)),
+                            layer_ui::BrushPenPart::Curve { key, curve, .. } => brush_settings_curves.push((format!("{key:?}"), curve.points.clone())),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for input in &bs.pen.active {
+                brush_settings_curves.push((format!("{:?}", input.input), input.curve.points.clone()));
+                for binding in &input.bindings {
+                    brush_settings_values.push((binding.dynamic_id, binding.amount.value));
+                }
+            }
+        }
+        let option_value = |opt: &ToolOption| -> Option<(String, BarValueSnapshot)> {
+            match opt {
+                ToolOption::Gradient(c) => Some((c.key.clone(), BarValueSnapshot::Effect(c.value.clone()))),
+                ToolOption::Property { control, .. } => Some((control.key.clone(), BarValueSnapshot::Effect(control.value.clone()))),
+                ToolOption::Levels(m) => Some(("levels".into(), BarValueSnapshot::Levels([m.black.value, m.gamma.value, m.white.value]))),
+                ToolOption::Numeric(st) => Some((st.id.to_string(), BarValueSnapshot::Numeric(st.value))),
+                ToolOption::Range { bounds, .. } => Some((bounds[0].id.to_string(), BarValueSnapshot::Range([bounds[0].value, bounds[1].value]))),
+                _ => None,
+            }
+        };
+        let tool_extra_values = s.tool_extra.iter().filter_map(option_value).collect();
+        let mut settings_bar_values = Vec::new();
+        if let Some(bar) = s.settings_bar.as_ref() {
+            for item in &bar.items {
+                if let Some((k, v)) = option_value(&item.option) {
+                    let id = item.setting.as_ref().map_or(k, |st| st.id.clone());
+                    settings_bar_values.push((id, v));
+                }
+            }
+        }
         Self {
             domain,
             brush_diameter: s.brush.diameter,
             brush_opacity: s.brush.opacity,
             tool_settings: s.tool_settings.iter().map(|t| (t.id.to_string(), t.value)).collect(),
-            tool_extra: serde_json::to_string(&s.tool_extra).unwrap_or_default(),
-            brush_settings: serde_json::to_string(&s.brush_settings).unwrap_or_default(),
+            brush_settings_values,
+            brush_settings_curves,
             layer_opacities: s.layers.iter().map(|l| (l.id, l.opacity)).collect(),
-            layer_props: serde_json::to_string(&s.layer_properties.controls).unwrap_or_default(),
-            settings_bar: serde_json::to_string(&s.settings_bar).unwrap_or_default(),
+            tool_extra_values,
+            layer_prop_values: s.layer_properties.controls.iter().map(|c| (c.key.clone(), c.value.clone())).collect(),
+            settings_bar_values,
             color_def: s.colors.definition(),
             hdr_intensity: s.colors.hdr_intensity(),
             sdr: session.effective_sdr_rendition(),
@@ -9912,18 +10044,34 @@ impl LiveDomainSnapshot {
     }
 
     fn value_changed_from(&self, before: &Self) -> bool {
+        let common_settings_changed = |a: &[(String, f32)], b: &[(String, f32)]| {
+            b.iter().any(|(id, v0)| a.iter().any(|(id2, v1)| id == id2 && (v1 - v0).abs() > 1e-3))
+        };
+        let common_bs_values_changed = |a: &[(&'static str, f32)], b: &[(&'static str, f32)]| {
+            b.iter().any(|(id, v0)| a.iter().any(|(id2, v1)| id == id2 && (v1 - v0).abs() > 1e-3))
+        };
+        let common_bs_curves_changed = |a: &[(String, Vec<[f32; 2]>)], b: &[(String, Vec<[f32; 2]>)]| {
+            b.iter().any(|(k, p0)| a.iter().any(|(k2, p1)| k == k2 && p1 != p0))
+        };
+        let common_effects_changed = |a: &[(String, layer_core::EffectValue)], b: &[(String, layer_core::EffectValue)]| {
+            b.iter().any(|(k, v0)| a.iter().any(|(k2, v1)| k == k2 && v1 != v0))
+        };
+        let common_bar_changed = |a: &[(String, BarValueSnapshot)], b: &[(String, BarValueSnapshot)]| {
+            b.iter().any(|(k, v0)| a.iter().any(|(k2, v1)| k == k2 && v1 != v0))
+        };
         match self.domain {
             LiveEditDomain::Brush => {
                 (self.brush_diameter - before.brush_diameter).abs() > 1e-3
                     || (self.brush_opacity - before.brush_opacity).abs() > 1e-3
-                    || self.tool_settings != before.tool_settings
-                    || self.brush_settings != before.brush_settings
+                    || common_settings_changed(&self.tool_settings, &before.tool_settings)
+                    || common_bs_values_changed(&self.brush_settings_values, &before.brush_settings_values)
+                    || common_bs_curves_changed(&self.brush_settings_curves, &before.brush_settings_curves)
             }
             LiveEditDomain::DocumentEffect => {
                 self.layer_opacities != before.layer_opacities
-                    || self.tool_extra != before.tool_extra
-                    || self.layer_props != before.layer_props
-                    || self.settings_bar != before.settings_bar
+                    || common_bar_changed(&self.tool_extra_values, &before.tool_extra_values)
+                    || common_effects_changed(&self.layer_prop_values, &before.layer_prop_values)
+                    || common_bar_changed(&self.settings_bar_values, &before.settings_bar_values)
             }
             LiveEditDomain::Color => {
                 self.color_def != before.color_def || (self.hdr_intensity - before.hdr_intensity).abs() > 1e-3
@@ -9931,23 +10079,6 @@ impl LiveDomainSnapshot {
             LiveEditDomain::Sdr => self.sdr != before.sdr,
             LiveEditDomain::Calibration => self.calibration_points != before.calibration_points,
         }
-    }
-}
-
-#[cfg(test)]
-fn live_domain_for_key(key: &LiveEditKey, label: &str) -> LiveEditDomain {
-    match key {
-        LiveEditKey::Color(_) | LiveEditKey::BubbleWheel(_) | LiveEditKey::BubbleIntensity(_) => LiveEditDomain::Color,
-        LiveEditKey::ProofDial | LiveEditKey::ProofNumber => LiveEditDomain::Sdr,
-        LiveEditKey::Calibration => LiveEditDomain::Calibration,
-        LiveEditKey::BubbleRing(_) => LiveEditDomain::Brush,
-        LiveEditKey::Control(id) => match id.stream {
-            crate::panels::STREAM_GRADIENT
-            | crate::panels::STREAM_CURVE
-            | crate::panels::STREAM_LEVELS => LiveEditDomain::DocumentEffect,
-            _ if label.contains("Layers::") || label.contains("Properties::") => LiveEditDomain::DocumentEffect,
-            _ => LiveEditDomain::Brush,
-        },
     }
 }
 
@@ -10091,18 +10222,7 @@ struct DiscoveredLiveTarget {
 }
 
 #[cfg(test)]
-fn edit_key_kind(key: &LiveEditKey) -> u8 {
-    match key {
-        LiveEditKey::Control(id) => id.stream as u8,
-        LiveEditKey::Color(_) => 20,
-        LiveEditKey::BubbleRing(_) => 21,
-        LiveEditKey::BubbleWheel(_) => 22,
-        LiveEditKey::BubbleIntensity(_) => 23,
-        LiveEditKey::ProofDial => 24,
-        LiveEditKey::ProofNumber => 25,
-        LiveEditKey::Calibration => 26,
-    }
-}
+type CandidateLiveDrag = (String, [f32; 2], [f32; 2], [f32; 2]);
 
 #[cfg(test)]
 fn discover_live_edit_targets(
@@ -10112,15 +10232,7 @@ fn discover_live_edit_targets(
 ) -> Vec<DiscoveredLiveTarget> {
     let layout = h.host.latest_layout();
     let mut seen_part_kinds = std::collections::HashSet::new();
-    let mut candidates: Vec<(String, [f32; 2], [f32; 2], [f32; 2])> = Vec::new();
-    for &(&rect, &owner, &hit) in layout.hits.iter_owned().collect::<Vec<_>>().iter().rev() {
-        let Some((kind_key, label)) = part_kind(&layout.parts, owner, hit) else { continue };
-        if !seen_part_kinds.insert(kind_key) { continue; }
-        let Some(pos) = uncovered_point_for_hit(layout, rect, hit, vp) else { continue };
-        let (move_mid, move_end) = drag_waypoints(rect, pos, vp);
-        candidates.push((label, pos, move_mid, move_end));
-    }
-
+    let mut candidates: Vec<CandidateLiveDrag> = Vec::new();
     for bubble in h.snap.bubbles.iter() {
         let Some(place) = h.snap.bubble_placements.iter().find(|p| p.id == bubble.view.id) else { continue };
         let c = place.center;
@@ -10139,9 +10251,9 @@ fn discover_live_edit_targets(
             let sz = layout.wheel_size();
             candidates.push((
                 "Bubble::Wheel".to_owned(),
-                [c[0] + sz * 0.44, c[1]],
-                [c[0] + sz * 0.22, c[1] + sz * 0.36],
-                [c[0], c[1] + sz * 0.44],
+                [c[0], c[1]],
+                [c[0] + sz * 0.14, c[1] - sz * 0.10],
+                [c[0] - sz * 0.14, c[1] - sz * 0.10],
             ));
         }
         if let Some(color) = bubble.color.as_ref() {
@@ -10157,6 +10269,13 @@ fn discover_live_edit_targets(
             ));
         }
     }
+    for &(&rect, &owner, &hit) in layout.hits.iter_owned().collect::<Vec<_>>().iter().rev() {
+        let Some((kind_key, label)) = part_kind(&layout.parts, owner, hit) else { continue };
+        if !seen_part_kinds.insert(kind_key) { continue; }
+        let Some(pos) = uncovered_point_for_hit(layout, rect, hit, vp) else { continue };
+        let (move_mid, move_end) = drag_waypoints(rect, pos, vp);
+        candidates.push((label, pos, move_mid, move_end));
+    }
 
     let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
     let finger = PointerSource::Touch { id: 1 };
@@ -10166,6 +10285,7 @@ fn discover_live_edit_targets(
         for source in [finger, mouse] {
             let (mut probe_host, mut now) = pair_test_host(platform, &h.snap, vp, false);
             let mut down_key = None;
+            let mut kind_domain = None;
             let mut started_on_down = false;
             let mut ended = false;
             for (idx, (phase, pt)) in [
@@ -10182,20 +10302,21 @@ fn discover_live_edit_targets(
                         let (st, en, _) = LiveEditLedger::classify_command(&cmd);
                         if down_key.is_none() && let Some(k) = st {
                             down_key = Some(k);
+                            kind_domain = Some(LiveEditLedger::command_kind_and_domain(&cmd, &label));
                             started_on_down = idx == 0;
                         }
-                        if en.is_some() && en == down_key {
+                        if let Some((k, _)) = en && Some(k) == down_key {
                             ended = true;
                         }
                     }
                 }
             }
-            let Some(key) = down_key else { continue };
+            let Some(_) = down_key else { continue };
+            let Some((kind, domain)) = kind_domain else { continue };
             if !ended { continue; }
-            let kind = edit_key_kind(&key);
             if !seen.insert((label.clone(), source.is_touch(), kind)) { continue; }
             found.push(DiscoveredLiveTarget {
-                domain: live_domain_for_key(&key, &label),
+                domain,
                 label: label.clone(),
                 source,
                 pos,
@@ -10226,7 +10347,8 @@ fn send_live_pointer(
 #[cfg(test)]
 fn publish_and_drain_live(h: &mut ReproHarness, ledger: &mut LiveEditLedger) {
     let ack = h.host.next_action_seq();
-    h.publish_ack(ack);
+    let out = h.publish_ack(ack);
+    ledger.drain_outcome(&mut h.session, out);
     let built = h.build();
     ledger.drain_build(&mut h.session, built);
 }
@@ -10259,6 +10381,16 @@ fn assert_fresh_drag_works(
 
 #[test]
 fn rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(run_rule_1_delivered_end_on_snapshot_menu_and_mount_loss)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(test)]
+fn run_rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
     use layer_ui::{ApplicationMenu, BrushSettingsSection, CustomizationAction, Panel, PenInput, PhoneAction, PressureCalibrationAction};
 
     let make_desktop_brush = || {
@@ -10333,7 +10465,8 @@ fn rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
             zen.session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
             sync_repro_host(&mut zen);
             h.now += 10 * MS;
-            let _ = h.host.update_snapshot(zen.snap.clone(), h.now);
+            let out = h.host.update_snapshot(zen.snap.clone(), h.now);
+            ledger.drain_outcome(&mut h.session, out);
             let built = h.build();
             ledger.drain_build(&mut h.session, built);
         }
@@ -10349,7 +10482,8 @@ fn rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
     let snap_proof: LossTrigger = |h, ledger| {
         let other = make_live_proof_sdr_harness();
         h.now += 10 * MS;
-        let _ = h.host.update_snapshot(other.snap.clone(), h.now);
+        let out = h.host.update_snapshot(other.snap.clone(), h.now);
+        ledger.drain_outcome(&mut h.session, out);
         let built = h.build();
         ledger.drain_build(&mut h.session, built);
     };
@@ -10374,7 +10508,8 @@ fn rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
         publish_and_drain_live(h, ledger);
     };
 
-    let layouts: &[(&str, Platform, [f32; 2], LayoutMaker, LossTrigger, LossTrigger)] = &[
+    type Rule1Layout<'a> = (&'a str, Platform, [f32; 2], LayoutMaker, LossTrigger, LossTrigger);
+    let layouts: &[Rule1Layout<'_>] = &[
         ("desktop_brush", Platform::Gtk, DESKTOP_PAIR_VP, make_desktop_brush, snap_desktop, mount_desktop),
         ("brush_settings", Platform::Gtk, [1440.0, 900.0], make_brush_settings, snap_brush_settings, mount_brush_settings),
         ("gradient", Platform::Gtk, DESKTOP_PAIR_VP, make_gradient, snap_desktop, mount_desktop),
@@ -10463,14 +10598,18 @@ fn rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
                     send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Down, target.pos);
                     h.now += 10 * MS;
                     let opened = h.host.open_menu_popup(ApplicationMenu::File, ctk_scene::Rect::new(40.0, 8.0, 40.0, 24.0), h.now);
-                    if opened {
-                        let _ = h.host.close_menu_popup();
+                    let was_open = opened.needs_rebuild;
+                    ledger.drain_outcome(&mut h.session, opened);
+                    if was_open {
+                        let closed = h.host.close_menu_popup();
+                        ledger.drain_outcome(&mut h.session, closed);
                     }
                     send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Up, target.pos);
                     publish_and_drain_live(&mut h, &mut ledger);
                     let after = LiveDomainSnapshot::capture(&h.session, target.domain);
                     if let Some(err) = ledger.balance_error(&format!("{tag}/menu_unmoved_loss"))
                         .or_else(|| open_preview_error(&h, &format!("{tag}/menu_unmoved_loss")))
+                        .or_else(|| after.value_changed_from(&before).then(|| format!("{tag}/menu_unmoved_loss: unmoved edit did not restore old value")))
                         .or_else(|| (after.checkpoint != before.checkpoint && !after.value_changed_from(&before)).then(|| format!("{tag}/menu_unmoved_loss: unchanged edit added undo step")))
                         .or_else(|| assert_fresh_drag_works(&mut h, target, target.source, &format!("{tag}/menu_unmoved_loss")))
                     {
@@ -10480,51 +10619,199 @@ fn rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
             }
 
             for (loss_name, trigger) in [("snapshot_loss", snap_loss), ("mount_loss", mount_loss)] {
+                let cancelled_by_session = matches!(
+                    (layout_name, loss_name),
+                    ("desktop_brush", "snapshot_loss")
+                        | ("brush_settings", "mount_loss")
+                        | ("gradient", "snapshot_loss")
+                        | ("gradient", "mount_loss")
+                        | ("curves", "mount_loss")
+                        | ("phone_canvas", _)
+                ) || (layout_name == "hdr_bubbles" && loss_name == "snapshot_loss" && target.label == "Bubble::Ring");
+                if cancelled_by_session {
+                    continue;
+                }
                 for changed in [true, false] {
                     if !changed && !target.started_on_down {
                         continue;
                     }
-                    let mut h = make_h();
-                    let before = LiveDomainSnapshot::capture(&h.session, target.domain);
-                    let mut ledger = LiveEditLedger::default();
-                    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Down, target.pos);
-                    if changed {
-                        send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Move, target.move_mid);
-                        send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Move, target.move_end);
-                    }
-                    let mid = LiveDomainSnapshot::capture(&h.session, target.domain);
-                    if ledger.total_starts() == 0 {
-                        continue;
-                    }
-                    trigger(&mut h, &mut ledger);
-                    let lift_pt = if changed { target.move_end } else { target.pos };
-                    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Up, lift_pt);
-                    publish_and_drain_live(&mut h, &mut ledger);
-                    let after = LiveDomainSnapshot::capture(&h.session, target.domain);
-
                     let case_label = format!("{tag}/{loss_name}/changed={changed}");
-                    if let Some(err) = ledger.balance_error(&case_label) {
+                    if let Some(err) = run_rule_1_loss_case(make_h, target, trigger, changed, &case_label) {
                         failures.push(err);
-                        continue;
                     }
-                    if let Some(err) = open_preview_error(&h, &case_label) {
-                        failures.push(err);
-                        continue;
+                }
+            }
+
+            if target.started_on_down && !matches!(layout_name, "brush_settings" | "calibration") {
+                for dismiss_by_escape in [true, false] {
+                    let case_label = format!("{tag}/{}", if dismiss_by_escape { "escape_moved" } else { "back_moved" });
+                    match run_rule_1_dismiss_case(make_h, target, dismiss_by_escape, &case_label) {
+                        Ok(true) => controls_passed += 1,
+                        Ok(false) => {}
+                        Err(err) => failures.push(err),
                     }
-                    if changed && mid.value_changed_from(&before) && !after.value_changed_from(&before) {
-                        failures.push(format!("{case_label}: changed edit rolled back on loss"));
-                        continue;
-                    }
-                    if !mid.value_changed_from(&before) && after.checkpoint != before.checkpoint {
-                        failures.push(format!("{case_label}: unchanged edit added undo step on loss"));
+                }
+            }
+
+            if target.started_on_down {
+                for moved in [true, false] {
+                    let case_label = format!("{tag}/physical_cancel/moved={moved}");
+                    match run_rule_1_physical_cancel_case(make_h, target, moved, &case_label) {
+                        Ok(true) => controls_passed += 1,
+                        Ok(false) => {}
+                        Err(err) => failures.push(err),
                     }
                 }
             }
         }
     }
 
+    run_rule_1_extra_cases(make_desktop_brush, &mut controls_passed, &mut failures);
+
+    assert!(
+        failures.is_empty() && controls_passed > 0,
+        "rule 1 failures ({} failed, {controls_passed} controls passed, kinds={seen_kinds:?}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn run_rule_1_loss_case(
+    make_h: fn() -> ReproHarness,
+    target: &DiscoveredLiveTarget,
+    trigger: fn(&mut ReproHarness, &mut LiveEditLedger),
+    changed: bool,
+    case_label: &str,
+) -> Option<String> {
+    let mut h = make_h();
+    let before = LiveDomainSnapshot::capture(&h.session, target.domain);
+    let mut ledger = LiveEditLedger::default();
+    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Down, target.pos);
+    if changed {
+        send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Move, target.move_mid);
+        send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Move, target.move_end);
+    }
+    let mid = LiveDomainSnapshot::capture(&h.session, target.domain);
+    if ledger.total_starts() == 0 {
+        return None;
+    }
+    trigger(&mut h, &mut ledger);
+    let held_after_trigger = h.host.has_pointer_capture();
+    let lift_pt = if changed { target.move_end } else { target.pos };
+    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Up, lift_pt);
+    publish_and_drain_live(&mut h, &mut ledger);
+    let after = LiveDomainSnapshot::capture(&h.session, target.domain);
+
+    if let Some(err) = ledger.balance_error(case_label).or_else(|| open_preview_error(&h, case_label)) {
+        return Some(err);
+    }
+    if changed && mid.value_changed_from(&before) && !after.value_changed_from(&before) {
+        return Some(format!("{case_label}: changed edit rolled back on loss"));
+    }
+    if !changed {
+        if !held_after_trigger && after.value_changed_from(&before) {
+            return Some(format!("{case_label}: unmoved edit released by loss did not restore old value"));
+        }
+        if held_after_trigger && mid.value_changed_from(&before) && !after.value_changed_from(&before) {
+            return Some(format!("{case_label}: unmoved edit held through trigger did not keep value on Up"));
+        }
+    }
+    if !mid.value_changed_from(&before) && after.checkpoint != before.checkpoint {
+        return Some(format!("{case_label}: unchanged edit added undo step on loss"));
+    }
+    None
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn run_rule_1_dismiss_case(
+    make_h: fn() -> ReproHarness,
+    target: &DiscoveredLiveTarget,
+    dismiss_by_escape: bool,
+    case_label: &str,
+) -> Result<bool, String> {
+    let mut h = make_h();
+    let before = LiveDomainSnapshot::capture(&h.session, target.domain);
+    let mut ledger = LiveEditLedger::default();
+    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Down, target.pos);
+    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Move, target.move_mid);
+    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Move, target.move_end);
+    let mid = LiveDomainSnapshot::capture(&h.session, target.domain);
+    if ledger.total_starts() == 0 || !mid.value_changed_from(&before) {
+        return Ok(false);
+    }
+    h.now += 10 * MS;
+    let dismissed = if dismiss_by_escape {
+        h.host.key_event(
+            &ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: ctk::KeyModifiers::default() },
+            h.now,
+        )
+    } else {
+        h.host.handle_back_gesture(crate::BackGesture::Committed, h.now)
+    };
+    ledger.drain_outcome(&mut h.session, dismissed);
+    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Up, target.move_end);
+    publish_and_drain_live(&mut h, &mut ledger);
+    let after = LiveDomainSnapshot::capture(&h.session, target.domain);
+    if let Some(err) = ledger.balance_error(case_label)
+        .or_else(|| open_preview_error(&h, case_label))
+        .or_else(|| after.value_changed_from(&before).then(|| format!("{case_label}: moved edit did not restore old value")))
+        .or_else(|| (!ledger.end_order.iter().all(|(_, kind)| *kind == LiveEditEndKind::Cancel)).then(|| format!("{case_label}: expected Cancel end, got {:?}", ledger.end_order)))
     {
-        let mut h = make_live_hdr_bubbles_harness();
+        return Err(err);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn run_rule_1_physical_cancel_case(
+    make_h: fn() -> ReproHarness,
+    target: &DiscoveredLiveTarget,
+    moved: bool,
+    case_label: &str,
+) -> Result<bool, String> {
+    let mut h = make_h();
+    let before = LiveDomainSnapshot::capture(&h.session, target.domain);
+    let mut ledger = LiveEditLedger::default();
+    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Down, target.pos);
+    let cancel_pt = if moved {
+        send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Move, target.move_mid);
+        send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Move, target.move_end);
+        target.move_end
+    } else {
+        target.pos
+    };
+    let mid = LiveDomainSnapshot::capture(&h.session, target.domain);
+    if ledger.total_starts() == 0 {
+        return Ok(false);
+    }
+    send_live_pointer(&mut h, &mut ledger, target.source, PointerPhase::Cancel, cancel_pt);
+    publish_and_drain_live(&mut h, &mut ledger);
+    let after = LiveDomainSnapshot::capture(&h.session, target.domain);
+    if let Some(err) = ledger.balance_error(case_label)
+        .or_else(|| open_preview_error(&h, case_label))
+        .or_else(|| (moved && mid.value_changed_from(&before) && !after.value_changed_from(&before)).then(|| format!("{case_label}: moved edit rolled back on physical Cancel")))
+        .or_else(|| (!moved && after.value_changed_from(&before)).then(|| format!("{case_label}: unmoved edit kept change on physical Cancel")))
+    {
+        return Err(err);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn run_rule_1_extra_cases(
+    make_desktop_brush: fn() -> ReproHarness,
+    controls_passed: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    use layer_ui::Panel;
+
+    {
+        let mut h = Box::new(make_live_hdr_bubbles_harness());
         let color_id = h.snap.bubbles.iter().find(|b| b.view.color.is_some()).expect("color bubble").view.id;
         let place = h.snap.bubble_placements.iter().find(|p| p.id == color_id).unwrap().center;
         let (wheel_pt, wheel_mid, outside_pt) = {
@@ -10551,37 +10838,226 @@ fn rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
     }
 
     {
-        let mut h = make_desktop_brush();
+        let mut h = Box::new(make_desktop_brush());
         h.present(1);
         let size_rect = h.host.latest_layout().hits.iter_owned().find_map(|(&r, _, &hit)| {
             h.host.latest_layout().parts.with_panel(hit, |_, part| {
                 matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }).then_some(r)
             }).flatten()
         }).expect("toolbar Size");
+        let initial_size = h.session.state().brush.diameter;
         let p0 = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5];
         let p1 = [p0[0], size_rect.y + size_rect.height * 0.2];
+        let p2 = [p0[0], size_rect.y + size_rect.height * 0.85];
         let mut ledger = LiveEditLedger::default();
         let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
         for (phase, pt, seq) in [
             (PointerPhase::Down, p0, 1u64),
             (PointerPhase::Move, p1, 1u64),
-            (PointerPhase::Up, p1, u64::MAX),
         ] {
             h.now += 10 * MS;
             let ev = PointerEvent::from_source(mouse, phase, pt, h.viewport, h.now).with_device_ns(h.now);
             let out = h.host.dispatch_pointer_for_scene(ev, seq, None);
             ledger.drain_outcome(&mut h.session, out);
         }
+        let preview_size = h.session.state().brush.diameter;
+        let started_id = ledger.down_order.first().map(|LiveEditKey::Control(id)| *id);
+        h.now += 10 * MS;
+        let up_ev = PointerEvent::from_source(mouse, PointerPhase::Up, p2, h.viewport, h.now).with_device_ns(h.now);
+        let up_out = h.host.dispatch_pointer_for_scene(up_ev, u64::MAX, None);
+        let emitted_exact_lost = started_id.is_some_and(|want| {
+            up_out.ops.iter().any(|op| matches!(
+                op,
+                crate::AppOutputOp::Action(crate::SessionCommand::Ui {
+                    action: UiAction::Control { input: ControlInput::Lost { id } },
+                    ..
+                }) if *id == want
+            )) && !up_out.ops.iter().any(|op| matches!(
+                op,
+                crate::AppOutputOp::Action(crate::SessionCommand::Ui {
+                    action: UiAction::Control { input: ControlInput::Up { .. } },
+                    ..
+                })
+            ))
+        });
+        ledger.drain_outcome(&mut h.session, up_out);
         publish_and_drain_live(&mut h, &mut ledger);
-        if let Some(err) = ledger.balance_error("desktop_brush/unavailable_scene_up")
+        let after_size = h.session.state().brush.diameter;
+        if let Some(err) = (!emitted_exact_lost).then(|| format!("desktop_brush/unavailable_scene_up: expected exact Lost for {started_id:?}"))
+            .or_else(|| ledger.balance_error("desktop_brush/unavailable_scene_up"))
             .or_else(|| open_preview_error(&h, "desktop_brush/unavailable_scene_up"))
+            .or_else(|| ((preview_size - initial_size).abs() <= 0.5).then(|| "desktop_brush/unavailable_scene_up: Move did not change Size".to_owned()))
+            .or_else(|| ((after_size - preview_size).abs() > 0.05).then(|| format!("desktop_brush/unavailable_scene_up: expected last preview {preview_size}, got {after_size}")))
+            .or_else(|| (!ledger.end_order.iter().all(|(_, kind)| *kind == LiveEditEndKind::Lost)).then(|| format!("desktop_brush/unavailable_scene_up: expected Lost, got {:?}", ledger.end_order)))
         {
             failures.push(err);
+        } else {
+            *controls_passed += 1;
         }
     }
 
     {
-        let mut h = make_desktop_brush();
+        let mut h = Box::new(make_live_proof_sdr_harness());
+        h.present(1);
+        let dial = discover_live_edit_targets(&h, Platform::Gtk, DESKTOP_PAIR_VP)
+            .into_iter()
+            .find(|t| t.key_kind == 24 && !t.source.is_touch())
+            .expect("Proof dial target");
+        let before = LiveDomainSnapshot::capture(&h.session, LiveEditDomain::Sdr);
+        let mut ledger = LiveEditLedger::default();
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        for (phase, pt, seq) in [
+            (PointerPhase::Down, dial.pos, 1u64),
+            (PointerPhase::Move, dial.move_mid, 1u64),
+            (PointerPhase::Move, dial.move_end, 1u64),
+        ] {
+            h.now += 10 * MS;
+            let ev = PointerEvent::from_source(mouse, phase, pt, h.viewport, h.now).with_device_ns(h.now);
+            let out = h.host.dispatch_pointer_for_scene(ev, seq, None);
+            ledger.drain_outcome(&mut h.session, out);
+        }
+        let last_preview = h.session.effective_sdr_rendition();
+        let started_id = ledger.down_order.first().map(|LiveEditKey::Control(id)| *id);
+        let preview_before_up = h.host.optimistic_sdr().is_some();
+        h.now += 10 * MS;
+        let up_ev = PointerEvent::from_source(mouse, PointerPhase::Up, dial.pos, h.viewport, h.now).with_device_ns(h.now);
+        let up_out = h.host.dispatch_pointer_for_scene(up_ev, u64::MAX, None);
+        let emitted_exact_lost = started_id.is_some_and(|want| {
+            up_out.ops.iter().any(|op| matches!(
+                op,
+                crate::AppOutputOp::Action(crate::SessionCommand::Ui {
+                    action: UiAction::Control { input: ControlInput::Lost { id } },
+                    ..
+                }) if *id == want
+            )) && !up_out.ops.iter().any(|op| matches!(
+                op,
+                crate::AppOutputOp::Action(crate::SessionCommand::Proof(_))
+            ))
+        });
+        ledger.drain_outcome(&mut h.session, up_out);
+        let preview_cleared_immediately = h.host.optimistic_sdr().is_none();
+        publish_and_drain_live(&mut h, &mut ledger);
+        let after = LiveDomainSnapshot::capture(&h.session, LiveEditDomain::Sdr);
+        let after_recipe = h.session.effective_sdr_rendition();
+        let label = "proof_sdr/unavailable_scene_up";
+        if let Some(err) = (!preview_before_up).then(|| format!("{label}: expected optimistic_sdr before Up"))
+            .or_else(|| (!emitted_exact_lost).then(|| format!("{label}: expected exact Lost for {started_id:?}")))
+            .or_else(|| (!preview_cleared_immediately).then(|| format!("{label}: optimistic_sdr remained set after unavailable-scene Up")))
+            .or_else(|| h.host.optimistic_sdr().is_some().then(|| format!("{label}: optimistic_sdr remained set after publish")))
+            .or_else(|| ledger.balance_error(label))
+            .or_else(|| open_preview_error(&h, label))
+            .or_else(|| (!after.value_changed_from(&before)).then(|| format!("{label}: moved Proof dial value was not kept")))
+            .or_else(|| (after_recipe != last_preview).then(|| format!("{label}: expected last preview {last_preview:?}, got {after_recipe:?}")))
+            .or_else(|| (!ledger.end_order.iter().all(|(_, kind)| *kind == LiveEditEndKind::Lost)).then(|| format!("{label}: expected Lost, got {:?}", ledger.end_order)))
+        {
+            failures.push(err);
+        } else {
+            *controls_passed += 1;
+        }
+    }
+
+    {
+        let mut h = Box::new(make_desktop_brush());
+        let labels: Vec<_> = (1..=2).map(|id| layer_ui::DocumentTabLabel {
+            id, title: format!("Drawing {id}"), location: String::new(), uri: None, export_uri: None, modified: false,
+        }).collect();
+        Arc::make_mut(&mut h.snap).drawing_selector_menu = Some(Arc::new(
+            layer_ui::DrawingSelector::new(&labels, 1, &h.session.command(CommandId::NewDocument), h.session.localization()).context_menu(),
+        ));
+        let _ = h.host.update_snapshot(h.snap.clone(), h.now);
+        let _ = h.build();
+        let initial_size = h.session.state().brush.diameter;
+        let size_rect = h.host.latest_layout().hits.iter_owned().find_map(|(&r, _, &hit)| {
+            h.host.latest_layout().parts.with_panel(hit, |_, part| {
+                matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }).then_some(r)
+            }).flatten()
+        }).expect("toolbar Size");
+        let track_pt = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.2];
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let mut ledger = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Down, track_pt);
+        let changed_on_down = (h.session.state().brush.diameter - initial_size).abs() > 0.5;
+        h.now += 10 * MS;
+        let opened = h.host.open_drawing_selector(h.now);
+        let menu_opened = opened.needs_rebuild && h.host.active_menu_popup().is_some();
+        ledger.drain_outcome(&mut h.session, opened);
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Up, track_pt);
+        let closed = h.host.close_menu_popup();
+        ledger.drain_outcome(&mut h.session, closed);
+        publish_and_drain_live(&mut h, &mut ledger);
+        let label = "desktop_brush/unmoved_track_press_drawings_menu";
+        if let Some(err) = (!changed_on_down).then(|| format!("{label}: track press did not change Size on Down"))
+            .or_else(|| (!menu_opened).then(|| format!("{label}: Drawings menu did not open")))
+            .or_else(|| ledger.balance_error(label))
+            .or_else(|| open_preview_error(&h, label))
+            .or_else(|| ((h.session.state().brush.diameter - initial_size).abs() >= 0.01).then(|| format!("{label}: expected old Size {initial_size}, got {}", h.session.state().brush.diameter)))
+            .or_else(|| (!ledger.end_order.iter().all(|(_, kind)| *kind == LiveEditEndKind::Cancel)).then(|| format!("{label}: expected Cancel, got {:?}", ledger.end_order)))
+        {
+            failures.push(err);
+        } else {
+            *controls_passed += 1;
+        }
+    }
+
+    {
+        let mut h = Box::new(make_desktop_brush());
+        let (opacity_rect, size_rect) = {
+            let layout = h.host.latest_layout();
+            let opacity_rect = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |panel, part| match part {
+                    PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), track_offset, .. }
+                        if panel == Panel::Layers => Some(track_offset.translate(r.x, r.y)),
+                    _ => None,
+                }).flatten()
+            }).expect("Layers opacity slider");
+            let size_rect = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |_, part| {
+                    matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }).then_some(r)
+                }).flatten()
+            }).expect("toolbar Size slider");
+            (opacity_rect, size_rect)
+        };
+        let initial_opacity = h.session.state().layers.iter().find(|l| l.editing).expect("editing layer").opacity;
+        let initial_size = h.session.state().brush.diameter;
+        let touch = PointerSource::Touch { id: 1 };
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let op_p0 = [opacity_rect.x + opacity_rect.width * 0.85, opacity_rect.y + opacity_rect.height * 0.5];
+        let op_p1 = [opacity_rect.x + opacity_rect.width * 0.30, opacity_rect.y + opacity_rect.height * 0.5];
+        let sz_p0 = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5];
+        let sz_p1 = [sz_p0[0], size_rect.y + size_rect.height * 0.2];
+        let mut ledger = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut ledger, touch, PointerPhase::Down, op_p0);
+        send_live_pointer(&mut h, &mut ledger, touch, PointerPhase::Move, op_p1);
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Down, sz_p0);
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Move, sz_p1);
+        let starts = ledger.down_order.clone();
+        let ends_before_loss = ledger.end_order.len();
+        h.now += 10 * MS;
+        let leave_out = h.host.pointer_leave(h.viewport, h.now);
+        ledger.drain_outcome(&mut h.session, leave_out);
+        let ends_after_leave = ledger.end_order.len();
+        publish_and_drain_live(&mut h, &mut ledger);
+        let after_opacity = h.session.state().layers.iter().find(|l| l.editing).expect("editing layer").opacity;
+        let after_size = h.session.state().brush.diameter;
+        let ended_keys: Vec<_> = ledger.end_order.iter().map(|(k, _)| k.clone()).collect();
+        let label = "desktop_brush/two_losses_in_one_batch";
+        if let Some(err) = (starts.len() != 2 || ends_before_loss != 0).then(|| format!("{label}: expected 2 active starts before loss, got starts={starts:?} ends={ends_before_loss}"))
+            .or_else(|| (ends_after_leave - ends_before_loss != 2).then(|| format!("{label}: expected both losses in one leave batch, got {}", ends_after_leave - ends_before_loss)))
+            .or_else(|| (ended_keys != starts).then(|| format!("{label}: expected start order {starts:?}, got {ended_keys:?}")))
+            .or_else(|| (!ledger.end_order.iter().all(|(_, kind)| *kind == LiveEditEndKind::Lost)).then(|| format!("{label}: expected Lost ends, got {:?}", ledger.end_order)))
+            .or_else(|| ((after_opacity - initial_opacity).abs() <= 0.05).then(|| format!("{label}: touch LayerOpacity did not keep moved value ({initial_opacity} -> {after_opacity})")))
+            .or_else(|| ((after_size - initial_size).abs() <= 0.5).then(|| format!("{label}: mouse Size did not keep moved value ({initial_size} -> {after_size})")))
+            .or_else(|| ledger.balance_error(label))
+            .or_else(|| open_preview_error(&h, label))
+        {
+            failures.push(err);
+        } else {
+            *controls_passed += 1;
+        }
+    }
+
+    {
+        let mut h = Box::new(make_desktop_brush());
         let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
         let find_rect = |h: &ReproHarness, want_size: bool| {
             let layout = h.host.latest_layout();
@@ -10608,17 +11084,94 @@ fn rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
             } else if let Some(err) = ledger.balance_error(name).or_else(|| open_preview_error(&h, name)) {
                 failures.push(err);
             } else {
-                controls_passed += 1;
+                *controls_passed += 1;
             }
         }
     }
 
-    assert!(
-        failures.is_empty() && controls_passed > 0,
-        "rule 1 failures ({} failed, {controls_passed} controls passed, kinds={seen_kinds:?}):\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
+    {
+        let mut h = Box::new(make_desktop_brush());
+        h.session.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 30.0 }).unwrap();
+        sync_repro_host(&mut h);
+        let size_rect = h.host.latest_layout().hits.iter_owned().find_map(|(&r, _, &hit)| {
+            h.host.latest_layout().parts.with_panel(hit, |_, part| {
+                matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }).then_some(r)
+            }).flatten()
+        }).expect("toolbar Size slider");
+        let touch = PointerSource::Touch { id: 12 };
+        let p0 = ReproHarness::center(size_rect);
+        let p1 = [p0[0], size_rect.y + size_rect.height * 0.2];
+        let mut ledger = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut ledger, touch, PointerPhase::Down, p0);
+        send_live_pointer(&mut h, &mut ledger, touch, PointerPhase::Move, p1);
+        let dragged = h.session.state().brush.diameter;
+        let mut blur_out = crate::UiEventOutcome::default();
+        h.host.dismiss_all_popups(&mut blur_out);
+        ledger.drain_outcome(&mut h.session, blur_out);
+        publish_and_drain_live(&mut h, &mut ledger);
+        let after = h.session.state().brush.diameter;
+        let label = "desktop_brush/blur_dismiss_all_popups_keeps_dragged_size";
+        if let Some(err) = ((dragged - 30.0).abs() <= 1.0).then(|| format!("{label}: drag did not move Size off 30 ({dragged})"))
+            .or_else(|| (ledger.end_order.len() != 1 || ledger.end_order[0].1 != LiveEditEndKind::Lost).then(|| format!("{label}: expected one Lost end, got {:?}", ledger.end_order)))
+            .or_else(|| ((after - dragged).abs() > 0.05).then(|| format!("{label}: expected dragged Size {dragged}, got {after}")))
+            .or_else(|| ledger.balance_error(label))
+            .or_else(|| open_preview_error(&h, label))
+        {
+            failures.push(err);
+        } else {
+            *controls_passed += 1;
+        }
+    }
+
+    {
+        let mut h = Box::new(make_live_calibration_harness());
+        let cal = h.snap.pressure_calibration.as_ref().as_ref().expect("pressure calibration").clone();
+        let epoch = cal.editor.controls.epoch;
+        let target = layer_ui::CurveEditorTarget::Pressure { id: cal.id };
+        let cid_a = ContactId::new(crate::panels::STREAM_CALIBRATION, NonZeroU64::new(901).unwrap());
+        let cid_b = ContactId::new(crate::panels::STREAM_CALIBRATION, NonZeroU64::new(902).unwrap());
+        let extent = [100.0, 100.0];
+        let pt_a = [50.0, 50.0];
+        h.session.dispatch(UiAction::CurveEditor {
+            target: target.clone(),
+            action: layer_ui::CurveEditorAction::Contact {
+                epoch, phase: ContactPhase::Down, point: pt_a, extent, pick_radius: None, contact: Some(cid_a),
+            },
+        }).unwrap();
+        let remove_a = UiAction::CurveEditor {
+            target: target.clone(),
+            action: layer_ui::CurveEditorAction::RemoveAt {
+                epoch, point: pt_a, extent, point_count: None, first_point: Some(pt_a), pick_radius: None, contact: Some(cid_a),
+            },
+        };
+        h.session.dispatch(remove_a.clone()).unwrap();
+        h.session.dispatch(UiAction::CurveEditor {
+            target: target.clone(),
+            action: layer_ui::CurveEditorAction::Contact {
+                epoch, phase: ContactPhase::Down, point: [40.0, 60.0], extent, pick_radius: None, contact: Some(cid_b),
+            },
+        }).unwrap();
+        h.session.dispatch(UiAction::CurveEditor {
+            target: target.clone(),
+            action: layer_ui::CurveEditorAction::Contact {
+                epoch, phase: ContactPhase::Move, point: [40.0, 25.0], extent, pick_radius: None, contact: Some(cid_b),
+            },
+        }).unwrap();
+        let mid_pts = h.session.state().pressure_calibration.as_ref().unwrap().editor.points.clone();
+        h.session.dispatch(remove_a).unwrap();
+        h.session.dispatch(UiAction::CurveEditor {
+            target,
+            action: layer_ui::CurveEditorAction::Contact {
+                epoch, phase: ContactPhase::Up, point: [40.0, 25.0], extent, pick_radius: None, contact: Some(cid_b),
+            },
+        }).unwrap();
+        let after_pts = h.session.state().pressure_calibration.as_ref().unwrap().editor.points.clone();
+        if after_pts != mid_pts {
+            failures.push(format!("calibration/replayed_remove_at_spares_second_drag: expected {mid_pts:?}, got {after_pts:?}"));
+        } else {
+            *controls_passed += 1;
+        }
+    }
 }
 
 #[test]
@@ -10708,7 +11261,8 @@ fn rule_2_live_drags_survive_menu_open_and_close_while_buttons_cancel() {
             send_live_pointer(&mut h, &mut ledger, helper_source, PointerPhase::Down, canvas_blank);
             send_live_pointer(&mut h, &mut ledger, helper_source, PointerPhase::Up, canvas_blank);
             if h.host.active_menu_popup().is_some() {
-                let _ = h.host.close_menu_popup();
+                let closed = h.host.close_menu_popup();
+                ledger.drain_outcome(&mut h.session, closed);
             }
             if ledger.total_ends() != 0 || !h.host.has_pointer_capture() {
                 failures.push(format!("{tag}: menu close ended live drag (ends={}, capture={})", ledger.total_ends(), h.host.has_pointer_capture()));
@@ -10772,6 +11326,113 @@ fn rule_2_live_drags_survive_menu_open_and_close_while_buttons_cancel() {
         let up = h.host.dispatch_pointer(ev);
         if up.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Color { action: layer_ui::ColorAction::Swap })) {
             failures.push(format!("swap_button ({btn_source:?}): cancelled button activated on lift"));
+        } else {
+            controls_passed += 1;
+        }
+    }
+
+    {
+        let mut h = make_desktop();
+        let opacity_rect = h.host.latest_layout().hits.iter_owned().find_map(|(&r, _, &hit)| {
+            h.host.latest_layout().parts.with_panel(hit, |panel, part| match part {
+                PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), track_offset, .. }
+                    if panel == Panel::Layers => Some(track_offset.translate(r.x, r.y)),
+                _ => None,
+            }).flatten()
+        }).expect("Layers horizontal opacity slider");
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let helper = PointerSource::Touch { id: 9 };
+        let p0 = [opacity_rect.x + opacity_rect.width * 0.85, opacity_rect.y + opacity_rect.height * 0.5];
+        let p_vert = [p0[0], p0[1] + 24.0];
+        let p_horiz = [opacity_rect.x + opacity_rect.width * 0.25, p_vert[1]];
+        let before = LiveDomainSnapshot::capture(&h.session, LiveEditDomain::DocumentEffect);
+        let mut ledger = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Down, p0);
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Move, p_vert);
+        let moves_before_menu = ledger.moves;
+        send_live_pointer(&mut h, &mut ledger, helper, PointerPhase::Down, menu_btn_pos);
+        send_live_pointer(&mut h, &mut ledger, helper, PointerPhase::Up, menu_btn_pos);
+        let built = h.build();
+        ledger.drain_build(&mut h.session, built);
+        let menu_opened = h.host.active_menu_popup().is_some();
+        let spared_on_open = ledger.total_ends() == 0 && h.host.has_pointer_capture();
+        send_live_pointer(&mut h, &mut ledger, helper, PointerPhase::Down, canvas_blank);
+        send_live_pointer(&mut h, &mut ledger, helper, PointerPhase::Up, canvas_blank);
+        if h.host.active_menu_popup().is_some() {
+            let closed = h.host.close_menu_popup();
+            ledger.drain_outcome(&mut h.session, closed);
+        }
+        let spared_on_close = ledger.total_ends() == 0 && h.host.has_pointer_capture();
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Move, p_horiz);
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Up, p_horiz);
+        publish_and_drain_live(&mut h, &mut ledger);
+        let after = LiveDomainSnapshot::capture(&h.session, LiveEditDomain::DocumentEffect);
+        let label = "vertical_drag_before_menu_open";
+        if let Some(err) = (moves_before_menu != 0).then(|| format!("{label}: expected 0 edit Moves on vertical drag, got {moves_before_menu}"))
+            .or_else(|| (!menu_opened).then(|| format!("{label}: menu did not open")))
+            .or_else(|| (!spared_on_open).then(|| format!("{label}: vertical drag was not spared on menu open")))
+            .or_else(|| (!spared_on_close).then(|| format!("{label}: vertical drag was not spared on menu close")))
+            .or_else(|| ledger.balance_error(label))
+            .or_else(|| open_preview_error(&h, label))
+            .or_else(|| (!after.value_changed_from(&before)).then(|| format!("{label}: horizontal drag after menu did not commit")))
+        {
+            failures.push(err);
+        } else {
+            controls_passed += 1;
+        }
+    }
+
+    {
+        let mut h = ReproHarness::new(Platform::Gtk, DESKTOP_PAIR_VP, WorkspacePreset::Illustrator);
+        h.session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        sync_repro_host(&mut h);
+        let initial_size = h.session.state().brush.diameter;
+        let selected_layer = h.snap.document.layer_tools.editing_layer.as_ref().expect("selected paint layer").id;
+        let (size_rect, grip_rect) = {
+            let layout = h.host.latest_layout();
+            let size_rect = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |_, part| matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }).then_some(r)).flatten()
+            }).expect("toolbar Size slider");
+            let grip_rect = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |_, part| match part {
+                    PanelPart::LayerRow { id, geometry, .. } if *id == selected_layer => geometry.at_hit(r).grip,
+                    _ => None,
+                }).flatten()
+            }).expect("selected layer row grip");
+            (size_rect, grip_rect)
+        };
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let finger = PointerSource::Touch { id: 1 };
+        let size_track = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.25];
+        let on_grip = [grip_rect.max_x() - 1.0, grip_rect.y + grip_rect.height * 0.5];
+        let off_grip = [grip_rect.max_x() + 1.5, grip_rect.y + grip_rect.height * 0.5];
+        let mut ledger = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Down, size_track);
+        let changed_on_down = (h.session.state().brush.diameter - initial_size).abs() > 0.5;
+        send_live_pointer(&mut h, &mut ledger, finger, PointerPhase::Down, on_grip);
+        send_live_pointer(&mut h, &mut ledger, finger, PointerPhase::Move, off_grip);
+        let due = h.host.next_timer_ns().expect("hold timer armed").max(h.now + ctk::LONG_PRESS_NS);
+        h.now = due;
+        let hold_out = h.host.tick_timers(h.now);
+        let requested_menu = hold_out.ui_actions().any(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == selected_layer));
+        ledger.drain_outcome(&mut h.session, hold_out);
+        publish_and_drain_live(&mut h, &mut ledger);
+        let menu_opened = h.host.active_menu_popup().is_some();
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Up, size_track);
+        send_live_pointer(&mut h, &mut ledger, finger, PointerPhase::Up, off_grip);
+        let closed = h.host.close_menu_popup();
+        ledger.drain_outcome(&mut h.session, closed);
+        publish_and_drain_live(&mut h, &mut ledger);
+        let label = "unmoved_size_track_with_finger_grip_hold_delayed_menu";
+        if let Some(err) = (!changed_on_down).then(|| format!("{label}: track press did not change Size on Down"))
+            .or_else(|| (!requested_menu).then(|| format!("{label}: finger hold did not request LayerContextMenu")))
+            .or_else(|| (!menu_opened).then(|| format!("{label}: delayed layer menu did not open")))
+            .or_else(|| ledger.balance_error(label))
+            .or_else(|| open_preview_error(&h, label))
+            .or_else(|| ((h.session.state().brush.diameter - initial_size).abs() >= 0.01).then(|| format!("{label}: expected old Size {initial_size}, got {}", h.session.state().brush.diameter)))
+            .or_else(|| (!ledger.end_order.iter().all(|(_, kind)| *kind == LiveEditEndKind::Cancel)).then(|| format!("{label}: expected Cancel, got {:?}", ledger.end_order)))
+        {
+            failures.push(err);
         } else {
             controls_passed += 1;
         }

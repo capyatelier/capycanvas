@@ -17,7 +17,7 @@ use crate::SliderId;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, AppSliderGroup, PanelEvent, PanelModule, PanelPart,
+    AppIntent, PanelEvent, PanelModule, PanelPart, PanelSliderGroup,
     cancel_slider_group, bind_button_target, bind_panel_button, PanelButtonOptions, dispatch_standard_panel_event, menu_choice, paint_context_menu_button, selected_choice_menu,
 };
 
@@ -28,22 +28,22 @@ pub(crate) fn mode_button_key(mode: ProofMode) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], initial: SdrRendition, optimistic_recipe: SdrRendition, document_epoch: u64, contact: layer_ui::ContactId }
+struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], initial: SdrRendition, optimistic_recipe: SdrRendition, document_epoch: u64 }
 
 impl ProofDialDrag {
     fn local(&self, pos: [f32; 2]) -> [f32; 2] { [pos[0] - self.rect.x, pos[1] - self.rect.y] }
-    fn dial_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
-        AppIntent::from(ProofAction::Dial { phase, size: self.size, origin: self.local(self.origin), point, document_epoch: Some(self.document_epoch), contact: Some(self.contact) })
+    fn dial_msg(&self, phase: ContactPhase, point: [f32; 2], contact: layer_ui::ContactId) -> AppIntent {
+        AppIntent::from(ProofAction::Dial { phase, size: self.size, origin: self.local(self.origin), point, document_epoch: Some(self.document_epoch), contact: Some(contact) })
     }
-    fn advance(&mut self, pos: [f32; 2], phase: ContactPhase) -> (SdrRendition, AppIntent) {
+    fn advance(&mut self, pos: [f32; 2], phase: ContactPhase, contact: layer_ui::ContactId) -> (SdrRendition, AppIntent) {
         let pt = self.local(pos);
         self.optimistic_recipe = apply_proof_dial_point(self.optimistic_recipe, self.size, self.part, pt);
-        (self.optimistic_recipe, self.dial_msg(phase, pt))
+        (self.optimistic_recipe, self.dial_msg(phase, pt, contact))
     }
 }
 
 pub struct ProofPanel {
-    pub(crate) sliders: AppSliderGroup,
+    pub(crate) sliders: PanelSliderGroup,
     pub(crate) scroll: ScrollView,
     dial_drag: PressMap<ProofDialDrag>,
     optimistic_sdr: ctk::OptimisticValue<SdrRendition>,
@@ -54,7 +54,7 @@ pub struct ProofPanel {
 impl Default for ProofPanel { fn default() -> Self { Self::new(crate::panel_ctx::scroll_keys::PROOF) } }
 impl ProofPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
-        let sliders = AppSliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber { .. }));
+        let sliders = ctk::SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber { .. }));
         Self { sliders, scroll: ScrollView::new(scroll_key), dial_drag: PressMap::new(), optimistic_sdr: ctk::OptimisticValue::new(), document_epoch: None, revision: 0 }
     }
     pub(crate) fn optimistic_sdr(&self) -> Option<SdrRendition> { self.optimistic_sdr.get().copied() }
@@ -66,18 +66,14 @@ impl ProofPanel {
         Update::intent(msg)
     }
 
-    fn cancel_interaction(&mut self) -> Update<AppIntent> {
-        let mut upd = cancel_slider_group(&mut self.sliders, false);
-        upd.merge(self.scroll.cancel_drag());
-        let cancelled: Vec<_> = self.dial_drag.take_all().collect();
-        if !cancelled.is_empty() {
+    fn clear_interaction(&mut self) {
+        let _ = cancel_slider_group(&mut self.sliders, None);
+        let _: Update<AppIntent> = self.scroll.cancel_drag();
+        if !self.dial_drag.is_empty() {
+            self.dial_drag.clear();
             self.optimistic_sdr.clear();
             self.bump();
-            for (_, drag) in cancelled {
-                upd.merge(Update::intent(drag.dial_msg(ContactPhase::Cancel, drag.local(drag.origin))).with_release());
-            }
         }
-        upd
     }
 }
 
@@ -155,27 +151,36 @@ impl PanelModule for ProofPanel {
                             return self.commit_dial(next, Some(ctx.alloc_action_seq()), msg);
                         }
                         let next = apply_proof_dial_point(initial, *size, dp, local);
-                        let contact = crate::panels::alloc_contact_id(crate::panels::STREAM_PROOF_DIAL);
-                        let drag = ProofDialDrag { rect: hit_rect, size: *size, part: dp, origin: event.pos, initial, optimistic_recipe: next, document_epoch: *document_epoch, contact };
-                        self.dial_drag.insert(event.press_or_alloc(), drag);
-                        self.commit_dial(next, None, drag.dial_msg(ContactPhase::Down, local)).with_capture()
+                        let press = event.press_or_alloc();
+                        let contact = ctx.edits.begin(crate::panels::STREAM_PROOF_DIAL, press);
+                        let drag = ProofDialDrag { rect: hit_rect, size: *size, part: dp, origin: event.pos, initial, optimistic_recipe: next, document_epoch: *document_epoch };
+                        self.dial_drag.insert(press, drag);
+                        self.commit_dial(next, None, drag.dial_msg(ContactPhase::Down, local, contact)).with_capture()
                     }
                     PointerPhase::Move if let Some(press) = owns_dial => {
                         let Some(drag) = self.dial_drag.get_mut(press) else { return Update::ignored() };
-                        let (next, msg) = drag.advance(event.pos, ContactPhase::Move);
+                        let Some(contact) = ctx.edits.get(press) else { return Update::consumed() };
+                        let (next, msg) = drag.advance(event.pos, ContactPhase::Move, contact);
                         self.commit_dial(next, None, msg)
                     }
                     PointerPhase::Up if let Some(press) = owns_dial => {
                         let Some(mut drag) = self.dial_drag.take(press) else { return Update::ignored().veto_tap() };
+                        let Some(contact) = ctx.edits.get(press) else {
+                            if self.dial_drag.is_empty() {
+                                self.optimistic_sdr.clear();
+                                self.bump();
+                            }
+                            return Update::consumed().with_release().with_rebuild();
+                        };
                         if event.is_double_click() {
-                            let cancel = drag.dial_msg(ContactPhase::Cancel, drag.local(drag.origin));
+                            let cancel = drag.dial_msg(ContactPhase::Cancel, drag.local(drag.origin), contact);
                             let next = sdr_control(drag.initial, drag.part, SdrControlEdit::Reset).unwrap_or(drag.initial);
                             let reset = AppIntent::from(ProofAction::Control { part: drag.part, edit: SdrControlEdit::Reset, phase: None, document_epoch: Some(drag.document_epoch) });
                             let mut upd = Update::intent(cancel);
                             upd.merge(self.commit_dial(next, Some(ctx.alloc_action_seq() + 2), reset));
                             return upd.with_release();
                         }
-                        let (next, msg) = drag.advance(event.pos, ContactPhase::Up);
+                        let (next, msg) = drag.advance(event.pos, ContactPhase::Up, contact);
                         self.commit_dial(next, Some(ctx.alloc_action_seq()), msg).with_release()
                     }
                     PointerPhase::Cancel | PointerPhase::Leave if let Some(press) = owns_dial => {
@@ -184,7 +189,11 @@ impl PanelModule for ProofPanel {
                             self.optimistic_sdr.clear();
                             self.bump();
                         }
-                        Update::intent(drag.dial_msg(ContactPhase::Cancel, drag.local(drag.origin))).with_release()
+                        let mut upd = Update::consumed().with_release().with_rebuild();
+                        if let Some(contact) = ctx.edits.get(press) {
+                            upd.push_intent(drag.dial_msg(ContactPhase::Cancel, drag.local(drag.origin), contact));
+                        }
+                        upd
                     }
                     _ => dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), PanelEvent::Pointer { event, part, hit_rect, ctx }),
                 }
@@ -193,7 +202,7 @@ impl PanelModule for ProofPanel {
             PanelEvent::Reconcile { snapshot, .. } => {
                 let epoch = snapshot.document.document_file.epoch;
                 if self.document_epoch.replace(epoch).is_some_and(|old| old != epoch) {
-                    let _ = self.cancel_interaction();
+                    self.clear_interaction();
                     let _ = self.sliders.discard_optimistic_where(|_| true);
                     if self.optimistic_sdr.get().is_some() {
                         self.optimistic_sdr.clear();
@@ -300,6 +309,7 @@ mod tests {
         panel: ProofPanel,
         seq: u64,
         bubbles: layer_ui_kit::components::bubble::BubbleInteraction,
+        edits: crate::host::RunningEdits,
         parts: crate::targets::ScenePartTables,
         hits: crate::hit::SceneHits,
         nodes: crate::targets::ScrollBindings,
@@ -321,7 +331,7 @@ mod tests {
             let mut pctx = crate::panels::PanelEventCtx {
                 panel_mount: ctx.mount, is_primary: true, snapshot: None, live_snapshot: None, live_layout: None,
                 hits: &ctx.hits, parts: &ctx.parts, scroll_offsets: &[], scroll_bindings: &ctx.nodes, outer_scroll: None, scale: 1.0,
-                next_action_seq: &mut ctx.seq, bubbles: &mut ctx.bubbles, control_surface: None, bar_slot: None,
+                next_action_seq: &mut ctx.seq, bubbles: &mut ctx.bubbles, edits: &mut ctx.edits, control_surface: None, bar_slot: None,
             };
             ctx.panel.event(PanelEvent::Pointer { event, part: Some(&self.part), hit_rect: self.rect, ctx: &mut pctx })
         }
@@ -340,6 +350,7 @@ mod tests {
             panel: ProofPanel::default(),
             seq: 1,
             bubbles: layer_ui_kit::components::bubble::BubbleInteraction::default(),
+            edits: crate::host::RunningEdits::default(),
             parts: crate::targets::ScenePartTables::default(),
             hits: crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE),
             nodes: crate::targets::ScrollBindings::default(),

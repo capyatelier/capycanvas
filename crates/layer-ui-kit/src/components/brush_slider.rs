@@ -894,8 +894,8 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         self.slider.target_for(press)
     }
 
-    pub fn held_lanes(&self) -> impl Iterator<Item = ctk::ContactLane> + '_ {
-        self.slider.contacts().map(|(press, ..)| press.lane())
+    pub fn held_presses(&self) -> impl Iterator<Item = ctk::PressId> + '_ {
+        self.slider.contacts().map(|(press, ..)| press)
     }
 
     pub fn reveal_settle(&self, index: usize) -> ctk::DragSettle {

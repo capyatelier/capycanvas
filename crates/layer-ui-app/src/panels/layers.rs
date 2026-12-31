@@ -29,7 +29,7 @@ use crate::a11y::{
     LAYERS_LIST_NODE_ID, layer_row_node_id,
 };
 use crate::panels::{
-    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelEventCtx,
+    AppIntent, NumericPanelControls, PanelEvent, PanelEventCtx, PanelSliderGroup,
     PanelModule, PanelPart, cancel_slider_group,
     handle_scrollbar_pointer, handle_slider_group_pointer, bind_context_menu, handle_menu_pointer, PanelButtonOptions,
 };
@@ -266,7 +266,7 @@ impl InlineRename {
 }
 
 pub struct LayersPanel {
-    pub(crate) sliders: AppSliderGroup,
+    pub(crate) sliders: PanelSliderGroup,
     pub(crate) scroll: ScrollView,
     pub(super) numbers: NumericPanelControls,
     row_drag: Option<LayerRowDrag>,
@@ -318,7 +318,7 @@ fn thumbnail_target(snapshot: Option<&UiSnapshot>, document: u64, shift: bool, a
 impl LayersPanel {
     pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
         Self {
-            sliders: AppSliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
+            sliders: ctk::SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
             scroll: ScrollView::new(scroll_key),
             row_drag: None, eye_sweep: None, swipe: SwipeReveal::default(),
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
@@ -407,7 +407,7 @@ impl LayersPanel {
         let document = ctx.snapshot.map_or(0, |s| s.document.document_file.epoch);
         if self.row_drag.as_ref().is_some_and(|drag| drag.document != document
             || drag.workspace.as_deref() != ctx.snapshot.and_then(|s| s.layout.workspace_id.as_deref()))
-            || self.eye_sweep.as_ref().is_some_and(|s| s.document != document) { return self.cancel_interaction(); }
+            || self.eye_sweep.as_ref().is_some_and(|s| s.document != document) { return self.cancel_interaction(ctx.edits); }
         if event.phase == PointerPhase::Down && part.is_some_and(|part| !ctx.snapshot.map_or_else(|| row_control_claims(part, document), |snapshot| row_control_is_live(part, snapshot))) { return Update::consumed(); }
         if let Some(u) = handle_menu_pointer(event, part, hit_r, ctx) { return u; }
         if let Some(u) = handle_slider_group_pointer(&mut self.sliders, event, part, hit_r, ctx) { return u; }
@@ -637,8 +637,8 @@ impl LayersPanel {
     fn handle_ime(&mut self, ime: &ImeEvent) -> Update<AppIntent> {
         self.rename.ime(ime)
     }
-    fn cancel_interaction(&mut self) -> Update<AppIntent> {
-        let mut resp = cancel_slider_group(&mut self.sliders, false);
+    fn cancel_interaction(&mut self, edits: &crate::host::RunningEdits) -> Update<AppIntent> {
+        let mut resp = cancel_slider_group(&mut self.sliders, Some(edits));
         resp.merge(self.scroll.cancel_drag());
         let (sweep, row) = (self.eye_sweep.take(), self.row_drag.take());
         resp.merge(self.cancel_drags(sweep, row));
@@ -1424,10 +1424,10 @@ mod tests {
     #[test]
     fn footer_more_mask_ctrl_click_and_sel_shift_click_wire_actions() {
         let mut panel = LayersPanel::new(ScrollAreaKey(1), None);
-        let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE), crate::targets::ScrollBindings::default());
+        let (mut seq, mut bubbles, mut edits, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::host::RunningEdits::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE), crate::targets::ScrollBindings::default());
         let mut pctx = PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None, live_snapshot: None, live_layout: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
+            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles, edits: &mut edits,
             control_surface: None, bar_slot: None,
         };
         let mut ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);

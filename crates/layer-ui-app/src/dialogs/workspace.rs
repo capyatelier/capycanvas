@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(labels, [("Rename…", true), ("Delete…", true), ("Move Up", false), ("Move Down", false)], "moves wait for the switcher edit");
         assert!(menu.items.iter().any(|item| item.action == Some(input(WorkspaceInput::EditSwitcher {
             edit: SwitcherEdit::Move { id: "painter".into(), before: None } }))));
-        assert!(dialog.host.close_menu_popup());
+        assert!(dialog.host.close_menu_popup().needs_rebuild);
         let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
         assert_eq!(inputs(dialog.host.key_event(&escape, dialog.t + 10).into_ui_actions().collect()), [WorkspaceInput::Dismiss]);
     }
@@ -525,7 +525,7 @@ mod tests {
             assert!(dialog.host.active_menu_popup().is_some_and(|menu| matches!(&menu.kind, ctk::PopupKind::Menu {
                 menu: AppPopupKey::Context { target: layer_ui::ContextTarget::WorkspaceRow { row: 1 }, .. }, .. })), "{source:?}: a held row body opens its menu");
             send(&mut dialog, ctk::PointerPhase::Up, [row.x + 8.0, row.y + row.height * 0.5], t + 700_000_000);
-            assert!(dialog.host.close_menu_popup());
+            assert!(dialog.host.close_menu_popup().needs_rebuild);
             assert!(dialog.host.secondary_click(start, t + 800_000_000).popup_changed && dialog.host.active_menu_popup().is_some_and(|menu| matches!(&menu.kind,
                 ctk::PopupKind::Menu { menu: AppPopupKey::Context { target: layer_ui::ContextTarget::WorkspaceRow { row: 0 }, .. }, .. })), "a right-click on the grip opens the row menu");
         }

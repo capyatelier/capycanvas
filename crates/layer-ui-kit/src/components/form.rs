@@ -3732,7 +3732,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             self.parent_scrolls.retain(|&(_, level, _)| level < depth);
             self.swipe = self.swipe.take().filter(|swipe| swipe.back == Some(true) && swipe.swipe.payload == self.page.0);
             self.card_drag.clear();
-            let _ = self.sliders.cancel(|_, _, _, _| ());
+            let _ = self.sliders.cancel(|_, _, _, _| Option::<()>::None);
             let _ = self.sliders.discard_optimistic_where(|_| true);
         }
         if self.rail_page != rail_page {
@@ -3818,7 +3818,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let hit = hit.as_ref().map(|(id, track, meta, value)| SliderHit { id, track: *track, vertical: false, value: *value, meta });
         self.sliders.handle_pointer(event, hit, release_seq,
             |numeric, current, fraction| numeric.resolve_position(f64::from(current), fraction) as f32,
-            |id, phase, value, press| FormEvent::Slide(*id, phase, value, press))
+            |id, phase, value, press| Some(FormEvent::Slide(*id, phase, value, press)))
     }
 
     pub fn image(&self, key: u64) -> Option<u64> { self.images.get(&key).copied() }
@@ -3890,10 +3890,10 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn typed_revision(&self) -> u64 { self.fields.values().fold(0, |sum, field| sum.wrapping_add(field.revision())) }
     pub fn has_slider_drag(&self) -> bool { self.sliders.is_dragging() }
     pub fn cancel_slider_drag(&mut self) -> Option<Update<FormEvent<I>>> {
-        self.sliders.is_dragging().then(|| self.sliders.cancel(|id, phase, value, press| FormEvent::Slide(*id, phase, value, press)))
+        self.sliders.is_dragging().then(|| self.sliders.cancel(|id, phase, value, press| Some(FormEvent::Slide(*id, phase, value, press))))
     }
     pub fn cancel_brush_contact(&mut self) {
-        let _ = self.sliders.cancel(|_, _, _, _| ());
+        let _ = self.sliders.cancel(|_, _, _, _| None::<()>);
         let _ = self.sliders.discard_optimistic_where(|_| true);
         self.contact.clear();
         self.press.clear();

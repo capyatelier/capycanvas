@@ -29,7 +29,6 @@ pub(crate) struct CalibrationHost {
     natural_width: std::cell::Cell<f32>,
     drag: Option<ctk::DirectDrag<()>>,
     points: layer_ui_kit::components::curve::CurveTapState,
-    contacts: crate::panels::PressContacts,
 }
 
 impl CalibrationHost {
@@ -288,15 +287,17 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
     update.flat_map(|event| match event {
         FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), press, .. } => {
-            let state = &mut ctx.state_mut().calibration;
-            curve_form_actions(&calibration.panel().editor, &event, &mut state.points).into_iter().fold(Update::consumed(), |mut update, mut action| {
+            let actions = curve_form_actions(&calibration.panel().editor, &event, &mut ctx.state_mut().calibration.points);
+            actions.into_iter().fold(Update::consumed(), |mut update, mut action| {
                 match &mut action {
                     CurveEditorAction::Contact { phase, contact, .. } => {
-                        *contact = press.and_then(|p| state.contacts.step(crate::panels::STREAM_CALIBRATION, *phase, p));
+                        let Some(cid) = press.and_then(|p| ctx.state_mut().running_edits.step(crate::panels::STREAM_CALIBRATION, *phase, p)) else { return update; };
+                        *contact = Some(cid);
                     }
-                    CurveEditorAction::RemoveAt { .. } => {
+                    CurveEditorAction::RemoveAt { first_point: Some(_), contact, .. } => {
                         if let Some(p) = press {
-                            let _ = state.contacts.take(p);
+                            let Some(cid) = ctx.state().running_edits.get(p) else { return update; };
+                            *contact = Some(cid);
                         }
                     }
                     _ => {}

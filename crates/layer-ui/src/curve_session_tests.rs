@@ -468,7 +468,7 @@ fn curve_double_tap_uses_shared_positional_pick_across_effects_brush_and_calibra
             };
         };
         let send_remove = |app: &mut UiSession<Recorder>, epoch: u64, point: [f32; 2], point_count: Option<usize>, first_point: Option<[f32; 2]>, pick_radius: Option<f32>| {
-            let action = CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius };
+            let action = CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius, contact: None };
             match backend {
                 Backend::Effects => app.dispatch(UiAction::Effect { action: action.effect(layer, &key) }).unwrap(),
                 Backend::BrushInput => app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() }, action }).unwrap(),

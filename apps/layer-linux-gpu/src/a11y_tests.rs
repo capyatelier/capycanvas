@@ -138,7 +138,7 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
     assert_eq!(by_id[&opacity_slider].role(), Role::Slider);
     assert_eq!(by_id[&opacity_slider].author_id(), Some("layer-opacity-slider"));
 
-    assert!(host.close_menu_popup());
+    assert!(host.close_menu_popup().needs_rebuild);
     let zen_out = host.apply_accessibility_action(
         ActionRequest {
             action: Action::Click,
@@ -498,7 +498,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
         assert!(nodes.iter().any(|n| n.role == atspi::Role::ListItem));
         assert!(nodes.iter().any(|n| n.role == atspi::Role::PageTab));
 
-        assert!(host.close_menu_popup());
+        assert!(host.close_menu_popup().needs_rebuild);
         bridge.update_tree(host.build_accessibility_tree());
         let zen_action = ActionProxy::builder(&bus_conn)
             .destination(zen.dest.clone())
@@ -538,7 +538,7 @@ async fn atspi_nodes_until(bus: &zbus::Connection, ready: impl Fn(&[AtspiSnapsho
 fn a12_a_screen_reader_reads_a_tab_and_its_place_then_follows_focus_to_it() {
     on_private_atspi_bus("a11y_tests::a12_a_screen_reader_reads_a_tab_and_its_place_then_follows_focus_to_it", async |bus| {
         let (mut host, _layer_id) = build_l1_host();
-        assert!(host.close_menu_popup());
+        assert!(host.close_menu_popup().needs_rebuild);
         let (action_tx, action_rx) = mpsc::channel::<ActionRequest>();
         let mut bridge = AccessibilityBridge::new(host.build_accessibility_tree(), move |req| {
             let _ = action_tx.send(req);

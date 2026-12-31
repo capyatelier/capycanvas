@@ -35,7 +35,7 @@ use crate::a11y::slider_input_node_id;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent,
+    AppIntent, NumericPanelControls, PanelEvent, PanelSliderGroup,
     PanelModule, PanelPart, PanelPartKey,
     dispatch_standard_panel_event, paint_labeled_context_menu_button, paint_tool_choice_menu, paint_tool_controls,
 };
@@ -211,10 +211,10 @@ struct BarEntrySlot {
 }
 
 struct LevelsDrag {
+    press: ctk::PressId,
     model: LevelsBarModel,
     role: LevelsMarkerRole,
     rect: Rect,
-    contact: Option<layer_ui::ContactId>,
     reset: Option<layer_ui::SettingResetBinding>,
 }
 
@@ -225,16 +225,14 @@ impl LevelsDrag {
     fn initial(&self) -> f32 {
         self.model.marker(self.role).value
     }
-    fn intent(&self, phase: ContactPhase, value: f32) -> AppIntent {
+    fn intent(&self, edits: &crate::host::RunningEdits, phase: ContactPhase, value: f32) -> Option<AppIntent> {
+        let cid = edits.get(self.press)?;
         let action = self.model.gesture_action(self.role, phase, value);
-        match self.contact {
-            Some(cid) => AppIntent::from(match phase {
-                ContactPhase::Cancel => layer_ui::ControlInput::cancel(cid),
-                ContactPhase::Up => layer_ui::ControlInput::up(cid, action),
-                _ => layer_ui::ControlInput::moved(cid, action),
-            }),
-            None => AppIntent::from(action),
-        }
+        Some(AppIntent::from(match phase {
+            ContactPhase::Cancel => layer_ui::ControlInput::cancel(cid),
+            ContactPhase::Up => layer_ui::ControlInput::up(cid, action),
+            _ => layer_ui::ControlInput::moved(cid, action),
+        }))
     }
 }
 
@@ -299,7 +297,7 @@ pub struct ToolSettingsPanel {
     fresh_divider: Option<(String, std::cell::Cell<Option<u64>>)>,
     dynamics: ctk::Popover<&'static str>,
     pub(super) dynamics_scroll: Option<ScrollView>,
-    pub(crate) sliders: AppSliderGroup,
+    pub(crate) sliders: PanelSliderGroup,
     pub(crate) scroll: ScrollView,
     pub(super) controls: NumericPanelControls,
     gradient: super::gradient::GradientEditor,
@@ -339,7 +337,7 @@ impl ToolSettingsPanel {
             fresh_divider: None,
             dynamics: ctk::Popover::default(),
             dynamics_scroll: None,
-            sliders: AppSliderGroup::with_filter(|id| {
+            sliders: ctk::SliderGroup::with_filter(|id| {
                 matches!(
                     id,
                     SliderId::ToolSetting(_)
@@ -1152,17 +1150,12 @@ impl ToolSettingsPanel {
     }
 
     pub(super) fn cancel_bar_interaction(&mut self) -> Update<AppIntent> {
-        let cancel = self.controls.state.cancel();
-        let mut out = self.controls.apply(&mut self.sliders, None, cancel, || 0);
-        out.merge(crate::panels::cancel_slider_group(&mut self.sliders, true));
-        out.merge(self.gradient.cancel());
-        out.merge(super::properties::PropertiesPanel::cancel_curve(&mut self.curve_drag));
-        if let Some(drag) = self.levels_drag.take() {
-            out.merge(Update::intent(drag.payload.intent(ContactPhase::Cancel, drag.payload.initial())).with_release());
-        }
-        if let Some(upd) = self.gradient.event(&PanelEvent::KeyEnd(ctk::KeyEnd::Cancel)) {
-            out.merge(upd);
-        }
+        let _ = self.controls.state.cancel();
+        let _ = crate::panels::cancel_slider_group(&mut self.sliders, None);
+        self.gradient.clear_drag();
+        self.curve_drag = None;
+        self.levels_drag = None;
+        let mut out = self.gradient.event(&mut PanelEvent::KeyEnd(ctk::KeyEnd::Cancel)).unwrap_or_default();
         if self.bar_drag.take().is_some() {
             out.consumed = true;
             out.rebuild = true;
@@ -1477,9 +1470,8 @@ impl PanelModule for ToolSettingsPanel {
                     || {
                         let Some(PanelPart::LevelsPlot { model }) = part else { return None };
                         let role = model.pick_marker(levels_t_for_x(*hit_rect, ev.pos[0]))?;
-                        let contact = ctx.control_surface.map(|_| crate::panels::alloc_contact_id(crate::panels::STREAM_LEVELS));
                         let reset = ctx.parts.bar_reset_for_key(ctx.panel_mount, &PanelPartKey::LevelsPlot(model.layer));
-                        Some((LevelsDrag { model: (**model).clone(), role, rect: *hit_rect, contact, reset }, ev.pos))
+                        Some((LevelsDrag { press: ev.press_or_alloc(), model: (**model).clone(), role, rect: *hit_rect, reset }, ev.pos))
                     },
                     ev,
                     || 0,
@@ -1488,23 +1480,25 @@ impl PanelModule for ToolSettingsPanel {
                     ctk::DirectStep::Down => self.levels_drag.as_ref().map(|d| {
                         let value = d.payload.value_at(ev.pos[0]);
                         let action = d.payload.model.gesture_action(d.payload.role, ContactPhase::Down, value);
-                        let intent = match (ctx.control_surface, d.payload.contact) {
-                            (Some(surface), Some(cid)) => AppIntent::from(crate::panels::wrap_contact_action_in_group(
-                                surface, ctx.snapshot.map(|s| &s.controls), d.payload.reset.map(|r| r.entry_id),
-                                ctx.snapshot.map_or(0, |s| s.phone_turn_generation), ContactPhase::Down, cid, action,
-                            )),
-                            _ => AppIntent::from(action),
-                        };
+                        let surface = ctx.control_surface.unwrap_or(layer_ui::ControlSurface::LayerProperties);
+                        let cid = ctx.edits.begin(crate::panels::STREAM_LEVELS, d.payload.press);
+                        let intent = AppIntent::from(crate::panels::wrap_contact_action_in_group(
+                            surface, ctx.snapshot.map(|s| &s.controls), d.payload.reset.map(|r| r.entry_id),
+                            ctx.snapshot.map_or(0, |s| s.phone_turn_generation), ContactPhase::Down, cid, action,
+                        ));
                         Update::intent(intent).with_capture()
                     }),
-                    ctk::DirectStep::Move => self.levels_drag.as_ref().map(|d| Update::intent(d.payload.intent(ContactPhase::Move, d.payload.value_at(ev.pos[0])))),
+                    ctk::DirectStep::Move => self.levels_drag.as_ref().map(|d| {
+                        d.payload.intent(ctx.edits, ContactPhase::Move, d.payload.value_at(ev.pos[0])).map_or_else(Update::consumed, Update::intent)
+                    }),
                     ctk::DirectStep::Up(_) => self.levels_drag.take().map(|d| {
+                        let Some(cid) = ctx.edits.get(d.payload.press) else { return Update::consumed().with_release(); };
                         let value = d.payload.value_at(ev.pos[0]);
                         if ev.is_double_click()
                             && let Some(reset) = d.payload.reset
                             && ctx.ref_is_live(reset.control)
                         {
-                            let fallback = d.payload.contact.map(|cid| layer_ui::ControlInput::Up {
+                            let fallback = Some(layer_ui::ControlInput::Up {
                                 id: cid,
                                 action: Box::new(d.payload.model.gesture_action(d.payload.role, ContactPhase::Up, value)),
                             });
@@ -1512,9 +1506,11 @@ impl PanelModule for ToolSettingsPanel {
                                 layer_ui::ControlInput::double_tap_reset(reset.control, fallback),
                             )).with_release().with_rebuild();
                         }
-                        Update::intent(d.payload.intent(ContactPhase::Up, value)).with_release()
+                        d.payload.intent(ctx.edits, ContactPhase::Up, value).map_or_else(Update::consumed, Update::intent).with_release()
                     }),
-                    ctk::DirectStep::Cancel => self.levels_drag.take().map(|d| Update::intent(d.payload.intent(ContactPhase::Cancel, d.payload.initial())).with_release()),
+                    ctk::DirectStep::Cancel => self.levels_drag.take().map(|d| {
+                        d.payload.intent(ctx.edits, ContactPhase::Cancel, d.payload.initial()).map_or_else(Update::consumed, Update::intent).with_release()
+                    }),
                 }
             }
             PanelEvent::Pointer { event: ev, part: Some(PanelPart::Local { key: SETTINGS_BAR_SURFACE_KEY }), .. }
@@ -1598,7 +1594,7 @@ impl PendingNumericEvent {
 }
 
 impl NumericPanelControls {
-    pub(super) fn begin_event(&mut self, sliders: &mut AppSliderGroup, event: &mut PanelEvent<'_, '_>)
+    pub(super) fn begin_event(&mut self, sliders: &mut PanelSliderGroup, event: &mut PanelEvent<'_, '_>)
         -> std::ops::ControlFlow<Update<AppIntent>, PendingNumericEvent> {
         let mut pending = PendingNumericEvent { blur: Update::ignored(), focus: None };
         if matches!(event, PanelEvent::Pointer { .. }) {
@@ -1622,7 +1618,12 @@ impl NumericPanelControls {
                 return std::ops::ControlFlow::Break(result);
             }
             if is_down && let PanelEvent::Pointer { ctx, .. } = event {
-                if let Some(blur) = self.state.handle_focus_lost() { pending.blur = self.apply(sliders, ctx.snapshot, blur, || ctx.alloc_action_seq()); }
+                if let Some(blur) = self.state.handle_focus_lost() {
+                    let next_action_seq = &mut *ctx.next_action_seq;
+                    pending.blur = self.apply(sliders, ctx.snapshot, Some(&mut *ctx.edits), blur, || {
+                        let seq = *next_action_seq; *next_action_seq += 1; seq
+                    });
+                }
                 pending.focus = down_slider;
             }
         }
@@ -1630,8 +1631,8 @@ impl NumericPanelControls {
     }
 
     pub(crate) fn dispatch(
-        &mut self, sliders: &mut AppSliderGroup, scroll: Option<&mut ScrollView>, mut event: PanelEvent<'_, '_>,
-        specific: impl FnOnce(&mut AppSliderGroup, &mut PanelEvent<'_, '_>) -> Option<Update<AppIntent>>,
+        &mut self, sliders: &mut PanelSliderGroup, scroll: Option<&mut ScrollView>, mut event: PanelEvent<'_, '_>,
+        specific: impl FnOnce(&mut PanelSliderGroup, &mut PanelEvent<'_, '_>) -> Option<Update<AppIntent>>,
     ) -> Update<AppIntent> {
         let pending = match self.begin_event(sliders, &mut event) {
             std::ops::ControlFlow::Break(handled) => return handled,
@@ -8046,7 +8047,7 @@ mod tests {
         let _ = host.ack_scene_presented_retaining(1, 1);
 
         let file_r = host.target_rect(crate::TargetQuery::Menu(layer_ui::ApplicationMenu::File)).expect("File menu");
-        assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_r, 20));
+        assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_r, 20).needs_rebuild);
         let resized = [900., 680.];
         let expected_usable = Rect::new(16.0, 24.0, 868.0, 336.0);
         let shift_tab = ctk::KeyPress {
@@ -8063,7 +8064,7 @@ mod tests {
             && menu_rect.max_x() <= expected_usable.max_x() + 0.5 && menu_rect.max_y() <= expected_usable.max_y() + 0.5,
             "first resized frame must clamp menu inside independent usable rect: {menu_rect:?} vs {expected_usable:?}");
         assert_eq!(host.popup_viewport(), expected_usable, "presentation ack must keep independent usable viewport");
-        assert!(host.close_menu_popup());
+        assert!(host.close_menu_popup().needs_rebuild);
 
         let zoom_r = host.target_rect(crate::TargetQuery::CanvasViewInfo).expect("Zoom pill");
         let zc = [zoom_r.x + zoom_r.width * 0.5, zoom_r.y + zoom_r.height * 0.5];
@@ -10096,14 +10097,14 @@ mod tests {
             t += 10_000_000;
             host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(arrow_r), vp, t));
             assert!(host.active_menu_popup().is_some());
-            assert!(host.close_menu_popup());
+            assert!(host.close_menu_popup().needs_rebuild);
 
             t += 10_000_000;
             let sec = ctk::SecondaryClickEvent { source: ctk::PointerSource::Mouse { button: MouseButton::Secondary }, pos: center(toggle_r), modifiers: Default::default(), now_ns: t };
             assert!(host.secondary_click_for_scene(sec, 0, None).popup_changed);
             assert!(host.active_menu_popup().is_some());
             assert!(!s.command(CommandId::SnapRulers).selected);
-            assert!(host.close_menu_popup());
+            assert!(host.close_menu_popup().needs_rebuild);
 
             t += 10_000_000;
             let down = host.touch_event(41, ContactPhase::Down, center(toggle_r), vp, t);
@@ -10114,7 +10115,7 @@ mod tests {
             assert!(up.ui_actions().next().is_none());
             assert!(!s.command(CommandId::SnapRulers).selected);
             let adjust = host.active_menu_popup().unwrap().items.last().unwrap().action.clone().unwrap();
-            assert!(host.close_menu_popup());
+            assert!(host.close_menu_popup().needs_rebuild);
             sync_settled(&mut s, &mut host, &mut snap, &mut t, vp, vec![adjust]);
             assert!(matches!(s.state().layer_tools.tool, layer_ui::LayerCanvasTool::Ruler { .. }));
             sync_settled(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::PreviousTool]);
@@ -10164,7 +10165,7 @@ mod tests {
             ihost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(panel_arrow), tall, it));
             let none_act = ihost.active_menu_popup().expect("tool panel guides menu").items.iter()
                 .find(|i| i.label == "None").and_then(|i| i.action.clone()).expect("None menu item");
-            assert!(ihost.close_menu_popup());
+            assert!(ihost.close_menu_popup().needs_rebuild);
             sync_settled(&mut is, &mut ihost, &mut isnap, &mut it, tall, vec![none_act]);
             let panel_menu = isnap.tool_panel.rows.iter().find_map(|row| match row {
                 layer_ui::ToolPanelRow::Check(cmd) if cmd.command == CommandId::SnapRulers => cmd.menu.as_deref(),

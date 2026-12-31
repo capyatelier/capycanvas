@@ -1404,7 +1404,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
             }
-            crate::CurveEditorAction::RemoveAt { epoch: action_epoch, point, extent, point_count, first_point, pick_radius } => {
+            crate::CurveEditorAction::RemoveAt { epoch: action_epoch, point, extent, point_count, first_point, pick_radius, .. } => {
                 if action_epoch != epoch {
                     return Ok(());
                 }

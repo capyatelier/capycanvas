@@ -399,6 +399,10 @@ impl PointerEvent {
         })
     }
 
+    pub const fn lifts_contact(&self) -> bool {
+        matches!(self.phase, PointerPhase::Up)
+    }
+
     pub const fn press_id(&self) -> Option<PressId> {
         self.press_id
     }

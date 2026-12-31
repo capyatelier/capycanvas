@@ -436,7 +436,7 @@ mod tests {
         let (mut host, _) = make_host_with_tabs(1);
         let set_order = |host: &mut WorkspaceHost, layout: &str, now| {
             let order = ctk::WindowControlOrder::from_decoration_layout(layout).unwrap();
-            assert!(host.set_window_control_order(order));
+            assert!(host.set_window_control_order(order).needs_rebuild);
             host.build_scene([1400.0, 800.0], 1.0, Some(true), now)
         };
         for (now, layout, left) in [(2_000, "close:", true), (3_000, ":close", false)] {
@@ -1513,7 +1513,7 @@ mod tests {
         let mut host = WorkspaceHost::new();
         host.update_snapshot(Arc::new(snap), 0);
         let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1000);
-        assert!(host.open_drawing_selector(2000));
+        assert!(host.open_drawing_selector(2000).needs_rebuild);
         assert!(matches!(&host.active_menu_popup().unwrap().kind, ctk::PopupKind::Menu { menu: AppPopupKey::DrawingSelector, .. }));
     }
 

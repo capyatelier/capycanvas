@@ -24,7 +24,7 @@ pub fn curve_remove(rect: Rect, inset: f32, epoch: u64, pos: [f32; 2], point_cou
     let plot = rect.inset(Edges::all(inset));
     CurveEditorAction::RemoveAt {
         epoch, point: plot_point(plot, pos), extent: [plot.width.max(1.0), plot.height.max(1.0)],
-        point_count, first_point: first_point.map(|p| plot_point(plot, p)), pick_radius,
+        point_count, first_point: first_point.map(|p| plot_point(plot, p)), pick_radius, contact: None,
     }
 }
 
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!((point, extent, epoch, pick_radius), ([50.0, 25.0], [100.0, 100.0], 3, Some(16.0)));
         let removed = curve_remove(Rect::new(10.0, 20.0, 116.0, 116.0), 8.0, 3, [68.0, 53.0], Some(4), Some([60.0, 53.0]), Some(16.0));
         assert_eq!(removed, CurveEditorAction::RemoveAt {
-            epoch: 3, point: [50.0, 25.0], extent: [100.0, 100.0], point_count: Some(4), first_point: Some([42.0, 25.0]), pick_radius: Some(16.0),
+            epoch: 3, point: [50.0, 25.0], extent: [100.0, 100.0], point_count: Some(4), first_point: Some([42.0, 25.0]), pick_radius: Some(16.0), contact: None,
         });
     }
 

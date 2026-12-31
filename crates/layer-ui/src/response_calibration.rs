@@ -227,9 +227,20 @@ impl<R: EditableResponse> Calibration<R> {
                     ContactPhase::Cancel => { cancelled = self.finish_contact(contact, true); }
                 }
             }
-            CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius } => {
+            CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius, contact } => {
                 if epoch != self.epoch { return false; }
-                if let Some(drag) = self.point_drag.take() { *draft = drag.baseline; cancelled = true; }
+                if contact.is_some() {
+                    let Some(drag) = self.point_drag.take_if(|drag| drag.contact == contact) else {
+                        return false;
+                    };
+                    *draft = drag.baseline;
+                    cancelled = true;
+                } else if self.point_drag.as_ref().is_some_and(|drag| drag.contact.is_some()) {
+                    return false;
+                } else if let Some(drag) = self.point_drag.take() {
+                    *draft = drag.baseline;
+                    cancelled = true;
+                }
                 let radius = pick_radius.unwrap_or(super::effects::curves::CURVE_PICK_RADIUS_PRECISE);
                 if point_count.is_some_and(|count| count != draft.points().len()) {
                     self.selected = None;

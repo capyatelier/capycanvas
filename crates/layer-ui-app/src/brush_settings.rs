@@ -62,7 +62,6 @@ pub(crate) struct BrushSettingsHost {
     section_reveal: layer_ui_kit::components::list_reveal::ListReveal<()>,
     drag: Option<ctk::DirectDrag<()>>,
     curve_points: layer_ui_kit::components::curve::CurveTapState,
-    contacts: crate::panels::PressContacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,7 +213,6 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
         state.brush_settings.dynamics.close();
         let _ = state.brush_settings.numeric.cancel();
         state.brush_settings.form.cancel_brush_contact();
-        state.brush_settings.contacts.clear();
     }
     let next_page = current.map(|v| v.page);
     if next_page != state.brush_settings.last_page {
@@ -1301,7 +1299,7 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
         NumericControlAction::SetValue { id, value, phase, commit, press } => {
             note_response(ctx, id);
             let contact = crate::panels::pointer_to_contact(phase);
-            let Some(cid) = ctx.state_mut().brush_settings.contacts.step(crate::panels::STREAM_BRUSH_SLIDER, contact, press) else {
+            let Some(cid) = ctx.state_mut().running_edits.step(crate::panels::STREAM_BRUSH_SLIDER, contact, press) else {
                 if contact == ContactPhase::Cancel {
                     ctx.state_mut().brush_settings.form.discard_slider_value(&item(id));
                 }
@@ -1358,12 +1356,15 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
                 .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
             let fb = match fallback {
                 Some(fb_val) => match press {
-                    Some(press) => ctx.state_mut().brush_settings.contacts.take(press).map(|cid| ControlInput::Up {
-                        id: cid,
-                        action: Box::new(UiAction::ToolSettingContact {
-                            id: setting.into(), phase: ContactPhase::Up, value: Some(fb_val), gesture_id: 0,
-                        }),
-                    }),
+                    Some(press) => {
+                        let Some(cid) = ctx.state().running_edits.get(press) else { return Update::consumed().with_rebuild(); };
+                        Some(ControlInput::Up {
+                            id: cid,
+                            action: Box::new(UiAction::ToolSettingContact {
+                                id: setting.into(), phase: ContactPhase::Up, value: Some(fb_val), gesture_id: 0,
+                            }),
+                        })
+                    }
                     None => {
                         let ui = UiAction::SetToolSetting { id: setting.into(), value: fb_val };
                         let fb_source = snap.controls.find_action(ControlSurface::BrushSettings, &ui).unwrap_or(source);
@@ -1403,7 +1404,7 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
         FormEvent::Slide(DialogItem::Brush(brush_item), phase, value, press) => {
             note_response(ctx, brush_item);
             let contact = crate::panels::pointer_to_contact(phase);
-            let Some(cid) = ctx.state_mut().brush_settings.contacts.step(crate::panels::STREAM_BRUSH_SLIDER, contact, press) else {
+            let Some(cid) = ctx.state_mut().running_edits.step(crate::panels::STREAM_BRUSH_SLIDER, contact, press) else {
                 return Update::consumed();
             };
             action(snap.as_deref().zip(setting_id(brush_item)).map(|(snap, id)| brush_setting_contact(snap, id, contact, value, cid)))
@@ -1474,8 +1475,7 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
                 let ui = match &curve {
                     CurveEditorAction::Contact { phase, .. } => {
                         let phase = *phase;
-                        let Some(press) = contact_press else { return update };
-                        let Some(cid) = ctx.state_mut().brush_settings.contacts.step(crate::panels::STREAM_BRUSH_CURVE, phase, press) else {
+                        let Some(cid) = contact_press.and_then(|press| ctx.state_mut().running_edits.step(crate::panels::STREAM_BRUSH_CURVE, phase, press)) else {
                             return update;
                         };
                         let action = UiAction::CurveEditor { target: target.clone(), action: curve };
@@ -1483,17 +1483,17 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
                     }
                     CurveEditorAction::RemoveAt { epoch, first_point: Some(_), pick_radius, .. } => {
                         let (epoch, pick_radius) = (*epoch, *pick_radius);
-                        let up_cid = contact_press.and_then(|press| ctx.state_mut().brush_settings.contacts.take(press));
-                        let remove = UiAction::CurveEditor { target: target.clone(), action: curve };
-                        let source = snap.controls.find_action(ControlSurface::BrushSettings, &remove)
-                            .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
-                        let fallback = up_cid.and_then(|cid| match event {
-                            FormEvent::Contact { point, rect, .. } => {
+                        let fallback = match event {
+                            FormEvent::Contact { press: Some(press), point, rect, .. } => {
+                                let Some(cid) = ctx.state().running_edits.get(press) else { return update; };
                                 let up_action = layer_ui_kit::components::curve::curve_contact(rect, curve_view.controls.inset, epoch, ContactPhase::Up, point, pick_radius);
                                 Some(ControlInput::Up { id: cid, action: Box::new(UiAction::CurveEditor { target: target.clone(), action: up_action }) })
                             }
                             _ => None,
-                        });
+                        };
+                        let remove = UiAction::CurveEditor { target: target.clone(), action: curve };
+                        let source = snap.controls.find_action(ControlSurface::BrushSettings, &remove)
+                            .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
                         ControlInput::double_tap(source, remove, fallback)
                     }
                     _ => scope_brush_action(snap, UiAction::CurveEditor { target: target.clone(), action: curve }, true),
@@ -1872,12 +1872,7 @@ pub(crate) fn focus_lost(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) ->
 pub(crate) fn dismiss(state: &mut HostState, generation: Option<u64>) -> bool {
     let dismissed = state.brush_settings.dynamics.dismiss(generation);
     if dismissed {
-        let upd = state.brush_settings.numeric.cancel();
-        for action in upd.intents_iter() {
-            if let NumericControlAction::SetValue { press, .. } = action {
-                let _ = state.brush_settings.contacts.take(*press);
-            }
-        }
+        let _ = state.brush_settings.numeric.cancel();
     }
     dismissed
 }

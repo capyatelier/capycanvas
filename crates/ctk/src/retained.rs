@@ -75,9 +75,6 @@ impl<L> InputLayouts<L> {
         self.captures.insert(press, (seq, layout));
     }
     pub fn release(&mut self) { self.captures.clear(); }
-    pub fn release_lane(&mut self, lane: ContactLane) {
-        self.captures.retain(|press, _| press.lane() != lane);
-    }
     pub fn retain_captures(&mut self, mut keep: impl FnMut(PressId) -> bool) {
         self.captures.retain(|press, _| keep(press));
     }

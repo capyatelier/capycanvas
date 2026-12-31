@@ -88,7 +88,7 @@ impl ZoomPopoverState {
 
     pub(crate) fn clear_sliders(&mut self) -> bool {
         let had = self.sliders.is_dragging();
-        let _ = self.sliders.cancel(|f, _, v, _| AppIntent::from(f.action(v)));
+        let _ = self.sliders.cancel(|f, _, v, _| Some(AppIntent::from(f.action(v))));
         self.sliders.discard_optimistic_where(|_| true) || had
     }
 
@@ -100,7 +100,7 @@ impl ZoomPopoverState {
         &mut self, ev: &PointerEvent, part: Option<WorkspacePart>, rect: Option<Rect>, snap: &UiSnapshot, seq: impl FnOnce() -> u64,
     ) -> Option<Update<AppIntent>> {
         let resolve = |numeric: &NumericControl, current: f32, fill: f32| numeric.resolve_position(f64::from(current), fill) as f32;
-        let message = |field: &CameraField, _: PointerPhase, value: f32, _: ctk::PressId| AppIntent::from(field.action(value));
+        let message = |field: &CameraField, _: PointerPhase, value: f32, _: ctk::PressId| Some(AppIntent::from(field.action(value)));
         let down = ev.phase == PointerPhase::Down;
         if !down && self.sliders.holds(ev) { return self.sliders.handle_pointer(ev, None, seq, resolve, message); }
         match part? {

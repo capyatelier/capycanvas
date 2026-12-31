@@ -1676,12 +1676,15 @@ impl CtkApp for CapyCtkApp {
                         || prev.settings.platform != snapshot.settings.platform
                 });
                 let was_editing = self.host.text_input_active();
-                let rebuild = self.host.update_snapshot(snapshot, now_ns);
+                let out = self.host.update_snapshot(snapshot, now_ns);
+                let rebuild = out.needs_rebuild;
                 self.sync_pad_preset();
-                self.sync_content_focus();
+                let mut notify = NotifyOutcome::from(self.convert_outcome(out, now_ns));
                 let ime = self.host.text_input_active() != was_editing;
                 if status_changed { self.sync_status_subscription(); }
-                AppDirty { rebuild, a11y: rebuild || ime }.into()
+                notify.dirty.rebuild |= rebuild;
+                notify.dirty.a11y |= rebuild || ime;
+                notify
             }
             AppEvent::WindowChrome(chrome) => {
                 let changed = self.host.set_window_chrome(chrome);
@@ -1805,8 +1808,12 @@ impl CtkApp for CapyCtkApp {
                         AppDirty { rebuild: changed, a11y: changed }
                     }
                     CapyUiEvent::WindowControlOrder(order) => {
-                        let changed = self.host.set_window_control_order(order);
-                        AppDirty { rebuild: changed, a11y: changed }
+                        let out = self.host.set_window_control_order(order);
+                        let changed = out.needs_rebuild;
+                        let mut notify = NotifyOutcome::from(self.convert_outcome(out, now_ns));
+                        notify.dirty.rebuild |= changed;
+                        notify.dirty.a11y |= changed;
+                        return notify;
                     }
                     CapyUiEvent::GesturePolicy(policy) => {
                         self.host.set_gesture_policy(policy);
@@ -1821,8 +1828,12 @@ impl CtkApp for CapyCtkApp {
                         AppDirty { rebuild: changed, a11y: changed }
                     }
                     CapyUiEvent::ShowDrawings => {
-                        let opened = self.host.open_drawing_selector(now_ns);
-                        AppDirty { rebuild: opened, a11y: opened }
+                        let out = self.host.open_drawing_selector(now_ns);
+                        let opened = out.needs_rebuild;
+                        let mut notify = NotifyOutcome::from(self.convert_outcome(out, now_ns));
+                        notify.dirty.rebuild |= opened;
+                        notify.dirty.a11y |= opened;
+                        return notify;
                     }
                     CapyUiEvent::MenuAction(action) => {
                         let out = self.host.dispatch_menu_action(action, now_ns);
@@ -1864,10 +1875,15 @@ impl CtkApp for CapyCtkApp {
                             self.host.request_full_redraw();
                         }
                         let _ = reply.send(inv);
-                        AppDirty {
-                            rebuild: settled_transition || built.a11y_changed,
-                            a11y: built.a11y_changed,
-                        }
+                        let mut out = UiEventOutcome {
+                            needs_rebuild: settled_transition || built.a11y_changed,
+                            a11y_changed: built.a11y_changed,
+                            ..Default::default()
+                        };
+                        out.ops.extend(built.actions.into_iter().map(|a| layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::ui(a))));
+                        out.ops.extend(built.proof_actions.into_iter().map(|p| layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Proof(p))));
+                        out.ops.extend(built.effects.into_iter().map(layer_ui_app::AppOutputOp::Effect));
+                        return NotifyOutcome::from(self.convert_outcome(out, now_ns));
                     }
                     #[cfg(any(test, feature = "test-support"))]
                     CapyUiEvent::QueryRenameText(reply) => {
@@ -1921,14 +1937,15 @@ impl CtkApp for CapyCtkApp {
             .host
             .build_scene(vp, scale, self.env_dark_override, now_ns);
         let chrome = built.chrome.map(|(event, facts, viewport)| CapyAction(OwnerMsg::Chrome { event, facts, viewport }));
-        let mut actions: Vec<CapyAction> = chrome.into_iter().chain(built
-            .actions
-            .into_iter()
-            .map(|action| {
-                let seq = self.host.next_action_seq();
-                CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None })
-            }))
-            .collect();
+        let mut actions: Vec<CapyAction> = chrome.into_iter().collect();
+        for action in built.actions {
+            let seq = self.host.next_action_seq();
+            actions.push(CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None }));
+        }
+        for action in built.proof_actions {
+            let seq = self.host.next_action_seq();
+            actions.push(CapyAction(OwnerMsg::DispatchProofAsync { action, seq, accepted_ns: now_ns }));
+        }
         if let Some(drawing) = self.host.snapshot().map(|snap| snap.document.document_file.drawing) {
             let released = self.host.take_released_layer_thumbnails(drawing);
             if !built.panels.requested_thumbnails.is_empty() || !released.is_empty() {

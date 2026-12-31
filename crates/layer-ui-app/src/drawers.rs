@@ -2875,16 +2875,48 @@ mod tests {
             assert!(session.state().customization.quick_menu.is_some(), "dark={dark}: wheel drag leaves quick menu open");
             assert!(session.state().color_picker.preview.is_none(), "dark={dark}: no wheel contact left open in session");
 
+            let hue_cancel_moved = [wheel_center[0] - wheel_size * 0.44, wheel_center[1]];
             let fg_before_cancel = session.state().colors.foreground;
             let rc_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, hue_start, vp, 152_000_000);
+            let wheel_id = rc_down.ui_actions().find_map(|a| match a {
+                UiAction::Bubble { action: BubbleAction::Wheel { id, phase: ContactPhase::Down, contact: Some(cid), .. } }
+                    if *id == color_bubble_id => Some(*cid),
+                _ => None,
+            }).expect("wheel Down ID");
             apply_outcome(&mut session, rc_down);
-            let rc_move = host.pointer_event(ContactPhase::Move, PointerButton::Primary, hue_moved, vp, 154_000_000);
+            let rc_move = host.pointer_event(ContactPhase::Move, PointerButton::Primary, hue_cancel_moved, vp, 154_000_000);
             apply_outcome(&mut session, rc_move);
-            let rc_cancel = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, hue_moved, vp, 156_000_000);
-            assert!(rc_cancel.ui_actions().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Wheel { id, phase: ContactPhase::Cancel, .. } } if *id == color_bubble_id)),
-                "dark={dark}: real Cancel still cancels wheel");
+            let moved_fg = session.state().colors.foreground;
+            assert_ne!(moved_fg, fg_before_cancel, "dark={dark}: wheel move changes foreground");
+            let rc_cancel = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, hue_cancel_moved, vp, 156_000_000);
+            let lost_ids: Vec<_> = rc_cancel.ui_actions().filter_map(|a| match a {
+                UiAction::Control { input: layer_ui::ControlInput::Lost { id } } => Some(*id),
+                _ => None,
+            }).collect();
+            assert_eq!(lost_ids, vec![wheel_id], "dark={dark}: physical Cancel after moving emits one Lost for the wheel ID");
+            assert!(
+                !rc_cancel.ui_actions().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Wheel { phase: ContactPhase::Cancel, .. } })),
+                "dark={dark}: physical Cancel after moving emits no Wheel Cancel"
+            );
             apply_outcome(&mut session, rc_cancel);
-            assert_eq!(session.state().colors.foreground, fg_before_cancel, "dark={dark}: real Cancel restores starting color");
+            assert_eq!(session.state().colors.foreground, moved_fg, "dark={dark}: physical Cancel after moving keeps moved color");
+            assert!(!session.dispatch(layer_ui::ControlInput::lost(wheel_id)).unwrap().control_admitted, "dark={dark}: no wheel contact left open");
+            assert!(session.state().color_picker.preview.is_none(), "dark={dark}: no wheel preview left open");
+
+            let fg_before_unmoved_cancel = session.state().colors.foreground;
+            let uc_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, hue_start, vp, 157_000_000);
+            apply_outcome(&mut session, uc_down);
+            let uc_cancel = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, hue_start, vp, 157_500_000);
+            assert!(
+                uc_cancel.ui_actions().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Wheel { id, phase: ContactPhase::Cancel, .. } } if *id == color_bubble_id)),
+                "dark={dark}: physical Cancel below slop cancels wheel"
+            );
+            assert!(
+                !uc_cancel.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Lost { .. } })),
+                "dark={dark}: physical Cancel below slop emits no Lost"
+            );
+            apply_outcome(&mut session, uc_cancel);
+            assert_eq!(session.state().colors.foreground, fg_before_unmoved_cancel, "dark={dark}: physical Cancel below slop restores starting color");
 
             let fg_before_tap = session.state().colors.foreground;
             let tap_pt = [wheel_center[0] + wheel_size * 0.44, wheel_center[1]];
