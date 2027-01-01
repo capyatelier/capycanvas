@@ -30,7 +30,7 @@ enum Contact {
     Face(BubbleHit),
     Drag,
     Rim,
-    Adjust(BubbleHit, BubbleAdjustment, Option<[f32; 2]>),
+    Adjust(BubblePart, BubbleAdjustment, Option<[f32; 2]>),
     Button(BubblePart),
     Pair { spread: f32, pinch: Option<(f32, f32)> },
 }
@@ -397,15 +397,32 @@ impl BubbleInteraction {
         self.now_ns = event.now_ns;
         let pos = event.pos;
         if event.phase == PointerPhase::Down {
-            if self.contacts.held_by_other(event) || self.pair.as_ref().is_some_and(DirectDrag::is_held) {
+            if self.pair.as_ref().is_some_and(DirectDrag::is_held) {
                 return Update::consumed();
             }
             let Some(BubbleDown { part, face, presented }) = down else { return Update::ignored(); };
             if matches!(part, BubblePart::SurfaceBody { .. }) {
                 return Update::consumed();
             }
-            self.contacts.clear();
             let (id, hit) = (part.id(), part.hit());
+            let incoming_adjust = matches!(part, BubblePart::Ring { .. } | BubblePart::Wheel { .. } | BubblePart::Intensity { .. });
+            let blocked = self.contacts.iter().any(|(p, d)| {
+                d.is_held() && event.yields_to(p) && match d.payload.contact {
+                    Contact::Adjust(existing, _, _) if incoming_adjust => existing == part,
+                    _ => true,
+                }
+            });
+            if blocked {
+                return Update::consumed();
+            }
+            self.contacts.retain(|p, d| {
+                if !d.is_held() {
+                    d.payload.id != Some(id) || incoming_adjust
+                } else {
+                    p.source != event.source
+                        && (event.press_id().is_none() || event.yields_to(p))
+                }
+            });
             self.glides.retain(|key| *key != Some(id));
             let (center, scale) = super::bubble_pose(face, presented);
             let local = local(pos, center, scale);
@@ -430,7 +447,7 @@ impl BubbleInteraction {
                     Some(contact) => Update::intent(I::adjust(id, adjust, C::Down, local, contact)),
                     None => Update::consumed(),
                 };
-                (Contact::Adjust(hit, adjust, reset_at), update)
+                (Contact::Adjust(part, adjust, reset_at), update)
             };
             self.contacts.insert(press, DirectDrag::press(BubblePress { id: Some(id), center, scale, contact }, pos, center, Some(event.source), event.device_ns, event.now_ns));
             return update.with_capture();
@@ -466,7 +483,8 @@ impl BubbleInteraction {
                     }
                 }
             },
-            Contact::Adjust(hit, adjust, reset_at) => {
+            Contact::Adjust(part, adjust, reset_at) => {
+                let hit = part.hit();
                 let position = local(pos, press.center, press.scale);
                 if phase == C::Move && !moving && presented.is_some_and(|b| b.view.lifts_out(hit, position)) {
                     let Some(contact) = adjust_contact(press_id, adjust, C::Cancel) else {

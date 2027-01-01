@@ -166,6 +166,7 @@ pub trait Component: Sized {
     fn holds_for_tooltip(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn additional_contact_reach(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _rect: Rect) -> Option<Rect> { None }
     fn shares_chord_target(_ctx: &Self::EventCtx<'_>, _first: &Self::Target, _second: &Self::Target) -> bool { true }
+    fn same_adjustment_target(_ctx: &Self::EventCtx<'_>, a: &Self::Target, b: &Self::Target) -> bool where Self::Target: PartialEq { a == b }
     fn activate_on(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> crate::ActivateOn { crate::ActivateOn::Release }
     fn holds_from_mouse(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn container_handle(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> Option<crate::ContainerHandle> { None }
@@ -607,6 +608,7 @@ pub struct Components<C: Component> {
     gestures: PressMap<gestures::MountedContacts<C>>,
     captions: PressMap<gestures::CaptionHandle>,
     press_motion: PressMap<PressMotion>,
+    intentional_cancel: Option<PressId>,
     pen_down: Vec<u64>,
     suppressed_touches: Vec<u64>,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
@@ -630,7 +632,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), popups: Vec::new(), popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: PressMap::new(), captions: PressMap::new(), press_motion: PressMap::new(), pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointers: PressMap::new(), precise_scroll: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: PressMap::new(), captions: PressMap::new(), press_motion: PressMap::new(), intentional_cancel: None, pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointers: PressMap::new(), precise_scroll: None, interaction: InteractionState::default(),
             build_snapshot: Arc::new(InteractionSnapshot::empty()), scratch_presses: Vec::new(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false, last_transforms: Vec::new(), corner_curve,
@@ -665,6 +667,20 @@ impl<C: Component> Components<C> {
             }
         }
     }
+
+    pub fn has_other_live_adjustment(&self, source: PointerSource) -> bool {
+        self.dispatcher.has_other_live_adjustment(source) || self.gestures.iter().any(|(p, g)| g.live_adjustment && !g.owns_source(p, source))
+    }
+    pub(crate) fn clear_adjustment_tap_dismiss(&mut self) {
+        let mut presses: Vec<PressId> = self.dispatcher.live_adjustment_presses().collect();
+        for (p, g) in self.gestures.iter_mut() {
+            if g.live_adjustment { g.down_dismiss.clear(); presses.push(p); }
+        }
+        for press in presses {
+            if let Some(record) = self.interaction.press_record_mut(press) { record.dismiss = None; }
+        }
+    }
+    pub fn take_intentional_cancel(&mut self) -> Option<PressId> { self.intentional_cancel.take() }
 
     pub fn clear_double_click_if(&mut self, mut pred: impl FnMut(&C::Key) -> bool) {
         for clicks in &mut self.interaction.clicks {
@@ -711,6 +727,7 @@ impl<C: Component> Components<C> {
     }
 
     pub(crate) fn observe_press_motion(&mut self, press: PressId, event: &PointerEvent) {
+        if !press.source.matches_continuation(event.source) { return; }
         match event.phase {
             PointerPhase::Down => {
                 if !self.press_motion.contains(press) {
@@ -1778,6 +1795,9 @@ impl<C: Component> Components<C> {
         if self.is_exclusive_secondary_touch(&event) {
             return (Update::ignored(), CaptureTransition::Unchanged);
         }
+        if event.phase == PointerPhase::Down && self.dispatcher.is_full_for(event.source) {
+            return (Update::ignored(), CaptureTransition::Unchanged);
+        }
         let press = match event.phase {
             PointerPhase::Down => Some(event.press_or_alloc()),
             _ => event.press_id().or_else(|| self.active_press(event.source)),
@@ -1799,11 +1819,30 @@ impl<C: Component> Components<C> {
         if event.phase == PointerPhase::Down
             && mounted && event.source.is_touch()
             && let Some(hs) = hits_and_scrolls
-            && let Some((g_press, path)) = self.find_chord_takeover(ctx, hs, &event, hit.as_ref())
         {
-            let out = self.take_over_as_chord(g_press, ctx, path, event);
-            self.sync_contact(g_press);
-            return out;
+            match self.decide_touch_down(ctx, hs, &event, hit.as_ref()) {
+                gestures::TouchDownPlan::Own => {}
+                gestures::TouchDownPlan::JoinDirect(g_press, path) => {
+                    let out = self.take_over_as_chord(g_press, ctx, path, event);
+                    self.sync_contact(g_press);
+                    return out;
+                }
+                gestures::TouchDownPlan::JoinPending(g_press, path) => {
+                    self.interaction.clicks[ContactLane::Touch.index()].clear();
+                    return self.route_mounted_pointer_inner(
+                        ctx, hs, event, hit,
+                        gestures::MountedDownInput { leaf_offers: None, plan: None, tap_dismiss, join_pending: Some((g_press, path)) },
+                    );
+                }
+                gestures::TouchDownPlan::Drain => {
+                    if let Some(key) = event.source.tap_device_and_id()
+                        && !self.interaction.drained_taps.contains(&key)
+                    {
+                        self.interaction.drained_taps.push(key);
+                    }
+                    return (Update::consumed(), CaptureTransition::Unchanged);
+                }
+            }
         }
         let raw = (event.source, event.phase, event.pos, event.device_ns);
         let mut pending_event = Some(event);
@@ -1828,7 +1867,7 @@ impl<C: Component> Components<C> {
                         hits,
                         ev,
                         hit,
-                        gestures::MountedDownInput { leaf_offers, plan, tap_dismiss },
+                        gestures::MountedDownInput { leaf_offers, plan, tap_dismiss, join_pending: None },
                     ),
                     _ => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit, tap_dismiss),
                 },
@@ -2005,8 +2044,11 @@ impl<C: Component> Components<C> {
         } else {
             self.active_press(event.source)
         });
-        let event = event.with_press_id(press).with_presses(self.dispatcher.presses());
+        let mut event = event.with_press_id(press).with_presses(self.dispatcher.presses());
         let is_down = event.phase == PointerPhase::Down;
+        if is_down && self.gestures.iter_mut().fold(false, |any, (k, g)| if !g.owns_source(k, event.source) { g.overlapped = true; true } else { any }) {
+            event = event.with_concurrent_overlap(true);
+        }
         let is_secondary = event.source.is_secondary();
         let prev_focused = self.focus.focused();
         let prev_takes_text = self.focus.focused_takes_text();
@@ -2774,8 +2816,11 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
         match event.phase {
             PointerPhase::Down => {
                 let hit = hit?;
-                if self.controller.active.held_by_other(event) { return Some(Update::consumed()); }
-                self.controller.active.clear();
+                if self.controller.active.iter().any(|(p, d)| d.id == *hit.id && event.yields_to(p)) {
+                    return Some(Update::consumed());
+                }
+                self.controller.active.retain_live(event);
+                self.controller.active.retain(|p, _| !p.source.matches_continuation(event.source));
                 let press = event.press_or_alloc();
                 self.metas.insert(hit.id.clone(), hit.meta.clone());
                 let initial = self.controller.optimistic_value(hit.id).unwrap_or(hit.value);

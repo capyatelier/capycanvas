@@ -8840,6 +8840,36 @@ fn slider_group_drag_ignores_other_contacts_and_allows_same_contact_restart() {
     );
     assert!(up.is_some_and(|u| u.consumed) && !group.is_dragging());
     assert!((group.optimistic_value(&1).unwrap() - 0.75).abs() < 1e-3);
+
+    let p1 = crate::PressId::alloc(PointerSource::Touch { id: 10 });
+    let p2 = crate::PressId::alloc(PointerSource::Touch { id: 11 });
+    let hit_id = |id: &'static u32, val| Some(SliderHit { id, track, vertical: false, value: val, meta: &() });
+    let d1 = group.handle_pointer(
+        &PointerEvent::from_source(p1.source, PointerPhase::Down, [70.0, 32.0], vp, 5).with_press_id(Some(p1)),
+        hit_id(&1, 0.0), || 5, |_, _, f| f, |id, phase, v, p| Some((*id, phase, v, p)),
+    ).unwrap();
+    assert!(d1.requests_capture());
+    let d2 = group.handle_pointer(
+        &PointerEvent::from_source(p2.source, PointerPhase::Down, [170.0, 32.0], vp, 6).with_press_id(Some(p2)).with_held(p1),
+        hit_id(&2, 0.0), || 6, |_, _, f| f, |id, phase, v, p| Some((*id, phase, v, p)),
+    ).unwrap();
+    assert!(d2.requests_capture());
+    let m1 = group.handle_pointer(
+        &PointerEvent::from_source(p1.source, PointerPhase::Move, [120.0, 32.0], vp, 7).with_press_id(Some(p1)).with_held(p2),
+        None, || 7, |_, _, f| f, |id, phase, v, p| Some((*id, phase, v, p)),
+    ).unwrap();
+    let m2 = group.handle_pointer(
+        &PointerEvent::from_source(p2.source, PointerPhase::Move, [200.0, 32.0], vp, 8).with_press_id(Some(p2)).with_held(p1),
+        None, || 8, |_, _, f| f, |id, phase, v, p| Some((*id, phase, v, p)),
+    ).unwrap();
+    assert!(m1.ops.iter().any(|op| matches!(op, crate::UpdateOp::Intent((1, PointerPhase::Move, _, p)) if *p == p1)));
+    assert!(m2.ops.iter().any(|op| matches!(op, crate::UpdateOp::Intent((2, PointerPhase::Move, _, p)) if *p == p2)));
+    assert!((group.optimistic_value(&1).unwrap() - 0.5).abs() < 1e-3);
+    assert!((group.optimistic_value(&2).unwrap() - 0.9).abs() < 1e-3);
+    let _ = group.handle_pointer(&PointerEvent::from_source(p1.source, PointerPhase::Up, [120.0, 32.0], vp, 9).with_press_id(Some(p1)).with_held(p2), None, || 9, |_, _, f| f, |id, phase, v, p| Some((*id, phase, v, p)));
+    assert!(group.is_dragging());
+    let _ = group.handle_pointer(&PointerEvent::from_source(p2.source, PointerPhase::Up, [200.0, 32.0], vp, 10).with_press_id(Some(p2)), None, || 10, |_, _, f| f, |id, phase, v, p| Some((*id, phase, v, p)));
+    assert!(!group.is_dragging());
 }
 
 #[test]
@@ -10601,4 +10631,146 @@ fn direct_control_veto_tap_cancels_pending_hold_while_non_vetoing_drift_still_ho
         assert_eq!(ticks.len(), 1, "{source:?}: non-vetoing drift inside expanded bounds must still hold");
         assert!(mounted.0.iter().next().unwrap().seen.iter().any(|s| s == "Hold"), "{source:?}: Hold delivered without veto_tap");
     }
+}
+
+#[test]
+fn thirteenth_live_adjustment_changes_none_of_twelve_captured_presses() {
+    use crate::{ComponentInput, GestureOffers};
+    use PointerPhase::*;
+    #[derive(Default)]
+    struct Multi {
+        seen: Vec<(PointerSource, PointerPhase)>,
+    }
+    impl Component for Multi {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            for target in 1..=13u8 {
+                out.hit_raw(Rect::new(f32::from(target - 1) * 40., 0., 36., 80.), None, target);
+            }
+        }
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            if *target == 1 {
+                (GestureOffers::direct_surface() | GestureOffers::MULTI_TAP).into()
+            } else {
+                GestureOffers::direct_slider(contact_gestures::Axis::Horizontal).into()
+            }
+        }
+        fn shares_chord_target(_: &(), first: &u8, second: &u8) -> bool { first == second }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
+            self.seen.push((event.source, event.phase));
+            match event.phase {
+                Down => Update::consumed().with_capture(),
+                Move => Update::consumed(),
+                Up | Cancel | Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+
+    let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    components.push(Multi::default());
+    let vp = [600., 120.];
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
+    components.build_scene(&(), vp, 1., &mut assembly.splice_target());
+    let send = |components: &mut Components<Multi>, source: PointerSource, phase, pos: [f32; 2], ms: u64| {
+        let ns = 1_000_000_000 + ms * 1_000_000;
+        let event = PointerEvent::from_source(source, phase, pos, vp, ns).with_device_ns(ns).with_live_adjustment(true);
+        let hit = assembly.hits.routed_hit_scrolled(event.pos, &[]);
+        components.route_mounted_pointer(&mut (), &assembly.hits, &[], event, hit)
+    };
+
+    let sources: Vec<PointerSource> = (1..=10u64).map(|id| PointerSource::Touch { id })
+        .chain([PointerSource::Pen { tool_id: 1 }, PointerSource::Mouse { button: MouseButton::Primary }])
+        .collect();
+    assert_eq!(sources.len(), crate::dispatch::MAX_CAPTURED_PRESSES);
+    for (i, &source) in sources.iter().enumerate() {
+        let x = i as f32 * 40. + 18.;
+        let (_, tr) = send(&mut components, source, Down, [x, 40.], i as u64 + 1);
+        assert!(matches!(tr, CaptureTransition::Started(..)), "press {i} must capture");
+    }
+    let before = components.iter().next().unwrap().seen.len();
+    let thirteenth = PointerSource::Touch { id: 11 };
+    for pos in [[12. * 40. + 18., 40.], [18., 40.]] {
+        let (upd, tr) = send(&mut components, thirteenth, Down, pos, 20);
+        assert!(!upd.consumed && tr == CaptureTransition::Unchanged, "thirteenth press must not capture or take over chord");
+    }
+    assert_eq!(components.iter().next().unwrap().seen.len(), before, "thirteenth press must change none of twelve");
+    for (i, &source) in sources.iter().enumerate() {
+        let x = i as f32 * 40. + 24.;
+        let (m, _) = send(&mut components, source, Move, [x, 40.], 30 + i as u64);
+        assert!(m.consumed, "press {i} must keep moving");
+        let (u, tr) = send(&mut components, source, Up, [x, 40.], 50 + i as u64);
+        assert!(u.consumed && matches!(tr, CaptureTransition::Released(_)), "press {i} must release cleanly");
+    }
+    assert!(!components.iter().next().unwrap().seen.iter().any(|(s, p)| *s == thirteenth || *p == Cancel));
+}
+
+#[test]
+fn ambiguous_chord_takeover_drains_newcomer_and_preserves_both_partners() {
+    use crate::{ComponentInput, GestureOffers};
+    use PointerPhase::*;
+    #[derive(Default)]
+    struct TwoWheels {
+        seen: Vec<(PointerSource, PointerPhase)>,
+    }
+    impl Component for TwoWheels {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            out.hit_raw(Rect::new(0., 0., 100., 100.), None, 1);
+            out.hit_raw(Rect::new(140., 0., 100., 100.), None, 2);
+        }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            (GestureOffers::direct_surface() | GestureOffers::MULTI_TAP | GestureOffers::TRANSFORM).into()
+        }
+        fn additional_contact_reach(_: &(), _: &u8, _: Rect) -> Option<Rect> { Some(Rect::new(0., 0., 240., 100.)) }
+        fn shares_chord_target(_: &(), first: &u8, second: &u8) -> bool { first == second }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
+            self.seen.push((event.source, event.phase));
+            match event.phase {
+                Down => Update::consumed().with_capture(),
+                Move => Update::consumed(),
+                Up | Cancel | Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+
+    let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    components.push(TwoWheels::default());
+    let vp = [300., 120.];
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
+    components.build_scene(&(), vp, 1., &mut assembly.splice_target());
+    let mut send = |id: u64, phase, pos: [f32; 2], ms: u64, live: bool| {
+        let ns = 1_000_000_000 + ms * 1_000_000;
+        let event = PointerEvent::touch(id, phase, pos, vp, ns).with_device_ns(ns).with_live_adjustment(live);
+        let hit = assembly.hits.routed_hit_scrolled(event.pos, &[]);
+        components.route_mounted_pointer(&mut (), &assembly.hits, &[], event, hit)
+    };
+
+    assert!(matches!(send(1, Down, [50., 50.], 0, true).1, CaptureTransition::Started(..)));
+    assert!(matches!(send(2, Down, [190., 50.], 10, true).1, CaptureTransition::Started(..)));
+    let (amb_down, amb_tr) = send(3, Down, [120., 50.], 20, false);
+    assert!(amb_down.consumed && amb_tr == CaptureTransition::Unchanged);
+    assert!(send(3, Move, [122., 50.], 30, false).0.consumed);
+    assert!(send(3, Up, [122., 50.], 40, false).0.consumed);
+    assert!(send(1, Move, [52., 50.], 50, true).0.consumed);
+    assert!(send(2, Move, [192., 50.], 55, true).0.consumed);
+    assert!(matches!(send(1, Up, [52., 50.], 60, true).1, CaptureTransition::Released(_)));
+    assert!(matches!(send(2, Up, [192., 50.], 65, true).1, CaptureTransition::Released(_)));
+
+    let seen = &components.iter().next().unwrap().seen;
+    assert!(!seen.iter().any(|(s, _)| *s == PointerSource::Touch { id: 3 }), "ambiguous newcomer must be drained: {seen:?}");
+    assert!(!seen.iter().any(|(_, p)| *p == Cancel), "neither chord partner may be cancelled: {seen:?}");
+    assert_eq!(seen.iter().filter(|(s, p)| *s == PointerSource::Touch { id: 1 } && *p == Up).count(), 1);
+    assert_eq!(seen.iter().filter(|(s, p)| *s == PointerSource::Touch { id: 2 } && *p == Up).count(), 1);
 }

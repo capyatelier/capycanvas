@@ -4094,17 +4094,22 @@ impl WorkspaceHost {
         let contact = (down && !background_touch)
             .then(|| self.chrome_contact(&layout, &press, event_viewport))
             .flatten();
-        let allow_dismiss = self.allows_surface_dismiss(&layout, &press);
+        let live_adjustment = down
+            && event_source.is_primary()
+            && press.hit().is_some_and(|(h, rect)| layout.parts.is_enabled_adjustment(h.target, Some((rect, event.pos, layout.snapshot.as_deref()))));
+        let marked_pair = live_adjustment && self.components.has_other_live_adjustment(event_source);
+        let allow_dismiss = self.allows_surface_dismiss(&layout, &press) && !marked_pair;
         let lifted = event.lifts_contact();
         let press_id = if down { Some(event.press_or_alloc()) } else { active_press_before };
         let event = event.with_press_id(press_id);
         let mut win = dispatch_pointer_event(
             &mut self.components,
-            press.with_surfaces(&layout.surfaces, allow_dismiss).with_popup_state(popup_state),
+            press.with_surfaces(&layout.surfaces, allow_dismiss).with_popup_state(popup_state).with_live_adjustment(live_adjustment),
             &mut self.state,
             event,
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), origin.clone(), sc, focused, now_ns),
         );
+        let intentional_cancel = self.components.take_intentional_cancel();
         if win.suppressed {
             return (snapped.unwrap_or_default(), BatchEndCause::Other);
         }
@@ -4160,7 +4165,9 @@ impl WorkspaceHost {
         if let Some(contact) = contact {
             out.ops.insert(0, AppOutputOp::Action(contact));
         }
-        let cause = if lifted {
+        let cause = if let Some(press) = intentional_cancel {
+            BatchEndCause::IntentionalCancel(press)
+        } else if lifted {
             press_id.map_or(BatchEndCause::Other, BatchEndCause::PhysicalUp)
         } else {
             BatchEndCause::Other
@@ -4300,6 +4307,7 @@ impl WorkspaceHost {
     }
 
     fn check_running_edits(&mut self, ops: &mut Vec<AppOutputOp>, cause: BatchEndCause) {
+        let is_intentional = |press: ctk::PressId| matches!(cause, BatchEndCause::IntentionalCancel(p) if p == press);
         let mut i = 0;
         while i < ops.len() {
             match classify_op_edit(&ops[i]) {
@@ -4313,7 +4321,7 @@ impl WorkspaceHost {
                             continue;
                         }
                         let is_own_up = matches!(cause, BatchEndCause::PhysicalUp(p) if p == entry.press);
-                        if cause != BatchEndCause::EscapeOrBack && !is_own_up && !self.components.has_press_capture(entry.press) && self.components.press_moved(entry.press) {
+                        if cause != BatchEndCause::EscapeOrBack && !is_own_up && !is_intentional(entry.press) && !self.components.has_press_capture(entry.press) && self.components.press_moved(entry.press) {
                             ops.remove(i);
                             continue;
                         }
@@ -4325,10 +4333,10 @@ impl WorkspaceHost {
             }
         }
         let mut front_insert = 0;
-        for entry in self.state.running_edits.drain_where(|e| !self.components.has_press_capture(e.press)) {
+        for entry in self.state.running_edits.drain_where(|e| !self.components.has_press_capture(e.press) || is_intentional(e.press)) {
             if !entry.started { continue; }
             let is_own_up = matches!(cause, BatchEndCause::PhysicalUp(p) if p == entry.press);
-            let lost = cause != BatchEndCause::EscapeOrBack && (is_own_up || self.components.press_moved(entry.press));
+            let lost = cause != BatchEndCause::EscapeOrBack && !is_intentional(entry.press) && (is_own_up || self.components.press_moved(entry.press));
             let end = AppOutputOp::Action(SessionCommand::ui(if lost { layer_ui::ControlInput::lost(entry.id) } else { layer_ui::ControlInput::cancel(entry.id) }));
             match ops.iter().rposition(|op| op_mentions_contact(op, entry.id)) {
                 Some(pos) => ops.insert(pos + 1, end),
@@ -4742,7 +4750,7 @@ impl WorkspaceHost {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BatchEndCause { Other, EscapeOrBack, PhysicalUp(ctk::PressId) }
+enum BatchEndCause { Other, EscapeOrBack, PhysicalUp(ctk::PressId), IntentionalCancel(ctk::PressId) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpEditEvent { Down(layer_ui::ContactId), Move(layer_ui::ContactId), End(layer_ui::ContactId), Cancel(layer_ui::ContactId) }

@@ -253,12 +253,17 @@ impl WorkspaceHost {
 }
 
 #[derive(Default)]
-pub(super) struct DummyRenderer { color: layer_core::color::DocumentColor, telemetry: layer_render::RendererTelemetry }
+pub(super) struct DummyRenderer {
+    pub(super) color: layer_core::color::DocumentColor,
+    pub(super) telemetry: layer_render::RendererTelemetry,
+    pub(super) painting_unready: bool,
+}
 
 impl layer_render::CanvasRenderer for DummyRenderer {
     type Error = std::io::Error;
     fn document_color(&self) -> layer_core::color::DocumentColor { self.color }
     fn telemetry(&self) -> layer_render::RendererTelemetry { self.telemetry.clone() }
+    fn paint_ready(&self, _: &layer_core::Document, _: &layer_core::BrushSnapshot, _: bool) -> bool { !self.painting_unready }
 
     fn wet_status(&mut self) -> layer_render::WetStatus {
         Default::default()

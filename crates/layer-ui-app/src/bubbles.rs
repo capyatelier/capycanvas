@@ -2699,16 +2699,21 @@ mod tests {
             send(1, ContactPhase::Move, p0_end, base_ms + delay_ms + 45);
             send(1, ContactPhase::Up, p0_end, base_ms + delay_ms + 60);
 
+            let first_contact = actions.iter().find_map(|a| match a {
+                UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, contact, .. } } if *id == brush_id => *contact,
+                _ => None,
+            }).expect("first ring contact");
             assert!(
                 !actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { .. } })),
                 "delay_ms={delay_ms}: second finger on Ring 1 must not start a bubble pinch: {actions:?}"
             );
             assert!(
-                !actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Ring { phase: ContactPhase::Cancel, .. } })),
+                !actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Ring { phase: ContactPhase::Cancel, contact, .. } } if *contact == Some(first_contact))),
                 "delay_ms={delay_ms}: second finger on Ring 1 must not cancel Ring 0: {actions:?}"
             );
             let ring_phases: Vec<ContactPhase> = actions.iter().filter_map(|a| match a {
-                UiAction::Bubble { action: BubbleAction::Ring { id, phase, .. } } if *id == brush_id => Some(*phase),
+                UiAction::Bubble { action: BubbleAction::Ring { id, phase, contact, .. } }
+                    if *id == brush_id && *contact == Some(first_contact) => Some(*phase),
                 _ => None,
             }).collect();
             assert_eq!(ring_phases.first(), Some(&ContactPhase::Down), "delay_ms={delay_ms}: {ring_phases:?}");
@@ -2753,23 +2758,22 @@ mod tests {
         host.update_snapshot(s1.clone(), 0);
         let _ = host.build_scene(vp, 1.0, Some(true), 0);
 
-        let apply = |session: &mut UiSession<StubRenderer>, out: crate::UiEventOutcome| {
-            for a in out.into_ui_actions() {
-                session.dispatch(a).unwrap();
-            }
+        let apply = |session: &mut UiSession<StubRenderer>, out: crate::UiEventOutcome| -> Vec<bool> {
+            out.into_ui_actions().map(|a| session.dispatch(a).unwrap().control_admitted).collect()
         };
         let o1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, r0_start, vp, 10_000_000);
-        apply(&mut session, o1);
+        assert!(apply(&mut session, o1).into_iter().any(|admitted| admitted));
         let o2 = host.touch_event(1, ContactPhase::Down, r1_start, vp, 20_000_000);
-        assert!(o2.ui_actions().next().is_none(), "second value control must not be admitted: {:?}", o2.ops);
+        let o2_admitted = apply(&mut session, o2);
+        assert!(!o2_admitted.is_empty() && o2_admitted.iter().all(|&admitted| !admitted), "second ring must be refused at session: {o2_admitted:?}");
         let o3 = host.touch_event(1, ContactPhase::Move, r1_end, vp, 30_000_000);
-        assert!(o3.ui_actions().next().is_none());
+        assert!(apply(&mut session, o3).iter().all(|&admitted| !admitted));
         let o4 = host.pointer_event(ContactPhase::Move, PointerButton::Primary, r0_end, vp, 40_000_000);
-        apply(&mut session, o4);
+        let _ = apply(&mut session, o4);
         let o5 = host.pointer_event(ContactPhase::Up, PointerButton::Primary, r0_end, vp, 50_000_000);
-        apply(&mut session, o5);
+        let _ = apply(&mut session, o5);
         let o6 = host.touch_event(1, ContactPhase::Up, r1_end, vp, 60_000_000);
-        assert!(o6.ui_actions().next().is_none());
+        assert!(apply(&mut session, o6).iter().all(|&admitted| !admitted));
 
         let s2 = snap(&mut session, Some(&s1), 3);
         let after = s2.bubbles.iter().find(|b| b.view.id == brush_id).unwrap();

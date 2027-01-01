@@ -111,6 +111,42 @@ impl ScenePartTables {
             MountedParts::Panel(panel, slot) => Some(Part::Panel(*panel, slot.hits.resolve_hit(hit)?)),
         }
     }
+    pub(crate) fn is_enabled_adjustment(&self, hit: LocalHit, at: Option<(Rect, [f32; 2], Option<&layer_ui::UiSnapshot>)>) -> bool {
+        use crate::{brush_settings::BrushItem as B, calibration::CalibrationItem as C};
+        match self.resolve(hit) {
+            Some(Part::Panel(_, PanelPart::ColorWheelStage { wheel, stage_size, hdr_range, context: Some(_), .. })) => {
+                at.is_none_or(|(rect, pos, _)| layer_ui::ColorStageContact::owns_point(
+                    wheel.to_array(), *stage_size, hdr_range.is_some(), [pos[0] - rect.x, pos[1] - rect.y],
+                ))
+            }
+            Some(Part::Panel(_, p)) => matches!(p, PanelPart::Slider { .. } | PanelPart::NumericReadout { .. } | PanelPart::NumericDial { .. }
+                | PanelPart::NumericRange { .. } | PanelPart::ProofDial { .. } | PanelPart::CurvePlot { .. } | PanelPart::LevelsPlot { .. }
+                | PanelPart::GradientBar { .. }),
+            Some(Part::Bubble(p)) => matches!(p, BubblePart::Ring { .. } | BubblePart::Wheel { .. } | BubblePart::Intensity { .. }),
+            Some(Part::Overlay(OverlayPart::Form(FormPart { item, target }))) => match target {
+                FormTarget::Slider | FormTarget::Readout => true,
+                FormTarget::Surface if *item == DialogItem::ColorWheel => at.is_none_or(|(rect, pos, snap)| {
+                    snap.and_then(crate::dialogs::OpenDialog::of).is_some_and(|d| d.owns_surface_point(DialogItem::ColorWheel, rect, pos))
+                }),
+                FormTarget::Surface => matches!(item, DialogItem::Brush(B::Curve(_) | B::PartCurve(_)) | DialogItem::Calibration(C::Curve)),
+                FormTarget::Field => matches!(item, DialogItem::ColorValue(..) | DialogItem::ColorIntensity),
+                _ => false,
+            },
+            Some(Part::Workspace(WorkspacePart::ZoomField(_))) => true,
+            _ => false,
+        }
+    }
+    pub(crate) fn same_adjustment_target(&self, a: LocalHit, b: LocalHit) -> bool {
+        if a == b { return true; }
+        if a.mount != b.mount { return false; }
+        match (self.resolve(a), self.resolve(b)) {
+            (Some(Part::Panel(_, pa)), Some(Part::Panel(_, pb))) => [0u8, 1].into_iter()
+                .filter_map(|i| pa.numeric_value_at(i).map(|v| v.0))
+                .any(|x| [0u8, 1].into_iter().filter_map(|j| pb.numeric_value_at(j).map(|v| v.0)).any(|y| x == y)),
+            (Some(Part::Overlay(OverlayPart::Form(fa))), Some(Part::Overlay(OverlayPart::Form(fb)))) => fa.item == fb.item,
+            _ => false,
+        }
+    }
     pub(crate) fn toolbar_control(&self, hit: LocalHit, snap: &layer_ui::UiSnapshot) -> Option<layer_ui::ToolbarControl> {
         match self.resolve(hit)? {
             Part::Header(HeaderPart::Item { item: HeaderItem::Tool { control }, .. }) if !snap.customization.header_editing => Some(*control),

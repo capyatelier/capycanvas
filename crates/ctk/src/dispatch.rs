@@ -206,6 +206,8 @@ pub struct PointerEvent {
     press_grant: Cell<Option<PressGrant>>,
     press_id: Option<PressId>,
     presses: [Option<NonZeroU64>; MAX_CAPTURED_PRESSES],
+    live_adjustment: bool,
+    concurrent_overlap: bool,
     pub device_ns: u64,
     pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
@@ -289,6 +291,8 @@ impl PointerEvent {
             press_grant: Cell::new(None),
             press_id: None,
             presses: [None; MAX_CAPTURED_PRESSES],
+            live_adjustment: false,
+            concurrent_overlap: false,
             device_ns: now_ns, gesture: None,
             now_ns, policy: contact_gestures::Policy::logical(1.),
             double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
@@ -416,6 +420,14 @@ impl PointerEvent {
         self
     }
 
+    pub const fn with_live_adjustment(mut self, live: bool) -> Self { self.live_adjustment = live; self }
+    pub const fn is_live_adjustment(&self) -> bool { self.live_adjustment }
+    pub const fn with_concurrent_overlap(mut self, overlap: bool) -> Self { self.concurrent_overlap = overlap; self }
+    pub fn has_other_live_press(&self) -> bool {
+        let own = self.press_id.map(|p| p.serial);
+        self.concurrent_overlap || self.presses.iter().flatten().any(|&s| Some(s) != own)
+    }
+
     pub fn with_press_grant(self, grant: Option<PressGrant>) -> Self {
         self.press_grant.set(grant);
         self
@@ -498,6 +510,8 @@ impl PointerEvent {
             press_grant: Cell::new(None),
             press_id: self.press_id,
             presses: self.presses,
+            live_adjustment: self.live_adjustment,
+            concurrent_overlap: self.concurrent_overlap,
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
             policy: self.policy, double_click: self.double_click, display_density: self.display_density, window_leave: false, palm: self.palm,
             activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None, second_tap: None,
@@ -1072,6 +1086,7 @@ pub(crate) struct ActiveCapture<K> {
     modifiers: KeyModifiers,
     deferred_touch_press: bool,
     exclusive_touch: bool,
+    live_adjustment: bool,
 }
 
 impl<K> ActiveCapture<K> {
@@ -1111,6 +1126,12 @@ impl<K> InputDispatcher<K> {
     pub(crate) fn has_press_capture(&self, press: PressId) -> bool { self.captures.contains(press) }
     pub(crate) fn has_lane_capture(&self, lane: ContactLane) -> bool { self.captures.any_lane(lane) }
     pub(crate) fn press_for_source(&self, source: PointerSource) -> Option<PressId> { self.captures.press_for_source(source) }
+    pub(crate) fn is_full_for(&self, source: PointerSource) -> bool { self.captures.len() >= MAX_CAPTURED_PRESSES && self.captures.press_for_source(source).is_none() }
+    pub(crate) fn has_other_live_adjustment(&self, source: PointerSource) -> bool { self.captures.iter().any(|(p, c)| c.live_adjustment && !p.source.matches_continuation(source)) }
+    pub(crate) fn allows_concurrent_touch(&self, source: PointerSource) -> bool {
+        source.is_touch() && self.captures.iter().all(|(p, c)| p.lane() != ContactLane::Touch || p.source.matches_continuation(source) || c.live_adjustment)
+    }
+    pub(crate) fn live_adjustment_presses(&self) -> impl Iterator<Item = PressId> + '_ { self.captures.iter().filter_map(|(p, c)| c.live_adjustment.then_some(p)) }
     pub(crate) fn lane_cancel_events(&self, lane: ContactLane, now_ns: u64) -> Vec<(PressId, PointerEvent)> {
         self.captures.iter().filter(|(p, _)| p.lane() == lane).map(|(p, c)| (p, c.cancel_event(p, now_ns))).collect()
     }
@@ -1171,6 +1192,7 @@ impl<K> InputDispatcher<K> {
             modifiers: event.modifiers,
             deferred_touch_press,
             exclusive_touch: false,
+            live_adjustment: event.is_live_adjustment(),
         });
         CaptureTransition::Started(press.source, cursor)
     }
@@ -1274,11 +1296,13 @@ impl<K> InputDispatcher<K> {
     ) -> (Update<I>, CaptureTransition)
     where K: Clone {
         let lane = ContactLane::of(event.source);
+        let allow_concurrent_touch = event.is_live_adjustment() && self.allows_concurrent_touch(event.source);
         let press = match event.phase {
             PointerPhase::Down => {
-                if matches!(event.source, PointerSource::Mouse { button: MouseButton::Other })
+                if self.is_full_for(event.source)
+                    || matches!(event.source, PointerSource::Mouse { button: MouseButton::Other })
                     || (event.source.is_secondary() && (!allow_secondary || self.captures.any_lane(lane)))
-                    || (event.source.is_touch() && self.captures.any_lane(ContactLane::Touch))
+                    || (event.source.is_touch() && !allow_concurrent_touch && self.captures.any_lane(ContactLane::Touch))
                 {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
@@ -1296,7 +1320,9 @@ impl<K> InputDispatcher<K> {
             PointerPhase::Down => {
                 let mut combined = Update::ignored();
                 let mut transition = CaptureTransition::Unchanged;
-                if let Some((stale_press, stale)) = self.captures.take_matching(|p, _| p.lane() == lane) {
+                if let Some((stale_press, stale)) = self.captures.take_matching(|p, _| {
+                    if allow_concurrent_touch { p.source.matches_continuation(event.source) } else { p.lane() == lane }
+                }) {
                     let cancel_ev = stale.cancel_event(stale_press, event.now_ns);
                     transition.merge(CaptureTransition::Cancelled(stale_press.source));
                     combined.merge(route_fn(stale.owner, stale_press, &cancel_ev));

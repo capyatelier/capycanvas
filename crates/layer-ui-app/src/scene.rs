@@ -146,6 +146,9 @@ impl Component for CapyComponent {
     fn shares_chord_target(ctx: &CapyEventCtx<'_>, first: &LocalHit, second: &LocalHit) -> bool {
         bubbles::shares_chord_target(ctx.layout(), *first, *second)
     }
+    fn same_adjustment_target(ctx: &CapyEventCtx<'_>, a: &LocalHit, b: &LocalHit) -> bool {
+        ctx.layout().parts.same_adjustment_target(*a, *b)
+    }
     fn holds_from_mouse(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
         layout.parts.with_panel(*hit, |_, part| matches!(part, crate::panels::PanelPart::LayerRow { .. })) == Some(true)
@@ -2153,6 +2156,7 @@ pub(crate) fn build_scene_inner(
         &scroll_bindings,
         snapshot.as_deref().is_some_and(crate::dialogs::OpenDialog::is_preferences_owned),
         |hit| snapshot.as_deref().is_some_and(|snap| hit_always_allows_finger(snap, &parts, *hit)),
+        |hit| parts.is_enabled_adjustment(*hit, None),
     );
     let previous = &state.layout;
     let header_geom = header_geom.map(|header| match &previous.header_geometry {

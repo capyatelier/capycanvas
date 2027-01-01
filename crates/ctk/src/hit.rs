@@ -947,7 +947,7 @@ impl<T, O> OwnedHits<T, O> {
             Some((i, rect, cursor, _)) => (PressHitKind::Control, Some(i), rect, Some(cursor.for_source(source)), self.inner.surfaces[i], self.inner.steers[i]),
             None => (if blocked { PressHitKind::Blocker } else { PressHitKind::Canvas }, None, Rect::ZERO, None, None, None),
         };
-        ResolvedPress { hits: self, scrolls, surfaces: &[], allow_surface_dismiss: true, popup_state: ctk_scene::PopupPressState::NONE, kind, index, rect, cursor, surface, steer }
+        ResolvedPress { hits: self, scrolls, surfaces: &[], allow_surface_dismiss: true, popup_state: ctk_scene::PopupPressState::NONE, live_adjustment: false, kind, index, rect, cursor, surface, steer }
     }
 
     pub fn surface_of(&self, target: &T) -> Option<SurfaceId> where T: PartialEq {
@@ -1220,6 +1220,7 @@ impl<T, O> OwnedHits<T, O> {
         scrolls: &ScrollBindings<RoutedHit<T, O>>,
         preferences_open: bool,
         allow: impl Fn(&T) -> bool,
+        adjusts: impl Fn(&T) -> bool,
     ) {
         regions.7 = preferences_open;
         for (id, _, built) in std::sync::Arc::make_mut(&mut regions.6) {
@@ -1232,13 +1233,14 @@ impl<T, O> OwnedHits<T, O> {
             self.inner.targeting.iter().zip(&self.inner.targets).filter(|(t, _)| **t != HitTargeting::Never)
         ) {
             region.allow_finger = targeting.targets(false) && allow(&hit.target);
+            region.live_adjustment = adjusts(&hit.target);
         }
     }
 }
 
 pub struct ResolvedPress<'a, T, O> {
     hits: &'a OwnedHits<T, O>, scrolls: &'a [ScrollHitOffset], surfaces: &'a [ctk_scene::SurfaceEntry],
-    allow_surface_dismiss: bool, popup_state: ctk_scene::PopupPressState, kind: PressHitKind,
+    allow_surface_dismiss: bool, popup_state: ctk_scene::PopupPressState, live_adjustment: bool, kind: PressHitKind,
     index: Option<usize>, rect: Rect, cursor: Option<CursorIcon>, surface: Option<SurfaceId>, steer: Option<HitSteer>,
 }
 
@@ -1251,11 +1253,13 @@ impl<T, O> Clone for ResolvedPress<'_, T, O> {
 impl<'a, T, O> ResolvedPress<'a, T, O> {
     pub fn with_surfaces(mut self, surfaces: &'a [ctk_scene::SurfaceEntry], allow_dismiss: bool) -> Self { self.surfaces = surfaces; self.allow_surface_dismiss = allow_dismiss; self }
     pub fn with_popup_state(mut self, state: ctk_scene::PopupPressState) -> Self { self.popup_state = state; self }
+    pub fn with_live_adjustment(mut self, live: bool) -> Self { self.live_adjustment = live; self }
     pub(crate) fn hits(&self) -> &'a OwnedHits<T, O> { self.hits }
     pub(crate) fn scrolls(&self) -> &'a [ScrollHitOffset] { self.scrolls }
     pub fn surfaces(&self) -> &'a [ctk_scene::SurfaceEntry] { self.surfaces }
     pub fn allows_surface_dismiss(&self) -> bool { self.allow_surface_dismiss }
     pub fn popup_state(&self) -> &ctk_scene::PopupPressState { &self.popup_state }
+    pub fn is_live_adjustment(&self) -> bool { self.live_adjustment }
     pub fn kind(&self) -> PressHitKind { self.kind }
     pub fn surface(&self) -> Option<SurfaceId> { self.surface }
     pub fn steer(&self) -> Option<SteerTarget> { self.steer.and_then(HitSteer::steer) }

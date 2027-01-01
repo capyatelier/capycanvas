@@ -305,16 +305,22 @@ impl SecondTap {
 struct ContactCapture {
     pos: [f32; 2],
     target: CaptureTarget,
+    adjustment: bool,
     deferred: PendingDismissal,
 }
 
 impl ContactCapture {
     fn new(pos: [f32; 2], target: CaptureTarget) -> Self {
-        Self { pos, target, deferred: PendingDismissal::default() }
+        Self { pos, target, adjustment: false, deferred: PendingDismissal::default() }
     }
 
     fn with_deferred(pos: [f32; 2], target: CaptureTarget, deferred: PendingDismissal) -> Self {
-        Self { pos, target, deferred }
+        Self { pos, target, adjustment: false, deferred }
+    }
+
+    fn with_adjustment(mut self, adjustment: bool) -> Self {
+        self.adjustment = adjustment;
+        self
     }
 }
 
@@ -371,7 +377,7 @@ struct PendingDismissContact {
 }
 
 #[derive(Clone, Copy)]
-struct PressQuery { pos: [f32; 2], kind: ctk_scene::HitPointerKind, allow_dismiss: bool, primary: bool, controls_ignored: bool }
+struct PressQuery { pos: [f32; 2], kind: ctk_scene::HitPointerKind, allow_dismiss: bool, primary: bool, controls_ignored: bool, other_adjustment: bool }
 
 struct PendingTouchSample {
     scale: f32,
@@ -618,6 +624,7 @@ enum PressRoute {
         popup_up: Arc<[ctk_scene::SurfaceId]>,
         popup_state: ctk_scene::PopupPressState,
         exclusive: bool,
+        adjustment: bool,
     },
     Content {
         presentation: Arc<crate::state::PresentedHitSnapshot>,
@@ -660,6 +667,7 @@ pub struct InputRouter {
     ui_tx: ShellUiSender,
     pointer_logical: [f32; 2],
     pointer_capture: Option<(CaptureTarget, MouseButton)>,
+    pointer_adjustment: bool,
     pointer_over_chrome: bool,
     content_hover: Option<PointerSource>,
     touch_contacts: HashMap<i32, (u64, ContactCapture)>,
@@ -700,6 +708,7 @@ impl InputRouter {
             ui_tx,
             pointer_logical: [0.0, 0.0],
             pointer_capture: None,
+            pointer_adjustment: false,
             pointer_over_chrome: false,
             content_hover: None,
             touch_contacts: HashMap::new(),
@@ -1196,6 +1205,21 @@ impl InputRouter {
         if ignored.is_empty() { snap.regions.canvas_plan().cloned() } else { ctk_scene::CanvasSurfacePlan::from_entries(snap.regions.surfaces(), ignored) }
     }
 
+    fn has_adjustment_capture(&self, exclude_touch: Option<i32>, exclude_mouse: bool, exclude_pen: Option<u64>) -> bool {
+        (!exclude_mouse && matches!(self.pointer_capture, Some((CaptureTarget::Ui, _))) && self.pointer_adjustment)
+            || self.touch_contacts.iter().any(|(&s, (_, c))| Some(s) != exclude_touch && c.target == CaptureTarget::Ui && c.adjustment)
+            || self.pen_captures.iter().any(|(&id, c)| Some(id) != exclude_pen && c.target == CaptureTarget::Ui && c.adjustment)
+    }
+
+    fn clear_adjustment_popup_dismissals(&mut self) {
+        for (_, c) in self.touch_contacts.values_mut() {
+            if c.target == CaptureTarget::Ui && c.adjustment { c.deferred.popups = Arc::default(); }
+        }
+        for c in self.pen_captures.values_mut() {
+            if c.target == CaptureTarget::Ui && c.adjustment { c.deferred.popups = Arc::default(); }
+        }
+    }
+
     fn classify_press(&self, snap: Option<&Arc<crate::state::PresentedHitSnapshot>>, query: PressQuery) -> PressRoute {
         let is_touch = query.kind == ctk_scene::HitPointerKind::Touch;
         let sync = self.shared.ui.surface_sync();
@@ -1224,7 +1248,14 @@ impl InputRouter {
                 if decision.blocks_target {
                     return (PressRoute::Dismiss { popups_down: decision.down, popups_up: decision.up, on_interface: true }, false);
                 }
-                return (PressRoute::Ui { presentation: Arc::clone(snap), popup_down: decision.down, popup_up: decision.up, popup_state: decision.state, exclusive: is_touch && top.exclusive_touch }, true);
+                let exclusive = is_touch && top.exclusive_touch;
+                let adjustment = query.primary && top.live_adjustment && !exclusive;
+                let (popup_down, popup_up, popup_state) = if adjustment && query.other_adjustment {
+                    (Arc::default(), Arc::default(), decision.state.without_dismissals())
+                } else {
+                    (decision.down, decision.up, decision.state)
+                };
+                return (PressRoute::Ui { presentation: Arc::clone(snap), popup_down, popup_up, popup_state, exclusive, adjustment }, true);
             }
             let canvas_plan = query.allow_dismiss.then(|| self.canvas_plan_in(snap, &inactive_popups)).flatten();
             if let Some(sp) = canvas_plan.as_ref().map(|p| p.for_pointer(query.kind))
@@ -1387,7 +1418,7 @@ impl InputRouter {
         let pos = position_logical.unwrap_or(self.pointer_logical);
         let is_mouse = matches!(source, PointerSource::Mouse { .. });
         let kind = source.pointer_kind();
-        match self.classify_press(None, PressQuery { pos, kind, allow_dismiss: true, primary: false, controls_ignored: false }) {
+        match self.classify_press(None, PressQuery { pos, kind, allow_dismiss: true, primary: false, controls_ignored: false, other_adjustment: false }) {
             PressRoute::Ignored => false,
             PressRoute::Menu { .. } => !is_mouse,
             PressRoute::Dismiss { popups_down, popups_up, .. } => {
@@ -2138,7 +2169,8 @@ impl InputRouter {
                     return;
                 }
                 let preserve_mouse = self.pointer_capture.is_some();
-                let route = self.classify_press(snapshot, PressQuery { pos, kind: ctk_scene::HitPointerKind::Touch, allow_dismiss: !preserve_mouse, primary: true, controls_ignored: self.arbiter.controls_ignored() });
+                let other_adjustment = self.has_adjustment_capture(Some(slot), false, None);
+                let route = self.classify_press(snapshot, PressQuery { pos, kind: ctk_scene::HitPointerKind::Touch, allow_dismiss: !preserve_mouse, primary: true, controls_ignored: self.arbiter.controls_ignored(), other_adjustment });
                 self.second_tap.note_press(PointerSource::Touch { id: contact_id }, pos, time.event_ns, &route, &self.shared.shell.layout.load());
                 if matches!(route, PressRoute::Ignored) {
                     self.arbiter.suppress_touch(contact_id);
@@ -2176,11 +2208,12 @@ impl InputRouter {
                         self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PopupDismissal, deferred)), scale, time, content);
                         return;
                     }
-                    PressRoute::Ui { presentation, popup_down, popup_up, popup_state, exclusive } => {
+                    PressRoute::Ui { presentation, popup_down, popup_up, popup_state, exclusive, adjustment } => {
+                        if adjustment && other_adjustment { self.clear_adjustment_popup_dismissals(); }
                         self.apply_surface_dismissal(popup_down, time.event_ns);
                         let target = if exclusive { CaptureTarget::ExclusiveUi } else { CaptureTarget::Ui };
                         let deferred = PendingDismissal::default().with_popups(popup_up);
-                        self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, target, deferred)), scale, time, content);
+                        self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, target, deferred).with_adjustment(adjustment)), scale, time, content);
                         self.deliver_ui_pointer_with(
                             PointerPhase::Down, PointerSource::Touch { id: contact_id }, pos, KeyModifiers::default(),
                             press_grant, Some(presentation), popup_state, time.event_ns, false, touch_palm,
@@ -2569,11 +2602,12 @@ impl InputRouter {
                 self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
                 let pos = self.pointer_logical;
-                let route = self.classify_press(pinned, PressQuery { pos, kind: ctk_scene::HitPointerKind::Mouse, allow_dismiss: true, primary: button == MouseButton::Primary, controls_ignored: false });
+                let other_adjustment = button == MouseButton::Primary && self.has_adjustment_capture(None, true, None);
+                let route = self.classify_press(pinned, PressQuery { pos, kind: ctk_scene::HitPointerKind::Mouse, allow_dismiss: true, primary: button == MouseButton::Primary, controls_ignored: false, other_adjustment });
                 if button == MouseButton::Primary {
                     self.second_tap.note_press(PointerSource::Mouse { button }, pos, time.event_ns, &route, &self.shared.shell.layout.load());
                 }
-                let (target, presentation, popup_state, dismiss_surfaces) = match route {
+                let (target, adjustment, presentation, popup_state, dismiss_surfaces) = match route {
                     PressRoute::Ignored => return,
                     PressRoute::Menu { generation, rows_id, row, .. } => {
                         self.withdraw_content_hover(&mut emit);
@@ -2592,9 +2626,10 @@ impl InputRouter {
                         self.pointer_capture = Some((CaptureTarget::PopupDismissal, button));
                         return;
                     }
-                    PressRoute::Ui { presentation, popup_down, popup_state, .. } => {
+                    PressRoute::Ui { presentation, popup_down, popup_state, adjustment, .. } => {
+                        if adjustment && other_adjustment { self.clear_adjustment_popup_dismissals(); }
                         self.apply_surface_dismissal(popup_down, time.event_ns);
-                        (CaptureTarget::Ui, Some(presentation), popup_state, Arc::default())
+                        (CaptureTarget::Ui, adjustment, Some(presentation), popup_state, Arc::default())
                     }
                     PressRoute::Content { presentation, canvas_plan, .. } => {
                         let dismiss = if let Some(plan) = canvas_plan {
@@ -2610,10 +2645,11 @@ impl InputRouter {
                         } else {
                             Arc::default()
                         };
-                        (CaptureTarget::Content, None, ctk_scene::PopupPressState::NONE, dismiss)
+                        (CaptureTarget::Content, false, None, ctk_scene::PopupPressState::NONE, dismiss)
                     }
                 };
                 self.pointer_capture = Some((target, button));
+                self.pointer_adjustment = target == CaptureTarget::Ui && adjustment;
                 match target {
                     CaptureTarget::Ui => {
                         self.withdraw_content_hover(&mut emit);
@@ -3035,7 +3071,8 @@ impl InputRouter {
         self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
         self.content_touch_candidate = None;
         self.shared.shell.remember_hover(None);
-        let route = self.classify_press(pinned, PressQuery { pos: position_logical, kind: ctk_scene::HitPointerKind::Pen, allow_dismiss: true, primary: true, controls_ignored: false });
+        let other_adjustment = self.has_adjustment_capture(None, false, Some(tool_id));
+        let route = self.classify_press(pinned, PressQuery { pos: position_logical, kind: ctk_scene::HitPointerKind::Pen, allow_dismiss: true, primary: true, controls_ignored: false, other_adjustment });
         self.second_tap.note_press(PointerSource::Pen { tool_id }, position_logical, input_ns, &route, &self.shared.shell.layout.load());
         let (content_deferred, pass_through_dismiss) = match route {
             PressRoute::Ignored => return (PenRoute::Consumed, Arc::default()),
@@ -3051,12 +3088,13 @@ impl InputRouter {
                 self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, PendingDismissal::default().with_popups(popups_up)));
                 return (PenRoute::Consumed, Arc::default());
             }
-            PressRoute::Ui { presentation, popup_down, popup_up, popup_state, .. } => {
+            PressRoute::Ui { presentation, popup_down, popup_up, popup_state, adjustment, .. } => {
+                if adjustment && other_adjustment { self.clear_adjustment_popup_dismissals(); }
                 self.apply_surface_dismissal(popup_down, input_ns);
                 self.withdraw_content_hover(&mut emit);
                 self.pen_over_chrome = true;
                 self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
-                self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Ui, PendingDismissal::default().with_popups(popup_up)));
+                self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Ui, PendingDismissal::default().with_popups(popup_up)).with_adjustment(adjustment));
                 self.deliver_ui_pointer_with(PointerPhase::Down, PointerSource::Pen { tool_id }, position_logical, modifiers, press_grant, Some(presentation), popup_state, input_ns, false, PalmTouch::NONE);
                 return (PenRoute::Ui, Arc::default());
             }
@@ -10708,5 +10746,111 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(ui_phases, vec![(PointerPhase::Cancel, [50.0, 50.0]), (PointerPhase::Down, [60.0, 60.0])], "UI-to-UI repeated pen Down must cancel old press before delivering new Down");
+    }
+
+    #[test]
+    fn marked_adjustment_pair_suppresses_popup_dismissal_while_menu_exclusive_and_stale_stay_guarded() {
+        use crate::state::{PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
+
+        let popup_id = ctk_scene::SurfaceId::session(55);
+        let build_regions = |include_popup: bool| {
+            let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let outside_adj = b.push(Rect::new(20.0, 40.0, 200.0, 80.0), true, None);
+            let _outside_unmarked = b.push(Rect::new(20.0, 140.0, 200.0, 80.0), true, None);
+            let exclusive_rail = b.push(Rect::new(20.0, 240.0, 200.0, 80.0), true, None);
+            b.set_exclusive_touch(exclusive_rail);
+            let inside_adj = b.push(Rect::new(400.0, 40.0, 240.0, 200.0), true, None);
+            if include_popup { b.set_surface(inside_adj, Some(popup_id)); }
+            let mut regions = b.build();
+            for r in Arc::make_mut(&mut regions.0) {
+                if r.id == outside_adj || r.id == inside_adj { r.live_adjustment = true; }
+            }
+            if include_popup {
+                regions = regions.with_surfaces(Arc::from([ctk_scene::SurfaceEntry {
+                    id: popup_id,
+                    parent: None,
+                    preset: ctk_scene::SurfacePreset::POPUP_PREVIEW,
+                    steered_by: ctk_scene::SteerKeys::EMPTY,
+                }]), 8.0);
+            }
+            regions
+        };
+
+        let mut f = RouterFixture::new();
+        f.router.store_layout(ShellLayout { geometry_epoch: 1, size: SurfaceSize::Logical([800, 600]), scale: 1.0, configured: true, ..ShellLayout::default() }, 1, |_| {});
+        let install = |f: &RouterFixture, seq: u64, generation: u64, regions: ctk_scene::HitTestRegions| {
+            let _ = f.shared.ui.install_presented(SampledPresentation {
+                snapshot: PresentedHitSnapshot { scene_seq: seq, regions: Arc::new(regions), geometry_generation: generation, ..PresentedHitSnapshot::default() },
+                direct_scroll_targets: Vec::new(),
+            });
+            f.shared.ui.set_live_surfaces(vec![popup_id]);
+        };
+        install(&f, 1, 1, build_regions(true));
+        let touch = |f: &mut RouterFixture, slot: i32, phase: PointerPhase, pos: [f32; 2], ms: u64| {
+            f.router.dispatch(
+                RouterInput::Touch {
+                    contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(ms * 1_000_000) }],
+                    scale: 1.0,
+                },
+                None,
+                |_| {},
+            );
+        };
+        let has_dismiss = |msgs: &[ShellUiMsg]| msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.contains(&popup_id)));
+
+        touch(&mut f, 1, PointerPhase::Down, [100.0, 80.0], 10);
+        touch(&mut f, 2, PointerPhase::Down, [500.0, 120.0], 20);
+        touch(&mut f, 1, PointerPhase::Up, [100.0, 80.0], 30);
+        touch(&mut f, 2, PointerPhase::Up, [500.0, 120.0], 40);
+        let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(!has_dismiss(&msgs), "outside->inside marked touch pair must suppress stored popup_up");
+
+        touch(&mut f, 1, PointerPhase::Down, [500.0, 120.0], 50);
+        install(&f, 2, 1, build_regions(true));
+        touch(&mut f, 2, PointerPhase::Down, [100.0, 80.0], 60);
+        touch(&mut f, 2, PointerPhase::Up, [100.0, 80.0], 70);
+        touch(&mut f, 1, PointerPhase::Up, [500.0, 120.0], 80);
+        let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(!has_dismiss(&msgs), "inside->outside marked touch pair across scene replacement must suppress popup dismissal");
+
+        touch(&mut f, 1, PointerPhase::Down, [100.0, 80.0], 90);
+        f.router.dispatch(RouterInput::PointerMove { position_logical: [500.0, 120.0], buttons: None, scale: 1.0, modifiers: KeyModifiers::default(), time: InputTimestamp::same(95_000_000) }, None, |_| {});
+        f.router.dispatch(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(100_000_000) }, None, |_| {});
+        touch(&mut f, 1, PointerPhase::Up, [100.0, 80.0], 110);
+        f.router.dispatch(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(120_000_000) }, None, |_| {});
+        let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(!has_dismiss(&msgs), "touch+mouse marked pair must suppress popup dismissal");
+
+        touch(&mut f, 1, PointerPhase::Down, [100.0, 280.0], 130);
+        let _ = f.ui_rx.try_iter().count();
+        touch(&mut f, 2, PointerPhase::Down, [100.0, 80.0], 140);
+        let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(!msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })), "exclusive rail must still swallow second touch");
+        touch(&mut f, 2, PointerPhase::Up, [100.0, 80.0], 150);
+        touch(&mut f, 1, PointerPhase::Up, [100.0, 280.0], 160);
+        let _ = f.ui_rx.try_iter().count();
+
+        install(&f, 3, 1, build_regions(true));
+        touch(&mut f, 1, PointerPhase::Down, [100.0, 180.0], 170);
+        touch(&mut f, 1, PointerPhase::Up, [100.0, 180.0], 180);
+        let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(has_dismiss(&msgs), "unmarked outside touch must still dismiss popup on Up");
+
+        install(&f, 4, 1, build_regions(true));
+        f.publish_menu(9, Rect::new(400.0, 40.0, 240.0, 200.0), 11);
+        let menu_regions = f.shared.ui.presented_hits().regions.as_ref().clone();
+        install(&f, 5, 1, menu_regions);
+        f.shared.ui.set_live_surfaces(vec![popup_id, ctk_scene::SurfaceId::menu(9)]);
+        let _ = f.ui_rx.try_iter().count();
+        touch(&mut f, 1, PointerPhase::Down, [500.0, 120.0], 190);
+        let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuGesture { generation: 9, .. })), "unmarked menu must still take priority over marked adjustment");
+        touch(&mut f, 1, PointerPhase::Up, [500.0, 120.0], 200);
+        let _ = f.ui_rx.try_iter().count();
+
+        f.shared.shell.layout.store(Arc::new(ShellLayout { geometry_epoch: 2, turned_at: 2, size: SurfaceSize::Logical([800, 600]), scale: 1.0, configured: true, ..ShellLayout::default() }));
+        touch(&mut f, 1, PointerPhase::Down, [100.0, 80.0], 210);
+        let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(!msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })), "stale geometry must swallow marked adjustment press");
     }
 }

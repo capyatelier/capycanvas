@@ -261,6 +261,7 @@ pub(super) struct MountedDownInput<C: Component> {
     pub(super) leaf_offers: Option<crate::LeafOffers>,
     pub(super) plan: Option<MountedDownPlan<C>>,
     pub(super) tap_dismiss: Vec<ctk_scene::SurfaceId>,
+    pub(super) join_pending: Option<(PressId, OfferPath<C>)>,
 }
 
 impl<C: Component> MountedDownPlan<C> {
@@ -285,6 +286,12 @@ pub(super) struct ScrollChain<C: Component> {
 
 type OfferedTarget<T, K> = ((RoutedHit<T, K>, Rect), GestureOffers);
 type OfferPath<C> = Vec<OfferedTarget<<C as Component>::Target, <C as Component>::Key>>;
+pub(super) enum TouchDownPlan<C: Component> {
+    Own,
+    JoinDirect(PressId, OfferPath<C>),
+    JoinPending(PressId, OfferPath<C>),
+    Drain,
+}
 pub(super) struct MountedContacts<C: Component> {
     recognizer: Contacts,
     policy: Policy,
@@ -307,13 +314,15 @@ pub(super) struct MountedContacts<C: Component> {
     tap_retired: bool,
     exit_drag_ready: bool,
     pub(super) direct: DirectMode,
+    pub(super) live_adjustment: bool,
+    pub(super) overlapped: bool,
     mouse_hold: bool,
 }
 
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, down_dismiss: Vec::new(), paths: Vec::new(),
-            winner: None, press: None, directional: None, directional_axes: [false; 2], scroll_parent: None, scroll_chain: None, caught_offset: None, hold_drag: false, hold_context: false, held: false, suppressed: false, left: false, tap_retired: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false }
+            winner: None, press: None, directional: None, directional_axes: [false; 2], scroll_parent: None, scroll_chain: None, caught_offset: None, hold_drag: false, hold_context: false, held: false, suppressed: false, left: false, tap_retired: false, exit_drag_ready: false, direct: DirectMode::None, live_adjustment: false, overlapped: false, mouse_hold: false }
     }
     pub(super) fn owns_source(&self, key: PressId, source: PointerSource) -> bool {
         key.source.matches_continuation(source)
@@ -345,17 +354,26 @@ impl<C: Component> MountedContacts<C> {
     fn observe(event: PointerEvent, path: OfferPath<C>, policy: Policy, mode: DirectMode) -> Self {
         let mut group = Self::new(event.source, policy);
         group.direct = mode;
+        group.live_adjustment = event.is_live_adjustment();
         group.recognizer.contact(contact_id(event.source), Phase::Down, Some(event.pos), event.device_ns, policy, true);
         group.add(event, path);
         group
     }
     fn chord_takes_over(&self, joining: &OfferPath<C>, event: &PointerEvent) -> bool where C::Target: PartialEq {
         let Some(first) = self.paths.first().filter(|_| self.recognizer.contact_position(contact_id(event.source)).is_none()) else { return false };
+        let shares = |transform_only: bool| first.iter().any(|((hit, _), offers)| {
+            let ok = |o: GestureOffers| if transform_only { o.admits(Intent::Transform, 2) } else { o.chords() };
+            ok(*offers) && joining.iter().any(|((other, _), joined)| other == hit && ok(*joined))
+        });
+        if !self.is_direct() {
+            if matches!(self.winner, Some((_, Intent::Transform))) { return shares(true); }
+            if self.suppressed || self.winner.is_some() { return false; }
+            return shares(false);
+        }
         match self.recognizer.joinable_at(event.device_ns) {
             Joinable::Nothing => false,
-            Joinable::AnyChord => first.iter().any(|(_, offers)| offers.chords()),
-            Joinable::Transform => first.iter().any(|((hit, _), offers)| offers.admits(Intent::Transform, 2)
-                && joining.iter().any(|((other, _), joined)| other == hit && joined.admits(Intent::Transform, 2))),
+            Joinable::AnyChord => if event.is_live_adjustment() { shares(false) } else { first.iter().any(|(_, offers)| offers.chords()) },
+            Joinable::Transform => shares(true),
         }
     }
     pub(super) fn held_for_drag(&self) -> bool { self.held }
@@ -673,14 +691,40 @@ impl<C: Component> Components<C> {
         fired
     }
 
-    pub(super) fn find_chord_takeover(
+    fn target_held_by_other(&self, ctx: &C::EventCtx<'_>, source: PointerSource, leaf: &RoutedHit<C::Target, C::Key>) -> bool
+    where C::Target: PartialEq {
+        let same = |k: &C::Key, t: &C::Target| *k == leaf.owner && C::same_adjustment_target(ctx, t, &leaf.target);
+        self.dispatcher.captured_presses().any(|(p, _)| {
+            !p.source.matches_continuation(source) && self.interaction.pressed_of(p).is_some_and(|(k, t)| same(k, t))
+        }) || self.gestures.iter().any(|(p, g)| {
+            !g.is_direct()
+                && !g.owns_source(p, source)
+                && g.paths.first().and_then(|path| path.first()).is_some_and(|((h, _), _)| same(&h.owner, &h.target))
+        })
+    }
+
+    pub(super) fn decide_touch_down(
         &self, ctx: &C::EventCtx<'_>, (hits, scrolls): HitContext<'_, C>, event: &PointerEvent, current: Option<&ComponentHit<C>>,
-    ) -> Option<(PressId, OfferPath<C>)> where C::Target: Clone + PartialEq {
-        let (g_press, g) = self.gestures.iter().find(|(k, g)| g.direct == DirectMode::Chord && k.lane() == ContactLane::Touch)?;
-        if !g.allows_chord_with(ctx, current) { return None; }
-        let mut path = MountedContacts::<C>::path_at(ctx, hits, scrolls, event);
-        g.join_reach(ctx, &mut path, event, current);
-        g.chord_takes_over(&path, event).then_some((g_press, path))
+    ) -> TouchDownPlan<C> where C::Target: Clone + PartialEq {
+        let live = event.is_live_adjustment();
+        let mut matched: Option<(PressId, bool, OfferPath<C>)> = None;
+        for (g_press, g) in self.gestures.iter().filter(|(k, g)| {
+            k.lane() == ContactLane::Touch && (g.direct == DirectMode::Chord || (live && !g.is_direct()))
+        }) {
+            if !g.allows_chord_with(ctx, current) { continue; }
+            let mut path = MountedContacts::<C>::path_at(ctx, hits, scrolls, event);
+            g.join_reach(ctx, &mut path, event, current);
+            if !g.chord_takes_over(&path, event) { continue; }
+            if matched.is_some() { return TouchDownPlan::Drain; }
+            matched = Some((g_press, g.direct == DirectMode::Chord, path));
+        }
+        if let Some((press, direct, path)) = matched {
+            return if direct { TouchDownPlan::JoinDirect(press, path) } else { TouchDownPlan::JoinPending(press, path) };
+        }
+        if live && let Some((leaf, _)) = current && self.target_held_by_other(ctx, event.source, leaf) {
+            return TouchDownPlan::Drain;
+        }
+        TouchDownPlan::Own
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -699,6 +743,7 @@ impl<C: Component> Components<C> {
     pub(super) fn take_over_as_chord(&mut self, press: PressId, ctx: &mut C::EventCtx<'_>, path: OfferPath<C>, event: PointerEvent,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let Some(mut group) = self.gestures.take(press) else { return (Update::ignored(), CaptureTransition::Unchanged) };
+        self.intentional_cancel = Some(press);
         let (cancelled, transition) = self.cancel_press_now(press, ctx, event.now_ns);
         self.interaction.clicks[press.lane().index()].clear();
         group.direct = DirectMode::None;
@@ -902,6 +947,14 @@ impl<C: Component> Components<C> {
         self.entries[idx].scroll_view(ctx, &vp_hit.target).filter(|v| v.key() == vp_key)
     }
 
+    fn scroll_chain_busy(&self, parent: Option<&RoutedHit<C::Target, C::Key>>, viewport: Option<(&C::Key, ScrollAreaKey)>) -> bool
+    where C::Target: PartialEq {
+        self.gestures.values().any(|g| g.scroll_chain.as_ref().is_some_and(|c| {
+            parent.is_some_and(|p| c.parent.as_ref().is_some_and(|(h, _)| h == p))
+                || viewport.is_some_and(|(owner, vk)| c.viewport.as_ref().is_some_and(|(h, k)| h.owner == *owner && *k == vk))
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn begin_scroll_chain(
         &mut self,
@@ -912,8 +965,10 @@ impl<C: Component> Components<C> {
         down: &PointerEvent,
         win_now_ns: u64,
         ctx: &mut C::EventCtx<'_>,
-    ) -> Option<(ScrollChain<C>, Update<C::Msg>, CaptureTransition)> {
+    ) -> Option<(ScrollChain<C>, Update<C::Msg>, CaptureTransition)>
+    where C::Target: PartialEq {
         let (parent, axis, sign, owner, viewport, last_mover) = if let Some(p) = pending {
+            if self.scroll_chain_busy(Some(&p.parent.0), p.viewport.as_ref().map(|(h, k)| (&h.owner, *k))) { return None; }
             let stamped = down.with_phase(down.phase).with_press_id(Some(press)).with_presses(self.dispatcher.presses());
             if !self.target_is_live(&p.parent.0.target)
                 || C::scroll_parent(ctx, &p.parent.0.target) != Some(p.decl)
@@ -936,6 +991,7 @@ impl<C: Component> Components<C> {
                 return None;
             };
             let (owner, key) = (vp_hit.owner.clone(), view.key());
+            if view.has_chain_drag() || self.scroll_chain_busy(None, Some((&owner, key))) { return None; }
             (None, axis, -1.0, owner, Some((vp_hit, key)), ChainMover::Viewport)
         };
         let mut out = Update::consumed();
@@ -1130,30 +1186,44 @@ impl<C: Component> Components<C> {
         current: Option<ComponentHit<C>>,
         down: MountedDownInput<C>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
-        let MountedDownInput { leaf_offers, plan: down_plan, tap_dismiss } = down;
+        let MountedDownInput { leaf_offers, plan: down_plan, tap_dismiss, join_pending } = down;
         let lane = ContactLane::of(event.source);
         let press = event.press_id();
         let ordinary = current.as_ref().zip(leaf_offers)
             .and_then(|((leaf, _), declared)| GestureOffers::from_declared::<C>(ctx, &leaf.target, &event, declared, true));
-        if let Some(press) = press
+        if join_pending.is_none()
+            && let Some(press) = press
             && let Some(handoff) = self.caption_handoff(ctx, hits, press, &event, current.as_ref(), ordinary)
         {
             return handoff;
         }
         let phase = contact_phase(event.phase);
-        if self.gestures.iter().any(|(k, g)| g.is_direct() && k.lane() == lane) {
+        let live_adjustment = event.is_live_adjustment();
+        let own_direct = self.gestures.iter().any(|(k, g)| g.is_direct() && g.owns_source(k, event.source));
+        if join_pending.is_none() && (own_direct || (phase == Phase::Down && !live_adjustment && self.gestures.iter().any(|(k, g)| g.is_direct() && k.lane() == lane))) {
             return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
         }
         let id = contact_id(event.source);
-        let mut down_path = None;
-        let existing_pending = self.gestures.iter().find_map(|(k, g)| (!g.is_direct() && k.lane() == lane).then_some(k));
+        let (existing_pending, mut down_path) = match join_pending {
+            Some((g_press, path)) => (Some(g_press), Some(path)),
+            None if phase == Phase::Down => (
+                (!live_adjustment).then(|| self.gestures.iter().find_map(|(k, g)| (!g.is_direct() && k.lane() == lane).then_some(k))).flatten(),
+                None,
+            ),
+            None => (
+                self.gestures.iter().find_map(|(k, g)| (!g.is_direct() && g.owns_source(k, event.source)).then_some(k)),
+                None,
+            ),
+        };
         let g_press = match existing_pending {
             Some(existing) => existing,
             None => {
                 if event.source.is_secondary() {
                     return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
                 }
-                let Some((leaf, rect)) = current.as_ref().filter(|_| phase == Phase::Down && !self.dispatcher.has_lane_capture(lane)) else {
+                let can_start_down = !self.dispatcher.has_lane_capture(lane)
+                    || (live_adjustment && self.dispatcher.allows_concurrent_touch(event.source));
+                let Some((leaf, rect)) = current.as_ref().filter(|_| phase == Phase::Down && can_start_down) else {
                     return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
                 };
                 let press = press.unwrap_or_else(|| event.press_or_alloc());
@@ -1174,11 +1244,17 @@ impl<C: Component> Components<C> {
                     return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
                 }
                 let mut group = MountedContacts::new(event.source, self.gesture_policy);
+                group.live_adjustment = live_adjustment;
                 group.down_dismiss = tap_dismiss;
                 group.mouse_hold = C::holds_from_mouse(ctx, &leaf.target);
                 group.directional_axes = directional.as_ref().map_or([false; 2], |claim| claim.axes);
                 group.directional = directional;
                 group.scroll_parent = pending_parent;
+                let overlapped = self.dispatcher.has_capture() || !self.gestures.is_empty();
+                group.overlapped = overlapped;
+                if overlapped {
+                    for (_, existing) in self.gestures.iter_mut() { existing.overlapped = true; }
+                }
                 let scrolls_any = group.scroll_parent.is_some()
                     || (drag_scroll_source && path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::PREFER_SCROLL) != 0));
                 if path.first().is_some_and(|(_, offers)| (offers.0 & GestureOffers::NEEDS_COMPETITOR != 0 && offers.0 & GestureOffers::DRAG_BITS == 0) || (offers.0 & GestureOffers::TAP.0 != 0 && !scrolls_any)) {
@@ -1434,11 +1510,19 @@ impl<C: Component> Components<C> {
                         if let Some(mut down) = g.down.take() {
                             down.gesture = Some(*intent);
                             if *intent == Intent::Hold { (down.now_ns, down.device_ns) = (event.now_ns, event.device_ns); }
+                            let down = down
+                                .with_presses(self.dispatcher.presses())
+                                .with_live_adjustment(g.live_adjustment)
+                                .with_concurrent_overlap(g.overlapped);
                             let delivery_rect = if *intent == Intent::Tap(1) { leaf_live_rect.unwrap_or(*rect) } else { *rect };
                             let (begin, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), down, Some((hit.clone(), delivery_rect)), Vec::new());
                             out.merge(if g.held { begin.with_menu_dismissal() } else { begin });
                             transition.merge(change);
                         }
+                        let event = event
+                            .with_presses(self.dispatcher.presses())
+                            .with_live_adjustment(g.live_adjustment)
+                            .with_concurrent_overlap(g.overlapped);
                         let (update, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, Vec::new());
                         out.merge(update);
                         transition.merge(change);

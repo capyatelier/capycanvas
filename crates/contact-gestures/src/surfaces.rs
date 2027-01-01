@@ -163,6 +163,7 @@ impl PopupPressState {
     pub fn retired(&self) -> &[SurfaceId] { self.retired.as_deref().unwrap_or(&[]) }
     pub fn closed_down(&self) -> &[SurfaceId] { self.closed_down.as_deref().unwrap_or(&[]) }
     pub fn candidates(&self) -> &[SurfaceId] { self.candidates.as_deref().unwrap_or(&[]) }
+    pub fn without_dismissals(mut self) -> Self { self.closed_down = None; self.candidates = None; self }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

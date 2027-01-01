@@ -4260,7 +4260,7 @@ fn proof_panel_stale_actions_and_mid_drag_ticks_do_not_mutate_another_document()
         document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = SampleDepth::F32;
         let color = document.composition().color;
         let mut session = UiSession::new(
-            DummyRenderer { color, telemetry: Default::default() },
+            DummyRenderer { color, ..Default::default() },
             document,
             [1600, 1200],
             Platform::Gtk,
@@ -5724,7 +5724,7 @@ fn proof_arc_moved_out_and_back_to_start_then_cancel_stays_at_start() {
     document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = SampleDepth::F16;
     let color = document.composition().color;
     let mut session = UiSession::new(
-        DummyRenderer { color, telemetry: Default::default() },
+        DummyRenderer { color, ..Default::default() },
         document,
         [1600, 1200],
         Platform::Gtk,
@@ -8324,7 +8324,7 @@ fn all_pairs_desktop_filters_and_tools() {
     );
     doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color.depth = SampleDepth::F32;
     let color = doc.composition().color;
-    let mut proof_session = UiSession::new(DummyRenderer { color, telemetry: Default::default() }, doc, [1600, 1200], Platform::Gtk).unwrap();
+    let mut proof_session = UiSession::new(DummyRenderer { color, ..Default::default() }, doc, [1600, 1200], Platform::Gtk).unwrap();
     let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
     let capture = WorkspaceCapture::from_template(&layout).unwrap();
     let _ = proof_session.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
@@ -12267,5 +12267,872 @@ fn retired_and_refused_contacts_drop_only_their_own_press_without_extra_end() {
         let mid_y = h.snap.brush_settings.as_ref().unwrap().pen.active.iter()
             .find(|p| p.input == PenInput::Pressure).unwrap().curve.points[1][1];
         assert!(mid_y > 0.65, "surviving same-panel contact moved curve: {mid_y}");
+    }
+}
+
+fn find_tool_panel_slider(h: &ReproHarness, setting: &'static str) -> (ctk_scene::Rect, ctk_scene::Rect, layer_ui::NumericControl) {
+    let layout = h.host.latest_layout();
+    layout.hits.iter_owned().find_map(|(r, owner, hit)| {
+        if matches!(owner, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar | crate::hit::PanelSlot::SettingsBarPopover, _)) {
+            return None;
+        }
+        match layout.parts.panel(*hit) {
+            Some((layer_ui::Panel::ToolSettings, PanelPart::Slider { id: crate::SliderId::ToolSetting(id), track_offset, numeric, .. }))
+                if id == setting => Some((*r, track_offset.translate(r.x, r.y), numeric)),
+            _ => None,
+        }
+    }).unwrap_or_else(|| panic!("ToolSettings slider {setting}"))
+}
+
+fn find_tool_panel_readout(h: &ReproHarness, setting: &'static str) -> ctk_scene::Rect {
+    let layout = h.host.latest_layout();
+    layout.hits.iter_owned().find_map(|(r, owner, hit)| {
+        if matches!(owner, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar | crate::hit::PanelSlot::SettingsBarPopover, _)) {
+            return None;
+        }
+        match layout.parts.panel(*hit) {
+            Some((layer_ui::Panel::ToolSettings, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting(id), bar_track: None, .. }))
+                if id == setting => Some(*r),
+            _ => None,
+        }
+    }).unwrap_or_else(|| panic!("ToolSettings readout {setting}"))
+}
+
+fn slider_fill(numeric: &layer_ui::NumericControl, value: f64) -> f32 {
+    numeric.resolve(value, NumericOperation::Format).map_or(0.0, |r| r.fill as f32).clamp(0.0, 1.0)
+}
+
+fn slider_point_for(track: ctk_scene::Rect, numeric: &layer_ui::NumericControl, value: f64) -> [f32; 2] {
+    let fill = slider_fill(numeric, value);
+    [track.x + track.width * fill, track.y + track.height * 0.5]
+}
+
+fn color_bubble_grab(h: &mut ReproHarness) -> layer_ui::BubbleGrab {
+    let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap();
+    h.session.adopt_workspace(prepared).unwrap();
+    let _ = h.session.finish_workspace_startup();
+    h.publish();
+    h.settle();
+    h.session.state().workspace.layout.panels.iter().find_map(|cfg| {
+        let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+        let tile = tiles.iter().find(|t| t.control == layer_ui::ToolbarControl::Color)?;
+        Some(layer_ui::BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+    }).expect("color tile")
+}
+
+fn dispatch_outcome(h: &mut ReproHarness, out: crate::UiEventOutcome) -> Vec<bool> {
+    out.into_ui_actions().map(|a| {
+        let is_color = matches!(&a, UiAction::ScopedColorContact { .. });
+        let ch = h.session.dispatch(a).unwrap();
+        if is_color { ch.regions != 0 } else { ch.control_admitted }
+    }).collect()
+}
+
+fn touch_apply(h: &mut ReproHarness, id: u64, phase: PointerPhase, pos: [f32; 2], dt_ms: u64) -> Vec<bool> {
+    let out = h.touch(id, phase, pos, dt_ms);
+    dispatch_outcome(h, out)
+}
+
+fn slider_drag_start(track: ctk_scene::Rect, end: [f32; 2]) -> [f32; 2] {
+    const POLICY_TRAVEL: f32 = 18.0;
+    let x = if end[0] - track.x >= POLICY_TRAVEL + 2.0 { end[0] - POLICY_TRAVEL } else { end[0] + POLICY_TRAVEL };
+    [x.clamp(track.x + 1.0, track.max_x() - 1.0), end[1]]
+}
+
+fn touch_drag_capture(h: &mut ReproHarness, id: u64, start: [f32; 2], end: [f32; 2], dt_ms: u64) -> Option<ContactId> {
+    let mut actions: Vec<_> = h.touch(id, PointerPhase::Down, start, dt_ms).into_ui_actions().collect();
+    actions.extend(h.touch(id, PointerPhase::Move, end, dt_ms).into_ui_actions());
+    let cid = actions.iter().find_map(|a| match a {
+        UiAction::Control { input: ControlInput::Down { id, .. } } => Some(*id),
+        _ => None,
+    });
+    for a in actions { h.session.dispatch(a).unwrap(); }
+    cid
+}
+
+fn pen_sample_in(h: &mut ReproHarness, sequence: u64, phase: layer_engine::PenPhase, p: [f32; 2]) {
+    let m = h.session.state().camera.document_to_surface();
+    let surface_position = layer_core::Point { x: m[0] * p[0] + m[2] * p[1] + m[4], y: m[1] * p[0] + m[3] * p[1] + m[5] };
+    h.session.pen(layer_engine::PenEvent {
+        device_id: 1,
+        sequence,
+        timestamp_ns: sequence * 10 * MS,
+        view_revision: h.session.state().camera.revision,
+        surface_position,
+        pressure: 1.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        phase,
+        tool: layer_engine::ToolKind::Pen,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    });
+}
+
+fn recorded_contact_and_inks(s: &UiSession<DummyRenderer>) -> (layer_engine::recording::Contact, Vec<(u32, layer_core::StrokeInk)>) {
+    let recs = layer_engine::recording::read(s.engine().recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+    let mut contacts = Vec::new();
+    for r in &recs {
+        if let layer_engine::recording::Record::Contact(json) = r {
+            contacts.push(serde_json::from_str::<layer_engine::recording::Contact>(json).unwrap());
+        }
+    }
+    let last_id = contacts.len() as u64;
+    assert!(last_id >= 1);
+    let inks = recs.iter().filter_map(|r| match *r {
+        layer_engine::recording::Record::Ink { contact, ordinal, ink } if contact == last_id => Some((ordinal, ink)),
+        _ => None,
+    }).collect();
+    (contacts.pop().unwrap(), inks)
+}
+
+#[test]
+fn popup_wheel_and_panel_value_run_together_in_both_orders_with_refusal_cross_move_and_sliders() {
+    use layer_ui::{COLOR_QUICK_MENU_ID, Panel, QuickMenuAction, SurfaceKind};
+
+    let vp = [1440.0, 900.0];
+    for lift_wheel_first in [true, false] {
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 20.0 });
+        h.dispatch_and_publish(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([760.0, 480.0]) },
+        });
+        let qm_open = |h: &ReproHarness| h.session.open_surfaces().iter().any(|s| s.kind == SurfaceKind::QuickMenu { menu: COLOR_QUICK_MENU_ID });
+        assert!(qm_open(&h));
+        let wheel = h.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            if !matches!(owner, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu), Panel::Color)) {
+                return None;
+            }
+            match h.host.latest_layout().parts.panel(*hit) {
+                Some((_, PanelPart::ColorWheelStage { wheel, .. })) => Some(wheel.translate(r.x, r.y)),
+                _ => None,
+            }
+        }).expect("Color quick menu wheel");
+        let (_, size_track, size_num) = find_tool_panel_slider(&h, "size");
+        let w_start = [wheel.x + wheel.width * 0.5 + 14.0, wheel.y + wheel.height * 0.5 - 10.0];
+        let w_end = [wheel.x + wheel.width * 0.5 - 18.0, wheel.y + wheel.height * 0.5 + 14.0];
+        let s_start = slider_point_for(size_track, &size_num, 20.0);
+        let s_end = slider_point_for(size_track, &size_num, 80.0);
+        let color_before = h.session.state().colors.foreground;
+
+        let o1 = h.touch(1, PointerPhase::Down, w_start, 10);
+        assert!(o1.surfaces_dismissed.is_empty());
+        assert!(dispatch_outcome(&mut h, o1).into_iter().any(|a| a));
+        let o2 = h.touch(2, PointerPhase::Down, s_start, 20);
+        assert!(o2.surfaces_dismissed.is_empty(), "marked pair must suppress popup dismissal");
+        let _ = dispatch_outcome(&mut h, o2);
+        let m2 = h.touch(2, PointerPhase::Move, s_end, 20);
+        assert!(m2.surfaces_dismissed.is_empty());
+        assert!(dispatch_outcome(&mut h, m2).into_iter().any(|a| a));
+        let _ = touch_apply(&mut h, 1, PointerPhase::Move, w_end, 20);
+        if lift_wheel_first {
+            let u1 = h.touch(1, PointerPhase::Up, w_end, 20);
+            assert!(u1.surfaces_dismissed.is_empty());
+            let _ = dispatch_outcome(&mut h, u1);
+            let u2 = h.touch(2, PointerPhase::Up, s_end, 20);
+            assert!(u2.surfaces_dismissed.is_empty());
+            let _ = dispatch_outcome(&mut h, u2);
+        } else {
+            let u2 = h.touch(2, PointerPhase::Up, s_end, 20);
+            assert!(u2.surfaces_dismissed.is_empty());
+            let _ = dispatch_outcome(&mut h, u2);
+            let u1 = h.touch(1, PointerPhase::Up, w_end, 20);
+            assert!(u1.surfaces_dismissed.is_empty());
+            let _ = dispatch_outcome(&mut h, u1);
+        }
+        h.publish();
+        assert!(qm_open(&h), "lift_wheel_first={lift_wheel_first}: popup must remain open");
+        assert_ne!(h.session.state().colors.foreground, color_before);
+        assert!(h.snap.tool_setting("size").unwrap().value > 60.0);
+    }
+
+    for wheel_first in [true, false] {
+        for lift_wheel_first in [true, false] {
+            let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+            h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 20.0 });
+            let wheel = h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit) {
+                Some((Panel::Color, PanelPart::ColorWheelStage { wheel, .. })) => Some(wheel.translate(r.x, r.y)),
+                _ => None,
+            }).expect("Color panel wheel");
+            let (_, size_track, size_num) = find_tool_panel_slider(&h, "size");
+            let w_start = [wheel.x + wheel.width * 0.5 + 14.0, wheel.y + wheel.height * 0.5 - 10.0];
+            let w_end = [wheel.x + wheel.width * 0.5 - 18.0, wheel.y + wheel.height * 0.5 + 14.0];
+            let s_start = slider_point_for(size_track, &size_num, 20.0);
+            let s_end = slider_point_for(size_track, &size_num, 80.0);
+            let color_before = h.session.state().colors.foreground;
+
+            if wheel_first {
+                assert!(touch_apply(&mut h, 1, PointerPhase::Down, w_start, 10).into_iter().any(|a| a));
+                let _ = touch_apply(&mut h, 2, PointerPhase::Down, s_start, 20);
+                assert!(touch_apply(&mut h, 2, PointerPhase::Move, s_end, 20).into_iter().any(|a| a));
+                let _ = touch_apply(&mut h, 1, PointerPhase::Move, w_end, 20);
+            } else {
+                let _ = touch_apply(&mut h, 2, PointerPhase::Down, s_start, 10);
+                assert!(touch_apply(&mut h, 2, PointerPhase::Move, [s_start[0] + 18.0, s_start[1]], 15).into_iter().any(|a| a));
+                assert!(touch_apply(&mut h, 1, PointerPhase::Down, w_start, 20).into_iter().any(|a| a));
+                let _ = touch_apply(&mut h, 1, PointerPhase::Move, w_end, 20);
+                let _ = touch_apply(&mut h, 2, PointerPhase::Move, s_end, 20);
+            }
+            if lift_wheel_first {
+                let _ = touch_apply(&mut h, 1, PointerPhase::Up, w_end, 20);
+                let _ = touch_apply(&mut h, 2, PointerPhase::Up, s_end, 20);
+            } else {
+                let _ = touch_apply(&mut h, 2, PointerPhase::Up, s_end, 20);
+                let _ = touch_apply(&mut h, 1, PointerPhase::Up, w_end, 20);
+            }
+            h.publish();
+            assert_ne!(h.session.state().colors.foreground, color_before, "wheel_first={wheel_first} lift_wheel_first={lift_wheel_first}");
+            assert!(h.snap.tool_setting("size").unwrap().value > 60.0);
+        }
+    }
+
+    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 24.0 });
+    h.dispatch_and_publish(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([760.0, 480.0]) },
+    });
+    let sz_bound = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap();
+    let blocker = cid(401, 1);
+    assert!(h.session.dispatch(ControlInput::down(
+        sz_bound.edit, blocker, 0, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 },
+    )).unwrap().control_admitted);
+    let wheel = h.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+        matches!(owner, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu), Panel::Color))
+            .then(|| match h.host.latest_layout().parts.panel(*hit) { Some((_, PanelPart::ColorWheelStage { wheel, .. })) => Some(wheel.translate(r.x, r.y)), _ => None })
+            .flatten()
+    }).unwrap();
+    let (_, size_track, size_num) = find_tool_panel_slider(&h, "size");
+    let w_pt = [wheel.x + wheel.width * 0.5 + 16.0, wheel.y + wheel.height * 0.5 - 12.0];
+    let color_before = h.session.state().colors.foreground;
+    let s_ref_end = slider_point_for(size_track, &size_num, 80.0);
+    let s_ref_start = slider_drag_start(size_track, s_ref_end);
+    assert!(touch_apply(&mut h, 1, PointerPhase::Down, w_pt, 10).into_iter().any(|a| a));
+    let mut refused = touch_apply(&mut h, 2, PointerPhase::Down, s_ref_start, 20);
+    refused.extend(touch_apply(&mut h, 2, PointerPhase::Move, s_ref_end, 20));
+    assert!(!refused.is_empty() && refused.iter().all(|&a| !a), "duplicate Size place must be refused at session");
+    let _ = touch_apply(&mut h, 2, PointerPhase::Up, s_ref_end, 20);
+    let _ = touch_apply(&mut h, 1, PointerPhase::Up, w_pt, 20);
+    h.publish();
+    assert_ne!(h.session.state().colors.foreground, color_before, "refused Size must not cancel popup wheel");
+    assert!((h.snap.tool_setting("size").unwrap().value - 24.0).abs() < 0.5);
+    let _ = h.session.dispatch(ControlInput::cancel(blocker));
+
+    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 30.0 });
+    h.dispatch_and_publish(UiAction::SetToolSetting { id: "flow".into(), value: 0.5 });
+    let r_size = find_tool_panel_readout(&h, "size");
+    let r_flow = find_tool_panel_readout(&h, "flow");
+    let p_size = ReproHarness::center(r_size);
+    let p_flow = ReproHarness::center(r_flow);
+    let focus_before = h.host.focused_a11y_node();
+    let _ = touch_apply(&mut h, 1, PointerPhase::Down, p_size, 10);
+    let _ = touch_apply(&mut h, 2, PointerPhase::Down, p_flow, 20);
+    let _ = touch_apply(&mut h, 1, PointerPhase::Move, [p_flow[0], p_flow[1] + 24.0], 20);
+    let _ = touch_apply(&mut h, 2, PointerPhase::Move, [p_size[0], p_size[1] - 30.0], 20);
+    let _ = touch_apply(&mut h, 1, PointerPhase::Up, [p_flow[0], p_flow[1] + 24.0], 20);
+    let _ = touch_apply(&mut h, 2, PointerPhase::Move, [p_size[0], p_size[1] - 80.0], 20);
+    let _ = touch_apply(&mut h, 2, PointerPhase::Up, [p_size[0], p_size[1] - 80.0], 20);
+    h.publish();
+    assert_eq!(h.host.focused_a11y_node(), focus_before);
+    assert!((h.snap.tool_setting("size").unwrap().value - 30.0).abs() > 1.0, "first scrubbed number changed");
+    assert!((h.snap.tool_setting("flow").unwrap().value - 0.5).abs() > 0.05, "second scrubbed number kept moving after first Up");
+
+    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 20.0 });
+    h.dispatch_and_publish(UiAction::SetToolSetting { id: "flow".into(), value: 0.5 });
+    let (_, tr_size, num_size) = find_tool_panel_slider(&h, "size");
+    let (_, tr_flow, num_flow) = find_tool_panel_slider(&h, "flow");
+    let sz_50 = slider_point_for(tr_size, &num_size, 50.0);
+    let fl_20 = slider_point_for(tr_flow, &num_flow, 0.2);
+    assert!(touch_drag_capture(&mut h, 1, slider_drag_start(tr_size, sz_50), sz_50, 10).is_some());
+    let dup_d = h.touch(3, PointerPhase::Down, slider_drag_start(tr_size, slider_point_for(tr_size, &num_size, 90.0)), 10);
+    let dup_m = h.touch(3, PointerPhase::Move, slider_point_for(tr_size, &num_size, 90.0), 10);
+    assert!(dup_d.ui_actions().next().is_none() && dup_m.ui_actions().next().is_none(), "duplicate slider field must be blocked in host: {:?} {:?}", dup_d.ops, dup_m.ops);
+    let _ = h.touch(3, PointerPhase::Up, slider_point_for(tr_size, &num_size, 90.0), 10);
+    assert!(touch_drag_capture(&mut h, 2, slider_drag_start(tr_flow, fl_20), fl_20, 10).is_some());
+    let _ = touch_apply(&mut h, 1, PointerPhase::Up, sz_50, 10);
+    let _ = touch_apply(&mut h, 2, PointerPhase::Up, fl_20, 10);
+    h.publish();
+    assert!((h.snap.tool_setting("size").unwrap().value - 50.0).abs() < 3.0);
+    assert!((h.snap.tool_setting("flow").unwrap().value - 0.2).abs() < 0.05);
+
+    let m1 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, slider_point_for(tr_size, &num_size, 30.0), vp, h.now + 10 * MS));
+    h.now += 10 * MS;
+    assert!(dispatch_outcome(&mut h, m1).into_iter().any(|a| a));
+    let m2 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, slider_point_for(tr_size, &num_size, 70.0), vp, h.now + 10 * MS));
+    h.now += 10 * MS;
+    assert!(dispatch_outcome(&mut h, m2).into_iter().any(|a| a), "same-source restart must replace old drag");
+    let m3 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, slider_point_for(tr_size, &num_size, 70.0), vp, h.now + 10 * MS));
+    h.now += 10 * MS;
+    let _ = dispatch_outcome(&mut h, m3);
+    h.publish();
+    assert!((h.snap.tool_setting("size").unwrap().value - 70.0).abs() < 3.0);
+}
+
+#[test]
+fn moved_chord_partner_emits_one_cancel_before_history_and_two_bubbles_preserve_both_on_ambiguous_third() {
+    use layer_ui::{BubbleAction, ColorAction, Panel};
+
+    let vp = [1440.0, 900.0];
+    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    let wheel = h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit) {
+        Some((Panel::Color, PanelPart::ColorWheelStage { wheel, .. })) => Some(wheel.translate(r.x, r.y)),
+        _ => None,
+    }).expect("Color panel wheel");
+    let c0 = h.session.state().colors.foreground;
+    let pick_a = [wheel.x + wheel.width * 0.5 + 16.0, wheel.y + wheel.height * 0.5 - 12.0];
+    let _ = touch_apply(&mut h, 1, PointerPhase::Down, pick_a, 10);
+    let _ = touch_apply(&mut h, 1, PointerPhase::Up, pick_a, 10);
+    h.publish();
+    let c1 = h.session.state().colors.foreground;
+    assert_ne!(c1, c0);
+
+    let p1 = [wheel.x + wheel.width * 0.5 - 12.0, wheel.y + wheel.height * 0.5 + 8.0];
+    let p1_moved = [p1[0] + 5.0, p1[1]];
+    let p2 = [wheel.x + wheel.width * 0.5 + 18.0, wheel.y + wheel.height * 0.5 + 10.0];
+    let _ = touch_apply(&mut h, 10, PointerPhase::Down, p1, 300);
+    h.host.components.set_gesture_policy(ctk::GesturePolicy { slop: 3.0, ..h.host.components.gesture_policy() });
+    let _ = touch_apply(&mut h, 10, PointerPhase::Move, p1_moved, 10);
+    let press10 = h.host.components.active_press(PointerSource::Touch { id: 10 }).unwrap();
+    assert!(h.host.components.press_moved(press10), "partner moved past current slop before takeover");
+    let preview_color = h.session.state().colors.foreground;
+    assert_ne!(preview_color, c1);
+
+    let takeover = h.touch(11, PointerPhase::Down, p2, 10);
+    let takeover_actions: Vec<_> = takeover.into_ui_actions().collect();
+    let cancels = takeover_actions.iter().filter(|a| matches!(
+        a,
+        UiAction::Control { input: ControlInput::Cancel { .. } }
+            | UiAction::ScopedColorContact { phase: ContactPhase::Cancel, .. }
+    )).count();
+    let losts = takeover_actions.iter().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Lost { .. } })).count();
+    assert_eq!(cancels, 1, "moved chord partner must emit exactly one Cancel on takeover: {takeover_actions:?}");
+    assert_eq!(losts, 0, "intentional chord takeover must never emit Lost: {takeover_actions:?}");
+    for a in takeover_actions { h.session.dispatch(a).unwrap(); }
+    assert_eq!(h.session.state().colors.foreground, c1, "takeover Cancel must restore pre-pick color before history");
+
+    let u1 = h.touch(10, PointerPhase::Up, p1_moved, 15);
+    let u2 = h.touch(11, PointerPhase::Up, p2, 15);
+    let history_actions: Vec<_> = u1.into_ui_actions().chain(u2.into_ui_actions()).collect();
+    assert!(history_actions.iter().any(|a| matches!(a, UiAction::ColorEdit { action: ColorAction::Undo, .. })), "two-finger tap must emit color history Undo: {history_actions:?}");
+    for a in history_actions { h.session.dispatch(a).unwrap(); }
+    assert_eq!(h.session.state().colors.foreground, c0, "color history Undo must step once after Cancel");
+
+    h.host.components.set_gesture_policy(ctk::GesturePolicy::logical(1.0));
+    let _ = touch_apply(&mut h, 20, PointerPhase::Down, p1, 300);
+    let _ = touch_apply(&mut h, 20, PointerPhase::Move, [p1[0] + 14.0, p1[1]], 10);
+    let moved_color = h.session.state().colors.foreground;
+    let sys_cancel: Vec<_> = h.touch(20, PointerPhase::Cancel, [p1[0] + 14.0, p1[1]], 10).into_ui_actions().collect();
+    assert!(sys_cancel.iter().any(|a| matches!(a, UiAction::ScopedColorContact { phase: ContactPhase::Up, .. }))
+        && !sys_cancel.iter().any(|a| matches!(a, UiAction::ScopedColorContact { phase: ContactPhase::Cancel, .. })),
+        "moved system cancel must keep adjusted color via dropped_adjustment Up: {sys_cancel:?}");
+    for a in sys_cancel { h.session.dispatch(a).unwrap(); }
+    assert_eq!(h.session.state().colors.foreground, moved_color);
+
+    let mut bh = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Painter);
+    let grab_color = color_bubble_grab(&mut bh);
+    let grab_brush = layer_ui::BubbleGrab::Variant {
+        variant: layer_ui::ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 },
+    };
+    let spawn = |bh: &mut ReproHarness, grab: layer_ui::BubbleGrab, at: [f32; 2]| -> u32 {
+        for (phase, pos) in [(ContactPhase::Down, [100.0, 100.0]), (ContactPhase::Move, at), (ContactPhase::Up, at)] {
+            let _ = bh.session.dispatch(UiAction::Bubble {
+                action: BubbleAction::Drag { grab, phase, position: pos, viewport: bh.viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas },
+            });
+        }
+        sync_repro_host(bh);
+        bh.snap.bubbles.last().unwrap().view.id
+    };
+    let b1 = spawn(&mut bh, grab_color, [460.0, 420.0]);
+    let r1 = bh.snap.bubbles.iter().find(|b| b.view.id == b1).unwrap().view.reach();
+    let b2 = spawn(&mut bh, grab_brush, [460.0 + r1 + 140.0, 420.0]);
+    assert_ne!(b1, b2);
+    if bh.snap.bubbles.iter().find(|b| b.view.id == b2).unwrap().view.rings.is_empty() {
+        bh.dispatch_and_publish(UiAction::Bubble { action: BubbleAction::ToggleSliders { id: b2 } });
+    }
+    let center_of = |bh: &ReproHarness, id: u32| bh.snap.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+    let c_b1 = center_of(&bh, b1);
+    let c_b2 = center_of(&bh, b2);
+    let mid = [c_b1[0] + r1 + 35.0, (c_b1[1] + c_b2[1]) * 0.5];
+    assert!(bh.host.latest_layout().hits.routed_hit_scrolled(mid, &[]).is_none_or(|(h, _)| bh.host.latest_layout().parts.bubble(h.target).is_none()),
+        "mid point must lie outside both bubbles' bodies");
+    let p_b1 = [c_b1[0] - 12.0, c_b1[1]];
+    let ring_arc = bh.snap.bubbles.iter().find(|b| b.view.id == b2).unwrap().view.rings[0].arc;
+    let p_b2 = { let l = ring_arc.point(0.25); [c_b2[0] + l[0], c_b2[1] + l[1]] };
+    let p_b2_move = { let l = ring_arc.point(0.75); [c_b2[0] + l[0], c_b2[1] + l[1]] };
+
+    let d1: Vec<_> = bh.touch(1, PointerPhase::Down, p_b1, 10).into_ui_actions().collect();
+    let d2: Vec<_> = bh.touch(2, PointerPhase::Down, p_b2, 10).into_ui_actions().collect();
+    assert!(d1.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Wheel { id, phase: ContactPhase::Down, .. } } if *id == b1)));
+    assert!(d2.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, .. } } if *id == b2)), "d2={d2:?}");
+    let amb: Vec<_> = bh.touch(3, PointerPhase::Down, mid, 10).into_ui_actions().collect();
+    assert!(amb.is_empty(), "ambiguous third finger between two bubbles must emit nothing and cancel neither: {amb:?}");
+    assert!(bh.touch(3, PointerPhase::Move, [mid[0], mid[1] + 4.0], 10).into_ui_actions().next().is_none());
+    assert!(bh.touch(3, PointerPhase::Up, [mid[0], mid[1] + 4.0], 10).into_ui_actions().next().is_none());
+    let m1: Vec<_> = bh.touch(1, PointerPhase::Move, [p_b1[0] + 6.0, p_b1[1]], 10).into_ui_actions().collect();
+    let m2: Vec<_> = bh.touch(2, PointerPhase::Move, p_b2_move, 10).into_ui_actions().collect();
+    assert!(m1.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Wheel { id, phase: ContactPhase::Move, .. } } if *id == b1)));
+    assert!(m2.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, .. } } if *id == b2)), "m2={m2:?}");
+    let _ = bh.touch(1, PointerPhase::Up, [p_b1[0] + 6.0, p_b1[1]], 10);
+    let _ = bh.touch(2, PointerPhase::Up, p_b2_move, 10);
+}
+
+#[test]
+fn running_dry_stroke_follows_two_panel_controls_cancel_lift_order_and_undo_guards() {
+    use layer_core::DefaultBrushPreset;
+    use layer_engine::PenPhase;
+    use layer_ui::{BubbleAction, ColorAction, Panel};
+
+    let vp = [1440.0, 900.0];
+    let make_gpen_8 = |blocked: bool| {
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        h.session.frame(h.now, h.now).unwrap();
+        h.session.engine().recording.lock().unwrap().start("run").unwrap();
+        if blocked { h.session.renderer_mut().painting_unready = true; }
+        h
+    };
+    for blocked in [false, true] {
+        for cancel_size in [true, false] {
+            let mut h = make_gpen_8(blocked);
+            let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+            let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+            let sz_40_pt = slider_point_for(tr_sz, &num_sz, 40.0);
+            let fl_40_pt = slider_point_for(tr_fl, &num_fl, 0.4);
+            let sz_40 = num_sz.resolve_position(8.0, slider_fill(&num_sz, 40.0)) as f32;
+            let fl_40 = num_fl.resolve_position(1.0, slider_fill(&num_fl, 0.4)) as f32;
+
+            pen_sample_in(&mut h, 1, PenPhase::Down, [100.0, 120.0]);
+            let size_id = touch_drag_capture(&mut h, 1, slider_drag_start(tr_sz, sz_40_pt), sz_40_pt, 10).expect("Size id");
+            let dup_end = slider_point_for(tr_sz, &num_sz, 72.0);
+            let dup_d = h.touch(9, PointerPhase::Down, slider_drag_start(tr_sz, dup_end), 10);
+            let dup_m = h.touch(9, PointerPhase::Move, dup_end, 10);
+            let _ = h.touch(9, PointerPhase::Up, dup_end, 10);
+            assert!(dup_d.ui_actions().next().is_none() && dup_m.ui_actions().next().is_none(), "duplicate Size press contributes nothing: d={:?} m={:?}", dup_d.ops, dup_m.ops);
+            pen_sample_in(&mut h, 2, PenPhase::Move, [140.0, 120.0]);
+            let flow_id = touch_drag_capture(&mut h, 2, slider_drag_start(tr_fl, fl_40_pt), fl_40_pt, 10).expect("Strength id");
+            pen_sample_in(&mut h, 3, PenPhase::Move, [180.0, 120.0]);
+
+            let cancelled = if cancel_size { size_id } else { flow_id };
+            assert!(h.session.dispatch(ControlInput::cancel(cancelled)).unwrap().control_admitted);
+            pen_sample_in(&mut h, 4, PenPhase::Move, [220.0, 120.0]);
+            pen_sample_in(&mut h, 5, PenPhase::Up, [220.0, 120.0]);
+
+            if cancel_size {
+                let fl_70 = slider_point_for(tr_fl, &num_fl, 0.7);
+                let mv = h.touch(2, PointerPhase::Move, fl_70, 10);
+                assert!(mv.ui_actions().next().is_some(), "surviving Strength press still moves");
+                let _ = dispatch_outcome(&mut h, mv);
+                let _ = touch_apply(&mut h, 2, PointerPhase::Up, fl_70, 10);
+            } else {
+                let sz_60 = slider_point_for(tr_sz, &num_sz, 60.0);
+                let mv = h.touch(1, PointerPhase::Move, sz_60, 10);
+                assert!(mv.ui_actions().next().is_some(), "surviving Size press still moves");
+                let _ = dispatch_outcome(&mut h, mv);
+                let _ = touch_apply(&mut h, 1, PointerPhase::Up, sz_60, 10);
+            }
+            h.session.renderer_mut().painting_unready = false;
+            h.session.frame(h.now + 50 * MS, h.now + 50 * MS).unwrap();
+            h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+            let (contact, inks) = recorded_contact_and_inks(&h.session);
+            assert!((contact.brush.diameter - 8.0).abs() < 1e-2);
+            assert_eq!(inks.len(), 3, "blocked={blocked} cancel_size={cancel_size}: {inks:?}");
+            assert_eq!(inks[0].0, 1);
+            assert!((inks[0].1.diameter - sz_40).abs() < 1.0 && (inks[0].1.flow - 1.0).abs() < 1e-2);
+            assert_eq!(inks[1].0, 2);
+            assert!((inks[1].1.diameter - sz_40).abs() < 1.0 && (inks[1].1.flow - fl_40).abs() < 0.03);
+            assert_eq!(inks[2].0, 3);
+            if cancel_size {
+                assert!((inks[2].1.diameter - 8.0).abs() < 1e-2 && (inks[2].1.flow - fl_40).abs() < 0.03);
+            } else {
+                assert!((inks[2].1.diameter - sz_40).abs() < 1.0 && (inks[2].1.flow - 1.0).abs() < 1e-2);
+            }
+        }
+
+        let mut h = make_gpen_8(blocked);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+        let sz_40_pt = slider_point_for(tr_sz, &num_sz, 40.0);
+        let fl_40_pt = slider_point_for(tr_fl, &num_fl, 0.4);
+        pen_sample_in(&mut h, 1, PenPhase::Down, [100.0, 120.0]);
+        let _ = touch_drag_capture(&mut h, 1, slider_drag_start(tr_sz, sz_40_pt), sz_40_pt, 10).unwrap();
+        let _ = touch_drag_capture(&mut h, 2, slider_drag_start(tr_fl, fl_40_pt), fl_40_pt, 10).unwrap();
+        pen_sample_in(&mut h, 2, PenPhase::Move, [160.0, 120.0]);
+        pen_sample_in(&mut h, 3, PenPhase::Up, [160.0, 120.0]);
+        let _ = touch_apply(&mut h, 1, PointerPhase::Up, sz_40_pt, 10);
+        let _ = touch_apply(&mut h, 2, PointerPhase::Up, fl_40_pt, 10);
+        h.session.renderer_mut().painting_unready = false;
+        h.session.frame(h.now + 50 * MS, h.now + 50 * MS).unwrap();
+        h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (_, inks) = recorded_contact_and_inks(&h.session);
+        assert_eq!(inks.len(), 1, "both changes before one Move combine into one entry (blocked={blocked}): {inks:?}");
+        assert_eq!(inks[0].0, 1);
+
+        let mut h = make_gpen_8(blocked);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+        let sz_40 = num_sz.resolve_position(8.0, slider_fill(&num_sz, 40.0)) as f32;
+        let fl_40 = num_fl.resolve_position(1.0, slider_fill(&num_fl, 0.4)) as f32;
+        let fl_80_pt = slider_point_for(tr_fl, &num_fl, 0.8);
+        let fl_80 = num_fl.resolve_position(1.0, slider_fill(&num_fl, 0.8)) as f32;
+        let sz_40_pt = slider_point_for(tr_sz, &num_sz, 40.0);
+        let fl_40_pt = slider_point_for(tr_fl, &num_fl, 0.4);
+        pen_sample_in(&mut h, 1, PenPhase::Down, [100.0, 120.0]);
+        let sz_id = touch_drag_capture(&mut h, 1, slider_drag_start(tr_sz, sz_40_pt), sz_40_pt, 10).unwrap();
+        let _fl_id = touch_drag_capture(&mut h, 2, slider_drag_start(tr_fl, fl_40_pt), fl_40_pt, 10).unwrap();
+        pen_sample_in(&mut h, 2, PenPhase::Move, [150.0, 120.0]);
+        pen_sample_in(&mut h, 3, PenPhase::Up, [180.0, 120.0]);
+        assert!(h.session.dispatch(ControlInput::cancel(sz_id)).unwrap().control_admitted, "Size ID works after pen Up");
+        assert!(touch_apply(&mut h, 2, PointerPhase::Move, fl_80_pt, 10).into_iter().any(|a| a), "Strength ID works after pen Up");
+        let _ = touch_apply(&mut h, 2, PointerPhase::Up, fl_80_pt, 10);
+        h.session.renderer_mut().painting_unready = false;
+        h.session.frame(h.now + 50 * MS, h.now + 50 * MS).unwrap();
+        h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (_, inks) = recorded_contact_and_inks(&h.session);
+        assert_eq!(inks.len(), 1, "post-lift edits must not enter finished stroke (blocked={blocked})");
+        assert!((inks[0].1.diameter - sz_40).abs() < 1.0 && (inks[0].1.flow - fl_40).abs() < 0.03);
+        h.session.engine().recording.lock().unwrap().saved();
+        h.session.engine().recording.lock().unwrap().start("next").unwrap();
+        pen_sample_in(&mut h, 10, PenPhase::Down, [100.0, 180.0]);
+        pen_sample_in(&mut h, 11, PenPhase::Up, [150.0, 180.0]);
+        h.session.frame(h.now + 80 * MS, h.now + 80 * MS).unwrap();
+        h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (next_contact, _) = recorded_contact_and_inks(&h.session);
+        assert!((next_contact.brush.diameter - 8.0).abs() < 1e-2 && (next_contact.brush.flow - fl_80).abs() < 0.03,
+            "next Down uses final post-lift settings (blocked={blocked}): {:?}", next_contact.brush);
+    }
+
+    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+    pen_sample_in(&mut h, 1, PenPhase::Down, [100.0, 120.0]);
+    pen_sample_in(&mut h, 2, PenPhase::Up, [160.0, 120.0]);
+    h.session.frame(h.now + 20 * MS, h.now + 20 * MS).unwrap();
+    h.publish();
+    let hist_after_first = h.session.engine().undo_len();
+    assert!(hist_after_first >= 1 && h.session.command(CommandId::Undo).enabled);
+
+    let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+    let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+    let sz_36_pt = slider_point_for(tr_sz, &num_sz, 36.0);
+    let fl_50_pt = slider_point_for(tr_fl, &num_fl, 0.5);
+    pen_sample_in(&mut h, 10, PenPhase::Down, [100.0, 200.0]);
+    let _ = touch_drag_capture(&mut h, 1, slider_drag_start(tr_sz, sz_36_pt), sz_36_pt, 10).unwrap();
+    let _ = touch_drag_capture(&mut h, 2, slider_drag_start(tr_fl, fl_50_pt), fl_50_pt, 10).unwrap();
+    h.publish();
+    assert!(!h.session.command(CommandId::Undo).enabled, "UI must show document Undo disabled while pen is down");
+    assert_eq!(
+        h.session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap_err(),
+        "Finish the canvas interaction first",
+    );
+    let undo_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        let parts = &h.host.latest_layout().parts;
+        let is_header_undo = matches!(
+            parts.header(*hit),
+            Some(crate::header::HeaderPart::Item { item: layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command { command: CommandId::Undo } }, .. })
+        );
+        let is_tile_undo = matches!(
+            parts.panel(*hit),
+            Some((_, PanelPart::ToolbarTile { control: layer_ui::ToolbarControl::Command { command: CommandId::Undo }, .. }))
+        );
+        (is_header_undo || is_tile_undo).then_some(*r)
+    }).expect("Undo button");
+    let u_down = h.touch(3, PointerPhase::Down, ReproHarness::center(undo_r), 10);
+    let u_up = h.touch(3, PointerPhase::Up, ReproHarness::center(undo_r), 10);
+    assert!(u_down.ui_actions().next().is_none() && u_up.ui_actions().next().is_none(), "third finger on Undo during two adjustments must do nothing");
+    pen_sample_in(&mut h, 11, PenPhase::Up, [180.0, 200.0]);
+    let _ = touch_apply(&mut h, 1, PointerPhase::Up, slider_point_for(tr_sz, &num_sz, 36.0), 10);
+    let _ = touch_apply(&mut h, 2, PointerPhase::Up, slider_point_for(tr_fl, &num_fl, 0.5), 10);
+    h.session.frame(h.now + 50 * MS, h.now + 50 * MS).unwrap();
+    assert!(h.session.engine().undo_len() > hist_after_first, "no Undo may run at lift");
+
+    let mut wh = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    let mut settings = wh.session.state().settings.clone();
+    settings.gestures.insert("touch.tap.3".into(), "command.Undo".into());
+    wh.dispatch_and_publish(UiAction::RestoreSettings { settings: Box::new(settings) });
+    pen_sample_in(&mut wh, 1, PenPhase::Down, [100.0, 120.0]);
+    pen_sample_in(&mut wh, 2, PenPhase::Up, [160.0, 120.0]);
+    wh.session.frame(wh.now + 20 * MS, wh.now + 20 * MS).unwrap();
+    wh.publish();
+    let doc_hist_before = wh.session.engine().undo_len();
+    let wheel = wh.host.latest_layout().hits.iter().find_map(|(r, hit)| match wh.host.latest_layout().parts.panel(*hit) {
+        Some((Panel::Color, PanelPart::ColorWheelStage { wheel, .. })) => Some(wheel.translate(r.x, r.y)),
+        _ => None,
+    }).expect("Color panel wheel");
+    let color0 = wh.session.state().colors.foreground;
+    let pick = [wheel.x + wheel.width * 0.5 + 16.0, wheel.y + wheel.height * 0.5 - 12.0];
+    let _ = touch_apply(&mut wh, 1, PointerPhase::Down, pick, 10);
+    let _ = touch_apply(&mut wh, 1, PointerPhase::Up, pick, 10);
+    wh.publish();
+    let color1 = wh.session.state().colors.foreground;
+    assert_ne!(color1, color0);
+
+    let (_, tr_sz, num_sz) = find_tool_panel_slider(&wh, "size");
+    let sz_52 = slider_point_for(tr_sz, &num_sz, 52.0);
+    assert!(touch_drag_capture(&mut wh, 1, slider_drag_start(tr_sz, sz_52), sz_52, 300).is_some());
+    let w1 = [wheel.x + wheel.width * 0.5 - 14.0, wheel.y + wheel.height * 0.5 + 8.0];
+    let w2 = [wheel.x + wheel.width * 0.5 + 14.0, wheel.y + wheel.height * 0.5 + 8.0];
+    let w3 = [wheel.x + wheel.width * 0.5, wheel.y + wheel.height * 0.5 - 14.0];
+    let _ = touch_apply(&mut wh, 2, PointerPhase::Down, w1, 20);
+    let t3_takeover: Vec<_> = wh.touch(3, PointerPhase::Down, w2, 15).into_ui_actions().collect();
+    assert_eq!(t3_takeover.iter().filter(|a| matches!(
+        a,
+        UiAction::Control { input: ControlInput::Cancel { .. } }
+            | UiAction::ScopedColorContact { phase: ContactPhase::Cancel, .. }
+    )).count(), 1, "t3_takeover={t3_takeover:?}");
+    for a in t3_takeover { wh.session.dispatch(a).unwrap(); }
+    let _ = touch_apply(&mut wh, 4, PointerPhase::Down, w3, 15);
+    let u2 = wh.touch(2, PointerPhase::Up, w1, 15);
+    let u3 = wh.touch(3, PointerPhase::Up, w2, 15);
+    let u4 = wh.touch(4, PointerPhase::Up, w3, 15);
+    let tap3: Vec<_> = u2.into_ui_actions().chain(u3.into_ui_actions()).chain(u4.into_ui_actions()).collect();
+    assert!(tap3.iter().any(|a| matches!(a, UiAction::ColorEdit { action: ColorAction::Undo, .. })), "3-finger wheel tap must step color history: {tap3:?}");
+    for a in tap3 { wh.session.dispatch(a).unwrap(); }
+    assert_eq!(wh.session.state().colors.foreground, color0, "color history stepped once");
+    assert_eq!(wh.session.engine().undo_len(), doc_hist_before, "document history stays intact");
+    assert!(touch_apply(&mut wh, 1, PointerPhase::Move, slider_point_for(tr_sz, &num_sz, 70.0), 10).into_iter().any(|a| a),
+        "held Size press survives 3-finger wheel tap");
+    let _ = touch_apply(&mut wh, 1, PointerPhase::Up, slider_point_for(tr_sz, &num_sz, 70.0), 10);
+    wh.publish();
+    assert!((wh.snap.tool_setting("size").unwrap().value - 70.0).abs() < 3.0);
+
+    let grab = color_bubble_grab(&mut wh);
+    for (phase, pos) in [(ContactPhase::Down, [100.0, 100.0]), (ContactPhase::Move, [640.0, 420.0]), (ContactPhase::Up, [640.0, 420.0])] {
+        let _ = wh.session.dispatch(UiAction::Bubble {
+            action: BubbleAction::Drag { grab, phase, position: pos, viewport: wh.viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas },
+        });
+    }
+    sync_repro_host(&mut wh);
+    let color_before_bubble = wh.session.state().colors.foreground;
+    let bc = wh.snap.bubble_placements.last().unwrap().center;
+    let _ = touch_apply(&mut wh, 30, PointerPhase::Down, [bc[0] + 18.0, bc[1] - 10.0], 300);
+    let _ = touch_apply(&mut wh, 30, PointerPhase::Up, [bc[0] + 18.0, bc[1] - 10.0], 10);
+    assert_ne!(wh.session.state().colors.foreground, color_before_bubble);
+    let _ = touch_apply(&mut wh, 31, PointerPhase::Down, [bc[0] - 12.0, bc[1]], 300);
+    let _ = touch_apply(&mut wh, 32, PointerPhase::Down, [bc[0] + 12.0, bc[1]], 15);
+    let _ = touch_apply(&mut wh, 33, PointerPhase::Down, [bc[0], bc[1] + 12.0], 15);
+    let bu: Vec<_> = wh.touch(31, PointerPhase::Up, [bc[0] - 12.0, bc[1]], 15).into_ui_actions()
+        .chain(wh.touch(32, PointerPhase::Up, [bc[0] + 12.0, bc[1]], 15).into_ui_actions())
+        .chain(wh.touch(33, PointerPhase::Up, [bc[0], bc[1] + 12.0], 15).into_ui_actions())
+        .collect();
+    assert!(bu.iter().any(|a| matches!(a, UiAction::Color { action: ColorAction::Undo })), "3-finger bubble wheel tap must step color history: {bu:?}");
+    for a in bu { wh.session.dispatch(a).unwrap(); }
+    assert_eq!(wh.session.state().colors.foreground, color_before_bubble);
+    assert_eq!(wh.session.engine().undo_len(), doc_hist_before);
+}
+
+fn step_touch_rebuilt(h: &mut ReproHarness, id: u64, phase: PointerPhase, pos: [f32; 2], dt_ms: u64) -> crate::UiEventOutcome {
+    let out = h.touch(id, phase, pos, dt_ms);
+    let actions: Vec<_> = out.ui_actions().cloned().collect();
+    for a in actions { h.session.dispatch(a).unwrap(); }
+    h.publish();
+    let _ = h.build();
+    out
+}
+
+fn step_mouse_rebuilt(h: &mut ReproHarness, phase: PointerPhase, pos: [f32; 2], dt_ms: u64) {
+    h.now += dt_ms * MS;
+    let ev = PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, h.viewport, h.now).with_device_ns(h.now);
+    let out = h.host.dispatch_pointer(ev);
+    for a in out.into_ui_actions() { h.session.dispatch(a).unwrap(); }
+    h.publish();
+    let _ = h.build();
+}
+
+fn scrolling_illustrator_harness() -> ReproHarness {
+    const POLICY_VIEWPORT: (f32, f32) = (1440.0, 900.0);
+    const POLICY_BRUSH_SIZE: f32 = 30.0;
+    let mut h = ReproHarness::new(Platform::Gtk, POLICY_VIEWPORT.into(), WorkspacePreset::Illustrator);
+    h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: POLICY_BRUSH_SIZE });
+    h.dispatch_and_publish(UiAction::SetToolSetting { id: "flow".into(), value: 0.50 });
+    let _ = h.build();
+    h
+}
+
+fn color_panel_wheel_rect(h: &ReproHarness) -> ctk_scene::Rect {
+    h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit) {
+        Some((layer_ui::Panel::Color, PanelPart::ColorWheelStage { wheel, .. })) => Some(wheel.translate(r.x, r.y)),
+        _ => None,
+    }).expect("Color panel wheel")
+}
+
+#[test]
+fn wheel_chords_and_scrolling_slider_taps_survive_second_finger_with_rebuilds() {
+    for size_first in [false, true] {
+        let mut h = scrolling_illustrator_harness();
+        let wc = ReproHarness::center(color_panel_wheel_rect(&h));
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let c0 = h.session.state().colors.foreground;
+        let pick = [wc[0] + 18.0, wc[1] - 14.0];
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, pick, 10);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, pick, 10);
+        let c1 = h.session.state().colors.foreground;
+        assert_ne!(c1, c0);
+
+        let w1 = [wc[0] - 14.0, wc[1] + 8.0];
+        let w2 = [wc[0] + 14.0, wc[1] + 8.0];
+        let s_down = slider_point_for(tr_sz, &num_sz, 45.0);
+        let s_end = slider_point_for(tr_sz, &num_sz, 85.0);
+        if size_first {
+            let _ = step_touch_rebuilt(&mut h, 3, PointerPhase::Down, s_down, 350);
+            let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, w1, 25);
+            let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Down, w2, 25);
+        } else {
+            let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, w1, 350);
+            let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Down, w2, 25);
+            let _ = step_touch_rebuilt(&mut h, 3, PointerPhase::Down, s_down, 25);
+        }
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, w1, 25);
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Up, w2, 25);
+        let _ = step_touch_rebuilt(&mut h, 3, PointerPhase::Move, s_end, 25);
+        let _ = step_touch_rebuilt(&mut h, 3, PointerPhase::Up, s_end, 25);
+        assert_eq!(h.session.state().colors.foreground, c0, "size_first={size_first}: two-finger wheel tap must undo color");
+        assert!((h.snap.tool_setting("size").unwrap().value - 85.0).abs() < 4.0, "size_first={size_first}: Size must reach 85, got {}", h.snap.tool_setting("size").unwrap().value);
+
+        if !size_first {
+            let w3 = [wc[0], wc[1] - 14.0];
+            let _ = step_touch_rebuilt(&mut h, 11, PointerPhase::Down, w1, 350);
+            let _ = step_touch_rebuilt(&mut h, 12, PointerPhase::Down, w2, 10);
+            let _ = step_touch_rebuilt(&mut h, 11, PointerPhase::Move, [w1[0] - 10.0, w1[1]], 10);
+            let _ = step_touch_rebuilt(&mut h, 13, PointerPhase::Down, w3, 10);
+            let _ = step_touch_rebuilt(&mut h, 11, PointerPhase::Up, [w1[0] - 10.0, w1[1]], 10);
+            let _ = step_touch_rebuilt(&mut h, 12, PointerPhase::Up, w2, 10);
+            let _ = step_touch_rebuilt(&mut h, 13, PointerPhase::Up, w3, 10);
+            assert_eq!(h.session.state().colors.foreground, c1, "drifting third finger on wheel must still join wheel group for Redo");
+        }
+    }
+
+    let overlapping_taps = |duplicate_size: bool| {
+        let mut h = scrolling_illustrator_harness();
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+        let p1 = slider_point_for(tr_sz, &num_sz, 45.0);
+        let p2 = if duplicate_size { slider_point_for(tr_sz, &num_sz, 85.0) } else { slider_point_for(tr_fl, &num_fl, 0.45) };
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, p1, 25);
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Down, p2, 25);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, p1, 25);
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Up, p2, 25);
+        assert!((h.snap.tool_setting("size").unwrap().value - 45.0).abs() < 3.0, "dup={duplicate_size}: Size={}", h.snap.tool_setting("size").unwrap().value);
+        if !duplicate_size {
+            assert!((h.snap.tool_setting("flow").unwrap().value - 0.45).abs() < 0.03, "Strength={}", h.snap.tool_setting("flow").unwrap().value);
+        }
+    };
+    overlapping_taps(false);
+    overlapping_taps(true);
+
+    for lift_strength_first in [true, false] {
+        let mut h = scrolling_illustrator_harness();
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+        let p_sz30 = slider_point_for(tr_sz, &num_sz, 30.0);
+        let p_sz85 = slider_point_for(tr_sz, &num_sz, 85.0);
+        let p_fl22 = slider_point_for(tr_fl, &num_fl, 0.22);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, p_sz30, 25);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Move, p_sz85, 25);
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Down, p_fl22, 25);
+        if lift_strength_first {
+            let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Up, p_fl22, 25);
+            let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, p_sz85, 25);
+        } else {
+            let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, p_sz85, 25);
+            let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Up, p_fl22, 25);
+        }
+        assert!((h.snap.tool_setting("size").unwrap().value - 85.0).abs() < 4.0);
+        assert!((h.snap.tool_setting("flow").unwrap().value - 0.22).abs() < 0.04, "lift_strength_first={lift_strength_first}: got {}", h.snap.tool_setting("flow").unwrap().value);
+    }
+
+    for mouse_lifts_first in [true, false] {
+        let mut h = scrolling_illustrator_harness();
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+        let p_sz70 = slider_point_for(tr_sz, &num_sz, 70.0);
+        let p_fl22 = slider_point_for(tr_fl, &num_fl, 0.22);
+        step_mouse_rebuilt(&mut h, PointerPhase::Down, p_sz70, 25);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, p_fl22, 25);
+        if mouse_lifts_first {
+            step_mouse_rebuilt(&mut h, PointerPhase::Up, p_sz70, 25);
+            let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, p_fl22, 25);
+        } else {
+            let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, p_fl22, 25);
+            step_mouse_rebuilt(&mut h, PointerPhase::Up, p_sz70, 25);
+        }
+        assert!((h.snap.tool_setting("flow").unwrap().value - 0.22).abs() < 0.04, "mouse_lifts_first={mouse_lifts_first}: got {}", h.snap.tool_setting("flow").unwrap().value);
+    }
+
+    let mouse_wheel_plus_tap = || {
+        let mut h = scrolling_illustrator_harness();
+        let wc = ReproHarness::center(color_panel_wheel_rect(&h));
+        let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+        let p_fl22 = slider_point_for(tr_fl, &num_fl, 0.22);
+        let c0 = h.session.state().colors.foreground;
+        step_mouse_rebuilt(&mut h, PointerPhase::Down, [wc[0] - 12.0, wc[1] + 10.0], 25);
+        step_mouse_rebuilt(&mut h, PointerPhase::Move, [wc[0] - 12.0, wc[1] - 24.0], 25);
+        let picked = h.session.state().colors.foreground;
+        assert_ne!(picked, c0);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, p_fl22, 25);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, p_fl22, 25);
+        step_mouse_rebuilt(&mut h, PointerPhase::Up, [wc[0] - 12.0, wc[1] - 24.0], 25);
+        assert_eq!(h.session.state().colors.foreground, picked);
+        assert!((h.snap.tool_setting("flow").unwrap().value - 0.22).abs() < 0.04);
+    };
+    mouse_wheel_plus_tap();
+}
+
+#[test]
+fn duplicate_setting_drains_and_single_scroll_owner_keeps_scrub_beside_scroll() {
+    use layer_ui::Panel;
+
+    for (first_is_track, second_is_track) in [(true, true), (false, false), (true, false), (false, true)] {
+        let mut h = scrolling_illustrator_harness();
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_num = ReproHarness::center(find_tool_panel_readout(&h, "size"));
+        let p_sz30 = slider_point_for(tr_sz, &num_sz, 30.0);
+        let p_sz85 = slider_point_for(tr_sz, &num_sz, 85.0);
+        let p_dup = slider_point_for(tr_sz, &num_sz, 120.0);
+        let p_low = slider_point_for(tr_sz, &num_sz, 16.0);
+        let (f1_start, f1_end) = if first_is_track { (p_sz30, p_sz85) } else { (p_num, [p_num[0], p_num[1] - 65.0]) };
+        let (f2_start, f2_end) = if second_is_track { (p_dup, p_low) } else { (p_num, [p_num[0], p_num[1] + 45.0]) };
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, f1_start, 10);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Move, f1_end, 10);
+        let held = h.snap.tool_setting("size").unwrap().value;
+        assert!(held > 35.0, "first_is_track={first_is_track}: held={held}");
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Down, f2_start, 10);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, f1_end, 10);
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Move, f2_end, 10);
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Up, f2_end, 10);
+        assert!((h.snap.tool_setting("size").unwrap().value - held).abs() < 1.0,
+            "first_is_track={first_is_track} second_is_track={second_is_track}: expected {held}, got {}", h.snap.tool_setting("size").unwrap().value);
+    }
+
+    let scroll_key_of = |h: &ReproHarness| h.host.latest_layout().scroll_bindings.iter_routed()
+        .find(|(_, b, hit)| b.max_scroll_y > 0.0 && b.axis == ctk::GestureAxis::Vertical && matches!(hit.owner, crate::hit::ComponentKey::Panel(_, Panel::ToolSettings)))
+        .map(|(&k, _, _)| k)
+        .expect("ToolSettings vertical scroll binding");
+
+    for second_scrubs_number in [false, true] {
+        let mut h = scrolling_illustrator_harness();
+        let sk = scroll_key_of(&h);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+        let s1 = slider_point_for(tr_sz, &num_sz, 30.0);
+        let s2 = if second_scrubs_number { ReproHarness::center(find_tool_panel_readout(&h, "flow")) } else { slider_point_for(tr_fl, &num_fl, 0.50) };
+        let s2_end = if second_scrubs_number { [s2[0], s2[1] - 29.0] } else { [s2[0], s2[1] - 12.0] };
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Down, s1, 10);
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Down, s2, 10);
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Move, [s1[0], s1[1] - 12.0], 10);
+        let y_after_1 = h.host.scroll_offset(sk);
+        assert!((y_after_1 - 12.0).abs() < 1.5, "first finger scrolled ToolSettings by 12: {y_after_1}");
+        let _ = step_touch_rebuilt(&mut h, 2, PointerPhase::Move, s2_end, 10);
+        assert!((h.host.scroll_offset(sk) - y_after_1).abs() < 0.5, "second_scrubs_number={second_scrubs_number}: view scroll unchanged at {}", h.host.scroll_offset(sk));
+        let lift2 = step_touch_rebuilt(&mut h, 2, PointerPhase::Up, s2_end, 10);
+        assert!(!lift2.ops.iter().any(|op| matches!(op, crate::AppOutputOp::Effect(ctk::Effect::StartFling(_)))), "lifting finger 2 must not start a fling");
+        if second_scrubs_number {
+            assert!(h.snap.tool_setting("flow").unwrap().value > 0.54, "Strength number scrubbed beside scroll: {}", h.snap.tool_setting("flow").unwrap().value);
+        }
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Move, [s1[0], s1[1] - 26.0], 10);
+        assert!((h.host.scroll_offset(sk) - 26.0).abs() < 1.5, "second_scrubs_number={second_scrubs_number}: first finger keeps scrolling to 26, got {}", h.host.scroll_offset(sk));
+        let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, [s1[0], s1[1] - 26.0], 10);
     }
 }

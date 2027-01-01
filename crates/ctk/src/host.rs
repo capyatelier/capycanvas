@@ -1111,6 +1111,8 @@ where
     }
     let cancelled_hover = if preserve_pointer_chrome { false } else { shell.remember_pointer_position(&event) };
     let had_menu = shell.popups.top_menu().is_some();
+    let marked_pair = down && press.is_live_adjustment() && components.has_other_live_adjustment(event.source);
+    if marked_pair { components.clear_adjustment_tap_dismiss(); }
     let mut tap_dismiss = Vec::new();
     let mut surface_check = None;
     if down && !preserve_pointer_chrome {
@@ -1123,7 +1125,7 @@ where
             out.cursor_changed |= state.as_mut().cursor_decision() != prev_cursor;
             return out;
         }
-        if press.kind() == crate::hit::PressHitKind::Control {
+        if press.kind() == crate::hit::PressHitKind::Control && !marked_pair {
             let drag_keeps = event.source.is_primary()
                 .then(|| hit.as_ref().and_then(|(routed, rect)| {
                     let ctx = make_ctx(state, scrolls);
@@ -1140,7 +1142,7 @@ where
         PointerPhase::Down => Some(event.press_or_alloc()),
         _ => event.press_id().or_else(|| components.active_press(event.source)),
     };
-    let event = event.with_press_id(press_id);
+    let event = event.with_press_id(press_id).with_live_adjustment(press.is_live_adjustment());
     components.fill_interaction_snapshot(&mut state.as_mut().before_interaction);
     let (source, phase) = (event.source, event.phase);
     let (upd, transition) = {
