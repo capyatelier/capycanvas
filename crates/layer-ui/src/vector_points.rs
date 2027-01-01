@@ -53,7 +53,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn points_layer(&self) -> Option<OccurrenceHandle> {
         self.editing_vector_layer().filter(|_| self.layer_interaction.tool == LayerCanvasTool::EditPoints)
     }
-    fn points_object(&self, layer: OccurrenceHandle) -> Option<Cow<'_, VectorObject>> {
+    pub(super) fn points_object(&self, layer: OccurrenceHandle) -> Option<Cow<'_, VectorObject>> {
         self.text_curve(layer)
             .or_else(|| self.balloon_body_curve(layer))
             .map(Cow::Owned)
@@ -80,12 +80,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else { 0u8.hash(state); }
     }
 
-    pub(super) fn vector_points_hit_data(&self, object: &VectorObject) -> (Vec<[f64; 2]>, Vec<PathItem>) {
+    pub(super) fn vector_points_hit_data(&self, object: &VectorObject) -> (Vec<[f64; 2]>, Vec<(PathItem, layer_core::authored::Affine64)>) {
         let handles = self.vector_points.selected.iter()
             .filter(|r| self.point_selected(object, **r)).filter_map(|r| anchor_of(object, *r).map(|a| (r.path, a)))
             .flat_map(|(path, a)| [(path, a.incoming(), a.in_handle()), (path, a.outgoing(), a.out_handle())])
             .filter(|(_, _, offset)| *offset != [0.; 2]).map(|(path, at, _)| path_plane(object, path).map(at)).collect();
-        (handles, self.edited_paths(object).into_iter().cloned().collect())
+        let paths = self.edited_paths(object).into_iter().map(|path| (path.clone(), path_plane(object, path.id))).collect();
+        (handles, paths)
     }
     fn edited_paths<'a>(&'a self, object: &'a VectorObject) -> Vec<&'a PathItem> {
         let replaced = match &self.vector_points.gesture { Some(Gesture::Drag { edited: Some(edited), .. }) => Some(edited), _ => None };
@@ -108,7 +109,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.vector_points.geometries = self.points_object(layer).map(|object| self.vector_points.selected.iter()
             .filter_map(|r| path_of(&object, r.path).map(|path| (r.path, path.geometry.clone()))).collect()).unwrap_or_default();
     }
-    fn point_part(&self, object: &VectorObject, point: [f64; 2], reach: f64) -> Option<Part> {
+    fn point_part(&self, object: &VectorObject, point: [f64; 2], line_reach: f64, handle_reach: super::transform_frame::HandleReach) -> Option<Part> {
         let handles = self.vector_points.selected.iter().filter(|r| self.point_selected(object, **r)).filter_map(|r| anchor_of(object, *r).map(|a| (*r, a)))
             .flat_map(|(r, a)| [(Part::Handle(r, false), a.incoming(), a.in_handle(), r.path), (Part::Handle(r, true), a.outgoing(), a.out_handle(), r.path)])
             .filter(|(_, _, offset, _)| *offset != [0.; 2]).map(|(part, at, _, pid)| (part, path_plane(object, pid).map(at)));
@@ -118,18 +119,24 @@ impl<R: CanvasRenderer> UiSession<R> {
             path.geometry.subpaths().iter().enumerate().flat_map(move |(s, subpath)| subpath.anchors().enumerate()
                 .map(move |(i, a)| (Part::Anchor(PointRef { path: path.id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } }), plane.map(a.point()))))
         });
-        handles.chain(anchors).map(|(part, at)| (distance(at, point), part)).filter(|(d, _)| *d <= reach)
-            .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, part)| part)
-            .or_else(|| paths.iter().filter_map(|path| {
-                let plane = path_plane(object, path.id);
-                let inv = plane.inverse()?;
-                let local_tol = (reach * 0.1 * inv.max_scale()).max(1e-6);
-                path.nearest_segment(inv.map(point), local_tol).map(|hit| {
-                    let at = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t);
-                    (path.id, distance(plane.map(at), point), hit)
-                })
+        let segment = paths.iter().filter_map(|path| {
+            let plane = path_plane(object, path.id);
+            let inv = plane.inverse()?;
+            let local_tol = (line_reach * 0.1 * inv.max_scale()).max(1e-6);
+            path.nearest_segment(inv.map(point), local_tol).map(|hit| {
+                let seg = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize);
+                let at = seg.point(hit.t);
+                (path.id, distance(plane.map(at), point), hit, seg, plane, local_tol)
             })
-                .filter(|(_, d, _)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(id, _, hit)| Part::Segment(id, hit)))
+        }).filter(|(_, d, ..)| *d <= line_reach).min_by(|a, b| a.1.total_cmp(&b.1));
+        let point_reach = segment.map_or(handle_reach.full, |(_, _, _, seg, plane, tol)| {
+            let (mut length, mut last) = (0., plane.map(seg.from));
+            seg.flatten(tol, |p, _| { let next = plane.map(p); length += distance(last, next); last = next; });
+            (length * 0.25).clamp(handle_reach.near, handle_reach.full)
+        });
+        handles.chain(anchors).map(|(part, at)| (distance(at, point), part)).filter(|(d, _)| *d <= point_reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, part)| part)
+            .or_else(|| segment.map(|(id, _, hit, ..)| Part::Segment(id, hit)))
     }
     pub(super) fn remember_vector_points_after_commit(&mut self, layer: OccurrenceHandle) {
         self.remember_vector_points(layer);
@@ -145,13 +152,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_vector_points();
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 let object = self.points_object(layer).ok_or("The vector layer was removed")?.into_owned();
-                let reach = self.vector_pick_reach(event.tool);
+                let line_reach = self.vector_pick_reach(event.tool);
+                let handle_reach = if event.tool == layer_engine::ToolKind::Finger {
+                    self.handle_reach(event.tool)
+                } else {
+                    super::transform_frame::HandleReach { full: line_reach, near: line_reach }
+                };
                 let selected: BTreeSet<_> = self.vector_points.selected.iter().copied().filter(|r| self.point_selected(&object, *r) && anchor_of(&object, *r).is_some()).collect();
                 if selected != self.vector_points.selected || self.vector_points.layer != Some(layer) { self.vector_taps.clear_sequence(); }
                 self.vector_points.selected = selected;
-                let Some(part) = self.point_part(&object, point, reach) else {
+                let Some(part) = self.point_part(&object, point, line_reach, handle_reach) else {
                     self.vector_taps.clear_sequence();
-                    let hit = self.engine.document().scene().vector_layer(layer).and_then(|object| self.with_vector_index(layer, |idx| idx.hit(object, point, reach)));
+                    let hit = self.engine.document().scene().vector_layer(layer).and_then(|object| self.with_vector_index(layer, |idx| idx.hit(object, point, line_reach)));
                     if let Some(id) = hit {
                         self.vector_points.selected.clear();
                         self.select_vector_items(layer, [id].into())?;

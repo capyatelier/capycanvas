@@ -2316,7 +2316,7 @@ fn reported_transform_resize_rotate_undo_redo_apply_then_one_drawing_undo() {
         assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
 
         let top = Point { x: (resized_quad[0].x + resized_quad[1].x) * 0.5, y: (resized_quad[0].y + resized_quad[1].y) * 0.5 };
-        let rot = Point { x: top.x, y: top.y - s.ruler_reach() * 2.5 };
+        let rot = Point { x: top.x, y: top.y - 30. * s.ruler_unit() };
         pen_at(&mut s, 20, PenPhase::Down, [rot.x, rot.y]);
         pen_at(&mut s, 21, PenPhase::Move, [rot.x + 80., rot.y + 40.]);
         pen_at(&mut s, 22, PenPhase::Up, [rot.x + 80., rot.y + 40.]);

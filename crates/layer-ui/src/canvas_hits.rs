@@ -1,4 +1,4 @@
-use super::{operation::{inside_convex, nearest_handle}, transform_frame::{Frame, FrameHandle}, *};
+use super::{operation::{inside_convex, nearest_handle}, transform_frame::{Frame, FrameHandle, HandleReach}, *};
 use layer_core::authored::{Affine64, vector::{PathItem, Record, VectorObject}};
 use layer_core::{Affine, Point, Rect};
 use std::{hash::{Hash, Hasher}, sync::Arc};
@@ -6,17 +6,21 @@ use std::{hash::{Hash, Hasher}, sync::Arc};
 #[derive(Debug)]
 pub(super) enum TransformHit {
     All,
-    Active { basis: Affine, inverse: Affine, handles: Vec<Point>, corners: Option<[Point; 4]>, reach: f32 },
+    Active { basis: Affine, inverse: Affine, handles: Vec<Point>, pivot: Option<Point>, corners: [Point; 4], move_inside: bool, reach: HandleReach },
     Selection { bounds: Rect, inverted: bool },
 }
+
+pub(super) type BalloonHandlesHit = ([[f64; 2]; 4], Vec<([f64; 2], bool)>);
 
 #[derive(Debug)]
 pub(super) struct VectorHit {
     pub(super) layers: Vec<(VectorObject, [f64; 2])>,
     pub(super) reach: f64,
-    pub(super) frame: Option<(Frame, f64)>,
+    pub(super) handle_reach: HandleReach,
+    pub(super) frame: Option<(Frame, f64, HandleReach)>,
     pub(super) point_handles: Vec<[f64; 2]>,
-    pub(super) edited_paths: Vec<PathItem>,
+    pub(super) balloon_handles: Option<BalloonHandlesHit>,
+    pub(super) edited_paths: Vec<(PathItem, Affine64)>,
     pub(super) picks_texts: bool,
     pub(super) selected: Option<Arc<std::collections::BTreeSet<layer_core::authored::vector::ItemId>>>,
 }
@@ -34,10 +38,10 @@ pub(super) fn vector_candidate_paths(object: &VectorObject, local: [f64; 2], rea
         .filter(|path| path.pickable())
 }
 
-pub(super) type ObjectHit = (Option<Frame>, f64, Vec<(Affine64, [f64; 2])>);
+pub(super) type ObjectHit = (Option<Frame>, f64, HandleReach, Vec<(Affine64, [f64; 2])>);
 
-pub(super) fn object_hit_contains((frame, reach, boxes): &ObjectHit, point: [f64; 2]) -> bool {
-    frame.is_some_and(|frame| frame.hit(point, *reach).is_some())
+pub(super) fn object_hit_contains((frame, unit, reach, boxes): &ObjectHit, point: [f64; 2]) -> bool {
+    frame.is_some_and(|frame| frame.hit(point, *unit, *reach).is_some())
         || boxes.iter().any(|&(inverse, extent)| {
             let [x, y] = inverse.map(point);
             (0. ..extent[0]).contains(&x) && (0. ..extent[1]).contains(&y)
@@ -63,16 +67,22 @@ impl CanvasObjectHitSnapshot {
         match &self.mode {
             HitMode::Trial(handles) => {
                 let at = [surface[0] / self.dpi, surface[1] / self.dpi];
-                handles.iter().any(|&c| super::filter_handles::filter_handle_contains(c, at))
+                handles.iter().any(|&c| super::filter_handles::filter_handle_contains(c, at, PointerKind::Touch))
             }
             HitMode::Canvas { transform, clone_disc, objects, vector, guides } => {
                 let p = self.input.map(Point { x: surface[0], y: surface[1] });
                 let hit_transform = transform.as_deref().is_some_and(|t| match t {
                     TransformHit::All => true,
-                    TransformHit::Active { basis, inverse, handles, corners, reach } => {
+                    TransformHit::Active { basis, inverse, handles, pivot, corners, move_inside, reach } => {
                         let local = inverse.map(p);
-                        nearest_handle(handles.iter().copied().map(|q| ((), q)), local, *reach, *basis).is_some()
-                            || corners.as_ref().is_some_and(|c| inside_convex(c, local))
+                        if *move_inside && inside_convex(corners, local) {
+                            return true;
+                        }
+                        let world = |q: Point| { let q = basis.map(q); [f64::from(q.x), f64::from(q.y)] };
+                        let (edge, other) = reach.scale_reach(corners.map(world), [2., 2.], [f64::from(p.x), f64::from(p.y)]);
+                        let limit = if *move_inside { other } else { edge } as f32;
+                        nearest_handle(handles.iter().copied().map(|q| ((), q)), local, limit, *basis).is_some()
+                            || pivot.is_some_and(|q| nearest_handle([((), q)], local, reach.near as f32, *basis).is_some())
                     }
                     TransformHit::Selection { bounds, inverted } => {
                         *inverted != (bounds.min.x <= p.x && p.x < bounds.max.x && bounds.min.y <= p.y && p.y < bounds.max.y)
@@ -85,22 +95,28 @@ impl CanvasObjectHitSnapshot {
                 let point = self.camera.surface_to_document64(surface.map(f64::from));
                 objects.as_deref().is_some_and(|o| object_hit_contains(o, point))
                     || vector.as_deref().is_some_and(|v| {
-                        if v.frame.is_some_and(|(f, r)| matches!(f.hit(point, r), Some(FrameHandle::Scale(_) | FrameHandle::Rotate))) {
+                        if v.frame.is_some_and(|(f, u, r)| matches!(f.hit(point, u, r), Some(FrameHandle::Scale(_) | FrameHandle::Rotate))) {
                             return true;
                         }
-                        if let Some((first, offset)) = v.layers.first() {
+                        if let Some((_, offset)) = v.layers.first() {
                             let local = [point[0] - offset[0], point[1] - offset[1]];
-                            let near = |at: [f64; 2]| (at[0] - local[0]).hypot(at[1] - local[1]) <= v.reach;
-                            let transform = first.transform();
-                            let inverse = first.inverse_transform();
-                            let unmapped = inverse.map(local);
-                            let local_tol = (v.reach * 0.1 * inverse.max_scale()).max(1e-6);
-                            if v.point_handles.iter().copied().any(near)
-                                || v.edited_paths.iter().any(|path| {
-                                    path.geometry.subpaths().iter().any(|s| s.anchors().any(|a| near(transform.map(a.point()))))
-                                        || path.nearest_segment(unmapped, local_tol).is_some_and(|hit| {
-                                            let at = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t);
-                                            near(transform.map(at))
+                            let near_line = |at: [f64; 2]| (at[0] - local[0]).hypot(at[1] - local[1]) <= v.reach;
+                            let near_handle = |at: [f64; 2]| (at[0] - local[0]).hypot(at[1] - local[1]) <= v.handle_reach.full;
+                            if let Some((corners, handles)) = &v.balloon_handles {
+                                let (edge, other) = v.handle_reach.scale_reach(*corners, [2., 2.], local);
+                                if handles.iter().any(|&(at, is_body)| (at[0] - local[0]).hypot(at[1] - local[1]) <= if is_body { edge } else { other }) {
+                                    return true;
+                                }
+                            }
+                            if v.point_handles.iter().copied().any(near_handle)
+                                || v.edited_paths.iter().any(|(path, plane)| {
+                                    path.geometry.subpaths().iter().any(|s| s.anchors().any(|a| near_handle(plane.map(a.point()))))
+                                        || plane.inverse().is_some_and(|inverse| {
+                                            let local_tol = (v.reach * 0.1 * inverse.max_scale()).max(1e-6);
+                                            path.nearest_segment(inverse.map(local), local_tol).is_some_and(|hit| {
+                                                let at = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t);
+                                                near_line(plane.map(at))
+                                            })
                                         })
                                 })
                             {

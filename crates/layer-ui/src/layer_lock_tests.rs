@@ -530,7 +530,7 @@ fn folder_image_vector_locks_and_canvas_drag_never_pick_layer_underneath() {
             assert_eq!(s.engine.checkpoint(), before_cp, "Scale handle no undo {case:?}");
 
             s.dismiss_notice();
-            let rotate_y = 20. - s.ruler_reach() * 2.5;
+            let rotate_y = 20. - 30. * s.ruler_unit();
             let before_cp = s.engine.checkpoint();
             let before_notice = s.last_notice_id();
             drag_doc(&mut s, [60., rotate_y], [95., rotate_y + 10.], 23);

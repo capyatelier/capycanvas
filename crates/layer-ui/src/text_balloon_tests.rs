@@ -2543,7 +2543,7 @@ fn the_frame_shows_balloons_as_they_will_be_and_escape_puts_them_back() {
         let (before, steps, frame) = (object(&s), s.engine.undo_len(), s.vector_frame().unwrap());
         for (handle, to, lays_out) in [([1., 0.5], [-0.8, 0.5], true), ([1., 0.5], [1.4, 0.5], true), ([1., 1.], [1.3, 1.3], false), ([0.5, 0.], [0.9, 0.5], false)] {
             let turns = handle == [0.5, 0.];
-            let from = if turns { frame.handles(f64::from(s.ruler_reach())).into_iter().find(|(handle, _)| *handle == super::transform_frame::FrameHandle::Rotate).unwrap().1 } else { frame.unit.map(handle) };
+            let from = if turns { frame.handles(f64::from(s.ruler_unit())).into_iter().find(|(handle, _)| *handle == super::transform_frame::FrameHandle::Rotate).unwrap().1 } else { frame.unit.map(handle) };
             for end in [PenPhase::Cancel, PenPhase::Up] {
                 let at = |s: &mut UiSession<Recorder>, i: u64, phase, point: [f64; 2]| {
                     let mut e = event(s, 500 + i, phase, 0.5);

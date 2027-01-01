@@ -224,27 +224,31 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if layers.is_empty() { return None; }
-        let frame = move_layer.and_then(|_| self.vector_frame()).map(|f| (f, f64::from(self.ruler_reach())));
-        let (point_handles, edited_paths) = if let Some(layer) = points_layer {
-            let object = scene.vector_layer(layer)?;
-            self.vector_points_hit_data(&self.text_curve(layer).unwrap_or_else(|| object.clone()))
+        let unit = f64::from(self.ruler_unit());
+        let handle_reach = self.handle_reach(layer_engine::ToolKind::Finger);
+        let frame = move_layer.filter(|_| self.selected_single_balloon().is_none()).and_then(|_| self.vector_frame()).map(|f| (f, unit, handle_reach));
+        let (point_handles, balloon_handles, edited_paths) = if let Some(layer) = points_layer {
+            let object = self.points_object(layer)?;
+            let (handles, paths) = self.vector_points_hit_data(&object);
+            (handles, None, paths)
         } else if let Some(layer) = move_layer {
             let offset = scene.occurrence_offset64(layer);
-            (
-                self.text_bracket_grips()
-                    .into_iter()
-                    .chain(self.balloon_handle_grips())
-                    .map(|at| [at[0] - offset[0], at[1] - offset[1]])
-                    .collect(),
-                Vec::new(),
-            )
+            let brackets = self.text_bracket_grips()
+                .into_iter()
+                .map(|at| [at[0] - offset[0], at[1] - offset[1]])
+                .collect();
+            let balloon = self.balloon_handle_hit_data().map(|(corners, handles)| (
+                corners.map(|at| [at[0] - offset[0], at[1] - offset[1]]),
+                handles.into_iter().map(|(at, is_body)| ([at[0] - offset[0], at[1] - offset[1]], is_body)).collect(),
+            ));
+            (brackets, balloon, Vec::new())
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), None, Vec::new())
         };
         let selected = self.finger.object.is_some().then(|| self.selected_vector_items().map(|s| s.items.clone()).unwrap_or_default());
         Some(super::canvas_hits::VectorHit {
-            layers, reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
-            frame, point_handles, edited_paths, picks_texts: points_layer.is_none(), selected,
+            layers, reach: self.vector_pick_reach(layer_engine::ToolKind::Finger), handle_reach,
+            frame, point_handles, balloon_handles, edited_paths, picks_texts: points_layer.is_none(), selected,
         })
     }
     pub(super) fn selected_vector_items(&self) -> Option<&VectorItemSelection> {
@@ -401,10 +405,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform: translation([0.; 2]) }));
         Some(Gesture::Transform { layer, items, motion_items, frame, handle, press, start_angle, original, latest: None, delta: None, balloon_words, balloons, tap_item, tap_local, strayed: false })
     }
-    fn begin_vector_transform(&mut self, layer: OccurrenceHandle, point: [f64; 2], tap: Option<(ItemId, ([f64; 2], f64))>) -> Option<Gesture> {
+    fn begin_vector_transform(&mut self, layer: OccurrenceHandle, point: [f64; 2], tool: layer_engine::ToolKind, tap: Option<(ItemId, ([f64; 2], f64))>) -> Option<Gesture> {
         if self.selected_single_balloon().is_some() { return None; }
         let frame = self.vector_frame()?;
-        let handle = frame.hit(point, f64::from(self.ruler_reach())).filter(|handle| matches!(handle, FrameHandle::Scale(_) | FrameHandle::Rotate))?;
+        let handle = frame.hit(point, f64::from(self.ruler_unit()), self.handle_reach(tool)).filter(|handle| matches!(handle, FrameHandle::Scale(_) | FrameHandle::Rotate))?;
         let items = self.selected_vector_items()?.items.clone();
         self.start_vector_transform_gesture(layer, items, frame, handle, point, tap)
     }
@@ -660,7 +664,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.vector_taps.drained = Some((dev, event.device_id));
                     return Ok(true);
                 }
-                if let Some((end, foot)) = self.text_bracket_at(point) {
+                if let Some((end, foot)) = self.text_bracket_at(point, event.tool) {
                     self.vector_taps.clear_sequence();
                     self.vector_moves.gesture = Some(Gesture::Bracket { end, foot, start: point, moved: false });
                     return Ok(true);
@@ -695,7 +699,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.set_active_balloon_body(layer, bid, bkey);
                 }
                 let selected: BTreeSet<ItemId> = self.selected_vector_items().map(|s| (*s.items).clone()).unwrap_or_default();
-                if let Some(gesture) = self.begin_vector_transform(layer, point, mouse_transform_tap.map(|id| (id, (local, reach)))) {
+                if let Some(gesture) = self.begin_vector_transform(layer, point, event.tool, mouse_transform_tap.map(|id| (id, (local, reach)))) {
                     if let Some((lock, holder)) = self.engine.document().position_lock_holder(layer) {
                         self.engine.backend_mut().set_vector_motion(None);
                         return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
@@ -1440,6 +1444,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|p| { let [x, y] = frame.unit.map(p); point(x, y) });
         for i in 0..4 { segments.push(CursorSegment { from: corners[i], to: corners[(i + 1) % 4], distance: 0., marker: 0., scale: 1. }); }
-        if idle && self.vector_paths_editable() { frame.append_handles(f64::from(self.ruler_reach()), |[x, y]| point(x, y), false, segments); }
+        if idle && self.vector_paths_editable() { frame.append_handles(f64::from(self.ruler_unit()), |[x, y]| point(x, y), false, segments); }
     }
 }

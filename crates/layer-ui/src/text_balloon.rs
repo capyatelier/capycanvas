@@ -1166,15 +1166,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(true)
     }
 
-    pub(super) fn hit_balloon_handle(&self, point: [f64; 2], reach: f64) -> Option<(OccurrenceHandle, ItemId, PathItem, Affine64, BalloonHandle)> {
+    pub(super) fn hit_balloon_handle(&self, point: [f64; 2], reach: super::transform_frame::HandleReach) -> Option<(OccurrenceHandle, ItemId, PathItem, Affine64, BalloonHandle)> {
         let (layer, path_id, path, to_canvas) = self.selected_single_balloon()?;
         let recipe = path.balloon.as_deref()?;
         let body_key = self.active_balloon_body_key(layer, path_id, recipe);
         let handles = balloon_handles(&path, body_key, to_canvas);
-        let body_reach = recipe.body(body_key).or_else(|| recipe.bodies.first()).map_or(reach, |body| {
+        let (edge, other) = recipe.body(body_key).or_else(|| recipe.bodies.first()).map_or((reach.full, reach.full), |body| {
             let m = to_canvas.compose(body_frame_transform(body));
             let [x, y, w, h] = body.frame;
-            super::transform_frame::scale_reach([[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|q| m.map(q)), point, reach)
+            reach.scale_reach([[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|q| m.map(q)), [2., 2.], point)
         });
         let priority = |kind: BalloonHandleKind| match kind {
             BalloonHandleKind::TailTip { .. } => 0u8,
@@ -1183,15 +1183,35 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let hit = handles
             .into_iter()
-            .filter(|h| distance(h.canvas_point, point) <= if matches!(h.kind, BalloonHandleKind::Body { .. }) { body_reach } else { reach })
-            .min_by(|a, b| {
-                priority(a.kind)
-                    .cmp(&priority(b.kind))
-                    .then_with(|| distance(a.canvas_point, point).total_cmp(&distance(b.canvas_point, point)))
-            })?;
+            .map(|h| (h, distance(h.canvas_point, point)))
+            .filter(|(h, d)| *d <= if matches!(h.kind, BalloonHandleKind::Body { .. }) { edge } else { other })
+            .min_by(|(a, da), (b, db)| {
+                let (a_near, b_near) = (*da <= reach.near, *db <= reach.near);
+                b_near.cmp(&a_near)
+                    .then_with(|| if a_near { priority(a.kind).cmp(&priority(b.kind)) } else { std::cmp::Ordering::Equal })
+                    .then_with(|| da.total_cmp(db))
+                    .then_with(|| priority(a.kind).cmp(&priority(b.kind)))
+            })
+            .map(|(h, _)| h)?;
         Some((layer, path_id, path, to_canvas, hit))
     }
 
+    pub(super) fn balloon_handle_hit_data(&self) -> Option<super::canvas_hits::BalloonHandlesHit> {
+        let (layer, path_id, path, to_canvas) = self.selected_single_balloon()?;
+        let recipe = path.balloon.as_deref()?;
+        let body_key = self.active_balloon_body_key(layer, path_id, recipe);
+        let body = recipe.body(body_key).or_else(|| recipe.bodies.first())?;
+        let m = to_canvas.compose(body_frame_transform(body));
+        let [x, y, w, h] = body.frame;
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|q| m.map(q));
+        let handles = balloon_handles(&path, body_key, to_canvas)
+            .into_iter()
+            .map(|h| (h.canvas_point, matches!(h.kind, BalloonHandleKind::Body { .. })))
+            .collect();
+        Some((corners, handles))
+    }
+
+    #[cfg(test)]
     pub(super) fn balloon_handle_grips(&self) -> Vec<[f64; 2]> {
         let Some((layer, path_id, path, to_canvas)) = self.selected_single_balloon() else {
             return Vec::new();
@@ -1205,7 +1225,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let point = [f64::from(p.x), f64::from(p.y)];
         match event.phase {
             PenPhase::Down => {
-                let reach = f64::from(self.ruler_reach()).max(self.vector_pick_reach(event.tool));
+                let reach = self.handle_reach(event.tool);
                 let Some((layer, path_id, path, to_canvas, handle)) = self.hit_balloon_handle(point, reach) else {
                     return Ok(false);
                 };

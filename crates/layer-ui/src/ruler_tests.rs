@@ -313,7 +313,7 @@ fn a_press_takes_the_nearer_handle_and_only_the_line_that_shows() {
     let mut s = page_session();
     pick_ruler(&mut s, RulerKind::Symmetry);
     let middle = page_middle(&s);
-    let reach = s.ruler_reach();
+    let reach = rulers::HIT_DISTANCE * s.ruler_unit();
     let id = guides(&s)[0].id;
     let place = |s: &mut UiSession<Recorder>, end: Point| {
         let geometry = layer_core::RulerGeometry::from_drag(RulerKind::Symmetry, middle, end);
@@ -4890,7 +4890,7 @@ fn wall_ellipse_center_mark_draws_and_grabs_at_wall_center_and_moves_whole_guide
     let center_screen = { let [x, y] = map(center); Point { x, y } };
     assert!(sight_centers.iter().any(|p| p.distance(wc_screen) < 0.5), "center cross draws at wall_center: {sight_centers:?} vs {wc_screen:?}");
     assert!(sight_centers.iter().all(|p| p.distance(center_screen) > 1.0), "center cross does not draw at geometric midpoint");
-    assert!(s.rulers_at(wc, true).iter().any(|(r, g)| r.id == wall_ruler.id && matches!(g, rulers::Grab::EllipseCenter)));
+    assert!(s.rulers_at(wc, true, layer_engine::ToolKind::Pen).iter().any(|(r, g)| r.id == wall_ruler.id && matches!(g, rulers::Grab::EllipseCenter)));
     assert!(wall_ruler.geometry.ellipse_ring_curve(wc, s.ruler_unit()).is_none(), "drawn cross sits inside the hub dead zone");
 
     let delta = Point { x: 45., y: -30. };

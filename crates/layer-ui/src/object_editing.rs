@@ -150,12 +150,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn object_handle_points(&self) -> Vec<[f32; 2]> {
         let map = self.document_to_logical();
-        self.selected_frame().map_or_else(Vec::new, |frame| frame.handles(f64::from(self.ruler_reach())).into_iter()
+        self.selected_frame().map_or_else(Vec::new, |frame| frame.handles(f64::from(self.ruler_unit())).into_iter()
             .map(|(_, [x, y])| map(Point { x: x as f32, y: y as f32 })).collect())
     }
-    pub(super) fn object_hit(&self, point: [f64; 2]) -> Option<ObjectHandle> {
+    pub(super) fn object_hit(&self, point: [f64; 2], tool: layer_engine::ToolKind) -> Option<ObjectHandle> {
         let frame = self.session_frame()?;
-        frame.hit(point, f64::from(self.ruler_reach()))
+        frame.hit(point, f64::from(self.ruler_unit()), self.handle_reach(tool))
             .or_else(|| self.selected_objects().iter().any(|h| self.engine.document().object_contains(*h, point)).then_some(ObjectHandle::Move))
     }
     pub(super) fn pointer64(&self, surface: [f32; 2]) -> [f64; 2] {
@@ -185,7 +185,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         let boxes: Vec<_> = handles.into_iter().filter_map(|h| Some((doc.object_document_affine(h)?.inverse()?, doc.scene().object(h)?.image.extent.map(f64::from)))).collect();
-        (frame.is_some() || !boxes.is_empty()).then_some((frame, f64::from(self.ruler_reach()), boxes))
+        (frame.is_some() || !boxes.is_empty()).then_some((frame, f64::from(self.ruler_unit()), self.handle_reach(layer_engine::ToolKind::Finger), boxes))
     }
 
     #[cfg(test)]
@@ -201,7 +201,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let point = self.pointer64([event.surface_position.x, event.surface_position.y]);
         if event.phase != PenPhase::Cancel && !point.iter().all(|v| v.is_finite()) { return Err("Invalid canvas point".into()); }
         match event.phase {
-            PenPhase::Down => self.begin_object_gesture(point, None)?,
+            PenPhase::Down => self.begin_object_gesture(point, event.tool, None)?,
             PenPhase::Move => self.update_object_gesture(point)?,
             PenPhase::Up => { self.update_object_gesture(point)?; self.finish_object_gesture(true)?; }
             PenPhase::Cancel => { self.finish_object_gesture(false)?; }
@@ -214,7 +214,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         doc.selected_objects().into_iter().filter_map(|h| doc.scene().object_owner(h)).find_map(|owner| doc.position_lock_holder(owner))
     }
-    pub(super) fn begin_object_gesture(&mut self, point: [f64; 2], explicit: Option<(OccurrenceHandle, ImageObjectHandle)>) -> Result<(), String> {
+    pub(super) fn begin_object_gesture(&mut self, point: [f64; 2], tool: layer_engine::ToolKind, explicit: Option<(OccurrenceHandle, ImageObjectHandle)>) -> Result<(), String> {
         self.require_document_idle_except_placement()?;
         let modifiers = self.interaction.modifiers;
         let picked = explicit.or_else(|| {
@@ -230,7 +230,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let active_opt = doc.working.occurrence;
         let Some(active) = active_opt.or_else(|| picked.map(|(layer, _)| layer)) else { return Ok(()); };
         let selected = doc.selected_objects();
-        let hit = self.object_hit(point);
+        let hit = self.object_hit(point, tool);
         let (handle, layer, objects) = match hit {
             _ if self.objects.placing() => (hit.unwrap_or(ObjectHandle::Pivot), active, selected.clone()),
             Some(handle) if handle != ObjectHandle::Move || !modifiers.shift => (handle, active, selected.clone()),
@@ -274,7 +274,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn gesture_delta(&mut self, point: [f64; 2]) -> Option<Affine64> {
         let modifiers = self.interaction.modifiers;
         let aspect = self.operation.aspect;
-        let units = self.ruler_reach() / 12.;
+        let units = self.ruler_unit();
         let gesture = self.objects.gesture.as_mut()?;
         let frame = gesture.frame;
         Some(match gesture.handle {
@@ -437,7 +437,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
     pub(super) fn image_pinch_apply(&mut self, sim: Affine64) -> Result<bool, String> {
-        let units = self.ruler_reach() / 12.;
+        let units = self.ruler_unit();
         let Some(gesture) = self.objects.gesture.as_mut() else { return Ok(false); };
         let mut delta = sim;
         if let Some((snapping, origin)) = &mut gesture.snapping {
@@ -666,7 +666,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|p| point(frame.unit.map(p)));
             for i in 0..4 { line(corners[i], corners[(i + 1) % 4], true); }
         }
-        frame.append_handles(f64::from(self.ruler_reach()), point, true, segments);
+        frame.append_handles(f64::from(self.ruler_unit()), point, true, segments);
     }
     pub(super) fn require_document_idle_except_placement(&self) -> Result<(), String> {
         if self.objects.placing() { self.require_idle() } else { self.require_document_idle() }

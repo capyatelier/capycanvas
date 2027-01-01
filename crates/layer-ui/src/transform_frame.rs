@@ -9,6 +9,40 @@ const HANDLE_CATCH: layer_core::Catch = layer_core::Catch { hold: 8., reach: 28.
 const PULL_FULL_PX: f64 = 40.;
 const PULL_ZERO_PX: f64 = 120.;
 
+pub(super) const FINGER_HANDLE_REACH_PT: f64 = 22.;
+pub(super) const ROTATE_HANDLE_OFFSET_PT: f64 = 30.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HandleReach {
+    pub(super) full: f64,
+    pub(super) near: f64,
+}
+impl HandleReach {
+    pub(super) fn for_unit(unit: f64, tool: layer_engine::ToolKind) -> Self {
+        let near = f64::from(super::rulers::HIT_DISTANCE) * unit;
+        let full = if tool == layer_engine::ToolKind::Finger { FINGER_HANDLE_REACH_PT * unit } else { near };
+        Self { full, near }
+    }
+    pub(super) fn scale_reach(self, corners: [[f64; 2]; 4], cells: [f64; 2], point: [f64; 2]) -> (f64, f64) {
+        if !inside_quad(&corners, point) { return (self.full, self.full); }
+        let [a, b, c, d] = corners;
+        let dist = |p: [f64; 2], q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
+        let mid = |p: [f64; 2], q: [f64; 2]| [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+        let u = [dist(a, b), dist(c, d), dist(mid(a, d), mid(b, c))]
+            .into_iter().fold(f64::INFINITY, f64::min) / cells[0].max(1.);
+        let v = [dist(b, c), dist(d, a), dist(mid(a, b), mid(d, c))]
+            .into_iter().fold(f64::INFINITY, f64::min) / cells[1].max(1.);
+        let room = u.min(v) * 0.5;
+        (self.full.min(room), self.full.min(room.max(self.near)))
+    }
+}
+
+impl<R: layer_render::CanvasRenderer> super::UiSession<R> {
+    pub(super) fn handle_reach(&self, tool: layer_engine::ToolKind) -> HandleReach {
+        HandleReach::for_unit(f64::from(self.ruler_unit()), tool)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum FrameHandle { Move, Scale([f64; 2]), Rotate, Pivot }
 
@@ -37,12 +71,13 @@ impl Frame {
         let Some([a, b, c, d]) = self.corners else { return self.unit.map([u, v]) };
         [0, 1].map(|axis| (a[axis] * (1. - u) + b[axis] * u) * (1. - v) + (d[axis] * (1. - u) + c[axis] * u) * v)
     }
-    pub fn handles(self, reach: f64) -> Vec<(FrameHandle, [f64; 2])> {
+    pub fn handles(self, unit: f64) -> Vec<(FrameHandle, [f64; 2])> {
         let top = self.at([0.5, 0.]);
         let centre = self.at([0.5, 0.5]);
         let outward = [top[0] - centre[0], top[1] - centre[1]];
         let length = outward[0].hypot(outward[1]).max(f64::MIN_POSITIVE);
-        let rotate = [top[0] + outward[0] / length * reach * 2.5, top[1] + outward[1] / length * reach * 2.5];
+        let offset = ROTATE_HANDLE_OFFSET_PT * unit;
+        let rotate = [top[0] + outward[0] / length * offset, top[1] + outward[1] / length * offset];
         UNIT_HANDLES.into_iter().map(|unit| (FrameHandle::Scale(unit), self.at(unit)))
             .chain([(FrameHandle::Rotate, rotate), (FrameHandle::Pivot, self.pivot)]).collect()
     }
@@ -53,10 +88,10 @@ impl Frame {
         let [a, b, c, d, _, _] = self.unit.0;
         (1. / a.hypot(b).max(f64::MIN_POSITIVE)).max(1. / c.hypot(d).max(f64::MIN_POSITIVE)).min(1.)
     }
-    pub fn hit(self, point: [f64; 2], reach: f64) -> Option<FrameHandle> {
-        let scale = scale_reach(self.corners(), point, reach);
-        self.handles(reach).into_iter().map(|(handle, at)| ((at[0] - point[0]).hypot(at[1] - point[1]), handle))
-            .filter(|(distance, handle)| *distance <= if matches!(handle, FrameHandle::Scale(_)) { scale } else { reach })
+    pub fn hit(self, point: [f64; 2], unit: f64, reach: HandleReach) -> Option<FrameHandle> {
+        let (edge, other) = reach.scale_reach(self.corners(), [2., 2.], point);
+        self.handles(unit).into_iter().map(|(handle, at)| ((at[0] - point[0]).hypot(at[1] - point[1]), handle))
+            .filter(|(distance, handle)| *distance <= match handle { FrameHandle::Scale(_) => edge, FrameHandle::Pivot => reach.near, _ => other })
             .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, handle)| handle)
     }
     pub fn delta(self, handle: FrameHandle, press: [f64; 2], point: [f64; 2], modifiers: Modifiers, aspect: bool, turn: FrameTurn) -> Option<Affine64> {
@@ -91,8 +126,8 @@ impl Frame {
             FrameHandle::Move | FrameHandle::Pivot => return None,
         })
     }
-    pub fn append_handles(self, reach: f64, point: impl Fn([f64; 2]) -> [f32; 2], pivot: bool, segments: &mut Vec<CursorSegment>) {
-        let handles = self.handles(reach);
+    pub fn append_handles(self, unit: f64, point: impl Fn([f64; 2]) -> [f32; 2], pivot: bool, segments: &mut Vec<CursorSegment>) {
+        let handles = self.handles(unit);
         if let Some((_, rotate)) = handles.iter().find(|(handle, _)| *handle == FrameHandle::Rotate) {
             segments.push(CursorSegment { from: point(self.at([0.5, 0.])), to: point(*rotate), distance: 0., marker: 1., scale: 1. });
         }
@@ -136,15 +171,6 @@ pub(super) fn inside_quad(quad: &[[f64; 2]; 4], p: [f64; 2]) -> bool {
         if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) { inside = !inside; }
     }
     inside
-}
-pub(super) fn scale_reach(corners: [[f64; 2]; 4], point: [f64; 2], reach: f64) -> f64 {
-    if !inside_quad(&corners, point) { return reach; }
-    let [a, b, c, d] = corners;
-    let dist = |p: [f64; 2], q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
-    let mid = |p: [f64; 2], q: [f64; 2]| [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
-    let short = [dist(a, b), dist(b, c), dist(c, d), dist(d, a), dist(mid(a, b), mid(d, c)), dist(mid(a, d), mid(b, c))]
-        .into_iter().fold(f64::INFINITY, f64::min);
-    reach.min(short * 0.25)
 }
 pub(super) fn translation(delta: [f64; 2]) -> Affine64 { Affine64([1., 0., 0., 1., delta[0], delta[1]]) }
 pub(super) fn about(pivot: [f64; 2], linear: [f64; 4]) -> Affine64 {

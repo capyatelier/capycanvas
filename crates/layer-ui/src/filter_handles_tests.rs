@@ -178,7 +178,7 @@ fn m51_mouse_pen_and_touch_capture_cancel_blur_withdraw_and_miss_behavior() {
     for (idx, kind) in [PointerKind::Mouse, PointerKind::Pen, PointerKind::Touch].into_iter().enumerate() {
         let start = handle_surface(&s, FilterHandleKind::Center);
         let grabbed = [start[0] + 4., start[1] - 3.];
-        assert!(s.filter_handle_hit(grabbed).is_some(), "{kind:?}: inside hit radius");
+        assert!(s.filter_handle_hit(kind, grabbed).is_some(), "{kind:?}: inside hit radius");
         if kind == PointerKind::Touch {
             assert!(s.object_touch_hit(grabbed), "touch on handle reports object_touch_hit");
         }
@@ -231,7 +231,7 @@ fn m51_mouse_pen_and_touch_capture_cancel_blur_withdraw_and_miss_behavior() {
     assert!(s.has_filter_trial() && !s.filter_handle_dragging());
 
     let miss = [10., 10.];
-    assert!(s.filter_handle_hit(miss).is_none());
+    assert!(s.filter_handle_hit(PointerKind::Mouse, miss).is_none());
     assert!(!s.object_touch_hit(miss), "missed touch falls through to camera navigation");
     let rev_before = s.engine.document().revision;
     let pan_before = s.state.camera.translation;

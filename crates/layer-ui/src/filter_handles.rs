@@ -175,7 +175,10 @@ pub(super) fn append_gradient_axis_overlay(
     }
 }
 
-pub(super) fn filter_handle_contains(center: [f32; 2], at: [f32; 2]) -> bool { (at[0] - center[0]).hypot(at[1] - center[1]) <= super::rulers::HIT_DISTANCE }
+pub(super) fn filter_handle_contains(center: [f32; 2], at: [f32; 2], kind: PointerKind) -> bool {
+    let reach = if kind == PointerKind::Touch { super::transform_frame::FINGER_HANDLE_REACH_PT as f32 } else { super::rulers::HIT_DISTANCE };
+    (at[0] - center[0]).hypot(at[1] - center[1]) <= reach
+}
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn filter_handle_dragging(&self) -> bool {
@@ -246,16 +249,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(crate) fn filter_handle_hit(&self, position: [f32; 2]) -> Option<FilterHandle> {
+    pub(crate) fn filter_handle_hit(&self, kind: PointerKind, position: [f32; 2]) -> Option<FilterHandle> {
         let overlay = self.filter_handle_overlay()?;
         let dpi = self.surface_scale();
         let at = [position[0] / dpi, position[1] / dpi];
-        overlay.handles.into_iter().find(|handle| filter_handle_contains(handle.logical, at))
+        let far = |handle: &FilterHandle| (handle.logical[0] - at[0]).hypot(handle.logical[1] - at[1]);
+        overlay.handles.into_iter()
+            .filter(|handle| filter_handle_contains(handle.logical, at, kind))
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
     }
 
     pub(super) fn begin_filter_handle_contact(&mut self, id: u64, kind: PointerKind, position: [f32; 2]) -> bool {
         let Some(overlay) = self.filter_handle_overlay() else { return false };
-        let Some(hit) = self.filter_handle_hit(position) else { return false };
+        let Some(hit) = self.filter_handle_hit(kind, position) else { return false };
         let pointer_doc = self.pointer64(position);
         if !pointer_doc.iter().all(|v| v.is_finite()) {
             return false;

@@ -80,7 +80,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn disc_reach(&self) -> f32 {
-        (DISC_RADIUS * self.surface_scale() / self.state.camera.zoom).max(self.ruler_reach())
+        (DISC_RADIUS * self.surface_scale() / self.state.camera.zoom).max(super::rulers::HIT_DISTANCE * self.ruler_unit())
     }
 
     pub(super) fn clone_disc_hit(&self, position: [f32; 2]) -> bool {

@@ -889,8 +889,7 @@ fn move_frame_scales_and_rotates_selected_paths_in_one_undo_step() {
     s.frame(2_000_000_000, 2_000_000_000).unwrap();
     assert_eq!(object(&s), drawn, "a frame drag is one undo step");
     let [x0, y0, x1, _] = bounds(&s);
-    let reach = f64::from(s.ruler_reach());
-    let rotate = [(x0 + x1) * 0.5, y0 - reach * 2.5];
+    let rotate = [(x0 + x1) * 0.5, y0 - 30. * f64::from(s.ruler_unit())];
     let centre = { let [x0, y0, x1, y1] = bounds(&s); [(x0 + x1) * 0.5, (y0 + y1) * 0.5] };
     let quarter = [centre[0] + (centre[1] - rotate[1]), centre[1]];
     let turn = [surface_at(&s, rotate), surface_at(&s, [rotate[0] + 10., rotate[1]]), surface_at(&s, quarter)];
@@ -1440,7 +1439,7 @@ fn select_all_transform_flip_escape_and_delete_act_on_paths() {
     let frame = s.vector_frame().unwrap();
     let body = drawn.paths().next().unwrap().1.geometry.subpaths()[0].segments()
         .flat_map(|segment| (1..10).map(move |i| segment.point(f64::from(i) / 10.)))
-        .find(|point| !matches!(frame.hit(*point, f64::from(s.ruler_reach())), Some(super::transform_frame::FrameHandle::Scale(_) | super::transform_frame::FrameHandle::Rotate))).unwrap();
+        .find(|point| !matches!(frame.hit(*point, f64::from(s.ruler_unit()), s.handle_reach(layer_engine::ToolKind::Pen)), Some(super::transform_frame::FrameHandle::Scale(_) | super::transform_frame::FrameHandle::Rotate))).unwrap();
     let start = surface_at(&s, body);
     press(&mut s, 400, &[start, start]);
     press(&mut s, 406, &[start, start]);
@@ -2660,7 +2659,7 @@ fn crowded_vector_gesture_costs() {
             let frame = s.vector_frame().unwrap();
             let (from, to) = if rotate {
                 let [x, y] = frame.unit.map([0.5, 0.]);
-                ([x, y - f64::from(s.ruler_reach()) * 2.5], [x + 600., y + 300.])
+                ([x, y - 30. * f64::from(s.ruler_unit())], [x + 600., y + 300.])
             } else { let corner = frame.unit.map([1., 1.]); (corner, [corner[0] + 400., corner[1] + 250.]) };
             let costs = run(&mut s, SAMPLES, drag(from, to, SAMPLES));
             report(&format!("{} {selected} paths", if rotate { "rotate" } else { "scale" }), costs);
@@ -2765,7 +2764,7 @@ fn sample_bursts_preview_once_per_frame_and_commit_what_frame_by_frame_previews_
     assert_ne!(scaled, original);
     assert_eq!(scaled, scaled_in_bursts, "scaling commits the same paths however samples share frames");
     let [x, y] = frame.unit.map([0.5, 0.]);
-    let handle = [x, y - f64::from(s.ruler_reach()) * 2.5];
+    let handle = [x, y - 30. * f64::from(s.ruler_unit())];
     let [turned, turned_in_bursts] = committed(&mut s, 2_000, &line(handle, [handle[0] + 300., handle[1] + 200.]));
     assert_ne!(turned, original);
     assert_eq!(turned, turned_in_bursts, "rotating commits the same paths however samples share frames");
@@ -2849,7 +2848,7 @@ fn scaling_and_turning_paths_preview_through_their_motion_and_commit_at_release(
     s.frame(2, 2).unwrap();
     for (first, rotate) in [(100, false), (200, true)] {
         let frame = s.vector_frame().unwrap();
-        let from = if rotate { let [x, y] = frame.unit.map([0.5, 0.]); [x, y - f64::from(s.ruler_reach()) * 2.5] } else { frame.unit.map([1., 1.]) };
+        let from = if rotate { let [x, y] = frame.unit.map([0.5, 0.]); [x, y - 30. * f64::from(s.ruler_unit())] } else { frame.unit.map([1., 1.]) };
         let to = [from[0] + 140., from[1] + 90.];
         let revision = s.engine.document().revision;
         let mut shown = None;
@@ -4992,14 +4991,14 @@ fn vector_picking_and_double_tap_use_logical_screen_points_and_completed_taps() 
             assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [at_pt(-10.0, 0.0); 2], 10, [100 * ms, 180 * ms]),
                 "scale={scale} zoom={zoom}: finger 10 pt from anchor must admit and pick");
             assert!(s.vector_point_anchor_kinds().is_some(), "scale={scale} zoom={zoom}: finger 10 pt selects anchor");
-            assert!(!send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [at_pt(-(12.5 + stroke_half_pt), 0.0); 2], 20, [900 * ms, 950 * ms]),
-                "scale={scale} zoom={zoom}: finger outside 12 pt does not admit");
+            assert!(!send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [at_pt(-(22.5 + stroke_half_pt), 0.0); 2], 20, [900 * ms, 950 * ms]),
+                "scale={scale} zoom={zoom}: finger outside 22 pt does not admit");
 
             let (mut s, _) = scaled_vector_session(scale, zoom);
             invoke(&mut s, CommandId::EditPoints);
-            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, at_pt(-12.5, 0.0), 10, 100 * ms);
-            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Up, at_pt(-12.5, 0.0), 11, 150 * ms);
-            assert!(s.vector_point_anchor_kinds().is_none(), "scale={scale} zoom={zoom}: finger 12.5 pt misses anchor");
+            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, at_pt(-22.5, 0.0), 10, 100 * ms);
+            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Up, at_pt(-22.5, 0.0), 11, 150 * ms);
+            assert!(s.vector_point_anchor_kinds().is_none(), "scale={scale} zoom={zoom}: finger 22.5 pt misses anchor");
 
             let (mut s, layer) = scaled_vector_session(scale, zoom);
             invoke(&mut s, CommandId::EditPoints);

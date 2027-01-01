@@ -25,7 +25,7 @@ const BOX_CORNERS: [[f64; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct BoxSize { least: f64, gap: f64, turn: f64, pub(super) reach: f64 }
-pub(super) const FINGER_BOX: BoxSize = BoxSize { least: 72., gap: 24., turn: 32., reach: 22. };
+pub(super) const FINGER_BOX: BoxSize = BoxSize { least: 72., gap: 24., turn: 32., reach: super::transform_frame::FINGER_HANDLE_REACH_PT };
 pub(super) const POINTER_BOX: BoxSize = BoxSize { least: 40., gap: 12., turn: 24., reach: 10. };
 
 #[derive(Clone, Copy, Debug, PartialEq)]

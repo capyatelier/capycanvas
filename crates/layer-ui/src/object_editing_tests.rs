@@ -1002,8 +1002,7 @@ fn rotating_and_scaling_handles_edit_the_selection_about_its_frame() {
     near(affine(&s, front), Affine64([2., 0., 0., 1., 110., 100.]));
     s.interaction.modifiers = Modifiers::default();
     invoke(&mut s, CommandId::Undo);
-    let reach = f64::from(s.ruler_reach());
-    let rotate = [210., 100. - reach * 2.5];
+    let rotate = [210., 100. - 30. * f64::from(s.ruler_unit())];
     drag(&mut s, [rotate[0] as f32, rotate[1] as f32], [260., 150.]);
     near(affine(&s, front), Affine64([0., 1., -1., 0., 260., 100.]));
 }

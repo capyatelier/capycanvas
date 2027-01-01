@@ -312,14 +312,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let to_logical = self.document_to_logical();
         self.text_shape.as_ref().map_or_else(Vec::new, |draft| draft.handles().into_iter().map(|at| to_logical(canvas_point(at))).collect())
     }
-    fn text_shape_handle_at(&self, position: [f32; 2]) -> Option<usize> {
+    fn text_shape_handle_at(&self, kind: PointerKind, position: [f32; 2]) -> Option<usize> {
         let at = position.map(|v| v / self.surface_scale());
         let far = |handle: &[f32; 2]| (handle[0] - at[0]).hypot(handle[1] - at[1]);
-        self.text_shape_handles().into_iter().enumerate().filter(|(_, handle)| filter_handle_contains(*handle, at))
+        self.text_shape_handles().into_iter().enumerate().filter(|(_, handle)| filter_handle_contains(*handle, at, kind))
             .min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b))).map(|(index, _)| index)
     }
     pub(super) fn begin_text_shape_drag(&mut self, id: u64, kind: PointerKind, position: [f32; 2]) -> bool {
-        let Some(index) = self.text_shape_handle_at(position) else { return false };
+        let Some(index) = self.text_shape_handle_at(kind, position) else { return false };
         let pointer = self.pointer64(position);
         let Some(draft) = &mut self.text_shape else { return false };
         let at = draft.handles()[index];

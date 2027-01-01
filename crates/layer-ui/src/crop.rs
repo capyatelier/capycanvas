@@ -493,7 +493,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn crop_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {
         if event.phase == PenPhase::Down { self.cancel_crop_fit(); }
-        let reach = self.ruler_reach();
+        let reach = self.handle_reach(event.tool);
         let modifiers = self.interaction.modifiers;
         let Some(session) = &mut self.operation.crop else {
             return Ok(());
@@ -503,7 +503,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let frame = session.frame;
                 session.drag = if session.straighten {
                     Some(CropDrag::Line { from: p, to: p })
-                } else if let Some(side) = nearest_handle(frame.handles(), p, super::transform_frame::scale_reach(frame.corners().map(|c| [f64::from(c.x), f64::from(c.y)]), [f64::from(p.x), f64::from(p.y)], f64::from(reach)) as f32, Affine::IDENTITY) {
+                } else if let Some(side) = nearest_handle(frame.handles(), p, reach.scale_reach(frame.corners().map(|c| [f64::from(c.x), f64::from(c.y)]), [2., 2.], [f64::from(p.x), f64::from(p.y)]).0 as f32, Affine::IDENTITY) {
                     Some(CropDrag::Handle { side, start: frame, at: p })
                 } else {
                     inside_convex(&frame.corners(), p).then_some(CropDrag::Move { press: p, start: frame, at: p })

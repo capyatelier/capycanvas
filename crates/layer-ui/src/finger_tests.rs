@@ -2721,7 +2721,7 @@ fn finger_object_handle_and_started_body_drag_do_not_open_color_picker() {
         finger_tap(s, id, [sp.x, sp.y], t);
     };
     let vec_handle = |s: &UiSession<Recorder>, want: FrameHandle| {
-        s.vector_frame().unwrap().handles(f64::from(s.ruler_reach())).into_iter().find(|(h, _)| *h == want).unwrap().1
+        s.vector_frame().unwrap().handles(f64::from(s.ruler_unit())).into_iter().find(|(h, _)| *h == want).unwrap().1
     };
 
     for (tag, mode, held) in [("text_object", FingerDrawing::Object, true), ("text_draw_move", FingerDrawing::On, false)] {
@@ -3598,7 +3598,7 @@ fn check_priority_paint_rules_six_and_settings() {
     sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.v_cur), mask: false }).unwrap();
     invoke(&mut sc.s, CommandId::Move);
     send_pick(&mut sc.s, PickDev::Pen, sc.cur_pts[0], None, 1000);
-    let corner = sc.s.vector_frame().unwrap().handles(f64::from(sc.s.ruler_reach()))
+    let corner = sc.s.vector_frame().unwrap().handles(f64::from(sc.s.ruler_unit()))
         .into_iter().find(|(h, _)| matches!(h, super::transform_frame::FrameHandle::Scale(_))).unwrap().1;
     send_pick(&mut sc.s, PickDev::Pen, corner, Some([20., 10.]), 2000);
     assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_cur), "selected frame handle wins over other layer");

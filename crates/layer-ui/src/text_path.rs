@@ -1,5 +1,5 @@
 use super::{
-    filter_handles::append_handle_marker, rulers::HIT_DISTANCE, text_layout_queue::TextEditMode, text_shape::on_path,
+    filter_handles::append_handle_marker, text_layout_queue::TextEditMode, text_shape::on_path,
     transform_frame::translation, vector_points::distance, *,
 };
 use layer_core::{Point, authored::{Affine64, text::{Frame, Length, TextResult, TextState}, vector::{ItemId, PathGeometry, PathItem, Record, TextPlane, VectorObject}}};
@@ -141,11 +141,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.letter_box().is_some() { return Vec::new(); }
         [false, true].into_iter().filter_map(|end| track.bracket(end, unit)).collect()
     }
-    pub(super) fn text_bracket_at(&self, point: Spot) -> Option<(bool, Spot)> {
+    pub(super) fn text_bracket_at(&self, point: Spot, tool: layer_engine::ToolKind) -> Option<(bool, Spot)> {
         let (track, unit) = (self.text_track()?, self.document_per_logical_point());
         let far = |bracket: &Bracket| distance(bracket.grip, point);
         let near = self.brackets(&track, unit).into_iter().min_by(|a, b| far(a).total_cmp(&far(b)))?;
-        (far(&near) <= f64::from(HIT_DISTANCE) * unit).then(|| (near.end, [near.foot[0] - point[0], near.foot[1] - point[1]]))
+        (far(&near) <= self.handle_reach(tool).full).then(|| (near.end, [near.foot[0] - point[0], near.foot[1] - point[1]]))
     }
     pub(super) fn text_bracket_grips(&self) -> Vec<Spot> {
         let unit = self.document_per_logical_point();

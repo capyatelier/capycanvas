@@ -299,7 +299,7 @@ fn transform_rotation_snap_table_across_objects_pointers_angles_and_views() {
                     let (pivot, press) = match obj_kind {
                         ObjKind::Text | ObjKind::BentText | ObjKind::Shape | ObjKind::PlainPath | ObjKind::TwoTexts => {
                             let f = s.vector_frame().unwrap();
-                            let rot = f.handles(f64::from(s.ruler_reach())).into_iter().find(|(h, _)| *h == FrameHandle::Rotate).unwrap().1;
+                            let rot = f.handles(f64::from(s.ruler_unit())).into_iter().find(|(h, _)| *h == FrameHandle::Rotate).unwrap().1;
                             (f.pivot, rot)
                         }
                         ObjKind::Image => {

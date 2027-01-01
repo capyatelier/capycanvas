@@ -1216,7 +1216,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn transform_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {
         if event.phase == PenPhase::Down { self.finish_transform_nudge(true)?; }
-        let reach = self.ruler_reach();
+        let unit = self.ruler_unit();
+        let reach = self.handle_reach(event.tool);
         let snapping = (event.phase == PenPhase::Down).then(|| self.transform_snapping()).flatten();
         let Some(t) = &mut self.operation.current else {
             return Ok(());
@@ -1236,7 +1237,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         match event.phase {
             PenPhase::Down => {
-                if let Some(handle) = t.hit(p, reach) {
+                if let Some(handle) = t.hit(p, unit, reach) {
                     if let Handle::Node(node) = handle {
                         let toggle = t.select_points || self.interaction.modifiers.shift;
                         if toggle && t.geometry.nodes.remove(&node) {
@@ -1253,7 +1254,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         press: p,
                         current: p,
                         start: t.geometry.clone(),
-                        anchor: t.handles(reach).into_iter().find(|(candidate, _)| *candidate == handle).map_or(t.reference_point(), |(_, point)| point),
+                        anchor: t.handles(unit).into_iter().find(|(candidate, _)| *candidate == handle).map_or(t.reference_point(), |(_, point)| point),
                         snapping,
                     });
                     self.layer_interaction.path = vec![p];
@@ -1265,7 +1266,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 drag.current = p;
                 let drag = drag.clone();
-                t.apply_drag(drag, p, self.interaction.modifiers, self.operation.aspect, reach / 12.);
+                t.apply_drag(drag, p, self.interaction.modifiers, self.operation.aspect, unit);
                 if event.phase == PenPhase::Up {
                     t.drag = None;
                     self.layer_interaction.path.clear();
@@ -1398,7 +1399,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
     pub(super) fn transform_pinch_apply(&mut self, serial: u64, sim: layer_core::authored::Affine64) -> Result<bool, String> {
-        let units = self.ruler_reach() / 12.;
+        let units = self.ruler_unit();
         let Some(t) = self.operation.current.as_mut().filter(|t| t.serial == serial) else {
             return Ok(false);
         };
@@ -1477,7 +1478,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (1u8, c.straighten, c.frame.center.x.to_bits(), c.frame.center.y.to_bits(), c.frame.size.map(f32::to_bits), c.frame.angle.to_bits()).hash(h);
         } else if let Some(t) = &self.operation.current {
             (2u8, t.basis.0.map(f32::to_bits), t.mode as u8, t.node, t.corners().map(|p| [p.x.to_bits(), p.y.to_bits()])).hash(h);
-            for (_, p) in t.handles(self.ruler_reach()) { [p.x.to_bits(), p.y.to_bits()].hash(h); }
+            for (_, p) in t.handles(self.ruler_unit()) { [p.x.to_bits(), p.y.to_bits()].hash(h); }
         } else { 0u8.hash(h); }
     }
 
@@ -1486,14 +1487,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.choosing_text_path() || self.choosing_balloon_target() { return Some(Hit::All); }
         if self.finger.object.is_some() { return None; }
         if self.rulers.prompt.is_some() { return Some(Hit::All); }
+        let reach = self.handle_reach(layer_engine::ToolKind::Finger);
         if let Some(c) = &self.operation.crop {
             return Some(if c.straighten { Hit::All } else { Hit::Active {
-                basis: Affine::IDENTITY, inverse: Affine::IDENTITY, handles: c.frame.handles().map(|(_, p)| p).collect(), corners: None, reach: self.ruler_reach(),
+                basis: Affine::IDENTITY, inverse: Affine::IDENTITY, handles: c.frame.handles().map(|(_, p)| p).collect(), pivot: None, corners: c.frame.corners(), move_inside: false, reach,
             }});
         }
         if let Some(t) = self.operation.current.as_ref() {
-            let (inverse, reach) = (t.basis.inverse()?, self.ruler_reach());
-            return Some(Hit::Active { basis: t.basis, inverse, handles: t.handles(reach).into_iter().map(|(_, p)| p).collect(), corners: Some(t.corners()), reach });
+            let (inverse, unit) = (t.basis.inverse()?, self.ruler_unit());
+            let handles = t.handles(unit).into_iter().filter(|(h, _)| !matches!(h, Handle::Pivot)).map(|(_, p)| p).collect();
+            let pivot = (t.mode != TransformMode::Warp).then(|| t.pivot());
+            return Some(Hit::Active { basis: t.basis, inverse, handles, pivot, corners: t.corners(), move_inside: true, reach });
         }
         self.moves_selected_pixels().then(|| self.engine.document().working.selection.as_ref().map(|sel| {
             Hit::Selection { bounds: sel.coverage_bounds(), inverted: sel.inverted }
@@ -1529,7 +1533,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.selection_masks.target().is_none()
     }
     pub(super) fn update_transform_drag(&mut self) -> Result<bool, String> {
-        let units = self.ruler_reach() / 12.;
+        let units = self.ruler_unit();
         let Some(t) = &mut self.operation.current else {
             return Ok(false);
         };
@@ -1676,7 +1680,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Vec::new();
         };
         let map = self.transform_surface_map(t);
-        t.handles(self.ruler_reach()).into_iter().map(|(_, p)| map(p)).collect()
+        t.handles(self.ruler_unit()).into_iter().map(|(_, p)| map(p)).collect()
     }
     pub(super) fn transform_document_bounds(&self) -> Option<[f32; 4]> {
         let t = self.operation.current.as_ref()?;
@@ -1698,7 +1702,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if t.layer_move || t.pixel_move { return; }
         let map = self.transform_surface_map(t);
-        let reach = self.ruler_reach();
+        let unit = self.ruler_unit();
         let mut line = |a, b, solid| {
             segments.push(CursorSegment {
                 from: a,
@@ -1755,12 +1759,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             if t.mode == TransformMode::Free {
                 line(
                     map(t.pose_affine().map(local_handle(t.geometry.frame, [0., -1.]))),
-                    map(t.rotate_handle(reach)),
+                    map(t.rotate_handle(unit)),
                     true,
                 );
             }
         }
-        for (handle, p) in t.handles(reach) {
+        for (handle, p) in t.handles(unit) {
             let [x, y] = map(p);
             let half = HANDLE_HALF_SIZE + f32::from(matches!(handle, Handle::Node(node) if t.geometry.nodes.contains(&node))) * 2.;
             segments.push(CursorSegment {
@@ -1926,7 +1930,7 @@ impl Transaction {
     fn corners(&self) -> [Point; 4] {
         self.corners_of(&self.geometry)
     }
-    fn handles(&self, reach: f32) -> Vec<(Handle, Point)> {
+    fn handles(&self, unit: f32) -> Vec<(Handle, Point)> {
         let mut handles: Vec<(Handle, Point)> = match self.mode {
             TransformMode::Warp => {
                 let Some(mesh) = &self.geometry.mesh else {
@@ -1951,7 +1955,7 @@ impl Transaction {
                 HANDLES
                     .into_iter()
                     .map(|h| (Handle::Scale(h), affine.map(local_handle(self.geometry.frame, h))))
-                    .chain([(Handle::Rotate, self.rotate_handle(reach))])
+                    .chain([(Handle::Rotate, self.rotate_handle(unit))])
                     .collect()
             }
         };
@@ -2055,7 +2059,7 @@ impl Transaction {
             if !matches!(drag.handle, Handle::Rotate) {
                 let bounds = if matches!(drag.handle, Handle::Move) { Rect::around(self.corners().map(|p| self.basis.map(p))) }
                     else {
-                        let point = self.handles(units * 12.).into_iter().find(|(handle, _)| *handle == drag.handle)
+                        let point = self.handles(units).into_iter().find(|(handle, _)| *handle == drag.handle)
                             .map_or(p, |(_, point)| point);
                         let point = self.basis.map(point);
                         Rect { min: point, max: point }
@@ -2108,7 +2112,7 @@ impl Transaction {
                     self.apply_geometry_drag(drag.clone(), add(pointer, delta), modifiers, aspect, units);
                 }
                 let actual = if matches!(drag.handle, Handle::Move) { Rect::around(self.corners().map(|point| self.basis.map(point))) }
-                    else { let point = self.handles(units * 12.).into_iter().find(|(handle, _)| *handle == drag.handle)
+                    else { let point = self.handles(units).into_iter().find(|(handle, _)| *handle == drag.handle)
                         .map_or(p, |(_, point)| point); let point = self.basis.map(point); Rect { min: point, max: point } };
                 snapping.retain_guides(actual, units);
             }
@@ -2184,24 +2188,25 @@ impl Transaction {
         let inverse = outer.inverse()?;
         Projective::rect_to_quad(bounds, q.map(|c| inverse.map(c)))
     }
-    fn rotate_handle(&self, reach: f32) -> Point {
+    fn rotate_handle(&self, unit: f32) -> Point {
         let top = self
             .pose_affine()
             .map(local_handle(self.geometry.frame, [0., -1.]));
         let (s, c) = self.geometry.pose.angle.sin_cos();
         let [a, b, d, e, _, _] = self.basis.0;
         let length = (a * s - d * c).hypot(b * s - e * c);
-        let distance = reach * 2.5 * self.geometry.pose.scale[1].signum() / length;
+        let distance = super::transform_frame::ROTATE_HANDLE_OFFSET_PT as f32 * unit * self.geometry.pose.scale[1].signum() / length;
         add(top, Point { x: s * distance, y: -c * distance })
     }
-    fn hit(&self, p: Point, reach: f32) -> Option<Handle> {
-        let scale = if self.mode == TransformMode::Free {
-            let world = |q: Point| { let q = self.basis.map(q); [f64::from(q.x), f64::from(q.y)] };
-            super::transform_frame::scale_reach(self.corners().map(world), world(p), f64::from(reach)) as f32
-        } else {
-            reach
+    fn hit(&self, p: Point, unit: f32, reach: super::transform_frame::HandleReach) -> Option<Handle> {
+        let cells = match self.mode {
+            TransformMode::Warp => self.geometry.mesh.as_ref().map_or([2., 2.], |mesh| mesh.cells().map(f64::from)),
+            TransformMode::Free | TransformMode::Distort => [2., 2.],
         };
-        nearest_handle_with(self.handles(reach), p, self.basis, |h| if matches!(h, Handle::Scale(_)) { scale } else { reach })
+        let world = |q: Point| { let q = self.basis.map(q); [f64::from(q.x), f64::from(q.y)] };
+        let (edge, other) = reach.scale_reach(self.corners().map(world), cells, world(p));
+        let (edge, other, near) = (edge as f32, other as f32, reach.near as f32);
+        nearest_handle_with(self.handles(unit), p, self.basis, |h| match h { Handle::Scale(_) => edge, Handle::Pivot => near, _ => other })
             .or_else(|| inside_convex(&self.corners(), p).then_some(Handle::Move))
     }
     fn drag_pose(&self, drag: &Drag, p: Point, modifiers: Modifiers, aspect: bool, units: f32) -> Pose {
@@ -2539,13 +2544,14 @@ mod tests {
     fn hit_testing_and_zero_crossing_and_rotation_are_stable() {
         let t = transaction();
         let pivot = center(t.bounds);
-        assert!(matches!(t.hit(pivot, 12.), Some(Handle::Pivot)));
-        assert!(matches!(t.hit(add(pivot, Point { x: 30., y: 20. }), 12.), Some(Handle::Move)));
+        let pen = super::super::transform_frame::HandleReach::for_unit(1., layer_engine::ToolKind::Pen);
+        assert!(matches!(t.hit(pivot, 1., pen), Some(Handle::Pivot)));
+        assert!(matches!(t.hit(add(pivot, Point { x: 30., y: 20. }), 1., pen), Some(Handle::Move)));
         assert!(matches!(
-            t.hit(t.rotate_handle(12.), 12.),
+            t.hit(t.rotate_handle(1.), 1., pen),
             Some(Handle::Rotate)
         ));
-        assert!(t.hit(Point { x: -100., y: -100. }, 12.).is_none());
+        assert!(t.hit(Point { x: -100., y: -100. }, 1., pen).is_none());
         let press = t.bounds.max;
         for delta in [-220., -221., -219.99] {
             let next = t.drag_pose(
@@ -2591,12 +2597,12 @@ mod tests {
     #[test]
     fn small_frame_scale_handles_clamp_inside_while_preserving_large_frames_and_rotate() {
         use layer_core::authored::Affine64;
-        use super::super::transform_frame::{Frame, FrameHandle, about, translation};
-        let reach = 12.0_f64;
+        use super::super::transform_frame::{Frame, FrameHandle, HandleReach, about, translation};
+        let reach = HandleReach::for_unit(1., layer_engine::ToolKind::Pen);
         let unclamped = |frame: Frame, point: [f64; 2]| -> Option<FrameHandle> {
-            frame.handles(reach).into_iter()
+            frame.handles(1.).into_iter()
                 .map(|(h, at)| ((at[0] - point[0]).hypot(at[1] - point[1]), h))
-                .filter(|(d, _)| *d <= reach)
+                .filter(|(d, _)| *d <= reach.near)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, h)| h)
         };
@@ -2641,21 +2647,21 @@ mod tests {
                 let right = unit_dir(frame.at([0., 0.5]), frame.at([1., 0.5]));
                 let step = |p: [f64; 2], dir: [f64; 2], d: f64| [p[0] + dir[0] * d, p[1] + dir[1] * d];
 
-                assert!(!is_scale(frame.hit(centre, reach)), "{kind}/{h}: centre must not scale");
-                assert!(is_scale(frame.hit(corner, reach)), "{kind}/{h}: corner itself scales");
-                assert!(is_scale(frame.hit(step(top_mid, down, -8.), reach)), "{kind}/{h}: 8 px outside top handle scales");
-                assert!(is_scale(frame.hit(step(bot_mid, down, 8.), reach)), "{kind}/{h}: 8 px outside bottom handle scales");
-                let rot = frame.handles(reach).into_iter().find(|(k, _)| *k == FrameHandle::Rotate).unwrap().1;
-                assert_eq!(frame.hit(rot, reach), Some(FrameHandle::Rotate), "{kind}/{h}: rotate stays as before");
-                assert_eq!(frame.hit(step(rot, down, 8.), reach), Some(FrameHandle::Rotate), "{kind}/{h}: 8 px inside rotate stays as before");
+                assert!(!is_scale(frame.hit(centre, 1., reach)), "{kind}/{h}: centre must not scale");
+                assert!(is_scale(frame.hit(corner, 1., reach)), "{kind}/{h}: corner itself scales");
+                assert!(is_scale(frame.hit(step(top_mid, down, -8.), 1., reach)), "{kind}/{h}: 8 px outside top handle scales");
+                assert!(is_scale(frame.hit(step(bot_mid, down, 8.), 1., reach)), "{kind}/{h}: 8 px outside bottom handle scales");
+                let rot = frame.handles(1.).into_iter().find(|(k, _)| *k == FrameHandle::Rotate).unwrap().1;
+                assert_eq!(frame.hit(rot, 1., reach), Some(FrameHandle::Rotate), "{kind}/{h}: rotate stays as before");
+                assert_eq!(frame.hit(step(rot, down, 8.), 1., reach), Some(FrameHandle::Rotate), "{kind}/{h}: 8 px inside rotate stays as before");
 
                 for (edge, pt, inward) in [("top", top_mid, down), ("bottom", bot_mid, [-down[0], -down[1]])] {
                     let in5 = step(pt, inward, 5.0);
-                    assert_eq!(is_scale(frame.hit(in5, reach)), h >= 20.0, "{kind}/{h}/{edge}: 5 px straight inside");
+                    assert_eq!(is_scale(frame.hit(in5, 1., reach)), h >= 20.0, "{kind}/{h}/{edge}: 5 px straight inside");
                     let in5_along10 = step(in5, right, 10.0);
-                    assert_eq!(is_scale(frame.hit(in5_along10, reach)), h >= 48.0, "{kind}/{h}/{edge}: 10 px right & 5 px inside");
+                    assert_eq!(is_scale(frame.hit(in5_along10, 1., reach)), h >= 48.0, "{kind}/{h}/{edge}: 10 px right & 5 px inside");
                     let in7 = step(pt, inward, 7.0);
-                    assert_eq!(is_scale(frame.hit(in7, reach)), h >= 48.0, "{kind}/{h}/{edge}: 7 px straight inside");
+                    assert_eq!(is_scale(frame.hit(in7, 1., reach)), h >= 48.0, "{kind}/{h}/{edge}: 7 px straight inside");
                 }
 
                 if h >= 48.0 {
@@ -2663,7 +2669,7 @@ mod tests {
                     let ys: Vec<f64> = (0..=40).map(|j| 60. + (h + 80.) * (j as f64) / 40.).collect();
                     for &x in &xs {
                         for &y in &ys {
-                            assert_eq!(frame.hit([x, y], reach), unclamped(frame, [x, y]), "{kind}/{h}: grid ({x:.1},{y:.1}) matches unclamped");
+                            assert_eq!(frame.hit([x, y], 1., reach), unclamped(frame, [x, y]), "{kind}/{h}: grid ({x:.1},{y:.1}) matches unclamped");
                         }
                     }
                 }
@@ -2673,7 +2679,7 @@ mod tests {
                 let frame = build_frame(100., 25., "bent");
                 let bl_corner = frame.at([0., 1.]);
                 let outside_quad_inside_aabb = [bl_corner[0] - 7.0, bl_corner[1] - 2.0];
-                assert!(is_scale(frame.hit(outside_quad_inside_aabb, reach)), "bent: outside quad but inside AABB keeps full reach");
+                assert!(is_scale(frame.hit(outside_quad_inside_aabb, 1., reach)), "bent: outside quad but inside AABB keeps full reach");
             }
         }
 
@@ -2693,10 +2699,10 @@ mod tests {
             let right = Point { x: dx.x / dxl, y: dx.y / dxl };
             let at = |base: Point, along: f32, inward: f32| Point { x: base.x + right.x * along + down.x * inward, y: base.y + right.y * along + down.y * inward };
             let probe = at(bot_mid, 10., -5.);
-            assert_eq!(matches!(t.hit(probe, 12.), Some(Handle::Scale(_))), h >= 48., "Transaction Free ({h},{angle},{scale_x}): 10 right & 5 inside");
-            assert!(matches!(t.hit(at(top_mid, 0., -8.), 12.), Some(Handle::Scale(_))), "Transaction Free ({h},{angle},{scale_x}): 8 outside");
-            assert!(matches!(t.hit(c[0], 12.), Some(Handle::Scale(_))), "Transaction Free ({h},{angle},{scale_x}): corner");
-            assert!(matches!(t.hit(t.rotate_handle(12.), 12.), Some(Handle::Rotate)), "Transaction Free ({h},{angle},{scale_x}): rotate");
+            assert_eq!(matches!(t.hit(probe, 1., reach), Some(Handle::Scale(_))), h >= 48., "Transaction Free ({h},{angle},{scale_x}): 10 right & 5 inside");
+            assert!(matches!(t.hit(at(top_mid, 0., -8.), 1., reach), Some(Handle::Scale(_))), "Transaction Free ({h},{angle},{scale_x}): 8 outside");
+            assert!(matches!(t.hit(c[0], 1., reach), Some(Handle::Scale(_))), "Transaction Free ({h},{angle},{scale_x}): corner");
+            assert!(matches!(t.hit(t.rotate_handle(1.), 1., reach), Some(Handle::Rotate)), "Transaction Free ({h},{angle},{scale_x}): rotate");
         }
     }
 }

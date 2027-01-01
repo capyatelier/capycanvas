@@ -2316,15 +2316,15 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn object_selected_wins(&self, point: [f64; 2], tool: layer_engine::ToolKind) -> bool {
         if self.object_picking_enabled()
-            && self.object_hit(point).is_some_and(|h| h != super::transform_frame::FrameHandle::Move || !self.interaction.modifiers.shift)
+            && self.object_hit(point, tool).is_some_and(|h| h != super::transform_frame::FrameHandle::Move || !self.interaction.modifiers.shift)
         { return true; }
         let Some(layer) = self.vector_move_layer() else { return false; };
-        let reach = f64::from(self.ruler_reach()).max(self.vector_pick_reach(tool));
-        if self.text_bracket_at(point).is_some()
+        let reach = self.handle_reach(tool);
+        if self.text_bracket_at(point, tool).is_some()
             || self.hit_balloon_handle(point, reach).is_some()
         { return true; }
         if self.selected_single_balloon().is_none()
-            && self.vector_frame().and_then(|f| f.hit(point, f64::from(self.ruler_reach())))
+            && self.vector_frame().and_then(|f| f.hit(point, f64::from(self.ruler_unit()), reach))
                 .is_some_and(|h| matches!(h, super::transform_frame::FrameHandle::Scale(_) | super::transform_frame::FrameHandle::Rotate))
         { return true; }
         self.engine.document().is_locked(layer) && self.selected_vector_items().is_some()
@@ -2346,7 +2346,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(Some(self.begin_picked_vector_drag(event, p, layer)?))
             }
             Some(super::vector_moves::CanvasObjectPick::Image { layer, object }) => {
-                self.begin_object_gesture(point, Some((layer, object)))?;
+                self.begin_object_gesture(point, event.tool, Some((layer, object)))?;
                 Ok(Some(true))
             }
             _ => Ok(None),

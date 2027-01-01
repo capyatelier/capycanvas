@@ -1,11 +1,11 @@
 use super::*;
-use crate::{Bounds, CanvasSystemCursor, TILE_SIZE, session::{canvas_bar::settings_bar_area, filter_handles::append_handle_marker, text_letters::{BoxSize, FINGER_BOX, LetterBox, LetterDrag, LetterGeometry, POINTER_BOX, overlap, picked_frame}, transform_frame::{FrameHandle, inside_quad}}};
+use crate::{Bounds, CanvasSystemCursor, TILE_SIZE, session::{canvas_bar::settings_bar_area, filter_handles::append_handle_marker, text_letters::{BoxSize, FINGER_BOX, LetterBox, LetterDrag, LetterGeometry, POINTER_BOX, overlap, picked_frame}, transform_frame::{FINGER_HANDLE_REACH_PT, FrameHandle, HandleReach, inside_quad}}};
 use layer_core::authored::{text::FrameKind, vector::VectorObject};
 use layer_engine::ToolKind;
 
 const OUTLINE_GAP_PT: f64 = 6.;
 const GRIP_RADIUS: f32 = 6.;
-const GRIP_REACH_PT: f64 = 22.;
+const GRIP_REACH_PT: f64 = FINGER_HANDLE_REACH_PT;
 const CARET_ROOM: f32 = 28.;
 const BAR_ROOM: f32 = TILE_SIZE + 24.;
 const LETTER_REACH_PT: f64 = 12.;
@@ -15,7 +15,7 @@ const DRAWER_GAP: f32 = 12.;
 pub(super) enum Edge { Border, Side { end: bool } }
 
 pub(super) enum Press {
-    Pending { start: [f64; 2], reach: f64, taps: u8 },
+    Pending { start: [f64; 2], tool: ToolKind, taps: u8 },
     Draw { start: [f64; 2], end: [f64; 2] },
     Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool, changed: bool, before: Option<(OccurrenceHandle, VectorObject)> },
     Select { start: [f64; 2], grip: [f64; 2], dragged: bool, still: LetterMarks },
@@ -403,17 +403,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(false)
     }
 
-    fn text_edge(&self, point: [f64; 2], reach: f64) -> Option<Option<Edge>> {
+    fn text_edge(&self, point: [f64; 2], tool: ToolKind) -> Option<Option<Edge>> {
         if !self.on_side_handle(point) && self.moved_letter_under(point) { return Some(None); }
-        self.frame_edge(point, reach).or_else(|| {
+        let reach = self.vector_pick_reach(tool);
+        let side = if tool == ToolKind::Finger { self.handle_reach(tool) } else { HandleReach { full: reach, near: reach } };
+        self.frame_edge(point, reach, side).or_else(|| {
             let inside = self.letter_box().is_some_and(|around| inside_quad(&around.frame().corners(), point));
             (inside || self.letter_under(point, self.letter_reach(reach)).is_some()).then_some(None)
         })
     }
     fn on_side_handle(&self, point: [f64; 2]) -> bool {
-        matches!(self.frame_edge(point, f64::from(crate::session::operation::HANDLE_HALF_SIZE) * self.document_per_logical_point()), Some(Some(Edge::Side { .. })))
+        let small = f64::from(crate::session::operation::HANDLE_HALF_SIZE) * self.document_per_logical_point();
+        matches!(self.frame_edge(point, small, HandleReach { full: small, near: small }), Some(Some(Edge::Side { .. })))
     }
-    fn frame_edge(&self, point: [f64; 2], reach: f64) -> Option<Option<Edge>> {
+    fn frame_edge(&self, point: [f64; 2], reach: f64, side_reach: HandleReach) -> Option<Option<Edge>> {
         let (visit, shown, plane) = (self.typing.visit.as_ref()?, self.shown_laid()?, self.typing_plane()?);
         let bounds @ [x0, y0, x1, y1] = visit.shown_bounds(shown, true);
         if visit.is_area() {
@@ -435,9 +438,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let boxed = self.letter_box().is_some();
         let wraps = visit.wraps() && !boxed;
-        let handles = wraps.then(|| visit.side_handles(visit.shown_outline(shown, self.document_per_logical_point())));
+        let outline = visit.shown_outline(shown, self.document_per_logical_point());
+        let handles = wraps.then(|| visit.side_handles(outline));
+        let limit = corners(outline).into_iter().map(|c| plane.map(c)).collect::<Option<Vec<_>>>()
+            .and_then(|c| <[Spot; 4]>::try_from(c).ok())
+            .map_or(side_reach.full, |quad| side_reach.scale_reach(quad, [2., 2.], point).1);
         let grabbed = handles.into_iter().flatten().filter_map(|(at, end)| Some((far(plane.map(at)?, point), end)))
-            .filter(|(far, _)| *far <= reach).min_by(|a, b| a.0.total_cmp(&b.0));
+            .filter(|(far, _)| *far <= limit).min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, end)) = grabbed { return Some(Some(Edge::Side { end })); }
         if plane.unmap(point).is_some_and(|[x, y]| (x0..=x1).contains(&x) && (y0..=y1).contains(&y)) { return Some(None); }
         let near = NearSide::of(&plane, bounds, point)?;
@@ -482,7 +489,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn text_holds(&self, position: [f32; 2]) -> bool {
         let point = self.text_point(position);
         let marks = self.letter_marks();
-        self.text_edge(point, self.vector_pick_reach(ToolKind::Finger)).is_some() || self.text_bracket_at(point).is_some()
+        self.text_edge(point, ToolKind::Finger).is_some() || self.text_bracket_at(point, ToolKind::Finger).is_some()
             || marks.around.is_some_and(|around| self.letter_handle_at(around, point).is_some())
             || marks.grips.iter().any(|grip| far(grip.ball, point) <= GRIP_REACH_PT * self.document_per_logical_point())
     }
@@ -512,11 +519,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let layer = self.typing.visit.as_ref()?.place?.layer;
         Some((layer, self.engine.document().scene().vector_layer(layer)?.clone()))
     }
-    fn press_text(&mut self, point: [f64; 2], reach: f64, taps: u8) -> Result<(), String> {
+    fn press_text(&mut self, point: [f64; 2], tool: ToolKind, taps: u8) -> Result<(), String> {
         if self.reading_open() {
             self.typing.press = Some(Press::ReadingTap { start: point, dragged: false });
             return Ok(());
         }
+        let reach = self.vector_pick_reach(tool);
         let still = self.letter_marks();
         let select = |still| Press::Select { start: point, grip: [0.; 2], dragged: false, still };
         if !self.typing.open() {
@@ -533,11 +541,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let extend = self.interaction.modifiers.shift;
         let tap = match taps { 2 => TextReach::Word, 3.. => TextReach::Paragraph, _ if extend => TextReach::Extend, _ => TextReach::Caret };
         if self.press_letters(point, reach, tap)? { return Ok(()); }
-        if let Some((end, foot)) = self.text_bracket_at(point) {
+        if let Some((end, foot)) = self.text_bracket_at(point, tool) {
             self.typing.press = Some(Press::Slide { end, start: point, foot, dragged: false, changed: false, before: self.open_text_layer() });
             return Ok(());
         }
-        let Some(edge) = self.text_edge(point, reach) else {
+        let Some(edge) = self.text_edge(point, tool) else {
             self.typing.press = Some(Press::Outside);
             return Ok(());
         };
@@ -551,8 +559,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn resolve_pending(&mut self, point: Option<[f64; 2]>) -> Result<bool, String> {
         let slop = f64::from(self.interaction.touch_policy.slop) * self.document_per_surface_pixel();
-        let Some(Press::Pending { start, reach, taps }) = self.typing.press.take_if(|p| matches!(*p, Press::Pending { start, .. } if point.is_none_or(|pt| far(start, pt) >= slop))) else { return Ok(false) };
-        self.press_text(start, reach, taps)?;
+        let Some(Press::Pending { start, tool, taps }) = self.typing.press.take_if(|p| matches!(*p, Press::Pending { start, .. } if point.is_none_or(|pt| far(start, pt) >= slop))) else { return Ok(false) };
+        self.press_text(start, tool, taps)?;
         Ok(true)
     }
     fn drag_text(&mut self, point: [f64; 2]) -> Result<(), String> {
@@ -649,12 +657,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let spec = contact_gestures::TapSpec { clock: contact_gestures::TapClock::DownToDown, min_gap_ns: 0, max_count: 3, ..self.vector_tap_spec(event.tool) };
                 let taps = self.typing.taps.down(None, device, event.device_id, position, event.timestamp_ns, spec).map_or(1, |hit| hit.count);
                 self.typing.touched = event.tool == ToolKind::Finger || self.typing.touched && self.typing.open();
-                let reach = self.vector_pick_reach(event.tool);
                 if event.tool == ToolKind::Finger && self.typing.open() && !self.reading_open() {
                     if self.typing.visit.as_ref().is_some_and(|v| v.words.marked.is_none()) { self.finish_open_word(true); }
-                    self.typing.press = Some(Press::Pending { start: point, reach, taps });
+                    self.typing.press = Some(Press::Pending { start: point, tool: event.tool, taps });
                 } else {
-                    self.press_text(point, reach, taps)?;
+                    self.press_text(point, event.tool, taps)?;
                 }
             }
             PenPhase::Move => {
@@ -687,8 +694,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let shown = self.shown_letters()?;
                 Some(shown.letter_at(point, 0.).is_some_and(|letter| shown.holds(letter)) || self.letter_handle_at(self.box_around(&shown)?, point).is_some())
             };
-            if self.text_bracket_at(point).is_some() || on_letters() == Some(true) { return Some(Edge::Border); }
-            self.text_edge(point, self.vector_pick_reach(event.tool)).flatten()
+            if self.text_bracket_at(point, event.tool).is_some() || on_letters() == Some(true) { return Some(Edge::Border); }
+            self.text_edge(point, event.tool).flatten()
         };
         let edge = match &self.typing.press {
             Some(Press::Edge { edge, .. }) => Some(*edge),

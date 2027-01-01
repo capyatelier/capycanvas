@@ -1,5 +1,5 @@
 use crate::*;
-use super::rulers::{AWAY_INSET, AWAY_MARK, AWAY_OPACITY, Grab, HIT_DISTANCE, away_chevron, away_mark, guide_choice};
+use super::rulers::{AWAY_INSET, AWAY_MARK, AWAY_OPACITY, Grab, away_chevron, away_mark, guide_choice};
 use layer_core::{
     Affine, PERSPECTIVE_CHOOSE_PX, Perspective, PerspectiveFace, PerspectiveOff, PerspectivePoints,
     PerspectivePreset, PerspectiveTarget, Point, Projective, Rect, Ruler, RulerConstraint,
@@ -35,8 +35,16 @@ fn match_handle_pos(edge: [Point; 2], end_index: usize, inset: f32) -> Point {
     Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
 }
 
-pub(super) fn perspective_point_reach(reach: f32) -> f32 {
-    reach * (PERSPECTIVE_POINT_REACH / HIT_DISTANCE)
+pub(super) fn perspective_point_reach_pt(tool: layer_engine::ToolKind) -> f32 {
+    if tool == layer_engine::ToolKind::Finger {
+        (super::transform_frame::FINGER_HANDLE_REACH_PT as f32).max(PERSPECTIVE_POINT_REACH)
+    } else {
+        PERSPECTIVE_POINT_REACH
+    }
+}
+
+pub(super) fn perspective_point_reach(unit: f32, reach: super::transform_frame::HandleReach) -> f32 {
+    (reach.full as f32).max(PERSPECTIVE_POINT_REACH * unit)
 }
 
 #[derive(Clone, Copy)]
@@ -143,8 +151,8 @@ fn away_mark_on_ray(from: Point, to: Point, view: Rect, covers: &[Bounds]) -> Op
     Some((tip, away_chevron(tip, dir)))
 }
 
-pub(super) fn grab_perspective(perspective: Perspective, p: Point, reach: f32, handles_only: bool) -> Option<(Point, Grab)> {
-    let point_reach = if handles_only { reach } else { perspective_point_reach(reach) };
+pub(super) fn grab_perspective(perspective: Perspective, p: Point, unit: f32, reach: super::transform_frame::HandleReach, handles_only: bool) -> Option<(Point, Grab)> {
+    let point_reach = if handles_only { reach.full as f32 } else { perspective_point_reach(unit, reach) };
     let grid_corner = (!handles_only).then(|| perspective.grid_corner()).flatten()
         .map(|pt| perspective.bend_point(pt)).filter(|pt| pt.distance(p) <= point_reach).map(|pt| (pt, Grab::PerspectiveGridCorner));
     let fe_center = perspective.active_fisheye().map(|fe| perspective.place.map(fe.center))
@@ -157,11 +165,11 @@ pub(super) fn grab_perspective(perspective: Perspective, p: Point, reach: f32, h
         _ => None,
     }).chain(grid_corner).chain(fe_center).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)));
     if point.is_some() || handles_only { return point; }
-    grab_perspective_line(perspective, p, reach)
+    grab_perspective_line(perspective, p, unit)
 }
 
-pub(super) fn grab_perspective_line(perspective: Perspective, p: Point, reach: f32) -> Option<(Point, Grab)> {
-    let line_reach = reach * (PERSPECTIVE_HORIZON_REACH / HIT_DISTANCE);
+pub(super) fn grab_perspective_line(perspective: Perspective, p: Point, unit: f32) -> Option<(Point, Grab)> {
+    let line_reach = PERSPECTIVE_HORIZON_REACH * unit;
     let ray_hit = |pt: Point, dir: Point| -> Option<Point> {
         if let Some(curve) = perspective.curve_for_ray(pt, dir) {
             let on = curve.at(curve.follow(None, p));
@@ -565,7 +573,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let at_doc = self.state.camera.input_transform().map(Point { x: cross.x * dpi, y: cross.y * dpi });
         Some(StationMark { ruler, at: at_doc, away: Some(away) })
     }
-    pub(super) fn perspective_away_hit(&self, p: Point) -> Option<(Ruler, usize, f32)> {
+    pub(super) fn perspective_away_hit(&self, p: Point, reach_pt: f32) -> Option<(Ruler, usize, f32)> {
         let selected = self.selected_ruler()?;
         let [lx, ly] = self.document_to_logical()(p);
         let at = Point { x: lx, y: ly };
@@ -573,7 +581,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             .into_iter()
             .filter_map(|(slot, tip, _)| {
                 let dist = tip.distance(at);
-                (dist <= PERSPECTIVE_POINT_REACH).then_some((selected, slot, dist))
+                (dist <= reach_pt).then_some((selected, slot, dist))
             })
             .min_by(|a, b| a.2.total_cmp(&b.2))
     }
@@ -791,7 +799,8 @@ impl<B: CanvasRenderer> UiSession<B> {
         out
     }
     pub(super) fn match_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {
-        let (unit, reach) = (self.ruler_unit(), perspective_point_reach(self.ruler_reach()));
+        let unit = self.ruler_unit();
+        let reach = perspective_point_reach(unit, self.handle_reach(event.tool));
         let inset = MATCH_HANDLE_INSET_PX * unit;
         let Some(m) = self.rulers.matching.as_mut() else { return Ok(()) };
         let can_draw_more = m.edges.len() < m.max_edges();
