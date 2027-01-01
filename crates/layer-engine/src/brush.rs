@@ -383,6 +383,7 @@ pub(crate) fn can_paint_dry_live(brush: &BrushSnapshot) -> bool {
         || (brush.execution == layer_core::BrushExecution::Dry
             && (brush.contact.is_some() && brush.resolved_opacity() > 0.
                 || brush.is_stamp() && brush.transport.is_none() && brush.dry_style_opacity() > 0.))
+        || (brush.execution == layer_core::BrushExecution::Smudge && brush.resolved_opacity() > 0.)
 }
 fn is_uniform_dry(brush: &BrushSnapshot) -> bool {
     brush.execution == layer_core::BrushExecution::Dry && brush.contact.is_some_and(|c| c.dry.is_none())
@@ -2064,7 +2065,7 @@ impl DabGenerator {
     fn feed_point_lanes(
         &mut self, point: StrokePoint, lanes: [f32; 5], brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
-        let ink = self.sample_ink.or(self.ink_cursor.current);
+        let ink = if self.is_ordered() { self.sample_ink } else { self.sample_ink.or(self.ink_cursor.current) };
         let current = self.characterize_lanes(point, lanes, ink, brush);
         if self.taper.is_some() && let Some(last) = self.last {
             self.interval_peak = self.interval_peak.max(last.point.pressure);
@@ -2488,8 +2489,9 @@ impl DabGenerator {
         &mut self, pose: DynamicPoint, taper: Option<ordered_taper::TaperQuery<'_>>,
         brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
     ) -> f32 {
-        let silent = brush.is_stamp() && self.is_live_silent(pose.base_ink, brush);
-        if silent && self.is_ordered() { self.pending_run_start = true; return 0.0; }
+        let silent = (brush.is_stamp() || brush.execution == layer_core::BrushExecution::Smudge)
+            && self.is_live_silent(pose.base_ink, brush);
+        if silent && brush.is_stamp() && self.is_ordered() { self.pending_run_start = true; return 0.0; }
         let prev_pose = self.evaluation.last;
         let evaluated = self.eval_dab_taper(pose, brush, true, taper);
         let gap = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px, brush.wet_mix.mix_as_one);
@@ -2498,7 +2500,10 @@ impl DabGenerator {
             self.last_spacing_factor = evaluated.spacing;
             self.last_size_scale = (evaluated.dab.radii[0] * 2.0) / self.local_diameter(pose.base_ink, brush).max(0.01);
         }
-        if silent { self.pending_run_start = true; return gap; }
+        if silent {
+            if brush.is_stamp() { self.pending_run_start = true; }
+            return gap;
+        }
         self.emit_contacts(evaluated, prev_pose, brush, output, damage);
         gap
     }

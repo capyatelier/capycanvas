@@ -253,3 +253,54 @@ fn a_blender_keeps_its_shown_size_through_a_zoom_and_saves_the_same_paint_after_
         }
     }
 }
+
+#[test]
+fn a_blender_keeps_its_wide_on_screen_preview_level_when_live_size_crosses_threshold() {
+    for (preset, start_px, mid_px, expect_reduced) in [
+        (DefaultBrushPreset::Smudge, 99.0f32, 101.0f32, false),
+        (DefaultBrushPreset::Smudge, 101.0, 99.0, true),
+        (DefaultBrushPreset::DitherBlender, 101.0, 99.0, false),
+        (DefaultBrushPreset::ScatterBlender, 101.0, 99.0, false),
+    ] {
+        let mut c = canvas(painting(), HALF, false);
+        let mut b = BrushSnapshot { diameter: 2. * start_px, ..default_brush(preset) };
+        b.stabilization.strength = 0.;
+        let base = layer_core::StrokeInk::from_brush(&b);
+        choose(&mut c, &b);
+        let events = turning_stroke(100);
+        let mut saw_half = false;
+        let mut saw_full = false;
+        for (part, at, rev) in [(0..24, HALF, 1u64), (24..40, FULL_SIZE, 2), (40..58, HALF, 3)] {
+            let (view, xform) = views(at, rev);
+            c.1.set_view(view, xform);
+            let seen = seen_through(&events[part.clone()], at, rev);
+            for (offset, ev) in seen.iter().enumerate() {
+                let global = part.start + offset;
+                c.0.push(*ev).unwrap();
+                c.1.capture_queued_contact(*ev);
+                if global == 8 { c.1.queue_ink_change(*ev, layer_core::StrokeInk { diameter: 2. * mid_px, ..base }); }
+                if global == 16 { c.1.queue_ink_change(*ev, layer_core::StrokeInk { diameter: 2. * start_px, ..base }); }
+                if offset % 4 == 3 || offset + 1 == seen.len() {
+                    loop {
+                        c.1.backend_mut().wait_idle().unwrap();
+                        c.1.render_frame_at(ev.timestamp_ns).unwrap();
+                        if !c.1.has_pending_input() { break; }
+                    }
+                    if predicted_batches(c.1.backend()) > 0 {
+                        if at == HALF {
+                            saw_half = true;
+                            assert_eq!(c.1.backend().preview_level > 0, expect_reduced, "{preset:?} {start_px}->{mid_px} at HALF: level {}", c.1.backend().preview_level);
+                        } else {
+                            saw_full = true;
+                            assert_eq!(c.1.backend().preview_level, 0, "{preset:?} {start_px}->{mid_px} at FULL_SIZE: level {}", c.1.backend().preview_level);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_half && saw_full, "{preset:?} {start_px}->{mid_px}: saw_half={saw_half} saw_full={saw_full}");
+        let up = seen_through(&events[58..], HALF, 3);
+        play(&mut c, &up, 2, |_| ());
+        settle(&mut c.1);
+    }
+}

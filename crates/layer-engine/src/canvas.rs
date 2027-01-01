@@ -206,6 +206,9 @@ impl ActiveStroke {
     }
     fn accepts_live_ink(&self) -> bool {
         if self.brush.is_stamp() { return self.is_live_dry_stamp(); }
+        if self.style.execution == BrushExecution::Smudge {
+            return matches!(self.target, SourceTarget::Paint(_));
+        }
         self.brush.execution == BrushExecution::Dry
             && self.brush.transport.is_none()
             && self.brush.active_second_brush().is_none()
@@ -5516,6 +5519,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn append_real_dab(&mut self, input: Option<(layer_core::StrokePoint, usize)>, terminal: bool) {
         let active = self.active_stroke.as_ref().expect("stroke is active");
+        if let Some((_, index)) = input && (!active.ink_changes.is_empty() || self.dab_generator.is_ordered()) {
+            self.dab_generator.advance_ink(index, &active.ink_changes, &active.brush);
+        }
         if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
             if let Some((point, _)) = input {
                 if terminal && self.builder.ending() {
@@ -5529,7 +5535,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         }
         let start = self.dabs.len();
-        if let Some((_, index)) = input { self.dab_generator.advance_ink(index, &active.ink_changes, &active.brush); }
         let mut damage = match input {
             Some((point, _)) if terminal && self.builder.ending() => {
                 self.dab_generator.append_end(point, &active.brush, &mut self.dabs)
@@ -6111,8 +6116,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
                 let mut replay_dabs = Vec::new();
                 let ending = self.builder.ending() && point_count == self.builder.real_points().len();
-                generator.append_points_checked(
-                    &self.builder.real_points()[..point_count], &active.rests, &active.brush, ending, &mut replay_dabs,
+                generator.append_points_with_ink_checked(
+                    &self.builder.real_points()[..point_count], 0, &active.ink_changes, &active.rests, &active.brush, ending, &mut replay_dabs,
                     |_, _| true,
                 );
                 if let Some((tail, emitted)) = &active.momentum {
@@ -16069,6 +16074,179 @@ mod tests {
         DabGenerator::generate(stroke, engine.document().composition().color.space, &mut replay);
         assert_eq!(engine.backend().persistent, replay);
         assert!(engine.backend().preview.is_empty());
+    }
+
+    #[test]
+    fn smudge_live_size_and_strength_support_ordered_zero_start_rebuild_wheel_no_op_and_wide_on_screen() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, pressure: f32| PenEvent {
+            surface_position: Point { x, y },
+            pressure,
+            timestamp_ns: 1_000_000_000 + seq * 16_000_000,
+            ..event(seq, phase, x)
+        };
+        for kind in layer_core::BlenderKind::ALL {
+            let (mut inp, mut eng) = engine("smudge-kind", 256, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let mut b = default_brush(DefaultBrushPreset::NaturalBlender);
+            b.blender.kind = kind;
+            b.diameter = 20.;
+            b.flow = 0.5;
+            b.stabilization.strength = 0.;
+            let base = StrokeInk::from_brush(&b);
+            eng.set_brush(b).unwrap();
+            for (seq, phase, x, ink) in [
+                (1, PenPhase::Down, 20., None),
+                (2, PenPhase::Move, 60., Some(StrokeInk { color: [0.1, 0.9, 0.2, 1.], secondary: [0.2, 0.1, 0.9, 1.], ..base })),
+                (3, PenPhase::Up, 100., None),
+            ] {
+                let ev = mk(seq, phase, x, 64., 0.8);
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+            }
+            eng.render_frame_at(2_000_000_000).unwrap();
+            let s = eng.completed_stroke.as_ref().unwrap();
+            assert!(s.ink_changes.is_none(), "{kind:?}: wheel turn alone must leave no ink marker");
+            assert!(eng.live_edit_accepted_brush().is_none(), "{kind:?}: smudge stays outside live edit");
+            assert!(eng.take_used_colors().next().is_none(), "{kind:?}: smudge adds no used color");
+        }
+
+        let mut ord = default_brush(DefaultBrushPreset::SoftBlender);
+        ord.diameter = 16.;
+        ord.flow = 0.6;
+        ord.stabilization.filter = layer_core::InputFilter::Ordered;
+        ord.stabilization.strength = 0.5;
+        let ord_base = StrokeInk::from_brush(&ord);
+        let (mut o_in, mut o_eng) = engine("ordered-smudge", 512, 256);
+        o_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        o_eng.set_brush(ord).unwrap();
+        for i in 0..=16u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+            let ev = mk(i + 1, phase, 20. + i as f32 * 18., 80., 0.8);
+            o_in.push(ev).unwrap();
+            o_eng.capture_queued_contact(ev);
+            if i == 10 {
+                o_eng.queue_ink_change(ev, StrokeInk { diameter: 64., flow: 0.9, ..ord_base });
+            }
+            o_eng.render_frame_at(ev.timestamp_ns).unwrap();
+        }
+        let ord_stroke = o_eng.completed_stroke.as_ref().unwrap();
+        assert!(ord_stroke.ink_changes.is_some());
+        let mut ord_replay = Vec::new();
+        DabGenerator::generate(ord_stroke, o_eng.document().composition().color.space, &mut ord_replay);
+        assert_eq!(o_eng.backend().persistent, ord_replay);
+        assert!(ord_replay.iter().filter(|d| d.center.x < 120.).all(|d| d.radii[0] * 2. < 20.), "delayed ordered poses keep early size 16");
+        assert!(ord_replay.iter().filter(|d| d.center.x > 250.).any(|d| d.radii[0] * 2. > 50.), "later ordered poses reach size 64");
+
+        for swept in [false, true] {
+            let (mut z_in, mut z_eng) = engine("smudge-zero-silent", 512, 256);
+            z_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let mut zb = default_brush(DefaultBrushPreset::NaturalBlender);
+            zb.diameter = 24.;
+            zb.flow = 0.0;
+            zb.opacity = 1.0;
+            zb.stabilization.strength = 0.;
+            if swept { zb.contact = Some(layer_core::BrushContact::default()); }
+            let zb_base = StrokeInk::from_brush(&zb);
+            z_eng.set_brush(zb.clone()).unwrap();
+            for (seq, phase, x) in [(1, PenPhase::Down, 20.), (2, PenPhase::Move, 100.), (3, PenPhase::Up, 140.)] {
+                let ev = mk(seq, phase, x, 64., 0.8);
+                z_in.push(ev).unwrap();
+                z_eng.capture_queued_contact(ev);
+            }
+            z_eng.render_frame_at(2_000_000_000).unwrap();
+            assert!(z_eng.backend().persistent.is_empty(), "swept={swept}: zero flow throughout emits no dabs");
+
+            let (mut s_in, mut s_eng) = engine("smudge-gap", 512, 256);
+            s_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            s_eng.set_brush(zb).unwrap();
+            for (seq, phase, x, flow) in [
+                (1, PenPhase::Down, 20., None),
+                (2, PenPhase::Move, 60., None),
+                (3, PenPhase::Move, 110., Some(0.8)),
+                (4, PenPhase::Move, 140., Some(0.0)),
+                (5, PenPhase::Move, 300., None),
+                (6, PenPhase::Move, 360., Some(0.8)),
+                (7, PenPhase::Up, 390., None),
+            ] {
+                let ev = mk(seq, phase, x, 64., 0.8);
+                s_in.push(ev).unwrap();
+                s_eng.capture_queued_contact(ev);
+                if let Some(f) = flow { s_eng.queue_ink_change(ev, StrokeInk { flow: f, ..zb_base }); }
+            }
+            s_eng.render_frame_at(2_000_000_000).unwrap();
+            let dabs = &s_eng.backend().persistent;
+            assert!(!dabs.is_empty(), "swept={swept}: resumed smudge emits dabs");
+            assert!(dabs.iter().all(|d| d.center.x <= 145. || d.center.x >= 295.), "swept={swept}: silent gap stays clear");
+            assert!(dabs.iter().filter(|d| d.center.x >= 295.).all(|d| d.motion[0].hypot(d.motion[1]) < 80.), "swept={swept}: resume has no cross-gap stripe");
+            let mut s_replay = Vec::new();
+            DabGenerator::generate(s_eng.completed_stroke.as_ref().unwrap(), s_eng.document().composition().color.space, &mut s_replay);
+            assert_eq!(dabs, &s_replay, "swept={swept}: replay matches live");
+        }
+
+        let (mut r_in, mut r_eng) = engine("smudge-two-changes-rebuild", 512, 256);
+        r_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut rb = default_brush(DefaultBrushPreset::NaturalBlender);
+        rb.diameter = 24.;
+        rb.flow = 0.5;
+        rb.stabilization.strength = 0.;
+        let rb_base = StrokeInk::from_brush(&rb);
+        r_eng.set_brush(rb).unwrap();
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 10., None),
+            (2, PenPhase::Move, 90., Some(StrokeInk { diameter: 64., flow: 0.9, ..rb_base })),
+            (3, PenPhase::Move, 180., Some(StrokeInk { diameter: 32., flow: 0.4, ..rb_base })),
+        ] {
+            let ev = mk(seq, phase, x, 64., 0.8);
+            r_in.push(ev).unwrap();
+            r_eng.capture_queued_contact(ev);
+            if let Some(i) = ink { r_eng.queue_ink_change(ev, i); }
+        }
+        r_eng.render_frame_at(1_500_000_000).unwrap();
+        let committed = r_eng.backend().persistent.clone();
+        let pending = r_eng.backend().preview.clone();
+        assert!(!committed.is_empty() && !pending.is_empty());
+        r_eng.rebuild_all = true;
+        r_eng.render_frame_at(1_516_000_000).unwrap();
+        assert_eq!(r_eng.backend().persistent, committed, "mid-chunk rebuild keeps committed prefix");
+        assert_eq!(r_eng.backend().preview, pending, "mid-chunk rebuild keeps pending prints byte for byte");
+        let up = mk(4, PenPhase::Up, 240., 64., 0.8);
+        r_in.push(up).unwrap();
+        r_eng.capture_queued_contact(up);
+        r_eng.render_frame_at(1_532_000_000).unwrap();
+        let mut r_replay = Vec::new();
+        DabGenerator::generate(r_eng.completed_stroke.as_ref().unwrap(), r_eng.document().composition().color.space, &mut r_replay);
+        assert_eq!(r_eng.backend().persistent, r_replay);
+
+        for (start_px, mid_px, expect_wide) in [(99.0f32, 101.0f32, false), (101.0, 99.0, true)] {
+            let (mut w_in, mut w_eng) = engine("wide-cross", 1600, 1000);
+            let zoomed = |zoom: f32| ViewState { document_to_surface: [zoom, 0., 0., zoom, 0., 0.], ..view(1600, 1000) };
+            let transform = |zoom: f32, rev| ViewTransform { revision: rev, surface_to_document: [1. / zoom, 0., 0., 1. / zoom, 0., 0.] };
+            w_eng.set_view(zoomed(0.5), transform(0.5, 2));
+            let mut wb = default_brush(DefaultBrushPreset::Smudge);
+            wb.diameter = 2. * start_px;
+            wb.stabilization.strength = 0.;
+            let wb_base = StrokeInk::from_brush(&wb);
+            w_eng.set_brush(wb).unwrap();
+            for i in 0..45u64 {
+                let zoom = if i < 30 { 0.5 } else { 2.0 };
+                if i == 30 { w_eng.set_view(zoomed(zoom), transform(zoom, 3)); }
+                let x = 200. + i as f32 * 12.;
+                let mut sample = event(i + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, x * zoom);
+                (sample.view_revision, sample.surface_position.y) = (if i < 30 { 2 } else { 3 }, 400. * zoom);
+                sample.timestamp_ns = 1_000_000_000 + i * 4_166_667;
+                w_in.push(sample).unwrap();
+                w_eng.capture_queued_contact(sample);
+                if i == 10 { w_eng.queue_ink_change(sample, StrokeInk { diameter: 2. * mid_px, ..wb_base }); }
+                if i == 20 { w_eng.queue_ink_change(sample, StrokeInk { diameter: 2. * start_px, ..wb_base }); }
+                w_eng.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 16_666_667).unwrap();
+                assert_eq!(w_eng.active_stroke.as_ref().unwrap().style.wide_on_screen, expect_wide);
+                let ahead = w_eng.backend.preview.iter().map(|d| d.center.x - x).fold(f32::MIN, f32::max);
+                if i > 12 && i != 30 {
+                    assert_eq!(ahead > 1., !expect_wide, "start={start_px} mid={mid_px} i={i} zoom={zoom} ahead={ahead}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1208,3 +1208,225 @@ fn scatter_cells_grit_controls_color_mixing_and_strokes_have_independent_seeds()
     assert_ne!(solid,next,"subsequent stroke seeds change the scatter pattern");
     assert!(mixed.iter().all(|p|p[3]==1. && p.iter().all(|v|v.is_finite())),"lower Grit keeps opaque pixels finite and opaque");
 }
+
+#[test]
+fn live_size_and_strength_blenders_edge_blur_sharpen_and_silent_gap() {
+    let make_edge = |w: u32, h: u32, edge_x: u32| {
+        let mut c = Canvas::at(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None, [w, h]);
+        c.fill(c.base, BLUE);
+        let pages: Vec<_> = c.r.paint_layers.iter().find(|l| l.id == c.base).unwrap().pages.iter().map(|p| p.coordinate).collect();
+        for coord in pages {
+            let mut tile = Vec::with_capacity((PAGE_SIZE * PAGE_SIZE * 16) as usize);
+            for _ in 0..PAGE_SIZE {
+                for tx in 0..PAGE_SIZE {
+                    let x = coord[0] * PAGE_SIZE + tx;
+                    let col = if x < edge_x { BLUE } else { RED };
+                    for v in col { tile.extend_from_slice(&v.to_le_bytes()); }
+                }
+            }
+            c.upload(c.base, coord, &tile);
+        }
+        c
+    };
+    let dabs_for_ink = |b: &BrushSnapshot, pts: &[[f32; 2]], changes: &[(u32, layer_core::StrokeInk)]| {
+        let sp: Vec<StrokePoint> = pts.iter().enumerate().map(|(i, &[x, y])| StrokePoint {
+            position: Point { x, y }, pressure: 0.9, tilt: [0.; 2], twist: 0., elapsed_micros: i as u32 * 16_000,
+        }).collect();
+        let stroke = Stroke::new_with_ink(
+            StrokeId(1), SourceTarget::Paint(layer_core::PaintHandle::from_index(0)), StrokeTool::Brush, b.clone(), sp,
+            (!changes.is_empty()).then(|| changes.into()),
+        ).unwrap();
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        dabs
+    };
+    let diff_at = |a: &[[f64; 4]], b: &[[f64; 4]], w: usize, x: usize, y: usize| -> f64 {
+        (0..3).map(|c| (a[y * w + x][c] - b[y * w + x][c]).abs()).fold(0., f64::max)
+    };
+
+    let pts: Vec<[f32; 2]> = (0..=26).map(|i| [64., 20. + i as f32 * 10.]).collect();
+    let run_width = |d0: f32, changes: &[(u32, layer_core::StrokeInk)]| {
+        let mut c = make_edge(128, 300, 88);
+        let before = c.composite();
+        let mut b = brush(P::SoftBlender, d0);
+        b.flow = 0.85;
+        let dabs = dabs_for_ink(&b, &pts, changes);
+        c.stroke(10, &b, &dabs, 8, false);
+        (before, c.composite())
+    };
+    let b16 = brush(P::SoftBlender, 16.);
+    let i16 = layer_core::StrokeInk { flow: 0.85, ..layer_core::StrokeInk::from_brush(&b16) };
+    let i64 = layer_core::StrokeInk { diameter: 64., ..i16 };
+    let (b_nar, a_nar) = run_width(16., &[]);
+    let (b_wide, a_wide) = run_width(64., &[]);
+    let (b_ramp, a_ramp) = run_width(16., &[(8, i16), (10, i64), (16, i64), (18, i16)]);
+    for y in [40usize, 150, 260] {
+        assert_eq!(diff_at(&a_nar, &b_nar, 128, 88, y), 0., "fixed 16 never reaches 24px edge at y={y}");
+        assert!(diff_at(&a_wide, &b_wide, 128, 88, y) > 0.03, "fixed 64 reaches 24px edge at y={y}");
+    }
+    assert_eq!(diff_at(&a_ramp, &b_ramp, 128, 88, 40), 0., "narrow start misses 24px edge");
+    assert!(diff_at(&a_ramp, &b_ramp, 128, 88, 150) > 0.03, "wide middle reaches 24px edge");
+    assert_eq!(diff_at(&a_ramp, &b_ramp, 128, 88, 260), 0., "narrow end misses 24px edge");
+
+    let blur_pts: Vec<[f32; 2]> = (0..=20).map(|i| [64., 20. + i as f32 * 10.]).collect();
+    let mut blur = brush(P::Blur, 48.);
+    blur.flow = 0.15;
+    let bi_lo = layer_core::StrokeInk::from_brush(&blur);
+    let bi_hi = layer_core::StrokeInk { flow: 0.95, ..bi_lo };
+    let mut cb = make_edge(128, 240, 64);
+    let b_before = cb.composite();
+    cb.stroke(11, &blur, &dabs_for_ink(&blur, &blur_pts, &[(9, bi_lo), (11, bi_hi)]), 6, false);
+    let b_after = cb.composite();
+    let contrast = |img: &[[f64; 4]], y: usize| (0..3).map(|c| (img[y * 128 + 66][c] - img[y * 128 + 61][c]).abs()).fold(0., f64::max);
+    let c_before = contrast(&b_before, 50);
+    assert!(contrast(&b_after, 50) < c_before && contrast(&b_after, 180) < contrast(&b_after, 50), "Blur reduces contrast more at high Strength");
+
+    let mut cs = Canvas::at(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None, [128, 240]);
+    cs.fill(cs.base, BLUE);
+    let mut tile = Vec::with_capacity((PAGE_SIZE * PAGE_SIZE * 16) as usize);
+    for _ in 0..PAGE_SIZE {
+        for tx in 0..PAGE_SIZE {
+            let t = ((tx as f32 - 61.) / 6.).clamp(0., 1.);
+            let col = [BLUE[0] + (RED[0] - BLUE[0]) * t, BLUE[1] + (RED[1] - BLUE[1]) * t, BLUE[2] + (RED[2] - BLUE[2]) * t, 1.];
+            for v in col { tile.extend_from_slice(&v.to_le_bytes()); }
+        }
+    }
+    cs.upload(cs.base, [0, 0], &tile);
+    let s_before = cs.composite();
+    let mut sharp = brush(P::Sharpen, 48.);
+    sharp.flow = 0.15;
+    let si_lo = layer_core::StrokeInk::from_brush(&sharp);
+    let si_hi = layer_core::StrokeInk { flow: 0.95, ..si_lo };
+    cs.stroke(12, &sharp, &dabs_for_ink(&sharp, &blur_pts, &[(9, si_lo), (11, si_hi)]), 6, false);
+    let s_after = cs.composite();
+    let s_contrast = |img: &[[f64; 4]], y: usize| (0..3).map(|c| (img[y * 128 + 66][c] - img[y * 128 + 62][c]).abs()).fold(0., f64::max);
+    let s_orig = s_contrast(&s_before, 50);
+    assert!(s_contrast(&s_after, 50) > s_orig && s_contrast(&s_after, 180) > s_contrast(&s_after, 50), "Sharpen increases contrast more at high Strength: orig={s_orig} lo={} hi={}", s_contrast(&s_after, 50), s_contrast(&s_after, 180));
+
+    let mut cg = make_edge(128, 320, 64);
+    let g_before = cg.composite();
+    let mut nat = brush(P::NaturalBlender, 36.);
+    nat.flow = 0.0;
+    let ni0 = layer_core::StrokeInk::from_brush(&nat);
+    let ni1 = layer_core::StrokeInk { flow: 0.85, ..ni0 };
+    let gap_pts: Vec<[f32; 2]> = (0..=28).map(|i| [64., 20. + i as f32 * 10.]).collect();
+    let gap_dabs = dabs_for_ink(&nat, &gap_pts, &[(4, ni0), (5, ni1), (10, ni1), (11, ni0), (21, ni0), (22, ni1)]);
+    cg.stroke(13, &nat, &gap_dabs, 8, false);
+    let g_after = cg.composite();
+    assert_eq!(diff_at(&g_after, &g_before, 128, 60, 40), 0., "zero start leaves early edge untouched");
+    assert!(diff_at(&g_after, &g_before, 128, 60, 95) > 0.02, "resumed span blends");
+    assert_eq!(diff_at(&g_after, &g_before, 128, 60, 180), 0., "long silent gap stays untouched without a stripe");
+    assert!(diff_at(&g_after, &g_before, 128, 60, 270) > 0.02, "post-gap resume blends");
+}
+
+#[test]
+fn live_size_and_strength_dither_scatter_page_corner_rebuild_selection_cancel_undo_redo() {
+    use layer_core::{Selection, SelectionPixels};
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ViewTransform, input_queue};
+    use layer_render::ViewState;
+
+    let extent = [320u32, 320];
+    let make_doc = || {
+        let mut doc = crate::scene::scale::tests::document_at(extent);
+        let paint_handle = doc.artwork.paint.iter().next().unwrap().0;
+        doc.artwork.paint.get_mut(paint_handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, |x, y| {
+                if (x / 7 + y / 9) % 2 == 0 { [204, 13, 8, 255] } else { [8, 31, 204, 255] }
+            }).into(),
+        ));
+        let words: Vec<u32> = (0..320).flat_map(|_| (0..40).map(|word| (0..8).fold(0u32, |v, bit| {
+            let x = word * 8 + bit;
+            v | (if x < 280 { 4 } else { 0 }) << (bit * 4)
+        }))).collect();
+        doc.working.selection = Some(Selection::pixels(Arc::new(SelectionPixels::new(extent, [0, 0, 320, 320], words).unwrap())));
+        let paint = doc.scene().order()[0];
+        doc.apply(doc.select_occurrence_edit(paint).unwrap()).unwrap();
+        doc
+    };
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let xform = ViewTransform { revision: 0, surface_to_document: [1., 0., 0., 1., 0., 0.] };
+    let mk = |seq: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: 1_000_000_000 + seq * 16_000_000, view_revision: 0,
+        surface_position: Point { x, y }, pressure: 0.9, tilt_radians: [0.; 2], twist_radians: 0.,
+        distance: 0., phase, tool: layer_engine::ToolKind::Pen, flags: SampleFlags::PRIMARY,
+    };
+
+    for preset in [P::DitherBlender, P::ScatterBlender] {
+        let doc = make_doc();
+        let target = SourceTarget::Paint(doc.artwork.paint.iter().next().unwrap().0);
+        let r = crate::memory::memory_tests::renderer(doc.composition().color, layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() }).unwrap();
+        let (mut inp, consumer) = input_queue(256);
+        let mut eng = CanvasEngine::new(r, doc, consumer, view, xform).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        crate::taper_tests::settle(&mut eng);
+        let untouched = crate::taper_tests::tiles(&eng);
+
+        let mut b = brush(preset, 48.);
+        b.flow = 0.4;
+        b.blender.cell_size = 3.;
+        b.blender.reach = 0.4;
+        let base = layer_core::StrokeInk::from_brush(&b);
+        eng.set_brush(b.clone()).unwrap();
+        crate::taper_tests::ready_brush(&mut eng, &b);
+
+        for (seq, phase, x, y, ink) in [
+            (1, PenPhase::Down, 210., 220., None),
+            (2, PenPhase::Move, 250., 250., Some(layer_core::StrokeInk { diameter: 112., flow: 0.95, ..base })),
+            (3, PenPhase::Cancel, 260., 260., None),
+        ] {
+            let ev = mk(seq, phase, x, y);
+            inp.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+            if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+        }
+        crate::taper_tests::settle(&mut eng);
+        assert_eq!(crate::taper_tests::tiles(&eng), untouched, "{preset:?}: Cancel restores untouched tiles");
+
+        for (seq, phase, x, y, ink) in [
+            (10, PenPhase::Down, 210., 220., None),
+            (11, PenPhase::Move, 240., 244., Some(layer_core::StrokeInk { diameter: 112., flow: 0.95, ..base })),
+            (12, PenPhase::Move, 268., 268., Some(layer_core::StrokeInk { diameter: 64., flow: 0.5, ..base })),
+        ] {
+            let ev = mk(seq, phase, x, y);
+            inp.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+            if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+        }
+        eng.render_frame_at(1_250_000_000).unwrap();
+        let up = mk(13, PenPhase::Up, 276., 276.);
+        inp.push(up).unwrap();
+        eng.capture_queued_contact(up);
+        crate::taper_tests::settle(&mut eng);
+        let painted = crate::taper_tests::tiles(&eng);
+        assert_ne!(painted, untouched, "{preset:?}: live stroke paints across page corner");
+
+        let layer = eng.backend().paint_layers.iter().find(|l| l.id == target).unwrap();
+        assert!(layer.pages.iter().any(|p| p.coordinate == [1, 1]), "{preset:?}: stroke crosses page corner (256, 256)");
+        let right_page = layer.pages.iter().find(|p| p.coordinate == [1, 0]).unwrap();
+        let right_px = crate::test_support::float_pixels(eng.backend(), right_page.active().value_texture());
+        let expected_outside = |tx: u32, ty: u32| -> [f32; 4] {
+            let (x, y) = (256 + tx, ty);
+            let rgb = if (x / 7 + y / 9) % 2 == 0 { [204u8, 13, 8] } else { [8, 31, 204] };
+            [
+                RgbSpace::Srgb.decode(f64::from(rgb[0]) / 255.) as f32,
+                RgbSpace::Srgb.decode(f64::from(rgb[1]) / 255.) as f32,
+                RgbSpace::Srgb.decode(f64::from(rgb[2]) / 255.) as f32,
+                1.,
+            ]
+        };
+        for ty in 220..256 {
+            for tx in 32..60 {
+                let got = right_px[(ty * PAGE_SIZE + tx) as usize];
+                let exp = expected_outside(tx, ty);
+                assert!((0..4).all(|c| (got[c] - exp[c]).abs() < 0.01), "{preset:?}: unselected pixel ({},{}) changed: {got:?} vs {exp:?}", 256 + tx, ty);
+            }
+        }
+
+        assert!(eng.undo().unwrap());
+        crate::taper_tests::settle(&mut eng);
+        assert_eq!(crate::taper_tests::tiles(&eng), untouched, "{preset:?}: Undo restores untouched tiles");
+        assert!(eng.redo().unwrap());
+        crate::taper_tests::settle(&mut eng);
+        assert_eq!(crate::taper_tests::tiles(&eng), painted, "{preset:?}: Redo restores painted tiles");
+    }
+}
