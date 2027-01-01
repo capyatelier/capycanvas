@@ -690,6 +690,7 @@ impl SurfaceSyncSnapshot {
 pub struct UiOwned {
     pub(crate) presented_hits: ArcSwap<PresentedHitSnapshot>,
     pub(crate) palm: ArcSwap<PresentedPalm>,
+    pub(crate) drained_touches: ArcSwap<Vec<u64>>,
     pub(crate) input_pins: Mutex<Vec<(u64, u32)>>,
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
     caption_band: Mutex<CaptionBandWatch>,
@@ -755,6 +756,10 @@ impl UiOwned {
 
     pub fn set_palm(&self, palm: PresentedPalm) { if **self.palm.load() != palm { self.palm.store(Arc::new(palm)); } }
     pub fn palm(&self) -> Arc<PresentedPalm> { self.palm.load_full() }
+    pub fn set_drained_touches(&self, ids: Vec<u64>) {
+        if **self.drained_touches.load() != ids { self.drained_touches.store(Arc::new(ids)); }
+    }
+    pub fn drained_touches(&self) -> Arc<Vec<u64>> { self.drained_touches.load_full() }
 
     pub fn on_caption_band_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
         self.caption_band.lock().unwrap().listener = Some(listener);
@@ -1073,6 +1078,7 @@ impl RuntimeCore {
             ui: UiOwned {
                 presented_hits: ArcSwap::from_pointee(PresentedHitSnapshot::default()),
                 palm: ArcSwap::from_pointee(PresentedPalm::default()),
+                drained_touches: ArcSwap::from_pointee(Vec::new()),
                 input_pins: Mutex::new(Vec::new()),
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
                 caption_band: Mutex::default(),

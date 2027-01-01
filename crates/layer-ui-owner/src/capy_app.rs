@@ -2075,6 +2075,10 @@ impl CtkApp for CapyCtkApp {
         Some(self.host.live_surfaces().into_iter().map(|entry| entry.id).collect())
     }
 
+    fn drained_touch_ids(&self) -> Vec<u64> {
+        self.host.drained_touch_ids()
+    }
+
     fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
         self.host.popup_scene(slot, self.env_dark_override, scale)
     }

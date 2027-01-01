@@ -310,11 +310,11 @@ fn tool_dynamics_steer(mount: ctk::MountId, setting: &str) -> ctk_scene::SteerKe
     ctk_scene::SteerKey::hashed(0x46, &ctk::hash_key((mount, setting)).to_le_bytes())
 }
 
-fn bar_editor_entry(generation: u64, slot: CanvasBarSlot, keep_clear: bool) -> ctk_scene::SurfaceEntry {
-    let preset = if keep_clear {
-        ctk_scene::SurfacePreset::Explicit
-    } else {
-        ctk_scene::SurfacePreset::POPUP_MODAL
+fn bar_editor_entry(generation: u64, slot: CanvasBarSlot, mode: layer_ui::BarMode) -> ctk_scene::SurfaceEntry {
+    let preset = match mode {
+        layer_ui::BarMode::KeepClear => ctk_scene::SurfacePreset::Explicit,
+        layer_ui::BarMode::Standard if slot.is_settings() => ctk_scene::SurfacePreset::POPUP_MODAL.allow_pen_with_adjustment(),
+        layer_ui::BarMode::Standard | layer_ui::BarMode::Trial => ctk_scene::SurfacePreset::POPUP_MODAL,
     };
     ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::popover(generation), preset)
         .with_steered_by(ctk_scene::SteerKeys::one(layer_ui::steer_bar_strip(slot)))
@@ -381,14 +381,14 @@ impl ToolSettingsPanel {
                 .rows
                 .iter()
                 .any(|row| group.matches_row(row))
-                .then(|| bar_editor_entry(generation, CanvasBarSlot::Command, false)),
+                .then(|| bar_editor_entry(generation, CanvasBarSlot::Command, layer_ui::BarMode::Standard)),
             BarPopoverTarget::Drawer { slot, .. } => {
                 if snap.active_phone_sheet.is_some() {
                     return None;
                 }
                 let bar = snap.bar_view(slot)?;
                 bar.key.as_deref()?;
-                Some(bar_editor_entry(generation, slot, bar.mode.is_keep_clear()))
+                Some(bar_editor_entry(generation, slot, bar.mode))
             }
         }
     }
@@ -540,7 +540,7 @@ impl ToolSettingsPanel {
         );
         let list = ToolSettingsList::with_title(&rows, content_width, &m, &title);
         let popup_prev = ctx.bar_editor_generation.map(|g| {
-            ctx.paint.begin_popup(bar_editor_entry(g, CanvasBarSlot::Command, false))
+            ctx.paint.begin_popup(bar_editor_entry(g, CanvasBarSlot::Command, layer_ui::BarMode::Standard))
         });
         let (surface, body) = layer_ui_kit::components::number_row::PanelPopover::titled(
             &mut ctx.paint, ctx.theme, opener, vp, &title, width, list.height(),
@@ -675,7 +675,7 @@ impl ToolSettingsPanel {
             .is_none()
             .then_some(ctx.bar_editor_generation)
             .flatten()
-            .map(|g| ctx.paint.begin_popup(bar_editor_entry(g, slot, bar.mode.is_keep_clear())));
+            .map(|g| ctx.paint.begin_popup(bar_editor_entry(g, slot, bar.mode)));
         let popup = if let Some(sheet) = phone_sheet {
             let (pad, bottom_extra) = Self::bind_phone_bar_sheet_chrome(ctx, sheet, opener);
             options.bottom_extra = bottom_extra;

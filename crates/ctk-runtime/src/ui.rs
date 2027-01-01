@@ -332,6 +332,8 @@ pub trait CtkApp: MaybeSend + 'static {
 
     fn live_surface_ids(&self) -> Option<Vec<ctk_scene::SurfaceId>> { None }
 
+    fn drained_touch_ids(&self) -> Vec<u64> { Vec::new() }
+
     fn build_popup_scene(&mut self, _slot: PopupSlot, _scale: f32) -> Option<SceneTransaction> {
         None
     }
@@ -690,6 +692,7 @@ impl<App: CtkApp> UiLoop<App> {
         let out = f(&mut self.app);
         self.shared.ui.set_palm(self.app.palm_config());
         self.shared.ui.publish_live_surfaces(self.app.live_surface_ids(), handled_dismiss_seq);
+        self.shared.ui.set_drained_touches(self.app.drained_touch_ids());
         out
     }
 

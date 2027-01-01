@@ -15899,3 +15899,371 @@ fn a_pen_starts_a_stroke_through_the_preview_of_a_held_brush_rail() {
         assert!(pb_idle.scene.hit_regions.opaque_hit_for([p_idle_card.x + p_idle_card.width * 0.5, p_idle_card.max_y() - 20.0], ctk_scene::HitPointerKind::Pen).is_some(), "phone release back to idle restores pen hit");
     }
 }
+
+#[test]
+fn a_pen_draws_on_paper_while_a_finger_holds_settings_more() {
+    use ctk_runtime::router::{PenPhase, RouterAction};
+
+    let vp = [1440.0, 900.0];
+    let right_tilt = [0.35, 0.0];
+    let feed_paper = |h: &mut ReproHarness, actions: &[RouterAction]| -> usize {
+        let mut count = 0;
+        for act in actions {
+            if let RouterAction::ContentContact { batch, .. } = act {
+                for sample in batch.samples() {
+                    let ev = layer_engine::PenEvent {
+                        view_revision: h.session.state().camera.revision,
+                        flags: layer_engine::SampleFlags::PRIMARY,
+                        ..layer_engine::PenEvent::from_sample(batch, sample, h.seq)
+                    };
+                    h.seq += 1;
+                    h.session.pen(ev);
+                    count += 1;
+                }
+                let _ = h.session.frame(h.now + MS, h.now + 16 * MS).unwrap();
+            }
+        }
+        count
+    };
+    let a11y_rect = |h: &mut ReproHarness, author: &str| -> Option<ctk_scene::Rect> {
+        h.host.build_accessibility_tree().nodes.iter()
+            .find(|(_, n)| n.author_id() == Some(author))
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+    };
+    let open_more = |h: &mut ReproHarness, r: &mut crate::tests::TestRouter| {
+        if !h.session.state().workspace.layout.tool_settings_bar {
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+        }
+        let _ = h.build();
+        let more_r = a11y_rect(h, "settings-bar-more").expect("settings-bar-more button");
+        let center = ReproHarness::center(more_r);
+        let _ = h.send_mouse(PointerPhase::Down, center, 10);
+        let _ = h.send_mouse(PointerPhase::Up, center, 10);
+        let scene = h.build();
+        assert!(scene.scene.hit_regions.popover().is_some(), "Settings More popover open");
+        r.sync(scene.scene.hit_regions);
+    };
+    let find_more_slider = |h: &ReproHarness, id: &'static str| -> (ctk_scene::Rect, layer_ui::NumericControl) {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().filter_map(|(rect, hit)| match layout.parts.panel(*hit) {
+            Some((_, PanelPart::Slider { id: crate::SliderId::ToolSetting(sid), track_offset, numeric, .. })) if *sid == *id =>
+                Some((track_offset.translate(rect.x, rect.y), numeric.clone())),
+            _ => None,
+        }).last().unwrap_or_else(|| panic!("More slider {id}"))
+    };
+    let find_more_number = |h: &ReproHarness, id: &'static str| -> ctk_scene::Rect {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().filter_map(|(rect, hit)| match layout.parts.panel(*hit) {
+            Some((_, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting(sid), .. })) if *sid == *id => Some(*rect),
+            _ => None,
+        }).last().unwrap_or_else(|| panic!("More number {id}"))
+    };
+    let setup_sketch = |hand: ctk::DrawingHand, ignore_fingers: bool| -> (Box<ReproHarness>, Box<crate::tests::TestRouter>) {
+        let mut h = Box::new(ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Painter));
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::FillView });
+        let scene = h.build();
+        let mut r = Box::new(crate::tests::TestRouter::new());
+        r.set_layout(vp, 1.0);
+        r.set_palm(hand, ignore_fingers);
+        r.sync(scene.scene.hit_regions);
+        (h, r)
+    };
+    let assert_two_whole_strokes = |h: &ReproHarness, case: &str| {
+        use layer_engine::recording::Record;
+        let bytes = h.session.engine().recording.lock().unwrap().bytes().unwrap();
+        let recs = layer_engine::recording::read(bytes.as_slice()).unwrap();
+        let mut strokes: Vec<Vec<layer_engine::PenPhase>> = Vec::new();
+        let mut clean_ends = 0usize;
+        let mut cur: Option<Vec<layer_engine::PenPhase>> = None;
+        for rec in recs {
+            match rec {
+                Record::Raw { event, .. } => {
+                    if event.phase == layer_engine::PenPhase::Down {
+                        if let Some(prev) = cur.replace(vec![event.phase]) { strokes.push(prev); }
+                    } else if let Some(v) = cur.as_mut() {
+                        v.push(event.phase);
+                    }
+                }
+                Record::End { cancelled, interrupted } => {
+                    assert!(!cancelled && !interrupted, "{case}: End must be clean");
+                    clean_ends += 1;
+                    if let Some(prev) = cur.take() { strokes.push(prev); }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(clean_ends, 2, "{case}: two clean Ends");
+        assert_eq!(strokes.len(), 2, "{case}: two recorded strokes: {strokes:?}");
+        for (i, phases) in strokes.iter().enumerate() {
+            assert_eq!(phases.first(), Some(&layer_engine::PenPhase::Down), "{case} stroke {i}: starts with Down");
+            assert!(phases.contains(&layer_engine::PenPhase::Move), "{case} stroke {i}: contains Move");
+            assert_eq!(phases.last(), Some(&layer_engine::PenPhase::Up), "{case} stroke {i}: ends with Up");
+        }
+    };
+
+    {
+        let (mut h, mut r) = setup_sketch(ctk::DrawingHand::Right, false);
+        open_more(&mut h, &mut r);
+        let (sz_tr, sz_num) = find_more_slider(&h, "size");
+        let nr = find_more_number(&h, "size");
+        let pt_for = |v: f32| {
+            let f = crate::panel_ctx::resolve_slider_fill_and_text(&sz_num, v).0.clamp(0.05, 0.95);
+            [sz_tr.x + sz_tr.width * f, sz_tr.y + sz_tr.height * 0.5]
+        };
+        let undo0 = h.session.engine().undo_len();
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, pt_for(8.0), (vp, 1.0), 10 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, pt_for(125.0), (vp, 1.0), 20 * MS);
+        assert!(h.session.state().brush.diameter > 60.0, "finger A drags Size in More");
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, ReproHarness::center(nr), (vp, 1.0), 30 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, pt_for(125.0), (vp, 1.0), 40 * MS);
+        h.now = 60 * MS;
+        let (d, _) = r.pen(&mut h.host, PenPhase::Down, [1210.0, 600.0], right_tilt, (vp, 1.0), 60 * MS);
+        let (m, _) = r.pen(&mut h.host, PenPhase::Move, [1270.0, 600.0], right_tilt, (vp, 1.0), 70 * MS);
+        let (u, _) = r.pen(&mut h.host, PenPhase::Up, [1270.0, 600.0], right_tilt, (vp, 1.0), 80 * MS);
+        assert_eq!(feed_paper(&mut h, &d) + feed_paper(&mut h, &m) + feed_paper(&mut h, &u), 0,
+            "drained duplicate press B on Size number must not bypass More after A lifts");
+        assert_eq!(h.session.engine().undo_len(), undo0, "no ink stroke after drained duplicate B");
+        assert!(h.build().scene.hit_regions.popover().is_none(), "More dismissed when only drained B remains");
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, ReproHarness::center(nr), (vp, 1.0), 90 * MS);
+        assert!(!h.host.has_pointer_capture());
+    }
+
+    for use_number in [false, true] {
+        for move_first in [false, true] {
+            for pen_lifts_first in [true, false] {
+                for pen_pos in [[1088.0, 596.0], [1210.0, 600.0]] {
+                    let case = format!("num={use_number} move_first={move_first} plf={pen_lifts_first} pen={pen_pos:?}");
+                    let (mut h, mut r) = setup_sketch(ctk::DrawingHand::Right, false);
+                    open_more(&mut h, &mut r);
+                    h.session.engine().recording.lock().unwrap().start("test").unwrap();
+                    let undo0 = h.session.engine().undo_len();
+
+                    let (start_pt, mid_pt, end_pt) = if use_number {
+                        let nr = find_more_number(&h, "size");
+                        let c = ReproHarness::center(nr);
+                        (c, [c[0], c[1] - 24.0], [c[0], c[1] - 65.0])
+                    } else {
+                        let (tr, num) = find_more_slider(&h, "size");
+                        let pt_for = |v: f32| {
+                            let f = crate::panel_ctx::resolve_slider_fill_and_text(&num, v).0;
+                            [tr.x + tr.width * f, tr.y + tr.height * 0.5]
+                        };
+                        let s = pt_for(8.0);
+                        let m = [s[0] + 10.0, s[1]];
+                        let e = pt_for(125.0);
+                        (s, m, e)
+                    };
+
+                    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, start_pt, (vp, 1.0), 10 * MS);
+                    if move_first {
+                        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, mid_pt, (vp, 1.0), 30 * MS);
+                    }
+                    let pen_down_t = if move_first { 50 * MS } else { 220 * MS };
+                    h.now = pen_down_t;
+                    let (down_acts, down_out) = r.pen(&mut h.host, PenPhase::Down, pen_pos, right_tilt, (vp, 1.0), pen_down_t);
+                    assert_eq!(feed_paper(&mut h, &down_acts), 1, "{case}: first pen Down must reach paper while finger holds More");
+                    assert!(down_out.ops.is_empty(), "{case}: More must not be dismissed on pen Down: {:?}", down_out.ops);
+                    assert!(h.build().scene.hit_regions.popover().is_some(), "{case}: More stays open");
+
+                    h.now = pen_down_t + 20 * MS;
+                    let (mv_acts, _) = r.pen(&mut h.host, PenPhase::Move, [pen_pos[0] + 60.0, pen_pos[1] + 20.0], right_tilt, (vp, 1.0), pen_down_t + 20 * MS);
+                    assert_eq!(feed_paper(&mut h, &mv_acts), 1);
+                    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, end_pt, (vp, 1.0), pen_down_t + 30 * MS);
+
+                    if pen_lifts_first {
+                        h.now = pen_down_t + 50 * MS;
+                        let (up_acts, _) = r.pen(&mut h.host, PenPhase::Up, [pen_pos[0] + 60.0, pen_pos[1] + 20.0], right_tilt, (vp, 1.0), pen_down_t + 50 * MS);
+                        assert_eq!(feed_paper(&mut h, &up_acts), 1);
+                        let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+                        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, end_pt, (vp, 1.0), pen_down_t + 70 * MS);
+                    } else {
+                        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, end_pt, (vp, 1.0), pen_down_t + 50 * MS);
+                        h.now = pen_down_t + 70 * MS;
+                        let (up_acts, _) = r.pen(&mut h.host, PenPhase::Up, [pen_pos[0] + 60.0, pen_pos[1] + 20.0], right_tilt, (vp, 1.0), pen_down_t + 70 * MS);
+                        assert_eq!(feed_paper(&mut h, &up_acts), 1);
+                        let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+                    }
+                    assert_eq!(h.session.engine().undo_len(), undo0 + 1, "{case}: first stroke committed");
+                    assert!(!h.host.has_pointer_capture(), "{case}: no leaked capture");
+                    let size_now = h.session.state().brush.diameter;
+                    if use_number {
+                        assert!(size_now > 16.0, "{case}: number scrub increased Size, got {size_now}");
+                    } else {
+                        assert!((size_now - 125.0).abs() < 12.0, "{case}: slider reached ~125, got {size_now}");
+                    }
+                    assert!(h.build().scene.hit_regions.popover().is_some(), "{case}: More stays open after both lifts");
+                    r.sync(h.build().scene.hit_regions);
+
+                    let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, start_pt, (vp, 1.0), pen_down_t + 140 * MS);
+                    h.now = pen_down_t + 160 * MS;
+                    let (d2, _) = r.pen(&mut h.host, PenPhase::Down, [pen_pos[0], pen_pos[1] + 40.0], right_tilt, (vp, 1.0), pen_down_t + 160 * MS);
+                    assert_eq!(feed_paper(&mut h, &d2), 1, "{case}: immediate second stroke starts");
+                    h.now = pen_down_t + 180 * MS;
+                    let (m2, _) = r.pen(&mut h.host, PenPhase::Move, [pen_pos[0] + 60.0, pen_pos[1] + 40.0], right_tilt, (vp, 1.0), pen_down_t + 180 * MS);
+                    assert_eq!(feed_paper(&mut h, &m2), 1);
+                    h.now = pen_down_t + 200 * MS;
+                    let (u2, _) = r.pen(&mut h.host, PenPhase::Up, [pen_pos[0] + 60.0, pen_pos[1] + 40.0], right_tilt, (vp, 1.0), pen_down_t + 200 * MS);
+                    assert_eq!(feed_paper(&mut h, &u2), 1);
+                    let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+                    let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, start_pt, (vp, 1.0), pen_down_t + 220 * MS);
+                    assert_eq!(h.session.engine().undo_len(), undo0 + 2, "{case}: two commits");
+                    h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+                    assert_two_whole_strokes(&h, &case);
+                    h.dispatch_and_publish(UiAction::Invoke { command: CommandId::Undo });
+                    assert_eq!(h.session.engine().undo_len(), undo0 + 1, "{case}: first Undo");
+                    h.dispatch_and_publish(UiAction::Invoke { command: CommandId::Undo });
+                    assert_eq!(h.session.engine().undo_len(), undo0, "{case}: second Undo");
+                }
+            }
+        }
+    }
+
+    {
+        let (mut h, mut r) = setup_sketch(ctk::DrawingHand::Right, false);
+        open_more(&mut h, &mut r);
+        let (sz_tr, sz_num) = find_more_slider(&h, "size");
+        let (st_tr, st_num) = find_more_slider(&h, "flow");
+        let sz_s = [sz_tr.x + sz_tr.width * crate::panel_ctx::resolve_slider_fill_and_text(&sz_num, 8.0).0.clamp(0.05, 0.95), sz_tr.y + sz_tr.height * 0.5];
+        let sz_e = [sz_tr.x + sz_tr.width * crate::panel_ctx::resolve_slider_fill_and_text(&sz_num, 160.0).0.clamp(0.05, 0.95), sz_tr.y + sz_tr.height * 0.5];
+        let st_s = [st_tr.x + st_tr.width * 0.9, st_tr.y + st_tr.height * 0.5];
+        let st_e = [st_tr.x + st_tr.width * crate::panel_ctx::resolve_slider_fill_and_text(&st_num, 0.35).0.clamp(0.05, 0.95), st_tr.y + st_tr.height * 0.5];
+        let undo0 = h.session.engine().undo_len();
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, sz_s, (vp, 1.0), 10 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, st_s, (vp, 1.0), 20 * MS);
+        h.now = 40 * MS;
+        let (d, _) = r.pen(&mut h.host, PenPhase::Down, [1210.0, 600.0], right_tilt, (vp, 1.0), 40 * MS);
+        assert_eq!(feed_paper(&mut h, &d), 1, "Size+Strength paired in More lets pen draw");
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, sz_e, (vp, 1.0), 60 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, st_e, (vp, 1.0), 70 * MS);
+        h.now = 90 * MS;
+        let (m, _) = r.pen(&mut h.host, PenPhase::Move, [1280.0, 600.0], right_tilt, (vp, 1.0), 90 * MS);
+        assert_eq!(feed_paper(&mut h, &m), 1);
+        h.now = 110 * MS;
+        let (u, _) = r.pen(&mut h.host, PenPhase::Up, [1280.0, 600.0], right_tilt, (vp, 1.0), 110 * MS);
+        assert_eq!(feed_paper(&mut h, &u), 1);
+        let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, sz_e, (vp, 1.0), 130 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, st_e, (vp, 1.0), 140 * MS);
+        assert_eq!(h.session.engine().undo_len(), undo0 + 1);
+        assert!(h.session.state().brush.diameter > 80.0, "paired Size updated: {}", h.session.state().brush.diameter);
+        let flow = h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value;
+        assert!(flow < 0.7, "paired Strength updated: {flow}");
+    }
+
+    for neg in ["unheld", "unrelated_rail", "button_in_more", "in_palm_zone", "ignore_fingers"] {
+        let ignore = neg == "ignore_fingers";
+        let (mut h, mut r) = setup_sketch(ctk::DrawingHand::Right, ignore);
+        open_more(&mut h, &mut r);
+        let pop_bounds = {
+            let b = h.build();
+            let pop = b.scene.hit_regions.popover().expect("More popover");
+            b.scene.hit_regions.surface_bounds(pop.id).expect("More bounds")
+        };
+        let (sz_tr, _) = find_more_slider(&h, "size");
+        let sz_pt = ReproHarness::center(sz_tr);
+        let pen_pt = if neg == "in_palm_zone" {
+            [sz_pt[0] - 40.0, pop_bounds.y - 20.0]
+        } else {
+            [1210.0, 600.0]
+        };
+        match neg {
+            "unheld" => {}
+            "unrelated_rail" => {
+                let rail_rect = {
+                    let layout = h.host.latest_layout();
+                    layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+                        Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarStrength(_), .. })) => Some(*rect),
+                        _ => None,
+                    }).expect("toolbar strength rail")
+                };
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, ReproHarness::center(rail_rect), (vp, 1.0), 10 * MS);
+            }
+            "button_in_more" => {
+                let btn = a11y_rect(&mut h, "settings-bar-reset").expect("More Reset button");
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, ReproHarness::center(btn), (vp, 1.0), 10 * MS);
+            }
+            "in_palm_zone" | "ignore_fingers" => {
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, sz_pt, (vp, 1.0), 10 * MS);
+            }
+            _ => unreachable!(),
+        }
+        let (d, _) = r.pen(&mut h.host, PenPhase::Down, pen_pt, right_tilt, (vp, 1.0), 40 * MS);
+        let (u, _) = r.pen(&mut h.host, PenPhase::Up, pen_pt, right_tilt, (vp, 1.0), 60 * MS);
+        assert_eq!(feed_paper(&mut h, &d) + feed_paper(&mut h, &u), 0, "{neg}: must dismiss More without painting");
+        assert!(h.build().scene.hit_regions.popover().is_none(), "{neg}: More dismissed");
+    }
+
+    for use_number in [false, true] {
+        let case = format!("liquify adjust num={use_number}");
+        let (mut h, mut r) = setup_sketch(ctk::DrawingHand::Right, false);
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::Liquify });
+        let scene = h.build();
+        r.sync(scene.scene.hit_regions);
+
+        let settle_stroke = |h: &mut ReproHarness| {
+            for step in 1..=40 {
+                let t = h.now + step * 16 * MS;
+                let _ = h.session.frame(t, t + 16 * MS).unwrap();
+                if !h.session.engine().has_active_stroke() { break; }
+            }
+        };
+
+        h.now = 10 * MS;
+        let (d0, _) = r.pen(&mut h.host, PenPhase::Down, [1100.0, 500.0], right_tilt, (vp, 1.0), 10 * MS);
+        assert_eq!(feed_paper(&mut h, &d0), 1);
+        h.now = 30 * MS;
+        let (m0, _) = r.pen(&mut h.host, PenPhase::Move, [788.0, 500.0], right_tilt, (vp, 1.0), 30 * MS);
+        assert_eq!(feed_paper(&mut h, &m0), 1);
+        h.now = 50 * MS;
+        let (u0, _) = r.pen(&mut h.host, PenPhase::Up, [788.0, 500.0], right_tilt, (vp, 1.0), 50 * MS);
+        assert_eq!(feed_paper(&mut h, &u0), 1);
+        settle_stroke(&mut h);
+        h.publish();
+        let undo_after_push = h.session.engine().undo_len();
+        assert!(undo_after_push >= 1, "{case}: initial Push committed");
+
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::LiquifyAdjust });
+        open_more(&mut h, &mut r);
+
+        let (start_pt, moved_pt, late_pt) = if use_number {
+            let nr = find_more_number(&h, "liquify_amount");
+            let c = ReproHarness::center(nr);
+            (c, [c[0], c[1] + 65.0], [c[0], c[1] + 130.0])
+        } else {
+            let (tr, num) = find_more_slider(&h, "liquify_amount");
+            let cur = h.session.state().tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+            let f0 = crate::panel_ctx::resolve_slider_fill_and_text(&num, cur).0.clamp(0.05, 0.95);
+            let s = [tr.x + tr.width * f0, tr.y + tr.height * 0.5];
+            (s, [s[0] - 31.0, s[1]], [tr.x + tr.width * 0.1, s[1]])
+        };
+        let amt_initial = h.session.state().tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, start_pt, (vp, 1.0), 120 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, moved_pt, (vp, 1.0), 140 * MS);
+        let amt_before_pen = h.session.state().tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+        assert!((amt_before_pen - amt_initial).abs() > 0.05, "{case}: Amount changed before pen Down ({amt_initial} -> {amt_before_pen})");
+        assert_eq!(h.session.engine().undo_len(), undo_after_push, "{case}: held Amount not yet committed before pen Down");
+
+        h.now = 180 * MS;
+        let (d1, _) = r.pen(&mut h.host, PenPhase::Down, [1088.0, 660.0], right_tilt, (vp, 1.0), 180 * MS);
+        assert_eq!(feed_paper(&mut h, &d1), 1, "{case}: pen Down reaches paper while holding Amount in More");
+        assert_eq!(h.session.engine().undo_len(), undo_after_push + 1, "{case}: changed Amount committed at pen Down");
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, late_pt, (vp, 1.0), 190 * MS);
+        let amt_after_late_move = h.session.state().tool_settings.iter().find(|f| f.id == "liquify_amount").map(|f| f.value);
+        assert!(amt_after_late_move.is_none_or(|v| (v - amt_before_pen).abs() < 1e-3),
+            "{case}: retired Amount contact must not move Amount after pen Down ({amt_before_pen} -> {amt_after_late_move:?})");
+        h.now = 200 * MS;
+        let (m1, _) = r.pen(&mut h.host, PenPhase::Move, [776.0, 660.0], right_tilt, (vp, 1.0), 200 * MS);
+        assert_eq!(feed_paper(&mut h, &m1), 1);
+        h.now = 220 * MS;
+        let (u1, _) = r.pen(&mut h.host, PenPhase::Up, [776.0, 660.0], right_tilt, (vp, 1.0), 220 * MS);
+        assert_eq!(feed_paper(&mut h, &u1), 1);
+        settle_stroke(&mut h);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, late_pt, (vp, 1.0), 240 * MS);
+        assert_eq!(h.session.engine().undo_len(), undo_after_push + 2, "{case}: prior Amount edit + new Push are two separate commits");
+        assert!(!h.host.has_pointer_capture());
+    }
+}

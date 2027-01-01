@@ -729,6 +729,12 @@ impl<C: Component> Components<C> {
         self.waiting.retain(|p, _| !p.source.matches_continuation(source));
     }
 
+    pub fn drained_touch_ids(&self) -> Vec<u64> {
+        self.interaction.drained_taps.iter()
+            .filter_map(|&(dev, id)| (dev == contact_gestures::TapDevice::Touch).then_some(id))
+            .collect()
+    }
+
     pub(crate) fn observe_press_motion(&mut self, press: PressId, event: &PointerEvent) {
         if !press.source.matches_continuation(event.source) { return; }
         match event.phase {

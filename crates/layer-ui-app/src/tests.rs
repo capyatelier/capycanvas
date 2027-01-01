@@ -258,6 +258,7 @@ impl TestRouter {
                 ctk_runtime::state::ShellUiMsg::SurfacesDismissed { ids, input_ns, .. } => {
                     let res = host.dismiss_surfaces(&ids, input_ns);
                     self.shared.ui.set_live_surfaces(host.live_surfaces().into_iter().map(|e| e.id).collect());
+                    self.shared.ui.set_drained_touches(host.drained_touch_ids());
                     out.merge_changes(&res);
                     out.ops.extend(res.ops);
                 }
@@ -269,6 +270,7 @@ impl TestRouter {
                         .with_press_grant(press_grant);
                     let res = host.dispatch_pointer_routed(ev, (0, None, None), popup_state);
                     self.shared.ui.set_live_surfaces(host.live_surfaces().into_iter().map(|e| e.id).collect());
+                    self.shared.ui.set_drained_touches(host.drained_touch_ids());
                     out.merge_changes(&res);
                     out.ops.extend(res.ops);
                 }
@@ -385,7 +387,37 @@ impl layer_render::CanvasRenderer for DummyRenderer {
 
     fn release_asset(&mut self, _asset: &layer_core::AssetId) {}
 
-    fn submit(&mut self, _packet: layer_render::FramePacket<'_>) -> Result<(), Self::Error> {
+    fn submit(&mut self, packet: layer_render::FramePacket<'_>) -> Result<(), Self::Error> {
+        #[derive(Debug)]
+        struct DummyLiquifyField;
+        impl layer_core::liquify::Field for DummyLiquifyField {
+            fn content_version(&self) -> layer_core::raster::ContentVersion {
+                layer_core::raster::ContentVersion::derive(0, &[])
+            }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+            fn resources(&self, visit: &mut dyn FnMut(u64, usize)) { visit(988, 4096); }
+            fn tiles(&self) -> Vec<[u32; 2]> { vec![[0, 0]] }
+        }
+        for batch in packet.dab_batches {
+            if let (layer_core::SourceTarget::Paint(handle), Some(context)) = (batch.target, batch.style.liquify.as_ref())
+                && let Some(source) = packet.scene.paint(handle)
+            {
+                if context.amount.is_some_and(|amount| amount > 0.)
+                    && let Some(field) = &context.field
+                {
+                    source.raster.set_liquify(Arc::new(layer_core::liquify::State::new(
+                        context.original.clone(), field.clone(), source, batch.style.alpha_locked)));
+                } else if context.amount.is_none()
+                    && batch.kind == layer_render::DabBatchKind::Persistent
+                    && batch.stroke_end
+                    && source.raster.liquify().is_none()
+                {
+                    let field = context.field.clone().unwrap_or_else(|| Arc::new(DummyLiquifyField));
+                    source.raster.set_liquify(Arc::new(layer_core::liquify::State::new(
+                        context.original.clone(), field, source, batch.style.alpha_locked)));
+                }
+            }
+        }
         Ok(())
     }
 }

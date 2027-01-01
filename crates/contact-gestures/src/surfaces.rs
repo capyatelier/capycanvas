@@ -88,14 +88,29 @@ pub enum SurfacePreset {
     Passes,
     PenAtPress,
     AtPress,
-    Popup { blocks_canvas: bool, shields_below: bool, yields_to_trigger: bool },
+    Popup { blocks_canvas: bool, shields_below: bool, yields_to_trigger: bool, pen_with_adjustment: bool },
 }
 
 impl SurfacePreset {
-    pub const POPUP_MENU: Self = Self::Popup { blocks_canvas: true, shields_below: true, yields_to_trigger: true };
-    pub const POPUP_MODAL: Self = Self::Popup { blocks_canvas: true, shields_below: true, yields_to_trigger: false };
-    pub const POPUP_PASS_THROUGH: Self = Self::Popup { blocks_canvas: false, shields_below: true, yields_to_trigger: false };
-    pub const POPUP_PREVIEW: Self = Self::Popup { blocks_canvas: false, shields_below: false, yields_to_trigger: false };
+    pub const POPUP_MENU: Self = Self::Popup { blocks_canvas: true, shields_below: true, yields_to_trigger: true, pen_with_adjustment: false };
+    pub const POPUP_MODAL: Self = Self::Popup { blocks_canvas: true, shields_below: true, yields_to_trigger: false, pen_with_adjustment: false };
+    pub const POPUP_PASS_THROUGH: Self = Self::Popup { blocks_canvas: false, shields_below: true, yields_to_trigger: false, pen_with_adjustment: false };
+    pub const POPUP_PREVIEW: Self = Self::Popup { blocks_canvas: false, shields_below: false, yields_to_trigger: false, pen_with_adjustment: false };
+
+    pub const fn allow_pen_with_adjustment(self) -> Self {
+        match self {
+            Self::Popup { blocks_canvas: true, shields_below: true, yields_to_trigger: false, .. } => {
+                Self::Popup { blocks_canvas: true, shields_below: true, yields_to_trigger: false, pen_with_adjustment: true }
+            }
+            other => other,
+        }
+    }
+    pub const fn allows_pen_with_adjustment(self) -> bool {
+        matches!(self, Self::Popup { blocks_canvas: true, shields_below: true, yields_to_trigger: false, pen_with_adjustment: true })
+    }
+    pub const fn is_modal_popup(self) -> bool {
+        matches!(self, Self::Popup { blocks_canvas: true, shields_below: true, yields_to_trigger: false, .. })
+    }
 
     pub const fn is_popup(self) -> bool { matches!(self, Self::Popup { .. }) }
     pub const fn closes_outside(self) -> bool { !matches!(self, Self::Explicit) }
@@ -483,9 +498,12 @@ pub fn merge_surface_ids(a: &Arc<[SurfaceId]>, b: &Arc<[SurfaceId]>) -> Arc<[Sur
 pub struct CanvasSurfacePlan { pub mouse: SurfaceDecision, pub touch: SurfaceDecision, pub pen: SurfaceDecision }
 
 impl CanvasSurfacePlan {
+    pub fn decide_for(entries: &[SurfaceEntry], pointer: TapDevice, ignored_popups: &[SurfaceId]) -> SurfaceDecision {
+        combine_decisions(entries, SurfacePress::canvas(pointer), ignored_popups)
+    }
     pub fn from_entries(entries: &[SurfaceEntry], ignored_popups: &[SurfaceId]) -> Option<Self> {
         if entries.is_empty() { return None; }
-        let decide = |d| combine_decisions(entries, SurfacePress::canvas(d), ignored_popups);
+        let decide = |d| Self::decide_for(entries, d, ignored_popups);
         let (mouse, touch, pen) = (decide(TapDevice::Mouse), decide(TapDevice::Touch), decide(TapDevice::Pen));
         (!(mouse.is_empty() && touch.is_empty() && pen.is_empty())).then_some(Self { mouse, touch, pen })
     }
@@ -525,6 +543,32 @@ mod tests {
         assert_eq!(decision.popup_down.as_ref(), &[p]);
         assert_eq!(resolve_close_ids(&[entry(s, None, SurfacePreset::BlocksMouseAndFinger, SteerKeys::EMPTY)], &[s]), vec![s]);
         assert!(resolve_close_ids(&[entry(s, None, SurfacePreset::BlocksMouseAndFinger, SteerKeys::EMPTY)], &[SurfaceId::session(other_high)]).is_empty());
+    }
+
+    #[test]
+    fn modal_popup_pen_with_adjustment_opt_in_is_default_off_and_modal_only() {
+        assert!(!SurfacePreset::POPUP_MODAL.allows_pen_with_adjustment());
+        assert!(SurfacePreset::POPUP_MODAL.is_modal_popup());
+        let opted = SurfacePreset::POPUP_MODAL.allow_pen_with_adjustment();
+        assert!(opted.allows_pen_with_adjustment());
+        assert!(opted.is_modal_popup());
+        assert!(opted.blocks_canvas(TapDevice::Pen));
+        assert!(opted.blocks_canvas(TapDevice::Mouse));
+        assert!(opted.blocks_canvas(TapDevice::Touch));
+        for other in [
+            SurfacePreset::POPUP_MENU,
+            SurfacePreset::POPUP_PASS_THROUGH,
+            SurfacePreset::POPUP_PREVIEW,
+            SurfacePreset::Explicit,
+            SurfacePreset::BlocksAll,
+        ] {
+            assert!(!other.allow_pen_with_adjustment().allows_pen_with_adjustment());
+        }
+        let id = SurfaceId::popover(9);
+        let plan = CanvasSurfacePlan::from_entries(&[SurfaceEntry::new(id, opted)], &[]).unwrap();
+        assert!(plan.pen.blocks_canvas && plan.mouse.blocks_canvas && plan.touch.blocks_canvas);
+        let pass = CanvasSurfacePlan::decide_for(&[SurfaceEntry::new(id, SurfacePreset::POPUP_PASS_THROUGH)], TapDevice::Pen, &[]);
+        assert!(!pass.blocks_canvas);
     }
 
     #[test]

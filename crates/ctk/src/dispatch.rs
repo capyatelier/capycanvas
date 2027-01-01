@@ -972,6 +972,14 @@ impl ContactArbiter {
 
     pub fn in_palm_zone(&self, pos: [f32; 2], geometry: PalmGeometry) -> bool {
         let Some(pen) = self.last_pen else { return false };
+        self.in_palm_zone_at(pen, pos, geometry)
+    }
+
+    pub fn in_palm_zone_for_down(&self, pen_pos: [f32; 2], pen_tilt: Option<[f32; 2]>, touch_pos: [f32; 2], geometry: PalmGeometry) -> bool {
+        self.in_palm_zone_at(PenPose { pos: pen_pos, auto_hand: pen_tilt.and_then(auto_hand_from_tilt) }, touch_pos, geometry)
+    }
+
+    fn in_palm_zone_at(&self, pen: PenPose, pos: [f32; 2], geometry: PalmGeometry) -> bool {
         if !pos.iter().chain(&pen.pos).all(|v| v.is_finite()) { return false; }
         let (dx, dy) = (pos[0] - pen.pos[0], pos[1] - pen.pos[1]);
         let dist = dx.hypot(dy);

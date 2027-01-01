@@ -1894,6 +1894,10 @@ impl WorkspaceHost {
         live_surfaces_in(&self.state, &self.components, self.state.snapshot.as_deref())
     }
 
+    pub fn drained_touch_ids(&self) -> Vec<u64> {
+        self.components.drained_touch_ids()
+    }
+
     fn stale_popup_surface(&self, surface: Option<ctk_scene::SurfaceId>) -> bool {
         surface.is_some_and(|id| {
             id.owner != ctk_scene::SurfaceOwner::Session

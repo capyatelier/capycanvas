@@ -471,7 +471,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
     fn tooltip_blocked(&self, popups: &[ctk_scene::SurfaceEntry], hits: &OwnedHits<T, O>, target: &T) -> bool where T: PartialEq {
         self.popups.top_menu().is_some()
             || popups.iter().rev()
-                .find(|entry| entry.preset == ctk_scene::SurfacePreset::POPUP_MODAL)
+                .find(|entry| entry.preset.is_modal_popup())
                 .is_some_and(|entry| hits.surface_of(target) != Some(entry.id))
             || hits.steer_of(target).is_some_and(|opener| popups.iter().any(|entry| entry.preset.is_popup() && entry.steered_by.contains(opener)))
     }
