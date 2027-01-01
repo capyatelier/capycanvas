@@ -3453,11 +3453,14 @@ fn live_edit_r3_release_during_split_pan_and_timing_feedback() {
         assert!(held_settle_job.is_settle);
 
         e.set_view(panned_view(11.0), ViewTransform::IDENTITY);
-        for _ in 0..8 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
             e.render_frame_at(now).unwrap();
             e.backend_mut().wait_idle().unwrap();
-            if e.backend().frame_demand() != layer_render::FrameDemand::Work { break; }
             now += 16_000_000;
+            if !e.backend().frame_preparation_pending() { break; }
+            assert!(std::time::Instant::now() < deadline, "the panned picture was not drawn within 15s");
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert_display_eq(
             &display_at(&e, &mut pres, panned_view(11.0)),
