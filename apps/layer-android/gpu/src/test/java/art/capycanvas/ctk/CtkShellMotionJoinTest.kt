@@ -11,6 +11,7 @@ class CtkShellMotionJoinTest {
     private val posted = ArrayDeque<Runnable>()
     private val flushes = mutableListOf<Boolean>()
     private var waiting = false
+    private var drains = 0
     private val join = MotionJoin(
         postAtFront = { posted.addLast(it) },
         cancelPost = { posted.remove(it) },
@@ -18,6 +19,7 @@ class CtkShellMotionJoinTest {
             flushes.add(discard)
             waiting
         },
+        onDrained = { drains++ },
     )
 
     @Test
@@ -33,8 +35,9 @@ class CtkShellMotionJoinTest {
 
         waiting = false
         posted.removeFirst().run()
-        assertTrue(posted.isEmpty())
+        assertTrue(posted.isEmpty() && join.drained)
         assertEquals(listOf(false, false), flushes)
+        assertEquals(1, drains)
 
         join.motionJoined()
         assertEquals(1, posted.size)

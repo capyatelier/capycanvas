@@ -11,7 +11,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Region
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -22,7 +24,9 @@ import android.os.ext.SdkExtensions
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.view.AttachedSurfaceControl
 import android.view.DragEvent
+import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -77,8 +81,8 @@ object CtkShell {
     private var rootView: FrameLayout? = null
     @Volatile private var exclusionCoords = IntArray(0)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val adjustmentBounds = MainAdjustmentBoundsStore()
-    private var host: SurfaceView? = null
+    private val adjustmentBounds = MainAdjustmentBoundsStore { host?.syncPanel() }
+    private var host: InputView? = null
     private var activity: Activity? = null
     private var onFirstSurface: (() -> Unit)? = null
     private var activities = 0
@@ -204,9 +208,14 @@ object CtkShell {
         this.onFirstSurface = onFirstSurface
         val view = InputView(activity, presence).apply {
             setZOrderOnTop(true)
-            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applySystemGestureExclusions() }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                applySystemGestureExclusions()
+                syncPanel()
+            }
         }
+        val replaced = host
         host = view
+        replaced?.syncPanel()
         adjustmentBounds.bind(presence) { mainHandler.post(it) }
         reportTouchSettings(view)
         reportAppearance(view)
@@ -307,7 +316,10 @@ object CtkShell {
     fun setSystemGestureExclusions(coords: IntArray) {
         exclusionCoords = coords
         val activity = activity ?: return
-        activity.runOnUiThread { applySystemGestureExclusions() }
+        activity.runOnUiThread {
+            applySystemGestureExclusions()
+            host?.syncPanel()
+        }
     }
 
     private fun applySystemGestureExclusions() {
@@ -404,17 +416,27 @@ object CtkShell {
         private val sampleFloats = FloatArray(26)
         private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
             sampleAndPlace()
+            syncPanel()
             true
         }
         private var predictor: MotionPredictor? = null
         private var predictorDevice: Int? = null
-        private val motionJoin = MotionJoin(
+        private var externalDrag = false
+        val controlPanel = ControlPanel<PanelView>(
             postAtFront = { mainHandler.postAtFrontOfQueue(it) },
             cancelPost = { mainHandler.removeCallbacks(it) },
             flush = { discard -> nativeFlushMotion(presence, discard) },
+            add = { PanelView(this).apply { addWindow() } },
+            remove = { it.removeWindow() },
         )
         private var accent = 0
         private val accessibilityManager = context.getSystemService(AccessibilityManager::class.java)
+        private val touchExplorationListener = AccessibilityManager.TouchExplorationStateChangeListener { exploring ->
+            if (isAttachedToWindow) {
+                controlPanel.explore(exploring)
+                syncPanel()
+            }
+        }
         private val accessibilityNodes = object : AccessibilityNodeProvider() {
             override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? =
                 nativeAccessibilityNode(this@InputView, virtualViewId)
@@ -454,13 +476,23 @@ object CtkShell {
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
             viewTreeObserver.addOnPreDrawListener(preDrawListener)
+            if (controlPanelSupported(Build.VERSION.SDK_INT)) {
+                accessibilityManager.addTouchExplorationStateChangeListener(touchExplorationListener)
+                controlPanel.explore(accessibilityManager.isTouchExplorationEnabled)
+            }
+        }
+
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            syncPanel()
         }
 
         override fun onDetachedFromWindow() {
             if (viewTreeObserver.isAlive) {
                 viewTreeObserver.removeOnPreDrawListener(preDrawListener)
             }
-            motionJoin.detach()
+            accessibilityManager.removeTouchExplorationStateChangeListener(touchExplorationListener)
+            controlPanel.retire()
             nativeRevoke(presence, false)
             adjustmentBounds.clear(presence)
             super.onDetachedFromWindow()
@@ -690,7 +722,7 @@ object CtkShell {
 
         fun deliverMotion(receiver: View, event: MotionEvent, touch: Boolean, offsetX: Float, offsetY: Float): Boolean {
             if (touch && event.actionMasked == MotionEvent.ACTION_DOWN) receiver.requestUnbufferedDispatch(event)
-            val joinedPresence = if (motionJoin.attached) presence else 0
+            val joinedPresence = if (controlPanel.join.attached) presence else 0
             val fromPanel = receiver !== this
             val translated = if (fromPanel) MotionEvent.obtain(event).apply { offsetLocation(offsetX, offsetY) } else null
             try {
@@ -698,7 +730,7 @@ object CtkShell {
                 val rotation = display?.rotation ?: -1
                 val predictor = if (touch) predictorFor(delivered) else null
                 nativeMotion(joinedPresence, fromPanel, delivered, delivered.classification, false, predictor != null, rotation)
-                if (joinedPresence != 0) motionJoin.motionJoined()
+                if (joinedPresence != 0) controlPanel.join.motionJoined()
                 if (predictor != null) predict(predictor, joinedPresence, fromPanel, delivered, rotation)
             } finally {
                 translated?.recycle()
@@ -710,6 +742,9 @@ object CtkShell {
             val description = event.clipDescription
             val types = Array(description?.mimeTypeCount ?: 0) { description!!.getMimeType(it) }
             val wanted = nativeDrag(event.action, event.x, event.y, types)
+            if (event.action == DragEvent.ACTION_DRAG_STARTED) externalDrag = wanted
+            if (event.action == DragEvent.ACTION_DRAG_ENDED) externalDrag = false
+            syncPanel()
             if (event.action != DragEvent.ACTION_DROP || !wanted) return wanted
             val activity = context as? Activity ?: return false
             activity.requestDragAndDropPermissions(event) ?: return false
@@ -718,6 +753,12 @@ object CtkShell {
             val (x, y) = event.x to event.y
             background("ctk-drop-read") { nativeDropped(x, y, uriStrings(uris), displayNames(activity, uris)) }
             return true
+        }
+
+        fun syncPanel() {
+            val panel = controlPanel.panel ?: return
+            val eligible = host === this && controlPanel.accepting && hasWindowFocus() && !externalDrag
+            controlPanel.attempt { panel.project(if (eligible) adjustmentBounds.currentBounds() else null) }
         }
 
         private fun predictorFor(event: MotionEvent): MotionPredictor? {
@@ -744,6 +785,86 @@ object CtkShell {
             } catch (_: IllegalArgumentException) {
                 this.predictor = null
                 predictorDevice = null
+            }
+        }
+    }
+
+    @SuppressLint("NewApi", "ViewConstructor")
+    private class PanelView(private val owner: InputView) : View(owner.context) {
+        private val windowManager = context.getSystemService(WindowManager::class.java)
+        private val visibleRect = Rect()
+        private val placement = PanelPlacement()
+        private val projection = PanelProjection<AttachedSurfaceControl>(
+            applyRegion = { surface, coords -> surface.setTouchableRegion(regionOf(coords)) },
+            applyExclusions = { coords -> systemGestureExclusionRects = rectsOf(coords) },
+        )
+
+        init {
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            setWillNotDraw(true)
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> owner.syncPanel() }
+            viewTreeObserver.addOnPreDrawListener {
+                if (projection.applied) owner.controlPanel.open(this) { acceptTouches() }
+                owner.syncPanel()
+                true
+            }
+        }
+
+        fun addWindow() {
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL, PANEL_FLAGS or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT,
+            ).apply {
+                token = owner.windowToken
+                gravity = Gravity.TOP or Gravity.START
+                title = "CapyControls"
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+                isFitInsetsIgnoringVisibility = true
+            }
+            (context as Activity).window.addFlags(WindowManager.LayoutParams.FLAG_SPLIT_TOUCH)
+            windowManager.addView(this, params)
+        }
+
+        private fun acceptTouches() {
+            val params = layoutParams as WindowManager.LayoutParams
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            windowManager.updateViewLayout(this, params)
+        }
+
+        fun removeWindow() = windowManager.removeViewImmediate(this)
+
+        fun project(bounds: AdjustmentBounds?) {
+            val surface = rootSurfaceControl ?: return
+            projection.update(surface, bounds?.takeIf { measurePlacement() }, exclusionCoords, placement)
+        }
+
+        private fun measurePlacement(): Boolean {
+            owner.getLocationOnScreen(placement.mainOrigin)
+            getLocationOnScreen(placement.panelOrigin)
+            getLocationInSurface(placement.panelInSurface)
+            return measureVisible(owner, placement.mainVisible) && measureVisible(this, placement.panelVisible)
+        }
+
+        private fun measureVisible(view: View, edges: IntArray): Boolean {
+            if (!view.isShown || !view.getLocalVisibleRect(visibleRect)) return false
+            edges[0] = visibleRect.left
+            edges[1] = visibleRect.top
+            edges[2] = visibleRect.right
+            edges[3] = visibleRect.bottom
+            return true
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean = forward(event, true)
+        override fun onHoverEvent(event: MotionEvent): Boolean = forward(event, false)
+        override fun onGenericMotionEvent(event: MotionEvent): Boolean = forward(event, false)
+
+        private fun forward(event: MotionEvent, touch: Boolean): Boolean {
+            getLocationOnScreen(placement.panelOrigin)
+            owner.getLocationOnScreen(placement.mainOrigin)
+            val (offsetX, offsetY) = panelMotionOffset(placement.panelOrigin, placement.mainOrigin)
+            return owner.controlPanel.receive(this, event.deviceId, event.actionMasked, event.buttonState) {
+                owner.deliverMotion(this, event, touch, offsetX, offsetY)
             }
         }
     }
@@ -865,7 +986,7 @@ object CtkShell {
     fun started(presence: Int) = nativeLifecycle(presence, 1)
     fun resumed(presence: Int) {
         nativeLifecycle(presence, 2)
-        (host as? InputView)?.takeIf { it.presence == presence }?.let { view ->
+        host?.takeIf { it.presence == presence }?.let { view ->
             reportTouchSettings(view)
             reportAppearance(view)
         }
@@ -1208,14 +1329,17 @@ internal class MotionJoin(
     private val postAtFront: (Runnable) -> Unit,
     private val cancelPost: (Runnable) -> Unit,
     private val flush: (discard: Boolean) -> Boolean,
+    private val onDrained: () -> Unit,
 ) {
     var attached = false
         private set
     private var posted = false
+    val drained: Boolean get() = !posted
     private val release = object : Runnable {
         override fun run() {
+            if (!attached) return
             posted = flush(false)
-            if (posted) postAtFront(this)
+            if (posted) postAtFront(this) else onDrained()
         }
     }
 
@@ -1235,5 +1359,167 @@ internal class MotionJoin(
         posted = false
         cancelPost(release)
         flush(true)
+    }
+}
+
+private const val PANEL_FLAGS =
+    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
+private val NO_RECTS = IntArray(0)
+
+internal fun controlPanelSupported(sdkInt: Int): Boolean = sdkInt >= 35
+
+internal fun panelMotionOffset(panelOrigin: IntArray, mainOrigin: IntArray): FloatArray =
+    floatArrayOf((panelOrigin[0] - mainOrigin[0]).toFloat(), (panelOrigin[1] - mainOrigin[1]).toFloat())
+
+private inline fun IntArray.forEachRect(action: (left: Int, top: Int, right: Int, bottom: Int) -> Unit) {
+    for (start in 0..size - 4 step 4) action(this[start], this[start + 1], this[start + 2], this[start + 3])
+}
+
+internal fun projectPanelRects(coords: IntArray, mainOrigin: IntArray, panelOrigin: IntArray, mainVisible: IntArray, panelVisible: IntArray): IntArray {
+    val inPanel = offsetRects(intersectRectCoords(coords, mainVisible), mainOrigin[0] - panelOrigin[0], mainOrigin[1] - panelOrigin[1])
+    return intersectRectCoords(inPanel, panelVisible)
+}
+
+internal fun offsetRects(coords: IntArray, dx: Int, dy: Int): IntArray =
+    IntArray(coords.size) { index -> coords[index] + if (index % 2 == 0) dx else dy }
+
+internal fun intersectRectCoords(a: IntArray, b: IntArray): IntArray {
+    val common = ArrayList<Int>()
+    a.forEachRect { aLeft, aTop, aRight, aBottom ->
+        b.forEachRect { bLeft, bTop, bRight, bBottom ->
+            val left = maxOf(aLeft, bLeft)
+            val top = maxOf(aTop, bTop)
+            val right = minOf(aRight, bRight)
+            val bottom = minOf(aBottom, bBottom)
+            if (right > left && bottom > top) common += listOf(left, top, right, bottom)
+        }
+    }
+    return common.toIntArray()
+}
+
+private fun rectsOf(coords: IntArray): List<Rect> = buildList {
+    coords.forEachRect { left, top, right, bottom -> add(Rect(left, top, right, bottom)) }
+}
+
+private fun regionOf(coords: IntArray): Region = Region().apply { rectsOf(coords).forEach { union(it) } }
+
+internal class PanelPlacement {
+    val mainOrigin = IntArray(2)
+    val panelOrigin = IntArray(2)
+    val panelInSurface = IntArray(2)
+    val mainVisible = IntArray(4)
+    val panelVisible = IntArray(4)
+    private val parts = arrayOf(mainOrigin, panelOrigin, panelInSurface, mainVisible, panelVisible)
+
+    fun matches(other: PanelPlacement): Boolean = parts.contentDeepEquals(other.parts)
+
+    fun set(other: PanelPlacement) = parts.forEachIndexed { index, part -> other.parts[index].copyInto(part) }
+
+    fun project(coords: IntArray): IntArray = projectPanelRects(coords, mainOrigin, panelOrigin, mainVisible, panelVisible)
+}
+
+internal class PanelProjection<Surface : Any>(
+    private val applyRegion: (Surface, IntArray) -> Unit,
+    private val applyExclusions: (IntArray) -> Unit,
+) {
+    private var surface: Surface? = null
+    private var bounds: AdjustmentBounds? = null
+    private var mainExclusions = NO_RECTS
+    private val placement = PanelPlacement()
+    private var region = NO_RECTS
+    val applied: Boolean get() = surface != null
+
+    fun update(surface: Surface, bounds: AdjustmentBounds?, mainExclusions: IntArray, placement: PanelPlacement) {
+        val replaced = surface !== this.surface
+        val sameRects = bounds === this.bounds && mainExclusions.contentEquals(this.mainExclusions)
+        if (!replaced && sameRects && placement.matches(this.placement)) return
+        val controls = placement.project(bounds?.coords ?: NO_RECTS)
+        val region = offsetRects(controls, placement.panelInSurface[0], placement.panelInSurface[1])
+        if (replaced || !region.contentEquals(this.region)) applyRegion(surface, region)
+        applyExclusions(intersectRectCoords(placement.project(mainExclusions), controls))
+        this.surface = surface
+        this.bounds = bounds
+        this.mainExclusions = mainExclusions
+        this.region = region
+        this.placement.set(placement)
+    }
+}
+
+internal class OpenStreams {
+    private val touching = mutableSetOf<Int>()
+    private val hovering = mutableSetOf<Int>()
+    private val pressing = mutableSetOf<Int>()
+    val closed: Boolean get() = touching.isEmpty() && hovering.isEmpty() && pressing.isEmpty()
+
+    fun record(deviceId: Int, action: Int, buttonState: Int) {
+        when (action) {
+            MotionEvent.ACTION_DOWN -> touching += deviceId
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> touching -= deviceId
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> hovering += deviceId
+            MotionEvent.ACTION_HOVER_EXIT -> hovering -= deviceId
+        }
+        val ended = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_HOVER_EXIT
+        if (buttonState != 0 && !ended) pressing += deviceId else pressing -= deviceId
+    }
+}
+
+internal class ControlPanel<Panel : Any>(
+    postAtFront: (Runnable) -> Unit,
+    cancelPost: (Runnable) -> Unit,
+    flush: (discard: Boolean) -> Boolean,
+    private val add: () -> Panel,
+    private val remove: (Panel) -> Unit,
+) {
+    val join = MotionJoin(postAtFront, cancelPost, flush, onDrained = ::settle)
+    private var streams = OpenStreams()
+    private var exploring = false
+    private var failed = false
+    var panel: Panel? = null
+        private set
+    val accepting: Boolean get() = join.attached && !exploring
+
+    fun explore(active: Boolean) {
+        exploring = active
+        if (!active && panel == null) attempt { panel = add() }
+        settle()
+    }
+
+    fun open(opened: Panel, acceptTouches: () -> Unit) {
+        if (opened !== panel || join.attached) return
+        attempt {
+            join.attach()
+            acceptTouches()
+        }
+    }
+
+    inline fun attempt(step: () -> Unit) {
+        if (failed) return
+        try {
+            step()
+        } catch (_: RuntimeException) {
+            failed = true
+            settle()
+        }
+    }
+
+    inline fun receive(from: Panel, deviceId: Int, action: Int, buttonState: Int, deliver: () -> Unit): Boolean {
+        if (from !== panel) return false
+        streams.record(deviceId, action, buttonState)
+        deliver()
+        settle()
+        return true
+    }
+
+    private fun settle() {
+        if ((failed || exploring) && streams.closed && join.drained) retire()
+    }
+
+    fun retire() {
+        val retired = panel ?: return
+        panel = null
+        streams = OpenStreams()
+        join.detach()
+        remove(retired)
     }
 }
