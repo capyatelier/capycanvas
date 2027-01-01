@@ -5064,3 +5064,421 @@ fn contact_reads_same_paint_repacked_lower_layer_without_reducing_it() {
         assert!(err < 1e-4, "{tag}: dab over genuinely new lower paint must match fresh renderer (err={err})");
     }
 }
+
+#[test]
+fn empty_cells_skip_empty_paint_sources_and_track_first_paint_and_undo() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+    use layer_core::{Edit, Editor};
+
+    let extent = [2048u32, 512];
+    let view = view_at(extent, 2);
+    let color_tile = |color: layer_core::color::DocumentColor, rgba: [u8; 4]| {
+        let bytes: Vec<u8> = (0..PAGE_SIZE * PAGE_SIZE).flat_map(|_| rgba).collect();
+        RasterTile::backed(TileBlob::encode(RasterPlane::Color.descriptor(color), &bytes).unwrap())
+    };
+    fn make_frame(doc: &Document, extent: [u32; 2], view: layer_render::ViewState) -> FramePacket<'_> {
+        FramePacket {
+            composite_all: false,
+            view,
+            ..packet(doc.scene(), extent)
+        }
+    }
+    let lower_requests = |r: &WgpuRasterizer, doc: &Document, cell: PixelRect, target: SourceTarget| {
+        let scene = r.scene.as_ref().unwrap();
+        let cache = r.scale_display.as_ref().unwrap();
+        cache.region_sources(scene, r, make_frame(doc, extent, view), cell, true)
+            .into_iter()
+            .filter(|(id, _)| *id == target)
+            .count()
+    };
+
+    let mut doc = Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Top".into(), paper: "Paper".into() },
+    );
+    let top_handle = doc.scene().order()[0];
+    doc.artwork.occurrences.get_mut(top_handle).unwrap().blend = layer_core::LayerBlend::Multiply;
+    let top_target = doc.scene().source_target(top_handle).unwrap();
+    let lower_handle = paint_occurrence(&mut doc, "Lower", None);
+    let lower_target = doc.scene().source_target(lower_handle).unwrap();
+    let SourceTarget::Paint(lower_paint_id) = lower_target else { unreachable!() };
+    let color = doc.composition().color;
+    let left_tile = color_tile(color, [180, 60, 40, 255]);
+    let initial_raster = RasterRevision::backed(RasterData {
+        tiles: std::collections::BTreeMap::from([(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, left_tile.clone())]).into(),
+        watercolor: None,
+    });
+    doc.artwork.paint.get_mut(lower_paint_id).unwrap().raster = initial_raster;
+    let paper = *doc.scene().order().last().unwrap();
+    set_root_entries(&mut doc, vec![top_handle, lower_handle, paper]);
+    doc.working.occurrence = Some(top_handle);
+    doc.working.target = Some(top_target);
+
+    let mut editor = Editor::new(doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    crate::test_support::submit_settled(&mut r, make_frame(editor.document(), extent, view));
+
+    let right_cell = {
+        let cache = r.scale_display.as_ref().unwrap();
+        assert_eq!(cache.plan.level, 1);
+        pages::bounds([3, 0], cache.plan.level, cache.plan.extent).intersect(cache.plan.bounds)
+    };
+    assert_eq!(lower_requests(&r, editor.document(), right_cell, lower_target), 0, "empty right cell must not request lower paint layer");
+
+    let mut b = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    b.diameter = 96.0;
+    b.stabilization.strength = 0.0;
+    b.taper.mode = layer_core::TaperMode::Off;
+    b.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+    let mut style = layer_render::DabStyle::for_brush(&b, layer_core::StrokeTool::Brush);
+    style.blend_space = editor.document().composition().blend;
+
+    let mut dab = material_dab(1792.0, 128.0, &style);
+    dab.radii = [48.0, 48.0];
+    dab.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+    let batch = layer_render::DabBatch {
+        stroke_id: layer_core::StrokeId(1),
+        stroke_start: true,
+        stroke_end: false,
+        ..dab_batch(top_target, style.clone(), dab.bounds())
+    };
+    let updates_before = r.scene.as_ref().unwrap().scale_sources.entries[&lower_target].updates;
+    crate::test_support::count_source_preparations();
+    let stroke_pkt = FramePacket {
+        dabs: std::slice::from_ref(&dab),
+        dab_batches: std::slice::from_ref(&batch),
+        time_seconds: 0.01,
+        ..make_frame(editor.document(), extent, view)
+    };
+    crate::test_support::submit_ready(&mut r, stroke_pkt).unwrap();
+    crate::test_support::complete(&r);
+
+    assert_eq!(
+        r.scene.as_ref().unwrap().scale_sources.entries[&lower_target].updates,
+        updates_before,
+        "stroke on right must not reduce empty lower paint layer"
+    );
+    assert_eq!(
+        lower_requests(&r, editor.document(), right_cell, lower_target),
+        0,
+        "empty right cell must keep zero requests for lower layer during stroke"
+    );
+    let mut fresh_stroke = WgpuRasterizer::new_native_headless(color).unwrap();
+    crate::test_support::submit_settled(&mut fresh_stroke, FramePacket { composite_all: true, ..make_frame(editor.document(), extent, view) });
+    crate::test_support::submit_ready(&mut fresh_stroke, FramePacket { composite_all: true, ..stroke_pkt }).unwrap();
+    crate::test_support::complete(&fresh_stroke);
+    let stroke_err = max_error(&display_pixels(&r), &display_pixels(&fresh_stroke));
+    assert!(stroke_err < 1e-4, "right stroke without empty source page must match full redraw (err={stroke_err})");
+
+    let lift = layer_render::DabBatch {
+        stroke_id: layer_core::StrokeId(1),
+        stroke_start: false,
+        stroke_end: true,
+        dab_count: 0,
+        ..dab_batch(top_target, style, layer_core::Rect::EMPTY)
+    };
+    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[], dab_batches: std::slice::from_ref(&lift), time_seconds: 0.02, ..make_frame(editor.document(), extent, view) }).unwrap();
+    crate::test_support::submit_ready(&mut r, FramePacket { reset_layers: true, time_seconds: 0.03, ..make_frame(editor.document(), extent, view) }).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.04, ..make_frame(editor.document(), extent, view) });
+    let before_first_paint = display_pixels(&r);
+
+    let right_tile = color_tile(color, [30, 190, 90, 255]);
+    let with_right_paint = RasterRevision::backed(RasterData {
+        tiles: std::collections::BTreeMap::from([
+            (TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, left_tile),
+            (TileKey { plane: RasterPlane::Color, coordinate: [7, 0] }, right_tile),
+        ]).into(),
+        watercolor: None,
+    });
+    editor.perform(Edit::SetRaster { target: lower_target, revision: with_right_paint }).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.05, ..make_frame(editor.document(), extent, view) });
+    assert_eq!(lower_requests(&r, editor.document(), right_cell, lower_target), 1, "first paint in previously empty right cell must request lower layer");
+    let painted_pixels = display_pixels(&r);
+    assert!(max_error(&painted_pixels, &before_first_paint) > 0.05, "first paint in previously empty cell must appear");
+    let mut fresh_painted = WgpuRasterizer::new_native_headless(color).unwrap();
+    crate::test_support::submit_settled(&mut fresh_painted, FramePacket { composite_all: true, ..make_frame(editor.document(), extent, view) });
+    let painted_err = max_error(&painted_pixels, &display_pixels(&fresh_painted));
+    assert!(painted_err < 1e-4, "first paint must match full redraw (err={painted_err})");
+
+    assert!(editor.undo().unwrap());
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.06, ..make_frame(editor.document(), extent, view) });
+    assert_eq!(lower_requests(&r, editor.document(), right_cell, lower_target), 0, "undo back to empty must drop lower layer requests again");
+    let undone_pixels = display_pixels(&r);
+    let undo_err = max_error(&undone_pixels, &before_first_paint);
+    assert!(undo_err < 1e-4, "undo must restore empty cell pixels (err={undo_err})");
+    let mut fresh_undone = WgpuRasterizer::new_native_headless(color).unwrap();
+    crate::test_support::submit_settled(&mut fresh_undone, FramePacket { composite_all: true, ..make_frame(editor.document(), extent, view) });
+    let fresh_undo_err = max_error(&undone_pixels, &display_pixels(&fresh_undone));
+    assert!(fresh_undo_err < 1e-4, "undo must match full redraw (err={fresh_undo_err})");
+}
+
+#[test]
+fn empty_cells_keep_blur_watercolor_neighbors_and_survive_live_takeover() {
+    use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, RasterWatercolor, TileBlob, TileKey};
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    use layer_render::CanvasRenderer;
+    use std::time::{Duration, Instant};
+
+    let extent = [2048u32, 512];
+    let view = view_at(extent, 2);
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let color_tile = |rgba: [u8; 4]| {
+        let bytes: Vec<u8> = (0..PAGE_SIZE * PAGE_SIZE).flat_map(|_| rgba).collect();
+        RasterTile::backed(TileBlob::encode(RasterPlane::Color.descriptor(color), &bytes).unwrap())
+    };
+    let wetness_tile = |value: u8| {
+        RasterTile::backed(TileBlob::encode(RasterPlane::WatercolorWetness.descriptor(color), &vec![value; (PAGE_SIZE * PAGE_SIZE) as usize]).unwrap())
+    };
+    let cell_pixels = |pixels: &[[f32; 4]], cell_col: usize| -> Vec<[f32; 4]> {
+        let width = (extent[0] / 2) as usize;
+        let span = 256usize;
+        pixels.chunks_exact(width).flat_map(|row| row[cell_col * span..(cell_col + 1) * span].iter().copied()).collect()
+    };
+
+    {
+        let mut doc = document_at(extent);
+        let paint_handle = paint_occurrence(&mut doc, "Paint", None);
+        let paint_target = doc.scene().source_target(paint_handle).unwrap();
+        let SourceTarget::Paint(paint_id) = paint_target else { unreachable!() };
+        doc.artwork.paint.get_mut(paint_id).unwrap().raster = RasterRevision::backed(RasterData {
+            tiles: std::collections::BTreeMap::from([(TileKey { plane: RasterPlane::Color, coordinate: [1, 0] }, color_tile([220, 40, 30, 255]))]).into(),
+            watercolor: None,
+        });
+        let mut blur_instance = layer_core::EffectInstance::new(crate::tests::fixture("gaussian_blur").program());
+        let mut program = (*blur_instance.program).clone();
+        program.resolution = layer_core::EffectResolution::Display;
+        blur_instance.program = Arc::new(program);
+        let blur = effect_occurrence(&mut doc, blur_instance, "Blur");
+        set_effect_value(&mut doc, blur, "sigma", layer_core::EffectValue::Number(16.0));
+        set_root_entries(&mut doc, vec![blur, paint_handle]);
+
+        let frame = FramePacket { composite_all: false, view, ..packet(doc.scene(), extent) };
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        crate::test_support::submit_settled(&mut r, frame);
+        let mut fresh = WgpuRasterizer::new_native_headless(color).unwrap();
+        crate::test_support::submit_settled(&mut fresh, FramePacket { composite_all: true, ..frame });
+
+        let cache = r.scale_display.as_ref().unwrap();
+        let scene = r.scene.as_ref().unwrap();
+        let cell1 = pages::bounds([1, 0], cache.plan.level, cache.plan.extent).intersect(cache.plan.bounds);
+        let cell3 = pages::bounds([3, 0], cache.plan.level, cache.plan.extent).intersect(cache.plan.bounds);
+        assert!(cache.region_sources(scene, &r, frame, cell1, false).iter().any(|(id, _)| *id == paint_target), "blur neighbor cell must request paint layer");
+        assert!(!cache.region_sources(scene, &r, frame, cell3, false).iter().any(|(id, _)| *id == paint_target), "far cell beyond blur radius must not request paint layer");
+        let actual = display_pixels(&r);
+        let expected = display_pixels(&fresh);
+        let cell1_actual = cell_pixels(&actual, 1);
+        assert!(cell1_actual.iter().any(|p| p[3] > 0.02), "blur must bleed paint into adjacent empty cell");
+        let err = max_error(&actual, &expected);
+        assert!(err < 1e-4, "blurred neighbor cell must match full redraw (err={err})");
+    }
+
+    {
+        let mut doc = document_at(extent);
+        let paint_handle = paint_occurrence(&mut doc, "Watercolor", None);
+        let paint_target = doc.scene().source_target(paint_handle).unwrap();
+        let SourceTarget::Paint(paint_id) = paint_target else { unreachable!() };
+        doc.artwork.paint.get_mut(paint_id).unwrap().raster = RasterRevision::backed(RasterData {
+            tiles: std::collections::BTreeMap::from([
+                (TileKey { plane: RasterPlane::Color, coordinate: [1, 0] }, color_tile([200, 60, 40, 220])),
+                (TileKey { plane: RasterPlane::WatercolorWetness, coordinate: [1, 0] }, wetness_tile(200)),
+            ]).into(),
+            watercolor: Some(RasterWatercolor { wet_edge: 0.9, burnt_edge: 0.6, edge_width: 12.0 }),
+        });
+        set_root_entries(&mut doc, vec![paint_handle]);
+
+        let frame = FramePacket { composite_all: false, view, ..packet(doc.scene(), extent) };
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        crate::test_support::submit_settled(&mut r, frame);
+        let mut fresh = WgpuRasterizer::new_native_headless(color).unwrap();
+        crate::test_support::submit_settled(&mut fresh, FramePacket { composite_all: true, ..frame });
+
+        let cache = r.scale_display.as_ref().unwrap();
+        let scene = r.scene.as_ref().unwrap();
+        let cell1 = pages::bounds([1, 0], cache.plan.level, cache.plan.extent).intersect(cache.plan.bounds);
+        let cell3 = pages::bounds([3, 0], cache.plan.level, cache.plan.extent).intersect(cache.plan.bounds);
+        assert!(cache.region_sources(scene, &r, frame, cell1, true).iter().any(|(id, _)| *id == paint_target), "watercolor neighbor cell must request paint layer");
+        assert!(!cache.region_sources(scene, &r, frame, cell3, true).iter().any(|(id, _)| *id == paint_target), "far cell beyond watercolor radius must not request paint layer");
+        let actual = display_pixels(&r);
+        let expected = display_pixels(&fresh);
+        let cell1_actual = cell_pixels(&actual, 1);
+        assert!(cell1_actual.iter().any(|p| p[3] > 0.01), "watercolor outer edge must bleed into adjacent empty cell");
+        let err = max_error(&actual, &expected);
+        assert!(err < 1e-4, "watercolor neighbor cell must match full redraw (err={err})");
+    }
+
+    {
+        let takeover_extent = [3072u32, 512];
+        let zoom = 0.5f32;
+        let engine_view = layer_render::ViewState {
+            width_px: takeover_extent[0] / 2,
+            height_px: takeover_extent[1] / 2,
+            document_to_surface: [zoom, 0.0, 0.0, zoom, 0.0, 0.0],
+        };
+        let inv = ViewTransform { revision: 0, surface_to_document: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0] };
+        let mut artwork = layer_core::authored::Artwork::new(takeover_extent).unwrap();
+        let (layer1, tid1) = crate::test_support::add_paint(&mut artwork, "paint 1", takeover_extent);
+        let (layer2, tid2) = crate::test_support::add_paint(&mut artwork, "paint 2", takeover_extent);
+        artwork.occurrences.get_mut(layer2).unwrap().blend = layer_core::LayerBlend::Multiply;
+        let SourceTarget::Paint(p1) = tid1 else { unreachable!() };
+        artwork.paint.get_mut(p1).unwrap().raster = RasterRevision::backed(RasterData {
+            tiles: std::collections::BTreeMap::from([(TileKey { plane: RasterPlane::Color, coordinate: [11, 1] }, color_tile([40, 180, 70, 255]))]).into(),
+            watercolor: None,
+        });
+        let mut doc = Document::from_artwork(artwork).unwrap();
+        doc.working.occurrence = Some(layer1);
+        doc.working.target = Some(tid1);
+
+        let (mut input, consumer) = input_queue(256);
+        let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { host_default_bytes: Some(2 << 30), override_bytes: Some(2 << 30), ..Default::default() });
+        let facts = layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), unified: true, ..Default::default() };
+        let r = crate::memory::memory_tests::renderer_in_budget(color, facts, budget).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, engine_view, inv).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+
+        let step = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+            engine.backend_mut().poll_startup().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            engine.render_frame_at(*ts).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            *ts += 10_000_000;
+        };
+        let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                step(engine, ts);
+                if engine.backend().artwork_frame.is_some()
+                    && !engine.has_active_stroke()
+                    && !engine.has_pending_input()
+                    && !engine.has_pending_document_edits()
+                    && !engine.raster_backing_pending()
+                    && !engine.backend().has_pending_submission()
+                    && !engine.backend().stamp.merge_pending()
+                    && engine.backend().next_frame() == layer_render::FrameDemand::Wait
+                {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "did not settle: {:?}", engine.backend().outstanding_terms());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let push_point = |input: &mut layer_engine::InputProducer<PenEvent>, seq: &mut u64, ts: &mut u64, phase: PenPhase, doc_x: f32, doc_y: f32| {
+            input.push(PenEvent {
+                device_id: 1,
+                sequence: *seq,
+                timestamp_ns: *ts,
+                view_revision: 0,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: layer_core::Point { x: doc_x * zoom, y: doc_y * zoom },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            }).unwrap();
+            *seq += 1;
+            *ts += 10_000_000;
+        };
+        let brush_with = |rgba: [f32; 4]| {
+            let mut b = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+            b.diameter = 64.0;
+            b.grain = None;
+            b.stabilization.strength = 0.0;
+            b.taper.mode = layer_core::TaperMode::Off;
+            b.color_rgba_linear = rgba;
+            b
+        };
+
+        let (mut seq, mut ts) = (1u64, 10_000_000u64);
+        engine.set_brush(brush_with([0.9, 0.15, 0.1, 1.0])).unwrap();
+        settle(&mut engine, &mut ts);
+        let rev0 = engine.document().target_raster(tid1).unwrap().clone();
+
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Down, 128.0, 128.0);
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 224.0, 128.0);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while engine.has_pending_input()
+            || engine.backend().stamp_active_stroke(tid1).is_none()
+            || engine.backend().stamp_overlay_signature(tid1).is_none_or(|s| s.committed.root() == crate::raster::contents::empty_tree().root())
+        {
+            assert!(Instant::now() < deadline, "stroke 1 did not draw");
+            step(&mut engine, &mut ts);
+        }
+        let stroke1_id = engine.backend().stamp_active_stroke(tid1).unwrap();
+
+        let hold = engine.backend().prioritize_raster_presentation();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 224.0, 128.0);
+        while engine.has_pending_input() || engine.backend().stamp.merge_pending() { step(&mut engine, &mut ts); }
+        let pub_rev1 = engine.backend().raster.as_ref().unwrap().targets[&tid1].revision.clone();
+        assert_ne!(pub_rev1.identity(), rev0.identity());
+        assert!(!pub_rev1.host_backed());
+
+        engine.set_active_layer(layer2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            step(&mut engine, &mut ts);
+            if engine.backend().scale_display.as_ref().is_some_and(|d| {
+                let cells = d.shown_cells();
+                !cells.is_empty() && cells.into_iter().all(|(_, exact)| exact == Some(true))
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "layer switch did not settle");
+        }
+
+        let rev_before = engine.document().scene().revision();
+        engine.set_brush(brush_with([0.1, 0.2, 0.95, 1.0])).unwrap();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Down, 128.0, 128.0);
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 180.0, 128.0);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while engine.has_pending_input()
+            || !engine.backend().stamp_active_stroke(tid2).is_some_and(|id| id != stroke1_id)
+            || engine.backend().stamp_overlay_signature(tid2).is_none_or(|s| s.committed.root() == crate::raster::contents::empty_tree().root())
+            || engine.backend().scale_display.as_ref().and_then(|d| d.contact_id()).is_none()
+        {
+            assert!(Instant::now() < deadline, "stroke 2 did not enter contact over stroke 1");
+            step(&mut engine, &mut ts);
+        }
+        let cid = engine.backend().scale_display.as_ref().unwrap().contact_id().unwrap();
+        assert_eq!(engine.document().scene().revision(), rev_before);
+
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pub_rev1.host_backed() {
+            assert!(Instant::now() < deadline, "stroke 1 did not finish backing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = engine.poll_stamp_publication().unwrap();
+        assert_eq!(engine.document().scene().revision(), rev_before + 1, "stroke 1 must reach layer 1 while stroke 2 runs");
+
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 224.0, 128.0);
+        while engine.has_pending_input() { step(&mut engine, &mut ts); }
+        assert_eq!(engine.backend().scale_display.as_ref().unwrap().contact_id(), Some(cid), "stroke 2 contact must survive takeover over same area");
+
+        let layer1_updates_before_empty = engine.backend().scene.as_ref().unwrap().scale_sources.entries[&tid1].updates;
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 1200.0, 128.0);
+        while engine.has_pending_input() { step(&mut engine, &mut ts); }
+        assert_eq!(engine.backend().scale_display.as_ref().unwrap().contact_id(), Some(cid), "stroke 2 contact must stay alive when growing into empty cell");
+        assert_eq!(
+            engine.backend().scene.as_ref().unwrap().scale_sources.entries[&tid1].updates,
+            layer1_updates_before_empty,
+            "growing stroke 2 into empty cell after takeover must not reduce layer 1"
+        );
+
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 1200.0, 128.0);
+        settle(&mut engine, &mut ts);
+        assert_eq!(engine.document().working.target, Some(tid2));
+
+        let mut fresh = WgpuRasterizer::new_native_headless(color).unwrap();
+        let fresh_pkt = FramePacket { composite_all: false, blend_space: engine.document().composition().blend, view: engine_view, ..packet(engine.document().scene(), takeover_extent) };
+        crate::test_support::submit_settled(&mut fresh, fresh_pkt);
+        let actual = display_pixels(engine.backend());
+        let expected = display_pixels(&fresh);
+        let err = max_error(&actual, &expected);
+        assert!(err < 3e-3, "settled picture after takeover over same area must match fresh renderer (err={err})");
+    }
+}

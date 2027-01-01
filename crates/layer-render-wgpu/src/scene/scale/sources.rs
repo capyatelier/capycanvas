@@ -210,6 +210,7 @@ impl Cache {
         if required.is_empty() || r.transforms.as_ref().is_some_and(|t|t.display_source(id)) {return None;}
         let frame=source_frame(Some(&scene.scale_sources),packet.scene,id);
         let extent=packet.scene.target_extent(id);let moving=r.moving_layer==Some(handle);
+        if expected.is_some_and(|expected|expected.source_region_empty(r,packet,self.contact_target(),id,frame,extent,region.into(),input.level,required)) {return None;}
         let level=expected.map_or(0,|expected|expected.source_level(id,frame,extent,region.into(),input.level,moving));
         let plan=source_plan(input,frame,extent,moving,level);
         if tiled && self.plan.level==0 && plan.level==0 {return None;}

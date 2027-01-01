@@ -44,6 +44,12 @@ pub(crate) fn page_bounds(region: PixelRect) -> [u32; 4] {
     ]
 }
 
+pub(crate) fn tree_region_empty(tree: &ContentTree, region: PixelRect) -> bool {
+    if region.is_empty() { return true; }
+    let bounds = page_bounds(region);
+    tree.region_version(bounds).matches(&empty_tree().region_version(bounds)) == Some(true)
+}
+
 impl Versions {
     pub fn authored(&self,plane:RasterPlane,coordinate:[u32;2])->bool {self.pages[index(plane)].tile_version(coordinate).is_some()}
     pub fn tile(&self,plane:RasterPlane,coordinate:[u32;2])->ContentVersion {
@@ -52,6 +58,10 @@ impl Versions {
     pub fn region(&self, plane: RasterPlane, region: PixelRect) -> ContentVersion {
         ContentVersion::derive(index(plane) as u128,
             &[self.defaults[index(plane)].clone(), self.pages[index(plane)].region_version(page_bounds(region))])
+    }
+
+    pub fn region_empty(&self, plane: RasterPlane, region: PixelRect) -> bool {
+        tree_region_empty(&self.pages[index(plane)], region)
     }
 
     pub fn root(&self, plane: RasterPlane) -> ContentVersion {

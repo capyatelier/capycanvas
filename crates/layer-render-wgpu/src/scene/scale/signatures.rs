@@ -180,8 +180,7 @@ impl Snapshot {
     fn preview_level(&self,id:SourceTarget)->u32 {self.previews.get(&id).map_or(0,|preview|preview.quality.level)}
     fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:Option<DocRect>,input_level:i32,moving:bool)->u32 {
         let level=source_level(input_level,frame,moving,0);
-        let halo=if frame.aligned() && !moving {0}else {1<<level};
-        let footprint=region.map_or(PixelRect::full(extent),|region|source_footprint(region,frame,extent,level,halo+self.watercolor.get(&id).map_or(0,|style|style.radius())));
+        let footprint=region.map_or(PixelRect::full(extent),|region|source_local(frame,extent,region,level,moving,self.watercolor.get(&id).copied()));
         self.previews.get(&id).filter(|preview|preview.quality.level>level && preview.affects(footprint)).map_or(level,|preview|preview.quality.level)
     }
     fn changed_targets(&self,before:&Self)->std::collections::BTreeSet<SourceTarget> {
@@ -603,20 +602,18 @@ impl Prepared {
         }
         let moving=!pigment_only && s.moving==scene.source_owner(id);
         let level=s.source_level(id,frame,extent,(!global).then_some(region),input_level as i32,moving);name.add(&level);
-        let halo=if frame.aligned() && !moving {0}else {1<<level};let watercolor=s.watercolor.get(&id).copied().filter(|_|!pigment_only);name.watercolor(watercolor);
-        let local=if global {PixelRect::full(extent)}else {source_footprint(region,frame,extent,level,halo+watercolor.map_or(0,|style|style.radius()))};
+        let watercolor=s.watercolor.get(&id).copied().filter(|_|!pigment_only);name.watercolor(watercolor);
+        let local=if global {PixelRect::full(extent)}else {source_local(frame,extent,region,level,moving,watercolor)};
         if let Some(capture)=s.captures.get(&id) {inputs.push(capture.content(region,global,pigment_only)?);}
         else {
             if local.is_empty() {return Ok((ContentVersion::derive(name.0,&[]),local));}
             let versions=self.source_versions(id)?;let plane=source_plane(id);
             inputs.push(if global {versions.root(plane)}else {versions.region(plane,local)});
             if let Some(view)=s.stamp_versions.get(&id) && view.roots().tip_id!=0 {
-                let empty=raster::contents::empty_tree();
                 let touches=if global {
-                    view.roots().tip.root()!=empty.root()
+                    view.roots().tip.root()!=raster::contents::empty_tree().root()
                 } else {
-                    let bounds=raster::contents::page_bounds(local);
-                    view.roots().tip.region_version(bounds).matches(&empty.region_version(bounds))!=Some(true)
+                    !raster::contents::tree_region_empty(&view.roots().tip,local)
                 };
                 if touches {name.add(&(view.roots().tip_id,view.roots().tip_level));}
             }
@@ -626,6 +623,35 @@ impl Prepared {
             inputs.push(preview.region_version(source_plane(id),local,PreviewStage::Final)?);
         }
         Ok((ContentVersion::derive(name.0,&inputs),local))
+    }
+    #[expect(clippy::too_many_arguments, reason = "Emptiness shares the source's target, placement, declared region and read areas")]
+    pub(super) fn source_region_empty(
+        &self, r: &WgpuRasterizer, packet: FramePacket<'_>, contact: Option<SourceTarget>,
+        id: SourceTarget, frame: SourceFrame, extent: [u32; 2], declared: DocRect, input_level: i32, areas: &[DocRect],
+    ) -> bool {
+        let s = &self.snapshot;
+        let scene = s.effective_scene().view();
+        let Some(owner) = matches!(id, SourceTarget::Paint(_)).then(|| scene.source_owner(id)).flatten() else { return false; };
+        let Some(paint) = scene.paint_source(owner) else { return false; };
+        let moving = |layer: Option<OccurrenceHandle>| layer.is_some_and(|layer| std::iter::successors(Some(owner), |h| scene.parent(*h)).any(|h| h == layer));
+        if contact == Some(id) || !frame.aligned() || paint.base.is_some() || !paint.operations.is_empty()
+            || s.captures.contains_key(&id) || moving(s.moving) || moving(r.moving_layer)
+            || packet.dab_batches.iter().any(|batch| batch.target == id)
+            || r.transforms.as_ref().is_some_and(|t| t.display_source(id))
+            || r.transform_preview.as_ref().is_some_and(|p| p.targets.iter().any(|e| e.target == id))
+            || r.fill_preview.as_ref().is_some_and(|fill| fill.target == id)
+            || (r.has_preview_layer(id) && !s.previews.contains_key(&id)) { return false; }
+        let Some(versions) = s.effective_versions(id) else { return false; };
+        let level = s.source_level(id, frame, extent, Some(declared), input_level, false);
+        let (watercolor, preview) = (s.watercolor.get(&id).copied(), s.previews.get(&id));
+        let tip = s.stamp_versions.get(&id).filter(|view| view.roots().tip_id != 0);
+        areas.iter().all(|&area| {
+            let local = source_local(frame, extent, area, level, false, watercolor);
+            local.is_empty() || (!preview.is_some_and(|preview| preview.affects(local))
+                && !tip.is_some_and(|view| !raster::contents::tree_region_empty(&view.roots().tip, local))
+                && versions.region_empty(RasterPlane::Color, local)
+                && (watercolor.is_none() || versions.region_empty(RasterPlane::WatercolorWetness, local)))
+        })
     }
     fn selected_placement(&self,node:&graph::Expression,reach:Option<(DocRect,u32)>)->Result<Option<ContentStamp>,GpuRasterError> {
         let scene=self.snapshot.effective_scene().view();let mut name=Recipe::new();
@@ -837,6 +863,10 @@ impl Missing {
 }
 impl From<GpuRasterError> for Missing {fn from(error:GpuRasterError)->Self {Self::Failed(error)}}
 fn source_plane(target:SourceTarget)->RasterPlane {if matches!(target,SourceTarget::Paint(_)) {RasterPlane::Color}else {RasterPlane::Mask}}
+fn source_local(frame:SourceFrame,extent:[u32;2],region:DocRect,level:u32,moving:bool,watercolor:Option<WatercolorLayerStyle>)->PixelRect {
+    let halo=if frame.aligned() && !moving {0}else {1<<level};
+    source_footprint(region,frame,extent,level,halo+watercolor.map_or(0,|style|style.radius()))
+}
 fn source_footprint(region:DocRect,frame:SourceFrame,extent:[u32;2],level:u32,halo:u32)->PixelRect {
     let phased=frame.local(region,extent).expand(halo,frame.extent(extent));
     DocRect::from(phased).aligned(1<<level).translated(frame.phase.map(|value|-(value as i64))).in_frame(extent)

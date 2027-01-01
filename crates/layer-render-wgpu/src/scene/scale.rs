@@ -2308,7 +2308,10 @@ impl Evaluator<'_> {
         display_mips::texel_rect(plan.doc_bounds.local(self.region), plan.level)
     }
     fn source(&mut self, id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: f32) -> Result<Value, GpuRasterError> {
-        if self.scene.scale_sources.is_known_empty_paint(self.r, id, self.cache.contact_target()) {
+        if self.scene.scale_sources.is_known_empty_paint(self.r, id, self.cache.contact_target())
+            || self.cache.pages.lock().unwrap().expected().is_some_and(|expected| expected.source_region_empty(
+                self.r, self.packet, self.cache.contact_target(), id, frame, extent, self.declared, self.input.level, &[self.region]))
+        {
             return Ok(Value::Color([0.; 4]));
         }
         let value = self.source_pixels(id, frame, extent, outside)?;
