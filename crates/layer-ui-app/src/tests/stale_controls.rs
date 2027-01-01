@@ -14765,3 +14765,148 @@ fn two_brush_rails_with_pen_on_paper_slop_live_ink_palm_rollback_and_undo_guard(
         }
     }
 }
+
+#[test]
+fn held_size_and_color_wheel_change_together_in_paint_workspace_with_and_without_pen() {
+    use ctk_runtime::router::{PenPhase, RouterAction};
+    use layer_ui::ColorAction;
+    use layer_ui_kit::components::brush_slider::BrushSliderGeometry;
+    use layer_ui_kit::components::number_row::resolve_slider_fill_and_text;
+
+    let vp = [1440.0, 900.0];
+    let tilt = [0.35, 0.0];
+    let find_dock_size = |h: &ReproHarness| {
+        h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), numeric, vertical, track_offset, .. })) =>
+                Some((BrushSliderGeometry::for_tile_hit(*r, track_offset.translate(r.x, r.y), vertical), numeric.clone())),
+            _ => None,
+        }).expect("docked Size rail")
+    };
+    let rail_pt = |geom: BrushSliderGeometry, num: &layer_ui::NumericControl, v: f32| {
+        let thumb = geom.thumb_rect_at(resolve_slider_fill_and_text(num, v).0);
+        [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5]
+    };
+    let preview_card = |h: &ReproHarness| {
+        h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::Local { key })) if key == crate::panels::toolbar::BRUSH_PREVIEW_KEY => Some(*r),
+            _ => None,
+        })
+    };
+
+    for with_pen in [false, true] {
+        for size_first in [true, false] {
+            let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 45.0, 1.0);
+            h.dispatch_and_publish(UiAction::Color { action: ColorAction::SetSlot {
+                slot: layer_ui::ColorSlot::Foreground,
+                color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.9, 0.2, 0.2, 1.0]).unwrap(),
+            } });
+            let built = h.build();
+            r.sync(built.scene.hit_regions);
+
+            let (sz_g, sz_n) = find_dock_size(&h);
+            let wheel = color_panel_wheel_rect(&h);
+            let wc = ReproHarness::center(wheel);
+            let ring_r = wheel.width * 0.44;
+            let w_start = [wc[0] + ring_r, wc[1]];
+            let w_mid = [wc[0], wc[1] + ring_r];
+            let w_end = [wc[0] - ring_r, wc[1]];
+            let s_start = rail_pt(sz_g, &sz_n, 45.0);
+            let s_mid = rail_pt(sz_g, &sz_n, 70.0);
+            let s_end = rail_pt(sz_g, &sz_n, 110.0);
+            let color_before = h.session.state().colors.foreground;
+            let size_before = h.session.state().brush.diameter;
+
+            let mut t = 10 * MS;
+            let mut seq = 1u64;
+            let sync_build = |h: &mut ReproHarness, r: &mut crate::tests::TestRouter| {
+                let built = h.build();
+                r.sync(built.scene.hit_regions);
+            };
+
+            if with_pen {
+                h.session.frame(h.now, h.now).unwrap();
+                h.session.engine().recording.lock().unwrap().start("run").unwrap();
+                let (acts, _) = r.pen(&mut h.host, PenPhase::Down, [720.0, 450.0], tilt, (vp, 1.0), t);
+                assert!(acts.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+                pen_sample_in(&mut h, seq, layer_engine::PenPhase::Down, [400.0, 400.0]);
+                seq += 1;
+                t += 16 * MS;
+                let _ = r.pen(&mut h.host, PenPhase::Move, [740.0, 450.0], tilt, (vp, 1.0), t);
+                pen_sample_in(&mut h, seq, layer_engine::PenPhase::Move, [420.0, 400.0]);
+                seq += 1;
+                sync_build(&mut h, &mut r);
+            }
+
+            if size_first {
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, s_start, (vp, 1.0), t);
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, s_mid, (vp, 1.0), t);
+                sync_build(&mut h, &mut r);
+                let card = preview_card(&h).expect("held Size preview card");
+                assert!(card.intersect(wheel).is_empty(),
+                    "with_pen={with_pen} size_first=true: preview card {card:?} must not cover color wheel {wheel:?}");
+
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, w_start, (vp, 1.0), t);
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, w_mid, (vp, 1.0), t);
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, s_end, (vp, 1.0), t);
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, w_end, (vp, 1.0), t);
+                sync_build(&mut h, &mut r);
+            } else {
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, w_start, (vp, 1.0), t);
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, w_mid, (vp, 1.0), t);
+                sync_build(&mut h, &mut r);
+
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, s_start, (vp, 1.0), t);
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, s_end, (vp, 1.0), t);
+                sync_build(&mut h, &mut r);
+                let card = preview_card(&h).expect("held Size preview card");
+                assert!(card.intersect(wheel).is_empty(),
+                    "with_pen={with_pen} size_first=false: preview card {card:?} must not cover color wheel {wheel:?}");
+
+                t += 16 * MS;
+                let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, w_end, (vp, 1.0), t);
+                sync_build(&mut h, &mut r);
+            }
+
+            if with_pen {
+                t += 16 * MS;
+                let _ = r.pen(&mut h.host, PenPhase::Move, [780.0, 450.0], tilt, (vp, 1.0), t);
+                pen_sample_in(&mut h, seq, layer_engine::PenPhase::Move, [460.0, 400.0]);
+                seq += 1;
+            }
+
+            t += 16 * MS;
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, s_end, (vp, 1.0), t);
+            t += 16 * MS;
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, w_end, (vp, 1.0), t);
+            if with_pen {
+                t += 16 * MS;
+                let _ = r.pen(&mut h.host, PenPhase::Up, [780.0, 450.0], tilt, (vp, 1.0), t);
+                pen_sample_in(&mut h, seq, layer_engine::PenPhase::Up, [460.0, 400.0]);
+            }
+            h.publish();
+
+            let size_after = h.session.state().brush.diameter;
+            let color_after = h.session.state().colors.foreground;
+            assert!(size_after > size_before + 30.0,
+                "with_pen={with_pen} size_first={size_first}: Size must change ({size_before} -> {size_after})");
+            assert_ne!(color_after, color_before,
+                "with_pen={with_pen} size_first={size_first}: foreground color must change ({color_before:?} -> {color_after:?})");
+            if with_pen {
+                h.session.frame(h.now + 50 * MS, h.now + 50 * MS).unwrap();
+                h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+                let (_, inks) = recorded_contact_and_inks(&h.session);
+                assert!(!inks.is_empty(), "with_pen=true size_first={size_first}: live stroke must record ink updates");
+            }
+        }
+    }
+}

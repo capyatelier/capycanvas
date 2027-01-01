@@ -562,7 +562,7 @@ fn paint_preview_overlay(
         ctx.theme,
         &BrushSliderPreviewMountSpec {
             preview: BrushSliderPreviewSpec {
-                control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp, free_rect: None,
+                control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp, free_rect: ctx.slider_preview_free_rect,
                 stamp_texture: stamp, show_bookmark, bookmarked,
                 bookmark_state: bm_state, on_screen, localizer: &ctx.snapshot.settings.localization,
             },
@@ -2695,6 +2695,207 @@ mod tests {
                         if pairs { assert!(!publish(&mut session, &mut host, now).panels.requested_toolbar_stamp, "{case}: a double tap closes the preview"); }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn slider_preview_card_clears_docked_panels_and_preserves_sketch_zen_and_quick_menu() {
+        use ctk::PointerSource;
+        use layer_ui::{DockTarget, Edge, PhoneLayout, QuickMenuAction, STARTER_QUICK_MENU_ID, WorkspacePreset};
+        use layer_ui_kit::bounds_to_rect;
+
+        let vp = [1440.0f32, 900.0];
+        let mut now = 1_000_000u64;
+        let find_size = |host: &WorkspaceHost, want_panel: Option<Panel>| {
+            host.latest_layout().hits.iter().find_map(|(r, h)| {
+                host.latest_layout().parts.with_panel(*h, |p, part| match part {
+                    PanelPart::Slider { id: SliderId::ToolbarSize(_), track_offset, vertical, numeric, .. }
+                        if want_panel.is_none_or(|wp| wp == p) =>
+                    {
+                        Some((p, *r, BrushSliderGeometry::for_tile_hit(*r, track_offset.translate(r.x, r.y), *vertical), numeric.clone()))
+                    }
+                    _ => None,
+                }).flatten()
+            }).expect("mounted size slider")
+        };
+        let find_card = |host: &WorkspaceHost| {
+            host.latest_layout().hits.iter().find_map(|(r, h)| {
+                host.latest_layout().parts.with_panel(*h, |_, part| {
+                    matches!(part, PanelPart::Local { key: BRUSH_PREVIEW_KEY }).then_some(*r)
+                }).flatten()
+            }).expect("mounted brush preview card")
+        };
+        let thumb_pt = |geom: BrushSliderGeometry, fill: f32| {
+            let t = geom.thumb_rect_at(fill);
+            [t.x + t.width * 0.5, t.y + t.height * 0.5]
+        };
+
+        for moved_right in [false, true] {
+            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+            let mut layout = session.state().workspace.layout.clone();
+            let slider_panel = layout.panels.iter().find(|p| p.tiles().iter().any(|t| t.control == ToolbarControl::BrushSizeSlider))
+                .expect("Paint brush controls toolbar").id;
+            if moved_right {
+                layout.move_panel(vp, slider_panel, DockTarget::Edge { edge: Edge::Right, outer: true }).unwrap();
+                let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
+                session.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+                let _ = session.finish_workspace_startup();
+            }
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            let publish = |session: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, now: &mut u64| {
+                *now += 1_000_000;
+                host.update_snapshot(crate::tests::snap_from(session, None, *now), *now);
+                host.build_scene(vp, 1.0, Some(true), *now)
+            };
+            let _ = publish(&mut session, &mut host, &mut now);
+            let (_, slider_rect, geom, _) = find_size(&host, Some(slider_panel));
+            let resolved = host.latest_layout().resolved.clone().expect("resolved Paint layout");
+            let docked_rects: Vec<Rect> = resolved.groups.iter().filter(|g| !g.floating).map(|g| bounds_to_rect(g.bounds)).collect();
+            assert!(!docked_rects.is_empty());
+            if moved_right {
+                assert!(slider_rect.x > bounds_to_rect(resolved.work_area).max_x(), "moved toolbar sits on right edge");
+            }
+            for (index, fill) in [0.98f32, 0.50, 0.02].into_iter().enumerate() {
+                let start = thumb_pt(geom, if fill > 0.5 { fill - 0.20 } else { fill + 0.20 });
+                let target = thumb_pt(geom, fill);
+                let finger = PointerSource::Touch { id: 10 + index as u64 };
+                now += 16_000_000;
+                let down = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Down, start, vp, now).with_device_ns(now));
+                now += 16_000_000;
+                let mv = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Move, target, vp, now).with_device_ns(now));
+                for a in down.into_ui_actions().chain(mv.into_ui_actions()) { session.dispatch(a).unwrap(); }
+                let _ = publish(&mut session, &mut host, &mut now);
+                let card = find_card(&host);
+                assert!(card.intersect(slider_rect).is_empty(), "moved_right={moved_right} fill={fill}: card {card:?} overlaps slider {slider_rect:?}");
+                for panel_rect in &docked_rects {
+                    assert!(card.intersect(*panel_rect).is_empty(), "moved_right={moved_right} fill={fill}: card {card:?} overlaps docked panel {panel_rect:?}");
+                }
+                now += 16_000_000;
+                let up = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Up, target, vp, now).with_device_ns(now));
+                for a in up.into_ui_actions() { session.dispatch(a).unwrap(); }
+                let _ = publish(&mut session, &mut host, &mut now);
+            }
+        }
+
+        {
+            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+            let mut layout = session.state().workspace.layout.clone();
+            let slider_panel = layout.panels.iter().find(|p| p.tiles().iter().any(|t| t.control == ToolbarControl::BrushSizeSlider))
+                .expect("Paint brush controls toolbar").id;
+            layout.panels.iter_mut().find(|p| p.id == slider_panel).unwrap().zen = true;
+            let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
+            session.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+            let _ = session.finish_workspace_startup();
+            session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
+            assert!(session.state().workspace.zen_mode);
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_reduced_motion(true);
+            now += 1_000_000;
+            host.update_snapshot(crate::tests::snap_from(&mut session, None, now), now);
+            let _ = host.build_scene(vp, 1.0, Some(true), now);
+            let (_, _, geom, _) = find_size(&host, Some(slider_panel));
+            let resolved = host.latest_layout().resolved.clone().expect("resolved Zen layout");
+            let strip = bounds_to_rect(resolved.groups.iter().find(|g| g.active == slider_panel).unwrap().bounds);
+            let finger = PointerSource::Touch { id: 31 };
+            let start = thumb_pt(geom, 0.35);
+            let target = thumb_pt(geom, 0.55);
+            now += 16_000_000;
+            let down = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Down, start, vp, now).with_device_ns(now));
+            now += 16_000_000;
+            let mv = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Move, target, vp, now).with_device_ns(now));
+            for a in down.into_ui_actions().chain(mv.into_ui_actions()) { session.dispatch(a).unwrap(); }
+            now += 1_000_000;
+            host.update_snapshot(crate::tests::snap_from(&mut session, None, now), now);
+            let _ = host.build_scene(vp, 1.0, Some(true), now);
+            let card = find_card(&host);
+            assert!((card.x - (strip.max_x() + PhoneLayout::SLIDER_EDGE_GAP)).abs() < 1.0,
+                "Zen mode places card beside toolbar over full canvas: card={card:?} strip={strip:?}");
+        }
+
+        {
+            use layer_ui::{QuickMenuTabKey, STARTER_QUICK_MENU_TOOLBAR_ID};
+            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+            let qm_panel = Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID);
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::InsertControl {
+                    menu: STARTER_QUICK_MENU_ID,
+                    toolbar: STARTER_QUICK_MENU_TOOLBAR_ID,
+                    before: None,
+                    control: ToolbarControl::BrushSizeSlider,
+                },
+            }).unwrap();
+            session.dispatch(UiAction::QuickMenu {
+                action: QuickMenuAction::Open {
+                    menu: STARTER_QUICK_MENU_ID,
+                    tab: Some(QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID }),
+                    origin: Some([120.0, 260.0]),
+                },
+            }).unwrap();
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_reduced_motion(true);
+            now += 1_000_000;
+            host.update_snapshot(crate::tests::snap_from(&mut session, None, now), now);
+            let _ = host.build_scene(vp, 1.0, Some(true), now);
+            let (_, _, geom, _) = find_size(&host, Some(qm_panel));
+            let resolved = host.latest_layout().resolved.clone().expect("resolved Paint layout");
+            let work_area = bounds_to_rect(resolved.work_area);
+            let finger = PointerSource::Touch { id: 32 };
+            let start = thumb_pt(geom, 0.35);
+            let target = thumb_pt(geom, 0.55);
+            now += 16_000_000;
+            let down = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Down, start, vp, now).with_device_ns(now));
+            now += 16_000_000;
+            let mv = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Move, target, vp, now).with_device_ns(now));
+            for a in down.into_ui_actions().chain(mv.into_ui_actions()) { session.dispatch(a).unwrap(); }
+            now += 1_000_000;
+            host.update_snapshot(crate::tests::snap_from(&mut session, None, now), now);
+            let _ = host.build_scene(vp, 1.0, Some(true), now);
+            let card = find_card(&host);
+            assert!(card.x < work_area.x, "quick menu slider preview keeps free_rect: None placement over panels: card={card:?} work_area={work_area:?}");
+        }
+
+        {
+            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            let publish = |session: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, now: &mut u64| {
+                *now += 1_000_000;
+                host.update_snapshot(crate::tests::snap_from(session, None, *now), *now);
+                host.build_scene(vp, 1.0, Some(true), *now)
+            };
+            let _ = publish(&mut session, &mut host, &mut now);
+            let (slider_panel, _, geom, numeric) = find_size(&host, None);
+            let resolved = host.latest_layout().resolved.clone().expect("resolved Sketch layout");
+            let strip = bounds_to_rect(resolved.groups.iter().find(|g| g.active == slider_panel).unwrap().bounds);
+            for (index, fill) in [0.98f32, 0.50, 0.02].into_iter().enumerate() {
+                let start = thumb_pt(geom, if fill > 0.5 { fill - 0.20 } else { fill + 0.20 });
+                let target = thumb_pt(geom, fill);
+                let finger = PointerSource::Touch { id: 40 + index as u64 };
+                now += 16_000_000;
+                let down = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Down, start, vp, now).with_device_ns(now));
+                now += 16_000_000;
+                let mv = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Move, target, vp, now).with_device_ns(now));
+                for a in down.into_ui_actions().chain(mv.into_ui_actions()) { session.dispatch(a).unwrap(); }
+                let _ = publish(&mut session, &mut host, &mut now);
+                let card = find_card(&host);
+                let actual_fill = resolve_slider_fill_and_text(&numeric, session.state().brush.diameter).0;
+                let handle = geom.thumb_rect_at(actual_fill);
+                let expected_x = strip.max_x() + PhoneLayout::SLIDER_EDGE_GAP;
+                let expected_y = (handle.y + handle.height * 0.5 - card.height * 0.5)
+                    .clamp(PhoneLayout::SLIDER_EDGE_GAP, (vp[1] - card.height - PhoneLayout::SLIDER_EDGE_GAP).max(PhoneLayout::SLIDER_EDGE_GAP));
+                assert!((card.x - expected_x).abs() < 1e-3,
+                    "Sketch fill={fill}: card.x={} expected_x={expected_x}", card.x);
+                if fill < 0.90 {
+                    assert!((card.y - expected_y).abs() < 1e-3,
+                        "Sketch fill={fill}: card={card:?} expected=({expected_x}, {expected_y})");
+                } else {
+                    assert!(card.y >= resolved.work_area.y,
+                        "Sketch top fill clears header: card={card:?} work_area={:?}", resolved.work_area);
+                }
+                now += 16_000_000;
+                let up = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Up, target, vp, now).with_device_ns(now));
+                for a in up.into_ui_actions() { session.dispatch(a).unwrap(); }
+                let _ = publish(&mut session, &mut host, &mut now);
             }
         }
     }

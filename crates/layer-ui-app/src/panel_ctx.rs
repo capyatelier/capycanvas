@@ -172,6 +172,10 @@ pub(crate) fn paint_mounted_panel_with<'a>(
                 crate::panels::tool_settings::BarPopoverTarget::Drawer { .. } => None,
             }),
             open_canvas_menu: crate::overlays::open_canvas_menu_popup(s),
+            slider_preview_free_rect: (slot != PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu)
+                && !matches!(panel, Panel::QuickMenuToolbar(_)))
+                .then(|| slider_preview_free_rect(f, snapshot))
+                .flatten(),
             phone_sheet,
             end_inset,
         };
@@ -282,8 +286,20 @@ pub struct PanelContentContext<'a> {
     pub(crate) bar_editor_slot: layer_ui::CanvasBarSlot,
     pub(crate) bar_editor_group: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarEditorGroup)>,
     pub(crate) open_canvas_menu: Option<layer_ui::CanvasBarMenuId>,
+    pub(crate) slider_preview_free_rect: Option<Rect>,
     pub(crate) phone_sheet: Option<PhoneSheetPanelContext<'a>>,
     pub(crate) end_inset: f32,
+}
+
+fn slider_preview_free_rect(f: &BuildFrameCtx<'_>, snapshot: &UiSnapshot) -> Option<Rect> {
+    if snapshot.layout.workspace.zen_mode { return None; }
+    let work_area = layer_ui_kit::bounds_to_rect(f.resolved?.work_area);
+    let pad = layer_ui::PhoneLayout::SLIDER_EDGE_GAP;
+    let extra = (pad - layer_ui::WORKSPACE_SPACING).max(0.0);
+    let clamped = work_area
+        .inset(ctk_scene::Edges::all(extra))
+        .intersect(Rect::from_size(f.viewport).inset(ctk_scene::Edges::all(pad)));
+    (!clamped.is_empty()).then_some(clamped)
 }
 
 pub(crate) use ctk::paint::MountedFocus;
