@@ -1390,6 +1390,162 @@ fn brush_curve_and_double_tap_wait_once_during_pending_rename() {
 }
 
 #[test]
+fn held_brush_edits_refuse_colliding_history_resets_and_library_ops_while_sparing_unrelated() {
+    use crate::{BrushCurveKey, BrushLibraryAction, BrushMenuAction, BrushSettingsAction, ColorAction, CurveEditorAction, CurveEditorTarget, LibraryKey};
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let sp = |phase, value| UiAction::ToolSettingContact { id: "spacing".into(), phase, value, gesture_id: 0 };
+    let ab = DefaultBrushPreset::Airbrush as u32;
+
+    let mut s = session(Platform::Gtk);
+    s.select_brush(ab).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    manage_workspace(&mut s);
+    rename_main(&mut s, "Desk");
+    answer_library_step(&mut s, true);
+    let before_sp = s.tools.brush(ab).unwrap().spacing;
+    let moved_sp = (before_sp + 0.2).min(0.9);
+    let sp_ref = s.test_controls().find_action(ControlSurface::BrushSettings, &sp(ContactPhase::Down, None)).unwrap();
+
+    let id1 = cid(1, 1);
+    assert!(s.dispatch(ControlInput::down(sp_ref, id1, 0, sp(ContactPhase::Down, Some(before_sp)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(id1, sp(ContactPhase::Move, Some(moved_sp)))).unwrap().control_admitted);
+    assert!(!s.command_flags(CommandId::Undo).0);
+    assert!(!s.state.brush_settings.as_ref().unwrap().can_undo);
+    let reqs_before = s.state.requests.len();
+    invoke(&mut s, CommandId::Undo);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+    let cmd_z = UiInput::Key { key: "z".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers { command: true, ..Default::default() }, editing: false, divider: None };
+    s.input(cmd_z.clone()).unwrap();
+    s.brush_settings.as_mut().unwrap().undo_focus = false;
+    s.input(cmd_z).unwrap();
+    assert_eq!(library_names(&s.tools)[0], "Desk");
+    assert_eq!(s.state.requests.len(), reqs_before);
+
+    assert!(s.dispatch(ControlInput::cancel(id1)).unwrap().control_admitted);
+    assert!(s.command_flags(CommandId::Undo).0);
+    assert!(s.state.brush_settings.as_ref().unwrap().can_undo);
+    invoke(&mut s, CommandId::Undo);
+    answer_library_step(&mut s, true);
+    assert_eq!(library_names(&s.tools)[0], "Capy Library");
+
+    let id2 = cid(1, 2);
+    assert!(s.dispatch(ControlInput::down(sp_ref, id2, 0, sp(ContactPhase::Down, Some(before_sp)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(id2, sp(ContactPhase::Move, Some(moved_sp)))).unwrap().control_admitted);
+    assert!(!s.command_flags(CommandId::Redo).0);
+    assert!(!s.state.brush_settings.as_ref().unwrap().can_redo);
+    invoke(&mut s, CommandId::Redo);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo }).unwrap();
+    assert_eq!(library_names(&s.tools)[0], "Capy Library");
+    assert!(s.dispatch(ControlInput::cancel(id2)).unwrap().control_admitted);
+    invoke(&mut s, CommandId::Redo);
+    answer_library_step(&mut s, true);
+    assert_eq!(library_names(&s.tools)[0], "Desk");
+
+    let mut notice_s = open_brush_library(DefaultBrushPreset::Airbrush);
+    let set = own_sets(&mut notice_s, &[("Rocks", DefaultBrushPreset::Airbrush)])[0];
+    let del = delete_set_action(&notice_s, set);
+    brush_library(&mut notice_s, del).unwrap();
+    let notice_id = notice_s.state.notice.as_ref().expect("delete notice").id;
+    notice_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let n_ref = notice_s.test_controls().find_action(ControlSurface::BrushSettings, &sp(ContactPhase::Down, None)).unwrap();
+    let nid = cid(2, 1);
+    assert!(notice_s.dispatch(ControlInput::down(n_ref, nid, 0, sp(ContactPhase::Down, Some(before_sp)))).unwrap().control_admitted);
+    assert!(notice_s.dispatch(ControlInput::moved(nid, sp(ContactPhase::Move, Some(moved_sp)))).unwrap().control_admitted);
+    notice_s.dispatch(UiAction::Notice { id: notice_id, accept: true, action: None }).unwrap();
+    assert!(notice_s.state.notice.is_some(), "refused notice undo keeps notice alive");
+    assert!(!notice_s.tools.sets.contains_key(&1));
+    assert!(notice_s.dispatch(ControlInput::cancel(nid)).unwrap().control_admitted);
+    notice_s.dispatch(UiAction::Notice { id: notice_id, accept: true, action: None }).unwrap();
+    assert!(notice_s.tools.sets.contains_key(&1), "notice undo works once drag ends");
+
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let mut curve_s = session(Platform::Gtk);
+    curve_s.select_brush(gpen).unwrap();
+    curve_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let key = BrushCurveKey::parse("size@pressure").unwrap();
+    curve_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::EditPenCurve { setting: "size@pressure".into() } }).unwrap();
+    rename_main(&mut curve_s, "Desk");
+    let epoch = curve_s.brush_settings.as_ref().unwrap().curve_epoch;
+    let c_act = |phase, point| UiAction::CurveEditor {
+        target: CurveEditorTarget::BrushInput { key },
+        action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+    };
+    let c_ref = curve_s.test_controls().find_action(ControlSurface::BrushSettings, &c_act(ContactPhase::Down, [0.0, 100.0])).unwrap();
+    let c_id = cid(3, 1);
+    assert!(curve_s.dispatch(ControlInput::down(c_ref, c_id, 0, c_act(ContactPhase::Down, [50.0, 50.0]))).unwrap().control_admitted);
+    assert!(curve_s.dispatch(ControlInput::moved(c_id, c_act(ContactPhase::Move, [50.0, 30.0]))).unwrap().control_admitted);
+    assert!(!curve_s.command_flags(CommandId::Undo).0);
+    invoke(&mut curve_s, CommandId::Undo);
+    assert_eq!(library_names(&curve_s.tools)[0], "Desk");
+    assert!(curve_s.dispatch(ControlInput::cancel(c_id)).unwrap().control_admitted);
+    invoke(&mut curve_s, CommandId::Undo);
+    assert_eq!(library_names(&curve_s.tools)[0], "Capy Library");
+
+    let mut lib_s = open_brush_library(DefaultBrushPreset::Airbrush);
+    brush_settings(&mut lib_s, BrushSettingsAction::Duplicate).unwrap();
+    let b1 = lib_s.state.brush.preset;
+    brush_settings(&mut lib_s, BrushSettingsAction::Duplicate).unwrap();
+    let b2 = lib_s.state.brush.preset;
+    lib_s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.77 }).unwrap();
+    lib_s.select_brush(b1).unwrap();
+    lib_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    manage_workspace(&mut lib_s);
+    let b1_sp = lib_s.tools.brush(b1).unwrap().spacing;
+    let b1_ref = lib_s.test_controls().find_action(ControlSurface::BrushSettings, &sp(ContactPhase::Down, None)).unwrap();
+    rename_main(&mut lib_s, "Desk");
+    let qid = cid(4, 1);
+    assert!(lib_s.dispatch(ControlInput::down(b1_ref, qid, 0, sp(ContactPhase::Down, Some(b1_sp)))).unwrap().control_admitted);
+    assert!(lib_s.dispatch(ControlInput::moved(qid, sp(ContactPhase::Move, Some((b1_sp + 0.2).min(0.9))))).unwrap().control_admitted);
+    assert!(lib_s.dispatch(ControlInput::up(qid, sp(ContactPhase::Up, Some((b1_sp + 0.25).min(0.9))))).unwrap().control_admitted);
+    assert_eq!(lib_s.queued_brush_actions().count(), 1);
+    brush_library(&mut lib_s, BrushLibraryAction::Each {
+        ops: vec![BrushLibraryOp::DeleteBrush { id: b2 }, BrushLibraryOp::DeleteBrush { id: b1 }],
+    }).unwrap();
+    assert_eq!(lib_s.queued_brush_actions().count(), 1, "grouped delete with held member last is refused");
+    brush_settings(&mut lib_s, BrushSettingsAction::Menu { id: b1, action: BrushMenuAction::Reset }).unwrap();
+    assert_eq!(lib_s.queued_brush_actions().count(), 1, "reset on held preset refused");
+    lib_s.reset_brushes().unwrap();
+    assert_eq!(lib_s.queued_brush_actions().count(), 1, "reset_brushes refused while preset held");
+    answer_library_step(&mut lib_s, true);
+    assert!(lib_s.tools.exists(b1) && lib_s.tools.exists(b2));
+    assert!((lib_s.tools.brush(b1).unwrap().spacing - (b1_sp + 0.25).min(0.9)).abs() < 1e-4);
+
+    let hold2 = cid(4, 2);
+    let b1_ref2 = lib_s.test_controls().find_action(ControlSurface::BrushSettings, &sp(ContactPhase::Down, None)).unwrap();
+    assert!(lib_s.dispatch(ControlInput::down(b1_ref2, hold2, 0, sp(ContactPhase::Down, Some(b1_sp)))).unwrap().control_admitted);
+    assert!(lib_s.dispatch(ControlInput::moved(hold2, sp(ContactPhase::Move, Some((b1_sp + 0.1).min(0.9))))).unwrap().control_admitted);
+    let b2_before = lib_s.tools.brush(b2).unwrap().spacing;
+    assert!((b2_before - 0.77).abs() < 1e-3);
+    brush_settings(&mut lib_s, BrushSettingsAction::Menu { id: b2, action: BrushMenuAction::Reset }).unwrap();
+    assert!((lib_s.tools.brush(b2).unwrap().spacing - b2_before).abs() > 0.1, "unrelated neighbor preset still resets");
+    brush_library(&mut lib_s, BrushLibraryAction::Each {
+        ops: vec![BrushLibraryOp::DeleteBrush { id: b2 }, BrushLibraryOp::DeleteBrush { id: b1 }],
+    }).unwrap();
+    assert!(lib_s.tools.exists(b2) && lib_s.tools.exists(b1), "grouped delete with held member last keeps both");
+    assert!(lib_s.dispatch(ControlInput::cancel(hold2)).unwrap().control_admitted);
+    brush_library(&mut lib_s, BrushLibraryAction::Each {
+        ops: vec![BrushLibraryOp::DeleteBrush { id: b2 }, BrushLibraryOp::DeleteBrush { id: b1 }],
+    }).unwrap();
+    answer_library_step(&mut lib_s, true);
+    assert!(!lib_s.tools.exists(b1) && !lib_s.tools.exists(b2), "grouped delete succeeds once drag ends");
+
+    let mut col_s = session(Platform::Gtk);
+    col_s.dispatch(UiAction::Color { action: ColorAction::Definition { color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.8, 0.2, 0.1, 1.0]).unwrap() } }).unwrap();
+    col_s.dispatch(UiAction::Color { action: ColorAction::Definition { color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.7, 0.3, 1.0]).unwrap() } }).unwrap();
+    let green = col_s.state.colors.definition();
+    assert!(col_s.color_menu_context().history[0]);
+    col_s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+    assert_eq!(col_s.color_menu_context().history, [false, false]);
+    col_s.dispatch(UiAction::Color { action: ColorAction::Undo }).unwrap();
+    assert_eq!(col_s.state.colors.definition(), green, "color Undo refused while color contact held");
+    col_s.dispatch(UiAction::ColorContact { phase: ContactPhase::Up }).unwrap();
+    assert!(col_s.color_menu_context().history[0]);
+    col_s.dispatch(UiAction::Color { action: ColorAction::Undo }).unwrap();
+    assert_ne!(col_s.state.colors.definition(), green, "color Undo works after release");
+    let _ = LibraryKey::Main;
+}
+
+#[test]
 fn a_brush_drops_beside_brushes_and_onto_the_set_looked_at() {
     use crate::{BrushLibraryAction, SetKey};
     let mut s = open_brush_library(DefaultBrushPreset::GPen);

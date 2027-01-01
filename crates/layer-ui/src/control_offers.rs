@@ -1468,8 +1468,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetType { .. } | B::UpdateDefault => EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)),
                 B::SetColor { .. } | B::SetPenAmount { .. } | B::SetTipShape { .. } | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. }
                 | B::SelectTextureImage { .. } | B::ClearTexture { .. } | B::SetPictureColors { .. } | B::SetStampStyle { .. } => EditAction::write(P::BRUSH),
+                B::Undo | B::Redo => EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)),
+                B::Menu { id, action: crate::brush_settings::BrushMenuAction::Reset } => {
+                    if session.is_some_and(|s| s.preset_occupied(*id)) { EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)) } else { EditAction::NONE }
+                }
                 B::Open | B::Close | B::Section { .. } | B::More { .. } | B::PointTilt { .. } | B::Search { .. } | B::PadSize { .. } | B::Drag { .. } | B::Measure { .. }
-                | B::Focus { .. } | B::Undo | B::Redo | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename | B::CancelRename | B::Rename { .. }
+                | B::Focus { .. } | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename | B::CancelRename | B::Rename { .. }
                 | B::Delete | B::EditPenCurve { .. } | B::OpenPenInput { .. } | B::OpenPenDynamics { .. } | B::ImportTip { .. } | B::ImportTexture { .. } | B::Pictures { .. }
                 | B::PictureGroup { .. } | B::Menu { .. } => EditAction::NONE,
             },
@@ -1515,7 +1519,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             A::ColorContact { phase } => { let p = Ep::from_contact(*phase); EditAction::contact(None, p, on_down(p, &|s| s.color_places(None))) }
             A::ScopedColorContact { scope, phase, action } => { let p = Ep::from_contact(*phase); EditAction::contact(scope.contact(), p, on_down(p, &|s| s.color_places(action.as_ref()))) }
             A::Color { action } | A::ColorEdit { action, .. } => match action {
-                Co::ToggleReadout | Co::EditorMemory { .. } | Co::Undo | Co::Redo => EditAction::NONE,
+                Co::ToggleReadout | Co::EditorMemory { .. } => EditAction::NONE,
+                Co::Undo | Co::Redo => EditAction::write(P::COLOR),
                 Co::Library { action: Cl::Use { .. } } | Co::QuickColor { .. } | Co::HdrIntensity { .. } | Co::StepHdrIntensity { .. } | Co::SetSlot { .. }
                 | Co::SetSlotIntensity { .. } | Co::Definition { .. } | Co::Select { .. } | Co::ToggleTransparent | Co::Swap | Co::Reset | Co::Shape { .. }
                 | Co::PickWheel { .. } => EditAction::write(session.map_or(P::NONE, |s| s.color_places(Some(action)))),
@@ -1552,6 +1557,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             },
             A::Invoke { command } => EditAction::write(if [CommandId::ResetMaskColors, CommandId::SwapMaskColors].contains(command) { P::COLOR }
                 else if [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection].contains(command) && session.is_some_and(|s| s.vector_erasing_layer(false).is_some()) { P::BRUSH }
+                else if *command == CommandId::LiquifyReset { P::DRAWING }
+                else if *command == CommandId::ResetBrush { P::BRUSH.union(P::BRUSH_CURVE) }
+                else if matches!(command, CommandId::Undo | CommandId::Redo) { session.and_then(|s| s.ordinary_history_places(*command == CommandId::Redo)).unwrap_or(P::NONE) }
                 else { P::NONE }),
             A::Navigator { .. } | A::DragWorkspace { .. } | A::BeginTabDrag { .. } | A::ResizeFloating { .. } | A::DragDivider { .. } | A::NudgeDivider { .. } | A::MovePanel { .. }
             | A::MoveGroup { .. } | A::MoveColumn { .. } | A::MoveTile { .. } | A::DoubleClickPanelHandle { .. } | A::ResetColumnWidth { .. } | A::SelectPanelTab { .. } | A::ZoomTool { .. }
@@ -2168,6 +2176,48 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         )) || self.effect_gesture.as_ref().is_some_and(|g| g.trial_serial() == Some(serial)))
     }
     pub(crate) fn holds_setting(&self, e: &HeldEdit, id: &str) -> bool { matches!(e.owner, Owner::Setting(k) if self.controls.setting(k).is_some_and(|a| a.setting_id == id)) }
+
+    pub(crate) fn ordinary_history_places(&self, redo: bool) -> Option<EditPlaces> {
+        let special = self.text_history_ready(redo).is_some()
+            || (!redo && (self.text_edits.has_pending_commit() || self.typing.to_paths.is_some()
+                || self.rulers.matching.is_some() || self.vector_paths.drafting()
+                || self.rulers.preview.is_some() || self.edge_apply_pending()))
+            || self.local_transform_history(redo).is_some()
+            || self.operation.active() || self.applying_mode() || self.trying() || self.brush_op_pending_here();
+        if special { return None; }
+        Some(if self.library_step(redo).is_some() { EditPlaces::BRUSH.union(EditPlaces::BRUSH_CURVE) } else { EditPlaces::DRAWING })
+    }
+
+    pub(crate) fn occupied_brush_presets(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut add = |id: u32| if !out.contains(&id) { out.push(id); };
+        for edit in &self.controls.active_settings {
+            match &edit.kind {
+                SettingEditKind::Brush(b) => add(b.preset),
+                SettingEditKind::LiveBrush { preset, .. } => add(*preset),
+                _ => {}
+            }
+        }
+        if let Some(d) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()) { add(d.preset); }
+        if let Some(e) = &self.controls.active_brush_curve { add(e.preset); }
+        let route_preset = |id: &str| match self.setting_route(id) {
+            crate::session::SettingRoute::FigurePen(p) => Some(p),
+            crate::session::SettingRoute::Brush => Some(self.state.brush.preset),
+            _ => None,
+        };
+        for (action, _) in self.open_queued_downs() {
+            let inner = match action { UiAction::Control { input: ControlInput::Down { action, .. } } => action.as_ref(), other => other };
+            let preset = match inner.unscoped() {
+                UiAction::ToolSettingContact { id, .. } => route_preset(id),
+                UiAction::Bubble { action: BubbleAction::Ring { id, position, .. } } => self.bubble_ring_setting(*id, *position).and_then(route_preset),
+                UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { .. }, .. } => Some(self.state.brush.preset),
+                _ => None,
+            };
+            if let Some(id) = preset { add(id); }
+        }
+        out
+    }
+    pub(crate) fn preset_occupied(&self, id: u32) -> bool { self.occupied_brush_presets().contains(&id) }
 
     pub(crate) fn release_pressed_offers_if_idle(&mut self) {
         if !self.has_deferred_edits() && self.controls.resuming_down.is_none() && self.brush_queue_idle() { self.controls.pressed.clear(); }

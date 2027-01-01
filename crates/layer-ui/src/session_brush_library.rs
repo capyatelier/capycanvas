@@ -132,7 +132,38 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
 
+    fn op_conflicts_held_presets(&self, op: &BrushLibraryOp, held: &[u32]) -> bool {
+        use BrushLibraryOp::*;
+        let hit = |ids: &[u32]| ids.iter().any(|id| held.contains(id));
+        match op {
+            DeleteBrush { id } | UpdateDefault { id } | ReorderBrush { id, .. } => held.contains(id),
+            NewSet { brushes, .. } | StepBrushes { ids: brushes, .. } => hit(brushes),
+            DeleteSet { set, brushes } => hit(brushes) || hit(ResolvedLibrary::of(&self.tools).brushes_of(*set)),
+            DeleteLibrary { sets, brushes, .. } => hit(brushes) || {
+                let r = ResolvedLibrary::of(&self.tools);
+                sets.iter().any(|s| hit(r.brushes_of(*s)))
+            },
+            MoveBrushes { ids, destination, index, .. } => {
+                let r = ResolvedLibrary::of(&self.tools);
+                r.brushes_to_send(ids, *destination).is_ok_and(|u| u.iter().any(|id| (index.is_some() || r.set_of(*id) != Some(*destination)) && held.contains(id)))
+            }
+            ApplyHistory { .. } | ApplyValuesHistory { .. } => self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE)),
+            RestoreBackup { pack, mode, .. } => crate::brush_pack::restore_backup_conflicts(&self.tools, pack, *mode, held, &self.state.localization),
+            Each { ops } => ops.iter().any(|inner| self.op_conflicts_held_presets(inner, held)),
+            RenameSet { .. } | DuplicateSet { .. } | ShowSetUnder { .. } | SetSetIcon { .. } | NewLibrary { .. }
+            | RenameLibrary { .. } | MergeLibrary { .. } | MoveSets { .. } | ReorderLibrary { .. } | StepSet { .. }
+            | CopyBrushes { .. } | SetPin { .. } | DuplicateBrush { .. } | RenameBrush { .. } | EnsureUids { .. }
+            | ImportPack { .. } => false,
+        }
+    }
+
+    fn brush_op_conflicts_held(&self, op: &BrushLibraryOp) -> bool {
+        let held = self.occupied_brush_presets();
+        self.op_conflicts_held_presets(op, &held)
+    }
+
     pub(super) fn run_brush_library_op(&mut self, op: BrushLibraryOp) -> GateResult<u32> {
+        if self.brush_op_conflicts_held(&op) { return Ok(0); }
         if self.finish_kept_name(&op) { return Ok(crate::regions::BRUSH); }
         let mut copied = Vec::new();
         copied_brush_ids(&self.tools, &op, &mut copied);
@@ -832,20 +863,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn brush_library_action(&mut self, action: BrushLibraryAction) -> GateResult<UiChange> {
-        let mut extra_regions = 0;
-        if !matches!(action, BrushLibraryAction::SearchSetList { .. }) { self.set_list = None; }
-        let lets_go = matches!(action, BrushLibraryAction::LetGo | BrushLibraryAction::OpenLibrary | BrushLibraryAction::SelectSet { .. } | BrushLibraryAction::SelectRecent);
-        let clicked = self.brush_settings.as_mut().and_then(|session| {
-            if lets_go { session.group = None; }
-            session.clicked.take()
-        });
-        let dragging = matches!(action, BrushLibraryAction::OpenForDrop { .. } | BrushLibraryAction::SelectSet { .. }
-            | BrushLibraryAction::MoveSets { .. } | BrushLibraryAction::MoveBrushes { .. } | BrushLibraryAction::CopyBrushes { .. });
-        if let Some(session) = self.brush_settings.as_mut().filter(|_| !dragging) { session.sprung.clear(); }
-        let touches_panel = !matches!(
-            action,
-            BrushLibraryAction::RequestImport | BrushLibraryAction::RequestExport { .. }
-        );
         let session_family = self.brush_settings.as_ref().and_then(|s| s.family);
         let scoped_op = match &action {
             BrushLibraryAction::NewSet { tool } => {
@@ -889,16 +906,32 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             _ => None,
         };
-        if let Some(op) = scoped_op {
-            extra_regions |= self.run_brush_library_op(op)?;
-        } else {
-            match action.into_op(self.state.library_faces.resolved.shown_library.unwrap_or_default()) {
-                Ok(op) => { extra_regions |= self.run_brush_library_op(op)?; }
-                Err(BrushLibraryAction::OpenForDrop { library }) => {
-                    let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
-                    if self.state.library_faces.resolved.has_library(library) && !s.sprung.contains(&library) { s.sprung.push(library); }
-                }
-                Err(action) => match action {
+        let keep_set_list = matches!(action, BrushLibraryAction::SearchSetList { .. });
+        let lets_go = matches!(action, BrushLibraryAction::LetGo | BrushLibraryAction::OpenLibrary | BrushLibraryAction::SelectSet { .. } | BrushLibraryAction::SelectRecent);
+        let dragging = matches!(action, BrushLibraryAction::OpenForDrop { .. } | BrushLibraryAction::SelectSet { .. }
+            | BrushLibraryAction::MoveSets { .. } | BrushLibraryAction::MoveBrushes { .. } | BrushLibraryAction::CopyBrushes { .. });
+        let touches_panel = !matches!(action, BrushLibraryAction::RequestImport | BrushLibraryAction::RequestExport { .. });
+        let op_or_action = match scoped_op {
+            Some(op) => Ok(op),
+            None => action.into_op(self.state.library_faces.resolved.shown_library.unwrap_or_default()),
+        };
+        if let Ok(op) = &op_or_action && self.brush_op_conflicts_held(op) {
+            return Ok(UiChange::default());
+        }
+        let mut extra_regions = 0;
+        if !keep_set_list { self.set_list = None; }
+        let clicked = self.brush_settings.as_mut().and_then(|session| {
+            if lets_go { session.group = None; }
+            session.clicked.take()
+        });
+        if let Some(session) = self.brush_settings.as_mut().filter(|_| !dragging) { session.sprung.clear(); }
+        match op_or_action {
+            Ok(op) => { extra_regions |= self.run_brush_library_op(op)?; }
+            Err(BrushLibraryAction::OpenForDrop { library }) => {
+                let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
+                if self.state.library_faces.resolved.has_library(library) && !s.sprung.contains(&library) { s.sprung.push(library); }
+            }
+            Err(action) => match action {
                     BrushLibraryAction::OpenLibrary => {
                         let (tool, set) = self.brush_location(self.state.brush.preset);
                         let family = self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool);
@@ -1144,7 +1177,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     _ => {}
                 },
-            }
         }
         if touches_panel && let Some(s) = self.brush_settings.as_mut() {
             (s.focused, s.undo_focus) = (true, true);
@@ -1226,6 +1258,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn apply_brush_window_step(&mut self, redo: bool, picked: Option<(usize, DrawingPoint)>) -> GateResult<u32> {
+        if self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE)) {
+            return Ok(0);
+        }
         self.check_session_gate()?;
         if let Some(session) = self.brush_settings.as_mut() { session.pictures.lead.clear(); }
         let op = self.brush_history.take_op(redo, picked).ok_or("There is nothing to undo in this window")?;

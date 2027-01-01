@@ -318,6 +318,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.tools.tool_of(id).ok_or("Unknown brush")?;
                 match action {
                     brush_settings::BrushMenuAction::Reset => {
+                        if self.preset_occupied(id) { return Ok(UiChange::default()); }
                         let before = self.tools.values(id);
                         if self.mutate_session(|m| m.tools.clear_changes(id))? {
                             let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_RESET, id);
@@ -1358,6 +1359,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 extent,
                                 moved: false,
                             });
+                            transient_changed = true;
                         }
                     }
                     ContactPhase::Move | ContactPhase::Up => {
@@ -1540,6 +1542,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_brush_settings();
         } else {
             self.refresh_brush_settings();
+            self.refresh_commands();
         }
         Ok(())
     }
@@ -1578,6 +1581,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         self.refresh_brush_settings();
+        self.refresh_commands();
         Ok(true)
     }
 
@@ -1886,8 +1890,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     library = self.build_brush_library_view(self.brush_settings.as_ref().unwrap());
                 }
                 view.title = library.eyebrow.clone();
-                view.can_undo = self.brush_history.can(false);
-                view.can_redo = self.brush_history.can(true);
+                let brush_history_free = !self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE));
+                view.can_undo = brush_history_free && self.brush_history.can(false);
+                view.can_redo = brush_history_free && self.brush_history.can(true);
                 view.library = Some(Arc::new(library));
                 self.brush_settings.as_mut().unwrap().group = group;
             }
@@ -1911,8 +1916,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             view.anchored = session.anchored;
             view.tile_scale = tile_scale;
             view.family = session.family;
-            view.can_undo = self.brush_history.can(false);
-            view.can_redo = self.brush_history.can(true);
+            let brush_history_free = !self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE));
+            view.can_undo = brush_history_free && self.brush_history.can(false);
+            view.can_redo = brush_history_free && self.brush_history.can(true);
             view.undo_tooltip = brush_settings::undo_step_tooltip(&self.brush_history, false, &self.state.localization);
             view.redo_tooltip = brush_settings::undo_step_tooltip(&self.brush_history, true, &self.state.localization);
             self.state.brush_settings = Some(view);
@@ -2131,6 +2137,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             viewport,
         };
         let mut view = brush_settings::view(input, session, &self.brush_history, &self.state.localization);
+        if self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE)) {
+            (view.can_undo, view.can_redo) = (false, false);
+        }
         view.tile_scale = tile_scale;
         if session.library_sheet.is_some() {
             view.library = Some(Arc::new(self.build_brush_library_view(session)));

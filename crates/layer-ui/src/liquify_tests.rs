@@ -1187,3 +1187,72 @@ fn closing_liquify_adjust_commits_held_amount_once_retires_its_contact_and_keeps
     assert!(s.engine.undo().unwrap());
     assert_eq!(s.engine.document().artwork, before);
 }
+
+#[test]
+fn held_liquify_amount_refuses_undo_and_reset_while_keeping_size_movable() {
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let amt = |phase, value| UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 };
+    let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let current_amount = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+
+    let setup = || {
+        let mut s = deformed();
+        invoke(&mut s, CommandId::LiquifyAdjust);
+        let controls = s.test_controls();
+        let amount_ref = controls.find_action(ControlSurface::ToolPanel, &amt(ContactPhase::Down, None))
+            .or_else(|| controls.find_action(ControlSurface::Toolbar, &amt(ContactPhase::Down, None))).unwrap();
+        let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None))
+            .or_else(|| controls.find_action(ControlSurface::ToolPanel, &sz(ContactPhase::Down, None))).unwrap();
+        let (aid, sid) = (cid(1, 1), cid(2, 1));
+        assert!(s.dispatch(ControlInput::down(amount_ref, aid, 0, amt(ContactPhase::Down, None))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.6)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(size_ref, sid, 0, sz(ContactPhase::Down, Some(42.0)))).unwrap().control_admitted);
+        (s, aid, sid)
+    };
+
+    let (mut s, aid, sid) = setup();
+    let cp = s.engine.checkpoint();
+    let artwork = s.engine.document().artwork.clone();
+    assert!(!s.command_flags(CommandId::Undo).0);
+    assert!(!s.command_flags(CommandId::LiquifyReset).0);
+    assert!(s.command_flags(CommandId::LiquifyAdjust).0);
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), cp);
+    assert_eq!(s.engine.document().artwork, artwork);
+    assert!(s.has_active_contact(aid) && s.has_active_contact(sid));
+    assert!((current_amount(&s) - 0.6).abs() < 1e-4);
+    assert!((s.state.brush.diameter - 42.0).abs() < 1e-3);
+
+    assert!(s.dispatch(ControlInput::up(aid, amt(ContactPhase::Up, None))).unwrap().control_admitted);
+    s.frame(1, 1).unwrap();
+    assert!(s.command_flags(CommandId::Undo).0);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), cp);
+    assert_eq!(s.engine.document().artwork, artwork);
+    assert!(s.has_active_contact(sid));
+    assert!(s.dispatch(ControlInput::moved(sid, sz(ContactPhase::Move, Some(56.0)))).unwrap().control_admitted);
+    assert!((s.state.brush.diameter - 56.0).abs() < 1e-3);
+    assert!(s.dispatch(ControlInput::up(sid, sz(ContactPhase::Up, Some(60.0)))).unwrap().control_admitted);
+    assert!((s.state.brush.diameter - 60.0).abs() < 1e-3);
+
+    let (mut s, aid, sid) = setup();
+    let cp = s.engine.checkpoint();
+    let undo_len = s.engine.undo_len();
+    assert!(!s.command_flags(CommandId::LiquifyReset).0);
+    invoke(&mut s, CommandId::LiquifyReset);
+    assert_eq!(s.engine.checkpoint(), cp);
+    assert_eq!(s.engine.undo_len(), undo_len);
+    assert!(s.operation.liquify.is_some());
+    assert!((current_amount(&s) - 0.6).abs() < 1e-4);
+    assert!(s.has_active_contact(aid) && s.has_active_contact(sid));
+
+    assert!(s.dispatch(ControlInput::up(aid, amt(ContactPhase::Up, None))).unwrap().control_admitted);
+    s.frame(1, 1).unwrap();
+    assert!(s.command_flags(CommandId::LiquifyReset).0);
+    invoke(&mut s, CommandId::LiquifyReset);
+    assert!(s.operation.liquify.is_none());
+    assert!(s.has_active_contact(sid));
+    assert!(s.dispatch(ControlInput::moved(sid, sz(ContactPhase::Move, Some(52.0)))).unwrap().control_admitted);
+    assert!((s.state.brush.diameter - 52.0).abs() < 1e-3);
+}

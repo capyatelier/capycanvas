@@ -1410,6 +1410,23 @@ impl RestoredPlaces {
 
 pub(crate) struct RestoreBackupResult { pub changed: bool, pub touched_pins: Vec<u32> }
 
+pub(crate) fn restore_backup_conflicts(tools: &ToolMemory, pack: &BrushPack, mode: RestoreBackupMode, held: &[u32], l: &Localizer) -> bool {
+    if held.is_empty() { return false; }
+    if mode == RestoreBackupMode::Replace { return true; }
+    let Some(library) = pack.library.as_ref() else { return false; };
+    let Ok(uid_index) = check_packs(tools, [pack], l) else { return false; };
+    let resolve = |r: &PortableBrushRef| match *r {
+        PortableBrushRef::Builtin(p) => Some(p as u32),
+        PortableBrushRef::Own(uid) => uid_index.resolve_brush(uid, PortableIdentityMode::UniqueMatch).ok().flatten(),
+    };
+    if pack.brushes.iter().filter_map(|b| b.recipe.id()).any(|uid| resolve(&PortableBrushRef::Own(uid)).is_some_and(|id| held.contains(&id))) { return true; }
+    if library.brushes.iter().filter(|(_, k)| **k != LibraryBrush::default()).any(|(r, _)| resolve(r).is_some_and(|id| held.contains(&id))) { return true; }
+    let mut sets: BTreeMap<_, _> = ToolGroup::ALL.into_iter().map(|g| (PortableSetRef::Builtin(g), SetKey::Builtin(g))).collect();
+    for s in &pack.sets { if let Ok(Some(id)) = uid_index.resolve_set(s.id, PortableIdentityMode::UniqueMatch) { sets.insert(PortableSetRef::Own(s.id), SetKey::Own(id)); } }
+    let resolved = ResolvedLibrary::of(tools);
+    library.members.iter().any(|(set, list)| list.iter().any(|r| resolve(r).is_some_and(|id| held.contains(&id) && sets.get(set).copied() != resolved.set_of(id))))
+}
+
 pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, pack: &BrushPack, mode: RestoreBackupMode, l: &Localizer) -> Result<RestoreBackupResult, String> {
     let library = pack.library.as_ref().ok_or("Choose a brush backup file to restore")?;
     let uid_index = check_packs(tools, [pack], l)?;

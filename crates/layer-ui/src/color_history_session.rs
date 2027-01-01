@@ -79,6 +79,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.color_history = ColorHistories::default();
     }
     fn paint_history_capabilities(&self) -> [bool; 2] {
+        if self.conflicts(control_offers::EditPlaces::COLOR) { return [false, false]; }
         let (history, colors) = if self.paint_mask() { (&self.color_history.mask, &self.selection_masks.colors) }
             else { (&self.color_history.artwork, &self.state.colors) };
         [history.can_step(colors, false), history.can_step(colors, true)]
@@ -141,6 +142,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | if committed { regions::DOCUMENT } else { 0 }
     }
     pub(super) fn step_paint(&mut self, redo: bool) -> Result<(u32, bool), String> {
+        if self.conflicts(control_offers::EditPlaces::COLOR) { return Ok((0, false)); }
         self.end_color_contact();
         let mask = self.paint_mask();
         let (history, colors) = self.paints(mask);

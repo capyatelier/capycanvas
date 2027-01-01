@@ -612,6 +612,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.workspace_preview.is_some() {
             return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_SESSION_FINISH_PREVIEWING_THE_WORKSPACE_FIRST).to_string());
         }
+        if !self.occupied_brush_presets().is_empty() { return Ok(UiChange::default()); }
         if self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::ResetBrushes) {
             return Ok(UiChange::default());
         }

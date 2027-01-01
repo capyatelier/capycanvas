@@ -926,7 +926,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.phone.slider = Some((control, before, self.state.toolbar_context()));
             if change.regions == 0 { change = self.changed(regions::BRUSH, false); }
         }
-        let refresh_step = self.is_step_setting(&setting_id);
+        let refresh_brush = matches!(kind, SettingEditKind::Brush(_) | SettingEditKind::LiveBrush { .. });
         self.controls.active_settings.push(ActiveSettingEdit { id, legacy_zero, ring_owned, surface, setting_id, tap, kind, open_text_before });
         if let Some((preset, erasing)) = brush_sync {
             if let Err(err) = self.sync_brush_preview_display(preset, erasing) {
@@ -935,8 +935,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             let r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
             change = change.merged(self.changed(r, false));
-        } else if refresh_step && self.refresh_commands() {
-            change = change.merged(self.changed(regions::COMMANDS, false));
+        } else {
+            let mut r = 0;
+            if refresh_brush && self.brush_settings.is_some() { self.refresh_brush_settings(); r |= regions::BRUSH; }
+            if self.refresh_commands() { r |= regions::COMMANDS; }
+            if r != 0 { change = change.merged(self.changed(r, false)); }
         }
         Ok(change)
     }
@@ -1028,8 +1031,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(edit) = self.controls.take_setting(key) else { return Ok(UiChange::default()); };
         let cleared_rail = self.clear_phone_slider_for(edit.surface, &edit.setting_id);
         if let Some((preset, erasing, figure_outline, writes, tip_link, err)) = brush_commit {
-            if let Some(err) = err { let _ = self.sync_brush_preview_display(preset, erasing); return Err(err.into()); }
-            if writes.is_empty() { return Ok(if cleared_rail { self.changed(regions::BRUSH, false) } else { UiChange::default() }); }
+            if let Some(err) = err { let _ = self.sync_brush_preview_display(preset, erasing); self.refresh_commands(); return Err(err.into()); }
+            if writes.is_empty() {
+                let mut r = if cleared_rail { regions::BRUSH } else { 0 };
+                if self.brush_settings.is_some() { self.refresh_brush_settings(); r |= regions::BRUSH; }
+                if self.refresh_commands() { r |= regions::COMMANDS; }
+                return Ok(if r != 0 { self.changed(r, false) } else { UiChange::default() });
+            }
             let mut single = self.tools.copy_preset(preset);
             for (id, v) in &writes {
                 if let Err(e) = single.set_override_for(preset, id, *v, erasing, &self.state.localization) {
@@ -1047,22 +1055,23 @@ impl<R: CanvasRenderer> UiSession<R> {
             let r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
             return Ok(self.changed(r, false));
         }
-        match edit.kind {
+        let mut out = match edit.kind {
             SettingEditKind::VectorWidth { engine_gesture_id } => {
                 let (r, wake) = self.edit_selected_vector_width(value, Some(ContactPhase::Up), engine_gesture_id)?.unwrap_or((regions::BRUSH, false));
-                Ok(self.changed(r, wake))
+                self.changed(r, wake)
             }
             SettingEditKind::Liquify => {
                 if !self.liquify_preview_active() {
-                    return Ok(if cleared_rail { self.changed(regions::BRUSH, false) } else { UiChange::default() });
+                    if cleared_rail { self.changed(regions::BRUSH, false) } else { UiChange::default() }
+                } else {
+                    if let Some(v) = value { self.adjust_liquify(v)?; }
+                    self.liquify_contact(ContactPhase::Up)?;
+                    self.changed(regions::BRUSH | regions::COMMANDS | regions::DOCUMENT, true)
                 }
-                if let Some(v) = value { self.adjust_liquify(v)?; }
-                self.liquify_contact(ContactPhase::Up)?;
-                Ok(self.changed(regions::BRUSH | regions::COMMANDS | regions::DOCUMENT, true))
             }
             SettingEditKind::LiveBrush { preset, before_value, latest_value, before_values, engine_gesture_id } => self.acting_on(edit.surface, |s| {
                 s.finish_live_brush_edit(preset, &edit.setting_id, before_value, value.unwrap_or(latest_value), *before_values, engine_gesture_id)
-            }),
+            })?,
             SettingEditKind::Setting { before_value } => {
                 let preference = self.preference_setting(&edit.setting_id);
                 match value {
@@ -1076,33 +1085,34 @@ impl<R: CanvasRenderer> UiSession<R> {
                             self.request_settings_save()?;
                             r |= regions::HOST | regions::SETTINGS;
                         }
-                        Ok(self.changed(r, wake))
+                        self.changed(r, wake)
                     }
                     None if self.is_step_setting(&edit.setting_id) => {
                         let r = self.settle_open_step() | if cleared_rail { regions::BRUSH } else { 0 };
-                        Ok(if r != 0 { self.changed(r, false) } else { UiChange::default() })
+                        if r != 0 { self.changed(r, false) } else { UiChange::default() }
                     }
                     None if edit.setting_id.starts_with("ruler_") && self.commit_ruler_preview(false)? => {
                         self.refresh_tools();
-                        Ok(self.changed(regions::BRUSH | regions::DOCUMENT, true))
+                        self.changed(regions::BRUSH | regions::DOCUMENT, true)
                     }
                     None => {
                         if preference.is_some_and(|value| value != before_value) {
                             self.request_settings_save()?;
-                            return Ok(self.changed(regions::BRUSH | regions::HOST | regions::SETTINGS, false));
-                        }
-                        Ok(if cleared_rail { self.changed(regions::BRUSH, false) } else { UiChange::default() })
+                            self.changed(regions::BRUSH | regions::HOST | regions::SETTINGS, false)
+                        } else if cleared_rail { self.changed(regions::BRUSH, false) } else { UiChange::default() }
                     }
                 }
             }
             SettingEditKind::Brush(_) => unreachable!(),
-        }
+        };
+        if self.refresh_commands() { out = out.merged(self.changed(regions::COMMANDS, false)); }
+        Ok(out)
     }
 
     pub(crate) fn cancel_active_setting_edit(&mut self, key: ContactId) -> u32 {
         let Some(edit) = self.controls.take_setting(key) else { return 0; };
         self.clear_phone_slider_for(edit.surface, &edit.setting_id);
-        match edit.kind {
+        let mut r = match edit.kind {
             SettingEditKind::VectorWidth { engine_gesture_id } => {
                 if self.cancel_vector_width_scrub_for(engine_gesture_id) { regions::BRUSH | regions::DOCUMENT } else { regions::BRUSH }
             }
@@ -1114,15 +1124,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             SettingEditKind::Brush(b) => {
                 let _ = self.sync_brush_preview_display(b.preset, b.erasing);
-                regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 }
+                regions::BRUSH
             }
             SettingEditKind::Setting { before_value } => {
                 let preference = self.preference_setting(&edit.setting_id);
                 if self.is_step_setting(&edit.setting_id) {
                     if self.refining_edge() { let _ = self.apply_tool_setting(edit.setting_id, before_value, false); } else { let _ = self.restore_step_cursor(); }
-                    let mut r = regions::BRUSH | regions::DOCUMENT;
-                    if self.refresh_commands() { r |= regions::COMMANDS; }
-                    r
+                    regions::BRUSH | regions::DOCUMENT
                 } else if edit.setting_id.starts_with("ruler_") && self.cancel_ruler_preview() {
                     regions::BRUSH | regions::DOCUMENT
                 } else {
@@ -1130,7 +1138,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     regions::BRUSH | regions::DOCUMENT | if preference.is_some() { regions::SETTINGS } else { 0 }
                 }
             }
-        }
+        };
+        if self.refresh_commands() { r |= regions::COMMANDS; }
+        r
     }
 
     fn apply_transient_brush_settings(&mut self, edits: &[(String, f32)]) -> Result<(), String> {

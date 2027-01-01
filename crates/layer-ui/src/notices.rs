@@ -733,6 +733,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             token.and_then(|token| self.notices.actions.iter().find(|(id, _)| *id == token).map(|(_, run)| run.clone()))
         };
         if matches!(chosen, Some(NoticeRun::UndoBrushWindow(_))) {
+            if self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE)) {
+                return Ok(UiChange::default());
+            }
             self.check_session_gate()?;
         }
         let copy = self.notices.copy.clone();

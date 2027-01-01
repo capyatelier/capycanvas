@@ -3454,7 +3454,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
         let enabled = object_enabled.unwrap_or_else(|| match id {
             CommandId::SearchCommands => idle && !self.state.settings_open && !self.state.customization.blocks_shortcuts() && !self.state.customization.header_editing,
-            CommandId::LiquifyReset | CommandId::LiquifyAdjust => idle && (self.operation.liquify.is_some() || !self.engine.liquify_contexts().is_empty()),
+            CommandId::LiquifyReset => idle && !self.conflicts(control_offers::EditPlaces::DRAWING) && (self.operation.liquify.is_some() || !self.engine.liquify_contexts().is_empty()),
+            CommandId::LiquifyAdjust => idle && (self.operation.liquify.is_some() || !self.engine.liquify_contexts().is_empty()),
             CommandId::QuickMask | CommandId::NewSelectionLayer => idle,
             CommandId::EditBrush => self.brush_editable() || self.brush_settings.is_some(),
             CommandId::EditLastStroke => self.edit_last_stroke.enabled || self.brush_editable(),
@@ -3672,6 +3673,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.canvas_contact_idle() && !matches!(local, transform_steps::LocalStepHistory::Disabled)
                 } else {
                     let (can_undo, _, _) = self.provisional_history_state();
+                    let ordinary = if self.library_step(false).is_some() {
+                        !self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE))
+                    } else {
+                        can_undo && !self.conflicts(control_offers::EditPlaces::DRAWING)
+                    };
                     self.canvas_contact_idle()
                         && (self.trying()
                             || self.operation.placing()
@@ -3680,8 +3686,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             || self.rulers.preview.is_some()
                             || self.text_edits.has_pending_commit()
                             || self.typing.to_paths.is_some()
-                            || can_undo
-                            || self.library_step(false).is_some())
+                            || ordinary)
                 }
             }
             CommandId::Redo => {
@@ -3695,12 +3700,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.canvas_contact_idle() && matches!(local, transform_steps::LocalStepHistory::Redo)
                 } else {
                     let (_, can_redo, _) = self.provisional_history_state();
+                    let ordinary = if self.library_step(true).is_some() {
+                        !self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE))
+                    } else {
+                        can_redo && !self.conflicts(control_offers::EditPlaces::DRAWING)
+                    };
                     self.canvas_contact_idle()
                         && (self.trying()
                             || (!self.operation.active()
                                 && !self.objects.placing()
                                 && !self.vector_paths.drafting()
-                                && (can_redo || self.library_step(true).is_some())))
+                                && ordinary))
                 }
             }
             CommandId::SelectAll => self.require_action_idle().is_ok(),
@@ -8259,7 +8269,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if self.brush_op_pending_here() { self.check_session_gate()?; }
                 if let Some(step) = self.library_step(redo) {
+                    if self.conflicts(control_offers::EditPlaces::BRUSH.union(control_offers::EditPlaces::BRUSH_CURVE)) {
+                        return Ok((0, false));
+                    }
                     return Ok((self.apply_brush_window_step(redo, Some(step))? | BRUSH | COMMANDS | HOST, false));
+                }
+                if self.conflicts(control_offers::EditPlaces::DRAWING) {
+                    return Ok((0, false));
                 }
                 if self.engine.history_color(redo) != self.engine.document().composition().color {
                     self.request_document(DocumentRequest::ColorHistory { redo })?;

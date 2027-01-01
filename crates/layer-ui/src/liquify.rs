@@ -36,6 +36,7 @@ impl Adjustment {
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn liquify_action(&mut self, reset: bool) -> Result<(), String> {
         self.require_document_idle()?;
+        if reset && self.conflicts(control_offers::EditPlaces::DRAWING) { return Ok(()); }
         if !reset && self.operation.liquify.is_some() {
             self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_liquify_amount)?;
             self.operation.liquify = None;
