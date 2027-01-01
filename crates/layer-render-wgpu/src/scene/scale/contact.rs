@@ -42,7 +42,6 @@ pub(super) struct Contact {
     reduced_from:BTreeMap<[u32;2],Vec<Description>>,
     tip:Option<PixelRect>,
     cell_reads:IdMap<[u32;2],Arc<[PixelRect]>>,
-    diverged:bool,
     owed:Vec<PixelRect>,
     refill:BTreeSet<[u32;2]>,
 }
@@ -263,7 +262,7 @@ impl Cache {
     #[cfg(test)]
     pub(super) fn contact_proves(&self,witness:Option<&Witness>)->bool {self.gesture.as_ref().is_some_and(|contact|contact.proves(witness).is_ok())}
     pub(super) fn contact_owes_frame(&self)->bool {self.gesture.as_ref().is_some_and(|contact|contact.exit.get().is_some() || !contact.owed.is_empty() || !contact.refill.is_empty())}
-    pub(super) fn holds_advanced_frame(&self)->bool {self.gesture.as_ref().is_some_and(|contact|contact.exit.get().is_none() && contact.diverged)}
+    pub(super) fn contact_is_live(&self)->bool {self.gesture.as_ref().is_some_and(|contact|contact.exit.get().is_none())}
     pub(super) fn stroke_scope(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,touched:&[PixelRect],from:Option<[f32;2]>)->Vec<PixelRect> {
         let (level,extent,bounds)=(self.plan.level,self.plan.extent,self.plan.bounds);let span=display_mips::cell_span(level);
         let near=|reach:DocRect|reach.expand(span).in_frame(extent).intersect(bounds);
@@ -487,7 +486,7 @@ impl Cache {
             ahead,
             footprints,tainted,guard,generation:std::sync::Mutex::new(generation),exit:std::sync::OnceLock::new(),preview_level,cells,inputs,pages,level,
             stale,stamp_stale_slots,written:IdMap::default(),submissions:Vec::new(),stamps:Arc::default(),reduced:if level.is_some() {reduced}else {BTreeSet::new()},
-            baselines:BTreeMap::new(),drawn_directly,reduced_from:BTreeMap::new(),tip,cell_reads,diverged:false,owed,refill});
+            baselines:BTreeMap::new(),drawn_directly,reduced_from:BTreeMap::new(),tip,cell_reads,owed,refill});
         Ok(())
     }
     #[expect(clippy::too_many_arguments,reason="A contact grows with the frame's scene, encoding and budget into the cells its stroke reaches")]
@@ -725,7 +724,6 @@ impl Cache {
             contact.stamp_reached.extend(stamp_committed_dirty.iter().chain(&stamp_preview_dirty).copied());
             Some(proposed)
         }else {None};
-        contact.diverged|=!changed.is_empty();
         let stale=if changed.is_empty() {Vec::new()}else {
             contact.footprints.iter().filter(|(local,_)|touches_any(*local,&changed))
                 .flat_map(|(_,cells)|cells.iter().copied()).collect::<Vec<_>>()

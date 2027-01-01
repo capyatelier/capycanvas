@@ -39,7 +39,7 @@ impl Navigator {
             || cache.submission_valid.as_ref().is_some_and(|valid|!valid.load(std::sync::atomic::Ordering::Acquire))))
     }
     fn held(&self,r:&WgpuRasterizer)->bool {self.view().is_some() && self.cache.as_ref().is_some_and(|cache|cache.held(r))}
-    fn behind_contact(&self,display:&Cache)->bool {self.view().is_some() && !self.follows(display) && display.holds_advanced_frame()}
+    fn behind_contact(&self,display:&Cache)->bool {self.view().is_some() && !self.follows(display) && display.contact_is_live()}
     fn inheritable(&self,r:&WgpuRasterizer,cache:&Cache)->bool {
         cache.has_window() && r.scale_display.as_ref().into_iter()
             .flat_map(|display|std::iter::once(display).chain(display.overview.as_deref()))
@@ -127,7 +127,7 @@ impl Navigator {
         let Some(display) = r.scale_display.as_ref() else { return Ok(()); };
         let followed=self.cache.as_ref().zip(display.contact_id()).and_then(|(cache,contact)|display.contact_window(contact,cache).map(|source|(source,contact)));
         let follows=followed.is_some();
-        let behind=!follows && display.holds_advanced_frame();
+        let behind=!follows && display.contact_is_live();
         let deferred=self.held(r) || (!self.force_refresh && changed && self.view().is_some() && packet.time_seconds>=self.refreshed && packet.time_seconds-self.refreshed<0.05);
         let mut candidate=None;
         let source=if let Some((source,contact))=followed {
@@ -1468,6 +1468,27 @@ mod tests {
         let mut mark=super::super::tests::contact::material_dab(600.,400.,&style);mark.radii=[120.;2];
         let dabs=[super::super::tests::contact::material_dab(300.,300.,&style),mark];
         (style,dabs)
+    }
+
+    #[test]
+    fn the_first_mark_of_a_stroke_never_evaluates_the_whole_drawing_for_the_navigator() {
+        let (mut doc,..)=zoomed_ink();let extent=doc.composition().size;
+        let (owner,target)=crate::test_support::add_paint(&mut doc.artwork,"Empty",extent);
+        let stack=doc.composition().result;doc.artwork.stacks.get_mut(stack).unwrap().entries.reverse();crate::artwork_sample_tests::refresh(&mut doc);
+        let (mut r,frame)=zoomed_in(&doc,owner);let (style,dabs)=marks();
+        let before=[[300,300],[600,400]].map(|at|navigator_texel(&r,at));let renders=RENDER_GRAPHS.with(std::cell::Cell::get);
+        for (index,end,time) in [(0,false,1.),(1,false,1.2),(1,true,1.4)] {
+            let batch=stroke_batch(target,&style,&dabs[index],index==0,end);
+            crate::test_support::submit_ready(&mut r,FramePacket {dabs:&dabs[index..=index],dab_batches:std::slice::from_ref(&batch),time_seconds:time,..frame}).unwrap();
+            if end {break;}
+            assert!(r.scale_display.as_ref().unwrap().contact_id().is_some(),"the stroke holds its contact");
+            assert_eq!(RENDER_GRAPHS.with(std::cell::Cell::get),renders,"mark {index} waits for the whole drawing");
+            assert!(r.navigator.view().is_some() && r.navigator.pending());
+            assert_eq!(r.navigator.outstanding(&r),None,"a Navigator that waits for the stroke asks for no frames");
+        }
+        submit_settled(&mut r,FramePacket {time_seconds:2.,..frame});
+        let shown=[[300,300],[600,400]].map(|at|navigator_texel(&r,at));
+        assert!(!r.navigator.pending() && shown.iter().zip(&before).all(|(shown,before)|shown[0]>before[0]+0.2),"after pen-up the Navigator shows the stroke: {shown:?}, before {before:?}");
     }
 
     #[test]
