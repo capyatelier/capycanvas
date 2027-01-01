@@ -296,16 +296,16 @@ impl Oracle {
         Self { subject, reference, presenter, reduce, compare, mask: None }
     }
 
-    fn publish_reference(&mut self, frame: FramePacket<'_>) -> Result<(), String> {
+    fn publish_reference(&mut self, context: impl std::fmt::Display, frame: FramePacket<'_>) {
         let previews: Vec<_> = frame.dab_batches.iter().filter(|batch| batch.kind == DabBatchKind::Preview).cloned().collect();
         let idle = FramePacket { dabs: if previews.is_empty() { &[] } else { frame.dabs }, dab_batches: &previews, ..frame };
         crate::test_support::submit_ready(&mut self.reference, frame).unwrap();
-        for _ in 0..PUBLISH_FRAMES {
+        crate::test_support::wait_until(format_args!("{context}: the reference publishes"), || {
             if !publication_pending(&self.reference) { return Ok(()); }
             self.reference.wait_idle().unwrap();
             crate::test_support::submit_ready(&mut self.reference, idle).unwrap();
-        }
-        Err(format!("the reference did not publish within {PUBLISH_FRAMES} frames"))
+            Err(self.reference.outstanding_terms())
+        });
     }
 
     fn reduced(&self, origin: [u32; 2], size: [u32; 2], side: u32) -> Vec<u8> {
@@ -543,13 +543,13 @@ fn run(name: &str, case: Case) {
             });
         }
         crate::test_support::submit_ready(&mut oracle.subject, frame_packet).unwrap();
-        if let Err(error) = oracle.publish_reference(FramePacket { composite_all: true, scene: copy.scene(), ..frame_packet }) { panic!("{context} frame {index}: {error}"); }
+        oracle.publish_reference(format_args!("{context} frame {index}"), FramePacket { composite_all: true, scene: copy.scene(), ..frame_packet });
         if index < FRAMES { seen.extend(retained_keys(&oracle.subject)); }
         missed = checker.observe(&mut oracle, index, frame, frame_packet.view, false);
     }
     let frame_packet = packet_for(base, case.zoom, FRAMES + REPAIR_FRAMES + 2, &idle);
     crate::test_support::submit_settled(&mut oracle.subject, frame_packet);
-    if let Err(error) = oracle.publish_reference(FramePacket { composite_all: true, scene: copy.scene(), ..frame_packet }) { panic!("{context} settled: {error}"); }
+    oracle.publish_reference(format_args!("{context} settled"), FramePacket { composite_all: true, scene: copy.scene(), ..frame_packet });
     checker.observe(&mut oracle, FRAMES + REPAIR_FRAMES + 2, &idle, frame_packet.view, true);
     let retained = retained_keys(&oracle.subject);
     let evicted = seen.iter().filter(|key| !retained.contains(key)).count();
