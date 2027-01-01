@@ -100,6 +100,28 @@ fn a_stroke_on_an_offset_layer_crossing_a_level_page_edge_stays_in_contact_and_m
 }
 
 #[test]
+fn a_stamp_stroke_on_a_moved_layer_shows_in_its_place_while_zoomed_out() {
+    let extent=[2048,1024];
+    for (preset,offset,divisor) in [(DefaultBrushPreset::Paintbrush,[-3,-5],2),(DefaultBrushPreset::Paintbrush,[300,5],8),(DefaultBrushPreset::WetRound,[-3,-5],2)] {
+        let [unmoved,moved]=[[0;2],offset].map(|offset:[i64;2]| {
+            let mut doc=document_at(extent);let paint=primary_paint(&doc);doc.artwork.paint.get_mut(paint).unwrap().base=None;
+            let working=doc.working.occurrence.unwrap();doc.artwork.occurrences.get_mut(working).unwrap().offset=offset;
+            let style=layer_render::DabStyle {blend_space:doc.composition().blend,..crate::layer_tests::preset_style(preset)};
+            let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,divisor);frame.blend_space=doc.composition().blend;
+            let mut r=renderer(&doc);crate::test_support::submit_settled(&mut r,frame);
+            [900.,960.,1000.,1040.].iter().enumerate().map(|(step,x)| {
+                let dabs=[stroke_dab(x-offset[0] as f32,500.-offset[1] as f32)];
+                let batch=layer_render::DabBatch {stroke_start:step==0,stroke_end:false,..crate::test_support::dab_batch(doc.active_target().unwrap(),style.clone(),dabs[0].bounds())};
+                submit_decoded(&mut r,FramePacket {dabs:&dabs,dab_batches:std::slice::from_ref(&batch),time_seconds:0.01*(step+1) as f32,..frame});
+                display_pixels(&r)
+            }).collect::<Vec<_>>()
+        });
+        assert_ne!(unmoved[1],unmoved[2]);
+        for step in 1..unmoved.len() {assert_eq!(max_error(&moved[step],&unmoved[step]),0.,"{preset:?} on a layer moved by {offset:?}, zoomed to 1/{divisor}, picture {step}");}
+    }
+}
+
+#[test]
 fn a_stroke_on_a_layer_offset_off_the_page_grid_reduces_only_tiles_its_contact_declared() {
     let extent=[2048,2048];
     let mut doc=document_at(extent);

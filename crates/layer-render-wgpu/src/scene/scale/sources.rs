@@ -900,7 +900,7 @@ impl Scene {
     ) -> Result<PixelRect, GpuRasterError> {
         let level = plan.level as u32;
         let id = packet.scene.source_target(handle).unwrap();
-        let held=if placement.is_none() {Some(accepted.placement(id)?)}else {None};
+        let held=if placement.is_none() {Some(self.reduced_placement(packet,id,self.scale_sources.entries[&id].phase))}else {None};
         let geometry=placement.or(held.as_deref()).unwrap();
         let phase = geometry.frame.phase;
         let extent = if placement.is_some() { packet.document_extent } else { self.scale_sources.entries[&id].valid_extent(level) };
