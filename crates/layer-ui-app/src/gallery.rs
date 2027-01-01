@@ -1407,6 +1407,9 @@ impl GalleryScreenComponent {
                     return action_update(action);
                 }
             }
+            Some(GalleryKey::Delete) if gallery.select_mode && gallery.selected_count > 0 => {
+                return action_update(GalleryAction::DeleteSelected);
+            }
             _ => {}
         }
         let rtl = ctx.state().window_chrome.chrome().rtl;
@@ -2021,6 +2024,48 @@ mod tests {
         let _ = host.build_scene(viewport, 1.0, Some(false), 1_060_000_000);
         assert!(gallery_actions(&host.key_event(&key(KEYSYM_SPACE), 1_070_000_000).ops).is_empty());
         assert!(gallery_actions(&host.key_event(&key(KEYSYM_RETURN), 1_080_000_000).ops).is_empty());
+    }
+
+    #[test]
+    fn delete_key_sends_delete_selected_whenever_a_selection_exists_and_keeps_focus_fallback() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut view = selecting(2);
+        view.items.push(studies_stack(0));
+        view.selected_folders = BTreeSet::from(["Studies".to_owned()]);
+        view.selected_count = 1;
+        let mut host = gallery_host(viewport, view.clone());
+        let base = (**host.snapshot().unwrap()).clone();
+        let push = |host: &mut WorkspaceHost, view: &GalleryView, t: u64| {
+            host.update_snapshot(gallery_snapshot(&base, view.clone()), t);
+            let _ = host.build_scene(viewport, 1.0, Some(false), t + 1);
+        };
+        assert_eq!(gallery_actions(&host.key_event(&key(KEYSYM_DELETE), 2_010_000_000).ops), vec![GalleryAction::DeleteSelected]);
+
+        let _ = host.key_event(&key(KEYSYM_RIGHT), 2_020_000_000);
+        let _ = host.key_event(&key(KEYSYM_LEFT), 2_030_000_000);
+        view.selected = BTreeSet::from([sample_ref("D1")]);
+        view.selected_count = 2;
+        push(&mut host, &view, 2_040_000_000);
+        assert_eq!(gallery_actions(&host.key_event(&key(KEYSYM_DELETE), 2_060_000_000).ops), vec![GalleryAction::DeleteSelected]);
+
+        view.selected.clear();
+        view.selected_folders.clear();
+        view.selected_count = 0;
+        push(&mut host, &view, 2_070_000_000);
+        assert_eq!(gallery_actions(&host.key_event(&key(KEYSYM_DELETE), 2_090_000_000).ops), vec![GalleryAction::Delete { targets: vec![sample_ref("D0")] }]);
+
+        view.route = GalleryRoute::Trash;
+        view.items.pop();
+        view.selected = BTreeSet::from([sample_ref("D1")]);
+        view.selected_count = 1;
+        push(&mut host, &view, 2_100_000_000);
+        assert_eq!(gallery_actions(&host.key_event(&key(KEYSYM_DELETE), 2_120_000_000).ops), vec![GalleryAction::DeleteSelected]);
+
+        view.selected.clear();
+        view.selected_count = 0;
+        push(&mut host, &view, 2_130_000_000);
+        let _ = host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 2_145_000_000);
+        assert_eq!(gallery_actions(&host.key_event(&key(KEYSYM_DELETE), 2_150_000_000).ops), vec![GalleryAction::DeletePermanently { targets: vec![sample_ref("D0")] }]);
     }
 
     fn switch_sample(host: &WorkspaceHost, now_ns: u64) -> ctk::ScreenSwitchSample {
