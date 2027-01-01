@@ -11275,3 +11275,113 @@ fn pooled_contact_memory_refusal_at_promotion_keeps_prefix_used_color_and_next_s
         "next stroke after refusal must paint cleanly: {after_next:?}"
     );
 }
+
+#[test]
+fn pen_down_during_sharpening_then_nothing_or_cancel_still_sharpens() {
+    let extent = [1024u32, 512];
+    let harness = QuietWorker::start(extent, false);
+    let report = harness.worker.report.clone();
+    let mut session = layer_ui::UiSession::new(harness.worker, harness.document, extent, layer_ui::Platform::Gtk).unwrap();
+    session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::ActualPixels }).unwrap();
+    let layer_id = layer_ui::occurrence_token(session.engine().document().working.occurrence.unwrap());
+    let doc_snap = session.engine().document().clone();
+    let brush_snap = session.engine().brush().clone();
+    session.renderer_mut().prepare_startup(doc_snap, brush_snap, false).unwrap();
+
+    let mut tick = 1u64;
+    let pump_until_settled = |session: &mut layer_ui::UiSession<RenderWorker>, tick: &mut u64, require_ready: bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let ready = !require_ready
+                || session.engine().backend().paint_ready(session.engine().document(), session.engine().brush(), false);
+            if !ready || session.frame_demand() != FrameDemand::Wait {
+                *tick += 1;
+                let ns = *tick * 16_000_000;
+                let _ = session.frame(ns, ns).unwrap();
+            }
+            let ready = !require_ready
+                || session.engine().backend().paint_ready(session.engine().document(), session.engine().brush(), false);
+            if ready
+                && session.renderer_mut().showing_drawing()
+                && session.renderer_mut().frames_idle()
+                && session.renderer_mut().next_frame() == FrameDemand::Wait
+                && session.frame_demand() == FrameDemand::Wait
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "canvas failed to sharpen and settle: ready={ready} showing={} idle={} handled={}/{} in_flight={} pending={} settled={} worker={:?} session={:?}",
+                session.renderer_mut().showing_drawing(),
+                session.renderer_mut().frames_idle(),
+                report.handled.load(Ordering::Acquire),
+                report.sent.load(Ordering::Acquire),
+                session.renderer_mut().undrawn_frames(),
+                report.pending_work.load(Ordering::Acquire),
+                report.settled.load(Ordering::Acquire),
+                session.renderer_mut().next_frame(),
+                session.frame_demand(),
+            );
+            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(20));
+        }
+    };
+    pump_until_settled(&mut session, &mut tick, true);
+
+    let send_pen = |session: &mut layer_ui::UiSession<RenderWorker>, seq: u64, phase: layer_engine::PenPhase, flags: layer_engine::SampleFlags, pos: [f32; 2]| {
+        let m = session.state().camera.document_to_surface();
+        let sp = layer_core::Point { x: m[0] * pos[0] + m[2] * pos[1] + m[4], y: m[1] * pos[0] + m[3] * pos[1] + m[5] };
+        session.pen(layer_engine::PenEvent {
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: seq * 16_000_000,
+            view_revision: session.state().camera.revision,
+            surface_position: sp,
+            pressure: 1.0,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase,
+            tool: layer_engine::ToolKind::Pen,
+            flags,
+        });
+    };
+
+    session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Lock { id: layer_id, value: true } }).unwrap();
+    session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::ZoomOut }).unwrap();
+    tick += 1;
+    let ns = tick * 16_000_000;
+    let _ = session.frame(ns, ns).unwrap();
+    let draw_before = session.renderer_mut().last_draw();
+    assert!(draw_before > 0);
+    send_pen(&mut session, 1, layer_engine::PenPhase::Down,
+        layer_engine::SampleFlags(layer_engine::SampleFlags::PRIMARY.0 | layer_engine::SampleFlags::PREDICTED.0), [512., 256.]);
+    send_pen(&mut session, 2, layer_engine::PenPhase::Down,
+        layer_engine::SampleFlags(layer_engine::SampleFlags::PRIMARY.0 | layer_engine::SampleFlags::CORRECTION.0), [512., 256.]);
+    assert_eq!(report.yield_cutoff.load(Ordering::Acquire), 0);
+
+    send_pen(&mut session, 3, layer_engine::PenPhase::Down, layer_engine::SampleFlags::PRIMARY, [512., 256.]);
+    assert_eq!(report.yield_cutoff.load(Ordering::Acquire), draw_before);
+    pump_until_settled(&mut session, &mut tick, false);
+    assert!(session.renderer_mut().last_draw() > draw_before);
+    send_pen(&mut session, 4, layer_engine::PenPhase::Up, layer_engine::SampleFlags::PRIMARY, [512., 256.]);
+    pump_until_settled(&mut session, &mut tick, false);
+
+    session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Lock { id: layer_id, value: false } }).unwrap();
+    session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::ActualPixels }).unwrap();
+    tick += 1;
+    let ns = tick * 16_000_000;
+    let _ = session.frame(ns, ns).unwrap();
+    let draw_cancel = session.renderer_mut().last_draw();
+    assert!(draw_cancel > draw_before);
+    send_pen(&mut session, 5, layer_engine::PenPhase::Down, layer_engine::SampleFlags::PRIMARY, [512., 256.]);
+    assert_eq!(report.yield_cutoff.load(Ordering::Acquire), draw_cancel);
+    send_pen(&mut session, 6, layer_engine::PenPhase::Cancel, layer_engine::SampleFlags::PRIMARY, [512., 256.]);
+    pump_until_settled(&mut session, &mut tick, false);
+    assert!(session.renderer_mut().last_draw() > draw_cancel);
+
+    let retirement = session.renderer_mut().stop();
+    let stop_until = std::time::Instant::now() + Duration::from_secs(5);
+    while !retirement.is_complete() && std::time::Instant::now() < stop_until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

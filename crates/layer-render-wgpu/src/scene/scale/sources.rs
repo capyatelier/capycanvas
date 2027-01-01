@@ -455,7 +455,7 @@ impl Cache {
     pub(super) fn streaming(&self,region:PixelRect)->Result<bool,GpuRasterError> {Ok(self.pages.lock().unwrap().streaming(&self.parent_interest(region))?.is_some())}
     #[expect(clippy::too_many_arguments,reason="A cell streams its declared source writes into the pages its admission holds")]
     pub(super) fn stream_sources(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,handle:&pages::Accepted,
-        requests:&[(SourceTarget,SourceRequest)],class:Class,budget:&mut WorkBudget,finer:Option<&Cache>,outer:Option<&mut ReadyUnits>,
+        requests:&[(SourceTarget,SourceRequest)],class:Class,optional:bool,budget:&mut WorkBudget,finer:Option<&Cache>,outer:Option<&mut ReadyUnits>,
     )->Result<Streamed,GpuRasterError> {
         let mut stream=self.pages.lock().unwrap().take_stream(handle)?;
         let class=stream.class.map_or(class,|held|held.min(class));
@@ -464,7 +464,7 @@ impl Cache {
             for accepted in stream.steps.iter_mut().filter_map(|step|step.acquired.as_mut()) {accepted.raise(r,class);}
         }
         stream.class=Some(class);
-        let streamed=self.stream_steps(scene,r,packet,encoder,&mut stream,class,budget,finer,outer);
+        let streamed=self.stream_steps(scene,r,packet,encoder,&mut stream,class,optional,budget,finer,outer);
         let pending=stream.pending();
         self.pages.lock().unwrap().hold_stream(handle,stream)?;
         let declarations=self.declarations();
@@ -478,9 +478,9 @@ impl Cache {
     }
     #[expect(clippy::too_many_arguments,reason="A stream records its steps with the frame's scene, encoder and budget")]
     fn stream_steps(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,stream:&mut Stream,
-        class:Class,budget:&mut WorkBudget,finer:Option<&Cache>,mut outer:Option<&mut ReadyUnits>,
+        class:Class,optional:bool,budget:&mut WorkBudget,finer:Option<&Cache>,mut outer:Option<&mut ReadyUnits>,
     )->Result<Option<Streamed>,GpuRasterError> {
-        if budget.source_pages(class)==0 {return Ok(None);}
+        if budget.source_pages_for(class,optional)==0 {return Ok(None);}
         let declarations=self.declarations();
         let stopped=|scene:&Scene,r:&WgpuRasterizer,error:GpuRasterError|match error {
             GpuRasterError::Waiting(waiting)=>Streamed::Refused(waiting.need().clone()),error=>Streamed::Waiting(waiting_on(scene,r,declarations,&error)),
@@ -538,7 +538,7 @@ impl Cache {
         loop {
             let mut progressed=false;
             let mut index=0;
-            while budget.source_pages(class)!=0 && let Some(mut accepted)=stream.steps.get_mut(index).and_then(|step|step.acquired.take()) {
+            while budget.source_pages_for(class,optional)!=0 && let Some(mut accepted)=stream.steps.get_mut(index).and_then(|step|step.acquired.take()) {
                 let ready=match if index==batch.len() {accepted.prepare(r)}else {accepted.prepare_at(r,(!yields(r)).then_some(Class::Prefetch))} {
                     Ok(ready)=>ready,
                     Err(error)=>{
@@ -614,10 +614,11 @@ impl Cache {
                 }
             }
             flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
+            if budget.yields(class,optional) {break;}
             let mut ahead=stream.steps.iter().map_while(|step|step.acquired.as_ref().map(|_|step.bytes)).sum::<u64>()+self.paired.iter().map(|pair|pair.bytes).sum::<u64>();
             let mut credit=stream.cohort.spare_credit(&r.source_tiles.borrow(),stream.steps.iter().filter(|step|step.acquired.is_none()).map(|step|&step.native));
             for (index,step) in stream.steps.iter_mut().enumerate().skip_while(|(_,step)|step.acquired.is_some()) {
-                if ahead>=super::super::sources::ARRAY_BYTES || index!=0 && yields(r) {break;}
+                if budget.yields(class,optional) || ahead>=super::super::sources::ARRAY_BYTES || index!=0 && yields(r) {break;}
                 let (bytes,need)={let cache=r.source_tiles.borrow();(step.native.additional_bytes(&cache),step.native.uncovered_bytes(&cache,&mut credit))};
                 let drawn=if need==0 {None}else {match stream.workspace.as_mut().and_then(|workspace|workspace.split(need)) {
                     Some(drawn)=>Some(drawn),
@@ -632,10 +633,10 @@ impl Cache {
                 if index==0 {acquired.prepare(r)?;}else {acquired.prepare_at(r,Some(Class::Prefetch))?;}
                 step.pins.clear();step.acquired=Some(acquired);step.bytes=bytes;ahead+=bytes;progressed=true;
             }
-            if !progressed || budget.source_pages(class)==0 {break;}
+            if !progressed || budget.source_pages_for(class,optional)==0 {break;}
         }
         if stream.steps.is_empty() {stream.workspace=None;self.cohort.merge(std::mem::take(&mut stream.cohort));return Ok(None);}
-        Ok(if budget.source_pages(class)==0 {None}else {waiting.or(Some(Streamed::Paired))})
+        Ok(if budget.source_pages_for(class,optional)==0 {None}else {waiting.or(Some(Streamed::Paired))})
     }
     #[expect(clippy::too_many_arguments,reason="A source write names its layer, level page and native coordinate")]
     fn declare_write(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,

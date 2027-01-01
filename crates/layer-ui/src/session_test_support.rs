@@ -33,6 +33,7 @@ pub(crate) struct Recorder {
     pub(crate) refuse_memory: bool,
     pub(crate) refining: bool,
     pub(crate) shader_inputs: usize,
+    pub(crate) yield_idle_calls: usize,
     pub(crate) shader_idle: std::cell::Cell<(bool, bool)>,
     pub(crate) contexts: Vec<layer_render::PreparationContext>,
     pub(crate) color: layer_core::color::DocumentColor,
@@ -250,6 +251,7 @@ impl CanvasRenderer for Recorder {
         if self.refining || self.settling { layer_render::FrameDemand::Work } else { layer_render::FrameDemand::Wait }
     }
     fn shader_input(&mut self) { self.shader_inputs += 1; }
+    fn yield_idle_work(&mut self) { self.yield_idle_calls += 1; }
     fn shader_idle(&self, idle: bool, speculative_idle: bool) { self.shader_idle.set((idle, speculative_idle)); }
     fn preparation_key(&self, document: &Document) -> Option<std::sync::Arc<dyn layer_render::PreparationKey>> {
         Some(std::sync::Arc::new(layer_render_wgpu::ShaderDocument::new(document)))

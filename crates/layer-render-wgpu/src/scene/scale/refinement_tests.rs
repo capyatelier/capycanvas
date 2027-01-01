@@ -2291,3 +2291,283 @@ fn sleeping_cell_keeps_its_stream_and_held_sources_across_a_frame() {
     assert!(!cache.streaming(region).unwrap(), "woken cell must finish its stream");
     assert!(cache.displays(region), "woken cell must compose after waking");
 }
+
+#[test]
+fn yield_stops_queued_sharpening_draws_and_restores_exact_pixels() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let extent = [1024, 512];
+    let mut doc = document_at(extent);
+    let paint = primary_paint(&doc);
+    doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::authored::PaintBase::new(
+        rgba8_source(extent, |x, y| [((x * 5) % 251) as u8, ((y * 7) % 241) as u8, ((x + y) % 239) as u8, 255]).into(),
+    ));
+    let frame = FramePacket { composite_all: false, ..packet(doc.scene(), extent) };
+
+    let mut undisturbed = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut undisturbed, frame);
+    assert!(undisturbed.scale_display.as_ref().unwrap().has_exact_window());
+    let expected = display_pixels(&undisturbed);
+
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    r.background_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_refinement = true;
+    submit_published(&mut r, frame);
+    r.background_ready.store(true, Ordering::Release);
+    r.background_refinement = false;
+    crate::test_support::complete(&r);
+    evict_composite_pages(r.scale_display.as_ref().unwrap(), &[PixelRect::full(extent)]);
+
+    refine_frame(&mut r, frame, true);
+    let admitted: Vec<_> = r.scale_display.as_ref().unwrap().streamed_interests(frame.view).map(|i| i.key).collect();
+    assert!(!admitted.is_empty());
+    assert!(!r.scale_display.as_ref().unwrap().has_exact_window());
+
+    let cutoff = Arc::new(AtomicU64::new(2));
+    r.set_yield_cutoff(cutoff);
+    for draw in [1u64, 2] {
+        r.set_yield_draw(draw);
+        let before = crate::test_support::PassCounts::snapshot();
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
+        r.set_yield_draw(0);
+        r.wait_idle().unwrap();
+        let counts = crate::test_support::PassCounts::snapshot().delta(before);
+        assert!(counts.destination_units <= 1, "yielding draw {draw} ran {} units", counts.destination_units);
+        assert_eq!(counts.destination_admissions, 0, "yielding draw {draw} admitted exact capture");
+        let cache = r.scale_display.as_ref().unwrap();
+        assert!(!cache.has_exact_window(), "yielding draw {draw} finished exact window");
+        assert!(cache.streamed_interests(frame.view).any(|i| i.key == admitted[0]), "yielding draw {draw} dropped admitted unit");
+    }
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Work);
+
+    for draw in 3u64..32 {
+        if r.next_frame() != layer_render::FrameDemand::Work { break; }
+        r.set_yield_draw(draw);
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
+        r.set_yield_draw(0);
+        crate::test_support::settle_decodes(&mut r);
+        r.wait_idle().unwrap();
+    }
+    assert_ne!(r.next_frame(), layer_render::FrameDemand::Work);
+    assert!(r.scale_display.as_ref().unwrap().has_exact_window());
+    assert!(crate::test_support::max_error(&display_pixels(&r), &expected) < 2e-5);
+}
+
+#[test]
+fn yield_skips_current_middle_cell_and_finishes_stale_edge_cell() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+    use std::sync::atomic::AtomicU64;
+    let extent = [1536, 512];
+    let mut doc = document_at(extent);
+    let mover = paint_occurrence(&mut doc, "Mover", None);
+    let mut program = (*crate::tests::fixture("gaussian_blur").program()).clone();
+    program.resolution = layer_core::EffectResolution::Native;
+    let effect = effect_occurrence(&mut doc, EffectInstance::new(Arc::new(program)), "effect");
+    let base_layer = doc.scene().order()[0];
+    set_root_entries(&mut doc, vec![mover, effect, base_layer]);
+    occurrence_mut(&mut doc, 0).visible = false;
+    let descriptor = doc.composition().color.paint_descriptor();
+    let tile_bytes = |rgba: [u8; 4]| rgba.repeat((PAGE_SIZE * PAGE_SIZE) as usize);
+    let mut tiles = std::collections::BTreeMap::new();
+    for ty in 0..2u32 {
+        for tx in 0..6u32 {
+            tiles.insert(
+                TileKey { plane: RasterPlane::Color, coordinate: [tx, ty] },
+                RasterTile::backed(TileBlob::encode(descriptor, &tile_bytes([(tx * 35 + 20) as u8, (ty * 90 + 40) as u8, 120, 255])).unwrap()),
+            );
+        }
+    }
+    paint_mut(&mut doc, 2).raster = RasterRevision::backed(RasterData { tiles: tiles.clone().into(), ..Default::default() });
+
+    let view = layer_render::ViewState { width_px: 768, height_px: 256, document_to_surface: [0.5, 0., 0., 0.5, 0., 0.] };
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    r.moving_layer = Some(mover);
+    let frame = FramePacket { view, composite_all: false, ..packet(doc.scene(), extent) };
+    crate::test_support::submit_settled(&mut r, frame);
+    r.moving_layer = None;
+
+    let middle = pages::bounds([1, 0], 1, extent);
+    let edge = pages::bounds([2, 0], 1, extent);
+    {
+        let cache = r.scale_display.as_ref().unwrap();
+        assert_eq!(cache.plan.level, 1);
+        assert!(cache.displays(middle));
+        assert!(cache.displays(edge));
+        assert!(!cache.window_coverage_snapshot().exact.covers(middle));
+        evict_composite_pages(cache, &[edge]);
+        cache.evict_window(edge);
+        assert!(!cache.displays(edge));
+    }
+
+    let mut undisturbed = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut undisturbed, frame);
+    assert!(undisturbed.scale_display.as_ref().unwrap().has_exact_window());
+    let expected = display_pixels(&undisturbed);
+
+    let cutoff = Arc::new(AtomicU64::new(4));
+    r.set_yield_cutoff(cutoff.clone());
+    for draw in 1u64..=4 {
+        r.set_yield_draw(draw);
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
+        r.set_yield_draw(0);
+        crate::test_support::settle_decodes(&mut r);
+        r.wait_idle().unwrap();
+        let cache = r.scale_display.as_ref().unwrap();
+        let snap = cache.window_coverage_snapshot();
+        assert!(cache.displays(middle), "current middle cell keeps its display picture");
+        assert!(!snap.exact.covers(middle), "current middle cell must yield on draw {draw}");
+        if cache.displays(edge) && snap.matching.covers(edge) { break; }
+    }
+    {
+        let cache = r.scale_display.as_ref().unwrap();
+        let snap = cache.window_coverage_snapshot();
+        assert!(cache.displays(edge) && snap.matching.covers(edge), "stale edge cell must finish during yielding draw");
+        assert!(!snap.exact.covers(middle), "current middle cell must yield instead of upgrading to exact");
+        assert!(!cache.has_exact_window());
+    }
+    {
+        let mut scene = r.scene.take().unwrap();
+        let mut cache = r.scale_display.take().unwrap();
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut budget = Scene::begin_paced(false, crate::frame_pace::IDLE_TAPS).with_yield(1, Some(cutoff.clone()));
+        let tier = cache.pages.lock().unwrap().tier();
+        let parked = crate::frame_demand::UnitWait::parked(tier.wanting(Class::Refinement, 1), crate::frame_demand::Allowance::Spent);
+        cache.pivot_refusal = Some(parked);
+        let mut commands = RegionRecords::new(&r);
+        let _ = cache.refine(&mut scene, &mut r, frame, &mut encoder, &mut commands, &mut budget).unwrap();
+        assert!(cache.pivot_refusal.is_some(), "yielding refine must not clear an earlier pivot refusal");
+        cache.pivot_refusal = None;
+        r.uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        r.scale_display = Some(cache);
+        r.scene = Some(scene);
+        r.wait_idle().unwrap();
+    }
+    {
+        let s_extent = [1024, 512];
+        let s_doc = document_at(s_extent);
+        let s_target = source_at(&s_doc, 0);
+        let mut s_r = WgpuRasterizer::new_native_headless(s_doc.composition().color).unwrap();
+        let mut s_frame = FramePacket { composite_all: false, ..packet(s_doc.scene(), s_extent) };
+        s_frame.view.width_px = 512;
+        s_frame.view.height_px = 256;
+        s_frame.view.document_to_surface = [0.5, 0., 0., 0.5, 0., 0.];
+        crate::test_support::submit_settled(&mut s_r, s_frame);
+        let s_cell = pages::bounds([0, 0], 1, s_extent);
+        let mut scene = s_r.scene.take().unwrap();
+        let mut cache = s_r.scale_display.take().unwrap();
+        evict_composite_pages(&cache, &[s_cell]);
+        cache.pages.lock().unwrap().remove_source_level(s_target, 1);
+        let root = cache.graph.root.clone().unwrap();
+        let tiled = use_tiles(&s_r, cache.plan, s_frame, Some(&scene));
+        let requests = cache.region_sources(&scene, &s_r, s_frame, s_cell, tiled);
+        let mut encoder = submission::CommandEncoder::new(&s_r.device, &Default::default());
+        let handle = cache
+            .accept_parent(
+                &mut scene,
+                &mut s_r,
+                s_frame,
+                s_cell,
+                &requests,
+                0,
+                tiled,
+                std::slice::from_ref(&root),
+                Root::Window,
+                false,
+                Class::Visible,
+                Class::Visible,
+                crate::frame_demand::Allowance::Fresh,
+                None,
+                &mut encoder,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(cache.streaming(s_cell).unwrap());
+        let mut budget = Scene::begin_paced(false, crate::frame_pace::IDLE_TAPS).with_yield(1, Some(cutoff.clone()));
+        let streamed = cache.stream_sources(&mut scene, &mut s_r, s_frame, &mut encoder, &handle, &requests, Class::Visible, true, &mut budget, None, None).unwrap();
+        assert!(matches!(streamed, sources::Streamed::Waiting(None)), "yielding stream must end as Waiting(None), never Paired");
+        assert!(cache.streaming(s_cell).unwrap(), "yielding demanded stream must keep its stream held");
+        s_r.uploads.finish(&encoder);
+        encoder.submit(&s_r.queue);
+        s_r.scale_display = Some(cache);
+        s_r.scene = Some(scene);
+        s_r.wait_idle().unwrap();
+    }
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Work);
+
+    for draw in 5u64..32 {
+        if r.next_frame() != layer_render::FrameDemand::Work { break; }
+        r.set_yield_draw(draw);
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
+        r.set_yield_draw(0);
+        crate::test_support::settle_decodes(&mut r);
+        r.wait_idle().unwrap();
+    }
+    assert_ne!(r.next_frame(), layer_render::FrameDemand::Work);
+    assert!(r.scale_display.as_ref().unwrap().has_exact_window());
+    assert!(crate::test_support::max_error(&display_pixels(&r), &expected) < 2e-5);
+
+    let old_extent = [768, 256];
+    let mut old_doc = document_at(old_extent);
+    let old_desc = old_doc.composition().color.paint_descriptor();
+    let mut old_tiles: std::collections::BTreeMap<TileKey, RasterTile> = (0..3u32)
+        .map(|tx| (
+            TileKey { plane: RasterPlane::Color, coordinate: [tx, 0] },
+            RasterTile::backed(TileBlob::encode(old_desc, &tile_bytes([(tx * 60 + 30) as u8, 80, 140, 255])).unwrap()),
+        ))
+        .collect();
+    paint_mut(&mut old_doc, 0).raster = RasterRevision::backed(RasterData { tiles: old_tiles.clone().into(), ..Default::default() });
+    let old_v1 = FramePacket { composite_all: false, ..packet(old_doc.scene(), old_extent) };
+    let mut r_old = WgpuRasterizer::new_native_headless(old_doc.composition().color).unwrap();
+    r_old.background_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r_old.background_refinement = true;
+    submit_published(&mut r_old, old_v1);
+    r_old.background_ready.store(true, std::sync::atomic::Ordering::Release);
+    r_old.background_refinement = false;
+    crate::test_support::complete(&r_old);
+    evict_composite_pages(r_old.scale_display.as_ref().unwrap(), &[PixelRect::full(old_extent)]);
+
+    old_tiles.insert(
+        TileKey { plane: RasterPlane::Color, coordinate: [2, 0] },
+        RasterTile::backed(TileBlob::encode(old_desc, &tile_bytes([245, 25, 30, 255])).unwrap()),
+    );
+    paint_mut(&mut old_doc, 0).raster = RasterRevision::backed(RasterData { tiles: old_tiles.into(), ..Default::default() });
+    let old_v2 = FramePacket { composite_all: false, ..packet(old_doc.scene(), old_extent) };
+    let mut ref_old = WgpuRasterizer::new_native_headless(old_doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut ref_old, old_v2);
+    let expected_old = display_pixels(&ref_old);
+
+    let old_middle = pages::bounds([1, 0], 0, old_extent);
+    let old_edge = pages::bounds([2, 0], 0, old_extent);
+    let old_cutoff = Arc::new(AtomicU64::new(4));
+    r_old.set_yield_cutoff(old_cutoff);
+    for draw in 1u64..=4 {
+        r_old.set_yield_draw(draw);
+        crate::test_support::submit_ready(&mut r_old, old_v2).unwrap();
+        r_old.set_yield_draw(0);
+        crate::test_support::settle_decodes(&mut r_old);
+        r_old.wait_idle().unwrap();
+        let cache = r_old.scale_display.as_ref().unwrap();
+        let snap = cache.window_coverage_snapshot();
+        assert!(!snap.exact.covers(old_middle), "current middle cell must stay unsharpened during yielding draw {draw}");
+        if cache.displays(old_edge) && snap.matching.covers(old_edge) { break; }
+    }
+    {
+        let cache = r_old.scale_display.as_ref().unwrap();
+        let snap = cache.window_coverage_snapshot();
+        assert!(cache.displays(old_edge) && snap.matching.covers(old_edge), "old-paint cell must finish during yielding draw");
+        assert!(!snap.exact.covers(old_middle));
+        assert!(!cache.has_exact_window());
+    }
+    assert_eq!(r_old.next_frame(), layer_render::FrameDemand::Work);
+    for draw in 5u64..32 {
+        if r_old.next_frame() != layer_render::FrameDemand::Work { break; }
+        r_old.set_yield_draw(draw);
+        crate::test_support::submit_ready(&mut r_old, old_v2).unwrap();
+        r_old.set_yield_draw(0);
+        crate::test_support::settle_decodes(&mut r_old);
+        r_old.wait_idle().unwrap();
+    }
+    assert_ne!(r_old.next_frame(), layer_render::FrameDemand::Work);
+    assert!(r_old.scale_display.as_ref().unwrap().has_exact_window());
+    assert!(crate::test_support::max_error(&display_pixels(&r_old), &expected_old) < 2e-5);
+}

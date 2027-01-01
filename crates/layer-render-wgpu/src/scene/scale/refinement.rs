@@ -175,6 +175,9 @@ impl Cache {
     }
     pub(super) fn pivot_edited(&self)->bool {self.pivot_edit.is_some_and(|(_,_,edited)|edited)}
     pub(super) fn pivot_allowance(&self,r:&WgpuRasterizer)->Option<Allowance> {self.pivot_refusal.as_ref().map_or(Some(Allowance::Fresh),|wait|wait.eligible(r))}
+    pub(super) fn exact_yields(&self,budget:&WorkBudget,region:PixelRect,class:Class,owed:bool)->bool {
+        !owed && budget.yields(class,self.displays(region))
+    }
     pub(super) fn settle_pivot(&mut self,prepared:sources::Prepared,allowance:Allowance) {
         self.pivot_refusal=prepared.refusal.map(|refusal|crate::frame_demand::UnitWait::parked(refusal,allowance));
         if prepared.waiting.is_some() {self.pivot_waiting=prepared.waiting;}
@@ -203,7 +206,7 @@ impl Cache {
         encoder: &mut crate::submission::CommandEncoder, budget: &mut WorkBudget, retained: u64,
         cells: Vec<PixelRect>, class: Class, owed: bool, pivot: Option<Allowance>,
     ) -> Result<Exact, GpuRasterError> {
-        if cells.is_empty() {return Ok(Exact::default());}
+        if cells.is_empty() || !owed && budget.yields(class,false) {return Ok(Exact::default());}
         let halves=self.pivot_halves();
         if !exact_at_view_level(packet.scene,self.plan.level) {
             let keys=self.half_keys(&cells);
@@ -288,18 +291,22 @@ impl Cache {
             keys.extend(self.half_keys(&wanted));
             self.exact_units(scene,r,packet,encoder,budget,&expressions,keys,&|_|Class::Refinement,false,pivot)?
         };
-        self.pivot_waiting=exact.blocks.iter().find(|(key,_)|halves.contains(&key.expression)).and_then(|(_,wait)|wait.clone());
+        if !budget.yielding() || !exact.blocks.is_empty() {
+            self.pivot_waiting=exact.blocks.iter().find(|(key,_)|halves.contains(&key.expression)).and_then(|(_,wait)|wait.clone());
+        }
         for (key,wait) in &exact.blocks {self.block(key.plan().bounds,wait.clone());}
         for (region,refusal,allowance) in &exact.refusals {self.refuse(*region,refusal,*allowance);}
         let pivot_requests=self.pivot_pending_requests(scene,r,packet);
         self.pivot_pending = !pivot_requests.is_empty();
         if let Some(allowance)=pivot {
             let mut prepared=std::mem::take(&mut exact.pivot);
-            if self.pivot_pending && prepared.refusal.is_none() {
+            if !budget.yielding() && self.pivot_pending && prepared.refusal.is_none() {
                 prepared=prepared.or(self.prepare_pivot(scene,r,packet,encoder,budget,self.plan.bounds,pivot_requests,&|_|Class::Refinement,allowance)?);
                 self.pivot_pending=self.pivot_inputs_pending(scene,r,packet);
             }
-            self.settle_pivot(prepared,allowance);
+            if !budget.yielding() || prepared.refusal.is_some() || prepared.waiting.is_some() {
+                self.settle_pivot(prepared,allowance);
+            }
         }
         if settles {Ok(PixelRect::EMPTY)}else {self.project_exact(scene,r,encoder,commands)}
     }
@@ -322,6 +329,7 @@ impl Cache {
         for (index,cell) in admitted.into_iter().chain(cells).enumerate() {
             let half=halves.contains(&cell.expression);
             let region=cell.plan().bounds;
+            if self.exact_yields(budget,region,class(region),owed) {continue;}
             if index>=flying && (self.refused(r,region) || half && pivot.is_none()) {continue;}
             if index>=flying && !half && !class(region).demanded() && self.awaits_pair(region) {continue;}
             let allowance=if !owed && self.cell_allowance(r,region)==Allowance::Spent || half && pivot!=Some(Allowance::Fresh) {Allowance::Spent}else {Allowance::Fresh};
@@ -354,7 +362,7 @@ impl Cache {
             for page in pinned {page.track(encoder);}
             gathering=waiting.clone().filter(|_|scene.gathers_whole_input(packet.scene));
             if waiting.is_some() {exact.blocks.push((cell,waiting));}
-            else if !pending && let Some(allowance)=pivot.filter(|_|exact.pivot.refusal.is_none()) {
+            else if !pending && !budget.yielding() && let Some(allowance)=pivot.filter(|_|exact.pivot.refusal.is_none()) {
                 let requests=self.pivot_requests(scene,r,packet,region);
                 let prepared=self.prepare_pivot(scene,r,packet,encoder,budget,region,requests,class,allowance)?;
                 exact.pivot=std::mem::take(&mut exact.pivot).or(prepared);
@@ -432,6 +440,7 @@ impl Cache {
         encoder: &mut crate::submission::CommandEncoder, budget: &mut WorkBudget, pass: &mut Pass, pinned: &mut Vec<pages::Held>,
         key: &pages::Key, scope: Option<&layer_core::authored::SceneScope>, halves: Option<[Option<pages::Held>;2]>, class: &dyn Fn(PixelRect)->Class, allowance: Allowance,
     ) -> Result<Outcome, GpuRasterError> {
+        if self.exact_yields(budget,key.plan().bounds,class(key.plan().bounds),pass.owed) {return Ok(Outcome::Deferred);}
         let admitted=self.streaming.units.iter().position(|unit|unit.interest.key==*key);
         let bounded=!pass.owed && !self.continues_admitted(key);
         if bounded && pass.closed.is_none() && self.full(r,budget,self.streaming.turned) {pass.closed=Some(Closed::Full);}

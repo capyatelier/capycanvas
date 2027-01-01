@@ -1344,6 +1344,7 @@ struct FrameReport {
     live_edit_outcomes: std::sync::Mutex<VecDeque<layer_render::LiveEditOutcome>>,
     has_live_edit_outcomes: AtomicBool,
     invalidated_live_attempt: AtomicU64,
+    yield_cutoff: Arc<AtomicU64>,
 }
 #[derive(Clone, Copy)]
 struct Refusal { number: u64, stroke: layer_core::StrokeId, drawn: u64, hits: u64, steps: bool }
@@ -2311,6 +2312,7 @@ impl CanvasRenderer for RenderWorker {
     fn set_display_rate(&mut self, hertz: u32) { let _ = self.send(Command::DisplayRate(hertz)); }
     fn set_watercolor_evaporation(&mut self, evaporation: f32) { let _ = self.send(Command::WatercolorEvaporation(evaporation)); }
     fn shader_input(&mut self) { if let Some(activity) = &self.shader_activity { activity.input(); } }
+    fn yield_idle_work(&mut self) { self.report.yield_cutoff.fetch_max(self.last_draw(), Ordering::Release); }
     fn shader_idle(&self, idle: bool, speculative_idle: bool) {
         #[cfg(any(test, feature = "test-support"))]
         self.reported_shader_idle.store(1 | usize::from(idle) << 1 | usize::from(speculative_idle) << 2, Ordering::Release);
@@ -3314,6 +3316,7 @@ impl Worker {
         wait: &WorkerWait,
         #[cfg(any(test, feature = "bench"))] worker_stats: Option<Arc<std::sync::Mutex<crate::timing::Stats>>>,
     ) -> Result<(), String> {
+        self.renderer.set_yield_cutoff(Arc::clone(&report.yield_cutoff));
         let reply = &Replies { sender: reply.clone(), wake: self.wake.clone(), status: self.presented_chrome.clone() };
         if reply.send(Reply::Initialized(
             self.view_color,
@@ -5055,7 +5058,9 @@ impl Worker {
         self.renderer.set_canvas_transition(frame.canvas_transition);
         self.renderer.set_live_edit_frame(frame.live_edit_frame);
         self.renderer.set_scene_preview_active(frame.scene_preview_active);
+        self.renderer.set_yield_draw(frame.draw);
         let outcome = submit_frame(&mut self.renderer, frame, report, &mut self.live_candidates);
+        self.renderer.set_yield_draw(0);
         if frame.live_edit_frame.is_some()
             && report.push_live_edit_outcomes(&mut self.live_candidates, std::iter::from_fn(|| self.renderer.take_live_edit_outcome()), frame.commit_rasters)
         {

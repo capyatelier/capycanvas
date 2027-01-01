@@ -280,6 +280,7 @@ impl Worker {
         let mut candidate = self.prepared_color.take().unwrap();
         let evaporation = self.renderer.watercolor_evaporation();
         self.renderer = *candidate.renderer;
+        self.renderer.set_yield_cutoff(Arc::clone(&self.report.yield_cutoff));
         self.renderer.set_watercolor_evaporation(evaporation);
         if self.display_rate_hz > 0 {
             self.renderer.set_display_rate(self.display_rate_hz);

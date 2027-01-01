@@ -1262,6 +1262,8 @@ pub struct WgpuRasterizer {
     ui_preview_pipeline: Option<Deferred<wgpu::RenderPipeline>>,
     display_pipelines: Option<display_mips::Pipelines>,
     scale_display: Option<scene::scale::Cache>,
+    yield_cutoff: Option<Arc<std::sync::atomic::AtomicU64>>,
+    yield_draw: u64,
     retired_display_bytes: Arc<residency::Tier>,
     scene_tiers: scene::Tiers,
     navigator: scene::scale::Navigator,
@@ -1696,6 +1698,8 @@ impl WgpuRasterizer {
             bake_analyses: Vec::new(),
             display_pipelines: None,
             scale_display: None,
+            yield_cutoff: None,
+            yield_draw: 0,
             retired_display_bytes: residency::Tier::within(&scene_tiers.display),
             scene_tiers,
             navigator: Default::default(),
@@ -3962,6 +3966,8 @@ impl WgpuRasterizer {
     pub fn lane_generation(&self) -> u64 { self.memory.lane_generation() }
     pub fn set_gpu_clock(&mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) { self.wash_budget.set_clock(clock); }
     pub(crate) fn now_ns(&self) -> u64 { (self.runtime)() }
+    pub fn set_yield_cutoff(&mut self, cutoff: Arc<std::sync::atomic::AtomicU64>) { self.yield_cutoff = Some(cutoff); }
+    pub fn set_yield_draw(&mut self, draw: u64) { self.yield_draw = draw; }
     pub fn set_tab_switch_fading(&mut self, fading: bool) { self.tab_switch_fading = fading; }
     pub fn set_preparation_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.compilation.set_wake(wake.clone());
@@ -5640,7 +5646,8 @@ impl WgpuRasterizer {
         }
         let requested_view = packet.view;
         let motion = self.motion(packet);
-        let mut work = scene::Scene::begin_paced(motion, self.frame_pace.begin(motion));
+        let yield_draw = if !settling && !motion && packet.dab_batches.is_empty() && packet.dabs.is_empty() { self.yield_draw } else { 0 };
+        let mut work = scene::Scene::begin_paced(motion, self.frame_pace.begin(motion)).with_yield(yield_draw, self.yield_cutoff.clone());
         if let Some(scene) = &mut self.scene {
             scene.begin_frame();
             scene.begin_vector_frame();
@@ -6709,6 +6716,7 @@ impl WgpuRasterizer {
         if let Some(transforms)=&mut self.transforms {transforms.finish_frame();}
         let mut refined = false;
         if publications[0].is_empty() && navigator_revision == self.navigator.revision && dirty.is_empty() && !animated && original_batches.is_empty() && packet.dabs.is_empty()
+            && !work.yielding()
             && self.background_ready.load(std::sync::atomic::Ordering::Acquire)
             && self.scale_display.as_ref().is_some_and(|cache| cache.has_pending_work(self))
             && self.artwork_frame.as_ref().is_some_and(|old|

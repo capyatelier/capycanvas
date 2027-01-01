@@ -185,7 +185,7 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
     let outer = Image::with_format(&r, display_mips::Plan::at([PAGE_SIZE; 2], 0), r.device.working_format());
     scene.jobs.push(Job::Clear(outer.view.clone(), wgpu::Color::GREEN));
     let before = PassCounts::snapshot();
-    let streamed = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap() };
+    let streamed = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None).unwrap() };
     let counts = PassCounts::snapshot().delta(before);
     assert!(matches!(streamed, sources::Streamed::Complete) && [counts.material_batches, counts.normalizations, counts.buffer_writes] == [2, 1, 4], "{counts:?}");
     assert!(scene.jobs.is_empty(), "outer clear flushes before first ready streamed step");
@@ -210,7 +210,7 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
     let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
     let (key, region, requests, handle) = accept_stream(&mut cache, &mut scene, &mut r, &doc, full, owner, &mut enc);
     let before = PassCounts::snapshot();
-    let stalled = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap() };
+    let stalled = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None).unwrap() };
     let counts = PassCounts::snapshot().delta(before);
     assert!(matches!(stalled, sources::Streamed::Waiting(Some(_))) && [counts.material_batches, counts.buffer_writes] == [1, 1] && cache.streaming(region).unwrap());
     r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r); drop(gate);
@@ -223,10 +223,10 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
     let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
     let (key, region, requests, handle) = accept_stream(&mut cache, &mut scene, &mut r, &doc, pair, owner, &mut enc);
     scene.record_count = usize::MAX;
-    let err = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None) };
+    let err = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None) };
     assert!(matches!(err, Err(GpuRasterError::ExtentUnsupported)) && scene.jobs.is_empty(), "prefix flush error propagates and leaves stream steps recoverable: {:?}", err.err());
     scene.record_count = 0;
-    let recovered = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap() };
+    let recovered = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None).unwrap() };
     assert!(matches!(recovered, sources::Streamed::Complete));
     r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
     assert!(cache.pages.lock().unwrap().has(&key, region, pages::Accuracy::Display, 1));
@@ -252,13 +252,13 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
     scene.jobs.push(Job::Clear(root.view.clone(), wgpu::Color::GREEN));
     let mut outer_units = ReadyUnits { units: vec![ReadyUnit { unit: Unit { pages: vec![outer_write], window: vec![root_write], reads: vec![outer_image.clone()], ..Default::default() }, handle: outer_handle, publish: false, lag: None }], committed: 0 };
     let first_id = enc.submission().observation_id();
-    let split = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, Some(&mut outer_units)).unwrap() };
+    let split = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, Some(&mut outer_units)).unwrap() };
     assert_ne!(enc.submission().observation_id(), first_id, "one-tile upload window splits encoder");
     assert_eq!(outer_units.committed, outer_units.len());
     if !matches!(split, sources::Streamed::Complete) {
         crate::test_support::complete(&r);
         let mut work = crate::test_support::work(false);
-        assert!(matches!(cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, Some(&mut outer_units)).unwrap(), sources::Streamed::Complete));
+        assert!(matches!(cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, Some(&mut outer_units)).unwrap(), sources::Streamed::Complete));
     }
     let tail = Image::with_format(&r, display_mips::Plan::at([PAGE_SIZE; 2], 0), r.device.working_format());
     scene.jobs.push(Job::Clear(tail.view.clone(), wgpu::Color::BLUE));
@@ -467,7 +467,7 @@ fn stream_flushes_outer_material_placement_before_shifted_wet_step() {
         }
         assert!(!scene.jobs.is_empty() && !scene.material_pages.is_empty());
         if flush_first { scene.encode_jobs_inner(&mut r, &mut enc, None).unwrap(); }
-        let streamed = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap() };
+        let streamed = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None).unwrap() };
         assert!(matches!(streamed, sources::Streamed::Complete) && scene.jobs.is_empty(), "stream_sources did not complete: jobs={}", scene.jobs.len());
         outer.track(&mut enc); r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
         crate::layer_tests::page_bytes(&r, &cache.pages.lock().unwrap().get(&key, region, pages::Accuracy::Display, 1, Class::Visible).unwrap().texture)
@@ -566,7 +566,7 @@ fn pending_level_4_stamp_group_survives_blocked_step_and_encode_failure() {
     let before = PassCounts::snapshot();
     let stalled = {
         let mut work = crate::test_support::work(false);
-        cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap()
+        cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None).unwrap()
     };
     let counts = PassCounts::snapshot().delta(before);
     assert!(matches!(stalled, sources::Streamed::Waiting(Some(_))));
@@ -584,7 +584,7 @@ fn pending_level_4_stamp_group_survives_blocked_step_and_encode_failure() {
     Scene::decode_prepared_for(&mut r, &mut enc, &src, tiles[3], prep, crate::scene::sources::SourceUse::Exact, Class::Visible).unwrap();
     r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
     let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
-    let finished = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap() };
+    let finished = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None).unwrap() };
     assert!(matches!(finished, sources::Streamed::Complete));
     r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
     let blocked_bytes = crate::layer_tests::page_bytes(&r, &cache.pages.lock().unwrap().get(&key, region, pages::Accuracy::Display, 4, Class::Visible).unwrap().texture);
@@ -594,14 +594,14 @@ fn pending_level_4_stamp_group_survives_blocked_step_and_encode_failure() {
     let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
     let handle = cache.accept_parent(&mut scene, &mut r, frame, region, &requests, 0, true, std::slice::from_ref(&root), Root::Store, false, Class::Visible, Class::Visible, crate::frame_demand::Allowance::Fresh, None, &mut enc).unwrap().unwrap();
     scene.record_count = usize::MAX;
-    let err = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None) };
+    let err = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None) };
     assert!(matches!(err, Err(GpuRasterError::ExtentUnsupported)), "{:?}", err.err());
     assert!(scene.jobs.is_empty() && !scene.any_scratch_occupied(), "encode failure must clear jobs and release all pending stamp scratch leases");
     drop(scene.trim_scratch(0));
     assert_eq!(scene.pool_bytes(), 0, "all scratch pages must be trimmable after encode failure");
     for &c in &tiles { assert!(!cache.pages.lock().unwrap().has(&key, page_rect(c), pages::Accuracy::Display, 4), "failed batch must not publish {c:?}"); }
     scene.record_count = 0;
-    let recovered = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, &mut work, None, None).unwrap() };
+    let recovered = { let mut work = crate::test_support::work(false); cache.stream_sources(&mut scene, &mut r, frame, &mut enc, &handle, &requests, Class::Visible, false, &mut work, None, None).unwrap() };
     assert!(matches!(recovered, sources::Streamed::Complete));
     r.uploads.finish(&enc); enc.submit(&r.queue); crate::test_support::complete(&r);
     let recovered_bytes = crate::layer_tests::page_bytes(&r, &cache.pages.lock().unwrap().get(&key, region, pages::Accuracy::Display, 4, Class::Visible).unwrap().texture);

@@ -6705,6 +6705,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// full queue returns the untouched record; hosts must retry after a frame.
     pub fn pen(&mut self, event: PenEvent) {
         self.storage_activity.touch();
+        if event.phase == PenPhase::Down
+            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+        {
+            self.engine.backend_mut().yield_idle_work();
+        }
         self.release_switch_contacts();
         if self.hold_switch_pen(event) { return; }
         if event.tool != layer_engine::ToolKind::Finger && event.phase == PenPhase::Down
@@ -15488,6 +15494,43 @@ mod tests {
         s.renderer_mut().refining = false;
         assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait);
         assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
+    }
+
+    #[test]
+    fn pen_down_yields_idle_work_only_for_real_downs() {
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        let rev = s.camera().revision;
+        let make = |seq: u64, phase: PenPhase, tool: layer_engine::ToolKind, flags: layer_engine::SampleFlags| {
+            layer_engine::PenEvent {
+                device_id: 1,
+                sequence: seq,
+                timestamp_ns: seq * 16_000_000,
+                view_revision: rev,
+                surface_position: layer_core::Point { x: 100., y: 100. },
+                pressure: 1.,
+                tilt_radians: [0.; 2],
+                twist_radians: 0.,
+                distance: 0.,
+                phase,
+                tool,
+                flags,
+            }
+        };
+        s.pen(make(1, PenPhase::Down, layer_engine::ToolKind::Pen, layer_engine::SampleFlags(layer_engine::SampleFlags::PRIMARY.0 | layer_engine::SampleFlags::PREDICTED.0)));
+        s.pen(make(2, PenPhase::Down, layer_engine::ToolKind::Pen, layer_engine::SampleFlags(layer_engine::SampleFlags::PRIMARY.0 | layer_engine::SampleFlags::CORRECTION.0)));
+        s.pen(make(3, PenPhase::Move, layer_engine::ToolKind::Pen, layer_engine::SampleFlags::PRIMARY));
+        s.pen(make(4, PenPhase::Up, layer_engine::ToolKind::Pen, layer_engine::SampleFlags::PRIMARY));
+        s.pen(make(5, PenPhase::Cancel, layer_engine::ToolKind::Pen, layer_engine::SampleFlags::PRIMARY));
+        assert_eq!(s.engine.backend().yield_idle_calls, 0);
+
+        s.pen(make(6, PenPhase::Down, layer_engine::ToolKind::Pen, layer_engine::SampleFlags::PRIMARY));
+        assert_eq!(s.engine.backend().yield_idle_calls, 1);
+        s.pen(make(7, PenPhase::Cancel, layer_engine::ToolKind::Pen, layer_engine::SampleFlags::PRIMARY));
+        assert_eq!(s.engine.backend().yield_idle_calls, 1);
+
+        s.pen(make(8, PenPhase::Down, layer_engine::ToolKind::Finger, layer_engine::SampleFlags::PRIMARY));
+        assert_eq!(s.engine.backend().yield_idle_calls, 2);
     }
 
     #[test]

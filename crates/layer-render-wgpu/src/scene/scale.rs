@@ -1487,11 +1487,13 @@ impl Cache {
             let tiled = use_tiles(r, self.plan, packet, Some(scene)) && !(self.plan.level > 0 && self.graph.fused_transform(r, &root));
             let view=work_view(packet,0);
             composes.sort_by_cached_key(|region|(!budget.required(class(*region)),!self.streaming(*region).is_ok_and(|streaming|streaming),centre_distance(view,*region)));
-            let sources=match pivot {Some(allowance) if !stroking=>self.prepare_edit_sources(scene,r,packet,encoder,budget,allowance)?,_=>Default::default()};
+            let sources=match pivot {Some(allowance) if !stroking && !budget.yielding()=>self.prepare_edit_sources(scene,r,packet,encoder,budget,allowance)?,_=>Default::default()};
             let exact=self.build_halves(scene,r,packet,encoder,budget,*retained,halves,Class::Refinement,false,pivot)?;
-            if let Some(allowance)=pivot {self.settle_pivot(sources.or(exact.pivot),allowance);}
+            let prepared=sources.or(exact.pivot);
+            if let Some(allowance)=pivot && (!budget.yielding() || prepared.refusal.is_some() || prepared.waiting.is_some()) {self.settle_pivot(prepared,allowance);}
             blocks.extend(exact.blocks.into_iter().map(|(key,input)|(key.plan().bounds,input)));
             refusals.extend(exact.refusals);
+            if whole {composes.retain(|region|!self.exact_yields(budget,*region,class(*region),false));}
             if whole && let Some(&first)=composes.first() {
                 let cells:Vec<_>=std::mem::take(&mut composes).into_iter().map(|region|self.refinement_interest(level,region).key).collect();
                 let need=if scene.holds_drawn_images() {0}else {Scene::capture_bound(packet.scene,first,false)
@@ -1710,6 +1712,8 @@ impl Cache {
             self.streaming(region)?
         };
         let cell_class = ctx.class(region);
+        let optional = !ctx.atomic && cell_class != Class::Authored && self.displays(region);
+        if optional && budget.yielding() { return Ok(CellOutcome::Later(!budget.required(cell_class))); }
         if !budget.fits(cell_class, !attempt.accepted.is_empty() || !attempt.completed.is_empty(), object_cache::PASS_TAPS) { return Ok(CellOutcome::Later(true)); }
         let requests = match planned {
             Some(requests) => requests,
@@ -1719,7 +1723,9 @@ impl Cache {
                     if streaming || !self.sources_ready(scene, r, &requests) { return Ok(CellOutcome::Later(false)); }
                 } else if !streaming && !self.sources_ready(scene, r, &requests) {
                     if let Some(wait) = &attempt.producing { return Ok(CellOutcome::Blocked(wait.clone())); }
-                    if budget.source_pages(cell_class) == 0 { return Ok(CellOutcome::Blocked(None)); }
+                    if budget.source_pages_for(cell_class, optional) == 0 {
+                        return Ok(if budget.yields(cell_class, optional) { CellOutcome::Later(!budget.required(cell_class)) } else { CellOutcome::Blocked(None) });
+                    }
                 }
                 requests
             }
@@ -1739,10 +1745,14 @@ impl Cache {
         if ctx.atomic {
             if self.streaming(region)? { self.pages.lock().unwrap().finish_inputs(&handle); return Ok(CellOutcome::Later(false)); }
         } else {
-            match self.stream_sources(scene, r, packet, encoder, &handle, &requests, cell_class, budget, ctx.finer, None)? {
+            match self.stream_sources(scene, r, packet, encoder, &handle, &requests, cell_class, optional, budget, ctx.finer, None)? {
                 sources::Streamed::Complete => {}
                 sources::Streamed::Waiting(wait) => {
                     #[cfg(test)] crate::test_support::PassCounts { destination_units: 1, ..Default::default() }.record();
+                    if wait.is_none() && budget.yields(cell_class, optional) {
+                        if !cell_class.demanded() { self.pages.lock().unwrap().finish_inputs(&handle); }
+                        return Ok(CellOutcome::Later(!budget.required(cell_class)));
+                    }
                     if cell_class.demanded() { attempt.producing = Some(wait.clone()); } else { self.pages.lock().unwrap().finish_inputs(&handle); }
                     return Ok(CellOutcome::Blocked(wait));
                 }
@@ -1888,9 +1898,13 @@ impl Cache {
                 Err(error@GpuRasterError::NotPublished)=>{built.blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
                 Err(error)=>return Err(error),
             };
-            match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class,budget,None,Some(completed))? {
+            match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class,false,budget,None,Some(completed))? {
                 sources::Streamed::Complete=>{},
                 sources::Streamed::Waiting(wait)=>{
+                    if wait.is_none() && budget.yields(class,false) {
+                        if !class.demanded() {self.pages.lock().unwrap().finish_inputs(&handle);}
+                        built.deferred=true;break;
+                    }
                     if class.demanded() {producing=Some(wait.clone());}else {self.pages.lock().unwrap().finish_inputs(&handle);}
                     built.blocks.push((region,wait));continue;
                 },

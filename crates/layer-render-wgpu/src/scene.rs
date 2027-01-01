@@ -80,20 +80,25 @@ pub(crate) const IDLE_FRAME_TILES:usize=(crate::frame_pace::IDLE_TAPS/PASS_TAPS)
 
 use crate::residency::Class;
 thread_local! {#[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))] static ATTEMPT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };}
-pub(crate) struct WorkBudget { used: u64, capacity: u64, motion: bool, sourced: Option<Class> }
+pub(crate) struct WorkBudget { used: u64, capacity: u64, motion: bool, sourced: Option<Class>, draw: u64, cutoff: Option<Arc<std::sync::atomic::AtomicU64>> }
 impl Drop for WorkBudget {
     fn drop(&mut self) {ATTEMPT_OPEN.with(|open|open.set(false));}
 }
 impl WorkBudget {
-    pub(crate) fn idle() -> Self { Self { used: 0, capacity: crate::frame_pace::IDLE_TAPS, motion: false, sourced: None } }
+    pub(crate) fn idle() -> Self { Self { used: 0, capacity: crate::frame_pace::IDLE_TAPS, motion: false, sourced: None, draw: 0, cutoff: None } }
+    pub(crate) fn with_yield(mut self, draw: u64, cutoff: Option<Arc<std::sync::atomic::AtomicU64>>) -> Self { self.draw = draw; self.cutoff = cutoff; self }
+    pub(crate) fn yielding(&self) -> bool { self.draw != 0 && self.cutoff.as_ref().is_some_and(|cutoff| self.draw <= cutoff.load(std::sync::atomic::Ordering::Acquire)) }
+    pub(crate) fn yields(&self, class: Class, optional: bool) -> bool { self.yielding() && class != Class::Authored && (optional || !self.required(class)) }
     fn required(&self,class:Class)->bool {class==Class::Authored || class==Class::Visible && !self.motion}
     fn capacity(&self)->u64 {self.capacity}
     pub(crate) fn remaining(&self)->u64 {self.capacity().saturating_sub(self.used)}
     fn allowance(&self,class:Class)->u64 {if self.required(class) {u64::MAX}else {self.remaining()}}
     fn overruns(&self,class:Class)->bool {!(self.motion && class==Class::Fallback)}
-    fn fits(&self,class:Class,progressed:bool,work:u64)->bool {self.required(class) || work<=self.remaining() || !progressed && self.overruns(class)}
-    fn source_pages(&self,class:Class)->usize {
+    fn fits(&self,class:Class,progressed:bool,work:u64)->bool {!self.yields(class,false) && (self.required(class) || work<=self.remaining() || !progressed && self.overruns(class))}
+    fn source_pages(&self,class:Class)->usize {self.source_pages_for(class,false)}
+    fn source_pages_for(&self,class:Class,optional:bool)->usize {
         if class==Class::Authored {return usize::MAX;}
+        if self.yields(class,optional) {return 0;}
         usize::try_from(self.remaining()/PASS_TAPS).unwrap_or(usize::MAX)
             .saturating_add(usize::from(self.sourced.is_none_or(|sourced|class<sourced) && self.overruns(class)))
     }
@@ -914,7 +919,7 @@ impl Scene {
     }
     pub(crate) fn begin_paced(motion:bool,taps:u64)->WorkBudget {
         debug_assert!(!ATTEMPT_OPEN.with(|open|open.replace(true)),"a work attempt is already open on this thread");
-        WorkBudget {used:0,capacity:taps.max(PASS_TAPS),motion,sourced:None}
+        WorkBudget {used:0,capacity:taps.max(PASS_TAPS),motion,sourced:None,draw:0,cutoff:None}
     }
     pub fn begin_frame(&mut self) {
         self.clear_material_pages();
