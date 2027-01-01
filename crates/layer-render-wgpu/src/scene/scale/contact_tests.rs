@@ -4667,3 +4667,147 @@ fn empty_multiply_clipped_start_and_first_dab_recompose_only_touched_cells() {
         }
     }
 }
+
+#[test]
+fn contact_growth_reduces_stale_region_of_held_non_target_source_page() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+
+    let tile_bytes = |rgba: [u8; 4]| -> Vec<u8> {
+        (0..PAGE_SIZE * PAGE_SIZE).flat_map(|_| rgba).collect()
+    };
+    let max_error = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).flat_map(|(p, q)| (0..4).map(move |c| (p[c] - q[c]).abs())).fold(0.0f32, f32::max)
+    };
+
+    let extent = [1024, 512];
+    let mut doc = document_at(extent);
+    let top_handle = paint_occurrence(&mut doc, "Top", None);
+    doc.artwork.occurrences.get_mut(top_handle).unwrap().blend = layer_core::LayerBlend::Multiply;
+    let top_target = doc.scene().source_target(top_handle).unwrap();
+    let lower_handle = paint_occurrence(&mut doc, "Lower", None);
+    doc.artwork.occurrences.get_mut(lower_handle).unwrap().offset = [256, 0];
+    let SourceTarget::Paint(lower_paint_id) = doc.scene().source_target(lower_handle).unwrap() else { unreachable!() };
+    let desc = RasterPlane::Color.descriptor(doc.composition().color);
+    let left_tile = RasterTile::backed(TileBlob::encode(desc, &tile_bytes([40, 80, 200, 255])).unwrap());
+    let right_old = RasterTile::backed(TileBlob::encode(desc, &tile_bytes([40, 180, 80, 255])).unwrap());
+    let mut tiles = std::collections::BTreeMap::new();
+    tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, left_tile.clone());
+    tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [1, 0] }, right_old);
+    doc.artwork.paint.get_mut(lower_paint_id).unwrap().raster =
+        RasterRevision::backed(RasterData { tiles: tiles.into(), watercolor: None });
+    let lower_target = doc.scene().source_target(lower_handle).unwrap();
+    let paper = *doc.scene().order().last().unwrap();
+    set_root_entries(&mut doc, vec![top_handle, lower_handle, paper]);
+    doc.working.occurrence = Some(top_handle);
+    doc.working.target = Some(top_target);
+
+    let mut b = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    b.diameter = 96.0;
+    b.stabilization.strength = 0.0;
+    b.taper.mode = layer_core::TaperMode::Off;
+    b.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+    let mut style = layer_render::DabStyle::for_brush(&b, layer_core::StrokeTool::Brush);
+    style.blend_space = doc.composition().blend;
+    let make_dab = |center: [f32; 2]| {
+        let mut d = material_dab(center[0], center[1], &style);
+        d.radii = [48.0, 48.0];
+        d.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+        d
+    };
+
+    let view_l1 = view_at(extent, 2);
+    let view_l0 = view_at(extent, 1);
+    fn make_frame(doc: &layer_core::Document, extent: [u32; 2], view: layer_render::ViewState) -> FramePacket<'_> {
+        let mut f = packet(doc.scene(), extent);
+        f.composite_all = false;
+        f.view = view;
+        f
+    }
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut r, make_frame(&doc, extent, view_l1));
+    assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 1);
+
+    let right_new = RasterTile::backed(TileBlob::encode(desc, &tile_bytes([220, 40, 30, 255])).unwrap());
+    let mut edited_tiles = std::collections::BTreeMap::new();
+    edited_tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, left_tile);
+    edited_tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [1, 0] }, right_new);
+    doc.artwork.paint.get_mut(lower_paint_id).unwrap().raster =
+        RasterRevision::backed(RasterData { tiles: edited_tiles.into(), watercolor: None });
+    crate::test_support::submit_settled(&mut r, make_frame(&doc, extent, view_l0));
+    assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 0);
+
+    let edited_l1 = make_frame(&doc, extent, view_l1);
+    let mut fresh = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut fresh, FramePacket { composite_all: true, ..edited_l1 });
+
+    let updates_before_stroke = r.scene.as_ref().unwrap().scale_sources.entries[&lower_target].updates;
+
+    let dab1 = make_dab([320.0, 128.0]);
+    let batch1 = layer_render::DabBatch {
+        stroke_id: layer_core::StrokeId(1),
+        stroke_start: true,
+        stroke_end: false,
+        ..dab_batch(top_target, style.clone(), dab1.bounds())
+    };
+    let pkt1 = FramePacket {
+        dabs: std::slice::from_ref(&dab1),
+        dab_batches: std::slice::from_ref(&batch1),
+        time_seconds: 0.01,
+        ..edited_l1
+    };
+    crate::test_support::submit_ready(&mut r, pkt1).unwrap();
+    crate::test_support::complete(&r);
+    assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 1);
+    assert!(r.scale_display.as_ref().unwrap().contact_is_live(), "dab 1 in left cell must start a live contact holding Lower's L1 page");
+
+    let dab2 = make_dab([640.0, 128.0]);
+    let batch2 = layer_render::DabBatch {
+        stroke_id: layer_core::StrokeId(1),
+        stroke_start: false,
+        stroke_end: false,
+        ..dab_batch(top_target, style.clone(), dab2.bounds())
+    };
+    let pkt2 = FramePacket {
+        dabs: std::slice::from_ref(&dab2),
+        dab_batches: std::slice::from_ref(&batch2),
+        time_seconds: 0.02,
+        ..edited_l1
+    };
+    crate::test_support::submit_ready(&mut r, pkt2).unwrap();
+    crate::test_support::complete(&r);
+    for step in 0..8u32 {
+        let right_composed = r.metrics.frame_composited_pages.contains(&(1, [1, 0]));
+        if right_composed { break; }
+        crate::test_support::settle_decodes(&mut r);
+        let hold_batch = layer_render::DabBatch {
+            stroke_id: layer_core::StrokeId(1),
+            stroke_start: false,
+            stroke_end: false,
+            dab_count: 0,
+            ..dab_batch(top_target, style.clone(), layer_core::Rect::EMPTY)
+        };
+        crate::test_support::submit_ready(&mut r, FramePacket {
+            dabs: &[],
+            dab_batches: std::slice::from_ref(&hold_batch),
+            time_seconds: 0.03 + 0.01 * step as f32,
+            ..edited_l1
+        }).unwrap();
+        crate::test_support::complete(&r);
+    }
+
+    crate::test_support::submit_ready(&mut fresh, FramePacket { composite_all: true, ..pkt1 }).unwrap();
+    crate::test_support::complete(&fresh);
+    crate::test_support::submit_ready(&mut fresh, FramePacket { composite_all: true, ..pkt2 }).unwrap();
+    crate::test_support::complete(&fresh);
+
+    let updates_after_grow = r.scene.as_ref().unwrap().scale_sources.entries[&lower_target].updates;
+    assert!(updates_after_grow > updates_before_stroke, "growing contact into right cell must reduce stale right tile of held L1 page");
+    let r_pixels = display_pixels(&r);
+    let fresh_pixels = display_pixels(&fresh);
+    let width = 512usize;
+    let right_cell_r: Vec<[f32; 4]> = r_pixels.chunks_exact(width).flat_map(|row| row[256..].iter().copied()).collect();
+    let right_cell_fresh: Vec<[f32; 4]> = fresh_pixels.chunks_exact(width).flat_map(|row| row[256..].iter().copied()).collect();
+    let err = max_error(&right_cell_r, &right_cell_fresh);
+    assert!(err < 1e-4, "right cell composed during contact growth must reflect edited red tile, not stale green tile (err={err})");
+}

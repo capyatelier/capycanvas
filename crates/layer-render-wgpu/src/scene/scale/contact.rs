@@ -580,7 +580,7 @@ impl Cache {
                 }
             }
             if class.is_none() && !claims.is_empty() {continue;}
-            for (id,request) in &mut wanted {
+            for (id,request) in wanted.iter_mut().filter(|(id,_)|*id==target) {
                 let (source,level)=(&scene.scale_sources.entries[id],request.plan.level as u32);
                 let mut unheld=Vec::new();
                 for area in &request.required.regions {for coordinate in pages::coordinates(*area,request.plan.level) {
