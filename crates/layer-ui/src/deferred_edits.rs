@@ -943,7 +943,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
     }
     fn eraser_end_changes_tool(&self, event: &PenEvent) -> bool {
-        (event.tool == layer_engine::ToolKind::Eraser && self.state.settings.eraser_end.tool.is_some()) != self.interaction.eraser_end
+        let pending_return = self.state.settings.eraser_end.tool.is_some_and(|command| {
+            let configured = UiAction::Invoke { command };
+            (self.interaction.held_tool.as_ref() == Some(&configured))
+                != (self.interaction.holds.last().map(|(_, a)| a) == Some(&configured))
+        });
+        ((event.tool == layer_engine::ToolKind::Eraser && self.state.settings.eraser_end.tool.is_some())
+            != self.interaction.eraser_end)
+            || pending_return
     }
     fn seed_contact_ink(&self, start: Option<&CapturedPenStart>, brush: &layer_core::BrushSnapshot, meta: StrokeInkMeta) -> layer_core::StrokeInk {
         let Some(start) = start else { return layer_core::StrokeInk::from_brush(brush); };
@@ -1457,6 +1464,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn contact_paint_ready_for(&self, event: &PenEvent, start: Option<&CapturedPenStart>) -> bool {
         !self.engine.live_edit_settle_pending() && !self.finger_tool_waits(event) && !self.contact_assets_status(event, start).0
+            && !(!self.pen_contact && self.paint_contact_busy() && self.eraser_end_changes_tool(event))
             && self.engine.backend().paint_ready(self.engine.document(), self.brush_for_check(start), self.engine.transform_preview().is_some())
     }
     pub(super) fn brush_unavailable(&self) -> bool {

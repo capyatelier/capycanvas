@@ -3362,38 +3362,88 @@ fn failed_contact_stranded_working_writes_only_update_settings() {
 
 #[test]
 fn older_eraser_end_delivery_keeps_later_press_binding() {
-    let mut s = session(Platform::Gtk);
     let gpen = DefaultBrushPreset::GPen as u32;
     let pencil = DefaultBrushPreset::Pencil as u32;
-    s.select_brush(gpen).unwrap();
-    s.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Eraser), erase: true };
-    s.renderer_mut().painting_unready = true;
 
-    let e_down = PenEvent { tool: layer_engine::ToolKind::Eraser, ..fixed_event(&s, 1, PenPhase::Down) };
-    let e_up = PenEvent { phase: PenPhase::Up, sequence: 2, ..e_down };
-    s.pen(e_down);
-    s.pen(e_up);
-    s.pen(fixed_event(&s, 10, PenPhase::Down));
+    for delivery in 0u8..3 {
+        for with_setter in [true, false] {
+            for with_hover in [false, true] {
+                let label = format!("delivery={delivery} setter={with_setter} hover={with_hover}");
+                let mut s = session(Platform::Gtk);
+                s.select_brush(gpen).unwrap();
+                s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+                invoke(&mut s, CommandId::Eraser);
+                let eraser_preset = s.state.brush.preset;
+                s.dispatch(UiAction::SetBrushSize { value: 180.0 }).unwrap();
+                s.select_brush(gpen).unwrap();
+                s.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Eraser), erase: true };
+                s.engine.recording.lock().unwrap().start("eraser_end").unwrap();
+                if delivery == 0 { s.renderer_mut().painting_unready = true; }
 
-    s.renderer_mut().painting_unready = false;
-    s.frame(40_000_000, 40_000_000).unwrap();
-    s.frame(60_000_000, 60_000_000).unwrap();
+                let e_down = PenEvent { tool: layer_engine::ToolKind::Eraser, ..fixed_event(&s, 1, PenPhase::Down) };
+                let e_up = PenEvent { phase: PenPhase::Up, sequence: 2, ..e_down };
+                s.pen(e_down);
+                s.pen(e_up);
+                if delivery == 2 {
+                    s.frame(25_000_000, 25_000_000).unwrap();
+                    s.frame(30_000_000, 30_000_000).unwrap();
+                }
+                if with_hover {
+                    let mut hover = fixed_event(&s, 5, PenPhase::Hover);
+                    hover.surface_position = layer_core::Point { x: 120.0, y: 220.0 };
+                    s.cursor_input(Some(hover));
+                }
+                pen_at(&mut s, 10, PenPhase::Down, [120.0, 220.0]);
 
-    assert_eq!(s.live_stroke.map(|l| (l.key, l.target)), Some(((1, 10), Some((gpen, false)))));
-    assert!(s.contact_samples.iter().any(|(d, _, p)| *d == 1 && p.map(|p| (p.key, p.target, p.eligibility)) == Some(((1, 10), Some((gpen, false)), InkEligibility::Eligible))));
-    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+                if delivery == 0 { s.renderer_mut().painting_unready = false; }
+                for ms in [40u64, 60, 80, 100] {
+                    s.frame(ms * 1_000_000, ms * 1_000_000).unwrap();
+                }
 
-    s.pen(fixed_event(&s, 11, PenPhase::Up));
-    settle(&mut s);
+                assert_eq!(s.live_stroke.map(|l| (l.key, l.target)), Some(((1, 10), Some((gpen, false)))), "{label}");
+                assert!(s.contact_samples.iter().any(|(d, _, p)| *d == 1 && p.map(|p| (p.key, p.target, p.eligibility)) == Some(((1, 10), Some((gpen, false)), InkEligibility::Eligible))), "{label}");
+                assert_eq!(s.state.brush.preset, gpen, "{label}: installed preset during tip must be G-Pen");
+                assert!(!s.is_erasing(), "{label}: must not be erasing during tip");
+                assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds, "{label}");
 
-    s.pen(fixed_event(&s, 20, PenPhase::Down));
-    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds);
-    s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
-    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Ordinary);
-    s.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
-    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Ordinary);
-    s.pen(fixed_event(&s, 21, PenPhase::Up));
-    settle(&mut s);
+                pen_at(&mut s, 11, PenPhase::Move, [150.0, 220.0]);
+                s.frame(120_000_000, 120_000_000).unwrap();
+                if with_setter {
+                    s.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap();
+                }
+                pen_at(&mut s, 12, PenPhase::Up, [180.0, 220.0]);
+                for f in 14u64..40 {
+                    s.frame(f * 10_000_000, f * 10_000_000).unwrap();
+                }
+                s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+
+                let recs = layer_engine::recording::read(s.engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+                let diams: Vec<f32> = recs.iter().filter_map(|r| match r {
+                    layer_engine::recording::Record::Contact(json) => Some(serde_json::from_str::<layer_engine::recording::Contact>(json).unwrap().brush.diameter),
+                    _ => None,
+                }).collect();
+                assert_eq!(diams.len(), 2, "{label}: two recorded strokes, got {diams:?}");
+                assert!((diams[0] - 180.0).abs() < 1e-2 && (diams[1] - 18.0).abs() < 1e-2, "{label}: recorded Down diameters {diams:?}");
+                let want_gpen = if with_setter { 43.0 } else { 18.0 };
+                let got_gpen = s.tools.brush(gpen).unwrap().diameter;
+                let got_eraser = s.tools.brush_in_for(eraser_preset, layer_core::color::RgbSpace::Srgb, true).unwrap().diameter;
+                assert!((got_gpen - want_gpen).abs() < 1e-2 && (got_eraser - 180.0).abs() < 1e-2,
+                    "{label}: stored G-Pen={got_gpen} (want {want_gpen}), Eraser={got_eraser} (want 180)");
+                assert_eq!(s.engine.live_edit_preset_id(), Some(gpen), "{label}: tip stroke stays editable");
+
+                if delivery == 0 && with_setter && !with_hover {
+                    s.pen(fixed_event(&s, 20, PenPhase::Down));
+                    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+                    s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
+                    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Ordinary);
+                    s.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+                    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Ordinary);
+                    s.pen(fixed_event(&s, 21, PenPhase::Up));
+                    settle(&mut s);
+                }
+            }
+        }
+    }
 }
 
 #[test]
