@@ -1224,3 +1224,76 @@ fn rect_contains_shape_excludes_concave_negative_radii() {
     assert!(crate::rect_contains_shape(rect, ShapeKind::Squircle, radii, [25.0, 21.0], curve));
     assert!(crate::rect_contains_shape(rect, ShapeKind::Squircle, radii, [25.0, 50.0], curve));
 }
+
+#[test]
+fn live_adjustment_bounds_track_scroll_nested_transforms_point_only_clip_and_filters() {
+    let mut scrolls = ScrollTree::new();
+    let scroll_id = scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::new([0.0, 0.0]),
+        content_size: Size::new(200.0, 200.0),
+        viewport_size: Size::new(80.0, 90.0),
+        transform: TransformId::ROOT,
+    });
+    let mut transforms = TransformTree::new();
+    let tx_inner = transforms.push(Some(TransformId::ROOT), [10.0, 20.0], [1.5, 1.25]);
+    let tx_outer = transforms.push(Some(tx_inner), [0.0, 0.0], [1.0, 1.0]);
+
+    let mut builder = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
+    builder.push(Rect::new(0.0, 0.0, 100.0, 100.0), true, None);
+    let round = builder.push_shaped(Rect::new(20.0, 40.0, 30.0, 40.0), ShapeKind::Circle, Radii::uniform(15.0), true, Some(scroll_id));
+    builder.set_mask(round, crate::HitMask::OutsideCircle { center: [15.0, 20.0], radius: 6.0 });
+    builder.push(Rect::new(10.0, 10.0, 0.0, 20.0), true, None);
+    let mouse_only = builder.push(Rect::new(10.0, 10.0, 30.0, 30.0), true, None);
+    builder.set_pointer_filter(mouse_only, crate::HitPointerFilter::MouseOnly);
+    builder.push(Rect::new(10.0, 10.0, 30.0, 30.0), false, None);
+    let exclusive = builder.push(Rect::new(10.0, 10.0, 30.0, 30.0), true, None);
+    builder.set_exclusive_touch(exclusive);
+    builder.push(Rect::new(10.0, 10.0, 30.0, 30.0), true, None);
+
+    let mut regions = builder.build()
+        .with_scroll_viewports(vec![(scroll_id, Rect::new(0.0, 0.0, 80.0, 90.0), [0.0, 0.0])])
+        .with_transform_bands(vec![
+            (
+                crate::TransformClipBand {
+                    start: 1,
+                    end: 2,
+                    transform: tx_inner,
+                    clip: Some(crate::ClipShape::rect(Rect::new(0.0, 0.0, 200.0, 200.0))),
+                    scale: [1.5, 1.25],
+                    point_only: false,
+                },
+                [10.0, 20.0],
+            ),
+            (
+                crate::TransformClipBand {
+                    start: 1,
+                    end: 2,
+                    transform: tx_outer,
+                    clip: Some(crate::ClipShape::rect(Rect::new(40.0, 30.0, 35.0, 70.0))),
+                    scale: [1.0, 1.0],
+                    point_only: true,
+                },
+                [0.0, 0.0],
+            ),
+        ]);
+    for i in 1..=5 {
+        std::sync::Arc::make_mut(&mut regions.0)[i].live_adjustment = true;
+    }
+
+    assert_eq!(regions.visible_part(1), Rect::new(40.0, 70.0, 35.0, 30.0));
+    assert_eq!(
+        regions.live_adjustment_bounds(
+            Size::new(72.0, 85.0),
+            &[
+                (scroll_id, Rect::new(0.0, 0.0, 10.0, 10.0), [99.0, 99.0]),
+                (scroll_id, Rect::new(10.0, 20.0, 40.0, 50.0), [5.0, -10.0]),
+            ],
+            &[(tx_inner, [4.0, 6.0]), (tx_outer, [2.0, -3.0])],
+        ),
+        vec![Rect::new(43.5, 40.5, 28.5, 44.5)],
+    );
+    assert_eq!(
+        regions.live_adjustment_bounds(Size::new(200.0, 200.0), &[], &[]),
+        vec![Rect::new(40.0, 70.0, 35.0, 30.0)],
+    );
+}

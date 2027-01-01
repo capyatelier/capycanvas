@@ -1,5 +1,5 @@
 use crate::insets::{RawInsets, window_insets};
-use crate::placement::{TwoParentPlacement, compute_two_parent_placement};
+use crate::placement::{TwoParentPlacement, compute_two_parent_placement, pack_placement_command};
 use ctk::{TiledEdges, WindowCapabilities};
 use ctk_runtime::lifecycle::{Lifecycle, MemoryPressure};
 use ctk_runtime::state::{DisplayRotation, ScreenMetrics, ShellLayout, SurfaceSize};
@@ -190,6 +190,15 @@ pub(crate) enum SampleAction {
     Unchanged,
     Event(ViewEvent),
     Place(PlacementCommand),
+}
+
+pub(crate) fn encode_sample_action(action: SampleAction) -> Option<Vec<i64>> {
+    match action {
+        SampleAction::Unchanged => None,
+        SampleAction::Event(ViewEvent::Published(view)) => Some(vec![view.generation as i64]),
+        SampleAction::Event(ViewEvent::Revoked { .. }) => Some(vec![0]),
+        SampleAction::Place(cmd) => Some(pack_placement_command(cmd.generation, cmd.attach_hierarchy, cmd.resize_canvas, cmd.placement).to_vec()),
+    }
 }
 
 #[derive(Default)]
@@ -920,5 +929,38 @@ mod tests {
             panic!("insets-only update publishes metrics immediately");
         };
         assert_eq!(pub_ime.kind, PublishKind::Metrics, "metrics-only update leaves tooltip open");
+    }
+
+    #[test]
+    fn sample_action_encoding_distinguishes_unchanged_metrics_revoked_and_placement() {
+        let attachment = Attachment::default();
+        let mut tracker = SampleTracker::default();
+        let sample = sample_portrait();
+
+        let place = tracker.begin_sample(&attachment, sample);
+        let SampleAction::Place(cmd) = place else { panic!("initial sample places") };
+        let place_encoded = encode_sample_action(place).expect("place returns array");
+        assert_eq!(place_encoded.len(), 14);
+        assert_eq!(place_encoded[0], cmd.generation as i64);
+        let _ = expect_published(tracker.commit_placement(&attachment, cmd.generation, true));
+
+        let unchanged = tracker.begin_sample(&attachment, sample);
+        assert_eq!(unchanged, SampleAction::Unchanged);
+        assert_eq!(encode_sample_action(unchanged), None);
+
+        let mut metrics = sample;
+        metrics.insets.keyboard_px = 180.0;
+        let metrics_action = tracker.begin_sample(&attachment, metrics);
+        let SampleAction::Event(ViewEvent::Published(published)) = metrics_action else {
+            panic!("keyboard change publishes metrics");
+        };
+        assert_eq!(published.kind, PublishKind::Metrics);
+        assert_eq!(encode_sample_action(metrics_action), Some(vec![published.generation as i64]));
+
+        let mut incomplete = metrics;
+        incomplete.placement.physical = [0, 0];
+        let revoked = tracker.begin_sample(&attachment, incomplete);
+        assert!(matches!(revoked, SampleAction::Event(ViewEvent::Revoked { .. })));
+        assert_eq!(encode_sample_action(revoked), Some(vec![0]));
     }
 }

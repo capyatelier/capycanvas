@@ -15,6 +15,8 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PersistableBundle
 import android.os.ext.SdkExtensions
 import android.provider.DocumentsContract
@@ -74,6 +76,8 @@ object CtkShell {
     @Volatile private var layers: Array<SurfaceControl>? = null
     private var rootView: FrameLayout? = null
     @Volatile private var exclusionCoords = IntArray(0)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val adjustmentBounds = MainAdjustmentBoundsStore()
     private var host: SurfaceView? = null
     private var activity: Activity? = null
     private var onFirstSurface: (() -> Unit)? = null
@@ -203,6 +207,7 @@ object CtkShell {
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applySystemGestureExclusions() }
         }
         host = view
+        adjustmentBounds.bind(presence) { mainHandler.post(it) }
         reportTouchSettings(view)
         reportAppearance(view)
         val root = FrameLayout(activity).apply {
@@ -291,6 +296,11 @@ object CtkShell {
         if (Build.VERSION.SDK_INT >= 33) {
             activity.runOnUiThread { syncBackRegistration(activity) }
         }
+    }
+
+    @JvmStatic
+    fun setAdjustmentBounds(generation: Long, sceneSeq: Long, sampleSeq: Long, coords: IntArray) {
+        adjustmentBounds.offer(AdjustmentBounds(generation, sceneSeq, sampleSeq, coords))
     }
 
     @JvmStatic
@@ -446,6 +456,7 @@ object CtkShell {
                 viewTreeObserver.removeOnPreDrawListener(preDrawListener)
             }
             nativeRevoke(presence, false)
+            adjustmentBounds.clear(presence)
             super.onDetachedFromWindow()
         }
 
@@ -468,6 +479,7 @@ object CtkShell {
                 activity?.window?.decorView?.requestApplyInsets()
             }
             nativeRevoke(presence, false)
+            adjustmentBounds.clear(presence)
         }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -484,6 +496,7 @@ object CtkShell {
             surfaceRotation = -1
             sampleInts[0] = -1
             val current = nativeRevoke(presence, true)
+            adjustmentBounds.clear(presence)
             if (current) {
                 SurfaceControl.Transaction().apply {
                     pictureOuter?.let { reparent(it, null) }
@@ -499,6 +512,7 @@ object CtkShell {
             val display = this.display
             if (surfaceRotation < 0 || !isAttachedToWindow || display == null) {
                 nativeRevoke(presence, false)
+                adjustmentBounds.clear(presence)
                 return
             }
             surfaceRotation = resolvedSurfaceRotation(surfaceRotation, sampleInts[0], display.displayId, display.rotation)
@@ -561,9 +575,15 @@ object CtkShell {
             val barsVisible = insets != null &&
                 (insets.isVisible(WindowInsets.Type.navigationBars()) || insets.isVisible(WindowInsets.Type.ime()))
 
-            val cmd = nativeSample(presence, sampleInts, sampleFloats, barsVisible) ?: return
-            val applied = applyTwoParentTransaction(cmd)
-            if (nativeCommitPlacement(presence, cmd[0], applied)) {
+            val sampled = nativeSample(presence, sampleInts, sampleFloats, barsVisible) ?: return
+            if (sampled.size == 1) {
+                adjustmentBounds.publish(presence, sampled[0])
+                return
+            }
+            adjustmentBounds.clear(presence)
+            val applied = applyTwoParentTransaction(sampled)
+            if (nativeCommitPlacement(presence, sampled[0], applied)) {
+                adjustmentBounds.publish(presence, sampled[0])
                 onFirstSurface?.also { onFirstSurface = null }?.invoke()
             }
         }
@@ -1094,3 +1114,71 @@ internal fun chooserOf(requestCode: Int): Chooser? =
 
 internal fun resolvedSurfaceRotation(surfaceRotation: Int, surfaceDisplayId: Int, displayId: Int, displayRotation: Int): Int =
     if (displayId != surfaceDisplayId) displayRotation else surfaceRotation
+
+internal class AdjustmentBounds(val generation: Long, val sceneSeq: Long, val sampleSeq: Long, val coords: IntArray) {
+    fun samePixels(other: AdjustmentBounds): Boolean = generation == other.generation && coords.contentEquals(other.coords)
+
+    override fun equals(other: Any?): Boolean =
+        other is AdjustmentBounds && samePixels(other) && sceneSeq == other.sceneSeq && sampleSeq == other.sampleSeq
+
+    override fun hashCode(): Int = ((generation.hashCode() * 31 + sceneSeq.hashCode()) * 31 + sampleSeq.hashCode()) * 31 + coords.contentHashCode()
+}
+
+internal class MainAdjustmentBoundsStore(private val onApplied: (AdjustmentBounds?) -> Unit = {}) {
+    private val lock = Any()
+    private var binding = 0
+    private var post: ((Runnable) -> Unit)? = null
+    private var published = 0L
+    private var pending: AdjustmentBounds? = null
+    private var scheduled = false
+    private var applied: AdjustmentBounds? = null
+
+    fun currentBounds(): AdjustmentBounds? = synchronized(lock) { applied }
+
+    fun bind(presence: Int, poster: (Runnable) -> Unit) {
+        synchronized(lock) {
+            binding = presence
+            post = poster
+            scheduled = false
+        }
+        clear(presence)
+    }
+
+    fun clear(presence: Int) = publish(presence, 0L)
+
+    fun publish(presence: Int, generation: Long) {
+        synchronized(lock) {
+            if (presence != binding) return
+            published = generation
+            if (pending?.generation != generation) pending = null
+            val shown = applied ?: return
+            if (shown.generation == generation) return
+            applied = null
+        }
+        onApplied(null)
+    }
+
+    fun offer(bounds: AdjustmentBounds) {
+        val (poster, presence) = synchronized(lock) {
+            val poster = post ?: return
+            pending = bounds
+            if (scheduled) return
+            scheduled = true
+            poster to binding
+        }
+        poster(Runnable { flush(presence) })
+    }
+
+    private fun flush(presence: Int) {
+        val next = synchronized(lock) {
+            if (presence != binding) return
+            scheduled = false
+            val offered = pending ?: return
+            pending = null
+            if (offered.generation != published || applied?.samePixels(offered) == true) return
+            applied = offered
+            offered
+        }
+        onApplied(next)
+    }
+}

@@ -26,6 +26,7 @@ pub trait ShellHandle: Send + Sync + 'static {
     fn send(&self, cmd: ShellCmd);
     fn stop(&self);
     fn note_key_handled(&self) {}
+    fn note_presented_snapshot(&self, _snapshot: &Arc<crate::state::PresentedHitSnapshot>) {}
 }
 
 pub trait PopupAck: Send + 'static {

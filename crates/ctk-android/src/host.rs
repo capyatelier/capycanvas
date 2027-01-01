@@ -2,14 +2,13 @@ use crate::a11y::AccessibilityState;
 use crate::drag;
 use crate::ime::EditorState;
 use crate::insets::RawInsets;
-use crate::lifecycle::{AndroidSample, Attachment, CurrentActivity, DrawableTarget, PlacementGeometry, PublishedView, SampleAction, SampleTracker, ViewEvent};
+use crate::lifecycle::{AndroidSample, Attachment, CurrentActivity, DrawableTarget, PlacementGeometry, PublishedView, SampleAction, SampleTracker, ViewEvent, encode_sample_action};
 use crate::motion::{EventQueue, MotionEvent};
-use crate::placement::pack_placement_command;
 use crate::services::{ChooserIntent, ClipContents};
 use ctk::ModifierReports;
 use ctk_runtime::ime::KeyboardRequest;
 use ctk_runtime::services::{Completion, DataPayload, DragSession, DropPhase, FileChoice, FileHandle, PlatformFile, ReadSeek, ServiceError};
-use ctk_runtime::state::{PinnedPresentation, RuntimeCore};
+use ctk_runtime::state::{PinnedPresentation, PresentedHitSnapshot, RuntimeCore};
 use jni::objects::{GlobalRef, JClass, JFloatArray, JIntArray, JLongArray, JObject, JObjectArray, JString, JValue, JValueOwned};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong};
 use jni::{JNIEnv, JavaVM};
@@ -528,6 +527,21 @@ impl Host {
         });
     }
 
+    pub(crate) fn set_adjustment_bounds(&self, snapshot: &PresentedHitSnapshot, coords: &[i32]) {
+        let _ = self.with_env(|env| {
+            let array = env.new_int_array(coords.len() as jint)?;
+            if !coords.is_empty() {
+                env.set_int_array_region(&array, 0, coords)?;
+            }
+            self.call(env, "setAdjustmentBounds", "(JJJ[I)V", &[
+                JValue::Long(snapshot.geometry_generation as jlong),
+                JValue::Long(snapshot.scene_seq as jlong),
+                JValue::Long(snapshot.sample_seq as jlong),
+                JValue::Object(&array),
+            ]).map(drop)
+        });
+    }
+
     pub(crate) fn choose_files(&self, intent: ChooserIntent, done: Completion<FileChoice>) {
         let id = self.await_choice(done);
         let started = self.with_env(|env| {
@@ -802,10 +816,9 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeSample<'local>(
             (action, wake)
         };
         if let Some(wake) = wake { wake.wake(); }
-        let SampleAction::Place(cmd) = action else {
+        let Some(packed) = encode_sample_action(action) else {
             return JObject::null().into();
         };
-        let packed = pack_placement_command(cmd.generation, cmd.attach_hierarchy, cmd.resize_canvas, cmd.placement);
         let Ok(out) = env.new_long_array(packed.len() as jint) else {
             return JObject::null().into();
         };

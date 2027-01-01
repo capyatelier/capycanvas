@@ -11653,6 +11653,193 @@ mod tests {
     }
 
     #[test]
+    fn adjustment_bounds_preserve_router_winners_for_menu_hole_and_covered_slider_and_track_motion_without_rebuild() {
+        let ms = 1_000_000u64;
+        let t = |n: u64| InputTimestamp::same(n * ms);
+
+        let mut f = RouterFixture::new();
+        f.router.store_layout(ShellLayout {
+            geometry_epoch: 1,
+            size: crate::state::SurfaceSize::Logical([600, 600]),
+            scale: 1.0,
+            configured: true,
+            ..ShellLayout::default()
+        }, 0, |_| {});
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Auto, ignore_fingers_on_controls: true },
+            pen_seen: true,
+        });
+
+        let mut hb = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let hole_slider = hb.push(Rect::new(20.0, 20.0, 80.0, 80.0), true, None);
+        hb.set_mask(hole_slider, ctk_scene::HitMask::OutsideCircle { center: [40.0, 40.0], radius: 20.0 });
+        hb.set_allow_finger(hole_slider, true);
+        let covered_slider = hb.push(Rect::new(200.0, 20.0, 80.0, 80.0), true, None);
+        hb.set_allow_finger(covered_slider, true);
+        hb.push(Rect::new(200.0, 20.0, 80.0, 80.0), true, None);
+        let menu_slider = hb.push(Rect::new(360.0, 20.0, 80.0, 80.0), true, None);
+        hb.set_allow_finger(menu_slider, true);
+        let mut regions = hb.build();
+        for idx in [0usize, 1, 3] {
+            Arc::make_mut(&mut regions.0)[idx].live_adjustment = true;
+        }
+        f.shared.ui.publish_presented_hits(1, regions.clone());
+        let snap = f.shared.ui.presented_hits();
+        assert_eq!(snap.regions.live_adjustment_bounds(ctk_scene::Size::new(600.0, 600.0), &[], &[]).len(), 3);
+
+        let send_pinned = |fix: &mut RouterFixture, input: RouterInput, pin: &Arc<crate::state::PresentedHitSnapshot>| {
+            let mut out = Vec::new();
+            fix.router.handle_pinned(input, Some(pin), |a| out.push(a));
+            out
+        };
+
+        for slot in [101i32, 202] {
+            let base = slot as u64;
+            let acts = send_pinned(&mut f, RouterInput::touch_frame(1.0, vec![
+                TouchInput { slot, phase: PointerPhase::Down, position_logical: Some([60.0, 60.0]), press_grant: None, time: t(10 + base) },
+                TouchInput { slot, phase: PointerPhase::Up, position_logical: Some([60.0, 60.0]), press_grant: None, time: t(11 + base) },
+            ]).unwrap(), &snap);
+            assert!(acts.iter().any(|a| matches!(a, RouterAction::ContentTouch(_))), "slot {slot}: hole must reach content");
+            assert!(f.ui_rx.try_iter().next().is_none(), "slot {slot}: hole must not deliver UI touch");
+
+            let _ = send_pinned(&mut f, RouterInput::touch_frame(1.0, vec![
+                TouchInput { slot: slot + 1, phase: PointerPhase::Down, position_logical: Some([240.0, 60.0]), press_grant: None, time: t(20 + base) },
+                TouchInput { slot: slot + 1, phase: PointerPhase::Up, position_logical: Some([240.0, 60.0]), press_grant: None, time: t(21 + base) },
+            ]).unwrap(), &snap);
+            assert!(f.ui_rx.try_iter().next().is_none(), "slot {slot}: unmarked cover over slider must suppress finger");
+        }
+
+        f.shared.ui.set_palm(crate::state::PresentedPalm::default());
+        let mut menu_regions = regions.with_surfaces(Arc::from([test_menu_surface(1, None)]), 8.0);
+        menu_regions.4 = Some(ctk_scene::PresentedMenu {
+            generation: 1,
+            panes: Arc::from([ctk_scene::PresentedMenuPane {
+                id: 1,
+                rows_id: 1,
+                outline: ctk_scene::PopupOutline {
+                    rect: Rect::new(360.0, 20.0, 80.0, 80.0),
+                    radius: 0.0,
+                    shape: ctk_scene::ShapeKind::Squircle,
+                    pointer: None,
+                },
+                rows: Arc::from([(0usize, Rect::new(360.0, 20.0, 80.0, 80.0))]),
+            }]),
+        });
+        f.shared.ui.publish_presented_hits(2, menu_regions);
+        let menu_snap = f.shared.ui.presented_hits();
+        for slot in [105i32, 206] {
+            let base = slot as u64;
+            let _ = send_pinned(&mut f, RouterInput::touch_frame(1.0, vec![
+                TouchInput { slot, phase: PointerPhase::Down, position_logical: Some([400.0, 60.0]), press_grant: None, time: t(30 + base) },
+                TouchInput { slot, phase: PointerPhase::Up, position_logical: Some([400.0, 60.0]), press_grant: None, time: t(31 + base) },
+            ]).unwrap(), &menu_snap);
+            let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuGesture { .. } | ShellUiMsg::MenuPointerClick { .. })), "slot {slot}: overlapped menu must win");
+            assert!(!msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { .. })), "slot {slot}: overlapped menu must not leak Pointer to slider");
+        }
+
+        for with_pen in [false, true] {
+            let mut m = RouterFixture::new();
+            m.router.store_layout(ShellLayout {
+                geometry_epoch: 1,
+                size: crate::state::SurfaceSize::Logical([600, 600]),
+                scale: 1.0,
+                configured: true,
+                ..ShellLayout::default()
+            }, 0, |_| {});
+            let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(600.0, 600.0), 1.0);
+            let tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+            let mut slider_hb = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            slider_hb.push(Rect::new(20.0, 40.0, 40.0, 120.0), true, None);
+            let mut slider_regions = slider_hb.build().with_transform_bands(vec![(
+                ctk_scene::TransformClipBand { start: 0, end: 1, transform: tx, clip: None, scale: [1.0, 1.0], point_only: false },
+                [0.0, 0.0],
+            )]);
+            Arc::make_mut(&mut slider_regions.0)[0].live_adjustment = true;
+            scene.hit_regions = slider_regions;
+            let frame = crate::state::Frame {
+                content_gesture: None,
+                editor_edge_back: None,
+                platform: Arc::default(),
+                scene_seq: 1,
+                configure_generation: 1,
+                glass_still: None,
+                hides_content: false,
+                covers_canvas: false,
+                scene,
+                direct_scroll_targets: Vec::new(),
+                chrome_backdrop: None,
+            };
+
+            let scrolls = ctk_scene::ScrollTree::new();
+            let mut transforms = frame.scene.transforms.clone();
+            let sample_a = m.shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, None).unwrap();
+            assert!(m.shared.ui.install_presented(sample_a));
+            let snap_a = m.shared.ui.presented_hits();
+            assert_eq!(snap_a.regions.live_adjustment_bounds(ctk_scene::Size::new(600.0, 600.0), &snap_a.scroll_hits, &snap_a.transform_offsets), vec![Rect::new(20.0, 40.0, 40.0, 120.0)]);
+
+            if with_pen {
+                let (pen_ok, _) = m.pen(50, PenPhase::Down, [450.0, 300.0], 10 * ms);
+                assert!(pen_ok);
+            }
+            let _ = send_pinned(&mut m, RouterInput::touch_frame(1.0, vec![
+                TouchInput { slot: 7, phase: PointerPhase::Down, position_logical: Some([40.0, 100.0]), press_grant: None, time: t(15) },
+            ]).unwrap(), &snap_a);
+            let down_msgs: Vec<_> = m.ui_rx.try_iter().collect();
+            assert_eq!(down_msgs.iter().filter(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })).count(), 1);
+
+            let late_a = m.shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, None).unwrap();
+            transforms.set_translation(tx, [100.0, 30.0]);
+            let prev = m.shared.ui.presented_hits.load();
+            let sample_b = m.shared.ui.sample_frame_with_motion(&frame, &scrolls, &transforms, |_| false, Some(&prev)).unwrap();
+            assert_eq!(sample_b.snapshot.scene_seq, 1);
+            assert!(m.shared.ui.install_presented(sample_b));
+            assert!(!m.shared.ui.install_presented(late_a));
+
+            let snap_b = m.shared.ui.presented_hits();
+            assert_eq!(snap_b.scene_seq, 1);
+            assert_eq!(snap_b.regions.live_adjustment_bounds(ctk_scene::Size::new(600.0, 600.0), &snap_b.scroll_hits, &snap_b.transform_offsets), vec![Rect::new(120.0, 70.0, 40.0, 120.0)]);
+
+            let move_acts = m.send(RouterInput::touch_frame(1.0, vec![
+                TouchInput { slot: 7, phase: PointerPhase::Move, position_logical: Some([40.0, 120.0]), press_grant: None, time: t(25) },
+            ]).unwrap());
+            assert!(move_acts.is_empty(), "held Size must not retarget to content when moved without rebuild");
+            let move_msgs: Vec<_> = m.ui_rx.try_iter().collect();
+            assert_eq!(move_msgs.iter().filter(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Move, .. })).count(), 1);
+            assert!(!move_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel | PointerPhase::Up, .. })));
+
+            let removed = crate::state::Frame {
+                content_gesture: None,
+                editor_edge_back: None,
+                platform: Arc::default(),
+                scene_seq: 2,
+                configure_generation: 1,
+                glass_still: None,
+                hides_content: false,
+                covers_canvas: false,
+                scene: ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(600.0, 600.0), 1.0),
+                direct_scroll_targets: Vec::new(),
+                chrome_backdrop: None,
+            };
+            m.shared.ui.present_frame(&removed);
+            let snap_empty = m.shared.ui.presented_hits();
+            assert!(snap_empty.regions.live_adjustment_bounds(ctk_scene::Size::new(600.0, 600.0), &snap_empty.scroll_hits, &snap_empty.transform_offsets).is_empty());
+
+            let up_acts = m.send(RouterInput::touch_frame(1.0, vec![
+                TouchInput { slot: 7, phase: PointerPhase::Up, position_logical: Some([40.0, 120.0]), press_grant: None, time: t(35) },
+            ]).unwrap());
+            assert!(up_acts.is_empty());
+            let end_count = m.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Up | PointerPhase::Cancel, .. })).count();
+            assert_eq!(end_count, 1, "with_pen={with_pen}: must deliver at most one ordinary end");
+            if with_pen {
+                let (pen_move, _) = m.pen(50, PenPhase::Move, [460.0, 310.0], 40 * ms);
+                assert!(pen_move);
+                let _ = m.pen(50, PenPhase::Up, [460.0, 310.0], 45 * ms);
+            }
+        }
+    }
+
+    #[test]
     fn auto_hand_survives_unclear_pen_move_for_new_and_moving_adjustments() {
         use crate::state::{PresentedHitSnapshot, PresentedPalm, SampledPresentation, ShellLayout, SurfaceSize};
 

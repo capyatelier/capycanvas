@@ -1623,14 +1623,33 @@ impl HitTestRegions {
     pub fn canvas_plan(&self) -> Option<&CanvasSurfacePlan> { self.2.0.as_deref() }
     pub fn touch_slop(&self) -> f32 { self.2.1 }
     pub fn popover(&self) -> Option<SurfaceEntry> { self.1.iter().copied().rev().find(|s| s.id.owner == SurfaceOwner::Popover) }
-    pub fn visible_part(&self, index: usize) -> Rect {
+    pub fn visible_part(&self, index: usize) -> Rect { self.visible_part_sampled(index, &[], &[]) }
+    pub fn visible_part_sampled(&self, index: usize, scrolls: &[(ScrollId, Rect, [f32; 2])], transforms: &[(TransformId, [f32; 2])]) -> Rect {
         let Some(r) = self.0.get(index) else { return Rect::ZERO };
         if r.rect.is_empty() { return Rect::ZERO; }
-        let rect = match r.scroll_id.and_then(|sid| self.6.iter().rev().find(|(id, _, _)| *id == sid)) {
-            Some((_, vp, _)) => r.rect.intersect(*vp),
+        let mut rect = match r.scroll_id {
+            Some(sid) => match scrolls.iter().rev().find(|(id, _, _)| *id == sid) {
+                Some((_, vp, delta)) => r.rect.translate(delta[0], delta[1]).intersect(*vp),
+                None => self.6.iter().rev().find(|(id, _, _)| *id == sid).map_or(r.rect, |(_, vp, _)| r.rect.intersect(*vp)),
+            },
             None => r.rect,
         };
-        self.9.iter().filter(|&&(b, _)| b.contains(index)).fold(rect, |acc, &(b, off)| b.apply_visible(acc, off))
+        for &(band, def) in self.9.iter() {
+            if rect.is_empty() { return Rect::ZERO; }
+            if !band.contains(index) { continue; }
+            let off = transforms.iter().rev().find_map(|&(id, v)| (id == band.transform).then_some(v)).unwrap_or(def);
+            rect = band.apply_visible(rect, off);
+        }
+        rect
+    }
+    pub fn live_adjustment_bounds(&self, viewport: Size, scrolls: &[(ScrollId, Rect, [f32; 2])], transforms: &[(TransformId, [f32; 2])]) -> Vec<Rect> {
+        let vp = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+        if vp.is_empty() { return Vec::new(); }
+        self.0.iter().enumerate().filter_map(|(i, r)| {
+            (r.live_adjustment && r.opaque && !r.exclusive_touch && r.pointer_filter.matches_touch(true) && !r.rect.is_empty())
+                .then(|| self.visible_part_sampled(i, scrolls, transforms).intersect(vp))
+                .filter(|rect| !rect.is_empty())
+        }).collect()
     }
     pub fn surface_bounds(&self, id: SurfaceId) -> Option<Rect> {
         let mut union = Rect::ZERO;

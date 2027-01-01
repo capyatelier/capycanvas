@@ -1,6 +1,7 @@
 use crate::a11y::AccessibilityState;
 use crate::host::{Host, Layer, NativeWindow, ShellEvent, host};
 use crate::ime::EditorState;
+use crate::insets::AdjustmentBoundsProducer;
 use crate::lifecycle::{PublishKind, PublishedView, ViewEvent};
 use ctk_runtime::ime::ImeComposer;
 use crate::looper::{FrameClock, FrameRequests, Looper};
@@ -19,7 +20,7 @@ use ctk_runtime::router::{
     ContactInput, InputRouter, InputTimestamp, RouterInput, ScrollMotion, TouchInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, PinnedPresentation, PopupOpenSpec, PopupSlot, RuntimeCore,
+    CompMsg, CompSender, PinnedPresentation, PopupOpenSpec, PopupSlot, PresentedHitSnapshot, RuntimeCore,
     ShellCmd, ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
 use ctk_scene::Rect;
@@ -98,9 +99,12 @@ impl AccessibilityPlatform for AndroidAccessibility {
 }
 
 struct AndroidShellHandle {
+    host: &'static Host,
+    shared: Arc<RuntimeCore>,
     tx: mpsc::Sender<ShellCmd>,
     looper: Arc<Looper>,
     stopped: Arc<AtomicBool>,
+    adjustments: Mutex<AdjustmentBoundsProducer>,
 }
 
 impl ShellHandle for AndroidShellHandle {
@@ -112,6 +116,13 @@ impl ShellHandle for AndroidShellHandle {
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         crate::host::Wake::wake(&*self.looper);
+    }
+
+    fn note_presented_snapshot(&self, snapshot: &Arc<PresentedHitSnapshot>) {
+        let changed = self.adjustments.lock().unwrap().offer(snapshot, &self.shared.shell.layout.load());
+        if let Some(coords) = changed {
+            self.host.set_adjustment_bounds(snapshot, &coords);
+        }
     }
 }
 
@@ -615,7 +626,14 @@ fn spawn_shell_thread(
                     frame_timeline: timeline,
                 },
                 compositor: Box::new(AndroidCompositorPlatform { host, requests }),
-                shell: Arc::new(AndroidShellHandle { tx: cmd_tx, looper: Arc::clone(&looper), stopped: Arc::clone(&stopped) }),
+                shell: Arc::new(AndroidShellHandle {
+                    host,
+                    shared: Arc::clone(&shared),
+                    tx: cmd_tx,
+                    looper: Arc::clone(&looper),
+                    stopped: Arc::clone(&stopped),
+                    adjustments: Mutex::default(),
+                }),
                 services: Arc::clone(&services) as Arc<dyn ctk_runtime::services::PlatformServices>,
                 initial_scale: f64::from(initial.sample.density).max(0.5),
                 form_factor: FormFactor::from_smallest_display_width(initial.sample.smallest_display_dp()),

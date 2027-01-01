@@ -780,6 +780,7 @@ impl<App: CtkApp> UiLoop<App> {
 
     fn sync_presented_scene(&mut self, before_build: bool) {
         let (snap, retain_from) = self.shared.ui.presentation();
+        self.shell.note_presented_snapshot(&snap);
         let scene_seq = snap.scene_seq;
         let viewport = snap.viewport;
         let scroll_changed = self.last_presented_scrolls != snap.scroll_offsets;
@@ -1762,6 +1763,7 @@ pub(crate) mod tests {
         exclusions: std::sync::Mutex<Vec<Vec<Rect>>>,
         system_bars: std::sync::Mutex<Vec<crate::state::SystemBars>>,
         ime: std::sync::Mutex<Vec<ImeCursorState>>,
+        presented_samples: std::sync::Mutex<Vec<(u64, u64, u64)>>,
     }
 
     impl ShellHandle for RecordingShell {
@@ -1801,6 +1803,9 @@ pub(crate) mod tests {
             self.cmds.lock().unwrap().push(tag);
         }
         fn stop(&self) {}
+        fn note_presented_snapshot(&self, snapshot: &Arc<crate::state::PresentedHitSnapshot>) {
+            self.presented_samples.lock().unwrap().push((snapshot.geometry_generation, snapshot.scene_seq, snapshot.sample_seq));
+        }
     }
 
     pub(crate) enum ToyQuery {
@@ -3697,5 +3702,78 @@ pub(crate) mod tests {
             Some((2, Rect::new(120.0, 80.0, 2.0, 20.0))),
             "an unlaid-out early request keeps the last known non-empty cursor rect until render lays it out"
         );
+    }
+
+    #[test]
+    fn presented_snapshot_hook_runs_when_sample_seq_advances_at_equal_scene_seq() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let scheduler = crate::platform::FrameScheduler::new(Arc::new(|| {}));
+        let (id, waker) = scheduler.register(crate::platform::UI_STAGE);
+        let (raw_ui_tx, ui_rx) = mpsc::channel();
+        let ui_tx = UiSender::new(raw_ui_tx, waker.clone());
+        let pending = Arc::new(std::sync::Mutex::new(None));
+        let slot_pending = Arc::clone(&pending);
+        let ui_slot = crate::platform::LoopSlot::new(waker, move |start| {
+            *slot_pending.lock().unwrap() = Some(start);
+            struct Detached;
+            impl crate::platform::ShellJoin for Detached { fn join(self: Box<Self>) {} }
+            Ok(Box::new(Detached) as Box<dyn crate::platform::ShellJoin>)
+        });
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let app = ToyApp::new();
+        let shell = Arc::new(RecordingShell::default());
+        let _handle = start_ui_loop(
+            ui_slot, app, Arc::clone(&shared), ui_tx.clone(), ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()), shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        ).unwrap();
+        scheduler.start(id, pending.lock().unwrap().take().unwrap());
+
+        scheduler.frame(10_000);
+        let _ = comp_rx.try_iter().count();
+        let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(200.0, 200.0), 1.0);
+        let scroll_tx = scene.transforms.push(Some(ctk_scene::TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let scroll_id = scene.scrolls.push(ctk_scene::ScrollNode {
+            offset: ctk_scene::SyncedScrollOffset::new([0.0, 0.0]),
+            content_size: ctk_scene::Size::new(200.0, 400.0),
+            viewport_size: ctk_scene::Size::new(200.0, 200.0),
+            transform: scroll_tx,
+        });
+        let mut hb = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hb.push(Rect::new(0.0, 0.0, 40.0, 40.0), true, Some(scroll_id));
+        scene.hit_regions = hb.build().with_scroll_viewports(vec![(scroll_id, Rect::new(0.0, 0.0, 200.0, 200.0), [0.0, 0.0])]);
+        let built = crate::state::Frame {
+            content_gesture: None,
+            editor_edge_back: None,
+            platform: Arc::default(),
+            scene_seq: 1,
+            configure_generation: 4,
+            glass_still: None,
+            hides_content: false,
+            covers_canvas: false,
+            scene,
+            direct_scroll_targets: Vec::new(),
+            chrome_backdrop: None,
+        };
+
+        let mut scrolls = built.scene.scrolls.clone();
+        let mut transforms = built.scene.transforms.clone();
+        assert!(shared.ui.present_frame_sampled(&built, &scrolls, &transforms));
+        let first = shared.ui.presented_hits();
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: built.scene_seq }).unwrap();
+        scheduler.deliver();
+        assert_eq!(shell.presented_samples.lock().unwrap().last().copied(), Some((4, built.scene_seq, first.sample_seq)));
+
+        scrolls.scroll_by(scroll_id, [0.0, 25.0], &mut transforms);
+        assert!(shared.ui.present_frame_sampled(&built, &scrolls, &transforms));
+        let second = shared.ui.presented_hits();
+        assert_eq!(second.scene_seq, first.scene_seq);
+        assert_eq!(second.presentation_id, first.presentation_id);
+        assert!(second.sample_seq > first.sample_seq);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: built.scene_seq }).unwrap();
+        scheduler.deliver();
+        assert_eq!(shell.presented_samples.lock().unwrap().last().copied(), Some((4, built.scene_seq, second.sample_seq)));
     }
 }
