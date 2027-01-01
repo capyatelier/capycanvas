@@ -166,9 +166,9 @@ impl Expression {
 
     pub(super) fn is_clear(node: &Node) -> bool { matches!(node.as_ref(), Self::Color(c) if *c == [0; 4]) }
     fn combine(front: Node, back: Node, blend: layer_core::LayerBlend, flags: u32) -> Node {
-        if blend == layer_core::LayerBlend::Normal && flags == 0 {
-            if matches!(front.as_ref(), Self::Color(c) if *c == [0; 4]) { return back; }
-            if matches!(back.as_ref(), Self::Color(c) if *c == [0; 4]) { return front; }
+        if flags == 0 {
+            if Self::is_clear(&front) { return back; }
+            if blend == layer_core::LayerBlend::Normal && Self::is_clear(&back) { return front; }
         }
         Arc::new(Self::Combine { front, back, blend: blend as u32, flags })
     }
@@ -205,26 +205,36 @@ impl Expression {
             }),
         })
     }
-    pub(super) fn cost(&self) -> (u32, u32) { self.post_order(Self::cost_of) }
-    fn cost_of(&self, inputs: &[(u32, u32)]) -> (u32, u32) {
+    pub(super) fn cost(&self) -> (u32, u32) { self.cost_with(|_| false) }
+    pub(super) fn cost_with(&self, mut empty_source: impl FnMut(SourceTarget) -> bool) -> (u32, u32) {
+        let (work, scratch, _) = self.post_order(|node, inputs| node.cost_of_with(inputs, &mut empty_source));
+        (work, scratch)
+    }
+    fn is_empty(&self, mut empty_source: impl FnMut(SourceTarget) -> bool) -> bool {
+        self.post_order(|node, inputs| node.cost_of_with(inputs, &mut empty_source)).2
+    }
+    fn cost_of_with(&self, inputs: &[(u32, u32, bool)], empty_source: &mut impl FnMut(SourceTarget) -> bool) -> (u32, u32, bool) {
         match self {
-            Self::Color(_) => (0, 0),
-            Self::Objects {content,..} => (content.len() as u32*2, 3),
-            Self::Vector { .. } | Self::VectorPreview { .. } | Self::VectorMotion { .. } => (2, 3),
-            Self::Source { frame, .. } => {
+            Self::Color(c) => (0, 0, *c == [0; 4]),
+            Self::Objects {content,..} => (content.len() as u32*2, 3, false),
+            Self::Vector { .. } | Self::VectorPreview { .. } | Self::VectorMotion { .. } => (2, 3, false),
+            Self::Source { id, frame, .. } => {
+                if empty_source(*id) { return (0, 0, true); }
                 let work = u32::from(!frame.aligned());
-                (work, work)
+                (work, work, false)
             }
             Self::Opacity { .. } => inputs[0],
-            Self::Combine { .. } => {
-                let [(a, x), (b, y)] = [inputs[0], inputs[1]];
-                (a + b + 1, x.max(y).max(x.min(y) + 1).max(3))
+            Self::Combine { blend, flags, .. } => {
+                let [(a, x, front_clear), (b, y, back_clear)] = [inputs[0], inputs[1]];
+                if *flags == 0 && front_clear { return (b, y, back_clear); }
+                if *blend == 0 && *flags == 0 && back_clear { return (a, x, false); }
+                (a + b + 1, x.max(y).max(x.min(y) + 1).max(3), false)
             }
             Self::Effect { .. } => {
-                let (work, scratch) = inputs[0];
+                let (work, scratch, _) = inputs[0];
                 let masks = &inputs[1..];
-                let (mask_work, mask_scratch) = masks.iter().fold((0, 0), |(w, s), (work, scratch)| (w + work, s.max(*scratch)));
-                (work + 1 + mask_work, scratch.max(mask_scratch + masks.len() as u32 + 3))
+                let (mask_work, mask_scratch) = masks.iter().fold((0, 0), |(w, s), (work, scratch, _)| (w + work, s.max(*scratch)));
+                (work + 1 + mask_work, scratch.max(mask_scratch + masks.len() as u32 + 3), false)
             }
         }
     }
@@ -335,6 +345,7 @@ pub(super) struct Graph {
     pub root: Option<Node>,
     pub content: Option<Node>,
     pub parts: Option<Parts>,
+    empty_halves: [bool; 2],
     pub pivot_candidates: Option<Vec<(OccurrenceHandle, SourceTarget)>>,
     pub motion: Option<[Node; 2]>,
     pub prepared: Option<[Node; 2]>,
@@ -351,10 +362,19 @@ impl Graph {
     pub fn objects(&self)->&object_spatial::SpatialIndex {&self.objects}
     pub fn blend_space(&self)->layer_core::BlendSpace {self.blend_space}
     pub fn without_pixels(&self) -> Self {
-        Self { root: self.root.clone(), content:self.content.clone(), parts: self.parts.as_ref().map(|parts|Parts {nodes:parts.nodes.clone(),scopes:parts.scopes.clone()}), pivot_candidates: None, motion: None, prepared: None, cached: HashSet::new(), interned: self.interned.clone(), effects: self.effects.clone(),
+        Self { root: self.root.clone(), content:self.content.clone(), parts: self.parts.as_ref().map(|parts|Parts {nodes:parts.nodes.clone(),scopes:parts.scopes.clone()}), empty_halves: self.empty_halves, pivot_candidates: None, motion: None, prepared: None, cached: HashSet::new(), interned: self.interned.clone(), effects: self.effects.clone(),
             revision: self.revision, blend_space: self.blend_space, objects:self.objects.clone(), active: self.active, inputs: None }
     }
     pub fn prepare(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, sources: &Sources, plan: display_mips::Plan, _held: bool) -> Result<(), GpuRasterError> {
+        self.rebuild(r, packet, sources, plan)?;
+        self.empty_halves = self.parts.as_ref().map_or([false; 2], |parts| [&parts.nodes[0], &parts.nodes[2]]
+            .map(|node| node.is_empty(|id| sources.is_known_empty_paint(r, id, None))));
+        Ok(())
+    }
+    pub(super) fn halves(&self) -> [Option<&Node>; 2] {
+        self.parts.as_ref().map_or([None; 2], |parts| [(0, &parts.nodes[0]), (1, &parts.nodes[2])].map(|(half, node)| (!self.empty_halves[half]).then_some(node)))
+    }
+    fn rebuild(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, sources: &Sources, plan: display_mips::Plan) -> Result<(), GpuRasterError> {
         let multi_preview = r.transform_preview.as_ref().is_some_and(|preview| {
             let mut owners = preview.targets.iter().filter_map(|entry| packet.scene.source_owner(entry.target));
             owners.next().is_some_and(|first| owners.any(|owner| owner != first))
@@ -707,18 +727,28 @@ impl Evaluator<'_> {
         continues
     }
     pub(super) fn evaluate_uncached(&mut self,node:&Node,output:Option<Target>)->Result<Value,GpuRasterError> {
-        let mut scratch=HashMap::new();
-        node.post_order(|node,inputs|{let cost=node.cost_of(inputs);scratch.insert(std::ptr::from_ref(node),cost.1);cost});
+        let contact=self.cache.contact_target();
+        let (mut scratch,mut clear)=(HashMap::new(),HashSet::new());
+        node.post_order(|node,inputs|{
+            let cost=node.cost_of_with(inputs,&mut |id|self.scene.scale_sources.is_known_empty_paint(self.r,id,contact));
+            scratch.insert(std::ptr::from_ref(node),cost.1);
+            if cost.2 {clear.insert(std::ptr::from_ref(node));}
+            cost
+        });
         let mut steps=vec![Step::Uncached(node.clone(),output)];
         let mut values=Vec::new();
         while let Some(step)=steps.pop() {
-            if let Err(error)=self.step(step,&mut steps,&mut values,&scratch) {self.unwind(error,&mut steps,&mut values)?;}
+            if let Err(error)=self.step(step,&mut steps,&mut values,&scratch,&clear) {self.unwind(error,&mut steps,&mut values)?;}
         }
         Ok(values.pop().unwrap())
     }
-    fn step(&mut self,step:Step,steps:&mut Vec<Step>,values:&mut Vec<Value>,scratch:&HashMap<*const Expression,u32>)->Result<(),GpuRasterError> {
+    fn step(&mut self,step:Step,steps:&mut Vec<Step>,values:&mut Vec<Value>,scratch:&HashMap<*const Expression,u32>,clear:&HashSet<*const Expression>)->Result<(),GpuRasterError> {
         match step {
             Step::Into(node)=>{
+                if clear.contains(&Arc::as_ptr(&node)) {
+                    values.push(Value::Color([0.;4]));
+                    return Ok(());
+                }
                 let region=self.region.in_frame(self.cache.plan.extent);
                 if self.cache.graph.caches(&node) && !self.cache.contact_reads(&node)
                     && DocRect::from(region)==self.region && self.cache.page_key(node.clone(),region).plan().bounds==region {
@@ -758,8 +788,11 @@ impl Evaluator<'_> {
             Step::Combine {back_first,blend,flags,output}=>{
                 let second=values.pop().unwrap();let first=values.pop().unwrap();
                 let (front,back)=if back_first {(second,first)}else {(first,second)};
-                values.push(if blend==0 && flags==0 && matches!(front,Value::Color(c) if c==[0.;4]) {self.materialize(back,output)?}
-                    else {self.draw(front,back,layer_core::LayerBlend::ALL[blend as usize],flags,0,output)?});
+                values.push(match (front,back) {
+                    (Value::Color(c),back) if flags==0 && c==[0.;4]=>if output.is_some() {self.materialize(back,output)?}else {back},
+                    (front,Value::Color(c)) if blend==0 && flags==0 && c==[0.;4]=>if output.is_some() {self.materialize(front,output)?}else {front},
+                    (front,back)=>self.draw(front,back,layer_core::LayerBlend::ALL[blend as usize],flags,0,output)?,
+                });
             }
             Step::Effect(mut pending)=>{
                 self.effect_operand(&mut pending,values.pop().unwrap())?;

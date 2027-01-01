@@ -30,6 +30,7 @@ pub(super) struct Source {
     base: Option<([u32; 2], layer_core::authored::PaintBasePolicy)>,
     mask: Option<metadata::MaskMetadata>,
     node: graph::Node,
+    pub(super) has_input: bool,
     pub(super) damage: Damage,
 }
 
@@ -76,23 +77,34 @@ pub(crate) struct Sources {
     pub(in crate::scene) prepared: Option<(super::super::MotionSplit, (OccurrenceHandle, super::super::vectors::Moving), DocRect)>,
 }
 impl Sources {
+    pub(super) fn is_known_empty_paint(&self, r: &WgpuRasterizer, id: SourceTarget, contact: Option<SourceTarget>) -> bool {
+        matches!(id, SourceTarget::Paint(_))
+            && contact != Some(id)
+            && !r.transforms.as_ref().is_some_and(|t| t.display_source(id))
+            && self.entries.get(&id).is_some_and(|source| !source.has_input)
+    }
     pub fn prepare(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, batch_tiles: &[Vec<brush_tiles::BrushTile>]) {
         let mut wanted = BTreeSet::new();
         self.object_moving = r.moving_layer;
         for &handle in packet.scene.order() {
             let occurrence = packet.scene.occurrence(handle).unwrap();
             let visible = packet.scene.visible(handle);
-            let stroked = packet.scene.source_target(handle).is_some_and(|id| packet.dab_batches.iter().any(|batch| batch.target == id));
-            if visible && occurrence.kind() == LayerKind::Paint && occurrence.is_artwork() && (stroked || stack::has_content(r, packet.scene, handle)) {
+            if visible && occurrence.kind() == LayerKind::Paint && occurrence.is_artwork() {
                 let id = packet.scene.source_target(handle).unwrap();
+                let has_input = paint_has_input(r, packet, handle, id, None);
                 if wanted.insert(id) { self.update(r, packet, handle, false); }
                 let source = self.entries.get_mut(&id).unwrap();
+                source.has_input = has_input;
                 source.raster = packet.scene.paint_source(handle).unwrap().raster.identity();
                 let watercolor = source.watercolor;
-                source.damage=Damage::from_regions(packet.dab_batches.iter().zip(batch_tiles).filter(|(batch,_)|batch.target==id && !crate::uses_stamp_storage_batch(batch)).flat_map(|(batch,tiles)|tiles.iter()
-                    .filter(move |tile|batch.kind!=DabBatchKind::Preview || !r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(id,tile.coordinate))).map(Damage::tile_region))
-                    .chain(r.stamp_frame_damage_regions(id)).chain(r.transform_damage.iter().filter(|(target,_)|*target==id).map(|(_,region)|*region)))
-                    .expand(watercolor.map_or(0,|style|style.radius()),source.extent).intersect(PixelRect::full(source.extent)).map(|region|region.translated(source.phase));
+                source.damage = if has_input {
+                    Damage::from_regions(packet.dab_batches.iter().zip(batch_tiles).filter(|(batch,_)|batch.target==id && !crate::uses_stamp_storage_batch(batch)).flat_map(|(batch,tiles)|tiles.iter()
+                        .filter(move |tile|batch.kind!=DabBatchKind::Preview || !r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(id,tile.coordinate))).map(Damage::tile_region))
+                        .chain(r.stamp_frame_damage_regions(id)).chain(r.transform_damage.iter().filter(|(target,_)|*target==id).map(|(_,region)|*region)))
+                        .expand(watercolor.map_or(0,|style|style.radius()),source.extent).intersect(PixelRect::full(source.extent)).map(|region|region.translated(source.phase))
+                } else {
+                    Damage::EMPTY
+                };
             }
             if let Some((mask, _)) = packet.scene.mask(handle).filter(|(mask, _)| mask.enabled && (visible || packet.inspect_mask == Some(handle)))
                 && wanted.insert(SourceTarget::Coverage(mask.source)) { self.update(r, packet, handle, true); }
@@ -119,7 +131,7 @@ impl Sources {
         let moving = r.moving_layer.is_some_and(|layer| std::iter::successors(Some(handle), |h| scene.parent(*h)).any(|h| h == layer));
         let source = self.entries.entry(id).or_insert_with(|| Source {
             extent, phase: settled, window: window(settled), updates: 0, blend_space, raster: 0, watercolor, raw_material, tone, source: None, base: None, mask: None,
-            node: Source::node(id, extent, settled, pigment_only, tone), damage: Damage::EMPTY,
+            node: Source::node(id, extent, settled, pigment_only, tone), has_input: is_mask, damage: Damage::EMPTY,
         });
         let (phase, window) = if raw_material { ([0; 2], None) } else if moving { (source.phase, None) } else { (settled, window(settled)) };
         let was_pigment_only = !is_mask && (source.watercolor.is_none() || source.raw_material);
@@ -134,6 +146,7 @@ impl Sources {
         source.source = image;
         source.base = base;
         source.mask = mask;
+        if is_mask { source.has_input = true; }
 
     }
 
@@ -211,7 +224,7 @@ impl Cache {
             let clipped=DocRect::from(region.intersect(PixelRect::full(self.plan.extent))).intersect(self.plan.doc_bounds);
             if clipped.is_empty() {return Vec::new();}
             return candidates.iter().copied()
-                .filter(|&(handle,id)|target_eligible(r,packet,handle,id))
+                .filter(|&(handle,id)|target_eligible(r,packet,handle,id,self.contact_target()))
                 .filter_map(|(handle,id)|self.source_request(scene,r,packet,self.plan,expected.as_deref(),region,tiled,handle,id,&[clipped]))
                 .collect();
         }
@@ -238,7 +251,7 @@ impl Cache {
             };
             (!open.is_empty()).then(||cell_plan::Footprint::of(root,packet.scene,Damage::from_regions(open),extent,level,detail).reduced)
         }).flatten();
-        targets(r,packet).filter(|(_,id)|whole.contains_key(id))
+        targets(r,packet,self.contact_target()).filter(|(_,id)|whole.contains_key(id))
             .filter_map(|(handle,id)| {
                 let required:Vec<DocRect>=if inside.contains(&id) {partial.as_ref()?.get(&id).cloned().unwrap_or_default()}else {whole[&id].iter().copied().chain(read).collect()}
                     .into_iter().map(|area|area.intersect(input.doc_bounds)).filter(|area|!area.is_empty()).collect();
@@ -295,7 +308,8 @@ impl Cache {
         let mut areas=if target==Root::Store {roots.iter().map(|node|(self.page_key(node.clone(),region),region)).collect()}else {Vec::new()};
         areas.extend(self.held_halves(region).into_iter().map(|(key,cell,_)|(key,cell)));
         areas.extend(sources);
-        let cost=root.cost();
+        let contact=self.contact_target();
+        let cost=root.cost_with(|id|scene.scale_sources.is_known_empty_paint(r,id,contact));
         let scratch=if cost.0==0 || roots.iter().all(|node|self.graph.fused_transform(r,node)) {0}else {cost.1 as usize+1};
         self.accept_working(scene,r,interest,areas,native,[scratch,0],input,tiled,class,objects,allowance,closed,stream,encoder)
     }
@@ -798,7 +812,7 @@ impl Scene {
     )->bool {
         let Some(source)=self.scale_sources.entries.get(&id) else {return false;};
         let Some(paint)=scene.source_owner(id).and_then(|owner|scene.paint_source(owner)) else {return false;};
-        if source.blend_space!=layer_core::BlendSpace::Linear || source.tone!=0 || source.extent!=extent || source.raster!=paint.raster.identity()
+        if !source.has_input || source.blend_space!=layer_core::BlendSpace::Linear || source.tone!=0 || source.extent!=extent || source.raster!=paint.raster.identity()
             || self.scale_pages.lock().unwrap().expected().is_none_or(|frame|frame.preview_for(id).is_some() || frame.capture_for(id).is_some())
             || (source.watercolor.is_some() && !source.raw_material) || source.phase!=crate::scene::page_phase(scene.target_offset(id))
             || source.base!=paint.base.as_ref().map(|base|(base.offset,base.policy))
@@ -1650,5 +1664,126 @@ mod replacement_tests {
         assert!(cache.pivot_missing(cache.plan.bounds),"evicting one cell half makes pivot_missing true");
         let reopened=cache.region_sources(scene,&r,frame,cache.plan.bounds,false);
         assert!(reopened.len()>1,"missing half re-opens inside layer requests");
+    }
+
+    #[test]
+    fn hundred_empty_layers_on_tight_tier_keep_zero_empty_requests_bounded_scratch_and_exact_pixels() {
+        let extent = [512, 256];
+        let pattern = layer_core::color::source::rgba8_source(extent, |x, y| {
+            [((x * 3) % 251) as u8, ((y * 5) % 241) as u8, (((x + y) * 7) % 239) as u8, 255]
+        });
+        fn make_frame(doc: &layer_core::Document, extent: [u32; 2]) -> FramePacket<'_> {
+            let mut frame = crate::test_support::packet(doc.scene(), extent);
+            frame.composite_all = false;
+            frame.view.width_px = extent[0] / 2;
+            frame.view.height_px = extent[1] / 2;
+            frame.view.document_to_surface = [0.5, 0., 0., 0.5, 0., 0.];
+            frame
+        }
+        let max_err = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b).flat_map(|(p, q)| (0..4).map(move |c| (p[c] - q[c]).abs())).fold(0.0f32, f32::max)
+        };
+
+        let mut doc_ctrl = crate::scene::scale::tests::document_at(extent);
+        let ctrl_backdrop = crate::scene::scale::tests::paint_occurrence(&mut doc_ctrl, "Pattern", Some(pattern.clone()));
+        crate::scene::scale::tests::set_root_entries(&mut doc_ctrl, vec![ctrl_backdrop]);
+
+        let mut r_ctrl = WgpuRasterizer::new_native_headless(doc_ctrl.composition().color).unwrap();
+        let before_ctrl = crate::test_support::PassCounts::snapshot();
+        crate::test_support::submit_settled(&mut r_ctrl, make_frame(&doc_ctrl, extent));
+        let counts_ctrl = crate::test_support::PassCounts::snapshot().delta(before_ctrl);
+        let ctrl_pixels = crate::scene::scale::tests::display_pixels(&r_ctrl);
+        let ctrl_used = r_ctrl.scene_tiers.display.used();
+        let ctrl_gpu = r_ctrl.scene_tiers.gpu.used();
+        let ctrl_pool = r_ctrl.scene.as_ref().unwrap().pool.len();
+        let ctrl_output = r_ctrl.scale_display.as_ref().unwrap().output.len();
+        let ctrl_pages = r_ctrl.scale_display.as_ref().unwrap().pages.lock().unwrap().retained_pages().len();
+        let scratch_page = super::super::super::scratch_page_bytes(r_ctrl.device.working_format());
+        let missing_array = super::super::super::sources::ARRAY_BYTES
+            .saturating_sub(r_ctrl.source_tiles.borrow().gpu_bytes());
+
+        let mut doc_100 = crate::scene::scale::tests::document_at(extent);
+        let backdrop = crate::scene::scale::tests::paint_occurrence(&mut doc_100, "Pattern", Some(pattern.clone()));
+        let backdrop_id = doc_100.scene().source_target(backdrop).unwrap();
+        let mut entries = Vec::with_capacity(101);
+        let mut empty_ids = Vec::with_capacity(100);
+        let paint_blends: Vec<_> = layer_core::LayerBlend::ALL.iter().copied()
+            .filter(|&blend| blend != layer_core::LayerBlend::PassThrough)
+            .collect();
+        for index in 0..100usize {
+            let handle = crate::scene::scale::tests::paint_occurrence(&mut doc_100, "Empty", None);
+            doc_100.artwork.occurrences.get_mut(handle).unwrap().blend = paint_blends[index % paint_blends.len()];
+            empty_ids.push(doc_100.scene().source_target(handle).unwrap());
+            entries.push(handle);
+        }
+        entries.push(backdrop);
+        crate::scene::scale::tests::set_root_entries(&mut doc_100, entries);
+
+        let mut r_tight = WgpuRasterizer::new_native_headless(doc_100.composition().color).unwrap();
+        r_tight.scene_tiers.gpu.update_limit(ctrl_gpu + 2 * scratch_page);
+        r_tight.scene_tiers.display.update_limit(ctrl_used + missing_array + 2 * scratch_page);
+        let frame_100 = make_frame(&doc_100, extent);
+        let before_100 = crate::test_support::PassCounts::snapshot();
+        crate::test_support::submit_settled(&mut r_tight, frame_100);
+        let counts_100 = crate::test_support::PassCounts::snapshot().delta(before_100);
+
+        let scene = r_tight.scene.as_ref().unwrap();
+        let cache = r_tight.scale_display.as_ref().unwrap();
+        assert_eq!(cache.plan.level, 1);
+        let requests = cache.region_sources(scene, &r_tight, frame_100, cache.plan.bounds, true);
+        let request_ids: Vec<_> = requests.iter().map(|(id, _)| *id).collect();
+        assert_eq!(request_ids, vec![backdrop_id], "only painted backdrop may be requested");
+        for &id in &empty_ids {
+            let entry = &scene.scale_sources.entries[&id];
+            assert!(!entry.has_input, "empty layer must have has_input=false");
+            assert_eq!(entry.updates, 0, "empty layer must trigger zero reductions");
+        }
+        let retained_100 = cache.pages.lock().unwrap().retained_pages();
+        let resident_empty = retained_100.iter()
+            .filter(|page| page.key.source.is_some_and(|id| empty_ids.contains(&id)))
+            .count();
+        assert_eq!(resident_empty, 0, "no empty layer source page may reside in Store");
+        assert!(retained_100.len() <= ctrl_pages, "retained pages must not grow with 100 empty layers ({} vs {})", retained_100.len(), ctrl_pages);
+        assert_eq!(
+            cache.graph.root.as_ref().unwrap().cost_with(|id| scene.scale_sources.is_known_empty_paint(&r_tight, id, None)),
+            (0, 0),
+            "100 empty layers over aligned backdrop must cost zero scratch",
+        );
+        assert!(r_tight.scene_tiers.gpu.used() <= ctrl_gpu,
+            "100 empty layers must not add gpu scratch bytes (gpu {} vs {})",
+            r_tight.scene_tiers.gpu.used(), ctrl_gpu);
+        assert!(scene.pool.len() <= ctrl_pool && cache.output.len() <= ctrl_output,
+            "scratch must stay bounded by control (pool {} vs {}, output {} vs {})",
+            scene.pool.len(), ctrl_pool, cache.output.len(), ctrl_output);
+        assert_eq!(counts_100.scene_dispatches, counts_ctrl.scene_dispatches,
+            "100 empty layers across all blend modes must add zero extra compose passes");
+        let pixels_100 = crate::scene::scale::tests::display_pixels(&r_tight);
+        let err_100 = max_err(&pixels_100, &ctrl_pixels);
+        assert!(err_100 < 5e-4, "all paint blend modes over pattern must match backdrop within half-float rounding (err={err_100})");
+
+        let mut doc_masked = crate::scene::scale::tests::document_at(extent);
+        let masked_pattern = crate::scene::scale::tests::paint_occurrence(&mut doc_masked, "Masked", Some(pattern.clone()));
+        let half = layer_core::Selection::polygon(
+            [[256., 0.], [512., 0.], [512., 256.], [256., 256.]].map(|[x, y]| layer_core::Point { x, y }).to_vec(),
+        ).unwrap();
+        crate::scene::scale::tests::coverage_mask(&mut doc_masked, masked_pattern, [0, 0], Some(half.clone()));
+        let empty_top = crate::scene::scale::tests::paint_occurrence(&mut doc_masked, "EmptyTop", None);
+        doc_masked.artwork.occurrences.get_mut(empty_top).unwrap().blend = layer_core::LayerBlend::Multiply;
+        crate::scene::scale::tests::set_root_entries(&mut doc_masked, vec![empty_top, masked_pattern]);
+
+        let mut doc_masked_ref = crate::scene::scale::tests::document_at(extent);
+        let ref_pattern = crate::scene::scale::tests::paint_occurrence(&mut doc_masked_ref, "Masked", Some(pattern));
+        crate::scene::scale::tests::coverage_mask(&mut doc_masked_ref, ref_pattern, [0, 0], Some(half));
+        crate::scene::scale::tests::set_root_entries(&mut doc_masked_ref, vec![ref_pattern]);
+
+        let mut r_masked = WgpuRasterizer::new_native_headless(doc_masked.composition().color).unwrap();
+        let mut r_masked_ref = WgpuRasterizer::new_native_headless(doc_masked_ref.composition().color).unwrap();
+        crate::test_support::submit_settled(&mut r_masked, make_frame(&doc_masked, extent));
+        crate::test_support::submit_settled(&mut r_masked_ref, make_frame(&doc_masked_ref, extent));
+        let masked_pixels = crate::scene::scale::tests::display_pixels(&r_masked);
+        let masked_ref_pixels = crate::scene::scale::tests::display_pixels(&r_masked_ref);
+        assert!(max_err(&masked_pixels, &masked_ref_pixels) < 1e-6, "flagged mask control must match unstacked masked reference");
+        assert!(max_err(&masked_pixels, &ctrl_pixels) > 0.1, "flagged mask control must remain active and differ from unmasked backdrop");
     }
 }

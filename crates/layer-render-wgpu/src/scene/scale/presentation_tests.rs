@@ -1438,7 +1438,8 @@ fn withdrawn_finger_dab_keeps_the_parked_level_for_the_next_crossing() {
         let parked = engine.backend().scale_display.as_ref().unwrap().releasable_window_charges();
         assert!(parked > 0, "{label}: 0.26 stays parked at 0.2");
         if empty_top {
-            assert!(!engine.backend().scene.as_ref().unwrap().scale_sources.entries.contains_key(&target), "{label}: empty working layer is omitted from sources at rest");
+            let entry = &engine.backend().scene.as_ref().unwrap().scale_sources.entries[&target];
+            assert!(!entry.has_input && entry.updates == 0, "{label}: empty working layer has no input or source updates at rest");
         }
 
         for attempt in 0..2 {

@@ -1750,6 +1750,45 @@ fn pivot_halves_bound_edit_recomposition_independently_of_layer_count_and_preser
     assert_eq!(pivot_edit_work(8), pivot_edit_work(32), "an edit's committed pages and prepared-half composition texels must not depend on the layer count");
 }
 
+#[test]
+fn layers_without_paint_above_the_edited_one_store_no_prepared_half_until_they_have_paint() {
+    let mut doc = document();
+    let paper = *doc.scene().order().last().unwrap();
+    let (below, edited) = (copy_paint(&mut doc, 0), copy_paint(&mut doc, 0));
+    doc.artwork.occurrences.get_mut(edited).unwrap().opacity = 0.5;
+    let above = [paint_occurrence(&mut doc, "Above", None), paint_occurrence(&mut doc, "Top", None)];
+    set_root_entries(&mut doc, vec![above[1], above[0], edited, below, paper]);
+    let extent = doc.composition().size;
+    let edit = |r: &mut WgpuRasterizer, doc: &Document, step: u64| {
+        let dab = crate::tests::test_dab([60. + 40. * step as f32, 90.], [0.9, 0.02, 0.1, 0.7], 1.);
+        let batch = DabBatch { stroke_id: layer_core::StrokeId(step), ..dab_batch(source_at(doc, 2), crate::layer_tests::preset_style(DefaultBrushPreset::GPen), dab.bounds()) };
+        let frame = FramePacket { composite_all: false, ..packet(doc.scene(), extent) };
+        crate::test_support::submit_settled(r, FramePacket { dabs: &[dab], dab_batches: &[batch], ..frame });
+        crate::test_support::submit_settled(r, frame);
+    };
+    let stored = |r: &WgpuRasterizer| {
+        let cache = r.scale_display.as_ref().unwrap();
+        let parts = cache.graph.parts.as_ref().unwrap();
+        [&parts.nodes[0], &parts.nodes[2]].map(|half| pages::coordinates(cache.plan.bounds, cache.plan.level).filter(|coordinate| {
+            let cell = pages::bounds(*coordinate, cache.plan.level, cache.plan.extent).intersect(cache.plan.bounds);
+            let key = cache.page_key(half.clone(), cell);
+            let store = cache.pages.lock().unwrap();
+            store.has(&key, cell, pages::Accuracy::Display, cache.required_input_level()) || store.has(&key, cell, pages::Accuracy::Exact, 0)
+        }).count())
+    };
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { composite_all: false, ..packet(doc.scene(), extent) });
+    for step in 1..3 { edit(&mut r, &doc, step); }
+    let [none, lower] = stored(&r);
+    assert!(none == 0 && lower > 0, "only the lower half is stored while the layers above have no paint: {none} above, {lower} below");
+
+    let SourceTarget::Paint(paint) = doc.scene().source_target(above[0]).unwrap() else { unreachable!() };
+    doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::authored::PaintBase::new(rgba8_source(extent, |x, _| [20, 200, (x % 251) as u8, 120]).into()));
+    for step in 3..5 { edit(&mut r, &doc, step); }
+    let [upper, lower] = stored(&r);
+    assert!(upper > 0 && lower > 0, "the upper half is stored once a layer above has paint: {upper} above, {lower} below");
+}
+
 fn pivot_edit_work(layers: usize) -> Vec<(u64,Option<u64>)> {
     const PARTS: usize = 2;
     const WINDOW_REDUCTION: u32 = 1;
@@ -1770,9 +1809,10 @@ fn pivot_edit_work(layers: usize) -> Vec<(u64,Option<u64>)> {
         p.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
         p
     }
-    crate::test_support::submit_published(&mut r, frame(doc.scene(), extent));
+    crate::test_support::submit_settled(&mut r, frame(doc.scene(), extent));
     crate::test_support::submit_published(&mut exact, frame(doc.scene(), extent));
-    assert!(!r.scene.as_ref().unwrap().scale_sources.entries.contains_key(&source_at(&doc,middle)));
+    let empty_source = &r.scene.as_ref().unwrap().scale_sources.entries[&source_at(&doc, middle)];
+    assert!(!empty_source.has_input && empty_source.updates == 0);
     let plan = r.scale_display.as_ref().unwrap().plan;
     let pages_under = |cell: PixelRect, levels: std::ops::Range<i32>| levels.map(|level| pages::coordinates(cell, level).count()).sum::<usize>();
     let mut work = Vec::new();
@@ -2202,7 +2242,8 @@ fn scaled_composition_preserves_exact_paint_and_replaces_full_display() {
     submit_published(&mut r, p);
     submit_published(&mut exact, p);
 
-    assert!(!r.scene.as_ref().unwrap().scale_sources.entries.contains_key(&source_at(&doc,0)));
+    let empty_source = &r.scene.as_ref().unwrap().scale_sources.entries[&source_at(&doc, 0)];
+    assert!(!empty_source.has_input && empty_source.updates == 0);
     assert!(r.scale_display.as_ref().unwrap().storage_bytes() < 1 << 20);
     let original = display_pixels(&r);
     let reference = pixels(&exact, crate::test_support::document_texture(&exact));

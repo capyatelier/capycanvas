@@ -250,6 +250,7 @@ impl Cache {
         use_tiles(r,self.plan,packet,Some(scene)) && !(self.plan.level>0 && self.graph.fused_transform(r,root))
     }
     pub(crate) fn contact_id(&self)->Option<u64> {self.gesture.as_ref().map(|contact|contact.id)}
+    pub(super) fn contact_target(&self)->Option<SourceTarget> {self.gesture.as_ref().map(|contact|contact.target)}
     #[cfg(test)]
     pub(super) fn contact_reader_edges(&self,region:PixelRect)->usize {
         let reached=self.reached_cells(region.into());

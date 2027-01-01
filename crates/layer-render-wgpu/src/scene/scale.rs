@@ -399,7 +399,7 @@ fn request_at(r: &WgpuRasterizer, packet: FramePacket<'_>, level: i32) -> Result
     }
     let transform_room = r.memory.retention_grant().min(r.memory.display_limit())
         .saturating_sub(r.composition_storage_bytes() + r.navigator.storage_bytes() + r.retired_display_bytes.used() + r.memory.working_limit());
-    let fits = transform_fits && (transform_bytes == 0 || transform_bytes <= transform_room) && targets(r, packet).all(|(_, id)| {
+    let fits = transform_fits && (transform_bytes == 0 || transform_bytes <= transform_room) && targets(r, packet, r.scale_display.as_ref().and_then(Cache::contact_target)).all(|(_, id)| {
         let source = source_plan(input, source_frame(r.scene.as_ref().map(|s| &s.scale_sources), packet.scene, id), packet.scene.target_extent(id), r.moving_layer == packet.scene.source_owner(id), 0);
         (plan.level == 0 && source.level == 0) || source.size.iter().all(|size| *size <= r.device.limits().max_texture_dimension_2d)
     });
@@ -547,7 +547,28 @@ fn overview_plan(plan: display_mips::Plan, display_limit: u64) -> display_mips::
     display_mips::Plan::at(plan.extent, level.max(plan.level + 1))
 }
 
-fn target_eligible(r: &WgpuRasterizer, packet: FramePacket<'_>, handle: OccurrenceHandle, target: SourceTarget) -> bool {
+pub(super) fn paint_has_input(
+    r: &WgpuRasterizer,
+    packet: FramePacket<'_>,
+    handle: OccurrenceHandle,
+    target: SourceTarget,
+    contact: Option<SourceTarget>,
+) -> bool {
+    let scene = packet.scene;
+    contact == Some(target)
+        || stack::has_content(r, scene, handle)
+        || scene.paint_source(handle).is_some_and(|paint| !paint.raster.is_empty() || !paint.operations.is_empty())
+        || packet.dab_batches.iter().any(|batch| batch.target == target)
+        || r.transform_preview.as_ref().is_some_and(|preview| preview.targets.iter().any(|entry| entry.target == target))
+}
+
+fn target_eligible(
+    r: &WgpuRasterizer,
+    packet: FramePacket<'_>,
+    handle: OccurrenceHandle,
+    target: SourceTarget,
+    contact: Option<SourceTarget>,
+) -> bool {
     #[cfg(test)]
     crate::test_support::PassCounts { source_target_visits: 1, ..Default::default() }.record();
     let scene = packet.scene;
@@ -555,20 +576,22 @@ fn target_eligible(r: &WgpuRasterizer, packet: FramePacket<'_>, handle: Occurren
     let visible = scene.visible(handle);
     match target {
         SourceTarget::Paint(_) => visible && occurrence.is_artwork() && occurrence.kind() == LayerKind::Paint
-            && (stack::has_content(r, scene, handle) || scene.paint_source(handle).is_some_and(|paint| !paint.raster.is_empty() || !paint.operations.is_empty())
-                || packet.dab_batches.iter().any(|batch| batch.target == target)
-                || r.native_color_coordinates(target).next().is_some()),
+            && paint_has_input(r, packet, handle, target, contact),
         SourceTarget::Coverage(_) => scene.mask(handle).is_some_and(|(mask, _)| mask.enabled && (packet.inspect_mask == Some(handle) || visible)),
         SourceTarget::Selection(_) => false,
     }
 }
 
-fn targets<'r, 'p: 'r>(r: &'r WgpuRasterizer, packet: FramePacket<'p>) -> impl Iterator<Item = (OccurrenceHandle, SourceTarget)> + 'r {
+fn targets<'r, 'p: 'r>(
+    r: &'r WgpuRasterizer,
+    packet: FramePacket<'p>,
+    contact: Option<SourceTarget>,
+) -> impl Iterator<Item = (OccurrenceHandle, SourceTarget)> + 'r {
     packet.scene.order().iter().copied().flat_map(move |handle| {
         let scene = packet.scene;
-        let paint = scene.source_target(handle).filter(|&target| target_eligible(r, packet, handle, target));
+        let paint = scene.source_target(handle).filter(|&target| target_eligible(r, packet, handle, target, contact));
         let mask = scene.mask(handle).map(|(mask, _)| SourceTarget::Coverage(mask.source))
-            .filter(|&target| target_eligible(r, packet, handle, target));
+            .filter(|&target| target_eligible(r, packet, handle, target, contact));
         paint.into_iter().chain(mask).map(move |target| (handle, target))
     })
 }
@@ -956,7 +979,7 @@ impl Cache {
         for cache in std::iter::once(self).chain(self.overview.as_deref()) {
             let [reduced,_]=cache.domains(packet,cache.detail(r,packet));
             let input=cache.input_plan(packet.scene);
-            for (_,id) in targets(r,packet).filter(|(_,id)|reduced.contains(id) && sources.entries.contains_key(id)
+            for (_,id) in targets(r,packet,cache.contact_target()).filter(|(_,id)|reduced.contains(id) && sources.entries.contains_key(id)
                 && !fine_source(cache.evaluation,r.transform_preview.as_ref(),*id) && !r.transforms.as_ref().is_some_and(|t|t.display_source(*id))) {
                 let plan=source_plan(input,source_frame(Some(sources),packet.scene,id),packet.scene.target_extent(id),r.moving_layer==packet.scene.source_owner(id),0);
                 if !plan.bounds.is_empty() {windows.push(sources.entries[&id].interest(r,id,plan,plan.bounds,cache.evaluation));}
@@ -2285,6 +2308,9 @@ impl Evaluator<'_> {
         display_mips::texel_rect(plan.doc_bounds.local(self.region), plan.level)
     }
     fn source(&mut self, id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: f32) -> Result<Value, GpuRasterError> {
+        if self.scene.scale_sources.is_known_empty_paint(self.r, id, self.cache.contact_target()) {
+            return Ok(Value::Color([0.; 4]));
+        }
         let value = self.source_pixels(id, frame, extent, outside)?;
         if self.cache.plan.level <= 0 || !mapped_material(self.r, self.packet, id)
             || self.r.transforms.as_ref().is_some_and(|t| t.display_source(id)) { return Ok(value); }

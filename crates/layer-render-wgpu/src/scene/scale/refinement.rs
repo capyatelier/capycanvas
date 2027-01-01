@@ -149,8 +149,7 @@ impl Cache {
         if key.level!=self.plan.level || !self.shows(&key.expression) {self.pages.lock().unwrap().set_optional(key);}
     }
     pub(super) fn pivot_half_nodes(&self)->[Option<&graph::Node>;2] {
-        let Some(parts)=self.graph.parts.as_ref() else {return [None,None];};
-        [&parts.nodes[0],&parts.nodes[2]].map(|node|(!graph::Expression::is_clear(node) && self.graph.caches(node)).then_some(node))
+        self.graph.halves().map(|half|half.filter(|node|self.graph.caches(node)))
     }
     pub(super) fn pivot_half_keys(&self)->[Option<pages::Key>;2] {
         self.pivot_half_nodes().map(|node|node.map(|node|self.page_key(node.clone(),self.plan.bounds)))
@@ -365,8 +364,8 @@ impl Cache {
     }
 
     fn cell_parts(&self,cell:&pages::Key)->Vec<pages::Key> {
-        std::iter::once(cell.expression.clone()).chain(self.graph.parts.as_ref().filter(|_|self.graph.content.as_ref()==Some(&cell.expression))
-            .map(|parts|[parts.nodes[0].clone(),parts.nodes[2].clone()]).into_iter().flatten().filter(|node|!graph::Expression::is_clear(node)))
+        let halves=if self.graph.content.as_ref()==Some(&cell.expression) {self.graph.halves()}else {[None;2]};
+        std::iter::once(cell.expression.clone()).chain(halves.into_iter().flatten().cloned())
             .map(|expression|pages::Key {expression,..cell.clone()}).collect()
     }
     fn continues_admitted(&self,key:&pages::Key)->bool {self.streaming.units.iter().any(|unit|self.cell_parts(&unit.interest.key).contains(key))}
@@ -406,15 +405,15 @@ impl Cache {
         key: &pages::Key, class: &dyn Fn(PixelRect)->Class, allowance: Allowance,
     ) -> Result<Outcome, GpuRasterError> {
         let region=key.plan().bounds;
-        let Some(graph::Parts {nodes,scopes})=self.graph.parts.as_ref().filter(|_|self.graph.content.as_ref()==Some(&key.expression) && self.folds_halves(key,class(region)))
-            .map(|parts|graph::Parts {nodes:parts.nodes.clone(),scopes:parts.scopes.clone()}) else {
+        let Some((nodes,scopes))=self.graph.parts.as_ref().filter(|_|self.graph.content.as_ref()==Some(&key.expression) && self.folds_halves(key,class(region)))
+            .map(|parts|(self.graph.halves().map(|half|half.cloned()),parts.scopes.clone())) else {
             let scope=self.graph.parts.as_ref().and_then(|parts|parts.nodes.iter().position(|node|*node==key.expression).map(|index|parts.scopes[index].clone()));
             return self.exact_capture(scene,r,packet,encoder,budget,pass,pinned,key,scope.as_ref(),None,class,allowance);
         };
         let mut halves=[None,None];
         for (half,index) in [(0,0),(1,2)] {
-            if graph::Expression::is_clear(&nodes[index]) {continue;}
-            let part=pages::Key {expression:nodes[index].clone(),..key.clone()};
+            let Some(node)=&nodes[half] else {continue;};
+            let part=pages::Key {expression:node.clone(),..key.clone()};
             if self.pages.lock().unwrap().get(&part,region,pages::Accuracy::Exact,0,class(region)).is_none() {
                 match self.exact_capture(scene,r,packet,encoder,budget,pass,pinned,&part,Some(&scopes[index]),None,class,allowance)? {
                     Outcome::Committed=>{},
@@ -458,7 +457,8 @@ impl Cache {
         let filtered=if scene.images.input_updates==drawn_before {region}else {window.in_frame(packet.document_extent)};
         let folds=halves.as_ref().map_or(0,|halves|halves.iter().flatten().count() as u64+1);
         let work=region.area().saturating_mul((inputs.reads()+folds).max(1)).saturating_add(filtered.area().saturating_mul(passes));
-        let scratch=self.graph.root.as_ref().unwrap().cost().1 as usize+1;
+        let contact=self.contact_target();
+        let scratch=self.graph.root.as_ref().unwrap().cost_with(|id|scene.scale_sources.is_known_empty_paint(r,id,contact)).1 as usize+1;
         let interest=Self::exact_interest(key.clone(),region);
         if bounded && self.full(r,budget,work) {
             self.streaming.turned=work;pass.closed=Some(Closed::Full);

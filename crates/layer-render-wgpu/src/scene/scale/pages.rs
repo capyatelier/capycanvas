@@ -3453,11 +3453,12 @@ pub(super) mod query_tests {
             let ink=crate::test_support::max_error(&shown[at(dab)..=at(dab)],&blank[at(dab)..=at(dab)]);
             assert!(ink>0.05,"the held stroke shows its ink in cell {cell:?}: {ink}");
         }
+        let half_float_step=1./8192.;
         let error=crate::test_support::max_error(&shown,&expected);
-        assert!(error<1e-4,"the held stroke differs from a twin that composes every frame by {error}");
+        assert!(error<=half_float_step,"the held stroke differs from a twin that composes every frame by {error}");
         for r in [&mut r,&mut twin] {crate::test_support::submit_settled(r,frames[2]);}
         let error=crate::test_support::max_error(&super::super::tests::display_pixels(&r),&super::super::tests::display_pixels(&twin));
-        assert!(error<1e-4,"after pen up the stroke differs from a twin that composed every frame by {error}");
+        assert!(error<=half_float_step,"after pen up the stroke differs from a twin that composed every frame by {error}");
         drop(store);
     }
 

@@ -2220,4 +2220,152 @@ pub(super) mod tests {
         assert!(!stamped_b.snapshot.changed_targets(&stamped_a.snapshot).is_empty());
     }
 
+    #[test]
+    fn empty_leaf_keeps_root_keys_stable_and_changes_only_near_versions() {
+        use super::super::tests::{document_at, paint_occurrence, set_root_entries};
+        let extent = [1024, 256];
+        let plan = display_mips::Plan::at(extent, 0);
+        let cell_near = PixelRect::new(0, 0, 256, 256);
+        let cell_halo = PixelRect::new(256, 0, 512, 256);
+        let cell_far = PixelRect::new(768, 0, 1024, 256);
+
+        for (label, blend, use_pivot) in [
+            ("multiply", layer_core::LayerBlend::Multiply, false),
+            ("normal-pivot", layer_core::LayerBlend::Normal, true),
+        ] {
+            let mut doc = document_at(extent);
+            let backdrop_src = layer_core::color::source::rgba8_source(extent, |x, y| {
+                [((x * 3) % 251) as u8, ((y * 5) % 241) as u8, 170, 255]
+            });
+            let backdrop = paint_occurrence(&mut doc, "Backdrop", Some(backdrop_src));
+            let empty = paint_occurrence(&mut doc, "Empty", None);
+            {
+                let occ = doc.artwork.occurrences.get_mut(empty).unwrap();
+                occ.blend = blend;
+                occ.offset = [12, 0];
+            }
+            let target = doc.scene().source_target(empty).unwrap();
+            let paper = *doc.scene().order().last().unwrap();
+            if use_pivot {
+                let above_src = layer_core::color::source::rgba8_source(extent, |x, y| {
+                    [40, ((x + y) % 199) as u8, 120, 90]
+                });
+                let above = paint_occurrence(&mut doc, "Above", Some(above_src));
+                set_root_entries(&mut doc, vec![above, empty, backdrop, paper]);
+            } else {
+                set_root_entries(&mut doc, vec![empty, backdrop, paper]);
+            }
+
+            let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+            if use_pivot { r.pivot = Some(empty); }
+            let mut sources = sources::Sources::default();
+            let mut graph = graph::Graph::default();
+            let blend_space = doc.composition().blend;
+            let make_key = |expression: &graph::Node, cell: PixelRect| pages::Key {
+                source: None,
+                expression: expression.clone(),
+                extent,
+                color: r.document_color(),
+                blend_space,
+                level: 0,
+                coordinate: [cell.min_x() / PAGE_SIZE, cell.min_y() / PAGE_SIZE],
+                format: wgpu::TextureFormat::Rgba32Float,
+            };
+            let mut prepare_keys = |doc: &Document, frame: FramePacket<'_>| {
+                sources.prepare(&r, frame, &[]);
+                graph.prepare(&r, frame, &sources, plan, false).unwrap();
+                let content = graph.content.clone().unwrap();
+                let keys = [make_key(&content, cell_near), make_key(&content, cell_halo), make_key(&content, cell_far)];
+                let has_parts = graph.parts.is_some();
+                let _ = doc;
+                (content, keys, has_parts)
+            };
+
+            let empty_frame = packet(doc.scene(), extent);
+            let (content0, keys0, has_parts0) = prepare_keys(&doc, empty_frame);
+            if use_pivot {
+                assert!(has_parts0, "{label}: Normal pivot splits around stable empty leaf before ink");
+            }
+            let sig0 = prepared(&doc);
+            let ver = |sig: &Prepared, expr: &graph::Node, cell: PixelRect| {
+                sig.expected(expr, cell.into(), 0, 0).unwrap()
+            };
+            let v0_near = ver(&sig0, &content0, cell_near);
+            let v0_halo = ver(&sig0, &content0, cell_halo);
+            let v0_far = ver(&sig0, &content0, cell_far);
+
+            let mut data = RasterData::default();
+            data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, tile());
+            install(&mut doc, target, data);
+            let (content_tile, keys_tile, _) = prepare_keys(&doc, packet(doc.scene(), extent));
+            assert!(keys_tile == keys0, "{label}: first stored tile keeps near/halo/far root keys stable");
+            let sig_tile = prepared(&doc);
+            assert_eq!(v0_near.matches(&ver(&sig_tile, &content_tile, cell_near)), Some(false), "{label}: stored tile changes near version");
+            assert_eq!(v0_halo.matches(&ver(&sig_tile, &content_tile, cell_halo)), Some(false), "{label}: offset tile crossing into cell 1 changes halo version");
+            assert_eq!(v0_far.matches(&ver(&sig_tile, &content_tile, cell_far)), Some(true), "{label}: stored tile keeps far version equal");
+
+            install(&mut doc, target, RasterData::default());
+            let base = prepared(&doc);
+            let raw = base.versions(target).unwrap().clone();
+            let mut committed_roots = crate::stamp::StampOverlaySignature::default();
+            committed_roots.committed.set([0, 0], Some(layer_core::raster::ContentName::fresh()));
+            let sig_committed = base.advanced(
+                target,
+                raw.clone(),
+                None,
+                Some(raster::contents::StampView::update(&raw, RasterPlane::Color, committed_roots.clone(), None)),
+            );
+            let (content_stamp, keys_stamp, _) = prepare_keys(&doc, packet(doc.scene(), extent));
+            assert!(keys_stamp == keys0, "{label}: committed stamp keeps root keys stable");
+            assert_eq!(v0_near.matches(&ver(&sig_committed, &content_stamp, cell_near)), Some(false), "{label}: committed stamp changes near version");
+            assert_eq!(v0_halo.matches(&ver(&sig_committed, &content_stamp, cell_halo)), Some(false), "{label}: committed stamp changes halo version");
+            assert_eq!(v0_far.matches(&ver(&sig_committed, &content_stamp, cell_far)), Some(true), "{label}: committed stamp keeps far version equal");
+
+            let mut tip1_roots = committed_roots.clone();
+            tip1_roots.tip_id = 1;
+            tip1_roots.tip.set([0, 0], Some(layer_core::raster::ContentName::fresh()));
+            let sig_tip1 = base.advanced(
+                target,
+                raw.clone(),
+                None,
+                Some(raster::contents::StampView::update(&raw, RasterPlane::Color, tip1_roots, sig_committed.stamp_view(target).as_ref())),
+            );
+            let mut tip2_roots = committed_roots;
+            tip2_roots.tip_id = 2;
+            tip2_roots.tip.set([0, 0], Some(layer_core::raster::ContentName::fresh()));
+            let sig_tip2 = base.advanced(
+                target,
+                raw.clone(),
+                None,
+                Some(raster::contents::StampView::update(&raw, RasterPlane::Color, tip2_roots, sig_tip1.stamp_view(target).as_ref())),
+            );
+            let v_tip1_near = ver(&sig_tip1, &content_stamp, cell_near);
+            let v_tip1_halo = ver(&sig_tip1, &content_stamp, cell_halo);
+            let v_tip1_far = ver(&sig_tip1, &content_stamp, cell_far);
+            assert_eq!(v_tip1_near.matches(&ver(&sig_tip2, &content_stamp, cell_near)), Some(false), "{label}: tip replacement changes near version");
+            assert_eq!(v_tip1_halo.matches(&ver(&sig_tip2, &content_stamp, cell_halo)), Some(false), "{label}: tip replacement changes halo version");
+            assert_eq!(v0_far.matches(&v_tip1_far), Some(true), "{label}: tip 1 keeps far version equal");
+            assert_eq!(v0_far.matches(&ver(&sig_tip2, &content_stamp, cell_far)), Some(true), "{label}: tip 2 keeps far version equal");
+
+            let mut batch = dab_batch(target, dry_preview_style(), layer_core::Rect::from_extent([64; 2]));
+            batch.kind = DabBatchKind::Preview;
+            let dabs = [preview_dab(32.)];
+            let preview_frame = FramePacket { dab_batches: std::slice::from_ref(&batch), dabs: &dabs, ..packet(doc.scene(), extent) };
+            let (content_prev, keys_prev, _) = prepare_keys(&doc, preview_frame);
+            assert!(keys_prev == keys0, "{label}: preview keeps root keys stable");
+            let decl = Arc::new(declaration(&doc, std::slice::from_ref(&batch), &dabs, None));
+            let sig_prev = base.advanced(target, raw.clone(), Some(decl), None);
+            assert_eq!(v0_near.matches(&ver(&sig_prev, &content_prev, cell_near)), Some(false), "{label}: preview changes near version");
+            assert_eq!(v0_halo.matches(&ver(&sig_prev, &content_prev, cell_halo)), Some(false), "{label}: preview changes halo version");
+            assert_eq!(v0_far.matches(&ver(&sig_prev, &content_prev, cell_far)), Some(true), "{label}: preview keeps far version equal");
+
+            let (content_cancel, keys_cancel, _) = prepare_keys(&doc, packet(doc.scene(), extent));
+            assert!(keys_cancel == keys0, "{label}: cancel keeps root keys stable");
+            let sig_cancel = sig_prev.advanced(target, raw, None, None);
+            assert_eq!(v0_near.matches(&ver(&sig_cancel, &content_cancel, cell_near)), Some(true), "{label}: cancel restores near version");
+            assert_eq!(v0_halo.matches(&ver(&sig_cancel, &content_cancel, cell_halo)), Some(true), "{label}: cancel restores halo version");
+            assert_eq!(v0_far.matches(&ver(&sig_cancel, &content_cancel, cell_far)), Some(true), "{label}: cancel keeps far version");
+        }
+    }
+
 }

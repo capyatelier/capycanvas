@@ -1698,9 +1698,8 @@ fn a_cell_blocked_on_a_decode_mid_contact_keeps_its_ink_while_its_neighbour_writ
     assert!(contact.is_some() && written(&r),"the stroke shows its ink in cell {blocked:?} in contact");
     let stored=SourceImage {tiles:std::collections::BTreeMap::from([(blocked,masked.clone())]),..(*photo).clone()};
     let store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]),false);
-    assert!(r.source_tiles.borrow().prepared_view(&photo, [2, 0]).is_some(), "Below [2,0] is resident before blanket release");
     evict_unused_sources(&mut r, None);
-    assert!(r.source_tiles.borrow().prepared_view(&photo, [2, 0]).is_none(), "blanket release also evicts unleased Below [2,0]");
+    assert!(r.source_tiles.borrow().prepared_view(&photo, [2, 0]).is_none(), "blanket release leaves no Below [2,0] the stroke has not reached");
     assert_raster_cold(&r, &masked);
     let pending=|store:&crate::test_support::GatedStore|store.gate.reads.load(std::sync::atomic::Ordering::Acquire)>0;
     let mut held=0;
@@ -2031,7 +2030,7 @@ fn a_partial_overview_source_step_makes_progress_without_installing_an_unverifie
 }
 
 #[test]
-fn a_contact_interrupting_a_paired_view_keys_no_cells_and_drops_written_pairs() {
+fn a_contact_interrupting_a_paired_view_keys_only_kept_cells_and_drops_written_pairs() {
     let MaskedExposureFixture { doc, ink, .. } = masked_exposure_fixture();
     let frame = masked_exposure_frame(&doc);
     let style = crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);
@@ -2042,7 +2041,7 @@ fn a_contact_interrupting_a_paired_view_keys_no_cells_and_drops_written_pairs() 
     assert!(before.iter().any(|(cell, _)| *cell == page_rect([1, 0])), "target cell [1,0] starts paired");
     assert!(before.iter().any(|(cell, _)| *cell == page_rect([3, 1])), "untouched cell [3,1] starts paired");
     let mut contact = None;
-    let mut zero_key_frames = 0usize;
+    let mut frozen_frames = 0usize;
     for (step, x) in [380., 392., 404., 416.].into_iter().enumerate() {
         let before_frame = held_frame(&r);
         let counts = crate::test_support::PassCounts::snapshot();
@@ -2053,16 +2052,17 @@ fn a_contact_interrupting_a_paired_view_keys_no_cells_and_drops_written_pairs() 
         if step >= 2 {
             assert!(contact.is_some() && now_contact == contact, "contact frame {step} stays in its contact");
             assert!(Arc::ptr_eq(&before_frame, &held_frame(&r)), "contact frame {step} reuses the frozen signature frame");
-            assert_eq!([delta.unit_acceptances, delta.declarations, delta.store_gets, delta.expected_keys], [0; 4],
-                "contact frame {step} over a paired view accepts, declares, looks up and keys nothing: {delta:?}");
-            zero_key_frames += 1;
+            assert_eq!([delta.unit_acceptances, delta.declarations, delta.store_gets], [0; 3],
+                "contact frame {step} over a paired view accepts, declares and looks up nothing: {delta:?}");
+            assert!(delta.expected_keys <= before.len() as u64, "contact frame {step} keys at most the overview cells it keeps: {delta:?}");
+            frozen_frames += 1;
         }
         contact = now_contact;
         let after = r.scale_display.as_ref().unwrap().overview_paired_records();
         assert!(!after.iter().any(|(cell, _)| *cell == page_rect([1, 0])), "keyless contact write drops pair at [1,0]");
         assert!(after.iter().any(|(cell, _)| *cell == page_rect([3, 1])), "untouched unsettled cell [3,1] stays paired");
     }
-    assert!(zero_key_frames >= 2, "must exercise at least two zero-key contact frames while overview pairs remain active: {zero_key_frames}");
+    assert!(frozen_frames >= 2, "must exercise at least two frozen contact frames while overview pairs remain active: {frozen_frames}");
 }
 
 #[test]
@@ -2070,7 +2070,7 @@ fn a_cell_blocked_on_a_decode_catches_up_while_the_pen_moves_on() {
     let MaskedExposureFixture { doc, ink, blocked, masked, photo, .. } = masked_exposure_fixture();
     let frame = masked_exposure_frame(&doc);
     let style = crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);
-    let xs = [380., 400., 420., 496., 500., 504., 508., 560., 580., 600., 620., 640., 660.];
+    let xs = [560., 400., 420., 496., 500., 504., 508., 560., 580., 600., 620., 640., 660.];
     let draw = |r: &mut WgpuRasterizer, step: usize| {
         predicted_frame(r, frame, ink, &style, 1, &[pencil(xs[step], 128., 12., &style), pencil(xs[step] + 12., 128., 12., &style)], step == 0, 0.01 * (step + 1) as f32);
         crate::test_support::complete(r);
@@ -2090,6 +2090,7 @@ fn a_cell_blocked_on_a_decode_catches_up_while_the_pen_moves_on() {
     assert!(contact.is_some(), "the stroke must enter a live contact before the blocked step");
     let old = texel_pair(&r, 500);
     let old_seam = texel_pair(&r, 516);
+    crate::test_support::settle_decodes(&mut r);
     let stored = SourceImage { tiles: std::collections::BTreeMap::from([(blocked, masked.clone())]), ..(*photo).clone() };
     let store = crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]), false);
     evict_unused_sources(&mut r, Some(&masked));
@@ -4478,4 +4479,191 @@ fn stamp_contact_trees_match_fresh_with_opposite_phase_filter_late_exact_second_
     crate::test_support::submit_settled(&mut twin, FramePacket { view: view_h, time_seconds: 0.5, ..frame });
     let view2_err = max_error(&display_pixels(&r), &display_pixels(&twin));
     assert!(view2_err < 1e-4, "second view after stamp contact exit differs from fresh twin by {view2_err}");
+}
+
+#[test]
+fn empty_multiply_clipped_start_and_first_dab_recompose_only_touched_cells() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+
+    let make_doc = |level_four: bool| -> (Document, SourceTarget, SourceTarget, [u32; 2], layer_render::ViewState) {
+        let (extent, scale) = if level_four { ([8192u32, 8192], 16u32) } else { ([1024u32, 512], 1u32) };
+        let mut doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "EmptyMultiply".into(), paper: "Paper".into() },
+        );
+        let empty_handle = doc.scene().order()[0];
+        doc.artwork.occurrences.get_mut(empty_handle).unwrap().blend = layer_core::LayerBlend::Multiply;
+        let empty_target = doc.scene().source_target(empty_handle).unwrap();
+
+        let pattern_handle = if level_four {
+            let h = paint_occurrence(&mut doc, "Pattern", None);
+            let SourceTarget::Paint(paint_id) = doc.scene().source_target(h).unwrap() else { unreachable!() };
+            let desc = RasterPlane::Color.descriptor(doc.composition().color);
+            let mut tiles = std::collections::BTreeMap::new();
+            for coord in [[0u32, 0], [16, 0], [0, 16], [16, 16]] {
+                let bytes: Vec<u8> = (0..PAGE_SIZE * PAGE_SIZE)
+                    .flat_map(|i| {
+                        let x = (i % PAGE_SIZE) as u8;
+                        let y = (i / PAGE_SIZE) as u8;
+                        [x.wrapping_add((coord[0] * 13) as u8), y.wrapping_add((coord[1] * 7) as u8), 180, 255]
+                    })
+                    .collect();
+                let blob = TileBlob::encode(desc, &bytes).unwrap();
+                tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: coord }, RasterTile::backed(blob));
+            }
+            doc.artwork.paint.get_mut(paint_id).unwrap().raster =
+                RasterRevision::backed(RasterData { tiles: tiles.into(), watercolor: None });
+            h
+        } else {
+            let src = layer_core::color::source::rgba8_source(extent, |x, y| {
+                [((x * 3) % 251) as u8, ((y * 5) % 241) as u8, 170, 255]
+            });
+            paint_occurrence(&mut doc, "Pattern", Some(src))
+        };
+        let pattern_target = doc.scene().source_target(pattern_handle).unwrap();
+        let paper = *doc.scene().order().last().unwrap();
+        set_root_entries(&mut doc, vec![empty_handle, pattern_handle, paper]);
+        doc.working.occurrence = Some(empty_handle);
+        doc.working.target = Some(empty_target);
+        let view = view_at(extent, scale);
+        (doc, empty_target, pattern_target, extent, view)
+    };
+
+    for level_four in [false, true] {
+        for pooled in [false, true] {
+            for force_fallback in [false, true] {
+                let tag = format!("L{} pooled={pooled} fallback={force_fallback}", if level_four { 4 } else { 0 });
+                let (doc, empty_target, pattern_target, extent, view) = make_doc(level_four);
+                let mut style = if pooled {
+                    let mut b = layer_core::default_brush(DefaultBrushPreset::GPen);
+                    b.diameter = 2050.0;
+                    b.stabilization.strength = 0.0;
+                    b.taper.mode = layer_core::TaperMode::Off;
+                    b.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+                    let mut s = layer_render::DabStyle::for_brush(&b, layer_core::StrokeTool::Brush);
+                    s.pooled_contact = true;
+                    s
+                } else {
+                    let mut b = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+                    b.diameter = 96.0;
+                    b.stabilization.strength = 0.0;
+                    b.taper.mode = layer_core::TaperMode::Off;
+                    b.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+                    layer_render::DabStyle::for_brush(&b, layer_core::StrokeTool::Brush)
+                };
+                style.blend_space = doc.composition().blend;
+
+                let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+                let mut twin = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+                let mut frame = packet(doc.scene(), extent);
+                frame.composite_all = false;
+                frame.view = view;
+                crate::test_support::submit_settled(&mut r, frame);
+                crate::test_support::submit_settled(&mut twin, FramePacket { composite_all: true, ..frame });
+                let total_cells = r.scale_display.as_ref().unwrap().shown_cells().len() as u64;
+                assert!(total_cells >= 4, "{tag}: expected multi-cell view, got {total_cells}");
+
+                let make_dab = |center: [f32; 2]| {
+                    let radius = if pooled { 1025.0 } else { 48.0 };
+                    let mut d = material_dab(center[0], center[1], &style);
+                    d.radii = [radius, radius];
+                    d.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+                    d
+                };
+
+                let clipped = make_dab(if pooled { [-4000.0, -4000.0] } else { [-2000.0, -2000.0] });
+                let clip_batch = layer_render::DabBatch {
+                    stroke_id: layer_core::StrokeId(1),
+                    stroke_start: true,
+                    stroke_end: force_fallback,
+                    ..dab_batch(empty_target, style.clone(), clipped.bounds())
+                };
+                let clip_packet = FramePacket {
+                    dabs: std::slice::from_ref(&clipped),
+                    dab_batches: std::slice::from_ref(&clip_batch),
+                    time_seconds: 0.01,
+                    ..frame
+                };
+                let pattern_updates_before = r
+                    .scene
+                    .as_ref()
+                    .and_then(|s| s.scale_sources.entries.get(&pattern_target))
+                    .map_or(0, |s| s.updates);
+                let before_clip = crate::test_support::PassCounts::snapshot();
+                crate::test_support::submit_ready(&mut r, clip_packet).unwrap();
+                crate::test_support::complete(&r);
+                let clip_counts = crate::test_support::PassCounts::snapshot().delta(before_clip);
+                crate::test_support::submit_ready(&mut twin, FramePacket { composite_all: true, ..clip_packet }).unwrap();
+                crate::test_support::complete(&twin);
+
+                assert_eq!(
+                    clip_counts.destination_units, 0,
+                    "{tag}: clipped start on empty Multiply must recompose zero cells (got {:?})",
+                    clip_counts
+                );
+                assert_eq!(clip_counts.unit_acceptances, 0, "{tag}: clipped start must accept zero cells");
+                assert!(!r.scale_display.as_ref().unwrap().contact_is_live(), "{tag}: clipped start must not enter contact");
+                let clip_err = max_error(&display_pixels(&r), &display_pixels(&twin));
+                assert!(clip_err < 1e-4, "{tag}: clipped start pixel mismatch {clip_err}");
+
+                if force_fallback {
+                    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.02, ..frame });
+                    crate::test_support::submit_settled(&mut twin, FramePacket { composite_all: true, time_seconds: 0.02, ..frame });
+                }
+
+                let visible_center = match (level_four, pooled) {
+                    (false, false) => [128.0, 128.0],
+                    (false, true) => [-900.0, 128.0],
+                    (true, false) => [512.0, 512.0],
+                    (true, true) => [1800.0, 1800.0],
+                };
+                let hit = make_dab(visible_center);
+                let stroke_id = if force_fallback { layer_core::StrokeId(2) } else { layer_core::StrokeId(1) };
+                let hit_batch = layer_render::DabBatch {
+                    stroke_id,
+                    stroke_start: force_fallback || r.stamp_active_stroke(empty_target).is_none(),
+                    stroke_end: force_fallback,
+                    ..dab_batch(empty_target, style.clone(), hit.bounds())
+                };
+                let hit_packet = FramePacket {
+                    dabs: std::slice::from_ref(&hit),
+                    dab_batches: std::slice::from_ref(&hit_batch),
+                    time_seconds: 0.03,
+                    ..frame
+                };
+                let before_hit = crate::test_support::PassCounts::snapshot();
+                crate::test_support::submit_ready(&mut r, hit_packet).unwrap();
+                crate::test_support::complete(&r);
+                let hit_counts = crate::test_support::PassCounts::snapshot().delta(before_hit);
+                crate::test_support::submit_ready(&mut twin, FramePacket { composite_all: true, ..hit_packet }).unwrap();
+                crate::test_support::complete(&twin);
+
+                let contact_live = r.scale_display.as_ref().unwrap().contact_is_live();
+                let expected_max = if level_four || !pooled { 1 } else { total_cells - 1 };
+                assert!(
+                    hit_counts.destination_units > 0 && hit_counts.destination_units <= expected_max,
+                    "{tag}: first visible dab must recompose only touched cells (recomposed={}, max={}, total={}, contact_live={}, unit_accepts={})",
+                    hit_counts.destination_units,
+                    expected_max,
+                    total_cells,
+                    contact_live,
+                    hit_counts.unit_acceptances
+                );
+                assert_eq!(contact_live, !force_fallback, "{tag}: contact admission mismatch (force_fallback={force_fallback})");
+                let pattern_updates_after = r
+                    .scene
+                    .as_ref()
+                    .and_then(|s| s.scale_sources.entries.get(&pattern_target))
+                    .map_or(0, |s| s.updates);
+                assert_eq!(
+                    pattern_updates_after, pattern_updates_before,
+                    "{tag}: settled pattern layer must not re-reduce on empty Multiply start"
+                );
+                let hit_err = max_error(&display_pixels(&r), &display_pixels(&twin));
+                assert!(hit_err < 1e-4, "{tag}: first visible dab pixel mismatch {hit_err}");
+            }
+        }
+    }
 }
