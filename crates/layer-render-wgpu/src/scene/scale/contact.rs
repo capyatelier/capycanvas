@@ -30,6 +30,7 @@ pub(super) struct Contact {
     cells:Vec<(PixelRect,crate::scene::sources::Inputs,graph::Node)>,
     inputs:crate::scene::sources::AcceptedInputs,
     pub(super) pages:IdMap<pages::Key,pages::Held>,
+    pub(super) approximate_pages:crate::IdSet<pages::Key>,
     level:Option<u32>,
     stale:BTreeMap<[u32;2],PixelRect>,
     stamp_stale_slots:BTreeMap<[u32;2],u16>,
@@ -119,7 +120,7 @@ fn crop(jobs:&mut [crate::scene::Job],[x,y,width,height]:[u32;4]) {
 }
 
 #[derive(Default)]
-struct Declared {cells:Vec<(PixelRect,crate::scene::sources::Inputs,graph::Node)>,inputs:crate::scene::sources::AcceptedInputs,pages:IdMap<pages::Key,pages::Held>,level:Option<u32>,cell_reads:IdMap<[u32;2],Arc<[PixelRect]>>,
+struct Declared {cells:Vec<(PixelRect,crate::scene::sources::Inputs,graph::Node)>,inputs:crate::scene::sources::AcceptedInputs,pages:IdMap<pages::Key,pages::Held>,approximate_pages:crate::IdSet<pages::Key>,level:Option<u32>,cell_reads:IdMap<[u32;2],Arc<[PixelRect]>>,
     waits:Vec<(PixelRect,Option<crate::residency::Blocked>)>,refill:BTreeSet<[u32;2]>}
 #[derive(Default)]
 struct Claimed {pages:Vec<(pages::Key,pages::Held)>,refill:BTreeSet<[u32;2]>,inputs:crate::scene::sources::AcceptedInputs}
@@ -316,6 +317,10 @@ impl Cache {
     pub(super) fn contact_reads(&self,node:&graph::Node)->bool {
         self.gesture.as_ref().is_some_and(|contact|contact.tainted.contains(&(Arc::as_ptr(node) as *const () as usize)))
     }
+    pub(super) fn contact_borrows_display(&self,node:&graph::Node)->bool {
+        self.gesture.as_ref().is_some_and(|contact|!contact.approximate_pages.is_empty()
+            && node.descendants().any(|node|matches!(node,graph::Expression::Source {id,..} if contact.approximate_pages.iter().any(|key|key.source==Some(*id)))))
+    }
     pub(in crate::scene) fn holds_contact_frame(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
         let Some(contact)=self.gesture.as_ref().filter(|contact|contact.exit.get().is_none()) else {return false;};
         if self.ends_contact(packet) || !self.contact_holds(r,packet) || !contact.frame.holds_scene(packet.scene)
@@ -472,7 +477,7 @@ impl Cache {
         }
         let stamp_stale_slots=stale.keys().map(|&tile|(tile,0xffffu16)).collect::<BTreeMap<_,_>>();
         let mut reduced=members(frame.watercolor(target),local_reach(r,packet,target,source.phase).into_iter().flat_map(page_coordinates).chain(stale.keys().copied()));
-        let Some(Declared {cells,inputs,pages,level,cell_reads,waits,refill})=self.declare_contact(scene,r,packet,encoder,retained,budget,&frame,&root,target,tiled,None,ready,&|cell|required.contains(&cell).then_some(Class::Authored),&reduced)? else {return Ok(());};
+        let Some(Declared {cells,inputs,pages,approximate_pages,level,cell_reads,waits,refill})=self.declare_contact(scene,r,packet,encoder,retained,budget,&frame,&root,target,tiled,None,ready,&|cell|required.contains(&cell).then_some(Class::Authored),&reduced)? else {return Ok(());};
         reduced.extend(&refill);
         let owed=required.into_iter().filter(|region|!cells.iter().any(|(cell,..)|cell==region)).collect::<Vec<_>>();
         self.await_cells(scene,r,waits,&|cell|owed.contains(&cell));
@@ -485,7 +490,7 @@ impl Cache {
         self.gesture=Some(Contact {id:NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed),stroke,target,plan:self.plan,source,window,root,tiled,frame,composed,predicted,
             previewed,stamp_stroke,stamp,stamp_next:None,stamp_reached,next:None,
             ahead,
-            footprints,tainted,guard,generation:std::sync::Mutex::new(generation),exit:std::sync::OnceLock::new(),preview_level,cells,inputs,pages,level,
+            footprints,tainted,guard,generation:std::sync::Mutex::new(generation),exit:std::sync::OnceLock::new(),preview_level,cells,inputs,pages,approximate_pages,level,
             stale,stamp_stale_slots,written:IdMap::default(),submissions:Vec::new(),stamps:Arc::default(),reduced:if level.is_some() {reduced}else {BTreeSet::new()},
             baselines:BTreeMap::new(),drawn_directly,reduced_from:BTreeMap::new(),tip,cell_reads,owed,refill});
         Ok(())
@@ -528,7 +533,7 @@ impl Cache {
         cells.extend(cursor);
         let declared=if cells.is_empty() && tiles.is_empty() {Some(Declared::default())}
             else {self.declare_contact(scene,r,packet,encoder,retained,budget,&frame,&root,target,tiled,level,cells,&|cell|Some(if owed.contains(&cell) {Class::Authored}else {Class::Visible}),&tiles)?};
-        let Some(Declared {cells,inputs,pages:held,level,cell_reads,waits,refill})=declared else {return Ok(false);};
+        let Some(Declared {cells,inputs,pages:held,approximate_pages,level,cell_reads,waits,refill})=declared else {return Ok(false);};
         self.await_cells(scene,r,waits,&|cell|owed.contains(&cell) || cursor==Some(cell));
         let readers=cell_reads.iter().flat_map(|(cell,reads)| {
             let reached=self.reached_cells(pages::bounds(*cell,self.plan.level,self.plan.extent).into());
@@ -546,6 +551,7 @@ impl Cache {
         contact.reduced.extend(&refill);contact.refill.extend(refill);
         contact.inputs.adopt(inputs,encoder)?;
         for (key,page) in held {contact.pages.entry(key).or_insert(page);}
+        contact.approximate_pages.extend(approximate_pages);
         owed.retain(|cell|!contact.cells.iter().any(|(declared,..)|declared==cell));
         contact.owed=owed;
         if !newly_stale.is_empty() {self.invalidate_cells(newly_stale,None);}
@@ -594,14 +600,14 @@ impl Cache {
             if let Some(class)=class {
                 let unready:Vec<_>={
                     let mut pages=self.pages.lock().unwrap();
-                    wanted.iter().filter(|(id,request)|!Self::request_ready_locked(&mut pages,scene,r,*id,request)).cloned().collect()
+                    wanted.iter().filter(|(id,request)|!Self::request_ready_in(&mut pages,scene,r,*id,request,*id!=target)).cloned().collect()
                 };
                 prepared = !unready.is_empty();
                 for (id,request) in unready {
                     refusal=refusal.or(self.prepare_source(scene,r,packet,encoder,id,request,class,crate::frame_demand::Allowance::Fresh,budget)?.refusal);
                 }
             }
-            if (class.is_none() || prepared) && !self.sources_ready(scene,r,&wanted) {waits.push((cell,refusal));continue;}
+            if (class.is_none() || prepared) && !{let mut pages=self.pages.lock().unwrap();wanted.iter().all(|(id,request)|Self::request_ready_in(&mut pages,scene,r,*id,request,*id!=target))} {waits.push((cell,refusal));continue;}
             if let Some(class)=class.filter(|_|!claims.is_empty()) {
                 let Claimed {pages:acquired,refill:missing,inputs}=match self.claim(scene,r,packet,encoder,frame,target,class,claims,tiles)? {Ok(claim)=>claim,Err(refusal)=>{waits.push((cell,refusal));continue;}};
                 refill.extend(missing);
@@ -623,10 +629,13 @@ impl Cache {
             }}
         }
         for (key,_,page) in self.held_halves(bounds) {pages.insert(key,page);}
+        let mut approximate_pages=crate::IdSet::default();
         {
             let mut store=self.pages.lock().unwrap();
             for (key,(region,level)) in areas {
-                let Some(page)=store.get(&key,region,pages::Accuracy::Display,level,Class::Visible) else {return Ok(None);};
+                let Some((page,accuracy))=(if key.source!=Some(target) {store.get_same_paint(&key,region,level,Class::Visible)}
+                    else {store.get(&key,region,pages::Accuracy::Display,level,Class::Visible).map(|page|(page,pages::Accuracy::Exact))}) else {return Ok(None);};
+                if accuracy==pages::Accuracy::Display {approximate_pages.insert(key.clone());}
                 pages.insert(key,page);
             }
         }
@@ -650,7 +659,7 @@ impl Cache {
         let cell_reads=self.cell_reads(target,&cells.iter().map(|(cell,..)|*cell).collect::<Vec<_>>());
         let span=display_mips::cell_span(self.plan.level);
         cells.retain(|(cell,..)|cell_reads.contains_key(&[cell.min_x()/span,cell.min_y()/span]));
-        Ok(Some(Declared {cells,inputs,pages,level,cell_reads,waits,refill}))
+        Ok(Some(Declared {cells,inputs,pages,approximate_pages,level,cell_reads,waits,refill}))
     }
     #[expect(clippy::too_many_arguments,reason="A cell claims its layer's pages with the frame's scene and encoding once the reductions they owe accept their inputs")]
     fn claim(&self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,frame:&Arc<SignatureFrame>,target:SourceTarget,

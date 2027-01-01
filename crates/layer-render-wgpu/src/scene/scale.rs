@@ -2551,7 +2551,7 @@ impl Evaluator<'_> {
             let key=source.key(self.r,id,plan_level,coordinate);
             let region=key.plan().bounds.intersect(needed);
             let image=match &self.cache.gesture {
-                Some(contact)=>contact.pages.get(&key).map(|held|self.cache.pages.lock().unwrap().restamped(&key,held)),
+                Some(contact)=>contact.pages.get(&key).map(|held|{if contact.approximate_pages.contains(&key) {self.approximate=true;}self.cache.pages.lock().unwrap().restamped(&key,held)}),
                 None=>self.cache.pages.lock().unwrap().get(&key,region,pages::Accuracy::Display,plan_level,self.class),
             };
             match image {

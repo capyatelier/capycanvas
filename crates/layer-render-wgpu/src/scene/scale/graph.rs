@@ -683,6 +683,7 @@ impl Evaluator<'_> {
             .map(|(inputs,accuracy)|(inputs,if exact_at_view {pages::Accuracy::Display}else {accuracy}))
             .filter(|(_,accuracy)|*accuracy==pages::Accuracy::Exact || presented==pages::Accuracy::Display);
         if matches!(&reduction,Some((_,pages::Accuracy::Exact))) {key.format=wgpu::TextureFormat::Rgba32Float;}
+        if reduction.is_none() && self.cache.contact_borrows_display(node) {return Ok(PageStart::Uncached);}
         let image=match self.cache.claim_page(self.scene,self.r,key.clone(),class)? {Ok(image)=>image,Err(blocked)=>return Ok(PageStart::Blocked(blocked))};
         self.unit.reads.push(image.clone());
         if let Some((inputs,accuracy))=reduction {

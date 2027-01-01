@@ -4811,3 +4811,256 @@ fn contact_growth_reduces_stale_region_of_held_non_target_source_page() {
     let err = max_error(&right_cell_r, &right_cell_fresh);
     assert!(err < 1e-4, "right cell composed during contact growth must reflect edited red tile, not stale green tile (err={err})");
 }
+
+#[test]
+fn contact_reads_same_paint_repacked_lower_layer_without_reducing_it() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+
+    let tile_bytes = |rgba: [u8; 4]| -> Vec<u8> {
+        (0..PAGE_SIZE * PAGE_SIZE).flat_map(|_| rgba).collect()
+    };
+    let max_error = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).flat_map(|(p, q)| (0..4).map(move |c| (p[c] - q[c]).abs())).fold(0.0f32, f32::max)
+    };
+    fn make_frame(doc: &layer_core::Document, extent: [u32; 2], view: layer_render::ViewState) -> FramePacket<'_> {
+        let mut f = packet(doc.scene(), extent);
+        f.composite_all = false;
+        f.view = view;
+        f
+    }
+    let lower_updates = |r: &WgpuRasterizer, target: SourceTarget| {
+        r.scene.as_ref().unwrap().scale_sources.entries[&target].updates
+    };
+    let make_doc = |level_four: bool, normal_split: bool| {
+        let (extent, scale, level) = if level_four { ([8192u32, 8192], 16u32, 4i32) } else { ([1024u32, 512], 2u32, 1i32) };
+        let mut doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Top".into(), paper: "Paper".into() },
+        );
+        let top_handle = doc.scene().order()[0];
+        if !normal_split {
+            doc.artwork.occurrences.get_mut(top_handle).unwrap().blend = layer_core::LayerBlend::Multiply;
+        }
+        let top_target = doc.scene().source_target(top_handle).unwrap();
+        let lower_handle = paint_occurrence(&mut doc, "Lower", None);
+        let SourceTarget::Paint(lower_paint_id) = doc.scene().source_target(lower_handle).unwrap() else { unreachable!() };
+        let desc = RasterPlane::Color.descriptor(doc.composition().color);
+        let initial_tile = RasterTile::backed(TileBlob::encode(desc, &tile_bytes([60, 80, 100, 255])).unwrap());
+        let mut tiles = std::collections::BTreeMap::new();
+        tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, initial_tile.clone());
+        doc.artwork.paint.get_mut(lower_paint_id).unwrap().raster =
+            RasterRevision::backed(RasterData { tiles: tiles.into(), watercolor: None });
+        let lower_target = doc.scene().source_target(lower_handle).unwrap();
+        let paper = *doc.scene().order().last().unwrap();
+        set_root_entries(&mut doc, vec![top_handle, lower_handle, paper]);
+        doc.working.occurrence = Some(top_handle);
+        doc.working.target = Some(top_target);
+        let mut b = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+        b.diameter = 96.0;
+        b.stabilization.strength = 0.0;
+        b.taper.mode = layer_core::TaperMode::Off;
+        b.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+        let mut style = layer_render::DabStyle::for_brush(&b, layer_core::StrokeTool::Brush);
+        style.blend_space = doc.composition().blend;
+        let view = view_at(extent, scale);
+        (doc, top_target, lower_paint_id, lower_target, desc, initial_tile, style, extent, view, level)
+    };
+
+    for level_four in [false, true] {
+        for normal_split in [false, true] {
+            for resolved in [false, true] {
+                let (mut doc, top_target, lower_paint_id, lower_target, desc, initial_tile, style, extent, view, level) =
+                    make_doc(level_four, normal_split);
+                let tag = format!("L{level} normal_split={normal_split} resolved={resolved}");
+                let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+                crate::test_support::submit_settled(&mut r, make_frame(&doc, extent, view));
+                let cell0 = {
+                    let cache = r.scale_display.as_ref().unwrap();
+                    assert_eq!(cache.plan.level, level, "{tag}");
+                    assert!(cache.graph.parts.is_none(), "{tag}: no cached lower half before stroke");
+                    pages::bounds([0, 0], cache.plan.level, cache.plan.extent).intersect(cache.plan.bounds)
+                };
+
+                let (canonical, comparison) = RasterTile::pending_from_live(desc, initial_tile.content_version());
+                if resolved {
+                    comparison.resolve(true).unwrap();
+                }
+                let mut repacked_tiles = std::collections::BTreeMap::new();
+                repacked_tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, canonical.clone());
+                doc.artwork.paint.get_mut(lower_paint_id).unwrap().raster =
+                    RasterRevision::backed(RasterData { tiles: repacked_tiles.into(), watercolor: None });
+
+                let updates_before = lower_updates(&r, lower_target);
+                crate::test_support::count_source_preparations();
+
+                let mut dab1 = material_dab(128.0, 128.0, &style);
+                dab1.radii = [48.0, 48.0];
+                dab1.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+                let batch1 = layer_render::DabBatch {
+                    stroke_id: layer_core::StrokeId(1),
+                    stroke_start: true,
+                    stroke_end: false,
+                    ..dab_batch(top_target, style.clone(), dab1.bounds())
+                };
+                let repacked_frame = make_frame(&doc, extent, view);
+                let dab1_pkt = FramePacket {
+                    dabs: std::slice::from_ref(&dab1),
+                    dab_batches: std::slice::from_ref(&batch1),
+                    time_seconds: 0.01,
+                    ..repacked_frame
+                };
+                crate::test_support::submit_ready(&mut r, dab1_pkt).unwrap();
+                crate::test_support::complete(&r);
+
+                {
+                    let cache = r.scale_display.as_ref().unwrap();
+                    assert!(cache.contact_is_live(), "{tag}: first dab must start a live contact");
+                    assert!(
+                        r.metrics.frame_composited_pages.contains(&(level, [0, 0])),
+                        "{tag}: first dab must compose cell 0 immediately using the same-paint lower page"
+                    );
+                    assert_eq!(
+                        crate::test_support::source_preparations(),
+                        [0, 0],
+                        "{tag}: same-paint repacked lower layer must require zero source preparations during contact"
+                    );
+                    assert_eq!(
+                        lower_updates(&r, lower_target),
+                        updates_before,
+                        "{tag}: lower layer must not re-reduce during contact"
+                    );
+                    if normal_split {
+                        assert!(cache.graph.parts.is_some(), "{tag}: Normal target must activate split graph");
+                        assert!(cache.pivot_missing(cell0), "{tag}: contact must not cache lower half from borrowed Display source");
+                    }
+                }
+                let contact_pixels = display_pixels(&r);
+
+                let lift_batch = layer_render::DabBatch {
+                    stroke_id: layer_core::StrokeId(1),
+                    stroke_start: false,
+                    stroke_end: true,
+                    dab_count: 0,
+                    ..dab_batch(top_target, style.clone(), layer_core::Rect::EMPTY)
+                };
+                let lift_pkt = FramePacket {
+                    dabs: &[],
+                    dab_batches: std::slice::from_ref(&lift_batch),
+                    time_seconds: 0.02,
+                    ..repacked_frame
+                };
+                crate::test_support::submit_ready(&mut r, lift_pkt)
+                    .unwrap_or_else(|e| panic!("{tag}: contact end must not fail: {e}"));
+                crate::test_support::complete(&r);
+
+                {
+                    let cache = r.scale_display.as_ref().unwrap();
+                    assert!(!cache.contact_is_live(), "{tag}: contact must end on stroke_end");
+                    assert!(cache.displays(cell0), "{tag}: cell 0 must remain current after contact ends");
+                    assert!(!cache.keyless(cell0), "{tag}: cell 0 must keep its record after contact ends");
+                    assert!(cache.shows_reduced(cell0), "{tag}: cell 0 must stay exact=false after reading borrowed Display page");
+                    assert_eq!(cache.stale_demand(&r), None, "{tag}: cell 0 must not enter stale_demand");
+                }
+
+                let packed_blob = TileBlob::encode(desc, &tile_bytes([61, 80, 100, 255])).unwrap();
+                canonical.publish(Ok(packed_blob)).unwrap();
+
+                let idle = FramePacket { dabs: &[], dab_batches: &[], time_seconds: 0.03, ..repacked_frame };
+                crate::test_support::submit_ready(&mut r, idle)
+                    .unwrap_or_else(|e| panic!("{tag}: first strict redraw after contact must succeed: {e}"));
+                crate::test_support::complete(&r);
+                crate::test_support::submit_settled(&mut r, idle);
+
+                {
+                    let cache = r.scale_display.as_ref().unwrap();
+                    assert!(cache.ready_at(pages::Accuracy::Exact), "{tag}: settled cells must reach Exact");
+                    assert!(lower_updates(&r, lower_target) > updates_before, "{tag}: settling must re-reduce lower layer");
+                }
+
+                let mut fresh = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+                crate::test_support::submit_settled(&mut fresh, FramePacket { composite_all: true, ..repacked_frame });
+                crate::test_support::submit_ready(&mut fresh, FramePacket { composite_all: true, ..dab1_pkt }).unwrap();
+                crate::test_support::complete(&fresh);
+                let fresh_pixels = display_pixels(&fresh);
+
+                let contact_err = max_error(&contact_pixels, &fresh_pixels);
+                assert!(contact_err < 1.0 / 255.0, "{tag}: contact pixels must stay within 1/255 of fresh (err={contact_err})");
+                let settled_err = max_error(&display_pixels(&r), &fresh_pixels);
+                assert!(settled_err < 1e-4, "{tag}: settled pixels must match fresh renderer (err={settled_err})");
+            }
+        }
+    }
+
+    for level_four in [false, true] {
+        let (mut doc, top_target, lower_paint_id, lower_target, desc, _, style, extent, view, level) =
+            make_doc(level_four, false);
+        let tag = format!("negative L{level}");
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        crate::test_support::submit_settled(&mut r, make_frame(&doc, extent, view));
+
+        let red_tile = RasterTile::backed(TileBlob::encode(desc, &tile_bytes([220, 40, 20, 255])).unwrap());
+        let mut edited_tiles = std::collections::BTreeMap::new();
+        edited_tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, red_tile);
+        doc.artwork.paint.get_mut(lower_paint_id).unwrap().raster =
+            RasterRevision::backed(RasterData { tiles: edited_tiles.into(), watercolor: None });
+
+        let edited_frame = make_frame(&doc, extent, view);
+        let mut dab1 = material_dab(128.0, 128.0, &style);
+        dab1.radii = [48.0, 48.0];
+        dab1.color_rgba_linear = [0.2, 0.35, 0.85, 1.0];
+        let batch1 = layer_render::DabBatch {
+            stroke_id: layer_core::StrokeId(1),
+            stroke_start: true,
+            stroke_end: false,
+            ..dab_batch(top_target, style.clone(), dab1.bounds())
+        };
+        let dab1_pkt = FramePacket {
+            dabs: std::slice::from_ref(&dab1),
+            dab_batches: std::slice::from_ref(&batch1),
+            time_seconds: 0.01,
+            ..edited_frame
+        };
+
+        let updates_before = lower_updates(&r, lower_target);
+        crate::test_support::count_source_preparations();
+        crate::test_support::submit_ready(&mut r, dab1_pkt).unwrap();
+        crate::test_support::complete(&r);
+
+        let mut composed = false;
+        for step in 0..8u32 {
+            let reduced = lower_updates(&r, lower_target) > updates_before;
+            if r.metrics.frame_composited_pages.contains(&(level, [0, 0])) {
+                assert!(reduced, "{tag}: dab must not compose cell 0 before genuinely new lower paint reduces");
+                composed = true;
+                break;
+            }
+            crate::test_support::settle_decodes(&mut r);
+            let hold_batch = layer_render::DabBatch {
+                stroke_id: layer_core::StrokeId(1),
+                stroke_start: false,
+                stroke_end: false,
+                dab_count: 0,
+                ..dab_batch(top_target, style.clone(), layer_core::Rect::EMPTY)
+            };
+            crate::test_support::submit_ready(&mut r, FramePacket {
+                dabs: &[],
+                dab_batches: std::slice::from_ref(&hold_batch),
+                time_seconds: 0.02 + 0.01 * step as f32,
+                ..edited_frame
+            }).unwrap();
+            crate::test_support::complete(&r);
+        }
+        assert!(composed, "{tag}: dab must compose once genuinely new lower paint finishes reducing");
+        assert!(crate::test_support::source_preparations()[0] > 0, "{tag}: genuinely new lower paint must trigger source preparation");
+
+        let mut fresh = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        crate::test_support::submit_settled(&mut fresh, FramePacket { composite_all: true, ..edited_frame });
+        crate::test_support::submit_ready(&mut fresh, FramePacket { composite_all: true, ..dab1_pkt }).unwrap();
+        crate::test_support::complete(&fresh);
+        let err = max_error(&display_pixels(&r), &display_pixels(&fresh));
+        assert!(err < 1e-4, "{tag}: dab over genuinely new lower paint must match fresh renderer (err={err})");
+    }
+}

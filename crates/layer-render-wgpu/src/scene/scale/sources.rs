@@ -431,7 +431,7 @@ impl Cache {
         match result {Ok(())=>Ok(Ok(handle)),Err(GpuRasterError::Waiting(waiting))=>Ok(Err(refused.or_else(||Some(waiting.need().clone())))),
             Err(GpuRasterError::SourceWorkingSetExceeded|GpuRasterError::NotReady)=>Ok(Err(refused)),Err(error)=>Err(error)}
     }
-    pub(super) fn request_ready_locked(pages:&mut pages::Store,scene:&Scene,r:&WgpuRasterizer,id:SourceTarget,request:&SourceRequest)->bool {
+    pub(super) fn request_ready_in(pages:&mut pages::Store,scene:&Scene,r:&WgpuRasterizer,id:SourceTarget,request:&SourceRequest,same_paint:bool)->bool {
         let source=&scene.scale_sources.entries[&id];
         let level=request.plan.level;
         let level_u32 = level as u32;
@@ -439,16 +439,17 @@ impl Cache {
         request.required.regions.iter().all(|area|pages::coordinates(*area,level).all(|coordinate| {
             let key=match &mut key {Some(key)=>{key.coordinate=coordinate;key},None=>key.insert(source.key(r,id,level_u32,coordinate))};
             let region=key.plan().bounds.intersect(*area).intersect(PixelRect::full(key.extent));
-            region.is_empty() || pages.get(key,region,pages::Accuracy::Display,level_u32,Class::Visible).is_some()
+            region.is_empty() || if same_paint {pages.get_same_paint(key,region,level_u32,Class::Visible).is_some()}
+                else {pages.get(key,region,pages::Accuracy::Display,level_u32,Class::Visible).is_some()}
         }))
     }
     pub(super) fn source_ready(&self,scene:&Scene,r:&WgpuRasterizer,id:SourceTarget,request:&SourceRequest)->bool {
-        Self::request_ready_locked(&mut self.pages.lock().unwrap(),scene,r,id,request)
+        Self::request_ready_in(&mut self.pages.lock().unwrap(),scene,r,id,request,false)
     }
     pub(super) fn sources_ready(&self,scene:&Scene,r:&WgpuRasterizer,requests:&[(SourceTarget,SourceRequest)])->bool {
         if requests.is_empty() {return true;}
         let mut pages=self.pages.lock().unwrap();
-        requests.iter().all(|(id,request)|Self::request_ready_locked(&mut pages,scene,r,*id,request))
+        requests.iter().all(|(id,request)|Self::request_ready_in(&mut pages,scene,r,*id,request,false))
     }
     pub(super) fn streaming(&self,region:PixelRect)->Result<bool,GpuRasterError> {Ok(self.pages.lock().unwrap().streaming(&self.parent_interest(region))?.is_some())}
     #[expect(clippy::too_many_arguments,reason="A cell streams its declared source writes into the pages its admission holds")]

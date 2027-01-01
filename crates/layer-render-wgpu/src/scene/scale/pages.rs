@@ -632,24 +632,23 @@ impl Page {
     fn hold(&mut self,tier:&Arc<crate::residency::Tier>)->Held {Held {image:self.image.clone(),pin:self.pin(tier),written_at:self.written_at}}
     fn pinned(&self)->bool {self.pin.strong_count()!=0}
     fn unwanted(&self)->bool {self.coverage.written.is_empty() && !self.pinned()}
-    fn matches(&self,frame:Option<&SignatureFrame>,area:PixelRect,required_input_level:u32)->bool {
-        if area.intersect(self.image.plan.bounds)!=area {return false;}
-        let Some(frame)=frame else {return false;};
-        if area.is_empty() {return true;}
+    fn matches(&self,frame:Option<&SignatureFrame>,area:PixelRect,required_input_level:u32)->bool {self.shows_as(frame,area,required_input_level)==Some(Accuracy::Exact)}
+    fn shows_as(&self,frame:Option<&SignatureFrame>,area:PixelRect,required_input_level:u32)->Option<Accuracy> {
+        if area.intersect(self.image.plan.bounds)!=area {return None;}
+        let frame=frame?;
+        if area.is_empty() {return Some(Accuracy::Exact);}
         let level=self.coverage.written.level;let span=display_mips::cell_span(level);
         let min=[area.min_x()/span,area.min_y()/span];
         let max=[(area.max_x()-1)/span,(area.max_y()-1)/span];
-        if min==max {
-            if !self.coverage.valid(&min) {return false;}
-            return self.versions.get(&min).filter(|recorded|recorded.written.intersect(area)==area)
-                .is_some_and(|recorded|recorded.matches(frame,required_input_level));
+        let cell=|coordinate:[u32;2],need:PixelRect| self.coverage.valid(&coordinate)
+            .then(||self.versions.get(&coordinate))?.filter(|recorded|recorded.written.intersect(need)==need)
+            .and_then(|recorded|recorded.shows_as(frame,&recorded.key.expression,required_input_level));
+        if min==max {return cell(min,area);}
+        let mut accuracy=Accuracy::Exact;
+        for coordinate in coordinates(area,level) {
+            if cell(coordinate,bounds(coordinate,level,self.image.plan.extent).intersect(area))?==Accuracy::Display {accuracy=Accuracy::Display;}
         }
-        coordinates(area,level).all(|coordinate| {
-            if !self.coverage.valid(&coordinate) {return false;}
-            let cell=bounds(coordinate,level,self.image.plan.extent).intersect(area);
-            self.versions.get(&coordinate).filter(|recorded|recorded.written.intersect(cell)==cell)
-                .is_some_and(|recorded|recorded.matches(frame,required_input_level))
-        })
+        Some(accuracy)
     }
 }
 struct Inputs {
@@ -1180,6 +1179,12 @@ impl Store {
         if !page.matches(self.expected.as_deref(),area,required_input_level)
             || accuracy==Accuracy::Exact && !page.coverage.exact.covers(area) {return None;}
         self.victims.used(&mut self.clock,page,class);let held=page.hold(&self.pinned);self.victims.compact(&self.pages);Some(held)
+    }
+    pub(super) fn get_same_paint(&mut self,key:&Key,area:PixelRect,required_input_level:u32,class:Class)->Option<(Held,Accuracy)> {
+        #[cfg(test)] crate::test_support::PassCounts {store_gets:1,..Default::default()}.record();
+        let page=self.pages.get_mut(key)?;
+        let accuracy=page.shows_as(self.expected.as_deref(),area,required_input_level)?;
+        self.victims.used(&mut self.clock,page,class);let held=page.hold(&self.pinned);self.victims.compact(&self.pages);Some((held,accuracy))
     }
     pub(super) fn get_with_accuracy(&mut self,key:&Key,region:PixelRect,required_input_level:u32,presented:Accuracy,class:Class,mark_visible:bool)->Option<(Held,bool)> {
         #[cfg(test)]
