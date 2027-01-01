@@ -287,6 +287,27 @@ impl Inputs {
     pub(in crate::scene) fn reads(&self)->u64 {(self.tiles.len()+self.bases.len()) as u64}
     pub(in crate::scene) fn placed(placements:PlacementSet)->Self {Self {placements,..Default::default()}}
     pub(in crate::scene) fn source_placement(&mut self,id:SourceTarget,placement:Arc<super::placement::Placement>)->Result<(),GpuRasterError> {self.placements.insert(id,placement)}
+    #[cfg(test)]
+    pub(crate) fn decision_count(&self)->usize {self.decisions.0.len()}
+    #[cfg(test)]
+    pub(crate) fn same_declaration(&self,other:&Self)->bool {
+        if self.unit!=other.unit || self.tiles.len()!=other.tiles.len() || self.bases.len()!=other.bases.len()
+            || self.placements.len()!=other.placements.len() || self.decisions.0.len()!=other.decisions.0.len()
+            || self.objects.len()!=other.objects.len() {return false;}
+        let tiles_match=self.tiles.iter().all(|(key,color,pixels,use_)| {
+            other.tiles.iter().any(|(ok,oc,op,ou)|key.matches(ok) && color.is_some()==oc.is_some() && pixels.is_some()==op.is_some() && use_==ou)
+        });
+        let bases_match=self.bases.iter().all(|(base,coord)| {
+            let key=Key::base(base,*coord);
+            other.bases.iter().any(|(ob,oc)|key.matches(&Key::base(ob,*oc)))
+        });
+        let placements_match=self.placements.iter().all(|(id,placement)|other.placements.get(id).is_some_and(|op|placement.matches(op)));
+        let decisions_match=self.decisions.0.iter().zip(&other.decisions.0).all(|((a_addr,(a_raw,a_sel)),(b_addr,(b_raw,b_sel)))| {
+            a_addr==b_addr && a_raw==b_raw && a_sel.iter().zip(b_sel).all(|(a,b)|match (a,b) {(None,None)=>true,(Some(a),Some(b))=>a.matches(b),_=>false})
+        });
+        let objects_match=self.objects.iter().all(|job|other.objects.iter().any(|other|job.same(other)));
+        tiles_match && bases_match && placements_match && decisions_match && objects_match
+    }
     pub(crate) fn accept<C,T,R:Admitted>(&self,r:&mut WgpuRasterizer,context:&mut C,
         reserve:impl FnOnce(&mut C,&mut WgpuRasterizer,&Self)->Option<R>,
         materialize:impl FnOnce(&mut C,&mut WgpuRasterizer)->Result<T,GpuRasterError>,

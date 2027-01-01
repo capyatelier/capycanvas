@@ -5482,3 +5482,131 @@ fn empty_cells_keep_blur_watercolor_neighbors_and_survive_live_takeover() {
         assert!(err < 3e-3, "settled picture after takeover over same area must match fresh renderer (err={err})");
     }
 }
+
+#[test]
+fn declare_reductions_groups_by_page_with_same_inputs_and_decisions_across_clipped_shifted_and_wet_pages() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, RasterWatercolor, TileBlob, TileKey};
+    let extent = [1200u32, 700u32];
+    let level = 2u32;
+    let color = layer_core::color::DocumentColor::default();
+
+    let make_color_tile = |rgba: [u8; 4]| {
+        let mut bytes = Vec::with_capacity((PAGE_SIZE * PAGE_SIZE * 4) as usize);
+        for _ in 0..(PAGE_SIZE * PAGE_SIZE) { bytes.extend_from_slice(&rgba); }
+        RasterTile::backed(TileBlob::encode(RasterPlane::Color.descriptor(color), &bytes).unwrap())
+    };
+    let make_wet_tile = |v: u8| {
+        RasterTile::backed(TileBlob::encode(RasterPlane::WatercolorWetness.descriptor(color), &vec![v; (PAGE_SIZE * PAGE_SIZE) as usize]).unwrap())
+    };
+
+    let ungrouped = |scene: &mut Scene, r: &mut WgpuRasterizer, pkt: FramePacket<'_>, frame: &Arc<SignatureFrame>, target: SourceTarget, level: u32, tiles: &BTreeSet<[u32; 2]>, encoder: &mut submission::CommandEncoder| {
+        let handle = pkt.scene.source_owner(target).unwrap();
+        let source = &scene.scale_sources.entries[&target];
+        let valid = PixelRect::full(source.valid_extent(level));
+        let pages: Vec<_> = tiles
+            .iter()
+            .filter(|tile| !page_rect(**tile).intersect(valid).is_empty())
+            .map(|tile| (source.key(r, target, level, tile.map(|v| v >> level)).plan(), *tile))
+            .collect();
+        let wet = frame.watercolor(target);
+        let placements = scene.source_placements(pkt, scene::Output::Display).unwrap();
+        scene.declare(r, placements, crate::scene::sources::Declaration::scene(frame.clone(), Some(encoder.submission())), |scene, r, accepted| {
+            let output = scene.reserve(r)?;
+            let output = scene.pool[output].view.clone();
+            for (plan, tile) in &pages {
+                scene.reduce_color_pages(r, pkt, handle, *plan, &output, &[*tile], None, [0; 2], &BTreeMap::new(), None, accepted)?;
+            }
+            if wet { accepted.declare_watercolor_stencils(r, pkt.scene, target)?; }
+            Ok(())
+        }).unwrap()
+    };
+
+    for (case, offset, wet_case) in [
+        ("unshifted clipped", [0i64, 0], false),
+        ("shifted clipped", [3i64, 5], false),
+        ("watercolor clipped", [0i64, 0], true),
+    ] {
+        let mut doc = document_at(extent);
+        let working = doc.working.occurrence.unwrap();
+        doc.artwork.occurrences.get_mut(working).unwrap().offset = offset;
+        let target = doc.active_target().unwrap();
+        let SourceTarget::Paint(paint_id) = target else { unreachable!() };
+        let mut tiles_map = BTreeMap::new();
+        for ty in 0..3u32 {
+            for tx in 0..5u32 {
+                tiles_map.insert(TileKey { plane: RasterPlane::Color, coordinate: [tx, ty] }, make_color_tile([200, 90, 40, 255]));
+                if wet_case {
+                    tiles_map.insert(TileKey { plane: RasterPlane::WatercolorWetness, coordinate: [tx, ty] }, make_wet_tile(180));
+                }
+            }
+        }
+        doc.artwork.paint.get_mut(paint_id).unwrap().raster = RasterRevision::backed(RasterData {
+            tiles: tiles_map.into(),
+            watercolor: wet_case.then_some(RasterWatercolor { wet_edge: 0.9, burnt_edge: 0.5, edge_width: 8.0 }),
+        });
+
+        let view = view_at(extent, 1 << level);
+        let base_pkt = FramePacket { composite_all: false, view, ..packet(doc.scene(), extent) };
+        let mut r = renderer(&doc);
+        crate::test_support::submit_settled(&mut r, base_pkt);
+
+        let style = crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
+        let dab_a = layer_render::Dab { radii: [60.; 2], ..stroke_dab(128., 128.) };
+        let dab_b = layer_render::Dab { radii: [60.; 2], ..stroke_dab(384., 128.) };
+        let dabs = [dab_a, dab_b];
+        let persistent = layer_render::DabBatch {
+            kind: layer_render::DabBatchKind::Persistent,
+            stroke_id: layer_core::StrokeId(1),
+            first_dab: 0,
+            dab_count: 1,
+            stroke_start: true,
+            stroke_end: false,
+            ..crate::test_support::dab_batch(target, style.clone(), dab_a.bounds())
+        };
+        let preview = layer_render::DabBatch {
+            kind: layer_render::DabBatchKind::Preview,
+            stroke_id: layer_core::StrokeId(1),
+            first_dab: 1,
+            dab_count: 1,
+            stroke_start: false,
+            stroke_end: false,
+            ..crate::test_support::dab_batch(target, style, dab_b.bounds())
+        };
+        let batches = [persistent, preview];
+        let stroke_pkt = FramePacket { dabs: &dabs, dab_batches: &batches, time_seconds: 0.02, ..base_pkt };
+        crate::test_support::submit_ready(&mut r, stroke_pkt).unwrap();
+        assert!(r.scale_display.as_ref().unwrap().contact_id().is_some(), "{case}: expected active contact");
+
+        let frame = SignatureFrame::prepare_from(&r, stroke_pkt, None).unwrap();
+        assert_eq!(frame.watercolor(target), wet_case, "{case}: watercolor flag mismatch");
+        let mut scene = r.scene.take().unwrap();
+        if offset != [0, 0] {
+            assert_ne!(scene.scale_sources.entries[&target].phase, [0, 0], "{case}: expected non-zero phase");
+        }
+
+        let stroke_tiles: BTreeSet<[u32; 2]> = [[0, 0], [1, 0], [5, 0], [0, 3]].into_iter().collect();
+        let refill_tiles: BTreeSet<[u32; 2]> = [[2, 0], [3, 0], [0, 1], [3, 2], [5, 3]].into_iter().collect();
+        let combined_page0: BTreeSet<[u32; 2]> = stroke_tiles.union(&refill_tiles).copied().collect();
+        let two_pages: BTreeSet<[u32; 2]> = combined_page0.iter().copied().chain([[4, 0], [4, 1], [4, 2]]).collect();
+
+        for (label, set, expected_calls) in [
+            ("stroke tiles", &stroke_tiles, 1u64),
+            ("refill tiles", &refill_tiles, 1u64),
+            ("both kinds on clipped page 0", &combined_page0, 1u64),
+            ("two clipped pages", &two_pages, 2u64),
+        ] {
+            let mut enc_a = submission::CommandEncoder::new(&r.device, &Default::default());
+            let before = crate::test_support::PassCounts::snapshot();
+            let actual = Cache::declare_reductions(&mut scene, &mut r, stroke_pkt, &frame, target, level, set, &mut enc_a).unwrap();
+            let calls = crate::test_support::PassCounts::snapshot().delta(before).color_page_reductions;
+
+            let mut enc_b = submission::CommandEncoder::new(&r.device, &Default::default());
+            let expected = ungrouped(&mut scene, &mut r, stroke_pkt, &frame, target, level, set, &mut enc_b);
+
+            assert!(actual.decision_count() > 0, "{case} / {label}: expected non-empty decisions");
+            assert!(actual.same_declaration(&expected), "{case} / {label}: grouped inputs or decisions differ from per-tile reference");
+            assert_eq!(calls, expected_calls, "{case} / {label}: expected 1 reduce_color_pages call per reduction page");
+        }
+        r.scene = Some(scene);
+    }
+}

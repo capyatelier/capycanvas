@@ -847,6 +847,7 @@ impl Scene {
         stale: &BTreeMap<[u32; 2], PixelRect>, slot_masks: Option<&BTreeMap<[u32; 2], u16>>,
         accepted: &mut crate::scene::sources::AcceptedInputs,
     ) -> Result<PixelRect, GpuRasterError> {
+        #[cfg(test)] crate::test_support::PassCounts { color_page_reductions: 1, ..Default::default() }.record();
         let level = plan.level as u32;
         let id = packet.scene.source_target(handle).unwrap();
         let held=if placement.is_none() {Some(self.reduced_placement(packet,id,self.scale_sources.entries[&id].phase))}else {None};

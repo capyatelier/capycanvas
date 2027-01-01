@@ -690,16 +690,25 @@ impl Cache {
         Ok(if inputs.prepare(r)? {Ok(Claimed {pages,refill,inputs})}else {Err(None)})
     }
     #[allow(clippy::too_many_arguments)]
-    fn declare_reductions(scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,frame:&Arc<SignatureFrame>,target:SourceTarget,level:u32,tiles:&BTreeSet<[u32;2]>,
+    pub(super) fn declare_reductions(scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,frame:&Arc<SignatureFrame>,target:SourceTarget,level:u32,tiles:&BTreeSet<[u32;2]>,
         encoder:&mut submission::CommandEncoder,
     )->Result<crate::scene::sources::Inputs,GpuRasterError> {
         let handle=packet.scene.source_owner(target).ok_or(GpuRasterError::NotReady)?;
-        let pages=reductions(&scene.scale_sources.entries[&target],r,target,level,tiles).map(|(key,_,tile)|(key.plan(),tile)).collect::<Vec<_>>();
+        let source=&scene.scale_sources.entries[&target];
+        let valid=PixelRect::full(source.valid_extent(level));
+        let mut pages=BTreeMap::<[u32;2],(display_mips::Plan,Vec<[u32;2]>)>::new();
+        for &tile in tiles {
+            if page_rect(tile).intersect(valid).is_empty() {continue;}
+            let coordinate=tile.map(|value|value>>level);
+            pages.entry(coordinate).or_insert_with(||(source.key(r,target,level,coordinate).plan(),Vec::new())).1.push(tile);
+        }
         let wet=frame.watercolor(target);
         let placements=scene.source_placements(packet,scene::Output::Display)?;
         scene.declare(r,placements,crate::scene::sources::Declaration::scene(frame.clone(),Some(encoder.submission())),|scene,r,accepted| {
             let output=scene.reserve(r)?;let output=scene.pool[output].view.clone();
-            for (plan,tile) in &pages {scene.reduce_color_pages(r,packet,handle,*plan,&output,&[*tile],None,[0;2],&BTreeMap::new(),None,accepted)?;}
+            for (plan,page_tiles) in pages.values() {
+                scene.reduce_color_pages(r,packet,handle,*plan,&output,page_tiles,None,[0;2],&BTreeMap::new(),None,accepted)?;
+            }
             if wet {accepted.declare_watercolor_stencils(r,packet.scene,target)?;}
             Ok(())
         })
