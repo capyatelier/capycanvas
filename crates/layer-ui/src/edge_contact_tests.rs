@@ -772,13 +772,13 @@ fn r3_item5_exclusions_match_exact_hit_geometry_and_skip_without_phone_edge() {
 
     s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "vignette".into() } }).unwrap();
     let center = s.filter_handle_overlay().expect("vignette handle").handles[0].logical;
-    let diag = [center[0] + 10.0, center[1] + 10.0];
-    let inside = [center[0] + 10.0, center[1]];
+    let diag = [center[0] + 16.0, center[1] + 16.0];
+    let inside = [center[0] + 20.0, center[1]];
     assert!(!s.object_touch_hit(diag));
     assert!(s.object_touch_hit(inside));
     let filter_hits = s.canvas_object_hits().expect("vignette hit snapshot");
-    assert!(!filter_hits.contains(diag), "14.1pt diagonal point outside 12pt handle radius must not hit");
-    assert!(filter_hits.contains(inside), "10pt point inside 12pt handle radius must hit");
+    assert!(!filter_hits.contains(diag), "22.6pt diagonal point outside the 22pt finger zone must not hit");
+    assert!(filter_hits.contains(inside), "20pt point inside the 22pt finger zone must hit");
 
     let snap = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
     let published = snap.publish_session(&mut s, UiChange::default(), 0);
