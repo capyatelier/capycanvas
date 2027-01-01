@@ -5616,7 +5616,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let generated = self.dabs.len();
         let mut kept = start;
         let track_ink = active.taper.is_none();
-        let check_corners = crate::brush::sharpens(&active.brush);
         let mut refused_mask: Option<Vec<bool>> = None;
         let mut start_offsets = Vec::new();
         let total_whole = active.room.whole().saturating_add(active.extra_targets.iter().map(|e| e.room.whole()).sum::<usize>());
@@ -5659,15 +5658,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     dab.live.run_start = true;
                     if slot == 0 && !track_ink { start_offsets.push(kept - start); }
                 }
-                if track_ink && !dab.is_second_tip() && !dab.is_completion()
-                    && !(check_corners && crate::brush::is_corner_dab(&dab))
-                    && crate::live_edit::live_dab_is_fed(&active.style, &dab)
-                {
-                    active.last_fed_ink = Some(dab.live.base_colors().unwrap_or([
-                        active.brush.color_rgba_linear,
-                        active.brush.color_dynamics.secondary_color_rgba_linear,
-                    ]));
-                }
                 self.dabs[kept] = dab;
                 kept += 1;
             }
@@ -5676,6 +5666,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.dab_generator.apply_admitted_records(refused_mask.as_deref(), &start_offsets);
         }
         self.dabs.truncate(kept);
+        if track_ink && kept > start {
+            let extent = self.editor.document().target_extent(active.target);
+            note_last_fed_ink(&self.dabs[start..kept], &active.style, &active.brush, extent, &mut active.last_fed_ink);
+        }
         if active.room.refused && !refused {
             self.metrics.saved_tile_refusals = self.metrics.saved_tile_refusals.saturating_add(1);
         }
@@ -5761,14 +5755,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(taper) = active.taper.as_mut() else { return };
         taper.seal();
         let held = taper.released();
-        if let Some(ink) = taper.release(&self.dab_generator, &active.brush, release, |slice| {
+        let mut extent = None;
+        taper.release(&self.dab_generator, &active.brush, release, |slice| {
             push_slice(
                 &mut self.dabs, &mut self.batches, slice,
                 active.id, active.target, &active.style, &mut active.persistent_started,
             );
-        }) {
-            active.last_fed_ink = Some(ink);
-        }
+            if !slice.is_empty() {
+                let extent = *extent.get_or_insert_with(|| self.editor.document().target_extent(active.target));
+                note_last_fed_ink(slice, &active.style, &active.brush, extent, &mut active.last_fed_ink);
+            }
+        });
         if self.ink_observed && taper.released() > held {
             let points = taper.released_points();
             self.batch_ink_through(points);
@@ -6416,11 +6413,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.completed_extra_publications = extra_publications;
         if active.persistent_started
             && let Some(down_color) = active.paint_color
+            && let Some([primary, _]) = last_fed_ink
         {
             let space = self.document().composition().color.space;
-            let color = match last_fed_ink {
-                Some([primary, _]) if primary != down_primary => layer_core::color::RgbColor::from_linear(space, primary).unwrap_or(down_color),
-                _ => down_color,
+            let color = if primary != down_primary {
+                layer_core::color::RgbColor::from_linear(space, primary).unwrap_or(down_color)
+            } else {
+                down_color
             };
             self.used_colors.retain(|c| *c != color);
             if self.used_colors.len() == 64 {
@@ -6460,7 +6459,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         publication: Option<layer_core::raster::RasterRevision>,
         provisional: Option<crate::live_edit::ProvisionalLiveContact>,
     ) -> CompletedStroke {
-        let last_ink = stroke.has_ink_changes().then(|| crate::live_edit::stroke_last_ink(&stroke, last_fed_ink));
+        let last_ink = stroke.has_ink_changes().then(|| {
+            last_fed_ink.unwrap_or([stroke.brush.color_rgba_linear, stroke.brush.color_dynamics.secondary_color_rgba_linear])
+        });
         let chosen_brush = if let Some([last_primary, last_secondary]) = last_ink {
             let mut chosen = chosen_brush.unwrap_or_else(|| stroke.brush.clone());
             let scale = stroke.ordered_context.map_or(1.0, |ctx| ctx.diameter_scale(&chosen));
@@ -6657,6 +6658,22 @@ pub(crate) fn prepare_stroke_style(
         grain.color = None;
     }
     style
+}
+
+fn note_last_fed_ink(
+    dabs: &[Dab], style: &DabStyle, brush: &BrushSnapshot, extent: [u32; 2],
+    last_fed_ink: &mut Option<[[f32; 4]; 2]>,
+) {
+    let (check_corners, stamp, target) = (crate::brush::sharpens(brush), style.is_stamp(), Rect::from_extent(extent));
+    for d in dabs.iter().rev() {
+        if d.is_second_tip() || d.is_completion() || (check_corners && crate::brush::is_corner_dab(d))
+            || !crate::live_edit::live_dab_is_fed(style, d)
+        { continue; }
+        if style.placements(*d).any(|p| if stamp { layer_render::stamp_dab_full_pixel_bounds(&p, style, extent, 0).is_some() } else { !p.bounds().intersect(target).is_empty() }) {
+            *last_fed_ink = Some(d.live.base_colors().unwrap_or([brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear]));
+            break;
+        }
+    }
 }
 
 fn push_slice(
@@ -24978,5 +24995,165 @@ mod tests {
         let mut next = eng_b.begin_vector_stroke_with(3, make_ev((10, PenPhase::Down, 40., 128., 0.5)), [0.; 2], 0.5, &no_snap);
         eng_b.push_vector_stroke(&mut next, make_ev((11, PenPhase::Up, 140., 132., 0.5)));
         assert!(next.samples().iter().any(|(pt, _)| (pt[1] - 120.).abs() > 5.));
+    }
+
+    #[test]
+    fn fed_ink_ignores_off_target_color_changes_and_tracks_mirrored_or_edge_hits() {
+        let extent = [512u32, 256];
+        let target = Rect::from_extent(extent);
+        let red = [0.9f32, 0.1, 0.1, 1.0];
+        let blue = [0.1f32, 0.2, 0.9, 1.0];
+        let green = [0.1f32, 0.85, 0.2];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let blue_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, blue).unwrap();
+        let close_rgb = |a: [f32; 4], b: [f32; 3]| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4 && (a[2] - b[2]).abs() < 1e-4;
+        let on_target = |d: &Dab, style: &DabStyle, brush: &BrushSnapshot| {
+            !d.is_second_tip()
+                && !d.is_completion()
+                && !(crate::brush::sharpens(brush) && crate::brush::is_corner_dab(d))
+                && crate::live_edit::live_dab_is_fed(style, d)
+                && style.placements(*d).any(|p| {
+                    if style.is_stamp() {
+                        layer_render::stamp_dab_full_pixel_bounds(&p, style, extent, 0).is_some()
+                    } else {
+                        !p.bounds().intersect(target).is_empty()
+                    }
+                })
+        };
+        let make_brush = |preset: DefaultBrushPreset, taper_mode: layer_core::TaperMode| {
+            let mut brush = default_brush(preset);
+            brush.diameter = 20.0;
+            brush.spacing = 0.25;
+            brush.flow = 0.7;
+            brush.stabilization.strength = 0.0;
+            brush.color_rgba_linear = red;
+            brush.taper = layer_core::BrushTaper { mode: taper_mode, fixed_widths: [2.0, 2.0], ..Default::default() };
+            brush
+        };
+        type Step = (u64, PenPhase, f32, Option<[f32; 4]>, bool);
+        let run_case = |preset: DefaultBrushPreset, taper_mode: layer_core::TaperMode, mirror: Option<f32>, steps: &[Step]| {
+            let (mut input, mut eng) = engine("edge fed ink", extent[0], extent[1]);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            if let Some(mx) = mirror {
+                eng.apply_edit(rulers_edit(eng.document(), vec![mirrored_at(mx)])).unwrap();
+                eng.render_frame().unwrap();
+                eng.backend.persistent.clear();
+            }
+            let brush = make_brush(preset, taper_mode);
+            eng.set_paint_color(red_color);
+            eng.set_brush(brush.clone()).unwrap();
+            eng.set_live_contact(Some(crate::LiveContactMetadata {
+                preset_id: 1,
+                contact_generation: 1,
+                primary_color_linear: red,
+            }));
+            let mut last_ns = 0u64;
+            for &(seq, phase, x, color, flush) in steps {
+                last_ns = seq * 16_000_000;
+                let ev = PenEvent {
+                    sequence: seq,
+                    timestamp_ns: last_ns,
+                    phase,
+                    surface_position: Point { x, y: 100.0 },
+                    pressure: 0.9,
+                    ..event(seq, phase, x)
+                };
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(c) = color {
+                    eng.queue_ink_change(ev, StrokeInk { color: c, ..StrokeInk::from_brush(&brush) });
+                }
+                if flush { eng.render_frame_at(last_ns).unwrap(); }
+            }
+            eng.render_frame_at(last_ns + 32_000_000).unwrap();
+            let mut style = stroke_style(&eng.backend, &brush, StrokeTool::Brush);
+            style.symmetry = eng.completed_stroke.as_ref().and_then(|s| s.symmetry).map(|guide| layer_render::DabSymmetry { guide, placed: false });
+            (eng, brush, style)
+        };
+        let settle_green = |eng: &mut CanvasEngine<RecordingRenderer>| {
+            assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::ink_color(false, green)), crate::LiveEditSubmitResult::Accepted);
+            eng.render_frame_at(2_000_000_000).unwrap();
+            let job = eng.take_live_edit_dab_job().expect("settle dab job");
+            let wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+            let direct = job.run().0.unwrap().0;
+            assert_eq!(direct, wire);
+            direct
+        };
+
+        for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Pencil] {
+            for taper_mode in [layer_core::TaperMode::Off, layer_core::TaperMode::Fixed] {
+                let tag = format!("{preset:?} {taper_mode:?}");
+                let (mut eng, brush, style) = run_case(preset, taper_mode, None, &[
+                    (1, PenPhase::Down, 350.0, None, false),
+                    (2, PenPhase::Move, 450.0, None, false),
+                    (3, PenPhase::Move, 600.0, None, false),
+                    (4, PenPhase::Move, 680.0, Some(blue), false),
+                    (5, PenPhase::Up, 715.0, None, false),
+                ]);
+                let live_on: Vec<Dab> = eng.backend.persistent.iter().copied().filter(|d| on_target(d, &style, &brush)).collect();
+                assert!(!live_on.is_empty() && live_on.iter().all(|d| close_rgb(d.color_rgba_linear, [red[0], red[1], red[2]])), "{tag}: all on-target feeding prints stay red");
+                assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![red_color], "{tag}: used color stays red");
+                assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, red, "{tag}: accepted brush stays red");
+                let settled = settle_green(&mut eng);
+                let settled_on: Vec<Dab> = settled.iter().copied().filter(|d| on_target(d, &style, &brush)).collect();
+                assert!(!settled_on.is_empty(), "{tag}: settled has on-target prints");
+                assert!(close_rgb(settled_on.first().unwrap().color_rgba_linear, green), "{tag}: first on-target print {:?} != green", settled_on.first().unwrap().color_rgba_linear);
+                assert!(close_rgb(settled_on.last().unwrap().color_rgba_linear, green), "{tag}: last on-target print {:?} != green", settled_on.last().unwrap().color_rgba_linear);
+
+                let (mut eng, brush, style) = run_case(preset, taper_mode, Some(400.0), &[
+                    (1, PenPhase::Down, 350.0, None, false),
+                    (2, PenPhase::Move, 450.0, None, false),
+                    (3, PenPhase::Move, 600.0, None, false),
+                    (4, PenPhase::Move, 680.0, Some(blue), false),
+                    (5, PenPhase::Up, 715.0, None, false),
+                ]);
+                assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![blue_color], "{tag}: mirrored used color is blue");
+                assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, blue, "{tag}: mirrored accepted brush is blue");
+                let settled = settle_green(&mut eng);
+                let settled_on: Vec<Dab> = settled.iter().copied().filter(|d| on_target(d, &style, &brush)).collect();
+                let last_reflected = settled_on.last().unwrap();
+                assert!(style.placements(*last_reflected).any(|p| p.center.x < 120.0 && p.center.x > 60.0), "{tag}: reflected tail reaches x~85: {:?}", last_reflected.center);
+                assert!(close_rgb(last_reflected.color_rgba_linear, green), "{tag}: reflected last print {:?} != green", last_reflected.color_rgba_linear);
+
+                let (mut eng, brush, style) = run_case(preset, taper_mode, None, &[
+                    (1, PenPhase::Down, 350.0, None, false),
+                    (2, PenPhase::Move, 450.0, Some(blue), false),
+                    (3, PenPhase::Move, 600.0, None, false),
+                    (4, PenPhase::Move, 680.0, Some(red), false),
+                    (5, PenPhase::Up, 715.0, None, false),
+                ]);
+                assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![blue_color], "{tag}: off-target return to red keeps blue");
+                assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, blue, "{tag}: accepted stays blue");
+                let settled = settle_green(&mut eng);
+                let settled_on: Vec<Dab> = settled.iter().copied().filter(|d| on_target(d, &style, &brush)).collect();
+                assert!(close_rgb(settled_on.last().unwrap().color_rgba_linear, green), "{tag}: last on-target blue becomes green: {:?}", settled_on.last().unwrap().color_rgba_linear);
+
+                let (mut eng, _, _) = run_case(preset, taper_mode, None, &[
+                    (1, PenPhase::Down, 490.0, None, false),
+                    (2, PenPhase::Move, 518.0, Some(blue), false),
+                    (3, PenPhase::Up, 518.0, None, false),
+                ]);
+                assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![blue_color], "{tag}: inside-to-outside-center sweep crossing edge records blue");
+                assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, blue);
+
+                let (mut eng, _, _) = run_case(preset, taper_mode, None, &[
+                    (1, PenPhase::Down, 350.0, None, true),
+                    (2, PenPhase::Move, 450.0, Some(blue), true),
+                    (3, PenPhase::Move, 600.0, None, true),
+                    (4, PenPhase::Move, 680.0, Some(red), true),
+                    (5, PenPhase::Up, 715.0, None, true),
+                ]);
+                assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![blue_color], "{tag}: wholly missed later slice preserves earlier blue");
+                assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, blue);
+
+                let (mut eng, _, _) = run_case(preset, taper_mode, None, &[
+                    (1, PenPhase::Down, 600.0, None, false),
+                    (2, PenPhase::Move, 680.0, Some(blue), false),
+                    (3, PenPhase::Up, 715.0, None, false),
+                ]);
+                assert!(eng.take_used_colors().next().is_none(), "{tag}: entirely outside contact adds no used color");
+                assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, red, "{tag}: entirely outside contact falls back to Down red");
+            }
+        }
     }
 }
