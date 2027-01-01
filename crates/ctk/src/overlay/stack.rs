@@ -1246,6 +1246,7 @@ impl<M, A> PopupStack<M, A> {
         } else if decision == Some(Intent::Tap(1)) {
             let resolved = crate::PalmTouch {
                 controls_ignored: touch.palm.controls_ignored || (source.is_touch() && palm.controls_ignored),
+                ..crate::PalmTouch::NONE
             };
             return match pane {
                 Some((level, target)) => target.row.map(|row| (MenuTouchAction::Activate { level, row }, resolved)),

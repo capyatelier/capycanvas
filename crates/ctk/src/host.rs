@@ -1100,7 +1100,9 @@ where
         }
         PointerAdmission::Allow => {}
     }
-    let preserve_pointer_chrome = components.is_background_touch(&event) || components.is_exclusive_secondary_touch(&event);
+    let preserve_pointer_chrome = components.is_background_touch(&event)
+        || components.is_exclusive_secondary_touch(&event)
+        || event.waits_for_slop();
     if down && current.is_some_and(|(h, _, _)| !components.target_is_live(&h.target)) { return out; }
     let hit = current.map(|(routed, rect, _)| (routed.clone(), rect));
     let cursor = current.map(|(_, _, cursor)| cursor);
@@ -1111,7 +1113,7 @@ where
     }
     let cancelled_hover = if preserve_pointer_chrome { false } else { shell.remember_pointer_position(&event) };
     let had_menu = shell.popups.top_menu().is_some();
-    let marked_pair = down && press.is_live_adjustment() && components.has_other_live_adjustment(event.source);
+    let marked_pair = down && press.is_live_adjustment() && (event.waits_for_slop() || components.has_other_live_adjustment(event.source));
     if marked_pair { components.clear_adjustment_tap_dismiss(); }
     let mut tap_dismiss = Vec::new();
     let mut surface_check = None;

@@ -286,6 +286,10 @@ pub(super) struct ScrollChain<C: Component> {
 
 type OfferedTarget<T, K> = ((RoutedHit<T, K>, Rect), GestureOffers);
 type OfferPath<C> = Vec<OfferedTarget<<C as Component>::Target, <C as Component>::Key>>;
+pub(super) struct WaitingPress<C: Component> {
+    pub(super) down: PointerEvent,
+    pub(super) hit: ComponentHit<C>,
+}
 pub(super) enum TouchDownPlan<C: Component> {
     Own,
     JoinDirect(PressId, OfferPath<C>),

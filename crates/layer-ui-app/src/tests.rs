@@ -135,6 +135,7 @@ pub(crate) struct TestRouter {
     shared: Arc<ctk_runtime::state::RuntimeCore>,
     router: ctk_runtime::router::InputRouter,
     ui_rx: std::sync::mpsc::Receiver<ctk_runtime::state::ShellUiMsg>,
+    pen_normalizer: ctk_runtime::router::ContactNormalizer,
 }
 
 impl TestRouter {
@@ -148,11 +149,70 @@ impl TestRouter {
             ctk_runtime::state::CompSender::new(std::sync::mpsc::channel().0, Arc::new(NoopWake)),
             ctk_runtime::state::ShellUiSender::from_channel(ui_tx),
         );
-        Self { shared, router, ui_rx }
+        Self { shared, router, ui_rx, pen_normalizer: ctk_runtime::router::ContactNormalizer::new() }
     }
 
     pub(crate) fn sync(&self, regions: ctk_scene::HitTestRegions) {
         self.shared.ui.set_hit_regions(regions);
+    }
+
+    pub(crate) fn set_layout(&mut self, vp: [f32; 2], scale: f32) {
+        self.router.store_layout(ctk_runtime::state::ShellLayout {
+            size: ctk_runtime::state::SurfaceSize::Logical([vp[0] as u32, vp[1] as u32]),
+            scale: scale as f64,
+            configured: true,
+            ..ctk_runtime::state::ShellLayout::default()
+        }, 0, |_| {});
+    }
+
+    pub(crate) fn set_palm(&self, drawing_hand: ctk::DrawingHand, ignore_fingers_on_controls: bool) {
+        self.set_palm_seen(drawing_hand, ignore_fingers_on_controls, true);
+    }
+
+    pub(crate) fn set_palm_seen(&self, drawing_hand: ctk::DrawingHand, ignore_fingers_on_controls: bool, pen_seen: bool) {
+        self.shared.ui.set_palm(ctk_runtime::state::PresentedPalm {
+            policy: ctk::PalmPolicy { drawing_hand, ignore_fingers_on_controls },
+            pen_seen,
+        });
+    }
+
+    pub(crate) fn pen(
+        &mut self,
+        host: &mut WorkspaceHost,
+        phase: ctk_runtime::router::PenPhase,
+        pos: [f32; 2],
+        tilt: [f32; 2],
+        (vp, scale): ([f32; 2], f32),
+        now_ns: u64,
+    ) -> (Vec<ctk_runtime::router::RouterAction>, crate::UiEventOutcome) {
+        let device = Arc::new(ctk_runtime::router::InputDevice::pen(1, Default::default(), Default::default(), 1));
+        let meta = ctk_runtime::router::BatchMeta::new(device, 1, layer_engine::ToolKind::Pen, layer_engine::SampleFlags::NONE, now_ns);
+        let sample = ctk_runtime::router::Sample {
+            position: pos,
+            pressure: if phase == ctk_runtime::router::PenPhase::Hover { 0.0 } else { 1.0 },
+            tilt,
+            twist: 0.0,
+            distance: if phase == ctk_runtime::router::PenPhase::Hover { 0.2 } else { 0.0 },
+            time_ns: now_ns,
+            phase,
+            estimate: None,
+        };
+        let batch = self.pen_normalizer.normalize_real(meta, &[sample]).pop().expect("normalized pen batch");
+        let mut actions = Vec::new();
+        self.router.handle(ctk_runtime::router::RouterInput::Contact(ctk_runtime::router::ContactInput {
+            batch,
+            scale,
+            modifiers: ctk::KeyModifiers::default(),
+            press_grant: None,
+        }), |a| actions.push(a));
+        let out = self.drain(host, vp);
+        (actions, out)
+    }
+
+    pub(crate) fn pen_leave(&mut self, host: &mut WorkspaceHost, vp: [f32; 2], now_ns: u64) -> crate::UiEventOutcome {
+        self.router.handle(ctk_runtime::router::RouterInput::ContactLeave { contact: 1, time_ns: now_ns }, |_| {});
+        self.pen_normalizer.reset();
+        self.drain(host, vp)
     }
 
     fn drain(&mut self, host: &mut WorkspaceHost, vp: [f32; 2]) -> crate::UiEventOutcome {
@@ -165,9 +225,11 @@ impl TestRouter {
                     out.merge_changes(&res);
                     out.ops.extend(res.ops);
                 }
-                ctk_runtime::state::ShellUiMsg::Pointer { phase, source, position_logical, modifiers, press_grant, popup_state, input_ns, .. } => {
+                ctk_runtime::state::ShellUiMsg::Pointer { phase, source, position_logical, modifiers, press_grant, popup_state, input_ns, palm, .. } => {
                     let ev = ctk::PointerEvent::from_source(source, phase, position_logical, vp, input_ns)
+                        .with_device_ns(input_ns)
                         .with_modifiers(modifiers)
+                        .with_palm(palm)
                         .with_press_grant(press_grant);
                     let res = host.dispatch_pointer_routed(ev, (0, None, None), popup_state);
                     self.shared.ui.set_live_surfaces(host.live_surfaces().into_iter().map(|e| e.id).collect());
@@ -29274,7 +29336,7 @@ fn ignore_fingers_on_controls_waits_for_pen_seen_and_always_keeps_preferences_re
 
     let tap = |host: &mut WorkspaceHost, id: u64, pt: [f32; 2], t: u64| -> crate::UiEventOutcome {
         let src = PointerSource::Touch { id };
-        let palm = ctk::PalmTouch { controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls };
+        let palm = ctk::PalmTouch { controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls, ..ctk::PalmTouch::NONE };
         let d = host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Down, pt, vp, t).with_device_ns(t).with_palm(palm));
         let u = host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Up, pt, vp, t + 10 * ms).with_device_ns(t + 10 * ms).with_palm(palm));
         let mut out = d;
@@ -29315,7 +29377,7 @@ fn ignore_fingers_on_controls_waits_for_pen_seen_and_always_keeps_preferences_re
         [r.x + r.width * 0.5, r.y + r.height * 0.5]
     };
 
-    let ignored_palm = ctk::PalmTouch { controls_ignored: true };
+    let ignored_palm = ctk::PalmTouch { controls_ignored: true, ..ctk::PalmTouch::NONE };
     let other_pt = row_pt(other_row.index);
     let src_other = PointerSource::Touch { id: 4 };
     let _ = host.popup_touch_with_palm(src_other, PointerPhase::Down, other_pt, [250 * ms, 250 * ms], ignored_palm);
@@ -29381,7 +29443,7 @@ fn preferences_stack_zen_exit_and_one_finger_drag_menu_respect_switch_scope() {
     };
     let tap = |host: &mut WorkspaceHost, id: u64, pt: [f32; 2], t: u64| {
         let s = PointerSource::Touch { id };
-        let palm = ctk::PalmTouch { controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls };
+        let palm = ctk::PalmTouch { controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls, ..ctk::PalmTouch::NONE };
         let mut out = host.dispatch_pointer(PointerEvent::from_source(s, PointerPhase::Down, pt, vp, t).with_device_ns(t).with_palm(palm));
         let u = host.dispatch_pointer(PointerEvent::from_source(s, PointerPhase::Up, pt, vp, t + 10 * ms).with_device_ns(t + 10 * ms).with_palm(palm));
         out.merge_changes(&u);
@@ -29438,7 +29500,7 @@ fn preferences_stack_zen_exit_and_one_finger_drag_menu_respect_switch_scope() {
         let r = pane.rows.iter().find(|(i, _)| *i == idx).unwrap().1;
         [r.x + r.width * 0.5, r.y + r.height * 0.5]
     };
-    let ignored_palm = ctk::PalmTouch { controls_ignored: true };
+    let ignored_palm = ctk::PalmTouch { controls_ignored: true, ..ctk::PalmTouch::NONE };
     let after_pen = 220 * ms + 50 * ms;
     let mode_pt = pt_of(mode_row.index);
     let _ = host.popup_touch_with_palm(PointerSource::Touch { id: 3 }, PointerPhase::Down, mode_pt, [after_pen, after_pen], ignored_palm);
@@ -29478,7 +29540,7 @@ fn ignore_fingers_on_controls_full_switch_journey_preserves_canvas_and_restores_
 
     let tap = |host: &mut WorkspaceHost, id: u64, pt: [f32; 2], t: u64| {
         let s = PointerSource::Touch { id };
-        let palm = ctk::PalmTouch { controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls };
+        let palm = ctk::PalmTouch { controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls, ..ctk::PalmTouch::NONE };
         let mut out = host.dispatch_pointer(PointerEvent::from_source(s, PointerPhase::Down, pt, vp, t).with_device_ns(t).with_palm(palm));
         let u = host.dispatch_pointer(PointerEvent::from_source(s, PointerPhase::Up, pt, vp, t + 10 * ms).with_device_ns(t + 10 * ms).with_palm(palm));
         out.merge_changes(&u);
@@ -29513,7 +29575,7 @@ fn ignore_fingers_on_controls_full_switch_journey_preserves_canvas_and_restores_
     let pref_row = menu.items.iter().find(|i| i.action.as_ref().is_some_and(UiAction::opens_preferences)).unwrap();
     let pref_r = pane.rows.iter().find(|(i, _)| *i == pref_row.index).unwrap().1;
     let pref_pt = [pref_r.x + pref_r.width * 0.5, pref_r.y + pref_r.height * 0.5];
-    let ignored_palm = ctk::PalmTouch { controls_ignored: true };
+    let ignored_palm = ctk::PalmTouch { controls_ignored: true, ..ctk::PalmTouch::NONE };
     let _ = host.popup_touch_with_palm(PointerSource::Touch { id: 3 }, PointerPhase::Down, pref_pt, [250 * ms, 250 * ms], ignored_palm);
     let pref_up = host.popup_touch_with_palm(PointerSource::Touch { id: 3 }, PointerPhase::Up, pref_pt, [260 * ms, 260 * ms], ignored_palm);
     for a in pref_up.into_ui_actions() {
@@ -29962,7 +30024,7 @@ fn pen_double_tap_survives_drifting_palm_touch_through_workspace_host() {
         let double_c = [double_rect.x + double_rect.width * 0.5, double_rect.y + double_rect.height * 0.5];
         let palm_c = [palm_rect.x + palm_rect.width * 0.5, palm_rect.y + palm_rect.height * 0.5];
         let palm_moved = [palm_c[0], palm_c[1] - 24.0];
-        let flags = PalmTouch { controls_ignored: mode == "controls_ignored" };
+        let flags = PalmTouch { controls_ignored: mode == "controls_ignored", ..PalmTouch::NONE };
 
         let mut send = |src, phase, pos, t, palm_flags| {
             let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t).with_palm(palm_flags);

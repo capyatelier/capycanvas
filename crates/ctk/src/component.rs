@@ -606,6 +606,7 @@ pub struct Components<C: Component> {
     double_click: DoubleClickPolicy,
     display_density: crate::DisplayDensity,
     gestures: PressMap<gestures::MountedContacts<C>>,
+    waiting: PressMap<gestures::WaitingPress<C>>,
     captions: PressMap<gestures::CaptionHandle>,
     press_motion: PressMap<PressMotion>,
     intentional_cancel: Option<PressId>,
@@ -632,7 +633,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), popups: Vec::new(), popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: PressMap::new(), captions: PressMap::new(), press_motion: PressMap::new(), intentional_cancel: None, pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointers: PressMap::new(), precise_scroll: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: PressMap::new(), waiting: PressMap::new(), captions: PressMap::new(), press_motion: PressMap::new(), intentional_cancel: None, pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointers: PressMap::new(), precise_scroll: None, interaction: InteractionState::default(),
             build_snapshot: Arc::new(InteractionSnapshot::empty()), scratch_presses: Vec::new(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false, last_transforms: Vec::new(), corner_curve,
@@ -724,6 +725,7 @@ impl<C: Component> Components<C> {
         if let Some(key) = source.tap_device_and_id() {
             self.interaction.drained_taps.retain(|&k| k != key);
         }
+        self.waiting.retain(|p, _| !p.source.matches_continuation(source));
     }
 
     pub(crate) fn observe_press_motion(&mut self, press: PressId, event: &PointerEvent) {
@@ -973,9 +975,16 @@ impl<C: Component> Components<C> {
 
     pub fn reconcile_long_press_target(&mut self, hits: &OwnedHits<C::Target, C::Key>) -> bool
     where C::Target: Clone + PartialEq {
-        if self.gestures.is_empty() && self.interaction.presses.is_empty() {
+        if self.gestures.is_empty() && self.interaction.presses.is_empty() && self.waiting.is_empty() {
             return false;
         }
+        self.waiting.retain(|p, w| {
+            let live = hits.contains_owned_target(&w.hit.0.owner, &w.hit.0.target);
+            if !live && let Some(key) = p.source.tap_device_and_id() && !self.interaction.drained_taps.contains(&key) {
+                self.interaction.drained_taps.push(key);
+            }
+            live
+        });
         let before = self.contact().cloned();
         let mut disarmed = false;
         let mut synced = std::mem::take(&mut self.scratch_presses);
@@ -1043,17 +1052,18 @@ impl<C: Component> Components<C> {
     pub fn has_mounted_contact_for(&self, press: PressId) -> bool { self.gestures.get(press).is_some_and(|g| !g.is_direct()) }
     pub fn has_mounted_contact_in(&self, lane: ContactLane) -> bool { self.gestures.iter().any(|(p, g)| p.lane() == lane && !g.is_direct()) }
     pub fn has_capture(&self) -> bool { self.has_mounted_contact() || self.dispatcher.has_capture() }
-    pub fn has_press_capture(&self, press: PressId) -> bool { self.has_mounted_contact_for(press) || self.dispatcher.has_press_capture(press) }
+    pub fn has_press_capture(&self, press: PressId) -> bool { self.has_mounted_contact_for(press) || self.dispatcher.has_press_capture(press) || self.waiting.contains(press) }
     pub fn has_lane_capture(&self, lane: ContactLane) -> bool { self.has_mounted_contact_in(lane) || self.dispatcher.has_lane_capture(lane) }
     pub fn active_press(&self, source: PointerSource) -> Option<PressId> {
         self.dispatcher.press_for_source(source)
             .or_else(|| self.gesture_press_for_source(source))
+            .or_else(|| self.waiting.press_for_source(source))
             .or_else(|| self.captions.press_for_source(source))
     }
     pub(crate) fn gesture_press_for_source(&self, source: PointerSource) -> Option<PressId> {
         self.gestures.iter().find_map(|(press, g)| g.owns_source(press, source).then_some(press))
     }
-    pub fn has_lane_contact(&self, lane: ContactLane) -> bool { self.gestures.any_lane(lane) || self.dispatcher.has_lane_capture(lane) }
+    pub fn has_lane_contact(&self, lane: ContactLane) -> bool { self.gestures.any_lane(lane) || self.dispatcher.has_lane_capture(lane) || self.waiting.any_lane(lane) }
     pub fn has_pointer_lane_capture(&self) -> bool { self.has_lane_capture(ContactLane::Mouse) || self.has_lane_capture(ContactLane::Pen) }
     pub fn is_background_touch(&self, event: &PointerEvent) -> bool { event.source.is_touch() && self.has_pointer_lane_capture() }
     pub fn is_exclusive_secondary_touch(&self, event: &PointerEvent) -> bool {
@@ -1748,7 +1758,7 @@ impl<C: Component> Components<C> {
     }
 
     fn dropped_adjustment(&mut self, press: Option<PressId>, event: &PointerEvent) -> Option<PointerEvent> {
-        if event.phase != PointerPhase::Cancel || !crate::allows_drag_scroll(event.source) {
+        if event.phase != PointerPhase::Cancel || event.is_palm_rollback() || !crate::allows_drag_scroll(event.source) {
             return None;
         }
         let press = press.filter(|&p| self.dispatcher.has_press_capture(p))?;
@@ -1787,6 +1797,18 @@ impl<C: Component> Components<C> {
         (combined, transition)
     }
 
+    fn drain_touch(&mut self, source: PointerSource) -> (Update<C::Msg>, CaptureTransition) {
+        if let Some(key) = source.tap_device_and_id() && !self.interaction.drained_taps.contains(&key) {
+            self.interaction.drained_taps.push(key);
+        }
+        (Update::consumed(), CaptureTransition::Unchanged)
+    }
+
+    fn waiting_owns(&self, ctx: &C::EventCtx<'_>, hits_and_scrolls: Option<HitContext<'_, C>>, mounted: bool, event: &PointerEvent, hit: Option<&ComponentHit<C>>) -> bool
+    where C::Target: Clone + PartialEq {
+        !mounted || hits_and_scrolls.is_none_or(|hs| matches!(self.decide_touch_down(ctx, hs, event, hit), gestures::TouchDownPlan::Own))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn route_pointer_entry<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, hits_and_scrolls: Option<HitContext<'_, C>>, mounted: bool,
@@ -1808,10 +1830,58 @@ impl<C: Component> Components<C> {
             .with_double_click(self.double_click)
             .with_display_density(self.display_density)
             .with_presses(self.dispatcher.presses());
+        if event.phase == PointerPhase::Down {
+            self.waiting.retain(|p, _| !p.source.matches_continuation(event.source));
+            if event.waits_for_slop() {
+                self.interaction.clicks[ContactLane::Touch.index()].clear();
+                if self.waiting_owns(ctx, hits_and_scrolls, mounted, &event, hit.as_ref())
+                    && event.is_live_adjustment()
+                    && let (Some(press), Some(hit)) = (press, hit)
+                {
+                    let saved = event.with_phase(PointerPhase::Down)
+                        .with_palm(crate::PalmTouch { wait_for_slop: false, ..event.palm() });
+                    self.waiting.insert(press, gestures::WaitingPress { down: saved, hit });
+                    return (Update::consumed(), CaptureTransition::Unchanged);
+                }
+                return self.drain_touch(event.source);
+            }
+        } else if let Some(wait_press) = self.waiting.press_for_source(event.source) {
+            let mut w = self.waiting.take(wait_press).unwrap();
+            if event.phase != PointerPhase::Move {
+                return (Update::consumed(), CaptureTransition::Unchanged);
+            }
+            let live = hits_and_scrolls.map_or_else(
+                || self.target_is_live(&w.hit.0.target),
+                |(hits, _)| hits.contains_owned_target(&w.hit.0.owner, &w.hit.0.target),
+            );
+            if !live {
+                return self.drain_touch(event.source);
+            }
+            if !event.moved_past(w.down.pos) {
+                self.waiting.insert(wait_press, w);
+                return (Update::consumed(), CaptureTransition::Unchanged);
+            }
+            if self.dispatcher.is_full_for(w.down.source)
+                || !self.waiting_owns(ctx, hits_and_scrolls, mounted, &w.down, Some(&w.hit))
+            {
+                return self.drain_touch(event.source);
+            }
+            self.interaction.clicks[ContactLane::Touch.index()].clear();
+            w.down.now_ns = event.now_ns;
+            w.down.device_ns = event.device_ns;
+            let (mut upd, mut tr) = self.route_pointer_entry(ctx, hits_and_scrolls, mounted, w.down, Some(w.hit), Vec::new());
+            let (mv_upd, mv_tr) = self.route_pointer_entry(ctx, hits_and_scrolls, mounted, event.with_press_id(Some(wait_press)), hit, Vec::new());
+            upd.merge(mv_upd);
+            tr.merge(mv_tr);
+            return (upd, tr);
+        }
         if let Some(press) = press {
             self.observe_press_motion(press, &event);
         }
         let event = self.dropped_adjustment(press, &event).unwrap_or(event);
+        if event.is_palm_rollback() && let Some(press) = press {
+            self.intentional_cancel = Some(press);
+        }
         if let Some(drained) = self.consume_drained_tap(&event) {
             if let Some(press) = event.press_id() { self.sync_contact(press); }
             return drained;
@@ -1834,14 +1904,7 @@ impl<C: Component> Components<C> {
                         gestures::MountedDownInput { leaf_offers: None, plan: None, tap_dismiss, join_pending: Some((g_press, path)) },
                     );
                 }
-                gestures::TouchDownPlan::Drain => {
-                    if let Some(key) = event.source.tap_device_and_id()
-                        && !self.interaction.drained_taps.contains(&key)
-                    {
-                        self.interaction.drained_taps.push(key);
-                    }
-                    return (Update::consumed(), CaptureTransition::Unchanged);
-                }
+                gestures::TouchDownPlan::Drain => return self.drain_touch(event.source),
             }
         }
         let raw = (event.source, event.phase, event.pos, event.device_ns);
@@ -2338,6 +2401,9 @@ impl<C: Component> Components<C> {
         window_leave: bool,
     ) -> (Update<C::Msg>, CaptureTransition) {
         let lane = press.lane();
+        if self.waiting.take(press).is_some() {
+            return self.drain_touch(press.source);
+        }
         self.captions.take(press);
         self.held_pointers.take(press);
         let mut mounted = self.gestures.take(press);
@@ -2394,6 +2460,9 @@ impl<C: Component> Components<C> {
             .collect();
         for (press, g) in self.gestures.iter() {
             if !presses.contains(&press) && pred(press, g.owner().as_ref()) { presses.push(press); }
+        }
+        for (press, w) in self.waiting.iter() {
+            if !presses.contains(&press) && pred(press, Some(&w.hit.0.owner)) { presses.push(press); }
         }
         presses
     }

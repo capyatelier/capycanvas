@@ -3998,12 +3998,13 @@ impl WorkspaceHost {
             let mut out = UiEventOutcome::default();
             if event.phase.ends_contact() {
                 let moved = active_press_before.is_some_and(|press| self.components.press_moved(press));
+                let palm_rollback = event.is_palm_rollback();
                 if let Some(press) = active_press_before {
                     for entry in self.state.running_edits.drain_where(|e| e.press == press) {
                         if !entry.started {
                             continue;
                         }
-                        let lost = event.lifts_contact() || moved;
+                        let lost = !palm_rollback && (event.lifts_contact() || moved);
                         out.ops.push(AppOutputOp::Action(SessionCommand::ui(if lost {
                             layer_ui::ControlInput::lost(entry.id)
                         } else {
@@ -4091,13 +4092,14 @@ impl WorkspaceHost {
                 }
             }
         };
-        let contact = (down && !background_touch)
+        let waiting_down = event.waits_for_slop();
+        let contact = (down && !background_touch && !waiting_down)
             .then(|| self.chrome_contact(&layout, &press, event_viewport))
             .flatten();
         let live_adjustment = down
             && event_source.is_primary()
             && press.hit().is_some_and(|(h, rect)| layout.parts.is_enabled_adjustment(h.target, Some((rect, event.pos, layout.snapshot.as_deref()))));
-        let marked_pair = live_adjustment && self.components.has_other_live_adjustment(event_source);
+        let marked_pair = live_adjustment && (waiting_down || self.components.has_other_live_adjustment(event_source));
         let allow_dismiss = self.allows_surface_dismiss(&layout, &press) && !marked_pair;
         let lifted = event.lifts_contact();
         let press_id = if down { Some(event.press_or_alloc()) } else { active_press_before };
@@ -4113,10 +4115,10 @@ impl WorkspaceHost {
         if win.suppressed {
             return (snapped.unwrap_or_default(), BatchEndCause::Other);
         }
-        if down && !background_touch {
+        if down && !background_touch && !waiting_down {
             self.pending_layer_context = None;
         }
-        let scrollbar_changed = if background_touch { false } else { self.state.shell.observe_input_device(event_source) };
+        let scrollbar_changed = if background_touch || waiting_down { false } else { self.state.shell.observe_input_device(event_source) };
         win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
         if let Some(SessionCommand::Chrome { facts, .. }) = &contact {
@@ -4125,7 +4127,7 @@ impl WorkspaceHost {
         let was_full_dirty = self.full_rebuild_dirty;
         let dismissed = std::mem::take(&mut win.surfaces_dismissed);
         let mut out = self.assemble_outcomes([(action_surface, win)], now_ns);
-        if down && !background_touch && event_source.is_primary() && out.consumed && self.typing_on_canvas() && self.canvas_text.has_open_word() {
+        if down && !background_touch && !waiting_down && event_source.is_primary() && out.consumed && self.typing_on_canvas() && self.canvas_text.has_open_word() {
             let had_composing = self.canvas_text.is_composing();
             self.canvas_text.send(&layer_ui::TextAction::FinishMarked, self.peek_action_seq());
             out.ops.insert(0, AppOutputOp::Action(SessionCommand::ui(UiAction::Text {
@@ -4137,7 +4139,6 @@ impl WorkspaceHost {
         if down
             && let Some(press) = press_id
             && self.components.has_press_capture(press)
-            && self.inputs.captured_for(press).is_none()
         {
             if use_current_layout {
                 self.snapped_pointer_capture = true;

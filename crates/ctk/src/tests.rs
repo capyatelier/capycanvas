@@ -10774,3 +10774,174 @@ fn ambiguous_chord_takeover_drains_newcomer_and_preserves_both_partners() {
     assert_eq!(seen.iter().filter(|(s, p)| *s == PointerSource::Touch { id: 1 } && *p == Up).count(), 1);
     assert_eq!(seen.iter().filter(|(s, p)| *s == PointerSource::Touch { id: 2 } && *p == Up).count(), 1);
 }
+
+#[test]
+fn waiting_pen_first_press_activates_once_past_slop_keeps_scroll_and_discards_on_end_or_retirement() {
+    use crate::{ComponentInput, GestureOffers};
+    use PointerPhase::*;
+
+    const SLIDER: u8 = 1;
+    const SCROLL: u8 = 2;
+
+    type RecordedEvent = (PointerSource, PointerPhase, [f32; 2], Option<crate::PressId>, u8);
+    struct WaitComp {
+        scroll: ScrollView,
+        binding: crate::ScrollBinding,
+        events: Vec<RecordedEvent>,
+        holds: usize,
+    }
+    impl Component for WaitComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = bool;
+        type EventCtx<'a> = crate::ScrollBinding;
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, inputs: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            let show_slider = inputs.read(|show| *show);
+            let sid = out.out.scrolls.push(ScrollNode {
+                offset: SyncedScrollOffset::default(),
+                content_size: Size::new(240.0, 500.0),
+                viewport_size: Size::new(240.0, 200.0),
+                transform: TransformId::ROOT,
+            });
+            self.binding.scroll_id = sid;
+            out.out.hits.push_scroll_viewport_marked(Rect::new(0., 0., 240., 200.), sid, true, SCROLL);
+            let prev = out.out.hits.active_parent.replace(out.out.hits.len() - 1);
+            if show_slider {
+                out.hit_raw(Rect::new(20., 60., 200., 40.), Some(sid), SLIDER);
+            }
+            out.out.hits.active_parent = prev;
+        }
+        fn scroll_area(ctx: &crate::ScrollBinding, target: &u8) -> Option<crate::ScrollBinding> {
+            (*target == SCROLL).then_some(*ctx)
+        }
+        fn scroll_view<'a, 'b>(&'a mut self, _: &'a mut crate::ScrollBinding, target: &u8) -> Option<&'a mut ScrollView> {
+            (*target == SCROLL).then_some(&mut self.scroll)
+        }
+        fn gesture_offers(_: &crate::ScrollBinding, target: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            match *target {
+                SLIDER => crate::LeafOffers::gestures(GestureOffers::adjust(crate::DragClaim::Horizontal))
+                    .with_tap(crate::TapBinding::CONTROL),
+                _ => crate::LeafOffers::default(),
+            }
+        }
+        fn holds_for_context(_: &crate::ScrollBinding, target: &u8) -> bool { *target == SLIDER }
+        fn handle(&mut self, _: &mut crate::ScrollBinding, hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            match input {
+                ComponentInput::LongPress(_) => {
+                    self.holds += 1;
+                    Update::consumed()
+                }
+                ComponentInput::Pointer(event, _) => {
+                    self.events.push((event.source, event.phase, event.pos, event.press_id(), event.click_count()));
+                    let _ = hit;
+                    match event.phase {
+                        Down => Update::consumed().with_capture().with_long_press(),
+                        Move => Update::consumed(),
+                        Up | Cancel | Leave => Update::consumed().with_release(),
+                    }
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let make = || {
+        let mut transforms = TransformTree::new();
+        let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let mut scrolls = ScrollTree::new();
+        let sid = scrolls.push(ScrollNode {
+            offset: SyncedScrollOffset::default(),
+            content_size: Size::new(240.0, 500.0),
+            viewport_size: Size::new(240.0, 200.0),
+            transform: tx,
+        });
+        let binding = crate::ScrollBinding {
+            built_offset_y: 0.0,
+            scroll_id: sid,
+            transform_id: tx,
+            viewport_rect: Rect::new(0., 0., 240., 200.),
+            max_scroll_y: 300.0,
+            axis: contact_gestures::Axis::Vertical,
+        };
+        let mut scroll = ScrollView::new(ScrollAreaKey(7));
+        scroll.on_binding(binding, crate::LayoutPhase::Stable);
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        components.push(WaitComp { scroll, binding, events: Vec::new(), holds: 0 });
+        let vp = [240., 200.];
+        let mut assembly = crate::SceneAssembly::new(transforms, vp, 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
+        components.build_scene(&true, vp, 1., &mut assembly.splice_target());
+        let built_binding = components.get(&1).unwrap().binding;
+        components.get_mut(&1).unwrap().scroll.on_binding(built_binding, crate::LayoutPhase::Stable);
+        (components, assembly, built_binding, vp)
+    };
+    let send = |(c, a, b, vp): &mut (Components<WaitComp>, crate::SceneAssembly<u8, u8>, crate::ScrollBinding, [f32; 2]), id: u64, phase: PointerPhase, pos: [f32; 2], ms: u64, palm: crate::PalmTouch| {
+        let ns = 1_000_000_000 + ms * 1_000_000;
+        let ev = PointerEvent::touch(id, phase, pos, *vp, ns)
+            .with_device_ns(ns)
+            .with_live_adjustment(phase == Down)
+            .with_palm(palm);
+        let hit = a.hits.routed_hit_scrolled(ev.pos, &[]);
+        c.route_mounted_pointer(b, &a.hits, &[], ev, hit)
+    };
+
+    let mut m = make();
+    let _ = send(&mut m, 1, Down, [100., 80.], 10, crate::PalmTouch::WAIT_FOR_SLOP);
+    assert!(!m.0.has_capture(), "waiting press must not capture before slop");
+    let _ = send(&mut m, 1, Move, [103., 80.], 20, crate::PalmTouch::NONE);
+    assert!(m.0.tick_gesture(&mut m.2, 1_000_000_000 + 800 * 1_000_000).is_empty(), "waiting press must not hold");
+    let _ = send(&mut m, 1, Up, [103., 80.], 850, crate::PalmTouch::NONE);
+    assert!(m.0.iter().next().unwrap().events.is_empty() && m.0.iter().next().unwrap().holds == 0);
+    let _ = send(&mut m, 2, Down, [100., 80.], 900, crate::PalmTouch::NONE);
+    let _ = send(&mut m, 2, Up, [100., 80.], 910, crate::PalmTouch::NONE);
+    assert_eq!(m.0.iter().next().unwrap().events.iter().map(|e| (e.1, e.4)).collect::<Vec<_>>(), [(Down, 0), (Up, 1)],
+        "waiting lift inside slop must not seed a double tap (tap count stays 1, not 2)");
+    m.0.get_mut(&1).unwrap().events.clear();
+    let _ = send(&mut m, 20, Down, [100., 80.], 1500, crate::PalmTouch::NONE);
+    let _ = send(&mut m, 20, Move, [124., 80.], 1510, crate::PalmTouch::NONE);
+    let _ = send(&mut m, 20, Up, [124., 80.], 1520, crate::PalmTouch::NONE);
+    assert_eq!(m.0.iter().next().unwrap().events.iter().map(|e| e.1).collect::<Vec<_>>(), [Down, Move, Up],
+        "next fresh drag works after waiting lift");
+
+    let mut m = make();
+    let _ = send(&mut m, 3, Down, [100., 80.], 10, crate::PalmTouch::WAIT_FOR_SLOP);
+    let wait_press = m.0.active_press(PointerSource::Touch { id: 3 }).expect("waiting press id");
+    let _ = send(&mut m, 3, Move, [104., 80.], 700, crate::PalmTouch::NONE);
+    assert!(m.0.iter().next().unwrap().events.is_empty());
+    let _ = send(&mut m, 3, Move, [122., 80.], 720, crate::PalmTouch::NONE);
+    let _ = send(&mut m, 3, Move, [100., 80.], 730, crate::PalmTouch::NONE);
+    let _ = send(&mut m, 3, Up, [100., 80.], 740, crate::PalmTouch::NONE);
+    let comp = m.0.iter().next().unwrap();
+    assert_eq!(comp.holds, 0, "resting inside slop then moving past slop must not fire a hold");
+    assert_eq!(comp.events.len(), 4, "activates once with origin Down, full-displacement Move, return Move, Up: {:?}", comp.events);
+    assert_eq!(comp.events[0], (PointerSource::Touch { id: 3 }, Down, [100., 80.], Some(wait_press), 0));
+    assert_eq!(comp.events[1], (PointerSource::Touch { id: 3 }, Move, [122., 80.], Some(wait_press), 0));
+    assert_eq!(comp.events[2], (PointerSource::Touch { id: 3 }, Move, [100., 80.], Some(wait_press), 0));
+    assert_eq!(comp.events[3], (PointerSource::Touch { id: 3 }, Up, [100., 80.], Some(wait_press), 0));
+
+    let mut m = make();
+    let _ = send(&mut m, 4, Down, [100., 80.], 10, crate::PalmTouch::WAIT_FOR_SLOP);
+    let (mv_upd, _) = send(&mut m, 4, Move, [100., 56.], 20, crate::PalmTouch::NONE);
+    assert!(mv_upd.effects_iter().any(|e| matches!(e, Effect::ScrollTo(ScrollAreaKey(7), y) if *y > 10.0)), "vertical move past slop wins scroll chain: {:?}", mv_upd.effects_vec());
+    assert!(m.0.iter().next().unwrap().events.is_empty(), "vertical scroll must not activate horizontal slider");
+
+    let mut m = make();
+    let _ = send(&mut m, 5, Down, [100., 80.], 10, crate::PalmTouch::WAIT_FOR_SLOP);
+    let mut rebuilt = crate::SceneAssembly::new(TransformTree::new(), m.3, 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
+    m.0.build_scene(&false, m.3, 1., &mut rebuilt.splice_target());
+    assert!(!rebuilt.hits.contains_owned_target(&1, &SLIDER));
+    m.0.reconcile_long_press_target(&rebuilt.hits);
+    m.1 = rebuilt;
+    let _ = send(&mut m, 5, Move, [130., 80.], 20, crate::PalmTouch::NONE);
+    let _ = send(&mut m, 5, Up, [130., 80.], 30, crate::PalmTouch::NONE);
+    assert!(m.0.iter().next().unwrap().events.is_empty(), "retired waiting target discards press and drains late tails");
+
+    let mut m = make();
+    let _ = send(&mut m, 6, Down, [100., 80.], 10, crate::PalmTouch::NONE);
+    let _ = send(&mut m, 6, Move, [130., 80.], 20, crate::PalmTouch::NONE);
+    let p6 = m.0.active_press(PointerSource::Touch { id: 6 }).expect("captured press");
+    let _ = send(&mut m, 6, Cancel, [130., 80.], 30, crate::PalmTouch::ROLLBACK);
+    assert_eq!(m.0.take_intentional_cancel(), Some(p6), "PalmTouch::ROLLBACK must mark intentional cancel");
+    assert_eq!(m.0.iter().next().unwrap().events.last().map(|e| e.1), Some(Cancel), "PalmTouch::ROLLBACK must bypass dropped_adjustment and deliver Cancel");
+}

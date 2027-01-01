@@ -13132,7 +13132,530 @@ fn duplicate_setting_drains_and_single_scroll_owner_keeps_scrub_beside_scroll() 
             assert!(h.snap.tool_setting("flow").unwrap().value > 0.54, "Strength number scrubbed beside scroll: {}", h.snap.tool_setting("flow").unwrap().value);
         }
         let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Move, [s1[0], s1[1] - 26.0], 10);
-        assert!((h.host.scroll_offset(sk) - 26.0).abs() < 1.5, "second_scrubs_number={second_scrubs_number}: first finger keeps scrolling to 26, got {}", h.host.scroll_offset(sk));
+        assert!((h.host.scroll_offset(sk) - 26.0).abs() < 1.5, "second_scrubs_number={second_scrubs_number}: first finger keeps scrolling to 26, got {}", h.snap.tool_setting("size").unwrap().value);
         let _ = step_touch_rebuilt(&mut h, 1, PointerPhase::Up, [s1[0], s1[1] - 26.0], 10);
     }
+}
+
+fn router_gpen_harness(hand: ctk::DrawingHand, vp: [f32; 2], scale: f32, size: f32, strength: f32) -> (ReproHarness, crate::tests::TestRouter) {
+    use layer_core::DefaultBrushPreset;
+    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+    h.dispatch_and_publish(UiAction::SetBrushSize { value: size });
+    h.dispatch_and_publish(UiAction::SetBrushStrength { value: strength });
+    let scene = h.build();
+    let mut router = crate::tests::TestRouter::new();
+    router.set_layout(vp, scale);
+    router.set_palm(hand, false);
+    router.sync(scene.scene.hit_regions);
+    (h, router)
+}
+
+fn apply_routed(h: &mut ReproHarness, out: crate::UiEventOutcome) -> Vec<UiAction> {
+    let actions: Vec<_> = out.into_ui_actions().collect();
+    for a in &actions {
+        h.session.dispatch(a.clone()).unwrap();
+    }
+    h.publish();
+    actions
+}
+
+fn routed_touch(
+    h: &mut ReproHarness,
+    r: &mut crate::tests::TestRouter,
+    slot: i32,
+    phase: PointerPhase,
+    pos: [f32; 2],
+    vp_scale: ([f32; 2], f32),
+    now_ns: u64,
+) -> Vec<UiAction> {
+    let out = r.touch(&mut h.host, slot, phase, pos, vp_scale, now_ns);
+    apply_routed(h, out)
+}
+
+#[test]
+fn pen_on_paper_with_finger_controls_both_orders_and_waiting_slop() {
+    use ctk_runtime::router::{PenPhase, RouterAction};
+
+    let vp = [1440.0, 900.0];
+    let pen_outside = [720.0, 450.0];
+    let right_tilt = [0.35, 0.0];
+    let left_tilt = [-0.35, 0.0];
+
+    let check_pen_first_waiting_lift = || {
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_sz40 = slider_point_for(tr_sz, &num_sz, 40.0);
+        let (acts, out) = r.pen(&mut h.host, PenPhase::Down, pen_outside, right_tilt, (vp, 1.0), 10 * MS);
+        assert!(acts.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        assert!(out.ops.is_empty());
+
+        let d = r.touch(&mut h.host, 1, PointerPhase::Down, p_sz40, (vp, 1.0), 20 * MS);
+        let m = r.touch(&mut h.host, 1, PointerPhase::Move, [p_sz40[0] + 3.0, p_sz40[1]], (vp, 1.0), 30 * MS);
+        assert!(d.ops.is_empty() && m.ops.is_empty(), "waiting press inside slop emits nothing: d={:?} m={:?}", d.ops, m.ops);
+        assert!(!h.host.has_pointer_capture(), "waiting press retains no scene capture");
+
+        let (_, pu) = r.pen(&mut h.host, PenPhase::Up, pen_outside, right_tilt, (vp, 1.0), 40 * MS);
+        assert!(pu.ops.is_empty());
+        let u = r.touch(&mut h.host, 1, PointerPhase::Up, [p_sz40[0] + 3.0, p_sz40[1]], (vp, 1.0), 50 * MS);
+        assert!(u.ops.is_empty(), "waiting press lifted inside slop after pen lift emits no tail: {:?}", u.ops);
+        assert!((h.session.state().brush.diameter - 8.0).abs() < 1e-2);
+
+        let start = slider_drag_start(tr_sz, p_sz40);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, start, (vp, 1.0), 70 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, p_sz40, (vp, 1.0), 80 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, p_sz40, (vp, 1.0), 90 * MS);
+        assert!((h.session.state().brush.diameter - 40.0).abs() < 2.0, "next fresh drag works after waiting lift: {}", h.session.state().brush.diameter);
+    };
+    check_pen_first_waiting_lift();
+
+    let check_pen_first_cross_slop = || {
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_sz40 = slider_point_for(tr_sz, &num_sz, 40.0);
+        let start = slider_drag_start(tr_sz, p_sz40);
+        let _ = r.pen(&mut h.host, PenPhase::Down, pen_outside, right_tilt, (vp, 1.0), 10 * MS);
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Down, start, (vp, 1.0), 20 * MS).ops.is_empty());
+        let mv = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_sz40, (vp, 1.0), 30 * MS);
+        assert!(mv.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Down { .. } })), "cross slop activates Down: {mv:?}");
+        assert!((h.snap.tool_setting("size").unwrap().value - 40.0).abs() < 2.0);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, p_sz40, (vp, 1.0), 40 * MS);
+        let _ = r.pen(&mut h.host, PenPhase::Up, pen_outside, right_tilt, (vp, 1.0), 50 * MS);
+        assert!((h.session.state().brush.diameter - 40.0).abs() < 2.0);
+    };
+    check_pen_first_cross_slop();
+
+    let check_finger_first_orders = || {
+        for jitter in [0.0f32, 3.0] {
+            let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+            let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+            let p_sz40 = slider_point_for(tr_sz, &num_sz, 40.0);
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, p_sz40, (vp, 1.0), 10 * MS);
+            if jitter > 0.0 {
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, [p_sz40[0] + jitter, p_sz40[1]], (vp, 1.0), 15 * MS);
+            }
+            let (_, land_out) = r.pen(&mut h.host, PenPhase::Down, pen_outside, right_tilt, (vp, 1.0), 20 * MS);
+            let _ = apply_routed(&mut h, land_out);
+            assert!((h.session.state().brush.diameter - 8.0).abs() < 1e-2, "jitter={jitter}: still finger rolled back on pen landing");
+            assert!(r.touch(&mut h.host, 1, PointerPhase::Move, [p_sz40[0] + 24.0, p_sz40[1]], (vp, 1.0), 25 * MS).ops.is_empty());
+            assert!(r.touch(&mut h.host, 1, PointerPhase::Up, [p_sz40[0] + 24.0, p_sz40[1]], (vp, 1.0), 30 * MS).ops.is_empty());
+            let _ = r.pen(&mut h.host, PenPhase::Up, pen_outside, right_tilt, (vp, 1.0), 35 * MS);
+        }
+
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_sz40 = slider_point_for(tr_sz, &num_sz, 40.0);
+        let start = slider_drag_start(tr_sz, p_sz40);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, start, (vp, 1.0), 10 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_sz40, (vp, 1.0), 15 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, start, (vp, 1.0), 18 * MS);
+        let (_, land_out) = r.pen(&mut h.host, PenPhase::Down, pen_outside, right_tilt, (vp, 1.0), 20 * MS);
+        assert!(land_out.ops.is_empty(), "returning drag survives pen landing without Cancel: {:?}", land_out.ops);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_sz40, (vp, 1.0), 25 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, p_sz40, (vp, 1.0), 30 * MS);
+        let _ = r.pen(&mut h.host, PenPhase::Up, pen_outside, right_tilt, (vp, 1.0), 35 * MS);
+        assert!((h.session.state().brush.diameter - 40.0).abs() < 2.0);
+    };
+    check_finger_first_orders();
+
+    let check_real_in_zone_landing_and_hover = |use_hover: bool| {
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Left, vp, 1.0, 8.0, 1.0);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_sz40 = slider_point_for(tr_sz, &num_sz, 40.0);
+        let start = slider_drag_start(tr_sz, p_sz40);
+        let pen_near_slider = [p_sz40[0] + 60.0, p_sz40[1] - 20.0];
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, start, (vp, 1.0), 10 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_sz40, (vp, 1.0), 15 * MS);
+        assert!((h.snap.tool_setting("size").unwrap().value - 40.0).abs() < 2.0);
+
+        let phase = if use_hover { PenPhase::Hover } else { PenPhase::Down };
+        let (_, out) = r.pen(&mut h.host, phase, pen_near_slider, left_tilt, (vp, 1.0), 20 * MS);
+        let actions = apply_routed(&mut h, out);
+        assert_eq!(actions.iter().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Cancel { .. } })).count(), 1,
+            "use_hover={use_hover}: real in-zone pen must emit one ControlInput::Cancel: {actions:?}");
+        assert!(!actions.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Lost { .. } | ControlInput::Up { .. } })));
+        assert!((h.session.state().brush.diameter - 8.0).abs() < 1e-2, "use_hover={use_hover}: Size restored to 8, got {}", h.session.state().brush.diameter);
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Move, [p_sz40[0] + 20.0, p_sz40[1]], (vp, 1.0), 25 * MS).ops.is_empty());
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Up, [p_sz40[0] + 20.0, p_sz40[1]], (vp, 1.0), 30 * MS).ops.is_empty());
+        let _ = r.pen_leave(&mut h.host, vp, 35 * MS);
+    };
+    check_real_in_zone_landing_and_hover(false);
+    check_real_in_zone_landing_and_hover(true);
+}
+
+#[test]
+fn pen_on_paper_mid_line_palm_rollback_and_two_fingers_with_undo_guard() {
+    use ctk_runtime::router::PenPhase;
+    use layer_core::DefaultBrushPreset;
+    use layer_engine::PenPhase as EngPenPhase;
+
+    let vp = [1440.0, 900.0];
+    let make_gpen_8 = |blocked: bool| {
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        h.session.frame(h.now, h.now).unwrap();
+        h.session.engine().recording.lock().unwrap().start("run").unwrap();
+        if blocked { h.session.renderer_mut().painting_unready = true; }
+        h
+    };
+    let send_palm_rollback = |h: &mut ReproHarness, id: u64, pos: [f32; 2], missing_layout: bool| -> Vec<UiAction> {
+        h.now += 10 * MS;
+        let ev = PointerEvent::touch(id, PointerPhase::Cancel, pos, h.viewport, h.now)
+            .with_device_ns(h.now)
+            .with_palm(ctk::PalmTouch::ROLLBACK);
+        let out = if missing_layout {
+            h.host.dispatch_pointer_routed(ev, (999_999, None, None), Default::default())
+        } else {
+            h.host.dispatch_pointer(ev)
+        };
+        let actions: Vec<_> = out.into_ui_actions().collect();
+        for a in &actions { h.session.dispatch(a.clone()).unwrap(); }
+        actions
+    };
+
+    for blocked in [false, true] {
+        for missing_layout in [false, true] {
+            let mut h = make_gpen_8(blocked);
+            let hist_before = h.session.engine().undo_len();
+            let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+            let sz_40_pt = slider_point_for(tr_sz, &num_sz, 40.0);
+            let sz_40 = num_sz.resolve_position(8.0, slider_fill(&num_sz, 40.0)) as f32;
+
+            pen_sample_in(&mut h, 1, EngPenPhase::Down, [100.0, 120.0]);
+            let _ = touch_drag_capture(&mut h, 1, slider_drag_start(tr_sz, sz_40_pt), sz_40_pt, 10).expect("Size capture");
+            pen_sample_in(&mut h, 2, EngPenPhase::Move, [160.0, 120.0]);
+
+            h.publish();
+            let _ = h.build();
+            let cancel_actions = send_palm_rollback(&mut h, 1, sz_40_pt, missing_layout);
+            assert_eq!(cancel_actions.iter().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Cancel { .. } })).count(), 1,
+                "blocked={blocked} missing_layout={missing_layout}: expected one Cancel: {cancel_actions:?}");
+            assert!(!cancel_actions.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Lost { .. } | ControlInput::Up { .. } })));
+            assert!(h.touch(1, PointerPhase::Up, sz_40_pt, 10).into_ui_actions().next().is_none(), "late Up after rollback emits nothing");
+
+            pen_sample_in(&mut h, 3, EngPenPhase::Move, [220.0, 120.0]);
+            pen_sample_in(&mut h, 4, EngPenPhase::Up, [220.0, 120.0]);
+            h.session.renderer_mut().painting_unready = false;
+            h.session.frame(h.now + 50 * MS, h.now + 50 * MS).unwrap();
+            h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+            let (contact, inks) = recorded_contact_and_inks(&h.session);
+            assert!((contact.brush.diameter - 8.0).abs() < 1e-2);
+            assert_eq!(inks.len(), 2, "blocked={blocked} missing_layout={missing_layout}: {inks:?}");
+            assert_eq!(inks[0].0, 1);
+            assert!((inks[0].1.diameter - sz_40).abs() < 1.0);
+            assert_eq!(inks[1].0, 2);
+            assert!((inks[1].1.diameter - 8.0).abs() < 1e-2);
+            assert_eq!(h.session.engine().undo_len(), hist_before + 1, "one stroke to undo");
+            assert!((h.session.state().brush.diameter - 8.0).abs() < 1e-2);
+        }
+
+        let mut h = make_gpen_8(blocked);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+        let sz_40_pt = slider_point_for(tr_sz, &num_sz, 40.0);
+        let fl_40_pt = slider_point_for(tr_fl, &num_fl, 0.4);
+        let fl_70_pt = slider_point_for(tr_fl, &num_fl, 0.7);
+        let sz_40 = num_sz.resolve_position(8.0, slider_fill(&num_sz, 40.0)) as f32;
+        let fl_40 = num_fl.resolve_position(1.0, slider_fill(&num_fl, 0.4)) as f32;
+        let fl_70 = num_fl.resolve_position(1.0, slider_fill(&num_fl, 0.7)) as f32;
+
+        pen_sample_in(&mut h, 1, EngPenPhase::Down, [100.0, 120.0]);
+        let _ = touch_drag_capture(&mut h, 1, slider_drag_start(tr_sz, sz_40_pt), sz_40_pt, 10).unwrap();
+        let _ = touch_drag_capture(&mut h, 2, slider_drag_start(tr_fl, fl_40_pt), fl_40_pt, 10).unwrap();
+        pen_sample_in(&mut h, 2, EngPenPhase::Move, [160.0, 120.0]);
+        let cancel_actions = send_palm_rollback(&mut h, 1, sz_40_pt, false);
+        assert_eq!(cancel_actions.iter().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Cancel { .. } })).count(), 1);
+        pen_sample_in(&mut h, 3, EngPenPhase::Move, [200.0, 120.0]);
+        assert!(touch_apply(&mut h, 2, PointerPhase::Move, fl_70_pt, 10).into_iter().any(|a| a), "Strength survives Size rollback and moves again");
+        pen_sample_in(&mut h, 4, EngPenPhase::Move, [240.0, 120.0]);
+        pen_sample_in(&mut h, 5, EngPenPhase::Up, [240.0, 120.0]);
+        let _ = touch_apply(&mut h, 2, PointerPhase::Up, fl_70_pt, 10);
+        h.session.renderer_mut().painting_unready = false;
+        h.session.frame(h.now + 50 * MS, h.now + 50 * MS).unwrap();
+        h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (_, inks) = recorded_contact_and_inks(&h.session);
+        assert_eq!(inks.len(), 3, "blocked={blocked}: {inks:?}");
+        assert!((inks[0].1.diameter - sz_40).abs() < 1.0 && (inks[0].1.flow - fl_40).abs() < 0.03);
+        assert!((inks[1].1.diameter - 8.0).abs() < 1e-2 && (inks[1].1.flow - fl_40).abs() < 0.03);
+        assert!((inks[2].1.diameter - 8.0).abs() < 1e-2 && (inks[2].1.flow - fl_70).abs() < 0.03);
+    }
+
+    let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+    pen_sample_in(&mut h, 1, EngPenPhase::Down, [100.0, 120.0]);
+    pen_sample_in(&mut h, 2, EngPenPhase::Up, [160.0, 120.0]);
+    h.session.frame(h.now + 20 * MS, h.now + 20 * MS).unwrap();
+    h.publish();
+    let scene = h.build();
+    r.sync(scene.scene.hit_regions);
+    let hist_after_first = h.session.engine().undo_len();
+    assert!(hist_after_first >= 1);
+
+    let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+    let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
+    let sz_40_pt = slider_point_for(tr_sz, &num_sz, 40.0);
+    let sz_60_pt = slider_point_for(tr_sz, &num_sz, 60.0);
+    let fl_40_pt = slider_point_for(tr_fl, &num_fl, 0.4);
+    let fl_75_pt = slider_point_for(tr_fl, &num_fl, 0.75);
+    let undo_r = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+        let parts = &h.host.latest_layout().parts;
+        let header_undo = matches!(parts.header(*hit), Some(crate::header::HeaderPart::Item {
+            item: layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command { command: CommandId::Undo } }, ..
+        }));
+        let tile_undo = matches!(parts.panel(*hit), Some((_, PanelPart::ToolbarTile {
+            control: layer_ui::ToolbarControl::Command { command: CommandId::Undo }, ..
+        })));
+        (header_undo || tile_undo).then_some(*rect)
+    }).expect("Undo button");
+
+    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, slider_drag_start(tr_sz, sz_40_pt), (vp, 1.0), 10 * MS);
+    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, sz_40_pt, (vp, 1.0), 15 * MS);
+    let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, slider_drag_start(tr_fl, fl_40_pt), (vp, 1.0), 18 * MS);
+    let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, fl_40_pt, (vp, 1.0), 20 * MS);
+    let (_, land_out) = r.pen(&mut h.host, PenPhase::Down, [720.0, 450.0], [0.35, 0.0], (vp, 1.0), 25 * MS);
+    assert!(land_out.ops.is_empty());
+    h.session.engine().recording.lock().unwrap().start("two_fingers").unwrap();
+    pen_sample_in(&mut h, 10, EngPenPhase::Down, [100.0, 200.0]);
+    pen_sample_in(&mut h, 11, EngPenPhase::Move, [180.0, 200.0]);
+
+    let undo_center = ReproHarness::center(undo_r);
+    assert!(r.touch(&mut h.host, 3, PointerPhase::Down, undo_center, (vp, 1.0), 30 * MS).ops.is_empty(), "third finger on Undo during stroke is suppressed by router");
+    assert!(r.touch(&mut h.host, 3, PointerPhase::Up, undo_center, (vp, 1.0), 35 * MS).ops.is_empty());
+
+    pen_sample_in(&mut h, 12, EngPenPhase::Up, [200.0, 200.0]);
+    let (_, pen_up_out) = r.pen(&mut h.host, PenPhase::Up, [720.0, 450.0], [0.35, 0.0], (vp, 1.0), 40 * MS);
+    assert!(pen_up_out.ops.is_empty());
+
+    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, sz_60_pt, (vp, 1.0), 45 * MS);
+    let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, fl_75_pt, (vp, 1.0), 50 * MS);
+    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, sz_60_pt, (vp, 1.0), 55 * MS);
+    let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, fl_75_pt, (vp, 1.0), 60 * MS);
+    h.session.frame(h.now + 80 * MS, h.now + 80 * MS).unwrap();
+    h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+    let (stroke_contact, stroke_inks) = recorded_contact_and_inks(&h.session);
+    assert!((stroke_contact.brush.diameter - 40.0).abs() < 2.0 && (stroke_contact.brush.flow - 0.4).abs() < 0.04);
+    assert!(stroke_inks.is_empty(), "post-pen-lift edits must not enter finished stroke: {stroke_inks:?}");
+    assert_eq!(h.session.engine().undo_len(), hist_after_first + 1, "no Undo may run during or after stroke");
+
+    h.session.engine().recording.lock().unwrap().saved();
+    h.session.engine().recording.lock().unwrap().start("next_line").unwrap();
+    pen_sample_in(&mut h, 20, EngPenPhase::Down, [100.0, 260.0]);
+    pen_sample_in(&mut h, 21, EngPenPhase::Up, [160.0, 260.0]);
+    h.session.frame(h.now + 100 * MS, h.now + 100 * MS).unwrap();
+    h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+    let (next_contact, _) = recorded_contact_and_inks(&h.session);
+    assert!((next_contact.brush.diameter - 60.0).abs() < 2.0 && (next_contact.brush.flow - 0.75).abs() < 0.04,
+        "post-pen-lift edits take effect on next line only: {:?}", next_contact.brush);
+}
+
+#[test]
+fn waiting_pen_first_press_drains_duplicates_expires_on_brush_switch_and_respects_ignore_fingers() {
+    use ctk_runtime::router::PenPhase;
+    use layer_core::DefaultBrushPreset;
+    use layer_engine::PenPhase as EngPenPhase;
+
+    let vp = [1440.0, 900.0];
+    let pen_pos = [720.0, 450.0];
+    let tilt = [0.35, 0.0];
+
+    let check_duplicate_during_pen = |mode: u8| {
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+        h.session.frame(h.now, h.now).unwrap();
+        h.session.engine().recording.lock().unwrap().start("dup").unwrap();
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_12 = slider_point_for(tr_sz, &num_sz, 12.7);
+        let p_40 = slider_point_for(tr_sz, &num_sz, 40.0);
+        let p_200 = slider_point_for(tr_sz, &num_sz, 200.0);
+        let p_80 = slider_point_for(tr_sz, &num_sz, 80.0);
+        let sz_40 = num_sz.resolve_position(8.0, slider_fill(&num_sz, 40.0)) as f32;
+
+        if mode == 3 {
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, p_12, (vp, 1.0), 10 * MS);
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_40, (vp, 1.0), 15 * MS);
+            let (_, out) = r.pen(&mut h.host, PenPhase::Down, pen_pos, tilt, (vp, 1.0), 20 * MS);
+            assert!(out.ops.is_empty());
+            pen_sample_in(&mut h, 1, EngPenPhase::Down, [100.0, 120.0]);
+        } else {
+            let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos, tilt, (vp, 1.0), 10 * MS);
+            pen_sample_in(&mut h, 1, EngPenPhase::Down, [100.0, 120.0]);
+            assert!(r.touch(&mut h.host, 1, PointerPhase::Down, p_12, (vp, 1.0), 15 * MS).ops.is_empty());
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_40, (vp, 1.0), 20 * MS);
+        }
+        pen_sample_in(&mut h, 2, EngPenPhase::Move, [160.0, 120.0]);
+
+        assert!(r.touch(&mut h.host, 2, PointerPhase::Down, p_200, (vp, 1.0), 25 * MS).ops.is_empty());
+        if mode == 2 {
+            pen_sample_in(&mut h, 3, EngPenPhase::Up, [180.0, 120.0]);
+            let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos, tilt, (vp, 1.0), 28 * MS);
+        }
+        if mode == 1 {
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Cancel, p_40, (vp, 1.0), 30 * MS);
+        } else {
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, p_40, (vp, 1.0), 30 * MS);
+        }
+
+        let b_m = r.touch(&mut h.host, 2, PointerPhase::Move, p_80, (vp, 1.0), 35 * MS);
+        let b_u = r.touch(&mut h.host, 2, PointerPhase::Up, p_80, (vp, 1.0), 40 * MS);
+        assert!(b_m.ops.is_empty() && b_u.ops.is_empty(), "mode={mode}: refused second finger must stay drained through lift: m={:?} u={:?}", b_m.ops, b_u.ops);
+
+        if mode != 2 {
+            pen_sample_in(&mut h, 3, EngPenPhase::Move, [220.0, 120.0]);
+            pen_sample_in(&mut h, 4, EngPenPhase::Up, [220.0, 120.0]);
+            let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos, tilt, (vp, 1.0), 45 * MS);
+        }
+        h.session.frame(h.now + 60 * MS, h.now + 60 * MS).unwrap();
+        h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&h.session);
+        if mode == 3 {
+            assert!((contact.brush.diameter - sz_40).abs() < 1.5);
+            assert!(inks.is_empty(), "mode=3: no extra ink after refused B: {inks:?}");
+        } else {
+            assert!((contact.brush.diameter - 8.0).abs() < 1e-2);
+            assert_eq!(inks.len(), 1, "mode={mode}: only A's 40 belongs in recording: {inks:?}");
+            assert!((inks[0].1.diameter - sz_40).abs() < 1.5);
+        }
+        assert!((h.session.state().brush.diameter - sz_40).abs() < 1.5, "mode={mode}: final brush stays at 40, got {}", h.session.state().brush.diameter);
+    };
+    for mode in 0..4 {
+        check_duplicate_during_pen(mode);
+    }
+
+    let check_two_waiting_on_wheel = || {
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+        let wc = ReproHarness::center(color_panel_wheel_rect(&h));
+        let p_a0 = [wc[0] - 12.0, wc[1]];
+        let p_a1 = [wc[0] + 16.0, wc[1] - 12.0];
+        let p_b0 = [wc[0] + 12.0, wc[1] + 6.0];
+        let p_b1 = [wc[0] - 16.0, wc[1] + 14.0];
+        let c0 = h.session.state().colors.foreground;
+
+        let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos, tilt, (vp, 1.0), 10 * MS);
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Down, p_a0, (vp, 1.0), 15 * MS).ops.is_empty());
+        assert!(r.touch(&mut h.host, 2, PointerPhase::Down, p_b0, (vp, 1.0), 18 * MS).ops.is_empty());
+        let a_mv = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_a1, (vp, 1.0), 22 * MS);
+        assert!(!a_mv.is_empty(), "first waiting wheel finger activates on move");
+        let color_after_a = h.session.state().colors.foreground;
+        assert_ne!(color_after_a, c0);
+
+        let b_mv = r.touch(&mut h.host, 2, PointerPhase::Move, p_b1, (vp, 1.0), 26 * MS);
+        assert!(b_mv.ops.is_empty(), "second waiting wheel finger is drained instead of starting a chord: {:?}", b_mv.ops);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, p_a1, (vp, 1.0), 30 * MS);
+        let b_mv2 = r.touch(&mut h.host, 2, PointerPhase::Move, [p_b1[0] - 10.0, p_b1[1]], (vp, 1.0), 34 * MS);
+        let b_up = r.touch(&mut h.host, 2, PointerPhase::Up, [p_b1[0] - 10.0, p_b1[1]], (vp, 1.0), 38 * MS);
+        assert!(b_mv2.ops.is_empty() && b_up.ops.is_empty(), "drained wheel finger stays drained after A lifts");
+        assert_eq!(h.session.state().colors.foreground, color_after_a);
+        let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos, tilt, (vp, 1.0), 42 * MS);
+    };
+    check_two_waiting_on_wheel();
+
+    let check_brush_switch_expires_waiting = |preset: DefaultBrushPreset, tap_row: bool| {
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_12 = slider_point_for(tr_sz, &num_sz, 12.7);
+        let p_40 = slider_point_for(tr_sz, &num_sz, 40.0);
+
+        let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos, tilt, (vp, 1.0), 10 * MS);
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Down, p_12, (vp, 1.0), 15 * MS).ops.is_empty());
+        let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos, tilt, (vp, 1.0), 20 * MS);
+
+        if tap_row {
+            let row_r = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+                matches!(
+                    h.host.latest_layout().parts.panel(*hit),
+                    Some((_, PanelPart::ToolChoice { action, .. }))
+                        if *unwrap_control_inner(&action) == UiAction::SelectBrush { id: preset as u32 }
+                ).then_some(*rect)
+            }).expect("brush row for preset");
+            let pt = ReproHarness::center(row_r);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, pt, (vp, 1.0), 25 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, pt, (vp, 1.0), 30 * MS);
+        } else {
+            h.dispatch_and_publish(UiAction::SelectBrush { id: preset as u32 });
+        }
+        let scene = h.build();
+        r.sync(scene.scene.hit_regions);
+        assert_eq!(h.session.state().brush.preset, preset as u32);
+        let new_brush_size = h.session.state().brush.diameter;
+
+        let mv_out = r.touch(&mut h.host, 1, PointerPhase::Move, p_40, (vp, 1.0), 35 * MS);
+        let mut admitted_any = false;
+        for a in mv_out.into_ui_actions() {
+            admitted_any |= h.session.dispatch(a).unwrap().control_admitted;
+        }
+        let up_out = r.touch(&mut h.host, 1, PointerPhase::Up, p_40, (vp, 1.0), 40 * MS);
+        for a in up_out.into_ui_actions() {
+            admitted_any |= h.session.dispatch(a).unwrap().control_admitted;
+        }
+        h.publish();
+        assert!(!admitted_any, "preset={preset:?} tap_row={tap_row}: old GPen binding must be refused");
+        assert!((h.session.state().brush.diameter - new_brush_size).abs() < 1e-2,
+            "preset={preset:?} tap_row={tap_row}: resting GPen finger must not change new brush ({new_brush_size} -> {})", h.session.state().brush.diameter);
+    };
+    check_brush_switch_expires_waiting(DefaultBrushPreset::MaruPen, true);
+    check_brush_switch_expires_waiting(DefaultBrushPreset::Pencil, false);
+    check_brush_switch_expires_waiting(DefaultBrushPreset::Paintbrush, false);
+
+    let check_ordinary_rebuild_keeps_waiting = || {
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_12 = slider_point_for(tr_sz, &num_sz, 12.7);
+        let p_40 = slider_point_for(tr_sz, &num_sz, 40.0);
+
+        let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos, tilt, (vp, 1.0), 10 * MS);
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Down, p_12, (vp, 1.0), 15 * MS).ops.is_empty());
+        let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos, tilt, (vp, 1.0), 20 * MS);
+
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 0.8 });
+        let scene = h.build();
+        r.sync(scene.scene.hit_regions);
+
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_40, (vp, 1.0), 30 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, p_40, (vp, 1.0), 35 * MS);
+        assert!((h.session.state().brush.diameter - 40.0).abs() < 2.0,
+            "ordinary rebuild with same brush keeps waiting drag working, got {}", h.session.state().brush.diameter);
+    };
+    check_ordinary_rebuild_keeps_waiting();
+
+    let check_ignore_fingers_first_pen = |hover_first: bool| {
+        let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+        r.set_palm_seen(ctk::DrawingHand::Right, true, false);
+        h.session.frame(h.now, h.now).unwrap();
+        h.session.engine().recording.lock().unwrap().start("ignore").unwrap();
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let p_12 = slider_point_for(tr_sz, &num_sz, 12.7);
+        let p_40 = slider_point_for(tr_sz, &num_sz, 40.0);
+        let p_80 = slider_point_for(tr_sz, &num_sz, 80.0);
+        let sz_40 = num_sz.resolve_position(8.0, slider_fill(&num_sz, 40.0)) as f32;
+
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, p_12, (vp, 1.0), 10 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_40, (vp, 1.0), 15 * MS);
+        assert!((h.snap.tool_setting("size").unwrap().value - sz_40).abs() < 1.5);
+
+        if hover_first {
+            let (_, hov_out) = r.pen(&mut h.host, PenPhase::Hover, pen_pos, tilt, (vp, 1.0), 18 * MS);
+            let _ = apply_routed(&mut h, hov_out);
+        }
+        let (_, down_out) = r.pen(&mut h.host, PenPhase::Down, pen_pos, tilt, (vp, 1.0), 20 * MS);
+        let end_actions = apply_routed(&mut h, down_out);
+        assert!(end_actions.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { .. } })),
+            "hover_first={hover_first}: first pen Down with Ignore fingers ends moved outside drag at 40: {end_actions:?}");
+
+        pen_sample_in(&mut h, 1, EngPenPhase::Down, [100.0, 120.0]);
+        pen_sample_in(&mut h, 2, EngPenPhase::Move, [160.0, 120.0]);
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Move, p_80, (vp, 1.0), 25 * MS).ops.is_empty());
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Up, p_80, (vp, 1.0), 30 * MS).ops.is_empty());
+        pen_sample_in(&mut h, 3, EngPenPhase::Move, [220.0, 120.0]);
+        pen_sample_in(&mut h, 4, EngPenPhase::Up, [220.0, 120.0]);
+        let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos, tilt, (vp, 1.0), 35 * MS);
+
+        h.session.frame(h.now + 50 * MS, h.now + 50 * MS).unwrap();
+        h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&h.session);
+        assert!((contact.brush.diameter - sz_40).abs() < 1.5, "hover_first={hover_first}: recording starts at 40");
+        assert!(inks.is_empty(), "hover_first={hover_first}: no mid-line 80 ink when Ignore fingers is on: {inks:?}");
+        assert!((h.session.state().brush.diameter - sz_40).abs() < 1.5, "hover_first={hover_first}: brush stays at 40, got {}", h.session.state().brush.diameter);
+    };
+    check_ignore_fingers_first_pen(false);
+    check_ignore_fingers_first_pen(true);
 }

@@ -3489,7 +3489,7 @@ fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
             out.suppressed
         };
 
-        let ignored = PalmTouch { controls_ignored: true };
+        let ignored = PalmTouch { controls_ignored: true, ..PalmTouch::NONE };
         let moved = [palm_target[0] + drift[0], palm_target[1] + drift[1]];
 
         send(pen, Down, dial_c, ms(100), PalmTouch::NONE);
@@ -3685,7 +3685,7 @@ fn a_mouse_press_on_another_control_clears_the_pens_double_tap_and_a_finger_neve
 
     run(finger, center(dial_b), PalmTouch::NONE, true, "a finger on another tap-bound control leaves the pen seed");
     run(mouse, center(dial_b), PalmTouch::NONE, false, "mouse on other tap-bound control clears pen seed");
-    run(finger, center(dial_b), PalmTouch { controls_ignored: true }, true, "suppressed controls_ignored finger must not clear pen seed");
+    run(finger, center(dial_b), PalmTouch { controls_ignored: true, ..PalmTouch::NONE }, true, "suppressed controls_ignored finger must not clear pen seed");
     run(finger, center(plain), PalmTouch::NONE, true, "a finger on a control without a tap binding leaves the pen seed");
 
     let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
@@ -3696,7 +3696,7 @@ fn a_mouse_press_on_another_control_clears_the_pens_double_tap_and_a_finger_neve
         dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ())
     };
     let reused = PointerSource::Touch { id: 42 };
-    let ignored = PalmTouch { controls_ignored: true };
+    let ignored = PalmTouch { controls_ignored: true, ..PalmTouch::NONE };
     assert!(send(&mut c, &mut shell, reused, Down, center(dial_b), ms(10), ignored).suppressed);
     assert!(send(&mut c, &mut shell, reused, Move, [center(dial_b)[0] + 12.0, center(dial_b)[1]], ms(20), ignored).suppressed);
     let _ = send(&mut c, &mut shell, pen, Down, center(dial_a), ms(100), PalmTouch::NONE);

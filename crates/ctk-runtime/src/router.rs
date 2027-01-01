@@ -303,23 +303,27 @@ impl SecondTap {
 
 #[derive(Clone, Debug)]
 struct ContactCapture {
+    origin: [f32; 2],
     pos: [f32; 2],
     target: CaptureTarget,
     adjustment: bool,
+    moved: bool,
+    slop: f32,
     deferred: PendingDismissal,
 }
 
 impl ContactCapture {
     fn new(pos: [f32; 2], target: CaptureTarget) -> Self {
-        Self { pos, target, adjustment: false, deferred: PendingDismissal::default() }
+        Self { origin: pos, pos, target, adjustment: false, moved: false, slop: 0.0, deferred: PendingDismissal::default() }
     }
 
     fn with_deferred(pos: [f32; 2], target: CaptureTarget, deferred: PendingDismissal) -> Self {
-        Self { pos, target, adjustment: false, deferred }
+        Self { origin: pos, pos, target, adjustment: false, moved: false, slop: 0.0, deferred }
     }
 
-    fn with_adjustment(mut self, adjustment: bool) -> Self {
+    fn with_adjustment(mut self, adjustment: bool, slop: f32) -> Self {
         self.adjustment = adjustment;
+        self.slop = if slop > 0.0 { slop } else { ctk::GesturePolicy::logical(1.0).slop };
         self
     }
 }
@@ -905,12 +909,13 @@ impl InputRouter {
                 (id, reason)
             })
             .collect();
-        self.cancel_active_touches(&cancels, scale, time, emit);
+        self.cancel_active_touches(&cancels, true, scale, time, emit);
     }
 
     fn cancel_active_touches(
         &mut self,
         actions: &[(u64, Option<TouchCancelReason>)],
+        from_palm: bool,
         scale: f32,
         time: InputTimestamp,
         emit: &mut (impl FnMut(RouterAction) + ?Sized),
@@ -924,9 +929,9 @@ impl InputRouter {
             else {
                 continue;
             };
-            let (pos, old_target) = {
+            let (pos, old_target, adjustment, moved) = {
                 let (_, c) = self.touch_contacts.get(&slot).unwrap();
-                (c.pos, c.target)
+                (c.pos, c.target, c.adjustment, c.moved)
             };
             if matches!(old_target, CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss) {
                 if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
@@ -948,8 +953,13 @@ impl InputRouter {
             if old_target == CaptureTarget::EdgeBack {
                 self.cancel_edge_back(time.event_ns);
             } else {
+                let palm = if from_palm && adjustment && (cancel_reason == TouchCancelReason::Rollback || !moved) {
+                    PalmTouch::ROLLBACK
+                } else {
+                    PalmTouch::NONE
+                };
                 self.deliver_touch_with_reason(
-                    old_target, id, PointerPhase::Cancel, pos, scale, None, None, time, PalmTouch::NONE, cancel_reason, &mut content,
+                    old_target, id, PointerPhase::Cancel, pos, scale, None, None, time, palm, cancel_reason, &mut content,
                 );
             }
             if self.content_touch_candidate.is_some_and(|(active, _)| active == id) {
@@ -1066,7 +1076,7 @@ impl InputRouter {
                 (id, Some(reason))
             })
             .collect();
-        self.cancel_active_touches(&active, scale, time, emit);
+        self.cancel_active_touches(&active, false, scale, time, emit);
         self.retire_buffered_touch_terminals(pending, true);
         self.cancel_pointer_and_pens(scale, time, emit);
         if reason == TouchCancelReason::Turn {
@@ -1211,12 +1221,25 @@ impl InputRouter {
             || self.pen_captures.iter().any(|(&id, c)| Some(id) != exclude_pen && c.target == CaptureTarget::Ui && c.adjustment)
     }
 
+    fn has_content_pen_capture(&self) -> bool {
+        self.pen_captures.values().any(|c| c.target == CaptureTarget::Content)
+            && self.pen_captures.values().all(|c| c.target == CaptureTarget::Content || c.target.is_ignored())
+    }
+
+    fn release_route_pin(&self, route: PressRoute) {
+        if let PressRoute::Ui { presentation, .. } = route {
+            self.shared.ui.unpin_scene(presentation.scene_seq, 1);
+        }
+    }
+
     fn clear_adjustment_popup_dismissals(&mut self) {
         for (_, c) in self.touch_contacts.values_mut() {
-            if c.target == CaptureTarget::Ui && c.adjustment { c.deferred.popups = Arc::default(); }
+            if c.target == CaptureTarget::Ui && c.adjustment { c.deferred = PendingDismissal::default(); }
         }
         for c in self.pen_captures.values_mut() {
-            if c.target == CaptureTarget::Ui && c.adjustment { c.deferred.popups = Arc::default(); }
+            if (c.target == CaptureTarget::Ui && c.adjustment) || c.target == CaptureTarget::Content {
+                c.deferred = PendingDismissal::default();
+            }
         }
     }
 
@@ -2158,20 +2181,31 @@ impl InputRouter {
                 }
                 self.stop_canvas_scroll(emit);
                 self.sync_palm();
+                let preserve_mouse = self.pointer_capture.is_some();
+                let pen_on_content = self.has_content_pen_capture();
+                let other_adjustment = self.has_adjustment_capture(Some(slot), false, None);
+                let route = self.classify_press(snapshot, PressQuery {
+                    pos, kind: ctk_scene::HitPointerKind::Touch, allow_dismiss: !preserve_mouse,
+                    primary: true, controls_ignored: self.arbiter.controls_ignored(),
+                    other_adjustment: other_adjustment || pen_on_content,
+                });
+                let allow_with_pen = pen_on_content && matches!(route, PressRoute::Ui { adjustment: true, .. });
                 let geometry = self.shared.shell.layout.load().palm_geometry();
-                if self.arbiter.admit_touch(contact_id, PointerPhase::Down, Some(pos), geometry, TouchRisk::AlwaysAllowFinger) == TouchDecision::Suppress {
+                if self.arbiter.admit_touch_with(contact_id, PointerPhase::Down, Some(pos), geometry, TouchRisk::AlwaysAllowFinger, allow_with_pen) == TouchDecision::Suppress {
+                    self.release_route_pin(route);
                     self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, CaptureTarget::Suppressed)), scale, time, content);
                     return;
                 }
                 let exclusive_touch_held = self.touch_contacts.iter().any(|(&existing, (_, c))| existing != slot && c.target == CaptureTarget::ExclusiveUi);
                 if exclusive_touch_held {
+                    self.release_route_pin(route);
                     self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, CaptureTarget::Swallowed)), scale, time, content);
                     return;
                 }
-                let preserve_mouse = self.pointer_capture.is_some();
-                let other_adjustment = self.has_adjustment_capture(Some(slot), false, None);
-                let route = self.classify_press(snapshot, PressQuery { pos, kind: ctk_scene::HitPointerKind::Touch, allow_dismiss: !preserve_mouse, primary: true, controls_ignored: self.arbiter.controls_ignored(), other_adjustment });
-                self.second_tap.note_press(PointerSource::Touch { id: contact_id }, pos, time.event_ns, &route, &self.shared.shell.layout.load());
+                let wait_for_slop = allow_with_pen && self.arbiter.pen_active();
+                if !wait_for_slop {
+                    self.second_tap.note_press(PointerSource::Touch { id: contact_id }, pos, time.event_ns, &route, &self.shared.shell.layout.load());
+                }
                 if matches!(route, PressRoute::Ignored) {
                     self.arbiter.suppress_touch(contact_id);
                     self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, CaptureTarget::Suppressed)), scale, time, content);
@@ -2209,11 +2243,13 @@ impl InputRouter {
                         return;
                     }
                     PressRoute::Ui { presentation, popup_down, popup_up, popup_state, exclusive, adjustment } => {
-                        if adjustment && other_adjustment { self.clear_adjustment_popup_dismissals(); }
+                        if adjustment && (other_adjustment || pen_on_content) { self.clear_adjustment_popup_dismissals(); }
                         self.apply_surface_dismissal(popup_down, time.event_ns);
                         let target = if exclusive { CaptureTarget::ExclusiveUi } else { CaptureTarget::Ui };
                         let deferred = PendingDismissal::default().with_popups(popup_up);
-                        self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, target, deferred).with_adjustment(adjustment)), scale, time, content);
+                        let slop = presentation.regions.touch_slop();
+                        touch_palm.wait_for_slop = wait_for_slop;
+                        self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, target, deferred).with_adjustment(adjustment, slop)), scale, time, content);
                         self.deliver_ui_pointer_with(
                             PointerPhase::Down, PointerSource::Touch { id: contact_id }, pos, KeyModifiers::default(),
                             press_grant, Some(presentation), popup_state, time.event_ns, false, touch_palm,
@@ -2309,6 +2345,11 @@ impl InputRouter {
                     return;
                 };
                 capture.pos = pos;
+                if capture.adjustment && !capture.moved
+                    && ctk::GestureAxis::motion(capture.origin, pos, capture.slop).is_some()
+                {
+                    capture.moved = true;
+                }
                 let (id, target) = (*contact_id, capture.target);
                 if target.is_ignored() {
                     return;
@@ -3065,14 +3106,25 @@ impl InputRouter {
             self.pen_captures.insert(tool_id, ContactCapture::new(position_logical, CaptureTarget::Suppressed));
             return (PenRoute::Consumed, Arc::default());
         }
+        let other_adjustment = (matches!(self.pointer_capture, Some((CaptureTarget::Ui, _))) && self.pointer_adjustment)
+            || self.pen_captures.iter().any(|(&id, c)| id != tool_id && c.target == CaptureTarget::Ui && c.adjustment);
+        let route = self.classify_press(pinned, PressQuery { pos: position_logical, kind: ctk_scene::HitPointerKind::Pen, allow_dismiss: true, primary: true, controls_ignored: false, other_adjustment });
+        let content_landing = matches!(&route, PressRoute::Content { canvas_plan, .. } if !canvas_plan.as_ref().is_some_and(|p| p.pen.blocks_canvas));
         let geometry = self.shared.shell.layout.load().palm_geometry();
         let active = self.active_touch_positions();
-        let actions = self.arbiter.on_pen_down(tool_id, position_logical, Some(tilt), geometry, &active);
+        let spared: Vec<u64> = if content_landing {
+            self.touch_contacts.values()
+                .filter(|(_, c)| c.target == CaptureTarget::Ui && c.adjustment && c.moved)
+                .map(|&(id, _)| id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let actions = self.arbiter.on_pen_down_with(tool_id, position_logical, Some(tilt), geometry, &active, |id| spared.contains(&id));
+        let has_survivor = actions.iter().any(|&(id, act)| act == ctk::PenTouchAction::Continue && spared.contains(&id));
         self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
         self.content_touch_candidate = None;
         self.shared.shell.remember_hover(None);
-        let other_adjustment = self.has_adjustment_capture(None, false, Some(tool_id));
-        let route = self.classify_press(pinned, PressQuery { pos: position_logical, kind: ctk_scene::HitPointerKind::Pen, allow_dismiss: true, primary: true, controls_ignored: false, other_adjustment });
         self.second_tap.note_press(PointerSource::Pen { tool_id }, position_logical, input_ns, &route, &self.shared.shell.layout.load());
         let (content_deferred, pass_through_dismiss) = match route {
             PressRoute::Ignored => return (PenRoute::Consumed, Arc::default()),
@@ -3094,7 +3146,8 @@ impl InputRouter {
                 self.withdraw_content_hover(&mut emit);
                 self.pen_over_chrome = true;
                 self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
-                self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Ui, PendingDismissal::default().with_popups(popup_up)).with_adjustment(adjustment));
+                let slop = presentation.regions.touch_slop();
+                self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Ui, PendingDismissal::default().with_popups(popup_up)).with_adjustment(adjustment, slop));
                 self.deliver_ui_pointer_with(PointerPhase::Down, PointerSource::Pen { tool_id }, position_logical, modifiers, press_grant, Some(presentation), popup_state, input_ns, false, PalmTouch::NONE);
                 return (PenRoute::Ui, Arc::default());
             }
@@ -3106,11 +3159,19 @@ impl InputRouter {
                     self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, deferred.with_surfaces(plan.pen.surface_up)));
                     return (PenRoute::Consumed, Arc::default());
                 }
-                self.apply_surface_dismissal(Arc::clone(&plan.pen.popup_down), input_ns);
-                let pass_down = self.resolve_pass_through_down(&presentation, plan.pen.surface_down);
-                (deferred.with_surfaces(plan.pen.surface_up), pass_down)
+                if has_survivor {
+                    self.clear_adjustment_popup_dismissals();
+                    (PendingDismissal::default(), Arc::default())
+                } else {
+                    self.apply_surface_dismissal(Arc::clone(&plan.pen.popup_down), input_ns);
+                    let pass_down = self.resolve_pass_through_down(&presentation, plan.pen.surface_down);
+                    (deferred.with_surfaces(plan.pen.surface_up), pass_down)
+                }
             }
-            PressRoute::Content { canvas_plan: None, .. } => (PendingDismissal::default(), Arc::default()),
+            PressRoute::Content { canvas_plan: None, .. } => {
+                if has_survivor { self.clear_adjustment_popup_dismissals(); }
+                (PendingDismissal::default(), Arc::default())
+            }
         };
         self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Content, content_deferred));
         self.content_hover = None;
@@ -10852,5 +10913,265 @@ mod tests {
         touch(&mut f, 1, PointerPhase::Down, [100.0, 80.0], 210);
         let msgs: Vec<_> = f.ui_rx.try_iter().collect();
         assert!(!msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })), "stale geometry must swallow marked adjustment press");
+    }
+
+    #[test]
+    fn pen_on_paper_and_finger_on_control_both_orders_pins_popups_and_mid_line_rollback() {
+        use crate::state::{PresentedHitSnapshot, PresentedPalm, SampledPresentation, ShellLayout, SurfaceSize};
+        use ctk_scene::{SurfaceEntry, SurfaceId, SurfacePreset};
+
+        let popup_id = SurfaceId::session(71);
+        let pass_down_id = SurfaceId::session(72);
+        let pass_up_id = SurfaceId::session(73);
+        let block_id = SurfaceId::session(74);
+        let build_regions = |surfaces: Vec<SurfaceEntry>| {
+            let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let size_adj = b.push(Rect::new(20.0, 40.0, 120.0, 60.0), true, None);
+            let strength_adj = b.push(Rect::new(20.0, 120.0, 120.0, 60.0), true, None);
+            let in_zone_adj = b.push(Rect::new(500.0, 310.0, 120.0, 60.0), true, None);
+            let _unmarked = b.push(Rect::new(20.0, 200.0, 120.0, 60.0), true, None);
+            let exclusive_rail = b.push(Rect::new(20.0, 280.0, 120.0, 60.0), true, None);
+            b.set_exclusive_touch(exclusive_rail);
+            let mut regions = b.build();
+            for r in Arc::make_mut(&mut regions.0) {
+                if r.id == size_adj || r.id == strength_adj || r.id == in_zone_adj || r.id == exclusive_rail {
+                    r.live_adjustment = true;
+                }
+            }
+            regions.with_surfaces(Arc::from(surfaces), 8.0)
+        };
+        let make_fixture = |surfaces: Vec<SurfaceEntry>, ignore_fingers: bool| {
+            let mut f = RouterFixture::new();
+            f.router.store_layout(ShellLayout {
+                geometry_epoch: 1,
+                size: SurfaceSize::Logical([800, 600]),
+                scale: 1.0,
+                configured: true,
+                ..ShellLayout::default()
+            }, 1, |_| {});
+            let live: Vec<SurfaceId> = surfaces.iter().map(|s| s.id).collect();
+            let _ = f.shared.ui.install_presented(SampledPresentation {
+                snapshot: PresentedHitSnapshot {
+                    scene_seq: 1,
+                    regions: Arc::new(build_regions(surfaces)),
+                    geometry_generation: 1,
+                    ..PresentedHitSnapshot::default()
+                },
+                direct_scroll_targets: Vec::new(),
+            });
+            f.shared.ui.set_live_surfaces(live);
+            f.shared.ui.set_palm(PresentedPalm {
+                policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: ignore_fingers },
+                pen_seen: true,
+            });
+            f
+        };
+        let ms = 1_000_000u64;
+        let send_pen = |f: &mut RouterFixture, phase: PenPhase, pos: [f32; 2], t_ms: u64| {
+            let sample = Sample {
+                position: pos,
+                pressure: if phase == PenPhase::Hover { 0.0 } else { 0.5 },
+                tilt: [0.35, 0.0],
+                twist: 0.0,
+                distance: if phase == PenPhase::Hover { 0.2 } else { 0.0 },
+                time_ns: t_ms * ms,
+                phase,
+                estimate: None,
+            };
+            let norm = f.normalizers.entry(7).or_default();
+            let batch = test_batch_with(norm, 7, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+            f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
+        };
+        let send_touch = |f: &mut RouterFixture, slot: i32, phase: PointerPhase, pos: [f32; 2], t_ms: u64| {
+            f.send(RouterInput::Touch {
+                scale: 1.0,
+                contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+            })
+        };
+        let drain_ui = |f: &mut RouterFixture| -> Vec<ShellUiMsg> {
+            let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+            for m in &msgs {
+                if let ShellUiMsg::Pointer { presentation: Some(p), .. } = m {
+                    f.shared.ui.unpin_scene(p.scene_seq, 1);
+                }
+            }
+            msgs
+        };
+        let has_dismiss = |msgs: &[ShellUiMsg]| msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { .. }));
+
+        let pen_pos = [460.0, 300.0];
+        let size_pos = [60.0, 70.0];
+        let strength_pos = [60.0, 150.0];
+        let in_zone_pos = [540.0, 340.0];
+        let unmarked_pos = [60.0, 230.0];
+        let exclusive_pos = [60.0, 310.0];
+        let paper_pos = [300.0, 300.0];
+
+        let mut f = make_fixture(vec![
+            SurfaceEntry::new(popup_id, SurfacePreset::POPUP_PREVIEW),
+            SurfaceEntry::new(pass_up_id, SurfacePreset::Passes),
+        ], false);
+        assert!(send_pen(&mut f, PenPhase::Down, pen_pos, 10).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        assert!(send_touch(&mut f, 1, PointerPhase::Down, size_pos, 20).is_empty());
+        let msgs = drain_ui(&mut f);
+        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, palm, .. } if *palm == PalmTouch::WAIT_FOR_SLOP)));
+        assert!(f.router.second_tap.interface_press.is_none(), "waiting pen-first touch must not arm second_tap");
+        assert!(f.shared.ui.input_pins.lock().unwrap().is_empty(), "consumed presentation pin must be empty");
+
+        assert!(send_touch(&mut f, 2, PointerPhase::Down, in_zone_pos, 25).is_empty());
+        assert!(drain_ui(&mut f).is_empty());
+        assert!(f.shared.ui.input_pins.lock().unwrap().is_empty(), "suppressed in-zone touch must release pin");
+        assert!(send_touch(&mut f, 2, PointerPhase::Move, size_pos, 26).is_empty());
+        assert!(drain_ui(&mut f).is_empty(), "anchored in-zone touch stays suppressed outside zone");
+        assert!(send_touch(&mut f, 2, PointerPhase::Up, size_pos, 27).is_empty());
+
+        for (slot, pos) in [(3, unmarked_pos), (4, paper_pos), (5, exclusive_pos)] {
+            assert!(send_touch(&mut f, slot, PointerPhase::Down, pos, 30 + slot as u64).is_empty());
+            assert!(drain_ui(&mut f).is_empty(), "slot {slot} at {pos:?} must be suppressed during pen stroke");
+            assert!(f.shared.ui.input_pins.lock().unwrap().is_empty(), "slot {slot} must not leak pin");
+            let _ = send_touch(&mut f, slot, PointerPhase::Up, pos, 35 + slot as u64);
+        }
+
+        f.shared.ui.set_palm(PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: true },
+            pen_seen: true,
+        });
+        assert!(send_touch(&mut f, 6, PointerPhase::Down, strength_pos, 45).is_empty());
+        assert!(drain_ui(&mut f).is_empty(), "ignore_fingers_on_controls must suppress pen-first adjustment");
+        assert!(f.shared.ui.input_pins.lock().unwrap().is_empty());
+        let _ = send_touch(&mut f, 6, PointerPhase::Up, strength_pos, 46);
+        f.shared.ui.set_palm(PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
+            pen_seen: true,
+        });
+
+        assert!(send_touch(&mut f, 1, PointerPhase::Down, [size_pos[0] + 4.0, size_pos[1]], 50).is_empty());
+        let rep = drain_ui(&mut f);
+        assert!(rep.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, .. })), "slot replacement cancels prior touch");
+        assert!(rep.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, palm, .. } if *palm == PalmTouch::WAIT_FOR_SLOP)), "slot replacement admits new touch");
+
+        let _ = send_pen(&mut f, PenPhase::Up, pen_pos, 60);
+        let _ = send_touch(&mut f, 1, PointerPhase::Up, [size_pos[0] + 4.0, size_pos[1]], 65);
+        assert!(!has_dismiss(&drain_ui(&mut f)), "pen-first adjustment preserves nonblocking popup and deferred surface through both lifts");
+        assert!(f.shared.ui.input_pins.lock().unwrap().is_empty());
+
+        let mut f_ui = make_fixture(Vec::new(), false);
+        assert!(send_pen(&mut f_ui, PenPhase::Down, size_pos, 10).is_empty());
+        let _ = drain_ui(&mut f_ui);
+        assert!(send_touch(&mut f_ui, 1, PointerPhase::Down, strength_pos, 20).is_empty());
+        assert!(drain_ui(&mut f_ui).is_empty(), "pen on UI must suppress finger on adjustment");
+        assert!(f_ui.shared.ui.input_pins.lock().unwrap().is_empty());
+        let _ = send_touch(&mut f_ui, 1, PointerPhase::Up, strength_pos, 25);
+        let _ = send_pen(&mut f_ui, PenPhase::Up, size_pos, 30);
+
+        let mut f_blk = make_fixture(vec![SurfaceEntry::new(block_id, SurfacePreset::BlocksAll)], false);
+        assert!(send_pen(&mut f_blk, PenPhase::Down, pen_pos, 10).is_empty());
+        let _ = drain_ui(&mut f_blk);
+        assert!(send_touch(&mut f_blk, 1, PointerPhase::Down, size_pos, 20).is_empty());
+        assert!(drain_ui(&mut f_blk).is_empty(), "blocking pen plan must suppress finger on adjustment");
+        assert!(f_blk.shared.ui.input_pins.lock().unwrap().is_empty());
+
+        for jitter in [0.0f32, 3.0] {
+            let mut f = make_fixture(Vec::new(), false);
+            let _ = send_touch(&mut f, 1, PointerPhase::Down, size_pos, 10);
+            if jitter > 0.0 {
+                let _ = send_touch(&mut f, 1, PointerPhase::Move, [size_pos[0] + jitter, size_pos[1]], 15);
+            }
+            let _ = drain_ui(&mut f);
+            assert!(send_pen(&mut f, PenPhase::Down, pen_pos, 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+            let msgs = drain_ui(&mut f);
+            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, palm, .. } if *palm == PalmTouch::ROLLBACK)), "jitter={jitter}: still finger must roll back on pen landing");
+            let _ = send_touch(&mut f, 1, PointerPhase::Move, [size_pos[0] + 24.0, size_pos[1]], 25);
+            let _ = send_touch(&mut f, 1, PointerPhase::Up, [size_pos[0] + 24.0, size_pos[1]], 30);
+            assert!(drain_ui(&mut f).is_empty(), "jitter={jitter}: cancelled still finger must stay suppressed through lift");
+            let _ = send_pen(&mut f, PenPhase::Up, pen_pos, 35);
+        }
+
+        for pen_lifts_first in [true, false] {
+            let mut f = make_fixture(vec![
+                SurfaceEntry::new(popup_id, SurfacePreset::POPUP_PREVIEW),
+                SurfaceEntry::new(pass_down_id, SurfacePreset::AtPress),
+                SurfaceEntry::new(pass_up_id, SurfacePreset::Passes),
+            ], false);
+            let _ = send_touch(&mut f, 1, PointerPhase::Down, size_pos, 10);
+            let _ = send_touch(&mut f, 1, PointerPhase::Move, [size_pos[0] + 14.0, size_pos[1]], 15);
+            let _ = send_touch(&mut f, 1, PointerPhase::Move, size_pos, 18);
+            let _ = drain_ui(&mut f);
+            let pen_down = send_pen(&mut f, PenPhase::Down, pen_pos, 20);
+            assert!(pen_down.iter().any(|a| matches!(a, RouterAction::ContentContact { dismiss_surfaces, .. } if dismiss_surfaces.is_empty())),
+                "pen_lifts_first={pen_lifts_first}: surviving returning drag must preserve pass-through surface_down: {pen_down:?}");
+            let after_land = drain_ui(&mut f);
+            assert!(!after_land.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, .. })), "returning drag must be spared");
+            assert!(!has_dismiss(&after_land), "returning drag must preserve popup_down/surface_down");
+            if pen_lifts_first {
+                let _ = send_pen(&mut f, PenPhase::Up, pen_pos, 30);
+                assert!(!has_dismiss(&drain_ui(&mut f)), "pen lift first must not dismiss popups/surfaces");
+                let _ = send_touch(&mut f, 1, PointerPhase::Up, size_pos, 35);
+                assert!(!has_dismiss(&drain_ui(&mut f)), "finger lift second must not dismiss popups/surfaces");
+            } else {
+                let _ = send_touch(&mut f, 1, PointerPhase::Up, size_pos, 30);
+                assert!(!has_dismiss(&drain_ui(&mut f)), "finger lift first must not dismiss popups/surfaces");
+                let _ = send_pen(&mut f, PenPhase::Up, pen_pos, 35);
+                assert!(!has_dismiss(&drain_ui(&mut f)), "pen lift second must not dismiss popups/surfaces");
+            }
+        }
+
+        let mut f_zone = make_fixture(Vec::new(), false);
+        let _ = send_touch(&mut f_zone, 1, PointerPhase::Down, [in_zone_pos[0] - 20.0, in_zone_pos[1]], 10);
+        let _ = send_touch(&mut f_zone, 1, PointerPhase::Move, in_zone_pos, 15);
+        let _ = drain_ui(&mut f_zone);
+        assert!(send_pen(&mut f_zone, PenPhase::Down, pen_pos, 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        let zone_msgs = drain_ui(&mut f_zone);
+        assert!(zone_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, palm, .. } if *palm == PalmTouch::ROLLBACK)),
+            "moved in-zone adjustment must roll back on pen landing");
+
+        let mut f_hov = make_fixture(Vec::new(), false);
+        let _ = send_touch(&mut f_hov, 1, PointerPhase::Down, [in_zone_pos[0] - 20.0, in_zone_pos[1]], 10);
+        let _ = send_touch(&mut f_hov, 1, PointerPhase::Move, in_zone_pos, 12);
+        let _ = send_touch(&mut f_hov, 2, PointerPhase::Down, size_pos, 14);
+        let _ = send_touch(&mut f_hov, 2, PointerPhase::Move, [size_pos[0] + 14.0, size_pos[1]], 16);
+        let _ = drain_ui(&mut f_hov);
+        let _ = send_pen(&mut f_hov, PenPhase::Hover, pen_pos, 20);
+        let hov_msgs = drain_ui(&mut f_hov);
+        let cancels: Vec<_> = hov_msgs.iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase: PointerPhase::Cancel, source: PointerSource::Touch { id }, palm, .. } => Some((*id, *palm)),
+            _ => None,
+        }).collect();
+        assert_eq!(cancels.len(), 1, "hover entry cancels only in-zone adjustment");
+        assert_eq!(cancels[0].1, PalmTouch::ROLLBACK);
+        let _ = send_touch(&mut f_hov, 2, PointerPhase::Move, [size_pos[0] + 24.0, size_pos[1]], 25);
+        assert!(drain_ui(&mut f_hov).iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Move, .. })), "outside adjustment survives hover entry");
+
+        let mut f_mid = make_fixture(Vec::new(), false);
+        let _ = send_touch(&mut f_mid, 1, PointerPhase::Down, size_pos, 10);
+        let _ = send_touch(&mut f_mid, 1, PointerPhase::Move, [size_pos[0] + 16.0, size_pos[1]], 12);
+        let _ = send_touch(&mut f_mid, 2, PointerPhase::Down, strength_pos, 14);
+        let _ = send_touch(&mut f_mid, 2, PointerPhase::Move, [strength_pos[0] + 16.0, strength_pos[1]], 16);
+        let init_msgs = drain_ui(&mut f_mid);
+        let size_id = init_msgs.iter().find_map(|m| match m {
+            ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { id }, position_logical, .. } if *position_logical == size_pos => Some(*id),
+            _ => None,
+        }).expect("size touch id");
+        let strength_id = init_msgs.iter().find_map(|m| match m {
+            ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { id }, position_logical, .. } if *position_logical == strength_pos => Some(*id),
+            _ => None,
+        }).expect("strength touch id");
+        assert!(send_pen(&mut f_mid, PenPhase::Down, pen_pos, 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        assert!(drain_ui(&mut f_mid).is_empty(), "both moved outside adjustments survive pen landing");
+
+        f_mid.router.cancel_palm_touches(&[(size_id, ctk::PenTouchAction::Cancel)], 1.0, InputTimestamp::same(30 * ms), &mut |_| {});
+        let mid_msgs = drain_ui(&mut f_mid);
+        assert_eq!(mid_msgs.len(), 1, "mid-line rollback emits one Cancel");
+        assert!(matches!(mid_msgs[0], ShellUiMsg::Pointer { phase: PointerPhase::Cancel, source: PointerSource::Touch { id }, palm, .. } if id == size_id && palm == PalmTouch::ROLLBACK));
+
+        let _ = send_touch(&mut f_mid, 1, PointerPhase::Move, [size_pos[0] + 32.0, size_pos[1]], 35);
+        let _ = send_touch(&mut f_mid, 1, PointerPhase::Up, [size_pos[0] + 32.0, size_pos[1]], 40);
+        assert!(drain_ui(&mut f_mid).is_empty(), "late tails of rolled-back Size press stay suppressed");
+
+        let _ = send_touch(&mut f_mid, 2, PointerPhase::Move, [strength_pos[0] + 32.0, strength_pos[1]], 45);
+        let _ = send_touch(&mut f_mid, 2, PointerPhase::Up, [strength_pos[0] + 32.0, strength_pos[1]], 50);
+        let s_msgs = drain_ui(&mut f_mid);
+        assert!(s_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Move, source: PointerSource::Touch { id }, .. } if *id == strength_id)));
+        assert!(s_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Up, source: PointerSource::Touch { id }, .. } if *id == strength_id)));
     }
 }

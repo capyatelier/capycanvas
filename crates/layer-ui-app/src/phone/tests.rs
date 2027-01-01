@@ -11828,7 +11828,7 @@ fn phone_preferences_stays_reachable_by_finger_when_controls_ignore_fingers() {
 
     let tap_ignored = |h: &mut PhoneHarness, pt: [f32; 2]| {
         let src = ctk::PointerSource::Touch { id: 77 };
-        let palm = ctk::PalmTouch { controls_ignored: true };
+        let palm = ctk::PalmTouch { controls_ignored: true, ..ctk::PalmTouch::NONE };
         let t = h.now;
         h.now += 20_000_000;
         let d = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, pt, h.viewport, t).with_device_ns(t).with_palm(palm));
@@ -11902,7 +11902,7 @@ fn phone_zen_capy_tile_stays_reachable_by_finger_when_controls_ignore_fingers() 
 
     let zen_capy_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(capy_tile)).expect("visible Zen Capy tile"));
     let src = ctk::PointerSource::Touch { id: 78 };
-    let palm = ctk::PalmTouch { controls_ignored: true };
+    let palm = ctk::PalmTouch { controls_ignored: true, ..ctk::PalmTouch::NONE };
     let t = h.now;
     let d = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, zen_capy_pt, h.viewport, t).with_device_ns(t).with_palm(palm));
     let u = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Up, zen_capy_pt, h.viewport, t + 10_000_000).with_device_ns(t + 10_000_000).with_palm(palm));

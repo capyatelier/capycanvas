@@ -362,6 +362,8 @@ impl PointerEvent {
     pub const fn with_palm(mut self, palm: PalmTouch) -> Self { self.palm = palm; self }
 
     pub const fn palm(&self) -> PalmTouch { self.palm }
+    pub const fn waits_for_slop(&self) -> bool { matches!(self.phase, PointerPhase::Down) && self.source.is_touch() && self.palm.wait_for_slop }
+    pub const fn is_palm_rollback(&self) -> bool { matches!(self.phase, PointerPhase::Cancel) && self.palm.rollback }
 
     pub const fn with_double_click(mut self, policy: DoubleClickPolicy) -> Self {
         self.double_click = policy;
@@ -883,10 +885,14 @@ pub struct PalmPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PalmTouch {
     pub controls_ignored: bool,
+    pub rollback: bool,
+    pub wait_for_slop: bool,
 }
 
 impl PalmTouch {
-    pub const NONE: Self = Self { controls_ignored: false };
+    pub const NONE: Self = Self { controls_ignored: false, rollback: false, wait_for_slop: false };
+    pub const ROLLBACK: Self = Self { controls_ignored: false, rollback: true, wait_for_slop: false };
+    pub const WAIT_FOR_SLOP: Self = Self { controls_ignored: false, rollback: false, wait_for_slop: true };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -975,13 +981,13 @@ impl ContactArbiter {
         if !self.anchors.contains(&id) { self.anchors.push(id); }
     }
 
-    fn classify_active_touches(&mut self, cancel_outside: bool, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
+    fn classify_active_touches(&mut self, cancel_outside: bool, geometry: PalmGeometry, touches: &[(u64, [f32; 2])], spare: impl Fn(u64) -> bool) -> Vec<(u64, PenTouchAction)> {
         let mut actions = Vec::with_capacity(touches.len());
         for &(id, pos) in touches {
             if self.in_palm_zone(pos, geometry) {
                 self.anchor_touch(id);
                 actions.push((id, PenTouchAction::Cancel));
-            } else if cancel_outside {
+            } else if cancel_outside && !spare(id) {
                 self.suppress_touch(id);
                 actions.push((id, PenTouchAction::CancelKeepView));
             } else {
@@ -1000,12 +1006,24 @@ impl ContactArbiter {
     pub fn observe_pen_hover_with_touches(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
         let entry = !self.pen_hovering && !self.pen_active();
         self.observe_pen_hover(pos, tilt);
-        if entry { self.classify_active_touches(false, geometry, touches) } else { Vec::new() }
+        if entry { self.classify_active_touches(false, geometry, touches, |_| false) } else { Vec::new() }
     }
 
     pub fn on_pen_down(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
+        self.on_pen_down_with(tool_id, pos, tilt, geometry, touches, |_| false)
+    }
+
+    pub fn on_pen_down_with(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])], spare: impl Fn(u64) -> bool) -> Vec<(u64, PenTouchAction)> {
         self.on_pen_event(tool_id, PointerPhase::Down, Some(pos), tilt);
-        self.classify_active_touches(true, geometry, touches)
+        let allow_spare = !self.controls_ignored();
+        let actions = self.classify_active_touches(true, geometry, touches, |id| allow_spare && spare(id));
+        for &(id, act) in &actions {
+            if act == PenTouchAction::Continue && let Some(i) = self.suppressed_touches.iter().position(|&k| k == id) {
+                self.suppressed_touches.swap_remove(i);
+                if !self.active_touches.contains(&id) { self.active_touches.push(id); }
+            }
+        }
+        actions
     }
 
     pub fn end_pen_hover(&mut self) { self.pen_hovering = false; }
@@ -1038,6 +1056,10 @@ impl ContactArbiter {
     }
 
     pub fn admit_touch(&mut self, id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, geometry: PalmGeometry, risk: TouchRisk) -> TouchDecision {
+        self.admit_touch_with(id, phase, pos, geometry, risk, false)
+    }
+
+    pub fn admit_touch_with(&mut self, id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, geometry: PalmGeometry, risk: TouchRisk, allow_with_pen: bool) -> TouchDecision {
         if self.suppressed_touches.contains(&id) {
             if matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave) {
                 self.suppressed_touches.retain(|known| *known != id);
@@ -1051,7 +1073,7 @@ impl ContactArbiter {
                     self.anchor_touch(id);
                     return TouchDecision::Suppress;
                 }
-                if self.pen_active() || self.controls_ignored() && risk != TouchRisk::AlwaysAllowFinger {
+                if (self.pen_active() && !allow_with_pen) || self.controls_ignored() && risk != TouchRisk::AlwaysAllowFinger {
                     self.suppress_touch(id);
                     return TouchDecision::Suppress;
                 }
