@@ -6261,7 +6261,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.settings.clone_source
                 .end_stroke(layer_core::Point { x: last.position.x + offset.x, y: last.position.y + offset.y });
         }
-        if active.brush.execution == BrushExecution::Liquify && !active.persistent_started {
+        if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) && !active.persistent_started {
             if let Some(p) = provisional {
                 self.live_edit.fail_settles_for(p.target_generation, true);
             }
@@ -25839,6 +25839,89 @@ mod tests {
             }
             ti_eng.render_frame_at(200_000_000).unwrap();
             assert!(ti_eng.backend.persistent.iter().all(|d| d.color_rgba_linear[..3] == blue[..3]), "{label}: next stroke uses new colors");
+        }
+    }
+
+    #[test]
+    fn empty_smudge_stroke_preserves_raster_root_checkpoint_and_redo() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: seq * 16_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure: 0.8,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        let mut gpen = default_brush(DefaultBrushPreset::GPen);
+        gpen.diameter = 24.0;
+        gpen.flow = 1.0;
+        gpen.opacity = 1.0;
+        gpen.stabilization.strength = 0.0;
+
+        for (preset, kind) in [
+            (DefaultBrushPreset::NaturalBlender, layer_core::BlenderKind::Soft),
+            (DefaultBrushPreset::SoftBlender, layer_core::BlenderKind::Blur),
+            (DefaultBrushPreset::NaturalBlender, layer_core::BlenderKind::Sharpen),
+        ] {
+            let (mut input, mut eng) = engine("empty-smudge-undo", 512, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let target = eng.document().working.target.unwrap();
+
+            eng.set_brush(gpen.clone()).unwrap();
+            for (seq, phase, x) in [(1, PenPhase::Down, 20.0), (2, PenPhase::Move, 100.0), (3, PenPhase::Up, 140.0)] {
+                let ev = mk(seq, phase, x, 64.0);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            assert!(eng.undo().unwrap());
+            assert!(eng.can_redo());
+            let root_before = eng.document().target_raster(target).unwrap().identity();
+            let cp_before = eng.checkpoint();
+            let redo_before = eng.redo_checkpoint();
+            assert!(redo_before.is_some());
+
+            let mut zero = default_brush(preset);
+            zero.diameter = 24.0;
+            zero.flow = 0.0;
+            zero.opacity = 1.0;
+            zero.stabilization.strength = 0.0;
+            zero.blender.kind = kind;
+            eng.set_brush(zero.clone()).unwrap();
+            eng.backend.persistent.clear();
+            for (seq, phase, x) in [(10, PenPhase::Down, 20.0), (11, PenPhase::Move, 100.0), (12, PenPhase::Up, 140.0)] {
+                let ev = mk(seq, phase, x, 64.0);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+            }
+            eng.render_frame_at(300_000_000).unwrap();
+            assert!(eng.backend.persistent.is_empty(), "{kind:?}: zero strength emits no dabs");
+            assert_eq!(eng.document().target_raster(target).unwrap().identity(), root_before, "{kind:?}: same raster root");
+            assert_eq!(eng.checkpoint(), cp_before, "{kind:?}: same checkpoint");
+            assert_eq!(eng.redo_checkpoint(), redo_before, "{kind:?}: Redo preserved");
+            assert!(eng.can_redo(), "{kind:?}: can_redo preserved");
+            assert!(eng.redo().unwrap(), "{kind:?}: Redo restores G-Pen stroke");
+            assert!(eng.undo().unwrap());
+
+            let zero_base = StrokeInk::from_brush(&zero);
+            let cp_before_rise = eng.checkpoint();
+            let root_before_rise = eng.document().target_raster(target).unwrap().identity();
+            eng.backend.persistent.clear();
+            for (seq, phase, x, flow) in [
+                (20, PenPhase::Down, 20.0, None),
+                (21, PenPhase::Move, 60.0, None),
+                (22, PenPhase::Move, 120.0, Some(0.8)),
+                (23, PenPhase::Up, 160.0, Some(0.8)),
+            ] {
+                let ev = mk(seq, phase, x, 64.0);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(f) = flow { eng.queue_ink_change(ev, StrokeInk { flow: f, ..zero_base }); }
+            }
+            eng.render_frame_at(600_000_000).unwrap();
+            assert!(!eng.backend.persistent.is_empty(), "{kind:?}: zero -> positive paints");
+            assert_ne!(eng.document().target_raster(target).unwrap().identity(), root_before_rise);
+            assert_ne!(eng.checkpoint(), cp_before_rise);
+            assert!(eng.undo().unwrap());
+            assert_eq!(eng.document().target_raster(target).unwrap().identity(), root_before_rise, "{kind:?}: one Undo step");
         }
     }
 }
