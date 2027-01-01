@@ -703,6 +703,135 @@ fn a_stopped_renderer_fails_the_captures_its_refresh_already_holds() {
 }
 
 #[test]
+fn a_renderer_stopped_during_a_refresh_ends_the_wait_and_keeps_prior_paint() {
+    for submitted in [true, false] {
+        let (mut input, mut engine, target) = watercolor_engine("Stopped for good during refresh");
+        let empty = root(&engine, target);
+        wet_stroke(&mut input, &mut engine, 1);
+        let (stroke, checkpoint) = (root(&engine, target), engine.checkpoint());
+        engine.backend_mut().hold_captures = true;
+        let capture = engine.request_wet_capture(None, None).unwrap().unwrap();
+        if submitted { engine.render_frame().unwrap(); }
+        assert!(engine.wet_refresh_pending() && engine.history_waits_for_wet() && !engine.can_park(), "submitted={submitted}");
+        assert_ne!(root(&engine, target), stroke, "submitted={submitted}");
+
+        engine.discard_unsubmitted_input();
+        assert_eq!(finish(&mut engine, capture), Some(Err(WetCaptureError::RendererStopped)), "submitted={submitted}");
+        assert!(!engine.wet_refresh_pending(), "a stopped renderer leaves no pending wet refresh (submitted={submitted})");
+        assert!(!engine.history_waits_for_wet(), "history does not wait on a stopped refresh (submitted={submitted})");
+        assert!(engine.can_park(), "a stopped refresh does not block parking (submitted={submitted})");
+        assert_eq!(engine.wet.demand(), None, "submitted={submitted}");
+        assert!(!engine.is_wet(), "submitted={submitted}");
+        assert_eq!((root(&engine, target), engine.checkpoint()), (stroke, checkpoint), "submitted={submitted}");
+        assert!(engine.document().target_raster(target).unwrap().host_backed(), "submitted={submitted}");
+        assert_eq!(engine.recover_failed_rasters().unwrap(), 0, "submitted={submitted}");
+        assert!(!engine.wet_refresh_pending() && root(&engine, target) == stroke, "submitted={submitted}");
+        assert!(engine.undo().unwrap(), "submitted={submitted}");
+        assert_eq!(root(&engine, target), empty, "submitted={submitted}");
+        assert!(engine.redo().unwrap(), "submitted={submitted}");
+        assert_eq!(root(&engine, target), stroke, "submitted={submitted}");
+    }
+
+    let (mut input, mut engine, target) = watercolor_engine("Stopped during quiet refresh");
+    wet_stroke(&mut input, &mut engine, 1);
+    let stroke = root(&engine, target);
+    engine.backend_mut().hold_captures = true;
+    engine.backend_mut().wet.quiet.push((target, 1));
+    engine.render_frame().unwrap();
+    assert!(engine.wet_refresh_pending() && root(&engine, target) != stroke);
+    engine.discard_unsubmitted_input();
+    assert!(!engine.wet_refresh_pending() && !engine.history_waits_for_wet() && engine.can_park());
+    assert_eq!(engine.wet.demand(), None);
+    assert_eq!(root(&engine, target), stroke);
+
+    for discard_first in [true, false] {
+        let (mut input, mut engine, target) = watercolor_engine("Stopped then replaced during refresh");
+        wet_stroke(&mut input, &mut engine, 1);
+        let (stroke, checkpoint) = (root(&engine, target), engine.checkpoint());
+        engine.backend_mut().hold_captures = true;
+        let capture = engine.request_wet_capture(None, None).unwrap().unwrap();
+        engine.render_frame().unwrap();
+        assert!(engine.wet_refresh_pending() && root(&engine, target) != stroke);
+        if discard_first {
+            engine.discard_unsubmitted_input();
+            assert_eq!(engine.recover_failed_rasters().unwrap(), 0);
+        }
+        engine.replace_backend(RecordingRenderer::default()).unwrap();
+        assert_eq!(finish(&mut engine, capture), Some(Err(WetCaptureError::RendererStopped)), "discard_first={discard_first}");
+        assert!(!engine.wet_refresh_pending() && !engine.history_waits_for_wet() && engine.wet.demand().is_none(), "discard_first={discard_first}");
+        assert_eq!((root(&engine, target), engine.checkpoint()), (stroke, checkpoint), "discard_first={discard_first}");
+        engine.render_frame().unwrap();
+        assert!(engine.can_park() && root(&engine, target) == stroke, "discard_first={discard_first}");
+
+        wet_stroke(&mut input, &mut engine, 10);
+        let retry = engine.request_wet_capture(None, Some(1)).unwrap().unwrap();
+        for _ in 0..4 { engine.render_frame().unwrap(); }
+        let snapshot = engine.take_wet_capture(retry).unwrap().unwrap().unwrap();
+        assert_ne!(root(&engine, target), stroke, "discard_first={discard_first}");
+        assert_eq!(paint_raster(&snapshot, target), root(&engine, target), "discard_first={discard_first}");
+        assert!(!engine.wet_refresh_pending(), "discard_first={discard_first}");
+    }
+}
+
+#[test]
+fn a_new_renderer_after_a_stopped_refresh_keeps_every_backed_refresh_root() {
+    use layer_core::raster::{RasterData, RasterFailure, RasterPlane, RasterTile, TileBlob, TileKey, TILE_SIZE};
+    let tile_key = TileKey { plane: RasterPlane::Color, coordinate: [0, 0] };
+    let blob_for = |engine: &CanvasEngine<RecordingRenderer>, fill: u8| {
+        let descriptor = RasterPlane::Color.descriptor(engine.document().composition().color);
+        TileBlob::encode(descriptor, &vec![fill; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap()
+    };
+
+    for backed_before_stop in [true, false] {
+        let (mut input, mut engine, target) = watercolor_engine("Backed refresh survives stop");
+        wet_stroke(&mut input, &mut engine, 1);
+        let stroke = root(&engine, target);
+        engine.backend_mut().hold_captures = true;
+        let capture = engine.request_wet_capture(None, None).unwrap().unwrap();
+        engine.render_frame().unwrap();
+        let refreshed = engine.document().target_raster(target).unwrap().clone();
+        assert_ne!(refreshed.identity(), stroke);
+        let descriptor = RasterPlane::Color.descriptor(engine.document().composition().color);
+        let tile = if backed_before_stop { RasterTile::backed(blob_for(&engine, 7)) } else { RasterTile::pending(descriptor) };
+        refreshed.publish(Ok(RasterData { tiles: [(tile_key, tile.clone())].into(), watercolor: None })).unwrap();
+
+        engine.discard_unsubmitted_input();
+        assert_eq!(finish(&mut engine, capture), Some(Err(WetCaptureError::RendererStopped)), "backed_before_stop={backed_before_stop}");
+        assert!(!engine.wet_refresh_pending() && !engine.history_waits_for_wet() && engine.can_park(), "backed_before_stop={backed_before_stop}");
+        assert_eq!(engine.recover_failed_rasters().unwrap(), 0, "backed_before_stop={backed_before_stop}");
+        assert_eq!(root(&engine, target), refreshed.identity(), "backed_before_stop={backed_before_stop}");
+
+        if !backed_before_stop { tile.publish(Ok(blob_for(&engine, 7))).unwrap(); }
+        let expected_fp = refreshed.content_fingerprint().unwrap();
+        engine.replace_backend(RecordingRenderer::default()).unwrap();
+        engine.render_frame().unwrap();
+        let current = engine.document().target_raster(target).unwrap();
+        assert_eq!(current.identity(), refreshed.identity(), "a new renderer keeps the backed refresh paint (backed_before_stop={backed_before_stop})");
+        assert!(current.host_backed() && current.content_fingerprint() == Some(expected_fp), "backed_before_stop={backed_before_stop}");
+    }
+
+    let (mut input, mut engine, target) = watercolor_engine("Failed tile after stop restores prior paint");
+    wet_stroke(&mut input, &mut engine, 1);
+    let stroke = root(&engine, target);
+    engine.backend_mut().hold_captures = true;
+    let capture = engine.request_wet_capture(None, None).unwrap().unwrap();
+    engine.render_frame().unwrap();
+    let refreshed = engine.document().target_raster(target).unwrap().clone();
+    let descriptor = RasterPlane::Color.descriptor(engine.document().composition().color);
+    let tile = RasterTile::pending(descriptor);
+    refreshed.publish(Ok(RasterData { tiles: [(tile_key, tile.clone())].into(), watercolor: None })).unwrap();
+    engine.discard_unsubmitted_input();
+    assert_eq!(finish(&mut engine, capture), Some(Err(WetCaptureError::RendererStopped)));
+    assert!(!engine.wet_refresh_pending() && !engine.history_waits_for_wet() && engine.can_park());
+    assert_eq!(engine.recover_failed_rasters().unwrap(), 0);
+    tile.fail(RasterFailure::Stopped("GPU worker stopped before raster capture".into())).unwrap();
+    engine.replace_backend(RecordingRenderer::default()).unwrap();
+    engine.render_frame().unwrap();
+    assert_eq!(root(&engine, target), stroke);
+    assert!(engine.document().target_raster(target).unwrap().host_backed());
+}
+
+#[test]
 fn a_handoff_with_any_stopped_root_reports_the_stop_and_otherwise_its_first_failed_target() {
     use layer_core::raster::{RasterFailure, RasterRevision};
     let root = |failed: Option<RasterFailure>| { let root = RasterRevision::pending(); if let Some(failed) = failed { root.fail(failed).unwrap(); } root };

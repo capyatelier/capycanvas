@@ -359,8 +359,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub(super) fn renderer_stopped(&mut self) {
-        let (refreshing, recorded) = self.wet.refresh.as_mut().map(|refresh| (std::mem::take(&mut refresh.waiters),
-            failure(refresh.roots.iter().map(|(_, root, _)| root)))).unwrap_or_default();
+        let (refreshing, recorded) = self.wet.refresh.take().map(|refresh| {
+            let recorded = failure(refresh.roots.iter().map(|(_, root, _)| root));
+            for (_, root, _) in &refresh.roots {
+                let _ = root.fail(layer_core::raster::RasterFailure::Stopped("Renderer stopped before raster submission".into()));
+            }
+            (refresh.waiters, recorded)
+        }).unwrap_or_default();
         let waiting = std::mem::take(&mut self.wet.waiting).into_iter().map(|waiter| {
             let recorded = waiter.boundary.as_ref().and_then(|boundary| failure(boundary.targets.iter().filter_map(|target| boundary.document.target_raster(*target))));
             (waiter, recorded)
@@ -384,6 +389,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         ended.clear();
         handoffs.clear();
         freezes.clear();
+        let _ = self.editor.settle_refreshes();
     }
 
     fn contact_wash(&self, event: &PenEvent) -> Option<(SourceTarget, Option<WashContext>)> {
