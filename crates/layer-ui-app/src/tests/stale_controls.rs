@@ -11875,6 +11875,32 @@ fn delayed_number_press_refreshes_on_unrelated_change_and_drops_stale_vector_pat
         }
 
         h.dispatch_and_publish(UiAction::Invoke { command: CommandId::SelectAll });
+        assert!((h.snap.tool_setting("size").unwrap().value - 18.0).abs() < 0.1);
+        click_and_type_20(&mut h);
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::DuplicateVectorPaths });
+        assert!((h.snap.tool_setting("size").unwrap().value - 18.0).abs() < 0.1);
+        let r_wheel = readout_rect(&h);
+        h.now += 10 * MS;
+        let out = h.host.scroll_event(ReproHarness::center(r_wheel), [0.0, -1.0], h.now);
+        assert_eq!(h.queue_outcome(out), 1, "stale focused wheel emits only one step on B");
+        assert!(!h.host.text_input_active(), "stale focused wheel drops stale editor");
+        assert!((readout_shown(&mut h) - 19.0).abs() < 0.1, "B readout shows 19 before dispatch");
+        h.apply_pending_up_to(None);
+        assert!((h.snap.tool_setting("size").unwrap().value - 19.0).abs() < 0.1, "B width is 19 after dispatch");
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::ClearSelected });
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::SelectAll });
+        assert!((h.snap.tool_setting("size").unwrap().value - 18.0).abs() < 0.1, "A stayed 18 after wheel on B");
+
+        click_and_type_20(&mut h);
+        let r_same = readout_rect(&h);
+        h.now += 10 * MS;
+        let out = h.host.scroll_event(ReproHarness::center(r_same), [0.0, -1.0], h.now);
+        assert_eq!(h.queue_outcome(out), 2, "same target wheel commits typed 20 and steps to 21");
+        h.apply_pending_up_to(None);
+        assert!((h.snap.tool_setting("size").unwrap().value - 21.0).abs() < 0.1, "same target reaches 21");
+        h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 18.0 });
+
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::SelectAll });
         click_and_type_20(&mut h);
         let layer_id = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
         h.dispatch_and_publish(UiAction::Effect { action: EffectAction::LayerOpacity { layer: layer_id, opacity: 0.65 } });
@@ -11980,6 +12006,91 @@ fn delayed_number_press_refreshes_on_unrelated_change_and_drops_stale_vector_pat
         h.send_mouse(PointerPhase::Up, [ord_pt[0], ord_pt[1] - 35.0], 10);
         assert!(!has_control(&h), "brush switch drops delayed BrushSettings scrub");
         assert_eq!(h.snap.brush_settings.as_ref().unwrap().row(ord_id).map(|r| r.setting.value), replacement_before);
+
+        h.apply_user([UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Main } }]);
+        let all_readouts: Vec<_> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_overlay(*hit, |part| match part {
+                OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Setting(id)), target: FormTarget::Readout }) => Some((*r, *id)),
+                _ => None,
+            }).flatten()
+        }).collect();
+        assert!(all_readouts.len() >= 2, "Main section needs at least two readouts: {all_readouts:?}");
+        let (r0, id0) = all_readouts[0];
+        let (r1, id1) = all_readouts[1];
+        let v0_before = h.snap.brush_settings.as_ref().unwrap().row(id0).unwrap().setting.value;
+        let v1_before = h.snap.brush_settings.as_ref().unwrap().row(id1).unwrap().setting.value;
+        let p0 = ReproHarness::center(r0);
+        h.send_mouse(PointerPhase::Down, p0, 10);
+        h.send_mouse(PointerPhase::Up, p0, 10);
+        h.build();
+        assert!(h.host.text_input_active());
+        for ch in ["2", "5"] {
+            h.now += 10 * MS;
+            let key = ctk::KeyPress { keysym: ch.as_bytes()[0] as u32, utf8: ch.into(), modifiers: Default::default() };
+            let out = h.host.key_event(&key, h.now);
+            assert_eq!(h.queue_outcome(out), 0);
+        }
+        h.now += 10 * MS;
+        let out = h.host.scroll_event(ReproHarness::center(r1), [0.0, 1.0], h.now);
+        assert_eq!(h.queue_outcome(out), 2, "wheel on a different field keeps both commit and step untouched");
+        h.apply_pending_up_to(None);
+        let v0_after = h.snap.brush_settings.as_ref().unwrap().row(id0).unwrap().setting.value;
+        let v1_after = h.snap.brush_settings.as_ref().unwrap().row(id1).unwrap().setting.value;
+        assert!((v0_after - v0_before).abs() > 1e-4, "focused field committed on wheel over different field: {v0_before} -> {v0_after}");
+        assert!((v1_after - v1_before).abs() > 1e-4, "different field stepped on wheel: {v1_before} -> {v1_after}");
+
+        let p0 = ReproHarness::center(r0);
+        h.send_mouse(PointerPhase::Down, p0, 10);
+        h.send_mouse(PointerPhase::Up, p0, 10);
+        h.build();
+        assert!(h.host.text_input_active());
+        for ch in ["5", "0"] {
+            h.now += 10 * MS;
+            let key = ctk::KeyPress { keysym: ch.as_bytes()[0] as u32, utf8: ch.into(), modifiers: Default::default() };
+            let out = h.host.key_event(&key, h.now);
+            assert_eq!(h.queue_outcome(out), 0);
+        }
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        let gpen_before = h.snap.brush_settings.as_ref().unwrap().row(id0).unwrap().setting.value;
+        let r0_gpen = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_overlay(*hit, |part| {
+                matches!(part, OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Setting(id)), target: FormTarget::Readout }) if *id == id0).then_some(*r)
+            }).flatten()
+        }).expect("GPen readout after switch");
+        h.now += 10 * MS;
+        let out = h.host.scroll_event(ReproHarness::center(r0_gpen), [0.0, -1.0], h.now);
+        assert_eq!(h.queue_outcome(out), 1, "stale BrushSettings wheel emits one step from shown value");
+        assert!(!h.host.text_input_active());
+        h.apply_pending_up_to(None);
+        let gpen_after = h.snap.brush_settings.as_ref().unwrap().row(id0).unwrap().setting.value;
+        assert!((gpen_after - gpen_before).abs() > 1e-4 && (gpen_after - 50.0).abs() > 5.0, "GPen stepped once from shown value, not from typed 50: {gpen_before} -> {gpen_after}");
+
+        let p0 = ReproHarness::center(r0_gpen);
+        h.send_mouse(PointerPhase::Down, p0, 10);
+        h.send_mouse(PointerPhase::Up, p0, 10);
+        h.build();
+        assert!(h.host.text_input_active());
+        for ch in ["5", "0"] {
+            h.now += 10 * MS;
+            let key = ctk::KeyPress { keysym: ch.as_bytes()[0] as u32, utf8: ch.into(), modifiers: Default::default() };
+            let out = h.host.key_event(&key, h.now);
+            assert_eq!(h.queue_outcome(out), 0);
+        }
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 });
+        let pb0_before = h.snap.brush_settings.as_ref().unwrap().row(id0).unwrap().setting.value;
+        let pb1_before = h.snap.brush_settings.as_ref().unwrap().row(id1).unwrap().setting.value;
+        let r1_pb = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_overlay(*hit, |part| {
+                matches!(part, OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Setting(id)), target: FormTarget::Readout }) if *id == id1).then_some(*r)
+            }).flatten()
+        }).expect("Paintbrush second readout after switch");
+        h.now += 10 * MS;
+        let out = h.host.scroll_event(ReproHarness::center(r1_pb), [0.0, 1.0], h.now);
+        assert_eq!(h.queue_outcome(out), 1, "stale BrushSettings editor dropped when scrolling another readout");
+        assert!(!h.host.text_input_active());
+        h.apply_pending_up_to(None);
+        assert!((h.snap.brush_settings.as_ref().unwrap().row(id0).unwrap().setting.value - pb0_before).abs() < 1e-4, "stale first field untouched");
+        assert!((h.snap.brush_settings.as_ref().unwrap().row(id1).unwrap().setting.value - pb1_before).abs() > 1e-4, "second field stepped once");
     }
 }
 

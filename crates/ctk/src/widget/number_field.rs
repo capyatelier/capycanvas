@@ -1459,10 +1459,16 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         modifiers: KeyModifiers,
         current: f32,
         policy: &P,
+        stale_editor: bool,
     ) -> Option<NumericControlsUpdate<K>> {
-        let steps = wheel_steps(delta_y)?;
-        let mut base = f64::from(current);
         let mut out = Update::ignored();
+        if stale_editor && self.editing.take().is_some() {
+            out = Update::intent(NumericControlAction::ClearFocus).with_ime_changed();
+        }
+        let Some(steps) = wheel_steps(delta_y) else {
+            return (!out.ops.is_empty()).then(|| { out.consumed = true; out.rebuild = true; out });
+        };
+        let mut base = f64::from(current);
         if let Some(active) = self.editing.as_mut() && let Some(field) = active.state.field() {
             if field.is_composing() { return Some(Update::consumed()); }
             let text = field.value();
@@ -1680,7 +1686,7 @@ mod tests {
             vec![NumericControlAction::ClearFocus, NumericControlAction::DirectValue { id: "size", value: 64.0 }],
         );
 
-        let wheel = ctrls.handle_wheel("size", -2.0, KeyModifiers::default(), 64.0, &policy).unwrap();
+        let wheel = ctrls.handle_wheel("size", -2.0, KeyModifiers::default(), 64.0, &policy, false).unwrap();
         assert_eq!(
             wheel.intents_vec(),
             vec![NumericControlAction::DirectValue { id: "size", value: 66.0 }],
@@ -1689,11 +1695,25 @@ mod tests {
         let _ = ctrls.begin_keyboard_field(NumericFieldBegin { id: "size", rect, value: 66.0,
             font_size: 14.0, scale: 1.0, policy, bar: None });
         let _ = ctrls.handle_ime(&ImeEvent { commit: Some("42".to_owned()), ..ImeEvent::default() });
-        let wheel_from_edit = ctrls.handle_wheel("size", -2.0, KeyModifiers::default(), 66.0, &policy).unwrap();
+        let wheel_from_edit = ctrls.handle_wheel("size", -2.0, KeyModifiers::default(), 66.0, &policy, false).unwrap();
         assert!(wheel_from_edit.ime_changed && wheel_from_edit.rebuild && !ctrls.is_editing());
         assert_eq!(wheel_from_edit.intents_vec(), vec![NumericControlAction::ClearFocus,
             NumericControlAction::DirectValue { id: "size", value: 42.0 },
             NumericControlAction::DirectValue { id: "size", value: 44.0 }]);
+
+        let _ = ctrls.begin_keyboard_field(NumericFieldBegin { id: "size", rect, value: 18.0,
+            font_size: 14.0, scale: 1.0, policy, bar: None });
+        let _ = ctrls.handle_ime(&ImeEvent { commit: Some("99".to_owned()), ..ImeEvent::default() });
+        let wheel_stale = ctrls.handle_wheel("size", -2.0, KeyModifiers::default(), 18.0, &policy, true).unwrap();
+        assert!(wheel_stale.ime_changed && wheel_stale.rebuild && !ctrls.is_editing());
+        assert_eq!(wheel_stale.intents_vec(), vec![NumericControlAction::ClearFocus,
+            NumericControlAction::DirectValue { id: "size", value: 20.0 }]);
+
+        let _ = ctrls.begin_keyboard_field(NumericFieldBegin { id: "size", rect, value: 18.0,
+            font_size: 14.0, scale: 1.0, policy, bar: None });
+        let zero_stale = ctrls.handle_wheel("size", 0.0, KeyModifiers::default(), 18.0, &policy, true).unwrap();
+        assert!(zero_stale.consumed && zero_stale.ime_changed && zero_stale.rebuild && !ctrls.is_editing());
+        assert_eq!(zero_stale.intents_vec(), vec![NumericControlAction::ClearFocus]);
 
         let vrect = Rect::new(0.0, 0.0, 32.0, 116.0);
         let v_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [16.0, 28.0], [300.0, 300.0], 10);

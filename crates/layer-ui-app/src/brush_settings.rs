@@ -1777,11 +1777,18 @@ pub(crate) fn scroll(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, scroll: 
     let Some(FormPart { item: DialogItem::Brush(brush_item), target: FormTarget::Readout }) = part else {
         return Update::ignored();
     };
-    let Some((numeric, current)) = view(ctx.snapshot()).and_then(|view| slider(view, brush_item)) else {
+    let Some((numeric, shown)) = view(ctx.snapshot()).and_then(|view| slider(view, brush_item)) else {
         return Update::ignored();
     };
-    let (numeric, current) = (numeric.clone(), ctx.state().brush_settings.form.slider_value(item(brush_item), current));
-    match ctx.state_mut().brush_settings.numeric.handle_wheel(brush_item, scroll.delta[1], scroll.modifiers, current, &NumericControlPolicy(numeric)) {
+    let numeric = numeric.clone();
+    let live = ctx.state().snapshot.clone().or_else(|| ctx.snapshot_arc());
+    let bs = &mut ctx.state_mut().brush_settings;
+    let stale = crate::panels::FocusedNumberTarget::take_stale_wheel(&mut bs.numeric_edit_target, bs.numeric.editing_id(), live.as_deref(), |k| {
+        setting_id(*k).map(|s| UiAction::SetToolSetting { id: s.into(), value: 0.0 })
+    });
+    if let Some(k) = stale { bs.form.discard_slider_value(&item(k)); }
+    let current = bs.form.slider_value(item(brush_item), shown);
+    match bs.numeric.handle_wheel(brush_item, scroll.delta[1], scroll.modifiers, current, &NumericControlPolicy(numeric), stale.is_some()) {
         Some(upd) => apply_numeric(ctx, upd),
         None => Update::ignored(),
     }

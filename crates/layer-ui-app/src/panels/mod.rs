@@ -1473,6 +1473,15 @@ pub(crate) struct FocusedNumberTarget<K> {
     pub(crate) group: Option<u64>,
 }
 
+impl<K: Clone + PartialEq> FocusedNumberTarget<K> {
+    pub(crate) fn take_stale_wheel(slot: &mut Option<Self>, editing: Option<&K>, live: Option<&UiSnapshot>, action: impl FnOnce(&K) -> Option<UiAction>) -> Option<K> {
+        let active = editing?;
+        let stale = slot.as_ref().is_some_and(|t| &t.id == active
+            && action(active).is_some_and(|ui| live.is_some_and(|l| l.controls.refresh_surface_action_ref(&t.offers, t.surface, t.group, &ui).is_none())));
+        stale.then(|| { *slot = None; active.clone() })
+    }
+}
+
 pub(crate) struct NumericPanelControls {
     panel: Panel, secondary: Option<MountId>, surface: Option<layer_ui::ControlSurface>,
     pub state: ctk::NumericControlsState<SliderId, layer_ui_kit::components::number_row::NumericControlPolicy>,
@@ -1764,9 +1773,14 @@ impl NumericPanelControls {
             }, |id| Some(Self::scoped(panel, secondary, id, true)) == *focused),
             PanelEvent::Ime(ime) => self.state.handle_ime(ime),
             PanelEvent::FocusLost(node, _) => self.state.blur_control(|id| Self::scoped(panel, secondary, id, true) == *node),
-            PanelEvent::Scroll { delta, modifiers, part: PanelPart::NumericReadout { id, numeric, value, .. }, .. } =>
-                self.state.handle_wheel(id.clone(), delta[1], *modifiers, sliders.optimistic_value(id).unwrap_or(*value),
-                    &NumericControlPolicy(numeric.clone())),
+            PanelEvent::Scroll { delta, modifiers, part: PanelPart::NumericReadout { id, numeric, value, .. }, .. } => {
+                let stale = FocusedNumberTarget::take_stale_wheel(&mut self.edit_target, self.state.editing_id(), live_snap.or(snap), |k| {
+                    match slider_direct_msg(k, 0.0) { AppIntent::Session(SessionCommand::Ui { action, .. }) => Some(action), _ => None }
+                });
+                if let Some(ref s) = stale { sliders.discard_optimistic_where(|x| x == s); }
+                let base = sliders.optimistic_value(id).unwrap_or(*value);
+                self.state.handle_wheel(id.clone(), delta[1], *modifiers, base, &NumericControlPolicy(numeric.clone()), stale.is_some())
+            }
 
             _ => None,
         };
