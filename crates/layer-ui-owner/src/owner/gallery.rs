@@ -12816,6 +12816,7 @@ mod tests {
         let canvas_only = layer_render_wgpu::StartupProgress {
             canvas_ready: true,
             brush_ready: false,
+            live_colors_ready: false,
             brush_unavailable: false,
             complete: false,
             shaders: 1.0,

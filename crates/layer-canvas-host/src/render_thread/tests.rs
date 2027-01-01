@@ -9148,6 +9148,73 @@ fn stale_startup_reply_is_ignored_and_presenter_replacement_bumps_generation() {
 }
 
 #[test]
+fn live_colors_proxy_requests_once_per_brush_and_receives_progress() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        64,
+        64,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let paintbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+    let airbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Airbrush);
+    struct DummyWaker;
+    impl ctk_loop::LoopWaker for DummyWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+    let (mut worker, mut detached) = RenderWorker::detached(document.composition().color, Arc::new(NoopWake), Arc::new(DummyWaker));
+    worker.prepare_startup(document.clone(), paintbrush.clone(), false).unwrap();
+    detached.handle_commands();
+    let gen1 = worker.startup_generation;
+    detached.report_startup(layer_render_wgpu::StartupProgress {
+        canvas_ready: true,
+        brush_ready: true,
+        live_colors_ready: false,
+        complete: true,
+        ..Default::default()
+    });
+    worker.ready().unwrap();
+    assert!(!worker.live_colors_ready());
+    assert!(!worker.live_colors_ready());
+    assert!(!worker.live_colors_ready());
+    detached.handle_commands();
+    assert_eq!(detached.take_live_colors_requests(), vec![gen1]);
+
+    detached.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+    worker.ready().unwrap();
+    assert!(worker.live_colors_ready());
+    detached.handle_commands();
+    assert!(detached.take_live_colors_requests().is_empty());
+
+    worker.prepare_startup(document.clone(), airbrush, false).unwrap();
+    detached.handle_commands();
+    let gen2 = worker.startup_generation;
+    assert_ne!(gen1, gen2);
+    assert!(!worker.live_colors_ready());
+    assert!(!worker.live_colors_ready());
+    detached.handle_commands();
+    assert_eq!(detached.take_live_colors_requests(), vec![gen2]);
+    detached.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+    worker.ready().unwrap();
+    assert!(worker.live_colors_ready());
+
+    let mut harness = QuietWorker::start([128, 128], false);
+    harness.worker.shader_idle(false, false);
+    harness.worker.prepare_startup(document, paintbrush, false).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !harness.worker.startup.brush_ready {
+        assert!(std::time::Instant::now() < deadline, "worker brush readiness timed out");
+        harness.worker.ready().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!harness.worker.live_colors_ready(), "live colors stay cold while idle is off");
+    while !harness.worker.startup.live_colors_ready {
+        assert!(std::time::Instant::now() < deadline, "live colors promotion timed out");
+        harness.worker.ready().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(harness.worker.live_colors_ready());
+    harness.stop();
+}
+
+#[test]
 fn live_snap_stroke_runs_from_pen_down_to_committed_selection_with_answers_during_stroke() {
     let extent = [256u32, 192];
     let mut harness = QuietWorker::start(extent, false);

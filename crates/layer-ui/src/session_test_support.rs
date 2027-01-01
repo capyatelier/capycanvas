@@ -123,6 +123,7 @@ pub(crate) struct Recorder {
     pub(crate) frame_scene: Option<SceneSnapshot>,
     pub(crate) rebuilds: usize,
     pub(crate) painting_unready: bool,
+    pub(crate) live_colors_unready: bool,
     pub(crate) clear_painting_unready_on_submit: bool,
     pub(crate) brush_unavailable: bool,
     pub(crate) brush_progress: Option<(u16, u16)>,
@@ -232,6 +233,7 @@ impl CanvasRenderer for Recorder {
         self.stamp_display = display;
     }
     fn paint_ready(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool { !self.painting_unready }
+    fn live_colors_ready(&mut self) -> bool { !self.live_colors_unready }
     fn brush_unavailable(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool { self.brush_unavailable }
     fn brush_loading_progress(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> Option<(u16, u16)> {
         self.painting_unready.then_some(self.brush_progress).flatten()

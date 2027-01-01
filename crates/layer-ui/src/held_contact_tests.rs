@@ -4097,3 +4097,162 @@ fn held_size_drag_with_panel_background_switch_and_cancel_keeps_new_secondary_wi
     let end_sec = last2.live.base_colors().expect("tail keeps blue secondary")[1];
     assert!(end_sec[2] > 0.8 && end_sec[0] < 0.2, "lifting pen before later background switch prevents retroactive yellow: {end_sec:?}");
 }
+
+#[test]
+fn unready_live_colors_keep_old_color_while_size_follows_and_apply_when_ready() {
+    let pick_blue_on_wheel = |s: &mut UiSession<Recorder>, cid_num: u64| {
+        let space = s.engine.document().composition().color.space;
+        let wheel_id = UiSession::<Recorder>::test_contact_id(cid_num);
+        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(wheel_id));
+        let ring_blue = [80.0 - 74.0 * 0.5, 80.0 + 74.0 * 0.866];
+        s.dispatch(UiAction::ScopedColorContact {
+            scope,
+            phase: ContactPhase::Down,
+            action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160. }),
+        }).unwrap();
+        s.dispatch(UiAction::ScopedColorContact {
+            scope,
+            phase: ContactPhase::Move,
+            action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160. }),
+        }).unwrap();
+        s.dispatch(UiAction::ScopedColorContact {
+            scope,
+            phase: ContactPhase::Up,
+            action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160. }),
+        }).unwrap();
+        let linear = s.state.colors.definition().linear_in(space).unwrap();
+        assert!(linear[2] > 0.5 && linear[0] < 0.25, "wheel pick must be blue: {linear:?}");
+        linear
+    };
+    let is_red = |c: [f32; 4]| c[0] > 0.6 && c[2] < 0.2;
+    let is_blue = |c: [f32; 4]| c[2] > 0.5 && c[0] < 0.25;
+    let setup = |preset: DefaultBrushPreset, timed_hz: Option<f32>| {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(preset as u32).unwrap();
+        if let Some(hz) = timed_hz {
+            let p = s.state.brush.preset;
+            s.try_mutate_session(|m| m.tools.set_override(p, "timed_emission", hz, m.localization)).unwrap();
+            s.reconfigure_active_brush().unwrap();
+        }
+        s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.08, 0.08, 1.0] }).unwrap();
+        settle(&mut s);
+        s.state.color_library.history.clear();
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        s
+    };
+
+    {
+        let mut s = setup(DefaultBrushPreset::Paintbrush, None);
+        s.renderer_mut().live_colors_unready = true;
+        pen_at(&mut s, 1, PenPhase::Down, [80., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [140., 120.]);
+        s.frame(10_000_000, 10_000_000).unwrap();
+        let early_r = s.renderer_mut().recorded_dabs.last().unwrap().radii[0];
+        assert!(s.renderer_mut().recorded_dabs.iter().all(|d| is_red(d.color_rgba_linear)));
+
+        pick_blue_on_wheel(&mut s, 701);
+        s.dispatch(UiAction::SetBrushSize { value: 72.0 }).unwrap();
+        let before_wide = s.renderer_mut().recorded_dabs.len();
+        pen_at(&mut s, 3, PenPhase::Move, [240., 120.]);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        let mid_dabs = &s.renderer_mut().recorded_dabs[before_wide..];
+        assert!(!mid_dabs.is_empty());
+        assert!(mid_dabs.iter().any(|d| d.radii[0] > early_r * 1.8), "Size must follow immediately while colors are unready: early={early_r} mid={mid_dabs:?}");
+        assert!(mid_dabs.iter().all(|d| is_red(d.color_rgba_linear)), "color must stay red while unready");
+
+        s.renderer_mut().live_colors_unready = false;
+        let before_blue = s.renderer_mut().recorded_dabs.len();
+        pen_at(&mut s, 4, PenPhase::Move, [340., 120.]);
+        s.frame(30_000_000, 30_000_000).unwrap();
+        let late_dabs = &s.renderer_mut().recorded_dabs[before_blue..];
+        assert!(late_dabs.iter().any(|d| is_blue(d.color_rgba_linear)), "next sample must switch to blue once ready: {late_dabs:?}");
+        pen_at(&mut s, 5, PenPhase::Up, [380., 120.]);
+        settle(&mut s);
+    }
+
+    {
+        let mut s = setup(DefaultBrushPreset::Paintbrush, None);
+        s.renderer_mut().live_colors_unready = true;
+        pen_at(&mut s, 1, PenPhase::Down, [80., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [140., 120.]);
+        s.frame(10_000_000, 10_000_000).unwrap();
+        pick_blue_on_wheel(&mut s, 702);
+        s.dispatch(UiAction::SetBrushSize { value: 72.0 }).unwrap();
+        pen_at(&mut s, 3, PenPhase::Move, [240., 120.]);
+        pen_at(&mut s, 4, PenPhase::Up, [280., 120.]);
+        settle(&mut s);
+        assert!(!s.renderer_mut().recorded_dabs.is_empty());
+        assert!(s.renderer_mut().recorded_dabs.iter().all(|d| is_red(d.color_rgba_linear)), "stroke lifted before ready stays red");
+        let space = s.engine.document().composition().color.space;
+        let recent: Vec<[f32; 4]> = s.state.color_library.history.iter().map(|c| c.linear_in(space).unwrap()).collect();
+        assert!(!recent.is_empty() && recent.iter().all(|&c| is_red(c)), "Recent colors record only red: {recent:?}");
+
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 10, PenPhase::Down, [80., 200.]);
+        pen_at(&mut s, 11, PenPhase::Move, [200., 200.]);
+        pen_at(&mut s, 12, PenPhase::Up, [240., 200.]);
+        settle(&mut s);
+        assert!(!s.renderer_mut().recorded_dabs.is_empty());
+        assert!(s.renderer_mut().recorded_dabs.iter().all(|d| is_blue(d.color_rgba_linear)), "next Down takes the panel blue");
+    }
+
+    let at = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2], ns: u64| PenEvent {
+        timestamp_ns: ns,
+        surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+        ..fixed_event(s, seq, phase)
+    };
+    let t0 = 1_000_000_000u64;
+
+    {
+        let mut s = setup(DefaultBrushPreset::Airbrush, Some(100.0));
+        s.renderer_mut().live_colors_unready = true;
+        s.pen(at(&s, 1, PenPhase::Down, [120., 120.], t0));
+        s.frame(t0 + 20_000_000, t0 + 20_000_000).unwrap();
+        let early_r = s.renderer_mut().recorded_dabs.last().unwrap().radii[0];
+        assert!(s.renderer_mut().recorded_dabs.iter().all(|d| is_red(d.color_rgba_linear)));
+
+        pick_blue_on_wheel(&mut s, 703);
+        s.dispatch(UiAction::SetBrushSize { value: 72.0 }).unwrap();
+        s.renderer_mut().canvas_batches.clear();
+        s.frame(t0 + 160_000_000, t0 + 160_000_000).unwrap();
+        let rest_unready: Vec<_> = s.renderer_mut().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).copied().collect();
+        assert!(!rest_unready.is_empty(), "resting Airbrush must keep spraying while unready");
+        assert!(rest_unready.iter().any(|d| d.radii[0] > early_r * 1.8), "resting Airbrush Size follows immediately");
+        assert!(rest_unready.iter().all(|d| is_red(d.color_rgba_linear)), "resting Airbrush stays red while unready");
+
+        s.renderer_mut().live_colors_unready = false;
+        s.renderer_mut().canvas_batches.clear();
+        s.frame(t0 + 240_000_000, t0 + 240_000_000).unwrap();
+        let rest_ready: Vec<_> = s.renderer_mut().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).copied().collect();
+        assert!(!rest_ready.is_empty(), "resting Airbrush must spray once ready");
+        assert!(rest_ready.iter().any(|d| is_blue(d.color_rgba_linear)), "resting Airbrush switches to blue once ready: {rest_ready:?}");
+        s.pen(at(&s, 2, PenPhase::Up, [120., 120.], t0 + 260_000_000));
+        settle(&mut s);
+    }
+
+    {
+        let mut s = setup(DefaultBrushPreset::Airbrush, Some(100.0));
+        s.renderer_mut().live_colors_unready = true;
+        s.pen(at(&s, 1, PenPhase::Down, [120., 120.], t0));
+        s.frame(t0 + 20_000_000, t0 + 20_000_000).unwrap();
+        pick_blue_on_wheel(&mut s, 704);
+        s.dispatch(UiAction::SetBrushSize { value: 72.0 }).unwrap();
+        s.frame(t0 + 160_000_000, t0 + 160_000_000).unwrap();
+        s.pen(at(&s, 2, PenPhase::Up, [120., 120.], t0 + 180_000_000));
+        settle(&mut s);
+        assert!(s.renderer_mut().recorded_dabs.iter().all(|d| is_red(d.color_rgba_linear)), "resting Airbrush lifted before ready stays red");
+        let space = s.engine.document().composition().color.space;
+        let recent: Vec<[f32; 4]> = s.state.color_library.history.iter().map(|c| c.linear_in(space).unwrap()).collect();
+        assert!(!recent.is_empty() && recent.iter().all(|&c| is_red(c)), "resting Airbrush Recent colors record only red: {recent:?}");
+
+        s.renderer_mut().recorded_dabs.clear();
+        s.pen(at(&s, 10, PenPhase::Down, [120., 200.], t0 + 300_000_000));
+        s.frame(t0 + 340_000_000, t0 + 340_000_000).unwrap();
+        s.pen(at(&s, 11, PenPhase::Up, [120., 200.], t0 + 360_000_000));
+        settle(&mut s);
+        assert!(!s.renderer_mut().recorded_dabs.is_empty());
+        assert!(s.renderer_mut().recorded_dabs.iter().all(|d| is_blue(d.color_rgba_linear)), "next Airbrush Down takes panel blue");
+    }
+}

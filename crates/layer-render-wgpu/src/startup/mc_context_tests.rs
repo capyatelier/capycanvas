@@ -266,7 +266,8 @@ fn predicted_selection_keeps_future_sizes_and_toolbar_brushes_in_background() {
         let mut future = Needs::default();
         future.sizes(renderer, document, brush, None);
         future.brush(renderer, document, &shown, None);
-        let future: HashSet<_> = identities(&future).difference(&identities(&anticipated)).copied().collect();
+        let live = identities(&renderer.startup.as_ref().unwrap().live);
+        let future: HashSet<_> = identities(&future).difference(&identities(&anticipated)).copied().filter(|id| !live.contains(id)).collect();
         assert!(!future.is_empty());
         let background: HashSet<_> = compile::tests::ordered_demands(&renderer.context_compilation, BACKGROUND).into_iter().collect();
         assert!(future.is_subset(&background), "predicted selected future recipes must stay Background: {:?}", future.difference(&background).collect::<Vec<_>>());

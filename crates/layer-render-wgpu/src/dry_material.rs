@@ -745,6 +745,8 @@ fn class_flags(style: &layer_render::DabStyle, extra: u32) -> u32 {
 pub(super) struct Reach {
     coarse_tip: bool,
     varying_color: bool,
+    live_color: bool,
+    hdr_color: bool,
 }
 
 impl Reach {
@@ -753,6 +755,8 @@ impl Reach {
             coarse_tip: !brush.is_stamp() && (brush.contact.and_then(|c| c.dry).is_none_or(|d| d.corner > 0.)
                 || brush.conservative_minor_radius() >= FINE_TIP_RADIUS),
             varying_color: brush.dab_color_varies(),
+            live_color: false,
+            hdr_color: false,
         }
     }
 
@@ -760,13 +764,27 @@ impl Reach {
         Self {
             coarse_tip: !dabs.is_empty() && !dabs.iter().any(|dab| (0..2).any(|i| 0.5 * (dab.radii[i] + dab.previous[i]) < FINE_TIP_RADIUS)),
             varying_color: dabs.iter().any(|dab| dab.color_rgba_linear[..3] != dabs[0].color_rgba_linear[..3]),
+            live_color: false,
+            hdr_color: false,
         }
     }
 
     pub fn varies_color(self) -> bool { self.varying_color }
 
+    pub fn live_color(self) -> bool { self.live_color }
+
+    pub fn hdr_color(self) -> bool { self.hdr_color }
+
     pub fn any_size(self) -> Self {
         Self { coarse_tip: true, ..self }
+    }
+
+    pub fn with_varying_color(self) -> Self {
+        Self { varying_color: true, live_color: true, ..self }
+    }
+
+    pub fn with_hdr_color(self) -> Self {
+        Self { varying_color: true, hdr_color: true, ..self }
     }
 
     pub fn batch_variants(self, style: &layer_render::DabStyle) -> impl Iterator<Item = u32> {

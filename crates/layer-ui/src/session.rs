@@ -7049,12 +7049,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
                 PenPhase::Move | PenPhase::Up => {
-                    if let Some(next) = ink && let Some(s) = self.live_stroke.as_mut().filter(|s| s.key.0 == event.device_id)
-                        && (next != s.delivered || s.held_pending)
-                    {
-                        self.engine.queue_ink_change(event, next);
-                        s.delivered = next;
-                        s.held_pending = false;
+                    if let Some(next) = ink && let Some(s) = self.live_stroke.filter(|s| s.key.0 == event.device_id) {
+                        let (next, held_color) = self.gate_live_ink_color(next, s.delivered);
+                        if next != s.delivered || s.held_pending {
+                            self.engine.queue_ink_change(event, next);
+                            if let Some(s) = self.live_stroke.as_mut().filter(|s| s.key.0 == event.device_id) {
+                                s.delivered = next;
+                                s.held_pending = false;
+                            }
+                        }
+                        if held_color && event.phase == PenPhase::Move && s.meta.timed
+                            && let Some((_, _, Some(p))) = self.contact_samples.iter_mut().find(|(c, _, p)| *c == event.device_id && p.is_some_and(|p| p.key == s.key))
+                        {
+                            p.held_dirty = true;
+                        }
                     }
                     if event.phase == PenPhase::Up { self.pen_contact = false; }
                 }

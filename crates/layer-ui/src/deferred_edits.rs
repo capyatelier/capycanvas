@@ -968,13 +968,29 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn has_waiting_stroke_items(&self, key: (u64, u64)) -> bool {
         self.deferred_edits.iter().any(|e| match &e.input { EditInput::Pen { event, .. } => event.device_id == key.0, EditInput::Action(_) => e.stroke == Some(key) })
     }
+    pub(crate) fn gate_live_ink_color(
+        &mut self,
+        mut next: layer_core::StrokeInk,
+        delivered: layer_core::StrokeInk,
+    ) -> (layer_core::StrokeInk, bool) {
+        if (next.color != delivered.color || next.secondary != delivered.secondary)
+            && !self.engine.backend_mut().live_colors_ready()
+        {
+            next.color = delivered.color;
+            next.secondary = delivered.secondary;
+            return (next, true);
+        }
+        (next, false)
+    }
     fn push_held_ink(&mut self, key: (u64, u64), pending: InkPatch) -> bool {
         let Some(s) = self.live_stroke.filter(|s| s.key == key && s.meta.timed) else { return false; };
         let Some(dk) = s.delivered_key else { return false; };
         if self.has_waiting_stroke_items(key) { return false; }
-        self.engine.set_held_ink(dk, pending.apply_to(s.ordered_patch.apply_to(s.effective)));
+        let raw = pending.apply_to(s.ordered_patch.apply_to(s.effective));
+        let (next, held_color) = self.gate_live_ink_color(raw, s.delivered);
+        self.engine.set_held_ink(dk, next);
         if let Some(s) = self.live_stroke.as_mut() { s.held_pending = true; }
-        true
+        !held_color
     }
     pub(crate) fn replay_with_stroke_ink<T>(&mut self, stroke: Option<(u64, u64)>, carried: Option<InkPatch>, run: impl FnOnce(&mut Self) -> T) -> T {
         let before = stroke.and_then(|k| self.live_stroke.filter(|s| s.key == k)).map(|s| self.composed_ink(s.target, s.meta, &self.state.colors, s.observed));

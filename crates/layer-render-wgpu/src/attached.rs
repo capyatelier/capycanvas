@@ -78,6 +78,9 @@ impl CanvasRenderer for AttachedRenderer {
     fn paint_ready(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
         self.0.as_ref().is_none_or(|gpu| gpu.paint_ready(document, brush, transform))
     }
+    fn live_colors_ready(&mut self) -> bool {
+        self.0.as_deref_mut().is_none_or(WgpuRasterizer::live_colors_ready)
+    }
     fn brush_unavailable(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
         self.0.as_ref().is_some_and(|gpu| gpu.brush_unavailable(document, brush, transform))
     }

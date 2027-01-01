@@ -2352,6 +2352,14 @@ impl BrushSnapshot {
             })
     }
 
+    pub fn follows_live_color(&self) -> bool {
+        self.execution == BrushExecution::Dry
+            && self.transport.is_none()
+            && !self.moves_paint_only()
+            && !self.active_two_ink()
+            && !self.active_second_brush().is_some_and(|s| s.join == SecondBrushJoin::Normal)
+    }
+
     pub fn follows_live_secondary(&self) -> bool {
         self.uses_second_color() && self.color_dynamics.secondary_color_source == SecondColorSource::ColorPanel
     }
@@ -5805,6 +5813,30 @@ mod tests {
             let eg = StampGrainEligibility::resolve(native, Some(&g), has_source, false, BrushAccumulation::Flow, false);
             assert_eq!(eg.paper_tooth, want, "{native} {placement:?} {mode:?} {has_source} {pt}");
         }
+    }
+
+    #[test]
+    fn follows_live_color_matches_brush_capabilities() {
+        use DefaultBrushPreset::*;
+        for preset in [Paintbrush, Airbrush, Pencil, GPen, DryScumble] {
+            assert!(default_brush(preset).follows_live_color(), "{preset:?} follows color live");
+        }
+        assert!(default_brush(DryScumble).has_strength_scaled_cutoff());
+        for excluded in [Smudge, LiquifyPush, CloneStamp, WatercolorWash, TexturedSmear] {
+            assert!(!default_brush(excluded).follows_live_color(), "{excluded:?} does not follow color live");
+        }
+        let mut mul_stamp = default_brush(Paintbrush);
+        mul_stamp.second_brush = Some(BrushSecond { join: SecondBrushJoin::Multiply, strength: 1., ..Default::default() });
+        assert!(mul_stamp.follows_live_color());
+        let mut normal_stamp = default_brush(Paintbrush);
+        normal_stamp.second_brush = Some(BrushSecond { join: SecondBrushJoin::Normal, strength: 1., ..Default::default() });
+        assert!(!normal_stamp.follows_live_color());
+        let mut mul_pointwise = default_brush(Pencil);
+        mul_pointwise.second_brush = Some(BrushSecond { join: SecondBrushJoin::Multiply, strength: 1., ..Default::default() });
+        assert!(mul_pointwise.active_second_brush().is_none() && mul_pointwise.follows_live_color());
+        let mut two_ink = default_brush(Paintbrush);
+        two_ink.tip_colors = Arc::from([Some(PictureColor::SecondColor)]);
+        assert!(two_ink.active_two_ink() && !two_ink.follows_live_color());
     }
 }
 #[cfg(test)]

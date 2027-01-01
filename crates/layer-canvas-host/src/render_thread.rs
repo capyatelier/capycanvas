@@ -1193,6 +1193,7 @@ enum Command {
         u64,
         Box<(layer_core::Document, layer_core::BrushSnapshot, bool)>,
     ),
+    RequireLiveColors(u64),
     FinishStartupCatalog,
     PrepareContext(Box<(layer_core::Document, layer_core::BrushSnapshot, layer_render::PreparationContext)>),
     SelectionPaint(u64, layer_render::SelectionPaint),
@@ -1239,7 +1240,7 @@ impl Command {
     }
     fn changes_the_picture(&self) -> bool { matches!(self, Self::Present(_) | Self::StampDisplay(_)) }
     fn waits_behind_a_held_frame(&self) -> bool {
-        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::ReducedMotion(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady | Self::StampDisplay(_))
+        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::ReducedMotion(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady | Self::StampDisplay(_) | Self::RequireLiveColors(_))
     }
     fn presentation(&self) -> Option<&Presentation> {
         match self {
@@ -1515,6 +1516,7 @@ pub struct RenderWorker {
     view_sent: bool,
     memory_refusals: u64,
     pub startup: layer_render_wgpu::StartupProgress,
+    live_colors_requested: Option<u64>,
     snap_loading: Option<(u16, u16)>,
     startup_generation: u64,
     startup_key: Option<(layer_render_wgpu::ShaderDocument, layer_render_wgpu::ShaderBrushKey, bool)>,
@@ -1852,7 +1854,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, views: Vec::new(), artwork_captures: 0, artwork_capture_texture: None, held_barriers: None,
+            startup_generation: 0, startup_generations: Vec::new(), live_colors_requests: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, views: Vec::new(), artwork_captures: 0, artwork_capture_texture: None, held_barriers: None,
             held_snapshots: None, publishes_backing: false, held_backing: None, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None, color_samples: Vec::new(),
             showing: AtomicBool::new(false), hold_presented: AtomicBool::new(false), hold_whole: AtomicBool::new(false), last_document: std::sync::Mutex::new(None),
         };
@@ -1916,6 +1918,7 @@ impl RenderWorker {
             view_sent: false,
             memory_refusals: 0,
             startup: Default::default(),
+            live_colors_requested: None,
             snap_loading: None,
             startup_generation: 0,
             startup_key: None,
@@ -2278,6 +2281,7 @@ impl RenderWorker {
         };
         self.retirement = Some(retirement.clone());
         self.startup = Default::default();
+        self.live_colors_requested = None;
         retirement
     }
 }
@@ -2323,6 +2327,16 @@ impl CanvasRenderer for RenderWorker {
     }
     fn paint_ready(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
         self.startup.brush_ready && !self.startup_needs_update(document, brush, transform)
+    }
+    fn live_colors_ready(&mut self) -> bool {
+        if self.startup.live_colors_ready {
+            return true;
+        }
+        if self.live_colors_requested != Some(self.startup_generation) {
+            self.live_colors_requested = Some(self.startup_generation);
+            let _ = self.send(Command::RequireLiveColors(self.startup_generation));
+        }
+        false
     }
     fn brush_unavailable(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
         self.startup.brush_unavailable && !self.startup_needs_update(document, brush, transform)
@@ -2973,6 +2987,7 @@ pub struct DetachedWorker {
     wake: Arc<dyn WakeHost>,
     startup_generation: u64,
     startup_generations: Vec<u64>,
+    live_colors_requests: Vec<u64>,
     launch_requests: Vec<Option<u64>>,
     pending_launch: Option<LaunchRequest>,
     presents_launches: bool,
@@ -3027,6 +3042,9 @@ impl DetachedWorker {
                 Command::Startup(generation, _) => {
                     self.startup_generation = generation;
                     self.startup_generations.push(generation);
+                }
+                Command::RequireLiveColors(generation) => {
+                    self.live_colors_requests.push(generation);
                 }
                 Command::LaunchFrame(request) => {
                     self.launch_requests.push(request.as_ref().map(|request| request.frame));
@@ -3120,6 +3138,9 @@ impl DetachedWorker {
     }
     pub fn take_startup_generations(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.startup_generations)
+    }
+    pub fn take_live_colors_requests(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.live_colors_requests)
     }
     pub fn proof_lut(&self) -> Option<Arc<layer_color::ProofLut>> {
         self.proof_lut.clone()
@@ -3307,6 +3328,8 @@ impl Worker {
         let mut timing = crate::timing::Timing::new(self.renderer.device(), worker_stats, self.platform);
         let mut telemetry_enabled = false;
         let mut startup_input = None;
+        let mut startup_generation = None;
+        let mut require_live_colors = None;
         let mut startup_progress = layer_render_wgpu::StartupProgress::default();
         let mut snap_loading = None;
         let mut document_capture_warmed = false;
@@ -3378,22 +3401,22 @@ impl Worker {
                 }
                 reply.send(Reply::Screen(screen)).map_err(error)?;
             }
-            let mut report_startup = None;
-            if let Some((generation, document, brush, transform)) = &startup_input
-            {
-                if self
+            if let Some((_, document, brush, transform)) = &startup_input
+                && self
                     .renderer
                     .startup_needs_update(document, brush, *transform)
-                {
-                    self.sync_uses_glass();
-                    let presenter = &mut self.presenter;
-                    self.renderer
-                        .prepare_startup_with_presenter(document, brush, *transform, |renderer| {
-                            let _ = presenter.prepare_chrome(renderer);
-                        })
-                        .map_err(error)?;
-                }
-                report_startup = Some(*generation);
+            {
+                self.sync_uses_glass();
+                let presenter = &mut self.presenter;
+                self.renderer
+                    .prepare_startup_with_presenter(document, brush, *transform, |renderer| {
+                        let _ = presenter.prepare_chrome(renderer);
+                    })
+                    .map_err(error)?;
+            }
+            if require_live_colors.is_some() && require_live_colors == startup_generation {
+                require_live_colors = None;
+                let _ = self.renderer.live_colors_ready();
             }
             let mut progress = self.renderer.poll_startup().map_err(error)?;
             self.flush_brush_source_deltas(reply)?;
@@ -3403,12 +3426,13 @@ impl Worker {
             }
             progress.canvas_ready &= presenter_ready;
             progress.brush_ready &= presenter_ready;
+            progress.live_colors_ready &= presenter_ready;
             progress.complete &= presenter_ready;
             if progress.canvas_ready && !document_capture_warmed {
                 document_capture_warmed = true;
                 self.warm_document_capture();
             }
-            if let Some(generation) = report_startup {
+            if let Some(generation) = startup_generation {
                 if progress != startup_progress {
                     startup_progress = progress;
                     reply
@@ -3417,6 +3441,9 @@ impl Worker {
                 }
                 if progress.complete {
                     startup_input = None;
+                }
+                if progress.complete && progress.live_colors_ready {
+                    startup_generation = None;
                 }
             }
             if let Some(view) = self.last_view {
@@ -3736,6 +3763,8 @@ impl Worker {
                     pending_selection_paint = None;
                     self.adopt_color(id, telemetry_enabled)?;
                     startup_input = None;
+                    startup_generation = None;
+                    require_live_colors = None;
                     startup_progress = layer_render_wgpu::StartupProgress::COMPLETE;
                     document_drawn = true;
                     self.report_frame(report);
@@ -3787,7 +3816,11 @@ impl Worker {
                 Command::Startup(generation, inputs) => {
                     let (document, brush, transform) = *inputs;
                     startup_input = Some((generation, document, brush, transform));
+                    startup_generation = Some(generation);
                     startup_progress = Default::default();
+                }
+                Command::RequireLiveColors(generation) => {
+                    require_live_colors = Some(generation);
                 }
                 Command::FinishStartupCatalog => self.renderer.finish_startup_catalog(),
                 Command::PrepareContext(inputs) => {

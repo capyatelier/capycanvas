@@ -794,11 +794,7 @@ pub(crate) fn accepts_live_pigment(
     brush: &BrushSnapshot, tool: StrokeTool, target: SourceTarget, retouch: bool, down_alpha: f32,
 ) -> bool {
     tool == StrokeTool::Brush && matches!(target, SourceTarget::Paint(_)) && down_alpha > 0.0
-        && brush.execution == BrushExecution::Dry && brush.transport.is_none() && !retouch
-        && !brush.moves_paint_only() && !brush.active_two_ink()
-        && if brush.is_stamp() {
-            !brush.active_second_brush().is_some_and(|s| s.join == layer_core::SecondBrushJoin::Normal)
-        } else { brush.active_second_brush().is_none() }
+        && !retouch && brush.follows_live_color()
 }
 
 fn ink_color_eligible(editable: &EditableStroke, brush: &BrushSnapshot, secondary: bool) -> bool {

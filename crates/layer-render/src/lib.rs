@@ -3062,6 +3062,9 @@ pub trait CanvasRenderer {
     fn paint_ready(&self, _document: &layer_core::Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool {
         true
     }
+    fn live_colors_ready(&mut self) -> bool {
+        true
+    }
     fn brush_unavailable(&self, _document: &layer_core::Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool {
         false
     }

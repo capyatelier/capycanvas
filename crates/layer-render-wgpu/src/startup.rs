@@ -26,6 +26,7 @@ pub fn enqueue_compiler_failure(renderer: &WgpuRasterizer, cause: &'static str) 
 pub struct StartupProgress {
     pub canvas_ready: bool,
     pub brush_ready: bool,
+    pub live_colors_ready: bool,
     pub brush_unavailable: bool,
     pub complete: bool,
     pub shaders: f32,
@@ -36,6 +37,7 @@ impl StartupProgress {
     pub const COMPLETE: Self = Self {
         canvas_ready: true,
         brush_ready: true,
+        live_colors_ready: true,
         brush_unavailable: false,
         complete: true,
         shaders: 1.0,
@@ -346,25 +348,40 @@ impl Needs {
                 }
                 return;
             }
-            let varied = (!mask && style.mode == DabMode::Paint && reach.varies_color() && mode == crate::stamp::pool::StorageMode::Scalar)
-                .then_some(crate::stamp::pool::StorageMode::ColorSdr);
+            let varies = !mask && style.mode == DabMode::Paint && reach.varies_color();
+            let live_varies = !mask && style.mode == DabMode::Paint && reach.live_color();
+            let varied = if !varies {
+                None
+            } else if reach.hdr_color() {
+                (mode.rank() < crate::stamp::pool::StorageMode::ColorHdr16.rank())
+                    .then_some(crate::stamp::pool::StorageMode::ColorHdr16)
+            } else {
+                (mode == crate::stamp::pool::StorageMode::Scalar)
+                    .then_some(crate::stamp::pool::StorageMode::ColorSdr)
+            };
             for mode in [Some(mode), varied].into_iter().flatten() {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, mask, paper).cloned());
-                if let Some(second) = crate::stamp::second_field(style, mask) {
-                    let st = crate::stamp::second_accum_style(style, second);
-                    let route = crate::stamp::style_resolve_route(style, mask);
-                    let sec_variants = 1 << crate::stamp::accum_variant(&st, false);
+            }
+            if let Some(second) = crate::stamp::second_field(style, mask) {
+                let st = crate::stamp::second_accum_style(style, second);
+                let route = crate::stamp::style_resolve_route(style, mask);
+                let sec_variants = 1 << crate::stamp::accum_variant(&st, false);
+                let extra_scalar = (live_varies && mode != crate::stamp::pool::StorageMode::Scalar)
+                    .then_some(crate::stamp::pool::StorageMode::Scalar);
+                for smode in [Some(mode), varied, extra_scalar].into_iter().flatten() {
                     self.compute.extend(r.pipelines.stamp.second_pipelines(
-                        mode, sec_variants, include_half, route, st.grain_eligibility().paper_tooth, crate::stamp::second_may_need_finish(&st),
+                        smode, sec_variants, include_half, route, st.grain_eligibility().paper_tooth, crate::stamp::second_may_need_finish(&st),
                     ).cloned());
                 }
             }
-            if varied.is_some() { self.compute.push(r.pipelines.stamp.promote.clone()); }
+            if varied.is_some() || (live_varies && mode == crate::stamp::pool::StorageMode::ColorSdr) {
+                self.compute.push(r.pipelines.stamp.promote.clone());
+            }
             if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, variants, include_half, mask).cloned());
                 self.compute.push(r.pipelines.stamp.promote_reduced.clone());
             }
-            if preview {
+            if preview || live_varies {
                 self.compute.push(r.pipelines.stamp.copy_slots.clone());
             }
             return;
@@ -410,6 +427,21 @@ impl Needs {
         if destination_material::transported(style) {
             self.compute.extend(destination_material::selected(style, plan, preview)
                 .map(|entry| r.pipelines.destination_material.kernel(style, entry).clone()));
+        }
+    }
+    pub(super) fn live_hdr(&mut self, r: &WgpuRasterizer, document: &Document, brush: &BrushSnapshot) {
+        let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
+        if mask || !brush.follows_live_color() || !brush.is_stamp() {
+            return;
+        }
+        let painting = layer_render::DabStyle {
+            selection: document.working.selection.clone().map(Arc::new),
+            ..brush_style(document, brush, StrokeTool::Brush)
+        };
+        let reach = dry_material::Reach::of(brush).with_hdr_color();
+        self.stroke(r, &painting, reach, false, true);
+        if painting.symmetry.is_some() {
+            self.stroke(r, &layer_render::DabStyle { symmetry: None, ..painting }, reach, false, true);
         }
     }
     pub(super) fn style(
@@ -458,12 +490,14 @@ pub(super) struct Startup {
     pub(super) document: Needs,
     pub(super) current: Needs,
     pub(super) strokes: Needs,
+    pub(super) live: Needs,
     pub(crate) papers: Vec<(layer_core::paper::PaperBinding, AssetId)>,
     effects: Option<EffectsJob>,
     effects_ready: bool,
     pub(super) host_catalog_pending: bool,
     pub(super) finished: bool,
     pub(super) brush_ready: bool,
+    pub(super) live_colors_ready: bool,
     pub(super) brush_unavailable: bool,
     pub(super) brush_done: u16,
     pub(super) brush_total: u16,
@@ -558,12 +592,14 @@ impl Startup {
             document: Needs::default(),
             current: Needs::default(),
             strokes: Needs::default(),
+            live: Needs::default(),
             papers: Vec::new(),
             effects: None,
             effects_ready: false,
             host_catalog_pending: false,
             finished: false,
             brush_ready: false,
+            live_colors_ready: false,
             brush_unavailable: false,
             brush_done: 0,
             brush_total: 0,
@@ -706,6 +742,7 @@ impl WgpuRasterizer {
         let generation = startup.compiler.advance();
         startup.finished = false;
         startup.brush_ready = false;
+        startup.live_colors_ready = false;
         startup.brush_generation = generation;
         let display = self.prepare_startup_display(&mut startup, document);
         self.startup = Some(startup);
@@ -738,6 +775,7 @@ impl WgpuRasterizer {
         next.uses(self, document, context.next);
         let mut idle: [Needs; 7] = std::array::from_fn(|_| Needs::default());
         idle[0].sizes(self, document, brush, selection.clone());
+        idle[0].live_hdr(self, document, brush);
         for shown in &context.brushes { idle[1].brush(self, document, shown, selection.clone()); }
         idle[2].transform(self);
         idle[3].selection_paint(self);
@@ -897,6 +935,14 @@ impl WgpuRasterizer {
             startup.compiler.require(&saving, VALIDATION);
             current.compute.extend(saving);
         }
+        let mut live = Needs::default();
+        if !mask && brush.follows_live_color() {
+            let live_reach = reach.any_size().with_varying_color();
+            live.stroke(self, painting, live_reach, false, true);
+            if painting.symmetry.is_some() {
+                live.stroke(self, &layer_render::DabStyle { symmetry: None, ..painting.clone() }, live_reach, false, true);
+            }
+        }
         let mut eraser = Needs::default();
         eraser.stroke(self, erasing, reach, mask, true);
         for (needs, style) in [(&mut strokes, painting), (&mut eraser, erasing)] {
@@ -909,6 +955,7 @@ impl WgpuRasterizer {
             }
         }
         eraser.warm(&startup.compiler, OTHER, generation);
+        live.warm(&startup.compiler, OTHER, generation);
         startup.masks.reset_requests();
         startup.papers.clear();
         for style in &styles {
@@ -926,6 +973,7 @@ impl WgpuRasterizer {
         let reset_progress = startup.brush.as_ref() != Some(&brush_key) || startup.transform != transform || startup.brush_total == 0;
         startup.current = current;
         startup.strokes = strokes;
+        startup.live = live;
         startup.brush = Some(brush_key);
         startup.transform = transform;
         if reset_progress {
@@ -935,7 +983,7 @@ impl WgpuRasterizer {
         Ok(())
     }
     pub fn poll_startup(&mut self) -> Result<StartupProgress, GpuRasterError> {
-        if let Some(startup) = &self.startup
+        if let Some(startup) = &mut self.startup
             && startup.finished
             && !startup.host_catalog_pending
             && startup.effects.is_none()
@@ -950,7 +998,9 @@ impl WgpuRasterizer {
             && !self.source_results.iter().any(|(_, prepared, _)| matches!(prepared, object_image_mips::PreparedImageWork::Paper { .. }))
         {
             startup.compiler.check()?;
-            return Ok(StartupProgress::COMPLETE);
+            let live_colors_ready = startup.live.ready();
+            startup.live_colors_ready = live_colors_ready;
+            return Ok(StartupProgress { live_colors_ready, ..StartupProgress::COMPLETE });
         }
         if let Some(startup) = &mut self.startup {
             let brush_generation = startup.brush_generation;
@@ -1014,7 +1064,9 @@ impl WgpuRasterizer {
             && (!startup.transform || startup.current.ready());
         let brush_ready = canvas_ready && startup.current.ready() && startup.strokes.ready() && startup.masks.ready()
             && startup.papers.iter().all(|(_,id)| self.papers.view(id).is_some());
+        let live_colors_ready = brush_ready && startup.live.ready();
         startup.brush_ready = brush_ready;
+        startup.live_colors_ready = live_colors_ready;
         startup.brush_unavailable = !brush_ready && (
             startup.current.failed()
                 || startup.strokes.failed()
@@ -1040,6 +1092,7 @@ impl WgpuRasterizer {
         let progress = StartupProgress {
             canvas_ready,
             brush_ready,
+            live_colors_ready,
             brush_unavailable: startup.brush_unavailable,
             complete: startup.finished,
             shaders: if (canvas_ready && display_pending == 0) || startup.finished || startup.brush_unavailable && pending == 0 { 1.0 } else { startup.shaders },
@@ -1051,6 +1104,15 @@ impl WgpuRasterizer {
             self.scene = Some(scene::Scene::new(self)?);
         }
         Ok(progress)
+    }
+    pub fn live_colors_ready(&mut self) -> bool {
+        let Some(startup) = &mut self.startup else { return true; };
+        let ready = startup.brush_ready && startup.live.ready();
+        startup.live_colors_ready = ready;
+        if !ready && !startup.live.failed() {
+            startup.live.require_generation(&startup.compiler, BRUSH, startup.brush_generation);
+        }
+        ready
     }
 }
 
@@ -2912,6 +2974,353 @@ mod gpu_tests {
         assert_eq!(removed.len(), 1);
         assert!(matches!(&removed[0], BrushSourceDelta::Remove(id) if id == &tip_a));
         assert!(renderer.take_brush_source_deltas().is_empty());
+    }
+
+    #[test]
+    fn brush_readiness_does_not_wait_for_live_color_kernels() {
+        use layer_core::DefaultBrushPreset::*;
+        let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut doc = Document::new(layer_core::PortableId::random(), 128, 128,
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        {
+            let pb = layer_core::default_brush(Paintbrush);
+            let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+            r.shader_idle(false, false);
+            r.prepare_startup(&doc, &pb, false).unwrap();
+            crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("Paintbrush ready"));
+            let progress = r.poll_startup().unwrap();
+            assert!(progress.brush_ready && !progress.live_colors_ready, "brush readiness must not wait for live list: {progress:?}");
+            assert!(!r.pipelines.stamp.promote.ready(), "promote must stay cold while idle is off");
+            assert!(!r.live_colors_ready());
+            crate::test_support::wait_startup(&mut r, deadline, |p| p.live_colors_ready, format_args!("Paintbrush live colors"));
+            assert!(r.pipelines.stamp.promote.ready());
+            assert!(r.live_colors_ready());
+        }
+
+        for excluded in [Smudge, LiquifyPush, CloneStamp, WatercolorWash, TexturedSmear] {
+            let brush = layer_core::default_brush(excluded);
+            assert!(!brush.follows_live_color(), "{excluded:?} does not follow color live");
+            let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+            r.shader_idle(false, false);
+            r.prepare_startup(&doc, &brush, false).unwrap();
+            crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("{excluded:?} ready"));
+            assert!(r.poll_startup().unwrap().live_colors_ready, "{excluded:?} adds no live-color work");
+        }
+        let mut normal_second = layer_core::default_brush(Paintbrush);
+        normal_second.second_brush = Some(layer_core::BrushSecond { join: layer_core::SecondBrushJoin::Normal, strength: 1., ..Default::default() });
+        assert!(!normal_second.follows_live_color());
+        let cutoff = layer_core::default_brush(DryScumble);
+        assert!(cutoff.has_strength_scaled_cutoff() && cutoff.follows_live_color());
+
+        let layer = doc.scene().children(None)[0];
+        let coverage = doc.artwork.coverage.next_handle();
+        let mask = layer_core::CoverageSnapshot::reveal_all(coverage, [128; 2], [0; 2]);
+        doc.artwork.coverage.insert(layer_core::PortableId::random(), mask.source).unwrap();
+        doc.artwork.occurrences.get_mut(layer).unwrap().mask = Some(mask.use_);
+        crate::artwork_sample_tests::refresh(&mut doc);
+        doc.working.target = Some(SourceTarget::Coverage(coverage));
+        let pb = layer_core::default_brush(Paintbrush);
+        let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+        r.shader_idle(false, false);
+        r.prepare_startup(&doc, &pb, false).unwrap();
+        crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("mask ready"));
+        assert!(r.poll_startup().unwrap().live_colors_ready, "mask target adds no live-color work");
+        drop(r);
+        drop(reference);
+        finish_shader_compiler_shutdown();
+    }
+
+    #[test]
+    fn required_set_eraser_order_and_attached_live_colors_forwarding() {
+        use layer_core::DefaultBrushPreset::*;
+        use std::collections::HashSet;
+        let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let doc = Document::new(layer_core::PortableId::random(), 128, 128,
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut mul_second = layer_core::BrushSecond { join: layer_core::SecondBrushJoin::Multiply, strength: 1., ..Default::default() };
+        mul_second.brush.tip = layer_core::BrushTip::Mask(layer_core::AssetId::from(layer_core::LEAF_TIP_ASSET));
+
+        let mut mg_jitter = layer_core::default_brush(MultiplyGlaze);
+        mg_jitter.color_dynamics.stamp_hue_jitter = 0.1;
+        let sg = layer_core::default_brush(ScatteredGouache);
+
+        let main_required_ids = |r: &WgpuRasterizer, brush: &BrushSnapshot| -> HashSet<usize> {
+            let style = brush_style(&doc, brush, StrokeTool::Brush);
+            let variants = r.dispatched_accum_variants(&style, false);
+            let include_half = crate::stamp::draws_half_pages(r.document_color.depth, false);
+            let mode = crate::stamp::binning::style_storage(&style, false, r.document_color.space, r.document_color.depth);
+            let paper = style.grain_eligibility().paper_tooth;
+            let varied = (brush.dab_color_varies() && mode == crate::stamp::pool::StorageMode::Scalar)
+                .then_some(crate::stamp::pool::StorageMode::ColorSdr);
+            let mut ids = HashSet::new();
+            for m in [Some(mode), varied].into_iter().flatten() {
+                ids.extend(r.pipelines.stamp.mode_pipelines_for(m, variants, include_half, false, paper).map(Deferred::identity));
+            }
+            if let Some(second) = crate::stamp::second_field(&style, false) {
+                let st = crate::stamp::second_accum_style(&style, second);
+                let route = crate::stamp::style_resolve_route(&style, false);
+                let sec_variants = 1 << crate::stamp::accum_variant(&st, false);
+                for m in [Some(mode), varied].into_iter().flatten() {
+                    ids.extend(r.pipelines.stamp.second_pipelines(
+                        m, sec_variants, include_half, route, st.grain_eligibility().paper_tooth, crate::stamp::second_may_need_finish(&st),
+                    ).map(Deferred::identity));
+                }
+            }
+            if varied.is_some() {
+                ids.insert(r.pipelines.stamp.promote.identity());
+            }
+            if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(&style, false) {
+                ids.extend(r.pipelines.stamp.mode_pipelines(rmode, variants, include_half, false).map(Deferred::identity));
+                ids.insert(r.pipelines.stamp.promote_reduced.identity());
+            }
+            ids.insert(r.pipelines.stamp.copy_slots.identity());
+            ids
+        };
+
+        for (label, base, expect_promote_cold) in [
+            ("MultiplyGlaze+jitter", mg_jitter, true),
+            ("ScatteredGouache", sg, false),
+        ] {
+            for with_second in [false, true] {
+                let mut brush = base.clone();
+                if with_second { brush.second_brush = Some(mul_second.clone()); }
+                let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+                r.shader_idle(false, false);
+                r.prepare_startup(&doc, &brush, false).unwrap();
+                let actual: HashSet<usize> = r.startup.as_ref().unwrap().strokes.compute.iter().map(Deferred::identity).collect();
+                let expected = main_required_ids(&r, &brush);
+                assert_eq!(actual, expected, "{label} second={with_second}: required set must match main");
+                crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("{label} second={with_second} ready"));
+                if expect_promote_cold {
+                    assert!(!r.pipelines.stamp.promote.ready(), "{label} second={with_second}: held promote must not block brush_ready");
+                    assert!(!r.poll_startup().unwrap().live_colors_ready);
+                }
+            }
+        }
+
+        {
+            let mg = layer_core::default_brush(MultiplyGlaze);
+            let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+            r.shader_idle(false, false);
+            r.prepare_startup(&doc, &mg, false).unwrap();
+            crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("MultiplyGlaze ready"));
+            let order = compile::tests::ordered_demands(&r.startup.as_ref().unwrap().compiler, OTHER);
+            let erasing = brush_style(&doc, &mg, StrokeTool::Eraser);
+            let mut eraser_needs = Needs::default();
+            eraser_needs.stroke(&r, &erasing, dry_material::Reach::of(&mg), false, true);
+            let eraser_positions: Vec<usize> = eraser_needs.compute.iter()
+                .filter(|p| !p.ready())
+                .filter_map(|p| order.iter().position(|&id| id == p.identity()))
+                .collect();
+            let promote_pos = order.iter().position(|&id| id == r.pipelines.stamp.promote.identity())
+                .expect("live promote must be queued in OTHER");
+            assert!(!eraser_positions.is_empty(), "eraser Scalar kernels must be queued in OTHER");
+            assert!(eraser_positions.iter().all(|&pos| pos < promote_pos),
+                "eraser shaders must precede live shaders in OTHER: eraser={eraser_positions:?} promote={promote_pos}");
+        }
+
+        {
+            use layer_render::CanvasRenderer;
+            assert!(crate::AttachedRenderer(None).live_colors_ready());
+            let pb = layer_core::default_brush(Paintbrush);
+            let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+            r.shader_idle(false, false);
+            r.prepare_startup(&doc, &pb, false).unwrap();
+            crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("Attached Paintbrush ready"));
+            assert!(!r.poll_startup().unwrap().live_colors_ready);
+            let mut attached = crate::AttachedRenderer(Some(Box::new(r)));
+            assert!(!attached.live_colors_ready(), "AttachedRenderer must forward false and request live colors");
+            crate::test_support::wait_startup(attached.0.as_deref_mut().unwrap(), deadline, |p| p.live_colors_ready, format_args!("Attached Paintbrush live colors"));
+            assert!(attached.0.as_ref().unwrap().pipelines.stamp.promote.ready());
+            assert!(attached.live_colors_ready());
+        }
+
+        drop(reference);
+        finish_shader_compiler_shutdown();
+    }
+
+    #[test]
+    fn prepared_live_color_strokes_never_wait_for_a_kernel() {
+        use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
+        let make_dabs = |style: &layer_render::DabStyle, x: f32, y: f32, radius: f32, color: [f32; 4], flow: f32, size_scale: f32, live_base: Option<[f32; 4]>| -> Vec<Dab> {
+            let mut d = crate::tests::test_dab([x, y], color, flow);
+            d.radii = [radius; 2];
+            d.previous = [radius, radius, 1., 0.];
+            d.motion = [6., 0.];
+            d.contact = [0.7, 0., 0., 0.];
+            d.previous_contact = [0.7, 0., 0., 0.];
+            d.live.size_scale = size_scale;
+            if let Some(c) = live_base { d.live = d.live.with_base_colors(Some([c, c])); }
+            let copies = style.copies().max(1);
+            let mut out = vec![d; copies];
+            if style.second_brush.is_some() {
+                let mut sec = d;
+                sec.texture_sign[0] = 4.0;
+                out.extend(std::iter::repeat_n(sec, copies));
+            }
+            out
+        };
+        let verify = |label: &str, reference: &WgpuRasterizer, color: DocumentColor, doc: &Document, brush: &BrushSnapshot, mirror_off: bool| {
+            let mut r = crate::test_support::staged_renderer(reference, color);
+            let target = doc.drawing_target().unwrap();
+            let extent = doc.composition().size;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            r.shader_idle(true, false);
+            r.prepare_startup(doc, brush, false).unwrap();
+            crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready && p.live_colors_ready, format_args!("{label} live colors"));
+            let mut init = crate::test_support::packet(doc.scene(), extent);
+            init.reset_layers = true;
+            crate::test_support::submit_ready(&mut r, init).unwrap();
+            let baseline = doc.scene().raster(target).unwrap().clone();
+            let mut style = brush_style(doc, brush, StrokeTool::Brush);
+            if mirror_off { style.symmetry = None; }
+            let red = [0.85, 0.1, 0.1, 1.0];
+            let blue = [0.1, 0.15, 0.85, 1.0];
+            let view = crate::test_support::view(extent);
+            let d_down = make_dabs(&style, 24., 64., 6., red, 0.8, 1.0, None);
+            let d_col = make_dabs(&style, 52., 64., 6., blue, 0.8, 1.0, Some(blue));
+            let d_wide = make_dabs(&style, 84., 64., 22., blue, 0.45, 2.5, Some(blue));
+            let mut d_prev = make_dabs(&style, 40., 64., 6., red, 0.8, 1.0, None);
+            d_prev.extend(make_dabs(&style, 72., 64., 16., blue, 0.6, 1.8, Some(blue)));
+
+            let b_down = DabBatch { stroke_id: layer_core::StrokeId(1), stroke_start: true, stroke_end: false, dab_count: d_down.len() as u32,
+                ..crate::test_support::dab_batch(target, style.clone(), layer_core::Rect::from_extent(extent)) };
+            let p_down = FramePacket { dabs: &d_down, dab_batches: std::slice::from_ref(&b_down), ..crate::test_support::packet(doc.scene(), extent) };
+            assert!(r.brush_batches_wait(p_down).is_none(), "{label}: down waited for kernel");
+            crate::test_support::submit_ready(&mut r, p_down).unwrap();
+
+            let b_col = DabBatch { stroke_id: layer_core::StrokeId(1), stroke_start: false, stroke_end: false, dab_count: d_col.len() as u32,
+                ..crate::test_support::dab_batch(target, style.clone(), layer_core::Rect::from_extent(extent)) };
+            let p_col = FramePacket { dabs: &d_col, dab_batches: std::slice::from_ref(&b_col), ..crate::test_support::packet(doc.scene(), extent) };
+            assert!(r.brush_batches_wait(p_col).is_none(), "{label}: second color waited for kernel");
+            crate::test_support::submit_ready(&mut r, p_col).unwrap();
+
+            let b_wide = DabBatch { stroke_id: layer_core::StrokeId(1), stroke_start: false, stroke_end: false, dab_count: d_wide.len() as u32,
+                ..crate::test_support::dab_batch(target, style.clone(), layer_core::Rect::from_extent(extent)) };
+            let p_wide = FramePacket { dabs: &d_wide, dab_batches: std::slice::from_ref(&b_wide), ..crate::test_support::packet(doc.scene(), extent) };
+            assert!(r.brush_batches_wait(p_wide).is_none(), "{label}: wider frame waited for kernel");
+            crate::test_support::submit_ready(&mut r, p_wide).unwrap();
+
+            let b_prev = DabBatch { kind: DabBatchKind::Preview, stroke_id: layer_core::StrokeId(1), stroke_start: false, stroke_end: false, dab_count: d_prev.len() as u32,
+                ..crate::test_support::dab_batch(target, style.clone(), layer_core::Rect::from_extent(extent)) };
+            let p_prev = FramePacket { dabs: &d_prev, dab_batches: std::slice::from_ref(&b_prev), ..crate::test_support::packet(doc.scene(), extent) };
+            assert!(r.brush_batches_wait(p_prev).is_none(), "{label}: preview waited for kernel");
+            if style.is_stamp() {
+                assert_ne!(r.preflight_stamp_preview(&b_prev, &d_prev, view), crate::stamp::StampPreviewPreflight::Deferred,
+                    "{label}: continued preview deferred for kernel");
+            }
+            crate::test_support::submit_ready(&mut r, p_prev).unwrap();
+
+            let b_up = DabBatch { stroke_id: layer_core::StrokeId(1), stroke_start: false, stroke_end: true, dab_count: 0,
+                ..crate::test_support::dab_batch(target, style.clone(), layer_core::Rect::from_extent(extent)) };
+            let p_up = FramePacket { dabs: &[], dab_batches: std::slice::from_ref(&b_up), ..crate::test_support::packet(doc.scene(), extent) };
+            assert!(r.brush_batches_wait(p_up).is_none(), "{label}: lift waited for kernel");
+            crate::test_support::submit_ready(&mut r, p_up).unwrap();
+
+            let restore = [(target, baseline)];
+            let p_undo = FramePacket { restore_rasters: &restore, ..crate::test_support::packet(doc.scene(), extent) };
+            assert!(r.brush_batches_wait(p_undo).is_none(), "{label}: undo waited for kernel");
+            crate::test_support::submit_committed(&mut r, p_undo).unwrap();
+            r.wait_idle().unwrap();
+            r.poll_pending(view).unwrap();
+
+            if style.is_stamp() {
+                let b_prev_start = DabBatch { kind: DabBatchKind::Preview, stroke_id: layer_core::StrokeId(2), stroke_start: true, stroke_end: false, dab_count: d_prev.len() as u32,
+                    ..crate::test_support::dab_batch(target, style, layer_core::Rect::from_extent(extent)) };
+                assert_ne!(r.preflight_stamp_preview(&b_prev_start, &d_prev, view), crate::stamp::StampPreviewPreflight::Deferred,
+                    "{label}: two-color start preview deferred (pace={}, pending={})",
+                    r.frame_pace.allow_stamp_preview(), r.compilation.pending());
+            }
+        };
+
+        let make_doc = |color: DocumentColor| {
+            let mut doc = Document::new(layer_core::PortableId::random(), 128, 128,
+                layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+            doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color = color;
+            doc.revision += 1;
+            doc
+        };
+
+        let color_u8 = DocumentColor::default();
+        let ref_u8 = WgpuRasterizer::new_native_headless(color_u8).unwrap();
+        let doc_u8 = make_doc(color_u8);
+        let mut seen = Vec::new();
+        for preset in layer_core::DefaultBrushPreset::ALL {
+            let brush = layer_core::default_brush(preset);
+            if !brush.follows_live_color() { continue; }
+            let key = ShaderBrushKey::new(&doc_u8, &brush);
+            if seen.contains(&key) { continue; }
+            seen.push(key);
+            verify(&format!("{preset:?}"), &ref_u8, color_u8, &doc_u8, &brush, false);
+        }
+
+        let mirror = layer_core::RulerGeometry::Symmetry {
+            center: layer_core::Point { x: 64., y: 64. },
+            end: layer_core::Point { x: 64., y: 0. },
+            mode: layer_core::SymmetryMode::Mirror,
+            sections: 2,
+        };
+        let mut mirror_doc = doc_u8.clone();
+        mirror_doc.apply(mirror_doc.ruler_edit(vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(), mirror)]).unwrap()).unwrap();
+        let pb = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        let pencil = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+        verify("Paintbrush mirror on", &ref_u8, color_u8, &mirror_doc, &pb, false);
+        verify("Paintbrush mirror off", &ref_u8, color_u8, &mirror_doc, &pb, true);
+        verify("Pencil mirror off", &ref_u8, color_u8, &mirror_doc, &pencil, true);
+
+        let mut flow_mul = layer_core::default_brush(layer_core::DefaultBrushPreset::MultiplyGlaze);
+        flow_mul.rendering.accumulation = BrushAccumulation::Flow;
+        flow_mul.rendering.blend_mode = BrushBlendMode::Multiply;
+        verify("FlowMultiply", &ref_u8, color_u8, &doc_u8, &flow_mul, false);
+
+        let mut mul_sec = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        let mut sec = layer_core::BrushSecond { join: layer_core::SecondBrushJoin::Multiply, strength: 1., ..Default::default() };
+        sec.brush.tip = layer_core::BrushTip::Mask(layer_core::AssetId::from(layer_core::LEAF_TIP_ASSET));
+        mul_sec.second_brush = Some(sec.clone());
+        verify("MultiplySecond", &ref_u8, color_u8, &doc_u8, &mul_sec, false);
+
+        let mut flow_mul_sec = flow_mul;
+        flow_mul_sec.second_brush = Some(sec);
+        verify("FlowMultiplySecond", &ref_u8, color_u8, &doc_u8, &flow_mul_sec, false);
+        drop(ref_u8);
+
+        for (tag, color) in [
+            ("U16-P3", DocumentColor { space: RgbSpace::DisplayP3, depth: SampleDepth::U16 }),
+            ("F16", DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F16 }),
+        ] {
+            let reference = WgpuRasterizer::new_native_headless(color).unwrap();
+            let doc = make_doc(color);
+            for preset in [layer_core::DefaultBrushPreset::Paintbrush, layer_core::DefaultBrushPreset::Pencil] {
+                let brush = layer_core::default_brush(preset);
+                verify(&format!("{tag}:{preset:?}"), &reference, color, &doc, &brush, false);
+            }
+            if color.depth.is_float() {
+                let mut r = crate::test_support::staged_renderer(&reference, color);
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                r.shader_idle(true, true);
+                r.prepare_startup(&doc, &pb, false).unwrap();
+                crate::test_support::wait_startup(&mut r, deadline, |p| p.live_colors_ready, format_args!("{tag} HDR startup"));
+                while compile::tests::queued_recipes(&r.context_compilation) != 0 {
+                    r.poll_startup().unwrap();
+                    assert!(std::time::Instant::now() < deadline, "{tag} HDR background warming timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let style = brush_style(&doc, &pb, StrokeTool::Brush);
+                let target = doc.drawing_target().unwrap();
+                let hdr_dabs = [
+                    make_dabs(&style, 32., 64., 12., [0.8, 0.1, 0.1, 1.0], 0.8, 1.0, None)[0],
+                    make_dabs(&style, 64., 64., 12., [2.4, 0.2, 0.1, 1.0], 0.8, 1.0, Some([2.4, 0.2, 0.1, 1.0]))[0],
+                ];
+                let batch = DabBatch { stroke_id: layer_core::StrokeId(9), stroke_start: true, stroke_end: false, dab_count: 2,
+                    ..crate::test_support::dab_batch(target, style, layer_core::Rect::from_extent([128; 2])) };
+                let packet = FramePacket { dabs: &hdr_dabs, dab_batches: std::slice::from_ref(&batch), ..crate::test_support::packet(doc.scene(), [128; 2]) };
+                assert!(r.brush_batches_wait(packet).is_none(), "{tag}: ColorHdr16 warmed in BACKGROUND must not wait");
+            }
+            drop(reference);
+        }
+        finish_shader_compiler_shutdown();
     }
 }
 
