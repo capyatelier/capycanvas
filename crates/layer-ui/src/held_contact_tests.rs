@@ -3379,8 +3379,8 @@ fn older_eraser_end_delivery_keeps_later_press_binding() {
     s.frame(40_000_000, 40_000_000).unwrap();
     s.frame(60_000_000, 60_000_000).unwrap();
 
-    assert_eq!(s.live_stroke, Some(StrokeBinding { key: (1, 10), target: Some((gpen, false)), raster_paint: Some(true) }));
-    assert!(s.contact_samples.iter().any(|(d, _, p)| *d == 1 && *p == Some(StrokeBinding { key: (1, 10), target: Some((gpen, false)), raster_paint: Some(true) })));
+    assert_eq!(s.live_stroke.map(|l| (l.key, l.target)), Some(((1, 10), Some((gpen, false)))));
+    assert!(s.contact_samples.iter().any(|(d, _, p)| *d == 1 && p.map(|p| (p.key, p.target, p.raster_paint)) == Some(((1, 10), Some((gpen, false)), Some(true)))));
     assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds);
 
     s.pen(fixed_event(&s, 11, PenPhase::Up));
@@ -3457,4 +3457,576 @@ fn library_queue_preserves_open_stroke_tag_across_replies() {
             }
         }
     }
+}
+
+fn recorded_contact_and_inks(s: &UiSession<Recorder>) -> (layer_engine::recording::Contact, Vec<(u32, layer_core::StrokeInk)>) {
+    let recs = layer_engine::recording::read(s.engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+    let mut contacts = Vec::new();
+    for r in &recs {
+        if let layer_engine::recording::Record::Contact(json) = r {
+            contacts.push(serde_json::from_str::<layer_engine::recording::Contact>(json).unwrap());
+        }
+    }
+    let last_id = contacts.len() as u64;
+    assert!(last_id >= 1);
+    let inks = recs.iter().filter_map(|r| match *r {
+        layer_engine::recording::Record::Ink { contact, ordinal, ink } if contact == last_id => Some((ordinal, ink)),
+        _ => None,
+    }).collect();
+    (contacts.pop().unwrap(), inks)
+}
+
+#[test]
+fn dry_stroke_slider_cancel_before_and_after_up_rename_and_wheel_rollback() {
+    use crate::{BrushLibraryAction, LibraryKey};
+    let size_act = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+
+    for blocked in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+        settle(&mut s);
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        if blocked { s.renderer_mut().painting_unready = true; }
+        pen_at(&mut s, 1, PenPhase::Down, [100., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [130., 120.]);
+        let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(601);
+        assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, size_act(ContactPhase::Down, Some(8.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(24.0)))).unwrap().control_admitted);
+        pen_at(&mut s, 3, PenPhase::Move, [160., 120.]);
+        assert!(s.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+        pen_at(&mut s, 4, PenPhase::Move, [190., 120.]);
+        pen_at(&mut s, 5, PenPhase::Up, [190., 120.]);
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&s);
+        assert!((contact.brush.diameter - 8.0).abs() < 1e-3, "blocked={blocked}");
+        let got: Vec<_> = inks.into_iter().map(|(o, i)| (o, i.diameter)).collect();
+        assert_eq!(got, vec![(2, 24.0), (3, 8.0)], "8->8->24->8 cancel before Up (blocked={blocked})");
+    }
+
+    let mut after_up = session(Platform::Gtk);
+    after_up.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    after_up.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+    settle(&mut after_up);
+    after_up.engine.recording.lock().unwrap().start("test").unwrap();
+    pen_at(&mut after_up, 1, PenPhase::Down, [100., 120.]);
+    pen_at(&mut after_up, 2, PenPhase::Move, [130., 120.]);
+    let size_ref = after_up.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+    let cid = UiSession::<Recorder>::test_contact_id(602);
+    assert!(after_up.dispatch(ControlInput::down(size_ref, cid, after_up.state.phone.turn_generation, size_act(ContactPhase::Down, Some(8.0)))).unwrap().control_admitted);
+    assert!(after_up.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(24.0)))).unwrap().control_admitted);
+    pen_at(&mut after_up, 3, PenPhase::Move, [160., 120.]);
+    pen_at(&mut after_up, 4, PenPhase::Up, [190., 120.]);
+    assert!(after_up.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+    settle(&mut after_up);
+    after_up.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+    let (contact, inks) = recorded_contact_and_inks(&after_up);
+    assert!((contact.brush.diameter - 8.0).abs() < 1e-3);
+    assert!((after_up.state.brush.diameter - 8.0).abs() < 1e-3);
+    let got: Vec<_> = inks.into_iter().map(|(o, i)| (o, i.diameter)).collect();
+    assert_eq!(got, vec![(2, 24.0)], "cancel after Up leaves whole admitted stroke alone");
+
+    for kept in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        s.configure_workspace_manager(ManagedWorkspace {
+            id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+        }).unwrap();
+        s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        pen_at(&mut s, 1, PenPhase::Down, [100., 120.]);
+        let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(603);
+        assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, size_act(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(64.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(cid, size_act(ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+        pen_at(&mut s, 2, PenPhase::Move, [140., 120.]);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+            HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+            _ => None,
+        }).unwrap();
+        if kept {
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        } else {
+            s.finish_rejected_brush_op(op.history_step_id());
+        }
+        pen_at(&mut s, 3, PenPhase::Move, [180., 120.]);
+        pen_at(&mut s, 4, PenPhase::Up, [180., 120.]);
+        settle(&mut s);
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&s);
+        assert!((contact.brush.diameter - 18.0).abs() < 1e-3);
+        let got: Vec<_> = inks.into_iter().map(|(o, i)| (o, i.diameter)).collect();
+        assert_eq!(got, vec![(1, 64.0)], "64 projected before reply with no duplicate after (kept={kept})");
+    }
+
+    let mut wheel = session(Platform::Gtk);
+    wheel.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    wheel.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    wheel.dispatch(UiAction::SetColor { rgba: [1.0, 0.0, 0.0, 1.0] }).unwrap();
+    let red = wheel.engine.configured_brush().color_rgba_linear;
+    invoke(&mut wheel, CommandId::AddLayer);
+    wheel.frame(20_000_000, 20_000_000).unwrap();
+    wheel.renderer_mut().settling = true;
+    invoke(&mut wheel, CommandId::Undo);
+    wheel.engine.recording.lock().unwrap().start("test").unwrap();
+    pen_at(&mut wheel, 10, PenPhase::Down, [100., 120.]);
+    wheel.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap();
+    let wheel_cid = UiSession::<Recorder>::test_contact_id(604);
+    let wheel_scope = ColorContactScope::new(1, wheel.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(wheel_cid));
+    let pick = |point| Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. });
+    wheel.dispatch(UiAction::ScopedColorContact { scope: wheel_scope, phase: ContactPhase::Down, action: pick([60., 120.]) }).unwrap();
+    wheel.dispatch(UiAction::ScopedColorContact { scope: wheel_scope, phase: ContactPhase::Move, action: pick([50., 130.]) }).unwrap();
+    wheel.renderer_mut().settling = false;
+    settle(&mut wheel);
+    let mid_color = wheel.state.colors.definition().linear_in(wheel.engine.document().composition().color.space).unwrap();
+    assert!((0..3).any(|c| (mid_color[c] - red[c]).abs() > 0.05), "wheel move must change preview color before cancel: {mid_color:?} vs {red:?}");
+    wheel.dispatch(ControlInput::cancel(wheel_cid)).unwrap();
+    pen_at(&mut wheel, 11, PenPhase::Move, [160., 120.]);
+    pen_at(&mut wheel, 12, PenPhase::Up, [160., 120.]);
+    settle(&mut wheel);
+    wheel.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+    let (contact, inks) = recorded_contact_and_inks(&wheel);
+    assert!((contact.brush.diameter - 18.0).abs() < 1e-3);
+    assert_eq!(inks.len(), 1, "wheel rollback beside queued Size 43 retains 43: {inks:?}");
+    assert_eq!(inks[0].0, 1);
+    assert!((inks[0].1.diameter - 43.0).abs() < 1e-3);
+    for c in 0..4 { assert!((inks[0].1.color[c] - red[c]).abs() < 1e-4); }
+}
+
+#[test]
+fn dry_stroke_engine_field_gating_secondary_sources_and_unchanged_silence() {
+    let mut er = session(Platform::Gtk);
+    invoke(&mut er, CommandId::Eraser);
+    let ep = er.state.brush.preset;
+    er.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    er.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+    er.dispatch(UiAction::SetColor { rgba: [1.0, 0.0, 0.0, 1.0] }).unwrap();
+    er.engine.recording.lock().unwrap().start("test").unwrap();
+    pen_at(&mut er, 1, PenPhase::Down, [100., 120.]);
+    er.dispatch(UiAction::SetColor { rgba: [0.0, 0.0, 1.0, 1.0] }).unwrap();
+    pen_at(&mut er, 2, PenPhase::Move, [130., 120.]);
+    er.dispatch(UiAction::SetBrushSize { value: 36.0 }).unwrap();
+    er.dispatch(UiAction::SetBrushStrength { value: 0.5 }).unwrap();
+    pen_at(&mut er, 3, PenPhase::Move, [160., 120.]);
+    pen_at(&mut er, 4, PenPhase::Up, [160., 120.]);
+    settle(&mut er);
+    er.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+    let (ec, einks) = recorded_contact_and_inks(&er);
+    assert_eq!(er.state.brush.preset, ep);
+    assert!((ec.brush.diameter - 18.0).abs() < 1e-3);
+    assert_eq!(einks.len(), 1, "eraser ignores pigment-only Move 1 and records Size/Strength on Move 2: {einks:?}");
+    assert_eq!(einks[0].0, 2);
+    assert!((einks[0].1.diameter - 36.0).abs() < 1e-3 && (einks[0].1.flow - 0.5).abs() < 1e-3);
+
+    for mode in ["plain", "primary_cutoff", "second_cutoff"] {
+        let mut st = session(Platform::Gtk);
+        st.select_brush(DefaultBrushPreset::Airbrush as u32).unwrap();
+        let sp = st.state.brush.preset;
+        st.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        st.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        st.dispatch(UiAction::SetColor { rgba: [1.0, 0.0, 0.0, 1.0] }).unwrap();
+        match mode {
+            "primary_cutoff" => {
+                st.try_mutate_session(|m| {
+                    m.tools.set_override(sp, "overlap", f32::from(layer_core::BrushAccumulation::Uniform as u8), m.localization)?;
+                    m.tools.set_override(sp, "alpha_threshold", 0.3, m.localization)
+                }).unwrap();
+                st.reconfigure_active_brush().unwrap();
+                assert!(st.engine.configured_brush().has_strength_scaled_cutoff());
+            }
+            "second_cutoff" => {
+                st.try_mutate_session(|m| {
+                    m.tools.set_override(sp, "second_mode", f32::from(layer_core::SecondBrushJoin::Multiply as u8), m.localization)?;
+                    m.tools.set_override(sp, "second_overlap", f32::from(layer_core::BrushAccumulation::Uniform as u8), m.localization)?;
+                    m.tools.set_override(sp, "second_alpha_threshold", 0.3, m.localization)
+                }).unwrap();
+                st.reconfigure_active_brush().unwrap();
+                assert!(st.engine.configured_brush().active_second_brush().unwrap().brush.has_strength_scaled_cutoff());
+            }
+            _ => { assert!(!st.engine.configured_brush().has_strength_scaled_cutoff()); }
+        }
+        let st_down_color = st.engine.configured_brush().color_rgba_linear;
+        st.renderer_mut().recorded_dabs.clear();
+        st.engine.recording.lock().unwrap().start("test").unwrap();
+        pen_at(&mut st, 1, PenPhase::Down, [100., 120.]);
+        st.dispatch(UiAction::SetColor { rgba: [0.0, 0.0, 1.0, 1.0] }).unwrap();
+        pen_at(&mut st, 2, PenPhase::Move, [120., 120.]);
+        st.dispatch(UiAction::SetBrushStrength { value: 0.5 }).unwrap();
+        pen_at(&mut st, 3, PenPhase::Move, [140., 120.]);
+        st.dispatch(UiAction::SetBrushSize { value: 36.0 }).unwrap();
+        pen_at(&mut st, 4, PenPhase::Move, [160., 120.]);
+        pen_at(&mut st, 5, PenPhase::Up, [160., 120.]);
+        settle(&mut st);
+        st.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let blue = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.0, 0.0, 1.0, 1.0])
+            .unwrap().linear_in(st.engine.document().composition().color.space).unwrap();
+        let (_, sinks) = recorded_contact_and_inks(&st);
+        let ords: Vec<u32> = sinks.iter().map(|(o, _)| *o).collect();
+        if mode == "plain" {
+            assert_eq!(ords, vec![1, 2, 3], "stamp records color on Move 1, Strength on Move 2 and Size on Move 3");
+            for c in 0..4 { assert!((sinks[0].1.color[c] - blue[c]).abs() < 1e-4); }
+            assert!((sinks[1].1.flow - 0.5).abs() < 1e-3);
+            assert!((sinks[2].1.diameter - 36.0).abs() < 1e-3);
+        } else {
+            assert_eq!(ords, vec![1, 3], "scaled cutoff ({mode}) records color on Move 1, ignores Strength on Move 2, records Size on Move 3");
+            for c in 0..4 { assert!((sinks[0].1.color[c] - blue[c]).abs() < 1e-4); }
+            assert!((sinks[1].1.diameter - 36.0).abs() < 1e-3);
+        }
+        let primary_dabs: Vec<_> = st.renderer_mut().recorded_dabs.iter().filter(|d| !d.is_second_tip()).collect();
+        assert!(primary_dabs.iter().any(|d| (0..4).all(|c| (d.color_rgba_linear[c] - st_down_color[c]).abs() < 1e-4)), "initial stamp dabs start red (mode={mode})");
+        assert!(primary_dabs.last().is_some_and(|d| (0..4).all(|c| (d.color_rgba_linear[c] - blue[c]).abs() < 1e-4)), "stamp prints blue after Move 1 (mode={mode})");
+    }
+
+    let mut quiet = session(Platform::Gtk);
+    quiet.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    quiet.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    quiet.dispatch(UiAction::SetColor { rgba: [1.0, 0.0, 0.0, 1.0] }).unwrap();
+    quiet.engine.recording.lock().unwrap().start("test").unwrap();
+    pen_at(&mut quiet, 1, PenPhase::Down, [100., 120.]);
+    pen_at(&mut quiet, 2, PenPhase::Move, [140., 120.]);
+    quiet.reconfigure_active_brush().unwrap();
+    quiet.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    quiet.dispatch(UiAction::SetColor { rgba: [1.0, 0.0, 0.0, 1.0] }).unwrap();
+    pen_at(&mut quiet, 3, PenPhase::Move, [180., 120.]);
+    pen_at(&mut quiet, 4, PenPhase::Up, [180., 120.]);
+    settle(&mut quiet);
+    quiet.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+    let (_, qinks) = recorded_contact_and_inks(&quiet);
+    assert!(qinks.is_empty(), "unchanged ink and display refresh emit zero Record::Ink entries: {qinks:?}");
+
+    for source in [layer_core::SecondColorSource::ColorPanel, layer_core::SecondColorSource::Brush] {
+        let mut sec = session(Platform::Gtk);
+        sec.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        let gp = sec.state.brush.preset;
+        sec.dispatch(UiAction::SetColor { rgba: [1.0, 0.0, 0.0, 1.0] }).unwrap();
+        sec.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+        sec.dispatch(UiAction::SetColor { rgba: [0.0, 1.0, 0.0, 1.0] }).unwrap();
+        sec.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+        sec.try_mutate_session(|m| {
+            m.tools.set_override(gp, tool_settings::SECOND_COLOR_SOURCE, f32::from(source as u8), m.localization)?;
+            m.tools.set_override(gp, "stamp_secondary_jitter", 1.0, m.localization)
+        }).unwrap();
+        sec.reconfigure_active_brush().unwrap();
+        sec.engine.recording.lock().unwrap().start("test").unwrap();
+        pen_at(&mut sec, 1, PenPhase::Down, [100., 120.]);
+        sec.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+        sec.dispatch(UiAction::SetColor { rgba: [0.0, 0.0, 1.0, 1.0] }).unwrap();
+        sec.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+        let blue = sec.state.colors.background.linear_in(sec.engine.document().composition().color.space).unwrap();
+        pen_at(&mut sec, 2, PenPhase::Move, [160., 120.]);
+        pen_at(&mut sec, 3, PenPhase::Up, [160., 120.]);
+        settle(&mut sec);
+        sec.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (_, sinks) = recorded_contact_and_inks(&sec);
+        if source == layer_core::SecondColorSource::ColorPanel {
+            assert_eq!(sinks.len(), 1, "ColorPanel secondary follows background");
+            for c in 0..4 { assert!((sinks[0].1.secondary[c] - blue[c]).abs() < 1e-4); }
+        } else {
+            assert!(sinks.is_empty(), "fixed secondary ignores background change: {sinks:?}");
+        }
+    }
+}
+
+fn accept_pending_brush_op(s: &mut UiSession<Recorder>) {
+    let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+        HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+        _ => None,
+    }).expect("pending brush op");
+    let loc = s.localization().clone();
+    let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+    s.apply_accepted_brush_op(None, None, receipt).unwrap();
+}
+
+fn start_rename_main_to_desk(s: &mut UiSession<Recorder>) {
+    use crate::{BrushLibraryAction, LibraryKey};
+    s.configure_workspace_manager(ManagedWorkspace {
+        id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+        switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+    }).unwrap();
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+    assert!(s.has_pending_brush_op());
+}
+
+fn hold_size_slider(s: &mut UiSession<Recorder>, id_num: u64, from: f32, to: f32) -> ContactId {
+    let size_act = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+    let cid = UiSession::<Recorder>::test_contact_id(id_num);
+    assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, size_act(ContactPhase::Down, Some(from)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(to)))).unwrap().control_admitted);
+    cid
+}
+
+#[test]
+fn replayed_queued_action_carries_only_its_own_ink_change() {
+    let run = |action: UiAction, delayed: bool, workspace_wait: bool| {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [1.0, 0.0, 0.0, 1.0] }).unwrap();
+        if workspace_wait { start_rename_main_to_desk(&mut s); }
+        let size_id = hold_size_slider(&mut s, 610, 18.0, 64.0);
+        s.renderer_mut().recorded_dabs.clear();
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        if delayed { s.renderer_mut().painting_unready = true; }
+        pen_at(&mut s, 1, PenPhase::Down, [90., 120.]);
+        s.dispatch(action).unwrap();
+        pen_at(&mut s, 2, PenPhase::Move, [230., 120.]);
+        assert!(s.dispatch(ControlInput::cancel(size_id)).unwrap().control_admitted);
+        pen_at(&mut s, 3, PenPhase::Move, [370., 120.]);
+        pen_at(&mut s, 4, PenPhase::Up, [470., 120.]);
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        if workspace_wait { accept_pending_brush_op(&mut s); settle(&mut s); }
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&s);
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        (contact.brush.diameter, contact.brush.flow, contact.brush.color_rgba_linear, inks, dabs)
+    };
+
+    let (imm_d, imm_f, imm_c, imm_color_inks, imm_color_dabs) = run(UiAction::SetColor { rgba: [0.0, 0.0, 1.0, 1.0] }, false, false);
+    assert!((imm_d - 64.0).abs() < 1e-3 && (imm_f - 1.0).abs() < 1e-3);
+    assert_eq!(imm_color_inks.len(), 2, "immediate color: {imm_color_inks:?}");
+    assert_eq!(imm_color_inks[0].0, 1);
+    assert!((imm_color_inks[0].1.diameter - 64.0).abs() < 1e-3 && imm_color_inks[0].1.color[2] > 0.9 && imm_color_inks[0].1.color[0] < 0.05);
+    assert_eq!(imm_color_inks[1].0, 2);
+    assert!((imm_color_inks[1].1.diameter - 18.0).abs() < 1e-3 && imm_color_inks[1].1.color[2] > 0.9 && imm_color_inks[1].1.color[0] < 0.05);
+
+    for (label, workspace_wait) in [("delayed", false), ("workspace", true)] {
+        let (d, f, c, inks, dabs) = run(UiAction::SetColor { rgba: [0.0, 0.0, 1.0, 1.0] }, true, workspace_wait);
+        assert_eq!((d, f, c), (imm_d, imm_f, imm_c), "{label} start differs");
+        assert_eq!(inks, imm_color_inks, "{label} color inks must match immediate");
+        assert_eq!(dabs.len(), imm_color_dabs.len(), "{label} color dab count");
+        for (got, want) in dabs.iter().zip(&imm_color_dabs) {
+            assert!((got.radii[0] - want.radii[0]).abs() < 1e-3 && (0..4).all(|k| (got.color_rgba_linear[k] - want.color_rgba_linear[k]).abs() < 1e-4),
+                "{label} dab mismatch: {got:?} vs {want:?}");
+        }
+    }
+
+    let (imm_sd, imm_sf, imm_sc, imm_str_inks, _) = run(UiAction::SetBrushStrength { value: 0.4 }, false, false);
+    assert_eq!(imm_str_inks.len(), 2, "immediate strength: {imm_str_inks:?}");
+    assert_eq!(imm_str_inks[0].0, 1);
+    assert!((imm_str_inks[0].1.diameter - 64.0).abs() < 1e-3 && (imm_str_inks[0].1.flow - 0.4).abs() < 1e-3);
+    assert_eq!(imm_str_inks[1].0, 2);
+    assert!((imm_str_inks[1].1.diameter - 18.0).abs() < 1e-3 && (imm_str_inks[1].1.flow - 0.4).abs() < 1e-3);
+
+    let (d, f, c, inks, _) = run(UiAction::SetBrushStrength { value: 0.4 }, true, false);
+    assert_eq!((d, f, c), (imm_sd, imm_sf, imm_sc), "delayed_strength start differs");
+    assert_eq!(inks, imm_str_inks, "delayed_strength inks must match immediate");
+}
+
+#[test]
+fn held_wheel_cancel_returns_to_captured_preset_gray() {
+    let run = |delayed: bool| {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        let space = s.engine.document().composition().color.space;
+        let gray = [0.006f32, 0.006, 0.006, 1.0];
+        let gray_def = layer_core::color::RgbColor::from_linear(space, gray).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Definition { color: gray_def } }).unwrap();
+        let wheel_id = UiSession::<Recorder>::test_contact_id(620);
+        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(wheel_id));
+        let pick = |point| Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. });
+        s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down, action: pick([110., 40.]) }).unwrap();
+        s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Move, action: pick([110., 40.]) }).unwrap();
+        let wheel_color = s.state.colors.definition().linear_in(space).unwrap();
+        assert!((0..3).any(|c| (wheel_color[c] - gray[c]).abs() > 0.1), "wheel preview must differ from preset gray: {wheel_color:?}");
+
+        s.renderer_mut().recorded_dabs.clear();
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        if delayed { s.renderer_mut().painting_unready = true; }
+        pen_at(&mut s, 1, PenPhase::Down, [90., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [130., 120.]);
+        assert!(s.dispatch(ControlInput::cancel(wheel_id)).unwrap().control_admitted);
+        pen_at(&mut s, 3, PenPhase::Move, [230., 120.]);
+        pen_at(&mut s, 4, PenPhase::Up, [300., 120.]);
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&s);
+        let last_dab = s.renderer_mut().recorded_dabs.last().unwrap().color_rgba_linear;
+        (contact.brush.color_rgba_linear, inks, last_dab, wheel_color, gray)
+    };
+
+    let (imm_start, imm_inks, imm_last, wheel_color, gray) = run(false);
+    let (del_start, del_inks, del_last, _, _) = run(true);
+    assert_eq!(del_start, imm_start);
+    assert_eq!(del_inks, imm_inks, "delayed wheel cancel inks must match immediate");
+    for c in 0..4 {
+        assert!((imm_start[c] - wheel_color[c]).abs() < 1e-4, "Down uses wheel color");
+        assert!((imm_last[c] - gray[c]).abs() < 1e-3, "immediate last dab returns to gray");
+        assert!((del_last[c] - gray[c]).abs() < 1e-3, "delayed last dab returns to gray");
+    }
+    assert_eq!(imm_inks.len(), 1);
+    assert_eq!(imm_inks[0].0, 2);
+    for c in 0..4 { assert!((imm_inks[0].1.color[c] - gray[c]).abs() < 1e-3); }
+}
+
+#[test]
+fn queued_action_carries_pending_press_patch_in_input_order() {
+    let run_wait = |target: f32| {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        let size_id = hold_size_slider(&mut s, 630, 18.0, 64.0);
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        s.renderer_mut().painting_unready = true;
+        pen_at(&mut s, 1, PenPhase::Down, [90., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [150., 120.]);
+        assert!(s.dispatch(ControlInput::cancel(size_id)).unwrap().control_admitted);
+        s.dispatch(UiAction::SetBrushSize { value: target }).unwrap();
+        pen_at(&mut s, 3, PenPhase::Move, [220., 120.]);
+        pen_at(&mut s, 4, PenPhase::Move, [290., 120.]);
+        pen_at(&mut s, 5, PenPhase::Up, [340., 120.]);
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        recorded_contact_and_inks(&s)
+    };
+
+    let (c43, inks43) = run_wait(43.0);
+    assert!((c43.brush.diameter - 64.0).abs() < 1e-3);
+    assert_eq!(inks43.iter().map(|(o, i)| (*o, i.diameter)).collect::<Vec<_>>(), vec![(2, 43.0)], "43 overrides older cancel without sample in between");
+
+    let (c64, inks64) = run_wait(64.0);
+    assert!((c64.brush.diameter - 64.0).abs() < 1e-3);
+    assert!(inks64.is_empty(), "setter back to 64 emits no ink entry: {inks64:?}");
+
+    for (target, preview55) in [(43.0, false), (64.0, false), (43.0, true)] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        start_rename_main_to_desk(&mut s);
+        let size_id = hold_size_slider(&mut s, 631, 18.0, 64.0);
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        pen_at(&mut s, 1, PenPhase::Down, [90., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [150., 120.]);
+        assert!(s.dispatch(ControlInput::cancel(size_id)).unwrap().control_admitted);
+        s.dispatch(UiAction::SetBrushSize { value: target }).unwrap();
+        accept_pending_brush_op(&mut s);
+        let _held55 = preview55.then(|| hold_size_slider(&mut s, 632, target, 55.0));
+        pen_at(&mut s, 3, PenPhase::Move, [220., 120.]);
+        pen_at(&mut s, 4, PenPhase::Move, [290., 120.]);
+        pen_at(&mut s, 5, PenPhase::Up, [340., 120.]);
+        settle(&mut s);
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&s);
+        assert!((contact.brush.diameter - 64.0).abs() < 1e-3);
+        let got: Vec<_> = inks.iter().map(|(o, i)| (*o, i.diameter)).collect();
+        if preview55 {
+            assert_eq!(got, vec![(2, 55.0)], "new preview of 55 after reply wins on Move 3");
+        } else if (target - 64.0).abs() < 1e-3 {
+            assert!(got.is_empty(), "behind Main->Desk back to 64 emits no ink: {got:?}");
+        } else {
+            assert_eq!(got, vec![(2, 43.0)], "behind Main->Desk reply before Move 3 gives 43");
+        }
+    }
+
+    let mut timed = session(Platform::Gtk);
+    timed.select_brush(DefaultBrushPreset::Airbrush as u32).unwrap();
+    let ap = timed.state.brush.preset;
+    timed.try_mutate_session(|m| m.tools.set_override(ap, "timed_emission", 100.0, m.localization)).unwrap();
+    timed.reconfigure_active_brush().unwrap();
+    timed.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    start_rename_main_to_desk(&mut timed);
+    let size_id = hold_size_slider(&mut timed, 633, 18.0, 64.0);
+    let t0 = 1_000_000_000u64;
+    let at = |s: &UiSession<Recorder>, seq, phase, pos: [f32; 2], ns| PenEvent {
+        timestamp_ns: ns,
+        surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+        ..fixed_event(s, seq, phase)
+    };
+    timed.engine.recording.lock().unwrap().start("timed").unwrap();
+    timed.pen(at(&timed, 1, PenPhase::Down, [90., 120.], t0));
+    timed.pen(at(&timed, 2, PenPhase::Move, [150., 120.], t0 + 10_000_000));
+    timed.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+    assert!(timed.dispatch(ControlInput::cancel(size_id)).unwrap().control_admitted);
+    timed.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap();
+    accept_pending_brush_op(&mut timed);
+    timed.frame(t0 + 130_000_000, t0 + 130_000_000).unwrap();
+    timed.renderer_mut().canvas_batches.clear();
+    timed.frame(t0 + 200_000_000, t0 + 200_000_000).unwrap();
+    let rest_dabs: Vec<_> = timed.renderer_mut().canvas_batches.iter().flat_map(|(_, _, d)| d.iter()).copied().collect();
+    assert!(!rest_dabs.is_empty(), "timed brush at rest must emit persistent spray dabs after reply");
+    let diameters: Vec<f32> = rest_dabs.iter().map(|d| d.radii[0] * 2.0).collect();
+    assert!(diameters.iter().all(|&d| (d - 43.0).abs() < 2.0), "timed brush at rest sprays at 43 after reply: {diameters:?}");
+    timed.pen(at(&timed, 3, PenPhase::Up, [150., 120.], t0 + 210_000_000));
+    settle(&mut timed);
+    timed.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+    let recs = layer_engine::recording::read(timed.engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+    let timed_inks: Vec<f32> = recs.iter().filter_map(|r| match r {
+        layer_engine::recording::Record::TimedInk { entry: Some(change), .. } => Some(change.ink.diameter),
+        _ => None,
+    }).collect();
+    assert_eq!(timed_inks, vec![43.0], "timed brush at rest records 43 (not 18): {timed_inks:?}");
+
+    for reply_at in ["before_m3", "after_m3", "after_up"] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        start_rename_main_to_desk(&mut s);
+        let size_id = hold_size_slider(&mut s, 635, 18.0, 64.0);
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        pen_at(&mut s, 1, PenPhase::Down, [90., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [150., 120.]);
+        assert!(s.dispatch(ControlInput::cancel(size_id)).unwrap().control_admitted);
+        s.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap();
+        if reply_at == "before_m3" { accept_pending_brush_op(&mut s); }
+        pen_at(&mut s, 3, PenPhase::Move, [220., 120.]);
+        if reply_at == "after_m3" { accept_pending_brush_op(&mut s); }
+        pen_at(&mut s, 4, PenPhase::Move, [290., 120.]);
+        pen_at(&mut s, 5, PenPhase::Up, [340., 120.]);
+        settle(&mut s);
+        if reply_at == "after_up" { accept_pending_brush_op(&mut s); settle(&mut s); }
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&s);
+        assert!((contact.brush.diameter - 64.0).abs() < 1e-3, "reply_at={reply_at}");
+        let got: Vec<_> = inks.iter().map(|(o, i)| (*o, i.diameter)).collect();
+        match reply_at {
+            "before_m3" => assert_eq!(got, vec![(2, 43.0)], "reply before Move 3 gives 43 from ordinal 2"),
+            "after_m3" => assert_eq!(got, vec![(2, 18.0), (3, 43.0)], "reply after Move 3 gives 18 at ordinal 2 and 43 at ordinal 3"),
+            _ => {
+                assert_eq!(got, vec![(2, 18.0)], "reply after Up keeps 18 at ordinal 2");
+                s.engine.recording.lock().unwrap().saved();
+                s.engine.recording.lock().unwrap().start("next").unwrap();
+                pen_at(&mut s, 10, PenPhase::Down, [90., 160.]);
+                pen_at(&mut s, 11, PenPhase::Up, [140., 160.]);
+                settle(&mut s);
+                s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+                let (next_contact, next_inks) = recorded_contact_and_inks(&s);
+                assert!((next_contact.brush.diameter - 43.0).abs() < 1e-3, "next stroke starts at 43 after reply");
+                assert!(next_inks.is_empty());
+            }
+        }
+    }
+
+    let mut after_m3 = session(Platform::Gtk);
+    after_m3.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    after_m3.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    let size_id = hold_size_slider(&mut after_m3, 634, 18.0, 64.0);
+    after_m3.engine.recording.lock().unwrap().start("test").unwrap();
+    after_m3.renderer_mut().painting_unready = true;
+    pen_at(&mut after_m3, 1, PenPhase::Down, [90., 120.]);
+    pen_at(&mut after_m3, 2, PenPhase::Move, [150., 120.]);
+    assert!(after_m3.dispatch(ControlInput::cancel(size_id)).unwrap().control_admitted);
+    pen_at(&mut after_m3, 3, PenPhase::Move, [220., 120.]);
+    after_m3.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap();
+    pen_at(&mut after_m3, 4, PenPhase::Move, [290., 120.]);
+    pen_at(&mut after_m3, 5, PenPhase::Up, [340., 120.]);
+    after_m3.renderer_mut().painting_unready = false;
+    settle(&mut after_m3);
+    after_m3.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+    let (_, after_inks) = recorded_contact_and_inks(&after_m3);
+    assert_eq!(after_inks.iter().map(|(o, i)| (*o, i.diameter)).collect::<Vec<_>>(), vec![(2, 18.0), (3, 43.0)], "setter after Move 3 gives 18 at ordinal 2 and 43 at ordinal 3");
 }

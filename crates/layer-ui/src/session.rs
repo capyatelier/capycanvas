@@ -156,7 +156,7 @@ mod color_reduction;
 #[path = "transform_frame.rs"]
 mod transform_frame;
 #[path = "deferred_edits.rs"]
-mod deferred_edits;
+pub(crate) mod deferred_edits;
 pub use deferred_edits::DocumentSwitch;
 #[path = "finger_input.rs"]
 mod finger_input;
@@ -425,8 +425,8 @@ pub struct UiSession<R: CanvasRenderer> {
     live_pen_device: Option<u64>,
     discarded_contacts: Vec<u64>,
     contact_samples: Vec<(u64, usize, Option<deferred_edits::StrokeBinding>)>,
-    pub(crate) live_stroke: Option<deferred_edits::StrokeBinding>,
-    pub(crate) replaying_deferred_stroke: Option<Option<(u64, u64)>>,
+    pub(crate) live_stroke: Option<deferred_edits::LiveStroke>,
+    pub(crate) replaying_deferred_stroke: Option<deferred_edits::QueuedStroke>,
     deferred_pen_count: usize,
     rendering_suspended: bool,
     frame_clock: Option<(u64, web_time::Instant)>,
@@ -6741,9 +6741,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn take_pen_cancel(&mut self, id:u64,tool:layer_engine::ToolKind) -> Option<PenEvent> {self.pen_input.cancel(id,tool)}
 
-    fn pen_ready(&mut self, mut event: PenEvent, mut start: Option<Box<deferred_edits::CapturedPenStart>>) -> Result<(), (PenEvent, Option<Box<deferred_edits::CapturedPenStart>>)> {
+    fn pen_ready(
+        &mut self, mut event: PenEvent, start: &mut Option<Box<deferred_edits::CapturedPenStart>>,
+        ink: Option<deferred_edits::InkPatch>, immediate: bool,
+    ) -> Result<(), PenEvent> {
         if event.flags.contains(layer_engine::SampleFlags::CORRECTION) {
-            self.correction_ready(event).map_err(|e| (e, start))?;
+            self.correction_ready(event)?;
             if self.engine.recording.is_active() {
                 self.engine.record_raw_input(event, self.state.camera.input_transform());
             }
@@ -6767,8 +6770,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             self.eraser_end(&mut event);
         }
-        let stroke_target = start.as_deref().and_then(|s| s.brush.as_ref())
-            .map_or((self.state.brush.preset, self.is_erasing()), |b| (b.preset, b.brush_tool == Tool::Eraser));
+        let (stroke_target, down_tool) = start.as_deref().and_then(|s| s.brush.as_ref())
+            .map_or(((self.state.brush.preset, self.is_erasing()), self.state.brush.tool), |b| ((b.preset, b.brush_tool == Tool::Eraser), b.brush_tool));
+        let effective_ink = (!event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+            && matches!(event.phase, PenPhase::Move | PenPhase::Up))
+            .then(|| self.effective_stroke_ink(event.device_id, ink)).flatten();
         self.capture_finger_draft(&event);
         if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             self.engine.set_instant_feedback(self.state.settings.feedback_config_for_input(
@@ -6800,7 +6807,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         .then(|| self.state.camera.input_transform().map(event.surface_position))
         .filter(|point| point.x.is_finite() && point.y.is_finite());
         let down = start.as_deref().and_then(|s| s.resolved.as_ref());
-        let result = self.pen_inner(event, down);
+        let result = self.pen_inner(event, down, effective_ink);
         if result.is_ok()
             && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
@@ -6808,8 +6815,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             match event.phase {
                 PenPhase::Down => {
                     if self.live_pen_contact() { self.live_pen_device = Some(event.device_id); }
-                    if self.live_stroke.is_some_and(|s| s.key == (event.device_id, event.sequence)) { self.finish_confirmed_stroke_target(stroke_target); }
-                    else { self.clear_press_binding((event.device_id, event.sequence)); }
+                    if self.live_stroke.is_some_and(|s| s.key == (event.device_id, event.sequence)) {
+                        let b = down.map_or_else(|| self.engine.configured_brush(), |d| d.brush());
+                        let (meta, ink) = (deferred_edits::StrokeInkMeta::for_brush(down_tool, b), layer_core::StrokeInk::from_brush(b));
+                        self.finish_confirmed_stroke(stroke_target, meta, ink, immediate);
+                    } else { self.clear_press_binding((event.device_id, event.sequence)); }
+                }
+                PenPhase::Move => {
+                    if let Some(eff) = effective_ink && let Some(s) = self.live_stroke.as_mut().filter(|s| s.key.0 == event.device_id) {
+                        s.effective = eff;
+                        s.ordered_patch = deferred_edits::InkPatch::default();
+                    }
                 }
                 PenPhase::Up | PenPhase::Cancel => {
                     if self.live_pen_device == Some(event.device_id) { self.live_pen_device = None; }
@@ -6840,7 +6856,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             self.finger_tool_end(event.phase == PenPhase::Up);
         }
-        result.map_err(|event| (event, start))
+        result
     }
 
     fn correction_ready(&mut self, event: PenEvent) -> Result<(), PenEvent> {
@@ -6877,7 +6893,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn pen_inner(&mut self, event: PenEvent, down: Option<&layer_engine::ContactSettings>) -> Result<(), PenEvent> {
+    fn pen_inner(&mut self, event: PenEvent, down: Option<&layer_engine::ContactSettings>, ink: Option<layer_core::StrokeInk>) -> Result<(), PenEvent> {
         let finger_object = event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open();
         if event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && (finger_object || self.layer_interaction.tool != LayerCanvasTool::Paint)
@@ -6983,10 +6999,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ruler_choosing::RechooseTarget::Paint
             }
         });
-        self.rechoose_pen(target, event, down)
+        self.rechoose_pen(target, event, down, ink)
     }
 
-    fn deliver_paint_event(&mut self, target: ruler_choosing::RechooseTarget, event: PenEvent, down: Option<&layer_engine::ContactSettings>) -> Result<(), PenEvent> {
+    fn deliver_paint_event(
+        &mut self, target: ruler_choosing::RechooseTarget, event: PenEvent,
+        down: Option<&layer_engine::ContactSettings>, ink: Option<layer_core::StrokeInk>,
+    ) -> Result<(), PenEvent> {
         if target != ruler_choosing::RechooseTarget::Paint {
             if event.phase == PenPhase::Down {
                 if !self.drop_held_controls() { return Err(event); }
@@ -7013,12 +7032,35 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.notify_stroke_refusal_for(&event, down);
         }
         self.pen.push(event)?;
-        let capture = (event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED))
+        let predicted = event.flags.contains(layer_engine::SampleFlags::PREDICTED);
+        let correction = event.flags.contains(layer_engine::SampleFlags::CORRECTION);
+        let capture = (event.phase == PenPhase::Down && !predicted)
             .then(|| down.cloned())
             .flatten();
         self.engine.capture_queued_contact_with(event, capture);
-        if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
-            match event.phase { PenPhase::Down => self.pen_contact = true, PenPhase::Up | PenPhase::Cancel => self.pen_contact = false, _ => {} }
+        if !predicted && !correction {
+            match event.phase {
+                PenPhase::Down => {
+                    self.pen_contact = true;
+                    if let Some(s) = self.live_stroke.as_mut().filter(|s| s.key.0 == event.device_id) {
+                        s.delivered_key = Some((event.device_id, event.sequence));
+                        if let Some(d) = down { s.delivered = layer_core::StrokeInk::from_brush(d.brush()); }
+                        s.held_pending = false;
+                    }
+                }
+                PenPhase::Move | PenPhase::Up => {
+                    if let Some(next) = ink && let Some(s) = self.live_stroke.as_mut().filter(|s| s.key.0 == event.device_id)
+                        && (next != s.delivered || s.held_pending)
+                    {
+                        self.engine.queue_ink_change(event, next);
+                        s.delivered = next;
+                        s.held_pending = false;
+                    }
+                    if event.phase == PenPhase::Up { self.pen_contact = false; }
+                }
+                PenPhase::Cancel => self.pen_contact = false,
+                PenPhase::Hover => {}
+            }
         }
         self.initial_fit = false;
         self.input_pending = true;
@@ -9441,6 +9483,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_paint_color(paint_color);
         self.engine.set_tool(tool);
         self.sync_live_contact_metadata();
+        self.record_composed_ink();
         self.refresh_tools_inner(refresh_faces);
         Ok(())
     }

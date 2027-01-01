@@ -53,7 +53,7 @@ enum RechoosePhase {
         open: bool,
         paused: bool,
         back: ReturnToStart,
-        recorded: Vec<PenEvent>,
+        recorded: Vec<(PenEvent, Option<layer_core::StrokeInk>)>,
         estimated: BTreeSet<u64>,
     },
 }
@@ -89,7 +89,7 @@ struct Redirect {
     target: RechooseTarget,
     chosen: RulerConstraint,
     next_cur: Option<usize>,
-    replay: Vec<PenEvent>,
+    replay: Vec<(PenEvent, Option<layer_core::StrokeInk>)>,
     down_ts: u64,
     down_view: u64,
     cancel_ts: u64,
@@ -151,7 +151,7 @@ impl<B: CanvasRenderer> UiSession<B> {
             RechoosePhase::GridTap => self.pen_contact = false,
             RechoosePhase::Drawing { .. } => {
                 let cancel = self.rechoose_cancel_event(r.first, r.last_ts);
-                let _ = self.deliver_paint_event(r.target, cancel, None);
+                let _ = self.deliver_paint_event(r.target, cancel, None, None);
                 if r.target == RechooseTarget::Paint { self.pen_contact = false; }
             }
         }
@@ -171,7 +171,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         match &mut r.phase {
             RechoosePhase::Drawing { recorded, estimated, .. } if estimated.contains(&event.sequence) => {
-                if let Some(saved) = recorded.iter_mut().find(|e| e.sequence == event.sequence) {
+                if let Some((saved, _)) = recorded.iter_mut().find(|(e, _)| e.sequence == event.sequence) {
                     patch_sample(saved, event);
                 }
                 if !event.flags.contains(SampleFlags::ESTIMATED) { estimated.remove(&event.sequence); }
@@ -199,24 +199,30 @@ impl<B: CanvasRenderer> UiSession<B> {
             flags: SampleFlags(first.flags.0 & !SampleFlags::CORRECTION.0),
             ..first
         };
-        if self.deliver_paint_event(next.target, cancel, None).is_err() { return false; }
+        let had_held = next.target == RechooseTarget::Paint && self.live_stroke.is_some_and(|s| s.key.0 == first.device_id && s.held_pending);
+        if self.deliver_paint_event(next.target, cancel, None, None).is_err() { return false; }
         if next.target == RechooseTarget::Paint {
             self.engine.set_ruler_redirect(
                 down_seq, next.chosen, old_down,
-                (!next.reset_leg).then_some(next.replay.as_slice()).into_iter().flatten().map(|e| e.sequence),
+                (!next.reset_leg).then_some(next.replay.as_slice()).into_iter().flatten().map(|(e, _)| e.sequence),
             );
         } else {
             self.engine.set_ruler_override(down_seq, next.chosen);
         }
-        if self.deliver_paint_event(next.target, down, Some(&carried)).is_err() {
+        if self.deliver_paint_event(next.target, down, Some(&carried), None).is_err() {
             self.engine.take_ruler_override(down_seq);
             return false;
         }
-        for &mv in &next.replay {
-            if self.deliver_paint_event(next.target, mv, None).is_err() { break; }
+        let replay_len = next.replay.len();
+        for (idx, &(mv, mv_ink)) in next.replay.iter().enumerate() {
+            if had_held && idx + 1 == replay_len && let Some(s) = self.live_stroke.as_mut().filter(|s| s.key.0 == first.device_id) {
+                s.held_pending = true;
+            }
+            if self.deliver_paint_event(next.target, mv, None, mv_ink).is_err() { break; }
         }
         if next.target == RechooseTarget::Paint {
             self.engine.bind_redirect_held_ink(old_down, (first.device_id, down_seq));
+            if had_held && let Some(s) = self.live_stroke.as_mut().filter(|s| s.key.0 == first.device_id) { s.held_pending = true; }
         }
         if let Some(r) = self.rulers.choosing.active.as_mut() {
             if next.reset_leg {
@@ -235,11 +241,11 @@ impl<B: CanvasRenderer> UiSession<B> {
                         && next.replay.len() < RECHOOSE_MAX_EVENTS;
                     *back = ReturnToStart::from_distance(next.dist_px);
                     estimated.clear();
-                    for mv in &next.replay {
+                    for &(mv, _) in &next.replay {
                         if mv.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(mv.sequence); }
                     }
                 } else {
-                    if let Some(last) = next.replay.last() && last.flags.contains(SampleFlags::ESTIMATED) {
+                    if let Some(&(last, _)) = next.replay.last() && last.flags.contains(SampleFlags::ESTIMATED) {
                         estimated.insert(last.sequence);
                     }
                     if next.replay.len() >= RECHOOSE_MAX_EVENTS { *open = false; }
@@ -250,19 +256,22 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.layer_interaction.changed = true;
         true
     }
-    pub(super) fn rechoose_pen(&mut self, target: RechooseTarget, event: PenEvent, down: Option<&layer_engine::ContactSettings>) -> Result<(), PenEvent> {
+    pub(super) fn rechoose_pen(
+        &mut self, target: RechooseTarget, event: PenEvent,
+        down: Option<&layer_engine::ContactSettings>, ink: Option<layer_core::StrokeInk>,
+    ) -> Result<(), PenEvent> {
         let predicted = event.flags.contains(SampleFlags::PREDICTED);
         if event.phase == PenPhase::Down && !predicted {
             if let Some(r) = self.rulers.choosing.active.as_ref() {
                 if r.device_id != event.device_id {
-                    return if matches!(r.phase, RechoosePhase::GridTap) { Ok(()) } else { self.deliver_paint_event(target, event, down) };
+                    return if matches!(r.phase, RechoosePhase::GridTap) { Ok(()) } else { self.deliver_paint_event(target, event, down, None) };
                 }
                 let prev = self.rulers.choosing.active.take().unwrap();
                 match prev.phase {
                     RechoosePhase::GridTap => self.pen_contact = false,
                     RechoosePhase::Drawing { .. } => {
                         let cancel = self.rechoose_cancel_event(prev.first, prev.last_ts);
-                        let _ = self.deliver_paint_event(prev.target, cancel, None);
+                        let _ = self.deliver_paint_event(prev.target, cancel, None, None);
                     }
                 }
                 self.end_live_stroke(Some(prev.device_id));
@@ -285,12 +294,12 @@ impl<B: CanvasRenderer> UiSession<B> {
                     down: down.cloned().unwrap_or_else(|| self.engine.contact_settings()), phase: RechoosePhase::GridTap,
                 });
                 self.pen_contact = true;
-                if target == RechooseTarget::Paint { self.confirm_raster_paint(&event); }
+                if target == RechooseTarget::Paint { self.confirm_raster_paint(&event, None); }
                 self.layer_interaction.changed = true;
                 return Ok(());
             }
-            self.deliver_paint_event(target, event, down)?;
-            if target == RechooseTarget::Paint && accepted { self.confirm_raster_paint(&event); }
+            self.deliver_paint_event(target, event, down, None)?;
+            if target == RechooseTarget::Paint && accepted { self.confirm_raster_paint(&event, Some((event.device_id, event.sequence))); }
             let started = match target {
                 RechooseTarget::Paint => accepted,
                 RechooseTarget::VectorLine => self.vector_lines.active(),
@@ -309,18 +318,18 @@ impl<B: CanvasRenderer> UiSession<B> {
             }
             return Ok(());
         }
-        let Some(r) = self.rulers.choosing.active.as_ref() else { return self.deliver_paint_event(target, event, down) };
+        let Some(r) = self.rulers.choosing.active.as_ref() else { return self.deliver_paint_event(target, event, down, ink) };
         if r.device_id != event.device_id {
             return if matches!(r.phase, RechoosePhase::GridTap | RechoosePhase::Drawing { paused: true, .. }) {
                 Ok(())
             } else {
-                self.deliver_paint_event(target, event, down)
+                self.deliver_paint_event(target, event, down, ink)
             };
         }
         let (target, start_surface, constraint, prev_resolved, last_ts, first_ts, first_view) =
             (r.target, r.first.surface_position, r.constraint, r.resolved, r.last_ts, r.first.timestamp_ns, r.first.view_revision);
         let suppress_predicted = matches!(r.phase, RechoosePhase::GridTap | RechoosePhase::Drawing { paused: true, .. });
-        if predicted { return if suppress_predicted { Ok(()) } else { self.deliver_paint_event(target, event, None) }; }
+        if predicted { return if suppress_predicted { Ok(()) } else { self.deliver_paint_event(target, event, None, None) }; }
         let scale = self.surface_scale().max(1e-6);
         match event.phase {
             PenPhase::Move => {
@@ -350,7 +359,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                             flags: SampleFlags(first.flags.0 & !SampleFlags::CORRECTION.0), ..first
                         };
                         self.engine.set_ruler_override(down_seq, chosen);
-                        self.deliver_paint_event(target, down, Some(&carried)).map_err(|_| { self.engine.take_ruler_override(down_seq); event })?;
+                        self.deliver_paint_event(target, down, Some(&carried), None).map_err(|_| { self.engine.take_ruler_override(down_seq); event })?;
                         if target != RechooseTarget::Paint { self.pen_contact = false; }
                         let moved = PenEvent { timestamp_ns: ts, ..event };
                         let open = constraint.has_choices() && dist_px <= RECHOOSE_OPEN_PX;
@@ -365,12 +374,12 @@ impl<B: CanvasRenderer> UiSession<B> {
                             r.phase = RechoosePhase::Drawing {
                                 cur: picked, open, paused: false,
                                 back: ReturnToStart::from_distance(dist_px),
-                                recorded: if open { vec![moved] } else { Vec::new() },
+                                recorded: if open { vec![(moved, ink)] } else { Vec::new() },
                                 estimated,
                             };
                         }
                         self.layer_interaction.changed = true;
-                        self.deliver_paint_event(target, moved, None)
+                        self.deliver_paint_event(target, moved, None, ink)
                     }
                     RechoosePhase::Drawing { paused: true, .. } => {
                         if dist_px <= RECHOOSE_REST_PX {
@@ -394,16 +403,16 @@ impl<B: CanvasRenderer> UiSession<B> {
                                     *paused = false;
                                     *r_open = open;
                                     *back = ReturnToStart::from_distance(dist_px);
-                                    *recorded = if open { vec![moved] } else { Vec::new() };
+                                    *recorded = if open { vec![(moved, ink)] } else { Vec::new() };
                                     if event.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(event.sequence); }
                                 }
                             }
                             self.layer_interaction.changed = true;
-                            return self.deliver_paint_event(target, moved, None);
+                            return self.deliver_paint_event(target, moved, None, ink);
                         }
                         if !self.paint_queue_ready(target, 3) { return Err(event); }
                         if !self.redirect_stroke(Redirect {
-                            target, chosen, next_cur: picked, replay: vec![moved],
+                            target, chosen, next_cur: picked, replay: vec![(moved, ink)],
                             down_ts: ts, down_view: event.view_revision, cancel_ts: ts, reset_leg: true, dist_px,
                         }) { return Err(event); }
                         Ok(())
@@ -438,7 +447,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                             } else {
                                 Vec::new()
                             };
-                            replay.push(event);
+                            replay.push((event, ink));
                             if !self.redirect_stroke(Redirect {
                                 target, chosen, next_cur: Some(next_idx), replay,
                                 down_ts: first_ts, down_view: first_view, cancel_ts, reset_leg: false, dist_px,
@@ -457,7 +466,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                                     *r_open = false;
                                     recorded.clear();
                                 } else if *r_open {
-                                    recorded.push(event);
+                                    recorded.push((event, ink));
                                     if recorded.len() >= RECHOOSE_MAX_EVENTS {
                                         *r_open = false;
                                         recorded.clear();
@@ -466,7 +475,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                                 if event.flags.contains(SampleFlags::ESTIMATED) { estimated.insert(event.sequence); }
                             }
                         }
-                        self.deliver_paint_event(target, event, None)
+                        self.deliver_paint_event(target, event, None, ink)
                     }
                 }
             }
@@ -476,19 +485,19 @@ impl<B: CanvasRenderer> UiSession<B> {
                 match r.phase {
                     RechoosePhase::GridTap if event.phase == PenPhase::Up => {
                         self.pen_contact = false;
-                        if self.deliver_paint_event(r.target, r.first, Some(&r.down)).is_err() {
+                        if self.deliver_paint_event(r.target, r.first, Some(&r.down), None).is_err() {
                             self.rulers.choosing.active = Some(r);
                             self.pen_contact = true;
                             return Err(event);
                         }
                         if r.target != RechooseTarget::Paint { self.pen_contact = false; }
-                        let out = self.deliver_paint_event(r.target, event, None);
+                        let out = self.deliver_paint_event(r.target, event, None, ink);
                         self.sync_stroke_pinned_masks();
                         out
                     }
                     RechoosePhase::GridTap => { self.pen_contact = false; self.sync_stroke_pinned_masks(); Ok(()) }
                     RechoosePhase::Drawing { .. } => {
-                        let out = self.deliver_paint_event(r.target, event, None);
+                        let out = self.deliver_paint_event(r.target, event, None, if event.phase == PenPhase::Up { ink } else { None });
                         self.sync_stroke_pinned_masks();
                         out
                     }
@@ -1705,6 +1714,24 @@ mod tests {
         settle_frames(&mut gs, t3 + 320_000_000);
     }
 
+    fn final_leg_recording(s: &UiSession<Recorder>) -> (f32, Vec<(u32, f32)>) {
+        let recs = layer_engine::recording::read(s.engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+        let mut contacts = Vec::new();
+        for r in &recs {
+            if let layer_engine::recording::Record::Contact(json) = r {
+                let c: layer_engine::recording::Contact = serde_json::from_str(json).unwrap();
+                contacts.push(c.brush.diameter);
+            }
+        }
+        let last_id = contacts.len() as u64;
+        assert!(last_id >= 1);
+        let inks = recs.iter().filter_map(|r| match *r {
+            layer_engine::recording::Record::Ink { contact, ordinal, ink } if contact == last_id => Some((ordinal, ink.diameter)),
+            _ => None,
+        }).collect();
+        (contacts[last_id as usize - 1], inks)
+    }
+
     #[test]
     fn perspective_rechoose_keeps_captured_start_through_redirect_grid_tap_and_full_fifo() {
         let make_grid = || {
@@ -1729,6 +1756,7 @@ mod tests {
         let gpress = gmap.map(Point { x: gsize * 0.35, y: gsize * 0.35 }).unwrap();
         let t0 = 1_000_000_000u64;
         let cid = UiSession::<Recorder>::setting_contact_id(1).unwrap();
+        tap.engine.recording.lock().unwrap().start("test").unwrap();
         tap.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 1 }).unwrap();
         tap.pen(pen_event_at(&tap, 1, PenPhase::Down, [gpress.x, gpress.y], t0, 1.0, SampleFlags::PRIMARY));
         assert!(tap.rulers.choosing.active.is_some());
@@ -1736,8 +1764,8 @@ mod tests {
         assert_eq!(tap.state.brush.diameter, 18.);
         tap.pen(pen_event_at(&tap, 2, PenPhase::Up, [gpress.x, gpress.y], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
         settle_frames(&mut tap, t0 + 20_000_000);
-        let tap_r = canvas_dabs(&tap).iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
-        assert!(tap_r > 18., "grid tap must deliver captured 42 after Cancel: {tap_r}");
+        tap.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        assert_eq!(final_leg_recording(&tap), (42.0, vec![(1, 18.0)]), "grid tap keeps Down 42 and delivers 18 on Up");
 
         let mut redir = make_grid();
         let gguide = redir.selected_ruler().unwrap().geometry.perspective().unwrap();
@@ -1745,6 +1773,7 @@ mod tests {
         let gd1 = layer_core::Perspective::target_direction(gguide.targets()[1], gpress).unwrap();
         let gu = redir.ruler_unit();
         let cid2 = UiSession::<Recorder>::setting_contact_id(2).unwrap();
+        redir.engine.recording.lock().unwrap().start("test").unwrap();
         redir.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 2 }).unwrap();
         redir.pen(pen_event_at(&redir, 1, PenPhase::Down, [gpress.x, gpress.y], t0, 1.0, SampleFlags::PRIMARY));
         redir.dispatch(ControlInput::cancel(cid2)).unwrap();
@@ -1754,9 +1783,37 @@ mod tests {
         redir.pen(pen_event_at(&redir, 3, PenPhase::Move, [gpress.x + gd1.x * 45. * gu, gpress.y + gd1.y * 45. * gu], t0 + 20_000_000, 1.0, SampleFlags::PRIMARY));
         redir.pen(pen_event_at(&redir, 4, PenPhase::Up, [gpress.x + gd1.x * 90. * gu, gpress.y + gd1.y * 90. * gu], t0 + 30_000_000, 1.0, SampleFlags::PRIMARY));
         settle_frames(&mut redir, t0 + 40_000_000);
+        redir.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
         assert!(redir.engine.backend().reset_submits >= 1, "redirect must have run");
-        let redir_r = canvas_dabs(&redir).iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
-        assert!(redir_r > 18., "redirected grid stroke must keep captured 42 after Cancel: {redir_r}");
+        assert_eq!(final_leg_recording(&redir), (42.0, vec![(1, 18.0)]), "redirected grid stroke keeps Down 42 and delivers 18 on first Move");
+
+        let mut swallowed = make_grid();
+        swallowed.engine.recording.lock().unwrap().start("test").unwrap();
+        swallowed.pen(pen_event_at(&swallowed, 1, PenPhase::Down, [gpress.x, gpress.y], t0, 1.0, SampleFlags::PRIMARY));
+        swallowed.dispatch(UiAction::SetBrushSize { value: 36. }).unwrap();
+        swallowed.pen(pen_event_at(&swallowed, 2, PenPhase::Move, [gpress.x + gd0.x * 1. * gu, gpress.y + gd0.y * 1. * gu], t0 + 5_000_000, 1.0, SampleFlags::PRIMARY));
+        swallowed.pen(pen_event_at(&swallowed, 3, PenPhase::Move, [gpress.x + gd0.x * 14. * gu, gpress.y + gd0.y * 14. * gu], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        swallowed.pen(pen_event_at(&swallowed, 4, PenPhase::Up, [gpress.x + gd0.x * 40. * gu, gpress.y + gd0.y * 40. * gu], t0 + 20_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut swallowed, t0 + 30_000_000);
+        swallowed.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        assert_eq!(final_leg_recording(&swallowed), (18.0, vec![(1, 36.0)]), "change on swallowed grid Move reaches first delivered Move");
+
+        let mut reset_leg = make_grid();
+        reset_leg.engine.recording.lock().unwrap().start("test").unwrap();
+        reset_leg.pen(pen_event_at(&reset_leg, 1, PenPhase::Down, [gpress.x, gpress.y], t0, 1.0, SampleFlags::PRIMARY));
+        reset_leg.dispatch(UiAction::SetBrushSize { value: 42. }).unwrap();
+        reset_leg.pen(pen_event_at(&reset_leg, 2, PenPhase::Move, [gpress.x + gd0.x * 40. * gu, gpress.y + gd0.y * 40. * gu], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        reset_leg.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+        reset_leg.pen(pen_event_at(&reset_leg, 3, PenPhase::Move, [gpress.x, gpress.y], t0 + 20_000_000, 1.0, SampleFlags::PRIMARY));
+        reset_leg.frame(t0 + 20_000_000, t0 + 20_000_000).unwrap();
+        reset_leg.frame(t0 + 620_000_000, t0 + 620_000_000).unwrap();
+        assert!(reset_leg.held_perspective_constraint().is_some());
+        reset_leg.pen(pen_event_at(&reset_leg, 4, PenPhase::Move, [gpress.x + gd1.x * 40. * gu, gpress.y + gd1.y * 40. * gu], t0 + 630_000_000, 1.0, SampleFlags::PRIMARY));
+        reset_leg.pen(pen_event_at(&reset_leg, 5, PenPhase::Up, [gpress.x + gd1.x * 60. * gu, gpress.y + gd1.y * 60. * gu], t0 + 640_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut reset_leg, t0 + 650_000_000);
+        reset_leg.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        assert!(reset_leg.engine.backend().reset_submits >= 1, "reset leg redirected");
+        assert_eq!(final_leg_recording(&reset_leg), (18.0, vec![(1, 42.0)]), "reset leg retaining one Move still delivers 42");
 
         let mut full = make_grid();
         full.pen(pen_event_at(&full, 1, PenPhase::Down, [gpress.x, gpress.y], t0, 1.0, SampleFlags::PRIMARY));
@@ -1766,7 +1823,7 @@ mod tests {
         let filler = pen_event_at(&full, 50, PenPhase::Hover, [gpress.x, gpress.y], t0 + 11_000_000, 0., SampleFlags::PRIMARY);
         while full.pen.free_slots() > 1 { full.pen.push(filler).unwrap(); }
         let redirect_ev = pen_event_at(&full, 3, PenPhase::Move, [gpress.x + gd1.x * 45. * gu, gpress.y + gd1.y * 45. * gu], t0 + 20_000_000, 1.0, SampleFlags::PRIMARY);
-        assert!(full.rechoose_pen(RechooseTarget::Paint, redirect_ev, None).is_err());
+        assert!(full.rechoose_pen(RechooseTarget::Paint, redirect_ev, None, None).is_err());
         assert_eq!(full.rulers.choosing.active.as_ref().unwrap().active_down_seq, active_seq_before, "full FIFO must not expose undelivered replacement");
     }
 
@@ -1793,6 +1850,7 @@ mod tests {
             let gmap = gguide.grid_map(tap.page_size().x).unwrap();
             let gsize = gguide.grid.unwrap().size;
             let gpress = gmap.map(Point { x: gsize * 0.35, y: gsize * 0.35 }).unwrap();
+            tap.engine.recording.lock().unwrap().start("test").unwrap();
             tap.pen(pen_event_at(&tap, 1, PenPhase::Down, [gpress.x, gpress.y], t0, 1.0, SampleFlags::PRIMARY));
             if via_contact {
                 tap.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 1 }).unwrap();
@@ -1801,14 +1859,15 @@ mod tests {
             }
             tap.pen(pen_event_at(&tap, 2, PenPhase::Up, [gpress.x, gpress.y], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
             settle_frames(&mut tap, t0 + 20_000_000);
-            let r = canvas_dabs(&tap).iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
-            assert!(r > 0. && r < 11., "grid tap with absent start freezes size 18 (via_contact={via_contact}): {r}");
+            tap.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+            assert_eq!(final_leg_recording(&tap), (18.0, vec![(1, 42.0)]), "stationary tap Down 18 and Up 42 (via_contact={via_contact})");
 
             let mut redir = make_grid();
             let gguide = redir.selected_ruler().unwrap().geometry.perspective().unwrap();
             let gd0 = layer_core::Perspective::target_direction(gguide.targets()[0], gpress).unwrap();
             let gd1 = layer_core::Perspective::target_direction(gguide.targets()[1], gpress).unwrap();
             let gu = redir.ruler_unit();
+            redir.engine.recording.lock().unwrap().start("test").unwrap();
             redir.pen(pen_event_at(&redir, 1, PenPhase::Down, [gpress.x, gpress.y], t0, 1.0, SampleFlags::PRIMARY));
             redir.pen(pen_event_at(&redir, 2, PenPhase::Move, [gpress.x + gd0.x * 10. * gu, gpress.y + gd0.y * 10. * gu], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
             redir.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
@@ -1820,9 +1879,9 @@ mod tests {
             redir.pen(pen_event_at(&redir, 3, PenPhase::Move, [gpress.x + gd1.x * 45. * gu, gpress.y + gd1.y * 45. * gu], t0 + 20_000_000, 1.0, SampleFlags::PRIMARY));
             redir.pen(pen_event_at(&redir, 4, PenPhase::Up, [gpress.x + gd1.x * 90. * gu, gpress.y + gd1.y * 90. * gu], t0 + 30_000_000, 1.0, SampleFlags::PRIMARY));
             settle_frames(&mut redir, t0 + 40_000_000);
+            redir.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
             assert!(redir.engine.backend().reset_submits >= 1);
-            let r = canvas_dabs(&redir).iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
-            assert!(r > 0. && r < 11., "redirect with absent start freezes size 18 (via_contact={via_contact}): {r}");
+            assert_eq!(final_leg_recording(&redir), (18.0, vec![(2, 42.0)]), "redirect Down 18, Move1 18, Move2 42, Up 42 (via_contact={via_contact})");
         }
 
         let make_ve = || {
@@ -1955,5 +2014,250 @@ mod tests {
         settle_frames(&mut s, now + 16_000_000);
         assert_eq!(s.engine.live_edit_preset_id(), Some(pb));
         assert!((s.tools.brush(pb).unwrap().diameter - 56.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn dry_stroke_slider_cancel_before_up_through_perspective_redirect() {
+        let mut s = page_session();
+        put_perspective(&mut s, PerspectivePreset::TwoPoint);
+        invoke(&mut s, CommandId::Brush);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+        settle_frames(&mut s, 10_000_000);
+        let unit = s.ruler_unit();
+        let start = [400., 700.];
+        let hook = [start[0] + 10. * unit, start[1] - 3. * unit];
+        let steer = [start[0] + 3. * unit, start[1] - 42. * unit];
+        let end = [start[0], start[1] - 110. * unit];
+        let t0 = 1_000_000_000u64;
+        let size_act = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        s.pen(pen_event_at(&s, 1, PenPhase::Down, start, t0, 1.0, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 2, PenPhase::Move, hook, t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+        let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(701);
+        assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, size_act(ContactPhase::Down, Some(8.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(24.0)))).unwrap().control_admitted);
+        s.pen(pen_event_at(&s, 3, PenPhase::Move, steer, t0 + 20_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t0 + 20_000_000, t0 + 20_000_000).unwrap();
+        assert!(s.engine.backend().reset_submits >= 1, "redirect ran");
+        assert!(s.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+        s.pen(pen_event_at(&s, 4, PenPhase::Move, end, t0 + 30_000_000, 1.0, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 5, PenPhase::Up, end, t0 + 40_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t0 + 50_000_000);
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        assert_eq!(final_leg_recording(&s), (8.0, vec![(2, 24.0), (3, 8.0)]));
+    }
+
+    #[test]
+    fn timed_spray_live_controls_match_replay_across_child_queue_fifo_rename_and_redirect() {
+        use crate::{BrushLibraryAction, LibraryKey, ManagedWorkspace};
+        let size_act = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+        let configure_spray = |s: &mut UiSession<Recorder>, child_only: bool| {
+            s.select_brush(DefaultBrushPreset::Airbrush as u32).unwrap();
+            let p = s.state.brush.preset;
+            s.dispatch(UiAction::SetBrushSize { value: 20.0 }).unwrap();
+            s.try_mutate_session(|m| {
+                m.tools.set_override(p, "stabilization", 0.0, m.localization)?;
+                m.tools.set_override(p, "size@pressure", 0.0, m.localization)?;
+                if child_only {
+                    m.tools.set_override(p, "timed_emission", 0.0, m.localization)?;
+                    m.tools.set_override(p, "second_mode", f32::from(layer_core::SecondBrushJoin::Normal as u8), m.localization)?;
+                    m.tools.set_override(p, "second_size", 1.0, m.localization)?;
+                    m.tools.set_override(p, "second_size@pressure", 0.0, m.localization)?;
+                    m.tools.set_override(p, "second_timed_emission", 100.0, m.localization)
+                } else {
+                    m.tools.set_override(p, "timed_emission", 100.0, m.localization)
+                }
+            }).unwrap();
+            s.reconfigure_active_brush().unwrap();
+            settle_frames(s, 10_000_000);
+            s.engine.backend_mut().canvas_batches.clear();
+        };
+
+        for child_only in [false, true] {
+            let mut s = page_session();
+            configure_spray(&mut s, child_only);
+            let brush_at_down = s.engine.configured_brush().clone();
+            let t0 = 1_000_000_000u64;
+            s.engine.recording.lock().unwrap().start("test").unwrap();
+            let ev_d = pen_event_at(&s, 1, PenPhase::Down, [400., 500.], t0, 1.0, SampleFlags::PRIMARY);
+            s.pen(ev_d);
+            s.frame(t0, t0).unwrap();
+            s.frame(t0 + 120_000_000, t0 + 120_000_000).unwrap();
+            let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+            let cid = UiSession::<Recorder>::test_contact_id(801);
+            assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, size_act(ContactPhase::Down, Some(20.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(40.0)))).unwrap().control_admitted);
+            s.frame(t0 + 150_000_000, t0 + 150_000_000).unwrap();
+            assert!(s.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+            let ev_m = pen_event_at(&s, 2, PenPhase::Move, [460., 500.], t0 + 160_000_000, 1.0, SampleFlags::PRIMARY);
+            let ev_u = pen_event_at(&s, 3, PenPhase::Up, [460., 500.], t0 + 170_000_000, 1.0, SampleFlags::PRIMARY);
+            s.pen(ev_m);
+            s.pen(ev_u);
+            settle_frames(&mut s, t0 + 180_000_000);
+            s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+
+            let live_dabs = canvas_dabs(&s);
+            let match_tip = |d: &layer_render::Dab| if child_only { d.is_second_tip() } else { !d.is_second_tip() };
+            assert!(live_dabs.iter().any(|d| match_tip(d) && (d.radii[0] * 2.0 - 40.0).abs() < 1.0), "child_only={child_only}: timed print at 40");
+            assert!(live_dabs.iter().rev().find(|d| match_tip(d)).is_some_and(|d| (d.radii[0] * 2.0 - 20.0).abs() < 1.0), "child_only={child_only}: return to 20 on real Move");
+
+            let recs = layer_engine::recording::read(s.engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+            let mut timed_by_ord: std::collections::BTreeMap<u32, (Vec<layer_core::TimedInkChange>, u32)> = Default::default();
+            let mut ink_by_ord: std::collections::BTreeMap<u32, layer_core::StrokeInk> = Default::default();
+            for r in &recs {
+                match *r {
+                    layer_engine::recording::Record::TimedInk { ordinal, silence_micros, entry, .. } => {
+                        let slot = timed_by_ord.entry(ordinal).or_default();
+                        if let Some(e) = entry { slot.0.push(e); }
+                        slot.1 = slot.1.max(silence_micros);
+                    }
+                    layer_engine::recording::Record::Ink { ordinal, ink, .. } => { ink_by_ord.insert(ordinal, ink); }
+                    _ => {}
+                }
+            }
+            let mut rep = page_session();
+            rep.engine.set_brush(brush_at_down).unwrap();
+            settle_frames(&mut rep, 10_000_000);
+            rep.engine.backend_mut().canvas_batches.clear();
+            rep.pen.push(ev_d).unwrap();
+            rep.engine.capture_queued_contact(ev_d);
+            if let Some((entries, silence)) = timed_by_ord.get(&0) {
+                rep.engine.queue_timed_ink_replay(ev_d, entries.clone(), *silence);
+            }
+            rep.pen.push(ev_m).unwrap();
+            rep.engine.capture_queued_contact(ev_m);
+            if let Some(&ink) = ink_by_ord.get(&1) { rep.engine.queue_ink_change(ev_m, ink); }
+            rep.pen.push(ev_u).unwrap();
+            rep.engine.capture_queued_contact(ev_u);
+            if let Some(&ink) = ink_by_ord.get(&2) { rep.engine.queue_ink_change(ev_u, ink); }
+            settle_frames(&mut rep, t0 + 180_000_000);
+            let rep_dabs = canvas_dabs(&rep);
+            let sig = |ds: &[layer_render::Dab]| ds.iter().map(|d| (d.is_second_tip(), (d.center.x * 10.0).round() as i32, (d.radii[0] * 10.0).round() as i32)).collect::<Vec<_>>();
+            assert_eq!(sig(&rep_dabs), sig(&live_dabs), "recording replay matches live print and return (child_only={child_only})");
+        }
+
+        let mut withdrawn = page_session();
+        configure_spray(&mut withdrawn, false);
+        let t0 = 1_000_000_000u64;
+        withdrawn.engine.recording.lock().unwrap().start("test").unwrap();
+        withdrawn.pen(pen_event_at(&withdrawn, 1, PenPhase::Down, [400., 500.], t0, 1.0, SampleFlags::PRIMARY));
+        withdrawn.frame(t0, t0).unwrap();
+        let size_ref = withdrawn.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(802);
+        assert!(withdrawn.dispatch(ControlInput::down(size_ref, cid, withdrawn.state.phone.turn_generation, size_act(ContactPhase::Down, Some(20.0)))).unwrap().control_admitted);
+        assert!(withdrawn.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(40.0)))).unwrap().control_admitted);
+        assert!(withdrawn.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+        withdrawn.pen(pen_event_at(&withdrawn, 2, PenPhase::Move, [460., 500.], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        withdrawn.pen(pen_event_at(&withdrawn, 3, PenPhase::Up, [460., 500.], t0 + 20_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut withdrawn, t0 + 30_000_000);
+        withdrawn.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let recs = layer_engine::recording::read(withdrawn.engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+        assert!(!recs.iter().any(|r| matches!(r, layer_engine::recording::Record::Ink { .. } | layer_engine::recording::Record::TimedInk { entry: Some(_), .. })), "withdrawn before first due tick records no change");
+
+        let mut lifted = page_session();
+        configure_spray(&mut lifted, false);
+        lifted.pen(pen_event_at(&lifted, 1, PenPhase::Down, [400., 500.], t0, 1.0, SampleFlags::PRIMARY));
+        lifted.pen(pen_event_at(&lifted, 2, PenPhase::Up, [400., 500.], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        lifted.dispatch(UiAction::SetBrushSize { value: 40.0 }).unwrap();
+        settle_frames(&mut lifted, t0 + 150_000_000);
+        assert!(canvas_dabs(&lifted).iter().all(|d| d.radii[0] * 2.0 < 30.0), "no change after lift");
+
+        let mut queued = page_session();
+        configure_spray(&mut queued, false);
+        queued.renderer_mut().painting_unready = true;
+        queued.pen(pen_event_at(&queued, 1, PenPhase::Down, [400., 500.], t0, 1.0, SampleFlags::PRIMARY));
+        let size_ref = queued.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(803);
+        assert!(queued.dispatch(ControlInput::down(size_ref, cid, queued.state.phone.turn_generation, size_act(ContactPhase::Down, Some(20.0)))).unwrap().control_admitted);
+        assert!(queued.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(40.0)))).unwrap().control_admitted);
+        queued.renderer_mut().painting_unready = false;
+        queued.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+        queued.frame(t0 + 140_000_000, t0 + 140_000_000).unwrap();
+        queued.pen(pen_event_at(&queued, 2, PenPhase::Up, [400., 500.], t0 + 150_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut queued, t0 + 160_000_000);
+        assert!(canvas_dabs(&queued).iter().any(|d| (d.radii[0] * 2.0 - 40.0).abs() < 1.0), "queued Down delivers held ink once ready");
+
+        let mut fifo = page_session();
+        configure_spray(&mut fifo, false);
+        fifo.engine.recording.lock().unwrap().start("test").unwrap();
+        fifo.pen(pen_event_at(&fifo, 1, PenPhase::Down, [400., 500.], t0, 1.0, SampleFlags::PRIMARY));
+        let filler = pen_event_at(&fifo, 50, PenPhase::Hover, [400., 500.], t0 + 1_000_000, 0.0, SampleFlags::PRIMARY);
+        while fifo.pen.free_slots() > 0 { fifo.pen.push(filler).unwrap(); }
+        fifo.pen(pen_event_at(&fifo, 2, PenPhase::Move, [440., 500.], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        assert!(!fifo.deferred_edits.is_empty(), "Move 1 waits behind full FIFO");
+        let size_ref = fifo.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(804);
+        assert!(fifo.dispatch(ControlInput::down(size_ref, cid, fifo.state.phone.turn_generation, size_act(ContactPhase::Down, Some(20.0)))).unwrap().control_admitted);
+        assert!(fifo.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(40.0)))).unwrap().control_admitted);
+        fifo.frame(t0 + 20_000_000, t0 + 20_000_000).unwrap();
+        fifo.frame(t0 + 150_000_000, t0 + 150_000_000).unwrap();
+        fifo.pen(pen_event_at(&fifo, 3, PenPhase::Move, [480., 500.], t0 + 160_000_000, 1.0, SampleFlags::PRIMARY));
+        fifo.pen(pen_event_at(&fifo, 4, PenPhase::Up, [480., 500.], t0 + 170_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut fifo, t0 + 180_000_000);
+        fifo.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        assert_eq!(final_leg_recording(&fifo), (20.0, vec![(2, 40.0)]), "full FIFO held ink does not overtake waiting Move 1");
+
+        let mut ren = page_session();
+        configure_spray(&mut ren, false);
+        ren.configure_workspace_manager(ManagedWorkspace {
+            id: "test".into(), name: "Painting".into(), baseline: crate::durable_layout(&ren.state.workspace.layout),
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+        }).unwrap();
+        ren.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+        ren.engine.recording.lock().unwrap().start("test").unwrap();
+        ren.pen(pen_event_at(&ren, 1, PenPhase::Down, [400., 500.], t0, 1.0, SampleFlags::PRIMARY));
+        ren.frame(t0, t0).unwrap();
+        let size_ref = ren.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(805);
+        assert!(ren.dispatch(ControlInput::down(size_ref, cid, ren.state.phone.turn_generation, size_act(ContactPhase::Down, Some(20.0)))).unwrap().control_admitted);
+        assert!(ren.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(40.0)))).unwrap().control_admitted);
+        assert!(ren.dispatch(ControlInput::up(cid, size_act(ContactPhase::Up, Some(40.0)))).unwrap().control_admitted);
+        ren.frame(t0 + 130_000_000, t0 + 130_000_000).unwrap();
+        assert!(canvas_dabs(&ren).iter().any(|d| (d.radii[0] * 2.0 - 40.0).abs() < 1.0), "projected spray prints 40 before rename reply");
+        let op = ren.state.requests.iter().rev().find_map(|r| match &r.kind {
+            HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+            _ => None,
+        }).unwrap();
+        let loc = ren.localization().clone();
+        let receipt = op.apply(&mut ren.tools.snapshot(), &mut ren.state.tool_slots.clone(), &loc).unwrap();
+        ren.apply_accepted_brush_op(None, None, receipt).unwrap();
+        ren.pen(pen_event_at(&ren, 2, PenPhase::Move, [460., 500.], t0 + 140_000_000, 1.0, SampleFlags::PRIMARY));
+        ren.pen(pen_event_at(&ren, 3, PenPhase::Up, [460., 500.], t0 + 150_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut ren, t0 + 160_000_000);
+        ren.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        assert_eq!(final_leg_recording(&ren), (20.0, vec![(1, 40.0)]), "rename reply adds no duplicate change");
+
+        let mut redir = page_session();
+        put_perspective(&mut redir, PerspectivePreset::TwoPoint);
+        configure_spray(&mut redir, false);
+        let unit = redir.ruler_unit();
+        let start = [400., 700.];
+        let hook = [start[0] + 10. * unit, start[1] - 3. * unit];
+        let steer = [start[0] + 3. * unit, start[1] - 42. * unit];
+        let end = [start[0], start[1] - 110. * unit];
+        redir.pen(pen_event_at(&redir, 10, PenPhase::Down, start, t0, 1.0, SampleFlags::PRIMARY));
+        redir.pen(pen_event_at(&redir, 11, PenPhase::Move, hook, t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        redir.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+        let size_ref = redir.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(806);
+        assert!(redir.dispatch(ControlInput::down(size_ref, cid, redir.state.phone.turn_generation, size_act(ContactPhase::Down, Some(20.0)))).unwrap().control_admitted);
+        assert!(redir.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(40.0)))).unwrap().control_admitted);
+        redir.frame(t0 + 130_000_000, t0 + 130_000_000).unwrap();
+        redir.pen(pen_event_at(&redir, 12, PenPhase::Move, steer, t0 + 140_000_000, 1.0, SampleFlags::PRIMARY));
+        redir.frame(t0 + 140_000_000, t0 + 140_000_000).unwrap();
+        assert_ne!(redir.rulers.choosing.active.as_ref().unwrap().active_down_seq, 10);
+        assert!(redir.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(56.0)))).unwrap().control_admitted);
+        redir.frame(t0 + 260_000_000, t0 + 260_000_000).unwrap();
+        assert!(redir.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+        redir.pen(pen_event_at(&redir, 13, PenPhase::Move, end, t0 + 270_000_000, 1.0, SampleFlags::PRIMARY));
+        redir.pen(pen_event_at(&redir, 14, PenPhase::Up, end, t0 + 280_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut redir, t0 + 290_000_000);
+        let rdabs = canvas_dabs(&redir);
+        assert!(rdabs.iter().any(|d| (d.radii[0] * 2.0 - 56.0).abs() < 1.0), "redirect rebinds live slider held ink to new key");
+        assert!(rdabs.last().is_some_and(|d| (d.radii[0] * 2.0 - 20.0).abs() < 1.0), "cancel after redirect returns to 20");
     }
 }

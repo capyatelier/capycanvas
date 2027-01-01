@@ -91,7 +91,8 @@ impl From<&str> for GateError {
 
 pub(crate) type GateResult<T> = Result<T, GateError>;
 
-type QueuedBrushEntry = (DrawingPoint, QueuedBrushInput, crate::control_offers::EditPlaces, Option<(u64, u64)>);
+use crate::session::deferred_edits::QueuedStroke;
+type QueuedBrushEntry = (DrawingPoint, QueuedBrushInput, crate::control_offers::EditPlaces, QueuedStroke);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BrushOpQueue {
@@ -178,7 +179,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_op_queue.replayed.unwrap_or_else(|| self.drawing_point_now())
     }
 
-    pub(crate) fn pop_queued_brush_input(&mut self) -> Option<(QueuedBrushInput, Option<(u64, u64)>)> {
+    pub(crate) fn pop_queued_brush_input(&mut self) -> Option<(QueuedBrushInput, QueuedStroke)> {
         let ready = !self.has_pending_brush_op()
             && matches!(self.workspace_access, crate::WorkspaceAccess::Writable | crate::WorkspaceAccess::Closed);
         let next = ready.then(|| self.brush_op_queue.queued.pop_front()).flatten();
@@ -206,11 +207,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                         _ => self.edit_action(action).places,
                     },
                 };
-                let stroke = self.replaying_deferred_stroke
-                    .unwrap_or_else(|| self.deferred_stroke_tag(action, self.deferred_action_preview(action), places));
+                let stroke = if let Some((tag, carried)) = self.replaying_deferred_stroke.as_mut() {
+                    (*tag, carried.take())
+                } else {
+                    (self.deferred_stroke_tag(action, self.deferred_action_preview(action), places), None)
+                };
                 (places, stroke)
             }
-            _ => (crate::control_offers::EditPlaces::NONE, None),
+            _ => (crate::control_offers::EditPlaces::NONE, (None, None)),
         };
         self.brush_op_queue.queued.push_back((self.drawing_point(), input, places, stroke));
     }

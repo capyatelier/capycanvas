@@ -389,8 +389,28 @@ mod clipboard_checks {
         }
     }
 
-    fn contact_sizes_across_brush_change(deferred: bool, during_contact: bool, toolbar: bool) -> Vec<Vec<[f32; 2]>> {
+    type RecordedLeg = (f32, Vec<(u32, f32)>);
+
+    fn recorded_legs(s: &UiSession<Recorder>) -> Vec<RecordedLeg> {
+        let recs = layer_engine::recording::read(s.engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+        let mut contacts = Vec::new();
+        for r in &recs {
+            if let layer_engine::recording::Record::Contact(json) = r {
+                let c: layer_engine::recording::Contact = serde_json::from_str(json).unwrap();
+                contacts.push((c.brush.diameter, Vec::new()));
+            }
+        }
+        for r in &recs {
+            if let layer_engine::recording::Record::Ink { contact, ordinal, ink } = *r {
+                contacts[(contact - 1) as usize].1.push((ordinal, ink.diameter));
+            }
+        }
+        contacts
+    }
+
+    fn contact_sizes_across_brush_change(preset: Option<u32>, deferred: bool, during_contact: bool, toolbar: bool) -> (Vec<Vec<[f32; 2]>>, Vec<RecordedLeg>) {
         let mut s = clip_session();
+        if let Some(id) = preset { s.select_brush(id).unwrap(); }
         let resize = |s: &mut UiSession<Recorder>, value: f32| {
             let action = if toolbar {
                 s.test_wrap_control(ControlSurface::ToolPanel, UiAction::SetToolSetting { id: "size".into(), value }).unwrap()
@@ -408,6 +428,7 @@ mod clipboard_checks {
                 crate::session::deferred_edits::EditInput::Action(UiAction::Invoke { command: CommandId::Undo }))));
         }
         let context = s.state().toolbar_context();
+        s.engine.recording.lock().unwrap().start("test").unwrap();
         pen_at(&mut s, 10, PenPhase::Down, [100., 100.]);
         if during_contact { resize(&mut s, 43.); }
         pen_at(&mut s, 11, PenPhase::Up, [110., 100.]);
@@ -424,6 +445,7 @@ mod clipboard_checks {
                 contacts.push(s.renderer_mut().recorded_dabs[dabs..].iter().map(|dab| dab.radii).collect());
             }
         }
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
         assert_eq!(contacts.len(), 2, "both contacts commit without stalling");
         assert_eq!(s.engine.configured_brush().diameter, 43.);
         assert_eq!(s.state.brush.diameter, 43.);
@@ -432,26 +454,40 @@ mod clipboard_checks {
             let document = s.engine.document();
             assert_eq!(document.scene().occurrence(document.working.occurrence.unwrap()).unwrap().opacity, 1.);
         }
-        contacts
+        (contacts, recorded_legs(&s))
     }
 
     #[test]
     fn queued_contact_keeps_the_brush_size_from_down_when_size_changes_during_contact() {
-        let immediate = contact_sizes_across_brush_change(false, true, false);
+        let (immediate, _) = contact_sizes_across_brush_change(None, false, true, false);
         assert_ne!(immediate[0][0], immediate[1][0]);
         for toolbar in [false, true] {
-            assert_eq!(contact_sizes_across_brush_change(false, true, toolbar), immediate);
-            assert_eq!(contact_sizes_across_brush_change(true, true, toolbar), immediate);
+            assert_eq!(contact_sizes_across_brush_change(None, false, true, toolbar).0, immediate);
+            assert_eq!(contact_sizes_across_brush_change(None, true, true, toolbar).0, immediate);
+        }
+        let gpen = Some(layer_core::DefaultBrushPreset::GPen as u32);
+        for deferred in [false, true] {
+            for toolbar in [false, true] {
+                let (_, legs) = contact_sizes_across_brush_change(gpen, deferred, true, toolbar);
+                assert_eq!(legs, vec![(19.0, vec![(1, 43.0)]), (43.0, vec![])], "deferred={deferred} toolbar={toolbar}");
+            }
         }
     }
 
     #[test]
     fn queued_contact_brush_size_changes_after_up_apply_to_the_next_contact() {
-        let immediate = contact_sizes_across_brush_change(false, false, false);
+        let (immediate, _) = contact_sizes_across_brush_change(None, false, false, false);
         assert_ne!(immediate[0][0], immediate[1][0]);
         for toolbar in [false, true] {
-            assert_eq!(contact_sizes_across_brush_change(false, false, toolbar), immediate);
-            assert_eq!(contact_sizes_across_brush_change(true, false, toolbar), immediate);
+            assert_eq!(contact_sizes_across_brush_change(None, false, false, toolbar).0, immediate);
+            assert_eq!(contact_sizes_across_brush_change(None, true, false, toolbar).0, immediate);
+        }
+        let gpen = Some(layer_core::DefaultBrushPreset::GPen as u32);
+        for deferred in [false, true] {
+            for toolbar in [false, true] {
+                let (_, legs) = contact_sizes_across_brush_change(gpen, deferred, false, toolbar);
+                assert_eq!(legs, vec![(19.0, vec![]), (43.0, vec![])], "deferred={deferred} toolbar={toolbar}");
+            }
         }
     }
 
