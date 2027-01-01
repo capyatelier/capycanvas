@@ -887,12 +887,14 @@ pub struct PalmTouch {
     pub controls_ignored: bool,
     pub rollback: bool,
     pub wait_for_slop: bool,
+    pub paired_control: bool,
 }
 
 impl PalmTouch {
-    pub const NONE: Self = Self { controls_ignored: false, rollback: false, wait_for_slop: false };
-    pub const ROLLBACK: Self = Self { controls_ignored: false, rollback: true, wait_for_slop: false };
-    pub const WAIT_FOR_SLOP: Self = Self { controls_ignored: false, rollback: false, wait_for_slop: true };
+    pub const NONE: Self = Self { controls_ignored: false, rollback: false, wait_for_slop: false, paired_control: false };
+    pub const ROLLBACK: Self = Self { controls_ignored: false, rollback: true, wait_for_slop: false, paired_control: false };
+    pub const WAIT_FOR_SLOP: Self = Self { controls_ignored: false, rollback: false, wait_for_slop: true, paired_control: false };
+    pub const PAIRED_CONTROL: Self = Self { controls_ignored: false, rollback: false, wait_for_slop: false, paired_control: true };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

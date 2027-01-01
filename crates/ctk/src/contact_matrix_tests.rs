@@ -4090,3 +4090,238 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
     assert!(u2.surfaces_dismissed.is_empty() && u1.surfaces_dismissed.is_empty(), "second finger while another touch holds capture never hijacks it");
     assert_eq!(u1.intents_vec(), vec![Msg::Click(Target::Direct)]);
 }
+
+#[test]
+fn paired_control_flag_allows_pen_and_finger_without_cancelling_pending_or_unpaired_veto() {
+    use crate::{DragClaim, PalmTouch};
+    use PointerPhase::{Cancel, Down, Move, Up};
+    let vp = [400.0, 240.0];
+    let adj_a = Rect::new(10.0, 10.0, 120.0, 44.0);
+    let adj_b = Rect::new(150.0, 10.0, 120.0, 44.0);
+    let adj_c = Rect::new(10.0, 70.0, 120.0, 44.0);
+    let ms = |v: u64| v * 1_000_000;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Target { DirectA, ScrubB, DirectC }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg { Down(Target), Up(Target), Cancel(Target) }
+
+    struct PairComp;
+    impl Component for PairComp {
+        type Key = u8;
+        type Target = Target;
+        type Msg = Msg;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 0 }
+        fn gesture_offers(_: &(), target: &Target, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            match target {
+                Target::ScrubB => crate::LeafOffers::gestures(GestureOffers::TAP | GestureOffers::drag(DragClaim::Horizontal)),
+                Target::DirectA | Target::DirectC => crate::LeafOffers::NONE,
+            }
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, Self::Target, Self::Key>) {
+            out.hit(Rect::new(10.0, 10.0, 120.0, 44.0), Target::DirectA);
+            out.hit(Rect::new(150.0, 10.0, 120.0, 44.0), Target::ScrubB);
+            out.hit(Rect::new(10.0, 70.0, 120.0, 44.0), Target::DirectC);
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<Target, u8>>, _: Rect, input: ComponentInput<'_, Target, u8>) -> Update<Msg> {
+            let Some(target) = hit.map(|h| h.target) else { return Update::ignored() };
+            match input {
+                ComponentInput::Pointer(ev, _) => match ev.phase {
+                    Down => Update::intent(Msg::Down(target)).with_capture(),
+                    Move => Update::consumed(),
+                    Up => Update::intent(Msg::Up(target)).with_release(),
+                    Cancel | PointerPhase::Leave => Update::intent(Msg::Cancel(target)).with_release(),
+                },
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let make = || {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(PairComp);
+        let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut target = assembly.splice_target();
+        c.build_scene(&(), vp, 1.0, &mut target);
+        let shell = WindowShell::<u8, u8, Target, u8>::new(0, 0, [Target::DirectA; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        (c, shell, assembly.hits)
+    };
+    let send = |c: &mut Components<PairComp>, shell: &mut WindowShell<u8, u8, Target, u8>, hits: &OwnedHits<Target, u8>, src, phase, pos, t, palm| {
+        let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t).with_palm(palm);
+        let press = hits.resolve_press(ev.pos, &[], Some(ev.source)).with_live_adjustment(true);
+        dispatch_pointer_event(c, press, shell, ev, |_, _| ())
+    };
+
+    let pen = PointerSource::Pen { tool_id: 7 };
+    let t1 = PointerSource::Touch { id: 1 };
+    let t2 = PointerSource::Touch { id: 2 };
+    let pa = center(adj_a);
+    let pb = center(adj_b);
+    let pc = center(adj_c);
+
+    {
+        let (mut c, mut shell, hits) = make();
+        let d_touch = send(&mut c, &mut shell, &hits, t1, Down, pb, ms(10), PalmTouch::NONE);
+        assert!(d_touch.intents_vec().is_empty(), "scrub starts pending before slop");
+        let d_pen = send(&mut c, &mut shell, &hits, pen, Down, pa, ms(20), PalmTouch::PAIRED_CONTROL);
+        assert_eq!(d_pen.intents_vec(), vec![Msg::Down(Target::DirectA)], "paired pen Down starts without cancelling pending scrub");
+        let raw_t2 = send(&mut c, &mut shell, &hits, t2, Down, pc, ms(25), PalmTouch::NONE);
+        assert!(raw_t2.suppressed, "pen was still registered so unpaired touch is suppressed");
+        let m_touch = send(&mut c, &mut shell, &hits, t1, Move, [pb[0] + 24.0, pb[1]], ms(30), PalmTouch::NONE);
+        assert!(m_touch.intents_vec().contains(&Msg::Down(Target::ScrubB)), "pending scrub survives and claims on its own press");
+        let u_pen = send(&mut c, &mut shell, &hits, pen, Up, pa, ms(40), PalmTouch::NONE);
+        assert_eq!(u_pen.intents_vec(), vec![Msg::Up(Target::DirectA)]);
+        let u_touch = send(&mut c, &mut shell, &hits, t1, Up, [pb[0] + 24.0, pb[1]], ms(50), PalmTouch::NONE);
+        assert_eq!(u_touch.intents_vec(), vec![Msg::Up(Target::ScrubB)]);
+    }
+
+    {
+        let (mut c, mut shell, hits) = make();
+        let d_pen = send(&mut c, &mut shell, &hits, pen, Down, pa, ms(10), PalmTouch::NONE);
+        assert_eq!(d_pen.intents_vec(), vec![Msg::Down(Target::DirectA)]);
+        let raw_t = send(&mut c, &mut shell, &hits, t1, Down, pc, ms(15), PalmTouch::NONE);
+        assert!(raw_t.suppressed, "raw touch without paired_control stays suppressed during pen Down");
+        let ignored_pair = send(&mut c, &mut shell, &hits, t2, Down, pc, ms(18), PalmTouch { controls_ignored: true, paired_control: true, ..PalmTouch::NONE });
+        assert!(ignored_pair.suppressed, "controls_ignored still vetoes even with paired_control");
+        let paired_t = send(&mut c, &mut shell, &hits, PointerSource::Touch { id: 3 }, Down, pc, ms(20), PalmTouch::PAIRED_CONTROL);
+        assert_eq!(paired_t.intents_vec(), vec![Msg::Down(Target::DirectC)]);
+        let u_t = send(&mut c, &mut shell, &hits, PointerSource::Touch { id: 3 }, Up, pc, ms(30), PalmTouch::NONE);
+        let u_p = send(&mut c, &mut shell, &hits, pen, Up, pa, ms(40), PalmTouch::NONE);
+        assert_eq!(u_t.intents_vec(), vec![Msg::Up(Target::DirectC)]);
+        assert_eq!(u_p.intents_vec(), vec![Msg::Up(Target::DirectA)]);
+    }
+
+    {
+        let (mut c, mut shell, hits) = make();
+        let _ = send(&mut c, &mut shell, &hits, t1, Down, pa, ms(10), PalmTouch::NONE);
+        let d_pen = send(&mut c, &mut shell, &hits, pen, Down, pc, ms(20), PalmTouch::NONE);
+        assert!(d_pen.intents_vec().contains(&Msg::Cancel(Target::DirectA)), "unpaired pen Down still cancels active touch");
+        assert!(d_pen.intents_vec().contains(&Msg::Down(Target::DirectC)));
+    }
+}
+
+struct PairedRig {
+    components: Components<ParentedComponent>,
+    shell: WindowShell<u8, u8, ParentedTarget, u8>,
+    hits: OwnedHits<ParentedTarget, u8>,
+}
+
+impl PairedRig {
+    const PEN: PointerSource = PointerSource::Pen { tool_id: 7 };
+    const FINGER: PointerSource = PointerSource::Touch { id: 1 };
+
+    fn new() -> Self {
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        components.push(ParentedComponent::default());
+        Self {
+            components,
+            shell: WindowShell::new(250, 251, [ParentedTarget::NoViewChild; 3], ctk_scene::CornerCurve::SQUIRCLE),
+            hits: build_parented_hits(&ParentedCtx::new(), true),
+        }
+    }
+
+    fn send(&mut self, source: PointerSource, phase: PointerPhase, pos: [f32; 2], ms: u64, palm: crate::PalmTouch) -> WindowOutcome<ParentedEvent> {
+        let ns = ms * 1_000_000;
+        let ev = PointerEvent::from_source(source, phase, pos, [600.0, 400.0], ns).with_device_ns(ns).with_palm(palm);
+        let press = self.hits.resolve_press(ev.pos, &[], Some(ev.source)).with_live_adjustment(true);
+        dispatch_pointer_event(&mut self.components, press, &mut self.shell, ev, |_, _| ParentedCtx::new())
+    }
+
+    fn pen_sets_horizontal_slider(&mut self, [from, to]: [f32; 2], ms: u64) -> Vec<ParentedEvent> {
+        let _ = self.send(Self::PEN, PointerPhase::Down, [from, 208.0], ms, crate::PalmTouch::PAIRED_CONTROL);
+        let moved = self.send(Self::PEN, PointerPhase::Move, [to, 208.0], ms + 10, crate::PalmTouch::NONE);
+        let _ = self.send(Self::PEN, PointerPhase::Up, [to, 208.0], ms + 20, crate::PalmTouch::NONE);
+        moved.intents_vec()
+    }
+
+    fn list_offset(&self) -> f32 { self.components.get(&0).unwrap().outer_v.offset_y() }
+}
+
+#[test]
+fn paired_pen_ends_a_resting_finger_on_its_own_field_and_keeps_one_on_another_field() {
+    use crate::PalmTouch;
+    use ParentedEvent as E;
+    use PointerPhase::*;
+
+    for (landing, slides) in [(PalmTouch::NONE, false), (PalmTouch::NONE, true), (PalmTouch::WAIT_FOR_SLOP, true)] {
+        for (same_field, rest, slid) in [(true, [25.0, 208.0], [55.0, 208.0]), (false, [190.0, 30.0], [190.0, 60.0])] {
+            let case = format!("landing={landing:?} slides={slides} same_field={same_field}");
+            let mut rig = PairedRig::new();
+            let down = rig.send(PairedRig::FINGER, Down, rest, 10, landing);
+            assert!(down.intents_vec().is_empty(), "{case}: the finger rests before its first edit");
+            assert!(rig.pen_sets_horizontal_slider([60.0, 90.0], 20).contains(&E::SliderMove(90.0)), "{case}: the pen sets its slider");
+
+            let hovered = rig.components.hovered().cloned();
+            let mut edits = Vec::new();
+            if slides {
+                edits.extend(rig.send(PairedRig::FINGER, Move, slid, 50, PalmTouch::NONE).intents_vec());
+            }
+            edits.extend(rig.send(PairedRig::FINGER, Up, if slides { slid } else { rest }, 60, PalmTouch::NONE).intents_vec());
+            assert_eq!(edits.first(), (!same_field).then_some(&E::SliderDown(rest[0])), "{case}: {edits:?}");
+            assert!(!rig.components.has_capture() && !rig.components.has_mounted_contact(), "{case}: nothing stays pressed");
+            assert!(!same_field || rig.components.hovered() == hovered.as_ref(), "{case}: an ended finger hovers nothing");
+            assert_eq!(rig.list_offset(), 0.0, "{case}: the list stays");
+        }
+    }
+}
+
+#[test]
+fn paired_pen_keeps_fingers_that_are_dragging_a_slider() {
+    use crate::PalmTouch;
+    use ParentedEvent as E;
+    use PointerPhase::*;
+
+    for (rest, dragged, further) in [([190.0, 30.0], [190.0, 55.0], [191.0, 60.0]), ([25.0, 208.0], [55.0, 208.0], [57.0, 208.0])] {
+        let mut rig = PairedRig::new();
+        let _ = rig.send(PairedRig::FINGER, Down, rest, 10, PalmTouch::NONE);
+        assert!(rig.send(PairedRig::FINGER, Move, dragged, 20, PalmTouch::NONE).intents_vec().contains(&E::SliderMove(dragged[0])));
+        let _ = rig.send(PairedRig::PEN, Down, [80.0, 208.0], 30, PalmTouch::PAIRED_CONTROL);
+        assert_eq!(rig.send(PairedRig::FINGER, Move, further, 40, PalmTouch::NONE).intents_vec(), vec![E::SliderMove(further[0])],
+            "the finger from {rest:?} drags on beside the pen");
+    }
+}
+
+#[test]
+fn paired_pen_stops_a_list_scroll_that_began_on_a_slider() {
+    use crate::{Effect, PalmTouch};
+    use PointerPhase::*;
+
+    let mut rig = PairedRig::new();
+    let _ = rig.send(PairedRig::FINGER, Down, [60.0, 208.0], 10, PalmTouch::NONE);
+    let _ = rig.send(PairedRig::FINGER, Move, [60.0, 178.0], 20, PalmTouch::NONE);
+    let scrolled = rig.list_offset();
+    assert!((scrolled - 30.0).abs() < 0.5, "the finger scrolls the list: {scrolled}");
+    let _ = rig.send(PairedRig::PEN, Down, [190.0, 50.0], 30, PalmTouch::PAIRED_CONTROL);
+    let _ = rig.send(PairedRig::FINGER, Move, [60.0, 120.0], 40, PalmTouch::NONE);
+    assert_eq!(rig.list_offset(), scrolled, "the list stays under the pen");
+    let lifted = rig.send(PairedRig::FINGER, Up, [60.0, 90.0], 50, PalmTouch::NONE);
+    assert!(!lifted.ops.iter().any(|op| matches!(op, UpdateOp::Effect(Effect::StartFling(_)))), "lifting the finger starts no fling");
+    assert_eq!(rig.list_offset(), scrolled);
+}
+
+#[test]
+fn unpaired_pen_ends_every_finger() {
+    use crate::{PalmTouch, dispatch::ContactLane};
+    use PointerPhase::*;
+
+    let mut rig = PairedRig::new();
+    let fingers = [(1, [60.0, 208.0]), (2, [190.0, 50.0]), (3, [240.0, 208.0])].map(|(id, pos)| (PointerSource::Touch { id }, pos));
+    let _ = rig.send(fingers[0].0, Down, fingers[0].1, 10, PalmTouch::NONE);
+    let _ = rig.send(fingers[0].0, Move, [60.0, 178.0], 20, PalmTouch::NONE);
+    let _ = rig.send(fingers[1].0, Down, fingers[1].1, 30, PalmTouch::NONE);
+    let _ = rig.send(fingers[2].0, Down, fingers[2].1, 40, PalmTouch::WAIT_FOR_SLOP);
+    let scrolled = rig.list_offset();
+    assert!((scrolled - 30.0).abs() < 0.5, "the first finger scrolls the list: {scrolled}");
+    assert!(fingers.iter().all(|&(finger, _)| rig.components.active_press(finger).is_some()), "three fingers are down");
+
+    let _ = rig.send(PairedRig::PEN, Down, [70.0, 260.0], 50, PalmTouch::NONE);
+    assert!(!rig.components.has_lane_contact(ContactLane::Touch), "an unpaired pen ends every finger");
+    for (finger, pos) in fingers {
+        let moved = rig.send(finger, Move, [pos[0] + 30.0, pos[1] - 30.0], 60, PalmTouch::NONE);
+        let lifted = rig.send(finger, Up, [pos[0] + 30.0, pos[1] - 30.0], 70, PalmTouch::NONE);
+        assert!(moved.intents_vec().is_empty() && lifted.intents_vec().is_empty());
+    }
+    assert_eq!(rig.list_offset(), scrolled);
+}

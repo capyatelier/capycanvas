@@ -13193,10 +13193,15 @@ fn wheel_chords_and_scrolling_slider_taps_survive_second_finger_with_rebuilds() 
     mouse_wheel_plus_tap();
 }
 
+fn tool_settings_scroll_key(h: &ReproHarness) -> ctk::ScrollAreaKey {
+    h.host.latest_layout().scroll_bindings.iter_routed()
+        .find(|(_, b, hit)| b.max_scroll_y > 0.0 && b.axis == ctk::GestureAxis::Vertical && matches!(hit.owner, crate::hit::ComponentKey::Panel(_, layer_ui::Panel::ToolSettings)))
+        .map(|(&k, _, _)| k)
+        .expect("ToolSettings vertical scroll binding")
+}
+
 #[test]
 fn duplicate_setting_drains_and_single_scroll_owner_keeps_scrub_beside_scroll() {
-    use layer_ui::Panel;
-
     for (first_is_track, second_is_track) in [(true, true), (false, false), (true, false), (false, true)] {
         let mut h = scrolling_illustrator_harness();
         let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
@@ -13219,14 +13224,9 @@ fn duplicate_setting_drains_and_single_scroll_owner_keeps_scrub_beside_scroll() 
             "first_is_track={first_is_track} second_is_track={second_is_track}: expected {held}, got {}", h.snap.tool_setting("size").unwrap().value);
     }
 
-    let scroll_key_of = |h: &ReproHarness| h.host.latest_layout().scroll_bindings.iter_routed()
-        .find(|(_, b, hit)| b.max_scroll_y > 0.0 && b.axis == ctk::GestureAxis::Vertical && matches!(hit.owner, crate::hit::ComponentKey::Panel(_, Panel::ToolSettings)))
-        .map(|(&k, _, _)| k)
-        .expect("ToolSettings vertical scroll binding");
-
     for second_scrubs_number in [false, true] {
         let mut h = scrolling_illustrator_harness();
-        let sk = scroll_key_of(&h);
+        let sk = tool_settings_scroll_key(&h);
         let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
         let (_, tr_fl, num_fl) = find_tool_panel_slider(&h, "flow");
         let s1 = slider_point_for(tr_sz, &num_sz, 30.0);
@@ -14917,4 +14917,366 @@ fn held_size_and_color_wheel_change_together_in_paint_workspace_with_and_without
             }
         }
     }
+}
+
+#[test]
+fn pen_and_finger_pair_on_separate_controls_across_dock_phone_palm_zone_and_paper() {
+    use ctk_runtime::router::{PenPhase, RouterAction};
+    use layer_engine::PenPhase as EngPenPhase;
+    use layer_ui::ToolbarControl;
+    use layer_ui_kit::components::brush_slider::BrushSliderGeometry;
+    use layer_ui_kit::components::number_row::resolve_slider_fill_and_text;
+
+    let session_strength = |h: &ReproHarness| h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value;
+
+    let rail_pt = |geom: BrushSliderGeometry, num: &layer_ui::NumericControl, v: f32| {
+        let thumb = geom.thumb_rect_at(resolve_slider_fill_and_text(num, v).0);
+        [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5]
+    };
+    let make_harness = |is_phone: bool, hand: ctk::DrawingHand| {
+        let (platform, vp) = if is_phone { (Platform::Android, [390.0, 844.0]) } else { (Platform::Gtk, [1440.0, 900.0]) };
+        let mut h = ReproHarness::new(platform, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        if is_phone {
+            let mut ws = h.session.state().workspace.clone();
+            let mut grid_cfg = ws.layout.effective_phone_grid(WorkspacePreset::Illustrator).into_owned();
+            if !grid_cfg.tiles.iter().any(|t| t.kind == layer_ui::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Undo })) {
+                let next_id = grid_cfg.tiles.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                grid_cfg.tiles.insert(0, layer_ui::PhoneGridTile {
+                    id: next_id,
+                    kind: layer_ui::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Undo }),
+                });
+                ws.layout.phone_grid = Some(grid_cfg);
+                h.dispatch_and_publish(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+            }
+        }
+        let scene = h.build();
+        let mut r = crate::tests::TestRouter::new();
+        r.set_layout(vp, 1.0);
+        r.set_palm(hand, false);
+        r.sync(scene.scene.hit_regions);
+        (h, r, vp)
+    };
+    let rail_geoms = |h: &ReproHarness, is_phone: bool| {
+        if is_phone {
+            let phone = h.host.latest_layout().resolved.as_ref().unwrap().phone.clone().unwrap();
+            let sz_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 0));
+            let st_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 1));
+            let sz_n = h.snap.controls.resolve_phone_slider(0).unwrap().field.numeric.clone();
+            let st_n = h.snap.controls.resolve_phone_slider(1).unwrap().field.numeric.clone();
+            let sz_x = ReproHarness::center(h.phone_part_rect(PhonePart::SliderTrack(0)).unwrap())[0];
+            let st_x = ReproHarness::center(h.phone_part_rect(PhonePart::SliderTrack(1)).unwrap())[0];
+            ((sz_g, sz_n, sz_x), (st_g, st_n, st_x))
+        } else {
+            let find = |want_size: bool| {
+                let layout = h.host.latest_layout();
+                layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit) {
+                    Some((_, PanelPart::Slider { id, track_offset, vertical, numeric, .. }))
+                        if (want_size && matches!(id, crate::SliderId::ToolbarSize(_)))
+                            || (!want_size && matches!(id, crate::SliderId::ToolbarStrength(_))) =>
+                    {
+                        let g = BrushSliderGeometry::for_tile_hit(*r, track_offset.translate(r.x, r.y), vertical);
+                        Some((g, numeric.clone(), r.x + r.width * 0.5))
+                    }
+                    _ => None,
+                }).unwrap()
+            };
+            (find(true), find(false))
+        }
+    };
+    let find_undo_pt = |h: &ReproHarness| {
+        let parts = &h.host.latest_layout().parts;
+        ReproHarness::center(h.host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            let hdr = matches!(parts.header(*hit), Some(crate::header::HeaderPart::Item {
+                item: layer_ui::HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Undo } }, ..
+            }));
+            let tile = matches!(parts.panel(*hit), Some((_, PanelPart::ToolbarTile {
+                control: ToolbarControl::Command { command: CommandId::Undo }, ..
+            })));
+            (hdr || tile).then_some(*rect)
+        }).expect("Undo button"))
+    };
+    let send_pen = |h: &mut ReproHarness, r: &mut crate::tests::TestRouter, phase: PenPhase, pos: [f32; 2], tilt: [f32; 2], vp: [f32; 2], t: u64| {
+        let (acts, out) = r.pen(&mut h.host, phase, pos, tilt, (vp, 1.0), t);
+        let applied = apply_routed(h, out);
+        (acts, applied)
+    };
+    let no_paper = |acts: &[RouterAction]| !acts.iter().any(|a| matches!(a, RouterAction::ContentContact { .. }));
+    let tilt_right = [0.35_f32, 0.0];
+    let tilt_left = [-0.35_f32, 0.0];
+
+    for is_phone in [false, true] {
+        let (sz_init, st_init, st_end) = if is_phone { (300.0_f32, 0.15_f32, 0.65_f32) } else { (8.0_f32, 1.0_f32, 0.35_f32) };
+        for swap in [false, true] {
+            for pen_first in [true, false] {
+                for pen_lifts_first in [true, false] {
+                    let (mut h, mut r, vp) = make_harness(is_phone, ctk::DrawingHand::Right);
+                    h.dispatch_and_publish(UiAction::SetBrushSize { value: sz_init });
+                    h.dispatch_and_publish(UiAction::SetBrushStrength { value: st_init });
+                    let scene = h.build();
+                    r.sync(scene.scene.hit_regions);
+                    let undo_before = h.session.engine().undo_len();
+                    let ((sz_g, sz_n, sz_x), (st_g, st_n, st_x)) = rail_geoms(&h, is_phone);
+                    let sz_a = [sz_x, rail_pt(sz_g, &sz_n, sz_init)[1]];
+                    let sz_b = [sz_x, rail_pt(sz_g, &sz_n, 44.0)[1]];
+                    let st_a = [st_x, rail_pt(st_g, &st_n, st_init)[1]];
+                    let st_b = [st_x, rail_pt(st_g, &st_n, st_end)[1]];
+                    let ((pen_a, pen_b), (touch_a, touch_b)) = if !swap { ((sz_a, sz_b), (st_a, st_b)) } else { ((st_a, st_b), (sz_a, sz_b)) };
+
+                    if pen_first {
+                        let (a1, _) = send_pen(&mut h, &mut r, PenPhase::Down, pen_a, tilt_right, vp, 10 * MS);
+                        assert!(no_paper(&a1));
+                        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, touch_a, (vp, 1.0), 20 * MS);
+                    } else {
+                        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, touch_a, (vp, 1.0), 10 * MS);
+                        let (a1, _) = send_pen(&mut h, &mut r, PenPhase::Down, pen_a, tilt_right, vp, 20 * MS);
+                        assert!(no_paper(&a1));
+                    }
+                    let (am, _) = send_pen(&mut h, &mut r, PenPhase::Move, pen_b, tilt_right, vp, 30 * MS);
+                    assert!(no_paper(&am));
+                    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, touch_b, (vp, 1.0), 40 * MS);
+                    if pen_lifts_first {
+                        let (au, _) = send_pen(&mut h, &mut r, PenPhase::Up, pen_b, tilt_right, vp, 50 * MS);
+                        assert!(no_paper(&au));
+                        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, touch_b, (vp, 1.0), 60 * MS);
+                    } else {
+                        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, touch_b, (vp, 1.0), 50 * MS);
+                        let (au, _) = send_pen(&mut h, &mut r, PenPhase::Up, pen_b, tilt_right, vp, 60 * MS);
+                        assert!(no_paper(&au));
+                    }
+                    assert_eq!(h.session.engine().undo_len(), undo_before, "is_phone={is_phone} swap={swap} pf={pen_first} plf={pen_lifts_first}: no paper stroke");
+                    assert!((h.session.state().brush.diameter - 44.0).abs() < 4.0, "is_phone={is_phone} swap={swap} pf={pen_first} plf={pen_lifts_first}: size {}", h.session.state().brush.diameter);
+                    assert!((session_strength(&h) - st_end).abs() < 0.08, "is_phone={is_phone} swap={swap} pf={pen_first} plf={pen_lifts_first}: strength {}", session_strength(&h));
+                }
+            }
+        }
+    }
+
+    {
+        let (mut h, mut r, vp) = make_harness(false, ctk::DrawingHand::Right);
+        let ((sz_g, sz_n, sz_x), (st_g, st_n, st_x)) = rail_geoms(&h, false);
+        let sz_a = [sz_x, rail_pt(sz_g, &sz_n, 8.0)[1]];
+        let sz_b = [sz_x, rail_pt(sz_g, &sz_n, 48.0)[1]];
+        let sz_c = [sz_x, rail_pt(sz_g, &sz_n, 100.0)[1]];
+        let _ = send_pen(&mut h, &mut r, PenPhase::Down, sz_a, tilt_right, vp, 10 * MS);
+        let _ = send_pen(&mut h, &mut r, PenPhase::Move, sz_b, tilt_right, vp, 20 * MS);
+        let dup = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, sz_c, (vp, 1.0), 30 * MS);
+        assert!(dup.iter().all(|a| !matches!(a, UiAction::Control { input: ControlInput::Down { .. } }) || !h.session.state().brush.diameter.eq(&100.0)));
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, sz_c, (vp, 1.0), 40 * MS);
+        let _ = send_pen(&mut h, &mut r, PenPhase::Up, sz_b, tilt_right, vp, 50 * MS);
+        assert!((h.session.state().brush.diameter - 48.0).abs() < 4.0, "same-field finger refused while pen keeps Size 48: {}", h.session.state().brush.diameter);
+
+        let st_a = [st_x, rail_pt(st_g, &st_n, 1.0)[1]];
+        let st_b = [st_x, rail_pt(st_g, &st_n, 0.3)[1]];
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, st_a, (vp, 1.0), 100 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, st_b, (vp, 1.0), 110 * MS);
+        assert!((session_strength(&h) - 0.3).abs() < 0.08);
+        let undo_pt = find_undo_pt(&h);
+        let _ = send_pen(&mut h, &mut r, PenPhase::Down, undo_pt, tilt_right, vp, 120 * MS);
+        let _ = send_pen(&mut h, &mut r, PenPhase::Up, undo_pt, tilt_right, vp, 130 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, st_a, (vp, 1.0), 140 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, st_a, (vp, 1.0), 150 * MS);
+        assert!((session_strength(&h) - 0.3).abs() < 0.08, "unmarked Undo button does not pair; moved finger cancelled keeping its moved value and late tails stay suppressed");
+    }
+
+    {
+        let (mut h, mut r, vp) = make_harness(false, ctk::DrawingHand::Left);
+        let ((sz_g, sz_n, sz_x), (st_g, st_n, st_x)) = rail_geoms(&h, false);
+        let st_a = [st_x, rail_pt(st_g, &st_n, 1.0)[1]];
+        let st_b = [st_x, rail_pt(st_g, &st_n, 0.3)[1]];
+        let sz_a = [sz_x, rail_pt(sz_g, &sz_n, 8.0)[1]];
+        let sz_b = [sz_x, rail_pt(sz_g, &sz_n, 44.0)[1]];
+        let wheel_pt = {
+            let wr = color_panel_wheel_rect(&h);
+            let wc = ReproHarness::center(wr);
+            [wc[0] + wr.width * 0.44, wc[1]]
+        };
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, st_a, (vp, 1.0), 10 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, st_b, (vp, 1.0), 20 * MS);
+        assert!((session_strength(&h) - 0.3).abs() < 0.08);
+        let (_, land_acts) = send_pen(&mut h, &mut r, PenPhase::Down, [st_b[0] + 60.0, st_b[1] - 40.0], tilt_left, vp, 30 * MS);
+        assert!(land_acts.iter().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Cancel { .. } })).count() == 1, "in-zone pen landing rolls back moved finger once");
+        assert!((session_strength(&h) - 1.0).abs() < 1e-2, "rolled-back Strength returns to 1.0");
+        let _ = send_pen(&mut h, &mut r, PenPhase::Up, [st_b[0] + 60.0, st_b[1] - 40.0], tilt_left, vp, 40 * MS);
+        let late_up = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, st_b, (vp, 1.0), 50 * MS);
+        assert!(late_up.is_empty(), "no tap on late lift of rolled-back finger");
+        assert!((session_strength(&h) - 1.0).abs() < 1e-2);
+
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, sz_a, (vp, 1.0), 100 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, sz_b, (vp, 1.0), 110 * MS);
+        let _ = routed_touch(&mut h, &mut r, 3, PointerPhase::Down, st_a, (vp, 1.0), 115 * MS);
+        let _ = routed_touch(&mut h, &mut r, 3, PointerPhase::Move, st_b, (vp, 1.0), 120 * MS);
+        let (_, both_land) = send_pen(&mut h, &mut r, PenPhase::Down, [sz_b[0] + 60.0, (sz_b[1] + st_b[1]) * 0.5 - 40.0], tilt_left, vp, 130 * MS);
+        assert_eq!(both_land.iter().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Cancel { .. } })).count(), 2, "both moved in-zone fingers roll back");
+        assert!((h.session.state().brush.diameter - 8.0).abs() < 1e-2 && (session_strength(&h) - 1.0).abs() < 1e-2);
+        let _ = send_pen(&mut h, &mut r, PenPhase::Up, [sz_b[0] + 60.0, (sz_b[1] + st_b[1]) * 0.5 - 40.0], tilt_left, vp, 140 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, sz_b, (vp, 1.0), 145 * MS);
+        let _ = routed_touch(&mut h, &mut r, 3, PointerPhase::Up, st_b, (vp, 1.0), 150 * MS);
+
+        h.dispatch_and_publish(UiAction::Color { action: layer_ui::ColorAction::SetSlot {
+            slot: layer_ui::ColorSlot::Foreground,
+            color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.9, 0.2, 0.2, 1.0]).unwrap(),
+        } });
+        let scene = h.build();
+        r.sync(scene.scene.hit_regions);
+        let color_before = h.session.state().colors.foreground;
+        let wr = color_panel_wheel_rect(&h);
+        let wc = ReproHarness::center(wr);
+        let wheel_mid = [wc[0], wc[1] + wr.width * 0.44];
+        let wheel_end = [wc[0] - wr.width * 0.44, wc[1]];
+        let _ = routed_touch(&mut h, &mut r, 4, PointerPhase::Down, st_a, (vp, 1.0), 200 * MS);
+        let _ = routed_touch(&mut h, &mut r, 4, PointerPhase::Move, st_b, (vp, 1.0), 210 * MS);
+        let _ = routed_touch(&mut h, &mut r, 5, PointerPhase::Down, wheel_pt, (vp, 1.0), 212 * MS);
+        let _ = routed_touch(&mut h, &mut r, 5, PointerPhase::Move, wheel_mid, (vp, 1.0), 216 * MS);
+        let (_, one_land) = send_pen(&mut h, &mut r, PenPhase::Down, [st_b[0] + 60.0, st_b[1] - 40.0], tilt_left, vp, 220 * MS);
+        assert_eq!(one_land.iter().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Cancel { .. } })).count(), 1, "only in-zone finger rolls back");
+        assert!((session_strength(&h) - 1.0).abs() < 1e-2);
+        let _ = routed_touch(&mut h, &mut r, 5, PointerPhase::Move, wheel_end, (vp, 1.0), 230 * MS);
+        let _ = routed_touch(&mut h, &mut r, 5, PointerPhase::Up, wheel_end, (vp, 1.0), 240 * MS);
+        let _ = send_pen(&mut h, &mut r, PenPhase::Up, [st_b[0] + 60.0, st_b[1] - 40.0], tilt_left, vp, 250 * MS);
+        assert_ne!(h.session.state().colors.foreground, color_before, "outside adjustment survives and commits");
+    }
+
+    for pen_lifts_first in [false, true] {
+        let (mut h, mut r, vp) = make_harness(false, ctk::DrawingHand::Right);
+        h.session.frame(h.now, h.now).unwrap();
+        pen_sample_in(&mut h, 1, EngPenPhase::Down, [80.0, 80.0]);
+        pen_sample_in(&mut h, 2, EngPenPhase::Up, [120.0, 80.0]);
+        h.session.frame(h.now + 16 * MS, h.now + 16 * MS).unwrap();
+        let undo_after_prior = h.session.engine().undo_len();
+
+        let ((sz_g, sz_n, sz_x), (st_g, st_n, st_x)) = rail_geoms(&h, false);
+        let sz_a = [sz_x, rail_pt(sz_g, &sz_n, 8.0)[1]];
+        let sz_40 = [sz_x, rail_pt(sz_g, &sz_n, 40.0)[1]];
+        let sz_60 = [sz_x, rail_pt(sz_g, &sz_n, 60.0)[1]];
+        let st_a = [st_x, rail_pt(st_g, &st_n, 1.0)[1]];
+        let st_40 = [st_x, rail_pt(st_g, &st_n, 0.4)[1]];
+        let st_70 = [st_x, rail_pt(st_g, &st_n, 0.7)[1]];
+        let undo_pt = find_undo_pt(&h);
+        let paper = [vp[0] * 0.5, vp[1] * 0.5];
+
+        h.session.engine().recording.lock().unwrap().saved();
+        h.session.engine().recording.lock().unwrap().start("paper_3g1_recheck").unwrap();
+        let _ = r.pen(&mut h.host, PenPhase::Down, paper, tilt_right, (vp, 1.0), 10 * MS);
+        pen_sample_in(&mut h, 10, EngPenPhase::Down, [100.0, 160.0]);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, sz_a, (vp, 1.0), 15 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, sz_40, (vp, 1.0), 20 * MS);
+        let s_val = h.session.state().brush.diameter;
+        pen_sample_in(&mut h, 11, EngPenPhase::Move, [150.0, 160.0]);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, st_a, (vp, 1.0), 25 * MS);
+        let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, st_40, (vp, 1.0), 30 * MS);
+        let f_val = session_strength(&h);
+        pen_sample_in(&mut h, 12, EngPenPhase::Move, [200.0, 160.0]);
+
+        let _ = routed_touch(&mut h, &mut r, 3, PointerPhase::Down, undo_pt, (vp, 1.0), 32 * MS);
+        let _ = routed_touch(&mut h, &mut r, 3, PointerPhase::Up, undo_pt, (vp, 1.0), 34 * MS);
+        assert_eq!(h.session.engine().undo_len(), undo_after_prior, "third-finger Undo refused while controls held");
+
+        if !pen_lifts_first {
+            h.now += 10 * MS;
+            let cancel_out = h.host.dispatch_pointer(
+                PointerEvent::touch(1, PointerPhase::Cancel, sz_40, vp, h.now).with_device_ns(h.now).with_palm(ctk::PalmTouch::ROLLBACK),
+            );
+            let _ = apply_routed(&mut h, cancel_out);
+            pen_sample_in(&mut h, 13, EngPenPhase::Move, [250.0, 160.0]);
+            pen_sample_in(&mut h, 14, EngPenPhase::Up, [250.0, 160.0]);
+            let _ = r.pen(&mut h.host, PenPhase::Up, paper, tilt_right, (vp, 1.0), 60 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, st_40, (vp, 1.0), 70 * MS);
+            h.session.frame(h.now + 100 * MS, h.now + 100 * MS).unwrap();
+            h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+            let (contact, inks) = recorded_contact_and_inks(&h.session);
+            assert!((contact.brush.diameter - 8.0).abs() < 1e-2 && (contact.brush.flow - 1.0).abs() < 1e-2);
+            assert_eq!(inks.len(), 3);
+            assert_eq!(inks[0].0, 1);
+            assert!((inks[0].1.diameter - s_val).abs() < 1e-2 && (inks[0].1.flow - 1.0).abs() < 1e-2);
+            assert_eq!(inks[1].0, 2);
+            assert!((inks[1].1.diameter - s_val).abs() < 1e-2 && (inks[1].1.flow - f_val).abs() < 1e-2);
+            assert_eq!(inks[2].0, 3);
+            assert!((inks[2].1.diameter - 8.0).abs() < 1e-2 && (inks[2].1.flow - f_val).abs() < 1e-2);
+        } else {
+            pen_sample_in(&mut h, 13, EngPenPhase::Up, [220.0, 160.0]);
+            let _ = r.pen(&mut h.host, PenPhase::Up, paper, tilt_right, (vp, 1.0), 50 * MS);
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, sz_60, (vp, 1.0), 60 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, st_70, (vp, 1.0), 65 * MS);
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, sz_60, (vp, 1.0), 70 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, st_70, (vp, 1.0), 75 * MS);
+            h.session.frame(h.now + 100 * MS, h.now + 100 * MS).unwrap();
+            h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+            let (_, inks) = recorded_contact_and_inks(&h.session);
+            assert_eq!(inks.len(), 2, "post-lift slider tails must not change finished stroke: {inks:?}");
+            assert!((inks[1].1.diameter - s_val).abs() < 1e-2 && (inks[1].1.flow - f_val).abs() < 1e-2);
+        }
+    }
+}
+
+fn routed_tool_settings_harness() -> (ReproHarness, crate::tests::TestRouter) {
+    let mut h = scrolling_illustrator_harness();
+    let mut r = crate::tests::TestRouter::new();
+    r.set_layout(h.viewport, 1.0);
+    r.set_palm(ctk::DrawingHand::Right, false);
+    r.sync(h.build().scene.hit_regions);
+    (h, r)
+}
+
+fn routed_pen(h: &mut ReproHarness, r: &mut crate::tests::TestRouter, phase: ctk_runtime::router::PenPhase, pos: [f32; 2], now_ns: u64) {
+    const POLICY_RIGHT_HAND_TILT: f32 = 0.35;
+    let (_, out) = r.pen(&mut h.host, phase, pos, [POLICY_RIGHT_HAND_TILT, 0.0], (h.viewport, 1.0), now_ns);
+    apply_routed(h, out);
+}
+
+#[test]
+fn pen_and_finger_on_one_tool_setting_keep_the_value_the_pen_set() {
+    use ctk_runtime::router::PenPhase;
+
+    for finger_slides_after_pen in [false, true] {
+        let (mut h, mut r) = routed_tool_settings_harness();
+        let at = (h.viewport, 1.0);
+        let (_, track, numeric) = find_tool_panel_slider(&h, "size");
+        let finger = slider_point_for(track, &numeric, 8.0);
+        let [pen_start, pen_end] = [60.0, 120.0].map(|size| slider_point_for(track, &numeric, size));
+        routed_touch(&mut h, &mut r, 1, PointerPhase::Down, finger, at, 10 * MS);
+        routed_pen(&mut h, &mut r, PenPhase::Down, pen_start, 20 * MS);
+        routed_pen(&mut h, &mut r, PenPhase::Move, pen_end, 30 * MS);
+        routed_pen(&mut h, &mut r, PenPhase::Up, pen_end, 40 * MS);
+        let set_by_pen = h.session.state().brush.diameter;
+        assert!((set_by_pen - 120.0).abs() < 8.0, "pen drags Size to 120: {set_by_pen}");
+        let lift = if finger_slides_after_pen { [finger[0] + 30.0, finger[1]] } else { finger };
+        if finger_slides_after_pen {
+            routed_touch(&mut h, &mut r, 1, PointerPhase::Move, lift, at, 50 * MS);
+        }
+        routed_touch(&mut h, &mut r, 1, PointerPhase::Up, lift, at, 60 * MS);
+        assert_eq!(h.session.state().brush.diameter, set_by_pen,
+            "finger_slides_after_pen={finger_slides_after_pen}: lifting the finger keeps the pen's Size");
+    }
+}
+
+#[test]
+fn pen_and_finger_scroll_stops_when_the_pen_takes_a_tool_setting() {
+    use ctk_runtime::router::PenPhase;
+
+    let (mut h, mut r) = routed_tool_settings_harness();
+    let at = (h.viewport, 1.0);
+    let key = tool_settings_scroll_key(&h);
+    let (_, size_track, size) = find_tool_panel_slider(&h, "size");
+    let finger = slider_point_for(size_track, &size, 8.0);
+    routed_touch(&mut h, &mut r, 1, PointerPhase::Down, finger, at, 10 * MS);
+    routed_touch(&mut h, &mut r, 1, PointerPhase::Move, [finger[0], finger[1] - 12.0], at, 20 * MS);
+    r.sync(h.build().scene.hit_regions);
+    let scrolled = h.host.scroll_offset(key);
+    assert!((scrolled - 12.0).abs() < 1.5, "finger scrolls Tool Settings by 12: {scrolled}");
+
+    let (_, flow_track, flow) = find_tool_panel_slider(&h, "flow");
+    let [pen_start, pen_end] = [0.6, 0.9].map(|value| slider_point_for(flow_track, &flow, value));
+    routed_pen(&mut h, &mut r, PenPhase::Down, pen_start, 30 * MS);
+    routed_touch(&mut h, &mut r, 1, PointerPhase::Move, [finger[0], finger[1] - 40.0], at, 40 * MS);
+    assert!((h.host.scroll_offset(key) - scrolled).abs() < 0.5,
+        "the list stays at {scrolled} under the pen, got {}", h.host.scroll_offset(key));
+    routed_pen(&mut h, &mut r, PenPhase::Move, pen_end, 50 * MS);
+    let lifted = r.touch(&mut h.host, 1, PointerPhase::Up, [finger[0], finger[1] - 60.0], at, 60 * MS);
+    assert!(!lifted.ops.iter().any(|op| matches!(op, crate::AppOutputOp::Effect(ctk::Effect::StartFling(_)))), "lifting the finger starts no fling");
+    assert!((h.host.scroll_offset(key) - scrolled).abs() < 0.5);
+    let flow_value = h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value;
+    assert!((flow_value - 0.9).abs() < 0.08, "pen drags Strength to 0.9: {flow_value}");
 }

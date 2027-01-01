@@ -1090,7 +1090,7 @@ where
                 components.fill_interaction_snapshot(&mut state.as_mut().before_interaction);
                 let (cancel_upd, cancel_tr) = {
                     let mut ctx = make_ctx(state, scrolls);
-                    components.interrupt_touch(&mut ctx, hits, scrolls, event.now_ns)
+                    components.interrupt_touch(&mut ctx, hits, scrolls, event.now_ns, event.palm().paired_control, current.map(|(leaf, _, _)| leaf))
                 };
                 let shell = state.as_mut();
                 shell.apply_capture_transition(cancel_tr, None, &mut out);

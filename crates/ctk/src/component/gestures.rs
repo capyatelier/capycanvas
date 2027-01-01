@@ -340,6 +340,9 @@ impl<C: Component> MountedContacts<C> {
     }
     pub(super) fn take_scroll_chain(&mut self) -> Option<ScrollChain<C>> { self.scroll_chain.take() }
     pub(super) fn is_direct(&self) -> bool { self.direct != DirectMode::None }
+    fn holds_field(&self, ctx: &C::EventCtx<'_>, leaf: &RoutedHit<C::Target, C::Key>) -> bool where C::Target: PartialEq {
+        !self.is_direct() && self.paths.first().and_then(|path| path.first()).is_some_and(|((h, _), _)| same_field::<C>(ctx, &h.owner, &h.target, leaf))
+    }
     pub(super) fn pending_tap_contact(&self) -> Option<(C::Key, C::Target)> where C::Target: Clone {
         if self.is_direct() || self.suppressed || self.winner.is_some() || self.left || self.tap_retired
             || self.paths.len() != 1 || self.recognizer.decided().is_some()
@@ -506,6 +509,10 @@ impl<C: Component> MountedContacts<C> {
         self.hold_context = intent == Intent::Hold && offers.0 & GestureOffers::HOLD.0 != 0;
         Selection::Standard
     }
+}
+
+fn same_field<C: Component>(ctx: &C::EventCtx<'_>, owner: &C::Key, target: &C::Target, leaf: &RoutedHit<C::Target, C::Key>) -> bool where C::Target: PartialEq {
+    *owner == leaf.owner && C::same_adjustment_target(ctx, target, &leaf.target)
 }
 
 fn contact_id(source: PointerSource) -> u64 {
@@ -697,14 +704,18 @@ impl<C: Component> Components<C> {
 
     fn target_held_by_other(&self, ctx: &C::EventCtx<'_>, source: PointerSource, leaf: &RoutedHit<C::Target, C::Key>) -> bool
     where C::Target: PartialEq {
-        let same = |k: &C::Key, t: &C::Target| *k == leaf.owner && C::same_adjustment_target(ctx, t, &leaf.target);
         self.dispatcher.captured_presses().any(|(p, _)| {
-            !p.source.matches_continuation(source) && self.interaction.pressed_of(p).is_some_and(|(k, t)| same(k, t))
-        }) || self.gestures.iter().any(|(p, g)| {
-            !g.is_direct()
-                && !g.owns_source(p, source)
-                && g.paths.first().and_then(|path| path.first()).is_some_and(|((h, _), _)| same(&h.owner, &h.target))
-        })
+            !p.source.matches_continuation(source) && self.interaction.pressed_of(p).is_some_and(|(k, t)| same_field::<C>(ctx, k, t, leaf))
+        }) || self.gestures.iter().any(|(p, g)| !g.owns_source(p, source) && g.holds_field(ctx, leaf))
+    }
+
+    pub(super) fn touches_ended_by_paired_pen(&self, ctx: &C::EventCtx<'_>, pen_leaf: Option<&RoutedHit<C::Target, C::Key>>) -> Vec<PressId> where C::Target: PartialEq {
+        let rests_on_field = |g: &MountedContacts<C>| g.winner.is_none() && pen_leaf.is_some_and(|leaf| g.holds_field(ctx, leaf));
+        let waits_on_field = |w: &WaitingPress<C>| pen_leaf.is_some_and(|leaf| same_field::<C>(ctx, &w.hit.0.owner, &w.hit.0.target, leaf));
+        let gestures = self.gestures.iter()
+            .filter(|(p, g)| p.lane() == ContactLane::Touch && (g.scroll_chain.is_some() || rests_on_field(g)))
+            .map(|(p, _)| p);
+        gestures.chain(self.waiting.iter().filter(|(_, w)| waits_on_field(w)).map(|(p, _)| p)).collect()
     }
 
     pub(super) fn decide_touch_down(

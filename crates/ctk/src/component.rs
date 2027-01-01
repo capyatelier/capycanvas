@@ -699,7 +699,8 @@ impl<C: Component> Components<C> {
                 let mut suppressed = self.suppressed_touches.contains(&id);
                 if event.phase != PointerPhase::Move { self.suppressed_touches.retain(|&k| k != id); }
                 if event.phase == PointerPhase::Down {
-                    suppressed = !self.pen_down.is_empty() || (event.palm().controls_ignored && risk != TouchRisk::AlwaysAllowFinger);
+                    suppressed = (!self.pen_down.is_empty() && !event.palm().paired_control)
+                        || (event.palm().controls_ignored && risk != TouchRisk::AlwaysAllowFinger);
                     if suppressed { self.suppressed_touches.push(id); }
                 }
                 if suppressed { PointerAdmission::Suppress } else { PointerAdmission::Allow }
@@ -1775,7 +1776,11 @@ impl<C: Component> Components<C> {
 
     pub(crate) fn interrupt_touch<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], now_ns: u64,
+        paired_control: bool, pen_leaf: Option<&RoutedHit<C::Target, C::Key>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        if paired_control {
+            return self.cancel_presses_now(&self.touches_ended_by_paired_pen(ctx, pen_leaf), ctx, now_ns);
+        }
         let mut combined = Update::ignored();
         let mut transition = CaptureTransition::Unchanged;
         let cancels = self.dispatcher.lane_cancel_events(ContactLane::Touch, now_ns);
