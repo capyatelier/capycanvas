@@ -5720,6 +5720,35 @@ fn vector_line_live_size_ramps_previews_snaps_undoes_cancels_and_reopens() {
         assert!(st.profile.is_some(), "live Size creates width profile");
         assert!((st.width - 24.).abs() < 0.5, "peak width 24: {}", st.width);
     }
+    let reopened_unsnapped = package_roundtrip(s.engine.document());
+    let re_layer = reopened_unsnapped.scene().order().iter().copied().find(|h| reopened_unsnapped.scene().vector_layer(*h).is_some()).unwrap();
+    let re_vec = reopened_unsnapped.scene().vector_layer(re_layer).unwrap();
+    assert_eq!(re_vec.path_count(), 2);
+    let drawn_profiles: Vec<_> = drawn.paths().map(|(_, p)| {
+        let st = p.style.strokes().next().unwrap();
+        (st.width, st.profile.clone())
+    }).collect();
+    let re_profiles: Vec<_> = re_vec.paths().map(|(_, p)| {
+        let st = p.style.strokes().next().unwrap();
+        (st.width, st.profile.clone())
+    }).collect();
+    assert_eq!(re_profiles, drawn_profiles, "unsnapped varied paths round-trip width and profile knots");
+    let mut rs = UiSession::new(Recorder::default(), reopened_unsnapped, [1000, 1000], Platform::Gtk).unwrap();
+    layer(&mut rs, LayerAction::Select { id: occurrence_token(re_layer), mask: false });
+    invoke(&mut rs, CommandId::Move);
+    let re_ids: Vec<_> = rs.engine.document().scene().vector_layer(re_layer).unwrap().paths().map(|(_, p)| p.id).collect();
+    rs.select_vector_items(re_layer, [re_ids[0]].into()).unwrap();
+    rs.dispatch(UiAction::SetBrushSize { value: 36. }).unwrap();
+    let after_scale = rs.engine.document().scene().vector_layer(re_layer).unwrap();
+    let p0 = after_scale.paths().find(|(_, p)| p.id == re_ids[0]).unwrap().1;
+    let p1 = after_scale.paths().find(|(_, p)| p.id == re_ids[1]).unwrap().1;
+    let (s0, s1) = (p0.style.strokes().next().unwrap(), p1.style.strokes().next().unwrap());
+    assert!((s0.width - 36.).abs() < 0.01 && s0.profile == drawn_profiles[0].1, "selected reopened line scales base width to 36 keeping relative profile");
+    assert!((s1.width - drawn_profiles[1].0).abs() < 0.01 && s1.profile == drawn_profiles[1].1, "mirror line stays put at 24");
+    invoke(&mut rs, CommandId::Undo);
+    let undone_vec = rs.engine.document().scene().vector_layer(re_layer).unwrap();
+    let undone_s0 = undone_vec.paths().find(|(_, p)| p.id == re_ids[0]).unwrap().1.style.strokes().next().unwrap();
+    assert!((undone_s0.width - drawn_profiles[0].0).abs() < 0.01 && undone_s0.profile == drawn_profiles[0].1, "Undo restores reopened line width");
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().path_count(), 0);
     invoke(&mut s, CommandId::Redo);

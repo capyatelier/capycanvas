@@ -44,13 +44,17 @@ impl SettingStart {
 
 pub(crate) enum SettingEditKind {
     LiveBrush {
-        preset: u32, before_value: f32, latest_value: f32,
-        before_values: Box<crate::brush_settings::BrushValues>, engine_gesture_id: u64,
+        preset: u32, erasing: bool, before_value: f32, shown_value: f32, requested_value: Option<f32>,
+        before_values: Box<crate::brush_settings::BrushValues>, target_generation: Option<u64>, engine_gesture_id: u64,
     },
     Brush(Box<BrushSettingPreview>),
     Setting { before_value: f32, start: Option<SettingStart> },
     VectorWidth { engine_gesture_id: u64 },
     Liquify,
+}
+
+pub(crate) fn changes_preset(before_value: f32, requested: Option<f32>) -> bool {
+    requested.is_some_and(|value| (value - before_value).abs() > f32::EPSILON)
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +94,7 @@ pub(super) struct EditLastStrokeSession {
     pub last_outlined_generation: Option<u64>,
     pub contact_generation: u64,
     pub reported_too_long_generation: Option<u64>,
+    pub projection: [Option<f32>; 2],
     next_gesture_id: u64,
 }
 
@@ -367,6 +372,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.edit_last_stroke.enabled = false;
         self.edit_last_stroke.outline = None;
         self.engine.cancel_live_edit_preview(None);
+        self.refresh_tools_inner(false);
         self.refresh_brush_settings();
         self.refresh_commands();
         retired | regions::BRUSH | regions::COMMANDS
@@ -396,6 +402,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_history.break_coalescing();
         self.arm_last_stroke_outline();
         self.maybe_report_too_long();
+        self.refresh_tools_inner(false);
         self.refresh_brush_settings();
         self.refresh_commands();
         Ok((regions::BRUSH | regions::COMMANDS | extra, true))
@@ -594,6 +601,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let configured = self.engine.configured_brush();
         let edits = delta.overrides.settings.keys()
+            .chain(self.is_erasing().then(|| delta.eraser_values.keys()).into_iter().flatten())
             .filter_map(|key| {
                 let stored = tool_settings::stored(key, configured).to_owned();
                 tool_settings::value(configured, &stored).map(|value| (stored, value))
@@ -630,71 +638,107 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
 
-    pub(crate) fn start_live_brush_edit(
-        &mut self,
-        preset: u32,
-        setting_id: &str,
-        before_value: f32,
-        value: Option<f32>,
-        effective_id: u64,
-    ) -> Result<f32, String> {
-        self.edit_last_stroke.outline = None;
-        match value {
-            Some(v) => self.move_live_brush_edit((v - before_value).abs() > f32::EPSILON, preset, setting_id, v, effective_id)?,
-            None => self.refresh_tools_inner(false),
-        }
-        Ok(value.unwrap_or(before_value))
+    pub(crate) fn live_edit_peak_value(&self, id: &str) -> Option<f32> {
+        let ok = matches!(id, "size" | "flow") && self.edit_last_stroke.enabled
+            && self.engine.live_edit_preset_id() == Some(self.state.brush.preset)
+            && self.engine.live_edit_has_ink_profile();
+        let [size, flow] = ok.then(|| self.engine.live_edit_requested_size_and_flow()).flatten()?;
+        Some(if id == "size" { size } else { flow })
     }
 
-    pub(crate) fn move_live_brush_edit(
-        &mut self,
-        moved: bool,
-        preset: u32,
-        setting_id: &str,
-        value: f32,
-        effective_id: u64,
-    ) -> Result<(), String> {
-        let edits = self.setting_edits(setting_id, value);
-        self.apply_transient_brush_settings(&edits)?;
-        if moved && self.engine.live_edit_preset_id() == Some(preset) {
+    fn live_edit_projected_value(&self, id: &str) -> Option<f32> {
+        if let Some(edit) = self.controls.active_settings.iter().find(|e| e.setting_id == id) {
+            return match &edit.kind {
+                SettingEditKind::LiveBrush { shown_value, requested_value, .. } => Some(requested_value.unwrap_or(*shown_value)),
+                _ => None,
+            };
+        }
+        self.live_edit_peak_value(id)
+    }
+
+    pub(super) fn live_edit_projection(&self) -> [Option<f32>; 2] { ["size", "flow"].map(|id| self.live_edit_projected_value(id)) }
+
+    pub(crate) fn project_live_edit_settings(&self, controls: &mut [ToolSetting]) {
+        let flow_bound = ToolbarNumericBinding::BrushStrength.bound_setting(controls).is_some_and(|f| f.id == "flow");
+        for control in controls.iter_mut() {
+            if (control.id == "size" || (control.id == "flow" && flow_bound))
+                && let Some(value) = self.live_edit_projected_value(control.id)
+            {
+                control.value = value;
+            }
+        }
+    }
+
+    fn live_edit_projection_stale(&self) -> bool {
+        if self.layer_interaction.tool != LayerCanvasTool::Paint || self.cropping() || self.refining_edge() || self.operation.active() || self.finger_tool_borrowing() { return false; }
+        self.live_edit_projection() != self.edit_last_stroke.projection
+    }
+
+    fn live_brush_redraws(&self, setting_id: &str, before_value: f32, value: f32, target_generation: Option<u64>) -> bool {
+        if target_generation.is_none() || self.engine.live_edit_target_generation() != target_generation { return false; }
+        let Some(accepted) = self.engine.live_edit_accepted_brush() else { return true; };
+        let drawn_value = tool_settings::value(accepted, setting_id).unwrap_or(before_value);
+        (value - drawn_value).abs() > f32::EPSILON || self.engine.live_edit_settle_pending()
+    }
+
+    fn live_brush_edit_for(&self, preset: u32, edits: tool_settings::SettingEdits) -> Option<LiveBrushEdit> {
+        (self.engine.live_edit_preset_id() == Some(preset)).then(|| {
             let base_preset = self.state.brush.base;
             let resolved_curves = mapping_curves_from(self.engine.configured_brush());
-            let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-                apply_setting_edits(base_preset, accepted, &edits, None, &resolved_curves)
-            }));
-            self.engine.preview_last_stroke(effective_id, edit);
+            let size_and_flow = ["size", "flow"].map(|id| edits.iter().find(|(edited, _)| edited == id).map(|&(_, value)| value));
+            LiveBrushEdit::Request { size_and_flow, apply: Box::new(move |accepted| apply_setting_edits(base_preset, accepted, &edits, None, &resolved_curves)) }
+        })
+    }
+
+    fn restore_live_brush_config(&mut self, preset: u32, erasing: bool) -> Result<(), String> {
+        let mut brush = self.tools.brush_in_for(preset, self.engine.document().composition().color.space, erasing)?;
+        self.prepare_brush_tips(&mut brush, true)?;
+        self.state.brush.diameter = brush.diameter;
+        self.state.brush.opacity = brush.opacity;
+        self.engine.set_brush(brush).map_err(error)?;
+        self.apply_brush_inner(false)
+    }
+
+    pub(crate) fn move_live_brush_edit(&mut self, preset: u32, setting_id: &str, before_value: f32, value: f32, target_generation: Option<u64>, effective_id: u64) -> Result<(), String> {
+        let edits = self.setting_edits(setting_id, value);
+        self.apply_transient_brush_settings(&edits)?;
+        if self.live_brush_redraws(setting_id, before_value, value, target_generation) {
+            if let Some(edit) = self.live_brush_edit_for(preset, edits) { self.engine.preview_last_stroke(effective_id, edit); }
+        } else {
+            self.engine.cancel_live_edit_preview(Some(effective_id));
         }
         self.refresh_tools_inner(false);
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_live_brush_edit(
-        &mut self,
-        preset: u32,
-        setting_id: &str,
-        before_value: f32,
-        final_value: f32,
-        before_values: crate::brush_settings::BrushValues,
-        effective_id: u64,
+        &mut self, preset: u32, erasing: bool, setting_id: &str, before_value: f32, target_generation: Option<u64>,
+        requested: Option<f32>, before_values: crate::brush_settings::BrushValues, effective_id: u64,
     ) -> GateResult<UiChange> {
-        if (final_value - before_value).abs() <= f32::EPSILON && !self.engine.live_edit_preview_active() {
+        let needs_preset_write = changes_preset(before_value, requested);
+        let needs_drawing_settle = requested.is_some_and(|value| self.live_brush_redraws(setting_id, before_value, value, target_generation));
+        if !needs_preset_write && !needs_drawing_settle {
             self.engine.cancel_live_edit_preview(Some(effective_id));
+            if self.state.brush.preset == preset && self.is_erasing() == erasing {
+                let _ = self.restore_live_brush_config(preset, erasing);
+            }
             self.refresh_brush_settings();
             return Ok(self.changed(regions::BRUSH, false));
         }
-        self.check_session_gate()?;
-        let edits = self.setting_edits(setting_id, final_value);
-        for (id, value) in &edits {
-            tool_settings::edit(self.engine.configured_brush(), id, *value, &self.state.localization)?;
-        }
-        let space = self.engine.document().composition().color.space;
-        self.try_mutate_session(|m| edits.iter().try_for_each(|(id, value)| m.tools.set_override(preset, id, *value, m.localization)))?;
-        let mut brush = self.tools.brush_in(preset, space)?;
-        self.prepare_brush_tips(&mut brush, true)?;
-        self.state.brush.diameter = brush.diameter;
-        self.state.brush.opacity = brush.opacity;
-        self.engine.set_brush(brush).map_err(error)?;
-        if self.brush_settings.is_some() {
+        let final_value = requested.unwrap();
+        let edits = if needs_preset_write {
+            self.check_session_gate()?;
+            let edits = self.setting_edits(setting_id, final_value);
+            for (id, value) in &edits { tool_settings::edit(self.engine.configured_brush(), id, *value, &self.state.localization)?; }
+            self.try_mutate_session(|m| edits.iter().try_for_each(|(id, value)| m.tools.set_override_for(preset, id, *value, erasing, m.localization)))?;
+            self.restore_live_brush_config(preset, erasing)?;
+            edits
+        } else {
+            if self.state.brush.preset == preset && self.is_erasing() == erasing { self.restore_live_brush_config(preset, erasing)?; }
+            self.setting_edits(setting_id, final_value)
+        };
+        if needs_preset_write && self.brush_settings.is_some() {
             let after_values = self.tools.values(preset);
             let brush_title = self
                 .tools
@@ -722,43 +766,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.undo_focus = true;
             }
         }
-        self.apply_brush_inner(false)?;
-        if (final_value - before_value).abs() > f32::EPSILON
-            || self.engine.live_edit_preview_active()
-        {
-            if self.engine.live_edit_preset_id() == Some(preset) {
-                let base_preset = self.state.brush.base;
-                let resolved_curves = mapping_curves_from(self.engine.configured_brush());
-                let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-                    apply_setting_edits(
-                        base_preset,
-                        accepted,
-                        &edits,
-                        None,
-                        &resolved_curves,
-                    )
-                }));
-                self.engine.settle_last_stroke(edit);
-            }
+        if needs_drawing_settle {
+            if let Some(edit) = self.live_brush_edit_for(preset, edits) { self.engine.settle_last_stroke(edit); }
         } else {
             self.engine.cancel_live_edit_preview(Some(effective_id));
         }
+        self.refresh_tools_inner(false);
         self.refresh_brush_settings();
         Ok(self.changed(regions::BRUSH | regions::COMMANDS, true))
     }
 
-    pub(crate) fn cancel_live_brush_edit(&mut self, preset: u32, effective_id: u64) {
-        if self.state.brush.preset == preset
-            && let Ok(mut brush) = self
-                .tools
-                .brush_in(preset, self.engine.document().composition().color.space)
-        {
-            let _ = self.prepare_brush_tips(&mut brush, true);
-            self.state.brush.diameter = brush.diameter;
-            self.state.brush.opacity = brush.opacity;
-            let _ = self.engine.set_brush(brush);
-            let _ = self.apply_brush_inner(false);
-        }
+    pub(crate) fn cancel_live_brush_edit(&mut self, preset: u32, erasing: bool, effective_id: u64) {
+        if self.state.brush.preset == preset && self.is_erasing() == erasing { let _ = self.restore_live_brush_config(preset, erasing); }
         self.engine.cancel_live_edit_preview(Some(effective_id));
     }
 
@@ -998,10 +1017,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             if route == Brush { self.require_setting_offered(route, &setting_id)?; }
             if !figure_outline && self.brush_setting_amends_last_stroke(&setting_id, Some(surface)) {
                 let before_value = tool_settings::value(self.engine.configured_brush(), &setting_id).ok_or("This setting is not used by the selected tool")?;
+                let target_generation = self.engine.live_edit_target_generation();
                 let gid = self.edit_last_stroke.alloc_gesture_id();
                 let before_values = Box::new(self.tools.values(preset));
-                let latest_value = self.start_live_brush_edit(preset, &setting_id, before_value, initial_value, gid)?;
-                (SettingEditKind::LiveBrush { preset, before_value, latest_value, before_values, engine_gesture_id: gid }, self.changed(regions::BRUSH, true))
+                self.edit_last_stroke.outline = None;
+                if let Some(v) = initial_value { self.move_live_brush_edit(preset, &setting_id, before_value, v, target_generation, gid)?; }
+                (SettingEditKind::LiveBrush { preset, erasing, before_value, shown_value: shown.unwrap_or(before_value), requested_value: initial_value, before_values, target_generation, engine_gesture_id: gid }, self.changed(regions::BRUSH, true))
             } else {
                 let space = self.engine.document().composition().color.space;
                 let base_brush = self.prepared_brush_in_for(preset, space, erasing)?;
@@ -1025,8 +1046,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
             (SettingEditKind::Setting { before_value, start }, change)
         };
-        let refresh_brush = matches!(kind, SettingEditKind::Brush(_) | SettingEditKind::LiveBrush { .. });
+        let is_live_brush = matches!(kind, SettingEditKind::LiveBrush { .. });
+        let refresh_brush = matches!(kind, SettingEditKind::Brush(_)) || is_live_brush;
         self.controls.active_settings.push(ActiveSettingEdit { id, legacy_zero, ring, surface, setting_id, places, tap, phone_rail, kind, open_text_before });
+        if is_live_brush { self.refresh_tools_inner(false); }
         if self.sync_phone_slider() && change.regions == 0 {
             change = self.changed(regions::BRUSH, false);
         }
@@ -1074,10 +1097,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.adjust_liquify(v)?;
                     Ok(self.changed(regions::BRUSH, true))
                 }
-                SettingEditKind::LiveBrush { preset, engine_gesture_id, .. } => {
-                    let (preset, gid) = (*preset, *engine_gesture_id);
-                    self.acting_on(surface, |s| s.move_live_brush_edit(true, preset, &setting_id, v, gid))?;
-                    if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { latest_value, .. }, .. }) = self.controls.setting_mut(key) { *latest_value = v; }
+                SettingEditKind::LiveBrush { preset, before_value, requested_value, target_generation, engine_gesture_id, .. } => {
+                    let (preset, before, prev, target, gid) = (*preset, *before_value, *requested_value, *target_generation, *engine_gesture_id);
+                    *requested_value = Some(v);
+                    if let Err(err) = self.acting_on(surface, |s| s.move_live_brush_edit(preset, &setting_id, before, v, target, gid)) {
+                        if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { requested_value, .. }, .. }) = self.controls.setting_mut(key) { *requested_value = prev; }
+                        return Err(err.into());
+                    }
                     Ok(self.changed(regions::BRUSH, true))
                 }
                 SettingEditKind::Setting { .. } => {
@@ -1116,15 +1142,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some((preset, erasing, figure_outline, participated, writes, tip_link, err))
         } else {
             if let Some(edit) = self.controls.setting(key)
-                && let SettingEditKind::LiveBrush { preset, before_value, latest_value, engine_gesture_id, .. } = edit.kind
-                && ((value.unwrap_or(latest_value) - before_value).abs() > f32::EPSILON || self.engine.live_edit_preview_active())
+                && let SettingEditKind::LiveBrush { preset, before_value, requested_value, target_generation, engine_gesture_id, .. } = edit.kind
+                && changes_preset(before_value, value.or(requested_value))
             {
                 if !self.workspace_read_only() && self.has_pending_brush_op() {
                     let (setting_id, surface) = (edit.setting_id.clone(), edit.surface);
                     let mut changed = false;
-                    if let Some(v) = value && (v - latest_value).abs() > f32::EPSILON {
-                        self.acting_on(surface, |s| s.move_live_brush_edit(true, preset, &setting_id, v, engine_gesture_id))?;
-                        if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { latest_value, .. }, .. }) = self.controls.setting_mut(key) { *latest_value = v; }
+                    if let Some(v) = value && requested_value.is_none_or(|prev| (v - prev).abs() > f32::EPSILON) {
+                        if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { requested_value: slot, .. }, .. }) = self.controls.setting_mut(key) { *slot = Some(v); }
+                        if let Err(err) = self.acting_on(surface, |s| s.move_live_brush_edit(preset, &setting_id, before_value, v, target_generation, engine_gesture_id)) {
+                            if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { requested_value: slot, .. }, .. }) = self.controls.setting_mut(key) { *slot = requested_value; }
+                            return Err(err.into());
+                        }
                         changed = true;
                     }
                     return if self.queue_outer_brush_end() { Ok(if changed { self.changed(regions::BRUSH, true) } else { UiChange::default() }) } else { Err(GateError::Deferred) };
@@ -1138,7 +1167,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((preset, erasing, figure_outline, participated, writes, tip_link, err)) = brush_commit {
             if let Some(err) = err { let _ = self.sync_brush_preview_display(preset, erasing); self.refresh_commands(); return Err(err.into()); }
             if writes.is_empty() {
-                let mut r = if cleared_rail { regions::BRUSH } else { 0 };
+                let mut r = if cleared_rail || self.live_edit_projection_stale() { regions::BRUSH } else { 0 };
+                self.refresh_tools_inner(false);
                 if self.brush_settings.is_some() { self.refresh_brush_settings(); r |= regions::BRUSH; }
                 if self.refresh_commands() { r |= regions::COMMANDS; }
                 return Ok(if r != 0 { self.changed(r, false) } else { UiChange::default() });
@@ -1177,8 +1207,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.changed(regions::BRUSH | regions::COMMANDS | regions::DOCUMENT, true)
                 }
             }
-            SettingEditKind::LiveBrush { preset, before_value, latest_value, before_values, engine_gesture_id } => self.acting_on(edit.surface, |s| {
-                s.finish_live_brush_edit(preset, &edit.setting_id, before_value, value.unwrap_or(latest_value), *before_values, engine_gesture_id)
+            SettingEditKind::LiveBrush { preset, erasing, before_value, requested_value, before_values, target_generation, engine_gesture_id, .. } => self.acting_on(edit.surface, |s| {
+                s.finish_live_brush_edit(preset, erasing, &edit.setting_id, before_value, target_generation, value.or(requested_value), *before_values, engine_gesture_id)
             })?,
             SettingEditKind::Setting { start, .. } => {
                 match value {
@@ -1225,8 +1255,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.cancel_vector_width_scrub_for(engine_gesture_id) { regions::BRUSH | regions::DOCUMENT } else { regions::BRUSH }
             }
             SettingEditKind::Liquify => { let _ = self.liquify_contact(ContactPhase::Cancel); regions::BRUSH | regions::COMMANDS }
-            SettingEditKind::LiveBrush { preset, engine_gesture_id, .. } => {
-                self.cancel_live_brush_edit(preset, engine_gesture_id);
+            SettingEditKind::LiveBrush { preset, erasing, engine_gesture_id, .. } => {
+                self.cancel_live_brush_edit(preset, erasing, engine_gesture_id);
                 self.refresh_brush_settings();
                 regions::BRUSH
             }
@@ -1358,6 +1388,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             changed |= regions::BRUSH;
         }
         if self.maybe_report_too_long() {
+            changed |= regions::BRUSH;
+        }
+        if self.live_edit_projection_stale() {
+            self.refresh_tools_inner(false);
+            self.refresh_brush_settings();
             changed |= regions::BRUSH;
         }
         if let Some(outline) = self.edit_last_stroke.outline {

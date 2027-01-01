@@ -4368,21 +4368,6 @@ fn unready_live_colors_keep_old_color_while_size_follows_and_apply_when_ready() 
     }
 }
 
-fn publish_unbacked_held(s: &mut UiSession<Recorder>) -> (SourceTarget, layer_core::raster::RasterRevision, layer_core::raster::RasterTile) {
-    use layer_core::raster::{RasterData, RasterPlane, RasterTile, TileKey};
-    let (target, rev) = s.renderer_mut().held_publications.pop().expect("held stamp publication");
-    let plane = if target.is_coverage() { RasterPlane::Mask } else { RasterPlane::Color };
-    let descriptor = plane.descriptor(s.engine.document().composition().color);
-    let tile = RasterTile::pending(descriptor);
-    let mut data = RasterData::default();
-    data.tiles.insert(TileKey { plane, coordinate: [0, 0] }, tile.clone());
-    rev.publish(Ok(data)).unwrap();
-    (target, rev, tile)
-}
-fn back_held_tile(tile: &layer_core::raster::RasterTile, fill: u8) {
-    let bytes = vec![fill; tile.descriptor().byte_len([layer_core::raster::TILE_SIZE; 2]).unwrap()];
-    tile.publish(Ok(layer_core::raster::TileBlob::encode(tile.descriptor(), &bytes).unwrap())).unwrap();
-}
 fn setup_two_layer_stamp_copy_session(pooled: bool) -> (
     UiSession<Recorder>,
     OccurrenceHandle,

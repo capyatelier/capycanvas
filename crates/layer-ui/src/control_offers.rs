@@ -2492,7 +2492,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         match held.owner {
             Owner::Setting(_) | Owner::Ring(_) => self.setting_of(held).is_some_and(|s| match &s.kind {
                 SettingEditKind::Brush(b) => !b.writes.is_empty(),
-                SettingEditKind::LiveBrush { before_value, latest_value, .. } => (*latest_value - *before_value).abs() > f32::EPSILON || self.engine.live_edit_preview_active(),
+                SettingEditKind::LiveBrush { before_value, requested_value, .. } => session_edit_last_stroke::changes_preset(*before_value, *requested_value),
                 _ => false,
             }),
             Owner::BrushCurve => self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).is_some_and(|d| {

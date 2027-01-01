@@ -9260,7 +9260,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn bound_brush_settings(&self) -> Vec<ToolSetting> {
         if self.layer_interaction.tool != LayerCanvasTool::Paint || self.cropping() || self.operation.active() { return Vec::new(); }
         let offers = self.offers();
-        tool_settings::applicable_that(self.state.brush.base, self.engine.configured_brush(), &self.state.localization, |id| self.paint_setting_applies(id, &offers))
+        let mut controls = tool_settings::applicable_that(self.state.brush.base, self.engine.configured_brush(), &self.state.localization, |id| self.paint_setting_applies(id, &offers));
+        self.project_live_edit_settings(&mut controls);
+        controls
     }
 
     fn size_setting(&self) -> &'static str {
@@ -9456,7 +9458,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.held_responses.insert(entry.id);
                 }
                 let edits = self.setting_edits(&id, value);
-                let mode = self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), record_history, false)?;
+                let mode = self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), None, record_history, false)?;
                 Ok((BRUSH, self.edit_last_stroke.enabled && mode == deferred_edits::WorkingWrite::Ordinary, false))
             }
         }
@@ -9491,15 +9493,16 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> GateResult<()> {
-        self.edit_brush_inner(edits, Vec::new(), true, true).map(|_| ())
+        self.edit_brush_inner(edits, Vec::new(), None, true, true).map(|_| ())
     }
 
     pub(super) fn edit_brush_with_curve_reset<'a>(
         &mut self,
         edits: impl IntoIterator<Item = (&'a str, f32)>,
         reset_curve_keys: Vec<crate::BrushCurveKey>,
+        drawn_default: Option<(String, f32)>,
     ) -> GateResult<()> {
-        self.edit_brush_inner(edits, reset_curve_keys, true, true).map(|_| ())
+        self.edit_brush_inner(edits, reset_curve_keys, drawn_default, true, true).map(|_| ())
     }
 
     pub(super) fn finish_brush_edit_post(&mut self, preset: u32, tip_image: Option<&str>, record_history: bool, invalidate_live: bool) {
@@ -9512,6 +9515,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self,
         edits: impl IntoIterator<Item = (&'a str, f32)>,
         reset_curve_keys: Vec<crate::BrushCurveKey>,
+        drawn_default: Option<(String, f32)>,
         record_history: bool,
         expand: bool,
     ) -> GateResult<deferred_edits::WorkingWrite> {
@@ -9556,6 +9560,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .any(|(id, _)| id == "second_mode")
                 .then(|| tool_settings::second_tip_image(self.engine.configured_brush()).cloned())
                 .flatten();
+            applied.extend(drawn_default);
             self.on_live_brush_settings_and_curves_edited(
                 applied,
                 second_tip_fallback,
@@ -9734,6 +9739,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (brush, offers) = (self.engine.configured_brush(), self.offers());
         let mut controls = tool_settings::controls_that(self.state.brush.base, brush, &self.state.localization,
             |id, _| (defaults.is_some() || !tool_settings::editor_only(id)) && self.paint_setting_applies(id, &offers));
+        self.project_live_edit_settings(&mut controls);
         if let Some(defaults) = &defaults {
             let shown = self.panel_settings(&controls);
             self.add_details(defaults, controls.iter_mut().filter(|control| shown.as_ref().is_none_or(|shown| shown.contains(&control.id))));
@@ -9978,6 +9984,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.operation.active() {
             self.transform_controls()
         } else if self.layer_interaction.tool == LayerCanvasTool::Paint {
+            self.edit_last_stroke.projection = self.live_edit_projection();
             self.paint_tool_settings(true)
         } else if let LayerCanvasTool::Figure { shape, paint } = self.layer_interaction.tool {
             let figure_width = self.editing_vector_layer().map(|_| self.vector_figure_width());

@@ -145,6 +145,7 @@ pub type LiveBrushEditFn = Box<dyn FnOnce(&BrushSnapshot) -> Option<BrushSnapsho
 pub enum LiveBrushEdit {
     Replace(Box<BrushSnapshot>),
     Apply(LiveBrushEditFn),
+    Request { size_and_flow: [Option<f32>; 2], apply: LiveBrushEditFn },
     InkColor { secondary: bool, rgb: [f32; 3] },
 }
 
@@ -159,7 +160,7 @@ impl LiveBrushEdit {
     pub fn apply(self, base: &BrushSnapshot) -> Option<BrushSnapshot> {
         match self {
             Self::Replace(brush) => Some(*brush),
-            Self::Apply(f) => f(base),
+            Self::Apply(f) | Self::Request { apply: f, .. } => f(base),
             Self::InkColor { secondary, rgb } => {
                 if !rgb.iter().all(|v| v.is_finite()) { return None; }
                 let mut next = base.clone();

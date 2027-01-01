@@ -251,9 +251,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.brush_history.break_coalescing();
                         if edits.is_empty() { self.select_brush_preserving_use(preset)?; }
                     }
+                    let default = tool_settings::value(&self.tools.defaults_of(preset, id, layer_core::color::RgbSpace::Srgb)?, id);
+                    let resets_preset = edits.iter().any(|(edited, _)| edited == id);
+                    let drawn_default = default.filter(|default| !resets_preset && self.live_edit_peak_value(id).is_some_and(|peak| peak != *default));
                     self.edit_brush_with_curve_reset(
                         edits.iter().map(|(id, value)| (id.as_str(), *value)),
                         if curves_reset { curve_keys } else { Vec::new() },
+                        drawn_default.map(|default| (id.to_owned(), default)),
                     )?;
                 }
                 self.observe_brush_values(preset);

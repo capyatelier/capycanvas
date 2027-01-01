@@ -1180,6 +1180,20 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn live_edit_has_ink_profile(&self) -> bool { self.live_edit.has_ink_profile(self.latest_provisional_contact()) }
+    pub fn live_edit_target_generation(&self) -> Option<u64> { self.live_edit.active_target_generation(self.latest_provisional_contact()) }
+
+    pub fn live_edit_requested_size_and_flow(&self) -> Option<[f32; 2]> {
+        let target = self.live_edit_target_generation()?;
+        let started = self.live_edit.active_settle.as_ref().map(|settle| (settle.target_generation, &settle.brush))
+            .or(self.live_edit.in_flight_settle.as_ref().map(|(_, settle)| (settle.target_generation, &settle.candidate_brush)))
+            .or(self.live_edit.prepared_settle.as_ref().map(|(settle, _)| (settle.target_generation, &settle.candidate_brush)));
+        let brush = started.filter(|(generation, _)| *generation == target).map(|(_, brush)| brush).or(self.live_edit_accepted_brush())?;
+        let queued = self.live_edit.accepted_settles.iter().filter(|settle| settle.target_generation == target);
+        Some(queued.fold([brush.diameter, brush.flow], |[size, flow], settle| match settle.edit {
+            crate::live_edit::LiveBrushEdit::Request { size_and_flow: [next_size, next_flow], .. } => [next_size.unwrap_or(size), next_flow.unwrap_or(flow)],
+            _ => [size, flow],
+        }))
+    }
 
     pub fn live_edit_settle_pending(&self) -> bool {
         self.live_edit.settle_pending()
@@ -26962,6 +26976,92 @@ mod tests {
         else { panic!("expected candidate package") };
         let reopened = Document::from_artwork(artwork).unwrap();
         assert_eq!(reopened.composition().size, weng.document().composition().size);
+    }
+
+    #[test]
+    fn hog_flat_strength_profile_rescales_live_worker_and_second_absolute_request() {
+        let srgb = layer_core::color::RgbSpace::Srgb;
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.2, 0.9, 1.0];
+        let red_c = layer_core::color::RgbColor::from_linear(srgb, red).unwrap();
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, ts_ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure: 0.9,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+
+        let mut wet = default_brush(DefaultBrushPreset::HogFlat);
+        wet.diameter = 16.0;
+        wet.spacing = 0.25;
+        wet.flow = 0.6;
+        wet.color_rgba_linear = red;
+        wet.stabilization.strength = 0.0;
+        wet.mappings = Arc::from([]);
+
+        let (mut win, mut weng) = engine("hog-flat-strength-abs-live-worker", 512, 256);
+        weng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        weng.set_paint_color(red_c);
+        weng.set_brush(wet.clone()).unwrap();
+        let down = StrokeInk::from_brush(&wet);
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 80.0, Some(StrokeInk { diameter: 64.0, flow: 0.8, color: blue, ..down })),
+            (3, PenPhase::Move, 130.0, None),
+            (4, PenPhase::Move, 132.0, Some(StrokeInk { diameter: 64.0, flow: 0.0, color: blue, ..down })),
+            (5, PenPhase::Move, 134.0, Some(StrokeInk { diameter: 48.0, flow: 0.7, color: red, ..down })),
+            (6, PenPhase::Up, 220.0, None),
+        ] {
+            let ev = mk(seq, phase, x, 100.0, seq * 10);
+            win.push(ev).unwrap();
+            weng.capture_queued_contact(ev);
+            if let Some(i) = ink { weng.queue_ink_change(ev, i); }
+        }
+        weng.render_frame_at(100_000_000).unwrap();
+        let live_main_radii: Vec<[f32; 2]> = weng.backend.persistent.iter().filter(|d| !d.is_second_tip()).map(|d| d.radii).collect();
+        let accepted = weng.live_edit_accepted_brush().unwrap().clone();
+        assert!((accepted.resolved_diameter() - 64.0).abs() < 1e-3 && (accepted.flow - 0.8).abs() < 1e-4);
+
+        let mut run_and_check = |target_flow: f32, ts_ns: u64| -> Vec<Dab> {
+            let mut next = weng.live_edit_accepted_brush().unwrap().clone();
+            next.flow = target_flow;
+            assert_eq!(weng.settle_last_stroke(crate::LiveBrushEdit::replace(next.clone())), crate::LiveEditSubmitResult::Accepted);
+            weng.render_frame_at(ts_ns).unwrap();
+            let job = weng.take_live_edit_dab_job().expect("hog flat worker job");
+            let direct = job.clone().run().0.unwrap().0;
+            let wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+            assert_eq!(direct, wire, "target_flow={target_flow}: direct and worker dabs match");
+            assert!(wire.iter().any(|d| d.live.run_start), "target_flow={target_flow}: zero-dip gap preserved");
+            let (_, mut style, down_ink) = crate::live_edit::resolve_live_brush_and_style(
+                weng.backend(), weng.document(), weng.live_edit.editable.as_ref().unwrap(), &next, None,
+            ).unwrap();
+            let (expanded, _) = weng.expand_live_edit_dabs(
+                weng.live_edit.editable.as_ref().unwrap().target, &mut style, down_ink, wire.clone(), Rect::EMPTY, crate::live_edit::MAX_LIVE_EDIT_DABS,
+            ).unwrap();
+            let main_radii: Vec<[f32; 2]> = expanded.iter().filter(|d| !d.is_second_tip()).map(|d| d.radii).collect();
+            assert_eq!(main_radii, live_main_radii, "target_flow={target_flow}: expanded Size changes stay identical bit-for-bit");
+            weng.complete_live_edit_dab_job(job.id, crate::LiveEditDabOutput(Ok((wire.clone(), Rect::EMPTY))));
+            weng.render_frame_at(ts_ns + 40_000_000).unwrap();
+            weng.render_frame_at(ts_ns + 60_000_000).unwrap();
+            assert!((weng.live_edit_accepted_brush().unwrap().flow - target_flow).abs() < 1e-4);
+            wire
+        };
+
+        let first = run_and_check(0.4, 140_000_000);
+        let main1: Vec<_> = first.iter().filter(|d| !d.is_second_tip()).collect();
+        let peak1 = main1.iter().filter_map(|d| d.live.base_strength()).fold(0.0_f32, f32::max);
+        let start1 = main1.first().unwrap().live.base_strength().unwrap_or(0.3);
+        let end1 = main1.last().unwrap().live.base_strength().unwrap();
+        assert!((start1 - 0.3).abs() < 1e-3 && (peak1 - 0.4).abs() < 1e-3 && (end1 - 0.35).abs() < 1e-3,
+            "first request 0.4 must scale 0.6->0.8->0->0.7 to 0.3->0.4->0->0.35, got start={start1} peak={peak1} end={end1}");
+
+        let second = run_and_check(0.6, 220_000_000);
+        let main2: Vec<_> = second.iter().filter(|d| !d.is_second_tip()).collect();
+        let peak2 = main2.iter().filter_map(|d| d.live.base_strength()).fold(0.0_f32, f32::max);
+        let start2 = main2.first().unwrap().live.base_strength().unwrap_or(0.45);
+        let end2 = main2.last().unwrap().live.base_strength().unwrap();
+        assert!((start2 - 0.45).abs() < 1e-3 && (peak2 - 0.6).abs() < 1e-3 && (end2 - 0.525).abs() < 1e-3,
+            "second request 0.6 against accepted 0.4 must give 0.45->0.6->0->0.525, got start={start2} peak={peak2} end={end2}");
     }
 
     #[test]

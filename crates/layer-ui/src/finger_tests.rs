@@ -2209,6 +2209,23 @@ fn finger_tool_table_borrows_eraser_lasso_and_blend_without_flashing() {
         }
     }
 
+    let mut sized = session(Platform::Android);
+    sized.set_device_class(DeviceClass::Tablet);
+    sized.state.settings.finger_drawing = FingerDrawing::Eraser;
+    invoke(&mut sized, CommandId::Eraser);
+    sized.dispatch(UiAction::SetBrushSize { value: 48. }).unwrap();
+    sized.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+    sized.dispatch(UiAction::SetBrushSize { value: 12. }).unwrap();
+    finger_sample(&mut sized, 1, ContactPhase::Down, [300., 300.], 10);
+    finger_sample(&mut sized, 1, ContactPhase::Move, [380., 310.], 30);
+    sized.frame(1_050_000_000, 1_050_000_000).unwrap();
+    assert!(sized.finger_tool_held() && (sized.engine.configured_brush().diameter - 48.).abs() < 1e-3, "the finger erases at 48");
+    let quiet = sized.frame(1_066_000_000, 1_066_000_000).unwrap().regions;
+    assert_eq!(quiet & regions::BRUSH, 0, "a held finger that does not move redraws no brush controls ({quiet:#x})");
+    finger_sample(&mut sized, 1, ContactPhase::Up, [380., 310.], 80);
+    tick(&mut sized, 100);
+    assert!((sized.state.tool_settings.iter().find(|field| field.id == "size").unwrap().value - 12.).abs() < 1e-3, "Size shows the pen again");
+
     let mut sc = object_scene();
     sc.s.state.settings.finger_drawing = FingerDrawing::Blend;
     invoke(&mut sc.s, CommandId::Brush);
