@@ -661,6 +661,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn chrome_in_motion(&self, native_animation_active: bool) -> bool {
         native_animation_active || self.workspace_transition
             || self.workspace_interaction_active() || self.bubble_state.chrome_in_motion()
+            || self.controls.active_settings.iter().any(|e| e.ring.is_some())
             || self.interaction.axes.active() || self.animating_view()
             || self.interaction.pointer.is_some_and(|pointer| pointer.navigation.is_some_and(|contact| contact.dragged))
     }
@@ -4377,6 +4378,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let down_id = edit.down_id();
         if let Some(id) = down_id && !self.contact_id_fresh(id) {
+            return Ok(UiChange::default());
+        }
+        if let UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, contact: None, .. } } = action.unscoped()
+            && (self.active_ring(*id, None).is_some()
+                || self.open_queued_downs().into_iter().any(|(a, cid, _)| {
+                    cid.is_none() && matches!(a.unscoped(), UiAction::Bubble { action: BubbleAction::Ring { id: bid, .. } } if bid == id)
+                }))
+        {
             return Ok(UiChange::default());
         }
         let owner_unavailable = (self.rendering_suspended && !Self::action_without_renderer(&action))

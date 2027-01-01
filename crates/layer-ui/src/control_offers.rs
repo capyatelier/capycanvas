@@ -550,7 +550,6 @@ impl EditPlaces {
     pub const TILT: Self = Self(1 << 4);
     pub const BRUSH_CURVE: Self = Self(1 << 5);
     pub const STRENGTH: Self = Self(1 << 6);
-    pub const RING: Self = Self(1 << 7);
     pub const BRUSH: Self = Self(Self::SIZE.0 | Self::STRENGTH.0);
     pub const fn is_empty(self) -> bool { self.0 == 0 }
     pub const fn overlaps(self, other: Self) -> bool { (self.0 & other.0) != 0 }
@@ -653,7 +652,7 @@ impl Default for ControlOfferStore {
 pub(crate) enum RetireEnd { Finish, Cancel }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Owner { Ring, Wheel, Setting(ContactId), Effect, BrushCurve, Color, Proof, Pressure, Tilt }
+pub(crate) enum Owner { Ring(ContactId), Wheel, Setting(ContactId), Effect, BrushCurve, Color, Proof, Pressure, Tilt }
 
 #[derive(Clone, Copy)]
 pub(crate) struct HeldEdit {
@@ -670,7 +669,7 @@ impl ControlOfferStore {
     pub(crate) fn setting(&self, key: ContactId) -> Option<&ActiveSettingEdit> { self.active_settings.iter().find(|e| e.id == key) }
     pub(crate) fn setting_mut(&mut self, key: ContactId) -> Option<&mut ActiveSettingEdit> { self.active_settings.iter_mut().find(|e| e.id == key) }
     pub(crate) fn take_setting(&mut self, key: ContactId) -> Option<ActiveSettingEdit> { self.active_settings.iter().position(|e| e.id == key).map(|i| self.active_settings.remove(i)) }
-    pub(crate) fn has_active_setting(&self, id: ContactId) -> bool { self.active_settings.iter().any(|e| !e.legacy_zero && !e.ring_owned && e.id == id) }
+    pub(crate) fn has_active_setting(&self, id: ContactId) -> bool { self.active_settings.iter().any(|e| !e.legacy_zero && e.ring.is_none() && e.id == id) }
     pub(crate) fn has_active_control_edit(&self, id: ContactId) -> bool {
         self.has_active_setting(id) || self.active_effect.as_ref().is_some_and(|e| e.id == id) || self.active_brush_curve.as_ref().is_some_and(|e| e.id == id)
     }
@@ -1413,11 +1412,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn held_edits(&self) -> Vec<HeldEdit> {
         let mut held = Vec::new();
-        if let Some((_, setting, key, id)) = self.bubble_state.ring_info() {
-            let places = self.controls.setting(key).map_or_else(|| self.setting_places(setting), |e| e.places).union(EditPlaces::RING);
-            held.push(HeldEdit { owner: Owner::Ring, id, places, surface: None });
-        }
-        held.extend(self.controls.active_settings.iter().filter(|e| !e.ring_owned)
+        held.extend(self.controls.active_settings.iter().filter(|e| e.ring.is_some())
+            .map(|e| HeldEdit { owner: Owner::Ring(e.id), id: (!e.legacy_zero).then_some(e.id), places: e.places, surface: None }));
+        held.extend(self.controls.active_settings.iter().filter(|e| e.ring.is_none())
             .map(|e| HeldEdit { owner: Owner::Setting(e.id), id: (!e.legacy_zero).then_some(e.id), places: e.places, surface: Some(e.surface) }));
         if let Some(e) = &self.controls.active_effect {
             held.push(HeldEdit { owner: Owner::Effect, id: Some(e.id), places: EditPlaces::DRAWING, surface: Some(e.surface) });
@@ -1449,10 +1446,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn has_active_contact(&self, id: ContactId) -> bool {
         self.held_edits().iter().any(|e| e.id == Some(id))
-    }
-
-    pub(crate) fn setting_places(&self, id: &str) -> EditPlaces {
-        self.setting_places_for(id, self.controls.acting)
     }
 
     pub(crate) fn working_setting_narrow_place(&self, id: &str, surface: Option<ControlSurface>) -> Option<EditPlaces> {
@@ -1566,7 +1559,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                         let (pl, st) = s.setting_edit_places_and_start(id, surface);
                         let down_places = if id == "liquify_amount" || s.tool_setting_offered(id) || s.bound_setting(id).is_some() { pl } else { P::NONE };
                         (down_places, st)
-                    } else if let Some(edit) = s.controls.active_settings.iter().find(|e| !e.ring_owned && e.setting_id == *id && cid.map_or(e.legacy_zero, |c| !e.legacy_zero && e.id == c)) {
+                    } else if let Some(edit) = s.controls.active_settings.iter().find(|e| e.ring.is_none() && e.setting_id == *id && cid.map_or(e.legacy_zero, |c| !e.legacy_zero && e.id == c)) {
                         (P::NONE, s.setting_start_deps(id, edit.places))
                     } else {
                         (P::NONE, S::NONE)
@@ -1672,11 +1665,11 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     let (places, start) = session.map_or((P::NONE, S::NONE), |s| {
                         if p == Ep::Down {
                             match s.bubble_ring_setting(*id, *position) {
-                                Some(k) => { let (pl, st) = s.setting_edit_places_and_start(k, None); (pl.union(P::RING), st) }
+                                Some(k) => s.setting_edit_places_and_start(k, None),
                                 None => (P::NONE, S::BRUSH),
                             }
-                        } else if let Some((_, setting, key, _)) = s.bubble_state.ring_info().filter(|(rid, _, _, cid)| *rid == *id && *cid == *contact) {
-                            (P::NONE, s.setting_start_deps(setting, s.controls.setting(key).map_or_else(|| s.setting_places(setting), |e| e.places)))
+                        } else if let Some(edit) = s.active_ring(*id, *contact) {
+                            (P::NONE, s.setting_start_deps(&edit.setting_id, edit.places))
                         } else {
                             (P::NONE, S::NONE)
                         }
@@ -1690,8 +1683,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 Bu::Intensity { id, phase, position, contact } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, false, *position) { s.color_places() } else { P::NONE })).with_start(S::COLOR) }
                 Bu::AfterCancel { contact, then } => {
                     let start = session.map_or(S::NONE, |s| {
-                        let owner = if let Some((_, setting, key, _)) = s.bubble_state.ring_info().filter(|(_, _, _, cid)| *cid == Some(*contact)) {
-                            s.setting_start_deps(setting, s.controls.setting(key).map_or_else(|| s.setting_places(setting), |e| e.places))
+                        let owner = if let Some(edit) = s.active_ring_by_contact(*contact) {
+                            s.setting_start_deps(&edit.setting_id, edit.places)
                         } else if s.bubble_state.wheel_contact_id() == Some(*contact) { S::COLOR } else { S::NONE };
                         owner.union(s.edit_action(&UiAction::Bubble { action: (**then).clone() }).start)
                     });
@@ -2221,7 +2214,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn begin_control_edit(&mut self, down: ResolvedDown, id: ContactId, action: UiAction) -> GateResult<UiChange> {
         if let Some((setting_id, value)) = setting_parts(&action) {
-            return self.acting_on(down.surface, |s| s.begin_setting_edit(down.surface, setting_id.to_owned(), id, value, false, false, down.tap, Some(down.places)));
+            return self.acting_on(down.surface, |s| s.begin_setting_edit(down.surface, setting_id.to_owned(), id, value, false, None, down.tap, Some(down.places)));
         }
         if let UiAction::CurveEditor { target: target @ CurveEditorTarget::BrushInput { .. }, .. } = &action {
             let target = target.clone();
@@ -2256,7 +2249,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
 
     fn step_control_edit(&mut self, id: ContactId, finish: bool, action: UiAction) -> GateResult<UiChange> {
-        if let Some(e) = self.controls.setting(id).filter(|e| !e.legacy_zero && !e.ring_owned) {
+        if let Some(e) = self.controls.setting(id).filter(|e| !e.legacy_zero && e.ring.is_none()) {
             let (expected_id, surface, tap) = (e.setting_id.clone(), e.surface, e.tap);
             let Some((_, value)) = setting_parts(&action).filter(|(sid, _)| *sid == expected_id) else {
                 return if finish { self.cancel_rejected_contact(id) } else { Ok(UiChange::default()) };
@@ -2314,7 +2307,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn end_held(&mut self, owner: Owner, cancel: bool) -> GateResult<UiChange> {
         match owner {
-            Owner::Ring => Ok(self.end_bubble_ring(cancel)?.unwrap_or_default()),
+            Owner::Ring(key) => self.finish_bubble_ring(key, cancel, None),
             Owner::Wheel => Ok(self.end_bubble_wheel(cancel)?.unwrap_or_default()),
             Owner::Setting(key) => if cancel {
                 let r = self.cancel_active_setting_edit(key);
@@ -2391,14 +2384,13 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             Owner::Effect => self.controls.active_effect.as_ref().is_some_and(|ef| matches!(ef.kind, EffectEditKind::ToolGradient))
                 || (self.controls.active_effect.is_none() && self.layer_interaction.gradient_before.is_some())
                 || self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_text),
-            Owner::Ring | Owner::Wheel | Owner::Color => e.places.overlaps(EditPlaces::DRAWING),
+            Owner::Ring(_) | Owner::Wheel | Owner::Color => e.places.overlaps(EditPlaces::DRAWING),
             _ => false,
         }
     }
     pub(crate) fn setting_of(&self, e: &HeldEdit) -> Option<&ActiveSettingEdit> {
         match e.owner {
-            Owner::Setting(k) => self.controls.setting(k),
-            Owner::Ring => self.bubble_state.ring_info().and_then(|(_, _, k, _)| self.controls.setting(k)),
+            Owner::Setting(k) | Owner::Ring(k) => self.controls.setting(k),
             _ => None,
         }
     }
@@ -2495,7 +2487,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn held_writer_needs_gate(&self, held: &HeldEdit) -> bool {
         match held.owner {
-            Owner::Setting(_) | Owner::Ring => self.setting_of(held).is_some_and(|s| match &s.kind {
+            Owner::Setting(_) | Owner::Ring(_) => self.setting_of(held).is_some_and(|s| match &s.kind {
                 SettingEditKind::Brush(b) => !b.writes.is_empty(),
                 SettingEditKind::LiveBrush { before_value, latest_value, .. } => (*latest_value - *before_value).abs() > f32::EPSILON || self.engine.live_edit_preview_active(),
                 _ => false,
@@ -2512,7 +2504,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     fn held_finish_action(&self, held: &HeldEdit) -> Option<UiAction> {
         if let Some(id) = held.id { return Some(ControlInput::lost(id)); }
         match held.owner {
-            Owner::Ring => self.bubble_state.ring_up_action(),
+            Owner::Ring(k) => self.controls.setting(k).and_then(|s| s.ring.as_ref().map(|r| {
+                UiAction::Bubble { action: BubbleAction::Ring { id: r.bubble, phase: ContactPhase::Up, position: r.at, contact: None } }
+            })),
             Owner::Setting(k) => self.controls.setting(k).map(|s| UiAction::ToolSettingContact { id: s.setting_id.clone(), phase: ContactPhase::Up, value: None, gesture_id: 0 }),
             Owner::BrushCurve => self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref().map(|d| {
                 let point = d.index.and_then(|i| {

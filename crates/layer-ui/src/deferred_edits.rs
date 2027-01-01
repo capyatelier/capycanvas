@@ -876,7 +876,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn mark_participating_previews(&mut self, preset: u32, erasing: bool) {
         use control_offers::EditPlaces as P;
         for edit in &mut self.controls.active_settings {
-            if matches!(edit.places.without(P::RING), P::SIZE | P::STRENGTH)
+            if matches!(edit.places, P::SIZE | P::STRENGTH)
                 && let control_offers::SettingEditKind::Brush(b) = &mut edit.kind && !b.figure_outline && b.preset == preset && b.erasing == erasing
             { b.participated = true; }
         }
@@ -1705,7 +1705,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn deferred_stroke_tag(&self, original: &UiAction, preview: Option<&UiAction>, places: control_offers::EditPlaces) -> Option<(u64, u64)> {
         let key = self.open_press_key()?;
         if self.typing.open() || self.selection_masks.target().is_some() || self.restyling_vector_paths().is_some() { return None; }
-        let ok_place = |p: control_offers::EditPlaces| matches!(p.without(control_offers::EditPlaces::RING), control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH | control_offers::EditPlaces::COLOR);
+        let ok_place = |p: control_offers::EditPlaces| matches!(p, control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH | control_offers::EditPlaces::COLOR);
         if let Some((ck, phase)) = Self::action_contact_key(original) && phase != control_offers::EditContactPhase::Down {
             if let UiAction::Bubble { action: BubbleAction::AfterCancel { then, .. } } = original.unscoped()
                 && held_actions::selects_tool(&UiAction::Bubble { action: (**then).clone() }) { return None; }
@@ -1715,7 +1715,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }).or_else(|| self.held_edits().into_iter().find_map(|h| match &ck {
                 ContactKey::Tagged(id) => h.id == Some(*id),
                 ContactKey::Setting(name) => self.setting_of(&h).is_some_and(|s| s.setting_id == *name),
-                ContactKey::Ring(bid) => h.owner == control_offers::Owner::Ring && self.bubble_state.ring_info().is_some_and(|(id, ..)| id == *bid),
+                ContactKey::Ring(bid) => matches!(h.owner, control_offers::Owner::Ring(_)) && h.id.is_none()
+                    && self.setting_of(&h).and_then(|s| s.ring.as_ref()).is_some_and(|r| r.bubble == *bid),
                 ContactKey::Wheel(bid) | ContactKey::Intensity(bid) => h.owner == control_offers::Owner::Wheel && self.color_history.bubble_id() == Some(*bid),
                 ContactKey::Color => matches!(h.owner, control_offers::Owner::Color | control_offers::Owner::Wheel),
                 ContactKey::Curve(_) | ContactKey::Effect => false,

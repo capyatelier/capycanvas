@@ -6262,8 +6262,10 @@ fn second_ring_press_refuses_and_republish_retires_only_refused_press() {
     };
     let p1_down = ring_pt(&h, b1, "size", 0.35);
     let p1_move = ring_pt(&h, b1, "size", 0.8);
-    let p2_down = ring_pt(&h, b2, "flow", 0.2);
-    let p2_move = ring_pt(&h, b2, "flow", 0.8);
+    let p2_down = ring_pt(&h, b2, "size", 0.2);
+    let p2_move = ring_pt(&h, b2, "size", 0.8);
+    let p3_down = ring_pt(&h, b2, "flow", 0.2);
+    let p3_move = ring_pt(&h, b2, "flow", 0.75);
     let before_flow = h.snap.tool_setting("flow").expect("flow").value;
 
     let d1 = h.touch(1, PointerPhase::Down, p1_down, 10);
@@ -6276,7 +6278,13 @@ fn second_ring_press_refuses_and_republish_retires_only_refused_press() {
     apply(&mut h, m2);
     let u2 = h.touch(2, PointerPhase::Up, p2_move, 10);
     apply(&mut h, u2);
-    assert!((h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value - before_flow).abs() < 1e-4, "refused second ring press retired on republish");
+    let d3 = h.touch(3, PointerPhase::Down, p3_down, 10);
+    apply(&mut h, d3);
+    let m3 = h.touch(3, PointerPhase::Move, p3_move, 10);
+    apply(&mut h, m3);
+    let u3 = h.touch(3, PointerPhase::Up, p3_move, 10);
+    apply(&mut h, u3);
+    assert!((h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value - before_flow).abs() > 0.1, "disjoint flow ring admitted beside held Size ring");
     let m1 = h.touch(1, PointerPhase::Move, p1_move, 10);
     apply(&mut h, m1);
     let mid_size = h.session.state().brush.diameter;

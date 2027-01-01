@@ -4367,3 +4367,105 @@ fn unready_live_colors_keep_old_color_while_size_follows_and_apply_when_ready() 
         assert!(s.renderer_mut().recorded_dabs.iter().all(|d| is_blue(d.color_rgba_linear)), "next Airbrush Down takes panel blue");
     }
 }
+
+#[test]
+fn bubble_rings_feed_live_dry_stroke_independently_across_cancel_and_rename_replies() {
+    use crate::{BrushLibraryAction, BubbleAction, BubbleGrab, LibraryKey, ToolbarControl};
+    let setup = || {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        s.configure_workspace_manager(ManagedWorkspace {
+            id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+        }).unwrap();
+        let panel = s.layout([960., 720.]).groups.iter().flat_map(|g| g.panels.clone()).find(|p| p.kind() == crate::PanelKind::Tiles).unwrap();
+        let tile_id = s.try_mutate_session(|m| {
+            m.workspace.layout.insert_tools(panel, None, &[ToolbarControl::ColorPicker])?;
+            Ok(m.workspace.layout.panels.iter().find_map(|cfg| {
+                let crate::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+                (cfg.id == panel).then(|| tiles.last().map(|t| t.id)).flatten()
+            }).unwrap())
+        }).unwrap();
+        for (phase, position) in [
+            (ContactPhase::Down, [40., 40.]),
+            (ContactPhase::Move, [520., 360.]),
+            (ContactPhase::Up, [520., 360.]),
+        ] {
+            s.dispatch(UiAction::Bubble {
+                action: BubbleAction::Drag {
+                    grab: BubbleGrab::Tile { panel, tile: tile_id },
+                    phase, position, viewport: [960., 720.], velocity: None, drop_under: crate::DropSurface::Canvas,
+                },
+            }).unwrap();
+        }
+        let b = s.bubbles().into_iter().find(|b| b.kind == crate::BubbleKind::Controls).unwrap();
+        let size_arc = b.rings.iter().find(|r| r.setting == "size" && r.enabled).unwrap().arc;
+        let flow_arc = b.rings.iter().find(|r| r.setting == "flow" && r.enabled).unwrap().arc;
+        let frac_for = |id: &str, target: f64| {
+            let n = &s.state.tool_settings.iter().find(|f| f.id == id).unwrap().numeric;
+            n.resolve(target, crate::NumericOperation::Format).unwrap().fill as f32
+        };
+        let p_size = size_arc.point(frac_for("size", 40.0));
+        let p_flow = flow_arc.point(frac_for("flow", 0.4));
+        settle(&mut s);
+        (s, b.id, p_size, p_flow)
+    };
+    let run = |rename_kept: Option<bool>, reply_after_up: bool| {
+        let (mut s, bid, p_size, p_flow) = setup();
+        if rename_kept.is_some() {
+            s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+        }
+        s.engine.backend_mut().recorded_dabs.clear();
+        s.engine.recording.lock().unwrap().start("test").unwrap();
+        pen_at(&mut s, 1, PenPhase::Down, [100., 120.]);
+        let (c_sz, c_fl) = (UiSession::<Recorder>::test_contact_id(901), UiSession::<Recorder>::test_contact_id(902));
+        assert!(s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bid, phase: ContactPhase::Down, position: p_size, contact: Some(c_sz) } }).unwrap().control_admitted);
+        let s_val = s.state.brush.diameter;
+        assert!((s_val - 40.0).abs() < 4.0, "resolved Size near 40: {s_val}");
+        pen_at(&mut s, 2, PenPhase::Move, [140., 120.]);
+        assert!(s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bid, phase: ContactPhase::Down, position: p_flow, contact: Some(c_fl) } }).unwrap().control_admitted);
+        let f_val = s.state.tool_settings.iter().find(|f| f.id == "flow").unwrap().value;
+        assert!((f_val - 0.4).abs() < 0.08, "resolved Strength near 0.4: {f_val}");
+        pen_at(&mut s, 3, PenPhase::Move, [180., 120.]);
+        assert!(s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bid, phase: ContactPhase::Cancel, position: p_size, contact: Some(c_sz) } }).unwrap().control_admitted);
+        pen_at(&mut s, 4, PenPhase::Move, [220., 120.]);
+        let answer = |s: &mut UiSession<Recorder>, kept: bool| {
+            let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+                HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()), _ => None,
+            }).unwrap();
+            if kept {
+                let loc = s.localization().clone();
+                let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+                s.apply_accepted_brush_op(None, None, receipt).unwrap();
+            } else {
+                s.finish_rejected_brush_op(op.history_step_id());
+            }
+        };
+        if let Some(kept) = rename_kept && !reply_after_up { answer(&mut s, kept); }
+        pen_at(&mut s, 5, PenPhase::Up, [220., 120.]);
+        if let Some(kept) = rename_kept && reply_after_up { answer(&mut s, kept); }
+        assert!(s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bid, phase: ContactPhase::Cancel, position: p_flow, contact: Some(c_fl) } }).unwrap().control_admitted);
+        settle(&mut s);
+        s.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let (contact, inks) = recorded_contact_and_inks(&s);
+        let got: Vec<_> = inks.into_iter().map(|(o, i)| (o, i.diameter, i.flow)).collect();
+        assert!((contact.brush.diameter - 8.0).abs() < 1e-3 && (contact.brush.flow - 1.0).abs() < 1e-3);
+        assert_eq!(got, vec![(1, s_val, 1.0), (2, s_val, f_val), (3, 8.0, f_val)], "rename={rename_kept:?} after_up={reply_after_up}");
+        assert!((s.state.tool_settings.iter().find(|f| f.id == "flow").unwrap().value - 1.0).abs() < 1e-3);
+        (got, s.engine.backend().recorded_dabs.clone())
+    };
+
+    let (base_inks, base_dabs) = run(None, false);
+    for kept in [false, true] {
+        for after_up in [false, true] {
+            let (inks, dabs) = run(Some(kept), after_up);
+            assert_eq!(inks, base_inks, "kept={kept} after_up={after_up}: recorded ink changes match immediate");
+            assert_eq!(dabs.len(), base_dabs.len(), "kept={kept} after_up={after_up}: dab count matches immediate");
+            for (a, b) in dabs.iter().zip(&base_dabs) {
+                assert!((a.radii[0] - b.radii[0]).abs() < 1e-3 && (a.flow - b.flow).abs() < 1e-3);
+            }
+        }
+    }
+}

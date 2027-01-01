@@ -2779,6 +2779,37 @@ mod tests {
         let after = s2.bubbles.iter().find(|b| b.view.id == brush_id).unwrap();
         assert!((after.view.rings[0].fill - 0.85).abs() < 0.08, "ring 0 must reflect mouse release: {:?}", after.view.rings[0].fill);
         assert!((after.view.rings[1].fill - initial_fills[1]).abs() < 1e-4, "ring 1 must stay unchanged: {} vs {}", after.view.rings[1].fill, initial_fills[1]);
+
+        let mut pair_session = make_session();
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        layout.insert_tools(layer_ui::Panel::Toolbar, None, &[ToolbarControl::ColorPicker]).unwrap();
+        let grab = layout.panels.iter().find_map(|cfg| {
+            let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+            tiles.iter().find(|t| t.control == ToolbarControl::ColorPicker).map(|t| BubbleGrab::Tile { panel: cfg.id, tile: t.id })
+        }).unwrap();
+        pair_session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = pair_session.finish_workspace_startup();
+        pair_session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        let ctrl_id = spawn_bubble(&mut pair_session, grab, [600.0, 400.0]);
+        let ps1 = snap(&mut pair_session, None, 1);
+        let pres = ps1.bubbles.iter().find(|b| b.view.id == ctrl_id).unwrap();
+        let pcenter = ps1.bubble_placements.iter().find(|p| p.id == ctrl_id).unwrap().center;
+        let ppt = |arc: layer_ui::RingArc, f: f32| { let p = arc.point(f); [pcenter[0] + p[0], pcenter[1] + p[1]] };
+        let (arc0, arc1) = (pres.view.rings[0].arc, pres.view.rings[1].arc);
+        let mut phost = WorkspaceHost::new();
+        phost.update_snapshot(ps1.clone(), 0);
+        let _ = phost.build_scene(vp, 1.0, Some(true), 0);
+        let p_o1 = phost.pointer_event(ContactPhase::Down, PointerButton::Primary, ppt(arc0, 0.25), vp, 10_000_000);
+        assert!(apply(&mut pair_session, p_o1).into_iter().any(|a| a));
+        let p_o2 = phost.touch_event(1, ContactPhase::Down, ppt(arc1, 0.20), vp, 20_000_000);
+        assert!(apply(&mut pair_session, p_o2).into_iter().any(|a| a), "disjoint Size and flow rings both admit");
+        let _ = apply(&mut pair_session, phost.touch_event(1, ContactPhase::Move, ppt(arc1, 0.85), vp, 30_000_000));
+        let _ = apply(&mut pair_session, phost.pointer_event(ContactPhase::Move, PointerButton::Primary, ppt(arc0, 0.85), vp, 40_000_000));
+        let _ = apply(&mut pair_session, phost.pointer_event(ContactPhase::Up, PointerButton::Primary, ppt(arc0, 0.85), vp, 50_000_000));
+        let _ = apply(&mut pair_session, phost.touch_event(1, ContactPhase::Up, ppt(arc1, 0.85), vp, 60_000_000));
+        let ps2 = snap(&mut pair_session, Some(&ps1), 2);
+        let pafter = ps2.bubbles.iter().find(|b| b.view.id == ctrl_id).unwrap();
+        assert!((pafter.view.rings[0].fill - 0.85).abs() < 0.08 && (pafter.view.rings[1].fill - 0.85).abs() < 0.08);
     }
 
     #[test]
@@ -2877,6 +2908,77 @@ mod tests {
             let after_fill = s2.bubbles.iter().find(|b| b.view.id == id).unwrap().view.rings[0].fill;
             assert!((after_fill - initial_fill).abs() < 1e-4,
                 "ring_first={ring_first}: ring + face pinch must keep ring value: {initial_fill} -> {after_fill}");
+        }
+
+        let make_controls_bubble = || {
+            let mut session = make_session();
+            let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+            layout.insert_tools(layer_ui::Panel::Toolbar, None, &[ToolbarControl::ColorPicker]).unwrap();
+            let grab = layout.panels.iter().find_map(|cfg| {
+                let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+                tiles.iter().find(|t| t.control == ToolbarControl::ColorPicker).map(|t| BubbleGrab::Tile { panel: cfg.id, tile: t.id })
+            }).unwrap();
+            session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+            let _ = session.finish_workspace_startup();
+            session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+            let id = spawn_bubble(&mut session, grab, [600.0, 400.0]);
+            let s1 = snap(&mut session, None, 1);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(s1.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            (session, host, id, s1)
+        };
+        for (first_ring, second_ring) in [(0usize, 1usize), (1usize, 0usize)] {
+            let (mut session, mut host, id, s1) = make_controls_bubble();
+            let pres = s1.bubbles.iter().find(|b| b.view.id == id).unwrap();
+            let center = s1.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            let a_start = pt(center, pres.view.rings[first_ring].arc, 0.25);
+            let a_end = pt(center, pres.view.rings[first_ring].arc, 0.85);
+            let b_start = pt(center, pres.view.rings[second_ring].arc, 0.25);
+            let b_end = pt(center, pres.view.rings[second_ring].arc, 0.85);
+            let mut t = 1_000_000_000u64;
+            let mut send = |finger: u64, phase: ContactPhase, pos: [f32; 2], dt_ms: u64| {
+                t += dt_ms * 1_000_000;
+                for a in host.touch_event(finger, phase, pos, vp, t).into_ui_actions() { session.dispatch(a).unwrap(); }
+            };
+            send(1, ContactPhase::Down, a_start, 0);
+            send(2, ContactPhase::Down, b_start, 20);
+            send(1, ContactPhase::Move, a_end, 20);
+            send(2, ContactPhase::Move, b_end, 10);
+            send(2, ContactPhase::Up, b_end, 20);
+            send(1, ContactPhase::Up, a_end, 20);
+            session.step_bubbles(t + 10_000_000_000);
+            let s2 = snap(&mut session, Some(&s1), 2);
+            let after_center = s2.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            assert!((after_center[0] - center[0]).hypot(after_center[1] - center[1]) < 1.0);
+            let after = s2.bubbles.iter().find(|b| b.view.id == id).unwrap();
+            assert!((after.view.rings[0].fill - 0.85).abs() < 0.08 && (after.view.rings[1].fill - 0.85).abs() < 0.08);
+        }
+        for ring_first in [true, false] {
+            let (mut session, mut host, id, s1) = make_controls_bubble();
+            let pres = s1.bubbles.iter().find(|b| b.view.id == id).unwrap();
+            let center = s1.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            let initial_fill = pres.view.rings[0].fill;
+            let (p1, p2) = if ring_first { (pt(center, pres.view.rings[0].arc, 0.5), center) } else { (center, pt(center, pres.view.rings[0].arc, 0.5)) };
+            let mut t = 1_000_000_000u64;
+            let mut send = |finger: u64, phase: ContactPhase, pos: [f32; 2], dt_ms: u64| {
+                t += dt_ms * 1_000_000;
+                for a in host.touch_event(finger, phase, pos, vp, t).into_ui_actions() { session.dispatch(a).unwrap(); }
+            };
+            send(1, ContactPhase::Down, p1, 0);
+            send(2, ContactPhase::Down, p2, 20);
+            for step in 1..=6 {
+                let (dx, dy) = (step as f32 * 10.0, step as f32 * 6.0);
+                send(1, ContactPhase::Move, [p1[0] + dx, p1[1] + dy], 10);
+                send(2, ContactPhase::Move, [p2[0] + dx, p2[1] + dy], 10);
+            }
+            send(1, ContactPhase::Up, [p1[0] + 60.0, p1[1] + 36.0], 10);
+            send(2, ContactPhase::Up, [p2[0] + 60.0, p2[1] + 36.0], 10);
+            session.step_bubbles(t + 10_000_000_000);
+            let s2 = snap(&mut session, Some(&s1), 2);
+            let after_center = s2.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            assert!(after_center[0] > center[0] + 30.0 && after_center[1] > center[1] + 15.0);
+            assert!((s2.bubbles.iter().find(|b| b.view.id == id).unwrap().view.rings[0].fill - initial_fill).abs() < 1e-4);
         }
     }
 

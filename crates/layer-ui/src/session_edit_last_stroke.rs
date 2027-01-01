@@ -53,10 +53,18 @@ pub(crate) enum SettingEditKind {
     Liquify,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveRing {
+    pub bubble: u32,
+    pub arc: RingArc,
+    pub numeric: NumericControl,
+    pub at: [f32; 2],
+}
+
 pub(crate) struct ActiveSettingEdit {
     pub id: ContactId,
     pub legacy_zero: bool,
-    pub ring_owned: bool,
+    pub ring: Option<ActiveRing>,
     pub surface: ControlSurface,
     pub setting_id: String,
     pub places: crate::control_offers::EditPlaces,
@@ -911,11 +919,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (!ok).then_some(edit.id)
         }).collect();
         for id in &drop_ids {
-            if let Some(edit) = self.controls.take_setting(*id)
-                && edit.ring_owned
-            {
-                self.bubble_state.clear_ring_key(*id);
-            }
+            let _ = self.controls.take_setting(*id);
         }
         let _ = self.sync_phone_slider();
         !drop_ids.is_empty()
@@ -948,14 +952,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn dispatch_tool_setting_contact(&mut self, id: String, phase: ContactPhase, value: Option<f32>, gesture_id: u64, admitted_places: crate::control_offers::EditPlaces) -> GateResult<UiChange> {
         let tagged = Self::setting_contact_id(gesture_id);
         let active_key = self.controls.active_settings.iter()
-            .find(|e| !e.ring_owned && e.setting_id == id && tagged.map_or(e.legacy_zero, |cid| !e.legacy_zero && e.id == cid))
+            .find(|e| e.ring.is_none() && e.setting_id == id && tagged.map_or(e.legacy_zero, |cid| !e.legacy_zero && e.id == cid))
             .map(|e| e.id);
         match phase {
             ContactPhase::Down => {
                 if id != "liquify_amount" && !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() { return Err("This setting is not used by the selected tool".into()); }
                 let key = tagged.unwrap_or_else(|| ContactId::new(ZERO_SETTING_STREAM, std::num::NonZeroU64::new(self.edit_last_stroke.alloc_gesture_id()).unwrap()));
                 let places = (!admitted_places.is_empty()).then_some(admitted_places);
-                let result = self.begin_setting_edit(ControlSurface::Toolbar, id, key, value, tagged.is_none(), false, crate::control_offers::BarTap::default(), places);
+                let result = self.begin_setting_edit(ControlSurface::Toolbar, id, key, value, tagged.is_none(), None, crate::control_offers::BarTap::default(), places);
                 if let Some(cid) = tagged && !matches!(result, Err(GateError::Deferred)) { self.controls.record_contact(cid); }
                 result
             }
@@ -966,7 +970,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, ring_owned: bool, tap: crate::control_offers::BarTap, places: Option<crate::control_offers::EditPlaces>) -> GateResult<UiChange> {
+    pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, ring: Option<ActiveRing>, tap: crate::control_offers::BarTap, places: Option<crate::control_offers::EditPlaces>) -> GateResult<UiChange> {
         let places = places.unwrap_or_else(|| self.setting_places_for(&setting_id, Some(surface)));
         let shown = self.shown_setting_value(&setting_id);
         let phone_rail = (surface == ControlSurface::PhoneRails)
@@ -1022,7 +1026,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (SettingEditKind::Setting { before_value, start }, change)
         };
         let refresh_brush = matches!(kind, SettingEditKind::Brush(_) | SettingEditKind::LiveBrush { .. });
-        self.controls.active_settings.push(ActiveSettingEdit { id, legacy_zero, ring_owned, surface, setting_id, places, tap, phone_rail, kind, open_text_before });
+        self.controls.active_settings.push(ActiveSettingEdit { id, legacy_zero, ring, surface, setting_id, places, tap, phone_rail, kind, open_text_before });
         if self.sync_phone_slider() && change.regions == 0 {
             change = self.changed(regions::BRUSH, false);
         }
@@ -1151,7 +1155,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if !figure_outline {
                 let tip_image = writes.iter().find(|(id, _)| tool_settings::tip_image_of(id).is_some()).map(|(id, _)| id.clone());
                 let keep_live = participated
-                    || (matches!(edit.places.without(control_offers::EditPlaces::RING), control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH)
+                    || (matches!(edit.places, control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH)
                         && self.working_write(None, preset, erasing, None) != deferred_edits::WorkingWrite::Ordinary);
                 self.finish_brush_edit_post(preset, tip_image.as_deref(), true, !keep_live);
             }
