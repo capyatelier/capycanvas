@@ -1235,6 +1235,22 @@ fn selection_context_menu_counts_folders_disables_drawing_only_items_and_uses_de
 }
 
 #[test]
+fn folder_roots_skips_save_root_when_case_variant_exists() {
+    let (primary, fallback) = (FolderId::primary(), FolderId::fallback());
+    let mut state = GalleryState {
+        folders: vec![
+            GalleryFolder { id: primary.clone(), role: FolderRole::Primary, kind: GalleryFolderKind::Documents { folder_name: None }, access: GalleryAccessState::Ready },
+            GalleryFolder { id: fallback.clone(), role: FolderRole::Fallback, kind: GalleryFolderKind::OnDevice, access: GalleryAccessState::Ready },
+        ],
+        subdirectories: vec![(fallback.clone(), "Studies".into())],
+        ..Default::default()
+    };
+    assert_eq!(state.folder_roots("Studies"), vec![fallback.clone(), primary.clone()]);
+    state.subdirectories.push((primary, "studies".into()));
+    assert_eq!(state.folder_roots("Studies"), vec![fallback]);
+}
+
+#[test]
 fn new_folder_is_made_inside_the_shown_folder() {
     let en = Localizer::shared(UiLanguage::English);
     let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
@@ -1679,7 +1695,7 @@ fn a_manual_order_places_moved_tiles_keeps_new_drawings_first_and_follows_rename
 
     let a = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("A.capy").unwrap() };
     let renamed = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Apple.capy").unwrap() };
-    assert!(state.remap_order(&[(a, renamed.clone())], None));
+    assert!(state.remap_order(&[(a, renamed.clone())], None, &[]));
     state.drawings[0] = drawing(primary.clone(), "Apple.capy", "Apple", None, 400);
     assert_eq!(names(&state), ["New", "C", "Apple", "B", "Work"]);
 
@@ -1687,7 +1703,7 @@ fn a_manual_order_places_moved_tiles_keeps_new_drawings_first_and_follows_rename
     state.drawings.push(drawing(primary.clone(), "Work/Q.capy", "Q", Some("Work"), 50));
     assert!(state.reorder(&[key("Work/P.capy")], None));
     assert_eq!(names(&state), ["Q", "P"]);
-    assert!(state.remap_order(&[], Some((None, "Work", "Jobs"))));
+    assert!(state.remap_order(&[], None, &[("Work".into(), "Jobs".into())]));
     assert!(state.order.contains_key("/Jobs") && !state.order.contains_key("/Work"));
     assert!(state.order["/"].contains(&"/Jobs".to_owned()));
 
@@ -1744,7 +1760,7 @@ fn selected_folders_count_as_tiles_offer_ungroup_and_ungrouping_keeps_the_folder
         let index = state.drawings.iter().position(|d| d.name == name).unwrap();
         let old = state.drawings[index].id.clone();
         let new = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new(entry).unwrap() };
-        state.remap_order(&[(old, new)], None);
+        state.remap_order(&[(old, new)], None, &[]);
         state.drawings[index] = drawing(primary.clone(), entry, name, None, state.drawings[index].modified_ms);
     }
     state.prune_selection();

@@ -1790,15 +1790,16 @@ impl GalleryState {
             .collect()
     }
 
-    pub fn stack_dirs_within(&self, path: &str) -> Vec<(FolderId, String)> {
-        let mut dirs: Vec<(FolderId, String)> = self
-            .subdirectories
-            .iter()
-            .filter(|(folder_id, dir)| stack_within(dir, path) && self.folder_in_location(folder_id, self.active_location.as_ref()))
-            .cloned()
-            .collect();
-        dirs.sort_by_key(|(_, dir)| std::cmp::Reverse(dir.split('/').count()));
-        dirs
+    pub fn folder_roots(&self, path: &str) -> Vec<FolderId> {
+        let mut roots = self.stack_folders(path);
+        let save = self.save_folder_id();
+        let case_clash = self.subdirectories.iter().any(|(folder_id, dir)| {
+            folder_id == &save && dir != path && naming::names_collide(dir, path)
+        });
+        if !case_clash && !roots.contains(&save) {
+            roots.push(save);
+        }
+        roots
     }
 
     pub fn existing_stack_names(&self) -> Vec<String> {
@@ -1853,31 +1854,31 @@ impl GalleryState {
         true
     }
 
-    pub fn remap_order(&mut self, remaps: &[(GalleryRef, GalleryRef)], renamed_folder: Option<(Option<&FolderId>, &str, &str)>) -> bool {
+    pub fn remap_order(&mut self, remaps: &[(GalleryRef, GalleryRef)], location: Option<&FolderId>, renamed_folders: &[(String, String)]) -> bool {
         let drawing_key = |target: &GalleryRef| GalleryItemKey::Drawing { target: target.clone() }.order_key();
         let renamed: Vec<(String, String)> = remaps.iter().map(|(old, new)| (drawing_key(old), drawing_key(new))).collect();
         let before = self.order.clone();
-        let folder_scope = renamed_folder.map(|(location, old, new)| {
-            let location = location.map_or("", |folder| folder.0.as_str());
-            let parent = format!("{location}/{}", stack_parent(old).unwrap_or(""));
-            (parent, format!("/{}", stack_leaf(old)), format!("/{}", stack_leaf(new)), format!("{location}/{old}"), format!("{location}/{new}"))
-        });
+        let loc = location.map_or("", |folder| folder.0.as_str());
+        let folder_scopes: Vec<_> = renamed_folders.iter().map(|(old, new)| {
+            let parent = format!("{loc}/{}", stack_parent(old).unwrap_or(""));
+            (parent, format!("/{}", stack_leaf(old)), format!("/{}", stack_leaf(new)), format!("{loc}/{old}"), format!("{loc}/{new}"))
+        }).collect();
         for (scope, keys) in self.order.iter_mut() {
             for key in keys.iter_mut() {
                 if let Some((_, new)) = renamed.iter().find(|(old, _)| old == key) {
                     *key = new.clone();
-                } else if let Some((parent, old, new, _, _)) = &folder_scope
-                    && scope == parent
-                    && key == old
-                {
+                } else if let Some((_, _, new, _, _)) = folder_scopes.iter().find(|(parent, old, ..)| scope == parent && key == old) {
                     *key = new.clone();
                 }
             }
         }
-        if let Some((_, _, _, old_scope, new_scope)) = folder_scope {
+        if !folder_scopes.is_empty() {
             self.order = std::mem::take(&mut self.order)
                 .into_iter()
-                .map(|(scope, keys)| (stack_rebase(&scope, &old_scope, &new_scope).unwrap_or(scope), keys))
+                .map(|(scope, keys)| {
+                    let next = folder_scopes.iter().find_map(|(_, _, _, old_scope, new_scope)| stack_rebase(&scope, old_scope, new_scope)).unwrap_or(scope);
+                    (next, keys)
+                })
                 .collect();
         }
         self.order != before

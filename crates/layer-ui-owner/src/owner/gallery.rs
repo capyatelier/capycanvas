@@ -14,7 +14,7 @@ use layer_core::package::ImmutableBacking;
 use layer_core::package::codec::{CapturedPreview, PreparedPackage, PreviewStatus};
 use layer_core::package::preview::Preview;
 use layer_host::gallery::{
-    GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryListing,
+    GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryListing, GalleryMoves,
     GallerySaveResult, ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile,
     ThumbCacheWrite, ThumbImage, ThumbMeta, ThumbRead, cloud_state_allows_read, premultiply_rgba,
 };
@@ -31,7 +31,7 @@ use layer_ui::gallery::{
     GalleryWriteOutcome, MAX_SEEN_IMPORT_REPORTS_BYTES,
     OpenConflictAction, RenameTarget, ScreenMode, SeenImportReports, classify_import_file_kind,
     default_stack_name, is_system_import_file, next_untitled_number,
-    resolve_open_conflict, stack_join, stack_parent, stack_rebase, unique_name,
+    resolve_open_conflict, stack_join, stack_parent, stack_rebase, stack_within, unique_name,
 };
 use layer_ui::{
     CommandId, DestinationFingerprint, DocumentLocation, FingerprintWriter, FluentArgs,
@@ -258,9 +258,9 @@ pub(crate) enum GalleryDone {
         action: Option<OpenConflictAction>,
     },
     Mutated {
-        result: Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>,
+        moves: GalleryMoves,
+        location: Option<FolderId>,
         close_tabs: Vec<GalleryRef>,
-        renamed_stack: Option<(Option<FolderId>, String, String)>,
         clear_selection: bool,
     },
     ImportChosen(Result<FileChoice, ServiceError>, MessageId),
@@ -329,6 +329,18 @@ enum GalleryMutation {
     CreateFolder { folder: FolderId, parent: Option<String>, name: String },
     DeleteFolder { dirs: Vec<(FolderId, String)>, targets: Vec<GalleryRef>, now_ms: u64 },
     MoveToLocation { targets: Vec<GalleryRef>, dest_folder: FolderId, dest_stack: Option<String> },
+}
+
+impl GalleryMutation {
+    fn targets_mut(&mut self) -> Option<&mut Vec<GalleryRef>> {
+        match self {
+            Self::Duplicate { targets, .. } | Self::MoveToStack { targets, .. } | Self::Unstack { targets }
+            | Self::RestoreFromTrash { targets } | Self::DeletePermanently { targets }
+            | Self::MoveToPrimary { targets } | Self::DeleteFolder { targets, .. }
+            | Self::MoveToLocation { targets, .. } => Some(targets),
+            _ => None,
+        }
+    }
 }
 
 struct MemoryGalleryFile {
@@ -446,7 +458,7 @@ pub struct GalleryReply(pub(crate) GalleryDone);
 impl GalleryReply {
     pub(super) fn opens_drawing(&self) -> bool {
         matches!(self.0, GalleryDone::Opened { .. } | GalleryDone::OpenChecked { .. } | GalleryDone::SingleImported { .. })
-            || matches!(&self.0, GalleryDone::Mutated { result: Ok(_), close_tabs, .. } if !close_tabs.is_empty())
+            || matches!(&self.0, GalleryDone::Mutated { close_tabs, .. } if !close_tabs.is_empty())
     }
 }
 
@@ -515,15 +527,15 @@ pub(crate) struct OpenTicket {
 type HeldOpen = (OpenTicket, GalleryRef, Option<(u64, DocumentIdentity)>, bool);
 
 enum HeldRead {
-    Duplicate { targets: Vec<GalleryRef>, dest_folder: FolderId },
+    Mutation { location: Option<FolderId>, clear_selection: bool, mutation: GalleryMutation },
     Share(Vec<GalleryRef>),
 }
 
-impl HeldRead {
-    fn targets(&self) -> &[GalleryRef] {
-        match self {
-            Self::Duplicate { targets, .. } | Self::Share(targets) => targets,
-        }
+fn held_read_targets_mut(read: &mut HeldRead) -> &mut [GalleryRef] {
+    match read {
+        HeldRead::Share(targets) => targets,
+        HeldRead::Mutation { mutation: GalleryMutation::RenameDrawing { id, .. }, .. } => std::slice::from_mut(id),
+        HeldRead::Mutation { mutation, .. } => mutation.targets_mut().map_or(&mut [], Vec::as_mut_slice),
     }
 }
 
@@ -1045,8 +1057,7 @@ impl OwnerGallery {
                     .chain(w.pending_closing.as_ref().and_then(|c| c.existing_ref.clone()))
             }))
             .chain(self.opening_target.clone())
-            .chain(self.held_open.as_ref().map(|(_, r, ..)| r.clone()))
-            .chain(self.held_reads.iter().flat_map(|h| h.targets().iter().cloned())).collect();
+            .chain(self.held_open.as_ref().map(|(_, r, ..)| r.clone())).collect();
         let flight_key = self.flight.as_ref().and_then(|f| f.target.key());
         if self.ref_keys.iter().any(|(r, k)| !live.contains(r) && Some(*k) != flight_key) {
             Arc::make_mut(&mut self.ref_keys).retain(|r, k| live.contains(r) || Some(*k) == flight_key);
@@ -1115,10 +1126,6 @@ impl OwnerGallery {
         self.in_flight_writes.values().any(|write| write.target.as_ref() == Some(target))
     }
 
-    fn writes_to_any(&self, targets: &[GalleryRef]) -> bool {
-        targets.iter().any(|target| self.writes_to(target))
-    }
-
     fn hold_read(&mut self, read: HeldRead) {
         self.held_reads.push(read);
     }
@@ -1133,9 +1140,20 @@ impl OwnerGallery {
     }
 
     fn take_written_reads(&mut self) -> Vec<HeldRead> {
-        let (ready, held) = std::mem::take(&mut self.held_reads).into_iter().partition(|read| !self.writes_to_any(read.targets()));
-        self.held_reads = held;
-        ready
+        if self.in_flight_writes.is_empty() { std::mem::take(&mut self.held_reads) } else { Vec::new() }
+    }
+
+    fn remap_saved_ref(&mut self, old: &GalleryRef, new: &GalleryRef) {
+        if self.state.selected.remove(old) {
+            self.state.selected.insert(new.clone());
+        }
+        for read in &mut self.held_reads {
+            held_read_targets_mut(read).iter_mut().filter(|t| *t == old).for_each(|t| *t = new.clone());
+        }
+    }
+
+    fn drop_held_reads_for(&mut self, target: &GalleryRef) {
+        self.held_reads.retain_mut(|read| !held_read_targets_mut(read).contains(target));
     }
 
     fn active_write_for_document(&self, identity: DocumentIdentity) -> Option<u64> {
@@ -2176,8 +2194,6 @@ impl OwnerRuntime {
                 self.gallery.state.clear_selection();
                 self.publish_gallery_snapshot();
                 self.run_gallery_mutation(
-                    Vec::new(),
-                    None,
                     false,
                     GalleryMutation::CreateFolder { folder: target_folder, parent, name: stack_name },
                 );
@@ -2283,8 +2299,6 @@ impl OwnerRuntime {
             GalleryAction::MoveToLocation { targets, folder } => {
                 if !targets.is_empty() {
                     self.run_gallery_mutation(
-                        Vec::new(),
-                        None,
                         true,
                         GalleryMutation::MoveToLocation {
                             targets,
@@ -4329,13 +4343,17 @@ impl OwnerRuntime {
         self.publish_gallery_snapshot();
     }
 
-    fn run_gallery_mutation(
-        &mut self,
-        close_tabs: Vec<GalleryRef>,
-        renamed_stack: Option<(Option<FolderId>, String, String)>,
-        clear_selection: bool,
-        mutation: GalleryMutation,
-    ) {
+    fn run_gallery_mutation(&mut self, clear_selection: bool, mutation: GalleryMutation) {
+        self.run_gallery_mutation_in(self.gallery.state.active_location.clone(), clear_selection, mutation);
+    }
+
+    fn run_gallery_mutation_in(&mut self, location: Option<FolderId>, clear_selection: bool, mut mutation: GalleryMutation) {
+        if !self.gallery.in_flight_writes.is_empty() {
+            return self.gallery.hold_read(HeldRead::Mutation { location, clear_selection, mutation });
+        }
+        if let Some(targets) = mutation.targets_mut() {
+            targets.retain(|id| !id.is_pending());
+        }
         let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
             return;
         };
@@ -4345,63 +4363,77 @@ impl OwnerRuntime {
         lane.request_async(
             || false,
             move || async move {
-                match mutation {
-                    GalleryMutation::RenameDrawing { id, new_name } => {
-                        backend.rename_drawing(&id, &new_name).await.map(|next| vec![(id, next)])
-                    }
+                let mut close_tabs = Vec::new();
+                let moves = match mutation {
+                    GalleryMutation::RenameDrawing { id, new_name } => match backend.rename_drawing(&id, &new_name).await {
+                        Ok(next) => GalleryMoves { files: vec![(id, next)], ..GalleryMoves::default() },
+                        Err(err) => GalleryMoves::err(err),
+                    },
                     GalleryMutation::RenameStack { location, old_name, new_name } => {
                         backend.rename_stack(location.as_ref(), &old_name, &new_name).await
                     }
-                    GalleryMutation::Duplicate { targets, dest_folder } => {
+                    GalleryMutation::Duplicate { targets, dest_folder } => async {
                         for target in &targets {
                             backend.duplicate_drawing(target, &dest_folder).await?;
                         }
-                        Ok(Vec::new())
+                        Ok(())
                     }
+                    .await
+                    .into(),
                     GalleryMutation::MoveToStack { targets, stack_name } => {
                         backend.move_to_stack(&targets, &stack_name).await
                     }
                     GalleryMutation::Unstack { targets } => backend.unstack(&targets).await,
                     GalleryMutation::Ungroup { folders } => {
-                        let mut remaps = Vec::new();
+                        let mut out = GalleryMoves::default();
                         for (folder, path) in &folders {
-                            remaps.extend(backend.ungroup_folder(folder, path).await?);
+                            if let Err(err) = out.extend(backend.ungroup_folder(folder, path).await) {
+                                out.error = Some(err);
+                                break;
+                            }
                         }
-                        Ok(remaps)
+                        out
                     }
                     GalleryMutation::RestoreFromTrash { targets } => {
                         backend.restore_from_trash(&targets).await
                     }
-                    GalleryMutation::DeletePermanently { targets } => {
-                        backend.delete_permanently(&targets).await.map(|()| Vec::new())
-                    }
-                    GalleryMutation::EmptyTrash => backend.empty_trash().await.map(|()| Vec::new()),
+                    GalleryMutation::DeletePermanently { targets } => match backend.delete_permanently(&targets).await {
+                        Ok(()) => {
+                            close_tabs = targets;
+                            GalleryMoves::default()
+                        }
+                        Err(err) => GalleryMoves::err(err),
+                    },
+                    GalleryMutation::EmptyTrash => backend.empty_trash().await.into(),
                     GalleryMutation::MoveToPrimary { targets } => {
                         backend.move_to_primary(&targets).await
                     }
                     GalleryMutation::CreateFolder { folder, parent, name } => {
-                        backend.create_folder(&folder, parent.as_deref(), &name).await.map(|_| Vec::new())
+                        backend.create_folder(&folder, parent.as_deref(), &name).await.map(|_| ()).into()
                     }
                     GalleryMutation::DeleteFolder { dirs, targets, now_ms } => {
-                        backend.delete_folders(&dirs, &targets, now_ms).await
+                        let moves = backend.delete_folders(&dirs, &targets, now_ms).await;
+                        close_tabs = moves.files.iter().map(|(old, _)| old.clone()).collect();
+                        moves
                     }
                     GalleryMutation::MoveToLocation { targets, dest_folder, dest_stack } => {
                         backend
                             .move_to_location(&targets, &dest_folder, dest_stack.as_deref())
                             .await
                     }
-                }
+                };
+                (moves, close_tabs)
             },
             move |outcome| {
-                let result = match outcome {
+                let (moves, close_tabs) = match outcome {
                     Outcome::Done(result) => result,
                     Outcome::Cancelled => return,
-                    Outcome::Failed(error) => Err(GalleryBackendError::Io(error)),
+                    Outcome::Failed(error) => (GalleryMoves::err(GalleryBackendError::Io(error)), Vec::new()),
                 };
                 owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Mutated {
-                    result,
+                    moves,
+                    location,
                     close_tabs,
-                    renamed_stack,
                     clear_selection,
                 })));
             },
@@ -4448,24 +4480,13 @@ impl OwnerRuntime {
         self.publish_gallery_snapshot();
         match draft.target {
             RenameTarget::Drawing(id) => {
-                self.run_gallery_mutation(
-                    Vec::new(),
-                    None,
-                    false,
-                    GalleryMutation::RenameDrawing { id, new_name: valid },
-                );
+                self.run_gallery_mutation(false, GalleryMutation::RenameDrawing { id, new_name: valid });
             }
             RenameTarget::Stack { name: old_name, location } => {
                 if location != self.gallery.state.active_location {
                     return;
                 }
-                let renamed_stack = Some((location.clone(), old_name.clone(), stack_join(stack_parent(&old_name), &valid)));
-                self.run_gallery_mutation(
-                    Vec::new(),
-                    renamed_stack,
-                    false,
-                    GalleryMutation::RenameStack { location, old_name, new_name: valid },
-                );
+                self.run_gallery_mutation(false, GalleryMutation::RenameStack { location, old_name, new_name: valid });
             }
         }
     }
@@ -4476,15 +4497,7 @@ impl OwnerRuntime {
     }
 
     fn duplicate_gallery_into(&mut self, targets: Vec<GalleryRef>, dest_folder: FolderId) {
-        if self.gallery.writes_to_any(&targets) {
-            return self.gallery.hold_read(HeldRead::Duplicate { targets, dest_folder });
-        }
-        self.run_gallery_mutation(
-            Vec::new(),
-            None,
-            true,
-            GalleryMutation::Duplicate { targets, dest_folder },
-        );
+        self.run_gallery_mutation(true, GalleryMutation::Duplicate { targets, dest_folder });
     }
 
     fn stack_gallery_targets(&mut self, targets: Vec<GalleryRef>, into_stack: Option<String>) {
@@ -4497,12 +4510,7 @@ impl OwnerRuntime {
             let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
             stack_join(shown, &default_stack_name(&refs, &self.localization))
         });
-        self.run_gallery_mutation(
-            Vec::new(),
-            None,
-            true,
-            GalleryMutation::MoveToStack { targets, stack_name },
-        );
+        self.run_gallery_mutation(true, GalleryMutation::MoveToStack { targets, stack_name });
     }
 
     fn ungroup_gallery_folders(&mut self, names: Vec<String>) {
@@ -4518,67 +4526,56 @@ impl OwnerRuntime {
         if ordered {
             self.save_gallery_order();
         }
-        self.run_gallery_mutation(Vec::new(), None, true, GalleryMutation::Ungroup { folders });
+        self.run_gallery_mutation(true, GalleryMutation::Ungroup { folders });
     }
 
     fn unstack_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
-        self.run_gallery_mutation(Vec::new(), None, true, GalleryMutation::Unstack { targets });
+        self.run_gallery_mutation(true, GalleryMutation::Unstack { targets });
     }
 
     fn delete_gallery_items(&mut self, targets: Vec<GalleryRef>, folders: &[String]) {
-        let dirs: Vec<(FolderId, String)> = folders
-            .iter()
-            .flat_map(|name| self.gallery.state.stack_dirs_within(name))
+        let mut dirs: Vec<(FolderId, String)> = self
+            .gallery
+            .state
+            .existing_stack_names()
+            .into_iter()
+            .filter(|dir| folders.iter().any(|name| stack_within(dir, name)))
+            .flat_map(|dir| {
+                self.gallery.state.folder_roots(&dir).into_iter().map(move |folder| (folder, dir.clone()))
+            })
             .collect();
-        if targets.is_empty() && dirs.is_empty() {
-            return;
+        dirs.sort_by_key(|(_, dir)| std::cmp::Reverse(dir.split('/').count()));
+        if !targets.is_empty() || !dirs.is_empty() {
+            self.run_gallery_mutation(true, GalleryMutation::DeleteFolder { dirs, targets, now_ms: wall_now_ms() });
         }
-        self.run_gallery_mutation(
-            targets.clone(),
-            None,
-            true,
-            GalleryMutation::DeleteFolder { dirs, targets, now_ms: wall_now_ms() },
-        );
     }
 
     fn restore_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
-        self.run_gallery_mutation(
-            Vec::new(),
-            None,
-            true,
-            GalleryMutation::RestoreFromTrash { targets },
-        );
+        self.run_gallery_mutation(true, GalleryMutation::RestoreFromTrash { targets });
     }
 
     fn delete_permanently_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
-        let close_tabs = targets.clone();
-        self.run_gallery_mutation(
-            close_tabs,
-            None,
-            true,
-            GalleryMutation::DeletePermanently { targets },
-        );
+        self.run_gallery_mutation(true, GalleryMutation::DeletePermanently { targets });
     }
 
     fn empty_gallery_trash(&mut self) {
-        self.run_gallery_mutation(Vec::new(), None, true, GalleryMutation::EmptyTrash);
+        self.run_gallery_mutation(true, GalleryMutation::EmptyTrash);
     }
 
     fn move_gallery_targets_to_primary(&mut self, targets: Vec<GalleryRef>) {
-        self.run_gallery_mutation(
-            Vec::new(),
-            None,
-            true,
-            GalleryMutation::MoveToPrimary { targets },
-        );
+        self.run_gallery_mutation(true, GalleryMutation::MoveToPrimary { targets });
     }
 
-    fn share_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
+    fn share_gallery_targets(&mut self, mut targets: Vec<GalleryRef>) {
         if targets.is_empty() {
             return;
         }
-        if self.gallery.writes_to_any(&targets) {
+        if !self.gallery.in_flight_writes.is_empty() {
             return self.gallery.hold_read(HeldRead::Share(targets));
+        }
+        targets.retain(|id| !id.is_pending());
+        if targets.is_empty() || (!self.gallery.capabilities.share_files && targets.len() != 1) {
+            return;
         }
         let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
             return;
@@ -5055,8 +5052,16 @@ impl OwnerRuntime {
                                 self.gallery.set_paper_color(key, lt.paper_color);
                             }
                         }
+                        let pending: Vec<GalleryRef> = self.gallery.ref_keys.iter()
+                            .filter(|(r, k)| **k == key && r.is_pending())
+                            .map(|(r, _)| r.clone())
+                            .collect();
                         Arc::make_mut(&mut self.gallery.ref_keys).retain(|r, k| !(*k == key && r.is_pending()));
-                        if let Some(orig_id) = write_target.filter(|orig| *orig != saved.id) {
+                        for old in &pending {
+                            self.gallery.remap_saved_ref(old, &saved.id);
+                        }
+                        if let Some(orig_id) = write_target.as_ref().filter(|orig| **orig != saved.id).cloned() {
+                            self.gallery.remap_saved_ref(&orig_id, &saved.id);
                             self.gallery.state.sort_ranks.remove(&orig_id);
                             if let Some(orig) = self
                                 .gallery
@@ -5213,10 +5218,10 @@ impl OwnerRuntime {
                             if !matches_live_tab && !self.gallery.in_flight_writes.values().any(|w| w.key == key) {
                                 self.gallery.paper_colors.remove(&key);
                             }
-                            if let Some(orig_id) = write_target
-                                && !self.gallery.in_flight_writes.values().any(|w| w.target.as_ref() == Some(&orig_id))
+                            if let Some(orig_id) = write_target.as_ref()
+                                && !self.gallery.writes_to(orig_id)
                             {
-                                self.gallery.state.sort_ranks.remove(&orig_id);
+                                self.gallery.state.sort_ranks.remove(orig_id);
                             }
                             self.gallery.sync_ref_keys();
                             if let Some(access) = error.access_state() {
@@ -5295,9 +5300,17 @@ impl OwnerRuntime {
                         self.open_gallery_drawing_with_flight(target, open_report, Some(ticket), None);
                     }
                 }
+                if !succeeded
+                    && let Some(target) = write_target.as_ref()
+                    && !self.gallery.writes_to(target)
+                {
+                    self.gallery.drop_held_reads_for(target);
+                }
                 for read in self.gallery.take_written_reads() {
                     match read {
-                        HeldRead::Duplicate { targets, dest_folder } => self.duplicate_gallery_into(targets, dest_folder),
+                        HeldRead::Mutation { location, clear_selection, mutation } => {
+                            self.run_gallery_mutation_in(location, clear_selection, mutation);
+                        }
                         HeldRead::Share(targets) => self.share_gallery_targets(targets),
                     }
                 }
@@ -5339,51 +5352,56 @@ impl OwnerRuntime {
                 None => self.publish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed),
             },
             GalleryDone::Mutated {
-                result,
+                moves,
+                location,
                 close_tabs,
-                renamed_stack,
                 clear_selection,
             } => {
                 self.gallery.mutations_in_flight = self.gallery.mutations_in_flight.saturating_sub(1);
-                match result {
-                    Ok(remaps) => {
-                        self.close_tabs_for_deleted_refs(&close_tabs);
-                        self.apply_gallery_remaps(&remaps);
-                        let renamed_folder = renamed_stack
-                            .as_ref()
-                            .map(|(location, old_name, new_name)| (location.as_ref(), old_name.as_str(), new_name.as_str()));
-                        if self.gallery.state.remap_order(&remaps, renamed_folder) {
-                            self.save_gallery_order();
-                        }
-                        if let Some((location, old_name, new_name)) = renamed_stack
-                            && self.gallery.state.active_location == location
+                let same_location = self.gallery.state.active_location == location;
+                if clear_selection && same_location {
+                    for (old, _) in &moves.files {
+                        self.gallery.state.selected.remove(old);
+                    }
+                    for (old, _) in &moves.folders {
+                        self.gallery.state.selected_folders.remove(old);
+                    }
+                }
+                self.close_tabs_for_deleted_refs(&close_tabs);
+                self.apply_gallery_remaps(&moves.files);
+                if self.gallery.state.remap_order(&moves.files, location.as_ref(), &moves.folders) {
+                    self.save_gallery_order();
+                }
+                if same_location {
+                    for (old_name, new_name) in &moves.folders {
+                        if let GalleryRoute::Stack { name } = &self.gallery.state.route
+                            && let Some(name) = stack_rebase(name, old_name, new_name)
                         {
-                            if let GalleryRoute::Stack { name } = &self.gallery.state.route
-                                && let Some(name) = stack_rebase(name, &old_name, &new_name)
+                            self.gallery.state.route = GalleryRoute::Stack { name };
+                            self.remember_last_view();
+                        }
+                        for tab in self.gallery.tabs.values_mut() {
+                            if let GalleryTabTarget::Pending { stack: Some(stack) } = &mut tab.target
+                                && let Some(rebased) = stack_rebase(stack, old_name, new_name)
                             {
-                                self.gallery.state.route = GalleryRoute::Stack { name };
-                                self.remember_last_view();
-                            }
-                            for tab in self.gallery.tabs.values_mut() {
-                                if let GalleryTabTarget::Pending { stack: Some(stack) } = &mut tab.target
-                                    && let Some(rebased) = stack_rebase(stack, &old_name, &new_name)
-                                {
-                                    *stack = rebased;
-                                }
+                                *stack = rebased;
                             }
                         }
-                        if clear_selection {
-                            self.gallery.state.select_mode = false;
-                            self.gallery.state.clear_selection();
-                        }
-                        self.gallery.refresh_list();
                     }
-                    Err(error) => {
-                        if let Some(access) = error.access_state() {
-                            self.gallery.state.banner = Some(access);
-                        }
-                        self.session.notify_window(error.to_string());
+                }
+                let mut access_error = false;
+                if let Some(error) = moves.error {
+                    if let Some(access) = error.access_state() {
+                        self.gallery.state.banner = Some(access);
+                        access_error = true;
                     }
+                    self.session.notify_window(error.to_string());
+                } else if clear_selection && same_location {
+                    self.gallery.state.select_mode = false;
+                    self.gallery.state.clear_selection();
+                }
+                if !access_error || !moves.files.is_empty() || !moves.folders.is_empty() {
+                    self.gallery.refresh_list();
                 }
                 self.publish_gallery_snapshot();
             }
@@ -10195,6 +10213,7 @@ mod tests {
     struct ControlledGalleryBackend {
         inner: Arc<layer_host::gallery::NativeGalleryBackend>,
         thumbnail_reads: std::sync::atomic::AtomicUsize,
+        delete_folders_calls: std::sync::atomic::AtomicUsize,
         state: std::sync::Mutex<ControlledWriteState>,
     }
 
@@ -10203,6 +10222,7 @@ mod tests {
             Arc::new(Self {
                 inner,
                 thumbnail_reads: std::sync::atomic::AtomicUsize::new(0),
+                delete_folders_calls: std::sync::atomic::AtomicUsize::new(0),
                 state: std::sync::Mutex::new(ControlledWriteState {
                     hold_writes: false,
                     held_writes: Vec::new(),
@@ -10479,7 +10499,7 @@ mod tests {
             location: Option<&'a FolderId>,
             old_name: &'a str,
             new_name: &'a str,
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
             self.inner.rename_stack(location, old_name, new_name)
         }
 
@@ -10495,14 +10515,14 @@ mod tests {
             &'a self,
             ids: &'a [GalleryRef],
             stack_name: &'a str,
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
             self.inner.move_to_stack(ids, stack_name)
         }
 
         fn unstack<'a>(
             &'a self,
             ids: &'a [GalleryRef],
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
             self.inner.unstack(ids)
         }
 
@@ -10510,7 +10530,7 @@ mod tests {
             &'a self,
             ids: &'a [GalleryRef],
             now_ms: u64,
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
             self.inner.move_to_trash(ids, now_ms)
         }
 
@@ -10519,14 +10539,15 @@ mod tests {
             dirs: &'a [(FolderId, String)],
             drawings: &'a [GalleryRef],
             now_ms: u64,
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
+            self.delete_folders_calls.fetch_add(1, Ordering::Relaxed);
             self.inner.delete_folders(dirs, drawings, now_ms)
         }
 
         fn restore_from_trash<'a>(
             &'a self,
             ids: &'a [GalleryRef],
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
             self.inner.restore_from_trash(ids)
         }
 
@@ -10546,14 +10567,14 @@ mod tests {
             ids: &'a [GalleryRef],
             dest_folder: &'a FolderId,
             dest_stack: Option<&'a str>,
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
             self.inner.move_to_location(ids, dest_folder, dest_stack)
         }
 
         fn move_to_primary<'a>(
             &'a self,
             ids: &'a [GalleryRef],
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
             self.inner.move_to_primary(ids)
         }
 
@@ -10853,6 +10874,23 @@ mod tests {
     }
 
     #[test]
+    fn failed_save_drops_held_delete_for_that_drawing_only() {
+        let (dir, backend, mut owner) = controlled_gallery_owner("failed-save-drops-held-delete", OwnerFixture::with_gallery_on_browser_lanes);
+        let (alpha, beta) = leave_while_saving(&mut owner, &backend);
+        let failed_write = backend.writes_started() + 1;
+        backend.fail_write_number(failed_write, "disk error");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![alpha.clone()] } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![beta] } });
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == failed_write && gallery_idle(o) && o.runtime().gallery.state.trash_count() == 1));
+        assert!(dir.join("documents/Alpha.capy").is_file());
+        assert!(owner.runtime().gallery.tab_for_ref(&alpha).is_some() && owner.session().engine().document().artwork.paint.iter().count() == 4);
+        assert!(dir.join("documents").join(layer_ui::gallery::GALLERY_TRASH_DIR).join("Beta.capy").is_file());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_browser_duplicate_of_a_drawing_left_while_saving_copies_its_last_edit() {
         let (dir, backend, mut owner) = controlled_gallery_owner("browser-duplicate-left-while-saving", OwnerFixture::with_gallery_on_browser_lanes);
         let (alpha, beta) = leave_while_saving(&mut owner, &backend);
@@ -10861,7 +10899,7 @@ mod tests {
         for _ in 0..20 {
             owner.turn();
         }
-        assert_eq!(owner.runtime().gallery.mutations_in_flight, 1, "only the duplicate of the drawing being saved waits for its saves");
+        assert_eq!(owner.runtime().gallery.mutations_in_flight, 0, "neither duplicate starts while a save runs");
         backend.set_hold_writes(false);
         assert!(settle_until(&mut owner, |owner| {
             let gallery = &owner.runtime().gallery;
@@ -18554,15 +18592,15 @@ mod tests {
         fn write_package<'a>(&'a self, _: &'a GalleryRef, _: &'a layer_ui::Expected, _: &'a str, _: layer_host::gallery::PackageWriter) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn create_unique_entry<'a>(&'a self, _: &'a FolderId, _: Option<&'a str>, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn rename_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
-        fn rename_stack<'a>(&'a self, _: Option<&'a FolderId>, _: &'a str, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn rename_stack<'a>(&'a self, _: Option<&'a FolderId>, _: &'a str, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
         fn duplicate_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a FolderId) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
-        fn move_to_stack<'a>(&'a self, _: &'a [GalleryRef], _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
-        fn unstack<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
-        fn move_to_trash<'a>(&'a self, _: &'a [GalleryRef], _: u64) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
-        fn restore_from_trash<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn move_to_stack<'a>(&'a self, _: &'a [GalleryRef], _: &'a str) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
+        fn unstack<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
+        fn move_to_trash<'a>(&'a self, _: &'a [GalleryRef], _: u64) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
+        fn restore_from_trash<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
         fn delete_permanently<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<(), GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn empty_trash(&self) -> layer_host::gallery::GalleryFuture<'_, Result<(), GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
-        fn move_to_primary<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn move_to_primary<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
         fn import_file<'a>(&'a self, _: &'a FolderId, _: &'a Path, _: &'a str, _: Option<&'a str>) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn stage_dir<'a>(&'a self, _: &'a FolderId, stack: Option<&'a str>) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::GalleryStageTarget, GalleryBackendError>> {
             Box::pin(std::future::ready(Ok(layer_host::gallery::GalleryStageTarget { dir: None, stack: stack.map(str::to_owned) })))
@@ -19813,7 +19851,9 @@ mod tests {
         assert!(!gallery_dir.join("Nested").exists());
         assert!(!gallery_dir.join("Loose.capy").exists());
         assert_eq!(std::fs::read(gallery_dir.join("Holds/notes.txt")).unwrap(), b"keep");
-        assert!(!owner.runtime().gallery.state.select_mode);
+        assert!(owner.runtime().gallery.state.select_mode);
+        assert!(owner.runtime().gallery.state.selected.is_empty());
+        assert_eq!(owner.runtime().gallery.state.selected_folders, std::collections::BTreeSet::from(["Holds".to_owned()]));
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterTrash });
         owner.dispatch(UiAction::Gallery { action: GalleryAction::ToggleSelectMode });
@@ -19849,6 +19889,129 @@ mod tests {
         owner.dispatch(delete());
         assert!(settle_until(&mut owner, |owner| folder_names(owner).is_empty() && owner.runtime().gallery.state.trash_count() == 1));
         assert!(!studies.exists());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_drawing_in_a_moved_folder_follows_its_file_when_a_later_step_fails() {
+        let (dir, roots) = temp_roots("owner-partial-batch-recovery");
+        let (primary_dir, fallback_dir) = (dir.join("primary"), dir.join("fallback"));
+        for p in [primary_dir.join("Second"), primary_dir.join("Duo"), fallback_dir.join("Duo")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        for rel in ["Second/Other.capy", "LooseA.capy", "Duo/A.capy"] {
+            write_blank_capy(&primary_dir.join(rel));
+        }
+        for rel in ["LooseB.capy", "Duo/B.capy"] {
+            write_blank_capy(&fallback_dir.join(rel));
+        }
+        std::fs::write(fallback_dir.join("Renamed"), b"blocker").unwrap();
+        let spec = |id, role, path| layer_host::gallery::GalleryFolderRoot { id, role, kind: layer_ui::gallery::GalleryFolderKind::OnDevice, path, access_override: None };
+        let backend = Arc::new(layer_host::gallery::NativeGalleryBackend::new(
+            vec![spec(FolderId::primary(), layer_ui::gallery::FolderRole::Primary, primary_dir.clone()), spec(FolderId::fallback(), layer_ui::gallery::FolderRole::Fallback, fallback_dir.clone())],
+            layer_host::gallery::ThumbnailCache::new(dir.join("thumbs")),
+        ));
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided) && o.runtime().gallery.state.drawings.len() == 5));
+        owner.report_launch_presented();
+        assert!(settle_until(&mut owner, |o| o.runtime().session.launch_state(o.runtime().launch_readiness()).finished));
+        let send = |o: &mut OwnerFixture, action| o.dispatch(UiAction::Gallery { action });
+
+        let saved = create_saved_drawing(&mut owner, "Page");
+        let in_first = GalleryRef { folder: saved.folder.clone(), entry: GalleryEntryId::new("First/Page.capy").unwrap() };
+        send(&mut owner, GalleryAction::Stack { targets: vec![saved], into_stack: Some("First".into()) });
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && o.runtime().gallery.tab_for_ref(&in_first).is_some()));
+
+        std::fs::remove_dir_all(primary_dir.join("Second")).unwrap();
+        std::fs::write(primary_dir.join("Second"), b"not-a-dir").unwrap();
+        send(&mut owner, GalleryAction::Ungroup { names: vec!["First".into(), "Second".into()], location: None });
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && o.session().state().notice.is_some()));
+        let expected = GalleryRef { folder: in_first.folder.clone(), entry: GalleryEntryId::new("Page.capy").unwrap() };
+        assert!(owner.runtime().gallery.tab_for_ref(&expected).is_some());
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty() && !o.session().state().document_file.modified));
+        assert!(primary_dir.join("Page.capy").is_file() && !primary_dir.join("First/Page.capy").exists());
+
+        owner.app_mut().rt.gallery.state.order.insert("/".into(), vec!["/Duo".into()]);
+        send(&mut owner, GalleryAction::ToggleSelectMode);
+        send(&mut owner, GalleryAction::ToggleSelectFolder { name: "Duo".into() });
+        send(&mut owner, GalleryAction::BeginRename { target: RenameTarget::Stack { name: "Duo".into(), location: None } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.rename.is_some()));
+        let rid = owner.runtime().gallery.state.rename.as_ref().unwrap().id;
+        send(&mut owner, GalleryAction::EditRename { id: rid, text: "Renamed".into() });
+        send(&mut owner, GalleryAction::CommitRename { id: rid });
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && primary_dir.join("Renamed/A.capy").is_file()));
+        assert_eq!(owner.runtime().gallery.state.selected_folders, std::collections::BTreeSet::from(["Duo".to_owned()]));
+        assert_eq!(owner.runtime().gallery.state.order.get("/"), Some(&vec!["/Duo".to_owned()]));
+
+        let loose_a = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "LooseA").unwrap().id.clone();
+        let loose_b = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "LooseB").unwrap().id.clone();
+        std::fs::write(fallback_dir.join("Box"), b"not-a-dir").unwrap();
+        send(&mut owner, GalleryAction::ClearSelection);
+        send(&mut owner, GalleryAction::ToggleSelect { target: loose_a.clone() });
+        send(&mut owner, GalleryAction::ToggleSelect { target: loose_b.clone() });
+        send(&mut owner, GalleryAction::Stack { targets: vec![loose_a, loose_b.clone()], into_stack: Some("Box".into()) });
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && o.runtime().gallery.state.drawings.iter().any(|d| d.id.entry.0 == "Box/LooseA.capy")));
+        assert!(primary_dir.join("Box/LooseA.capy").is_file() && owner.runtime().gallery.state.select_mode && owner.runtime().gallery.state.selected == std::collections::BTreeSet::from([loose_b]));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn gallery_idle(o: &OwnerFixture) -> bool {
+        o.runtime().gallery.in_flight_writes.is_empty()
+            && o.runtime().gallery.mutations_in_flight == 0
+            && !o.runtime().gallery.listing_in_flight
+    }
+
+    fn hold_gallery_save(o: &mut OwnerFixture, b: &ControlledGalleryBackend) {
+        let started = b.writes_started();
+        b.set_hold_writes(true);
+        o.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        o.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(o, |_| b.writes_started() == started + 1));
+    }
+
+    #[test]
+    fn gallery_delete_waits_for_in_flight_save_and_select_all_skips_untouched_pending_drawing() {
+        let (dir, backend, mut owner) = controlled_gallery_owner("delete-waits-and-pending", OwnerFixture::with_gallery);
+        owner.report_launch_presented();
+        assert!(settle_until(&mut owner, |o| o.runtime().session.launch_state(o.runtime().launch_readiness()).finished));
+        let send = |o: &mut OwnerFixture, action| o.dispatch(UiAction::Gallery { action });
+        let saved = create_saved_drawing(&mut owner, "Page");
+        let in_studies = GalleryRef { folder: saved.folder.clone(), entry: GalleryEntryId::new("Studies/Page.capy").unwrap() };
+        send(&mut owner, GalleryAction::Stack { targets: vec![saved], into_stack: Some("Studies".into()) });
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && o.runtime().gallery.tab_for_ref(&in_studies).is_some()));
+
+        hold_gallery_save(&mut owner, &backend);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        send(&mut owner, GalleryAction::OpenScreen);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        send(&mut owner, GalleryAction::DeleteStack { name: "Studies".into(), location: None });
+        owner.settle(16);
+        assert!(owner.runtime().gallery.mutations_in_flight == 0 && backend.delete_folders_calls.load(Ordering::Relaxed) == 0);
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && o.runtime().gallery.state.trash_count() == 1));
+        assert_eq!(capy_layer_count(&dir.join("documents").join(layer_ui::gallery::GALLERY_TRASH_DIR).join("Page.capy")), 4);
+
+        let keep_ref = create_saved_drawing(&mut owner, "Saved");
+        let saved_tab = owner.runtime().drawing_tabs.selected();
+        send(&mut owner, GalleryAction::OpenScreen);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery && o.runtime().gallery.in_flight_writes.is_empty()));
+        send(&mut owner, GalleryAction::CreateQuick { preset: None });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && !o.runtime().gallery.state.pending_drawings.is_empty()));
+        let (blank_tab, blank_cp) = (owner.runtime().drawing_tabs.selected(), owner.session().document_checkpoint());
+        owner.app_mut().rt.gallery.tabs.get_mut(&blank_tab).unwrap().schedule = layer_ui::gallery::GallerySaveSchedule::for_staged_blank(blank_cp);
+        owner.send(OwnerMsg::SelectDrawingTab(saved_tab.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == saved_tab));
+        send(&mut owner, GalleryAction::OpenScreen);
+        send(&mut owner, GalleryAction::ToggleSelectMode);
+        send(&mut owner, GalleryAction::SelectAll);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.selected.iter().any(|r| r.is_pending())));
+        send(&mut owner, GalleryAction::DeleteSelected);
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && !o.runtime().gallery.state.drawings.iter().any(|d| d.id == keep_ref)));
+        assert!(owner.runtime().gallery.state.trash_count() == 2 && owner.notice().is_none());
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

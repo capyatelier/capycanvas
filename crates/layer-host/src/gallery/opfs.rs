@@ -1031,7 +1031,7 @@ mod tests {
             backend.list(4_000),
         );
         list_during_trash.unwrap();
-        let trashed = trash_res.unwrap();
+        let trashed = trash_res.into_result().unwrap();
         assert_eq!(trashed.len(), 1);
         let trashed_ref = trashed[0].1.clone();
 
@@ -1040,7 +1040,7 @@ mod tests {
             backend.list(5_000),
         );
         list_during_restore.unwrap();
-        let restored = restore_res.unwrap();
+        let restored = restore_res.into_result().unwrap();
         assert_eq!(restored[0].1, seed_ref);
 
         let after_restore = pollster::block_on(backend.list(6_000)).unwrap();

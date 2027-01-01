@@ -288,29 +288,29 @@ fn policy_crud_stacks_trash_restore_and_move_to_primary() {
     let renamed = block(b.rename_drawing(&dup, "Harbour Dawn")).unwrap();
     assert_eq!(renamed.entry.0, "Harbour Dawn.capy");
 
-    let stacked = block(b.move_to_stack(&[saved_a.id.clone(), renamed], "Seascapes")).unwrap();
+    let stacked = block(b.move_to_stack(&[saved_a.id.clone(), renamed], "Seascapes")).into_result().unwrap();
     assert_eq!((stacked[0].1.entry.0.as_str(), stacked[1].1.entry.0.as_str()), ("Seascapes/Harbour.capy", "Seascapes/Harbour Dawn.capy"));
-    assert_eq!(block(b.rename_stack(None, "Seascapes", "Ocean")).unwrap().len(), 2);
+    assert_eq!(block(b.rename_stack(None, "Seascapes", "Ocean")).into_result().unwrap().len(), 2);
     assert!(b.store().has_dir(&FolderId::primary(), "Ocean") && !b.store().has_dir(&FolderId::primary(), "Seascapes"));
 
     let ocean_a = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Ocean/Harbour.capy").unwrap() };
     let ocean_b = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Ocean/Harbour Dawn.capy").unwrap() };
-    assert_eq!(block(b.unstack(std::slice::from_ref(&ocean_a))).unwrap()[0].1.entry.0, "Harbour.capy");
+    assert_eq!(block(b.unstack(std::slice::from_ref(&ocean_a))).into_result().unwrap()[0].1.entry.0, "Harbour.capy");
     let listed = block(b.list(2_000)).unwrap();
     let harbour = &listed.entries.iter().find(|e| e.drawing.name == "Harbour").unwrap().drawing;
     assert_eq!(block(b.read_thumbnail(&harbour.id, harbour.modified_ms, harbour.bytes, ThumbRead::WANTED)).unwrap().unwrap().0.canvas_size, Some([1200, 800]));
 
-    let trashed = block(b.move_to_trash(std::slice::from_ref(&ocean_b), 5_000)).unwrap();
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&ocean_b), 5_000)).into_result().unwrap();
     assert!(b.store().has_dir(&FolderId::primary(), "Ocean"));
     let t_item = block(b.list(6_000)).unwrap().entries.into_iter().find(|e| e.drawing.deleted_ms.is_some()).unwrap();
     assert_eq!((t_item.drawing.deleted_ms, t_item.drawing.original_stack.as_deref(), t_item.drawing.stack), (Some(5_000), Some("Ocean"), None));
-    assert_eq!(block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap()[0].1.entry.0, "Ocean/Harbour Dawn.capy");
+    assert_eq!(block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).into_result().unwrap()[0].1.entry.0, "Ocean/Harbour Dawn.capy");
 
     let fb_id = block(b.create_unique_entry(&FolderId::fallback(), None, "Harbour")).unwrap();
     write_pkg(&b, &fb_id, None, "Desktop", pkg_b).unwrap();
     assert!(block(b.list(7_000)).unwrap().entries.iter().find(|e| e.drawing.id == fb_id).unwrap().drawing.on_this_device);
 
-    let moved = block(b.move_to_primary(std::slice::from_ref(&fb_id))).unwrap();
+    let moved = block(b.move_to_primary(std::slice::from_ref(&fb_id))).into_result().unwrap();
     assert_eq!((&moved[0].1.folder, moved[0].1.entry.0.as_str()), (&FolderId::primary(), "Harbour 2.capy"));
     let after = block(b.list(8_000)).unwrap();
     assert!(!after.entries.iter().any(|e| e.drawing.on_this_device));
@@ -326,19 +326,19 @@ fn a_folder_stays_listed_after_its_last_drawing_leaves_and_restore_recreates_a_d
     let pkg = sample_package_bytes([320, 240], [200, 40, 20, 255]);
     let target = block(b.create_unique_entry(&primary, None, "Study")).unwrap();
     let saved = write_pkg(&b, &target, None, "Desktop", pkg).unwrap();
-    let stacked = block(b.move_to_stack(&[saved.id], "Studies")).unwrap();
+    let stacked = block(b.move_to_stack(&[saved.id], "Studies")).into_result().unwrap();
 
-    let unstacked = block(b.unstack(std::slice::from_ref(&stacked[0].1))).unwrap();
+    let unstacked = block(b.unstack(std::slice::from_ref(&stacked[0].1))).into_result().unwrap();
     assert!(b.store().has_dir(&primary, "Studies"));
     assert_eq!(block(b.list(1_000)).unwrap().subfolders, vec![(primary.clone(), "Studies".to_owned())]);
 
-    let restacked = block(b.move_to_stack(&unstacked.iter().map(|(_, to)| to.clone()).collect::<Vec<_>>(), "Studies")).unwrap();
-    let trashed = block(b.move_to_trash(std::slice::from_ref(&restacked[0].1), 5_000)).unwrap();
+    let restacked = block(b.move_to_stack(&unstacked.iter().map(|(_, to)| to.clone()).collect::<Vec<_>>(), "Studies")).into_result().unwrap();
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&restacked[0].1), 5_000)).into_result().unwrap();
     assert_eq!(block(b.list(2_000)).unwrap().subfolders, vec![(primary.clone(), "Studies".to_owned())]);
 
     block(b.delete_empty_folder(&primary, "Studies")).unwrap();
     assert!(!b.store().has_dir(&primary, "Studies"));
-    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap();
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).into_result().unwrap();
     assert_eq!(restored[0].1.entry.0, "Studies/Study.capy");
     assert!(b.store().has_dir(&primary, "Studies"));
 }
@@ -393,11 +393,39 @@ fn delete_folders_tries_every_folder_and_reports_the_first_error_when_no_drawing
         (primary.clone(), "EmptyA".into()),
         (primary.clone(), "EmptyB".into()),
     ];
-    let err = block(b.delete_folders(&dirs, &[], 1_000)).unwrap_err();
+    let err = block(b.delete_folders(&dirs, &[], 1_000)).into_result().unwrap_err();
     assert!(err.to_string().contains("Holds"), "expected first error for Holds, got {err}");
     assert!(b.store().has_dir(&primary, "Holds"));
     assert!(!b.store().has_dir(&primary, "EmptyA"));
     assert!(!b.store().has_dir(&primary, "EmptyB"));
+}
+
+#[test]
+fn partial_gallery_batches_return_both_moved_files_and_the_later_error() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(true, false));
+    let (primary, fallback) = (FolderId::primary(), FolderId::fallback());
+    let pkg = sample_package_bytes([64, 64], [10, 20, 30, 255]);
+    b.store().put_file(&primary, "Holds/Page.capy", pkg.clone(), 1_000);
+    b.store().put_file(&primary, "Holds/notes.txt", b"keep".to_vec(), 1_000);
+    let page = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Holds/Page.capy").unwrap() };
+    let deleted = block(b.delete_folders(&[(primary.clone(), "Holds".into())], std::slice::from_ref(&page), 2_000));
+    assert_eq!(deleted.files.len(), 1);
+    assert_eq!(deleted.files[0].0, page);
+    assert!(deleted.error.is_some());
+    assert!(b.store().has_dir(&primary, "Holds"));
+
+    b.store().put_file(&primary, "A.capy", pkg.clone(), 1_000);
+    let a = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("A.capy").unwrap() };
+    let missing = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Missing.capy").unwrap() };
+    let moved = block(b.move_to_stack(&[a.clone(), missing], "Dest"));
+    assert_eq!((moved.files.len(), &moved.files[0].0, moved.files[0].1.entry.0.as_str()), (1, &a, "Dest/A.capy"));
+    assert!(matches!(moved.error, Some(GalleryBackendError::NotFound(_))));
+
+    b.store().put_file(&primary, "Duo/A.capy", pkg.clone(), 1_000);
+    b.store().put_file(&fallback, "Duo/B.capy", pkg, 1_000);
+    b.store().put_file(&fallback, "Target", b"blocker".to_vec(), 1_000);
+    let renamed = block(b.rename_stack(None, "Duo", "Target"));
+    assert!(renamed.files.len() == 1 && renamed.folders.is_empty() && renamed.error.is_some());
 }
 
 #[test]
@@ -522,7 +550,7 @@ fn policy_creates_conflict_copy_and_expires_old_trash() {
     assert_eq!(b.store().read_bytes(&FolderId::primary(), &id.entry.0), Some(v2));
     assert_eq!(b.store().read_bytes(&FolderId::primary(), &conflict.id.entry.0), Some(v3));
 
-    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 1_000)).unwrap();
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 1_000)).into_result().unwrap();
     assert_eq!(block(b.list(1_000 + GALLERY_TRASH_RETENTION_MS - 1)).unwrap().entries.len(), 2);
     assert_eq!(block(b.list(1_000 + GALLERY_TRASH_RETENTION_MS)).unwrap().entries.len(), 1);
     assert_eq!(b.store().read_bytes(&FolderId::primary(), &trashed[0].1.entry.0), None);
@@ -611,14 +639,14 @@ fn policy_trash_never_purges_unrecorded_or_unreadable_index_files_by_mtime_and_r
     assert_eq!(block(corrupt.list(now + sixty_days)).unwrap().entries.len(), 1);
     corrupt.store().put_file(&FolderId::primary(), "KeepMe.capy", pkg.clone(), now);
     let live = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("KeepMe.capy").unwrap() };
-    assert!(block(corrupt.move_to_trash(&[live], now)).is_err());
+    assert!(block(corrupt.move_to_trash(&[live], now)).into_result().is_err());
     assert!(corrupt.store().read_bytes(&FolderId::primary(), "KeepMe.capy").is_some());
 
     let blocked = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
     blocked.store().put_dir(&FolderId::primary(), &meta_rel);
     blocked.store().put_file(&FolderId::primary(), "Keep.capy", pkg.clone(), now);
     let keep = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Keep.capy").unwrap() };
-    assert!(block(blocked.move_to_trash(&[keep], now)).is_err());
+    assert!(block(blocked.move_to_trash(&[keep], now)).into_result().is_err());
     assert!(blocked.store().read_bytes(&FolderId::primary(), "Keep.capy").is_some());
 
     let big = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
@@ -660,12 +688,12 @@ fn policy_concurrent_destination_never_gets_overwritten_on_move_duplicate_restor
     b.store().put_dir(&FolderId::primary(), "Studies");
     b.store().put_file(&FolderId::primary(), "Harbour.capy", moving.clone(), 1_000);
     race(b.store(), "Studies/Harbour.capy", keep.clone());
-    let moved = block(b.move_to_stack(&[GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Harbour.capy").unwrap() }], "Studies")).unwrap();
+    let moved = block(b.move_to_stack(&[GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Harbour.capy").unwrap() }], "Studies")).into_result().unwrap();
     assert_eq!(moved[0].1.entry.0, "Studies/Harbour 2.capy");
     assert_eq!(b.store().read_bytes(&FolderId::primary(), "Studies/Harbour.capy"), Some(keep.clone()));
 
     race(b.store(), "Harbour 2.capy", keep.clone());
-    let unstacked = block(b.unstack(std::slice::from_ref(&moved[0].1))).unwrap();
+    let unstacked = block(b.unstack(std::slice::from_ref(&moved[0].1))).into_result().unwrap();
     assert_eq!(unstacked[0].1.entry.0, "Harbour 2 2.capy");
     assert_eq!(b.store().read_bytes(&FolderId::primary(), "Harbour 2.capy"), Some(keep.clone()));
 
@@ -680,9 +708,9 @@ fn policy_concurrent_destination_never_gets_overwritten_on_move_duplicate_restor
     assert_eq!(dup_summary.canvas_size, Some([512, 512]));
     assert_ne!(dup_summary.document_id, solo_summary.document_id);
 
-    let trashed = block(b.move_to_trash(std::slice::from_ref(&solo), 10_000)).unwrap();
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&solo), 10_000)).into_result().unwrap();
     race(b.store(), "Solo.capy", keep.clone());
-    assert_eq!(block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap()[0].1.entry.0, "Solo 4.capy");
+    assert_eq!(block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).into_result().unwrap()[0].1.entry.0, "Solo 4.capy");
     assert_eq!(b.store().read_bytes(&FolderId::primary(), "Solo.capy"), Some(keep.clone()));
 
     let import_src = external.join("Imported.capy");
@@ -738,13 +766,13 @@ fn policy_move_to_trash_treats_missing_trash_meta_as_empty_index() {
     let meta_rel = format!("{GALLERY_TRASH_DIR}/{GALLERY_TRASH_META_FILE}");
     assert_eq!(b.store().read_bytes(&FolderId::primary(), &meta_rel), None);
 
-    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 12_345)).unwrap();
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 12_345)).into_result().unwrap();
     assert_eq!(trashed.len(), 1);
     assert_eq!(b.store().read_bytes(&FolderId::primary(), &id.entry.0), None);
     assert_eq!(b.store().read_bytes(&FolderId::primary(), &trashed[0].1.entry.0), Some(pkg.clone()));
     assert!(b.store().read_bytes(&FolderId::primary(), &meta_rel).is_some());
 
-    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap();
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).into_result().unwrap();
     assert_eq!(restored[0].1.entry.0, "Clean.capy");
     assert_eq!(b.store().read_bytes(&FolderId::primary(), "Clean.capy"), Some(pkg));
 }
@@ -1350,9 +1378,9 @@ fn policy_unicode_case_collisions_never_overwrite_across_save_duplicate_import_m
 
         b.store().put_file(&FolderId::primary(), "studies/One.capy", bytes_a.clone(), 1_000);
         b.store().put_file(&FolderId::primary(), "portraits/Two.capy", bytes_b.clone(), 1_000);
-        assert!(matches!(block(b.rename_stack(None, "portraits", "Studies")), Err(GalleryBackendError::AlreadyExists(_))));
+        assert!(matches!(block(b.rename_stack(None, "portraits", "Studies")).into_result(), Err(GalleryBackendError::AlreadyExists(_))));
         let one_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("studies/One.capy").unwrap() };
-        let same_dir = block(b.move_to_stack(std::slice::from_ref(&one_ref), "Studies")).unwrap();
+        let same_dir = block(b.move_to_stack(std::slice::from_ref(&one_ref), "Studies")).into_result().unwrap();
         if case_insensitive {
             assert_eq!(same_dir, vec![(one_ref.clone(), one_ref)]);
         } else {
@@ -1456,10 +1484,10 @@ fn moved_and_duplicated_drawings_keep_their_cached_picture_and_size() {
     let carried = Some((Some([64, 48]), Some([4, 4])));
 
     let renamed = block(b.rename_drawing(&id, "Dawn")).unwrap();
-    let stacked = block(b.move_to_stack(std::slice::from_ref(&renamed), "Sea")).unwrap().remove(0).1;
-    let trashed = block(b.move_to_trash(std::slice::from_ref(&stacked), 5_000)).unwrap().remove(0).1;
+    let stacked = block(b.move_to_stack(std::slice::from_ref(&renamed), "Sea")).into_result().unwrap().remove(0).1;
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&stacked), 5_000)).into_result().unwrap().remove(0).1;
     assert_eq!((cached(&id), cached(&renamed), cached(&stacked), cached(&trashed)), (None, None, None, carried));
-    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed))).unwrap().remove(0).1;
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed))).into_result().unwrap().remove(0).1;
     let copy = block(b.duplicate_drawing(&restored, &FolderId::primary())).unwrap();
     assert_eq!((cached(&trashed), cached(&restored), cached(&copy)), (None, carried, carried));
     let _ = fs::remove_dir_all(&dir);
@@ -1747,7 +1775,7 @@ fn is_cross_device_rejects_eexist_and_rename_collision_picks_next_name_without_c
 
     fs::create_dir_all(primary.join("Comics")).unwrap();
     fs::write(primary.join("Comics/Src.capy"), &bytes_b).unwrap();
-    let moved = block(backend.move_to_stack(std::slice::from_ref(&src_ref), "Comics")).unwrap();
+    let moved = block(backend.move_to_stack(std::slice::from_ref(&src_ref), "Comics")).into_result().unwrap();
     assert_eq!(moved[0].1.entry.0, "Comics/Src 2.capy");
     assert_eq!(fs::read(primary.join("Comics/Src.capy")).unwrap(), bytes_b);
     assert_eq!(fs::read(primary.join("Comics/Src 2.capy")).unwrap(), bytes_a);
@@ -1793,15 +1821,15 @@ fn added_folders_support_create_folder_cross_location_move_trash_restore_and_una
     let src = block(backend.create_unique_entry(&FolderId::primary(), None, "Page")).unwrap();
     write_pkg(&backend, &src, None, "Desktop", bytes.clone()).unwrap();
 
-    let moved = block(backend.move_to_location(std::slice::from_ref(&src), &added_id, Some("Issue 1"))).unwrap();
+    let moved = block(backend.move_to_location(std::slice::from_ref(&src), &added_id, Some("Issue 1"))).into_result().unwrap();
     assert_eq!(moved[0].1.folder, added_id);
     assert_eq!(moved[0].1.entry.0, "Issue 1/Page.capy");
     assert!(!primary.join("Page.capy").exists());
     assert_eq!(fs::read(added_dir.join("Issue 1/Page.capy")).unwrap(), bytes);
 
-    let trashed = block(backend.move_to_trash(std::slice::from_ref(&moved[0].1), 2_000)).unwrap();
+    let trashed = block(backend.move_to_trash(std::slice::from_ref(&moved[0].1), 2_000)).into_result().unwrap();
     assert_eq!(trashed[0].1.folder, added_id);
-    let restored = block(backend.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap();
+    let restored = block(backend.restore_from_trash(std::slice::from_ref(&trashed[0].1))).into_result().unwrap();
     assert_eq!(restored[0].1.folder, added_id);
     assert_eq!(restored[0].1.entry.0, "Issue 1/Page.capy");
 
@@ -1860,17 +1888,17 @@ fn rename_stack_scopes_to_location_and_leaves_added_folders_untouched() {
     let b_ref = block(backend.create_unique_entry(&added_b_id, Some("Drafts"), "Four")).unwrap();
     write_pkg(&backend, &b_ref, None, "Desktop", bytes).unwrap();
 
-    let renamed_primary = block(backend.rename_stack(None, "Studies", "Finished")).unwrap();
+    let renamed_primary = block(backend.rename_stack(None, "Studies", "Finished")).into_result().unwrap();
     assert_eq!(renamed_primary.len(), 1);
     assert_eq!(renamed_primary[0].1.folder, FolderId::primary());
     assert!(primary.join("Finished/One.capy").is_file());
     assert!(!primary.join("Studies").exists());
     assert!(added_a.join("Studies/Two.capy").is_file());
 
-    let err = block(backend.rename_stack(Some(&added_a_id), "Drafts", "Studies")).unwrap_err();
+    let err = block(backend.rename_stack(Some(&added_a_id), "Drafts", "Studies")).into_result().unwrap_err();
     assert!(matches!(err, GalleryBackendError::AlreadyExists(_)));
 
-    let renamed_b = block(backend.rename_stack(Some(&added_b_id), "Drafts", "Studies")).unwrap();
+    let renamed_b = block(backend.rename_stack(Some(&added_b_id), "Drafts", "Studies")).into_result().unwrap();
     assert_eq!(renamed_b.len(), 1);
     assert_eq!(renamed_b[0].1.folder, added_b_id);
     assert!(added_b.join("Studies/Four.capy").is_file());
@@ -2153,7 +2181,7 @@ fn a_home_deletion_goes_to_the_private_trash_and_restores_to_its_folder() {
     let id = block(b.create_unique_entry(&FolderId::primary(), Some("Studies/Faces"), "Nose")).unwrap();
     write_pkg(&b, &id, None, "Linux", pkg).unwrap();
 
-    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 5_000)).unwrap()[0].1.clone();
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 5_000)).into_result().unwrap()[0].1.clone();
     assert!(!home.join(GALLERY_TRASH_DIR).exists(), "nothing deleted is kept in the painter's folder");
     assert!(!home.join("Studies/Faces/Nose.capy").exists());
     let kept: Vec<PathBuf> = fs::read_dir(private.join("primary").join(GALLERY_TRASH_DIR)).unwrap().map(|e| e.unwrap().path()).collect();
@@ -2162,7 +2190,7 @@ fn a_home_deletion_goes_to_the_private_trash_and_restores_to_its_folder() {
     let entry = listed.entries.iter().find(|e| e.drawing.id == trashed).expect("listed in Recently deleted");
     assert_eq!((entry.drawing.deleted_ms, entry.drawing.original_stack.as_deref()), (Some(5_000), Some("Studies/Faces")));
 
-    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed))).unwrap()[0].1.clone();
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed))).into_result().unwrap()[0].1.clone();
     assert_eq!(restored, GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Studies/Faces/Nose.capy".to_owned()).unwrap() });
     assert!(home.join("Studies/Faces/Nose.capy").is_file());
     assert!(block(b.list(7_000)).unwrap().entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
@@ -2180,7 +2208,7 @@ fn a_drawing_already_in_the_old_home_trash_still_lists_restores_and_its_folder_g
     assert!(old.drawing.deleted_ms.is_some());
     assert!(home.join(GALLERY_TRASH_DIR).join("Old.capy").is_file() && !private.exists(), "listing moves nothing");
 
-    let restored = block(b.restore_from_trash(std::slice::from_ref(&old.drawing.id))).unwrap()[0].1.clone();
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&old.drawing.id))).into_result().unwrap()[0].1.clone();
     assert_eq!(restored.entry.0, "Old.capy");
     assert!(home.join("Old.capy").is_file());
     assert!(!home.join(GALLERY_TRASH_DIR).exists(), "the emptied old trash folder is removed");
@@ -2241,7 +2269,7 @@ fn recently_deleted_shows_only_through_its_sidebar_entry_and_the_old_home_folder
             write_pkg(backend, &id, None, "Test", sample_package_bytes([64, 64], color)).unwrap();
         }
         let gone = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Gone.capy".to_owned()).unwrap() };
-        let trashed = block(backend.move_to_trash(std::slice::from_ref(&gone), 5_000)).unwrap()[0].1.clone();
+        let trashed = block(backend.move_to_trash(std::slice::from_ref(&gone), 5_000)).into_result().unwrap()[0].1.clone();
 
         let listed = gallery_state(block(backend.list(6_000)).unwrap());
         assert_eq!(item_names(&listed.visible_items()), ["Keep"], "{name}: the default folder shows only what is in it");
@@ -2263,7 +2291,7 @@ fn recently_deleted_shows_only_through_its_sidebar_entry_and_the_old_home_folder
             GalleryItem::Drawing(drawing) if drawing.name == "Old" => Some(drawing.id.clone()),
             _ => None,
         });
-        block(backend.restore_from_trash(&[trashed, old_ref.unwrap()])).unwrap();
+        block(backend.restore_from_trash(&[trashed, old_ref.unwrap()])).into_result().unwrap();
         let restored = gallery_state(block(backend.list(7_000)).unwrap());
         assert_eq!(item_names(&restored.visible_items()), ["Gone", "Keep", "Studies"], "{name}");
         assert!(restored.drawings.iter().any(|d| d.name == "Old" && d.stack.as_deref() == Some("Studies/Faces")), "{name}: {:?}", restored.drawings);
@@ -2281,11 +2309,14 @@ fn a_folder_inside_that_gives_no_list_stops_delete_ungroup_and_rename_before_any
     type Change = fn(&FolderGallery<MemoryStore>) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>;
     let changes: [(&str, Change); 3] = [
         ("delete", |gallery| {
-            let page = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Studies/Page.capy").unwrap() };
-            block(gallery.delete_folders(&[(FolderId::primary(), "Studies".into())], &[page], 1_000))
+            let listed = block(gallery.list(1_000)).unwrap();
+            let drawings: Vec<_> = listed.entries.into_iter().map(|entry| entry.drawing.id).collect();
+            let mut dirs = listed.subfolders;
+            dirs.sort_by_key(|(_, path)| std::cmp::Reverse(path.split('/').count()));
+            block(gallery.delete_folders(&dirs, &drawings, 1_000)).into_result()
         }),
-        ("ungroup", |gallery| block(gallery.ungroup_folder(&FolderId::primary(), "Studies"))),
-        ("rename", |gallery| block(gallery.rename_stack(None, "Studies", "Seaside"))),
+        ("ungroup", |gallery| block(gallery.ungroup_folder(&FolderId::primary(), "Studies")).into_result()),
+        ("rename", |gallery| block(gallery.rename_stack(None, "Studies", "Seaside")).into_result()),
     ];
     for (name, change) in changes {
         let gallery = FolderGallery::with_memory_cache(MemoryStore::new(false, false));

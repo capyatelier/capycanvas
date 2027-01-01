@@ -15317,14 +15317,14 @@ mod tests {
             assert_eq!(owner.session().engine().document().owner, before_owner, "service_document_close returns while brush write waits");
 
             let del_reply = gallery::GalleryReply(gallery::GalleryDone::Mutated {
-                result: Ok(Vec::new()),
+                moves: Default::default(),
+                location: None,
                 close_tabs: vec![layer_ui::gallery::GalleryRef::pending(layer_ui::gallery::FolderId::primary(), layer_ui::gallery::DrawingKey::new(1).unwrap())],
-                renamed_stack: None,
                 clear_selection: false,
             });
             assert!(del_reply.opens_drawing(), "deleting open gallery tabs leaves drawing");
             let noop_mut = gallery::GalleryReply(gallery::GalleryDone::Mutated {
-                result: Ok(Vec::new()), close_tabs: Vec::new(), renamed_stack: None, clear_selection: false,
+                moves: Default::default(), location: None, close_tabs: Vec::new(), clear_selection: false,
             });
             assert!(!noop_mut.opens_drawing(), "other gallery mutations keep moving");
             let opened_path = OpenedPath {

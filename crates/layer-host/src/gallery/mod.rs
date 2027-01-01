@@ -142,6 +142,30 @@ impl From<GalleryBackendError> for String {
     fn from(error: GalleryBackendError) -> Self { error.to_string() }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GalleryMoves {
+    pub files: Vec<(GalleryRef, GalleryRef)>,
+    pub folders: Vec<(String, String)>,
+    pub error: Option<GalleryBackendError>,
+}
+
+impl GalleryMoves {
+    pub fn err(error: GalleryBackendError) -> Self { Self { error: Some(error), ..Self::default() } }
+    pub fn extend(&mut self, other: Self) -> Result<(), GalleryBackendError> {
+        self.files.extend(other.files);
+        self.folders.extend(other.folders);
+        other.error.map_or(Ok(()), Err)
+    }
+    #[cfg(test)]
+    pub(super) fn into_result(self) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
+        self.error.map_or(Ok(self.files), Err)
+    }
+}
+
+impl From<Result<(), GalleryBackendError>> for GalleryMoves {
+    fn from(res: Result<(), GalleryBackendError>) -> Self { Self { error: res.err(), ..Self::default() } }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GalleryListingEntry {
     pub drawing: GalleryDrawing,
@@ -785,29 +809,29 @@ pub trait GalleryBackend: GalleryThread {
     fn local_files(&self) -> LocalFiles { LocalFiles::default() }
     fn create_unique_entry<'a>(&'a self, folder: &'a FolderId, stack: Option<&'a str>, desired_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn rename_drawing<'a>(&'a self, id: &'a GalleryRef, new_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
-    fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_name: &'a str, new_name: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
+    fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_name: &'a str, new_name: &'a str) -> GalleryFuture<'a, GalleryMoves>;
     fn duplicate_drawing<'a>(&'a self, id: &'a GalleryRef, dest_folder: &'a FolderId) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
-    fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], stack_name: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
-    fn unstack<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
-    fn move_to_trash<'a>(&'a self, ids: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
-    fn restore_from_trash<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
+    fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], stack_name: &'a str) -> GalleryFuture<'a, GalleryMoves>;
+    fn unstack<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves>;
+    fn move_to_trash<'a>(&'a self, ids: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryMoves>;
+    fn restore_from_trash<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves>;
     fn delete_permanently<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
     fn empty_trash(&self) -> GalleryFuture<'_, Result<(), GalleryBackendError>>;
-    fn move_to_primary<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
+    fn move_to_primary<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves>;
     fn create_folder<'a>(&'a self, _folder: &'a FolderId, _parent: Option<&'a str>, _name: &'a str) -> GalleryFuture<'a, Result<String, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder creation is unavailable".into())))
     }
-    fn delete_folders<'a>(&'a self, dirs: &'a [(FolderId, String)], drawings: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+    fn delete_folders<'a>(&'a self, dirs: &'a [(FolderId, String)], drawings: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryMoves> {
         if dirs.is_empty() {
             return self.move_to_trash(drawings, now_ms);
         }
-        ready(Err(GalleryBackendError::Invalid("Folder removal is unavailable".into())))
+        ready(GalleryMoves::err(GalleryBackendError::Invalid("Folder removal is unavailable".into())))
     }
-    fn ungroup_folder<'a>(&'a self, _folder: &'a FolderId, _path: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-        ready(Err(GalleryBackendError::Invalid("Ungroup is unavailable".into())))
+    fn ungroup_folder<'a>(&'a self, _folder: &'a FolderId, _path: &'a str) -> GalleryFuture<'a, GalleryMoves> {
+        ready(GalleryMoves::err(GalleryBackendError::Invalid("Ungroup is unavailable".into())))
     }
-    fn move_to_location<'a>(&'a self, _ids: &'a [GalleryRef], _dest_folder: &'a FolderId, _dest_stack: Option<&'a str>) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-        ready(Err(GalleryBackendError::Invalid("Folder move is unavailable".into())))
+    fn move_to_location<'a>(&'a self, _ids: &'a [GalleryRef], _dest_folder: &'a FolderId, _dest_stack: Option<&'a str>) -> GalleryFuture<'a, GalleryMoves> {
+        ready(GalleryMoves::err(GalleryBackendError::Invalid("Folder move is unavailable".into())))
     }
     fn import_file<'a>(&'a self, folder: &'a FolderId, source_path: &'a Path, desired_name: &'a str, stack: Option<&'a str>) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn start_download<'a>(&'a self, _id: &'a GalleryRef) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }

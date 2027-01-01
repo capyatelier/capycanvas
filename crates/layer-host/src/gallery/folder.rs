@@ -1,7 +1,7 @@
 use super::thumb_cache::{MemoryThumbStore, ThumbCacheWrite, ThumbnailCache};
 use super::{
     BeforePublishFn, CachedThumbnail, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
-    GalleryListing, GalleryListingEntry, GallerySaveResult, GalleryStageTarget, GalleryStore,
+    GalleryListing, GalleryListingEntry, GalleryMoves, GallerySaveResult, GalleryStageTarget, GalleryStore,
     ImageThumbSource, Listing, LocalFiles, OpenedGalleryFile, Over, PackageWriter, SaveStore, StagedGalleryFile, StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
     ThumbImage, ThumbMeta, ThumbRead, ThumbnailRead, WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
 };
@@ -319,19 +319,19 @@ impl<S: GalleryStore> FolderGallery<S> {
         }
     }
 
-    async fn move_subtree(&self, folder: &FolderId, from: &str, to: &str) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
-        let drawings = self.subtree_drawings(folder, from).await?;
-        if from != to { self.store.rename_no_replace(folder, from, to).await?; }
-        let mut moved = Vec::new();
-        for rel in drawings {
+    async fn move_subtree(&self, folder: &FolderId, from: &str, to: &str, out: &mut GalleryMoves) -> Result<(), GalleryBackendError> {
+        let mk = |rel| Ok(GalleryRef { folder: folder.clone(), entry: GalleryEntryId::new(rel).map_err(GalleryBackendError::Invalid)? });
+        let mut pairs = Vec::new();
+        for rel in self.subtree_drawings(folder, from).await? {
             let new_rel = format!("{to}{}", &rel[from.len()..]);
-            if let (Ok(old_id), Ok(new_id)) = (GalleryEntryId::new(rel), GalleryEntryId::new(new_rel)) {
-                let (old_ref, new_ref) = (GalleryRef { folder: folder.clone(), entry: old_id }, GalleryRef { folder: folder.clone(), entry: new_id });
-                self.thumbs.carry(&old_ref, &new_ref, false).await;
-                moved.push((old_ref, new_ref));
-            }
+            pairs.push((mk(rel)?, mk(new_rel)?));
         }
-        Ok(moved)
+        if from != to { self.store.rename_no_replace(folder, from, to).await?; }
+        for (old_ref, new_ref) in pairs {
+            self.thumbs.carry(&old_ref, &new_ref, false).await;
+            out.files.push((old_ref, new_ref));
+        }
+        Ok(())
     }
 
     async fn subtree_drawings(&self, folder: &FolderId, path: &str) -> Result<Vec<String>, GalleryBackendError> {
@@ -543,8 +543,7 @@ impl<S: GalleryStore> FolderGallery<S> {
         commit_staged_unique(&self.store, folder, target_dir, &mut staged, pick).await
     }
 
-    async fn move_entries_to_dir(&self, ids: &[GalleryRef], target_dir: &str) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
-        let mut moved = Vec::with_capacity(ids.len());
+    async fn move_entries_to_dir(&self, ids: &[GalleryRef], target_dir: &str, out: &mut GalleryMoves) -> Result<(), GalleryBackendError> {
         for id in ids {
             id.validate().map_err(GalleryBackendError::Invalid)?;
             self.ensure_writable(&id.folder).await?;
@@ -558,7 +557,7 @@ impl<S: GalleryStore> FolderGallery<S> {
                     && !target_dir.is_empty()
                     && layer_ui::gallery::naming::names_collide(old_dir, target_dir))
             {
-                moved.push((id.clone(), id.clone()));
+                out.files.push((id.clone(), id.clone()));
                 continue;
             }
             let stem = capy_stem(file_name).ok_or_else(|| GalleryBackendError::Invalid("Invalid gallery entry".into()))?;
@@ -570,9 +569,9 @@ impl<S: GalleryStore> FolderGallery<S> {
             ).await?;
             let new_ref = GalleryRef { folder: id.folder.clone(), entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? };
             self.thumbs.carry(id, &new_ref, false).await;
-            moved.push((id.clone(), new_ref));
+            out.files.push((id.clone(), new_ref));
         }
-        Ok(moved)
+        Ok(())
     }
 
     async fn get_trash_index<'m>(
@@ -921,8 +920,8 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_path: &'a str, new_name: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-        Box::pin(async move {
+    fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_path: &'a str, new_name: &'a str) -> GalleryFuture<'a, GalleryMoves> {
+        Box::pin(collect_moves(async move |out| {
             let old_path = validate_stack_path(old_path).map_err(map_name_error)?;
             let parent = stack_parent(&old_path).unwrap_or("");
             let folders: Vec<StoreFolder> = self
@@ -944,7 +943,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             let validated = validate_stack_name(new_name, &refs, Some(stack_leaf(&old_path))).map_err(map_name_error)?;
             let new_path = stack_join(Some(parent), &validated);
 
-            let mut renamed = Vec::new();
+            let mut moved = false;
             for folder in &folders {
                 if self.ensure_writable(&folder.id).await.is_err() { continue; }
                 let stacks = self.existing_stacks(&folder.id, parent).await;
@@ -952,10 +951,14 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 if old_path != new_path && !self.store.case_insensitive() && stacks.iter().any(|s| s == &validated) {
                     return Err(GalleryBackendError::AlreadyExists(validated));
                 }
-                renamed.extend(self.move_subtree(&folder.id, &old_path, &new_path).await?);
+                self.move_subtree(&folder.id, &old_path, &new_path, out).await?;
+                moved = true;
             }
-            Ok(renamed)
-        })
+            if moved {
+                out.folders.push((old_path, new_path));
+            }
+            Ok(())
+        }))
     }
 
     fn duplicate_drawing<'a>(&'a self, id: &'a GalleryRef, dest_folder: &'a FolderId) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> {
@@ -982,26 +985,25 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], stack_name: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-        Box::pin(async move {
+    fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], stack_name: &'a str) -> GalleryFuture<'a, GalleryMoves> {
+        Box::pin(collect_moves(async move |out| {
             let validated = if stack_name.is_empty() { String::new() } else { validate_stack_path(stack_name).map_err(map_name_error)? };
-            self.move_entries_to_dir(ids, &validated).await
-        })
+            self.move_entries_to_dir(ids, &validated, out).await
+        }))
     }
 
-    fn unstack<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-        Box::pin(async move {
-            let mut moved = Vec::with_capacity(ids.len());
+    fn unstack<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves> {
+        Box::pin(collect_moves(async move |out| {
             for id in ids {
                 let up = stack_parent(split_rel(&id.entry.0).0).unwrap_or("").to_owned();
-                moved.extend(self.move_entries_to_dir(std::slice::from_ref(id), &up).await?);
+                self.move_entries_to_dir(std::slice::from_ref(id), &up, out).await?;
             }
-            Ok(moved)
-        })
+            Ok(())
+        }))
     }
 
-    fn ungroup_folder<'a>(&'a self, folder: &'a FolderId, path: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-        Box::pin(async move {
+    fn ungroup_folder<'a>(&'a self, folder: &'a FolderId, path: &'a str) -> GalleryFuture<'a, GalleryMoves> {
+        Box::pin(collect_moves(async move |out| {
             let path = validate_stack_path(path).map_err(map_name_error)?;
             self.ensure_writable(folder).await?;
             let parent = stack_parent(&path).unwrap_or("").to_owned();
@@ -1013,86 +1015,90 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 .filter_map(|e| GalleryEntryId::new(join_rel(&path, &e.name)).ok())
                 .map(|entry| GalleryRef { folder: folder.clone(), entry })
                 .collect();
-            let mut moved = self.move_entries_to_dir(&drawings, &parent).await?;
+            self.move_entries_to_dir(&drawings, &parent, out).await?;
             for child in children.iter().filter(|e| e.is_dir && is_listed_folder(&e.name)) {
                 let taken = self.existing_stacks(folder, &parent).await;
                 let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
                 let from = join_rel(&path, &child.name);
                 let to = stack_join(Some(&parent), &unique_name(&child.name, &refs));
-                moved.extend(self.move_subtree(folder, &from, &to).await?);
+                self.move_subtree(folder, &from, &to, out).await?;
             }
             let _ = self.store.remove(folder, &path, false).await;
-            Ok(moved)
-        })
+            Ok(())
+        }))
     }
 
-    fn move_to_trash<'a>(&'a self, ids: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+    fn move_to_trash<'a>(&'a self, ids: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryMoves> {
         Box::pin(async move {
-            let mut moved = Vec::with_capacity(ids.len());
-            let mut indices: BTreeMap<FolderId, TrashIndex> = BTreeMap::new();
-            for id in ids {
-                id.validate().map_err(GalleryBackendError::Invalid)?;
-                self.ensure_writable(&id.folder).await?;
-                let trash = self.store.trash_folder(&id.folder).unwrap_or_else(|| id.folder.clone());
-                self.store.mkdir(&trash, GALLERY_TRASH_DIR).await?;
-                let old_dir = split_rel(&id.entry.0).0;
-                let original_stack = (!old_dir.is_empty() && old_dir != GALLERY_TRASH_DIR).then(|| old_dir.to_owned());
-                if !indices.contains_key(&trash) {
-                    let loaded = self.load_trash_index(&trash).await
-                        .ok_or_else(|| GalleryBackendError::Io("Trash metadata is unreadable".into()))?;
-                    indices.insert(trash.clone(), loaded);
+            let out = collect_moves(async move |out| {
+                let mut indices: BTreeMap<FolderId, TrashIndex> = BTreeMap::new();
+                for id in ids {
+                    id.validate().map_err(GalleryBackendError::Invalid)?;
+                    self.ensure_writable(&id.folder).await?;
+                    let trash = self.store.trash_folder(&id.folder).unwrap_or_else(|| id.folder.clone());
+                    self.store.mkdir(&trash, GALLERY_TRASH_DIR).await?;
+                    let old_dir = split_rel(&id.entry.0).0;
+                    let original_stack = (!old_dir.is_empty() && old_dir != GALLERY_TRASH_DIR).then(|| old_dir.to_owned());
+                    if !indices.contains_key(&trash) {
+                        let loaded = self.load_trash_index(&trash).await
+                            .ok_or_else(|| GalleryBackendError::Io("Trash metadata is unreadable".into()))?;
+                        indices.insert(trash.clone(), loaded);
+                    }
+                    let index = std::cell::RefCell::new(indices.remove(&trash).expect("loaded trash index"));
+                    let res = self.move_into_trash(&index, &id.folder, &id.entry.0, &trash, Some(TrashRecord { deleted_ms: now_ms, original_stack })).await;
+                    indices.insert(trash.clone(), index.into_inner());
+                    let dst_rel = res?;
+                    let new_ref = GalleryRef { folder: trash, entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? };
+                    self.thumbs.carry(id, &new_ref, false).await;
+                    out.files.push((id.clone(), new_ref));
                 }
-                let index = std::cell::RefCell::new(indices.remove(&trash).expect("loaded trash index"));
-                let res = self.move_into_trash(&index, &id.folder, &id.entry.0, &trash, Some(TrashRecord { deleted_ms: now_ms, original_stack })).await;
-                indices.insert(trash.clone(), index.into_inner());
-                let dst_rel = res?;
-                let new_ref = GalleryRef { folder: trash, entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? };
-                self.thumbs.carry(id, &new_ref, false).await;
-                moved.push((id.clone(), new_ref));
-            }
+                Ok(())
+            }).await;
             self.retire_home_folder_trash().await;
-            Ok(moved)
+            out
         })
     }
 
-    fn restore_from_trash<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+    fn restore_from_trash<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves> {
         Box::pin(async move {
-            let mut restored = Vec::with_capacity(ids.len());
             let mut indices = BTreeMap::new();
-            for id in ids {
-                id.validate().map_err(GalleryBackendError::Invalid)?;
-                let home = self
-                    .store
-                    .folders()
-                    .into_iter()
-                    .find(|folder| self.store.trash_folder(&folder.id).as_ref() == Some(&id.folder))
-                    .map_or_else(|| id.folder.clone(), |folder| folder.id);
-                self.ensure_writable(&home).await?;
-                let (index, readable) = self.get_trash_index(&mut indices, &id.folder).await;
-                let file_name = id.entry.file_name().to_owned();
-                let stem = capy_stem(&file_name).ok_or_else(|| GalleryBackendError::Invalid("Invalid gallery entry".into()))?;
-                let original_stack = (*readable).then(|| index.original_stack(&file_name).map(str::to_owned)).flatten();
-                let target_dir = original_stack.as_deref().unwrap_or("");
-                if !target_dir.is_empty() { self.store.mkdir(&home, target_dir).await?; }
-                let (_, dst_rel, ()) = self.commit_unique(
-                    &home,
-                    target_dir,
-                    |existing| restore_target(stem, original_stack.as_deref(), existing).1,
-                    |_, rel| {
-                        let home = &home;
-                        async move { self.store.move_between(&id.folder, &id.entry.0, home, &rel).await }
-                    },
-                ).await?;
-                if let Some((idx, true)) = indices.get_mut(&id.folder) {
-                    idx.entries.remove(&file_name);
+            let out = collect_moves(async |out| {
+                for id in ids {
+                    id.validate().map_err(GalleryBackendError::Invalid)?;
+                    let home = self
+                        .store
+                        .folders()
+                        .into_iter()
+                        .find(|folder| self.store.trash_folder(&folder.id).as_ref() == Some(&id.folder))
+                        .map_or_else(|| id.folder.clone(), |folder| folder.id);
+                    self.ensure_writable(&home).await?;
+                    let (index, readable) = self.get_trash_index(&mut indices, &id.folder).await;
+                    let file_name = id.entry.file_name().to_owned();
+                    let stem = capy_stem(&file_name).ok_or_else(|| GalleryBackendError::Invalid("Invalid gallery entry".into()))?;
+                    let original_stack = (*readable).then(|| index.original_stack(&file_name).map(str::to_owned)).flatten();
+                    let target_dir = original_stack.as_deref().unwrap_or("");
+                    if !target_dir.is_empty() { self.store.mkdir(&home, target_dir).await?; }
+                    let (_, dst_rel, ()) = self.commit_unique(
+                        &home,
+                        target_dir,
+                        |existing| restore_target(stem, original_stack.as_deref(), existing).1,
+                        |_, rel| {
+                            let home = &home;
+                            async move { self.store.move_between(&id.folder, &id.entry.0, home, &rel).await }
+                        },
+                    ).await?;
+                    if let Some((idx, true)) = indices.get_mut(&id.folder) {
+                        idx.entries.remove(&file_name);
+                    }
+                    let new_ref = GalleryRef { folder: home, entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? };
+                    self.thumbs.carry(id, &new_ref, false).await;
+                    out.files.push((id.clone(), new_ref));
                 }
-                let new_ref = GalleryRef { folder: home, entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? };
-                self.thumbs.carry(id, &new_ref, false).await;
-                restored.push((id.clone(), new_ref));
-            }
+                Ok(())
+            }).await;
             self.flush_trash_indices(indices).await;
             self.retire_home_folder_trash().await;
-            Ok(restored)
+            out
         })
     }
 
@@ -1144,10 +1150,12 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn move_to_primary<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+    fn move_to_primary<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves> {
         Box::pin(async move {
-            let primary = self.primary_folder()?;
-            self.move_to_location(ids, &primary.id, None).await
+            match self.primary_folder() {
+                Ok(primary) => self.move_to_location(ids, &primary.id, None).await,
+                Err(err) => GalleryMoves::err(err),
+            }
         })
     }
 
@@ -1167,30 +1175,29 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn delete_folders<'a>(&'a self, dirs: &'a [(FolderId, String)], drawings: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-        Box::pin(async move {
+    fn delete_folders<'a>(&'a self, dirs: &'a [(FolderId, String)], drawings: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryMoves> {
+        Box::pin(collect_moves(async move |out| {
             for (folder, path) in dirs {
                 match self.subtree_drawings(folder, path).await {
                     Ok(_) | Err(GalleryBackendError::NotFound(_)) => {}
                     Err(err) => return Err(err),
                 }
             }
-            let moved = if drawings.is_empty() { Vec::new() } else { self.move_to_trash(drawings, now_ms).await? };
+            if !drawings.is_empty() {
+                out.extend(self.move_to_trash(drawings, now_ms).await)?;
+            }
             let mut first_err = None;
             for (folder, path) in dirs {
                 if let Err(err) = self.delete_empty_folder(folder, path).await && first_err.is_none() {
                     first_err = Some(err);
                 }
             }
-            if drawings.is_empty() && let Some(err) = first_err {
-                return Err(err);
-            }
-            Ok(moved)
-        })
+            first_err.map_or(Ok(()), Err)
+        }))
     }
 
-    fn move_to_location<'a>(&'a self, ids: &'a [GalleryRef], dest_folder: &'a FolderId, dest_stack: Option<&'a str>) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-        Box::pin(async move {
+    fn move_to_location<'a>(&'a self, ids: &'a [GalleryRef], dest_folder: &'a FolderId, dest_stack: Option<&'a str>) -> GalleryFuture<'a, GalleryMoves> {
+        Box::pin(collect_moves(async move |out| {
             self.ensure_writable(dest_folder).await?;
             let explicit_dir = match dest_stack {
                 Some(s) if !s.is_empty() => {
@@ -1201,7 +1208,6 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 Some(_) => Some(String::new()),
                 None => None,
             };
-            let mut moved = Vec::with_capacity(ids.len());
             for id in ids {
                 id.validate().map_err(GalleryBackendError::Invalid)?;
                 let (old_dir, file_name) = split_rel(&id.entry.0);
@@ -1215,11 +1221,10 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                             && !target_dir.is_empty()
                             && layer_ui::gallery::naming::names_collide(old_dir, target_dir))
                     {
-                        moved.push((id.clone(), id.clone()));
+                        out.files.push((id.clone(), id.clone()));
                         continue;
                     }
-                    let mut single = self.move_entries_to_dir(std::slice::from_ref(id), target_dir).await?;
-                    moved.append(&mut single);
+                    self.move_entries_to_dir(std::slice::from_ref(id), target_dir, out).await?;
                     continue;
                 }
                 self.ensure_readable(&id.folder).await?;
@@ -1236,10 +1241,10 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 self.store.remove(&id.folder, &id.entry.0, false).await?;
                 let new_ref = GalleryRef { folder: dest_folder.clone(), entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? };
                 self.thumbs.carry(id, &new_ref, false).await;
-                moved.push((id.clone(), new_ref));
+                out.files.push((id.clone(), new_ref));
             }
-            Ok(moved)
-        })
+            Ok(())
+        }))
     }
 
     fn import_file<'a>(&'a self, folder: &'a FolderId, source_path: &'a Path, desired_name: &'a str, stack: Option<&'a str>) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> {
@@ -1401,6 +1406,12 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             })
         })
     }
+}
+
+async fn collect_moves(body: impl AsyncFnOnce(&mut GalleryMoves) -> Result<(), GalleryBackendError>) -> GalleryMoves {
+    let mut out = GalleryMoves::default();
+    out.error = body(&mut out).await.err();
+    out
 }
 
 fn summary_of(read: StoreRead) -> Result<PackageSummary, GalleryBackendError> {
