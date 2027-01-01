@@ -1405,10 +1405,6 @@ impl DabGenerator {
         if s_cur < starts.len() && let Some(first) = self.records.iter_mut().find(|r| r.copies > 0) { first.run_start = true; }
     }
 
-    pub(crate) fn append_points(&mut self, points: &[StrokePoint], brush: &BrushSnapshot, ending: bool, output: &mut Vec<Dab>) -> Rect {
-        self.append_points_checked(points, &[], brush, ending, output, |_, _| true)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_points_with_ink_checked(
         &mut self, points: &[StrokePoint], start_index: usize, ink_changes: &[(u32, StrokeInk)],
@@ -4559,7 +4555,7 @@ mod tests {
         let mut live = DabGenerator::default();
         live.reset_for_stroke(stroke.id, &brush);
         let mut dabs = Vec::new();
-        live.append_points(&stroke.points, &brush, true, &mut dabs);
+        live.append_points_checked(&stroke.points, &[], &brush, true, &mut dabs, |_, _| true);
         live.finish(&brush, &mut dabs);
         let end = dabs.last().unwrap();
         assert_eq!(end.center.x, 31.123);
@@ -6618,7 +6614,7 @@ mod tests {
                 g.reset_for_replay(&stroke);
             }
             let mut d = Vec::new();
-            g.append_points(&stroke.points, &stroke.brush, stroke.pen_up, &mut d);
+            g.append_points_checked(&stroke.points, &[], &stroke.brush, stroke.pen_up, &mut d, |_, _| true);
             g.finish(&stroke.brush, &mut d);
             d
         };

@@ -5040,18 +5040,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let ordinal = active.real_events;
                 if let Some(raw_ink) = ink && prev > 0 && let Some(next) = active.resolve_live_ink(raw_ink) {
                     let down_key = active.down_key;
-                    let current = active.ink_changes.last().map_or_else(|| StrokeInk::from_brush(&active.brush), |&(_, v)| v);
-                    let changed = next != current;
-                    if changed {
-                        let space = self.editor.document().composition().color.space;
-                        let start = (prev - 1) as u32;
-                        if active.ink_changes.last().is_none_or(|&(last, _)| last < start) { active.ink_changes.push((start, current)); }
-                        for index in prev..len - 1 {
-                            active.ink_changes.push((index as u32, current.lerp(next, self.builder.filled_fraction(index).unwrap_or(0.0), space)));
-                        }
-                        active.ink_changes.push(((len - 1) as u32, next));
-                        self.recording.ink(ordinal, raw_ink);
-                    }
+                    let space = self.editor.document().composition().color.space;
+                    let changed = append_ink_change(&mut active.ink_changes, &self.builder, prev, len, &active.brush, next, space);
+                    if changed { self.recording.ink(ordinal, raw_ink); }
                     if active.held_ink.is_some() || active.held_ink_barrier.is_some() || !active.timed_ink_changes.is_empty() || self.dab_generator.timed_schedule().is_some() {
                         active.accepted_real_ink.push_back((len - 1, next, changed));
                     }
@@ -6654,6 +6645,26 @@ pub(crate) fn prepare_stroke_style(
         grain.color = None;
     }
     style
+}
+
+pub(crate) fn append_ink_change(
+    changes: &mut Vec<(u32, StrokeInk)>,
+    builder: &StrokeBuilder,
+    prev: usize,
+    len: usize,
+    brush: &BrushSnapshot,
+    next: StrokeInk,
+    space: layer_core::color::RgbSpace,
+) -> bool {
+    let current = changes.last().map_or_else(|| StrokeInk::from_brush(brush), |&(_, v)| v);
+    if next == current { return false; }
+    let start = (prev - 1) as u32;
+    if changes.last().is_none_or(|&(last, _)| last < start) { changes.push((start, current)); }
+    for index in prev..len - 1 {
+        changes.push((index as u32, current.lerp(next, builder.filled_fraction(index).unwrap_or(0.0), space)));
+    }
+    changes.push(((len - 1) as u32, next));
+    true
 }
 
 fn note_last_fed_ink(
@@ -20748,7 +20759,7 @@ mod tests {
         let mut live_gen = DabGenerator::new(eng.document().composition().color.space);
         live_gen.reset_for_stroke_with_context(editable.seed_stroke_id, &resolved_brush, stroke.ordered_context.unwrap());
         live_gen.set_barrel_twist(stroke.barrel_twist);
-        live_gen.append_points(&stroke.points, &resolved_brush, true, &mut live_edit_dabs);
+        live_gen.append_points_checked(&stroke.points, &[], &resolved_brush, true, &mut live_edit_dabs, |_, _| true);
         live_gen.finish(&resolved_brush, &mut live_edit_dabs);
         live_gen.drain_second(&mut live_edit_dabs);
         assert_eq!(live_dabs, live_edit_dabs, "live edit matches live curved stroke");

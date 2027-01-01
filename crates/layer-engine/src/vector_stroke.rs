@@ -22,6 +22,8 @@ pub struct VectorStroke {
     ruler: Option<RulerConstraint>,
     curve_tol_doc: f64,
     builder: StrokeBuilder,
+    ink_changes: Vec<(u32, layer_core::StrokeInk)>,
+    max_diameter: f32,
     finalized: usize,
     estimates: BTreeMap<(u64, u64), (Vec<usize>, ViewTransform, bool)>,
     tip: PreviewTip,
@@ -37,15 +39,17 @@ impl VectorStroke {
         let mut generator = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(id), &brush);
         let fit = LineFit::new(tolerance, (tolerance * 8.).max(f64::from(brush.diameter) * 0.5));
-        Self { brush, generator, ordered_context: None, curve, offset: offset.map(|v| v as f32), ruler: None, curve_tol_doc: layer_core::CURVE_FILL_TOLERANCE_PX, builder: StrokeBuilder::default(), finalized: 0, estimates: BTreeMap::new(),
+        let max_diameter = brush.diameter;
+        Self { brush, generator, ordered_context: None, curve, offset: offset.map(|v| v as f32), ruler: None, curve_tol_doc: layer_core::CURVE_FILL_TOLERANCE_PX, builder: StrokeBuilder::default(), ink_changes: Vec::new(), max_diameter, finalized: 0, estimates: BTreeMap::new(),
             tip: PreviewTip::default(), feedback, surface, dabs: Vec::new(), fit, id }
     }
     pub fn brush(&self) -> &BrushSnapshot { &self.brush }
+    pub fn max_diameter(&self) -> f32 { self.max_diameter }
     pub fn ruler(&self) -> Option<RulerConstraint> { self.ruler }
     pub fn corrects(&self, event: &PenEvent) -> bool {
         event.flags.contains(SampleFlags::CORRECTION) && self.estimates.contains_key(&(event.device_id, event.sequence))
     }
-    fn push(&mut self, event: PenEvent, transform: ViewTransform, step: Option<crate::input::CurveStep>) -> bool {
+    fn push(&mut self, event: PenEvent, transform: ViewTransform, step: Option<crate::input::CurveStep>, ink: Option<layer_core::StrokeInk>) -> bool {
         let position = step.map_or_else(|| transform.map(event.surface_position), |s| s.position);
         if !position.x.is_finite() || !position.y.is_finite() || self.builder.real_points().len() >= crate::canvas::MAX_CONTACT_POINTS { return false; }
         let prev_len = self.builder.real_points().len();
@@ -57,6 +61,19 @@ impl VectorStroke {
         if event.flags.contains(SampleFlags::PREDICTED) { return !self.builder.predicted_points().is_empty(); }
         let len = self.builder.real_points().len();
         if len == 0 { return false; }
+        if matches!(event.phase, PenPhase::Move | PenPhase::Up)
+            && !event.flags.contains(SampleFlags::CORRECTION)
+            && len > prev_len
+            && prev_len > 0
+            && let Some(raw_d) = ink.map(|v| v.diameter).filter(|d| d.is_finite())
+        {
+            let (lower, upper) = self.brush.size_bounds_for(raw_d);
+            let mut next = layer_core::StrokeInk::from_brush(&self.brush);
+            next.diameter = raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
+            if crate::canvas::append_ink_change(&mut self.ink_changes, &self.builder, prev_len, len, &self.brush, next, layer_core::color::RgbSpace::Srgb) {
+                self.max_diameter = self.max_diameter.max(next.diameter);
+            }
+        }
         if self.feedback.enabled { self.tip.prediction.observe(event); }
         if event.flags.contains(SampleFlags::ESTIMATED) {
             let curved = self.ordered_context.is_some_and(|ctx| ctx.guided);
@@ -70,11 +87,15 @@ impl VectorStroke {
         let real = self.builder.real_points();
         let count = if self.feedback.enabled { finalized_count(real, self.finalized) } else { real.len() };
         let ending = count == real.len() && self.builder.ending();
-        self.generator.append_points(
+        self.generator.append_points_with_ink_checked(
             &real[self.finalized..count],
+            self.finalized,
+            &self.ink_changes,
+            &[],
             &self.brush,
             ending,
             &mut self.dabs,
+            |_, _| true,
         );
         self.finalized = count;
     }
@@ -128,7 +149,7 @@ impl VectorStroke {
                 TipInput {
                     real,
                     pending: &real[self.finalized..],
-                    ink_changes: &[],
+                    ink_changes: &self.ink_changes,
                     platform: builder.predicted_points(),
                     brush: &self.brush,
                     feedback: self.feedback,
@@ -153,10 +174,12 @@ impl VectorStroke {
     pub fn fitted(&self) -> Option<(PathGeometry, Option<WidthProfile>, f64)> { self.fit.fitted(&self.samples()) }
     pub fn samples(&self) -> Vec<Sample> {
         if tapers(&self.brush) && !self.builder.real_points().is_empty()
-            && let Ok(mut stroke) = layer_core::Stroke::new(
+            && let Ok(mut stroke) = layer_core::Stroke::new_with_ink(
                 StrokeId(self.id),
                 layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0)),
-                layer_core::StrokeTool::Brush, self.brush.clone(), self.builder.real_points().to_vec()) {
+                layer_core::StrokeTool::Brush, self.brush.clone(), self.builder.real_points().to_vec(),
+                (!self.ink_changes.is_empty()).then(|| self.ink_changes.as_slice().into()),
+            ) {
             let mut dabs = Vec::new();
             stroke.ordered_context = self.ordered_context;
             stroke.pen_up = self.builder.ending();
@@ -165,11 +188,15 @@ impl VectorStroke {
         }
         let mut tail = Vec::new();
         let mut generator = self.generator.clone();
-        generator.append_points(
+        generator.append_points_with_ink_checked(
             &self.builder.real_points()[self.finalized..],
+            self.finalized,
+            &self.ink_changes,
+            &[],
             &self.brush,
             self.builder.ending(),
             &mut tail,
+            |_, _| true,
         );
         generator.finish(&self.brush, &mut tail);
         samples(self.dabs.iter().chain(&tail))
@@ -177,14 +204,14 @@ impl VectorStroke {
 }
 
 impl<B: CanvasRenderer> CanvasEngine<B> {
-    fn push_vector_event(stroke: &mut VectorStroke, event: PenEvent, mut transform: ViewTransform, ruler: Option<RulerConstraint>, step: Option<crate::input::CurveStep>) -> bool {
+    fn push_vector_event(stroke: &mut VectorStroke, event: PenEvent, mut transform: ViewTransform, ruler: Option<RulerConstraint>, step: Option<crate::input::CurveStep>, ink: Option<layer_core::StrokeInk>) -> bool {
         stroke.ruler = ruler;
         if let Some(s) = step {
             stroke.curve_tol_doc = s.fill.map_or_else(|| layer_core::CURVE_FILL_TOLERANCE_PX * f64::from(transform.surface_to_document[0].hypot(transform.surface_to_document[1]).max(1e-6)), |(_, _, _, tol)| tol);
         }
         transform.surface_to_document[4] -= stroke.offset[0];
         transform.surface_to_document[5] -= stroke.offset[1];
-        stroke.push(event, transform, step.map(|s| s.translated(layer_core::Point { x: -stroke.offset[0], y: -stroke.offset[1] })))
+        stroke.push(event, transform, step.map(|s| s.translated(layer_core::Point { x: -stroke.offset[0], y: -stroke.offset[1] })), ink)
     }
     pub fn begin_vector_stroke(&mut self, id: u64, event: PenEvent, offset: [f64; 2], tolerance: f64) -> VectorStroke {
         self.begin_vector_stroke_inner(id, event, offset, tolerance, None)
@@ -206,15 +233,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             stroke.ordered_context = Some(ctx);
             stroke.generator.reset_for_stroke_with_context(StrokeId(id), &stroke.brush, ctx);
         }
-        Self::push_vector_event(&mut stroke, event, transform, ruler, step);
+        Self::push_vector_event(&mut stroke, event, transform, ruler, step, None);
         stroke
     }
     pub fn push_vector_stroke(&mut self, stroke: &mut VectorStroke, event: PenEvent) -> bool {
+        self.push_vector_stroke_with(stroke, event, None)
+    }
+    pub fn push_vector_stroke_with(&mut self, stroke: &mut VectorStroke, event: PenEvent, ink: Option<layer_core::StrokeInk>) -> bool {
         if event.flags.contains(SampleFlags::CORRECTION) { return stroke.correct(event); }
         if !matches!(event.phase, PenPhase::Down | PenPhase::Move | PenPhase::Up) { return false; }
         let mut transform = self.event_transform(&event);
         let (ruler, step) = self.snap_to_ruler(&event, &mut transform, stroke.ruler);
-        Self::push_vector_event(stroke, event, transform, ruler, step)
+        Self::push_vector_event(stroke, event, transform, ruler, step, ink)
     }
 }
 
@@ -826,7 +856,7 @@ mod tests {
                 let phase = if i == 0 { PenPhase::Down } else if i == 60 { PenPhase::Up } else { PenPhase::Move };
                 let mut pen = crate::test_support::event(i + 1, phase, 20. + i as f32 * 4.);
                 pen.timestamp_ns = 1_000_000_000 + i * 4_000_000;
-                stroke.push(pen, ViewTransform::IDENTITY, None);
+                stroke.push(pen, ViewTransform::IDENTITY, None, None);
             }
             let (_, profile, _) = stroke.fitted().unwrap();
             let profile = profile.expect("tapered ends vary the width");
@@ -866,7 +896,7 @@ mod tests {
                 );
                 pen.timestamp_ns = 1_000_000_000 + i * 4_000_000;
                 pen.pressure = 0.6;
-                stroke.push(pen, ViewTransform::IDENTITY, None);
+                stroke.push(pen, ViewTransform::IDENTITY, None, None);
             }
             let frozen = stroke.preview(Some(1_152_000_000), Some(1_168_000_000));
             assert_eq!(frozen.last().unwrap().0[0], 80.);
@@ -877,7 +907,7 @@ mod tests {
             let mut pen = crate::test_support::event(15, PenPhase::Move, 240.);
             pen.timestamp_ns = 4_000_000_000;
             pen.pressure = 0.6;
-            stroke.push(pen, ViewTransform::IDENTITY, None);
+            stroke.push(pen, ViewTransform::IDENTITY, None, None);
             assert!(stroke.samples().iter().any(|sample| sample.0[0] > 200.));
         }
     }
@@ -921,7 +951,7 @@ mod tests {
         brush.stabilization.strength = strength;
         let mut stroke = VectorStroke::new(1, brush, PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
         for event in events {
-            if event.flags.contains(SampleFlags::CORRECTION) { stroke.correct(*event); } else { stroke.push(*event, ViewTransform::IDENTITY, None); }
+            if event.flags.contains(SampleFlags::CORRECTION) { stroke.correct(*event); } else { stroke.push(*event, ViewTransform::IDENTITY, None, None); }
         }
         stroke
     }
@@ -961,7 +991,7 @@ mod tests {
                 let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
                 let mut stroke = drawn(&[], strength);
                 for (i, event) in events.iter().enumerate() {
-                    if late > 0 { stroke.push(PenEvent { pressure: event.pressure * 0.4, flags: estimated, ..*event }, ViewTransform::IDENTITY, None); } else { stroke.push(*event, ViewTransform::IDENTITY, None); }
+                    if late > 0 { stroke.push(PenEvent { pressure: event.pressure * 0.4, flags: estimated, ..*event }, ViewTransform::IDENTITY, None, None); } else { stroke.push(*event, ViewTransform::IDENTITY, None, None); }
                     if late > 0 && i >= late { stroke.correct(PenEvent { flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..events[i - late] }); }
                     if i % 2 == 1 { stroke.preview(Some(event.timestamp_ns), Some(event.timestamp_ns + 8_000_000)); }
                 }
@@ -987,7 +1017,7 @@ mod tests {
             let mut stroke = drawn(&[], 0.);
             stroke.fit = LineFit::new(tolerance, stroke.fit.reach.max(tolerance * 8.));
             for (event, transform) in &contact {
-                if event.flags.contains(SampleFlags::CORRECTION) { stroke.correct(*event); } else { stroke.push(*event, *transform, None); }
+                if event.flags.contains(SampleFlags::CORRECTION) { stroke.correct(*event); } else { stroke.push(*event, *transform, None, None); }
             }
             let samples = stroke.samples();
             let (geometry, _, _) = stroke.fitted().unwrap();
@@ -1191,7 +1221,7 @@ mod tests {
                 let mut ev = crate::test_support::event(seq, phase, x);
                 ev.surface_position = layer_core::Point { x, y };
                 ev.timestamp_ns = 1_000_000_000 + seq * 4_000_000;
-                stroke.push(ev, ViewTransform::IDENTITY, None);
+                stroke.push(ev, ViewTransform::IDENTITY, None, None);
             }
             let samples = stroke.samples();
             let fitted = stroke.fitted().unwrap();
@@ -1203,5 +1233,174 @@ mod tests {
         assert_eq!(g0, g1);
         assert_eq!(p0, p1);
         assert_eq!(w0, w1);
+    }
+
+    #[test]
+    fn live_size_fits_four_knots_monoline_guide_fill_correction_taper_and_edge_cases() {
+        let collinear = [([0., 0.], 4.), ([40., 0.], 4.), ([80., 0.], 12.), ([120., 0.], 12.)];
+        let (_, profile, peak) = fit_line(&collinear, 0.25).unwrap();
+        assert!((peak - 24.).abs() < 1e-6, "peak width {peak}");
+        let profile = profile.expect("step ramp keeps profile");
+        let knots = profile.knots();
+        assert_eq!(knots.len(), 4, "four knots on explicit step radii: {knots:?}");
+        assert!((knots[0].left() - 1. / 3.).abs() < 1e-6 && (knots[1].left() - 1. / 3.).abs() < 1e-6);
+        assert!((knots[2].left() - 1.).abs() < 1e-6 && (knots[3].left() - 1.).abs() < 1e-6);
+
+        let mut mono = layer_core::default_brush(layer_core::DefaultBrushPreset::Monoline);
+        mono.diameter = 8.;
+        mono.stabilization.strength = 0.;
+        let base_ink = layer_core::StrokeInk::from_brush(&mono);
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, pressure: f32, flags: SampleFlags| PenEvent {
+            surface_position: layer_core::Point { x, y },
+            pressure,
+            flags,
+            timestamp_ns: 1_000_000_000 + seq * 8_000_000,
+            ..crate::test_support::event(seq, phase, x)
+        };
+        let fb = InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() };
+        let mut stroke = VectorStroke::new(10, mono.clone(), PressureCurve::default(), [0.; 2], fb, [1., 0., 0., 1., 0., 0.], 0.5);
+        let ramp = [
+            (1, PenPhase::Down, 20., 100., Some(layer_core::StrokeInk { diameter: 50., ..base_ink })),
+            (2, PenPhase::Move, 80., 100., None),
+            (3, PenPhase::Move, 140., 100., Some(layer_core::StrokeInk { diameter: 24., flow: 0.2, color: [0., 1., 0., 1.], ..base_ink })),
+            (4, PenPhase::Move, 200., 100., None),
+            (5, PenPhase::Move, 260., 100., Some(layer_core::StrokeInk { diameter: f32::NAN, ..base_ink })),
+            (6, PenPhase::Move, 320., 100., Some(layer_core::StrokeInk { diameter: 8., ..base_ink })),
+            (7, PenPhase::Move, 380., 100., None),
+            (8, PenPhase::Up, 380., 100., None),
+        ];
+        for (idx, &(seq, phase, x, y, ink)) in ramp.iter().enumerate() {
+            stroke.push(mk(seq, phase, x, y, 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, ink);
+            if idx == 2 {
+                let pred = mk(90, PenPhase::Move, 160., 100., 0.8, SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::PREDICTED.0));
+                stroke.push(pred, ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { diameter: 60., ..base_ink }));
+                let bad_pos = mk(91, PenPhase::Move, f32::NAN, 100., 0.8, SampleFlags::PRIMARY);
+                assert!(!stroke.push(bad_pos, ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { diameter: 70., ..base_ink })));
+                let bad_p = mk(92, PenPhase::Move, 170., 100., f32::NAN, SampleFlags::PRIMARY);
+                stroke.push(bad_p, ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { diameter: 80., ..base_ink }));
+            }
+            if idx % 2 == 1 {
+                stroke.preview(Some(1_000_000_000 + seq * 8_000_000), Some(1_000_000_000 + seq * 8_000_000 + 8_000_000));
+            }
+        }
+        assert_eq!(stroke.max_diameter(), 24.);
+        assert!(stroke.ink_changes.iter().all(|&(_, ink)| ink.flow == base_ink.flow && ink.color == base_ink.color && ink.secondary == base_ink.secondary));
+        let samps = stroke.samples();
+        let near_width = |target_x: f64| samps.iter().min_by(|a, b| (a.0[0] - target_x).abs().total_cmp(&(b.0[0] - target_x).abs())).unwrap().1 * 2.;
+        assert!((near_width(50.) - 8.).abs() < 0.5, "early stays at Down: {}", near_width(50.));
+        assert!((near_width(200.) - 24.).abs() < 0.5, "missing keeps 24: {}", near_width(200.));
+        assert!((near_width(260.) - 24.).abs() < 0.5, "NaN keeps 24: {}", near_width(260.));
+        assert!((near_width(350.) - 8.).abs() < 0.5, "return to Down reaches 8: {}", near_width(350.));
+        assert_eq!(stroke.fitted(), LineFit::new(0.5, stroke.fit.reach).fitted(&samps));
+
+        let mut stat = VectorStroke::new(11, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        stat.push(mk(1, PenPhase::Down, 20., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        stat.push(mk(2, PenPhase::Move, 80., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        stat.push(mk(3, PenPhase::Up, 80., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { diameter: 20., ..base_ink }));
+        assert_eq!(stat.max_diameter(), 20.);
+        let stat_s = stat.samples();
+        let replay_stroke = layer_core::Stroke::new_with_ink(
+            StrokeId(11),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0)),
+            layer_core::StrokeTool::Brush,
+            stat.brush.clone(),
+            stat.builder.real_points().to_vec(),
+            Some(stat.ink_changes.as_slice().into()),
+        ).unwrap();
+        let mut replay_dabs = Vec::new();
+        DabGenerator::generate(&replay_stroke, layer_core::color::RgbSpace::Srgb, &mut replay_dabs);
+        assert_eq!(stat_s, samples(replay_dabs.iter()));
+        assert_eq!(stat.fitted(), LineFit::new(0.5, stat.fit.reach).fitted(&stat_s));
+
+        let mut lift = VectorStroke::new(11, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        lift.push(mk(1, PenPhase::Down, 20., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        lift.push(mk(2, PenPhase::Move, 70., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        lift.push(mk(3, PenPhase::Up, 80., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { diameter: 20., ..base_ink }));
+        let lift_s = lift.samples();
+        assert!((lift_s.first().unwrap().1 * 2. - 8.).abs() < 0.5);
+        assert!((lift_s.last().unwrap().1 * 2. - 20.).abs() < 0.5, "moving Up closes at 20: {:?}", lift_s.last());
+        assert_eq!(lift.fitted(), LineFit::new(0.5, lift.fit.reach).fitted(&lift_s));
+
+        let curve = layer_core::GuideCurve::Ellipse { center: layer_core::Point { x: 200., y: 200. }, axis_a: layer_core::Point { x: 100., y: 0. }, axis_b: layer_core::Point { x: 0., y: 100. } };
+        let (t0, t1) = (0.0, 0.8);
+        let tol = 3.0;
+        assert_eq!(curve.steps(t0, t1, tol), 2);
+        let mut guided = VectorStroke::new(12, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        let mut ctx = layer_core::OrderedStrokeContext::for_view(true, mono.stabilization.input_scale, 1.0);
+        ctx.guided = true;
+        guided.ordered_context = Some(ctx);
+        guided.generator.reset_for_stroke_with_context(StrokeId(12), &guided.brush, ctx);
+        let p0 = curve.at(t0);
+        let p1 = curve.at(t1);
+        guided.push(mk(1, PenPhase::Down, p0.x, p0.y, 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, Some(crate::input::CurveStep { position: p0, fill: None }), None);
+        guided.push(
+            mk(2, PenPhase::Move, p1.x, p1.y, 0.8, SampleFlags::PRIMARY),
+            ViewTransform::IDENTITY,
+            Some(crate::input::CurveStep { position: p1, fill: Some((curve, t0, t1, tol)) }),
+            Some(layer_core::StrokeInk { diameter: 24., ..base_ink }),
+        );
+        guided.push(mk(3, PenPhase::Up, p1.x, p1.y, 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, Some(crate::input::CurveStep { position: p1, fill: None }), None);
+        assert_eq!(guided.ink_changes.len(), 3, "guide fills one midpoint: {:?}", guided.ink_changes);
+        assert!((guided.ink_changes[1].1.diameter - 16.).abs() < 1e-4, "halfway guide fill diameter: {}", guided.ink_changes[1].1.diameter);
+        let mid_pt = curve.at(0.4);
+        let g_samps = guided.samples();
+        let mid_w = g_samps.iter().min_by(|a, b| distance(a.0, [f64::from(mid_pt.x), f64::from(mid_pt.y)]).total_cmp(&distance(b.0, [f64::from(mid_pt.x), f64::from(mid_pt.y)]))).unwrap().1 * 2.;
+        assert!((mid_w - 16.).abs() < 1.5, "guided midpoint width ~16: {mid_w}");
+
+        let mut gpen = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        gpen.diameter = 10.;
+        gpen.stabilization.strength = 0.06;
+        gpen.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2., 3.], pointiness: 1., ..Default::default() };
+        let g_base = layer_core::StrokeInk::from_brush(&gpen);
+        let turn_events: Vec<(PenEvent, Option<layer_core::StrokeInk>)> = (0..=40).map(|i| {
+            let phase = if i == 0 { PenPhase::Down } else if i == 40 { PenPhase::Up } else { PenPhase::Move };
+            let (x, y) = if i <= 20 { (40. + i as f32 * 8., 80.) } else { (200., 80. + (i - 20) as f32 * 8.) };
+            let p = 0.35 + 0.55 * (i as f32 / 40. * std::f32::consts::PI).sin();
+            let ink = match i {
+                12 => Some(layer_core::StrokeInk { diameter: 26., ..g_base }),
+                26 => Some(layer_core::StrokeInk { diameter: 14., ..g_base }),
+                _ => None,
+            };
+            (mk(i as u64 + 1, phase, x, y, p, SampleFlags::PRIMARY), ink)
+        }).collect();
+        let mut live_t = VectorStroke::new(13, gpen.clone(), PressureCurve::default(), [0.; 2], fb, [1., 0., 0., 1., 0., 0.], 0.5);
+        let mut fresh_t = VectorStroke::new(13, gpen.clone(), PressureCurve::default(), [0.; 2], fb, [1., 0., 0., 1., 0., 0.], 0.5);
+        let est_flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        let cor_flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0);
+        for (i, &(ev, ink)) in turn_events.iter().enumerate() {
+            fresh_t.push(ev, ViewTransform::IDENTITY, None, ink);
+            live_t.push(PenEvent { pressure: ev.pressure * 0.4, flags: est_flags, ..ev }, ViewTransform::IDENTITY, None, ink);
+            if i == 15 {
+                let pred = PenEvent { sequence: 500, timestamp_ns: ev.timestamp_ns + 4_000_000, surface_position: layer_core::Point { x: ev.surface_position.x + 12., y: ev.surface_position.y }, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::PREDICTED.0), ..ev };
+                live_t.push(pred, ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { diameter: 70., ..g_base }));
+            }
+            if i >= 6 { live_t.correct(PenEvent { flags: cor_flags, ..turn_events[i - 6].0 }); }
+            if i % 3 == 0 { live_t.preview(Some(ev.timestamp_ns), Some(ev.timestamp_ns + 8_000_000)); }
+        }
+        for &(ev, _) in &turn_events[turn_events.len() - 6..] {
+            live_t.correct(PenEvent { flags: cor_flags, ..ev });
+        }
+        assert_eq!(live_t.max_diameter(), 26.);
+        assert_eq!(live_t.samples(), fresh_t.samples());
+        assert_eq!(live_t.fitted(), fresh_t.fitted());
+        let (_, t_prof, _) = live_t.fitted().unwrap();
+        let t_knots = t_prof.unwrap();
+        assert!(t_knots.knots().first().unwrap().left() < 0.2 && t_knots.knots().last().unwrap().left() < 0.2);
+
+        for preset in [layer_core::DefaultBrushPreset::Monoline, layer_core::DefaultBrushPreset::GPen] {
+            let mut b = layer_core::default_brush(preset);
+            b.diameter = 14.;
+            let same_ink = layer_core::StrokeInk::from_brush(&b);
+            let mut a = VectorStroke::new(20, b.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+            let mut c = VectorStroke::new(20, b, PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+            for (i, &(ev, _)) in turn_events.iter().enumerate() {
+                a.push(ev, ViewTransform::IDENTITY, None, None);
+                c.push(ev, ViewTransform::IDENTITY, None, (i > 0).then_some(same_ink));
+            }
+            assert!(a.ink_changes.is_empty() && c.ink_changes.is_empty());
+            assert_eq!(a.max_diameter(), 14.);
+            assert_eq!(a.samples(), c.samples());
+            assert_eq!(a.fitted(), c.fitted());
+        }
     }
 }

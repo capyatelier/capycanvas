@@ -6982,9 +6982,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.retire_paint_contact_if_held(&event);
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
             let result = if let ruler_choosing::RechooseTarget::VectorErase(eraser) = target {
-                self.vector_erase_pen(event, down, eraser)
+                self.vector_erase_pen(event, down, eraser, None)
             } else {
-                self.vector_line_pen(event, down)
+                self.vector_line_pen(event, down, None)
             };
             if let Err(error) = result { self.notify(error); }
             self.input_pending = true;

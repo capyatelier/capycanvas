@@ -1865,5 +1865,24 @@ mod tests {
             let next_mode = if change_mode { VectorEraser::TouchedPart } else { VectorEraser::WholePaths };
             assert_eq!(ve.state.settings.vector_eraser, next_mode, "the next erase uses the chosen mode (blocked={blocked})");
         }
+
+        for later_diameter in [12.0f32, 60.0] {
+            let (mut ve, target) = make_ve();
+            put_vector_paths(&mut ve, target, vec![
+                straight_path(1, &[[414., 660.], [414., 740.]]),
+                straight_path(2, &[[360., 620.], [440., 620.]]),
+                straight_path(3, &[[420., 540.], [420., 590.]]),
+            ]);
+            let mid = [start[0], 620.];
+            let end = [start[0], 545.];
+            let wider = layer_core::StrokeInk { diameter: later_diameter, flow: 1., color: [0., 0., 0., 1.], secondary: [0., 0., 0., 1.] };
+            ve.vector_erase_pen(pen_event_at(&ve, 20, PenPhase::Down, start, t0, 0.7, SampleFlags::PRIMARY), None, VectorEraser::WholePaths, None).unwrap();
+            ve.vector_erase_pen(pen_event_at(&ve, 21, PenPhase::Move, mid, t0 + 10_000_000, 0.75, SampleFlags::PRIMARY), None, VectorEraser::WholePaths, None).unwrap();
+            ve.sync_vector_erase().unwrap();
+            ve.vector_erase_pen(pen_event_at(&ve, 22, PenPhase::Up, end, t0 + 30_000_000, 0.8, SampleFlags::PRIMARY), None, VectorEraser::WholePaths, Some(wider)).unwrap();
+            let remaining: Vec<_> = vector_paths_on(&ve, target).into_iter().map(|p| p.id.0).collect();
+            let expected: &[u64] = if later_diameter > 40. { &[1] } else { &[1, 3] };
+            assert_eq!(remaining, expected, "later_diameter={later_diameter}: wider sweep removes later-leg witness whole without cutting path 1: {remaining:?}");
+        }
     }
 }

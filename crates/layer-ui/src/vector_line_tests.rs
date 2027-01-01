@@ -5683,3 +5683,294 @@ fn captured_vector_line_and_eraser_keep_down_opacity_flow_diameter_and_live_lock
     for f in 2..30 { lk.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
     assert_eq!(lk.engine.document().scene().vector_layer(lk_layer).unwrap().path_count(), 0, "live lock check must still refuse queued vector line");
 }
+
+#[test]
+fn vector_line_live_size_ramps_previews_snaps_undoes_cancels_and_reopens() {
+    use layer_core::authored::vector::{ItemId, ShapeKind};
+    let (mut s, handle) = vector_session();
+    s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 8. }).unwrap();
+    let mirror = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Symmetry { center: Point { x: 400., y: 300. }, end: Point { x: 400., y: 100. }, mode: layer_core::SymmetryMode::Mirror, sections: 2 },
+    );
+    s.layer_edit(s.engine.document().ruler_edit(vec![mirror]).unwrap()).unwrap();
+    s.frame(1_000_000, 1_000_000).unwrap();
+    let base_ink = layer_core::StrokeInk::from_brush(s.engine.configured_brush());
+    let send_line = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pt: [f64; 2], ts: u64, ink: Option<layer_core::StrokeInk>| {
+        let mut e = event(s, seq, phase, 0.8);
+        e.timestamp_ns = ts;
+        e.surface_position = surface_at(s, pt);
+        s.vector_line_pen(e, None, ink).unwrap();
+    };
+    send_line(&mut s, 1, PenPhase::Down, [120., 220.], 10_000_000, None);
+    send_line(&mut s, 2, PenPhase::Move, [200., 220.], 20_000_000, None);
+    s.sync_vector_line_preview(20_000_000, 20_000_000);
+    let early_prev = s.renderer_mut().vector_preview.as_ref().unwrap().paths[0].style.strokes().next().unwrap().width;
+    assert!((early_prev - 8.).abs() < 0.5, "preview starts at 8: {early_prev}");
+    send_line(&mut s, 3, PenPhase::Move, [280., 220.], 30_000_000, Some(layer_core::StrokeInk { diameter: 24., ..base_ink }));
+    s.sync_vector_line_preview(30_000_000, 30_000_000);
+    let wide_prev = s.renderer_mut().vector_preview.as_ref().unwrap().paths[0].style.strokes().next().unwrap().width;
+    assert!(wide_prev > 20., "preview grows with live Size: {wide_prev}");
+    send_line(&mut s, 4, PenPhase::Up, [340., 220.], 40_000_000, None);
+    let drawn = s.engine.document().scene().vector_layer(handle).unwrap().clone();
+    assert_eq!(drawn.path_count(), 2, "symmetry adds both copies");
+    for (_, path) in drawn.paths() {
+        let st = path.style.strokes().next().unwrap();
+        assert!(st.profile.is_some(), "live Size creates width profile");
+        assert!((st.width - 24.).abs() < 0.5, "peak width 24: {}", st.width);
+    }
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().path_count(), 0);
+    invoke(&mut s, CommandId::Redo);
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap(), &drawn);
+
+    send_line(&mut s, 10, PenPhase::Down, [120., 340.], 100_000_000, None);
+    send_line(&mut s, 11, PenPhase::Move, [240., 340.], 110_000_000, Some(layer_core::StrokeInk { diameter: 28., ..base_ink }));
+    s.sync_vector_line_preview(110_000_000, 110_000_000);
+    assert!(s.renderer_mut().vector_preview.is_some());
+    send_line(&mut s, 12, PenPhase::Cancel, [240., 340.], 120_000_000, None);
+    assert!(s.renderer_mut().vector_preview.is_none());
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap(), &drawn, "Cancel leaves no line");
+
+    let four_mean = (2. * [4., 4., 12., 12.].into_iter().sum::<f64>() / 4.).clamp(0.5, 24.);
+    assert_eq!(four_mean, 16.);
+
+    let (mut snap, snap_layer) = vector_session();
+    snap.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+    snap.dispatch(UiAction::SetBrushSize { value: 8. }).unwrap();
+    let snap_base = layer_core::StrokeInk::from_brush(snap.engine.configured_brush());
+    let mut t = 1_000_000_000u64;
+    let n = 48u32;
+    for i in 0..n {
+        let a = std::f64::consts::TAU * (f64::from(i) / f64::from(n)) * 0.98;
+        let pt = [420. + 130. * a.cos(), 340. + 120. * a.sin()];
+        let ink = (i == n / 2).then_some(layer_core::StrokeInk { diameter: 24., ..snap_base });
+        send_line(&mut snap, i as u64 + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, pt, t, ink);
+        t += 10_000_000;
+    }
+    let samples = snap.vector_lines.active_samples_for_test();
+    let expected_mean = (2. * samples.iter().map(|s| s.1).sum::<f64>() / samples.len() as f64).clamp(0.5, 24.);
+    assert!(expected_mean > 12. && expected_mean < 22., "ramped circle mean {expected_mean}");
+    snap.snap_held_vector_line(t);
+    snap.snap_held_vector_line(t + 550_000_000);
+    let hold_pt = [420. + 130. * (std::f64::consts::TAU * 0.98).cos(), 340. + 120. * (std::f64::consts::TAU * 0.98).sin()];
+    send_line(&mut snap, 100, PenPhase::Move, [hold_pt[0] + 5., hold_pt[1]], t + 560_000_000, Some(layer_core::StrokeInk { diameter: 60., ..snap_base }));
+    send_line(&mut snap, 101, PenPhase::Up, hold_pt, t + 570_000_000, Some(layer_core::StrokeInk { diameter: 60., ..snap_base }));
+    let committed = snap.engine.document().scene().vector_layer(snap_layer).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(committed.shape.as_deref().unwrap().kind, ShapeKind::Ellipse);
+    let snapped_w = committed.style.strokes().next().unwrap().width;
+    let grid = 0.5 / layer_core::authored::vector::GRID;
+    assert!((snapped_w - expected_mean).abs() <= grid, "snapped width {snapped_w} vs mean {expected_mean}");
+    snap.choose_snapped_shape(1).unwrap();
+    let swapped1 = snap.engine.document().scene().vector_layer(snap_layer).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(swapped1.style.strokes().next().unwrap().width, snapped_w);
+    snap.choose_snapped_shape(0).unwrap();
+    let swapped2 = snap.engine.document().scene().vector_layer(snap_layer).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(swapped2.style.strokes().next().unwrap().width, snapped_w);
+    let reopened = package_roundtrip(snap.engine.document());
+    let re_path = reopened.scene().order().iter().find_map(|h| reopened.scene().vector_layer(*h)).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(re_path.style.strokes().next().unwrap().width, snapped_w);
+
+    let (mut fl, fl_layer) = vector_session();
+    fl.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    fl.dispatch(UiAction::SetBrushSize { value: 10. }).unwrap();
+    let fl_base = layer_core::StrokeInk::from_brush(fl.engine.configured_brush());
+    send_line(&mut fl, 1, PenPhase::Down, [100., 200.], 10_000_000, None);
+    fl.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.6 }).unwrap();
+    send_line(&mut fl, 2, PenPhase::Move, [200., 200.], 20_000_000, Some(layer_core::StrokeInk { diameter: 20., flow: 0.6, ..fl_base }));
+    send_line(&mut fl, 3, PenPhase::Up, [300., 200.], 30_000_000, None);
+    assert_eq!(fl.engine.document().scene().vector_layer(fl_layer).unwrap().path_count(), 1, "active line stays eligible after flow drop");
+    draw_line(&mut fl, 10, 10);
+    assert!(fl.state.notice.is_some(), "next Down is refused at flow 0.6");
+    assert_eq!(fl.engine.document().scene().vector_layer(fl_layer).unwrap().path_count(), 1);
+
+    for preset in [DefaultBrushPreset::Monoline, DefaultBrushPreset::GPen] {
+        let (mut a, la) = vector_session();
+        let (mut b, lb) = vector_session();
+        a.select_brush(preset as u32).unwrap();
+        b.select_brush(preset as u32).unwrap();
+        let down_ink = layer_core::StrokeInk::from_brush(b.engine.configured_brush());
+        for (i, pt) in [[100., 180.], [180., 210.], [280., 170.]].into_iter().enumerate() {
+            let phase = [PenPhase::Down, PenPhase::Move, PenPhase::Up][i];
+            send_line(&mut a, i as u64 + 1, phase, pt, (i as u64 + 1) * 10_000_000, None);
+            send_line(&mut b, i as u64 + 1, phase, pt, (i as u64 + 1) * 10_000_000, (i > 0).then_some(down_ink));
+        }
+        let ra = package_roundtrip(a.engine.document());
+        let rb = package_roundtrip(b.engine.document());
+        let va = ra.scene().vector_layer(ra.scene().order().iter().copied().find(|h| ra.scene().vector_layer(*h).is_some()).unwrap()).unwrap();
+        let vb = rb.scene().vector_layer(rb.scene().order().iter().copied().find(|h| rb.scene().vector_layer(*h).is_some()).unwrap()).unwrap();
+        assert_eq!(va, vb, "{preset:?} unchanged reopened vector matches");
+        assert_eq!(
+            va.chunks().iter().map(|c| layer_core::package::vector_records::encode_chunk(c)).collect::<Vec<_>>(),
+            vb.chunks().iter().map(|c| layer_core::package::vector_records::encode_chunk(c)).collect::<Vec<_>>(),
+            "{preset:?} unchanged bytes match",
+        );
+        let _ = (la, lb, ItemId(1));
+    }
+}
+
+#[test]
+fn vector_erase_live_size_sweeps_drains_guides_transforms_symmetry_modes_cancel_and_undo() {
+    use layer_core::authored::vector::{ItemId, Record, VectorObject};
+    let ink_d = |d: f32| layer_core::StrokeInk { diameter: d, flow: 1., color: [0., 0., 0., 1.], secondary: [0., 0., 0., 1.] };
+    let witness_paths = || vec![
+        make_stroke_path(1, &[layer_core::authored::vector::Anchor::corner([10., 7.]), layer_core::authored::vector::Anchor::corner([10., 20.])], 0.5),
+        make_stroke_path(2, &[layer_core::authored::vector::Anchor::corner([30., 3.]), layer_core::authored::vector::Anchor::corner([30., 20.])], 0.5),
+    ];
+    let send_er = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pt: [f64; 2], tool: ToolKind, mode: VectorEraser, ink: Option<layer_core::StrokeInk>| {
+        let mut e = PenEvent { tool, ..event(s, seq, phase, 0.8) };
+        e.surface_position = surface_at(s, pt);
+        s.vector_erase_pen(e, None, mode, ink).unwrap();
+    };
+    let tip_y = |s: &UiSession<Recorder>, layer: OccurrenceHandle, id: ItemId| -> f64 {
+        s.engine.document().scene().vector_layer(layer).unwrap().paths().find(|(_, p)| p.id == id).unwrap().1.geometry.hull()[1]
+    };
+
+    for separate in [false, true] {
+        let (mut s, layer) = vector_session();
+        put_paths(&mut s, layer, witness_paths());
+        let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        invoke(&mut s, CommandId::Eraser);
+        s.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+        send_er(&mut s, 1, PenPhase::Down, [0., 0.], ToolKind::Pen, VectorEraser::TouchedPart, None);
+        assert!(s.vector_lines.erasing_tail_is_none_for_test());
+        if separate { s.sync_vector_erase().unwrap(); }
+        send_er(&mut s, 2, PenPhase::Move, [5., 0.], ToolKind::Pen, VectorEraser::TouchedPart, Some(ink_d(4.)));
+        assert!(s.vector_lines.erasing_tail_is_none_for_test(), "equal radius does not open tail");
+        send_er(&mut s, 3, PenPhase::Move, [8., 0.], ToolKind::Pen, VectorEraser::TouchedPart, Some(ink_d(f32::NAN)));
+        assert!(s.vector_lines.erasing_tail_is_none_for_test(), "nonfinite does not open tail");
+        send_er(&mut s, 4, PenPhase::Move, [20., 0.], ToolKind::Pen, VectorEraser::TouchedPart, Some(ink_d(16.)));
+        assert!(!s.vector_lines.erasing_tail_is_none_for_test());
+        if separate {
+            assert!(s.vector_lines.erase_waiting());
+            s.sync_vector_erase().unwrap();
+            assert!(!s.vector_lines.erase_waiting());
+            send_er(&mut s, 5, PenPhase::Move, [20., 0.], ToolKind::Pen, VectorEraser::TouchedPart, None);
+            assert!(s.vector_lines.erase_waiting(), "empty tail keeps waiting check");
+            s.sync_vector_erase().unwrap();
+        }
+        send_er(&mut s, 6, PenPhase::Move, [30., 0.], ToolKind::Pen, VectorEraser::TouchedPart, Some(ink_d(4.)));
+        if separate { s.sync_vector_erase().unwrap(); }
+        send_er(&mut s, 7, PenPhase::Up, [40., 0.], ToolKind::Pen, VectorEraser::TouchedPart, None);
+        assert!(tip_y(&s, layer, ItemId(1)) > 7.5, "separate={separate}: (10,7) cut by r=8: {}", tip_y(&s, layer, ItemId(1)));
+        assert!((tip_y(&s, layer, ItemId(2)) - 3.).abs() < 0.1, "separate={separate}: (30,3) missed by r=2: {}", tip_y(&s, layer, ItemId(2)));
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before, "one undo restores sweep");
+    }
+
+    let (mut whole, wl) = vector_session();
+    put_paths(&mut whole, wl, witness_paths());
+    invoke(&mut whole, CommandId::Eraser);
+    invoke(&mut whole, CommandId::EraseWholePaths);
+    whole.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+    send_er(&mut whole, 1, PenPhase::Down, [0., 0.], ToolKind::Pen, VectorEraser::WholePaths, None);
+    send_er(&mut whole, 2, PenPhase::Move, [20., 0.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(16.)));
+    send_er(&mut whole, 3, PenPhase::Up, [40., 0.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(4.)));
+    assert_eq!(path_ids(&whole, wl), vec![ItemId(2)], "WholePaths removes path 1 whole and keeps path 2 untouched");
+
+    let (mut inter, il) = vector_session();
+    put_paths(&mut inter, il, vec![straight(1, &[[10., 7.], [10., 30.]], false)]);
+    invoke(&mut inter, CommandId::Eraser);
+    invoke(&mut inter, CommandId::EraseToIntersection);
+    inter.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+    send_er(&mut inter, 1, PenPhase::Down, [0., 0.], ToolKind::Pen, VectorEraser::ToIntersection, None);
+    send_er(&mut inter, 2, PenPhase::Move, [20., 0.], ToolKind::Pen, VectorEraser::ToIntersection, Some(ink_d(180.)));
+    assert!(inter.vector_lines.erasing_tail_is_none_for_test(), "ToIntersection ignores live Size");
+    send_er(&mut inter, 3, PenPhase::Up, [40., 0.], ToolKind::Pen, VectorEraser::ToIntersection, Some(ink_d(180.)));
+    assert_eq!(path_ids(&inter, il), vec![ItemId(1)]);
+
+    let (mut tr, tl) = vector_session();
+    let scaled_obj = VectorObject::from_records(vec![
+        Record::Path(make_stroke_path(1, &[layer_core::authored::vector::Anchor::corner([5., 3.5]), layer_core::authored::vector::Anchor::corner([5., 10.])], 0.25)),
+        Record::Path(make_stroke_path(2, &[layer_core::authored::vector::Anchor::corner([15., 1.5]), layer_core::authored::vector::Anchor::corner([15., 10.])], 0.25)),
+    ]).with_transform(layer_core::Affine64([2., 0., 0., 2., 0., 0.])).unwrap();
+    let edit = tr.engine.document().vector_object_edit(tl, scaled_obj).unwrap();
+    tr.layer_edit(edit).unwrap();
+    tr.frame(1, 1).unwrap();
+    invoke(&mut tr, CommandId::Eraser);
+    tr.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+    send_er(&mut tr, 1, PenPhase::Down, [0., 0.], ToolKind::Pen, VectorEraser::WholePaths, None);
+    send_er(&mut tr, 2, PenPhase::Move, [20., 0.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(16.)));
+    send_er(&mut tr, 3, PenPhase::Up, [40., 0.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(4.)));
+    assert_eq!(path_ids(&tr, tl), vec![ItemId(2)], "transformed group scales live radii");
+
+    let (mut sym, sl) = vector_session();
+    put_paths(&mut sym, sl, vec![
+        make_stroke_path(1, &[layer_core::authored::vector::Anchor::corner([190., 7.]), layer_core::authored::vector::Anchor::corner([190., 20.])], 0.5),
+        make_stroke_path(2, &[layer_core::authored::vector::Anchor::corner([170., 3.]), layer_core::authored::vector::Anchor::corner([170., 20.])], 0.5),
+    ]);
+    let mirror = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Symmetry { center: Point { x: 100., y: 0. }, end: Point { x: 100., y: 100. }, mode: layer_core::SymmetryMode::Mirror, sections: 2 },
+    );
+    sym.layer_edit(sym.engine.document().ruler_edit(vec![mirror]).unwrap()).unwrap();
+    sym.frame(1, 1).unwrap();
+    invoke(&mut sym, CommandId::Eraser);
+    sym.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+    send_er(&mut sym, 1, PenPhase::Down, [0., 0.], ToolKind::Pen, VectorEraser::WholePaths, None);
+    send_er(&mut sym, 2, PenPhase::Move, [20., 0.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(16.)));
+    send_er(&mut sym, 3, PenPhase::Up, [40., 0.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(4.)));
+    assert_eq!(path_ids(&sym, sl), vec![ItemId(2)], "symmetry reflects live radii");
+
+    let (mut curved, cl) = vector_session();
+    let circle = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Ellipse { center: Point { x: 200., y: 200. }, axis_a: Point { x: 100., y: 0. }, axis_b: Point { x: 0., y: 100. }, rings: false, wall_center: None },
+    );
+    curved.layer_edit(curved.engine.document().ruler_edit(vec![circle]).unwrap()).unwrap();
+    curved.sync_ruler_snapping();
+    let mid_r = 100. + 7.;
+    let mid_a = std::f64::consts::FRAC_PI_4;
+    let far_a = std::f64::consts::FRAC_PI_4 * 3.;
+    put_paths(&mut curved, cl, vec![
+        make_stroke_path(1, &[layer_core::authored::vector::Anchor::corner([200. + mid_r * mid_a.cos(), 200. + mid_r * mid_a.sin()]), layer_core::authored::vector::Anchor::corner([200. + 130. * mid_a.cos(), 200. + 130. * mid_a.sin()])], 0.5),
+        make_stroke_path(2, &[layer_core::authored::vector::Anchor::corner([200. + 104. * far_a.cos(), 200. + 104. * far_a.sin()]), layer_core::authored::vector::Anchor::corner([200. + 130. * far_a.cos(), 200. + 130. * far_a.sin()])], 0.5),
+    ]);
+    invoke(&mut curved, CommandId::Eraser);
+    curved.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+    send_er(&mut curved, 1, PenPhase::Down, [300., 200.], ToolKind::Pen, VectorEraser::WholePaths, None);
+    send_er(&mut curved, 2, PenPhase::Move, [200., 300.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(16.)));
+    send_er(&mut curved, 3, PenPhase::Up, [100., 200.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(4.)));
+    assert_eq!(path_ids(&curved, cl), vec![ItemId(2)], "curved guide fills get arriving radius 8 then return to 2");
+
+    for use_transparent in [true, false] {
+        let (mut m, ml) = vector_session();
+        put_paths(&mut m, ml, witness_paths());
+        if use_transparent {
+            m.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
+            m.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+        } else {
+            m.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+        }
+        let tool = if use_transparent { ToolKind::Pen } else { ToolKind::Eraser };
+        send_er(&mut m, 1, PenPhase::Down, [0., 0.], tool, VectorEraser::WholePaths, None);
+        send_er(&mut m, 2, PenPhase::Move, [20., 0.], tool, VectorEraser::WholePaths, Some(ink_d(16.)));
+        send_er(&mut m, 3, PenPhase::Up, [40., 0.], tool, VectorEraser::WholePaths, Some(ink_d(4.)));
+        assert_eq!(path_ids(&m, ml), vec![ItemId(2)], "transparent={use_transparent} applies live erase Size");
+    }
+
+    let (mut can, can_l) = vector_session();
+    put_paths(&mut can, can_l, witness_paths());
+    let orig = can.engine.document().scene().vector_layer(can_l).unwrap().clone();
+    invoke(&mut can, CommandId::Eraser);
+    can.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+    send_er(&mut can, 1, PenPhase::Down, [0., 0.], ToolKind::Pen, VectorEraser::WholePaths, None);
+    send_er(&mut can, 2, PenPhase::Move, [20., 0.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(16.)));
+    can.sync_vector_erase().unwrap();
+    assert_eq!(path_ids(&can, can_l), vec![ItemId(2)]);
+    send_er(&mut can, 3, PenPhase::Cancel, [20., 0.], ToolKind::Pen, VectorEraser::WholePaths, None);
+    assert_eq!(can.engine.document().scene().vector_layer(can_l).unwrap(), &orig, "Cancel restores original paths");
+
+    for later_d in [4.0f32, 60.0] {
+        let (mut opp, ol) = vector_session();
+        put_paths(&mut opp, ol, vec![straight(1, &[[100., 200.], [300., 200.]], false)]);
+        invoke(&mut opp, CommandId::Eraser);
+        opp.dispatch(UiAction::SetBrushSize { value: 60. }).unwrap();
+        send_er(&mut opp, 1, PenPhase::Down, [200., 300.], ToolKind::Pen, VectorEraser::WholePaths, None);
+        send_er(&mut opp, 2, PenPhase::Move, [200., 224.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(later_d)));
+        send_er(&mut opp, 3, PenPhase::Up, [200., 224.], ToolKind::Pen, VectorEraser::WholePaths, Some(ink_d(later_d)));
+        let expected = usize::from(later_d < 20.);
+        assert_eq!(opp.engine.document().scene().vector_layer(ol).unwrap().path_count(), expected, "later_d={later_d}: 4px misses where 60px cuts");
+    }
+}
