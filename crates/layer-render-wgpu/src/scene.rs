@@ -2810,7 +2810,7 @@ impl Scene {
         }
         let frame=SignatureFrame::prepare(r,packet)?;
         let mut store=self.scale_pages.lock().unwrap();
-        let bound=r.scale_display.as_ref().zip(store.expected()).and_then(|(display,previous)|display.stroke_bound(packet,&frame,previous));
+        let bound=r.scale_display.as_ref().zip(store.expected()).and_then(|(display,previous)|display.stroke_bound(r,packet,&frame,previous));
         store.set_expected_within(frame,bound);
         Ok(())
     }

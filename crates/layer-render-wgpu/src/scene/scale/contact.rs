@@ -215,6 +215,7 @@ fn pointwise_reach(packet:FramePacket<'_>,plan:display_mips::Plan,frame:&Signatu
             && (!batch.style.is_stamp() || crate::stamp::second_field(&batch.style, batch.target.is_coverage()).is_none())))
         .then(||painted(packet,plan.extent,kinds))
 }
+fn carries_damage(r:&WgpuRasterizer,target:SourceTarget)->bool {r.transform_damage.iter().any(|(id,_)|*id==target)}
 fn draws_directly(root:&graph::Node,target:SourceTarget)->bool {let mut tainted=crate::IdSet::default();reads(root,target,&mut tainted);drawn_directly(root,&tainted)}
 fn stroke(packet:FramePacket<'_>)->Option<(layer_core::StrokeId,SourceTarget)> {
     let first=packet.dab_batches.first()?;
@@ -383,9 +384,9 @@ impl Cache {
             && self.plan==contact.plan && self.pixels.root().map(|image|&image.texture)==Some(&contact.window) && tier.used()<=tier.limit()
             && !contact.submissions.iter().any(submission::Submission::discarded)
     }
-    pub(in crate::scene) fn stroke_bound(&self,packet:FramePacket<'_>,frame:&SignatureFrame,previous:&SignatureFrame)->Option<PixelRect> {
+    pub(in crate::scene) fn stroke_bound(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,frame:&SignatureFrame,previous:&SignatureFrame)->Option<PixelRect> {
         let ((_,target),root)=stroke(packet).zip(self.graph.root.as_ref())?;
-        (previous.preview_for(target).is_none() && frame.contact_continues(previous,target).is_some())
+        (!carries_damage(r,target) && previous.preview_for(target).is_none() && frame.contact_continues(previous,target).is_some())
             .then(||pointwise_reach(packet,self.plan,frame,target,draws_directly(root,target),&[DabBatchKind::Persistent,DabBatchKind::Preview])).flatten()
     }
     pub(super) fn ends_contact(&self,packet:FramePacket<'_>)->bool {
@@ -761,7 +762,7 @@ impl Cache {
         }
         contact.next=Some((current,changed,predicted,previewed));
         contact.stamp_next=stamp_next;
-        let bound=pointwise_reach(packet,contact.plan,&contact.frame,target,contact.drawn_directly,&[DabBatchKind::Persistent,DabBatchKind::Preview]).zip(contact.tip).map(|(reach,tip)|reach.union(tip));
+        let bound=pointwise_reach(packet,contact.plan,&contact.frame,target,contact.drawn_directly,&[DabBatchKind::Persistent,DabBatchKind::Preview]).zip(contact.tip).map(|(reach,tip)|reach.union(tip)).filter(|_|!carries_damage(r,target));
         self.invalidate_cells(stale,bound);
         Some(reached)
     }

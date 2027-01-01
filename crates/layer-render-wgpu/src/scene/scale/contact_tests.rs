@@ -122,6 +122,26 @@ fn a_stamp_stroke_on_a_moved_layer_shows_in_its_place_while_zoomed_out() {
 }
 
 #[test]
+fn a_contact_picture_after_a_skipped_one_reports_the_paint_of_both() {
+    let extent=[1024,512];let doc=document_at(extent);let target=primary_target(&doc);
+    let style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,1);
+    let mut r=renderer(&doc);crate::test_support::submit_settled(&mut r,frame);
+    let mut revision=0;let mut owed=PixelRect::EMPTY;
+    for (step,(center,commit_rasters)) in [([32.,32.],true),([224.,224.],false),([32.,96.],true),([32.,160.],true)].into_iter().enumerate() {
+        let dab=layer_render::Dab {radii:[14.;2],..material_dab(center[0],center[1],&style)};
+        let batch=layer_render::DabBatch {stroke_start:step==0,stroke_end:false,..crate::test_support::dab_batch(target,style.clone(),dab.bounds())};
+        crate::test_support::submit_ready(&mut r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),commit_rasters,time_seconds:0.01*(step+1) as f32,..frame}).unwrap();
+        owed=owed.union(crate::pixel_rect::pixel_rect(dab.bounds(),extent));
+        if !commit_rasters {continue;}
+        let damage=r.composite_damage_since(revision).unwrap_or(PixelRect::EMPTY);
+        assert!(step==0 || damage.intersect(owed)==owed,"picture {step} reports {damage:?} for the paint in {owed:?}");
+        assert!(step!=3 || damage.width()<PAGE_SIZE,"a picture after a shown one reports only its own paint, not {damage:?}");
+        revision=r.composite_revision;owed=PixelRect::EMPTY;
+    }
+}
+
+#[test]
 fn a_stroke_on_a_layer_offset_off_the_page_grid_reduces_only_tiles_its_contact_declared() {
     let extent=[2048,2048];
     let mut doc=document_at(extent);
