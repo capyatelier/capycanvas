@@ -15365,3 +15365,80 @@ fn a_tool_setting_held_before_it_moves_takes_the_drag_alone_and_beside_another_s
         }
     }
 }
+
+#[test]
+fn auto_hand_keeps_side_across_unclear_pen_move_for_rail_and_eraser_in_scene() {
+    use ctk_runtime::router::{PenPhase, RouterAction};
+
+    let vp = [1400.0, 820.0];
+    let setup = || {
+        let mut h = ReproHarness::new(Platform::Android, vp, WorkspacePreset::Painter);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        let scene = h.build();
+        let mut r = crate::tests::TestRouter::new();
+        r.set_layout(vp, 1.0);
+        r.set_palm(ctk::DrawingHand::Auto, false);
+        r.sync(scene.scene.hit_regions);
+        let (tr_str, num_str) = {
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+                Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarStrength(_), track_offset, numeric, .. })) =>
+                    Some((track_offset.translate(rect.x, rect.y), numeric.clone())),
+                _ => None,
+            }).expect("toolbar strength slider")
+        };
+        (h, r, tr_str, num_str)
+    };
+    let rail_pt = |tr: ctk_scene::Rect, num: &layer_ui::NumericControl, val: f32| {
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(num, val).0;
+        [tr.x + tr.width * 0.5, tr.max_y() - tr.height * fill]
+    };
+    let strength_val = |h: &ReproHarness| h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value;
+
+    for tool in [layer_engine::ToolKind::Pen, layer_engine::ToolKind::Eraser] {
+        let (mut h, mut r, tr_str, num_str) = setup();
+        let rail_start = [tr_str.x + tr_str.width * 0.5, tr_str.y + tr_str.height * 0.5];
+        let rail_target = rail_pt(tr_str, &num_str, 0.35);
+        let pen_down = [rail_start[0] + 150.0, rail_start[1] - 150.0];
+        let pen_move = [pen_down[0] + 6.0, pen_down[1] + 4.0];
+
+        let (acts1, _) = r.pen_with_tool(&mut h.host, (tool, PenPhase::Down), pen_down, [0.35, 0.40], (vp, 1.0), 10 * MS);
+        assert!(acts1.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })), "{tool:?}: pen hits paper");
+        let (acts2, _) = r.pen_with_tool(&mut h.host, (tool, PenPhase::Move), pen_move, [0.10, 0.40], (vp, 1.0), 20 * MS);
+        assert!(acts2.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+
+        assert!(r.touch(&mut h.host, 1, PointerPhase::Down, rail_start, (vp, 1.0), 30 * MS).ops.is_empty());
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, rail_target, (vp, 1.0), 40 * MS);
+        let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, rail_target, (vp, 1.0), 50 * MS);
+        let _ = r.pen_with_tool(&mut h.host, (tool, PenPhase::Up), pen_move, [0.10, 0.40], (vp, 1.0), 60 * MS);
+        assert!(strength_val(&h) < 0.7, "{tool:?}: finger crosses slop and lowers Strength after unclear Move, got {}", strength_val(&h));
+
+        let (mut hm, mut rm, tr_m, num_m) = setup();
+        let start_m = [tr_m.x + tr_m.width * 0.5, tr_m.y + tr_m.height * 0.5];
+        let mid_m = rail_pt(tr_m, &num_m, 0.65);
+        let end_m = rail_pt(tr_m, &num_m, 0.35);
+        let pen_m = [start_m[0] + 150.0, start_m[1] - 150.0];
+        let _ = routed_touch(&mut hm, &mut rm, 1, PointerPhase::Down, start_m, (vp, 1.0), 5 * MS);
+        let _ = routed_touch(&mut hm, &mut rm, 1, PointerPhase::Move, mid_m, (vp, 1.0), 10 * MS);
+        let before = strength_val(&hm);
+        let _ = rm.pen_with_tool(&mut hm.host, (tool, PenPhase::Down), pen_m, [0.35, 0.40], (vp, 1.0), 15 * MS);
+        let _ = rm.pen_with_tool(&mut hm.host, (tool, PenPhase::Move), [pen_m[0] + 4.0, pen_m[1]], [0.10, 0.40], (vp, 1.0), 20 * MS);
+        let _ = routed_touch(&mut hm, &mut rm, 1, PointerPhase::Move, end_m, (vp, 1.0), 25 * MS);
+        let _ = routed_touch(&mut hm, &mut rm, 1, PointerPhase::Up, end_m, (vp, 1.0), 30 * MS);
+        let _ = rm.pen_with_tool(&mut hm.host, (tool, PenPhase::Up), [pen_m[0] + 4.0, pen_m[1]], [0.10, 0.40], (vp, 1.0), 35 * MS);
+        assert!(strength_val(&hm) < before - 0.1, "{tool:?}: moving slider survives unclear Move: before={before} after={}", strength_val(&hm));
+    }
+
+    let (mut ht, mut rt, tr_t, num_t) = setup();
+    let rail_start = [tr_t.x + tr_t.width * 0.5, tr_t.y + tr_t.height * 0.5];
+    let rail_target = rail_pt(tr_t, &num_t, 0.35);
+    let pen_down = [rail_start[0] + 150.0, rail_start[1] - 150.0];
+    let _ = rt.pen_with_tool(&mut ht.host, (layer_engine::ToolKind::Pen, PenPhase::Down), pen_down, [0.0, 0.0], (vp, 1.0), 10 * MS);
+    let _ = rt.pen_with_tool(&mut ht.host, (layer_engine::ToolKind::Pen, PenPhase::Move), [pen_down[0] + 4.0, pen_down[1]], [0.0, 0.0], (vp, 1.0), 20 * MS);
+    assert!(rt.touch(&mut ht.host, 1, PointerPhase::Down, rail_start, (vp, 1.0), 30 * MS).ops.is_empty());
+    assert!(rt.touch(&mut ht.host, 1, PointerPhase::Move, rail_target, (vp, 1.0), 40 * MS).ops.is_empty());
+    assert!(rt.touch(&mut ht.host, 1, PointerPhase::Up, rail_target, (vp, 1.0), 50 * MS).ops.is_empty());
+    assert!((strength_val(&ht) - 1.0).abs() < 1e-3, "tiltless pen stays unknown and suppresses 225 deg rail");
+}

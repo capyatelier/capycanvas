@@ -11422,4 +11422,104 @@ mod tests {
             assert!(f.shared.ui.input_pins.lock().unwrap().is_empty());
         }
     }
+
+    #[test]
+    fn auto_hand_survives_unclear_pen_move_for_new_and_moving_adjustments() {
+        use crate::state::{PresentedHitSnapshot, PresentedPalm, SampledPresentation, ShellLayout, SurfaceSize};
+
+        let make_fixture = || {
+            let mut f = RouterFixture::new();
+            f.router.store_layout(ShellLayout {
+                geometry_epoch: 1,
+                size: SurfaceSize::Logical([1400, 820]),
+                scale: 1.0,
+                configured: true,
+                ..ShellLayout::default()
+            }, 1, |_| {});
+            let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let left_rail = b.push(Rect::new(10.0, 440.0, 50.0, 120.0), true, None);
+            let mut regions = b.build();
+            for r in Arc::make_mut(&mut regions.0) {
+                if r.id == left_rail { r.live_adjustment = true; }
+            }
+            let _ = f.shared.ui.install_presented(SampledPresentation {
+                snapshot: PresentedHitSnapshot {
+                    scene_seq: 1,
+                    regions: Arc::new(regions),
+                    geometry_generation: 1,
+                    ..PresentedHitSnapshot::default()
+                },
+                direct_scroll_targets: Vec::new(),
+            });
+            f.shared.ui.set_palm(PresentedPalm {
+                policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Auto, ignore_fingers_on_controls: false },
+                pen_seen: true,
+            });
+            f
+        };
+        let ms = 1_000_000u64;
+        let send_pen = |f: &mut RouterFixture, tool: content_input::ToolKind, phase: PenPhase, pos: [f32; 2], tilt: [f32; 2], t_ms: u64| {
+            let device = Arc::new(InputDevice::pen(7, Default::default(), Default::default(), 1));
+            let meta = BatchMeta::new(device, 7, tool, content_input::SampleFlags::NONE, t_ms * ms);
+            let sample = Sample {
+                position: pos,
+                pressure: if phase == PenPhase::Hover { 0.0 } else { 0.5 },
+                tilt,
+                twist: 0.0,
+                distance: if phase == PenPhase::Hover { 0.2 } else { 0.0 },
+                time_ns: t_ms * ms,
+                phase,
+                estimate: None,
+            };
+            let batch = f.normalizers.entry(7).or_default().normalize_real(meta, &[sample]).pop().expect("batch");
+            f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
+        };
+        let send_touch = |f: &mut RouterFixture, slot: i32, phase: PointerPhase, pos: [f32; 2], t_ms: u64| {
+            f.send(RouterInput::Touch {
+                scale: 1.0,
+                contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+            })
+        };
+        let drain_ui = |f: &mut RouterFixture| -> Vec<ShellUiMsg> {
+            let msgs: Vec<_> = f.ui_rx.try_iter().collect();
+            for m in &msgs {
+                if let ShellUiMsg::Pointer { presentation: Some(p), .. } = m {
+                    f.shared.ui.unpin_scene(p.scene_seq, 1);
+                }
+            }
+            msgs
+        };
+
+        let pen_down = [183.0, 354.0];
+        let pen_move = [183.0, 354.0];
+        let rail = [33.0, 504.0];
+
+        for tool in [content_input::ToolKind::Pen, content_input::ToolKind::Eraser] {
+            let mut f = make_fixture();
+            assert!(send_pen(&mut f, tool, PenPhase::Down, pen_down, [0.35, 0.40], 10).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+            assert!(send_pen(&mut f, tool, PenPhase::Move, pen_move, [0.10, 0.40], 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+            let _ = send_touch(&mut f, 1, PointerPhase::Down, rail, 30);
+            let msgs = drain_ui(&mut f);
+            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, palm, .. } if *palm == PalmTouch::WAIT_FOR_SLOP)),
+                "{tool:?}: unclear Move must keep Right hand and admit left rail (count={})", msgs.len());
+
+            let mut moving = make_fixture();
+            let _ = send_touch(&mut moving, 1, PointerPhase::Down, rail, 5);
+            let _ = send_touch(&mut moving, 1, PointerPhase::Move, [rail[0], rail[1] - 18.0], 10);
+            let _ = drain_ui(&mut moving);
+            assert!(send_pen(&mut moving, tool, PenPhase::Down, pen_down, [0.35, 0.40], 15).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+            assert!(send_pen(&mut moving, tool, PenPhase::Move, pen_move, [0.10, 0.40], 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+            let _ = send_touch(&mut moving, 1, PointerPhase::Move, [rail[0], rail[1] - 32.0], 25);
+            let moving_msgs = drain_ui(&mut moving);
+            assert!(!moving_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, .. })));
+            assert!(moving_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Move, .. })),
+                "{tool:?}: already moving slider survives unclear Move (count={})", moving_msgs.len());
+        }
+
+        let mut tiltless = make_fixture();
+        assert!(send_pen(&mut tiltless, content_input::ToolKind::Pen, PenPhase::Down, pen_down, [0.0, 0.0], 10).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        assert!(send_pen(&mut tiltless, content_input::ToolKind::Pen, PenPhase::Move, pen_move, [0.0, 0.0], 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        let _ = send_touch(&mut tiltless, 1, PointerPhase::Down, rail, 30);
+        assert!(drain_ui(&mut tiltless).is_empty(), "tiltless pen stays unknown and suppresses 225 deg rail");
+    }
 }

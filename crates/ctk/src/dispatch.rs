@@ -933,7 +933,7 @@ pub struct ContactArbiter {
     policy: PalmPolicy,
     pen_seen: bool,
     pen_hovering: bool,
-    pen_contacts: Vec<u64>,
+    pen_contacts: Vec<(u64, Option<DrawingHand>)>,
     active_touches: Vec<u64>,
     suppressed_touches: Vec<u64>,
     anchors: Vec<u64>,
@@ -968,13 +968,7 @@ impl ContactArbiter {
         }
     }
 
-    fn record_pen_pose(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, keep_hand: bool) {
-        let prev = self.last_pen.and_then(|pen| pen.auto_hand);
-        let auto_hand = match tilt {
-            Some(tilt) if keep_hand => auto_hand_from_tilt(tilt).or(prev),
-            Some(tilt) => auto_hand_from_tilt(tilt),
-            None => prev,
-        };
+    fn record_pen_pose(&mut self, pos: [f32; 2], auto_hand: Option<DrawingHand>) {
         self.last_pen = Some(PenPose { pos, auto_hand });
     }
 
@@ -1002,7 +996,7 @@ impl ContactArbiter {
     pub fn observe_pen_hover(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>) {
         self.pen_seen = true;
         if !self.pen_active() { self.pen_hovering = true; }
-        self.record_pen_pose(pos, tilt, false);
+        self.record_pen_pose(pos, tilt.and_then(auto_hand_from_tilt));
     }
 
     pub fn observe_pen_hover_with_touches(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
@@ -1031,23 +1025,30 @@ impl ContactArbiter {
     pub fn end_pen_hover(&mut self) { self.pen_hovering = false; }
 
     pub fn on_pen_event(&mut self, tool_id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, tilt: Option<[f32; 2]>) -> bool {
-        let ending = matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave);
-        let was_active = self.pen_contacts.contains(&tool_id) || self.pen_hovering;
+        let existing = self.pen_contacts.iter().position(|(id, _)| *id == tool_id);
+        let saved = existing.and_then(|i| self.pen_contacts[i].1);
+        let was_active = existing.is_some() || self.pen_hovering;
         let real_use = pos.is_some() || !matches!(phase, PointerPhase::Cancel | PointerPhase::Leave) || was_active;
         if real_use { self.pen_seen = true; }
-        if let Some(pos) = pos { self.record_pen_pose(pos, tilt, ending); }
+        let fallback = match phase {
+            PointerPhase::Down => None,
+            PointerPhase::Move => saved,
+            _ => if existing.is_some() { saved } else { self.last_pen.and_then(|pen| pen.auto_hand) },
+        };
+        let auto_hand = tilt.and_then(auto_hand_from_tilt).or(fallback);
+        if let Some(pos) = pos { self.record_pen_pose(pos, auto_hand); }
         match phase {
             PointerPhase::Down => {
                 self.pen_hovering = false;
-                if !self.pen_contacts.contains(&tool_id) { self.pen_contacts.push(tool_id); }
+                if let Some(i) = existing { self.pen_contacts[i].1 = auto_hand; } else { self.pen_contacts.push((tool_id, auto_hand)); }
                 for id in self.active_touches.drain(..) {
                     if !self.suppressed_touches.contains(&id) { self.suppressed_touches.push(id); }
                 }
                 return true;
             }
-            PointerPhase::Move => if !self.pen_contacts.contains(&tool_id) { self.pen_contacts.push(tool_id); }
-            PointerPhase::Up => self.pen_contacts.retain(|id| *id != tool_id),
-            PointerPhase::Cancel | PointerPhase::Leave => { self.pen_contacts.retain(|id| *id != tool_id); self.pen_hovering = false; }
+            PointerPhase::Move => if let Some(i) = existing { self.pen_contacts[i].1 = auto_hand; } else { self.pen_contacts.push((tool_id, auto_hand)); }
+            PointerPhase::Up => if let Some(i) = existing { self.pen_contacts.remove(i); }
+            PointerPhase::Cancel | PointerPhase::Leave => { if let Some(i) = existing { self.pen_contacts.remove(i); } self.pen_hovering = false; }
         }
         false
     }

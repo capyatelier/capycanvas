@@ -182,11 +182,23 @@ impl TestRouter {
         phase: ctk_runtime::router::PenPhase,
         pos: [f32; 2],
         tilt: [f32; 2],
+        vp_scale: ([f32; 2], f32),
+        now_ns: u64,
+    ) -> (Vec<ctk_runtime::router::RouterAction>, crate::UiEventOutcome) {
+        self.pen_with_tool(host, (layer_engine::ToolKind::Pen, phase), pos, tilt, vp_scale, now_ns)
+    }
+
+    pub(crate) fn pen_with_tool(
+        &mut self,
+        host: &mut WorkspaceHost,
+        (tool, phase): (layer_engine::ToolKind, ctk_runtime::router::PenPhase),
+        pos: [f32; 2],
+        tilt: [f32; 2],
         (vp, scale): ([f32; 2], f32),
         now_ns: u64,
     ) -> (Vec<ctk_runtime::router::RouterAction>, crate::UiEventOutcome) {
         let device = Arc::new(ctk_runtime::router::InputDevice::pen(1, Default::default(), Default::default(), 1));
-        let meta = ctk_runtime::router::BatchMeta::new(device, 1, layer_engine::ToolKind::Pen, layer_engine::SampleFlags::NONE, now_ns);
+        let meta = ctk_runtime::router::BatchMeta::new(device, 1, tool, layer_engine::SampleFlags::NONE, now_ns);
         let sample = ctk_runtime::router::Sample {
             position: pos,
             pressure: if phase == ctk_runtime::router::PenPhase::Hover { 0.0 } else { 1.0 },

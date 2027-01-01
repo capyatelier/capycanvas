@@ -1889,6 +1889,124 @@ fn palm_zone_exact_ten_degree_tilt_and_contact_lift() {
 }
 
 #[test]
+fn palm_zone_keeps_auto_hand_across_unclear_moves_and_reverses_on_clear_tilt() {
+    use crate::{ContactArbiter, DrawingHand, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry, TouchDecision::*, TouchRisk};
+
+    let geom = PalmGeometry::new([1400.0, 820.0], None);
+    let offset = |origin: [f32; 2], deg: f32, dist: f32| -> [f32; 2] {
+        let rad = deg.to_radians();
+        [origin[0] + dist * rad.cos(), origin[1] - dist * rad.sin()]
+    };
+    let check_allow = |a: &mut ContactArbiter, id: u64, pos: [f32; 2]| {
+        let d = a.admit_touch_with(id, PointerPhase::Down, Some(pos), geom, TouchRisk::Standard, true);
+        let _ = a.admit_touch_with(id, PointerPhase::Up, Some(pos), geom, TouchRisk::Standard, true);
+        d
+    };
+
+    for (clear_tilt, unclear_tilts, free_deg, blocked_deg) in [
+        ([0.35, 0.40], [Some([0.10, 0.40]), Some([PEN_TILT_HAND_THRESHOLD_RAD, 0.40]), Some([0.0, 0.0]), None], 225.0, 0.0),
+        ([-0.35, 0.40], [Some([-0.10, 0.40]), Some([-PEN_TILT_HAND_THRESHOLD_RAD, 0.40]), Some([0.0, 0.0]), None], 315.0, 180.0),
+    ] {
+        for unclear in unclear_tilts {
+            let mut a = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+            let start = [183.0, 354.0];
+            let moved = [195.0, 362.0];
+            a.on_pen_event(7, PointerPhase::Down, Some(start), Some(clear_tilt));
+            a.on_pen_event(7, PointerPhase::Move, Some(moved), unclear);
+            assert_eq!(check_allow(&mut a, 1, offset(moved, free_deg, 212.0)), Allow, "clear={clear_tilt:?} unclear={unclear:?} free={free_deg}");
+            assert_eq!(check_allow(&mut a, 2, offset(moved, blocked_deg, 100.0)), Suppress, "clear={clear_tilt:?} unclear={unclear:?} blocked={blocked_deg}");
+        }
+    }
+
+    let mut late = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+    let p0 = [300.0, 350.0];
+    let p1 = [320.0, 355.0];
+    let p2 = [340.0, 360.0];
+    late.on_pen_event(7, PointerPhase::Down, Some(p0), Some([0.0, 0.40]));
+    assert_eq!(check_allow(&mut late, 10, offset(p0, 225.0, 212.0)), Suppress, "unclear Down starts unknown");
+    late.on_pen_event(7, PointerPhase::Move, Some(p1), Some([0.35, 0.40]));
+    late.on_pen_event(7, PointerPhase::Move, Some(p2), Some([0.05, 0.40]));
+    assert_eq!(check_allow(&mut late, 11, offset(p2, 225.0, 212.0)), Allow, "first clear Move sets Right and survives unclear Move");
+    assert_eq!(check_allow(&mut late, 12, offset(p2, 0.0, 100.0)), Suppress);
+
+    let p3 = [360.0, 365.0];
+    let p4 = [380.0, 370.0];
+    late.on_pen_event(7, PointerPhase::Move, Some(p3), Some([-0.35, 0.40]));
+    late.on_pen_event(7, PointerPhase::Move, Some(p4), Some([0.05, 0.40]));
+    assert_eq!(check_allow(&mut late, 13, offset(p4, 315.0, 212.0)), Allow, "clear reversal switches to Left and survives unclear Move");
+    assert_eq!(check_allow(&mut late, 14, offset(p4, 180.0, 100.0)), Suppress);
+}
+
+#[test]
+fn palm_zone_starts_fresh_on_down_isolates_hover_and_tracks_hand_per_pen_id() {
+    use crate::{ContactArbiter, DrawingHand, PalmGeometry, TouchDecision::*, TouchRisk};
+
+    let geom = PalmGeometry::new([1400.0, 820.0], None);
+    let pen = [500.0, 400.0];
+    let offset = |origin: [f32; 2], deg: f32, dist: f32| -> [f32; 2] {
+        let rad = deg.to_radians();
+        [origin[0] + dist * rad.cos(), origin[1] - dist * rad.sin()]
+    };
+    let check_allow = |a: &mut ContactArbiter, id: u64, pos: [f32; 2]| {
+        let d = a.admit_touch_with(id, PointerPhase::Down, Some(pos), geom, TouchRisk::Standard, true);
+        let _ = a.admit_touch_with(id, PointerPhase::Up, Some(pos), geom, TouchRisk::Standard, true);
+        d
+    };
+    let assert_unknown = |a: &mut ContactArbiter, origin: [f32; 2], label: &str| {
+        assert!(a.in_palm_zone(offset(origin, 225.0, 212.0), geom), "{label}: 225 deg inside unknown");
+        assert!(a.in_palm_zone(offset(origin, 315.0, 212.0), geom), "{label}: 315 deg inside unknown");
+        assert!(!a.in_palm_zone(offset(origin, 0.0, 100.0), geom), "{label}: 0 deg outside unknown");
+        assert!(!a.in_palm_zone(offset(origin, 180.0, 100.0), geom), "{label}: 180 deg outside unknown");
+    };
+
+    for unclear in [Some([0.0, 0.0]), Some([0.10, 0.40]), None] {
+        let mut h = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+        h.observe_pen_hover(pen, Some([0.35, 0.40]));
+        h.observe_pen_hover(pen, unclear);
+        assert_unknown(&mut h, pen, "clear hover then unclear hover");
+
+        let mut hd = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+        hd.observe_pen_hover(pen, Some([0.35, 0.40]));
+        hd.on_pen_event(7, PointerPhase::Down, Some(pen), unclear);
+        assert_unknown(&mut hd, pen, "clear hover then unclear Down");
+    }
+
+    for end_kind in ["up", "cancel_pos", "cancel_none", "leave", "end_live_pens"] {
+        for unclear in [Some([0.0, 0.0]), None] {
+            let mut a = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+            a.on_pen_event(7, PointerPhase::Down, Some(pen), Some([0.35, 0.40]));
+            match end_kind {
+                "up" => { a.on_pen_event(7, PointerPhase::Up, Some(pen), Some([0.0, 0.0])); }
+                "cancel_pos" => { a.on_pen_event(7, PointerPhase::Cancel, Some(pen), Some([0.0, 0.0])); }
+                "cancel_none" => { a.on_pen_event(7, PointerPhase::Cancel, None, None); }
+                "leave" => { a.on_pen_event(7, PointerPhase::Leave, None, None); }
+                "end_live_pens" => { a.end_live_pens(); }
+                _ => unreachable!(),
+            }
+            a.on_pen_event(7, PointerPhase::Down, Some(pen), unclear);
+            assert_unknown(&mut a, pen, &format!("after {end_kind} fresh unclear Down {unclear:?}"));
+        }
+    }
+
+    let mut multi = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+    let p7 = [500.0, 400.0];
+    let p8 = [700.0, 400.0];
+    let p7m = [510.0, 405.0];
+    multi.on_pen_event(7, PointerPhase::Down, Some(p7), Some([0.35, 0.40]));
+    multi.on_pen_event(8, PointerPhase::Down, Some(p8), Some([-0.35, 0.40]));
+    multi.on_pen_event(7, PointerPhase::Move, Some(p7m), Some([0.05, 0.40]));
+    assert_eq!(check_allow(&mut multi, 20, offset(p7m, 225.0, 212.0)), Allow, "ID 7 keeps Right after ID 8 Left Down");
+    assert_eq!(check_allow(&mut multi, 21, offset(p7m, 0.0, 100.0)), Suppress, "ID 7 Right suppresses 0 deg");
+
+    let mut hov = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+    hov.on_pen_event(7, PointerPhase::Down, Some(p7), Some([0.35, 0.40]));
+    hov.observe_pen_hover(p8, Some([-0.35, 0.40]));
+    hov.on_pen_event(7, PointerPhase::Move, Some(p7m), Some([0.05, 0.40]));
+    assert_eq!(check_allow(&mut hov, 30, offset(p7m, 225.0, 212.0)), Allow, "ID 7 keeps Right across intervening Left hover");
+    assert_eq!(check_allow(&mut hov, 31, offset(p7m, 0.0, 100.0)), Suppress);
+}
+
+#[test]
 fn the_palm_zone_ends_with_the_pen_unless_a_palm_it_caught_still_rests() {
     use crate::{ContactArbiter, DrawingHand, PalmGeometry, TouchDecision::*, TouchRisk};
 
