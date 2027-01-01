@@ -3301,3 +3301,166 @@ fn stamp_need_larger_than_budget_refuses_once_without_waiting() {
     assert_eq!(eng.document().revision, rev_before, "refused whole stroke must not commit");
     assert!(!eng.has_pending_input() && !eng.has_active_stroke());
 }
+
+#[test]
+fn mixed_resident_pages_and_child_only_reservation_resolve_plan_and_retire_by_page() {
+    let extent = [1024, 256];
+    let sdr = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, sdr);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    set_block_caps(&mut r, &[
+        (StorageMode::ReducedSingle, 16),
+        (StorageMode::Scalar, 32),
+        (StorageMode::ColorSdr, 16),
+    ]);
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+        join: layer_core::SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+
+    let red = make_dab([32.0, 32.0], 20.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0);
+    let child = make_dab([544.0, 32.0], 20.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0).as_second_tip();
+    let init_dabs = [red, child];
+    let init_batch = make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &init_dabs,
+            dab_batches: std::slice::from_ref(&init_batch),
+            ..packet(doc.scene(), extent)
+        },
+    ).unwrap();
+    let mut enc = r.preview_encoder("construct-mixed-page");
+    let color_slots = r.alloc_stamp_slots(&mut enc, StorageMode::ColorSdr, &[[4, 0]], 16).unwrap();
+    enc.submit(&r.queue);
+    {
+        let active = r.stamp.active.as_mut().unwrap();
+        active.storage = StorageMode::ColorSdr;
+        active.mixed_primaries = true;
+        active.committed_slots.insert([4, 0], color_slots[0]);
+        active.committed_pages.insert([1, 0]);
+        active.committed_page_names.insert([1, 0], ContentName::fresh());
+    }
+
+    {
+        let active = r.stamp.active.as_ref().unwrap();
+        assert_eq!(active.page_primary_mode([0, 0]), Some(StorageMode::Scalar));
+        assert_eq!(active.page_primary_mode([1, 0]), Some(StorageMode::ColorSdr));
+        assert_eq!(active.page_primary_mode([2, 0]), None);
+        assert_eq!(active.resolve_page_mode([0, 0], false), StorageMode::Scalar);
+        assert_eq!(active.resolve_page_mode([1, 0], false), StorageMode::ColorSdr);
+        assert_eq!(active.resolve_page_mode([2, 0], false), StorageMode::Scalar);
+        assert!(active.mixed_primaries);
+    }
+
+    let out_tex = r.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mixed-page-resolve-out"),
+        size: wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let transfer = crate::native_tiles::NativeTransfer::new(&r.device, sdr.space).unwrap();
+    for (page, expected_mode) in [([0, 0], StorageMode::Scalar), ([1, 0], StorageMode::ColorSdr), ([2, 0], StorageMode::Scalar)] {
+        let job0 = r.stamp.prepare_resolve_job(
+            &out_view, &transfer, false, sdr, tid, page, None, &out_view, 0, false, ResolveRegion::full_page(),
+        ).unwrap();
+        assert_eq!(job0.storage, expected_mode);
+        assert!(job0.second);
+        let l3 = ResolveRegion { size: [32, 32], reduce_shift: 3, ..ResolveRegion::full_page() };
+        let job3 = r.stamp.prepare_resolve_job(
+            &out_view, &transfer, false, sdr, tid, page, None, &out_view, 0, false, l3,
+        ).unwrap();
+        assert_eq!(job3.storage, expected_mode);
+        assert!(job3.is_reduce_box());
+    }
+
+    let blue_revisit = [make_dab([32.0, 32.0], 20.0, [0.1, 0.2, 0.9, 1.0], 1.0, 1.0)];
+    let revisit_batch = make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent);
+    let revisit_pkt = FramePacket {
+        dabs: &blue_revisit,
+        dab_batches: std::slice::from_ref(&revisit_batch),
+        ..packet(doc.scene(), extent)
+    };
+    let reqs = r.stamp.packet_requirements(&r.device, &revisit_pkt, sdr.space, sdr.depth, false, accum_variants);
+    assert!(reqs.modes[StorageMode::Scalar.index()]);
+    assert!(reqs.modes[StorageMode::ColorSdr.index()]);
+    assert!(reqs.promote, "equal-rank revisit onto lower-ranked resident page requests promote");
+    assert!(reqs.second_plain[0][0] && reqs.second_plain[1][0], "second resolve warmed for both Scalar and ColorSdr");
+
+    let extra = r.plan_stamp_extra_bytes(revisit_pkt);
+    assert_eq!(extra, 16 * StorageMode::ColorSdr.slot_bytes(), "mixed active takes detailed path and charges ColorSdr page");
+
+    let active = r.stamp.active.take().unwrap();
+    r.stamp.retire_stroke(active, None);
+    r.stamp.force_reclaim_all();
+    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().reserved_slots(), 0);
+    assert_eq!(r.stamp.pools[StorageMode::ColorSdr.index()].as_ref().unwrap().reserved_slots(), 0);
+}
+
+#[test]
+fn uniform_single_mode_strokes_stay_on_single_mode_path_with_and_without_child() {
+    let extent = [2048, 2048];
+    let sdr = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, sdr);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(sdr).unwrap();
+
+    for (grid, with_child, include_blue) in [(1u32, false, false), (8, false, false), (8, true, false), (8, true, true)] {
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        if with_child {
+            style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+                style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 1.0,
+            }));
+        }
+        let mut dabs = Vec::new();
+        for py in 0..grid {
+            for px in 0..grid {
+                let pos = [px as f32 * 256.0 + 224.0, py as f32 * 256.0 + 224.0];
+                let color = if include_blue && px == 0 && py == 0 { [0.1, 0.2, 0.9, 1.0] } else { [0.9, 0.1, 0.1, 1.0] };
+                dabs.push(make_dab(pos, 20.0, color, 1.0, 1.0));
+                if with_child { dabs.push(make_dab(pos, 20.0, [1.0; 4], 1.0, 1.0).as_second_tip()); }
+            }
+        }
+        let b1 = make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent);
+        submit_ready(&mut r, FramePacket { reset_layers: true, dabs: &dabs, dab_batches: std::slice::from_ref(&b1), ..packet(doc.scene(), extent) }).unwrap();
+
+        let expected = if include_blue { StorageMode::ColorSdr } else { StorageMode::Scalar };
+        {
+            let active = r.stamp.active.as_ref().unwrap();
+            assert!(!active.mixed_primaries);
+            assert_eq!(active.storage, expected);
+            assert_eq!(active.resolve_page_mode([0, 0], false), expected);
+        }
+
+        let mut next = vec![make_dab([224.0, 224.0], 20.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)];
+        if with_child { next.push(make_dab([224.0, 224.0], 20.0, [1.0; 4], 1.0, 1.0).as_second_tip()); }
+        let b2 = make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, next.len() as u32, style, extent);
+        let pkt2 = FramePacket { dabs: &next, dab_batches: std::slice::from_ref(&b2), ..packet(doc.scene(), extent) };
+        let reqs = r.stamp.packet_requirements(&r.device, &pkt2, sdr.space, sdr.depth, false, accum_variants);
+        assert!(reqs.modes[expected.index()]);
+        assert_eq!(reqs.modes[StorageMode::Scalar.index()], expected == StorageMode::Scalar);
+        assert_eq!(reqs.modes[StorageMode::ColorSdr.index()], expected == StorageMode::ColorSdr);
+        assert!(!reqs.promote && !reqs.promote_reduced);
+        if with_child {
+            assert_eq!(reqs.second_plain[0][0], expected == StorageMode::Scalar);
+            assert_eq!(reqs.second_plain[1][0], expected == StorageMode::ColorSdr);
+        } else {
+            assert!(reqs.second_plain.iter().all(|row| !row[0] && !row[1]));
+        }
+
+        let active = r.stamp.active.take().unwrap();
+        r.stamp.retire_stroke(active, None);
+        r.stamp.force_reclaim_all();
+    }
+}

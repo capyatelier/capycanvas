@@ -132,6 +132,13 @@ fn slot_page(coord: [u32; 2]) -> [u32; 2] {
     [coord[0] / 4, coord[1] / 4]
 }
 
+fn dry_color_growth(style: &DabStyle, is_mask: bool) -> bool {
+    !is_mask
+        && !style.stamp_wet_mix()
+        && !style.stamp_direct_feedback(is_mask)
+        && style.mode != DabMode::Erase
+}
+
 fn scalar_page_reserve(style: &DabStyle, is_mask: bool, storage: StorageMode) -> u32 {
     let primary = u32::from(storage == StorageMode::Scalar);
     let wet_amount = u32::from(style.stamp_wet_mix() && !is_mask);
@@ -707,7 +714,9 @@ fn choose_preview_display_shift(
     allow_display_preview: bool,
     max_slots: u32,
 ) -> u32 {
-    if !active.preview_slots.is_empty() || (!active_empty && target_storage != active.storage) {
+    if !active.preview_slots.is_empty()
+        || (!active_empty && (target_storage != active.storage || active.mixed_primaries))
+    {
         return 0;
     }
     let resolve_style = if active_empty { style } else { &active.style };
@@ -1766,6 +1775,7 @@ struct StrokeResources {
     mask_default: f32,
     style: DabStyle,
     storage: StorageMode,
+    mixed_primaries: bool,
     reduced: Option<ReducedCert>,
     constant_rgb: [f32; 3],
     grain_tile: [f32; 4],
@@ -1804,6 +1814,7 @@ struct ActiveSnapshot {
     target: SourceTarget,
     stroke_id: StrokeId,
     storage: StorageMode,
+    mixed_primaries: bool,
     reduced: Option<ReducedCert>,
     constant_rgb: [f32; 3],
     committed_slots: IdMap<[u32; 2], SlotRef>,
@@ -2101,9 +2112,48 @@ impl StrokeResources {
         })
     }
 
-    fn field_grid(&self, field: usize, page: [u32; 2], use_preview: bool) -> [[i32; 4]; 9] {
+    fn page_has_slot<T>(map: &IdMap<[u32; 2], T>, page: [u32; 2]) -> bool {
+        (0..16u32).any(|i| map.contains_key(&[page[0] * 4 + (i & 3), page[1] * 4 + (i >> 2)]))
+    }
+    fn page_has_committed_primary(&self, page: [u32; 2]) -> bool { Self::page_has_slot(&self.committed_slots, page) }
+    fn page_has_preview_primary(&self, page: [u32; 2]) -> bool {
+        Self::page_has_slot(&self.preview_slots, page) || (self.display_preview_shift > 0 && self.preview_pages.contains(&page))
+    }
+    fn page_has_scalar_field(&self, page: [u32; 2], use_preview: bool) -> bool {
+        [EDGE_DEPTH, SECOND_HITS, SECOND_FINISHED].into_iter().any(|f| {
+            Self::page_has_slot(&self.fields[f], page) || (use_preview && Self::page_has_slot(&self.preview_fields[f], page))
+        })
+    }
+    fn page_primary_mode(&self, page: [u32; 2]) -> Option<StorageMode> {
+        if !self.page_has_committed_primary(page) { return None; }
+        if !self.mixed_primaries { return Some(self.storage); }
+        StorageMode::BY_RANK_DESC.into_iter().find(|m| self.page_blocks[m.index()].contains_key(&page)).or(Some(self.storage))
+    }
+    fn resolve_page_mode(&self, page: [u32; 2], use_preview: bool) -> StorageMode {
+        if !self.mixed_primaries { return self.storage; }
+        if let Some(mode) = self.page_primary_mode(page) { return mode; }
+        if use_preview && self.page_has_preview_primary(page) { return self.storage; }
+        if self.page_has_scalar_field(page, use_preview) { return StorageMode::Scalar; }
+        self.storage
+    }
+    fn resident_primary_modes(&self) -> [bool; StorageMode::COUNT] {
+        let mut modes = [false; StorageMode::COUNT];
+        if self.mixed_primaries {
+            for mode in StorageMode::ALL {
+                modes[mode.index()] = self.page_blocks[mode.index()].keys().any(|&p| self.page_primary_mode(p) == Some(mode));
+            }
+        }
+        if modes.iter().all(|&has| !has) { modes[self.storage.index()] = true; }
+        modes
+    }
+    fn has_scalar_only_page(&self) -> bool {
+        self.mixed_primaries && (self.page_blocks[StorageMode::Scalar.index()].keys().any(|&p| !self.page_has_committed_primary(p))
+            || !self.preview_fields[SECOND_HITS].is_empty() || !self.preview_fields[SECOND_FINISHED].is_empty())
+    }
+
+    fn field_grid(&self, field: usize, page: [u32; 2], use_preview: bool, storage: StorageMode) -> [[i32; 4]; 9] {
         let (committed, preview) = (&self.fields[field], &self.preview_fields[field]);
-        page_slot_grid(page, |c| match (use_preview, self.storage) {
+        page_slot_grid(page, |c| match (use_preview, storage) {
             (true, StorageMode::Scalar) => preview
                 .get(&c)
                 .map(|&s| (s | PREVIEW_SLOT_BIT) as i32)
@@ -2578,6 +2628,7 @@ impl StampEngine {
 
     fn restore_snapshot(active: &mut StrokeResources, snap: ActiveSnapshot) {
         active.storage = snap.storage;
+        active.mixed_primaries = snap.mixed_primaries;
         active.reduced = snap.reduced;
         active.constant_rgb = snap.constant_rgb;
         active.committed_slots = snap.committed_slots;
@@ -2639,6 +2690,7 @@ impl StampEngine {
                 target: active.target,
                 stroke_id: active.stroke_id,
                 storage: active.storage,
+                mixed_primaries: active.mixed_primaries,
                 reduced: active.reduced.clone(),
                 constant_rgb: active.constant_rgb,
                 committed_slots: active.committed_slots.clone(),
@@ -3044,32 +3096,46 @@ impl StampEngine {
             }
             reqs.wet_spread |= spread;
         };
-        let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
+        let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources, precomputed: Option<[bool; StorageMode::COUNT]>| {
             let edged = wet_edge(&stroke.style, stroke.is_mask);
             reqs.edge_depth |= edged;
             reqs.half |= draws_half_pages(depth, stroke.is_mask);
-            if let Some(second) = second_field(&stroke.style, stroke.is_mask)
-                && !stroke.storage.is_reduced()
-            {
-                reqs.mark_second(stroke.storage, &stroke.style, second);
-            }
+            let second = second_field(&stroke.style, stroke.is_mask);
+            let paper = stroke.style.grain_eligibility().paper_tooth;
             if !stroke.is_mask && stroke.style.stamp_wet_mix() {
+                if let Some(second) = second && !stroke.storage.is_reduced() {
+                    reqs.mark_second(stroke.storage, &stroke.style, second);
+                }
                 mark_wet_mode(reqs, stroke.storage, &stroke.style);
                 let wet_i = usize::from(stroke.storage == StorageMode::ColorF32);
                 reqs.wet_resolve[wet_i][usize::from(wet_resolve_edged(&stroke.style))] = true;
                 return;
             }
             reqs.accum_variants |= variants_of(&stroke.style, stroke.is_mask);
-            mark_mode(reqs, stroke.storage, stroke.is_mask, edged, stroke.style.grain_eligibility().paper_tooth);
-            if stroke.storage.is_reduced() {
-                reqs.promote_reduced = true;
+            if !stroke.mixed_primaries {
+                if let Some(second) = second && !stroke.storage.is_reduced() {
+                    reqs.mark_second(stroke.storage, &stroke.style, second);
+                }
+                mark_mode(reqs, stroke.storage, stroke.is_mask, edged, paper);
+                if stroke.storage.is_reduced() { reqs.promote_reduced = true; }
+                return;
+            }
+            let mut resident = precomputed.unwrap_or_else(|| stroke.resident_primary_modes());
+            if stroke.has_scalar_only_page() { resident[StorageMode::Scalar.index()] = true; }
+            for mode in StorageMode::ALL {
+                if !resident[mode.index()] { continue; }
+                if let Some(second) = second && !mode.is_reduced() {
+                    reqs.mark_second(mode, &stroke.style, second);
+                }
+                mark_mode(reqs, mode, stroke.is_mask, edged, paper && !mode.is_reduced());
+                if mode.is_reduced() { reqs.promote_reduced = true; }
             }
         };
         if let Some(m) = &self.merging
             && !packet.reset_layers
             && !packet.restore_rasters.iter().any(|(t, _)| *t == m.stroke.target)
         {
-            mark_stroke_modes(&mut reqs, &m.stroke);
+            mark_stroke_modes(&mut reqs, &m.stroke, None);
         }
 
         let has_wet = packet.dab_batches.iter().any(|b| {
@@ -3094,18 +3160,30 @@ impl StampEngine {
             (held, touched)
         } else { (0, 0) };
 
-        if let Some(a) = self.active.as_ref().filter(|a| {
+        let active_resident = self.active.as_ref().filter(|a| {
             !packet.reset_layers && !packet.restore_rasters.iter().any(|(t, _)| *t == a.target)
-        }) {
-            mark_stroke_modes(&mut reqs, a);
-        }
-        self.walk_packet_batches(packet, packet.reset_layers, space, depth, live_edit, |c| {
+        }).and_then(|a| {
+            let modes = a.mixed_primaries.then(|| a.resident_primary_modes());
+            mark_stroke_modes(&mut reqs, a, modes);
+            modes
+        });
+        self.walk_packet_batches(packet, packet.reset_layers, space, depth, live_edit, active_resident, |c| {
             reqs.edge_depth |= c.edged;
             reqs.half |= draws_half_pages(depth, c.is_mask);
             if !c.wet_mix { reqs.accum_variants |= variants_of(&c.batch.style, c.is_mask); }
             if let Some(second) = c.second {
                 reqs.mark_second(c.storage, &c.batch.style, second);
-                if let Some(prev) = c.prev_storage { reqs.mark_second(prev, &c.batch.style, second); }
+                if let Some(prev) = c.prev_storage && prev != c.storage { reqs.mark_second(prev, &c.batch.style, second); }
+                if c.mixed {
+                    for mode in StorageMode::ALL {
+                        if c.resident_modes[mode.index()] && !mode.is_reduced() && mode != c.storage && Some(mode) != c.prev_storage {
+                            reqs.mark_second(mode, &c.batch.style, second);
+                        }
+                    }
+                    if c.storage != StorageMode::Scalar && c.prev_storage != Some(StorageMode::Scalar) {
+                        reqs.mark_second(StorageMode::Scalar, &c.batch.style, second);
+                    }
+                }
             }
             if !c.has_primary { return; }
             let paper = c.batch.style.grain_eligibility().paper_tooth;
@@ -3124,6 +3202,13 @@ impl StampEngine {
             if c.promote {
                 if c.prev_storage.unwrap().is_reduced() { reqs.promote_reduced = true; } else { reqs.promote = true; }
             }
+            if c.mixed && dry_color_growth(&c.batch.style, c.is_mask) {
+                for mode in StorageMode::ALL {
+                    if c.resident_modes[mode.index()] && mode.rank() < c.storage.rank() {
+                        if mode.is_reduced() { reqs.promote_reduced = true; } else { reqs.promote = true; }
+                    }
+                }
+            }
             if c.wet_mix {
                 let block_pages = (self
                     .pool(c.storage)
@@ -3137,18 +3222,28 @@ impl StampEngine {
         reqs
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_packet_batches<'a>(
         &self, packet: &layer_render::FramePacket<'a>, reset: bool,
         space: layer_core::color::RgbSpace, depth: layer_core::color::SampleDepth,
-        live_edit: bool, mut visit: impl FnMut(&BatchClass<'a>),
+        live_edit: bool, active_resident: Option<[bool; StorageMode::COUNT]>, mut visit: impl FnMut(&BatchClass<'a>),
     ) {
         let mut sim = self.active.as_ref().filter(|a| {
             !reset && !packet.restore_rasters.iter().any(|(t, _)| *t == a.target)
-        }).map(|a| (
-            a.target, a.stroke_id, a.storage, a.constant_rgb,
-            !a.committed_slots.is_empty()
-                || (a.live_preview_done.is_some() && (!a.preview_slots.is_empty() || !a.display_preview_slots.is_empty())),
-        ));
+        }).map(|a| {
+            let has_primary = !a.committed_slots.is_empty()
+                || (a.live_preview_done.is_some() && (!a.preview_slots.is_empty() || !a.display_preview_slots.is_empty()));
+            let resident_modes = if !has_primary {
+                [false; StorageMode::COUNT]
+            } else if a.mixed_primaries {
+                active_resident.unwrap_or_else(|| a.resident_primary_modes())
+            } else {
+                let mut m = [false; StorageMode::COUNT];
+                m[a.storage.index()] = true;
+                m
+            };
+            (a.target, a.stroke_id, a.storage, a.constant_rgb, has_primary, a.mixed_primaries, resident_modes)
+        });
         for is_mask in [true, false] {
             for batch in packet.dab_batches {
                 if batch.kind != DabBatchKind::Persistent || !crate::is_stamp_batch(batch)
@@ -3160,6 +3255,8 @@ impl StampEngine {
                 let continues = sim.as_ref().is_some_and(|s| s.0 == batch.target && s.1 == batch.stroke_id);
                 let empty_stroke = continues && !sim.as_ref().unwrap().4;
                 let prev_storage = sim.as_ref().filter(|_| continues).map(|s| s.2);
+                let mixed = sim.as_ref().filter(|_| continues).is_some_and(|s| s.5);
+                let resident_modes = sim.as_ref().filter(|_| continues).map_or([false; StorageMode::COUNT], |s| s.6);
                 let existing = sim.as_ref().filter(|s| continues && s.4).map(|s| (s.2, s.3));
                 let decision = classify_batch_dabs(&batch.style, classify_dabs, extent, is_mask, space, depth, existing);
                 let (wet_mix, edged, second) = (!is_mask && batch.style.stamp_wet_mix(), wet_edge(&batch.style, is_mask), second_field(&batch.style, is_mask));
@@ -3167,15 +3264,27 @@ impl StampEngine {
                 let promote = continues && !empty_stroke && has_primary && decision.storage.rank() > prev_storage.unwrap().rank();
                 let storage = if has_primary { decision.storage } else { prev_storage.unwrap_or(decision.storage) };
                 let reduced = (!wet_mix).then(|| qualify::static_reduced_mode_for_style(&batch.style, is_mask)).flatten();
-                visit(&BatchClass { batch, is_mask, dabs: range, extent, continues, empty_stroke, prev_storage, storage, has_primary, promote, wet_mix, edged, second, reduced });
+                visit(&BatchClass { batch, is_mask, dabs: range, extent, continues, empty_stroke, prev_storage, storage, mixed, resident_modes, has_primary, promote, wet_mix, edged, second, reduced });
                 if let Some(rgb) = decision.first_rgb {
-                    if !continues { sim = Some((batch.target, batch.stroke_id, decision.storage, rgb, true)); }
-                    else if let Some(s) = sim.as_mut() {
-                        if !s.4 { s.2 = decision.storage; s.3 = rgb; } else if promote { s.2 = decision.storage; }
+                    if !continues {
+                        let mut modes = [false; StorageMode::COUNT];
+                        modes[decision.storage.index()] = true;
+                        sim = Some((batch.target, batch.stroke_id, decision.storage, rgb, true, false, modes));
+                    } else if let Some(s) = sim.as_mut() {
+                        if !s.4 {
+                            s.2 = decision.storage;
+                            s.3 = rgb;
+                            s.5 = false;
+                            s.6 = [false; StorageMode::COUNT];
+                            s.6[decision.storage.index()] = true;
+                        } else if promote {
+                            s.2 = decision.storage;
+                            s.6[decision.storage.index()] = true;
+                        }
                         s.4 = true;
                     }
                 } else if !continues && second.is_some() && range.iter().any(|d| d.is_second_tip()) {
-                    sim = Some((batch.target, batch.stroke_id, decision.storage, [0.0; 3], false));
+                    sim = Some((batch.target, batch.stroke_id, decision.storage, [0.0; 3], false, false, [false; StorageMode::COUNT]));
                 }
                 if batch.stroke_end { sim = None; }
             }
@@ -3319,7 +3428,19 @@ impl StampEngine {
         let sub = submission.or(stroke.last_submission.take());
         let prev_sub = stroke.last_preview_submission.take().or_else(|| sub.clone());
         let mut slots_by_mode: [Vec<SlotRef>; StorageMode::COUNT] = std::array::from_fn(|_| Vec::new());
-        slots_by_mode[stroke.storage.index()].extend(stroke.committed_slots.drain().map(|(_, s)| s));
+        if stroke.mixed_primaries {
+            let mut page_modes: IdMap<[u32; 2], StorageMode> = IdMap::default();
+            for (&coord, &slot) in &stroke.committed_slots {
+                let page = slot_page(coord);
+                let mode = *page_modes
+                    .entry(page)
+                    .or_insert_with(|| stroke.page_primary_mode(page).unwrap_or(stroke.storage));
+                slots_by_mode[mode.index()].push(slot);
+            }
+            stroke.committed_slots.clear();
+        } else {
+            slots_by_mode[stroke.storage.index()].extend(stroke.committed_slots.drain().map(|(_, s)| s));
+        }
         slots_by_mode[StorageMode::Scalar.index()].extend(drain_field_slots(&mut stroke.fields));
         let mut released = false;
         for mode in StorageMode::ALL {
@@ -3558,8 +3679,8 @@ impl StampEngine {
             return None;
         }
         let use_preview = is_live && stroke.preview_pages.contains(&page);
-        let has_display_preview = use_preview && stroke.display_preview_shift > 0;
-        let storage = stroke.storage;
+        let storage = stroke.resolve_page_mode(page, use_preview);
+        let has_display_preview = use_preview && stroke.display_preview_shift > 0 && storage == stroke.storage;
         let real_pool = self.pool(storage);
         let preview_pool = self.preview_pool(storage);
         let wet_mix = stroke.style.stamp_wet_mix() && !stroke.is_mask;
@@ -3699,13 +3820,13 @@ impl StampEngine {
             | ((preview_shift & 0xf) << 4)
             | (u32::from(preview_is_max) << 8);
         let amount_slots = if wet_mix {
-            stroke.field_grid(WET_AMOUNT, page, use_preview)
+            stroke.field_grid(WET_AMOUNT, page, use_preview, storage)
         } else {
             [[-1; 4]; 9]
         };
         let second_slots = if second.is_some() {
             let field = if stroke.second_needs_finish { SECOND_FINISHED } else { SECOND_HITS };
-            stroke.field_grid(field, page, use_preview)
+            stroke.field_grid(field, page, use_preview, storage)
         } else {
             [[-1; 4]; 9]
         };
@@ -3735,7 +3856,7 @@ impl StampEngine {
             out_origin_reduce: [region.out_origin[0], region.out_origin[1], packed_reduce, valid_packed],
             slots,
             amount_slots,
-            depth_slots: stroke.field_grid(EDGE_DEPTH, page, use_preview),
+            depth_slots: stroke.field_grid(EDGE_DEPTH, page, use_preview, storage),
             second_slots,
             preview_slots,
             second_color,
@@ -3772,6 +3893,7 @@ impl StampEngine {
 struct BatchClass<'a> {
     batch: &'a DabBatch, is_mask: bool, dabs: &'a [Dab], extent: [u32; 2],
     continues: bool, empty_stroke: bool, prev_storage: Option<StorageMode>, storage: StorageMode,
+    mixed: bool, resident_modes: [bool; StorageMode::COUNT],
     has_primary: bool, promote: bool, wet_mix: bool, edged: bool,
     second: Option<&'a layer_render::SecondBrushStyle>, reduced: Option<StorageMode>,
 }
@@ -5079,10 +5201,16 @@ impl WgpuRasterizer {
             need_slots = need_slots.saturating_add(pages.saturating_mul(reserve));
         }
         if need_slots == 0 { return 0; }
-        let active_pages = self.stamp.active.as_ref().map_or(0, |a| a.page_blocks[a.storage.index()].len() as u32);
+        let (active_pages, mixed_active) = self.stamp.active.as_ref().map_or((0u32, false), |a| {
+            if a.mixed_primaries {
+                (a.page_blocks.iter().map(|m| m.len() as u32).fold(0u32, u32::saturating_add), true)
+            } else {
+                (a.page_blocks[a.storage.index()].len() as u32, false)
+            }
+        });
         let bound = need_slots.saturating_add(active_pages.saturating_mul(max_reserve));
         let cold_max = SlotPool::max_slots_for(&self.device, StorageMode::ColorF32);
-        if self.stamp.pools.iter().all(|p| p.as_ref().map_or(bound <= cold_max, |pool| pool.first_reserved().saturating_add(bound) <= pool.block_max_slots())) {
+        if !mixed_active && self.stamp.pools.iter().all(|p| p.as_ref().map_or(bound <= cold_max, |pool| pool.first_reserved().saturating_add(bound) <= pool.block_max_slots())) {
             return 0;
         }
         self.stamp.reconcile_pools();
@@ -5129,7 +5257,7 @@ impl WgpuRasterizer {
             entry.2 = entry.2.max(res);
         };
         let live_edit = self.live_edit_frame.is_some();
-        self.stamp.walk_packet_batches(&packet, reset, self.device.working_space(), self.document_color.depth, live_edit, |c| {
+        self.stamp.walk_packet_batches(&packet, reset, self.device.working_space(), self.document_color.depth, live_edit, None, |c| {
             if !c.continues { flush(&mut cur, &mut rooms, &mut total); }
             if c.dabs.is_empty() { if c.batch.stroke_end { flush(&mut cur, &mut rooms, &mut total); } return; }
             let empty_active = c.empty_stroke || active.is_some_and(|a| a.target == c.batch.target && a.stroke_id == c.batch.stroke_id && a.committed_slots.is_empty());
@@ -5149,12 +5277,17 @@ impl WgpuRasterizer {
                     st.modes[rm.index()] = Some(src);
                     if pm.rank() > StorageMode::Scalar.rank() { st.reduced = None; }
                 }
-                if c.promote && let Some(prev) = c.prev_storage && !prev.is_reduced() {
-                    ensure(st, prev, mode_page_reserve(&c.batch.style, c.is_mask, prev, prev));
-                    ensure(st, pm, p_res);
-                    let src = st.modes[prev.index()].take().unwrap();
-                    st.modes[pm.index()].as_mut().unwrap().0.or_from(&src.0);
-                    st.modes[prev.index()] = Some(src);
+                if c.promote {
+                    for prev in StorageMode::ALL {
+                        if !c.resident_modes[prev.index()] || prev == pm || prev.is_reduced() {
+                            continue;
+                        }
+                        ensure(st, prev, mode_page_reserve(&c.batch.style, c.is_mask, prev, prev));
+                        ensure(st, pm, p_res);
+                        let src = st.modes[prev.index()].take().unwrap();
+                        st.modes[pm.index()].as_mut().unwrap().0.or_from(&src.0);
+                        st.modes[prev.index()] = Some(src);
+                    }
                 }
                 ensure(st, pm, p_res);
             }
@@ -5462,6 +5595,7 @@ impl WgpuRasterizer {
                 mask_default,
                 style: style.as_ref().clone(),
                 storage: planned_storage,
+                mixed_primaries: false,
                 reduced: next_reduced.take(),
                 constant_rgb,
                 grain_tile,

@@ -31,6 +31,14 @@ impl StorageMode {
         Self::ReducedSingle,
         Self::ReducedAnchor4,
     ];
+    pub const BY_RANK_DESC: [Self; Self::COUNT] = [
+        Self::ColorF32,
+        Self::ColorHdr16,
+        Self::ColorSdr,
+        Self::Scalar,
+        Self::ReducedAnchor4,
+        Self::ReducedSingle,
+    ];
 
     pub const fn slot_bytes(self) -> u64 {
         match self {
