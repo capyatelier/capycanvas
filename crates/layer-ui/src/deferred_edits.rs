@@ -951,8 +951,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 primary.linear_in(space).ok().zip(colors.background.linear_in(space).ok()).unwrap_or((base.color, base.secondary))
             } else { (colors.definition().linear_in(space).unwrap_or(base.color), base.secondary) };
         let (diameter, flow) = if target == Some((self.state.brush.preset, self.is_erasing())) {
-            let brush = self.engine.configured_brush();
-            (brush.resolved_diameter(), brush.flow.clamp(0.0, 1.0))
+            let ink = layer_core::StrokeInk::from_brush(self.engine.configured_brush());
+            (ink.diameter, ink.flow)
         } else { (base.diameter, base.flow) };
         layer_core::StrokeInk { diameter, flow, color, secondary }
     }

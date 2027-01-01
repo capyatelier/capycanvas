@@ -71,7 +71,7 @@ struct Anchor {
     landing: Option<Arc<CurveModel>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct DynamicPoint {
     point: StrokePoint,
     response_lanes: [f32; 5],
@@ -277,6 +277,14 @@ impl HoverHeading {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LiquifyTerminal {
+    pose: DynamicPoint,
+    dab: Dab,
+    variant: u32,
+    index: u32,
+}
+
 #[derive(Clone, Debug)]
 struct SecondGenerator {
     brush: BrushSnapshot,
@@ -298,6 +306,8 @@ pub struct DabGenerator {
     sample_ink: Option<StrokeInk>,
     ink_cursor: InkCursor,
     uniform_changing: bool,
+    liquify_edited: bool,
+    liquify_terminal: Option<LiquifyTerminal>,
     color_shift: Option<[Option<ColorSlotShift>; 2]>, child_ink: Option<ChildInk>, pending_run_start: bool, size_changed: bool,
     last_spacing_gap: f32, last_spacing_factor: f32, last_size_scale: f32, spacing_credit: Option<f64>,
     input: InputPipeline,
@@ -380,6 +390,7 @@ pub(crate) fn can_paint(brush: &BrushSnapshot) -> bool {
 
 pub(crate) fn can_paint_dry_live(brush: &BrushSnapshot) -> bool {
     can_paint(brush)
+        || brush.execution == layer_core::BrushExecution::Liquify
         || (brush.execution == layer_core::BrushExecution::Dry
             && (brush.contact.is_some() && brush.resolved_opacity() > 0.
                 || brush.is_stamp() && brush.transport.is_none() && brush.dry_style_opacity() > 0.))
@@ -420,6 +431,7 @@ impl ColorSlotShift {
 
 fn pose_ink(pose: DynamicPoint, brush: &BrushSnapshot) -> StrokeInk { pose.base_ink.unwrap_or_else(|| StrokeInk::from_brush(brush)) }
 fn pose_flow(pose: DynamicPoint, brush: &BrushSnapshot) -> f32 { pose.base_ink.map_or(brush.flow, |ink| ink.flow).clamp(0., 1.) }
+fn liquify_deform_base(pose: DynamicPoint, brush: &BrushSnapshot) -> f32 { pose.base_ink.map_or(brush.deform.strength, |ink| ink.flow).clamp(0., 1.) }
 fn pose_diameter(pose: DynamicPoint, brush: &BrushSnapshot) -> f32 { pose.base_ink.map_or_else(|| brush.resolved_diameter(), |ink| ink.diameter) }
 fn colors_equal(a: StrokeInk, b: StrokeInk, brush: &BrushSnapshot) -> bool {
     a.color == b.color && (!brush.follows_live_secondary() || a.secondary == b.secondary)
@@ -470,7 +482,7 @@ impl Default for DabGenerator {
             stabilized_input: None,
             stabilized_ink: None,
             sample_ink: None,
-            ink_cursor: InkCursor::default(), uniform_changing: false, color_shift: None, child_ink: None,
+            ink_cursor: InkCursor::default(), uniform_changing: false, liquify_edited: false, liquify_terminal: None, color_shift: None, child_ink: None,
             pending_run_start: false, size_changed: false,
             last_spacing_gap: 0.0, last_spacing_factor: 0.0, last_size_scale: 1.0, spacing_credit: None,
             input: InputPipeline::default(),
@@ -1381,6 +1393,7 @@ impl DabGenerator {
     }
     fn advance_ink_self(&mut self, index: usize, changes: &[(u32, StrokeInk)], brush: &BrushSnapshot) {
         self.ink_cursor.advance(index, changes, self.base_down_ink(brush), self.space);
+        if self.ink_cursor.current.is_some() { self.liquify_edited = true; }
         if self.is_ordered() {
             self.path.source_index = index;
             if self.path.ink.len() < changes.len() { self.path.ink.extend_from_slice(&changes[self.path.ink.len()..]); }
@@ -1595,6 +1608,15 @@ impl DabGenerator {
         if let Some(second) = &mut self.second { second.generator.timed_cursor = 0; }
     }
 
+    pub(crate) fn extend_timed_schedule(&mut self, entries: Arc<[layer_core::TimedInkChange]>) {
+        if entries.is_empty() { return; }
+        if let Some(existing) = self.timed_entries.as_ref() {
+            self.timed_entries = Some(existing.iter().chain(entries.iter()).copied().collect());
+        } else {
+            self.set_timed_schedule(Some(entries));
+        }
+    }
+
     pub(crate) fn set_pending_held_ink(&mut self, ink: Option<StrokeInk>) {
         self.pending_held_ink = ink;
         if let Some(second) = &mut self.second { second.generator.set_pending_held_ink(ink); }
@@ -1622,6 +1644,7 @@ impl DabGenerator {
     }
 
     fn apply_timed_ink(&mut self, ink: StrokeInk, brush: &BrushSnapshot) {
+        self.liquify_edited = true;
         let d_ref = brush.resolved_diameter();
         if self.local_diameter(Some(ink), brush) != d_ref && !self.size_changed {
             self.size_changed = true;
@@ -1630,6 +1653,34 @@ impl DabGenerator {
         if self.ordered_rest_deferred() { self.path.rest_depart_ink = Some(Some(ink)); }
         else if let Some(last) = self.last.as_mut() { last.base_ink = Some(ink); }
         if !self.is_ordered() { self.stabilized_ink = Some(ink); }
+    }
+
+    fn take_timed_ink(
+        &mut self, entries: &[layer_core::TimedInkChange], rest_sample: u32, ordinal: u32,
+        silence_micros: u32, current: Option<StrokeInk>, brush: &BrushSnapshot,
+    ) -> Option<StrokeInk> {
+        let new_ink = self.consume_scheduled_timed_ink(entries, rest_sample, ordinal).or_else(|| {
+            let cand = self.pending_held_ink.take()?;
+            let changed = if self.child_ink.is_some() {
+                self.local_diameter(Some(cand), brush) != self.local_diameter(current, brush)
+                    || self.local_flow(Some(cand), brush) != self.local_flow(current, brush)
+            } else {
+                cand != current.unwrap_or_else(|| self.base_down_ink(brush))
+            };
+            if !changed { return None; }
+            let elapsed_micros = if brush.path.continuous_rate_hz > 0.0 {
+                ((f64::from(ordinal) + 1.0) * 1_000_000.0 / f64::from(brush.path.continuous_rate_hz))
+                    .ceil().min(f64::from(u32::MAX)) as u32
+            } else { 0 };
+            self.recorded_timed.push(layer_core::TimedInkChange {
+                rest_sample, point_count: self.spray_sample, silence_micros, ordinal, elapsed_micros,
+                second: self.child_ink.is_some(), ink: cand,
+            });
+            Some(cand)
+        })?;
+        if let Some(rest) = self.spray_rest.as_mut() { rest.ink = Some(new_ink); }
+        self.apply_timed_ink(new_ink, brush);
+        Some(new_ink)
     }
 
     pub fn append(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
@@ -1782,27 +1833,8 @@ impl DabGenerator {
         for offset in 0..count as u32 {
             if has_input {
                 let ordinal = start_ordinal.saturating_add(offset);
-                let consumed = self.consume_scheduled_timed_ink(entries, start_sample, ordinal).or_else(|| {
-                    let cand = self.pending_held_ink.take()?;
-                    let changed = if self.child_ink.is_some() {
-                        self.local_diameter(Some(cand), brush) != self.local_diameter(tick_ink, brush)
-                            || self.local_flow(Some(cand), brush) != self.local_flow(tick_ink, brush)
-                    } else {
-                        cand != tick_ink.unwrap_or_else(|| self.base_down_ink(brush))
-                    };
-                    if !changed { return None; }
-                    let elapsed_micros = ((f64::from(ordinal) + 1.0) * 1_000_000.0 / f64::from(brush.path.continuous_rate_hz))
-                        .ceil().min(f64::from(u32::MAX)) as u32;
-                    self.recorded_timed.push(layer_core::TimedInkChange {
-                        rest_sample: start_sample, point_count: self.spray_sample, silence_micros, ordinal, elapsed_micros,
-                        second: self.child_ink.is_some(), ink: cand,
-                    });
-                    Some(cand)
-                });
-                if let Some(new_ink) = consumed {
+                if let Some(new_ink) = self.take_timed_ink(entries, start_sample, ordinal, silence_micros, tick_ink, brush) {
                     tick_ink = Some(new_ink);
-                    if let Some(rest) = self.spray_rest.as_mut() { rest.ink = tick_ink; }
-                    self.apply_timed_ink(new_ink, brush);
                     pose = build_pose(self, tick_ink);
                     silent = brush.is_stamp() && self.is_live_silent(pose.base_ink, brush);
                 }
@@ -1816,6 +1848,7 @@ impl DabGenerator {
             }
             if self.budget_exceeded { break; }
             let evaluated = self.eval_dab(pose, brush, false);
+            self.note_liquify_terminal(&evaluated, brush);
             if !liquify_skipped(evaluated.dab, brush) {
                 let marked = self.pending_run_start;
                 if self.emit_copies(&evaluated, brush, false, marked && brush.is_stamp(), output, &mut damage).1 > 0 && marked {
@@ -2127,6 +2160,7 @@ impl DabGenerator {
                     self.place_stamp(current, brush, output, &mut damage);
                 }
             }
+            self.note_silent_push(current, brush);
             self.last = Some(current);
             return damage;
         }
@@ -2197,8 +2231,26 @@ impl DabGenerator {
             }
         }
         if brush.is_stamp() && self.is_live_silent(current.base_ink, brush) { self.pending_run_start = true; }
+        self.note_silent_push(current, brush);
         self.last = Some(current);
         damage
+    }
+
+    fn note_silent_push(&mut self, current: DynamicPoint, brush: &BrushSnapshot) {
+        if brush.execution == layer_core::BrushExecution::Liquify
+            && brush.deform.mode == layer_core::LiquifyMode::Push
+            && liquify_deform_base(current, brush) <= 0.0
+        {
+            self.evaluation.last = Some(current);
+        }
+    }
+
+    fn note_liquify_terminal(&mut self, evaluated: &EvaluatedDab, brush: &BrushSnapshot) {
+        if brush.execution == layer_core::BrushExecution::Liquify {
+            self.liquify_terminal = Some(LiquifyTerminal {
+                pose: evaluated.pose, dab: evaluated.dab, variant: evaluated.variant, index: evaluated.index,
+            });
+        }
     }
 
     fn break_silent_link(&mut self, output: &mut Vec<Dab>, damage: &mut Rect) {
@@ -2406,10 +2458,33 @@ impl DabGenerator {
     pub(crate) fn momentum(&self, brush: &BrushSnapshot) -> Vec<Dab> {
         if brush.execution != layer_core::BrushExecution::Liquify || brush.deform.momentum <= 0.
             || brush.deform.mode == layer_core::LiquifyMode::Reconstruct { return Vec::new(); }
-        let (Some(last), Some(contact)) = (self.last, self.last_contact) else { return Vec::new(); };
+        let (last, contact, nominal_diameter) = if self.liquify_edited {
+            let Some(mut last) = self.last else { return Vec::new(); };
+            if let Some(ink) = self.spray_rest.and_then(|r| r.ink) {
+                last.base_ink = Some(ink);
+            }
+            let contact = match self.liquify_terminal {
+                Some(term) if term.pose == last => term.dab,
+                term => {
+                    let (variant, index) = term.map_or((self.rng, self.dab_index), |t| (t.variant, t.index));
+                    let mut evaluation = self.evaluation;
+                    self.evaluate_variant(&mut evaluation, last, brush, variant, index, None).dab
+                }
+            };
+            if contact.material[3] <= 0.0
+                || (brush.deform.mode == layer_core::LiquifyMode::Edge && contact.previous_contact[2..] == [0.; 2])
+                || (brush.deform.mode == layer_core::LiquifyMode::Crystals && 12. * brush.deform.distortion * contact.material[3] < 0.5)
+            {
+                return Vec::new();
+            }
+            (last, contact, self.local_diameter(last.base_ink, brush))
+        } else {
+            let (Some(last), Some(contact)) = (self.last, self.last_contact) else { return Vec::new(); };
+            (last, contact, brush.resolved_diameter())
+        };
         let count = (36. * brush.deform.momentum).ceil() as u32;
         let duration = count as f32 / 60.;
-        let travel = (last.speed * duration * 0.5).min(brush.resolved_diameter() * brush.deform.momentum);
+        let travel = (last.speed * duration * 0.5).min(nominal_diameter * brush.deform.momentum);
         let angle = last.direction_turns * std::f32::consts::TAU;
         let motion = [angle.cos() * travel / count as f32, angle.sin() * travel / count as f32];
         if brush.deform.mode == layer_core::LiquifyMode::Push && travel < 0.001 { return Vec::new(); }
@@ -2477,6 +2552,16 @@ impl DabGenerator {
             corners.finish(f64::from(brush.corner_sharpness), &mut self.corner_points);
             self.flush_corner_points(output, &mut damage);
         }
+        if brush.execution == layer_core::BrushExecution::Liquify
+            && brush.deform.momentum > 0.
+            && brush.deform.mode != layer_core::LiquifyMode::Reconstruct
+            && let Some(rest) = self.spray_rest
+        {
+            let owned = self.timed_entries.take();
+            let entries = owned.as_deref().unwrap_or(&[]);
+            let _ = self.take_timed_ink(entries, rest.start_sample, rest.emitted, 0, rest.ink, brush);
+            self.timed_entries = owned;
+        }
         damage
     }
 
@@ -2494,6 +2579,7 @@ impl DabGenerator {
         if silent && brush.is_stamp() && self.is_ordered() { self.pending_run_start = true; return 0.0; }
         let prev_pose = self.evaluation.last;
         let evaluated = self.eval_dab_taper(pose, brush, true, taper);
+        self.note_liquify_terminal(&evaluated, brush);
         let gap = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px, brush.wet_mix.mix_as_one);
         if !is_swept_contact(brush) {
             self.last_spacing_gap = gap;
@@ -2813,7 +2899,9 @@ impl DabGenerator {
             pull: brush.wet_mix.pull,
             deposit: brush.wet_mix.charge,
             dilution: brush.wet_mix.dilution,
-            deform_strength: brush.deform.strength
+            deform_strength: (if brush.execution == layer_core::BrushExecution::Liquify {
+                liquify_deform_base(inputs.point, brush)
+            } else { brush.deform.strength })
                 * (1.0 - brush.deform.pressure + brush.deform.pressure * inputs.point.point.pressure),
             count: f32::from(brush.shape.count),
             shift: brush.path.shift,
@@ -2955,7 +3043,7 @@ impl DabGenerator {
             brush.supports_native_stamp_grain(), Some(grain), true, false, brush.rendering.accumulation, false,
         ));
         let contact_grain = !one_sided && grain_eligibility.is_some_and(|eg| eg.contact);
-        let base_flow = self.local_flow(point.base_ink, brush);
+        let base_flow = if liquify { brush.flow.clamp(0.0, 1.0) } else { self.local_flow(point.base_ink, brush) };
         let live_silent = brush.is_stamp() && self.is_live_silent(point.base_ink, brush);
         let (strength, opacity, grad_tilt, grain_tilt, bleed) =
             if one_sided {

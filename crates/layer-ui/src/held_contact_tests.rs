@@ -4099,6 +4099,117 @@ fn held_size_drag_with_panel_background_switch_and_cancel_keeps_new_secondary_wi
 }
 
 #[test]
+fn liquify_held_size_and_strength_cancel_rename_and_frozen_momentum_coast() {
+    let setup = |momentum: f32| {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::Liquify);
+        s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 16.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "strength".into(), value: 0.2 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "momentum".into(), value: momentum }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        settle(&mut s);
+        let b = s.engine.configured_brush();
+        assert!((b.flow - 1.0).abs() < 1e-5 && (b.deform.strength - 0.2).abs() < 1e-4);
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        s
+    };
+    let at = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2], ns: u64| PenEvent {
+        timestamp_ns: ns, surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+        ..fixed_event(s, seq, phase)
+    };
+    let sz_act = |phase, value, g| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: g };
+    let st_act = |phase, value, g| UiAction::ToolSettingContact { id: "strength".into(), phase, value, gesture_id: g };
+
+    for behind_rename in [false, true] {
+        let mut s = setup(0.0);
+        if behind_rename { start_rename_main_to_desk(&mut s); }
+        let scid = UiSession::<Recorder>::setting_contact_id(11).unwrap();
+        let fcid = UiSession::<Recorder>::setting_contact_id(12).unwrap();
+        s.pen(at(&s, 1, PenPhase::Down, [100., 200.], 10_000_000));
+        s.pen(at(&s, 2, PenPhase::Move, [140., 200.], 20_000_000));
+        s.frame(20_000_000, 20_000_000).unwrap();
+        s.dispatch(sz_act(ContactPhase::Down, Some(64.0), 11)).unwrap();
+        s.dispatch(st_act(ContactPhase::Down, Some(0.8), 12)).unwrap();
+        s.pen(at(&s, 3, PenPhase::Move, [200., 200.], 30_000_000));
+        s.dispatch(sz_act(ContactPhase::Move, Some(48.0), 11)).unwrap();
+        s.pen(at(&s, 4, PenPhase::Move, [260., 200.], 40_000_000));
+        s.dispatch(ControlInput::cancel(scid)).unwrap();
+        s.pen(at(&s, 5, PenPhase::Move, [320., 200.], 50_000_000));
+        s.pen(at(&s, 6, PenPhase::Up, [340., 200.], 60_000_000));
+        s.dispatch(ControlInput::up(fcid, st_act(ContactPhase::Up, Some(0.8), 12))).unwrap();
+        if behind_rename { accept_pending_brush_op(&mut s); }
+        settle(&mut s);
+        let dabs: Vec<_> = s.renderer_mut().canvas_batches.iter()
+            .filter(|(_, st, _)| st.execution == layer_core::BrushExecution::Liquify)
+            .flat_map(|(_, _, d)| d.iter()).copied().collect();
+        let early = dabs.iter().find(|d| d.center.x < 135.).expect("opening dab");
+        let mid_wide = dabs.iter().find(|d| (180.0..220.0).contains(&d.center.x)).expect("wide dab");
+        let mid_48 = dabs.iter().find(|d| (240.0..270.0).contains(&d.center.x)).expect("48 dab");
+        let after_cancel = dabs.iter().rev().find(|d| d.center.x > 315.).expect("post-cancel dab");
+        assert!((early.material[3] - 0.2).abs() < 0.05, "rename={behind_rename}: Down force is 0.2: {}", early.material[3]);
+        assert!(mid_wide.radii[0] > 24. && (mid_wide.material[3] - 0.8).abs() < 0.08, "rename={behind_rename}: wide dab keeps 0.8: {mid_wide:?}");
+        assert!((mid_48.radii[0] - 24.0).abs() < 5. && (mid_48.material[3] - 0.8).abs() < 0.08, "rename={behind_rename}: Size-only Move keeps force 0.8, not flow 1.0: {mid_48:?}");
+        assert!((after_cancel.radii[0] - 8.0).abs() < 2. && (after_cancel.material[3] - 0.8).abs() < 0.08, "rename={behind_rename}: Cancel Size restores width and keeps force 0.8: {after_cancel:?}");
+
+        let mut rev = setup(0.0);
+        if behind_rename { start_rename_main_to_desk(&mut rev); }
+        let scid2 = UiSession::<Recorder>::setting_contact_id(13).unwrap();
+        let fcid2 = UiSession::<Recorder>::setting_contact_id(14).unwrap();
+        rev.pen(at(&rev, 1, PenPhase::Down, [100., 200.], 10_000_000));
+        rev.pen(at(&rev, 2, PenPhase::Move, [140., 200.], 20_000_000));
+        rev.dispatch(sz_act(ContactPhase::Down, Some(64.0), 13)).unwrap();
+        rev.dispatch(st_act(ContactPhase::Down, Some(0.8), 14)).unwrap();
+        rev.pen(at(&rev, 3, PenPhase::Move, [200., 200.], 30_000_000));
+        rev.dispatch(ControlInput::cancel(fcid2)).unwrap();
+        rev.pen(at(&rev, 4, PenPhase::Move, [280., 200.], 40_000_000));
+        rev.pen(at(&rev, 5, PenPhase::Up, [300., 200.], 50_000_000));
+        rev.dispatch(ControlInput::up(scid2, sz_act(ContactPhase::Up, Some(64.0), 13))).unwrap();
+        if behind_rename { accept_pending_brush_op(&mut rev); }
+        settle(&mut rev);
+        let rev_dabs: Vec<_> = rev.renderer_mut().canvas_batches.iter()
+            .filter(|(_, st, _)| st.execution == layer_core::BrushExecution::Liquify)
+            .flat_map(|(_, _, d)| d.iter()).copied().collect();
+        let rev_tail = rev_dabs.iter().rev().find(|d| d.center.x > 275.).expect("post-strength-cancel dab");
+        assert!(rev_tail.radii[0] > 28. && (rev_tail.material[3] - 0.2).abs() < 0.08, "rename={behind_rename}: Cancel Strength restores 0.2 at new width 64: {rev_tail:?}");
+
+        let mut both_after = setup(0.5);
+        if behind_rename { start_rename_main_to_desk(&mut both_after); }
+        let scid3 = UiSession::<Recorder>::setting_contact_id(15).unwrap();
+        let fcid3 = UiSession::<Recorder>::setting_contact_id(16).unwrap();
+        both_after.pen(at(&both_after, 1, PenPhase::Down, [100., 200.], 10_000_000));
+        both_after.pen(at(&both_after, 2, PenPhase::Move, [160., 200.], 20_000_000));
+        both_after.dispatch(sz_act(ContactPhase::Down, Some(32.0), 15)).unwrap();
+        both_after.dispatch(st_act(ContactPhase::Down, Some(0.8), 16)).unwrap();
+        both_after.pen(at(&both_after, 3, PenPhase::Move, [240., 200.], 30_000_000));
+        both_after.pen(at(&both_after, 4, PenPhase::Up, [246., 200.], 32_000_000));
+        both_after.frame(32_000_000, 32_000_000).unwrap();
+        both_after.dispatch(sz_act(ContactPhase::Move, Some(128.0), 15)).unwrap();
+        both_after.dispatch(st_act(ContactPhase::Move, Some(0.0), 16)).unwrap();
+        both_after.dispatch(ControlInput::cancel(scid3)).unwrap();
+        both_after.dispatch(ControlInput::cancel(fcid3)).unwrap();
+        if behind_rename { accept_pending_brush_op(&mut both_after); }
+        let mut now = 32_000_000u64;
+        for _ in 0..30 {
+            now += 16_666_667;
+            both_after.frame(now, now).unwrap();
+            if !both_after.engine.has_active_stroke() && !both_after.holding_input() { break; }
+        }
+        settle(&mut both_after);
+        let coast_dabs: Vec<_> = both_after.renderer_mut().canvas_batches.iter()
+            .filter(|(_, st, _)| st.execution == layer_core::BrushExecution::Liquify)
+            .flat_map(|(_, _, d)| d.iter()).copied().collect();
+        assert!(coast_dabs.len() > 18, "rename={behind_rename}: expected body plus 18 coast steps, got {}", coast_dabs.len());
+        let tail = &coast_dabs[coast_dabs.len() - 18..];
+        let sum_dx: f32 = tail.iter().map(|d| d.motion[0]).sum();
+        assert!((sum_dx - 16.0).abs() < 1e-3, "rename={behind_rename}: frozen coast keeps 32*0.5=16px travel cap: {sum_dx}");
+        assert!(tail.windows(2).all(|w| (w[0].motion[0] - w[1].motion[0]).abs() < 1e-4 && w[0].material[3] > w[1].material[3]), "rename={behind_rename}: frozen coast decays monotonically across all 18 steps");
+        assert!(tail.iter().all(|d| (d.radii[0] - 16.0).abs() < 1e-3), "rename={behind_rename}: late Size 128/Cancel cannot rewrite coast radii");
+        assert!(tail[0].material[3] > 0.7, "rename={behind_rename}: late Strength 0/Cancel cannot zero frozen coast: {}", tail[0].material[3]);
+    }
+}
+
+#[test]
 fn unready_live_colors_keep_old_color_while_size_follows_and_apply_when_ready() {
     let pick_blue_on_wheel = |s: &mut UiSession<Recorder>, cid_num: u64| {
         let space = s.engine.document().composition().color.space;

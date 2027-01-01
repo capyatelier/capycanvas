@@ -1000,11 +1000,14 @@ fn liquify_amount_and_size_run_together_in_either_order_and_undo_keeps_size() {
     let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
     let amt = |phase, value| UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 };
     let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let strn = |phase, value| UiAction::ToolSettingContact { id: "strength".into(), phase, value, gesture_id: 0 };
     let current_amount = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+    let current_strength = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "strength").unwrap().value;
 
     for amount_first in [true, false] {
         let mut s = deformed();
         s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 420.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "strength".into(), value: 0.4 }).unwrap();
         invoke(&mut s, CommandId::LiquifyAdjust);
         let target = s.engine.document().working.target.unwrap();
         let original_raster = s.engine.document().target_raster(target).unwrap().identity();
@@ -1013,31 +1016,39 @@ fn liquify_amount_and_size_run_together_in_either_order_and_undo_keeps_size() {
             .or_else(|| controls.find_action(ControlSurface::ToolPanel, &amt(ContactPhase::Down, None))).unwrap();
         let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None))
             .or_else(|| controls.find_action(ControlSurface::ToolPanel, &sz(ContactPhase::Down, None))).unwrap();
-        let aid = cid(1, 1);
-        let sid = cid(2, 1);
+        let strength_ref = controls.find_action(ControlSurface::Toolbar, &strn(ContactPhase::Down, None))
+            .or_else(|| controls.find_action(ControlSurface::ToolPanel, &strn(ContactPhase::Down, None))).unwrap();
+        let (aid, sid, fid) = (cid(1, 1), cid(2, 1), cid(3, 1));
 
         if amount_first {
             assert!(s.dispatch(ControlInput::down(amount_ref, aid, 0, amt(ContactPhase::Down, Some(1.0)))).unwrap().control_admitted);
             assert!(s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.6)))).unwrap().control_admitted);
             assert!(s.dispatch(ControlInput::down(size_ref, sid, 0, sz(ContactPhase::Down, Some(420.0)))).unwrap().control_admitted);
             assert!(s.dispatch(ControlInput::moved(sid, sz(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::down(strength_ref, fid, 0, strn(ContactPhase::Down, Some(0.4)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(fid, strn(ContactPhase::Move, Some(0.8)))).unwrap().control_admitted);
         } else {
             assert!(s.dispatch(ControlInput::down(size_ref, sid, 0, sz(ContactPhase::Down, Some(420.0)))).unwrap().control_admitted);
             assert!(s.dispatch(ControlInput::moved(sid, sz(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::down(strength_ref, fid, 0, strn(ContactPhase::Down, Some(0.4)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(fid, strn(ContactPhase::Move, Some(0.8)))).unwrap().control_admitted);
             assert!(s.dispatch(ControlInput::down(amount_ref, aid, 0, amt(ContactPhase::Down, Some(1.0)))).unwrap().control_admitted);
             assert!(s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.6)))).unwrap().control_admitted);
         }
 
         assert!(s.dispatch(ControlInput::lost(aid)).unwrap().control_admitted);
         assert!(s.dispatch(ControlInput::up(sid, sz(ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(fid, strn(ContactPhase::Up, Some(0.85)))).unwrap().control_admitted);
         assert!((current_amount(&s) - 0.6).abs() < 1e-4, "amount_first={amount_first}");
         assert!((s.state.brush.diameter - 64.0).abs() < 1e-3, "amount_first={amount_first}");
+        assert!((current_strength(&s) - 0.85).abs() < 1e-4, "amount_first={amount_first}");
 
         for frame in 1..=3 { s.frame(frame, frame).unwrap(); }
         assert_ne!(s.engine.document().target_raster(target).unwrap().identity(), original_raster);
         invoke(&mut s, CommandId::Undo);
         assert_eq!(s.engine.document().target_raster(target).unwrap().identity(), original_raster);
         assert!((s.state.brush.diameter - 64.0).abs() < 1e-3, "undo restores deformation and keeps size 64");
+        assert!((current_strength(&s) - 0.85).abs() < 1e-4, "undo restores deformation and keeps strength 0.85");
     }
 }
 
@@ -1133,7 +1144,9 @@ fn closing_liquify_adjust_commits_held_amount_once_retires_its_contact_and_keeps
     let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
     let amt = |phase, value| UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 };
     let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let strn = |phase, value| UiAction::ToolSettingContact { id: "strength".into(), phase, value, gesture_id: 0 };
     let current_amount = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+    let current_strength = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "strength").unwrap().value;
 
     let mut s = deformed();
     let before = s.engine.document().artwork.clone();
@@ -1144,10 +1157,13 @@ fn closing_liquify_adjust_commits_held_amount_once_retires_its_contact_and_keeps
         .or_else(|| controls.find_action(ControlSurface::Toolbar, &amt(ContactPhase::Down, None))).unwrap();
     let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None))
         .or_else(|| controls.find_action(ControlSurface::ToolPanel, &sz(ContactPhase::Down, None))).unwrap();
-    let (aid, sid) = (cid(1, 1), cid(2, 1));
+    let strength_ref = controls.find_action(ControlSurface::Toolbar, &strn(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::ToolPanel, &strn(ContactPhase::Down, None))).unwrap();
+    let (aid, sid, fid) = (cid(1, 1), cid(2, 1), cid(3, 1));
     assert!(s.dispatch(ControlInput::down(amount_ref, aid, 0, amt(ContactPhase::Down, None))).unwrap().control_admitted);
     assert!(s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.6)))).unwrap().control_admitted);
     assert!(s.dispatch(ControlInput::down(size_ref, sid, 0, sz(ContactPhase::Down, Some(42.0)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::down(strength_ref, fid, 0, strn(ContactPhase::Down, Some(0.5)))).unwrap().control_admitted);
     assert!(s.liquify_preview_active());
     assert_eq!(s.engine.checkpoint(), before_checkpoint);
 
@@ -1156,6 +1172,7 @@ fn closing_liquify_adjust_commits_held_amount_once_retires_its_contact_and_keeps
     assert!(s.operation.liquify.is_none());
     assert!(!s.has_active_contact(aid));
     assert!(s.has_active_contact(sid));
+    assert!(s.has_active_contact(fid));
     assert!(!s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.2)))).unwrap().control_admitted);
     assert_eq!(s.engine.checkpoint(), before_checkpoint + 1);
     s.frame(1, 1).unwrap();
@@ -1174,6 +1191,10 @@ fn closing_liquify_adjust_commits_held_amount_once_retires_its_contact_and_keeps
     assert!((s.state.brush.diameter - 56.0).abs() < 1e-3);
     assert!(s.dispatch(ControlInput::up(sid, sz(ContactPhase::Up, Some(60.0)))).unwrap().control_admitted);
     assert!((s.state.brush.diameter - 60.0).abs() < 1e-3);
+    assert!(s.dispatch(ControlInput::moved(fid, strn(ContactPhase::Move, Some(0.75)))).unwrap().control_admitted);
+    assert!((current_strength(&s) - 0.75).abs() < 1e-4);
+    assert!(s.dispatch(ControlInput::up(fid, strn(ContactPhase::Up, Some(0.8)))).unwrap().control_admitted);
+    assert!((current_strength(&s) - 0.8).abs() < 1e-4);
 
     let amount_ref2 = s.test_controls().find_action(ControlSurface::ToolPanel, &amt(ContactPhase::Down, None))
         .or_else(|| s.test_controls().find_action(ControlSurface::Toolbar, &amt(ContactPhase::Down, None))).unwrap();
@@ -1193,7 +1214,9 @@ fn held_liquify_amount_refuses_undo_and_reset_while_keeping_size_movable() {
     let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
     let amt = |phase, value| UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 };
     let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let strn = |phase, value| UiAction::ToolSettingContact { id: "strength".into(), phase, value, gesture_id: 0 };
     let current_amount = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+    let current_strength = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "strength").unwrap().value;
 
     let setup = || {
         let mut s = deformed();
@@ -1203,14 +1226,17 @@ fn held_liquify_amount_refuses_undo_and_reset_while_keeping_size_movable() {
             .or_else(|| controls.find_action(ControlSurface::Toolbar, &amt(ContactPhase::Down, None))).unwrap();
         let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None))
             .or_else(|| controls.find_action(ControlSurface::ToolPanel, &sz(ContactPhase::Down, None))).unwrap();
-        let (aid, sid) = (cid(1, 1), cid(2, 1));
+        let strength_ref = controls.find_action(ControlSurface::Toolbar, &strn(ContactPhase::Down, None))
+            .or_else(|| controls.find_action(ControlSurface::ToolPanel, &strn(ContactPhase::Down, None))).unwrap();
+        let (aid, sid, fid) = (cid(1, 1), cid(2, 1), cid(3, 1));
         assert!(s.dispatch(ControlInput::down(amount_ref, aid, 0, amt(ContactPhase::Down, None))).unwrap().control_admitted);
         assert!(s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.6)))).unwrap().control_admitted);
         assert!(s.dispatch(ControlInput::down(size_ref, sid, 0, sz(ContactPhase::Down, Some(42.0)))).unwrap().control_admitted);
-        (s, aid, sid)
+        assert!(s.dispatch(ControlInput::down(strength_ref, fid, 0, strn(ContactPhase::Down, Some(0.45)))).unwrap().control_admitted);
+        (s, aid, sid, fid)
     };
 
-    let (mut s, aid, sid) = setup();
+    let (mut s, aid, sid, fid) = setup();
     let cp = s.engine.checkpoint();
     let artwork = s.engine.document().artwork.clone();
     assert!(!s.command_flags(CommandId::Undo).0);
@@ -1220,9 +1246,10 @@ fn held_liquify_amount_refuses_undo_and_reset_while_keeping_size_movable() {
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.checkpoint(), cp);
     assert_eq!(s.engine.document().artwork, artwork);
-    assert!(s.has_active_contact(aid) && s.has_active_contact(sid));
+    assert!(s.has_active_contact(aid) && s.has_active_contact(sid) && s.has_active_contact(fid));
     assert!((current_amount(&s) - 0.6).abs() < 1e-4);
     assert!((s.state.brush.diameter - 42.0).abs() < 1e-3);
+    assert!((current_strength(&s) - 0.45).abs() < 1e-4);
 
     assert!(s.dispatch(ControlInput::up(aid, amt(ContactPhase::Up, None))).unwrap().control_admitted);
     s.frame(1, 1).unwrap();
@@ -1230,13 +1257,17 @@ fn held_liquify_amount_refuses_undo_and_reset_while_keeping_size_movable() {
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.checkpoint(), cp);
     assert_eq!(s.engine.document().artwork, artwork);
-    assert!(s.has_active_contact(sid));
+    assert!(s.has_active_contact(sid) && s.has_active_contact(fid));
     assert!(s.dispatch(ControlInput::moved(sid, sz(ContactPhase::Move, Some(56.0)))).unwrap().control_admitted);
     assert!((s.state.brush.diameter - 56.0).abs() < 1e-3);
     assert!(s.dispatch(ControlInput::up(sid, sz(ContactPhase::Up, Some(60.0)))).unwrap().control_admitted);
     assert!((s.state.brush.diameter - 60.0).abs() < 1e-3);
+    assert!(s.dispatch(ControlInput::moved(fid, strn(ContactPhase::Move, Some(0.7)))).unwrap().control_admitted);
+    assert!((current_strength(&s) - 0.7).abs() < 1e-4);
+    assert!(s.dispatch(ControlInput::up(fid, strn(ContactPhase::Up, Some(0.75)))).unwrap().control_admitted);
+    assert!((current_strength(&s) - 0.75).abs() < 1e-4);
 
-    let (mut s, aid, sid) = setup();
+    let (mut s, aid, sid, fid) = setup();
     let cp = s.engine.checkpoint();
     let undo_len = s.engine.undo_len();
     assert!(!s.command_flags(CommandId::LiquifyReset).0);
@@ -1245,14 +1276,16 @@ fn held_liquify_amount_refuses_undo_and_reset_while_keeping_size_movable() {
     assert_eq!(s.engine.undo_len(), undo_len);
     assert!(s.operation.liquify.is_some());
     assert!((current_amount(&s) - 0.6).abs() < 1e-4);
-    assert!(s.has_active_contact(aid) && s.has_active_contact(sid));
+    assert!(s.has_active_contact(aid) && s.has_active_contact(sid) && s.has_active_contact(fid));
 
     assert!(s.dispatch(ControlInput::up(aid, amt(ContactPhase::Up, None))).unwrap().control_admitted);
     s.frame(1, 1).unwrap();
     assert!(s.command_flags(CommandId::LiquifyReset).0);
     invoke(&mut s, CommandId::LiquifyReset);
     assert!(s.operation.liquify.is_none());
-    assert!(s.has_active_contact(sid));
+    assert!(s.has_active_contact(sid) && s.has_active_contact(fid));
     assert!(s.dispatch(ControlInput::moved(sid, sz(ContactPhase::Move, Some(52.0)))).unwrap().control_admitted);
     assert!((s.state.brush.diameter - 52.0).abs() < 1e-3);
+    assert!(s.dispatch(ControlInput::moved(fid, strn(ContactPhase::Move, Some(0.65)))).unwrap().control_admitted);
+    assert!((current_strength(&s) - 0.65).abs() < 1e-4);
 }

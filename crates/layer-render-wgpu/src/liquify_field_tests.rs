@@ -1976,3 +1976,231 @@ fn multi_layer_liquify_matches_single_layer_parity_with_offsets_history_adjust_a
     assert!(multi.document().target_raster(multi_targets[1]).unwrap().liquify().is_none());
     assert!(multi.document().target_raster(multi_targets[2]).unwrap().liquify().is_none());
 }
+
+#[test]
+fn multi_layer_liquify_live_size_strength_sparse_tiles_adjust_reset_cancel_and_oom() {
+    use layer_core::{Edit, PortableId, StrokeInk, default_brush};
+    use layer_engine::{
+        CanvasEngine, InputProducer, InstantFeedbackConfig, LiquifyTarget, PenEvent, PenPhase,
+        SampleFlags, ViewTransform, input_queue,
+    };
+    let extent = [512, 512];
+    let pixel_a = |x: u32, y: u32| -> [u8; 4] {
+        if (192..352).contains(&x) && (192..352).contains(&y) {
+            [((x * 3 + y) % 256) as u8, ((x / 16 + y / 16) % 2 * 180 + 40) as u8, ((y * 5) % 256) as u8, 255]
+        } else { [0; 4] }
+    };
+    let pixel_b = |x: u32, y: u32| -> [u8; 4] {
+        if (160..384).contains(&x) && (160..384).contains(&y) {
+            [((x * 7) % 256) as u8, ((y * 3 + 90) % 256) as u8, (((x ^ y) * 5) % 256) as u8, 220]
+        } else { [0; 4] }
+    };
+    let pixel_c = |x: u32, y: u32| -> [u8; 4] {
+        if (176..368).contains(&x) && (176..368).contains(&y) {
+            [(((x + y) * 3) % 256) as u8, ((x * 11) % 256) as u8, ((y * 7 + 50) % 256) as u8, if (x / 16 + y / 16).is_multiple_of(2) { 200 } else { 0 }]
+        } else { [0; 4] }
+    };
+    let make_engine = |bounded: bool| {
+        let mut doc = Document::new(
+            PortableId::random(), extent[0], extent[1],
+            layer_core::DocumentNames { paint: "A".into(), paper: "Paper".into() },
+        );
+        let a = doc.working.occurrence.unwrap();
+        let a_target = doc.scene().source_target(a).unwrap();
+        let SourceTarget::Paint(ah) = a_target else { unreachable!() };
+        doc.artwork.paint.get_mut(ah).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, pixel_a).into(),
+        ));
+        let (b, b_target) = crate::test_support::add_paint(&mut doc.artwork, "B", extent);
+        let SourceTarget::Paint(bh) = b_target else { unreachable!() };
+        doc.artwork.paint.get_mut(bh).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, pixel_b).into(),
+        ));
+        doc.artwork.occurrences.get_mut(b).unwrap().offset = [37, -29];
+        let (c, c_target) = crate::test_support::add_paint(&mut doc.artwork, "C", extent);
+        let SourceTarget::Paint(ch) = c_target else { unreachable!() };
+        doc.artwork.paint.get_mut(ch).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, pixel_c).into(),
+        ));
+        let occ_c = doc.artwork.occurrences.get_mut(c).unwrap();
+        occ_c.offset = [-19, 41];
+        occ_c.alpha_locked = true;
+        let doc = Document::from_artwork(doc.artwork).unwrap();
+        let gpu = if bounded {
+            crate::memory::memory_tests::renderer(
+                doc.composition().color,
+                layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() },
+            ).unwrap()
+        } else {
+            WgpuRasterizer::new_native_headless(doc.composition().color).unwrap()
+        };
+        let (input, consumer) = input_queue(256);
+        let view = layer_render::ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let mut engine = CanvasEngine::new(gpu, doc, consumer, view, ViewTransform::IDENTITY).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::LiquifyPush);
+        brush.diameter = 32.0;
+        brush.deform.strength = 0.0;
+        brush.deform.pressure = 0.0;
+        brush.deform.momentum = 0.0;
+        brush.stabilization.strength = 0.0;
+        engine.set_brush(brush.clone()).unwrap();
+        let mut working = engine.document().working.clone();
+        working.occurrence = Some(a);
+        working.target = Some(a_target);
+        working.layer_selection = [a, b, c].into_iter().collect();
+        engine.apply_edit(Edit::Working(working)).unwrap();
+        (engine, input, brush, [a_target, b_target, c_target])
+    };
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, clock: &mut u64| {
+        crate::test_support::wait_until("liquify live gpu settles", || {
+            *clock += 8_000_000;
+            engine.render_frame_for(*clock, *clock + 8_000_000).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            if engine.has_pending_input() || engine.has_pending_document_edits() { Err(()) } else { Ok(()) }
+        });
+    };
+
+    let (mut eng, mut inp, brush, targets) = make_engine(false);
+    let (mut clock, mut seq) = (1_000_000_000u64, 0u64);
+    settle(&mut eng, &mut clock);
+    let orig_composite = eng.backend_mut().readback_srgb_rgba8().unwrap();
+    let orig_revs: Vec<_> = targets.iter().map(|&t| eng.document().target_raster(t).unwrap().identity()).collect();
+    let down = StrokeInk::from_brush(&brush);
+    let grow = StrokeInk { diameter: 112.0, flow: 0.85, ..down };
+    let shrink = StrokeInk { diameter: 24.0, flow: 0.5, ..down };
+
+    let push_ev = |engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut InputProducer<PenEvent>, clk: &mut u64, seq: &mut u64, phase: PenPhase, pos: [f32; 2], ink: Option<StrokeInk>| {
+        *clk += 10_000_000;
+        *seq += 1;
+        let ev = PenEvent { timestamp_ns: *clk, ..crate::test_support::pen(*seq, phase, pos, SampleFlags::PRIMARY) };
+        input.push(ev).unwrap();
+        engine.capture_queued_contact(ev);
+        if let Some(i) = ink { engine.queue_ink_change(ev, i); }
+        engine.render_frame_for(*clk, *clk + 8_000_000).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    };
+
+    for (phase, pos, ink) in [
+        (PenPhase::Down, [196., 224.], None),
+        (PenPhase::Move, [224., 240.], Some(grow)),
+        (PenPhase::Move, [256., 256.], Some(grow)),
+        (PenPhase::Move, [288., 272.], Some(shrink)),
+        (PenPhase::Move, [320., 288.], Some(shrink)),
+        (PenPhase::Up, [320., 288.], Some(shrink)),
+    ] {
+        push_ev(&mut eng, &mut inp, &mut clock, &mut seq, phase, pos, ink);
+    }
+    settle(&mut eng, &mut clock);
+    let after_stroke = eng.backend_mut().readback_srgb_rgba8().unwrap();
+    assert_ne!(after_stroke, orig_composite, "live Size/Strength Liquify deforms across sparse tiles");
+    let ctxs = eng.liquify_contexts();
+    assert_eq!(ctxs.len(), 3, "all three offset members carry live liquify fields");
+    for &t in &targets {
+        let state = eng.document().target_raster(t).unwrap().liquify().expect("liquify state");
+        assert!(state.field.tiles().len() >= 2, "deformation crosses sparse tile boundary on {t:?}");
+    }
+
+    let revs: Vec<_> = ctxs.iter().map(|m| eng.document().target_raster(m.target).unwrap().clone()).collect();
+    let args: Vec<_> = ctxs.iter().zip(&revs).map(|(m, rev)| LiquifyTarget {
+        target: m.target, context: &m.context, alpha_locked: m.alpha_locked, expected: rev,
+    }).collect();
+    eng.adjust_liquify(&args, 0.5, None).unwrap();
+    settle(&mut eng, &mut clock);
+    let after_adj = eng.backend_mut().readback_srgb_rgba8().unwrap();
+    assert_ne!(after_adj, after_stroke);
+    assert_ne!(after_adj, orig_composite);
+
+    assert!(eng.undo().unwrap(), "separate Undo step for Amount");
+    settle(&mut eng, &mut clock);
+    assert_eq!(eng.backend_mut().readback_srgb_rgba8().unwrap(), after_stroke);
+    assert!(eng.undo().unwrap(), "one Undo step for live stroke");
+    settle(&mut eng, &mut clock);
+    assert_eq!(eng.backend_mut().readback_srgb_rgba8().unwrap(), orig_composite);
+    for (&t, &rev) in targets.iter().zip(&orig_revs) {
+        assert_eq!(eng.document().target_raster(t).unwrap().identity(), rev);
+        assert!(eng.document().target_raster(t).unwrap().liquify().is_none());
+    }
+
+    assert!(eng.redo().unwrap());
+    settle(&mut eng, &mut clock);
+    let ctxs2 = eng.liquify_contexts();
+    let revs2: Vec<_> = ctxs2.iter().map(|m| eng.document().target_raster(m.target).unwrap().clone()).collect();
+    let reset_args: Vec<_> = ctxs2.iter().zip(&revs2).map(|(m, rev)| LiquifyTarget {
+        target: m.target, context: &m.context, alpha_locked: m.alpha_locked, expected: rev,
+    }).collect();
+    eng.adjust_liquify(&reset_args, 0.0, None).unwrap();
+    settle(&mut eng, &mut clock);
+    assert_eq!(eng.backend_mut().readback_srgb_rgba8().unwrap(), orig_composite, "Reset restores originals");
+
+    let (mut ceng, mut cinp, cbrush, ctargets) = make_engine(false);
+    let (mut cclock, mut cseq) = (1_000_000_000u64, 0u64);
+    settle(&mut ceng, &mut cclock);
+    let c_orig = ceng.backend_mut().readback_srgb_rgba8().unwrap();
+    let c_grow = StrokeInk { diameter: 112.0, flow: 0.85, ..StrokeInk::from_brush(&cbrush) };
+    for (phase, pos, ink) in [
+        (PenPhase::Down, [196., 224.], None),
+        (PenPhase::Move, [256., 256.], Some(c_grow)),
+        (PenPhase::Move, [300., 280.], Some(c_grow)),
+        (PenPhase::Cancel, [300., 280.], Some(c_grow)),
+    ] {
+        push_ev(&mut ceng, &mut cinp, &mut cclock, &mut cseq, phase, pos, ink);
+    }
+    settle(&mut ceng, &mut cclock);
+    assert_eq!(ceng.backend_mut().readback_srgb_rgba8().unwrap(), c_orig, "Cancel leaves no partial member");
+    assert!(ctargets.iter().all(|&t| ceng.document().target_raster(t).unwrap().liquify().is_none()));
+
+    let (mut oeng, mut oinp, obrush, otargets) = make_engine(true);
+    let (mut oclock, mut oseq) = (1_000_000_000u64, 0u64);
+    settle(&mut oeng, &mut oclock);
+    let o_orig = oeng.backend_mut().readback_srgb_rgba8().unwrap();
+    let o_revs: Vec<_> = otargets.iter().map(|&t| oeng.document().target_raster(t).unwrap().identity()).collect();
+    let refusals_before = oeng.metrics().stroke_memory_refusals;
+    let held = crate::memory::memory_tests::pin_every_free_byte(oeng.backend_mut());
+    assert!(!held.is_empty(), "pinned all free GPU memory");
+    let o_grow = StrokeInk { diameter: 112.0, flow: 0.85, ..StrokeInk::from_brush(&obrush) };
+    let mut saw_err = false;
+    for (phase, pos, ink) in [
+        (PenPhase::Down, [196., 224.], None),
+        (PenPhase::Move, [240., 240.], Some(o_grow)),
+        (PenPhase::Move, [280., 264.], Some(o_grow)),
+        (PenPhase::Move, [320., 288.], Some(o_grow)),
+        (PenPhase::Up, [320., 288.], Some(o_grow)),
+    ] {
+        oclock += 10_000_000;
+        oseq += 1;
+        let ev = PenEvent { timestamp_ns: oclock, ..crate::test_support::pen(oseq, phase, pos, SampleFlags::PRIMARY) };
+        oinp.push(ev).unwrap();
+        oeng.capture_queued_contact(ev);
+        if let Some(i) = ink { oeng.queue_ink_change(ev, i); }
+        if oeng.render_frame_for(oclock, oclock + 8_000_000).is_err() { saw_err = true; break; }
+        oeng.backend_mut().wait_idle().unwrap();
+        oeng.backend().device.retirement_handle().flush().unwrap();
+    }
+    crate::test_support::wait_until("liquify live oom settles", || {
+        if saw_err || (!oeng.has_pending_input() && !oeng.has_pending_document_edits() && !oeng.has_active_stroke()) {
+            return Ok(());
+        }
+        oclock += 16_666_667;
+        if oeng.render_frame_for(oclock, oclock + 8_000_000).is_err() { saw_err = true; return Ok(()); }
+        oeng.backend_mut().wait_idle().unwrap();
+        oeng.backend().device.retirement_handle().flush().unwrap();
+        Err(())
+    });
+    assert!(
+        saw_err || oeng.metrics().stroke_memory_refusals > refusals_before,
+        "allocation failure must refuse the live multi-layer stroke (refusals={}->{}, liq={:?})",
+        refusals_before,
+        oeng.metrics().stroke_memory_refusals,
+        otargets.map(|t| oeng.document().target_raster(t).unwrap().liquify().is_some()),
+    );
+    drop(held);
+    oeng.backend_mut().refresh_memory_limits();
+    assert!(otargets.iter().all(|&t| oeng.document().target_raster(t).unwrap().liquify().is_none()), "allocation failure leaves no partial member");
+    for (&t, &rev) in otargets.iter().zip(&o_revs) {
+        assert_eq!(oeng.document().target_raster(t).unwrap().identity(), rev, "allocation failure keeps every member unchanged");
+    }
+    let _ = oeng.render_frame_for(oclock + 20_000_000, oclock + 28_000_000);
+    oeng.backend_mut().wait_idle().unwrap();
+    assert_eq!(oeng.backend_mut().readback_srgb_rgba8().unwrap(), o_orig);
+}

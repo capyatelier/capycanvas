@@ -211,7 +211,7 @@ impl ActiveStroke {
                         && matches!(self.target, SourceTarget::Paint(_) | SourceTarget::Coverage(_))
                 };
         }
-        if self.style.execution == BrushExecution::Smudge {
+        if matches!(self.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
             return matches!(self.target, SourceTarget::Paint(_));
         }
         self.brush.execution == BrushExecution::Dry
@@ -235,7 +235,7 @@ impl ActiveStroke {
             diameter: raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER),
             flow: if (!self.brush.is_stamp() || self.accepts_live_strength()) && raw_ink.flow.is_finite() {
                 raw_ink.flow.clamp(0.0, 1.0)
-            } else { self.brush.flow.clamp(0.0, 1.0) },
+            } else { StrokeInk::from_brush(&self.brush).flow },
             color: if pigment { sanitize(raw_ink.color, self.brush.color_rgba_linear) } else { self.brush.color_rgba_linear },
             secondary: if pigment && self.brush.follows_live_secondary() {
                 sanitize(raw_ink.secondary, self.brush.color_dynamics.secondary_color_rgba_linear)
@@ -4920,7 +4920,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if event.phase != PenPhase::Down {
                     for q in &replays {
                         if q.3 && let Some(active) = self.active_stroke.as_mut() { active.recorded_holds_clock = true; }
-                        if !q.1.is_empty() { self.dab_generator.set_timed_schedule(Some(Arc::clone(&q.1))); }
+                        if !q.1.is_empty() { self.dab_generator.extend_timed_schedule(Arc::clone(&q.1)); }
                     }
                 }
                 self.process_captured_event(event, ink)?;
@@ -5549,6 +5549,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
             }
             if terminal { self.dab_generator.finish_contact(&active.brush, &mut self.pending_chunk_dabs); }
+            self.collect_recorded_timed(0);
             self.flush_material_chunks(false);
             return;
         }
@@ -26537,6 +26538,862 @@ mod tests {
             let at_ulp = expand_for(ulp_up, 2);
             assert_eq!(at_exact, at_ulp, "secondary={secondary}: exact Down color must fold identically to 1-ULP shift");
             assert_eq!(at_exact.len(), 5, "secondary={secondary}: expected 5 folded prints");
+        }
+    }
+
+    #[test]
+    fn liquify_live_size_strength_pressure_substeps_silent_gaps_and_all_zero_noop() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, pressure: f32, twist: f32, ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure,
+            tilt_radians: [0.0; 2], twist_radians: twist, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::BARREL_TWIST.0),
+        };
+        let all_modes = [
+            DefaultBrushPreset::LiquifyPush,
+            DefaultBrushPreset::LiquifyTwirl,
+            DefaultBrushPreset::LiquifyTwirlClockwise,
+            DefaultBrushPreset::LiquifyPinch,
+            DefaultBrushPreset::LiquifyExpand,
+            DefaultBrushPreset::LiquifyCrystals,
+            DefaultBrushPreset::LiquifyEdge,
+            DefaultBrushPreset::LiquifyReconstruct,
+        ];
+
+        for preset in all_modes {
+            let mut b = default_brush(preset);
+            b.diameter = 16.0;
+            b.flow = 1.0;
+            b.hardness = 0.95;
+            b.spacing = 0.25;
+            b.deform.strength = 0.0;
+            b.deform.pressure = 1.0;
+            b.deform.momentum = 0.0;
+            b.stabilization.strength = 0.0;
+            assert_eq!(StrokeInk::from_brush(&b).flow, 0.0, "{preset:?}: from_brush reads deform.strength");
+
+            let (mut inp, mut eng) = engine("liquify-grid", 512, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let target = eng.document().working.target.unwrap();
+            if preset == DefaultBrushPreset::LiquifyReconstruct {
+                let mut push = default_brush(DefaultBrushPreset::LiquifyPush);
+                push.diameter = 64.0;
+                push.deform.momentum = 0.0;
+                push.stabilization.strength = 0.0;
+                eng.set_brush(push).unwrap();
+                for (seq, phase, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 220.0), (3, PenPhase::Up, 220.0)] {
+                    let ev = mk(seq, phase, x, 128.0, 1.0, 0.5, seq * 10);
+                    inp.push(ev).unwrap();
+                    eng.capture_queued_contact(ev);
+                }
+                eng.render_frame_at(50_000_000).unwrap();
+                let SourceTarget::Paint(handle) = target else { unreachable!() };
+                let source = eng.document().scene().paint(handle).unwrap().clone();
+                let mut orig = source.clone();
+                orig.raster = orig.raster.without_liquify();
+                source.raster.set_liquify(Arc::new(layer_core::liquify::State::new(
+                    Arc::new(orig), Arc::new(PreviewField), &source, false,
+                )));
+                eng.backend.persistent.clear();
+            }
+
+            let mut seed_gp = default_brush(DefaultBrushPreset::GPen);
+            seed_gp.stabilization.strength = 0.0;
+            eng.set_brush(seed_gp).unwrap();
+            for (seq, phase, x) in [(4, PenPhase::Down, 20.0), (5, PenPhase::Move, 60.0), (6, PenPhase::Up, 60.0)] {
+                let ev = mk(seq, phase, x, 32.0, 1.0, 0.0, 60 + seq * 10);
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+            }
+            eng.render_frame_at(150_000_000).unwrap();
+            assert!(eng.undo().unwrap());
+            assert!(eng.can_redo());
+            let root_zero = eng.document().target_raster(target).unwrap().identity();
+            let cp_zero = eng.checkpoint();
+            let redo_zero = eng.redo_checkpoint();
+
+            eng.set_brush(b.clone()).unwrap();
+            eng.backend.persistent.clear();
+            for (seq, phase, x) in [(10, PenPhase::Down, 40.0), (11, PenPhase::Move, 140.0), (12, PenPhase::Up, 140.0)] {
+                let ev = mk(seq, phase, x, 128.0, 0.5, 0.5, 200 + seq * 10);
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+            }
+            eng.render_frame_at(350_000_000).unwrap();
+            assert!(eng.backend.persistent.is_empty(), "{preset:?}: all-zero force emits no dabs");
+            assert_eq!(eng.document().target_raster(target).unwrap().identity(), root_zero, "{preset:?}: all-zero keeps layer");
+            assert_eq!(eng.checkpoint(), cp_zero, "{preset:?}: all-zero keeps checkpoint");
+            assert_eq!(eng.redo_checkpoint(), redo_zero, "{preset:?}: all-zero keeps Redo");
+
+            let live_ink = StrokeInk {
+                diameter: 64.0,
+                flow: 0.8,
+                color: [0.1, 0.2, 0.9, 1.0],
+                secondary: [0.9, 0.8, 0.1, 1.0],
+            };
+            eng.backend.persistent.clear();
+            for (seq, phase, x, ink) in [
+                (20, PenPhase::Down, 40.0, None),
+                (21, PenPhase::Move, 80.0, None),
+                (22, PenPhase::Move, 140.0, Some(live_ink)),
+                (23, PenPhase::Move, 220.0, Some(live_ink)),
+                (24, PenPhase::Up, 220.0, Some(live_ink)),
+            ] {
+                let ev = mk(seq, phase, x, 128.0, 0.5, std::f32::consts::PI, 400 + seq * 10);
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+            }
+            eng.render_frame_at(700_000_000).unwrap();
+            let dabs = &eng.backend.persistent;
+            assert!(!dabs.is_empty(), "{preset:?}: rising from 0 -> 0.8 emits dabs");
+            let tail = dabs.last().unwrap();
+            assert!((tail.radii[0] - 32.0).abs() < 1e-3, "{preset:?}: size 16 -> 64 yields radius 32, got {}", tail.radii[0]);
+            assert!((tail.hardness - layer_core::liquify::MAX_HARDNESS).abs() < 1e-6, "{preset:?}: hardness capped at 0.75");
+            assert!((tail.flow - 1.0).abs() < 1e-6, "{preset:?}: paint flow stays at brush.flow");
+            assert!(tail.live.base_colors().is_none(), "{preset:?}: pigments stay frozen");
+            let expected_force = if matches!(preset, DefaultBrushPreset::LiquifyTwirl | DefaultBrushPreset::LiquifyTwirlClockwise) { 0.2 } else { 0.4 };
+            assert!((tail.material[3] - expected_force).abs() < 1e-4, "{preset:?}: expected force {expected_force}, got {}", tail.material[3]);
+            let mut replay = Vec::new();
+            DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), eng.document().composition().color.space, &mut replay);
+            assert_eq!(dabs, &replay, "{preset:?}: live matches replay");
+
+            if preset == DefaultBrushPreset::LiquifyReconstruct {
+                let SourceTarget::Paint(handle) = target else { unreachable!() };
+                let source = eng.document().scene().paint(handle).unwrap().clone();
+                let mut orig = source.clone();
+                orig.raster = orig.raster.without_liquify();
+                source.raster.set_liquify(Arc::new(layer_core::liquify::State::new(
+                    Arc::new(orig), Arc::new(PreviewField), &source, false,
+                )));
+            }
+            let mut tiny = b.clone();
+            tiny.deform.strength = 0.5;
+            tiny.diameter = 16.0;
+            eng.set_brush(tiny.clone()).unwrap();
+            let tiny_down = StrokeInk::from_brush(&tiny);
+            eng.backend.persistent.clear();
+            let nan_ink = StrokeInk { diameter: 0.5, flow: f32::NAN, ..tiny_down };
+            for (seq, phase, x, ink) in [
+                (30, PenPhase::Down, 40.0, None),
+                (31, PenPhase::Move, 60.0, Some(nan_ink)),
+                (32, PenPhase::Move, 90.0, Some(nan_ink)),
+                (33, PenPhase::Up, 90.0, Some(nan_ink)),
+            ] {
+                let ev = mk(seq, phase, x, 128.0, 0.5, std::f32::consts::PI, 800 + seq * 10);
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+            }
+            eng.render_frame_at(1_200_000_000).unwrap();
+            let min_dab = eng.backend.persistent.last().unwrap();
+            assert!((min_dab.radii[0] - 1.0).abs() < 1e-5, "{preset:?}: minimum radius 1 preserved");
+            let fallback_force = if matches!(preset, DefaultBrushPreset::LiquifyTwirl | DefaultBrushPreset::LiquifyTwirlClockwise) { 0.125 } else { 0.25 };
+            assert!((min_dab.material[3] - fallback_force).abs() < 1e-4, "{preset:?}: nonfinite flow falls back to deform.strength");
+        }
+
+        let mut push_sub = default_brush(DefaultBrushPreset::LiquifyPush);
+        push_sub.diameter = 16.0;
+        push_sub.hardness = 0.5;
+        push_sub.spacing = 1.0;
+        push_sub.deform.strength = 0.0;
+        push_sub.deform.pressure = 1.0;
+        push_sub.deform.momentum = 0.0;
+        push_sub.stabilization.strength = 0.0;
+        let (mut pin, mut peng) = engine("liquify-push-substeps", 512, 256);
+        peng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        peng.set_brush(push_sub.clone()).unwrap();
+        let p_down = StrokeInk::from_brush(&push_sub);
+        let p_live = StrokeInk { diameter: 8.0, flow: 0.8, ..p_down };
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 40.0, Some(p_live)),
+            (3, PenPhase::Move, 48.0, Some(p_live)),
+            (4, PenPhase::Move, 56.0, Some(p_live)),
+            (5, PenPhase::Move, 64.0, Some(p_live)),
+            (6, PenPhase::Up, 64.0, Some(p_live)),
+        ] {
+            let ev = mk(seq, phase, x, 128.0, 0.5, 0.0, seq * 10);
+            pin.push(ev).unwrap();
+            peng.capture_queued_contact(ev);
+            if let Some(i) = ink { peng.queue_ink_change(ev, i); }
+        }
+        peng.render_frame_at(100_000_000).unwrap();
+        let sub_dab = peng.backend.persistent.iter().find(|d| (d.radii[0] - 4.0).abs() < 1e-4 && (d.motion[0] - 8.0).abs() < 1e-3).expect("8px motion at radius 4");
+        assert!((sub_dab.material[3] - 0.4).abs() < 1e-5);
+        assert_eq!(sub_dab.previous_contact[0] as u32, 4, "8px motion, radius 4, hardness 0.5, force 0.4 needs 4 substeps");
+
+        for gap_len in [4.0f32, 43.0f32] {
+            let mut pb = default_brush(DefaultBrushPreset::LiquifyPush);
+            pb.diameter = 40.0;
+            pb.spacing = 0.25;
+            pb.deform.strength = 0.8;
+            pb.deform.pressure = 0.0;
+            pb.deform.momentum = 0.0;
+            pb.stabilization.strength = 0.0;
+            let (mut gin, mut geng) = engine("liquify-silent-gap", 512, 256);
+            geng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            geng.set_brush(pb.clone()).unwrap();
+            let g_down = StrokeInk::from_brush(&pb);
+            let g_zero = StrokeInk { flow: 0.0, ..g_down };
+            let silent_end = 60.0 + gap_len;
+            for (seq, phase, x, ink) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 60.0, None),
+                (3, PenPhase::Move, 60.0, Some(g_zero)),
+                (4, PenPhase::Move, silent_end, Some(g_zero)),
+                (5, PenPhase::Move, silent_end, Some(g_down)),
+                (6, PenPhase::Move, silent_end + 15.0, Some(g_down)),
+                (7, PenPhase::Up, silent_end + 15.0, Some(g_down)),
+            ] {
+                let ev = mk(seq, phase, x, 128.0, 1.0, 0.0, seq * 10);
+                gin.push(ev).unwrap();
+                geng.capture_queued_contact(ev);
+                if let Some(i) = ink { geng.queue_ink_change(ev, i); }
+            }
+            geng.render_frame_at(120_000_000).unwrap();
+            let resumed = geng.backend.persistent.iter().find(|d| d.center.x > silent_end).expect("resumed push dab");
+            assert!(resumed.motion[0] <= (resumed.center.x - silent_end) + 1e-3, "gap={gap_len}: resumed push excludes silent gap: motion={:?}, dx={}", resumed.motion, resumed.center.x - silent_end);
+            assert!(resumed.motion[0] > 0.0);
+            let rem = (resumed.center.x - 40.0) % 10.0;
+            assert!(rem < 1e-3 || (10.0 - rem) < 1e-3, "gap={gap_len}: spacing residual kept across silent gap: x={}", resumed.center.x);
+            let mut replay = Vec::new();
+            DabGenerator::generate(geng.completed_stroke.as_ref().unwrap(), geng.document().composition().color.space, &mut replay);
+            assert_eq!(geng.backend.persistent, replay, "gap={gap_len}: live matches replay");
+        }
+
+        let mut eb = default_brush(DefaultBrushPreset::LiquifyEdge);
+        eb.diameter = 40.0;
+        eb.spacing = 0.25;
+        eb.deform.strength = 0.8;
+        eb.deform.pressure = 0.0;
+        eb.deform.momentum = 0.0;
+        eb.stabilization.strength = 0.0;
+        let (mut ein, mut eeng) = engine("liquify-edge-normal", 512, 256);
+        eeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        eeng.set_brush(eb.clone()).unwrap();
+        let e_down = StrokeInk::from_brush(&eb);
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 60.0, None),
+            (3, PenPhase::Move, 60.0, Some(StrokeInk { flow: 0.0, ..e_down })),
+            (4, PenPhase::Move, 80.0, Some(e_down)),
+            (5, PenPhase::Up, 80.0, Some(e_down)),
+        ] {
+            let ev = mk(seq, phase, x, 128.0, 1.0, 0.0, seq * 10);
+            ein.push(ev).unwrap();
+            eeng.capture_queued_contact(ev);
+            if let Some(i) = ink { eeng.queue_ink_change(ev, i); }
+        }
+        eeng.render_frame_at(100_000_000).unwrap();
+        assert!(eeng.backend.persistent.iter().all(|d| d.previous_contact[2].abs() < 1e-5 && (d.previous_contact[3] - 1.0).abs() < 1e-5), "Edge preserves normal");
+
+        let mut cb = default_brush(DefaultBrushPreset::LiquifyCrystals);
+        cb.diameter = 40.0;
+        cb.spacing = 0.25;
+        cb.deform.strength = 0.0;
+        cb.deform.distortion = 0.5;
+        cb.deform.pressure = 0.0;
+        cb.deform.momentum = 0.0;
+        cb.stabilization.strength = 0.0;
+        let (mut cin, mut ceng) = engine("liquify-crystals-cutoff", 512, 256);
+        ceng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        ceng.set_brush(cb.clone()).unwrap();
+        let c_down = StrokeInk::from_brush(&cb);
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 80.0, Some(StrokeInk { flow: 0.08, ..c_down })),
+            (3, PenPhase::Up, 80.0, Some(StrokeInk { flow: 0.08, ..c_down })),
+        ] {
+            let ev = mk(seq, phase, x, 128.0, 1.0, 0.0, seq * 10);
+            cin.push(ev).unwrap();
+            ceng.capture_queued_contact(ev);
+            if let Some(i) = ink { ceng.queue_ink_change(ev, i); }
+        }
+        ceng.render_frame_at(100_000_000).unwrap();
+        assert!(ceng.backend.persistent.is_empty(), "Crystals skips 12 * 0.5 * 0.08 = 0.48 < 0.5");
+    }
+
+    #[test]
+    fn liquify_live_momentum_in_gap_return_zero_reconstruct_and_rest_pinch_clock() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, pressure: f32, flags: SampleFlags, ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags,
+        };
+
+        let mut push = default_brush(DefaultBrushPreset::LiquifyPush);
+        push.diameter = 16.0;
+        push.spacing = 0.5;
+        push.deform.strength = 0.8;
+        push.deform.pressure = 1.0;
+        push.deform.momentum = 0.5;
+        push.stabilization.strength = 0.0;
+        let p_down = StrokeInk::from_brush(&push);
+        let p_32 = StrokeInk { diameter: 32.0, flow: 0.6, ..p_down };
+
+        let mut expected_cap: Option<Vec<Dab>> = None;
+        for (interval_ns, mid_rebuild, late_pressure) in [
+            (8_333_333u64, false, false),
+            (33_333_333u64, false, false),
+            (16_666_667u64, true, false),
+            (16_666_667u64, false, true),
+        ] {
+            let (mut inp, mut eng) = engine("liquify-gap-cap", 512, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(push.clone()).unwrap();
+            let d1 = mk(1, PenPhase::Down, 40.0, 128.0, 1.0, SampleFlags::PRIMARY, 10);
+            let m2 = mk(2, PenPhase::Move, 80.0, 128.0, 1.0, SampleFlags::PRIMARY, 20);
+            let mut m3 = mk(3, PenPhase::Move, 120.0, 128.0, if late_pressure { 1.0 } else { 0.5 }, SampleFlags::PRIMARY, 30);
+            if late_pressure { m3.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0); }
+            let u4 = mk(4, PenPhase::Up, 126.0, 128.0, 0.5, SampleFlags::PRIMARY, 32);
+            for (ev, ink) in [(d1, None), (m2, Some(p_32)), (m3, Some(p_32)), (u4, Some(p_32))] {
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+            }
+            eng.render_frame_at(32_000_000).unwrap();
+            if late_pressure {
+                assert!(eng.active_stroke.as_ref().unwrap().momentum.is_none());
+                let corr = PenEvent { flags: SampleFlags::CORRECTION, pressure: 0.5, ..m3 };
+                inp.push(corr).unwrap();
+                eng.render_frame_at(35_000_000).unwrap();
+            }
+            assert!(eng.active_stroke.as_ref().unwrap().momentum.is_some());
+            let mut now = if late_pressure { 35_000_000 } else { 32_000_000 };
+            let mut rebuilt_once = false;
+            while eng.has_active_stroke() {
+                now += interval_ns;
+                assert!(now < 1_000_000_000);
+                eng.render_frame_at(now).unwrap();
+                if mid_rebuild && !rebuilt_once && eng.has_active_stroke() {
+                    rebuilt_once = true;
+                    let before_dabs = eng.backend.persistent.clone();
+                    eng.build_full_scene();
+                    assert_eq!(eng.dabs, before_dabs, "mid-tail active rebuild uses only emitted prefix");
+                }
+            }
+            let tail_dabs: Vec<Dab> = eng.backend.persistent.iter().copied().filter(|d| d.center.x > 126.0).collect();
+            assert_eq!(tail_dabs.len(), 18, "0.5 momentum yields 18 coast steps");
+            let total_travel: f32 = tail_dabs.iter().map(|d| d.motion[0]).sum();
+            assert!((total_travel - 16.0).abs() < 1e-3, "Size 32 * momentum 0.5 caps travel at 16px, got {total_travel}");
+            assert!(tail_dabs.iter().all(|d| (d.radii[0] - 16.0).abs() < 1e-4), "coast keeps lifted radius 16");
+            let first_force = tail_dabs[0].material[3];
+            let expected_first = 0.3 * (1.0 - 0.5 / 18.0_f32).powi(2);
+            assert!((first_force - expected_first).abs() < 1e-4, "coast decays lifted mapped force 0.3: {first_force} vs {expected_first}");
+            let stroke = eng.completed_stroke.clone().unwrap();
+            let mut replay = Vec::new();
+            DabGenerator::generate(&stroke, eng.document().composition().color.space, &mut replay);
+            assert_eq!(eng.backend.persistent, replay, "live matches DabGenerator::generate replay");
+            eng.rebuild_completed = true;
+            eng.build_full_scene();
+            assert_eq!(eng.dabs, replay, "completed rebuild regenerates identical tail");
+            if let Some(prev) = &expected_cap {
+                if !late_pressure { assert_eq!(&replay, prev, "frame rates and mid-tail rebuild match bitwise"); }
+            } else {
+                expected_cap = Some(replay);
+            }
+        }
+
+        let (mut rin, mut reng) = engine("liquify-return-down-on-up", 512, 256);
+        reng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        reng.set_brush(push.clone()).unwrap();
+        for (seq, phase, x, ms, ink) in [
+            (1, PenPhase::Down, 40.0, 10, None),
+            (2, PenPhase::Move, 80.0, 20, Some(p_32)),
+            (3, PenPhase::Move, 120.0, 30, Some(p_32)),
+            (4, PenPhase::Up, 126.0, 32, Some(p_down)),
+        ] {
+            let ev = mk(seq, phase, x, 128.0, 1.0, SampleFlags::PRIMARY, ms);
+            rin.push(ev).unwrap();
+            reng.capture_queued_contact(ev);
+            if let Some(i) = ink { reng.queue_ink_change(ev, i); }
+        }
+        reng.render_frame_at(32_000_000).unwrap();
+        let mut now = 32_000_000;
+        while reng.has_active_stroke() { now += 16_666_667; reng.render_frame_at(now).unwrap(); }
+        let ret_tail: Vec<Dab> = reng.backend.persistent.iter().copied().filter(|d| d.center.x > 126.0).collect();
+        let ret_travel: f32 = ret_tail.iter().map(|d| d.motion[0]).sum();
+        assert!((ret_travel - 8.0).abs() < 1e-3, "return to Down 16 on Up restores 8px cap, got {ret_travel}");
+        assert!(ret_tail.iter().all(|d| (d.radii[0] - 8.0).abs() < 1e-4));
+        let mut ret_replay = Vec::new();
+        DabGenerator::generate(reng.completed_stroke.as_ref().unwrap(), reng.document().composition().color.space, &mut ret_replay);
+        assert_eq!(reng.backend.persistent, ret_replay);
+
+        let (mut zin, mut zeng) = engine("liquify-zero-tail", 512, 256);
+        zeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        zeng.set_brush(push.clone()).unwrap();
+        let p_zero = StrokeInk { diameter: 32.0, flow: 0.0, ..p_down };
+        for (seq, phase, x, ms, ink) in [
+            (1, PenPhase::Down, 40.0, 10, None),
+            (2, PenPhase::Move, 80.0, 20, Some(p_32)),
+            (3, PenPhase::Move, 120.0, 30, Some(p_32)),
+            (4, PenPhase::Up, 126.0, 32, Some(p_zero)),
+        ] {
+            let ev = mk(seq, phase, x, 128.0, 1.0, SampleFlags::PRIMARY, ms);
+            zin.push(ev).unwrap();
+            zeng.capture_queued_contact(ev);
+            if let Some(i) = ink { zeng.queue_ink_change(ev, i); }
+        }
+        zeng.render_frame_at(32_000_000).unwrap();
+        assert!(!zeng.has_active_stroke(), "zero lifted force never coasts");
+        assert!(zeng.backend.persistent.iter().all(|d| d.center.x <= 126.0));
+        let mut z_replay = Vec::new();
+        DabGenerator::generate(zeng.completed_stroke.as_ref().unwrap(), zeng.document().composition().color.space, &mut z_replay);
+        assert_eq!(zeng.backend.persistent, z_replay);
+
+        let mut rec_b = default_brush(DefaultBrushPreset::LiquifyReconstruct);
+        rec_b.diameter = 32.0;
+        rec_b.deform.momentum = 0.5;
+        rec_b.stabilization.strength = 0.0;
+        let mut rec_g = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        rec_g.reset_for_stroke(StrokeId(99), &rec_b);
+        let mut rec_out = Vec::new();
+        rec_g.advance_ink(0, &[(0, StrokeInk { diameter: 48.0, ..StrokeInk::from_brush(&rec_b) })], &rec_b);
+        rec_g.append_committed(crate::test_support::point(40.0, 64.0, 1.0, 0), &rec_b, &mut rec_out);
+        rec_g.append_end(crate::test_support::point(120.0, 64.0, 1.0, 16_000), &rec_b, &mut rec_out);
+        assert!(rec_g.momentum(&rec_b).is_empty(), "Reconstruct never coasts");
+
+        let mut pinch = default_brush(DefaultBrushPreset::LiquifyPinch);
+        pinch.diameter = 16.0;
+        pinch.deform.strength = 0.8;
+        pinch.deform.pressure = 1.0;
+        pinch.deform.momentum = 0.5;
+        pinch.stabilization.strength = 0.0;
+        assert_eq!(pinch.path.continuous_rate_hz, 20.0);
+        let pd = StrokeInk::from_brush(&pinch);
+        let p_mid = StrokeInk { diameter: 40.0, flow: 0.5, ..pd };
+        let p_sil = StrokeInk { diameter: 64.0, flow: 0.0, ..pd };
+
+        let (mut tin, mut teng) = engine("liquify-pinch-rest-clock", 512, 256);
+        teng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        teng.set_brush(pinch.clone()).unwrap();
+        teng.recording.lock().unwrap().start("pinch-rest").unwrap();
+        let td1 = mk(1, PenPhase::Down, 100.0, 128.0, 1.0, SampleFlags::PRIMARY, 10);
+        tin.push(td1).unwrap();
+        teng.capture_queued_contact(td1);
+        teng.render_frame_at(10_000_000).unwrap();
+        teng.set_held_ink((1, 1), p_mid);
+        teng.render_frame_at(220_000_000).unwrap();
+        teng.set_held_ink((1, 1), p_sil);
+        teng.render_frame_at(320_000_000).unwrap();
+        let tu2 = mk(2, PenPhase::Up, 100.0, 128.0, 1.0, SampleFlags::PRIMARY, 330);
+        tin.push(tu2).unwrap();
+        teng.capture_queued_contact(tu2);
+        teng.render_frame_at(340_000_000).unwrap();
+        assert!(!teng.has_active_stroke(), "final silent timed tick never coasts");
+        let live_pinch = teng.backend.persistent.clone();
+        assert!(live_pinch.iter().any(|d| (d.radii[0] - 20.0).abs() < 1e-4 && (d.material[3] - 0.5).abs() < 1e-4));
+        assert!(live_pinch.iter().all(|d| d.material[3] > 0.0));
+        let pinch_stroke = teng.completed_stroke.clone().unwrap();
+        assert_eq!(pinch_stroke.timed_ink_changes.as_deref().map(<[_]>::len), Some(2), "both timed changes recorded including silent tick");
+        let mut pinch_replay = Vec::new();
+        DabGenerator::generate(&pinch_stroke, teng.document().composition().color.space, &mut pinch_replay);
+        assert_eq!(live_pinch, pinch_replay, "rest Pinch live matches DabGenerator::generate replay");
+
+        teng.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+        let recs = crate::recording::read(teng.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+        let mut by_ord: std::collections::BTreeMap<u32, (Vec<layer_core::TimedInkChange>, u32)> = Default::default();
+        for r in &recs {
+            if let crate::recording::Record::TimedInk { ordinal, silence_micros, entry, .. } = r {
+                let slot = by_ord.entry(*ordinal).or_default();
+                if let Some(e) = entry { slot.0.push(*e); }
+                slot.1 = slot.1.max(*silence_micros);
+            }
+        }
+        assert_eq!(by_ord[&0].0.len(), 2);
+        let (mut oin, mut oeng) = engine("liquify-pinch-one-packet", 512, 256);
+        oeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        oeng.set_brush(pinch.clone()).unwrap();
+        oeng.render_frame_at(10_000_000).unwrap();
+        oin.push(td1).unwrap();
+        oeng.capture_queued_contact(td1);
+        oeng.queue_timed_ink_replay(td1, by_ord[&0].0.clone(), by_ord[&0].1);
+        oin.push(tu2).unwrap();
+        oeng.capture_queued_contact(tu2);
+        oeng.render_frame_at(340_000_000).unwrap();
+        assert_eq!(oeng.backend.persistent, live_pinch, "one-packet recording playback matches live Pinch");
+
+        let (mut lin, mut leng) = engine("liquify-pinch-late-move-corr", 512, 256);
+        leng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        leng.set_brush(pinch.clone()).unwrap();
+        let ld1 = mk(1, PenPhase::Down, 100.0, 128.0, 1.0, SampleFlags::PRIMARY, 10);
+        lin.push(ld1).unwrap();
+        leng.capture_queued_contact(ld1);
+        leng.render_frame_at(10_000_000).unwrap();
+        leng.set_held_ink((1, 1), p_mid);
+        leng.render_frame_at(220_000_000).unwrap();
+        let mut lm2 = mk(2, PenPhase::Move, 140.0, 128.0, 1.0, SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0), 260);
+        let lu3 = mk(3, PenPhase::Up, 140.0, 128.0, 0.5, SampleFlags::PRIMARY, 270);
+        for ev in [lm2, lu3] {
+            lin.push(ev).unwrap();
+            leng.capture_queued_contact(ev);
+            leng.queue_ink_change(ev, p_mid);
+        }
+        leng.render_frame_at(270_000_000).unwrap();
+        lm2.flags = SampleFlags::CORRECTION;
+        lm2.pressure = 0.5;
+        lin.push(lm2).unwrap();
+        leng.render_frame_at(275_000_000).unwrap();
+        let mut lnow = 275_000_000;
+        while leng.has_active_stroke() { lnow += 16_666_667; leng.render_frame_at(lnow).unwrap(); }
+        let mut l_replay = Vec::new();
+        DabGenerator::generate(leng.completed_stroke.as_ref().unwrap(), leng.document().composition().color.space, &mut l_replay);
+        assert_eq!(leng.backend.persistent, l_replay, "rest Pinch with late Move and correction matches replay");
+
+        let mut zpinch = pinch.clone();
+        zpinch.deform.strength = 0.0;
+        let (mut zpin, mut zpeng) = engine("liquify-pinch-zero-start-coast", 512, 256);
+        zpeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        zpeng.set_brush(zpinch).unwrap();
+        let zpd = mk(1, PenPhase::Down, 100.0, 128.0, 1.0, SampleFlags::PRIMARY, 10);
+        zpin.push(zpd).unwrap();
+        zpeng.capture_queued_contact(zpd);
+        zpeng.render_frame_at(10_000_000).unwrap();
+        zpeng.set_held_ink((1, 1), p_mid);
+        zpeng.render_frame_at(220_000_000).unwrap();
+        let zpu = mk(2, PenPhase::Up, 100.0, 128.0, 1.0, SampleFlags::PRIMARY, 230);
+        zpin.push(zpu).unwrap();
+        zpeng.capture_queued_contact(zpu);
+        zpeng.render_frame_at(230_000_000).unwrap();
+        assert!(zpeng.active_stroke.as_ref().unwrap().momentum.is_some(), "zero-start timed Pinch coasts after rising");
+        let mut zpnow = 230_000_000;
+        while zpeng.has_active_stroke() { zpnow += 16_666_667; zpeng.render_frame_at(zpnow).unwrap(); }
+        let mut zp_replay = Vec::new();
+        DabGenerator::generate(zpeng.completed_stroke.as_ref().unwrap(), zpeng.document().composition().color.space, &mut zp_replay);
+        assert_eq!(zpeng.backend.persistent, zp_replay, "zero-start timed Pinch coast matches replay");
+
+        let (mut mzin, mut mzeng) = engine("liquify-pinch-edited-then-zero-rest-up", 512, 256);
+        mzeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        mzeng.set_brush(pinch.clone()).unwrap();
+        let mzd = mk(1, PenPhase::Down, 100.0, 128.0, 1.0, SampleFlags::PRIMARY, 10);
+        let mzm = mk(2, PenPhase::Move, 140.0, 128.0, 1.0, SampleFlags::PRIMARY, 20);
+        mzin.push(mzd).unwrap();
+        mzeng.capture_queued_contact(mzd);
+        mzin.push(mzm).unwrap();
+        mzeng.capture_queued_contact(mzm);
+        mzeng.queue_ink_change(mzm, p_mid);
+        mzeng.render_frame_at(20_000_000).unwrap();
+        mzeng.set_held_ink((1, 1), p_zero);
+        mzeng.render_frame_at(280_000_000).unwrap();
+        let mzu = mk(3, PenPhase::Up, 140.0, 128.0, 1.0, SampleFlags::PRIMARY, 290);
+        mzin.push(mzu).unwrap();
+        mzeng.capture_queued_contact(mzu);
+        mzeng.render_frame_at(290_000_000).unwrap();
+        assert!(!mzeng.has_active_stroke(), "final zero rest tick cancels momentum even after earlier live edit");
+        let mut mz_replay = Vec::new();
+        DabGenerator::generate(mzeng.completed_stroke.as_ref().unwrap(), mzeng.document().composition().color.space, &mut mz_replay);
+        assert_eq!(mzeng.backend.persistent, mz_replay, "edited then zero rest Pinch matches replay");
+
+        for zero_rate in [DefaultBrushPreset::LiquifyPush, DefaultBrushPreset::LiquifyCrystals] {
+            let zb = default_brush(zero_rate);
+            assert_eq!(zb.path.continuous_rate_hz, 0.0);
+            let (mut zrin, mut zreng) = engine("liquify-zero-rate-rest", 512, 256);
+            zreng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            zreng.set_brush(zb.clone()).unwrap();
+            let ev = mk(1, PenPhase::Down, 100.0, 128.0, 1.0, SampleFlags::PRIMARY, 10);
+            zrin.push(ev).unwrap();
+            zreng.capture_queued_contact(ev);
+            zreng.render_frame_at(10_000_000).unwrap();
+            let after_down = zreng.backend.persistent.len();
+            zreng.set_held_ink((1, 1), StrokeInk { diameter: 64.0, flow: 0.9, ..StrokeInk::from_brush(&zb) });
+            zreng.render_frame_at(350_000_000).unwrap();
+            assert_eq!(zreng.backend.persistent.len(), after_down, "{zero_rate:?}: zero rate does not spray at rest");
+            assert!(zreng.active_stroke.as_ref().unwrap().timed_ink_changes.is_empty());
+        }
+    }
+
+    #[test]
+    fn liquify_rest_return_at_lift_freezes_momentum_across_live_rebuild_generate_and_recording() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure: 1.0, tilt_radians: [0.0; 2],
+            twist_radians: 0.0, distance: 0.0, phase, flags: SampleFlags::PRIMARY, tool: ToolKind::Pen,
+        };
+        let make_pinch = |start_strength: f32| {
+            let mut b = default_brush(DefaultBrushPreset::LiquifyPinch);
+            b.diameter = 16.0;
+            b.deform.strength = start_strength;
+            b.deform.pressure = 1.0;
+            b.deform.momentum = 0.5;
+            b.stabilization.strength = 0.0;
+            b
+        };
+        let check_pinch = |label: &str, start_strength: f32, lift_ms: u64, ret: Option<(f32, f32)>, want_hits: usize, want_tail_r_force: Option<(f32, f32)>| {
+            let brush = make_pinch(start_strength);
+            let down = StrokeInk::from_brush(&brush);
+            let raised = StrokeInk { diameter: 40.0, flow: 0.5, ..down };
+            let ret_ink = ret.map(|(diam, flow)| StrokeInk { diameter: diam, flow, ..down });
+
+            let (mut inp, mut eng) = engine(label, 512, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(brush.clone()).unwrap();
+            eng.recording.lock().unwrap().start(label).unwrap();
+            let ev_d = mk(1, PenPhase::Down, 100.0, 128.0, 10);
+            inp.push(ev_d).unwrap();
+            eng.capture_queued_contact(ev_d);
+            eng.render_frame_at(10_000_000).unwrap();
+
+            eng.set_held_ink((1, 1), raised);
+            eng.render_frame_at(220_000_000).unwrap();
+            if let Some(ink) = ret_ink {
+                eng.set_held_ink((1, 1), ink);
+            }
+            let ev_u = mk(2, PenPhase::Up, 100.0, 128.0, lift_ms);
+            inp.push(ev_u).unwrap();
+            eng.capture_queued_contact(ev_u);
+            if let Some(ink) = ret_ink {
+                eng.queue_ink_change(ev_u, ink);
+            }
+            eng.render_frame_at(lift_ms * 1_000_000).unwrap();
+
+            let mut now = lift_ms * 1_000_000;
+            let mut mid_rebuilt = false;
+            while eng.has_active_stroke() {
+                now += 16_666_667;
+                assert!(now < 2_000_000_000, "{label}: momentum did not finish");
+                eng.render_frame_at(now).unwrap();
+                if !mid_rebuilt && eng.active_stroke.as_ref().and_then(|a| a.momentum.as_ref()).is_some_and(|(_, n)| *n >= 6 && *n < 18) {
+                    mid_rebuilt = true;
+                    let emitted = eng.backend.persistent.clone();
+                    eng.build_full_scene();
+                    assert_eq!(eng.dabs, emitted, "{label}: mid-tail rebuild must match emitted prefix");
+                    eng.dabs.clear();
+                    eng.batches.clear();
+                }
+            }
+            let live = eng.backend.persistent.clone();
+            let tail_len = if want_tail_r_force.is_some() { 18 } else { 0 };
+            assert_eq!(live.len(), want_hits + tail_len, "{label}: unexpected total dab count");
+            if let Some((want_r, want_f)) = want_tail_r_force {
+                assert!(mid_rebuilt, "{label}: expected mid-tail rebuild check");
+                let tail = &live[want_hits..];
+                assert!(tail.iter().all(|d| (d.radii[0] - want_r).abs() < 1e-4), "{label}: tail radii want {want_r}, got {}", tail[0].radii[0]);
+                assert!((tail[0].material[3] - want_f).abs() < 1e-5, "{label}: first tail force want {want_f}, got {}", tail[0].material[3]);
+            }
+
+            eng.rebuild_completed = true;
+            eng.build_full_scene();
+            assert_eq!(eng.dabs, live, "{label}: finished rebuild must match live");
+
+            let stroke = eng.completed_stroke.clone().unwrap();
+            let mut generated = Vec::new();
+            DabGenerator::generate(&stroke, eng.document().composition().color.space, &mut generated);
+            assert_eq!(generated, live, "{label}: DabGenerator::generate must match live");
+
+            eng.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+            let recs = crate::recording::read(eng.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+            let mut all_timed = Vec::new();
+            let mut silences = std::collections::BTreeMap::<u32, u32>::new();
+            let mut real_inks = std::collections::BTreeMap::<u32, StrokeInk>::new();
+            for r in &recs {
+                match *r {
+                    crate::recording::Record::TimedInk { ordinal, silence_micros, entry, .. } => {
+                        if let Some(e) = entry { all_timed.push(e); }
+                        if silence_micros > 0 { silences.entry(ordinal).and_modify(|s| *s = (*s).max(silence_micros)).or_insert(silence_micros); }
+                    }
+                    crate::recording::Record::Ink { ordinal, ink, .. } => { real_inks.insert(ordinal, ink); }
+                    _ => {}
+                }
+            }
+            let (mut oin, mut oeng) = engine(&format!("{label}-rec"), 512, 256);
+            oeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            oeng.set_brush(brush).unwrap();
+            oeng.render_frame_at(10_000_000).unwrap();
+            oin.push(ev_d).unwrap();
+            oeng.capture_queued_contact(ev_d);
+            oeng.queue_timed_ink_replay(ev_d, all_timed, silences.remove(&0).unwrap_or(0));
+            oin.push(ev_u).unwrap();
+            oeng.capture_queued_contact(ev_u);
+            if let Some(&ink) = real_inks.get(&1) { oeng.queue_ink_change(ev_u, ink); }
+            if let Some(s) = silences.remove(&1) { oeng.queue_timed_ink_replay(ev_u, Vec::new(), s); }
+            oeng.render_frame_at(lift_ms * 1_000_000).unwrap();
+            let mut onow = lift_ms * 1_000_000;
+            while oeng.has_active_stroke() { onow += 16_666_667; oeng.render_frame_at(onow).unwrap(); }
+            assert_eq!(oeng.backend.persistent, live, "{label}: one-packet recording playback must match live");
+        };
+
+        let f = |strength: f32| strength * (1.0 - 0.5 / 18.0_f32).powi(2);
+        check_pinch("ret-zero-230", 0.0, 230, Some((16.0, 0.0)), 2, None);
+        check_pinch("ret-zero-270", 0.0, 270, Some((16.0, 0.0)), 2, None);
+        check_pinch("ret-08-230", 0.8, 230, Some((16.0, 0.8)), 3, Some((8.0, f(0.8))));
+        check_pinch("ret-06-230", 0.8, 230, Some((16.0, 0.6)), 3, Some((8.0, f(0.6))));
+        check_pinch("no-ret-230", 0.8, 230, None, 3, Some((20.0, f(0.5))));
+        check_pinch("ret-size-strength-230", 0.8, 230, Some((24.0, 0.8)), 3, Some((12.0, f(0.8))));
+
+        let spray_doc = Document::new(layer_core::authored::PortableId::random(), 512, 256, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let record_spray = |return_at_lift: bool| {
+            let mut sp = default_brush(DefaultBrushPreset::Spray);
+            sp.diameter = 20.0;
+            sp.flow = 0.8;
+            sp.path.continuous_rate_hz = 20.0;
+            sp.stabilization.strength = 0.0;
+            let down = StrokeInk::from_brush(&sp);
+            let raised = StrokeInk { diameter: 40.0, flow: 0.5, ..down };
+            let (mut inp, mut eng) = engine_with(RecordingRenderer::default(), spray_doc.clone(), view(512, 256), TRANSFORM);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(sp).unwrap();
+            eng.recording.lock().unwrap().start("spray-lift-bytes").unwrap();
+            let ev_d = mk(1, PenPhase::Down, 100.0, 128.0, 10);
+            inp.push(ev_d).unwrap();
+            eng.capture_queued_contact(ev_d);
+            eng.render_frame_at(10_000_000).unwrap();
+            eng.set_held_ink((1, 1), raised);
+            eng.render_frame_at(220_000_000).unwrap();
+            if return_at_lift {
+                eng.set_held_ink((1, 1), down);
+            }
+            let ev_u = mk(2, PenPhase::Up, 100.0, 128.0, 230);
+            inp.push(ev_u).unwrap();
+            eng.capture_queued_contact(ev_u);
+            if return_at_lift {
+                eng.queue_ink_change(ev_u, down);
+            }
+            eng.render_frame_at(230_000_000).unwrap();
+            eng.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+            let bytes = eng.recording.lock().unwrap().bytes().unwrap();
+            let mut recs = crate::recording::read(bytes.as_slice()).unwrap();
+            for r in &mut recs {
+                match r {
+                    crate::recording::Record::Raw { delivery_ns, .. } => *delivery_ns = 0,
+                    crate::recording::Record::Footer { duration_ns, .. } => *duration_ns = 0,
+                    _ => {}
+                }
+            }
+            let encoded = bincode::serde::encode_to_vec(&recs, bincode::config::standard()).unwrap();
+            let timed_len = eng.completed_stroke.as_ref().unwrap().timed_ink_changes.as_deref().map_or(0, <[_]>::len);
+            (encoded, timed_len)
+        };
+        let (spray_plain, len_plain) = record_spray(false);
+        let (spray_ret, len_ret) = record_spray(true);
+        assert_eq!(len_plain, 1);
+        assert_eq!(len_ret, 1, "Spray adds no lift timed entry");
+        assert_eq!(spray_ret, spray_plain, "Spray recording stays byte-for-byte identical");
+    }
+
+    #[test]
+    fn timed_schedule_split_delivery_matches_one_packet_replay_and_generate() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y: 128.0 }, pressure: 1.0, tilt_radians: [0.0; 2],
+            twist_radians: 0.0, distance: 0.0, phase, flags: SampleFlags::PRIMARY, tool: ToolKind::Pen,
+        };
+        let mut child = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse, diameter: 10.0, spacing: 0.25, flow: 1.0, opacity: 1.0, stamp_opacity: 1.0,
+            path: layer_core::BrushPath { continuous_rate_hz: 50.0, ..Default::default() }, mappings: Arc::from([]), ..Default::default()
+        };
+        child.stabilization.strength = 0.0;
+        let mut spray = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse, diameter: 20.0, spacing: 0.25, flow: 1.0, opacity: 1.0, stamp_opacity: 1.0,
+            path: layer_core::BrushPath { continuous_rate_hz: 100.0, ..Default::default() }, mappings: Arc::from([]),
+            second_brush: Some(layer_core::BrushSecond {
+                brush: Box::new(child), join: layer_core::SecondBrushJoin::Normal, strength: 1.0,
+                size_ratio: 0.5, size_offset: 0.0, main_size: Some(20.0), main_flow: Some(1.0),
+            }),
+            ..Default::default()
+        };
+        spray.stabilization.strength = 0.0;
+        spray.stabilization.filter = layer_core::InputFilter::Causal;
+        let down = StrokeInk::from_brush(&spray);
+        let mid = StrokeInk { diameter: 30.0, ..down };
+        let big = StrokeInk { diameter: 44.0, ..down };
+        let huge = StrokeInk { diameter: 60.0, ..down };
+        let five = vec![
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 110_000, ordinal: 0, elapsed_micros: 10_000, second: false, ink: mid },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 0, elapsed_micros: 20_000, second: true, ink: mid },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 15_000, ordinal: 2, elapsed_micros: 30_000, second: false, ink: big },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 25_000, ordinal: 1, elapsed_micros: 40_000, second: true, ink: big },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 25_000, ordinal: 3, elapsed_micros: 40_000, second: false, ink: huge },
+        ];
+        let run_spray = |split_packets: bool| {
+            let (mut inp, mut eng) = engine("spray-split-schedule", 512, 256);
+            eng.set_brush(spray.clone()).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.render_frame_at(1_000_000).unwrap();
+            let d = mk(1, PenPhase::Down, 100.0, 1);
+            let m = mk(2, PenPhase::Move, 100.1, 121);
+            let u = mk(3, PenPhase::Up, 130.0, 160);
+            inp.push(d).unwrap();
+            eng.capture_queued_contact(d);
+            if split_packets {
+                eng.queue_timed_ink_replay(d, five[..2].to_vec(), 120_000);
+            } else {
+                eng.queue_timed_ink_replay(d, five.clone(), 120_000);
+            }
+            inp.push(m).unwrap();
+            eng.capture_queued_contact(m);
+            if split_packets {
+                eng.queue_timed_ink_replay(m, five[2..].to_vec(), 25_000);
+            } else {
+                eng.queue_timed_ink_replay(m, Vec::new(), 25_000);
+            }
+            inp.push(u).unwrap();
+            eng.capture_queued_contact(u);
+            eng.render_frame_at(160_000_000).unwrap();
+            (eng.backend.persistent.clone(), eng.completed_stroke.clone().unwrap())
+        };
+        let (sp_split, st_split) = run_spray(true);
+        let (sp_one, st_one) = run_spray(false);
+        assert_eq!(sp_split, sp_one, "Spray split schedule matches one-packet replay");
+        assert_eq!(st_split.timed_ink_changes.as_deref(), Some(five.as_slice()), "all five Spray entries survive split delivery");
+        assert_eq!(st_split.timed_ink_changes, st_one.timed_ink_changes);
+        let split = |dabs: &[Dab]| -> (Vec<Dab>, Vec<Dab>) {
+            (dabs.iter().copied().filter(|d| !d.is_second_tip()).collect(), dabs.iter().copied().filter(|d| d.is_second_tip()).collect())
+        };
+        let mut sp_gen = Vec::new();
+        DabGenerator::generate(&st_split, layer_core::color::RgbSpace::Srgb, &mut sp_gen);
+        assert_eq!(split(&sp_gen), split(&sp_split), "Spray split delivery matches DabGenerator::generate");
+        let main_diam: Vec<f32> = sp_split.iter().filter(|d| !d.is_second_tip()).map(|d| (d.radii[0] * 2.0).round()).collect();
+        let child_diam: Vec<f32> = sp_split.iter().filter(|d| d.is_second_tip()).map(|d| (d.radii[0] * 2.0).round()).collect();
+        assert!(main_diam.contains(&30.0) && main_diam.contains(&44.0) && main_diam.contains(&60.0), "main dabs reflect split entries: {main_diam:?}");
+        assert!(child_diam.contains(&15.0) && child_diam.contains(&22.0), "child dabs reflect split entries: {child_diam:?}");
+
+        for start_strength in [0.0_f32, 0.8] {
+            let mut pinch = default_brush(DefaultBrushPreset::LiquifyPinch);
+            pinch.diameter = 16.0;
+            pinch.deform.strength = start_strength;
+            pinch.deform.pressure = 1.0;
+            pinch.deform.momentum = 0.5;
+            pinch.stabilization.strength = 0.0;
+            let pd = StrokeInk::from_brush(&pinch);
+            let raised = StrokeInk { diameter: 40.0, flow: 0.5, ..pd };
+            let two = vec![
+                layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 210_000, ordinal: 0, elapsed_micros: 50_000, second: false, ink: raised },
+                layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 0, ordinal: 2, elapsed_micros: 150_000, second: false, ink: pd },
+            ];
+            let run_pinch = |split_packets: bool| {
+                let (mut inp, mut eng) = engine("pinch-split-schedule", 512, 256);
+                eng.set_brush(pinch.clone()).unwrap();
+                eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                eng.render_frame_at(10_000_000).unwrap();
+                let d = mk(1, PenPhase::Down, 100.0, 10);
+                let u = mk(2, PenPhase::Up, 100.0, 230);
+                inp.push(d).unwrap();
+                eng.capture_queued_contact(d);
+                if split_packets {
+                    eng.queue_timed_ink_replay(d, two[..1].to_vec(), 210_000);
+                } else {
+                    eng.queue_timed_ink_replay(d, two.clone(), 210_000);
+                }
+                inp.push(u).unwrap();
+                eng.capture_queued_contact(u);
+                if split_packets {
+                    eng.queue_timed_ink_replay(u, two[1..].to_vec(), 0);
+                }
+                eng.render_frame_at(230_000_000).unwrap();
+                let mut now = 230_000_000;
+                while eng.has_active_stroke() { now += 16_666_667; eng.render_frame_at(now).unwrap(); }
+                (eng.backend.persistent.clone(), eng.completed_stroke.clone().unwrap())
+            };
+            let (p_split, pst_split) = run_pinch(true);
+            let (p_one, pst_one) = run_pinch(false);
+            assert_eq!(p_split, p_one, "Pinch ({start_strength}) split schedule matches one-packet replay");
+            assert_eq!(pst_split.timed_ink_changes.as_deref(), Some(two.as_slice()), "both Pinch entries survive split delivery");
+            assert_eq!(pst_split.timed_ink_changes, pst_one.timed_ink_changes);
+            let mut p_gen = Vec::new();
+            DabGenerator::generate(&pst_split, layer_core::color::RgbSpace::Srgb, &mut p_gen);
+            assert_eq!(p_gen, p_split, "Pinch ({start_strength}) split delivery matches DabGenerator::generate");
         }
     }
 }
