@@ -201,11 +201,15 @@ fn stroke_last_ink(stroke: &Stroke, last_ink: Option<[[f32; 4]; 2]>) -> [[f32; 4
 
 impl LiveEditDabJob {
     pub fn run(self) -> LiveEditDabOutput {
+        let mut brush = self.brush;
+        if self.stroke.ink_changes.is_some()
+            && let (Some(o), Some(c)) = (self.stroke.brush.second_brush.as_ref(), brush.second_brush.as_mut())
+        { (c.brush.flow, c.main_flow) = (o.brush.flow, o.main_flow); }
         let original_ink = self.stroke.ink_changes.as_deref()
             .map(|changes| (layer_core::StrokeInk::from_brush(&self.stroke.brush), stroke_last_ink(&self.stroke, self.last_ink), changes));
         LiveEditDabOutput(generate_live_dabs(
             &self.stroke.points, &self.stroke.taper_cuts, &self.live_holds, original_ink, self.stroke.pen_up,
-            self.stroke.barrel_twist, self.stroke.ordered_context, self.seed_stroke_id, &self.brush, self.space, self.max_dabs,
+            self.stroke.barrel_twist, self.stroke.ordered_context, self.seed_stroke_id, &brush, self.space, self.max_dabs,
         ))
     }
 
@@ -227,6 +231,7 @@ impl LiveEditDabJob {
             let suffix = LiveEditInkSuffix {
                 down: layer_core::StrokeInk::from_brush(&self.stroke.brush),
                 last: stroke_last_ink(&self.stroke, self.last_ink),
+                second_flow: self.stroke.brush.second_brush.as_ref().map(|s| (s.brush.flow, s.main_flow)),
                 changes: changes.to_vec(),
             };
             bytes.extend(bincode::serde::encode_to_vec(&suffix, bincode::config::standard()).map_err(|e| e.to_string())?);
@@ -1025,7 +1030,7 @@ struct LiveEditDabRequest {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct LiveEditInkSuffix { down: layer_core::StrokeInk, last: [[f32; 4]; 2], changes: Vec<(u32, layer_core::StrokeInk)> }
+struct LiveEditInkSuffix { down: layer_core::StrokeInk, last: [[f32; 4]; 2], second_flow: Option<(f32, Option<f32>)>, changes: Vec<(u32, layer_core::StrokeInk)> }
 
 type PackedDab = ([f32; 32], f32);
 
@@ -1073,6 +1078,9 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
         .transpose()
         .map_err(|e| e.to_string())?;
     let mut brush: BrushSnapshot = serde_json::from_slice(&req.brush_json).map_err(|e| e.to_string())?;
+    if let (Some((f, mf)), Some(s)) = (suffix.as_ref().and_then(|s| s.second_flow), brush.second_brush.as_mut()) {
+        (s.brush.flow, s.main_flow) = (f, mf);
+    }
     brush.prepare_motion_kernels(None);
     let original_ink = suffix.as_ref().map(|s| (s.down, s.last, s.changes.as_slice()));
     let result = generate_live_dabs(

@@ -136,7 +136,7 @@ impl PreviewTip {
             self.preview_taper = estimate.is_some_and(|estimate| estimate.source != TipSource::Real);
         }
         if tip.is_ordered() {
-            tip.preview_ordered(&mut self.ordered_scratch, input.pending, &self.predicted, input.brush, output);
+            tip.preview_ordered(&mut self.ordered_scratch, input.pending, pending_start, input.ink_changes, &self.predicted, input.brush, output);
             return estimate.filter(|_| input.ending.is_none()).map(|e| e.source);
         }
         let has_field = if let Some(model) = generator.preview_model(input.brush, input.real, input.ending.is_some()).filter(|_| input.feedback.enabled) {

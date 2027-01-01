@@ -75,6 +75,7 @@ impl<T: Copy> SharedQueue<T> {
 struct LanePoint {
     xy_p: [f32; 3],
     time_ms: f64,
+    source: f32,
     lean: f32,
     azimuth: f32,
     roll: f32,
@@ -82,7 +83,7 @@ struct LanePoint {
 }
 
 impl LanePoint {
-    fn from_stroke_point(pt: StrokePoint, ctx: OrderedStrokeContext) -> Option<Self> {
+    fn from_stroke_point(pt: StrokePoint, source: f32, ctx: OrderedStrokeContext) -> Option<Self> {
         let raw_p = match ctx.finger_force {
             Some(force) => force,
             None if ctx.is_pen => pt.pressure,
@@ -106,6 +107,7 @@ impl LanePoint {
         Some(Self {
             xy_p: [pt.position.x, pt.position.y, pressure],
             time_ms: f64::from(pt.elapsed_micros) * 1e-3,
+            source,
             lean,
             azimuth,
             roll,
@@ -116,6 +118,7 @@ impl LanePoint {
         Self {
             xy_p: std::array::from_fn(|i| a.xy_p[i] + (b.xy_p[i] - a.xy_p[i]) * t),
             time_ms: a.time_ms + (b.time_ms - a.time_ms) * f64::from(t),
+            source: a.source + (b.source - a.source) * t,
             lean: a.lean + (b.lean - a.lean) * t,
             ..b
         }
@@ -131,6 +134,7 @@ pub struct FilteredSample {
 
 impl FilteredSample {
     pub fn position(self) -> Point { Point { x: self.point.xy_p[0], y: self.point.xy_p[1] } }
+    pub fn source(self) -> f32 { self.point.source }
     pub fn to_stroke_point(self) -> StrokePoint {
         let (s, c) = self.point.azimuth.sin_cos();
         StrokePoint {
@@ -414,7 +418,7 @@ impl PressureLaneStage {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct DestepEntry { sample: FilteredSample, gap_from_prev: f32, arc_screen: f32 }
+struct DestepEntry { sample: FilteredSample, depart: Option<FilteredSample>, gap_from_prev: f32, arc_screen: f32 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DestepMeta { zoom: f32, active: bool, last_emitted_pos: Option<Point> }
@@ -487,9 +491,10 @@ impl PixelDestepStage {
     fn settle_one(&mut self, emit: &mut impl FnMut(FilteredSample)) {
         let adj = self.adjust_at(self.settled);
         self.meta.last_emitted_pos = Some(adj);
-        let mut out = self.entries.at(self.settled).sample;
-        (out.point.xy_p[0], out.point.xy_p[1]) = (adj.x, adj.y);
-        emit(out);
+        let entry = self.entries.at(self.settled);
+        let mut emit_at = |mut s: FilteredSample| { (s.point.xy_p[0], s.point.xy_p[1]) = (adj.x, adj.y); emit(s); };
+        emit_at(entry.sample);
+        if let Some(depart) = entry.depart { emit_at(depart); }
         self.settled += 1;
         while self.settled > 2
             && self.entries.at(self.settled - 1).arc_screen - self.entries.at(1).arc_screen > DESTEP_SUPPORT_PX
@@ -498,7 +503,7 @@ impl PixelDestepStage {
             self.settled -= 1;
         }
     }
-    fn push(&mut self, sample: FilteredSample, emit: &mut impl FnMut(FilteredSample)) {
+    fn push(&mut self, sample: FilteredSample, split_rest: bool, emit: &mut impl FnMut(FilteredSample)) {
         if !self.meta.active { emit(sample); return; }
         let has_pending = self.entries.len() > self.settled;
         let pos = sample.position();
@@ -509,13 +514,16 @@ impl PixelDestepStage {
                 let keep = if has_pending { last_pos } else { self.meta.last_emitted_pos.unwrap_or(pos) };
                 let mut merged = sample;
                 (merged.point.xy_p[0], merged.point.xy_p[1]) = (keep.x, keep.y);
-                if has_pending { last.sample = merged; } else { emit(merged); }
+                if has_pending {
+                    if !split_rest || last.sample.point.source == merged.point.source { last.sample = merged; }
+                    else { last.depart = Some(merged); }
+                } else { emit(merged); }
                 return;
             }
             let gap = d * self.meta.zoom;
             (gap, last.arc_screen + gap)
         } else { (0.0, 0.0) };
-        self.entries.push_back(DestepEntry { sample, gap_from_prev, arc_screen });
+        self.entries.push_back(DestepEntry { sample, depart: None, gap_from_prev, arc_screen });
         while self.settled < self.entries.len() {
             let cur_arc = self.entries.at(self.settled).arc_screen;
             let behind = cur_arc - self.entries.at(0).arc_screen;
@@ -625,13 +633,18 @@ impl OrderedInputPipeline {
         (self.last_time_ms, self.history_time_ms) = (Some(time_ms), next_hist);
         ClockStep { dt: Some(dt), batched, direct_steps, resampler_steps }
     }
-    pub fn step(&mut self, point: Option<StrokePoint>, mut emit: impl FnMut(FilteredSample)) {
-        let Some(pt) = point else { return self.step_lane(None, &mut emit); };
-        if let Some(lane) = LanePoint::from_stroke_point(pt, self.ctx) {
-            self.step_lane(Some(lane), &mut emit);
+    #[cfg(test)]
+    pub fn step(&mut self, point: Option<StrokePoint>, emit: impl FnMut(FilteredSample)) {
+        let src = self.sample_count as f32;
+        self.step_with_source(point.map(|pt| (pt, src)), false, emit);
+    }
+    pub fn step_with_source(&mut self, point: Option<(StrokePoint, f32)>, split_rest: bool, mut emit: impl FnMut(FilteredSample)) {
+        let Some((pt, source)) = point else { return self.step_lane(None, split_rest, &mut emit); };
+        if let Some(lane) = LanePoint::from_stroke_point(pt, source, self.ctx) {
+            self.step_lane(Some(lane), split_rest, &mut emit);
         }
     }
-    fn step_lane(&mut self, lane: Option<LanePoint>, emit: &mut impl FnMut(FilteredSample)) {
+    fn step_lane(&mut self, lane: Option<LanePoint>, split_rest: bool, emit: &mut impl FnMut(FilteredSample)) {
         let fixed = ClockStep {
             dt: Some(self.ctx.period_ms()), batched: false, direct_steps: 1.0, resampler_steps: 1.0,
         };
@@ -647,8 +660,8 @@ impl OrderedInputPipeline {
             (&mut self.motion, &mut self.streamline, &mut self.stabilization, &mut self.lanes, &mut self.destep);
         let mut after_sl = |pt, steps, dt| {
             if stab.meta.radius > 0 {
-                stab.feed(Some((pt, steps)), &mut |sp, sdt| destep.push(lanes.evaluate(sp, sdt), emit));
-            } else { destep.push(lanes.evaluate(pt, dt), emit); }
+                stab.feed(Some((pt, steps)), &mut |sp, sdt| destep.push(lanes.evaluate(sp, sdt), split_rest, emit));
+            } else { destep.push(lanes.evaluate(pt, dt), split_rest, emit); }
         };
         if motion.meta.radius > 0 {
             motion.feed(input.map(|(l, t)| (l, t.resampler_steps)), &mut |pt, _| {
@@ -660,7 +673,7 @@ impl OrderedInputPipeline {
         if input.is_none() {
             streamline.feed(None, &mut after_sl);
             if stab.meta.radius > 0 {
-                stab.feed(None, &mut |sp, sdt| destep.push(lanes.evaluate(sp, sdt), emit));
+                stab.feed(None, &mut |sp, sdt| destep.push(lanes.evaluate(sp, sdt), split_rest, emit));
             }
             destep.drain(emit);
         }
@@ -718,10 +731,10 @@ mod tests {
             Self::from_brush(&brush, cfg.ctx)
         }
         fn push(&mut self, lane: LanePoint, out: &mut Vec<FilteredSample>) {
-            self.step_lane(Some(lane), &mut |s| out.push(s));
+            self.step_lane(Some(lane), false, &mut |s| out.push(s));
         }
         fn finish(&mut self, out: &mut Vec<FilteredSample>) {
-            self.step_lane(None, &mut |s| out.push(s));
+            self.step_lane(None, false, &mut |s| out.push(s));
         }
         fn preview_suffix_into(
             &self,
@@ -743,7 +756,7 @@ mod tests {
     }
 
     fn sample(x: f32, y: f32, p: f32, time_ms: f64) -> LanePoint {
-        LanePoint { xy_p: [x, y, p], time_ms, lean: 0.2, azimuth: 0.5, roll: 0.1, has_pressure: true }
+        LanePoint { xy_p: [x, y, p], time_ms, source: 0.0, lean: 0.2, azimuth: 0.5, roll: 0.1, has_pressure: true }
     }
 
     #[test]
@@ -765,12 +778,12 @@ mod tests {
             position: Point { x: 1.0, y: 2.0 }, pressure: f32::NAN,
             tilt: [1.0, 0.0], twist: 1.0, elapsed_micros: 0,
         };
-        let nonpen = LanePoint::from_stroke_point(nan_pen, OrderedStrokeContext { is_pen: false, ..Default::default() }).unwrap();
+        let nonpen = LanePoint::from_stroke_point(nan_pen, 0.0, OrderedStrokeContext { is_pen: false, ..Default::default() }).unwrap();
         assert_eq!((nonpen.xy_p[2], nonpen.lean, nonpen.azimuth, nonpen.roll), (1.0, 0.0, 0.0, 0.0));
-        let pen_nan_p = LanePoint::from_stroke_point(nan_pen, OrderedStrokeContext::default()).unwrap();
+        let pen_nan_p = LanePoint::from_stroke_point(nan_pen, 0.0, OrderedStrokeContext::default()).unwrap();
         assert_eq!(pen_nan_p.xy_p[2], 0.0);
         let bad = StrokePoint { position: Point { x: f32::NAN, y: 0.0 }, ..nan_pen };
-        assert!(LanePoint::from_stroke_point(bad, OrderedStrokeContext::default()).is_none());
+        assert!(LanePoint::from_stroke_point(bad, 0.0, OrderedStrokeContext::default()).is_none());
 
         let mut pipe = OrderedInputPipeline::new(OrderedFilterConfig { streamline: 0.5, ..Default::default() }, None);
         let mut out = Vec::new();
@@ -781,9 +794,9 @@ mod tests {
         assert_eq!(out.len(), 1);
 
         let pt = StrokePoint { position: Point { x: 4.0, y: 5.0 }, pressure: 0.9, tilt: [0.3, 0.0], twist: 0.5, elapsed_micros: 1000 };
-        let forced = LanePoint::from_stroke_point(pt, OrderedStrokeContext { is_pen: false, finger_force: Some(0.35), ..Default::default() }).unwrap();
+        let forced = LanePoint::from_stroke_point(pt, 0.0, OrderedStrokeContext { is_pen: false, finger_force: Some(0.35), ..Default::default() }).unwrap();
         assert_eq!((forced.xy_p[2], forced.has_pressure, forced.lean, forced.roll), (0.35, true, 0.0, 0.0));
-        let plain_touch = LanePoint::from_stroke_point(pt, OrderedStrokeContext { is_pen: false, ..Default::default() }).unwrap();
+        let plain_touch = LanePoint::from_stroke_point(pt, 0.0, OrderedStrokeContext { is_pen: false, ..Default::default() }).unwrap();
         assert_eq!((plain_touch.xy_p[2], plain_touch.has_pressure), (1.0, false));
     }
 
@@ -1096,7 +1109,7 @@ mod tests {
         let mut out = Vec::new();
         for i in 0..2 {
             let pt = crate::test_support::point(i as f32 + 0.25, 10., 0.6, i * 8000);
-            let s = LanePoint::from_stroke_point(pt, ctx).unwrap();
+            let s = LanePoint::from_stroke_point(pt, i as f32, ctx).unwrap();
             assert!(!s.has_pressure);
             p.step(Some(pt), |s| out.push(s));
         }

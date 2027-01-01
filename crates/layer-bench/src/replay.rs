@@ -291,7 +291,11 @@ fn prepare(canvas: &mut Canvas, contact: &recording::Contact) -> Result<(), Stri
     for _ in next..contact.stroke { canvas.engine.allocate_stroke_id(); }
     let engine = &mut canvas.engine;
     engine.set_tool(contact.tool);
-    engine.set_brush(contact.brush.clone()).map_err(|error| format!("stroke {}: {error:?}", contact.stroke))?;
+    let mut brush = contact.brush.clone();
+    if let (Some((f, mf)), Some(s)) = (contact.second_flow, brush.second_brush.as_mut()) {
+        (s.brush.flow, s.main_flow) = (f, mf);
+    }
+    engine.set_brush(brush).map_err(|error| format!("stroke {}: {error:?}", contact.stroke))?;
     engine.set_pressure_curve(contact.pressure.clone());
     engine.set_tilt_curve(contact.tilt.clone());
     engine.set_instant_feedback(contact.feedback).map_err(|error| format!("stroke {}: {error:?}", contact.stroke))?;

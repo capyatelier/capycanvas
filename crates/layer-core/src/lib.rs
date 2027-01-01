@@ -821,18 +821,14 @@ impl BrushSecond {
         Self::diameter_for(main, self.size_ratio, self.size_offset)
     }
 
+    pub fn flow_for(join: SecondBrushJoin, own: f32, main_flow: Option<f32>, current_main: f32) -> f32 {
+        if !join.paints_outside_main() { return own; }
+        let Some(base) = main_flow.filter(|b| b.is_finite() && *b > 0.0) else { return own; };
+        if current_main == base { own } else { (own * (current_main / base)).clamp(0.0, 1.0) }
+    }
+
     pub fn resolved_flow(&self, main_flow: f32) -> f32 {
-        let own = self.brush.flow;
-        if !self.join.paints_outside_main() {
-            return own;
-        }
-        let Some(base) = self.main_flow else {
-            return own;
-        };
-        if !base.is_finite() || base <= 0.0 || main_flow == base {
-            return own;
-        }
-        (own * (main_flow / base)).clamp(0.0, 1.0)
+        Self::flow_for(self.join, self.brush.flow, self.main_flow, main_flow)
     }
 
     pub fn resolved_brush(&self, main: &BrushSnapshot) -> BrushSnapshot {
@@ -2244,10 +2240,13 @@ impl BrushSnapshot {
         let slider = self.opacity.clamp(0.0, 1.0);
         (self.bounds.minimum_opacity + (self.bounds.maximum_opacity - self.bounds.minimum_opacity) * slider).clamp(0.0, 1.0)
     }
+    pub fn has_strength_scaled_cutoff(&self) -> bool {
+        self.rendering.alpha_threshold > 0.0
+            && self.shape.amplitude_law != AmplitudeLaw::OneSided
+            && matches!(self.rendering.accumulation, BrushAccumulation::Uniform | BrushAccumulation::Max)
+    }
     pub fn strength_scaled_cutoff(&self) -> f32 {
-        let capped_by_strength = self.shape.amplitude_law != AmplitudeLaw::OneSided
-            && matches!(self.rendering.accumulation, BrushAccumulation::Uniform | BrushAccumulation::Max);
-        self.rendering.alpha_threshold * if capped_by_strength { self.flow.clamp(0.0, 1.0) } else { 1.0 }
+        self.rendering.alpha_threshold * if self.has_strength_scaled_cutoff() { self.flow.clamp(0.0, 1.0) } else { 1.0 }
     }
     pub fn dry_style_opacity(&self) -> f32 {
         if self.options.as_deref().is_some_and(|o| o.recursive_mixing) { 1.0 } else { self.resolved_opacity() }

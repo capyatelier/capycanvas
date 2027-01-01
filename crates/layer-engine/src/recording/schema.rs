@@ -7,6 +7,8 @@ pub struct Contact {
     pub stroke: u64,
     pub tool: StrokeTool,
     pub brush: BrushSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_flow: Option<(f32, Option<f32>)>,
     pub preset: Option<u32>,
     pub pressure: PressureCurve,
     pub tilt: TiltCurve,

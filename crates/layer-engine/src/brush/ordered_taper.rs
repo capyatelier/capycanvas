@@ -153,26 +153,26 @@ impl RawTrack {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PendingPose {
     pub pose: DynamicPoint, pub chord: [f32; 2],
-    pub heading_rad: Option<f32>, pub initial_direction: Option<f32>, pub first: bool,
+    pub heading_rad: Option<f32>, pub initial_direction: Option<f32>, pub first: bool, pub run_start: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct WalkCheckpoint {
     pub heading_vec: [f32; 2], pub heading_rad: Option<f32>, pub initial_direction: Option<f32>,
-    pub pending_gap: Option<f32>, pub gap_index: u32, pub moved: bool, pub pose_ordinal: usize,
+    pub pending_gap: Option<f32>, pub gap_index: u32, pub moved: bool, pub pose_ordinal: usize, pub pending_start: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RecordedChord {
     pub p0: Option<DynamicPoint>, pub p1: DynamicPoint, pub p2: DynamicPoint, pub p3: Option<DynamicPoint>,
-    pub end_distance: f32, pub cp: WalkCheckpoint,
+    pub end_distance: f32, pub cp: WalkCheckpoint, pub depart_silent: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct OrderedTaper {
     pub plan: OrderedTaperPlan, pub raw: RawTrack, pub knots: Vec<f32>,
     pub poses: VecDeque<PendingPose>, pub emitted_poses: usize, pub start_walked: bool,
-    pub chords: VecDeque<RecordedChord>, pub extension_len: f32,
+    pub chords: VecDeque<RecordedChord>, pub extension_len: f32, pub emit_pending_start: bool,
 }
 
 impl OrderedTaper {
@@ -180,7 +180,7 @@ impl OrderedTaper {
         Self {
             plan, raw: RawTrack::default(), knots: vec![0.0], poses: VecDeque::new(), emitted_poses: 0,
             start_walked: plan.start <= 0.0 || plan.clock == TaperClock::Classic,
-            chords: VecDeque::new(), extension_len: 0.0,
+            chords: VecDeque::new(), extension_len: 0.0, emit_pending_start: false,
         }
     }
     pub(super) fn pose_end(&self) -> usize { self.emitted_poses + self.poses.len() }

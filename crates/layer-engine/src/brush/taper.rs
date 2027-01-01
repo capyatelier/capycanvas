@@ -1,6 +1,6 @@
 use super::{
     completion, connect_contact, corners::{CornerPoint, is_corner_dab, sharpens}, dry_radii, extend_link, has_completions, ContactLink,
-    incoming_heading, pose_diameter, pose_flow, random_variant, size_jitter, supports_tip_variation, tip_diameter,
+    incoming_heading, pose_diameter, random_variant, size_jitter, supports_tip_variation, tip_diameter,
     DabGenerator, DynamicPoint, EvaluatedDab, Evaluation,
 };
 use layer_core::{
@@ -473,12 +473,12 @@ impl Profile {
     }
 }
 
-fn between(from: DynamicPoint, to: DynamicPoint, t: f32, brush: &BrushSnapshot, space: RgbSpace) -> DynamicPoint {
+fn between(from: DynamicPoint, to: DynamicPoint, t: f32, down: StrokeInk, space: RgbSpace) -> DynamicPoint {
     let elapsed = (f64::from(from.point.elapsed_micros)
         + (f64::from(to.point.elapsed_micros) - f64::from(from.point.elapsed_micros)) * f64::from(t)) as u32;
     let twist = super::mix_angle_unwrapped(from.point.twist, to.point.twist, t, std::f32::consts::TAU);
     let dir = super::mix_angle_unwrapped(from.direction_turns, to.direction_turns, t, 1.0);
-    super::lerp_dynamic(from, to, t, elapsed, twist, dir, (brush, space))
+    super::lerp_dynamic(from, to, t, elapsed, twist, dir, (down, space))
 }
 
 fn same_ink_tone(a: Option<StrokeInk>, b: Option<StrokeInk>) -> bool {
@@ -1199,6 +1199,8 @@ impl HeldStroke {
                     if let Some(stamp) = plan.stamp
                         && let Some(&(prev, prev_dab, _)) = list.last()
                         && index > prev + 1
+                        && !chain.get(index).run_start
+                        && !(prev + 1..index).any(|inner| chain.get(inner).run_start)
                         && !stamp.pair_fits((prev_dab, chain.distance(prev), chain.get(prev).copies), (shaped, chain.distance(index), chain.get(index).copies), index - prev)
                     {
                         list.extend((prev + 1..index).map(|inner| (inner, eval(inner).0, false)));
@@ -1208,21 +1210,26 @@ impl HeldStroke {
                         || (plan.stamp.is_some() && index < held && !tapered && self.outline.kept.binary_search(&(base + index as u64)).is_ok());
                     list.push((index, shaped, pinned));
                 }
-                kept = selection_by(list.len(), |a, m, e| match plan.stamp {
-                    Some(stamp) => {
-                        let ((ia, da, _), (im, dm, pin), (ie, de, _)) = (list[a], list[m], list[e]);
-                        let span = ie - ia;
-                        !pin && stamp.pair_fits((da, chain.distance(ia), chain.get(ia).copies), (de, chain.distance(ie), chain.get(ie).copies), span)
-                            && stamp.inner_ok((&da, &de), &dm, chain.get(im).copies, span, scale)
-                    }
-                    None => chain.get(list[a].0).copies > 0
-                        && chain.get(list[m].0).copies > 0 && !chain.get(list[m].0).run_start
-                        && chain.get(list[e].0).copies > 0 && !chain.get(list[e].0).run_start
-                        && same_ink_tone(chain.get(list[a].0).pose.base_ink, chain.get(list[m].0).pose.base_ink)
-                        && same_ink_tone(chain.get(list[e].0).pose.base_ink, chain.get(list[m].0).pose.base_ink)
-                        && (chain.distance(list[m].0) / plan.unit).floor() == (chain.distance(list[m - 1].0) / plan.unit).floor()
-                        && redundant_at(&list[a].1, &list[e].1, &list[m].1, scale, THIN_SHARE).is_some(),
-                }).into_iter().map(|pos| list[pos].0).collect();
+                kept = if let Some(stamp) = plan.stamp {
+                    list.chunk_by(|_, b| !chain.get(b.0).run_start).flat_map(|sub| {
+                        selection_by(sub.len(), |a, m, e| {
+                            let ((ia, da, _), (im, dm, pin), (ie, de, _)) = (sub[a], sub[m], sub[e]);
+                            let span = ie - ia;
+                            !pin && stamp.pair_fits((da, chain.distance(ia), chain.get(ia).copies), (de, chain.distance(ie), chain.get(ie).copies), span)
+                                && stamp.inner_ok((&da, &de), &dm, chain.get(im).copies, span, scale)
+                        }).into_iter().map(|pos| sub[pos].0)
+                    }).collect()
+                } else {
+                    selection_by(list.len(), |a, m, e| {
+                        chain.get(list[a].0).copies > 0
+                            && chain.get(list[m].0).copies > 0 && !chain.get(list[m].0).run_start
+                            && chain.get(list[e].0).copies > 0 && !chain.get(list[e].0).run_start
+                            && same_ink_tone(chain.get(list[a].0).pose.base_ink, chain.get(list[m].0).pose.base_ink)
+                            && same_ink_tone(chain.get(list[e].0).pose.base_ink, chain.get(list[m].0).pose.base_ink)
+                            && (chain.distance(list[m].0) / plan.unit).floor() == (chain.distance(list[m - 1].0) / plan.unit).floor()
+                            && redundant_at(&list[a].1, &list[e].1, &list[m].1, scale, THIN_SHARE).is_some()
+                    }).into_iter().map(|pos| list[pos].0).collect()
+                };
             }
             let split = kept.partition_point(|index| *index < held);
             let collected = (collect_contacts(&mut kept[..split].iter().copied()), collect_contacts(&mut kept[split..].iter().copied()));
@@ -1345,7 +1352,9 @@ fn compensate_stamp_flow(chain: &Chain<'_>, kept: &[usize], dabs: &mut [Dab]) {
     let mut offset = 0;
     for (pos, &index) in kept.iter().enumerate() {
         let copies = usize::from(chain.get(index).copies);
-        let weight = 0.5 * (if pos > 0 { index - kept[pos - 1] } else { 1 } + if pos + 1 < kept.len() { kept[pos + 1] - index } else { 1 }) as f32;
+        let left = if pos > 0 && !chain.get(index).run_start { index - kept[pos - 1] } else { 1 };
+        let right = if pos + 1 < kept.len() && !chain.get(kept[pos + 1]).run_start { kept[pos + 1] - index } else { 1 };
+        let weight = 0.5 * (left + right) as f32;
         if copies == 1 && weight > 1. && let Some(dab) = dabs.get_mut(offset) && dab.hardness <= SOFT_FLOW_MAX_HARDNESS {
             let alpha = dab.color_rgba_linear[3].clamp(0., 1.);
             let dose = (dab.flow * alpha).clamp(0., 1.);
@@ -1447,7 +1456,7 @@ impl DabGenerator {
         if let Some(dry) = brush.contact.and_then(|c| c.dry) {
             let tilt = pose.point.tilt[0].hypot(pose.point.tilt[1]);
             let radii = dry_radii([diameter * 0.5, diameter * 0.5 / brush.aspect], dry.pose(tilt));
-            let base_flow = pose_flow(pose, brush);
+            let base_flow = self.local_flow(pose.base_ink, brush);
             contact[0] = (shaped * brush.contact.unwrap().pressure_gain).clamp(0., 1.) * base_flow;
             return Dab { radii, contact, ..*template };
         }
@@ -1619,8 +1628,9 @@ impl DabGenerator {
                         profile.transfer(pose.stroke_distance, before.peak.max(pressure), profile.reach_after(&before, pressure))
                     };
                     let measure = |dab: &Dab| (dab.radii[0] * 2., if dry { dab.contact[0] } else { 0. });
+                    let down = self.base_down_ink(brush);
                     let at = |t: f32| {
-                        let pose = between(before.pose, record.pose, t, brush, self.space);
+                        let pose = between(before.pose, record.pose, t, down, self.space);
                         let transfer = transfer_at(pose);
                         measure(&self.evaluate_variant(&mut Evaluation::default(), pose, brush, record.variant, record.index, transfer).dab)
                     };
@@ -1630,7 +1640,7 @@ impl DabGenerator {
                     let inserted = match thinning {
                         Some(scale) => {
                             let candidate = |t: f32| {
-                                let pose = between(before.pose, record.pose, t, brush, self.space);
+                                let pose = between(before.pose, record.pose, t, down, self.space);
                                 let transfer = transfer_at(pose);
                                 let centre = Point { x: last.center.x + (dab.center.x - last.center.x) * t, y: last.center.y + (dab.center.y - last.center.y) * t };
                                 Dab { center: centre, ..self.estimated(brush, &profile.plan, &dab, record, pose, transfer) }
@@ -1658,7 +1668,7 @@ impl DabGenerator {
                         None => inserted,
                     };
                     for t in inserted {
-                        let pose = between(before.pose, record.pose, t, brush, self.space);
+                        let pose = between(before.pose, record.pose, t, down, self.space);
                         let transfer = transfer_at(pose);
                         let evaluated = self.evaluate_variant(&mut Evaluation::default(), pose, brush, record.variant, record.index, transfer);
                         let mut inserted = shaped_dab(&evaluated, random_variant(record.copy_seed));
