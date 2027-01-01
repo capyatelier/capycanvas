@@ -2,56 +2,58 @@
 enum TextDragKind { BalloonCorner, BalloonTail, BalloonSlider, BalloonStretch, BoxSide, SizeSlider, CurveStart, OpenSize, OpenColor }
 const TEXT_DRAGS: [TextDragKind; 9] = [TextDragKind::BalloonCorner, TextDragKind::BalloonTail, TextDragKind::BalloonSlider, TextDragKind::BalloonStretch, TextDragKind::BoxSide, TextDragKind::SizeSlider, TextDragKind::CurveStart, TextDragKind::OpenSize, TextDragKind::OpenColor];
 
-struct TextDrag { s: UiSession<Recorder>, kind: TextDragKind, layer: OccurrenceHandle, start: [f64; 2], step: [f64; 2], before: VectorObject, clock: u64 }
+struct TextDrag { s: Box<UiSession<Recorder>>, kind: TextDragKind, layer: OccurrenceHandle, start: [f64; 2], step: [f64; 2], before: VectorObject, clock: u64 }
 
 fn text_drag(kind: TextDragKind) -> TextDrag {
     use super::text_balloon::BalloonHandleKind;
-    let balloon_handle = |s: &UiSession<Recorder>, wanted: fn(BalloonHandleKind) -> bool| {
+    fn balloon_handle(s: &UiSession<Recorder>, wanted: fn(BalloonHandleKind) -> bool) -> [f64; 2] {
         let (_, _, path, to_canvas) = s.selected_single_balloon().unwrap();
         super::text_balloon::balloon_handles(&path, 1, to_canvas).into_iter().find(|handle| wanted(handle.kind)).unwrap().canvas_point
-    };
-    let (mut s, start, step) = match kind {
-        TextDragKind::BalloonCorner => {
+    }
+    type Prepared = (Box<UiSession<Recorder>>, [f64; 2], [f64; 2]);
+    let prepare: fn() -> Prepared = match kind {
+        TextDragKind::BalloonCorner => || {
             let (s, ..) = steady_balloon(BalloonShape::Oval, true);
             let start = balloon_handle(&s, |kind| matches!(kind, BalloonHandleKind::Body { corner: [1, 1], .. }));
-            (s, start, [-14., 6.])
-        }
-        TextDragKind::BalloonTail => {
+            (Box::new(s), start, [-14., 6.])
+        },
+        TextDragKind::BalloonTail => || {
             let (s, ..) = steady_balloon(BalloonShape::Oval, true);
             let start = balloon_handle(&s, |kind| matches!(kind, BalloonHandleKind::TailTip { .. }));
-            (s, start, [12., 6.])
-        }
-        TextDragKind::BalloonSlider => (steady_balloon(BalloonShape::Rounded, true).0, [8., 0.], [8., 0.]),
-        TextDragKind::BalloonStretch => {
+            (Box::new(s), start, [12., 6.])
+        },
+        TextDragKind::BalloonSlider => || (Box::new(steady_balloon(BalloonShape::Rounded, true).0), [8., 0.], [8., 0.]),
+        TextDragKind::BalloonStretch => || {
             let (mut s, layer, balloons) = balloons_on_one_layer();
             s.select_vector_items(layer, balloons.into()).unwrap();
             let unit = s.vector_frame().unwrap().unit;
             let (start, wider) = (unit.map([1., 0.5]), unit.map([1.1, 0.5]));
-            (s, start, [wider[0] - start[0], wider[1] - start[1]])
-        }
-        TextDragKind::BoxSide => {
+            (Box::new(s), start, [wider[0] - start[0], wider[1] - start[1]])
+        },
+        TextDragKind::BoxSide => || {
             let s = open_box_for_steady_test("wide words wrap nicely here", TextFlow::Horizontal, [180., 220.], [560., 300.], 36.);
             let [_, top, right, bottom] = overlay_frame_doc_bounds(&s).unwrap();
-            (s, [right, 0.5 * (top + bottom)], [-30., 0.])
-        }
-        TextDragKind::OpenSize | TextDragKind::OpenColor => {
+            (Box::new(s), [right, 0.5 * (top + bottom)], [-30., 0.])
+        },
+        TextDragKind::OpenSize | TextDragKind::OpenColor => || {
             let mut s = open_box_for_steady_test("wide words wrap nicely here", TextFlow::Horizontal, [180., 220.], [560., 300.], 36.);
             text(&mut s, TextAction::SelectAll);
-            (s, [40., 0.], [5., 0.])
-        }
-        TextDragKind::SizeSlider => {
+            (Box::new(s), [40., 0.], [5., 0.])
+        },
+        TextDragKind::SizeSlider => || {
             let mut s = typing_session();
             start_text(&mut s);
             write(&mut s, "Dear");
             text(&mut s, TextAction::Done);
-            (s, [30., 0.], [5., 0.])
-        }
-        TextDragKind::CurveStart => {
+            (Box::new(s), [30., 0.], [5., 0.])
+        },
+        TextDragKind::CurveStart => || {
             let (s, _) = write_on_line("Sea");
             let start = grips(&s)[0];
-            (s, start, [20., 0.])
-        }
+            (Box::new(s), start, [20., 0.])
+        },
     };
+    let (mut s, start, step) = prepare();
     s.frame(900_000_000, 900_000_000).unwrap();
     let layer = saved_texts(&s)[0].0;
     let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
