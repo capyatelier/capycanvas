@@ -627,3 +627,112 @@ fn curve_double_tap_uses_shared_positional_pick_across_effects_brush_and_calibra
         }
     }
 }
+
+#[test]
+fn pen_down_finishes_installed_effect_numbers_and_preserves_other_drawing_edits() {
+    let pen_ev = |app: &UiSession<Recorder>, tool, phase, seq| layer_engine::PenEvent {
+        surface_position: layer_core::Point { x: 16.0, y: 16.0 },
+        pressure: if phase == PenPhase::Down { 1.0 } else { 0.0 },
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        timestamp_ns: seq * 10_000_000,
+        sequence: seq,
+        device_id: 1,
+        tool,
+        phase,
+        flags: layer_engine::SampleFlags::PRIMARY,
+        view_revision: app.state.camera.revision,
+    };
+
+    for tool in [layer_engine::ToolKind::Pen, layer_engine::ToolKind::Eraser] {
+        let mut app = session(Platform::Gtk);
+        app.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "brightness_contrast".into() } }).unwrap();
+        let control = app.state.layer_properties.controls.iter().find(|c| matches!(c.value, layer_core::EffectValue::Number(_))).unwrap();
+        let key = control.key.clone();
+        let layer = occurrence_token(app.engine.document().working.occurrence.unwrap());
+        let layer_core::EffectValue::Number(initial) = control.value else { unreachable!() };
+        let gesture = |phase, operation| UiAction::Effect {
+            action: EffectAction::Gesture { phase, action: Box::new(EffectAction::Number { layer, key: key.clone(), operation }) },
+        };
+        let undo0 = app.engine.undo_len();
+        app.dispatch(gesture(ContactPhase::Down, NumericOperation::Value { value: f64::from(initial) })).unwrap();
+        app.dispatch(gesture(ContactPhase::Move, NumericOperation::Position { position: 0.75 })).unwrap();
+        assert!(app.effect_gesture.is_some());
+        let at_mid = app.engine.document().scene().effect(occurrence_handle(layer).unwrap()).unwrap().value(&key).cloned();
+
+        app.pen(pen_ev(&app, tool, PenPhase::Down, 1));
+        assert!(app.effect_gesture.is_none(), "{tool:?}: installed effect number must finish at pen Down");
+        assert_eq!(app.engine.undo_len(), undo0 + 1, "{tool:?}: installed effect number committed at pen Down");
+        app.dispatch(gesture(ContactPhase::Move, NumericOperation::Position { position: 0.25 })).unwrap();
+        app.dispatch(gesture(ContactPhase::Up, NumericOperation::Position { position: 0.25 })).unwrap();
+        assert_eq!(app.engine.document().scene().effect(occurrence_handle(layer).unwrap()).unwrap().value(&key).cloned(), at_mid);
+        app.pen(pen_ev(&app, tool, PenPhase::Cancel, 2));
+    }
+
+    for tool in [layer_engine::ToolKind::Mouse, layer_engine::ToolKind::Finger] {
+        let mut app = session(Platform::Gtk);
+        app.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "brightness_contrast".into() } }).unwrap();
+        let control = app.state.layer_properties.controls.iter().find(|c| matches!(c.value, layer_core::EffectValue::Number(_))).unwrap();
+        let key = control.key.clone();
+        let layer = occurrence_token(app.engine.document().working.occurrence.unwrap());
+        let layer_core::EffectValue::Number(initial) = control.value else { unreachable!() };
+        let gesture = |phase, operation| UiAction::Effect {
+            action: EffectAction::Gesture { phase, action: Box::new(EffectAction::Number { layer, key: key.clone(), operation }) },
+        };
+        let undo0 = app.engine.undo_len();
+        app.dispatch(gesture(ContactPhase::Down, NumericOperation::Value { value: f64::from(initial) })).unwrap();
+        app.dispatch(gesture(ContactPhase::Move, NumericOperation::Position { position: 0.75 })).unwrap();
+        app.pen(pen_ev(&app, tool, PenPhase::Down, 1));
+        assert!(app.effect_gesture.is_some(), "{tool:?}: non-pen Down must not finish installed effect number");
+        assert_eq!(app.engine.undo_len(), undo0);
+        app.pen(pen_ev(&app, tool, PenPhase::Cancel, 2));
+    }
+
+    {
+        let mut app = session(Platform::Gtk);
+        app.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "brightness_contrast".into() } }).unwrap();
+        let (layer, key, initial) = app.state.settings_bar.as_ref().unwrap().items.iter().find_map(|item| match &item.option {
+            ToolOption::Property { layer, control, .. } => match control.value {
+                layer_core::EffectValue::Number(v) => Some((*layer, control.key.clone(), v)),
+                _ => None,
+            },
+            _ => None,
+        }).unwrap();
+        let gesture = |phase, operation| UiAction::Effect {
+            action: EffectAction::Gesture { phase, action: Box::new(EffectAction::Number { layer, key: key.clone(), operation }) },
+        };
+        app.dispatch(gesture(ContactPhase::Down, NumericOperation::Value { value: f64::from(initial) })).unwrap();
+        app.dispatch(gesture(ContactPhase::Move, NumericOperation::Position { position: 0.75 })).unwrap();
+        app.pen(pen_ev(&app, layer_engine::ToolKind::Pen, PenPhase::Down, 1));
+        assert!(app.effect_gesture.is_some(), "filter trial gesture must stay open at pen Down");
+        app.pen(pen_ev(&app, layer_engine::ToolKind::Pen, PenPhase::Cancel, 2));
+    }
+
+    {
+        let mut app = session(Platform::Gtk);
+        app.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "curves".into() } }).unwrap();
+        let layer = occurrence_token(app.engine.document().working.occurrence.unwrap());
+        let key = app.state.layer_properties.controls.iter().find(|c| c.curve.is_some()).unwrap().key.clone();
+        let epoch = app.state.layer_properties.epoch;
+        app.dispatch(UiAction::Effect {
+            action: EffectAction::CurveContact { layer, key, epoch, phase: ContactPhase::Down, point: [127.5, 127.5], extent: [255.0, 255.0], pick_radius: None },
+        }).unwrap();
+        assert!(app.effect_gesture.is_some());
+        app.pen(pen_ev(&app, layer_engine::ToolKind::Pen, PenPhase::Down, 1));
+        assert!(app.effect_gesture.is_some(), "installed effect curve must stay open at pen Down");
+        app.pen(pen_ev(&app, layer_engine::ToolKind::Pen, PenPhase::Cancel, 2));
+    }
+
+    {
+        let mut app = session(Platform::Gtk);
+        let layer = occurrence_token(app.engine.document().working.occurrence.unwrap());
+        app.dispatch(UiAction::Effect {
+            action: EffectAction::Gesture { phase: ContactPhase::Down, action: Box::new(EffectAction::LayerOpacity { layer, opacity: 0.5 }) },
+        }).unwrap();
+        assert!(app.effect_gesture.is_some());
+        app.pen(pen_ev(&app, layer_engine::ToolKind::Pen, PenPhase::Down, 1));
+        assert!(app.effect_gesture.is_some(), "layer opacity gesture must stay open at pen Down");
+        app.pen(pen_ev(&app, layer_engine::ToolKind::Pen, PenPhase::Cancel, 2));
+    }
+}

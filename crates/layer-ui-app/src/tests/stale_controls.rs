@@ -15670,29 +15670,63 @@ fn a_resting_finger_keeps_its_brush_rail_when_the_pen_lands_on_paper() {
     }
 }
 
+fn feed_paper(h: &mut ReproHarness, actions: &[ctk_runtime::router::RouterAction]) -> usize {
+    let mut count = 0;
+    for act in actions {
+        if let ctk_runtime::router::RouterAction::ContentContact { batch, .. } = act {
+            for sample in batch.samples() {
+                let ev = layer_engine::PenEvent {
+                    view_revision: h.session.state().camera.revision,
+                    flags: layer_engine::SampleFlags::PRIMARY,
+                    ..layer_engine::PenEvent::from_sample(batch, sample, h.seq)
+                };
+                h.seq += 1;
+                h.session.pen(ev);
+                count += 1;
+            }
+            let _ = h.session.frame(h.now + MS, h.now + 16 * MS).unwrap();
+        }
+    }
+    count
+}
+
+fn assert_two_whole_strokes(h: &ReproHarness, case: &str) {
+    use layer_engine::recording::Record;
+    let bytes = h.session.engine().recording.lock().unwrap().bytes().unwrap();
+    let recs = layer_engine::recording::read(bytes.as_slice()).unwrap();
+    let mut strokes: Vec<Vec<layer_engine::PenPhase>> = Vec::new();
+    let mut clean_ends = 0usize;
+    let mut cur: Option<Vec<layer_engine::PenPhase>> = None;
+    for rec in recs {
+        match rec {
+            Record::Raw { event, .. } => {
+                if event.phase == layer_engine::PenPhase::Down {
+                    if let Some(prev) = cur.replace(vec![event.phase]) { strokes.push(prev); }
+                } else if let Some(v) = cur.as_mut() {
+                    v.push(event.phase);
+                }
+            }
+            Record::End { cancelled, interrupted } => {
+                assert!(!cancelled && !interrupted, "{case}: End must be clean");
+                clean_ends += 1;
+                if let Some(prev) = cur.take() { strokes.push(prev); }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(clean_ends, 2, "{case}: two clean Ends");
+    assert_eq!(strokes.len(), 2, "{case}: two recorded strokes: {strokes:?}");
+    for (i, phases) in strokes.iter().enumerate() {
+        assert_eq!(phases.first(), Some(&layer_engine::PenPhase::Down), "{case} stroke {i}: starts with Down");
+        assert!(phases.contains(&layer_engine::PenPhase::Move), "{case} stroke {i}: contains Move");
+        assert_eq!(phases.last(), Some(&layer_engine::PenPhase::Up), "{case} stroke {i}: ends with Up");
+    }
+}
+
 #[test]
 fn a_pen_starts_a_stroke_through_the_preview_of_a_held_brush_rail() {
-    use ctk_runtime::router::{PenPhase, RouterAction};
+    use ctk_runtime::router::PenPhase;
 
-    let feed_paper = |h: &mut ReproHarness, actions: &[RouterAction]| -> usize {
-        let mut count = 0;
-        for act in actions {
-            if let RouterAction::ContentContact { batch, .. } = act {
-                for sample in batch.samples() {
-                    let ev = layer_engine::PenEvent {
-                        view_revision: h.session.state().camera.revision,
-                        flags: layer_engine::SampleFlags::PRIMARY,
-                        ..layer_engine::PenEvent::from_sample(batch, sample, h.seq)
-                    };
-                    h.seq += 1;
-                    h.session.pen(ev);
-                    count += 1;
-                }
-                let _ = h.session.frame(h.now + MS, h.now + 16 * MS).unwrap();
-            }
-        }
-        count
-    };
     let setup_scaled = |vp: [f32; 2], scale: f32, hand: ctk::DrawingHand, phone_grid: bool| {
         let phys = [(vp[0] * scale) as u32, (vp[1] * scale) as u32];
         let mut session = test_session_with_preset(Platform::Android, phys, WorkspacePreset::Painter);
@@ -15902,29 +15936,10 @@ fn a_pen_starts_a_stroke_through_the_preview_of_a_held_brush_rail() {
 
 #[test]
 fn a_pen_draws_on_paper_while_a_finger_holds_settings_more() {
-    use ctk_runtime::router::{PenPhase, RouterAction};
+    use ctk_runtime::router::PenPhase;
 
     let vp = [1440.0, 900.0];
     let right_tilt = [0.35, 0.0];
-    let feed_paper = |h: &mut ReproHarness, actions: &[RouterAction]| -> usize {
-        let mut count = 0;
-        for act in actions {
-            if let RouterAction::ContentContact { batch, .. } = act {
-                for sample in batch.samples() {
-                    let ev = layer_engine::PenEvent {
-                        view_revision: h.session.state().camera.revision,
-                        flags: layer_engine::SampleFlags::PRIMARY,
-                        ..layer_engine::PenEvent::from_sample(batch, sample, h.seq)
-                    };
-                    h.seq += 1;
-                    h.session.pen(ev);
-                    count += 1;
-                }
-                let _ = h.session.frame(h.now + MS, h.now + 16 * MS).unwrap();
-            }
-        }
-        count
-    };
     let a11y_rect = |h: &mut ReproHarness, author: &str| -> Option<ctk_scene::Rect> {
         h.host.build_accessibility_tree().nodes.iter()
             .find(|(_, n)| n.author_id() == Some(author))
@@ -15971,38 +15986,6 @@ fn a_pen_draws_on_paper_while_a_finger_holds_settings_more() {
         r.set_palm(hand, ignore_fingers);
         r.sync(scene.scene.hit_regions);
         (h, r)
-    };
-    let assert_two_whole_strokes = |h: &ReproHarness, case: &str| {
-        use layer_engine::recording::Record;
-        let bytes = h.session.engine().recording.lock().unwrap().bytes().unwrap();
-        let recs = layer_engine::recording::read(bytes.as_slice()).unwrap();
-        let mut strokes: Vec<Vec<layer_engine::PenPhase>> = Vec::new();
-        let mut clean_ends = 0usize;
-        let mut cur: Option<Vec<layer_engine::PenPhase>> = None;
-        for rec in recs {
-            match rec {
-                Record::Raw { event, .. } => {
-                    if event.phase == layer_engine::PenPhase::Down {
-                        if let Some(prev) = cur.replace(vec![event.phase]) { strokes.push(prev); }
-                    } else if let Some(v) = cur.as_mut() {
-                        v.push(event.phase);
-                    }
-                }
-                Record::End { cancelled, interrupted } => {
-                    assert!(!cancelled && !interrupted, "{case}: End must be clean");
-                    clean_ends += 1;
-                    if let Some(prev) = cur.take() { strokes.push(prev); }
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(clean_ends, 2, "{case}: two clean Ends");
-        assert_eq!(strokes.len(), 2, "{case}: two recorded strokes: {strokes:?}");
-        for (i, phases) in strokes.iter().enumerate() {
-            assert_eq!(phases.first(), Some(&layer_engine::PenPhase::Down), "{case} stroke {i}: starts with Down");
-            assert!(phases.contains(&layer_engine::PenPhase::Move), "{case} stroke {i}: contains Move");
-            assert_eq!(phases.last(), Some(&layer_engine::PenPhase::Up), "{case} stroke {i}: ends with Up");
-        }
     };
 
     {
@@ -16266,4 +16249,485 @@ fn a_pen_draws_on_paper_while_a_finger_holds_settings_more() {
         assert_eq!(h.session.engine().undo_len(), undo_after_push + 2, "{case}: prior Amount edit + new Push are two separate commits");
         assert!(!h.host.has_pointer_capture());
     }
+}
+
+#[test]
+fn a_held_document_dial_finishes_at_pen_down_and_commits_separately() {
+    use ctk_runtime::router::PenPhase;
+    use layer_ui::Panel;
+    use layer_ui::parameter_pad::ParameterDialGeometry;
+
+    let vp = DESKTOP_PAIR_VP;
+    let left_tilt = [-0.35, 0.0];
+
+    let dispatch_outcome = |h: &mut ReproHarness, out: crate::UiEventOutcome| -> (Vec<String>, Vec<bool>) {
+        let mut errs = Vec::new();
+        let mut admitted = Vec::new();
+        for op in out.ops {
+            if let crate::AppOutputOp::Action(cmd) = op {
+                match cmd {
+                    crate::SessionCommand::Ui { action, .. } => match h.session.dispatch_user_action(action) {
+                        Ok(ch) => admitted.push(ch.control_admitted),
+                        Err(e) => errs.push(e),
+                    },
+                    crate::SessionCommand::Proof(action) => match layer_ui::proof_panel::apply(&mut h.session, action) {
+                        Ok(ch) => admitted.push(ch.control_admitted),
+                        Err(e) => errs.push(format!("{e:?}")),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        h.publish();
+        (errs, admitted)
+    };
+    let send_touch = |h: &mut ReproHarness, r: &mut crate::tests::TestRouter, slot: i32, phase: PointerPhase, pos: [f32; 2], t: u64| {
+        h.now = t;
+        let out = r.touch(&mut h.host, slot, phase, pos, (vp, 1.0), t);
+        dispatch_outcome(h, out)
+    };
+    let hold_shift = |h: &mut ReproHarness| {
+        h.session.input(layer_ui::UiInput::Key {
+            key: "Shift_L".into(),
+            latin: None,
+            pressed: true,
+            repeat: false,
+            modifiers: layer_ui::Modifiers::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+        assert_eq!(h.session.navigation_mode(), Some(layer_ui::NavigationMode::StraightLine));
+    };
+    let setup_proof = || -> (Box<ReproHarness>, Box<crate::tests::TestRouter>, ctk_scene::Rect, ParameterDialGeometry) {
+        let mut h = Box::new(make_live_proof_sdr_harness());
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::FillView });
+        let scene = h.build();
+        let (dial_r, dial_sz) = h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit) {
+            Some((Panel::Proof, PanelPart::ProofDial { size, .. })) => Some((*r, size)),
+            _ => None,
+        }).expect("Proof SDR dial");
+        let geom = ParameterDialGeometry::new(dial_sz).expect("Proof dial geometry");
+        let mut r = Box::new(crate::tests::TestRouter::new());
+        r.set_layout(vp, 1.0);
+        r.set_palm(ctk::DrawingHand::Left, false);
+        r.sync(scene.scene.hit_regions);
+        (h, r, dial_r, geom)
+    };
+    let setup_paper = || -> (Box<ReproHarness>, Box<crate::tests::TestRouter>, ctk_scene::Rect) {
+        let mut h = Box::new(ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator));
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        h.apply_user([UiAction::Effect { action: EffectAction::Insert { effect: "paper".into() } }]);
+        h.dispatch_and_publish(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetPanelVisible { panel: Panel::Properties, visible: true },
+        });
+        if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::Properties) {
+            h.dispatch_and_publish(UiAction::SelectPanelTab { group, panel: Panel::Properties });
+        }
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::FillView });
+        sync_repro_host(&mut h);
+        let scene = h.build();
+        let dial_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| match h.host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::NumericDial { id: crate::SliderId::LayerProperty { key, .. }, .. })) if key == "light" => Some(*r),
+            _ => None,
+        }).expect("Paper light NumericDial");
+        let mut r = Box::new(crate::tests::TestRouter::new());
+        r.set_layout(vp, 1.0);
+        r.set_palm(ctk::DrawingHand::Left, false);
+        r.sync(scene.scene.hit_regions);
+        (h, r, dial_r)
+    };
+    let paper_light = |h: &ReproHarness| -> f32 {
+        h.session.state().layer_properties.controls.iter().find_map(|c| {
+            (c.key == "light").then_some(match c.value { layer_core::EffectValue::Number(v) => v, _ => -1.0 })
+        }).expect("paper light value")
+    };
+    let world = |r: ctk_scene::Rect, pt: [f32; 2]| [r.x + pt[0], r.y + pt[1]];
+
+    fn run_dial_journey<V: Copy + std::fmt::Debug>(
+        case: &str,
+        (mut h, mut r): (Box<ReproHarness>, Box<crate::tests::TestRouter>),
+        (start_pt, mid_pt, end_pt, pen_start): ([f32; 2], [f32; 2], [f32; 2], [f32; 2]),
+        (move_first, pen_lifts_first, shift_line): (bool, bool, bool),
+        (send_touch, hold_shift): (
+            &impl Fn(&mut ReproHarness, &mut crate::tests::TestRouter, i32, PointerPhase, [f32; 2], u64) -> (Vec<String>, Vec<bool>),
+            &impl Fn(&mut ReproHarness),
+        ),
+        (read_val, same_val, check_mid): (
+            impl Fn(&ReproHarness) -> V,
+            impl Fn(V, V) -> bool,
+            impl Fn(&str, V, V),
+        ),
+    ) {
+        let (vp, left_tilt) = (DESKTOP_PAIR_VP, [-0.35, 0.0]);
+        let orig = read_val(&h);
+        if shift_line { hold_shift(&mut h); }
+        h.session.engine().recording.lock().unwrap().start(case).unwrap();
+        let undo0 = h.session.engine().undo_len();
+
+        if move_first {
+            let (e1, _) = send_touch(&mut h, &mut r, 1, PointerPhase::Down, start_pt, 10 * MS);
+            assert!(e1.is_empty(), "{case}: down errs {e1:?}");
+            let (e2, _) = send_touch(&mut h, &mut r, 1, PointerPhase::Move, mid_pt, 30 * MS);
+            assert!(e2.is_empty(), "{case}: mid errs {e2:?}");
+        } else {
+            let (e1, _) = send_touch(&mut h, &mut r, 1, PointerPhase::Down, mid_pt, 10 * MS);
+            assert!(e1.is_empty(), "{case}: rest down errs {e1:?}");
+        }
+        let at_down = read_val(&h);
+        check_mid(case, orig, at_down);
+        assert_eq!(h.session.engine().undo_len(), undo0, "{case}: dial not yet committed before pen Down");
+
+        let pen_t = if move_first { 50 * MS } else { 220 * MS };
+        h.now = pen_t;
+        let (d1, _) = r.pen(&mut h.host, PenPhase::Down, pen_start, left_tilt, (vp, 1.0), pen_t);
+        assert_eq!(feed_paper(&mut h, &d1), 1, "{case}: first pen Down reaches paper");
+        assert_eq!(h.session.engine().undo_len(), undo0 + 1, "{case}: dial committed at pen Down");
+        assert!(same_val(read_val(&h), at_down), "{case}: committed value matches pre-landing ({:?} vs {at_down:?})", read_val(&h));
+        assert!(h.session.state().notice.is_none(), "{case}: no notice at landing: {:?}", h.session.state().notice);
+        if !pen_lifts_first {
+            h.publish();
+            assert!(h.snap.controls.active_contacts.is_empty(), "{case}: dial contact retired in published snapshot");
+        }
+
+        h.now = pen_t + 16 * MS;
+        let (m1, _) = r.pen(&mut h.host, PenPhase::Move, [pen_start[0] - 54.0, pen_start[1] - 12.0], left_tilt, (vp, 1.0), pen_t + 16 * MS);
+        assert_eq!(feed_paper(&mut h, &m1), 1);
+        let (em, _) = send_touch(&mut h, &mut r, 1, PointerPhase::Move, end_pt, pen_t + 24 * MS);
+        assert!(em.is_empty(), "{case}: post-landing dial Move errs {em:?}");
+        assert!(same_val(read_val(&h), at_down), "{case}: post-landing dial Move must not alter committed value");
+
+        let p1_up = [pen_start[0] - 110.0, pen_start[1] - 24.0];
+        if pen_lifts_first {
+            h.now = pen_t + 36 * MS;
+            let (u1, _) = r.pen(&mut h.host, PenPhase::Up, p1_up, left_tilt, (vp, 1.0), pen_t + 36 * MS);
+            assert_eq!(feed_paper(&mut h, &u1), 1);
+            let (eu, _) = send_touch(&mut h, &mut r, 1, PointerPhase::Up, end_pt, pen_t + 46 * MS);
+            assert!(eu.is_empty(), "{case}: finger Up while raster pending must not error: {eu:?}");
+            assert!(h.session.state().notice.is_none(), "{case}: no notice on finger Up: {:?}", h.session.state().notice);
+            let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+        } else {
+            let (eu, _) = send_touch(&mut h, &mut r, 1, PointerPhase::Up, end_pt, pen_t + 36 * MS);
+            assert!(eu.is_empty(), "{case}: finger Up errs: {eu:?}");
+            assert!(h.session.state().notice.is_none(), "{case}: no notice on finger Up: {:?}", h.session.state().notice);
+            h.now = pen_t + 46 * MS;
+            let (u1, _) = r.pen(&mut h.host, PenPhase::Up, p1_up, left_tilt, (vp, 1.0), pen_t + 46 * MS);
+            assert_eq!(feed_paper(&mut h, &u1), 1);
+            let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+        }
+        assert!(same_val(read_val(&h), at_down), "{case}: value preserved through lift");
+        assert_eq!(h.session.engine().undo_len(), undo0 + 2, "{case}: dial + first stroke committed");
+        assert!(!h.host.has_pointer_capture(), "{case}: no stuck capture");
+
+        let s2_t = h.now + 80 * MS;
+        h.now = s2_t;
+        let (d2, _) = r.pen(&mut h.host, PenPhase::Down, pen_start, left_tilt, (vp, 1.0), s2_t);
+        assert_eq!(feed_paper(&mut h, &d2), 1, "{case}: immediate second stroke starts");
+        h.now = s2_t + 16 * MS;
+        let (m2, _) = r.pen(&mut h.host, PenPhase::Move, [pen_start[0] - 160.0, pen_start[1] + 10.0], left_tilt, (vp, 1.0), s2_t + 16 * MS);
+        assert_eq!(feed_paper(&mut h, &m2), 1);
+        h.now = s2_t + 32 * MS;
+        let (u2, _) = r.pen(&mut h.host, PenPhase::Up, [pen_start[0] - 220.0, pen_start[1] + 24.0], left_tilt, (vp, 1.0), s2_t + 32 * MS);
+        assert_eq!(feed_paper(&mut h, &u2), 1);
+        let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+        assert_eq!(h.session.engine().undo_len(), undo0 + 3, "{case}: dial + two strokes committed");
+        h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        assert_two_whole_strokes(&h, case);
+
+        for (step, expected_undo) in [("second stroke", undo0 + 2), ("first stroke", undo0 + 1)] {
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::Undo });
+            assert_eq!(h.session.engine().undo_len(), expected_undo, "{case}: Undo {step}");
+            assert!(same_val(read_val(&h), at_down), "{case}: dial value stays after Undo {step}");
+        }
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::Undo });
+        assert_eq!(h.session.engine().undo_len(), undo0, "{case}: Undo dial edit");
+        assert!(same_val(read_val(&h), orig), "{case}: dial Undo restored original ({:?} vs {orig:?})", read_val(&h));
+    }
+
+    fn run_cancel_and_nonreal<V: Copy + std::fmt::Debug>(
+        label: &str,
+        (mut h, mut r): (Box<ReproHarness>, Box<crate::tests::TestRouter>),
+        (start_pt, mid_pt, end_pt, pen_pt): ([f32; 2], [f32; 2], [f32; 2], [f32; 2]),
+        send_touch: &impl Fn(&mut ReproHarness, &mut crate::tests::TestRouter, i32, PointerPhase, [f32; 2], u64) -> (Vec<String>, Vec<bool>),
+        (read_val, same_val, check_end): (
+            impl Fn(&ReproHarness) -> V,
+            impl Fn(V, V) -> bool,
+            impl Fn(V),
+        ),
+    ) {
+        let orig = read_val(&h);
+        let undo0 = h.session.engine().undo_len();
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Down, start_pt, 10 * MS);
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Move, mid_pt, 20 * MS);
+        let cid = *h.snap.controls.active_contacts.first().expect("active contact");
+        h.session.dispatch_user_action(layer_ui::ControlInput::cancel(cid)).unwrap();
+        h.publish();
+        assert!(same_val(read_val(&h), orig), "{label}: cancel before landing restores original");
+        assert_eq!(h.session.engine().undo_len(), undo0);
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Up, mid_pt, 30 * MS);
+        assert!(same_val(read_val(&h), orig));
+        assert_eq!(h.session.engine().undo_len(), undo0);
+
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Down, start_pt, 40 * MS);
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Move, mid_pt, 50 * MS);
+        let make_pen = |h: &mut ReproHarness, pos: [f32; 2], flags: layer_engine::SampleFlags, t: u64| {
+            h.seq += 1;
+            layer_engine::PenEvent {
+                surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+                pressure: 1.0,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                timestamp_ns: t,
+                sequence: h.seq,
+                device_id: 99,
+                tool: layer_engine::ToolKind::Pen,
+                phase: layer_engine::PenPhase::Down,
+                flags,
+                view_revision: h.session.state().camera.revision,
+            }
+        };
+        for (pos, flags, t) in [
+            (pen_pt, layer_engine::SampleFlags(layer_engine::SampleFlags::PRIMARY.0 | layer_engine::SampleFlags::PREDICTED.0), 60 * MS),
+            (pen_pt, layer_engine::SampleFlags(layer_engine::SampleFlags::PRIMARY.0 | layer_engine::SampleFlags::CORRECTION.0), 65 * MS),
+            ([f32::NAN, pen_pt[1]], layer_engine::SampleFlags::PRIMARY, 70 * MS),
+        ] {
+            let ev = make_pen(&mut h, pos, flags, t);
+            h.session.pen(ev);
+        }
+        assert_eq!(h.session.engine().undo_len(), undo0, "{label}: predicted, correction and non-finite Down must not retire dial");
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Move, end_pt, 80 * MS);
+        check_end(read_val(&h));
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Up, end_pt, 90 * MS);
+        assert_eq!(h.session.engine().undo_len(), undo0 + 1);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProofTarget { UpperArc, LowerArc, Center }
+
+    for (target, move_first, pen_lifts_first, shift_line) in [
+        (ProofTarget::UpperArc, true, true, false),
+        (ProofTarget::UpperArc, true, false, false),
+        (ProofTarget::UpperArc, false, true, false),
+        (ProofTarget::UpperArc, true, true, true),
+        (ProofTarget::LowerArc, true, true, false),
+        (ProofTarget::Center, true, true, false),
+    ] {
+        let case = format!("proof target={} move={move_first} plf={pen_lifts_first} shift={shift_line}", match target {
+            ProofTarget::UpperArc => "upper",
+            ProofTarget::LowerArc => "lower",
+            ProofTarget::Center => "center",
+        });
+        let (h, r, dr, g) = setup_proof();
+        let (start_pt, mid_pt, end_pt) = match target {
+            ProofTarget::UpperArc => (world(dr, g.arcs[0].point(0.35)), world(dr, g.arcs[0].point(0.45)), world(dr, g.arcs[0].point(0.64))),
+            ProofTarget::LowerArc => (world(dr, g.arcs[1].point(0.15)), world(dr, g.arcs[1].point(0.48)), world(dr, g.arcs[1].point(0.64))),
+            ProofTarget::Center => (world(dr, g.field.center), world(dr, g.field.disc_marker([0.65, 0.60])), world(dr, g.field.disc_marker([0.80, 0.75]))),
+        };
+        run_dial_journey(
+            &case, (h, r), (start_pt, mid_pt, end_pt, [dr.x - 280.0, dr.y + dr.height * 0.5]),
+            (move_first, pen_lifts_first, shift_line), (&send_touch, &hold_shift),
+            (
+                |h| h.session.effective_sdr_rendition(),
+                |a, b| a == b,
+                |c, orig, mid| {
+                    if matches!(target, ProofTarget::UpperArc) {
+                        assert!((mid.exposure - (-0.20)).abs() < 0.04, "{c}: mid exposure ~ -0.20, got {}", mid.exposure);
+                    } else {
+                        assert_ne!(mid, orig, "{c}: dial moved before pen Down");
+                    }
+                },
+            ),
+        );
+    }
+
+    for (move_first, pen_lifts_first, shift_line) in [
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let case = format!("paper move={move_first} plf={pen_lifts_first} shift={shift_line}");
+        let (h, r, dr) = setup_paper();
+        let c = ReproHarness::center(dr);
+        let rad = dr.width.min(dr.height) * 0.35;
+        run_dial_journey(
+            &case, (h, r), ([c[0] + rad, c[1]], [c[0], c[1] - rad], [c[0] - rad, c[1]], [dr.x - 280.0, dr.y + dr.height * 0.5]),
+            (move_first, pen_lifts_first, shift_line), (&send_touch, &hold_shift),
+            (
+                paper_light,
+                |a, b| (a - b).abs() < 1e-3,
+                |c, _, mid| assert!((mid - 270.0).abs() < 2.0, "{c}: mid light ~ 270, got {mid}"),
+            ),
+        );
+    }
+
+    {
+        let (mut h, mut r, dr, g) = setup_proof();
+        let orig = h.session.effective_sdr_rendition();
+        let undo0 = h.session.engine().undo_len();
+        let zero_pt = world(dr, g.arcs[0].point(0.5));
+        let end_pt = world(dr, g.arcs[0].point(0.75));
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Down, zero_pt, 10 * MS);
+        h.now = 220 * MS;
+        let (d1, _) = r.pen(&mut h.host, PenPhase::Down, [dr.x - 140.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 220 * MS);
+        assert_eq!(feed_paper(&mut h, &d1), 1);
+        assert_eq!(h.session.engine().undo_len(), undo0, "unchanged resting Proof Down must add zero dial Undo");
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Move, end_pt, 240 * MS);
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Up, end_pt, 250 * MS);
+        assert_eq!(h.session.effective_sdr_rendition(), orig);
+        h.now = 260 * MS;
+        let (u1, _) = r.pen(&mut h.host, PenPhase::Up, [dr.x - 140.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 260 * MS);
+        let _ = feed_paper(&mut h, &u1);
+    }
+
+    {
+        let (mut h, mut r, dr, g) = setup_proof();
+        let size_rail = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| match h.host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), track_offset, .. })) => Some(track_offset.translate(rect.x, rect.y)),
+            _ => None,
+        }).expect("left toolbar Size rail");
+        let sz_start = [size_rail.x + size_rail.width * 0.5, size_rail.y + size_rail.height * 0.8];
+        let sz_mid = [size_rail.x + size_rail.width * 0.5, size_rail.y + size_rail.height * 0.5];
+        let sz_end = [size_rail.x + size_rail.width * 0.5, size_rail.y + size_rail.height * 0.25];
+        let (dial_start, dial_mid, dial_end) = (world(dr, g.arcs[0].point(0.35)), world(dr, g.arcs[0].point(0.45)), world(dr, g.arcs[0].point(0.64)));
+        let undo0 = h.session.engine().undo_len();
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Down, dial_start, 10 * MS);
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Move, dial_mid, 20 * MS);
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Down, sz_start, 25 * MS);
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Move, sz_mid, 35 * MS);
+        let (exp_mid, sz_before_pen) = (h.session.effective_sdr_rendition().exposure, h.session.state().brush.diameter);
+        h.now = 50 * MS;
+        let (d1, _) = r.pen(&mut h.host, PenPhase::Down, [800.0, 450.0], left_tilt, (vp, 1.0), 50 * MS);
+        assert_eq!(feed_paper(&mut h, &d1), 1);
+        assert_eq!(h.session.engine().undo_len(), undo0 + 1, "Proof dial committed at landing while Size held");
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Move, dial_end, 65 * MS);
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Move, sz_end, 70 * MS);
+        assert!((h.session.effective_sdr_rendition().exposure - exp_mid).abs() < 1e-4, "Proof dial stayed at pre-landing value");
+        assert!(h.session.state().brush.diameter > sz_before_pen + 10.0, "Size rail stayed live after pen Down");
+        h.now = 80 * MS;
+        let (m1, _) = r.pen(&mut h.host, PenPhase::Move, [740.0, 450.0], left_tilt, (vp, 1.0), 80 * MS);
+        assert_eq!(feed_paper(&mut h, &m1), 1);
+        h.now = 95 * MS;
+        let (u1, _) = r.pen(&mut h.host, PenPhase::Up, [700.0, 450.0], left_tilt, (vp, 1.0), 95 * MS);
+        assert_eq!(feed_paper(&mut h, &u1), 1);
+        assert!(send_touch(&mut h, &mut r, 1, PointerPhase::Up, dial_end, 105 * MS).0.is_empty());
+        assert!(send_touch(&mut h, &mut r, 2, PointerPhase::Up, sz_end, 110 * MS).0.is_empty());
+        let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+        assert_eq!(h.session.engine().undo_len(), undo0 + 2);
+        assert!(!h.host.has_pointer_capture());
+    }
+
+    {
+        let (mut h, mut r, dr, g) = setup_proof();
+        let undo0 = h.session.engine().undo_len();
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Down, world(dr, g.arcs[0].point(0.35)), 10 * MS);
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Move, world(dr, g.arcs[0].point(0.45)), 25 * MS);
+        let exp_mid = h.session.effective_sdr_rendition().exposure;
+        h.now = 45 * MS;
+        let (d1, _) = r.pen_with_tool(&mut h.host, (layer_engine::ToolKind::Eraser, PenPhase::Down), [dr.x - 140.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 45 * MS);
+        assert_eq!(feed_paper(&mut h, &d1), 1, "eraser end reaches paper");
+        assert_eq!(h.session.engine().undo_len(), undo0 + 1, "eraser end Down commits Proof dial");
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Move, world(dr, g.arcs[0].point(0.75)), 55 * MS);
+        assert!((h.session.effective_sdr_rendition().exposure - exp_mid).abs() < 1e-4, "eraser end retired Proof contact");
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Up, world(dr, g.arcs[0].point(0.75)), 65 * MS);
+    }
+
+    {
+        let (mut h, mut r, dr) = setup_paper();
+        let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+        let (p_sz40, p_sz140) = (slider_point_for(tr_sz, &num_sz, 40.0), slider_point_for(tr_sz, &num_sz, 140.0));
+        let c = ReproHarness::center(dr);
+        let rad = dr.width.min(dr.height) * 0.35;
+        let undo0 = h.session.engine().undo_len();
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Down, [c[0] + rad, c[1]], 10 * MS);
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Move, [c[0], c[1] - rad], 20 * MS);
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Down, p_sz40, 25 * MS);
+        let sz_before = h.session.state().brush.diameter;
+        h.now = 45 * MS;
+        let (d1, _) = r.pen(&mut h.host, PenPhase::Down, [800.0, 450.0], left_tilt, (vp, 1.0), 45 * MS);
+        assert_eq!(feed_paper(&mut h, &d1), 1);
+        assert_eq!(h.session.engine().undo_len(), undo0 + 1, "Paper light committed while Size held");
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Move, [c[0] - rad, c[1]], 60 * MS);
+        let _ = send_touch(&mut h, &mut r, 2, PointerPhase::Move, p_sz140, 65 * MS);
+        assert!((paper_light(&h) - 270.0).abs() < 2.0, "Paper light stayed at 270");
+        assert!(h.session.state().brush.diameter > sz_before + 30.0, "Size kept moving concurrently with Paper");
+        h.now = 80 * MS;
+        let (u1, _) = r.pen(&mut h.host, PenPhase::Up, [760.0, 450.0], left_tilt, (vp, 1.0), 80 * MS);
+        let _ = feed_paper(&mut h, &u1);
+        assert!(send_touch(&mut h, &mut r, 1, PointerPhase::Up, [c[0] - rad, c[1]], 90 * MS).0.is_empty());
+        assert!(send_touch(&mut h, &mut r, 2, PointerPhase::Up, p_sz140, 95 * MS).0.is_empty());
+        let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+        assert!(!h.host.has_pointer_capture());
+    }
+
+    {
+        let (mut h, mut r, dr, g) = setup_proof();
+        let orig = h.session.effective_sdr_rendition();
+        let undo0 = h.session.engine().undo_len();
+        h.now = 10 * MS;
+        let (d1, _) = r.pen(&mut h.host, PenPhase::Down, [dr.x - 140.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 10 * MS);
+        assert_eq!(feed_paper(&mut h, &d1), 1);
+        let (pe_d, _) = send_touch(&mut h, &mut r, 1, PointerPhase::Down, world(dr, g.arcs[0].point(0.35)), 25 * MS);
+        let (pe_m, _) = send_touch(&mut h, &mut r, 1, PointerPhase::Move, world(dr, g.arcs[0].point(0.75)), 30 * MS);
+        let pe: Vec<_> = pe_d.into_iter().chain(pe_m).collect();
+        assert!(pe.iter().any(|e| e.contains("CanvasInteraction")), "pen-first Proof must refuse with CanvasInteraction: {pe:?}");
+        assert_eq!(h.session.effective_sdr_rendition(), orig);
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Up, world(dr, g.arcs[0].point(0.75)), 35 * MS);
+        h.now = 45 * MS;
+        let (m1, _) = r.pen(&mut h.host, PenPhase::Move, [dr.x - 200.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 45 * MS);
+        assert_eq!(feed_paper(&mut h, &m1), 1);
+        h.now = 60 * MS;
+        let (u1, _) = r.pen(&mut h.host, PenPhase::Up, [dr.x - 200.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 60 * MS);
+        assert_eq!(feed_paper(&mut h, &u1), 1);
+        let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+        assert_eq!(h.session.engine().undo_len(), undo0 + 1, "pen-first Proof leaves only stroke Undo");
+    }
+
+    {
+        let (mut h, mut r, dr) = setup_paper();
+        let orig = paper_light(&h);
+        let c = ReproHarness::center(dr);
+        let rad = dr.width.min(dr.height) * 0.35;
+        let undo0 = h.session.engine().undo_len();
+        h.now = 10 * MS;
+        let (d1, _) = r.pen(&mut h.host, PenPhase::Down, [dr.x - 280.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 10 * MS);
+        assert_eq!(feed_paper(&mut h, &d1), 1);
+        let (pe_d, adm_d) = send_touch(&mut h, &mut r, 1, PointerPhase::Down, [c[0] + rad, c[1]], 25 * MS);
+        let (pe_m, adm_m) = send_touch(&mut h, &mut r, 1, PointerPhase::Move, [c[0], c[1] - rad], 30 * MS);
+        let adm: Vec<_> = adm_d.into_iter().chain(adm_m).collect();
+        assert!(!pe_d.is_empty() || !pe_m.is_empty() || (!adm.is_empty() && adm.iter().all(|a| !a)), "pen-first Paper must be refused");
+        assert!((paper_light(&h) - orig).abs() < 1e-3);
+        let _ = send_touch(&mut h, &mut r, 1, PointerPhase::Up, [c[0], c[1] - rad], 35 * MS);
+        h.now = 45 * MS;
+        let (m1, _) = r.pen(&mut h.host, PenPhase::Move, [dr.x - 340.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 45 * MS);
+        assert_eq!(feed_paper(&mut h, &m1), 1);
+        h.now = 60 * MS;
+        let (u1, _) = r.pen(&mut h.host, PenPhase::Up, [dr.x - 340.0, dr.y + dr.height * 0.5], left_tilt, (vp, 1.0), 60 * MS);
+        assert_eq!(feed_paper(&mut h, &u1), 1);
+        let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+        assert_eq!(h.session.engine().undo_len(), undo0 + 1, "pen-first Paper leaves only stroke Undo");
+    }
+
+    let (h, r, dr, g) = setup_proof();
+    run_cancel_and_nonreal(
+        "proof", (h, r),
+        (world(dr, g.arcs[0].point(0.35)), world(dr, g.arcs[0].point(0.45)), world(dr, g.arcs[0].point(0.75)), [dr.x - 140.0, dr.y + 40.0]),
+        &send_touch,
+        (|h| h.session.effective_sdr_rendition(), |a, b| a == b, |v| assert!((v.exposure - 1.0).abs() < 0.05, "Proof stayed open after non-real Downs")),
+    );
+
+    let (h, r, dr) = setup_paper();
+    let c = ReproHarness::center(dr);
+    let rad = dr.width.min(dr.height) * 0.35;
+    run_cancel_and_nonreal(
+        "paper", (h, r),
+        ([c[0] + rad, c[1]], [c[0], c[1] - rad], [c[0] - rad, c[1]], [dr.x - 140.0, dr.y + 40.0]),
+        &send_touch,
+        (paper_light, |a, b| (a - b).abs() < 1e-3, |v| assert!((v - 180.0).abs() < 2.0, "Paper stayed open after non-real Downs")),
+    );
 }

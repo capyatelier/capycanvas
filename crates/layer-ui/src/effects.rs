@@ -1431,6 +1431,16 @@ impl EffectGesture {
     pub(super) fn is_text(&self) -> bool {
         matches!(self.original, PropertyBaseline::Text { .. })
     }
+    pub(super) fn is_installed_effect_number(&self) -> bool {
+        matches!(
+            &self.original,
+            PropertyBaseline::Effect { value }
+                if matches!(
+                    layer_core::EffectView::new(&value.application.program, &value.application.values).value(&self.key),
+                    Some(EffectValue::Number(_))
+                )
+        )
+    }
     pub(super) fn matches_target(&self, layer: u64, key: &str, layer_opacity: bool, trial_serial: Option<u64>) -> bool {
         occurrence_token(self.original.occurrence()) == layer
             && self.key == key

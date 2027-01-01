@@ -6720,6 +6720,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         if event.tool == layer_engine::ToolKind::Finger {
             self.finger.raw = (!matches!(event.phase, PenPhase::Up | PenPhase::Cancel)).then_some(event.device_id);
         }
+        if event.phase == PenPhase::Down
+            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+        {
+            let pen = PointerKind::from(event.tool) == PointerKind::Pen;
+            if let Err(error) = self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |session, edit| {
+                session.holds_liquify_amount(edit) || (pen && session.holds_document_dial(edit))
+            }) {
+                self.notify(error);
+            }
+        }
         if self.straight_line_pen(event) { return; }
         if event.flags.contains(layer_engine::SampleFlags::CORRECTION) { return self.admit_pen(event); }
         if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
@@ -6741,12 +6752,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.quick_menu_observe_pencil([event.surface_position.x, event.surface_position.y]);
             }
             self.bubble_stroke(event.phase, [event.surface_position.x, event.surface_position.y]);
-        }
-        if event.phase == PenPhase::Down
-            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
-            && let Err(error) = self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_liquify_amount)
-        {
-            self.notify(error);
         }
         self.admit_pen(event);
         self.end_unused_finger_tool(event.phase != PenPhase::Cancel);
