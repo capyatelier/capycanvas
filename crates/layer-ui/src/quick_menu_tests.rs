@@ -902,17 +902,17 @@ fn quick_menu_inside_drag_move_cross_tab_copy_tab_reorder_bin_and_canvas_tear_of
 }
 
 #[test]
-fn quick_menu_hold_to_peek_repeats_child_drawer_and_escape_order() {
+fn quick_menu_toggle_repeats_child_drawer_and_escape_order() {
     let mut s = session(Platform::Gtk);
     s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
     s.input(UiInput::Key { key: "y".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some());
+    assert!(s.state.customization.quick_menu.as_ref().is_some_and(|d| d.quick_menu.as_ref().is_some_and(|q| q.opened_by_keyboard)));
 
     s.input(UiInput::Key { key: "y".into(), latin: None, pressed: true, repeat: true, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
     assert!(s.state.customization.quick_menu.is_some(), "key repeats are ignored");
 
-    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::ReleaseHold { source: QuickMenuHoldSource::Key { key: "y".into() }, pick: None, moved: false, held_long: false } }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some(), "short tap without move stays open");
+    s.input(UiInput::Key { key: "y".into(), latin: None, pressed: false, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    assert!(s.state.customization.quick_menu.is_some(), "key release leaves quick menu open");
 
     let layers_tile = s.state.workspace.layout.panel(Panel::QuickMenuToolbar(1)).unwrap().tiles().iter().find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers }).unwrap().id;
     s.dispatch(UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(1), tile: layers_tile }).unwrap();
@@ -927,34 +927,21 @@ fn quick_menu_hold_to_peek_repeats_child_drawer_and_escape_order() {
     assert!(s.state.customization.quick_menu.is_none(), "second Escape closes quick menu");
 
     s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some());
-    let layers_before = s.state.layers.len();
-    s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::ReleaseHold {
-            source: QuickMenuHoldSource::PenButton { button: PenButton::Secondary },
-            pick: Some(Box::new(UiAction::Invoke { command: CommandId::AddLayer })),
-            moved: true,
-            held_long: true,
-        },
-    }).unwrap();
-    assert!(s.state.customization.quick_menu.is_none());
-    assert_eq!(s.state.layers.len(), layers_before + 1, "moved release picks under pointer");
+    assert!(s.state.customization.quick_menu.as_ref().is_some_and(|d| d.quick_menu.as_ref().is_some_and(|q| !q.opened_by_keyboard)));
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+    assert!(s.state.customization.quick_menu.is_some(), "pen button release leaves quick menu open");
 
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Color, top_left: None } }).unwrap();
     s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
-    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::ReleaseHold { source: QuickMenuHoldSource::PenButton { button: PenButton::Secondary }, pick: None, moved: false, held_long: true } }).unwrap();
-    assert!(s.state.customization.quick_menu.is_none(), "long hold without move closes without picking");
+    assert!(s.state.customization.quick_menu.is_none(), "second pen button press closes menu even on another tab");
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
 
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
-    s.input(UiInput::Blur).unwrap();
     s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::ReleaseHold {
-            source: QuickMenuHoldSource::PenButton { button: PenButton::Secondary },
-            pick: Some(Box::new(UiAction::Invoke { command: CommandId::AddLayer })),
-            moved: true,
-            held_long: true,
-        },
+        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Panel { panel: Panel::Palettes }), origin: None },
     }).unwrap();
-    assert_eq!(s.state.layers.len(), layers_before + 1, "Blur cancels hold so nothing is picked");
+    s.quick_menu.last_tabs.insert(STARTER_QUICK_MENU_ID, QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID });
+    s.input(UiInput::Key { key: "y".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    assert!(s.state.customization.quick_menu.is_none(), "second key press closes menu even when active tab differs from default tab");
 }
 
 #[test]
@@ -1500,68 +1487,6 @@ fn quick_menu_ids_drop_high_values_and_allocate_below_group_bit() {
     };
     assert_eq!(tiles.len(), 2);
     assert_eq!(tiles[1].id, 2);
-}
-
-#[test]
-fn quick_menu_hold_release_matches_opening_source() {
-    let mut s = session(Platform::Gtk);
-    s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
-    s.input(UiInput::Key { key: "y".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some());
-    assert!(s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().opened_by_keyboard);
-    let layers_before = s.state.layers.len();
-    s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::ReleaseHold {
-            source: QuickMenuHoldSource::Key { key: "q".into() },
-            pick: Some(Box::new(UiAction::Invoke { command: CommandId::AddLayer })),
-            moved: true,
-            held_long: true,
-        },
-    }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some(), "unrelated key release leaves menu open");
-    assert_eq!(s.state.layers.len(), layers_before, "unrelated key release never fires pick");
-    s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::ReleaseHold {
-            source: QuickMenuHoldSource::Key { key: "shift".into() },
-            pick: None,
-            moved: false,
-            held_long: true,
-        },
-    }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some(), "modifier release leaves Y hold intact");
-    s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::ReleaseHold {
-            source: QuickMenuHoldSource::Key { key: "y".into() },
-            pick: Some(Box::new(UiAction::Invoke { command: CommandId::AddLayer })),
-            moved: true,
-            held_long: true,
-        },
-    }).unwrap();
-    assert!(s.state.customization.quick_menu.is_none());
-    assert_eq!(s.state.layers.len(), layers_before + 1, "original Y release still picks");
-
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some());
-    s.input(UiInput::ReleaseKeys).unwrap();
-    s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::ReleaseHold {
-            source: QuickMenuHoldSource::PenButton { button: PenButton::Primary },
-            pick: Some(Box::new(UiAction::Invoke { command: CommandId::AddLayer })),
-            moved: true,
-            held_long: true,
-        },
-    }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some(), "key cancel and wrong pen button keep pen hold alive");
-    s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::ReleaseHold {
-            source: QuickMenuHoldSource::PenButton { button: PenButton::Secondary },
-            pick: Some(Box::new(UiAction::Invoke { command: CommandId::AddLayer })),
-            moved: true,
-            held_long: true,
-        },
-    }).unwrap();
-    assert!(s.state.customization.quick_menu.is_none());
-    assert_eq!(s.state.layers.len(), layers_before + 2);
 }
 
 #[test]

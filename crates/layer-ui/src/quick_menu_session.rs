@@ -1107,13 +1107,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.quick_menu.pre_drag_tab = None;
         self.state.customization.quick_menu_drag = None;
         let Some(drawer) = self.state.customization.quick_menu.take() else {
-            self.quick_menu.hold = None;
             self.quick_menu.top_left = None;
             return Ok(0);
         };
         let mut regions = regions::CUSTOMIZATION | regions::LAYOUT;
         self.close_quick_menu_child_drawer(None);
-        self.quick_menu.hold = None;
         self.quick_menu.top_left = None;
         self.interaction.facts.quick_menu = None;
         self.interaction.facts.quick_menu_tabs.clear();
@@ -1182,20 +1180,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         menu: u32,
         tab: Option<QuickMenuTabKey>,
         origin: Option<[f32; 2]>,
+        opened_by_keyboard: bool,
     ) -> Result<u32, String> {
         if self.open_quick_menu_id() == Some(menu) {
-            let effective = {
-                let menus = self.state.settings.effective_quick_menus();
-                let found = menus.iter().find(|m| m.id == menu).ok_or("Unknown quick menu")?;
-                tab.filter(|k| found.tabs.iter().any(|t| t.key() == *k))
-                    .unwrap_or_else(|| self.quick_menu_default_tab(found))
-            };
-            if self.open_quick_menu_active_tab(menu) == Some(effective) {
-                return self.close_quick_menu_internal(true);
+            if let Some(requested) = tab {
+                let valid = self
+                    .state
+                    .settings
+                    .effective_quick_menus()
+                    .iter()
+                    .find(|m| m.id == menu)
+                    .ok_or("Unknown quick menu")?
+                    .tabs
+                    .iter()
+                    .any(|t| t.key() == requested);
+                if valid && self.open_quick_menu_active_tab(menu) != Some(requested) {
+                    return Ok(self.quick_menu_switch_drawer_tab(menu, requested.panel(), None)?.1);
+                }
             }
-            return Ok(self.quick_menu_switch_drawer_tab(menu, effective.panel(), None)?.1);
+            return self.close_quick_menu_internal(true);
         }
-        self.open_quick_menu(menu, tab, origin, false)
+        self.open_quick_menu(menu, tab, origin, opened_by_keyboard)
     }
 
     pub(super) fn sync_open_quick_menu(&mut self) -> u32 {
@@ -1507,7 +1512,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn quick_menu_action(&mut self, action: QuickMenuAction) -> GateResult<UiChange> {
         match action {
             QuickMenuAction::Toggle { menu, origin } => {
-                let regions = self.trigger_quick_menu(menu, None, origin)?;
+                let regions = self.trigger_quick_menu(menu, None, origin, false)?;
                 Ok(self.changed(regions, false))
             }
             QuickMenuAction::Open { menu, tab, origin } => {
@@ -1830,25 +1835,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let opened = self.open_quick_menu(menu, Some(tab), None, false)?;
                 Ok(closed.merged(self.changed(opened, false)))
             }
-            QuickMenuAction::ReleaseHold { source, pick, moved, held_long } => {
-                let Some((_, menu)) = self.quick_menu.hold.take_if(|(held, _)| *held == source) else {
-                    return Ok(self.changed(0, false));
-                };
-                if self.quick_menu_interaction_active()
-                    || self.workspace_drag.is_some()
-                    || self.bubble_state.moving()
-                    || self.open_quick_menu_id() != Some(menu)
-                    || (!held_long && !moved)
-                {
-                    return Ok(self.changed(0, false));
-                }
-                let mut change = UiChange::default();
-                if moved && let Some(action) = pick && let Ok(picked) = self.dispatch(*action) {
-                    change = change.merged(picked);
-                }
-                let closed = self.close_quick_menu_internal(true)?;
-                Ok(change.merged(self.changed(closed, false)))
-            }
             QuickMenuAction::Resize { edge, phase, position, viewport } => {
                 self.quick_menu_resize(edge, phase, position, viewport)
             }
@@ -1913,45 +1899,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(Ok(self.changed(regions | regions::CUSTOMIZATION, false)))
     }
 
-    fn quick_menu_press_hold(&mut self, source: QuickMenuHoldSource, menu: u32, origin: Option<[f32; 2]>) -> Result<UiChange, String> {
-        if self.open_quick_menu_id() == Some(menu) {
-            let regions = self.close_quick_menu_internal(true)?;
-            return Ok(self.changed(regions, false));
-        }
-        let opened_by_keyboard = matches!(source, QuickMenuHoldSource::Key { .. });
-        let regions = self.open_quick_menu(menu, None, origin, opened_by_keyboard)?;
-        self.quick_menu.hold = Some((source, menu));
-        Ok(self.changed(regions, false))
-    }
-
-    pub(super) fn quick_menu_press_hold_key(&mut self, key: String, menu: u32, origin: Option<[f32; 2]>) -> Result<UiChange, String> {
-        self.quick_menu_press_hold(QuickMenuHoldSource::Key { key }, menu, origin)
-    }
-
-    pub(super) fn quick_menu_press_hold_pen(&mut self, button: PenButton, menu: u32) -> Result<UiChange, String> {
-        self.quick_menu_press_hold(QuickMenuHoldSource::PenButton { button }, menu, None)
-    }
-
-    pub(super) fn quick_menu_release_key(&mut self, key: &str) {
-        self.quick_menu
-            .hold
-            .take_if(|(held, _)| *held == QuickMenuHoldSource::Key { key: key.to_owned() });
-    }
-
-    pub(super) fn quick_menu_release_pen(&mut self, button: PenButton) {
-        self.quick_menu
-            .hold
-            .take_if(|(held, _)| *held == QuickMenuHoldSource::PenButton { button });
-    }
-
-    pub(super) fn quick_menu_cancel_key_hold(&mut self) {
-        self.quick_menu
-            .hold
-            .take_if(|(held, _)| matches!(held, QuickMenuHoldSource::Key { .. }));
-    }
-
-    pub(super) fn quick_menu_cancel_hold(&mut self) {
-        self.quick_menu.hold = None;
+    pub(super) fn quick_menu_cancel_right_click(&mut self) {
         self.quick_menu.right_click = None;
     }
 

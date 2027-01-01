@@ -1718,7 +1718,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             A::QuickMenu { action } => match action {
                 Q::Toggle { .. } | Q::Open { .. } | Q::Close | Q::SelectTab { .. } | Q::AddTab { .. } | Q::RemoveTab { .. } | Q::AddOpener { .. } | Q::RemoveOpener { .. }
                 | Q::CreateMenu { .. } | Q::DeleteMenu { .. } | Q::RestoreStarter | Q::ReorderTabs { .. } | Q::SetTabSize { .. } | Q::SetToolbarStyle { .. } | Q::RemoveTile { .. }
-                | Q::MoveTile { .. } | Q::InsertControl { .. } | Q::OpenSettings { .. } | Q::EditTools { .. } | Q::ReleaseHold { .. } | Q::Resize { .. } | Q::DragTab { .. } | Q::DragControl { .. } => EditAction::NONE,
+                | Q::MoveTile { .. } | Q::InsertControl { .. } | Q::OpenSettings { .. } | Q::EditTools { .. } | Q::Resize { .. } | Q::DragTab { .. } | Q::DragControl { .. } => EditAction::NONE,
             },
             A::Invoke { command } => match command {
                 C::ResetMaskColors | C::SwapMaskColors => EditAction::write(P::COLOR),

@@ -565,13 +565,6 @@ pub enum QuickMenuAction {
     InsertControl { menu: u32, toolbar: u32, before: Option<u32>, control: ToolbarControl },
     OpenSettings { menu: u32 },
     EditTools { menu: u32, tab: QuickMenuTabKey },
-    ReleaseHold {
-        source: QuickMenuHoldSource,
-        #[serde(default)]
-        pick: Option<Box<UiAction>>,
-        moved: bool,
-        held_long: bool,
-    },
     Resize {
         edge: ResizeEdge,
         phase: ContactPhase,
@@ -865,13 +858,6 @@ pub(crate) enum QuickMenuInteraction {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum QuickMenuHoldSource {
-    Key { key: String },
-    PenButton { button: PenButton },
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QuickMenuDrawer {
     pub menu: u32,
@@ -914,7 +900,6 @@ pub(crate) struct QuickMenuRuntime {
     pub top_left: Option<[f32; 2]>,
     pub last_pointer: Option<[f32; 2]>,
     pub last_pencil: Option<[f32; 2]>,
-    pub hold: Option<(QuickMenuHoldSource, u32)>,
     pub right_click: Option<RightClickTrack>,
     pub tap_midpoint: Option<[f32; 2]>,
     pub tap_count: usize,
@@ -946,7 +931,7 @@ pub fn quick_menu_tab_presentations(
         .collect()
 }
 
-pub fn control_closes_quick_menu(control: ToolbarControl) -> bool {
+pub(crate) fn control_closes_quick_menu(control: ToolbarControl) -> bool {
     !matches!(
         control,
         ToolbarControl::Color
@@ -958,7 +943,7 @@ pub fn control_closes_quick_menu(control: ToolbarControl) -> bool {
     )
 }
 
-pub fn quick_menu_panel_pick_closes(panel: Panel, action: &UiAction) -> bool {
+pub(crate) fn quick_menu_panel_pick_closes(panel: Panel, action: &UiAction) -> bool {
     match panel {
         Panel::Brushes | Panel::BrushSets | Panel::SculptSets => {
             matches!(action, UiAction::SelectBrush { .. } | UiAction::SelectEraserBrush { .. })

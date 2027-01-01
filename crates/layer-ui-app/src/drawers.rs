@@ -2005,15 +2005,6 @@ mod tests {
             let plan = built.scene.hit_regions.canvas_plan().expect("quick menu outside dismissal");
             assert!(plan.mouse.blocks_canvas && plan.touch.blocks_canvas && !plan.pen.blocks_canvas);
 
-            let tile_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
-                (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID)))
-                    && matches!(host.latest_layout().parts.panel(*hit)?.1, PanelPart::ToolbarTile { .. }))
-                .then_some(*r)
-            }).expect("starter quick menu tile");
-            let tile_center = [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5];
-            assert!(host.quick_menu_pick_at(tile_center, None).is_some(), "dark={dark}: pick hits enabled tile");
-            assert!(host.quick_menu_pick_at([qm_rect.x + 2.0, qm_rect.y + 2.0], None).is_none(), "dark={dark}: tab strip gap picks nothing");
-
             let brushes_tab = host.latest_layout().hits.iter().find_map(|(r, hit)| {
                 matches!(host.latest_layout().parts.workspace(*hit), Some(WorkspacePart::QuickMenuTab { panel: Panel::Brushes, .. })).then_some(*r)
             }).expect("Brushes quick menu tab");
@@ -2453,17 +2444,6 @@ mod tests {
         }).unwrap();
         let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, 10_000_000);
 
-        let swap_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
-            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::Color))
-                && matches!(
-                    host.latest_layout().parts.panel(*hit),
-                    Some((_, PanelPart::Action { action: UiAction::Color { action: ColorAction::Swap }, .. }
-                        | PanelPart::CircleAction { action: UiAction::Color { action: ColorAction::Swap }, .. }))
-                ))
-            .then_some(*r)
-        }).expect("Swap button in Color tab");
-        let swap_center = [swap_rect.x + swap_rect.width * 0.5, swap_rect.y + swap_rect.height * 0.5];
-        assert!(host.quick_menu_pick_at(swap_center, None).is_none(), "releasing held key over Swap in Color must not pick it");
         session.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
         assert!(session.state().customization.quick_menu.is_some(), "Swap in Color tab keeps quick menu open");
 
@@ -2478,14 +2458,16 @@ mod tests {
             action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Sizes, top_left: None },
         }).unwrap();
         let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, 30_000_000);
-        let size_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
-            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::Sizes))
-                && matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Action { action: UiAction::SetBrushSize { .. }, .. }))))
-            .then_some(*r)
+        let size_action = host.latest_layout().hits.iter_entries().find_map(|(_, _, owner, hit)| {
+            if !matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::Sizes)) {
+                return None;
+            }
+            match host.latest_layout().parts.panel(*hit) {
+                Some((_, PanelPart::Action { action: action @ UiAction::SetBrushSize { .. }, .. })) => Some(action),
+                _ => None,
+            }
         }).expect("size preset button in Sizes tab");
-        let size_pick = host.quick_menu_pick_at([size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5], None);
-        assert!(matches!(size_pick, Some(UiAction::SetBrushSize { .. })), "Sizes preset is pickable on hold release");
-        session.dispatch(size_pick.unwrap()).unwrap();
+        session.dispatch(size_action).unwrap();
         assert!(session.state().customization.quick_menu.is_none(), "picking a size in Sizes tab closes quick menu");
 
         session.dispatch(UiAction::QuickMenu {
@@ -2648,7 +2630,6 @@ mod tests {
             let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, 30_000_000);
             apply_outcome(&mut session, down);
             assert!(session.state().customization.quick_menu.is_some(), "dark={dark}: resize handle never dismisses quick menu");
-            assert!(host.is_quick_menu_dragging_or_resizing(), "dark={dark}: busy during resize");
             let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, end, vp, 40_000_000);
             apply_outcome(&mut session, mv);
             let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, end, vp, 50_000_000);
@@ -3147,9 +3128,9 @@ mod tests {
     }
 
     #[test]
-    fn quick_menu_closes_without_fade_or_canvas_block_on_tile_click_and_held_key_release() {
+    fn quick_menu_closes_without_fade_or_canvas_block_on_tile_click_and_second_press() {
         use crate::{hit::{ComponentKey, DrawerId, PanelSlot}, panels::PanelPart};
-        use layer_ui::{Panel, QuickMenuAction, QuickMenuHoldSource, STARTER_QUICK_MENU_ID, STARTER_QUICK_MENU_TOOLBAR_ID, ToolbarControl, UiAction, UiInput};
+        use layer_ui::{Panel, QuickMenuAction, STARTER_QUICK_MENU_ID, STARTER_QUICK_MENU_TOOLBAR_ID, ToolbarControl, UiAction, UiInput};
 
         let vp = [1280.0, 800.0];
         let mut session = make_session();
@@ -3197,7 +3178,7 @@ mod tests {
         assert!(!host.has_animating_drawers(), "closing after click has no fade transition");
         assert!(!after_click.scene.hit_regions.opaque_at(middle), "old middle is immediately unblocked after click");
 
-        let hold_start = 1_000_000_000;
+        let reopen = 1_000_000_000;
         session.input(UiInput::Key {
             key: "y".into(),
             latin: None,
@@ -3207,33 +3188,37 @@ mod tests {
             editing: false,
             divider: None,
         }).unwrap();
-        let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, hold_start);
-        assert!(host.has_animating_drawers(), "held key open keeps its fade motion");
-        let _ = host.build_scene(vp, 1.0, Some(false), hold_start + 300_000_000);
+        let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq, reopen);
+        assert!(host.has_animating_drawers(), "key open keeps its fade motion");
+        let _ = host.build_scene(vp, 1.0, Some(false), reopen + 300_000_000);
         let qm_rect_2 = host.latest_layout().drawers.iter()
             .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. }))
-            .expect("held open quick menu").geometry.rect;
+            .expect("reopened quick menu").geometry.rect;
         let middle_2 = [qm_rect_2.x + qm_rect_2.width * 0.5, qm_rect_2.y + qm_rect_2.height * 0.5];
-        let tile_2 = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
-            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID)))
-                && matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::ToolbarTile { control: ToolbarControl::Command { .. } | ToolbarControl::Brush { .. }, .. }))))
-            .then_some(*r)
-        }).expect("tile under held key");
-        let tile_2_center = [tile_2.x + tile_2.width * 0.5, tile_2.y + tile_2.height * 0.5];
-        let picked = host.quick_menu_pick_at(tile_2_center, None).expect("held release picks tile");
-        session.dispatch(UiAction::QuickMenu {
-            action: QuickMenuAction::ReleaseHold {
-                source: QuickMenuHoldSource::Key { key: "y".into() },
-                pick: Some(Box::new(picked)),
-                moved: true,
-                held_long: true,
-            },
+        session.input(UiInput::Key {
+            key: "y".into(),
+            latin: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Default::default(),
+            editing: false,
+            divider: None,
         }).unwrap();
-        assert!(session.state().customization.quick_menu.is_none(), "held key release closes the menu");
-        let after_hold = sync(&mut session, &mut host, &mut snapshot, &mut seq, hold_start + 401_000_000);
+        assert!(session.state().customization.quick_menu.is_some(), "releasing key keeps the menu open");
+        session.input(UiInput::Key {
+            key: "y".into(),
+            latin: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+            editing: false,
+            divider: None,
+        }).unwrap();
+        assert!(session.state().customization.quick_menu.is_none(), "second key press closes the menu");
+        let after_close = sync(&mut session, &mut host, &mut snapshot, &mut seq, reopen + 401_000_000);
         assert!(host.latest_layout().drawers.iter().all(|d| !matches!(d.anchor, layer_ui::DrawerAnchor::QuickMenu { .. })));
-        assert!(!host.has_animating_drawers(), "closing after held key release has no fade transition");
-        assert!(!after_hold.scene.hit_regions.opaque_at(middle_2), "old middle is immediately unblocked after held release");
+        assert!(!host.has_animating_drawers(), "closing after second press has no fade transition");
+        assert!(!after_close.scene.hit_regions.opaque_at(middle_2), "old middle is immediately unblocked after second press");
     }
 
     #[test]

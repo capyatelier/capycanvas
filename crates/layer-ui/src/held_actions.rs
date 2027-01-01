@@ -94,7 +94,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             if repeat {
                 return Ok(UiChange::default());
             }
-            return self.quick_menu_press_hold_key(key, menu, origin);
+            let regions = self.trigger_quick_menu(menu, None, origin, true)?;
+            return Ok(self.changed(regions, false));
         }
         if repeat
             && let UiAction::Invoke { command: cmd @ (CommandId::Undo | CommandId::Redo) } = action

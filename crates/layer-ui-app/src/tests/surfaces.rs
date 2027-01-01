@@ -1236,33 +1236,6 @@ fn real_presses_action_and_surviving_surfaces() {
 }
 
 #[test]
-fn quick_menu_pick_at_pen_skips_mouse_only_overlay() {
-    let _fonts = super::lock_font_epoch();
-    let mut h = SurfaceHarness::desktop([1600.0, 1000.0], WorkspacePreset::Illustrator);
-    h.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([720.0, 440.0]) },
-    });
-    let _ = h.sync();
-
-    let mouse = Some(PointerSource::Mouse { button: MouseButton::Primary });
-    let pen = Some(PointerSource::Pen { tool_id: 0 });
-    let (tile_rect, mount) = h.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
-        let ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), _) = owner else { return None };
-        matches!(h.host.latest_layout().parts.panel(*hit), Some((_, PanelPart::ToolbarTile { .. })))
-            .then_some((*r, hit.mount))
-            .filter(|(r, _)| h.host.quick_menu_pick_at(rect_center(*r), mouse).is_some())
-    }).expect("pickable quick menu tile");
-    let center = rect_center(tile_rect);
-
-    let hits = Arc::make_mut(&mut h.host.latest_layout_mut().hits);
-    let overlay = hits.push(tile_rect, true, None, ComponentKey::Workspace, ctk::LocalHit::probe(mount, 0));
-    hits.set_pointer_filter(overlay, ctk_scene::HitPointerFilter::MouseOnly);
-
-    assert_eq!(h.host.quick_menu_pick_at(center, mouse), None);
-    assert!(h.host.quick_menu_pick_at(center, pen).is_some());
-}
-
-#[test]
 fn every_declared_surface_kind_binds_its_body_in_built_scene() {
     let _fonts = super::lock_font_epoch();
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };

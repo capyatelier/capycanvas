@@ -207,7 +207,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let trigger = button.trigger();
         if !pressed {
             let was_suppressed = self.release_suppressed_input(trigger);
-            self.quick_menu_release_pen(button);
             if was_suppressed {
                 reply.handled = true;
                 return Ok(());
@@ -249,8 +248,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(menu) = self.state.settings.quick_menu_for_gesture(trigger, self.state.platform) {
             reply.handled = true;
-            let change = self.quick_menu_press_hold_pen(button, menu)?;
-            reply.change = reply.change.merged(change);
+            let regions = self.trigger_quick_menu(menu, None, None, false)?;
+            reply.change = reply.change.merged(self.changed(regions, false));
             return Ok(());
         }
         let category = self.binding_category();
@@ -348,7 +347,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 reply.handled = true;
                 let origin = self.quick_menu_pencil_origin(position);
-                let regions = self.trigger_quick_menu(menu, tab, Some(origin))?;
+                let regions = self.trigger_quick_menu(menu, tab, Some(origin), false)?;
                 reply.change = reply.change.merged(self.changed(regions, false));
                 Ok(())
             }

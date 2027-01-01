@@ -1525,8 +1525,6 @@ impl WorkspaceHost {
     pub fn platform(&self) -> Platform { self.state.platform }
     pub(crate) fn latest_layout(&self) -> &LayoutTree { &self.state.layout }
     #[cfg(test)]
-    pub(crate) fn latest_layout_mut(&mut self) -> &mut LayoutTree { Arc::make_mut(&mut self.state.layout) }
-    #[cfg(test)]
     pub(crate) fn drop_surface_at(
         &self,
         pos: [f32; 2],
@@ -2096,35 +2094,6 @@ impl WorkspaceHost {
             out.ops.extend(finish.ops);
         }
         self.finalize_batch(out, BatchEndCause::Other)
-    }
-    pub fn is_quick_menu_dragging_or_resizing(&self) -> bool {
-        self.state.workspace.has_active_interaction()
-            || self.state.bubbles.interaction.is_pulling()
-            || self.state.bubbles.interaction.is_dragging_bubble()
-            || self.state.phone.tile_editing
-            || self.state.snapshot.as_deref().is_some_and(|s| s.customization.quick_menu_drag.is_some())
-    }
-
-    pub fn quick_menu_pick_at(&self, pos: [f32; 2], source: Option<PointerSource>) -> Option<UiAction> {
-        let snap = self.state.snapshot.as_deref()?;
-        snap.customization.quick_menu.as_ref()?;
-        let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
-        let (routed, _) = layout.hits.resolve_press(pos, &self.scroll_offsets, source).hit()?;
-        let ComponentKey::Panel(crate::hit::PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu), panel) = routed.owner else {
-            return None;
-        };
-        let (_, part) = layout.parts.panel(routed.target)?;
-        match part {
-            PanelPart::ToolbarTile { tile_id, control } => {
-                let view = snap.toolbar_tile(panel, tile_id, control)?;
-                (view.enabled && layer_ui::control_closes_quick_menu(control))
-                    .then_some(UiAction::ActivateTile { panel, tile: tile_id })
-            }
-            PanelPart::ToolChoice { action, .. } | PanelPart::Action { action, .. } | PanelPart::CircleAction { action, .. } => {
-                layer_ui::quick_menu_panel_pick_closes(panel, &action).then_some(action)
-            }
-            _ => None,
-        }
     }
 
     fn close_menu_popup_raw(&mut self) -> UiEventOutcome {

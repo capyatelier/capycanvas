@@ -21294,6 +21294,146 @@ mod tests {
     }
 
     #[test]
+    fn quick_menu_stays_open_on_opener_release_and_picks_only_on_click() {
+        use content_input::PressButton;
+        use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, dispatch_content_action};
+        use layer_ui::{CommandId, Panel, STARTER_QUICK_MENU_ID, SurfaceKind, ToolbarControl};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let pen_btn = |h: &mut PhoneRouterHarness, phase: PenPhase, pt: [f32; 2], pressure: f32, button: PressButton| {
+            let t = h.owner.clock.now_ns();
+            let sample = content_input::Sample { position: pt, pressure, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None };
+            let meta = content_input::BatchMeta::new(Arc::clone(&h.pen_device), 99, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t).with_button(button);
+            let sink = &h.sink;
+            for batch in h.pen_norm.normalize_real(meta, &[sample]) {
+                h.router.handle(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), |a| dispatch_content_action(Some(sink), a));
+            }
+            h.settle();
+            h.settle();
+        };
+        let key_y = |h: &mut PhoneRouterHarness, pressed: bool| {
+            let key = if pressed {
+                ctk::KeyEvent::Press { key: ctk::KeyPress { keysym: u32::from(b'y'), utf8: "y".into(), modifiers: Default::default() }, phase: ctk::KeyPhase::Down(None) }
+            } else {
+                ctk::KeyEvent::End(ctk::KeyEnd::Released(u32::from(b'y')))
+            };
+            h.ui_tx.send(UiMsg::Key { key, input_ns: h.owner.clock.now_ns() }).unwrap();
+            h.settle();
+            h.settle();
+        };
+        let move_mouse = |h: &mut PhoneRouterHarness, pt: [f32; 2]| {
+            let t = h.owner.clock.now_ns();
+            let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+            h.settle();
+        };
+        let eraser_id = h.owner.session().state().workspace.layout.panel(Panel::QuickMenuToolbar(1)).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Command { command: CommandId::Eraser }).unwrap().id;
+        let eraser_pt = |h: &PhoneRouterHarness| {
+            let rect = h.query(TargetQuery::Drawer).expect("Essentials rect");
+            let pts: Vec<_> = (0..((rect.height - 16.0) / 12.0) as usize).flat_map(|iy| {
+                (0..((rect.width - 16.0) / 12.0) as usize).map(move |ix| [rect.x + 8.0 + ix as f32 * 12.0, rect.y + 8.0 + iy as f32 * 12.0])
+            }).collect();
+            let (tx, rx) = mpsc::channel();
+            h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), tx), Delivery::Inline)).unwrap();
+            let needle = format!("tile_id: {eraser_id}");
+            pts.into_iter().zip(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap())
+                .find_map(|(p, hit)| hit.is_some_and(|s| s.contains(&needle)).then_some(p))
+                .expect("Eraser tile")
+        };
+        let is_open = |h: &PhoneRouterHarness| h.owner.session().open_surfaces().iter().any(|s| s.kind == SurfaceKind::QuickMenu { menu: STARTER_QUICK_MENU_ID });
+        let is_eraser = |h: &PhoneRouterHarness| h.owner.session().command(CommandId::Eraser).selected;
+        let wa = h.owner.session().state().camera.work_area;
+        let canvas = [wa[0] + wa[2] * 0.45, wa[1] + wa[3] * 0.45];
+
+        h.owner.clock.advance_ms(16);
+        pen_btn(&mut h, PenPhase::Hover, canvas, 0.0, PressButton::Secondary);
+        assert!(is_open(&h) && !is_eraser(&h));
+        let tile = eraser_pt(&h);
+        h.owner.clock.advance_ms(16);
+        pen_btn(&mut h, PenPhase::Hover, tile, 0.0, PressButton::Secondary);
+        h.owner.clock.advance_ms(600);
+        pen_btn(&mut h, PenPhase::Hover, tile, 0.0, PressButton::Primary);
+        assert!(is_open(&h) && !is_eraser(&h), "pen button release over tile keeps menu open and tool unchanged");
+        h.owner.clock.advance_ms(16);
+        pen_btn(&mut h, PenPhase::Hover, tile, 0.0, PressButton::Secondary);
+        assert!(!is_open(&h) && !is_eraser(&h), "second pen button press closes without picking");
+        h.owner.clock.advance_ms(16);
+        pen_btn(&mut h, PenPhase::Hover, tile, 0.0, PressButton::Primary);
+
+        for via_mouse in [false, true] {
+            h.owner.clock.advance_ms(16);
+            pen_btn(&mut h, PenPhase::Hover, canvas, 0.0, PressButton::Secondary);
+            let tile = eraser_pt(&h);
+            if via_mouse {
+                h.mouse_click(ctk::MouseButton::Primary, tile);
+            } else {
+                h.owner.clock.advance_ms(16);
+                pen_btn(&mut h, PenPhase::Down, tile, 0.6, PressButton::Secondary);
+                h.owner.clock.advance_ms(16);
+                pen_btn(&mut h, PenPhase::Up, tile, 0.0, PressButton::Secondary);
+            }
+            assert!(is_eraser(&h) && !is_open(&h), "click while pen button held picks tile (mouse={via_mouse})");
+            h.owner.clock.advance_ms(16);
+            pen_btn(&mut h, PenPhase::Hover, canvas, 0.0, PressButton::Primary);
+            h.owner.dispatch(UiAction::Invoke { command: CommandId::Brush });
+            h.settle();
+        }
+
+        h.owner.clock.advance_ms(16);
+        move_mouse(&mut h, canvas);
+        key_y(&mut h, true);
+        assert!(is_open(&h) && !is_eraser(&h));
+        let tile = eraser_pt(&h);
+        h.owner.clock.advance_ms(16);
+        move_mouse(&mut h, tile);
+        h.owner.clock.advance_ms(600);
+        key_y(&mut h, false);
+        assert!(is_open(&h) && !is_eraser(&h), "Y release over tile keeps menu open and tool unchanged");
+        h.owner.clock.advance_ms(16);
+        key_y(&mut h, true);
+        assert!(!is_open(&h) && !is_eraser(&h), "second Y press closes without picking");
+        h.owner.clock.advance_ms(16);
+        key_y(&mut h, false);
+
+        for via_mouse in [false, true] {
+            h.owner.clock.advance_ms(16);
+            key_y(&mut h, true);
+            let tile = eraser_pt(&h);
+            if via_mouse {
+                h.mouse_click(ctk::MouseButton::Primary, tile);
+            } else {
+                let _ = h.send_pen(PenPhase::Down, tile, 0.6);
+                let _ = h.send_pen(PenPhase::Up, tile, 0.0);
+            }
+            assert!(is_eraser(&h) && !is_open(&h), "click while Y held picks tile (mouse={via_mouse})");
+            h.owner.clock.advance_ms(16);
+            key_y(&mut h, false);
+            h.owner.dispatch(UiAction::Invoke { command: CommandId::Brush });
+            h.settle();
+        }
+
+        h.right_click(canvas);
+        assert!(is_open(&h));
+        let tile = eraser_pt(&h);
+        h.owner.clock.advance_ms(16);
+        move_mouse(&mut h, tile);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Secondary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t) });
+        h.settle();
+        h.owner.clock.advance_ms(600);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Secondary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t) });
+        h.settle();
+        assert!(!is_eraser(&h), "right-click release over tile picks nothing");
+    }
+
+    #[test]
     fn replacement_unrelated_quick_menu_keeps_original_finger_tap_dismissal() {
         use layer_ui::{COLOR_QUICK_MENU_ID, CustomizationAction, Panel, QuickMenuAction, SurfaceKind, TileAnchor, ToolbarControl};
 

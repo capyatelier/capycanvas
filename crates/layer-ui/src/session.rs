@@ -1957,7 +1957,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else if !pressed {
                     self.interaction.pressed.retain(|k| *k != name);
                     let was_suppressed = self.release_suppressed_input(&name);
-                    self.quick_menu_release_key(&name);
                     reply.change = reply.change.merged(self.release_navigation(&name)?);
                     reply.change = reply.change.merged(self.release_spring(&name));
                     let (change, changed) = self.sync_modifier_keys(hold_allowed)?;
@@ -2299,13 +2298,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             UiInput::ReleaseKeys => {
-                self.quick_menu_cancel_key_hold();
                 reply.change = self.release_keys()?;
             }
             UiInput::Blur => {
                 self.interaction.capture_suppressed.clear();
                 self.quick_menu_clear_pointer();
-                self.quick_menu_cancel_hold();
+                self.quick_menu_cancel_right_click();
                 let qm_cancel = self.quick_menu_cancel_interaction();
                 if qm_cancel != 0 {
                     reply.change = reply.change.merged(self.changed(qm_cancel, false));
