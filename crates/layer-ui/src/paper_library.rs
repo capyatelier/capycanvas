@@ -527,6 +527,8 @@ pub(crate) struct PaperLibrary {
     resident_mask_bytes: usize,
     pub uploaded_tips: BTreeSet<String>,
     pub uploaded_textures: BTreeSet<String>,
+    pub failed_tips: BTreeSet<String>,
+    pub failed_textures: BTreeSet<String>,
     pub requested_masks: BTreeSet<(BrushAssetKind, String)>,
     pub swatch_brush: Option<u32>,
     pub active_missing_tips: BTreeSet<String>,
@@ -566,8 +568,10 @@ impl PaperLibrary {
 
     pub(crate) fn note_failed_request(&mut self, id: &str, tip: bool) -> bool {
         let (missing, second) = if tip {
+            self.failed_tips.insert(id.to_owned());
             (self.active_missing_tips.contains(id), self.active_missing_second_tips.contains(id))
         } else {
+            self.failed_textures.insert(id.to_owned());
             (self.active_missing_textures.contains(id), false)
         };
         self.active_asset_failed |= missing;
@@ -599,6 +603,8 @@ impl PaperLibrary {
         self.resident_mask_bytes = previous.resident_mask_bytes;
         self.uploaded_tips.clear();
         self.uploaded_textures.clear();
+        self.failed_tips.clear();
+        self.failed_textures.clear();
         self.requested_masks.clear();
         self.clear_active_assets();
         self.held_asset_wait = None;
@@ -726,9 +732,15 @@ impl PaperLibrary {
         };
         self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(old.unwrap_or(0)).saturating_add(pixels.len());
         self.requested_masks.remove(&(asset, id.to_string()));
+        match asset {
+            BrushAssetKind::Tip => { self.failed_tips.remove(id); }
+            BrushAssetKind::Texture => { self.failed_textures.remove(id); }
+        }
         self.touch_mask(asset, id);
         Some((kind, width, height, pixels))
     }
+    pub fn has_tip(&self, id: &str) -> bool { self.tips.contains_key(id) }
+    pub fn has_texture(&self, id: &str) -> bool { self.textures.contains_key(id) }
     pub fn keep_tip_picture(&mut self, id: &str, kind: layer_core::tip_masks::PictureKind, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TipMask> {
         self.keep_mask_entry(BrushAssetKind::Tip, id, kind, width, height, pixels)
     }

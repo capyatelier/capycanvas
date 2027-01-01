@@ -5586,3 +5586,101 @@ fn large_flat_selection_with_own_styles_refreshes_linearly() {
     assert!((after_t.0[4] - 200.).abs() < 2.0 && (after_t.0[5] - 200.).abs() < 2.0, "balloon words moved: {after_t:?}");
     assert!(elapsed_mixed < std::time::Duration::from_secs(5), "60,000 paths + worded bubble refresh and drag took {elapsed_mixed:?}");
 }
+
+#[test]
+fn captured_vector_line_and_eraser_keep_down_opacity_flow_diameter_and_live_lock() {
+    use layer_core::authored::vector::PaintEntry;
+    let (mut s, layer) = vector_session();
+    s.frame(1, 1).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 16. }).unwrap();
+    s.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    let op_cid = UiSession::<Recorder>::setting_contact_id(1).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "opacity".into(), phase: ContactPhase::Down, value: Some(0.6), gesture_id: 1 }).unwrap();
+    s.renderer_mut().painting_unready = true;
+    for (seq, phase, pt) in [(1, PenPhase::Down, [120., 160.]), (2, PenPhase::Move, [260., 160.]), (3, PenPhase::Up, [260., 160.])] {
+        let mut e = event(&s, seq, phase, 1.);
+        e.surface_position = surface_at(&s, pt);
+        s.pen(e);
+    }
+    s.dispatch(ControlInput::cancel(op_cid)).unwrap();
+    assert!((s.state.brush.opacity - 1.0).abs() < 1e-4);
+    for (seq, phase, pt) in [(4, PenPhase::Down, [120., 260.]), (5, PenPhase::Move, [260., 260.]), (6, PenPhase::Up, [260., 260.])] {
+        let mut e = event(&s, seq, phase, 1.);
+        e.surface_position = surface_at(&s, pt);
+        s.pen(e);
+    }
+    s.renderer_mut().painting_unready = false;
+    for f in 2..30 { s.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+    let vo = s.engine.document().scene().vector_layer(layer).unwrap();
+    let space = s.engine.document().composition().color.space;
+    let mut by_y: Vec<(f64, f32)> = vo.paths().map(|(_, p)| {
+        let alpha = match &p.style.entries[0] {
+            PaintEntry::Stroke(st) => st.paint.rgb().unwrap().linear_in(space).unwrap()[3],
+            PaintEntry::Fill(f) => f.paint.rgb().unwrap().linear_in(space).unwrap()[3],
+            PaintEntry::Opaque(_) => panic!("unexpected opaque paint entry"),
+        };
+        (vo.item_bounds(p.id).unwrap()[1], alpha)
+    }).collect();
+    by_y.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(by_y.len(), 2);
+    assert!((by_y[0].1 - 0.6).abs() < 0.02, "first vector path must keep captured opacity 0.6: {by_y:?}");
+    assert!((by_y[1].1 - 1.0).abs() < 0.02, "second vector path must use restored opacity 1.0: {by_y:?}");
+
+    let (mut fl, fl_layer) = vector_session();
+    fl.frame(1, 1).unwrap();
+    let flow_cid = UiSession::<Recorder>::setting_contact_id(2).unwrap();
+    fl.dispatch(UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Down, value: Some(0.6), gesture_id: 2 }).unwrap();
+    fl.renderer_mut().painting_unready = true;
+    for (seq, phase, pt) in [(1, PenPhase::Down, [120., 160.]), (2, PenPhase::Move, [260., 160.]), (3, PenPhase::Up, [260., 160.])] {
+        let mut e = event(&fl, seq, phase, 1.);
+        e.surface_position = surface_at(&fl, pt);
+        fl.pen(e);
+    }
+    fl.dispatch(ControlInput::cancel(flow_cid)).unwrap();
+    fl.renderer_mut().painting_unready = false;
+    for f in 2..30 { fl.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+    assert_eq!(fl.engine.document().scene().vector_layer(fl_layer).unwrap().path_count(), 0, "flow 0.6 captured at Down stays ineligible after Cancel to 1.0");
+
+    let (mut er, er_layer) = vector_session();
+    er.frame(1, 1).unwrap();
+    for (seq, phase, pt) in [(1, PenPhase::Down, [100., 200.]), (2, PenPhase::Move, [300., 200.]), (3, PenPhase::Up, [300., 200.])] {
+        let mut e = event(&er, seq, phase, 1.);
+        e.surface_position = surface_at(&er, pt);
+        er.pen(e);
+    }
+    for f in 2..20 { er.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+    assert_eq!(er.engine.document().scene().vector_layer(er_layer).unwrap().path_count(), 1);
+    invoke(&mut er, CommandId::Eraser);
+    invoke(&mut er, CommandId::EraseWholePaths);
+    er.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+    let er_cid = UiSession::<Recorder>::setting_contact_id(3).unwrap();
+    er.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(60.), gesture_id: 3 }).unwrap();
+    er.renderer_mut().painting_unready = true;
+    for (seq, phase, pt) in [(4, PenPhase::Down, [200., 224.]), (5, PenPhase::Up, [200., 224.])] {
+        let mut e = event(&er, seq, phase, 1.);
+        e.surface_position = surface_at(&er, pt);
+        er.pen(e);
+    }
+    er.dispatch(ControlInput::cancel(er_cid)).unwrap();
+    assert_eq!(er.state.brush.diameter, 4.);
+    er.renderer_mut().painting_unready = false;
+    for f in 20..40 { er.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+    assert_eq!(er.engine.document().scene().vector_layer(er_layer).unwrap().path_count(), 0, "vector eraser must use captured 60px diameter after Cancel to 4px");
+
+    let (mut lk, lk_layer) = vector_session();
+    lk.frame(1, 1).unwrap();
+    lk.renderer_mut().painting_unready = true;
+    for (seq, phase, pt) in [(1, PenPhase::Down, [120., 160.]), (2, PenPhase::Move, [260., 160.]), (3, PenPhase::Up, [260., 160.])] {
+        let mut e = event(&lk, seq, phase, 1.);
+        e.surface_position = surface_at(&lk, pt);
+        lk.pen(e);
+    }
+    let doc = lk.engine.document();
+    let mut occ = doc.scene().occurrence(lk_layer).unwrap().clone();
+    occ.locked = true;
+    let edit = layer_core::Edit::Occurrence(layer_core::authored::RecordChange::replace(&doc.artwork.occurrences, lk_layer, Some(occ)).unwrap());
+    lk.engine.apply_edit(edit).unwrap();
+    lk.renderer_mut().painting_unready = false;
+    for f in 2..30 { lk.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+    assert_eq!(lk.engine.document().scene().vector_layer(lk_layer).unwrap().path_count(), 0, "live lock check must still refuse queued vector line");
+}

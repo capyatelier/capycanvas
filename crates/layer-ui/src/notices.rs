@@ -808,10 +808,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.notices.copy = Some(copy);
     }
 
-    /// At pen-down, explain a brush stroke that will not paint, or will paint
-    /// differently than configured.
-    pub(super) fn notify_stroke_refusal(&mut self, event: &PenEvent) {
-        let refusal = self.engine.stroke_refusal(event);
+    pub(super) fn notify_stroke_refusal_for(&mut self, event: &PenEvent, down: Option<&layer_engine::ContactSettings>) {
+        let refusal = down.map_or_else(|| self.engine.stroke_refusal(event), |d| self.engine.stroke_refusal_for(event, d));
         if refusal == Some(StrokeRefusal::DryMask) {
             let mask = self.engine.document().drawing_target();
             if self.notices.dry_mask == mask {

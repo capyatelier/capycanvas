@@ -2310,3 +2310,658 @@ fn provisional_display_keeps_pending_stroke_when_undo_stands_behind_held_selecti
         assert_eq!(s.engine.redo_len(), 1, "hold_in_deferred={hold_in_deferred}: selection stroke must be in redo");
     }
 }
+
+#[test]
+fn captured_down_keeps_held_preview_across_cancel_and_blocked_delivery() {
+    let mut solo_big = session(Platform::Gtk);
+    solo_big.frame(1, 1).unwrap();
+    solo_big.dispatch(UiAction::SetBrushSize { value: 42. }).unwrap();
+    pen_at(&mut solo_big, 1, PenPhase::Down, [160., 160.]);
+    pen_at(&mut solo_big, 2, PenPhase::Move, [200., 160.]);
+    pen_at(&mut solo_big, 3, PenPhase::Up, [200., 160.]);
+    settle(&mut solo_big);
+    let expected_big = solo_big.renderer_mut().recorded_dabs.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
+
+    let mut solo_small = session(Platform::Gtk);
+    solo_small.frame(1, 1).unwrap();
+    solo_small.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    pen_at(&mut solo_small, 1, PenPhase::Down, [160., 280.]);
+    pen_at(&mut solo_small, 2, PenPhase::Move, [200., 280.]);
+    pen_at(&mut solo_small, 3, PenPhase::Up, [200., 280.]);
+    settle(&mut solo_small);
+    let expected_small = solo_small.renderer_mut().recorded_dabs.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!(expected_big > expected_small * 1.8);
+
+    let mut s = held_session();
+    s.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    let size_cid = UiSession::<Recorder>::setting_contact_id(1).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 1 }).unwrap();
+    assert_eq!(s.state.brush.diameter, 42.);
+    pen_at(&mut s, 1, PenPhase::Down, [160., 160.]);
+    pen_at(&mut s, 2, PenPhase::Move, [200., 160.]);
+    pen_at(&mut s, 3, PenPhase::Up, [200., 160.]);
+    s.dispatch(ControlInput::cancel(size_cid)).unwrap();
+    assert_eq!(s.state.brush.diameter, 18.);
+    pen_at(&mut s, 4, PenPhase::Down, [160., 280.]);
+    pen_at(&mut s, 5, PenPhase::Move, [200., 280.]);
+    pen_at(&mut s, 6, PenPhase::Up, [200., 280.]);
+
+    s.renderer_mut().painting_unready = false;
+    settle(&mut s);
+    assert_eq!(s.engine.metrics().committed_strokes, 2);
+    let top_max = s.renderer_mut().recorded_dabs.iter().filter(|d| d.center.y < 220.).map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    let bot_max = s.renderer_mut().recorded_dabs.iter().filter(|d| d.center.y > 220.).map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!((top_max - expected_big).abs() < 0.05, "first stroke must keep 42 after Cancel: got {top_max}, expected {expected_big}");
+    assert!((bot_max - expected_small).abs() < 0.05, "second stroke must use restored 18: got {bot_max}, expected {expected_small}");
+}
+
+#[test]
+fn independent_brush_and_color_freeze_while_the_other_waits() {
+    let mut s = held_session();
+    s.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    s.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    let color_tile = s.state.workspace.layout.panels.iter().find_map(|cfg| {
+        let PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+        tiles.iter().find(|t| t.control == ToolbarControl::Color).map(|t| BubbleGrab::Tile { panel: cfg.id, tile: t.id })
+    }).unwrap();
+    for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+        s.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
+            grab: color_tile, phase, position: [400., 400.], viewport: [800., 600.], velocity: None, drop_under: DropSurface::Canvas,
+        } }).unwrap();
+    }
+    let bubble_id = s.bubbles().into_iter().find(|b| b.color.is_some()).unwrap().id;
+    let wheel_cid = ContactId::new(8, std::num::NonZeroU64::new(1).unwrap());
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Wheel {
+        id: bubble_id, phase: ContactPhase::Down, part: ColorWheelPart::Hue, position: [0., 30.], pointer: None, contact: Some(wheel_cid),
+    } }).unwrap();
+    let wheel_rgb = s.state.colors.definition().linear_in(s.engine.document().composition().color.space).unwrap();
+    assert!((wheel_rgb[0] - 1.).abs() > 0.2 || wheel_rgb[1] > 0.2 || wheel_rgb[2] > 0.2);
+
+    pen_at(&mut s, 1, PenPhase::Down, [100., 100.]);
+    pen_at(&mut s, 2, PenPhase::Up, [100., 100.]);
+    s.dispatch(UiAction::SetBrushSize { value: 48. }).unwrap();
+    pen_at(&mut s, 3, PenPhase::Down, [300., 300.]);
+    pen_at(&mut s, 4, PenPhase::Up, [300., 300.]);
+    s.dispatch(ControlInput::cancel(wheel_cid)).unwrap();
+    assert!(s.state.colors.rgba()[0] > 0.9 && s.state.colors.rgba()[1] < 0.1 && s.state.colors.rgba()[2] < 0.1);
+
+    s.renderer_mut().painting_unready = false;
+    settle(&mut s);
+    assert_eq!(s.engine.metrics().committed_strokes, 2);
+    let second: Vec<_> = s.renderer_mut().recorded_dabs.iter().filter(|d| d.center.y > 200.).copied().collect();
+    assert!(!second.is_empty());
+    let radius = second.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!(radius > 20., "queued Size setter must apply to stroke 2: {radius}");
+    for c in 0..3 {
+        assert!((second[0].color_rgba_linear[c] - wheel_rgb[c]).abs() < 0.05, "independent wheel must freeze color despite Cancel: got {:?}, expected {:?}", second[0].color_rgba_linear, wheel_rgb);
+    }
+
+    let mut s2 = held_session();
+    s2.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    s2.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    s2.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    s2.dispatch(UiAction::SetColor { rgba: [0., 0., 1., 1.] }).unwrap();
+    s2.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    let size_cid = UiSession::<Recorder>::setting_contact_id(2).unwrap();
+    s2.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(44.), gesture_id: 2 }).unwrap();
+    assert_eq!(s2.state.brush.diameter, 44.);
+    pen_at(&mut s2, 1, PenPhase::Down, [100., 100.]);
+    pen_at(&mut s2, 2, PenPhase::Up, [100., 100.]);
+    s2.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    pen_at(&mut s2, 3, PenPhase::Down, [300., 300.]);
+    pen_at(&mut s2, 4, PenPhase::Up, [300., 300.]);
+    s2.dispatch(ControlInput::cancel(size_cid)).unwrap();
+    assert_eq!(s2.state.brush.diameter, 18.);
+
+    s2.renderer_mut().painting_unready = false;
+    settle(&mut s2);
+    assert_eq!(s2.engine.metrics().committed_strokes, 2);
+    let second2: Vec<_> = s2.renderer_mut().recorded_dabs.iter().filter(|d| d.center.y > 200.).copied().collect();
+    assert!(!second2.is_empty());
+    let radius2 = second2.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!(radius2 > 18., "independent Size slider must freeze 44 despite Cancel: {radius2}");
+    assert!(second2[0].color_rgba_linear[2] > 0.9 && second2[0].color_rgba_linear[0] < 0.1, "queued Background switch must color stroke 2 blue: {:?}", second2[0].color_rgba_linear);
+}
+
+#[test]
+fn captured_down_preserves_transparent_secondary_eraser_finger_live_edit_and_stale_scope() {
+    let mut tr = held_session();
+    tr.dispatch(UiAction::SetColor { rgba: [0., 1., 0., 1.] }).unwrap();
+    tr.dispatch(UiAction::Color { action: ColorAction::ToggleTransparent }).unwrap();
+    assert!(tr.state.colors.transparent());
+    let color_tile = tr.state.workspace.layout.panels.iter().find_map(|cfg| {
+        let PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+        tiles.iter().find(|t| t.control == ToolbarControl::Color).map(|t| BubbleGrab::Tile { panel: cfg.id, tile: t.id })
+    }).unwrap();
+    for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+        tr.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
+            grab: color_tile, phase, position: [400., 400.], viewport: [800., 600.], velocity: None, drop_under: DropSurface::Canvas,
+        } }).unwrap();
+    }
+    let bubble_id = tr.bubbles().into_iter().find(|b| b.color.is_some()).unwrap().id;
+    let wheel_cid = ContactId::new(9, std::num::NonZeroU64::new(1).unwrap());
+    tr.dispatch(UiAction::Bubble { action: BubbleAction::Wheel {
+        id: bubble_id, phase: ContactPhase::Down, part: ColorWheelPart::Field, position: [10., -10.], pointer: None, contact: Some(wheel_cid),
+    } }).unwrap();
+    assert!(!tr.state.colors.transparent());
+    let wheel_rgb = tr.state.colors.definition().linear_in(tr.engine.document().composition().color.space).unwrap();
+    pen_at(&mut tr, 1, PenPhase::Down, [200., 200.]);
+    pen_at(&mut tr, 2, PenPhase::Up, [200., 200.]);
+    tr.dispatch(ControlInput::cancel(wheel_cid)).unwrap();
+    assert!(tr.state.colors.transparent());
+    tr.renderer_mut().painting_unready = false;
+    settle(&mut tr);
+    assert_eq!(tr.engine.metrics().committed_strokes, 1);
+    let dab = tr.renderer_mut().recorded_dabs[0];
+    assert!(dab.color_rgba_linear[3] > 0.5 && (dab.color_rgba_linear[0] - wheel_rgb[0]).abs() < 0.05);
+
+    let make_sec = || {
+        let mut s = session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0., 0., 1., 1.] }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+        let preset = s.state.brush.preset;
+        s.try_mutate_session(|m| {
+            m.tools.set_override(preset, tool_settings::SECOND_COLOR_SOURCE, f32::from(layer_core::SecondColorSource::ColorPanel as u8), m.localization)?;
+            m.tools.set_override(preset, "stamp_secondary_jitter", 1., m.localization)
+        }).unwrap();
+        s.reconfigure_active_brush().unwrap();
+        s
+    };
+    let mut solo_sec = make_sec();
+    pen_at(&mut solo_sec, 1, PenPhase::Down, [200., 200.]);
+    pen_at(&mut solo_sec, 2, PenPhase::Up, [200., 200.]);
+    settle(&mut solo_sec);
+    let expected_sec = solo_sec.renderer_mut().recorded_dabs[0].color_rgba_linear;
+    let mut sec = make_sec();
+    sec.renderer_mut().painting_unready = true;
+    pen_at(&mut sec, 1, PenPhase::Down, [200., 200.]);
+    pen_at(&mut sec, 2, PenPhase::Up, [200., 200.]);
+    sec.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
+    sec.renderer_mut().painting_unready = false;
+    settle(&mut sec);
+    let got_sec = sec.renderer_mut().recorded_dabs[0].color_rgba_linear;
+    for c in 0..4 {
+        assert!((got_sec[c] - expected_sec[c]).abs() < 1e-4, "secondary slot must match solo result: got {got_sec:?}, expected {expected_sec:?}");
+    }
+
+    let mut er = held_session();
+    er.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    let inv = PenEvent { flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::INVERTED.0), ..fixed_event(&er, 1, PenPhase::Down) };
+    er.pen(inv);
+    er.pen(PenEvent { phase: PenPhase::Up, ..inv });
+    er.renderer_mut().painting_unready = false;
+    settle(&mut er);
+    assert_eq!(er.engine.metrics().committed_strokes, 1);
+    assert!(!er.renderer_mut().canvas_batches.is_empty());
+    assert!(er.renderer_mut().canvas_batches.iter().all(|(_, style, _)| style.mode == layer_render::DabMode::Erase));
+
+    let mut bor = session(Platform::Gtk);
+    bor.frame(1, 1).unwrap();
+    bor.input(UiInput::Key { latin: None, key: "e".into(), pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    bor.renderer_mut().painting_unready = true;
+    pen_at(&mut bor, 1, PenPhase::Down, [200., 200.]);
+    pen_at(&mut bor, 2, PenPhase::Up, [200., 200.]);
+    bor.input(UiInput::Key { latin: None, key: "e".into(), pressed: false, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    bor.renderer_mut().painting_unready = false;
+    settle(&mut bor);
+    assert_eq!(bor.engine.metrics().committed_strokes, 1);
+    assert!(!bor.renderer_mut().canvas_batches.is_empty());
+    assert!(bor.renderer_mut().canvas_batches.iter().all(|(_, style, _)| style.mode == layer_render::DabMode::Erase));
+
+    let mut stale = held_session();
+    stale.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    let old_scope = ColorContactScope::new(1, stale.color_edit_context(), ColorContactKind::Wheel);
+    stale.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    stale.dispatch(UiAction::SetColor { rgba: [0., 0., 1., 1.] }).unwrap();
+    pen_at(&mut stale, 1, PenPhase::Down, [100., 100.]);
+    pen_at(&mut stale, 2, PenPhase::Up, [100., 100.]);
+    stale.dispatch(UiAction::ScopedColorContact {
+        scope: old_scope, phase: ContactPhase::Down,
+        action: Some(ColorAction::SetSlot { slot: ColorSlot::Foreground, color: layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, [0., 1., 0., 1.]).unwrap() }),
+    }).unwrap();
+    pen_at(&mut stale, 3, PenPhase::Down, [300., 300.]);
+    pen_at(&mut stale, 4, PenPhase::Up, [300., 300.]);
+    stale.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    stale.renderer_mut().painting_unready = false;
+    settle(&mut stale);
+    let second_stale = stale.renderer_mut().recorded_dabs.iter().find(|d| d.center.y > 200.).unwrap();
+    assert!(second_stale.color_rgba_linear[2] > 0.9 && second_stale.color_rgba_linear[0] < 0.1, "stale scope must not stop freezing Background blue: {:?}", second_stale.color_rgba_linear);
+
+    let mut fg = session(Platform::Gtk);
+    fg.frame(1, 1).unwrap();
+    fg.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(2) } }).unwrap();
+    fg.renderer_mut().painting_unready = true;
+    pen_at(&mut fg, 1, PenPhase::Down, [120., 120.]);
+    pen_at(&mut fg, 2, PenPhase::Up, [120., 120.]);
+    let fdown = PenEvent { tool: layer_engine::ToolKind::Finger, device_id: 7, ..fixed_event(&fg, 3, PenPhase::Down) };
+    fg.pen(fdown);
+    fg.pen(PenEvent { phase: PenPhase::Up, ..fdown });
+    fg.renderer_mut().painting_unready = false;
+    settle(&mut fg);
+    assert_eq!(fg.engine.metrics().committed_strokes, 2);
+
+    let mut els = session(Platform::Gtk);
+    els.frame(1, 1).unwrap();
+    els.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    pen_at(&mut els, 1, PenPhase::Down, [140., 140.]);
+    pen_at(&mut els, 2, PenPhase::Move, [180., 140.]);
+    pen_at(&mut els, 3, PenPhase::Up, [180., 140.]);
+    settle(&mut els);
+    els.dispatch(UiAction::Invoke { command: CommandId::EditLastStroke }).unwrap();
+    els.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 1 }).unwrap();
+    pen_at(&mut els, 4, PenPhase::Down, [140., 280.]);
+    pen_at(&mut els, 5, PenPhase::Move, [180., 280.]);
+    pen_at(&mut els, 6, PenPhase::Up, [180., 280.]);
+    let mut now = 500_000_000u64;
+    for _ in 0..40 {
+        els.frame(now, now).unwrap();
+        now += 16_000_000;
+        if let Some(job) = els.engine.take_live_edit_dab_job() {
+            let id = job.id;
+            let out = job.run();
+            els.engine.complete_live_edit_dab_job(id, out);
+        }
+        if !els.engine.live_edit_settle_pending() && els.deferred_edits.is_empty() && els.engine.metrics().committed_strokes >= 2 { break; }
+    }
+    assert_eq!(els.engine.metrics().committed_strokes, 2);
+    let second_radius = els.renderer_mut().recorded_dabs.iter().filter(|d| d.center.y > 220.).map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!(second_radius > 18., "stroke 2 after Edit Last Stroke live slider must keep captured 42: {second_radius}");
+
+    let mut unavail = held_session();
+    let pencil = layer_core::DefaultBrushPreset::Pencil as u32;
+    pen_at(&mut unavail, 1, PenPhase::Down, [100., 100.]);
+    pen_at(&mut unavail, 2, PenPhase::Up, [100., 100.]);
+    unavail.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
+    unavail.renderer_mut().brush_unavailable = true;
+    pen_at(&mut unavail, 3, PenPhase::Down, [260., 260.]);
+    pen_at(&mut unavail, 4, PenPhase::Up, [260., 260.]);
+    assert!(unavail.state.notice.is_none(), "unresolved brush must not reject against outgoing unavailable brush");
+    unavail.renderer_mut().brush_unavailable = false;
+    unavail.renderer_mut().painting_unready = false;
+    settle(&mut unavail);
+    assert_eq!(unavail.engine.metrics().committed_strokes, 2);
+
+    let mut ren = held_session();
+    ren.configure_workspace_manager(ManagedWorkspace {
+        id: "test".into(), name: "Painting".into(), baseline: durable_layout(&ren.state.workspace.layout),
+        switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+    }).unwrap();
+    ren.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    ren.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+    assert!(ren.has_pending_brush_op());
+    let ren_cid = UiSession::<Recorder>::setting_contact_id(3).unwrap();
+    ren.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 3 }).unwrap();
+    pen_at(&mut ren, 1, PenPhase::Down, [200., 200.]);
+    pen_at(&mut ren, 2, PenPhase::Up, [200., 200.]);
+    ren.dispatch(ControlInput::cancel(ren_cid)).unwrap();
+    assert_eq!(ren.state.brush.diameter, 18.);
+    ren.renderer_mut().painting_unready = false;
+    settle(&mut ren);
+    let r = ren.renderer_mut().recorded_dabs.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!(r > 18., "pending rename alone must not delay ink freeze: {r}");
+    let op = ren.state.requests.iter().rev().find_map(|req| match &req.kind {
+        HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+        _ => None,
+    }).unwrap();
+    let loc = ren.localization().clone();
+    let receipt = op.apply(&mut ren.tools.snapshot(), &mut ren.state.tool_slots.clone(), &loc).unwrap();
+    ren.apply_accepted_brush_op(None, None, receipt).unwrap();
+    assert!(!ren.has_pending_brush_op());
+}
+
+#[test]
+fn blocked_commands_between_taps_match_unblocked_guides_and_clone_source() {
+    let run_symmetry = |command: CommandId, blocked: bool| -> Option<layer_render::DabSymmetry> {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
+        s.frame(1, 1).unwrap();
+        invoke(&mut s, CommandId::NewSymmetryRuler);
+        invoke(&mut s, CommandId::Brush);
+        s.frame(2, 2).unwrap();
+        if blocked { s.renderer_mut().painting_unready = true; }
+        pen_at(&mut s, 1, PenPhase::Down, [220., 220.]);
+        pen_at(&mut s, 2, PenPhase::Up, [220., 220.]);
+        if !blocked { settle(&mut s); }
+        invoke(&mut s, command);
+        pen_at(&mut s, 3, PenPhase::Down, [300., 300.]);
+        pen_at(&mut s, 4, PenPhase::Up, [300., 300.]);
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        assert_eq!(s.engine.metrics().committed_strokes, 2, "{command:?} blocked={blocked}");
+        let mut per_stroke: Vec<(layer_core::StrokeId, Option<layer_render::DabSymmetry>)> = Vec::new();
+        for (sid, style, _) in &s.renderer_mut().canvas_batches {
+            if per_stroke.last().is_none_or(|(prev, _)| prev != sid) {
+                per_stroke.push((*sid, style.symmetry));
+            }
+        }
+        assert_eq!(per_stroke.len(), 2, "{command:?} blocked={blocked}");
+        assert!(per_stroke[0].1.is_some(), "{command:?} blocked={blocked}: first stroke must be mirrored");
+        per_stroke.pop().unwrap().1
+    };
+    for command in [CommandId::SnapRulers, CommandId::ShowRulers] {
+        let direct = run_symmetry(command, false);
+        let blocked = run_symmetry(command, true);
+        assert_eq!(blocked, direct, "{command:?}: blocked second stroke must match unblocked");
+        assert!(blocked.is_none(), "{command:?}: second stroke must not be mirrored");
+    }
+
+    let mut ind = session(Platform::Gtk);
+    ind.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
+    ind.frame(1, 1).unwrap();
+    invoke(&mut ind, CommandId::NewSymmetryRuler);
+    invoke(&mut ind, CommandId::Brush);
+    ind.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    ind.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    let color_tile = ind.state.workspace.layout.panels.iter().find_map(|cfg| {
+        let PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+        tiles.iter().find(|t| t.control == ToolbarControl::Color).map(|t| BubbleGrab::Tile { panel: cfg.id, tile: t.id })
+    }).unwrap();
+    for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+        ind.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
+            grab: color_tile, phase, position: [400., 400.], viewport: [1000., 1000.], velocity: None, drop_under: DropSurface::Canvas,
+        } }).unwrap();
+    }
+    let bubble_id = ind.bubbles().into_iter().find(|b| b.color.is_some()).unwrap().id;
+    let wheel_cid = ContactId::new(11, std::num::NonZeroU64::new(1).unwrap());
+    ind.dispatch(UiAction::Bubble { action: BubbleAction::Wheel {
+        id: bubble_id, phase: ContactPhase::Down, part: ColorWheelPart::Hue, position: [0., 30.], pointer: None, contact: Some(wheel_cid),
+    } }).unwrap();
+    let wheel_rgb = ind.state.colors.definition().linear_in(ind.engine.document().composition().color.space).unwrap();
+    let size_cid = UiSession::<Recorder>::setting_contact_id(9).unwrap();
+    ind.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 9 }).unwrap();
+    ind.renderer_mut().painting_unready = true;
+    pen_at(&mut ind, 1, PenPhase::Down, [220., 220.]);
+    pen_at(&mut ind, 2, PenPhase::Up, [220., 220.]);
+    invoke(&mut ind, CommandId::SnapRulers);
+    pen_at(&mut ind, 3, PenPhase::Down, [300., 300.]);
+    pen_at(&mut ind, 4, PenPhase::Up, [300., 300.]);
+    ind.dispatch(ControlInput::cancel(size_cid)).unwrap();
+    ind.dispatch(ControlInput::cancel(wheel_cid)).unwrap();
+    ind.renderer_mut().painting_unready = false;
+    settle(&mut ind);
+    let mut ind_strokes: Vec<(layer_core::StrokeId, Option<layer_render::DabSymmetry>, Vec<layer_render::Dab>)> = Vec::new();
+    for (sid, style, dabs) in &ind.renderer_mut().canvas_batches {
+        if ind_strokes.last().is_none_or(|(prev, _, _)| prev != sid) {
+            ind_strokes.push((*sid, style.symmetry, Vec::new()));
+        }
+        ind_strokes.last_mut().unwrap().2.extend(dabs.iter().copied());
+    }
+    assert_eq!(ind_strokes.len(), 2);
+    assert!(ind_strokes[0].1.is_some(), "first stroke must be mirrored");
+    assert!(ind_strokes[1].1.is_none(), "SnapRulers off must apply to second stroke");
+    assert!(ind_strokes[1].2[0].radii[0] > 18., "waiting for SnapRulers must not drop frozen Size 42");
+    for c in 0..3 {
+        assert!((ind_strokes[1].2[0].color_rgba_linear[c] - wheel_rgb[c]).abs() < 0.05, "waiting for SnapRulers must not drop frozen Color");
+    }
+
+    let run_clone = |command: CommandId, blocked: bool| -> (layer_render::DabStyle, Option<[f32; 2]>) {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
+        s.frame(1, 1).unwrap();
+        pen_at(&mut s, 1, PenPhase::Down, [500., 500.]);
+        pen_at(&mut s, 2, PenPhase::Up, [500., 500.]);
+        settle(&mut s);
+        invoke(&mut s, CommandId::Clone);
+        s.frame(3, 3).unwrap();
+        s.renderer_mut().canvas_batches.clear();
+        if blocked { s.renderer_mut().painting_unready = true; }
+        pen_at(&mut s, 10, PenPhase::Down, [220., 220.]);
+        pen_at(&mut s, 11, PenPhase::Up, [220., 220.]);
+        if !blocked { settle(&mut s); }
+        invoke(&mut s, command);
+        pen_at(&mut s, 12, PenPhase::Down, [300., 300.]);
+        pen_at(&mut s, 13, PenPhase::Up, [300., 300.]);
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        let mut styles: Vec<(layer_core::StrokeId, layer_render::DabStyle)> = Vec::new();
+        for (sid, style, _) in &s.renderer_mut().canvas_batches {
+            if styles.last().is_none_or(|(prev, _)| prev != sid) {
+                styles.push((*sid, style.clone()));
+            }
+        }
+        assert_eq!(styles.len(), 2, "{command:?} blocked={blocked}");
+        (styles.pop().unwrap().1, s.engine.clone_source().offset)
+    };
+    for command in [
+        CommandId::CloneFlipHorizontal,
+        CommandId::CloneFlipVertical,
+        CommandId::SelectionEditing,
+        CommandId::CloneResetOffset,
+        CommandId::SnapRulers,
+    ] {
+        let direct = run_clone(command, false);
+        let blocked = run_clone(command, true);
+        assert_eq!(blocked.0.retouch, direct.0.retouch, "{command:?}: blocked retouch style must match unblocked");
+        assert_eq!(blocked.1, direct.1, "{command:?}: blocked stored clone offset must match unblocked");
+    }
+}
+
+#[test]
+fn captured_brush_assets_preserve_tip_order_pinning_callbacks_and_timeout_after_switch() {
+    let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    let pencil = layer_core::DefaultBrushPreset::Pencil as u32;
+    let tip1_px: Arc<[u8]> = vec![210u8; 16 * 16].into();
+    let tip2_px: Arc<[u8]> = vec![140u8; 16 * 16].into();
+    let sec_px: Arc<[u8]> = vec![90u8; 16 * 16].into();
+    let tip1_id = layer_core::tip_masks::tip_identity(16, 16, &tip1_px);
+    let tip2_id = layer_core::tip_masks::tip_identity(16, 16, &tip2_px);
+    let sec_id = layer_core::tip_masks::tip_identity(16, 16, &sec_px);
+    let tip1_asset = layer_core::tip_masks::tip_asset_id(&tip1_id);
+    let tip2_asset = layer_core::tip_masks::tip_asset_id(&tip2_id);
+    let sec_asset = layer_core::tip_masks::tip_asset_id(&sec_id);
+
+    let setup_multi = || {
+        let mut s = session(Platform::Gtk);
+        s.frame(10_000_000, 10_000_000).unwrap();
+        s.try_mutate_session(|m| {
+            m.tools.set_tip(pb, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::Images {
+                assets: vec![tip1_asset.clone(), tip2_asset.clone()],
+                order: layer_core::BrushTipOrder::Reverse,
+                weights: vec![Some(0.3), Some(0.7)],
+                colors: Vec::new(),
+                slot_ids: Vec::new(),
+            })
+        }).unwrap();
+        s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+        s
+    };
+
+    let mut s = setup_multi();
+    pen_at(&mut s, 1, PenPhase::Down, [200., 200.]);
+    pen_at(&mut s, 2, PenPhase::Move, [240., 200.]);
+    pen_at(&mut s, 3, PenPhase::Up, [240., 200.]);
+    assert!(s.holding_input());
+    let deadline_before = s.brush_asset_hold_deadline();
+    assert_eq!(deadline_before, Some(Some(10_000_000 + BRUSH_ASSET_HOLD_TIMEOUT_NS)));
+
+    s.select_brush(pencil).unwrap();
+    assert_eq!(s.state.brush.preset, pencil);
+    assert_eq!(s.brush_asset_hold_deadline(), deadline_before, "brush switch must preserve original timeout");
+
+    s.tip_loaded(&tip1_id, 16, 16, tip1_px.clone()).unwrap();
+    for index in 0..5u8 {
+        let mut filler = vec![index.wrapping_add(11); 4096 * 4096];
+        filler[0] = index;
+        let fid = layer_core::tip_masks::tip_identity(4096, 4096, &filler);
+        s.tip_loaded(&fid, 4096, 4096, filler.into()).unwrap();
+    }
+    assert!(s.papers.uploaded_tips.contains(&tip1_id), "queued brush tip must stay pinned after switch");
+    assert!(s.holding_input(), "must still wait for second authored primary tip");
+
+    let ch = s.tip_loaded(&tip2_id, 16, 16, tip2_px.clone()).unwrap();
+    assert!(ch.canvas_wake, "tip callback after selection switch must wake canvas");
+    settle(&mut s);
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+    let expected_tip = layer_core::BrushTip::Masks {
+        assets: Arc::from([layer_core::AssetId::from(tip1_asset.as_str()), layer_core::AssetId::from(tip2_asset.as_str())]),
+        order: layer_core::BrushTipOrder::Reverse,
+    };
+    assert_eq!(s.renderer_mut().last_style.as_ref().map(|st| &st.tip), Some(&expected_tip));
+
+    let mut failed = setup_multi();
+    let req1 = failed.state.requests.iter().find_map(|r| matches!(
+        &r.kind,
+        HostRequestKind::Paper { request: crate::paper_library::PaperRequest::LoadTip { id } } if id == &tip1_id
+    ).then_some(r.id)).unwrap();
+    pen_at(&mut failed, 1, PenPhase::Down, [200., 200.]);
+    pen_at(&mut failed, 2, PenPhase::Up, [200., 200.]);
+    failed.select_brush(pencil).unwrap();
+    failed.dispatch(UiAction::CompleteRequest { id: req1, error: Some("missing".into()) }).unwrap();
+    settle(&mut failed);
+    assert_eq!(failed.engine.metrics().committed_strokes, 0);
+    assert_eq!(notice_text(&failed), Some(failed.localization().text(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED).as_ref()));
+
+    let mut second_tip_eraser = session(Platform::Gtk);
+    second_tip_eraser.frame(10_000_000, 10_000_000).unwrap();
+    second_tip_eraser.try_mutate_session(|m| {
+        m.tools.set_override(pb, "second_mode", f32::from(tool_settings::SECOND_MODE_TWO_COLORS), m.localization)?;
+        m.tools.set_tip(pb, crate::TipTarget::Second, crate::brush_settings::SavedBrushTip::image(sec_asset.clone()))
+    }).unwrap();
+    second_tip_eraser.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    let inv = PenEvent { flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::INVERTED.0), ..fixed_event(&second_tip_eraser, 1, PenPhase::Down) };
+    second_tip_eraser.pen(inv);
+    second_tip_eraser.pen(PenEvent { phase: PenPhase::Up, ..inv });
+    settle(&mut second_tip_eraser);
+    assert_eq!(second_tip_eraser.engine.metrics().committed_strokes, 1, "inverted eraser must not wait for missing paint-only second tip");
+}
+
+#[test]
+fn ordinary_press_uses_engine_brush_without_start_while_held_size_carries_one() {
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 12. }).unwrap();
+    settle(&mut s);
+
+    let mut big_paint = s.engine.configured_brush().clone();
+    big_paint.diameter = 44.;
+    s.engine.set_brush(big_paint).unwrap();
+    s.engine.backend_mut().canvas_batches.clear();
+    pen_at(&mut s, 1, PenPhase::Down, [180., 200.]);
+    pen_at(&mut s, 2, PenPhase::Move, [240., 200.]);
+    pen_at(&mut s, 3, PenPhase::Up, [240., 200.]);
+    settle(&mut s);
+    let paint_r = s.engine.backend().canvas_batches.iter().flat_map(|(_, _, dabs)| dabs.iter()).map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!(paint_r > 18., "ordinary Paint press must keep engine brush diameter 44 instead of rebuilding preset 12: {paint_r}");
+
+    invoke(&mut s, CommandId::Eraser);
+    s.dispatch(UiAction::SetBrushSize { value: 12. }).unwrap();
+    settle(&mut s);
+    let mut big_eraser = s.engine.configured_brush().clone();
+    big_eraser.diameter = 50.;
+    s.engine.set_brush(big_eraser).unwrap();
+    s.engine.backend_mut().canvas_batches.clear();
+    pen_at(&mut s, 4, PenPhase::Down, [180., 240.]);
+    pen_at(&mut s, 5, PenPhase::Move, [240., 240.]);
+    pen_at(&mut s, 6, PenPhase::Up, [240., 240.]);
+    settle(&mut s);
+    let eraser_r = s.engine.backend().canvas_batches.iter().flat_map(|(_, _, dabs)| dabs.iter()).map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!(eraser_r > 20., "ordinary Eraser press must keep engine brush diameter 50 instead of rebuilding preset 12: {eraser_r}");
+
+    invoke(&mut s, CommandId::Liquify);
+    pen_at(&mut s, 7, PenPhase::Down, [180., 280.]);
+    pen_at(&mut s, 8, PenPhase::Move, [240., 280.]);
+    pen_at(&mut s, 9, PenPhase::Up, [240., 280.]);
+    settle(&mut s);
+    s.engine.set_brush(layer_core::default_brush(DefaultBrushPreset::LiquifyReconstruct)).unwrap();
+    s.engine.backend_mut().recorded_liquify_batches.clear();
+    pen_at(&mut s, 10, PenPhase::Down, [180., 280.]);
+    pen_at(&mut s, 11, PenPhase::Move, [240., 280.]);
+    pen_at(&mut s, 12, PenPhase::Up, [240., 280.]);
+    settle(&mut s);
+    assert!(
+        s.engine.backend().recorded_liquify_batches.iter()
+            .any(|b| b.kind == layer_render::DabBatchKind::Persistent && b.style.deform.mode == layer_core::LiquifyMode::Reconstruct),
+        "ordinary Liquify press must keep Reconstruct brush set on engine"
+    );
+
+    invoke(&mut s, CommandId::Brush);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 12. }).unwrap();
+    settle(&mut s);
+    let cid = UiSession::<Recorder>::setting_contact_id(1).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(36.), gesture_id: 1 }).unwrap();
+    s.engine.backend_mut().canvas_batches.clear();
+    pen_at(&mut s, 13, PenPhase::Down, [180., 340.]);
+    s.dispatch(ControlInput::cancel(cid)).unwrap();
+    assert_eq!(s.state.brush.diameter, 12.);
+    pen_at(&mut s, 14, PenPhase::Move, [240., 340.]);
+    pen_at(&mut s, 15, PenPhase::Up, [240., 340.]);
+    settle(&mut s);
+    let held_r = s.engine.backend().canvas_batches.iter().flat_map(|(_, _, dabs)| dabs.iter()).map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    assert!(held_r > 15., "press during held Size must carry captured 36 after Cancel: {held_r}");
+}
+
+#[test]
+fn stroke_with_image_tip_and_texture_keeps_pinned_set_unchanged_through_moves_and_frames() {
+    let mut s = session(Platform::Gtk);
+    s.frame(10_000_000, 10_000_000).unwrap();
+    let tip1_px: Arc<[u8]> = vec![200u8; 16 * 16].into();
+    let tip2_px: Arc<[u8]> = vec![170u8; 16 * 16].into();
+    let tex_px: Arc<[u8]> = vec![150u8; 16 * 16].into();
+    let tip1_id = layer_core::tip_masks::tip_identity(16, 16, &tip1_px);
+    let tip2_id = layer_core::tip_masks::tip_identity(16, 16, &tip2_px);
+    let tex_id = layer_core::tip_masks::tip_identity(16, 16, &tex_px);
+    s.tip_loaded(&tip1_id, 16, 16, tip1_px.clone()).unwrap();
+    s.tip_loaded(&tip2_id, 16, 16, tip2_px.clone()).unwrap();
+    s.texture_loaded(&tex_id, 16, 16, tex_px).unwrap();
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let pencil = DefaultBrushPreset::Pencil as u32;
+    s.try_mutate_session(|m| {
+        m.tools.set_tip(pb, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::Images {
+            assets: vec![layer_core::tip_masks::tip_asset_id(&tip1_id), layer_core::tip_masks::tip_asset_id(&tip2_id)],
+            order: layer_core::BrushTipOrder::Reverse,
+            weights: vec![None, None],
+            colors: Vec::new(),
+            slot_ids: Vec::new(),
+        })?;
+        m.tools.set_texture(pb, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTexture::image(layer_core::paper::paper_asset_id(&tex_id)))
+    }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    settle(&mut s);
+    assert!(s.papers.stroke_pinned_tips.is_empty() && s.papers.stroke_pinned_textures.is_empty());
+
+    let flood_fillers = |s: &mut UiSession<Recorder>, base: u8| {
+        for index in 0..5u8 {
+            let mut filler = vec![index.wrapping_add(base); 4096 * 4096];
+            filler[0] = index;
+            let fid = layer_core::tip_masks::tip_identity(4096, 4096, &filler);
+            s.tip_loaded(&fid, 4096, 4096, filler.into()).unwrap();
+        }
+    };
+
+    pen_at(&mut s, 1, PenPhase::Down, [180., 200.]);
+    let tip1_ptr = s.papers.stroke_pinned_tips.get(&tip1_id).expect("tip1 pinned on Down").as_ptr();
+    let tip2_ptr = s.papers.stroke_pinned_tips.get(&tip2_id).expect("tip2 pinned on Down").as_ptr();
+    let tex_ptr = s.papers.stroke_pinned_textures.get(&tex_id).expect("texture pinned on Down").as_ptr();
+    for (i, x) in [200., 220., 240., 260.].into_iter().enumerate() {
+        pen_at(&mut s, i as u64 + 2, PenPhase::Move, [x, 200.]);
+        assert_eq!(s.papers.stroke_pinned_tips.get(&tip1_id).map(|v| v.as_ptr()), Some(tip1_ptr), "Move must not rebuild pinned tip set");
+        assert_eq!(s.papers.stroke_pinned_tips.get(&tip2_id).map(|v| v.as_ptr()), Some(tip2_ptr), "Move must not rebuild pinned tip set");
+        assert_eq!(s.papers.stroke_pinned_textures.get(&tex_id).map(|v| v.as_ptr()), Some(tex_ptr), "Move must not rebuild pinned texture set");
+        let ts = 20_000_000 + i as u64 * 16_000_000;
+        s.frame(ts, ts).unwrap();
+        assert_eq!(s.papers.stroke_pinned_tips.get(&tip1_id).map(|v| v.as_ptr()), Some(tip1_ptr), "frame during stroke must not rebuild pinned tip set");
+        assert_eq!(s.papers.stroke_pinned_textures.get(&tex_id).map(|v| v.as_ptr()), Some(tex_ptr), "frame during stroke must not rebuild pinned texture set");
+    }
+    pen_at(&mut s, 10, PenPhase::Up, [260., 200.]);
+    settle(&mut s);
+    s.select_brush(pencil).unwrap();
+    assert!(s.papers.stroke_pinned_tips.is_empty() && s.papers.stroke_pinned_textures.is_empty(), "pins must clear after Up settles");
+    flood_fillers(&mut s, 41);
+    assert!(!s.papers.uploaded_tips.contains(&tip1_id) && !s.papers.uploaded_tips.contains(&tip2_id), "finished stroke tips must evict after switch");
+
+    s.tip_loaded(&tip1_id, 16, 16, tip1_px).unwrap();
+    s.tip_loaded(&tip2_id, 16, 16, tip2_px).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    settle(&mut s);
+    pen_at(&mut s, 20, PenPhase::Down, [180., 240.]);
+    pen_at(&mut s, 21, PenPhase::Cancel, [180., 240.]);
+    settle(&mut s);
+    s.select_brush(pencil).unwrap();
+    assert!(s.papers.stroke_pinned_tips.is_empty() && s.papers.stroke_pinned_textures.is_empty(), "pins must clear after Cancel settles");
+    flood_fillers(&mut s, 61);
+    assert!(!s.papers.uploaded_tips.contains(&tip1_id) && !s.papers.uploaded_tips.contains(&tip2_id), "cancelled stroke tips must evict after switch");
+}

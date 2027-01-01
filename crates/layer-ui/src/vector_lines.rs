@@ -275,9 +275,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         false
     }
     pub(super) fn vector_drawing_layer(&self) -> Option<OccurrenceHandle> {
+        self.vector_drawing_layer_for(None)
+    }
+    pub(super) fn vector_drawing_layer_for(&self, down: Option<&layer_engine::ContactSettings>) -> Option<OccurrenceHandle> {
         let layer = self.editing_vector_layer()?;
-        let erasing = self.state.brush.tool == Tool::Eraser || self.state.colors.transparent();
-        (!erasing && self.engine.configured_brush().draws_vector_lines()).then_some(layer)
+        let (erasing, draws) = match down {
+            Some(d) => (d.tool() == StrokeTool::Eraser, d.brush().draws_vector_lines()),
+            None => (self.state.brush.tool == Tool::Eraser || self.state.colors.transparent(), self.engine.configured_brush().draws_vector_lines()),
+        };
+        (!erasing && draws).then_some(layer)
     }
     pub(super) fn vector_brush_accepts(&self, erasing: bool) -> bool {
         self.vector_drawing_layer().or_else(|| self.vector_erasing_layer(erasing)).is_some_and(|layer| !self.engine.document().is_locked(layer))
@@ -290,14 +296,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         let erasing = eraser_end || self.state.brush.tool == Tool::Eraser || self.state.colors.transparent();
         (erasing && self.layer_interaction.tool == LayerCanvasTool::Paint).then_some(layer)
     }
-    pub(super) fn vector_erase_pen(&mut self, event: PenEvent) -> Result<(), String> {
+    pub(super) fn vector_erasing_layer_for(&self, event: &PenEvent, down: Option<&layer_engine::ContactSettings>) -> Option<OccurrenceHandle> {
+        let Some(down) = down else { return self.vector_erasing_layer(self.erasing_event(event)); };
+        let layer = self.editing_vector_layer()?;
+        (down.tool_for(event) == StrokeTool::Eraser && self.layer_interaction.tool == LayerCanvasTool::Paint).then_some(layer)
+    }
+    pub(super) fn vector_erase_pen(&mut self, event: PenEvent, down: Option<&layer_engine::ContactSettings>, eraser: VectorEraser) -> Result<(), String> {
         if event.flags.contains(SampleFlags::PREDICTED) || event.flags.contains(SampleFlags::CORRECTION) { return Ok(()); }
         let raw = self.state.camera.input_transform().map(event.surface_position);
         match event.phase {
             PenPhase::Down => {
                 self.cancel_vector_erase();
                 let override_ruler = self.engine.take_ruler_override(event.sequence);
-                let Some(layer) = self.vector_erasing_layer(self.erasing_event(&event)) else { return Ok(()) };
+                let Some(layer) = self.vector_erasing_layer_for(&event, down) else { return Ok(()) };
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 let document = self.engine.document();
                 let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
@@ -305,11 +316,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let ruler = override_ruler.or_else(|| self.choose_tool_ruler(raw, false));
                 let p = ruler.map_or(raw, |r| r.project(raw));
                 let local = [f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]];
-                let mode = self.state.settings.vector_eraser.mode();
-                let radius = if self.state.settings.vector_eraser == VectorEraser::ToIntersection {
+                let mode = eraser.mode();
+                let radius = if eraser == VectorEraser::ToIntersection {
                     super::vector_moves::JOIN_TOLERANCE_PX * self.document_per_surface_pixel()
                 } else {
-                    f64::from(self.engine.configured_brush().diameter).max(1.) * 0.5
+                    f64::from(down.map_or_else(|| self.engine.configured_brush().diameter, |d| d.brush().diameter)).max(1.) * 0.5
                 };
                 let symmetry = self.symmetry_within(offset);
                 self.vector_lines.erasing = Some(Erasing { symmetry, ruler, layer, original: object.clone(), current: object.clone(), shown: object, last: local, pending: vec![local], radius, mode });
@@ -387,7 +398,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Ok(edit) = self.engine.document().vector_object_edit(erasing.layer, erasing.original) { let _ = self.engine.preview_edit(edit); }
         self.layer_interaction.changed = true;
     }
-    pub(super) fn vector_line_pen(&mut self, event: PenEvent) -> Result<(), String> {
+    pub(super) fn vector_line_pen(&mut self, event: PenEvent, down: Option<&layer_engine::ContactSettings>) -> Result<(), String> {
         if event.flags.contains(SampleFlags::PREDICTED) {
             if event.phase == PenPhase::Move && self.vector_lines.line.as_ref().is_some_and(|l| l.snapped.is_none()) {
                 self.push_vector_sample(event);
@@ -398,9 +409,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Down => {
                 self.cancel_vector_line();
                 self.vector_lines.recent_snap = None;
-                let Some(layer) = self.vector_drawing_layer() else { self.engine.take_ruler_override(event.sequence); return Ok(()) };
+                let Some(layer) = self.vector_drawing_layer_for(down) else { self.engine.take_ruler_override(event.sequence); return Ok(()) };
                 if self.engine.document().is_locked(layer) { self.engine.take_ruler_override(event.sequence); return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
-                let brush = self.engine.configured_brush();
+                let brush = down.map_or_else(|| self.engine.configured_brush(), |d| d.brush());
                 let space = self.engine.document().composition().color.space;
                 let [r, g, b, a] = brush.color_rgba_linear;
                 let color = layer_core::color::RgbColor::from_linear(space, [r, g, b, (a * brush.opacity).clamp(0., 1.)]).map_err(|e| e.to_string())?;
@@ -408,7 +419,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let p = self.state.camera.input_transform().map(event.surface_position);
                 let local = [f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]];
                 let continues = self.selected_open_lines(layer, local, super::vector_moves::JOIN_TOLERANCE_PX * self.document_per_surface_pixel()).next();
-                let stroke = self.engine.begin_vector_stroke(self.vector_lines.revision + 1, event, offset, LINE_TOLERANCE * self.document_per_surface_pixel());
+                let tol = LINE_TOLERANCE * self.document_per_surface_pixel();
+                let stroke = match down {
+                    Some(down) => self.engine.begin_vector_stroke_with(self.vector_lines.revision + 1, event, offset, tol, down),
+                    None => self.engine.begin_vector_stroke(self.vector_lines.revision + 1, event, offset, tol),
+                };
                 let surface = [event.surface_position.x, event.surface_position.y];
                 self.vector_lines.line = Some(Line {
                     layer,

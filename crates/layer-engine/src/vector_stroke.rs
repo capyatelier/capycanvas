@@ -187,11 +187,19 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.push(event, transform, step.map(|s| s.translated(layer_core::Point { x: -stroke.offset[0], y: -stroke.offset[1] })))
     }
     pub fn begin_vector_stroke(&mut self, id: u64, event: PenEvent, offset: [f64; 2], tolerance: f64) -> VectorStroke {
+        self.begin_vector_stroke_inner(id, event, offset, tolerance, None)
+    }
+    pub fn begin_vector_stroke_with(&mut self, id: u64, event: PenEvent, offset: [f64; 2], tolerance: f64, down: &crate::ContactSettings) -> VectorStroke {
+        self.begin_vector_stroke_inner(id, event, offset, tolerance, Some(down))
+    }
+    fn begin_vector_stroke_inner(&mut self, id: u64, event: PenEvent, offset: [f64; 2], tolerance: f64, down: Option<&crate::ContactSettings>) -> VectorStroke {
         let mut transform = self.event_transform(&event);
-        let (ruler, step) = self.snap_to_ruler(&event, &mut transform, None);
+        let (snap, guide, scale, fb) = { let s = down.unwrap_or_else(|| self.contact_settings_ref()); (s.ruler_snapping, s.active_guide, s.display_scale, s.instant_feedback) };
+        let (ruler, step) = self.snap_to_ruler_with(&event, &mut transform, None, snap, guide, scale);
         let guided = ruler.is_some_and(|r| r.is_curved());
-        let brush = self.stroke_brush_for(&event, guided);
-        let mut stroke = VectorStroke::new(id, brush, self.configured_pressure_curve().clone(), offset, self.instant_feedback(), self.view().document_to_surface, tolerance);
+        let s = down.unwrap_or_else(|| self.contact_settings_ref());
+        let brush = self.stroke_brush_with(&s.brush, &event, guided);
+        let mut stroke = VectorStroke::new(id, brush, s.pressure.clone(), offset, fb, self.view().document_to_surface, tolerance);
         if event.flags.contains(SampleFlags::EXACT) || guided {
             let mut ctx = layer_core::OrderedStrokeContext::for_view(true, stroke.brush.stabilization.input_scale, 1.0);
             (ctx.exact, ctx.guided) = (event.flags.contains(SampleFlags::EXACT), guided);

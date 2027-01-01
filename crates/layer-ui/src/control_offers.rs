@@ -565,12 +565,41 @@ impl EditContactPhase {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct EditAction { pub contact: Option<(Option<ContactId>, EditContactPhase)>, pub places: EditPlaces }
+pub(crate) struct StartDeps(u8);
+
+impl StartDeps {
+    pub const NONE: Self = Self(0);
+    pub const DESTINATION: Self = Self(1 << 0);
+    pub const BRUSH: Self = Self(1 << 1);
+    pub const COLOR: Self = Self(1 << 2);
+    pub const GUIDE: Self = Self(1 << 3);
+    pub const SOURCE: Self = Self(1 << 4);
+    pub const ALL: Self = Self(0b1_1111);
+    pub const fn overlaps(self, other: Self) -> bool { (self.0 & other.0) != 0 }
+    pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
+    pub const fn from_places(places: EditPlaces) -> Self {
+        let mut s = 0u8;
+        if places.overlaps(EditPlaces::BRUSH.union(EditPlaces::BRUSH_CURVE).union(EditPlaces::PRESSURE).union(EditPlaces::TILT)) {
+            s |= Self::BRUSH.0;
+        }
+        if places.overlaps(EditPlaces::COLOR) {
+            s |= Self::COLOR.0;
+        }
+        Self(s)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EditAction { pub contact: Option<(Option<ContactId>, EditContactPhase)>, pub places: EditPlaces, pub start: StartDeps }
 
 impl EditAction {
-    pub const NONE: Self = Self { contact: None, places: EditPlaces::NONE };
-    pub const fn write(places: EditPlaces) -> Self { Self { contact: None, places } }
-    pub const fn contact(id: Option<ContactId>, phase: EditContactPhase, places: EditPlaces) -> Self { Self { contact: Some((id, phase)), places } }
+    pub const NONE: Self = Self { contact: None, places: EditPlaces::NONE, start: StartDeps::NONE };
+    pub const fn write(places: EditPlaces) -> Self { Self { contact: None, places, start: StartDeps::from_places(places) } }
+    pub const fn start_only(start: StartDeps) -> Self { Self { contact: None, places: EditPlaces::NONE, start } }
+    pub const fn with_start(mut self, start: StartDeps) -> Self { self.start = self.start.union(start); self }
+    pub const fn contact(id: Option<ContactId>, phase: EditContactPhase, places: EditPlaces) -> Self {
+        Self { contact: Some((id, phase)), places, start: StartDeps::from_places(places) }
+    }
     pub const fn contact_id(self) -> Option<ContactId> { match self.contact { Some((id, _)) => id, None => None } }
     pub const fn down_id(self) -> Option<ContactId> { match self.contact { Some((id, EditContactPhase::Down)) => id, Some((_, EditContactPhase::Move | EditContactPhase::End)) | None => None } }
 }
@@ -1380,7 +1409,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn setting_contact_id(g: u64) -> Option<ContactId> { NonZeroU64::new(g).map(|s| ContactId::new(u64::MAX - (g >> 56), s)) }
 
-    fn held_edits(&self) -> Vec<HeldEdit> {
+    pub(crate) fn held_edits(&self) -> Vec<HeldEdit> {
         let mut held = Vec::new();
         let ring = self.bubble_state.ring_info();
         if let Some((_, setting, _, id)) = ring {
@@ -1414,6 +1443,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         held
     }
 
+    pub(crate) fn has_held_edit(&self) -> bool { !self.held_edits().is_empty() }
+
     pub(crate) fn has_active_contact(&self, id: ContactId) -> bool {
         self.held_edits().iter().any(|e| e.id == Some(id))
     }
@@ -1425,6 +1456,14 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             FigurePen(_) | CorrectLine | DryingTime | Region | SelectionBrush | Selection | Figure | Brush => {
                 if self.refining_edge() { EditPlaces::DRAWING } else { EditPlaces::BRUSH }
             }
+        }
+    }
+
+    pub(crate) fn setting_start(&self, id: &str) -> StartDeps {
+        if matches!(self.setting_route(id), crate::session::SettingRoute::Ruler) {
+            StartDeps::GUIDE
+        } else {
+            StartDeps::from_places(self.setting_places(id))
         }
     }
 
@@ -1497,38 +1536,57 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn classify_edit_action(session: Option<&Self>, action: &UiAction) -> EditAction {
         use {
-            BrushSettingsAction as B, BubbleAction as Bu, ColorAction as Co, ColorLibraryAction as Cl, ControlInput as Ci,
-            CurveEditorAction as Ca, CurveEditorTarget as Ct, EditContactPhase as Ep, EditPlaces as P, EffectAction as E,
-            LayerAction as L, PhoneAction as Ph, PressureCalibrationAction as Pc, QuickMenuAction as Q, TiltCalibrationAction as Tc, UiAction as A,
+            BrushLibraryAction as Bl, BrushSettingsAction as B, BubbleAction as Bu, ColorAction as Co, ColorLibraryAction as Cl, CommandId as C,
+            ControlInput as Ci, CurveEditorAction as Ca, CurveEditorTarget as Ct, EditContactPhase as Ep, EditPlaces as P, EffectAction as E,
+            LayerAction as L, PhoneAction as Ph, PressureCalibrationAction as Pc, QuickMenuAction as Q, StartDeps as S,
+            TiltCalibrationAction as Tc, UiAction as A, crate::brush_settings::BrushMenuAction as Bm,
         };
         let on_down = |p: Ep, f: &dyn Fn(&Self) -> P| if p == Ep::Down { session.map_or(P::NONE, f) } else { P::NONE };
+        let tool_start = S::DESTINATION.union(S::BRUSH).union(S::SOURCE);
         match action {
             A::Control { input } => match input {
-                Ci::Down { id, action, .. } => EditAction::contact(Some(*id), Ep::Down, session.map_or(P::NONE, |s| s.edit_action(action).places)),
-                Ci::Move { id, .. } => EditAction::contact(Some(*id), Ep::Move, P::NONE),
-                Ci::Up { id, .. } | Ci::Cancel { id } | Ci::Lost { id } => EditAction::contact(Some(*id), Ep::End, P::NONE),
+                Ci::Down { id, action, .. } => {
+                    let inner = session.map_or(EditAction::NONE, |s| s.edit_action(action));
+                    EditAction::contact(Some(*id), Ep::Down, inner.places).with_start(inner.start)
+                }
+                Ci::Move { id, action } => EditAction::contact(Some(*id), Ep::Move, P::NONE).with_start(session.map_or(S::NONE, |s| s.edit_action(action).start)),
+                Ci::Up { id, action } => EditAction::contact(Some(*id), Ep::End, P::NONE).with_start(session.map_or(S::NONE, |s| s.edit_action(action).start)),
+                Ci::Cancel { id } | Ci::Lost { id } => EditAction::contact(Some(*id), Ep::End, P::NONE),
                 Ci::DoubleTap { fallback, .. } | Ci::DoubleTapReset { fallback, .. } => {
                     fallback.as_deref().map_or(EditAction::NONE, |fb| EditAction::contact(fb.contact_id(), Ep::End, P::NONE))
                 }
-                Ci::Activate { .. } | Ci::Tap { .. } | Ci::OpenEditor { .. } => EditAction::NONE,
+                Ci::Activate { action, .. } => EditAction::start_only(session.map_or(S::NONE, |s| s.edit_action(action).start)),
+                Ci::Tap { .. } | Ci::OpenEditor { .. } => EditAction::NONE,
             },
-            A::LayerEdit { action, .. } => EditAction::write(session.map_or(P::NONE, |s| s.edit_action(action).places)),
+            A::LayerEdit { action, .. } => {
+                let inner = session.map_or(EditAction::NONE, |s| s.edit_action(action));
+                EditAction::write(inner.places).with_start(inner.start)
+            }
             A::Phone { action } => match action {
-                Ph::MenuActivate { action, .. } => EditAction::write(session.map_or(P::NONE, |s| s.edit_action(action).places)),
-                Ph::Capy | Ph::Menu | Ph::SettingsBar { .. } | Ph::SelectionToolBar | Ph::MenuSelect { .. } | Ph::MenuBack { .. } | Ph::MenuOpen { .. } | Ph::Tool { .. }
-                | Ph::ActivateTile { .. } | Ph::DismissSheet { .. } | Ph::BeginWorkspaceSwitch { .. } | Ph::ClearPendingWorkspaceSwitch | Ph::RemoveTool { .. }
+                Ph::MenuActivate { action, .. } => {
+                    let inner = session.map_or(EditAction::NONE, |s| s.edit_action(action));
+                    EditAction::write(inner.places).with_start(inner.start)
+                }
+                Ph::Tool { .. } | Ph::ActivateTile { .. } => EditAction::start_only(tool_start),
+                Ph::Capy | Ph::Menu | Ph::SettingsBar { .. } | Ph::SelectionToolBar | Ph::MenuSelect { .. } | Ph::MenuBack { .. } | Ph::MenuOpen { .. }
+                | Ph::DismissSheet { .. } | Ph::BeginWorkspaceSwitch { .. } | Ph::ClearPendingWorkspaceSwitch | Ph::RemoveTool { .. }
                 | Ph::InsertTools { .. } | Ph::MoveTool { .. } | Ph::Panel { .. } | Ph::Picker { .. } | Ph::Drawing { .. } | Ph::SwapSides | Ph::Metrics { .. } => EditAction::NONE,
             },
             A::ToolSettingContact { id, phase, gesture_id, .. } => {
                 let p = Ep::from_contact(*phase);
                 let places = on_down(p, &|s| if id == "liquify_amount" || s.tool_setting_offered(id) || s.bound_setting(id).is_some() { s.setting_places(id) } else { P::NONE });
-                EditAction::contact(Self::setting_contact_id(*gesture_id), p, places)
+                EditAction::contact(Self::setting_contact_id(*gesture_id), p, places).with_start(session.map_or(S::NONE, |s| s.setting_start(id)))
             }
-            A::SetToolSetting { id, .. } | A::ResetToolSetting { id } => EditAction::write(session.map_or(P::NONE, |s| s.setting_places(id))),
-            A::StepToolSetting { id, .. } => EditAction::write(session.map_or(P::NONE, |s| {
-                let r = s.step_tool_setting_target(id).or_else(|| (id != "strength").then(|| s.bound_setting(id)).flatten()).map_or(id.as_str(), |f| f.id);
-                s.setting_places(r)
-            })),
+            A::SetToolSetting { id, .. } | A::ResetToolSetting { id } => {
+                EditAction::write(session.map_or(P::NONE, |s| s.setting_places(id))).with_start(session.map_or(S::NONE, |s| s.setting_start(id)))
+            }
+            A::StepToolSetting { id, .. } => {
+                let (places, start) = session.map_or((P::NONE, S::NONE), |s| {
+                    let r = s.step_tool_setting_target(id).or_else(|| (id != "strength").then(|| s.bound_setting(id)).flatten()).map_or(id.as_str(), |f| f.id);
+                    (s.setting_places(r), s.setting_start(r))
+                });
+                EditAction::write(places).with_start(start)
+            }
             A::SetBrushSize { .. } => EditAction::write(session.map_or(P::NONE, |s| s.setting_places(s.size_setting()))),
             A::SetBrushOpacity { .. } => EditAction::write(P::BRUSH),
             A::SetBrushStrength { .. } => EditAction::write(session.map_or(P::NONE, |s| ToolbarNumericBinding::BrushStrength.field(&s.state).map_or(P::BRUSH, |f| s.setting_places(f.id)))),
@@ -1538,13 +1596,28 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 B::SetColor { .. } | B::SetPenAmount { .. } | B::SetTipShape { .. } | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. }
                 | B::SelectTextureImage { .. } | B::ClearTexture { .. } | B::SetPictureColors { .. } | B::SetStampStyle { .. } => EditAction::write(P::BRUSH),
                 B::Undo | B::Redo => EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)),
-                B::Menu { id, action: crate::brush_settings::BrushMenuAction::Reset } => {
-                    if session.is_some_and(|s| s.preset_occupied(*id)) { EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)) } else { EditAction::NONE }
-                }
+                B::Duplicate | B::SaveAsNew | B::Delete => EditAction::start_only(tool_start),
+                B::Menu { id, action } => match action {
+                    Bm::Reset => if session.is_some_and(|s| s.preset_occupied(*id)) { EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)) } else { EditAction::start_only(S::BRUSH) },
+                    Bm::Edit | Bm::Duplicate | Bm::SaveAsNew | Bm::Delete => EditAction::start_only(tool_start),
+                    Bm::Rename => EditAction::NONE,
+                },
                 B::Open | B::Close | B::Section { .. } | B::More { .. } | B::PointTilt { .. } | B::Search { .. } | B::PadSize { .. } | B::Drag { .. } | B::Measure { .. }
-                | B::Focus { .. } | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename | B::CancelRename | B::Rename { .. }
-                | B::Delete | B::EditPenCurve { .. } | B::OpenPenInput { .. } | B::OpenPenDynamics { .. } | B::ImportTip { .. } | B::ImportTexture { .. } | B::Pictures { .. }
-                | B::PictureGroup { .. } | B::Menu { .. } => EditAction::NONE,
+                | B::Focus { .. } | B::ShowInToolPanel { .. } | B::BeginRename | B::CancelRename | B::Rename { .. }
+                | B::EditPenCurve { .. } | B::OpenPenInput { .. } | B::OpenPenDynamics { .. } | B::ImportTip { .. } | B::ImportTexture { .. } | B::Pictures { .. }
+                | B::PictureGroup { .. } => EditAction::NONE,
+            },
+            A::BrushLibrary { action } => match action {
+                Bl::OpenBrush { .. } | Bl::OpenEraserBrush { .. } | Bl::NewBrushFromCurrent | Bl::DeleteSet { .. } | Bl::DeleteLibrary { .. }
+                | Bl::Each { .. } | Bl::ConfirmRestoreBackupSheet { .. } | Bl::CommitRestoreBackup { .. } => EditAction::start_only(tool_start),
+                Bl::OpenLibrary | Bl::BackToLibrary | Bl::SelectSet { .. } | Bl::SelectDrawerPickerSet { .. } | Bl::SelectRecent | Bl::SetSearch { .. }
+                | Bl::BeginRenameSet { .. } | Bl::BeginRenameLibrary { .. } | Bl::CancelRename | Bl::OpenSetList { .. } | Bl::SearchSetList { .. } | Bl::CloseSetList
+                | Bl::NewSet { .. } | Bl::NewSetWith { .. } | Bl::RenameSet { .. } | Bl::DuplicateSet { .. } | Bl::ShowSetUnder { .. } | Bl::SetSetIcon { .. }
+                | Bl::NewLibrary { .. } | Bl::RenameLibrary { .. } | Bl::MergeLibrary { .. } | Bl::MoveSets { .. } | Bl::ReorderLibrary { .. }
+                | Bl::FoldLibrary { .. } | Bl::ShowLibrary { .. } | Bl::OpenForDrop { .. } | Bl::EndDrop | Bl::Choose { .. } | Bl::LetGo | Bl::RowClicked { .. }
+                | Bl::StepSet { .. } | Bl::MoveBrushes { .. } | Bl::CopyBrushes { .. } | Bl::ReorderBrush { .. } | Bl::StepBrushes { .. } | Bl::PinBrush { .. }
+                | Bl::UnpinBrush { .. } | Bl::ShowInLibrary { .. } | Bl::ShowSet { .. } | Bl::CloseSheet { .. } | Bl::RequestImport | Bl::RequestExport { .. }
+                | Bl::PromptExportAbr { .. } | Bl::ConfirmExportAbr { .. } | Bl::CommitImportPack { .. } | Bl::SetRestoreBackupMode { .. } => EditAction::NONE,
             },
             A::CurveEditor { target, action } => {
                 let (place, brush_or_effect, effect_layer) = match target {
@@ -1553,10 +1626,11 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     Ct::Pressure { .. } => (P::PRESSURE, false, None),
                     Ct::Tilt { .. } => (P::TILT, false, None),
                 };
+                let start = StartDeps::from_places(place);
                 match action {
-                    Ca::Contact { phase, contact, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, if p == Ep::Down { place } else { P::NONE }) }
-                    Ca::Gesture { phase, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(None, p, if p == Ep::Down && brush_or_effect { place } else { P::NONE }) }
-                    Ca::RemoveAt { contact, .. } => EditAction::contact(*contact, Ep::End, if brush_or_effect { place } else { P::NONE }),
+                    Ca::Contact { phase, contact, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, if p == Ep::Down { place } else { P::NONE }).with_start(start) }
+                    Ca::Gesture { phase, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(None, p, if p == Ep::Down && brush_or_effect { place } else { P::NONE }).with_start(start) }
+                    Ca::RemoveAt { contact, .. } => EditAction::contact(*contact, Ep::End, if brush_or_effect { place } else { P::NONE }).with_start(start),
                     Ca::Reset | Ca::Number { .. } => EditAction::write(place),
                     Ca::Key { key_event, pressed, .. } => EditAction::write(
                         if *pressed && key_event != "Escape" && effect_layer.is_none_or(|layer| session.is_some_and(|s| s.property_editor_for(layer).key().is_none())) { place } else { P::NONE }
@@ -1565,11 +1639,13 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             }
             A::PressureCalibration { action, .. } => match action {
                 Pc::Sensitivity { .. } => EditAction::write(P::PRESSURE),
-                Pc::Apply | Pc::Cancel | Pc::Drag { .. } | Pc::Measure { .. } => EditAction::NONE,
+                Pc::Apply | Pc::Cancel | Pc::Drag { .. } => EditAction::start_only(S::BRUSH),
+                Pc::Measure { .. } => EditAction::NONE,
             },
             A::TiltCalibration { action, .. } => match action {
                 Tc::Axes { .. } | Tc::Panel { action: Pc::Sensitivity { .. } } => EditAction::write(P::TILT),
-                Tc::Panel { action: Pc::Apply | Pc::Cancel | Pc::Drag { .. } | Pc::Measure { .. } } => EditAction::NONE,
+                Tc::Panel { action: Pc::Apply | Pc::Cancel | Pc::Drag { .. } } => EditAction::start_only(S::BRUSH),
+                Tc::Panel { action: Pc::Measure { .. } } => EditAction::NONE,
             },
             A::Effect { action } => match action {
                 E::Gesture { phase, .. } | E::CurveContact { phase, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(None, p, if p == Ep::Down { P::DRAWING } else { P::NONE }) }
@@ -1582,11 +1658,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 E::ImportLookup { .. } | E::SelectPage { .. } | E::CurveSelectPoint { .. } | E::Insert { .. } | E::InsertAttached { .. } | E::TryFilter { .. }
                 | E::TrialScope { .. } | E::ApplyTrial { .. } | E::DiscardTrial { .. } | E::ImportPaper { .. } | E::AddPaper { .. } | E::RenamePaper { .. } | E::DeletePaper { .. } => EditAction::NONE,
             },
+            A::Ruler { .. } => EditAction::write(P::DRAWING).with_start(S::GUIDE),
             A::SetLayerOpacity { .. } | A::PropertyColorMenu { .. } | A::PropertyColorValue { .. } | A::GradientColorMenu { .. } | A::GradientColorValue { .. }
-            | A::Tonal { .. } | A::Ruler { .. } | A::TransformReference { .. } => EditAction::write(P::DRAWING),
+            | A::Tonal { .. } | A::TransformReference { .. } => EditAction::write(P::DRAWING),
             A::SetColor { .. } => EditAction::write(session.map_or(P::NONE, |s| s.color_places(None))),
-            A::ColorContact { phase } => { let p = Ep::from_contact(*phase); EditAction::contact(None, p, on_down(p, &|s| s.color_places(None))) }
-            A::ScopedColorContact { scope, phase, action } => { let p = Ep::from_contact(*phase); EditAction::contact(scope.contact(), p, on_down(p, &|s| s.color_places(action.as_ref()))) }
+            A::ColorContact { phase } => { let p = Ep::from_contact(*phase); EditAction::contact(None, p, on_down(p, &|s| s.color_places(None))).with_start(S::COLOR) }
+            A::ScopedColorContact { scope, phase, action } => { let p = Ep::from_contact(*phase); EditAction::contact(scope.contact(), p, on_down(p, &|s| s.color_places(action.as_ref()))).with_start(S::COLOR) }
             A::Color { action } | A::ColorEdit { action, .. } => match action {
                 Co::ToggleReadout | Co::EditorMemory { .. } => EditAction::NONE,
                 Co::Undo | Co::Redo => EditAction::write(P::COLOR),
@@ -1599,24 +1676,33 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             A::Bubble { action } => match action {
                 Bu::Ring { id, phase, position, contact } => {
                     let p = Ep::from_contact(*phase);
-                    EditAction::contact(*contact, p, on_down(p, &|s| s.bubble_ring_setting(*id, *position).map_or(P::NONE, |k| s.setting_places(k))))
+                    let start = session.and_then(|s| s.bubble_ring_setting(*id, *position).map(|k| s.setting_start(k))).unwrap_or(S::BRUSH);
+                    EditAction::contact(*contact, p, on_down(p, &|s| s.bubble_ring_setting(*id, *position).map_or(P::NONE, |k| s.setting_places(k)))).with_start(start)
                 }
-                Bu::Wheel { id, phase, position, contact, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, true, *position) { s.bubble_color_places(true) } else { P::NONE })) }
-                Bu::Intensity { id, phase, position, contact } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, false, *position) { s.bubble_color_places(false) } else { P::NONE })) }
-                Bu::AfterCancel { contact, .. } => EditAction::contact(Some(*contact), Ep::End, P::NONE),
+                Bu::ResetRing { id, position } => EditAction::start_only(
+                    session.and_then(|s| s.bubble_ring_setting(*id, *position).map(|k| s.setting_start(k))).unwrap_or(S::BRUSH)
+                ),
+                Bu::Wheel { id, phase, position, contact, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, true, *position) { s.bubble_color_places(true) } else { P::NONE })).with_start(S::COLOR) }
+                Bu::Intensity { id, phase, position, contact } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, false, *position) { s.bubble_color_places(false) } else { P::NONE })).with_start(S::COLOR) }
+                Bu::AfterCancel { contact, .. } => EditAction::contact(Some(*contact), Ep::End, P::NONE).with_start(S::COLOR),
                 Bu::SetIntensity { .. } => EditAction::write(session.map_or(P::NONE, |s| s.color_places(None))),
-                Bu::Drag { .. } | Bu::Tap { .. } | Bu::ResetRing { .. } | Bu::Beads { .. } | Bu::Choose { .. } | Bu::PutBack { .. } | Bu::PutBackAll | Bu::SetOptions { .. }
+                Bu::Tap { .. } | Bu::Choose { .. } => EditAction::start_only(tool_start),
+                Bu::Drag { .. } | Bu::Beads { .. } | Bu::PutBack { .. } | Bu::PutBackAll | Bu::SetOptions { .. }
                 | Bu::ToggleSliders { .. } | Bu::Option { .. } | Bu::ToggleRingSetting { .. } | Bu::Palette { .. } | Bu::Resize { .. } | Bu::Properties { .. } | Bu::Close { .. } | Bu::MeasureCard { .. } => EditAction::NONE,
             },
             A::Layer { action } => match action {
-                L::CloseOpacity { .. } | L::New { .. } | L::NewVector | L::NewBelow | L::Select { .. } | L::SelectContent { .. } | L::SelectRow { .. } | L::ToggleSelection { .. }
-                | L::Context { .. } | L::BeginRename { .. } | L::CancelRename | L::SelectAllLayers { .. } | L::GroupSelected | L::Ungroup { .. } | L::LeaveVectorGroup | L::Flatten
-                | L::DeleteSelected | L::DuplicateSelected | L::Visibility { .. } | L::VisibilitySweep { .. } | L::ShowParents { .. } | L::ShowAll | L::SoloSelected | L::Solo { .. }
-                | L::Clear { .. } | L::RepairSourceProfile { .. } | L::RasterizeSource { .. } | L::CopyMask { .. } | L::PasteMask { .. } | L::MaskSelection { .. } | L::ReferenceSelection
-                | L::Rename { .. } | L::Duplicate { .. } | L::Delete { .. } | L::ToggleAlphaLock { .. } | L::ToggleActiveAlphaLock | L::AlphaLock { .. } | L::Lock { .. } | L::PositionLock { .. }
-                | L::PixelsLock { .. } | L::ToggleActivePositionLock | L::ToggleActivePixelsLock | L::Clip { .. } | L::ToggleActiveClip | L::SelectAdjacent { .. } | L::AttachEffect { .. }
-                | L::TogglePassThrough { .. } | L::Blend { .. } | L::Reference { .. } | L::AddMask { .. } | L::DeleteMask { .. } | L::ApplyMask { .. } | L::FillSelection | L::EnableMask { .. }
-                | L::LinkMask { .. } | L::ShowMask { .. } | L::InvertMask { .. } | L::ClearMask { .. } | L::Tool { .. } | L::MoveLayer { .. } | L::Deselect | L::InvertSelection | L::Collapse { .. }
+                L::Tool { .. } => EditAction::start_only(tool_start),
+                L::New { .. } | L::NewVector | L::NewBelow | L::Select { .. } | L::SelectContent { .. } | L::SelectRow { .. } | L::ToggleSelection { .. }
+                | L::SelectAllLayers { .. } | L::GroupSelected | L::Ungroup { .. } | L::LeaveVectorGroup | L::Flatten | L::DeleteSelected | L::Delete { .. }
+                | L::SelectAdjacent { .. } | L::AddMask { .. } | L::DeleteMask { .. } | L::ApplyMask { .. } | L::EnableMask { .. } | L::MaskSelection { .. }
+                | L::RepairSourceProfile { .. } | L::RasterizeSource { .. } => EditAction::start_only(S::ALL),
+                L::Reference { .. } | L::ReferenceSelection => EditAction::start_only(S::SOURCE),
+                L::CloseOpacity { .. } | L::Context { .. } | L::BeginRename { .. } | L::CancelRename | L::DuplicateSelected | L::Visibility { .. }
+                | L::VisibilitySweep { .. } | L::ShowParents { .. } | L::ShowAll | L::SoloSelected | L::Solo { .. } | L::Clear { .. } | L::CopyMask { .. }
+                | L::PasteMask { .. } | L::Rename { .. } | L::Duplicate { .. } | L::ToggleAlphaLock { .. } | L::ToggleActiveAlphaLock | L::AlphaLock { .. }
+                | L::Lock { .. } | L::PositionLock { .. } | L::PixelsLock { .. } | L::ToggleActivePositionLock | L::ToggleActivePixelsLock | L::Clip { .. }
+                | L::ToggleActiveClip | L::AttachEffect { .. } | L::TogglePassThrough { .. } | L::Blend { .. } | L::FillSelection | L::LinkMask { .. }
+                | L::ShowMask { .. } | L::InvertMask { .. } | L::ClearMask { .. } | L::MoveLayer { .. } | L::Deselect | L::InvertSelection | L::Collapse { .. }
                 | L::Reparent { .. } | L::Drop { .. } => EditAction::NONE,
             },
             A::QuickMenu { action } => match action {
@@ -1624,28 +1710,98 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 | Q::CreateMenu { .. } | Q::DeleteMenu { .. } | Q::RestoreStarter | Q::ReorderTabs { .. } | Q::SetTabSize { .. } | Q::SetToolbarStyle { .. } | Q::RemoveTile { .. }
                 | Q::MoveTile { .. } | Q::InsertControl { .. } | Q::OpenSettings { .. } | Q::EditTools { .. } | Q::ReleaseHold { .. } | Q::Resize { .. } | Q::DragTab { .. } | Q::DragControl { .. } => EditAction::NONE,
             },
-            A::Invoke { command } => EditAction::write(if [CommandId::ResetMaskColors, CommandId::SwapMaskColors].contains(command) { P::COLOR }
-                else if [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection].contains(command) && session.is_some_and(|s| s.vector_erasing_layer(false).is_some()) { P::BRUSH }
-                else if *command == CommandId::LiquifyReset { P::DRAWING }
-                else if *command == CommandId::ResetBrush { P::BRUSH.union(P::BRUSH_CURVE) }
-                else if matches!(command, CommandId::Undo | CommandId::Redo) { session.and_then(|s| s.ordinary_history_places(*command == CommandId::Redo)).unwrap_or(P::NONE) }
-                else { P::NONE }),
+            A::Invoke { command } => match command {
+                C::ResetMaskColors | C::SwapMaskColors => EditAction::write(P::COLOR),
+                C::EraseTouchedPart | C::EraseWholePaths | C::EraseToIntersection => {
+                    let places = if session.is_some_and(|s| s.vector_erasing_layer(false).is_some()) { P::BRUSH } else { P::NONE };
+                    EditAction::write(places).with_start(S::BRUSH)
+                }
+                C::LiquifyReset => EditAction::write(P::DRAWING),
+                C::ResetBrush => EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)),
+                C::Undo | C::Redo => {
+                    let places = session.and_then(|s| s.ordinary_history_places(*command == C::Redo)).unwrap_or(P::NONE);
+                    EditAction::write(places).with_start(S::GUIDE.union(S::SOURCE))
+                }
+                C::ShowRulers | C::SnapRulers | C::PauseRuler | C::CenterRuler | C::NewSymmetryRuler | C::NewPerspectiveRuler | C::DeleteRuler => {
+                    EditAction::start_only(S::GUIDE)
+                }
+                C::CloneSourceArm | C::CloneAligned | C::CloneFlipHorizontal | C::CloneFlipVertical | C::CloneResetOffset
+                | C::SelectionEditing | C::SelectionReference | C::UseReferenceBelow => EditAction::start_only(S::SOURCE),
+                C::ColorMixOklab | C::ColorMixLinear | C::ColorMixClassic | C::ColorMixPaint
+                | C::TaperAuto | C::TaperOff | C::TaperFixed | C::TaperProportional
+                | C::BlendPerceptual | C::BlendLinear | C::EditLastStroke => EditAction::start_only(S::BRUSH),
+                C::SelectionBrush | C::TonalSelect | C::DrawingBrush | C::Sculpt | C::Pen | C::Pencil | C::Brush | C::Eraser
+                | C::Airbrush | C::Blend | C::Liquify | C::Clone | C::Heal | C::SpotHeal | C::Lasso | C::LassoFill | C::EncloseFill
+                | C::PaintUnfilled | C::Select | C::RectangleSelect | C::EllipseSelect | C::PolygonSelect | C::ColorSelect | C::Move
+                | C::ScaleRotate | C::EditPoints | C::CorrectLine | C::Crop | C::Hand | C::Zoom | C::RotateView | C::Eyedropper
+                | C::Gradient | C::Figure | C::Text | C::Balloon | C::Ruler | C::AutoSelect | C::Fill
+                | C::ApplyTransform | C::CancelTransform | C::LiquifyAdjust | C::RefineEdge => EditAction::start_only(tool_start),
+                C::QuickMask | C::ReturnToArtwork | C::NewSelectionLayer | C::MaskSelection | C::LoadSelectionLayer
+                | C::AddLayer | C::NewVectorLayer | C::NewText | C::DeleteLayer | C::ConvertToPaths | C::RasterizeLayer | C::ConvertToObject
+                | C::MergeDown | C::MergeVisible | C::FlattenImage | C::StampVisible | C::MergeGroup | C::NewDodgeBurnLayer
+                | C::EditLayerMask | C::EditLayerContent | C::LayerMaskEnabled | C::ApplyLayerMask | C::InvertLayerMask
+                | C::ConvertColorSpace | C::AssignProfile | C::ChangeBitDepth | C::RepairSourceProfile | C::RasterizeSource
+                | C::FrequencySeparation | C::DiscardPaintEdits => EditAction::start_only(S::ALL),
+                C::SearchCommands | C::PenPressure | C::PenTilt | C::SdrRendition | C::PreviewSdr | C::SoftProofSetup | C::SoftProof
+                | C::GamutWarning | C::Histogram | C::Waveform | C::ImportImage | C::PasteImage | C::DocumentProperties | C::ImportReport
+                | C::NewDocument | C::OpenDocument | C::SaveDocument | C::SaveDocumentAs | C::ExportDocument | C::ExportAgain | C::CloseDocument
+                | C::SaveSelectionLayer | C::Reselect | C::SelectionOutline | C::MaskOverlay | C::MaskOverlayProtected | C::FillSelectionMask
+                | C::ClearSelectionMask | C::SelectionBrushPressure | C::SelectionSnap | C::SelectionNew | C::SelectionAdd | C::SelectionSubtract
+                | C::SelectionIntersect | C::SelectionAntialias | C::SelectionConstrainAngles | C::SelectionFixedRatio | C::SelectionFixedSize
+                | C::SelectionFromCenter | C::FigureSquare | C::CompleteSelection | C::CancelSelection | C::SelectionVisible | C::TransformAgain
+                | C::TransformSnapping | C::PlacementOriginalSize | C::CenterZoomClicks | C::ClearLayer | C::FillSelection | C::FlatAllAreas
+                | C::SelectAll | C::Deselect | C::InvertSelection | C::UndoWorkspace | C::RedoWorkspace | C::NewToolbar | C::ManageToolbars
+                | C::CustomizeWorkspaceUi | C::FitCanvas | C::FitWidth | C::FillView | C::ZoomSelection | C::ResetRotation | C::KeepCanvasUpright
+                | C::ResetView | C::PreviousView | C::SaveView | C::RestoreView | C::NextDrawing | C::PreviousDrawing | C::ZoomIn | C::ZoomOut
+                | C::RotateLeft | C::RotateRight | C::FlipHorizontal | C::FlipVertical | C::ToggleTheme | C::Settings | C::EditBrush
+                | C::BrushLibrary | C::NewBrushSet | C::ImportBrushes | C::ExportBrushSet | C::BendText | C::TextOnPath | C::FlipTextSide
+                | C::ConvertToPointText | C::ConvertToTextBox | C::DistortText | C::RaiseLayer | C::JoinPaths | C::ClosePath | C::SplitPath
+                | C::ReversePath | C::MakeCompoundPath | C::ReleaseCompoundPath | C::GroupObjects | C::UngroupObjects | C::SimplifyPaths
+                | C::DuplicateVectorPaths | C::SmoothPoints | C::CornerPoints | C::FinishPath | C::CancelPath | C::BringToFront
+                | C::BringForward | C::SendBackward | C::SendToBack | C::AlignLeft | C::AlignCenter | C::AlignRight | C::AlignTop
+                | C::AlignMiddle | C::AlignBottom | C::SpaceEvenlyAcross | C::SpaceEvenlyDown | C::AlignToCanvas | C::LowerLayer
+                | C::ResetLayout | C::PutBackBubbles | C::ZenMode | C::OneFingerDrag | C::Fullscreen | C::NewWindow | C::CloseWindow
+                | C::KeyboardShortcuts | C::QuickMenus | C::About | C::Website | C::SourceCode | C::Drawings | C::Gallery
+                | C::ShowCanvasActionBar | C::ShowToolSettingsBar | C::TransformFlipHorizontal | C::TransformFlipVertical
+                | C::TransformRotateLeft | C::TransformRotateRight | C::ResetTransform | C::RemoveSelectionPoint | C::TransformFree
+                | C::TransformUniform | C::TransformDistort | C::TransformPerspective | C::TransformNearest | C::TransformBilinear
+                | C::TransformBicubic | C::TransformWarp | C::WarpGridThree | C::WarpGridFour | C::WarpGridFive | C::WarpSplitVertical
+                | C::WarpSplitHorizontal | C::WarpSplitCross | C::WarpSelectPoints | C::WarpResetGrid | C::ClearSelected | C::ClearOutside
+                | C::CopySelectionToLayer | C::CutSelectionToLayer | C::ActualPixels | C::InvertSelectionLayer | C::FillAreasTransparent
+                | C::FillAreasTransparentOrWhite | C::FillAreasAnyColour | C::FillConnected | C::FillEverywhere | C::SmoothRegionEdges
+                | C::StopAtColors | C::CloseGapsAuto | C::CloseGapsOff | C::EdgesLineMiddle | C::EdgesExact | C::EdgesGrowShrink
+                | C::CanvasSize | C::CropCanvasToSelection | C::GrowSelection | C::ShrinkSelection | C::FeatherSelection | C::BorderSelection
+                | C::SmoothSelection | C::TransformSelectionOutline | C::CropRatioFree | C::CropRatioOriginal | C::CropRatioSquare
+                | C::CropRatioFourFive | C::CropRatioTwoThree | C::CropRatioFiveSeven | C::CropRatioSixteenNine | C::CropSwapOrientation
+                | C::CropOverlayThirds | C::CropOverlayGrid | C::CropOverlayDiagonal | C::CropOverlayGolden | C::CropCycleOverlay
+                | C::CropStraighten | C::CropDeleteCroppedPixels | C::StraightenToGuide | C::ImageSize | C::RotateImageLeft
+                | C::RotateImageRight | C::RotateImage180 | C::FlipImageHorizontal | C::FlipImageVertical | C::Trim | C::RevealAll
+                | C::CropFitContent | C::TransformLanczos | C::MoveLeaveCopy | C::ObjectAllLayers | C::Copy | C::Cut | C::CopyMerged
+                | C::CopyPixels | C::PasteAsNewImage | C::PasteInPlace | C::PasteAtView | C::PasteAtCursor | C::PasteInto
+                | C::ScaleOutlineWidths | C::EdgeRefine | C::EdgeKeep | C::EdgeRemove | C::EdgeViewOriginal | C::EdgeViewOverlay
+                | C::EdgeViewBelow | C::EdgeViewBlack | C::EdgeViewWhite | C::EdgeViewMask | C::EdgeRemoveFringe => EditAction::NONE,
+            },
+            A::SelectBrush { .. } | A::SelectEraserBrush { .. } | A::SelectToolGroup { .. } | A::SelectBrushSet { .. } | A::SelectLibrarySet { .. }
+            | A::CycleTool { .. } | A::PreviousTool | A::ChooseToolVariant { .. } | A::DoubleClickTool { .. } | A::ActivateTile { .. }
+            | A::ActivateHeaderItem { .. } => EditAction::start_only(tool_start),
+            A::SelectLayer { .. } | A::RestoreWorkspace { .. } | A::RestoreSettings { .. } | A::RestoreSavedSettings { .. } | A::Preferences { .. } => {
+                EditAction::start_only(S::ALL)
+            }
             A::Navigator { .. } | A::DragWorkspace { .. } | A::BeginTabDrag { .. } | A::ResizeFloating { .. } | A::DragDivider { .. } | A::NudgeDivider { .. } | A::MovePanel { .. }
             | A::MoveGroup { .. } | A::MoveColumn { .. } | A::MoveTile { .. } | A::DoubleClickPanelHandle { .. } | A::ResetColumnWidth { .. } | A::SelectPanelTab { .. } | A::ZoomTool { .. }
             | A::SetZoom { .. } | A::SetRotation { .. } | A::SetRotationFromSlider { .. } | A::SetZoomLocked { .. } | A::SetRotationLocked { .. } | A::SetRotationSnapping { .. }
             | A::Gallery { .. } | A::GallerySidebar { .. } | A::GallerySidebarWidth { .. } | A::SetGalleryAddedFolders { .. } | A::SetGalleryLastView { .. } | A::SetGalleryOrder { .. }
             | A::SetGalleryFiles { .. } | A::TextEdit { .. } | A::Text { .. } | A::DrawingTabOrder { .. } | A::FileDrop { .. } | A::ColorSlotMenu { .. } | A::LayerContextMenu { .. }
-            | A::LayerDropPreview { .. } | A::LayerGesture { .. } | A::PaletteCommand { .. } | A::PenInput { .. } | A::ChooseToolVariant { .. } | A::Histogram { .. } | A::PrintProof { .. }
+            | A::LayerDropPreview { .. } | A::LayerGesture { .. } | A::PaletteCommand { .. } | A::PenInput { .. } | A::Histogram { .. } | A::PrintProof { .. }
             | A::CommandSearch { .. } | A::Selection { .. } | A::CanvasSize { .. } | A::ImageSize { .. } | A::OpenNewDrawing { .. } | A::NewDrawing { .. } | A::ColorEditor { .. }
             | A::PalettePrompt { .. } | A::PaperPicker { .. } | A::FrequencySeparation { .. } | A::SimplifyPaths { .. } | A::TextShape { .. } | A::Balloon { .. } | A::CorrectLine { .. }
-            | A::ChooseSnappedShape { .. } | A::ReleaseFingerObject | A::ActivateHeaderItem { .. } | A::MeasureHeader { .. } | A::WorkspaceManager { .. } | A::WindowFullscreen { .. }
+            | A::ChooseSnappedShape { .. } | A::ReleaseFingerObject | A::MeasureHeader { .. } | A::WorkspaceManager { .. } | A::WindowFullscreen { .. }
             | A::ShowClippedColors { .. } | A::FilterPicker { .. } | A::MeasureTitlebar { .. } | A::MeasureWorkspaceBottom { .. } | A::MeasurePanels { .. } | A::MeasureDrawerTiles { .. }
-            | A::MeasureColumnDrawers { .. } | A::MeasureColumnScroll { .. } | A::Customize { .. } | A::DoubleClickTool { .. } | A::ActivateTile { .. } | A::RestoreWorkspace { .. }
-            | A::SelectBrush { .. } | A::SelectEraserBrush { .. } | A::BrushLibrary { .. } | A::SelectToolGroup { .. } | A::SelectBrushSet { .. } | A::ToggleOtherBrushes
-            | A::SelectLibrarySet { .. } | A::CycleTool { .. } | A::PreviousTool | A::MeasureCanvasBar { .. } | A::RevealCanvasBar { .. } | A::Notice { .. } | A::ColorPicker { .. }
-            | A::ToggleSliderBookmark { .. } | A::SetColorSampleSize { .. } | A::SelectLayer { .. } | A::SetLayerVisibility { .. } | A::SetTheme { .. } | A::SystemMotionChanged { .. }
-            | A::SystemContrastChanged { .. } | A::SystemThemeChanged { .. } | A::NewDocumentPreferences { .. } | A::OpenSettings { .. } | A::Preferences { .. } | A::RestoreSettings { .. }
-            | A::RestoreSavedSettings { .. } | A::PrepareExport { .. } | A::ExportDialog { .. } | A::RespondExportDialog { .. } | A::RespondDocumentProperties { .. } | A::ImportReport { .. }
+            | A::MeasureColumnDrawers { .. } | A::MeasureColumnScroll { .. } | A::Customize { .. } | A::ToggleOtherBrushes
+            | A::MeasureCanvasBar { .. } | A::RevealCanvasBar { .. } | A::Notice { .. } | A::ColorPicker { .. }
+            | A::ToggleSliderBookmark { .. } | A::SetColorSampleSize { .. } | A::SetLayerVisibility { .. } | A::SetTheme { .. } | A::SystemMotionChanged { .. }
+            | A::SystemContrastChanged { .. } | A::SystemThemeChanged { .. } | A::NewDocumentPreferences { .. } | A::OpenSettings { .. }
+            | A::PrepareExport { .. } | A::ExportDialog { .. } | A::RespondExportDialog { .. } | A::RespondDocumentProperties { .. } | A::ImportReport { .. }
             | A::ImportPrompt { .. } | A::SourceDialog { .. } | A::ColorChangeDialog { .. } | A::SavedProfile { .. } | A::CompleteRequest { .. } | A::CompleteRequestFailure { .. }
             | A::CloseSurfaces { .. } | A::CloseSettings => EditAction::NONE,
         }
@@ -1729,6 +1885,10 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn preview_deferred_control_action<'a>(&'a self, input: &'a ControlInput) -> Option<&'a UiAction> {
         self.preview_control_action_in(input, true)
+    }
+    pub(crate) fn reset_preview_action(&self, source: ControlRef) -> Option<&UiAction> {
+        let (_, offer, _) = self.presented_offer(source)?;
+        match &offer.kind { OfferKind::Reset(plan) => plan.preview_action(), _ => None }
     }
 
     fn preview_control_action_in<'a>(&'a self, input: &'a ControlInput, from_deferred: bool) -> Option<&'a UiAction> {

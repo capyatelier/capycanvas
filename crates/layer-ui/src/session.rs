@@ -6732,15 +6732,32 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn take_pen_cancel(&mut self, id:u64,tool:layer_engine::ToolKind) -> Option<PenEvent> {self.pen_input.cancel(id,tool)}
 
-    fn pen_ready(&mut self, mut event: PenEvent) -> Result<(), PenEvent> {
+    fn pen_ready(&mut self, mut event: PenEvent, mut start: Option<Box<deferred_edits::CapturedPenStart>>) -> Result<(), (PenEvent, Option<Box<deferred_edits::CapturedPenStart>>)> {
         if event.flags.contains(layer_engine::SampleFlags::CORRECTION) {
-            self.correction_ready(event)?;
+            self.correction_ready(event).map_err(|e| (e, start))?;
             if self.engine.recording.is_active() {
                 self.engine.record_raw_input(event, self.state.camera.input_transform());
             }
             return Ok(());
         }
-        self.eraser_end(&mut event);
+        if let Some(captured) = start.as_deref_mut() {
+            let before_hold = (self.layer_interaction.tool, self.state.brush.preset, self.is_erasing(), self.state.colors.slot);
+            self.eraser_end(&mut event);
+            let after_hold = (self.layer_interaction.tool, self.state.brush.preset, self.is_erasing(), self.state.colors.slot);
+            if after_hold != before_hold {
+                if after_hold.0 != before_hold.0 || after_hold.1 != before_hold.1 || after_hold.2 != before_hold.2 {
+                    let (pressure, tilt) = (self.engine.configured_pressure_curve().clone(), self.engine.configured_tilt_curve().clone());
+                    captured.brush = Some(self.capture_brush_start(&event, &pressure, &tilt));
+                    captured.source = Some(self.engine.contact_settings_ref().source());
+                }
+                if after_hold.3 != before_hold.3 { captured.color = Some(self.state.colors.clone()); }
+                if let (Some(b), Some(c), Some(g), Some(src)) = (&captured.brush, &captured.color, captured.guide, captured.source) {
+                    captured.resolved = Some(self.build_contact_settings(b, c, g, src));
+                }
+            }
+        } else {
+            self.eraser_end(&mut event);
+        }
         self.capture_finger_draft(&event);
         if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             self.engine.set_instant_feedback(self.state.settings.feedback_config_for_input(
@@ -6771,7 +6788,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.eyedropper.picking.previous.is_none())
         .then(|| self.state.camera.input_transform().map(event.surface_position))
         .filter(|point| point.x.is_finite() && point.y.is_finite());
-        let result = self.pen_inner(event);
+        let down = start.as_deref().and_then(|s| s.resolved.as_ref());
+        let result = self.pen_inner(event, down);
         if result.is_ok()
             && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
@@ -6806,7 +6824,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             self.finger_tool_end(event.phase == PenPhase::Up);
         }
-        result
+        result.map_err(|event| (event, start))
     }
 
     fn correction_ready(&mut self, event: PenEvent) -> Result<(), PenEvent> {
@@ -6833,13 +6851,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.cancel_perspective_rechoose() { return; }
             self.pen_contact = false;
             if self.engine.has_active_stroke() || self.engine.has_pending_input() {
-                let _ = self.pen.push(PenEvent { phase: PenPhase::Cancel, ..*event });
-                self.input_pending = true;
+                let cancel = PenEvent { phase: PenPhase::Cancel, ..*event };
+                if self.pen.push(cancel).is_ok() {
+                    self.engine.capture_queued_contact_with(cancel, None);
+                    self.input_pending = true;
+                }
             }
         }
     }
 
-    fn pen_inner(&mut self, event: PenEvent) -> Result<(), PenEvent> {
+    fn pen_inner(&mut self, event: PenEvent, down: Option<&layer_engine::ContactSettings>) -> Result<(), PenEvent> {
         let finger_object = event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open();
         if event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && (finger_object || self.layer_interaction.tool != LayerCanvasTool::Paint)
@@ -6934,21 +6955,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let target = self.rechoose_target(&event).unwrap_or_else(|| {
             if self.vector_lines.erasing()
-                || (event.phase == PenPhase::Down && self.vector_erasing_layer(self.erasing_event(&event)).is_some())
+                || (event.phase == PenPhase::Down && self.vector_erasing_layer_for(&event, down).is_some())
             {
-                ruler_choosing::RechooseTarget::VectorErase
+                ruler_choosing::RechooseTarget::VectorErase(self.state.settings.vector_eraser)
             } else if self.vector_lines.active()
-                || (event.phase == PenPhase::Down && self.vector_drawing_layer().is_some())
+                || (event.phase == PenPhase::Down && self.vector_drawing_layer_for(down).is_some())
             {
                 ruler_choosing::RechooseTarget::VectorLine
             } else {
                 ruler_choosing::RechooseTarget::Paint
             }
         });
-        self.rechoose_pen(target, event)
+        self.rechoose_pen(target, event, down)
     }
 
-    fn deliver_paint_event(&mut self, target: ruler_choosing::RechooseTarget, event: PenEvent) -> Result<(), PenEvent> {
+    fn deliver_paint_event(&mut self, target: ruler_choosing::RechooseTarget, event: PenEvent, down: Option<&layer_engine::ContactSettings>) -> Result<(), PenEvent> {
         if target != ruler_choosing::RechooseTarget::Paint {
             if event.phase == PenPhase::Down {
                 if !self.drop_held_controls() { return Err(event); }
@@ -6956,10 +6977,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.retire_paint_contact_if_held(&event);
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
-            let result = if target == ruler_choosing::RechooseTarget::VectorErase {
-                self.vector_erase_pen(event)
+            let result = if let ruler_choosing::RechooseTarget::VectorErase(eraser) = target {
+                self.vector_erase_pen(event, down, eraser)
             } else {
-                self.vector_line_pen(event)
+                self.vector_line_pen(event, down)
             };
             if let Err(error) = result { self.notify(error); }
             self.input_pending = true;
@@ -6967,15 +6988,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if event.phase == PenPhase::Down {
             if !self.drop_held_controls() { return Err(event); }
-            self.sync_live_contact_metadata();
+            if down.is_none() { self.sync_live_contact_metadata(); }
             if let Some(session) = self.brush_settings.as_mut() {
                 session.focused = false;
                 session.undo_focus = false;
             }
-            self.notify_stroke_refusal(&event);
+            self.notify_stroke_refusal_for(&event, down);
         }
         self.pen.push(event)?;
-        self.engine.capture_queued_contact(event);
+        let capture = (event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED))
+            .then(|| down.cloned())
+            .flatten();
+        self.engine.capture_queued_contact_with(event, capture);
         if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             match event.phase { PenPhase::Down => self.pen_contact = true, PenPhase::Up | PenPhase::Cancel => self.pen_contact = false, _ => {} }
         }
@@ -8952,22 +8976,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.reconfigure_active_brush_with(true)
     }
 
-    pub(super) fn reconfigure_active_brush_with(&mut self, refresh_faces: bool) -> Result<(), String> {
-        let id = self.state.brush.preset;
-        let erasing = self.is_erasing();
-        let mut brush = self.prepared_brush_in_for(id, self.engine.document().composition().color.space, erasing)?;
-        if !self.has_active_live_slider() {
-            self.state.brush.diameter = brush.diameter;
-            self.state.brush.opacity = brush.opacity;
-        }
-        self.prepare_brush_tips(&mut brush, true)?;
-        brush.diameter = self.state.brush.diameter;
-        brush.opacity = self.state.brush.opacity;
+    pub(super) fn build_configured_brush(&self) -> Result<layer_core::BrushSnapshot, String> {
+        let (id, space) = (self.state.brush.preset, self.engine.document().composition().color.space);
+        let mut brush = self.prepared_brush_in_for(id, space, self.is_erasing())?;
+        crate::tool_settings::borrow_second_tip_image(&mut brush);
         if let Some(drag) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == id) {
             let compiled = crate::tools::preview_curve_edit(&mut brush, drag.key, &drag.live_points);
             let own_curve = |key| !self.tools.follows_shared_curve(id, key);
             tool_settings::recurve(&mut brush, |tip, rules, index| drag.key.drives(tip, rules, index, own_curve).then_some(compiled));
         }
+        Ok(brush)
+    }
+    pub(super) fn reconfigure_active_brush_with(&mut self, refresh_faces: bool) -> Result<(), String> {
+        let mut brush = self.build_configured_brush()?;
+        if !self.has_active_live_slider() { (self.state.brush.diameter, self.state.brush.opacity) = (brush.diameter, brush.opacity); }
+        self.prepare_brush_tips(&mut brush, true)?;
+        (brush.diameter, brush.opacity) = (self.state.brush.diameter, self.state.brush.opacity);
         self.engine.set_brush(brush).map_err(error)?;
         self.apply_brush_inner(refresh_faces)
     }

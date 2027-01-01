@@ -141,8 +141,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.has_pending_brush_op() || !self.brush_op_queue.queued.is_empty()
     }
 
+    pub(crate) fn queued_brush_inputs(&self) -> impl Iterator<Item = &QueuedBrushInput> {
+        self.brush_op_queue.queued.iter().map(|(_, input)| input)
+    }
+
     pub(crate) fn queued_brush_actions(&self) -> impl Iterator<Item = &UiAction> {
-        self.brush_op_queue.queued.iter().filter_map(|(_, input)| match input {
+        self.queued_brush_inputs().filter_map(|input| match input {
             QueuedBrushInput::Action(action) => Some(action),
             _ => None,
         })

@@ -4264,3 +4264,39 @@ fn warp_node_drag_after_refused_sample_keeps_pressed_node() {
     assert_eq!(mesh1.node(5).unwrap(), n5, "previously selected node stays put");
     assert_ne!(mesh1.node(0).unwrap(), n0, "pressed node moves after refused sample");
 }
+
+#[test]
+fn withdraw_finger_preserves_earlier_reused_id_stroke_and_delivers_queued_cancel_when_fifo_full() {
+    let mut s = finger_session();
+    s.renderer_mut().painting_unready = true;
+    finger_sample(&mut s, 60, ContactPhase::Down, [240., 300.], 0);
+    finger_sample(&mut s, 60, ContactPhase::Move, [320., 300.], 15);
+    finger_sample(&mut s, 60, ContactPhase::Up, [320., 300.], 30);
+    finger_sample(&mut s, 60, ContactPhase::Down, [280., 360.], 100);
+    finger_sample(&mut s, 62, ContactPhase::Down, [360., 360.], 125);
+    finger_sample(&mut s, 60, ContactPhase::Move, [220., 360.], 150);
+    finger_sample(&mut s, 62, ContactPhase::Move, [420., 360.], 155);
+    finger_sample(&mut s, 60, ContactPhase::Up, [220., 360.], 180);
+    finger_sample(&mut s, 62, ContactPhase::Up, [420., 360.], 185);
+    s.renderer_mut().painting_unready = false;
+    finger_frames(&mut s, 250);
+    assert_eq!(s.engine.metrics().committed_strokes, 1, "earlier stroke with reused finger id must survive withdrawal of later pinch");
+    assert_eq!(s.engine.undo_len(), 1);
+
+    let mut full = finger_session();
+    finger_sample(&mut full, 1, ContactPhase::Down, [300., 360.], 0);
+    finger_frames(&mut full, 20);
+    assert!(full.pen_contact && full.engine.has_active_stroke());
+    let filler = PenEvent {
+        phase: PenPhase::Hover,
+        tool: layer_engine::ToolKind::Pen,
+        pressure: 0.,
+        ..event(&full, 900, PenPhase::Hover, 0.)
+    };
+    while full.pen.free_slots() > 0 { full.pen.push(filler).unwrap(); }
+    finger_sample(&mut full, 2, ContactPhase::Down, [380., 360.], 40);
+    finger_sample(&mut full, 1, ContactPhase::Up, [300., 360.], 70);
+    finger_sample(&mut full, 2, ContactPhase::Up, [380., 360.], 75);
+    finger_frames(&mut full, 200);
+    assert!(!full.pen_contact && !full.engine.has_active_stroke(), "queued Cancel from withdraw_finger must end delivered stroke once FIFO drains");
+}

@@ -2485,3 +2485,57 @@ fn pinch_step3c_slop_unit_last_pos_grip_hold_dropped_orders_and_letter_settle() 
     };
     assert!(story_plain.treatment_at(TextRange::new(2, 2)).is_none());
 }
+
+#[test]
+fn queued_finger_paint_taken_over_by_box_pinch_drops_start_pins_and_ink() {
+    let mut s = filled_selection_session();
+    s.state.settings.finger_drawing = FingerDrawing::On;
+    invoke(&mut s, CommandId::ScaleRotate);
+    let quad0 = s.operation.quad();
+    let dabs_before = s.renderer_mut().recorded_dabs.len();
+    let pair = box_inside_pair(&s);
+    s.renderer_mut().painting_unready = true;
+    finger_sample(&mut s, 60, ContactPhase::Down, pair[0], 100);
+    finger_sample(&mut s, 60, ContactPhase::Move, [pair[0][0] + 15., pair[0][1]], 120);
+    finger_sample(&mut s, 61, ContactPhase::Down, pair[1], 140);
+    let target = rotate_pair([[pair[0][0] + 15., pair[0][1]], pair[1]], 1.5, 10_f32.to_radians(), [10., 5.]);
+    finger_sample(&mut s, 60, ContactPhase::Move, target[0], 170);
+    finger_sample(&mut s, 61, ContactPhase::Move, target[1], 175);
+    s.renderer_mut().painting_unready = false;
+    finger_frames(&mut s, 180);
+    finger_sample(&mut s, 60, ContactPhase::Up, target[0], 210);
+    finger_sample(&mut s, 61, ContactPhase::Up, target[1], 220);
+    finger_frames(&mut s, 230);
+    assert_eq!(s.renderer_mut().recorded_dabs.len(), dabs_before, "taken-over finger must leave zero ink");
+    assert!(quad_dims(s.operation.quad()).0 > quad_dims(quad0).0 * 1.35);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), quad0, "box pinch leaves exactly one transform Undo");
+
+    let mut pin = session(Platform::Gtk);
+    pin.frame(1, 1).unwrap();
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let pencil = DefaultBrushPreset::Pencil as u32;
+    let tip_px: std::sync::Arc<[u8]> = vec![180u8; 16 * 16].into();
+    let tip_id = layer_core::tip_masks::tip_identity(16, 16, &tip_px);
+    let tip_asset = layer_core::tip_masks::tip_asset_id(&tip_id);
+    pin.try_mutate_session(|m| {
+        m.tools.set_tip(pb, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::image(tip_asset.clone()))
+    }).unwrap();
+    pin.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    pin.tip_loaded(&tip_id, 16, 16, tip_px).unwrap();
+    pin.state.settings.finger_drawing = FingerDrawing::On;
+    pin.renderer_mut().painting_unready = true;
+    finger_sample(&mut pin, 70, ContactPhase::Down, [400., 400.], 100);
+    assert!(pin.papers.stroke_pinned_tips.contains(&tip_id));
+    let raw = pin.finger.raw.unwrap();
+    pin.select_brush(pencil).unwrap();
+    assert!(pin.retire_finger_contact(raw));
+    assert!(!pin.papers.stroke_pinned_tips.contains(&tip_id), "retiring finger contact must drop its pinned tip");
+    for index in 0..5u8 {
+        let mut filler = vec![index.wrapping_add(31); 4096 * 4096];
+        filler[0] = index;
+        let fid = layer_core::tip_masks::tip_identity(4096, 4096, &filler);
+        pin.tip_loaded(&fid, 4096, 4096, filler.into()).unwrap();
+    }
+    assert!(!pin.papers.uploaded_tips.contains(&tip_id), "dropped pin must allow eviction");
+}

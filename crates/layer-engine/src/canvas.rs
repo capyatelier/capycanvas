@@ -304,24 +304,25 @@ impl TileRoom {
 
 #[derive(Clone)]
 pub struct ContactSettings {
-    brush: BrushSnapshot,
+    pub(crate) brush: BrushSnapshot,
     tool: StrokeTool,
     retouch: Option<RetouchSource>,
     clone_source: CloneSource,
     clone_generation: u64,
     paint_color: Option<layer_core::color::RgbColor>,
-    pressure: PressureCurve,
+    pub(crate) pressure: PressureCurve,
     tilt: crate::TiltCurve,
-    instant_feedback: InstantFeedbackConfig,
-    ruler_snapping: Option<f32>,
-    active_guide: layer_core::ActiveGuide,
+    pub(crate) instant_feedback: InstantFeedbackConfig,
+    pub(crate) ruler_snapping: Option<f32>,
+    pub(crate) active_guide: layer_core::ActiveGuide,
     live_contact: Option<crate::live_edit::LiveContactMetadata>,
-    display_scale: f32,
+    pub(crate) display_scale: f32,
     finger_pressure_enabled: bool,
 }
 
 impl ContactSettings {
     pub fn brush(&self) -> &BrushSnapshot { &self.brush }
+    pub fn tool(&self) -> StrokeTool { self.tool }
     pub fn tool_for(&self, event: &PenEvent) -> StrokeTool {
         if matches!(event.tool, ToolKind::Eraser) || event.flags.contains(SampleFlags::INVERTED) { StrokeTool::Eraser } else { self.tool }
     }
@@ -338,6 +339,25 @@ impl ContactSettings {
         self.set_brush(brush)?;
         (self.tool, self.paint_color, self.live_contact) = (tool, paint, live);
         Ok(())
+    }
+    pub fn set_input_config(
+        &mut self, pressure: PressureCurve, tilt: crate::TiltCurve, feedback: InstantFeedbackConfig,
+    ) -> Result<(), FeedbackConfigError> {
+        feedback.validate()?;
+        (self.pressure, self.tilt, self.instant_feedback) = (pressure, tilt, feedback);
+        Ok(())
+    }
+    pub fn guide(&self) -> (Option<f32>, layer_core::ActiveGuide, f32) {
+        (self.ruler_snapping, self.active_guide, self.display_scale)
+    }
+    pub fn set_guide(&mut self, (snapping, guide, scale): (Option<f32>, layer_core::ActiveGuide, f32)) {
+        (self.ruler_snapping, self.active_guide, self.display_scale) = (snapping, guide, scale);
+    }
+    pub fn source(&self) -> (Option<RetouchSource>, CloneSource, u64) {
+        (self.retouch, self.clone_source, self.clone_generation)
+    }
+    pub fn set_source(&mut self, (retouch, clone_source, clone_generation): (Option<RetouchSource>, CloneSource, u64)) {
+        (self.retouch, self.clone_source, self.clone_generation) = (retouch, clone_source, clone_generation);
     }
 }
 
@@ -2151,13 +2171,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn liquify_stroke_targets(&self, tool: StrokeTool) -> Result<Vec<StrokeTarget>, StrokeRefusal> {
+        self.liquify_stroke_targets_for(tool, self.settings.retouch.is_some())
+    }
+
+    fn liquify_stroke_targets_for(&self, tool: StrokeTool, retouch: bool) -> Result<Vec<StrokeTarget>, StrokeRefusal> {
         let document = self.document();
         let single_active = matches!(document.working.target, Some(SourceTarget::Coverage(_)))
             || document.active_alone().is_some_and(|h| {
                 document.scene().occurrence(h).is_some_and(|o| o.kind() != layer_core::LayerKind::Group)
             });
         if single_active {
-            return Ok(vec![self.stroke_target(tool)?]);
+            return Ok(vec![self.stroke_target_for(tool, retouch)?]);
         }
         let leaves = document.paint_leaves(&document.selected_roots()).map_err(StrokeRefusal::Target)?;
         let mut out = Vec::with_capacity(leaves.len());
@@ -2621,12 +2645,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         Ok(())
     }
 
-    /// Why a retouching stroke on `target` would copy nothing.
     fn retouch_refusal(&self, target: SourceTarget) -> Option<StrokeRefusal> {
-        let source = self.settings.retouch?;
+        self.retouch_refusal_for(target, &self.settings)
+    }
+
+    fn retouch_refusal_for(&self, target: SourceTarget, down: &ContactSettings) -> Option<StrokeRefusal> {
+        let source = down.retouch?;
         let document = self.document();
         let layer = document.scene().paint(match target { SourceTarget::Paint(handle) => handle, _ => return None })?;
-        if self.settings.brush.execution.copies_from_source() && self.settings.clone_source.point.is_none() {
+        if down.brush.execution.copies_from_source() && down.clone_source.point.is_none() {
             return Some(StrokeRefusal::NoCloneSource);
         }
         let empty = layer.base.is_none()
@@ -2635,25 +2662,27 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .then_some(StrokeRefusal::EmptySource(source))
     }
 
-    /// Why a stroke that starts with `event` would not paint as configured.
-    /// Pen-down in `process_event` applies the same rule.
     pub fn stroke_refusal(&self, event: &PenEvent) -> Option<StrokeRefusal> {
-        let tool = self.stroke_tool(event);
-        if self.settings.brush.execution == BrushExecution::Liquify && self.settings.retouch.is_none() {
-            return match self.liquify_stroke_targets(tool) {
+        self.stroke_refusal_for(event, &self.settings)
+    }
+
+    pub fn stroke_refusal_for(&self, event: &PenEvent, down: &ContactSettings) -> Option<StrokeRefusal> {
+        let tool = down.tool_for(event);
+        if down.brush.execution == BrushExecution::Liquify && down.retouch.is_none() {
+            return match self.liquify_stroke_targets_for(tool, false) {
                 Err(refusal) => Some(refusal),
                 Ok(targets) if targets.iter().any(|target| target.mask) => Some(StrokeRefusal::DryMask),
                 Ok(_) => None,
             };
         }
-        match self.stroke_target(tool) {
+        match self.stroke_target_for(tool, down.retouch.is_some()) {
             Err(refusal) => Some(refusal),
             Ok(target)
-                if target.mask && self.settings.brush.execution != BrushExecution::Dry =>
+                if target.mask && down.brush.execution != BrushExecution::Dry =>
             {
                 Some(StrokeRefusal::DryMask)
             }
-            Ok(target) => self.retouch_refusal(target.target),
+            Ok(target) => self.retouch_refusal_for(target.target, down),
         }
     }
 
@@ -2662,8 +2691,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn stroke_target(&self, tool: StrokeTool) -> Result<StrokeTarget, StrokeRefusal> {
+        self.stroke_target_for(tool, self.settings.retouch.is_some())
+    }
+
+    fn stroke_target_for(&self, tool: StrokeTool, retouch: bool) -> Result<StrokeTarget, StrokeRefusal> {
         let document = self.document();
-        let layer = if self.settings.retouch.is_some() {
+        let layer = if retouch {
             document.try_drawing_content()
         } else {
             document.try_drawing_target()
@@ -2741,7 +2774,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .or_else(|| self.active_stroke.as_ref().and(self.contact_settings.as_ref()).map(|s| &s.tilt))
         } else { None }.unwrap_or(&self.settings.tilt)
     }
-    pub(crate) fn instant_feedback(&self) -> InstantFeedbackConfig { self.settings.instant_feedback }
 
     pub fn set_pressure_curve(&mut self, pressure: PressureCurve) {
         self.settings.pressure = pressure;
@@ -4532,6 +4564,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn contact_settings(&self) -> ContactSettings { self.settings.clone() }
+    pub fn contact_settings_ref(&self) -> &ContactSettings { &self.settings }
+    pub fn in_flight_brushes(&self) -> impl Iterator<Item = &BrushSnapshot> {
+        self.active_stroke.as_ref().map(|s| &s.brush).into_iter()
+            .chain(self.queued_contacts.iter().map(|(_, s, _)| &s.brush))
+    }
     pub fn capture_queued_contact(&mut self, event: PenEvent) { self.capture_queued_contact_with(event, None); }
     pub fn capture_queued_contact_with(&mut self, event: PenEvent, down: Option<ContactSettings>) {
         if event.flags.contains(SampleFlags::CORRECTION) || event.flags.contains(SampleFlags::PREDICTED) {
@@ -4544,15 +4581,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 } else {
                     self.cancel_live_edit_preview(None);
                 }
-                let settings = down.unwrap_or_else(|| {
-                    self.ruler_overrides.iter().rev()
-                        .find_map(|(seq, _, r)| (*seq == event.sequence).then_some(r.as_ref()?.old_down))
-                        .and_then(|old| {
-                            self.queued_contacts.iter().rev().find_map(|(k, s, _)| (*k == old).then(|| s.clone()))
-                                .or_else(|| self.active_stroke.as_ref().filter(|a| a.down_key == old).and_then(|_| self.contact_settings.clone()))
-                        })
-                        .unwrap_or_else(|| self.contact_settings())
-                });
+                let mut settings = down.unwrap_or_else(|| self.contact_settings());
+                if settings.retouch.is_some() && settings.clone_generation == self.settings.clone_generation {
+                    settings.clone_source = self.settings.clone_source;
+                }
                 let target_generation = self.live_edit.next_target_generation();
                 let contact = settings.live_contact.unwrap_or(crate::live_edit::LiveContactMetadata {
                     preset_id: 0,
@@ -4934,8 +4966,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub(crate) fn stroke_brush_for(&self, event: &PenEvent, guided: bool) -> BrushSnapshot {
+        self.stroke_brush_with(&self.settings.brush, event, guided)
+    }
+
+    pub(crate) fn stroke_brush_with(&self, brush: &BrushSnapshot, event: &PenEvent, guided: bool) -> BrushSnapshot {
         let input_scale = self.view.document_to_surface[0].hypot(self.view.document_to_surface[1]);
-        Self::resolve_brush_for_input(&self.settings.brush, event, guided, Some(input_scale)).into_owned()
+        Self::resolve_brush_for_input(brush, event, guided, Some(input_scale)).into_owned()
     }
 
     fn resolve_ordered_context(
@@ -5071,16 +5107,26 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub(crate) fn snap_to_ruler(
         &mut self, event: &PenEvent, transform: &mut ViewTransform, active: Option<layer_core::RulerConstraint>,
     ) -> (Option<layer_core::RulerConstraint>, Option<crate::input::CurveStep>) {
+        self.snap_to_ruler_with(
+            event, transform, active,
+            self.settings.ruler_snapping, self.settings.active_guide, self.settings.display_scale,
+        )
+    }
+
+    pub(crate) fn snap_to_ruler_with(
+        &mut self, event: &PenEvent, transform: &mut ViewTransform, active: Option<layer_core::RulerConstraint>,
+        snapping: Option<f32>, active_guide: layer_core::ActiveGuide, display_scale: f32,
+    ) -> (Option<layer_core::RulerConstraint>, Option<crate::input::CurveStep>) {
         let point = transform.map(event.surface_position);
         let mut ruler = if event.phase == PenPhase::Down {
             self.take_ruler_override_for_down(event.sequence).or_else(|| {
-                self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers_for(self.settings.active_guide), point, reach, None))
+                snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers_for(active_guide), point, reach, None))
             })
         } else { active };
         let Some(snap) = &mut ruler else { return (None, None); };
         let doc_per_px = transform.surface_to_document[0].hypot(transform.surface_to_document[1]).max(1e-6);
         let predicted = event.flags.contains(SampleFlags::PREDICTED);
-        if !predicted { snap.resolve_at(point, 1. / (doc_per_px * self.settings.display_scale.max(1e-6))); }
+        if !predicted { snap.resolve_at(point, 1. / (doc_per_px * display_scale.max(1e-6))); }
         if !snap.is_curved() {
             transform.surface_to_document = snap.transform(transform.surface_to_document);
             return (ruler, None);
@@ -24673,5 +24719,119 @@ mod tests {
         let a_timed = teng.active_stroke.as_ref().unwrap();
         assert_eq!(a_timed.sample_sequences.capacity(), 0);
         assert_eq!(a_timed.prior_rest_silences.capacity(), 0);
+    }
+
+    #[test]
+    fn explicit_contact_settings_match_direct_refusal_and_vector_stroke_under_other_selection() {
+        let (_, mut eng) = engine("refusal-explicit", 128, 128);
+        let dry_brush = default_brush(DefaultBrushPreset::GPen);
+        let mut clone_brush = dry_brush.clone();
+        clone_brush.execution = BrushExecution::Clone;
+        let mut liquify_brush = dry_brush.clone();
+        liquify_brush.execution = BrushExecution::Liquify;
+
+        let capture = |eng: &mut CanvasEngine<RecordingRenderer>, brush: BrushSnapshot, tool: StrokeTool, retouch: Option<RetouchSource>| {
+            eng.set_brush(brush).unwrap();
+            eng.set_tool(tool);
+            eng.set_retouch(retouch);
+            eng.set_clone_source(CloneSource::default());
+            eng.contact_settings()
+        };
+        let dry_a = capture(&mut eng, dry_brush.clone(), StrokeTool::Brush, None);
+        let eraser_a = capture(&mut eng, dry_brush.clone(), StrokeTool::Eraser, None);
+        let clone_a = capture(&mut eng, clone_brush.clone(), StrokeTool::Brush, Some(RetouchSource::Editing));
+        let liquify_a = capture(&mut eng, liquify_brush.clone(), StrokeTool::Brush, None);
+
+        let down = event(1, PenPhase::Down, 32.);
+        let me = mask_edit(&mut eng, [0, 0]);
+        eng.apply_edit(me).unwrap();
+        eng.apply_edit(mask_target_edit(eng.document(), true)).unwrap();
+        eng.set_brush(dry_brush.clone()).unwrap();
+        eng.set_tool(StrokeTool::Brush);
+        eng.set_retouch(None);
+        assert_eq!(eng.stroke_refusal(&down), None);
+        assert_eq!(eng.stroke_refusal_for(&down, &clone_a), Some(StrokeRefusal::Target(DrawingRefusal::Mask)));
+        assert_eq!(eng.stroke_refusal_for(&down, &liquify_a), Some(StrokeRefusal::DryMask));
+        eng.set_brush(liquify_brush.clone()).unwrap();
+        assert_eq!(eng.stroke_refusal(&down), Some(StrokeRefusal::DryMask));
+        assert_eq!(eng.stroke_refusal_for(&down, &dry_a), None);
+
+        eng.apply_edit(mask_target_edit(eng.document(), false)).unwrap();
+        let mut locked = active_occurrence(eng.document()).clone();
+        locked.alpha_locked = true;
+        eng.apply_edit(replace_occurrence(eng.document(), locked)).unwrap();
+        eng.set_brush(dry_brush.clone()).unwrap();
+        eng.set_tool(StrokeTool::Brush);
+        assert_eq!(eng.stroke_refusal(&down), None);
+        assert_eq!(eng.stroke_refusal_for(&down, &clone_a), Some(StrokeRefusal::NoCloneSource));
+        assert_eq!(eng.stroke_refusal_for(&down, &eraser_a), Some(StrokeRefusal::AlphaLocked));
+        eng.set_tool(StrokeTool::Eraser);
+        assert_eq!(eng.stroke_refusal(&down), Some(StrokeRefusal::AlphaLocked));
+        assert_eq!(eng.stroke_refusal_for(&down, &dry_a), None);
+
+        let make_vec = |name| {
+            let (_, mut e) = engine(name, 256, 256);
+            e.apply_edit(rulers_edit(e.document(), vec![layer_core::Ruler {
+                paused: false,
+                layer: None,
+                id: layer_core::authored::PortableId::random(),
+                geometry: layer_core::RulerGeometry::Straight { start: Point { x: 20., y: 60. }, end: Point { x: 220., y: 60. }, parallel: false },
+            }])).unwrap();
+            e
+        };
+        let mut brush_a = default_brush(DefaultBrushPreset::GPen);
+        brush_a.diameter = 24.;
+        brush_a.stabilization.strength = 0.;
+        let mut brush_b = default_brush(DefaultBrushPreset::GPen);
+        brush_b.diameter = 6.;
+        brush_b.stabilization.strength = 0.;
+        let curve_a = PressureCurve::from(layer_core::PressureResponse::try_from(vec![[0., 0.], [0.5, 0.85], [1., 1.]]).unwrap());
+        let curve_b = PressureCurve::from(layer_core::PressureResponse::try_from(vec![[0., 0.], [0.5, 0.15], [1., 1.]]).unwrap());
+        let fb_a = InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() };
+        let fb_b = InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() };
+
+        let mut eng_a = make_vec("vec-a");
+        eng_a.set_brush(brush_a).unwrap();
+        eng_a.set_pressure_curve(curve_a);
+        eng_a.set_instant_feedback(fb_a).unwrap();
+        eng_a.set_ruler_snapping(Some(32.));
+        eng_a.set_active_guide(layer_core::ActiveGuide::Auto);
+        let settings_a = eng_a.contact_settings();
+
+        let mut eng_b = make_vec("vec-b");
+        eng_b.set_brush(brush_b).unwrap();
+        eng_b.set_pressure_curve(curve_b);
+        eng_b.set_instant_feedback(fb_b).unwrap();
+        eng_b.set_ruler_snapping(None);
+        eng_b.set_active_guide(layer_core::ActiveGuide::None);
+
+        let pts = [(1, PenPhase::Down, 40., 68., 0.5), (2, PenPhase::Move, 120., 74., 0.5), (3, PenPhase::Up, 200., 70., 0.5)];
+        let make_ev = |(seq, phase, x, y, pressure)| PenEvent {
+            surface_position: Point { x, y },
+            pressure,
+            timestamp_ns: 1_000_000_000 + seq * 8_000_000,
+            ..event(seq, phase, x)
+        };
+        let mut stroke_a = eng_a.begin_vector_stroke(1, make_ev(pts[0]), [0.; 2], 0.5);
+        let mut stroke_b = eng_b.begin_vector_stroke_with(1, make_ev(pts[0]), [0.; 2], 0.5, &settings_a);
+        for p in &pts[1..] {
+            eng_a.push_vector_stroke(&mut stroke_a, make_ev(*p));
+            eng_b.push_vector_stroke(&mut stroke_b, make_ev(*p));
+        }
+        assert_eq!(stroke_b.samples(), stroke_a.samples());
+        assert_eq!(stroke_b.fitted(), stroke_a.fitted());
+        assert!(stroke_b.samples().iter().all(|(pt, _)| (pt[1] - 60.).abs() <= 0.5));
+
+        let mut no_snap = settings_a.clone();
+        eng_b.set_ruler_snapping(None);
+        no_snap.ruler_snapping = None;
+        let line_override = layer_core::RulerConstraint::single(Point { x: 40., y: 120. }, Some(Point { x: 1., y: 0. }));
+        eng_b.set_ruler_override(10, line_override);
+        let mut over = eng_b.begin_vector_stroke_with(2, make_ev((10, PenPhase::Down, 40., 128., 0.5)), [0.; 2], 0.5, &no_snap);
+        eng_b.push_vector_stroke(&mut over, make_ev((11, PenPhase::Up, 140., 132., 0.5)));
+        assert!(over.samples().iter().all(|(pt, _)| (pt[1] - 120.).abs() <= 0.5));
+        let mut next = eng_b.begin_vector_stroke_with(3, make_ev((10, PenPhase::Down, 40., 128., 0.5)), [0.; 2], 0.5, &no_snap);
+        eng_b.push_vector_stroke(&mut next, make_ev((11, PenPhase::Up, 140., 132., 0.5)));
+        assert!(next.samples().iter().any(|(pt, _)| (pt[1] - 120.).abs() > 5.));
     }
 }

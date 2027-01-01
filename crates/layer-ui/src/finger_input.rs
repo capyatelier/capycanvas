@@ -267,6 +267,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.live_pen_device = None;
             }
         }
+        self.cancel_perspective_rechoose();
+        self.sync_stroke_pinned_masks();
         self.release_finger_cursor();
         self.vector_taps.clear_sequence();
         if self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch) {
@@ -295,6 +297,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         self.cancel_perspective_rechoose();
+        self.sync_stroke_pinned_masks();
         if let Some(pointer) = pointer {
             self.clone_source_input(pointer.id, ContactPhase::Cancel, pointer.position);
             let _ = self.cancel_trial_handle_drag();
