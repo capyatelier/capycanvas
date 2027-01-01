@@ -1652,9 +1652,10 @@ fn prepare_wet_microbatch(
             [0.0; 2]
         };
         if mix_as_one {
-            let step = layer_render::stamp_mix_as_one_step(style, dab, extent);
+            let walked = hairline(*dab, style, 0);
+            let step = layer_render::stamp_mix_as_one_step(style, &walked, extent);
             let sub_r = if step == 1 { ((64.0 / (2.0 * x.min(y)).max(1.0)).ceil() as u32).next_power_of_two().clamp(2, 32) } else { 2 };
-            if let Some(b) = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, 0).or_else(|| dab_pixel_bounds(dab, analytic, extent)) {
+            if let Some(b) = layer_render::stamp_mix_as_one_box(style, &walked, extent) {
                 walk_boxes[copy] = Some(walk_boxes[copy].map_or(b, |u| (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3))));
             }
             walk_steps[copy] = walk_steps[copy].min(step);

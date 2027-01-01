@@ -22609,3 +22609,91 @@ fn native_cold_base_matches_resident_base_bit_for_bit() {
         assert_eq!(cold_bits, warm_bits, "{preset:?}/{mode}/zoom={zoom}: finished pixels mismatch");
     }
 }
+
+#[test]
+fn mix_as_one_offset_layer_edge_matches_single_dab_strokes() {
+    use crate::test_support::float_pixels;
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{AssetId, BrushTip, BrushWetMix, ColorMixSpace};
+
+    let doc_extent = [256u32, 256u32];
+    let domain = [128u32, 128u32];
+    let offset = [0i64, 64i64];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let tip_id = AssetId::from("test:central-8x8-edge");
+    let mut mask = vec![0u8; 64 * 64];
+    for y in 28..36 {
+        for x in 28..36 {
+            mask[y * 64 + x] = 255;
+        }
+    }
+    let ground = rgba8_source(domain, |_, _| [230, 32, 32, 255]);
+    let mut brush = wet_test_brush(
+        BrushWetMix { charge: 0.25, dilution: 0.5, pull: 0.9, mix_space: ColorMixSpace::Classic, mix_as_one: true, ..Default::default() },
+        BrushAccumulation::Flow,
+    );
+    brush.tip = BrushTip::Mask(tip_id.clone());
+    (brush.diameter, brush.spacing, brush.flow, brush.opacity, brush.hardness) = (64.0, 0.02, 0.8, 1.0, 1.0);
+    brush.rendering.anti_aliasing = true;
+    brush.rendering.wet_edge = 0.0;
+    let base_style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let make = |y: f32, dist: f32| Dab {
+        dilution: 0.5,
+        motion: [0.0, 1.0],
+        contact: [1.0, 0.0, dist, 1.0],
+        material: [0.0, 0.9, 0.25, 0.0],
+        ..make_dab([64.0, y], 32.0, [0.05, 0.2, 0.9, 1.0], 0.8, 1.0)
+    };
+    let stroke_33: Vec<Dab> = (-8..=24).enumerate().map(|(i, y)| make(y as f32, i as f32 / 64.0)).collect();
+    let stroke_2 = [make(-8.0, 0.0), make(56.0, 1.0)];
+
+    let run = |dabs: &[Dab], single: bool| -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        let mut doc = doc_with_color(doc_extent, color);
+        occurrence_mut(&mut doc).offset = offset;
+        paint_mut(&mut doc).domain = domain;
+        paint_mut(&mut doc).base = Some(PaintBase::new(ground.clone().into()));
+        let tid = target(&doc);
+        let view = crate::test_support::view(doc_extent);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        CanvasRenderer::set_navigator_visible(&mut r, false);
+        r.upload_mask(&tip_id, 64, 64, 64, &mask).unwrap();
+        let mut style = base_style.clone();
+        style.tip_bounds = style.ink_bounds(|id| r.tip_bounds(id));
+        submit_settled(&mut r, FramePacket { view, reset_layers: true, composite_all: true, ..packet(doc.scene(), doc_extent) });
+        if single {
+            for (i, d) in dabs.iter().enumerate() {
+                let batch = [make_batch(tid, 1, DabBatchKind::Persistent, i == 0, false, 0, 1, style.clone(), domain)];
+                submit_ready(&mut r, FramePacket { view, composite_all: false, dabs: std::slice::from_ref(d), dab_batches: &batch, time_seconds: 0.016 * (i + 1) as f32, ..packet(doc.scene(), doc_extent) }).unwrap();
+                complete(&r);
+            }
+        } else {
+            let batch = [make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), domain)];
+            submit_ready(&mut r, FramePacket { view, composite_all: false, dabs, dab_batches: &batch, time_seconds: 0.016, ..packet(doc.scene(), doc_extent) }).unwrap();
+            complete(&r);
+        }
+        let live = float_pixels(&r, r.scale_display.as_ref().unwrap().texture());
+        let rev = RasterRevision::pending();
+        let end = [make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, domain)];
+        submit_ready(&mut r, FramePacket { view, composite_all: false, dabs: &[], dab_batches: &end, time_seconds: 0.6, stamp_publication: Some((tid, &rev)), ..packet(doc.scene(), doc_extent) }).unwrap();
+        crate::test_support::finish_pending(&mut r, view).unwrap();
+        paint_mut(&mut doc).raster = rev;
+        submit_settled(&mut r, FramePacket { view, composite_all: false, time_seconds: 0.7, ..packet(doc.scene(), doc_extent) });
+        let settled = float_pixels(&r, r.scale_display.as_ref().unwrap().texture());
+        (live, settled)
+    };
+    let max_u8_diff = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        a.iter().zip(b).map(|(&p, &q)| {
+            let (pu, qu) = (premul_srgb_u8(p), premul_srgb_u8(q));
+            (0..4).map(|c| pu[c].abs_diff(qu[c])).max().unwrap_or(0)
+        }).max().unwrap_or(0)
+    };
+    for (label, dabs) in [("33_dabs_y_-8_to_24", &stroke_33[..]), ("2_dabs_y_-8_and_56", &stroke_2[..])] {
+        let (batched_live, batched_settled) = run(dabs, false);
+        let (single_live, single_settled) = run(dabs, true);
+        let live_diff = max_u8_diff(&batched_live, &single_live);
+        let settled_diff = max_u8_diff(&batched_settled, &single_settled);
+        assert!(live_diff <= 1, "{label}: live batched vs single diff={live_diff}/255");
+        assert!(settled_diff <= 1, "{label}: settled batched vs single diff={settled_diff}/255");
+    }
+}

@@ -898,6 +898,11 @@ pub fn mix_one_box_samples(b: PixelBox, s: u32) -> u64 {
     u64::from((b.2 - 1) / s - b.0 / s + 1).saturating_mul(u64::from((b.3 - 1) / s - b.1 / s + 1))
 }
 
+pub fn stamp_mix_as_one_box(style: &DabStyle, dab: &Dab, extent: [u32; 2]) -> Option<PixelBox> {
+    stamp_dab_pixel_bounds_for_style(dab, style, extent, 0)
+        .or_else(|| stamp_dab_full_pixel_bounds(dab, style, extent, 0))
+}
+
 pub fn stamp_mix_as_one_step(style: &DabStyle, dab: &Dab, extent: [u32; 2]) -> u32 {
     let step_for = |w: f32, h: f32, mut s: u32| {
         let (w, h) = (f64::from(w.max(1.0)), f64::from(h.max(1.0)));
@@ -914,7 +919,7 @@ pub fn stamp_mix_as_one_step(style: &DabStyle, dab: &Dab, extent: [u32; 2]) -> u
     let [uw, uh] = [0, 1].map(|a| 2.0 * (dab.radii[a].abs().max(1.0) * unturned[a] + 1.0));
     let [hx, hy] = stamp_half_extent(dab, style, 0, style.tip_reach(dab, 0).unwrap_or([1.0, 1.0]));
     let mut s = step_for(2.0 * hx, 2.0 * hy, step_for(uw, uh, 1));
-    if let Some(b) = stamp_dab_pixel_bounds_for_style(dab, style, extent, 0) {
+    if let Some(b) = stamp_mix_as_one_box(style, dab, extent) {
         while mix_one_box_samples(b, s) > MIX_ONE_BATCH_BUDGET && s < (1 << 16) { s *= 2; }
     }
     s
@@ -940,7 +945,7 @@ pub fn stamp_wet_groups<'a>(
         while end < dabs.len() {
             let dab = stamp_hairline(dabs[end], style, 0);
             let Some(b) = stamp_dab_is_fed(style.rendering.accumulation, &dab)
-                .then(|| stamp_dab_pixel_bounds_for_style(&dab, style, extent, 0)).flatten()
+                .then(|| stamp_mix_as_one_box(style, &dab, extent)).flatten()
             else { end += 1; continue; };
             let next_box = ubox.map_or(b, |u| (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3)));
             let next_s = s_min.min(stamp_mix_as_one_step(style, &dab, extent));
@@ -3723,6 +3728,100 @@ mod tests {
                 stamp_wet_strip_groups(&mix_one, &dabs, [512, 64]).len(),
                 stamp_wet_groups(&mix_one, &dabs, [512, 64], 0).len(),
             );
+        }
+
+        #[test]
+        fn mix_as_one_wet_groups_cap_empty_ink_plots_and_fallback_box_budget() {
+            let mut mask = vec![0u8; 64 * 64];
+            for y in 28..36 {
+                for x in 28..36 {
+                    mask[y * 64 + x] = 255;
+                }
+            }
+            let bounds = [TipBounds::of_bytes(&mask, 64, 64)];
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+            brush.tip = BrushTip::Mask(layer_core::AssetId::from("test:central-8x8"));
+            brush.diameter = 64.0;
+            brush.flow = 0.8;
+            brush.opacity = 1.0;
+            brush.hardness = 1.0;
+            brush.grain = None;
+            brush.second_brush = None;
+            brush.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+            brush.rendering.blend_mode = layer_core::BrushBlendMode::Normal;
+            brush.rendering.anti_aliasing = true;
+            brush.rendering.wet_edge = 0.0;
+            brush.wet_mix = layer_core::BrushWetMix {
+                charge: 0.25,
+                dilution: 0.5,
+                pull: 0.9,
+                mix_as_one: true,
+                ..Default::default()
+            };
+            let mut style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+            style.paper = None;
+            style.tip_bounds = std::sync::Arc::from(bounds.as_slice());
+            assert!(stamp_mix_as_one_batchable(&style));
+
+            let make = |x: f32, y: f32, radius: f32, dist: f32| Dab {
+                center: Point { x, y },
+                radii: [radius, radius],
+                rotation: [1.0, 0.0],
+                motion: [0.0, 1.0],
+                texture_sign: [1.0, 1.0],
+                hardness: 1.0,
+                flow: 0.8,
+                dilution: 0.5,
+                color_rgba_linear: [0.05, 0.2, 0.9, 1.0],
+                previous: [0.0; 4],
+                contact: [1.0, 0.0, dist, 1.0],
+                previous_contact: [0.0; 4],
+                material: [0.0, 0.9, 0.25, 0.0],
+            };
+            let dabs_33: Vec<Dab> = (-8..=24).enumerate().map(|(i, y)| make(64.0, y as f32, 32.0, i as f32 / 64.0)).collect();
+            assert!(stamp_dab_pixel_bounds_for_style(&dabs_33[0], &style, [128, 128], 0).is_none());
+            assert!(stamp_dab_pixel_bounds_for_style(&dabs_33[1], &style, [128, 128], 0).is_none());
+            assert!(stamp_dab_pixel_bounds_for_style(&dabs_33[2], &style, [128, 128], 0).is_some());
+
+            let dabs_2 = [make(64.0, -8.0, 32.0, 0.0), make(64.0, 56.0, 32.0, 1.0)];
+            let huge_single = [make(64.0, -14.0, 64.0, 0.0)];
+            assert!(stamp_dab_pixel_bounds_for_style(&huge_single[0], &style, [256, 256], 0).is_none());
+
+            let mut errs = Vec::new();
+            let mut verify = |label: &str, dabs: &[Dab], extent: [u32; 2]| -> Vec<usize> {
+                let groups = stamp_wet_groups(&style, dabs, extent, 0);
+                let total: usize = groups.iter().map(|g| g.len()).sum();
+                assert_eq!(total, dabs.len(), "{label}: groups must cover every dab");
+                for (gi, g) in groups.iter().enumerate() {
+                    let admitted: Vec<Dab> = g.iter().copied().filter_map(|d| stamp_wet_valid_dab(&style, d, extent)).collect();
+                    if admitted.len() > MAX_WET_STAMP_PLOTS {
+                        errs.push(format!("{label}: group {gi} admitted {} plots (> {MAX_WET_STAMP_PLOTS})", admitted.len()));
+                    }
+                    let mut ubox: Option<PixelBox> = None;
+                    let mut s_min = u32::MAX;
+                    for d in &admitted {
+                        let b = stamp_dab_pixel_bounds_for_style(d, &style, extent, 0)
+                            .or_else(|| stamp_dab_full_pixel_bounds(d, &style, extent, 0))
+                            .unwrap();
+                        ubox = Some(ubox.map_or(b, |u| (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3))));
+                        s_min = s_min.min(stamp_mix_as_one_step(&style, d, extent));
+                    }
+                    if let Some(u) = ubox {
+                        let sites = mix_one_box_samples(u, s_min);
+                        if sites > MIX_ONE_BATCH_BUDGET {
+                            errs.push(format!("{label}: group {gi} walk sites {sites} exceed {MIX_ONE_BATCH_BUDGET} (box={u:?}, s_min={s_min})"));
+                        }
+                    }
+                }
+                groups.iter().map(|g| g.len()).collect()
+            };
+            let lens_33 = verify("33_dabs_y_-8_to_24", &dabs_33, [128, 128]);
+            let lens_2 = verify("2_dabs_y_-8_and_56", &dabs_2, [128, 128]);
+            let lens_single = verify("single_large_fallback_box", &huge_single, [256, 256]);
+            assert!(errs.is_empty(), "wet group invariant failures:\n{}", errs.join("\n"));
+            assert!(lens_33.len() >= 2, "33 valid plots must split before plot 33: {lens_33:?}");
+            assert_eq!(lens_2, vec![1, 1], "fallback box union 66x63=4158 must split: {lens_2:?}");
+            assert_eq!(lens_single, vec![1], "single large fallback dab must stay intact with larger step");
         }
     }
 
