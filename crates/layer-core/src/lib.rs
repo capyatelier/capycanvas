@@ -2228,14 +2228,15 @@ impl BrushSnapshot {
             self.bounds.maximum_size,
         )
     }
-    pub fn resolved_size_bounds(&self) -> (f32, f32) {
+    pub fn size_bounds_for(&self, diameter: f32) -> (f32, f32) {
         let (lower, upper) = self.authored_size_range();
         if self.options.as_ref().is_some_and(|o| !o.spacing_caps_size) {
-            (lower.min(self.diameter), upper.max(self.diameter))
+            (lower.min(diameter), upper.max(diameter))
         } else {
             (lower, upper)
         }
     }
+    pub fn resolved_size_bounds(&self) -> (f32, f32) { self.size_bounds_for(self.diameter) }
     pub fn resolved_diameter(&self) -> f32 {
         let (lower, upper) = self.resolved_size_bounds();
         self.diameter.clamp(lower, upper).clamp(0.01, MAX_BRUSH_DIAMETER)

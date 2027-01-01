@@ -1,6 +1,6 @@
 use super::{
     completion, connect_contact, corners::{CornerPoint, is_corner_dab, sharpens}, dry_radii, extend_link, has_completions, ContactLink,
-    incoming_heading, pose_diameter, random_variant, size_jitter, supports_tip_variation, tip_diameter,
+    incoming_heading, random_variant, size_jitter, supports_tip_variation, tip_diameter, tip_diameter_in,
     DabGenerator, DynamicPoint, EvaluatedDab, Evaluation,
 };
 use layer_core::{
@@ -202,17 +202,18 @@ fn thinned_output(brush: &BrushSnapshot, mapping: &BrushMapping, input: f32, tra
     transfer.apply(height(input), height).mul_add(mapping.output_scale, mapping.output_bias)
 }
 
-fn mapped_width(brush: &BrushSnapshot, base: f32, mapping: &BrushMapping, pressure: f32, transfer: Option<Transfer>) -> f32 {
-    tip_diameter(brush, combine(base, mapping_output(brush, mapping, pressure, transfer), mapping.combine))
+fn mapped_width(brush: &BrushSnapshot, base: f32, bounds: (f32, f32), mapping: &BrushMapping, pressure: f32, transfer: Option<Transfer>) -> f32 {
+    tip_diameter_in(bounds, base, combine(base, mapping_output(brush, mapping, pressure, transfer), mapping.combine))
 }
 
 fn full_width(brush: &BrushSnapshot, mapping: &BrushMapping) -> f32 {
     let base = brush.resolved_diameter();
+    let bounds = brush.resolved_size_bounds();
     let finite = [0., 1.].into_iter().all(|pressure| {
         let output = mapping_output(brush, mapping, pressure, None);
         output.is_finite() && combine(base, output, mapping.combine).is_finite()
     });
-    if finite { mapped_width(brush, base, mapping, 1., None) } else { tip_diameter(brush, brush.resolved_size_bounds().1) }
+    if finite { mapped_width(brush, base, bounds, mapping, 1., None) } else { tip_diameter(brush, bounds.1) }
 }
 
 pub(crate) fn tapers(brush: &BrushSnapshot) -> bool {
@@ -1428,16 +1429,17 @@ impl DabGenerator {
         record: &ContactRecord,
         transfer: Option<Transfer>,
     ) -> f32 {
+        let base = self.local_diameter(pose.base_ink, brush);
+        let bounds = self.local_size_bounds(pose.base_ink, brush);
         if !plan.extra_sizes {
-            let base = pose_diameter(pose, brush);
-            return mapped_width(brush, base, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
+            return mapped_width(brush, base, bounds, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
         }
         let inputs = self.rule_inputs(pose, brush, record.variant, record.index);
         let mut sum = layer_core::RuleSum::new(BrushTarget::Diameter, inputs.diameter);
         for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate().filter(|(_, mapping)| mapping.target == BrushTarget::Diameter) {
             inputs.take(&mut sum, brush, index, mapping, transfer);
         }
-        tip_diameter(brush, sum.total())
+        tip_diameter_in(bounds, base, sum.total())
     }
 
     fn estimated(
