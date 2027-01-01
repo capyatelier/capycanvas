@@ -4625,3 +4625,315 @@ fn live_edit_profiled_dry_color_split_full_tiled_reduced_restyle_undo_redo_reope
     let _ = drive_until_settled(&mut en, n_now + 1_000_000_000);
     assert_ne!(settled_tiles(&en, target_n), normal_red, "next stroke with Normal paints blue");
 }
+
+#[test]
+fn wet_stamp_live_size_strength_pigment_pickup_smear_secondary_frame_cut_mirror_and_history() {
+    let extent = [768u32, 512u32];
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let blue = [0.1, 0.2, 0.9, 1.0];
+    let yellow = [0.95, 0.85, 0.05, 1.0];
+    let green = [0.1, 0.85, 0.2, 1.0];
+    let px = |tiles: &BTreeMap<TileKey, Vec<u8>>, x: u32, y: u32| -> [u8; 4] {
+        let key = TileKey { plane: RasterPlane::Color, coordinate: [x / 256, y / 256] };
+        let Some(bytes) = tiles.get(&key) else { return [0; 4]; };
+        let off = (((y % 256) * 256 + (x % 256)) * 4) as usize;
+        [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]
+    };
+    let ev_at = |seq: u64, phase: PenPhase, x: f32, y: f32, ts_ms: u64| PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+        surface_position: Point { x, y }, pressure: 0.95,
+        tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+        tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+    };
+    let make_painted_half = |name: &str| -> (Document, SourceTarget) {
+        let mut doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            DocumentNames { paint: name.into(), paper: "Paper".into() },
+        );
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color =
+            DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let tid = doc.working.target.unwrap();
+        let (mut p, mut e) = make_engine(doc);
+        let mut fill = dry_brush(200.0, 1.0, 1.0);
+        fill.color_rgba_linear = yellow;
+        fill.spacing = 0.25;
+        fill.stabilization.strength = 0.0;
+        set_brush_with_contact(&mut e, fill, 1);
+        push_captured_stroke(&mut p, &mut e, 1, &[[80.0, 384.0], [680.0, 384.0]]);
+        drive_until_settled(&mut e, 100_000_000);
+        (e.document().clone(), tid)
+    };
+
+    let (base_doc, target) = make_painted_half("wet-grow-zero-pickup");
+    let mut oil = default_brush(DefaultBrushPreset::Paintbrush);
+    oil.diameter = 16.0;
+    oil.spacing = 0.25;
+    oil.aspect = 1.0;
+    oil.flow = 0.9;
+    oil.hardness = 1.0;
+    oil.grain = None;
+    oil.color_rgba_linear = red;
+    oil.stabilization.strength = 0.0;
+    oil.mappings = Arc::from([]);
+    oil.wet_mix = layer_core::BrushWetMix {
+        pull: 0.65, charge: 0.85, dilution: 0.05, attack: 1.0, ..Default::default()
+    };
+    let oil_down = layer_core::StrokeInk::from_brush(&oil);
+
+    let (mut p, mut e) = make_engine(base_doc.clone());
+    let now = drive_until_settled(&mut e, 50_000_000);
+    set_brush_with_contact(&mut e, oil.clone(), 10);
+    let seam_pts: Vec<(PenPhase, f32, f32, Option<layer_core::StrokeInk>)> = vec![
+        (PenPhase::Down, 80.0, 128.0, None),
+        (PenPhase::Move, 220.0, 128.0, None),
+        (PenPhase::Move, 256.0, 128.0, Some(layer_core::StrokeInk { diameter: 128.0, ..oil_down })),
+        (PenPhase::Move, 360.0, 128.0, Some(layer_core::StrokeInk { diameter: 128.0, ..oil_down })),
+        (PenPhase::Move, 460.0, 128.0, Some(layer_core::StrokeInk { diameter: 20.0, ..oil_down })),
+        (PenPhase::Up, 600.0, 128.0, Some(layer_core::StrokeInk { diameter: 20.0, ..oil_down })),
+    ];
+    for (i, (ph, x, y, ink)) in seam_pts.into_iter().enumerate() {
+        let ev = ev_at(100 + i as u64, ph, x, y, 100 + i as u64 * 16);
+        p.push(ev).unwrap();
+        e.capture_queued_contact(ev);
+        if let Some(ink) = ink { e.queue_ink_change(ev, ink); }
+    }
+    let _ = drive_until_settled(&mut e, now + 200_000_000);
+    let seam_tiles = settled_tiles(&e, target);
+    let open_c = px(&seam_tiles, 140, 128);
+    let open_out = px(&seam_tiles, 140, 152);
+    let grown_out = px(&seam_tiles, 340, 128 + 44);
+    let tail_c = px(&seam_tiles, 580, 128);
+    let tail_out = px(&seam_tiles, 580, 128 + 32);
+    assert!(open_c[3] > 150 && open_out[3] == 0, "16px opening stays narrow: center={open_c:?} out={open_out:?}");
+    assert!(grown_out[3] > 150, "grown 128px stroke widens across tile seam: {grown_out:?}");
+    assert!(tail_c[3] > 150 && tail_out[3] == 0, "shrunk 20px tail narrows again: center={tail_c:?} out={tail_out:?}");
+
+    let mut pickup_brush = oil.clone();
+    pickup_brush.diameter = 48.0;
+    pickup_brush.spacing = 0.2;
+    pickup_brush.wet_mix = layer_core::BrushWetMix {
+        pull: 0.92, charge: 0.05, dilution: 0.15, attack: 1.0, ..Default::default()
+    };
+    let pb_down = layer_core::StrokeInk::from_brush(&pickup_brush);
+    let (mut pp, mut pe) = make_engine(base_doc.clone());
+    let pnow = drive_until_settled(&mut pe, 50_000_000);
+    set_brush_with_contact(&mut pe, pickup_brush.clone(), 11);
+    let dip_pts = [
+        (PenPhase::Down, 160.0, 360.0, None),
+        (PenPhase::Move, 220.0, 360.0, None),
+        (PenPhase::Move, 222.0, 360.0, Some(layer_core::StrokeInk { flow: 0.0, ..pb_down })),
+        (PenPhase::Move, 222.0, 140.0, Some(layer_core::StrokeInk { flow: 0.0, ..pb_down })),
+        (PenPhase::Move, 224.0, 100.0, Some(layer_core::StrokeInk { flow: 0.9, ..pb_down })),
+        (PenPhase::Up, 320.0, 100.0, Some(layer_core::StrokeInk { flow: 0.9, ..pb_down })),
+    ];
+    for (i, (ph, x, y, ink)) in dip_pts.into_iter().enumerate() {
+        let ev = ev_at(200 + i as u64, ph, x, y, 100 + i as u64 * 16);
+        pp.push(ev).unwrap();
+        pe.capture_queued_contact(ev);
+        if let Some(ink) = ink { pe.queue_ink_change(ev, ink); }
+    }
+    let _ = drive_until_settled(&mut pe, pnow + 200_000_000);
+    let dip_tiles = settled_tiles(&pe, target);
+    assert_eq!(px(&dip_tiles, 222, 230)[3], 0, "no wet bridge across zero-strength gap: {:?}", px(&dip_tiles, 222, 230));
+    let resumed_px = px(&dip_tiles, 244, 100);
+    assert!(
+        resumed_px[3] > 40 && resumed_px[0] > 180 && resumed_px[1] > 180 && resumed_px[2] < 120,
+        "retained yellow pickup carries across zero gap: {resumed_px:?}"
+    );
+
+    let (mut cp, mut ce) = make_engine(base_doc.clone());
+    let mut cnow = drive_until_settled(&mut ce, 50_000_000);
+    let mut pig = oil.clone();
+    pig.diameter = 48.0;
+    pig.wet_mix = layer_core::BrushWetMix { pull: 0.7, charge: 0.8, dilution: 0.1, attack: 1.0, ..Default::default() };
+    let pig_down = layer_core::StrokeInk::from_brush(&pig);
+    set_brush_with_contact(&mut ce, pig.clone(), 12);
+    for (row_idx, y) in [(0u64, 128.0f32), (1, 384.0)] {
+        let pts = [
+            (PenPhase::Down, 120.0, y, None),
+            (PenPhase::Move, 220.0, y, None),
+            (PenPhase::Move, 320.0, y, Some(layer_core::StrokeInk { color: blue, ..pig_down })),
+            (PenPhase::Move, 440.0, y, Some(layer_core::StrokeInk { color: blue, ..pig_down })),
+            (PenPhase::Move, 540.0, y, Some(pig_down)),
+            (PenPhase::Up, 640.0, y, Some(pig_down)),
+        ];
+        for (i, (ph, x, y, ink)) in pts.into_iter().enumerate() {
+            let ev = ev_at(300 + row_idx * 20 + i as u64, ph, x, y, 200 + row_idx * 400 + i as u64 * 16);
+            cp.push(ev).unwrap();
+            ce.capture_queued_contact(ev);
+            if let Some(ink) = ink { ce.queue_ink_change(ev, ink); }
+        }
+        cnow = drive_until_settled(&mut ce, cnow + 500_000_000);
+    }
+    let pig_tiles = settled_tiles(&ce, target);
+    let clean_r = px(&pig_tiles, 160, 128);
+    let clean_b = px(&pig_tiles, 400, 128);
+    let clean_back = px(&pig_tiles, 620, 128);
+    assert!(clean_r[0] > clean_r[2] + 80, "clean opening paints red: {clean_r:?}");
+    assert!(clean_b[2] > clean_b[0] + 80, "clean middle shifts to blue: {clean_b:?}");
+    assert!(clean_back[0] > clean_back[2] + 60, "clean tail returns to Down red: {clean_back:?}");
+    let painted_b = px(&pig_tiles, 400, 384);
+    assert!(painted_b[1] > clean_b[1] + 20 && painted_b[2] > 60, "painted half mixes yellow pickup with live blue: {painted_b:?}");
+
+    let (mut smp, mut sme) = make_engine(base_doc.clone());
+    let smnow = drive_until_settled(&mut sme, 50_000_000);
+    let mut smear = default_brush(DefaultBrushPreset::TexturedSmear);
+    smear.diameter = 48.0;
+    smear.flow = 0.85;
+    smear.color_rgba_linear = blue;
+    smear.stabilization.strength = 0.0;
+    set_brush_with_contact(&mut sme, smear.clone(), 13);
+    for (i, (ph, y, ink)) in [
+        (PenPhase::Down, 360.0, None),
+        (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { diameter: 64.0, flow: 0.9, color: red, secondary: green })),
+        (PenPhase::Up, 180.0, None),
+    ].into_iter().enumerate() {
+        let ev = ev_at(400 + i as u64, ph, 384.0, y, 100 + i as u64 * 16);
+        smp.push(ev).unwrap();
+        sme.capture_queued_contact(ev);
+        if let Some(ink) = ink { sme.queue_ink_change(ev, ink); }
+    }
+    let _ = drive_until_settled(&mut sme, smnow + 200_000_000);
+    let sm_tiles = settled_tiles(&sme, target);
+    let dragged = px(&sm_tiles, 384, 240);
+    assert!(dragged[3] > 30 && dragged[0] > 80 && dragged[1] > 80 && dragged[2] < 80, "pure smear drags yellow without laying blue or red: {dragged:?}");
+
+    let mut sec_brush = default_brush(DefaultBrushPreset::HogFlat);
+    sec_brush.diameter = 48.0;
+    sec_brush.flow = 0.8;
+    sec_brush.color_rgba_linear = red;
+    sec_brush.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+    sec_brush.color_dynamics.secondary_color_rgba_linear = green;
+    sec_brush.color_dynamics.stamp_secondary_jitter = 0.5;
+    sec_brush.stabilization.strength = 0.0;
+    let sec_down = layer_core::StrokeInk::from_brush(&sec_brush);
+    let run_sec = |chg_sec: [f32; 4]| {
+        let (mut sp, mut se) = make_engine(empty_document(SampleDepth::U8));
+        let tid = se.document().working.target.unwrap();
+        let sn = drive_until_settled(&mut se, 50_000_000);
+        set_brush_with_contact(&mut se, sec_brush.clone(), 14);
+        for (i, (ph, x, ink)) in [
+            (PenPhase::Down, 120.0, None),
+            (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { color: blue, secondary: chg_sec, ..sec_down })),
+            (PenPhase::Up, 420.0, None),
+        ].into_iter().enumerate() {
+            let ev = ev_at(500 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+            sp.push(ev).unwrap();
+            se.capture_queued_contact(ev);
+            if let Some(ink) = ink { se.queue_ink_change(ev, ink); }
+        }
+        let _ = drive_until_settled(&mut se, sn + 200_000_000);
+        settled_tiles(&se, tid)
+    };
+    assert_tiles_eq(&run_sec(yellow), &run_sec(green), "panel secondary stays frozen at Down on wet stamp");
+
+    let mut hog = default_brush(DefaultBrushPreset::HogFlat);
+    hog.grain = None;
+    hog.second_brush = None;
+    hog.diameter = 300.0;
+    hog.spacing = 0.005;
+    hog.flow = 0.7;
+    hog.color_rgba_linear = red;
+    hog.stabilization.strength = 0.0;
+    hog.mappings = Arc::from([]);
+    let hog_down = layer_core::StrokeInk::from_brush(&hog);
+    let run_hog = |split_frames: bool| {
+        let (mut hp, mut he) = make_engine(empty_document(SampleDepth::U8));
+        let tid = he.document().working.target.unwrap();
+        let mut hn = drive_until_settled(&mut he, 50_000_000);
+        set_brush_with_contact(&mut he, hog.clone(), 15);
+        for (i, (ph, x, ink)) in [
+            (PenPhase::Down, 200.0, None),
+            (PenPhase::Move, 202.0, None),
+            (PenPhase::Move, 204.0, Some(layer_core::StrokeInk { color: blue, ..hog_down })),
+            (PenPhase::Up, 206.0, Some(layer_core::StrokeInk { color: blue, ..hog_down })),
+        ].into_iter().enumerate() {
+            let ev = ev_at(600 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+            hp.push(ev).unwrap();
+            he.capture_queued_contact(ev);
+            if let Some(ink) = ink { he.queue_ink_change(ev, ink); }
+            if split_frames && ph == PenPhase::Move {
+                he.render_frame_at(hn).unwrap();
+                hn += 16_000_000;
+            }
+        }
+        let _ = drive_until_settled(&mut he, hn + 200_000_000);
+        settled_tiles(&he, tid)
+    };
+    assert_tiles_eq(&run_hog(true), &run_hog(false), "wet pairing across frame cut with base change matches single drain");
+
+    let mirror_doc = empty_document(SampleDepth::U8);
+    let mirror_target = mirror_doc.working.target.unwrap();
+    let mirror_id = layer_core::authored::PortableId::random();
+    let mirror_ruler = layer_core::Ruler::new(
+        mirror_id,
+        layer_core::RulerGeometry::Symmetry {
+            center: Point { x: 384.0, y: 256.0 },
+            end: Point { x: 384.0, y: 0.0 },
+            mode: layer_core::SymmetryMode::Mirror,
+            sections: 2,
+        },
+    );
+    let (mut mp, mut me) = make_engine(mirror_doc);
+    let guide_edit = layer_core::Edit::Guides(layer_core::RecordChange::insert(
+        &me.document().artwork.guides,
+        layer_core::authored::Guides { rulers: vec![mirror_ruler] },
+    ));
+    me.apply_edit(guide_edit).unwrap();
+    let mnow = drive_until_settled(&mut me, 50_000_000);
+    me.set_ruler_snapping(Some(12.0));
+    me.set_active_guide(layer_core::ActiveGuide::Guide(mirror_id));
+    set_brush_with_contact(&mut me, pig.clone(), 16);
+    for (i, (ph, x, ink)) in [
+        (PenPhase::Down, 120.0, None),
+        (PenPhase::Move, 220.0, Some(layer_core::StrokeInk { diameter: 72.0, color: blue, ..pig_down })),
+        (PenPhase::Up, 300.0, Some(layer_core::StrokeInk { diameter: 72.0, color: blue, ..pig_down })),
+    ].into_iter().enumerate() {
+        let ev = ev_at(700 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+        mp.push(ev).unwrap();
+        me.capture_queued_contact(ev);
+        if let Some(ink) = ink { me.queue_ink_change(ev, ink); }
+    }
+    let mnow = drive_until_settled(&mut me, mnow + 200_000_000);
+    let m_tiles = settled_tiles(&me, mirror_target);
+    let left_b = px(&m_tiles, 280, 256);
+    let right_b = px(&m_tiles, 768 - 280, 256);
+    assert!(left_b[2] > left_b[0] + 60 && right_b[2] > right_b[0] + 60, "mirrored copy follows live size and blue: L={left_b:?} R={right_b:?}");
+
+    let before_cancel = settled_tiles(&me, mirror_target);
+    assert_eq!(me.preview_last_stroke(1, LiveBrushEdit::ink_color(false, [green[0], green[1], green[2]])), LiveEditSubmitResult::Accepted);
+    let mnow = drive_until_settled(&mut me, mnow + 100_000_000);
+    me.cancel_live_edit_preview(None);
+    let mnow = drive_until_settled(&mut me, mnow + 100_000_000);
+    assert_tiles_eq(&settled_tiles(&me, mirror_target), &before_cancel, "Cancel restores wet stroke pixels");
+
+    let mut settled_b = me.live_edit_accepted_brush().unwrap().clone();
+    settled_b.diameter = 96.0;
+    assert_eq!(me.settle_last_stroke(LiveBrushEdit::replace(settled_b)), LiveEditSubmitResult::Accepted);
+    let mnow = drive_until_settled(&mut me, mnow + 100_000_000);
+    let after_settle = settled_tiles(&me, mirror_target);
+    assert_ne!(after_settle, before_cancel);
+    assert!(me.undo().unwrap());
+    let mnow = drive_until_settled(&mut me, mnow + 100_000_000);
+    assert!(settled_tiles(&me, mirror_target).is_empty(), "Undo clears settled wet stroke");
+    assert!(me.redo().unwrap());
+    let _ = drive_until_settled(&mut me, mnow + 100_000_000);
+    assert_tiles_eq(&settled_tiles(&me, mirror_target), &after_settle, "Redo restores settled wet stroke");
+    let cap = me.capture_session(1).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut pkg_bytes = Vec::new();
+    layer_core::package::codec::PreparedPackage::prepare(cap.artwork(), None, &cancel)
+        .unwrap()
+        .write(&mut pkg_bytes, &cancel)
+        .unwrap();
+    let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(pkg_bytes))).unwrap();
+    let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } =
+        layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap()
+    else { panic!("expected candidate package") };
+    let reopened = Document::from_artwork(artwork).unwrap();
+    let re_target = SourceTarget::Paint(reopened.artwork.paint.iter().next().unwrap().0);
+    let (_, re_eng) = make_engine(reopened);
+    assert_tiles_eq(&settled_tiles(&re_eng, re_target), &after_settle, "Reopen preserves wet stroke pixels");
+}

@@ -185,6 +185,7 @@ pub struct PaperOverlay {
 #[repr(C)]
 pub struct DabLive {
     pub size_scale: f32,
+    pub strength: f32,
     pub colors: [[f32; 4]; 2],
     pub run_start: bool,
     pub has_colors: bool,
@@ -192,11 +193,15 @@ pub struct DabLive {
 
 impl Default for DabLive {
     fn default() -> Self {
-        Self { size_scale: 1.0, colors: [[0.0; 4]; 2], run_start: false, has_colors: false }
+        Self { size_scale: 1.0, strength: -1.0, colors: [[0.0; 4]; 2], run_start: false, has_colors: false }
     }
 }
 
 impl DabLive {
+    pub fn base_strength(self) -> Option<f32> {
+        (self.strength >= 0.0).then_some(self.strength)
+    }
+
     pub fn base_colors(self) -> Option<[[f32; 4]; 2]> {
         self.has_colors.then_some(self.colors)
     }
@@ -1060,6 +1065,9 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
                     interp.dilution = lerp(prev.dilution, dab.dilution);
                     interp.material = std::array::from_fn(|i| lerp(prev.material[i], dab.material[i]));
                     interp.contact = std::array::from_fn(|i| lerp(prev.contact[i], dab.contact[i]));
+                    if prev.live.size_scale != dab.live.size_scale {
+                        interp.live.size_scale = if step == n { dab.live.size_scale } else { lerp(prev.live.size_scale, dab.live.size_scale) };
+                    }
                     if interp_grain_frame {
                         interp.previous[1] = lerp(prev.previous[1], dab.previous[1]);
                         interp.previous[2] = lerp(prev.previous[2], dab.previous[2]);
@@ -1113,9 +1121,15 @@ fn mix_one_pair_midpoint(a: Dab, b: Dab) -> Dab {
 }
 
 pub fn stamp_pair_wet_dabs(
-    style: &DabStyle, dabs: &[Dab], pending: &mut Option<Dab>, started: &mut bool, flush_tail: bool,
+    style: &DabStyle, down_flow: f32, down_colors: [[f32; 4]; 2], dabs: &[Dab],
+    pending: &mut Option<Dab>, started: &mut bool, flush_tail: bool,
 ) -> Vec<Dab> {
     if !stamp_mix_as_one_batchable(style) || style.ordered_stamp { return dabs.to_vec(); }
+    let same_bases = |a: &Dab, b: &Dab| {
+        a.live.size_scale == b.live.size_scale
+            && a.live.base_strength().unwrap_or(down_flow) == b.live.base_strength().unwrap_or(down_flow)
+            && a.live.base_colors().unwrap_or(down_colors) == b.live.base_colors().unwrap_or(down_colors)
+    };
     let mut out = Vec::with_capacity(dabs.len());
     for &dab in dabs {
         if !*started { *started = true; out.push(dab); continue; }
@@ -1127,6 +1141,7 @@ pub fn stamp_pair_wet_dabs(
             let turn = layer_core::wrapped_angle_delta(a.rotation[1].atan2(a.rotation[0]), dab.rotation[1].atan2(dab.rotation[0])).abs();
             if size >= MIX_ONE_PAIR_MIN_SIZE_PX
                 && gap + turn * (0.5 * size_a.max(size_b)) < MIX_ONE_PAIR_MAX_SHIFT_FRACTION * size
+                && same_bases(&a, &dab)
             {
                 out.push(mix_one_pair_midpoint(a, dab));
                 continue;
@@ -3420,8 +3435,8 @@ mod tests {
 
     #[test]
     fn brush_contact_layout_includes_swept_pose_and_sensor_values() {
-        assert_eq!(std::mem::size_of::<DabLive>(), 40);
-        assert_eq!(std::mem::size_of::<Dab>(), 172);
+        assert_eq!(std::mem::size_of::<DabLive>(), 44);
+        assert_eq!(std::mem::size_of::<Dab>(), 176);
         assert_eq!(std::mem::align_of::<Dab>(), 4);
         assert_eq!(std::mem::offset_of!(Dab, previous), 80);
         assert_eq!(std::mem::offset_of!(Dab, contact), 96);
@@ -3652,9 +3667,10 @@ mod tests {
                     live: Default::default(),
                 }
             };
+            let down_colors = [[0.1, 0.3, 0.8, 1.0], [0.0; 4]];
             let run_all = |dabs: &[Dab]| {
                 let (mut pend, mut started) = (None, false);
-                stamp_pair_wet_dabs(&style, dabs, &mut pend, &mut started, true)
+                stamp_pair_wet_dabs(&style, 0.8, down_colors, dabs, &mut pend, &mut started, true)
             };
 
             let small: Vec<Dab> = (0..6).map(|i| mk(200.0 + i as f32 * 1.0, 250.0, 0.0)).collect();
@@ -3689,11 +3705,123 @@ mod tests {
             for cuts in [&[1usize, 2, 1, 3, 2][..], &[2, 1, 1, 2, 1, 2][..], &[4, 5][..]] {
                 let (mut pend, mut started, mut off, mut sliced) = (None, false, 0, Vec::new());
                 for (ci, &len) in cuts.iter().enumerate() {
-                    sliced.extend(stamp_pair_wet_dabs(&style, &straight[off..off + len], &mut pend, &mut started, ci + 1 == cuts.len()));
+                    sliced.extend(stamp_pair_wet_dabs(&style, 0.8, down_colors, &straight[off..off + len], &mut pend, &mut started, ci + 1 == cuts.len()));
                     off += len;
                 }
                 assert_eq!(sliced, whole);
             }
+        }
+
+        #[test]
+        fn stamp_expand_wet_dabs_interpolates_changed_size_scale_with_exact_endpoints() {
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+            brush.diameter = 40.0;
+            brush.spacing = 0.2;
+            brush.wet_mix = layer_core::BrushWetMix { pull: 0.6, charge: 0.8, dilution: 0.2, attack: 1.0, ..Default::default() };
+            let style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+            assert_eq!(style.wet_substeps(), 4);
+            let mk = |x: f32, size_scale: f32| Dab {
+                center: Point { x, y: 64.0 },
+                radii: [20.0 * size_scale, 20.0 * size_scale],
+                rotation: [1.0, 0.0],
+                motion: [1.0, 0.0],
+                texture_sign: [1.0, 1.0],
+                hardness: 1.0,
+                flow: 0.8,
+                dilution: 0.2,
+                color_rgba_linear: [0.8, 0.2, 0.1, 1.0],
+                previous: [0.0; 4],
+                contact: [1.0, 0.0, x / 40.0, 1.0],
+                previous_contact: [0.0; 4],
+                material: [0.0, 0.6, 0.8, 0.0],
+                live: DabLive { size_scale, ..Default::default() },
+            };
+            let a = mk(100.0, 1.0);
+            let b = mk(108.0, 0.33);
+            let out = stamp_expand_wet_dabs(&style, &[a, b], &mut None);
+            assert_eq!(out.len(), 5);
+            assert_eq!(out[0].live.size_scale.to_bits(), 1.0_f32.to_bits());
+            assert_eq!(out[4].live.size_scale.to_bits(), 0.33_f32.to_bits());
+            for (step, dab) in out.iter().enumerate().take(4).skip(1) {
+                let t = step as f32 / 4.0;
+                let expected = 1.0 + (0.33 - 1.0) * t;
+                assert!((dab.live.size_scale - expected).abs() < 1e-6);
+            }
+            let same = stamp_expand_wet_dabs(&style, &[mk(100.0, 1.0), mk(108.0, 1.0)], &mut None);
+            assert!(same.iter().all(|d| d.live.size_scale.to_bits() == 1.0_f32.to_bits()));
+        }
+
+        #[test]
+        fn stamp_pair_wet_dabs_prevents_folds_across_live_bases_while_keeping_pressure_and_jitter() {
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::HogFlat);
+            brush.grain = None;
+            brush.second_brush = None;
+            brush.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+            brush.rendering.blend_mode = layer_core::BrushBlendMode::Normal;
+            brush.wet_mix = layer_core::BrushWetMix {
+                charge: 0.09, dilution: 0.67, pull: 0.8333, mix_space: layer_core::ColorMixSpace::Classic, mix_as_one: true, ..Default::default()
+            };
+            let style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+            let red = [0.9, 0.1, 0.1, 1.0];
+            let blue = [0.1, 0.2, 0.9, 1.0];
+            let sec = [0.2, 0.7, 0.3, 1.0];
+            let down_flow = 0.6;
+            let down_colors = [red, sec];
+            let mk = |x: f32, size: f32, flow: f32, color: [f32; 4], live: DabLive| Dab {
+                center: Point { x, y: 512.0 },
+                radii: [size * 0.5, size * 0.5],
+                rotation: [1.0, 0.0],
+                motion: [1.0, 0.0],
+                texture_sign: [1.0, 1.0],
+                hardness: 1.0,
+                flow,
+                dilution: 0.67,
+                color_rgba_linear: color,
+                previous: [0.0; 4],
+                contact: [1.0, 0.0, x / size, 1.0],
+                previous_contact: [0.0; 4],
+                material: [0.0, 0.8333, 0.09, 0.0],
+                live,
+            };
+            let pair_split = |a: Dab, b: Dab, c: Dab| {
+                let (mut pend, mut started) = (None, false);
+                let mut whole = stamp_pair_wet_dabs(&style, down_flow, down_colors, &[a, b, c], &mut pend, &mut started, true);
+                let (mut p2, mut s2) = (None, false);
+                let mut split = stamp_pair_wet_dabs(&style, down_flow, down_colors, &[a, b], &mut p2, &mut s2, false);
+                split.extend(stamp_pair_wet_dabs(&style, down_flow, down_colors, &[c], &mut p2, &mut s2, true));
+                assert_eq!(split, whole);
+                whole.split_off(0)
+            };
+
+            let d0 = mk(200.0, 512.0, 0.6, red, Default::default());
+            let d1 = mk(202.0, 512.0, 0.6, red, Default::default());
+
+            let diff_size = mk(204.0, 512.0, 0.6, red, DabLive { size_scale: 1.25, ..Default::default() });
+            assert_eq!(pair_split(d0, d1, diff_size).len(), 3);
+            let ret_size = mk(204.0, 512.0, 0.6, red, Default::default());
+            assert_eq!(pair_split(d0, mk(202.0, 512.0, 0.6, red, DabLive { size_scale: 1.25, ..Default::default() }), ret_size).len(), 3);
+
+            let diff_str = mk(204.0, 512.0, 0.6, red, DabLive { strength: 0.9, ..Default::default() });
+            assert_eq!(pair_split(d0, d1, diff_str).len(), 3);
+            let ret_str = mk(204.0, 512.0, 0.6, red, Default::default());
+            assert_eq!(pair_split(d0, mk(202.0, 512.0, 0.6, red, DabLive { strength: 0.9, ..Default::default() }), ret_str).len(), 3);
+            let zero_str = mk(204.0, 512.0, 0.6, red, DabLive { strength: 0.0, ..Default::default() });
+            assert_eq!(pair_split(d0, d1, zero_str).len(), 3);
+
+            let diff_col_same_rgb = mk(204.0, 512.0, 0.6, red, DabLive::default().with_base_colors(Some([blue, sec])));
+            assert_eq!(pair_split(d0, d1, diff_col_same_rgb).len(), 3);
+            let ret_col = mk(204.0, 512.0, 0.6, red, Default::default());
+            assert_eq!(pair_split(d0, mk(202.0, 512.0, 0.6, blue, DabLive::default().with_base_colors(Some([blue, sec]))), ret_col).len(), 3);
+
+            let pressure_and_jitter = mk(204.0, 510.0, 0.35, blue, Default::default());
+            let folded = pair_split(d0, d1, pressure_and_jitter);
+            assert_eq!(folded.len(), 2);
+            assert_eq!(folded[1].wet_fold_count(), 2.0);
+
+            let explicit_down = mk(204.0, 512.0, 0.45, blue, DabLive { strength: down_flow, ..Default::default() }.with_base_colors(Some(down_colors)));
+            let folded_down = pair_split(d0, d1, explicit_down);
+            assert_eq!(folded_down.len(), 2);
+            assert_eq!(folded_down[1].wet_fold_count(), 2.0);
         }
 
         #[test]

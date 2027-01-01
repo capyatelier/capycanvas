@@ -3031,11 +3031,14 @@ impl DabGenerator {
             else { [contact_tilt, bleed.map_or((self.stroke_seed & 65535) as f32, |b| b.1)] };
         let colors = self.pose_colors(point, brush);
         let down_colors = [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear];
-        let live = if self.child_ink.is_none() && colors != down_colors {
+        let mut live = if self.child_ink.is_none() && colors != down_colors {
             layer_render::DabLive::default().with_base_colors(Some(colors))
         } else {
             Default::default()
         };
+        if self.child_ink.is_none() && brush.mixes_stamp_paint() && base_flow != brush.flow.clamp(0.0, 1.0) {
+            live.strength = base_flow;
+        }
         let dab = Dab {
             center,
             radii,

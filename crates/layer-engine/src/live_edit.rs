@@ -259,6 +259,7 @@ pub(crate) struct SettlePrep {
     pub candidate_brush: BrushSnapshot,
     pub color_slot: Option<bool>,
     pub style: DabStyle,
+    pub down_ink: (f32, [[f32; 4]; 2]),
 }
 
 pub(crate) type LiveDabs = (DabStyle, Vec<Dab>, Rect);
@@ -287,6 +288,7 @@ pub(crate) struct ActiveLivePreview {
     pub color_slot: Option<bool>,
     pub pending_job_id: Option<u64>,
     pub pending_style: Option<DabStyle>,
+    pub pending_down: (f32, [[f32; 4]; 2]),
     pub prepared: Option<Arc<LiveDabs>>,
     pub visible_bounds: Rect,
     pub needs_submit: bool,
@@ -793,7 +795,7 @@ pub(crate) fn accepts_live_pigment(
 ) -> bool {
     tool == StrokeTool::Brush && matches!(target, SourceTarget::Paint(_)) && down_alpha > 0.0
         && brush.execution == BrushExecution::Dry && brush.transport.is_none() && !retouch
-        && !brush.mixes_stamp_paint() && !brush.active_two_ink()
+        && !brush.moves_paint_only() && !brush.active_two_ink()
         && if brush.is_stamp() {
             !brush.active_second_brush().is_some_and(|s| s.join == layer_core::SecondBrushJoin::Normal)
         } else { brush.active_second_brush().is_none() }
@@ -803,16 +805,17 @@ fn ink_color_eligible(editable: &EditableStroke, brush: &BrushSnapshot, secondar
     let (retouch, alpha) = (editable.stroke.retouch.is_some(), editable.contact.primary_color_linear[3]);
     accepts_live_pigment(&editable.stroke.brush, editable.stroke.tool, editable.target, retouch, alpha)
         && accepts_live_pigment(brush, editable.stroke.tool, editable.target, retouch, alpha)
-        && (!secondary || brush.follows_live_secondary())
+        && (!secondary || (!editable.stroke.brush.mixes_stamp_paint() && !brush.mixes_stamp_paint() && brush.follows_live_secondary()))
 }
 
+#[allow(clippy::type_complexity)]
 pub(crate) fn resolve_live_brush_and_style(
     renderer: &impl layer_render::CanvasRenderer,
     doc: &Document,
     editable: &EditableStroke,
     candidate_brush: &BrushSnapshot,
     color_slot: Option<bool>,
-) -> Option<(BrushSnapshot, DabStyle)> {
+) -> Option<(BrushSnapshot, DabStyle, (f32, [[f32; 4]; 2]))> {
     if !is_live_edit_eligible(candidate_brush, editable.raw_tool, Some(editable.target)) {
         return None;
     }
@@ -856,6 +859,7 @@ pub(crate) fn resolve_live_brush_and_style(
     let mut style = crate::canvas::prepare_stroke_style(renderer, &mut brush, editable.stroke.tool);
     if let Some(ctx) = editable.stroke.ordered_context { crate::canvas::size_for_view(renderer, ctx, &mut brush, &mut style, editable.stroke.tool); }
     let mut down_for_style = None;
+    let mut down_ink = (brush.flow.clamp(0.0, 1.0), [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear]);
     if editable.stroke.has_ink_changes() {
         let down = layer_core::StrokeInk::from_brush(&editable.stroke.brush);
         let second_flow = editable.stroke.brush.second_brush.as_ref().map(|s| (s.brush.flow, s.main_flow));
@@ -863,6 +867,7 @@ pub(crate) fn resolve_live_brush_and_style(
             &brush, down, second_flow, editable.stroke.ink_changes.as_deref().unwrap_or(&[]),
             editable.stroke.timed_ink_changes.as_deref().unwrap_or(&[]),
         ).0;
+        down_ink = (down_brush.flow.clamp(0.0, 1.0), [down_brush.color_rgba_linear, down_brush.color_dynamics.secondary_color_rgba_linear]);
         let ([lc, ls], space) = (stroke_last_ink(&editable.stroke, editable.last_ink), doc.composition().color.space);
         let (rc, rs) = (brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear);
         if rc[..3] != lc[..3] { down_brush.color_rgba_linear = crate::brush::ColorSlotShift::new(space, lc, rc).apply(space, down.color); }
@@ -891,7 +896,7 @@ pub(crate) fn resolve_live_brush_and_style(
     ) {
         return None;
     }
-    Some((brush, style))
+    Some((brush, style, down_ink))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1102,7 +1107,7 @@ struct LiveEditInkSuffix {
     #[serde(default)] orig_rates: [f32; 2],
 }
 
-type PackedDab = ([f32; 32], f32, f32, bool, Option<[[f32; 4]; 2]>);
+type PackedDab = ([f32; 32], f32, f32, f32, bool, Option<[[f32; 4]; 2]>);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LiveEditDabReply {
@@ -1118,10 +1123,10 @@ fn pack_dab(d: Dab) -> PackedDab {
         d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
         d.contact[0], d.contact[1], d.contact[2], d.contact[3],
         d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
-    ], d.dilution, d.live.size_scale, d.live.run_start, d.live.base_colors())
+    ], d.dilution, d.live.size_scale, d.live.strength, d.live.run_start, d.live.base_colors())
 }
 
-fn unpack_dab((w, dilution, size_scale, run_start, colors): PackedDab) -> Dab {
+fn unpack_dab((w, dilution, size_scale, strength, run_start, colors): PackedDab) -> Dab {
     Dab {
         center: layer_core::Point { x: w[0], y: w[1] },
         radii: [w[2], w[3]],
@@ -1136,7 +1141,7 @@ fn unpack_dab((w, dilution, size_scale, run_start, colors): PackedDab) -> Dab {
         contact: [w[24], w[25], w[26], w[27]],
         previous_contact: [w[28], w[29], w[30], w[31]],
         dilution,
-        live: layer_render::DabLive { size_scale, run_start, ..Default::default() }.with_base_colors(colors),
+        live: layer_render::DabLive { size_scale, strength, run_start, ..Default::default() }.with_base_colors(colors),
     }
 }
 
@@ -1298,12 +1303,13 @@ mod tests {
     use super::*;
 
     #[allow(clippy::type_complexity)]
-    fn bits(dab: Dab) -> ([u32; 32], u32, u32, bool, Option<[[u32; 4]; 2]>) {
-        let (values, dilution, size_scale, run_start, colors) = pack_dab(dab);
+    fn bits(dab: Dab) -> ([u32; 32], u32, u32, u32, bool, Option<[[u32; 4]; 2]>) {
+        let (values, dilution, size_scale, strength, run_start, colors) = pack_dab(dab);
         (
             values.map(f32::to_bits),
             dilution.to_bits(),
             size_scale.to_bits(),
+            strength.to_bits(),
             run_start,
             colors.map(|p| p.map(|c| c.map(f32::to_bits))),
         )
@@ -1385,20 +1391,28 @@ mod tests {
             previous: [21.0, 22.0, 23.0, 24.0],
             contact: [25.0, 26.0, 27.0, 28.0],
             previous_contact: [29.0, 30.0, 31.0, 32.0],
-            live: layer_render::DabLive { size_scale: 1.5, run_start: true, ..Default::default() }.with_base_colors(Some(pair)),
+            live: layer_render::DabLive { size_scale: 1.5, strength: 0.42, run_start: true, ..Default::default() }.with_base_colors(Some(pair)),
         };
         let packed = pack_dab(dab);
         let unpacked = unpack_dab(packed);
         assert_eq!(unpacked, dab);
         assert_eq!(bits(unpacked), bits(dab));
         assert_eq!(unpacked.live.size_scale.to_bits(), 1.5_f32.to_bits());
+        assert_eq!(unpacked.live.strength.to_bits(), 0.42_f32.to_bits());
+        assert_eq!(unpacked.live.base_strength(), Some(0.42));
         assert!(unpacked.live.run_start);
         assert_eq!(unpacked.live.base_colors(), Some(pair));
+        let zero_strength = Dab { live: layer_render::DabLive { strength: 0.0, ..Default::default() }, ..dab };
+        let unpacked_zero = unpack_dab(pack_dab(zero_strength));
+        assert_eq!(unpacked_zero.live.strength.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(unpacked_zero.live.base_strength(), Some(0.0));
+        assert_eq!(unpacked_zero.live.base_colors(), None);
         let plain = Dab { live: Default::default(), ..dab };
         assert_eq!(bits(unpack_dab(pack_dab(plain))).0, bits(dab).0);
         assert_eq!(unpack_dab(pack_dab(plain)).live, layer_render::DabLive::default());
+        assert_eq!(unpack_dab(pack_dab(plain)).live.base_strength(), None);
         assert_eq!(unpack_dab(pack_dab(plain)).live.base_colors(), None);
-        assert_eq!(bits(unpack_dab(pack_dab(plain))).4, None);
+        assert_eq!(bits(unpack_dab(pack_dab(plain))).5, None);
     }
 
     #[test]
@@ -1703,6 +1717,50 @@ mod tests {
                 },
             );
         }
+
+        let mut wet_live = default_brush(DefaultBrushPreset::HogFlat);
+        wet_live.diameter = 24.0;
+        wet_live.flow = 0.4;
+        wet_live.color_rgba_linear = [0.85, 0.15, 0.1, 1.0];
+        wet_live.stabilization.strength = 0.0;
+        let down = layer_core::StrokeInk::from_brush(&wet_live);
+        let wet_changes = Arc::from([
+            (0u32, down),
+            (2, layer_core::StrokeInk { diameter: 48.0, flow: 0.0, color: [0.1, 0.25, 0.9, 1.0], ..down }),
+            (5, layer_core::StrokeInk { diameter: 60.0, flow: 0.85, color: [0.1, 0.25, 0.9, 1.0], ..down }),
+            (7, layer_core::StrokeInk { diameter: 60.0, flow: 0.85, color: [0.1, 0.25, 0.9, 1.0], ..down }),
+            (10, down),
+            (11, down),
+        ]);
+        let mut wet_stroke = Stroke::new_with_timed_ink(
+            StrokeId(1111),
+            SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            StrokeTool::Brush,
+            wet_live.clone(),
+            rich_stroke_points(),
+            Some(wet_changes),
+            None,
+        )
+        .unwrap();
+        wet_stroke.pen_up = true;
+        let wet_job = LiveEditDabJob {
+            id: 11,
+            target_generation: 11,
+            is_settle: true,
+            stroke: Arc::new(wet_stroke),
+            live_holds: Arc::from([]),
+            last_ink: Some([down.color, down.secondary]),
+            seed_stroke_id: StrokeId(1111),
+            brush: layer_core::BrushSnapshot { diameter: 60.0, flow: 0.85, ..wet_live },
+            space: RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        let wet_direct = wet_job.clone().run().0.unwrap().0;
+        assert!(wet_direct.iter().any(|d| d.live.base_strength() == Some(0.85)));
+        assert!(wet_direct.iter().any(|d| d.live.run_start));
+        assert!(wet_direct.iter().any(|d| d.live.base_colors().is_some()));
+        assert!(wet_direct.iter().any(|d| d.live.base_colors().is_none() && d.live.base_strength().is_none()));
+        assert_wire_matches_run("wet_oil_live_varied", wet_job);
     }
 
     #[test]

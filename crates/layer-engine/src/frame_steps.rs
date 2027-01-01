@@ -21,25 +21,38 @@ impl WetPending {
         self.pending.len() + usize::from(self.pair_pending.is_some())
     }
 
-    pub fn push(&mut self, style: &DabStyle, slice: &[Dab], extent: [u32; 2], flush_tail: bool) -> Vec<Dab> {
-        let mut second_hits = Vec::new();
-        let mut expanded = Vec::new();
-        if !slice.is_empty() {
-            for &dab in slice {
-                if dab.is_second_tip() {
-                    second_hits.push(dab);
-                }
-            }
-            expanded.extend(
-                layer_render::stamp_expand_wet_dabs(style, slice, &mut self.last_dab)
-                    .into_iter()
-                    .map(|dab| layer_render::stamp_hairline(dab, style, 0))
-                    .filter(|dab| style.placements(*dab).any(|copy| layer_render::stamp_wet_valid_dab(style, copy, extent).is_some())),
-            );
-        }
+    fn push_span(&mut self, style: &DabStyle, down: (f32, [[f32; 4]; 2]), span: &[Dab], extent: [u32; 2], flush: bool) {
+        let expanded: Vec<Dab> = if span.is_empty() {
+            Vec::new()
+        } else {
+            layer_render::stamp_expand_wet_dabs(style, span, &mut self.last_dab)
+                .into_iter()
+                .map(|dab| layer_render::stamp_hairline(dab, style, 0))
+                .filter(|dab| style.placements(*dab).any(|copy| layer_render::stamp_wet_valid_dab(style, copy, extent).is_some()))
+                .collect()
+        };
         self.pending.extend(layer_render::stamp_pair_wet_dabs(
-            style, &expanded, &mut self.pair_pending, &mut self.pair_started, flush_tail,
+            style, down.0, down.1, &expanded, &mut self.pair_pending, &mut self.pair_started, flush,
         ));
+    }
+
+    pub fn push(&mut self, style: &DabStyle, down: (f32, [[f32; 4]; 2]), slice: &[Dab], extent: [u32; 2], flush_tail: bool) -> Vec<Dab> {
+        let mut second_hits = Vec::new();
+        let mut from = 0;
+        for (i, &dab) in slice.iter().enumerate() {
+            if dab.is_second_tip() {
+                second_hits.push(dab);
+            } else if dab.live.run_start
+                && (from < i || self.last_dab.is_some() || self.pair_pending.is_some() || self.pair_started)
+            {
+                self.push_span(style, down, &slice[from..i], extent, true);
+                (self.last_dab, self.pair_started) = (None, false);
+                from = i;
+            }
+        }
+        if from < slice.len() || flush_tail {
+            self.push_span(style, down, &slice[from..], extent, flush_tail);
+        }
         let take = if flush_tail {
             self.pending.len()
         } else {

@@ -194,18 +194,23 @@ struct ActiveStroke {
 }
 
 impl ActiveStroke {
-    fn is_live_dry_stamp(&self) -> bool {
-        self.brush.execution == BrushExecution::Dry && self.brush.is_stamp() && self.brush.transport.is_none()
-            && self.style.retouch.is_none() && !self.style.stamp_wet_mix() && self.style.second_color_tip.is_none()
-            && matches!(self.target, SourceTarget::Paint(_) | SourceTarget::Coverage(_))
-    }
     fn accepts_live_strength(&self) -> bool {
         let mask = matches!(self.target, SourceTarget::Coverage(_));
         !self.brush.has_strength_scaled_cutoff()
             && !self.brush.second_brush_for(self.tool, mask).is_some_and(|s| s.brush.has_strength_scaled_cutoff())
     }
     fn accepts_live_ink(&self) -> bool {
-        if self.brush.is_stamp() { return self.is_live_dry_stamp(); }
+        if self.brush.is_stamp() {
+            return self.brush.execution == BrushExecution::Dry
+                && self.brush.transport.is_none()
+                && self.style.retouch.is_none()
+                && if self.style.stamp_wet_mix() {
+                    matches!(self.target, SourceTarget::Paint(_))
+                } else {
+                    self.style.second_color_tip.is_none()
+                        && matches!(self.target, SourceTarget::Paint(_) | SourceTarget::Coverage(_))
+                };
+        }
         if self.style.execution == BrushExecution::Smudge {
             return matches!(self.target, SourceTarget::Paint(_));
         }
@@ -232,7 +237,7 @@ impl ActiveStroke {
                 raw_ink.flow.clamp(0.0, 1.0)
             } else { self.brush.flow.clamp(0.0, 1.0) },
             color: if pigment { sanitize(raw_ink.color, self.brush.color_rgba_linear) } else { self.brush.color_rgba_linear },
-            secondary: if pigment && self.brush.follows_live_secondary() {
+            secondary: if pigment && !self.style.stamp_wet_mix() && self.brush.follows_live_secondary() {
                 sanitize(raw_ink.secondary, self.brush.color_dynamics.secondary_color_rgba_linear)
             } else { self.brush.color_dynamics.secondary_color_rgba_linear },
         })
@@ -302,6 +307,9 @@ impl TileRoom {
     }
     fn bound(&self, before: &layer_core::raster::RasterRevision) -> usize {
         self.bound_with_free(before, self.free)
+    }
+    fn replay_start(&self) -> Self {
+        Self { free: self.free.saturating_add(self.added.len()), added: Default::default(), refused: false, ..self.clone() }
     }
 }
 
@@ -462,6 +470,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     retiring_publications: Vec<layer_core::raster::RasterRevision>,
     completed_before: Option<layer_core::raster::RasterRevision>,
     completed_dab_limit: Option<(u32, u32)>,
+    completed_room: Option<TileRoom>,
     stamp_journal: crate::stamp_journal::StampJournal,
     recently_published_stamp: Option<StrokeId>,
     stamp_failures: Vec<String>,
@@ -627,6 +636,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             retiring_publications: Vec::new(),
             completed_before: None,
             completed_dab_limit: None,
+            completed_room: None,
             stamp_journal: crate::stamp_journal::StampJournal::new(),
             recently_published_stamp: None,
             stamp_failures: Vec::new(),
@@ -751,7 +761,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,queued_ink_changes:_,queued_timed_replays:_,pending_held_ink:_,ruler_overrides:_,pending_redirect:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,retiring_publications:_,completed_before:_,
-            completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
+            completed_dab_limit:_,completed_room:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,next_preview_revision:_,rebuild_all:_,composite_all:_,edited_behind_preview:_,raster_dirty:_,animation_origin_ns:_,animation_time,
             animation_seed:_,effects_paused:_,clocks,metrics:_,#[cfg(any(test, feature = "bench"))] commit_log:_,admitted_pen:_,predicting_tools:_,wet:_,live_edit:_}=self;
@@ -874,6 +884,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.retiring_publications.clear();
         self.completed_before = None;
         self.completed_dab_limit = None;
+        self.completed_room = None;
         self.pending_frame = None;
         self.stroke_dabs.clear();
         self.pending_chunk_dabs.clear();
@@ -1100,7 +1111,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn expand_live_edit_dabs(
-        &self, target: SourceTarget, style: &mut DabStyle, dabs: Vec<Dab>, bounds: Rect, max_dabs: usize,
+        &self, target: SourceTarget, style: &mut DabStyle, down_ink: (f32, [[f32; 4]; 2]),
+        dabs: Vec<Dab>, bounds: Rect, max_dabs: usize,
     ) -> Result<(Vec<Dab>, Rect), crate::live_edit::LiveEditNotice> {
         let mixed = style.stamp_wet_mix() && !target.is_coverage();
         let copies = crate::symmetry::placed_copies(style);
@@ -1108,7 +1120,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return Ok((dabs, bounds));
         }
         let mut expanded = if mixed {
-            frame_steps::WetPending::default().push(style, &dabs, self.editor.document().target_extent(target), true)
+            frame_steps::WetPending::default().push(style, down_ink, &dabs, self.editor.document().target_extent(target), true)
         } else { dabs };
         if expanded.len() * copies > max_dabs {
             return Err(crate::live_edit::LiveEditNotice::TooManyDabs);
@@ -1143,7 +1155,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return true;
         }
         if let Some(preview) = self.live_edit.active_preview.as_mut().filter(|p| p.pending_job_id == Some(job_id)) {
-            let (target_generation, style) = (preview.target_generation, preview.pending_style.take());
+            let (target_generation, style, down_ink) = (preview.target_generation, preview.pending_style.take(), preview.pending_down);
             preview.pending_job_id = None;
             let editable = self.live_edit.editable.as_ref().filter(|e| is_authorized(&self.editor, e, target_generation));
             let Some((mut style, target)) = style.zip(editable.map(|e| e.target)) else {
@@ -1151,7 +1163,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 return true;
             };
             let dabs_result = dabs_result.and_then(|(dabs, bounds)| {
-                self.expand_live_edit_dabs(target, &mut style, dabs, bounds, crate::live_edit::LIVE_PREVIEW_MAX_DABS)
+                self.expand_live_edit_dabs(target, &mut style, down_ink, dabs, bounds, crate::live_edit::LIVE_PREVIEW_MAX_DABS)
             });
             let fallback = match &dabs_result {
                 Err(LiveEditNotice::TooManyDabs) => true,
@@ -1405,8 +1417,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             pending_edit,
             brush,
             color_slot,
-            pending_job_id: job.as_ref().map(|(id, _)| *id),
-            pending_style: job.map(|(_, style)| style),
+            pending_job_id: job.as_ref().map(|(id, ..)| *id),
+            pending_down: job.as_ref().map_or((0.0, [[0.0; 4]; 2]), |(_, _, down)| *down),
+            pending_style: job.map(|(_, style, _)| style),
             visible_bounds,
             needs_submit: blocked,
             ..Default::default()
@@ -1414,15 +1427,16 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         LiveEditSubmitResult::Accepted
     }
 
-    fn queue_live_preview_job(&mut self, target_generation: u64, brush: &BrushSnapshot, color_slot: Option<bool>) -> Option<(u64, DabStyle)> {
+    #[allow(clippy::type_complexity)]
+    fn queue_live_preview_job(&mut self, target_generation: u64, brush: &BrushSnapshot, color_slot: Option<bool>) -> Option<(u64, DabStyle, (f32, [[f32; 4]; 2]))> {
         let editable = self.live_edit.editable.as_ref()?;
-        let (brush, style) = crate::live_edit::resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, brush, color_slot)?;
+        let (brush, style, down_ink) = crate::live_edit::resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, brush, color_slot)?;
         let (stroke, live_holds, last_ink, seed_stroke_id) = (Arc::clone(&editable.stroke), Arc::clone(&editable.live_holds), editable.last_ink, editable.seed_stroke_id);
         let space = self.editor.document().composition().color.space;
         let id = self.live_edit.next_dab_job_id();
         let max_dabs = crate::live_edit::LIVE_PREVIEW_MAX_DABS;
         self.live_edit.pending_dab_job = Some(crate::live_edit::LiveEditDabJob { id, target_generation, is_settle: false, stroke, live_holds, last_ink, seed_stroke_id, brush, space, max_dabs });
-        Some((id, style))
+        Some((id, style, down_ink))
     }
 
     pub fn settle_last_stroke(
@@ -2609,6 +2623,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.stash_retiring_publications();
         self.completed_before = None;
         self.completed_dab_limit = None;
+        self.completed_room = None;
         self.completed_clone_start = None;
         self.rebuild_completed = false;
         self.retiring_publications.retain(|revision| revision.try_data().is_none());
@@ -3365,9 +3380,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             candidate_brush,
             color_slot,
             mut style,
+            down_ink,
         } = prep;
         let (dabs, bounds) = match output.0.and_then(|(dabs, bounds)| {
-            self.expand_live_edit_dabs(target, &mut style, dabs, bounds, crate::live_edit::MAX_LIVE_EDIT_DABS)
+            self.expand_live_edit_dabs(target, &mut style, down_ink, dabs, bounds, crate::live_edit::MAX_LIVE_EDIT_DABS)
         }) {
             Ok(pair) => pair,
             Err(notice) => {
@@ -3503,12 +3519,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         };
         let authorized = self.live_edit.editable.as_ref().is_some_and(|e| crate::live_edit::is_authorized(&self.editor, e, target_generation));
-        let Some((id, style)) = authorized.then(|| self.queue_live_preview_job(target_generation, &brush, color_slot)).flatten() else {
+        let Some((id, style, down_ink)) = authorized.then(|| self.queue_live_preview_job(target_generation, &brush, color_slot)).flatten() else {
             self.cancel_live_edit_preview(None);
             return;
         };
         if let Some(preview) = self.live_edit.active_preview.as_mut() {
-            (preview.pending_job_id, preview.pending_style, preview.needs_submit) = (Some(id), Some(style), false);
+            (preview.pending_job_id, preview.pending_style, preview.pending_down, preview.needs_submit) = (Some(id), Some(style), down_ink, false);
         }
     }
 
@@ -3544,7 +3560,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     self.live_edit.notices.push_back(LiveEditNotice::CouldNotRedraw);
                     continue;
                 };
-                let Some((resolved_brush, style)) =
+                let Some((resolved_brush, style, down_ink)) =
                     resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, &candidate_brush, color_slot)
                 else {
                     if color_slot.is_some() {
@@ -3568,6 +3584,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         candidate_brush,
                         color_slot,
                         style,
+                        down_ink,
                     },
                     editable.seed_stroke_id,
                     Arc::clone(&editable.stroke),
@@ -5315,7 +5332,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 self.recently_published_stamp = None;
                 self.stash_retiring_publications();
-                (self.completed_stroke, self.completed_before, self.completed_dab_limit, self.completed_clone_start) = (None, None, None, None);
+                (self.completed_stroke, self.completed_before, self.completed_dab_limit, self.completed_room, self.completed_clone_start) = (None, None, None, None, None);
                 self.admitted_samples.clear();
                 let room = TileRoom {
                     before: before.try_data().and_then(Result::ok),
@@ -5334,6 +5351,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         && tool == StrokeTool::Brush
                         && !matches!(brush.execution, BrushExecution::Smudge | BrushExecution::Liquify)
                         && !brush.execution.retouches()
+                        && !brush.moves_paint_only()
                         && crate::brush::can_paint_dry_live(&brush)
                         && brush.color_rgba_linear[3] > 0.)
                         .then_some(self.settings.paint_color)
@@ -5577,7 +5595,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn flush_wet(&mut self, slice: &[Dab], flush_tail: bool) {
         let extent = self.editor.document().target_extent(self.active_stroke.as_ref().unwrap().target);
         let active = self.active_stroke.as_mut().unwrap();
-        let ready = active.wet.push(&active.style, slice, extent, flush_tail);
+        let ready = active.wet.push(&active.style, wet_down(&active.brush), slice, extent, flush_tail);
         if !ready.is_empty() {
             let start = self.dabs.len();
             let damage = active.style.damage(&ready);
@@ -5608,60 +5626,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn admit_stroke_dabs(&mut self, start: usize) -> bool {
         let Some(active) = self.active_stroke.as_mut() else { return false };
-        let refused = active.room.refused;
-        let generated = self.dabs.len();
-        let mut kept = start;
-        let track_ink = active.taper.is_none();
-        let mut refused_mask: Option<Vec<bool>> = None;
-        let mut start_offsets = Vec::new();
-        let total_whole = active.room.whole().saturating_add(active.extra_targets.iter().map(|e| e.room.whole()).sum::<usize>());
-        let second_expands = active.style.second_brush.as_ref().is_some_and(|s| s.join.paints_outside_main());
-        for index in start..generated {
-            let mut dab = self.dabs[index];
-            let primary_dab = translate_dab(dab, active.primary_delta);
-            let admitted = if dab.is_second_tip() && !second_expands {
-                true
-            } else if active.extra_targets.is_empty() {
-                active.room.admits(active.style.placements(primary_dab))
-            } else if active.room.free >= total_whole {
-                true
-            } else {
-                let primary_fresh = active.room.fresh_tiles(primary_dab);
-                let extra_fresh: Vec<_> = active.extra_targets.iter()
-                    .map(|extra| extra.room.fresh_tiles(translate_dab(dab, extra.delta)))
-                    .collect();
-                let total = primary_fresh.len() + extra_fresh.iter().map(Vec::len).sum::<usize>();
-                if total > active.room.free {
-                    active.room.refused = true;
-                    false
-                } else {
-                    active.room.free -= total;
-                    active.room.added.extend(primary_fresh);
-                    for (extra, fresh) in active.extra_targets.iter_mut().zip(extra_fresh) {
-                        extra.room.added.extend(fresh);
-                    }
-                    true
-                }
-            };
-            let slot = usize::from(dab.is_second_tip());
-            if !track_ink && slot == 0 {
-                if !admitted && refused_mask.is_none() { refused_mask = Some(vec![true; index - start]); }
-                if let Some(mask) = refused_mask.as_mut() { mask.push(admitted); }
-            }
-            if dab.live.run_start { (active.pending_start[slot], dab.live.run_start) = (true, false); }
-            if admitted {
-                if std::mem::take(&mut active.pending_start[slot]) {
-                    dab.live.run_start = true;
-                    if slot == 0 && !track_ink { start_offsets.push(kept - start); }
-                }
-                self.dabs[kept] = dab;
-                kept += 1;
-            }
-        }
+        let (refused, generated, track_ink) = (active.room.refused, self.dabs.len(), active.taper.is_none());
+        let (refused_mask, start_offsets) = admit_raw_dabs(
+            &mut self.dabs, start, &active.style, active.primary_delta,
+            &mut active.room, &mut active.extra_targets, &mut active.pending_start, !track_ink,
+        );
         if refused_mask.is_some() || !start_offsets.is_empty() {
             self.dab_generator.apply_admitted_records(refused_mask.as_deref(), &start_offsets);
         }
-        self.dabs.truncate(kept);
+        let kept = self.dabs.len();
         if track_ink && kept > start {
             let extent = self.editor.document().target_extent(active.target);
             note_last_fed_ink(&self.dabs[start..kept], &active.style, &active.brush, extent, &mut active.last_fed_ink);
@@ -5966,14 +5939,22 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn rebuild_wet_batches(&mut self, id: StrokeId, target: SourceTarget, style: &DabStyle, limit: Option<(u32, u32)>, drop_tail: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_wet_batches(
+        &mut self, id: StrokeId, target: SourceTarget, style: &DabStyle, down: (f32, [[f32; 4]; 2]),
+        room: Option<TileRoom>, limit: Option<(u32, u32)>, drop_tail: usize,
+    ) {
         if !style.stamp_wet_mix() || target.is_coverage() {
             return;
         }
         let extent = self.document().target_extent(target);
-        let raw = std::mem::take(&mut self.dabs);
+        let mut raw = std::mem::take(&mut self.dabs);
+        if let Some(mut room) = room {
+            let mut pending_start = [false; 2];
+            admit_raw_dabs(&mut raw, 0, style, [0.0; 2], &mut room, &mut [], &mut pending_start, false);
+        }
         self.batches.clear();
-        let expanded = frame_steps::WetPending::default().push(style, &raw, extent, true);
+        let expanded = frame_steps::WetPending::default().push(style, down, &raw, extent, true);
         let (mut second, mut primary): (Vec<Dab>, Vec<Dab>) = expanded.into_iter().partition(|d| d.is_second_tip());
         if let Some((max_primary, max_second)) = limit {
             primary.truncate(max_primary as usize);
@@ -6079,8 +6060,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     );
                 }
             }
-            let (id, target, is_stamp) = (stroke.id, stroke.target, stroke.brush.is_stamp());
-            self.rebuild_wet_batches(id, target, &style, self.completed_dab_limit, 0);
+            let (id, target, is_stamp, down) = (stroke.id, stroke.target, stroke.brush.is_stamp(), wet_down(&stroke.brush));
+            self.rebuild_wet_batches(id, target, &style, down, self.completed_room.clone(), self.completed_dab_limit, 0);
             if let Some(batch) = self
                 .batches
                 .iter_mut()
@@ -6175,8 +6156,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     );
                 }
             }
-            let drop_tail = active.wet.tail_len();
-            self.rebuild_wet_batches(id, target, &style, None, drop_tail);
+            let (down, room, drop_tail) = (
+                wet_down(&active.brush),
+                active.room.refused.then(|| active.room.replay_start()),
+                active.wet.tail_len(),
+            );
+            self.rebuild_wet_batches(id, target, &style, down, room, None, drop_tail);
         }
     }
 
@@ -6313,6 +6298,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 published_paint_color,
                 active.persistent_started,
             );
+            let keep_room = active.room.refused && active.style.stamp_wet_mix() && !active.target.is_coverage();
+            let completed_room = keep_room.then(|| active.room.replay_start());
             let completed_stroke = self.capture_live_pending_original(
                 stroke,
                 active.chosen_brush,
@@ -6334,6 +6321,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             );
             self.completed_stroke = Some(completed_stroke);
             self.completed_dab_limit = None;
+            self.completed_room = completed_room;
             self.completed_before = Some(active.before);
             self.completed_clone_start = None;
             self.completed_publication = Some(publication);
@@ -6408,6 +6396,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         };
         self.completed_stroke = Some(completed_stroke);
         self.completed_dab_limit = None;
+        self.completed_room = None;
         self.completed_before = Some(active.before);
         self.completed_clone_start = active.clone_start;
         self.completed_publication = Some(publication);
@@ -6672,16 +6661,90 @@ pub(crate) fn append_ink_change(
     true
 }
 
+fn wet_down(brush: &BrushSnapshot) -> (f32, [[f32; 4]; 2]) {
+    (brush.flow.clamp(0.0, 1.0), [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_raw_dabs(
+    dabs: &mut Vec<Dab>,
+    start: usize,
+    style: &DabStyle,
+    primary_delta: [f32; 2],
+    room: &mut TileRoom,
+    extra_targets: &mut [ExtraLiquifyTarget],
+    pending_start: &mut [bool; 2],
+    track_taper: bool,
+) -> (Option<Vec<bool>>, Vec<usize>) {
+    let generated = dabs.len();
+    let mut kept = start;
+    let mut refused_mask: Option<Vec<bool>> = None;
+    let mut start_offsets = Vec::new();
+    let total_whole = room.whole().saturating_add(extra_targets.iter().map(|e| e.room.whole()).sum::<usize>());
+    let second_expands = style.second_brush.as_ref().is_some_and(|s| s.join.paints_outside_main());
+    for index in start..generated {
+        let mut dab = dabs[index];
+        let primary_dab = translate_dab(dab, primary_delta);
+        let admitted = if dab.is_second_tip() && !second_expands {
+            true
+        } else if extra_targets.is_empty() {
+            room.admits(style.placements(primary_dab))
+        } else if room.free >= total_whole {
+            true
+        } else {
+            let primary_fresh = room.fresh_tiles(primary_dab);
+            let extra_fresh: Vec<_> = extra_targets.iter()
+                .map(|extra| extra.room.fresh_tiles(translate_dab(dab, extra.delta)))
+                .collect();
+            let total = primary_fresh.len() + extra_fresh.iter().map(Vec::len).sum::<usize>();
+            if total > room.free {
+                room.refused = true;
+                false
+            } else {
+                room.free -= total;
+                room.added.extend(primary_fresh);
+                for (extra, fresh) in extra_targets.iter_mut().zip(extra_fresh) {
+                    extra.room.added.extend(fresh);
+                }
+                true
+            }
+        };
+        let slot = usize::from(dab.is_second_tip());
+        if track_taper && slot == 0 {
+            if !admitted && refused_mask.is_none() { refused_mask = Some(vec![true; index - start]); }
+            if let Some(mask) = refused_mask.as_mut() { mask.push(admitted); }
+        }
+        if dab.live.run_start { (pending_start[slot], dab.live.run_start) = (true, false); }
+        if admitted {
+            if std::mem::take(&mut pending_start[slot]) {
+                dab.live.run_start = true;
+                if slot == 0 && track_taper { start_offsets.push(kept - start); }
+            }
+            dabs[kept] = dab;
+            kept += 1;
+        }
+    }
+    dabs.truncate(kept);
+    (refused_mask, start_offsets)
+}
+
 fn note_last_fed_ink(
     dabs: &[Dab], style: &DabStyle, brush: &BrushSnapshot, extent: [u32; 2],
     last_fed_ink: &mut Option<[[f32; 4]; 2]>,
 ) {
-    let (check_corners, stamp, target) = (crate::brush::sharpens(brush), style.is_stamp(), Rect::from_extent(extent));
+    if brush.moves_paint_only() { return; }
+    let (check_corners, stamp, wet, target) = (
+        crate::brush::sharpens(brush), style.is_stamp(), style.stamp_wet_mix(), Rect::from_extent(extent),
+    );
     for d in dabs.iter().rev() {
         if d.is_second_tip() || d.is_completion() || (check_corners && crate::brush::is_corner_dab(d))
             || !crate::live_edit::live_dab_is_fed(style, d)
         { continue; }
-        if style.placements(*d).any(|p| if stamp { layer_render::stamp_dab_full_pixel_bounds(&p, style, extent, 0).is_some() } else { !p.bounds().intersect(target).is_empty() }) {
+        if style.placements(*d).any(|p| if wet {
+            layer_render::stamp_wet_valid_dab(style, p, extent).is_some()
+        } else if stamp {
+            layer_render::stamp_dab_full_pixel_bounds(&p, style, extent, 0).is_some()
+        } else { !p.bounds().intersect(target).is_empty() }) {
             *last_fed_ink = Some(d.live.base_colors().unwrap_or([brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear]));
             break;
         }
@@ -15813,7 +15876,7 @@ mod tests {
         let style = DabStyle::for_brush(&stroke.brush, stroke.tool);
         let mut raw = Vec::new();
         DabGenerator::generate(stroke, engine.document().composition().color.space, &mut raw);
-        let expected = frame_steps::WetPending::default().push(&style, &raw, [8192, 8192], true);
+        let expected = frame_steps::WetPending::default().push(&style, wet_down(&stroke.brush), &raw, [8192, 8192], true);
         assert_eq!(submitted, expected, "split 7000-dab event must deliver every dab in exact order");
 
         let mut giant = default_brush(DefaultBrushPreset::OpaqueGouache);
@@ -20933,7 +20996,7 @@ mod tests {
 
         let mut live_edit_dabs = Vec::new();
         let editable = eng.live_edit.editable.as_ref().unwrap();
-        let (resolved_brush, _) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &brush, None).unwrap();
+        let (resolved_brush, _, _) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &brush, None).unwrap();
         let mut live_gen = DabGenerator::new(eng.document().composition().color.space);
         live_gen.reset_for_stroke_with_context(editable.seed_stroke_id, &resolved_brush, stroke.ordered_context.unwrap());
         live_gen.set_barrel_twist(stroke.barrel_twist);
@@ -23309,8 +23372,13 @@ mod tests {
         let mut mixing = dry_stamp.clone();
         mixing.wet_mix.pull = 0.6;
         let (wet_paint_s, wet_paint_d) = run_case(mixing.clone(), StrokeTool::Brush, false, None);
-        assert!(wet_paint_s.ink_changes.is_none());
-        assert!(wet_paint_d.last().unwrap().flow <= 0.2 + 1e-4);
+        assert!(wet_paint_s.ink_changes.is_some());
+        assert_eq!(wet_paint_s.peak_diameter(), 60.0);
+        assert_eq!(wet_paint_s.peak_flow(), 0.9);
+        assert!(wet_paint_d.last().unwrap().radii[0] * 2.0 > 55.0);
+        assert_eq!(wet_paint_d.last().unwrap().live.base_strength(), Some(0.9));
+        assert!(wet_paint_d.last().unwrap().flow > 0.4 && wet_paint_d.last().unwrap().flow > wet_paint_d.first().unwrap().flow);
+        assert_eq!(wet_paint_d.last().unwrap().color_rgba_linear[..3], [0.1, 0.8, 0.2]);
 
         let (wet_erase_s, wet_erase_d) = run_case(mixing, StrokeTool::Eraser, false, None);
         assert!(wet_erase_s.ink_changes.is_some(), "physical erasing with mixing Paint brush follows Strength");
@@ -23322,8 +23390,15 @@ mod tests {
         let mut second_color = layer_core::default_brush(layer_core::DefaultBrushPreset::DoubleLoadedAcrylicFlat);
         second_color.flow = 0.2;
         second_color.stabilization.strength = 0.0;
-        let (sc_s, _) = run_case(second_color.clone(), StrokeTool::Brush, false, None);
-        assert!(sc_s.ink_changes.is_none());
+        let (sc_s, sc_d) = run_case(second_color.clone(), StrokeTool::Brush, false, None);
+        assert!(sc_s.ink_changes.is_some());
+        assert_eq!(sc_s.ink_changes.as_deref().unwrap().last().unwrap().1.diameter, 60.0);
+        assert_eq!(sc_s.peak_flow(), 0.9);
+        assert_eq!(sc_d.last().unwrap().live.base_strength(), Some(0.9));
+        assert_eq!(
+            sc_d.last().unwrap().live.base_colors(),
+            Some([[0.1, 0.8, 0.2, 1.0], second_color.color_dynamics.secondary_color_rgba_linear]),
+        );
         let (sc_erase_s, sc_erase_d) = run_case(second_color, StrokeTool::Eraser, false, None);
         assert!(sc_erase_s.ink_changes.is_some());
         assert!(sc_erase_d.last().unwrap().flow > 0.85);
@@ -24011,7 +24086,7 @@ mod tests {
         assert_eq!(live_main.len(), 13);
         let accepted = eng.live_edit.editable.as_ref().unwrap().accepted_brush().clone();
         let editable = eng.live_edit.editable.as_ref().unwrap();
-        let (resolved_brush, style) =
+        let (resolved_brush, style, _) =
             crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &accepted, None).unwrap();
         let child_style = &style.second_brush.as_deref().unwrap().style;
         let periods = |st: &DabStyle, list: &[Dab]| -> (f32, f32) {
@@ -24196,7 +24271,7 @@ mod tests {
         let accepted = eng.live_edit.editable.as_ref().unwrap().accepted_brush().clone();
         assert_eq!(accepted.resolved_diameter(), 40.0);
         let editable = eng.live_edit.editable.as_ref().unwrap();
-        let (_, style) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &accepted, None).unwrap();
+        let (_, style, _) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &accepted, None).unwrap();
         assert_eq!(style.diameter, 20.0, "timed-only live-edit style uses scaled Down");
         assert_eq!(style.second_brush.as_deref().unwrap().style.diameter, 10.0);
 
@@ -25475,7 +25550,7 @@ mod tests {
             assert_eq!(direct2, wire2);
             let last2 = direct2.iter().rev().find(|d| !d.is_second_tip()).copied().unwrap();
             assert_eq!(last2.color_rgba_linear[..3], yellow[..3]);
-            let (_, style2) = crate::live_edit::resolve_live_brush_and_style(
+            let (_, style2, _) = crate::live_edit::resolve_live_brush_and_style(
                 eng.backend(), eng.document(), eng.live_edit.editable.as_ref().unwrap(),
                 eng.live_edit_accepted_brush().unwrap(), None,
             ).unwrap();
@@ -25840,6 +25915,391 @@ mod tests {
             ti_eng.render_frame_at(200_000_000).unwrap();
             assert!(ti_eng.backend.persistent.iter().all(|d| d.color_rgba_linear[..3] == blue[..3]), "{label}: next stroke uses new colors");
         }
+    }
+
+    #[test]
+    fn wet_pending_run_start_cuts_before_expand_visibility_and_no_substep_pairing() {
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let sec = [0.1, 0.7, 0.2, 1.0];
+        let down = (0.8, [red, sec]);
+        let extent = [1024, 1024];
+
+        let mut sub_brush = default_brush(DefaultBrushPreset::Paintbrush);
+        sub_brush.diameter = 40.0;
+        sub_brush.spacing = 0.2;
+        sub_brush.wet_mix = layer_core::BrushWetMix { pull: 0.6, charge: 0.8, dilution: 0.2, attack: 1.0, ..Default::default() };
+        let sub_style = DabStyle::for_brush(&sub_brush, StrokeTool::Brush);
+        assert_eq!(sub_style.wet_substeps(), 4);
+        let mk = |x: f32, size: f32, flow: f32, run_start: bool, second: bool| {
+            let mut d = Dab {
+                center: Point { x, y: 512.0 },
+                radii: [size * 0.5, size * 0.5],
+                rotation: [1.0, 0.0],
+                motion: [1.0, 0.0],
+                texture_sign: [1.0, 1.0],
+                hardness: 1.0,
+                flow,
+                dilution: 0.2,
+                color_rgba_linear: red,
+                previous: [0.0; 4],
+                contact: [1.0, 0.0, x / size.max(1.0), 1.0],
+                previous_contact: [0.0; 4],
+                material: [0.0, 0.6, 0.8, 0.0],
+                live: layer_render::DabLive { run_start, ..Default::default() },
+            };
+            if second { d = d.as_second_tip(); }
+            d
+        };
+        let seq = [
+            mk(100.0, 40.0, 0.8, false, false),
+            mk(108.0, 40.0, 0.8, false, false),
+            mk(116.0, 40.0, 0.8, true, false),
+            mk(124.0, 40.0, 0.8, false, false),
+        ];
+        let combined = frame_steps::WetPending::default().push(&sub_style, down, &seq, extent, true);
+        let mut split_wet = frame_steps::WetPending::default();
+        let mut split = split_wet.push(&sub_style, down, &seq[..2], extent, false);
+        split.extend(split_wet.push(&sub_style, down, &seq[2..], extent, true));
+        assert_eq!(split, combined);
+        assert_eq!(combined.len(), 10, "5 from p0->p1 plus 5 from p2->p3, no bridge across p1->p2");
+        assert!(!combined.iter().any(|d| d.center.x > 108.01 && d.center.x < 115.99));
+
+        let mut pair_brush = default_brush(DefaultBrushPreset::HogFlat);
+        pair_brush.grain = None;
+        pair_brush.second_brush = None;
+        pair_brush.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+        pair_brush.rendering.blend_mode = layer_core::BrushBlendMode::Normal;
+        pair_brush.wet_mix = layer_core::BrushWetMix {
+            charge: 0.09, dilution: 0.67, pull: 0.8333, mix_space: layer_core::ColorMixSpace::Classic, mix_as_one: true, ..Default::default()
+        };
+        let pair_style = DabStyle::for_brush(&pair_brush, StrokeTool::Brush);
+        assert_eq!(pair_style.wet_substeps(), 1);
+        for invis in [mk(5000.0, 320.0, 0.8, true, false), mk(202.0, 320.0, 0.0, true, false)] {
+            let child = mk(201.0, 40.0, 0.8, true, true);
+            let stream = [
+                mk(200.0, 320.0, 0.8, false, false),
+                mk(201.0, 320.0, 0.8, false, false),
+                child,
+                invis,
+                mk(202.0, 320.0, 0.8, false, false),
+                mk(203.0, 320.0, 0.8, false, false),
+                mk(204.0, 320.0, 0.8, false, false),
+            ];
+            let whole = frame_steps::WetPending::default().push(&pair_style, down, &stream, extent, true);
+            let mut w = frame_steps::WetPending::default();
+            let mut parts = w.push(&pair_style, down, &stream[..3], extent, false);
+            assert_eq!(w.tail_len(), 1, "waiting half held after first packet");
+            parts.extend(w.push(&pair_style, down, &stream[3..4], extent, false));
+            assert_eq!(w.tail_len(), 0, "invisible marked start flushes waiting half");
+            parts.extend(w.push(&pair_style, down, &stream[4..], extent, true));
+            let prims = |v: &[Dab]| v.iter().copied().filter(|d| !d.is_second_tip()).collect::<Vec<_>>();
+            let kids = |v: &[Dab]| v.iter().copied().filter(|d| d.is_second_tip()).collect::<Vec<_>>();
+            assert_eq!(prims(&parts), prims(&whole));
+            assert_eq!(kids(&parts), kids(&whole));
+            assert_eq!(kids(&whole).len(), 1);
+            let p = prims(&whole);
+            assert_eq!(p.len(), 4, "p0, flushed p1, fresh p4, folded (p5,p6)");
+            assert_eq!(p[0].wet_fold_count(), 1.0);
+            assert_eq!(p[1].wet_fold_count(), 1.0);
+            assert_eq!(p[2].wet_fold_count(), 1.0);
+            assert_eq!(p[3].wet_fold_count(), 2.0);
+        }
+    }
+
+    #[test]
+    fn wet_stamp_live_ink_smear_frozen_secondary_zero_dip_and_edit_last_stroke() {
+        let srgb = layer_core::color::RgbSpace::Srgb;
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.2, 0.9, 1.0];
+        let yellow = [0.9, 0.85, 0.1, 1.0];
+        let green = [0.1, 0.85, 0.2, 1.0];
+        let red_c = layer_core::color::RgbColor::from_linear(srgb, red).unwrap();
+        let blue_c = layer_core::color::RgbColor::from_linear(srgb, blue).unwrap();
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, ts_ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure: 0.9,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+
+        let mut smear = default_brush(DefaultBrushPreset::TexturedSmear);
+        assert!(smear.moves_paint_only());
+        smear.diameter = 24.0;
+        smear.flow = 0.4;
+        smear.color_rgba_linear = red;
+        smear.stabilization.strength = 0.0;
+        let (mut sin, mut seng) = engine("wet-smear-live", 512, 256);
+        seng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        seng.set_paint_color(red_c);
+        seng.set_brush(smear.clone()).unwrap();
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 100.0, Some(StrokeInk { diameter: 56.0, flow: 0.9, color: blue, secondary: yellow })),
+            (3, PenPhase::Up, 180.0, None),
+        ] {
+            let ev = mk(seq, phase, x, 100.0, seq * 10);
+            sin.push(ev).unwrap();
+            seng.capture_queued_contact(ev);
+            if let Some(i) = ink { seng.queue_ink_change(ev, i); }
+        }
+        seng.render_frame_at(80_000_000).unwrap();
+        assert!(seng.take_used_colors().next().is_none(), "pure smear adds no used color");
+        assert!(seng.completed_stroke.as_ref().unwrap().ink_changes.is_some());
+        assert!(seng.backend.persistent.iter().all(|d| d.live.base_colors().is_none()), "pure smear freezes pigment at Down");
+        assert!(seng.backend.persistent.last().unwrap().radii[0] * 2.0 > 45.0);
+        assert_eq!(seng.backend.persistent.last().unwrap().live.base_strength(), Some(0.9));
+        assert!(matches!(seng.preview_last_stroke(1, crate::LiveBrushEdit::ink_color(false, [blue[0], blue[1], blue[2]])), crate::LiveEditSubmitResult::Declined(_)));
+        assert!(matches!(seng.preview_last_stroke(2, crate::LiveBrushEdit::ink_color(true, [yellow[0], yellow[1], yellow[2]])), crate::LiveEditSubmitResult::Declined(_)));
+        let mut smear_big = seng.live_edit_accepted_brush().unwrap().clone();
+        smear_big.diameter = 72.0;
+        assert_eq!(seng.settle_last_stroke(crate::LiveBrushEdit::replace(smear_big)), crate::LiveEditSubmitResult::Accepted);
+
+        let mut panel_sec = default_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat);
+        panel_sec.diameter = 24.0;
+        panel_sec.flow = 0.5;
+        panel_sec.color_rgba_linear = red;
+        panel_sec.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        panel_sec.color_dynamics.secondary_color_rgba_linear = green;
+        panel_sec.stabilization.strength = 0.0;
+        assert!(panel_sec.follows_live_secondary());
+        let (mut pin, mut peng) = engine("wet-frozen-panel-secondary", 512, 256);
+        peng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        peng.set_paint_color(red_c);
+        peng.set_brush(panel_sec.clone()).unwrap();
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 100.0, Some(StrokeInk { secondary: yellow, ..StrokeInk::from_brush(&panel_sec) })),
+            (3, PenPhase::Up, 160.0, None),
+        ] {
+            let ev = mk(seq, phase, x, 80.0, seq * 10);
+            pin.push(ev).unwrap();
+            peng.capture_queued_contact(ev);
+            if let Some(i) = ink { peng.queue_ink_change(ev, i); }
+        }
+        peng.render_frame_at(60_000_000).unwrap();
+        assert!(peng.completed_stroke.as_ref().unwrap().ink_changes.is_none(), "secondary-only change on wet brush is normalized to Down");
+        assert_eq!(peng.take_used_colors().collect::<Vec<_>>(), vec![red_c]);
+
+        peng.backend.persistent.clear();
+        for (seq, phase, x, ink) in [
+            (4, PenPhase::Down, 40.0, None),
+            (5, PenPhase::Move, 100.0, Some(StrokeInk { color: blue, secondary: yellow, ..StrokeInk::from_brush(&panel_sec) })),
+            (6, PenPhase::Up, 160.0, None),
+        ] {
+            let ev = mk(seq, phase, x, 140.0, 100 + seq * 10);
+            pin.push(ev).unwrap();
+            peng.capture_queued_contact(ev);
+            if let Some(i) = ink { peng.queue_ink_change(ev, i); }
+        }
+        peng.render_frame_at(200_000_000).unwrap();
+        assert_eq!(peng.take_used_colors().collect::<Vec<_>>(), vec![blue_c]);
+        let last_bc = peng.backend.persistent.last().unwrap().live.base_colors().unwrap();
+        assert_eq!(last_bc, [blue, green], "foreground changes while panel secondary stays frozen at Down");
+        assert!(matches!(peng.preview_last_stroke(1, crate::LiveBrushEdit::ink_color(true, [yellow[0], yellow[1], yellow[2]])), crate::LiveEditSubmitResult::Declined(_)));
+        assert_eq!(peng.preview_last_stroke(2, crate::LiveBrushEdit::ink_color(false, [green[0], green[1], green[2]])), crate::LiveEditSubmitResult::Accepted);
+        peng.cancel_live_edit_preview(None);
+
+        let mut wet = default_brush(DefaultBrushPreset::HogFlat);
+        wet.diameter = 16.0;
+        wet.spacing = 0.25;
+        wet.flow = 0.6;
+        wet.color_rgba_linear = red;
+        wet.stabilization.strength = 0.0;
+        wet.mappings = Arc::from([]);
+        let (mut win, mut weng) = engine("wet-zero-dip-worker-rescale-undo", 512, 256);
+        weng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        weng.set_paint_color(red_c);
+        weng.set_brush(wet.clone()).unwrap();
+        let down = StrokeInk::from_brush(&wet);
+        let steps = [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 60.0, Some(StrokeInk { diameter: 64.0, flow: 0.8, color: blue, ..down })),
+            (3, PenPhase::Move, 62.0, Some(StrokeInk { diameter: 64.0, flow: 0.0, color: blue, ..down })),
+            (4, PenPhase::Move, 64.0, Some(StrokeInk { diameter: 48.0, flow: 0.7, color: red, ..down })),
+            (5, PenPhase::Up, 140.0, None),
+        ];
+        for (seq, phase, x, ink) in steps {
+            let ev = mk(seq, phase, x, 100.0, seq * 10);
+            win.push(ev).unwrap();
+            weng.capture_queued_contact(ev);
+            if let Some(i) = ink { weng.queue_ink_change(ev, i); }
+        }
+        weng.render_frame_at(100_000_000).unwrap();
+        assert_eq!(weng.take_used_colors().collect::<Vec<_>>(), vec![red_c], "red->blue->Down returns Down swatch");
+        let live_dabs = weng.backend.persistent.clone();
+        assert!(live_dabs.iter().any(|d| d.live.run_start), "zero dip < 1 spacing marks resumed print");
+        let accepted = weng.live_edit_accepted_brush().unwrap().clone();
+        assert_eq!(accepted.resolved_diameter(), 64.0);
+        assert_eq!(accepted.flow, 0.8);
+        assert_eq!(weng.preview_last_stroke(1, crate::LiveBrushEdit::replace(accepted.clone())), crate::LiveEditSubmitResult::Accepted);
+        weng.render_frame_at(120_000_000).unwrap();
+        let job = weng.take_live_edit_dab_job().expect("identity worker job");
+        let direct = job.clone().run().0.unwrap().0;
+        let wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+        assert_eq!(direct, wire, "worker round-trip matches direct raw wet dabs");
+        let (_, mut id_style, id_down) = crate::live_edit::resolve_live_brush_and_style(
+            weng.backend(), weng.document(), weng.live_edit.editable.as_ref().unwrap(), &accepted, None,
+        ).unwrap();
+        let (expanded_id, _) = weng.expand_live_edit_dabs(
+            weng.live_edit.editable.as_ref().unwrap().target, &mut id_style, id_down, wire, Rect::EMPTY, crate::live_edit::MAX_LIVE_EDIT_DABS,
+        ).unwrap();
+        let split_tips = |v: &[Dab]| (
+            v.iter().copied().filter(|d| !d.is_second_tip()).collect::<Vec<_>>(),
+            v.iter().copied().filter(|d| d.is_second_tip()).collect::<Vec<_>>(),
+        );
+        assert_eq!(split_tips(&expanded_id), split_tips(&live_dabs), "identity worker + expand matches live wet stroke bit-for-bit");
+        weng.cancel_live_edit_preview(None);
+
+        let mut rescaled = accepted;
+        rescaled.diameter = 128.0;
+        rescaled.flow = 0.4;
+        assert_eq!(weng.settle_last_stroke(crate::LiveBrushEdit::replace(rescaled.clone())), crate::LiveEditSubmitResult::Accepted);
+        weng.render_frame_at(160_000_000).unwrap();
+        let rjob = weng.take_live_edit_dab_job().expect("rescale job");
+        let rwire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(rjob.encode_request().unwrap())).0.unwrap().0;
+        assert!(rwire.first().unwrap().radii[0] * 2.0 > 30.0 && rwire.iter().any(|d| d.radii[0] * 2.0 > 120.0));
+        assert!(rwire.iter().filter(|d| !d.is_second_tip()).all(|d| d.live.base_strength().unwrap_or(0.3) <= 0.4 + 1e-4));
+        weng.complete_live_edit_dab_job(rjob.id, crate::LiveEditDabOutput(Ok((rwire, Rect::EMPTY))));
+        weng.render_frame_at(200_000_000).unwrap();
+
+        let captured = weng.capture_session(1).unwrap();
+        assert!(weng.undo().unwrap());
+        assert!(weng.redo().unwrap());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut bytes = Vec::new();
+        layer_core::package::codec::PreparedPackage::prepare(captured.artwork(), None, &cancel)
+            .unwrap()
+            .write(&mut bytes, &cancel)
+            .unwrap();
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } =
+            layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap()
+        else { panic!("expected candidate package") };
+        let reopened = Document::from_artwork(artwork).unwrap();
+        assert_eq!(reopened.composition().size, weng.document().composition().size);
+    }
+
+    #[test]
+    fn wet_stamp_refused_marked_primary_child_resident_return_rebuild_replay_and_close() {
+        let srgb = layer_core::color::RgbSpace::Srgb;
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.2, 0.9, 1.0];
+        let green = [0.1, 0.85, 0.2, 1.0];
+        let red_c = layer_core::color::RgbColor::from_linear(srgb, red).unwrap();
+        let green_c = layer_core::color::RgbColor::from_linear(srgb, green).unwrap();
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, ts_ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure: 0.9,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+
+        let mut child = default_brush(DefaultBrushPreset::Paintbrush);
+        child.diameter = 16.0;
+        child.spacing = 0.5;
+        child.flow = 0.6;
+        child.stabilization.strength = 0.0;
+        child.taper.mode = layer_core::TaperMode::Off;
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.spacing = 0.2;
+        brush.flow = 0.5;
+        brush.color_rgba_linear = red;
+        brush.stabilization.strength = 0.0;
+        brush.mappings = Arc::from([]);
+        brush.wet_mix = layer_core::BrushWetMix { pull: 0.6, charge: 0.8, dilution: 0.2, attack: 1.0, ..Default::default() };
+        brush.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(child),
+            join: layer_core::SecondBrushJoin::Multiply,
+            strength: 0.8,
+            size_ratio: 1.0,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: None,
+        });
+
+        let (mut input, mut eng) = engine("wet-refused-rebuild-replay", 512, 256);
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        eng.set_paint_color(red_c);
+        eng.set_brush(brush.clone()).unwrap();
+        eng.render_frame_at(1).unwrap();
+        let down_ink = StrokeInk::from_brush(&brush);
+
+        let d0 = mk(1, PenPhase::Down, 64.0, 64.0, 10);
+        input.push(d0).unwrap();
+        eng.capture_queued_contact(d0);
+        eng.render_frame_at(20_000_000).unwrap();
+        eng.active_stroke.as_mut().unwrap().room.free = 1;
+        let d1 = mk(2, PenPhase::Move, 96.0, 64.0, 20);
+        input.push(d1).unwrap();
+        eng.capture_queued_contact(d1);
+        eng.render_frame_at(30_000_000).unwrap();
+        assert_eq!(eng.active_stroke.as_ref().unwrap().room.free, 0);
+        assert!(!eng.active_stroke.as_ref().unwrap().room.added.is_empty(), "opening span allocates tile [0,0]");
+
+        for (seq, x, ink) in [
+            (3, 320.0, Some(StrokeInk { diameter: 24.0, flow: 0.0, color: blue, ..down_ink })),
+            (4, 340.0, Some(StrokeInk { diameter: 36.0, flow: 0.8, color: blue, ..down_ink })),
+            (5, 120.0, Some(StrokeInk { diameter: 48.0, flow: 0.9, color: green, ..down_ink })),
+            (6, 132.0, Some(StrokeInk { diameter: 48.0, flow: 0.0, color: green, ..down_ink })),
+            (7, -200.0, Some(StrokeInk { diameter: 48.0, flow: 0.9, color: green, ..down_ink })),
+            (8, 144.0, Some(StrokeInk { diameter: 48.0, flow: 0.9, color: green, ..down_ink })),
+        ] {
+            let ev = mk(seq, PenPhase::Move, x, 64.0, seq * 20);
+            input.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+            if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+            eng.render_frame_at(seq * 20_000_000 + 10_000_000).unwrap();
+        }
+        assert!(eng.active_stroke.as_ref().unwrap().room.refused);
+        assert_eq!(eng.metrics.saved_tile_refusals, 1);
+        let streamed_active = eng.backend.persistent.clone();
+        let active_tail = eng.active_stroke.as_ref().unwrap().wet.tail_len();
+        let active_room_before = eng.active_stroke.as_ref().unwrap().room.clone();
+        let active_pending_before = eng.active_stroke.as_ref().unwrap().pending_start;
+
+        eng.build_full_scene();
+        assert_eq!(eng.metrics.saved_tile_refusals, 1, "rebuild must not increment refusal metrics");
+        assert_eq!(eng.active_stroke.as_ref().unwrap().room.free, active_room_before.free);
+        assert_eq!(eng.active_stroke.as_ref().unwrap().room.added, active_room_before.added);
+        assert_eq!(eng.active_stroke.as_ref().unwrap().pending_start, active_pending_before);
+        assert_eq!(eng.active_stroke.as_ref().unwrap().wet.tail_len(), active_tail);
+        let rebuilt_prim: Vec<Dab> = eng.dabs.iter().copied().filter(|d| !d.is_second_tip()).collect();
+        let streamed_prim: Vec<Dab> = streamed_active.iter().copied().filter(|d| !d.is_second_tip()).collect();
+        let rebuilt_child: Vec<Dab> = eng.dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+        let streamed_child: Vec<Dab> = streamed_active.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(rebuilt_prim, streamed_prim, "active rebuild preserves exact exchanged wet prefix");
+        assert_eq!(rebuilt_child, streamed_child, "active rebuild preserves surviving children");
+        assert!(!rebuilt_prim.is_empty() && !rebuilt_child.is_empty() && rebuilt_prim.iter().all(|d| d.center.x < 256.0));
+        assert!(rebuilt_prim.iter().any(|d| d.live.run_start && d.live.size_scale > 1.5 && d.live.base_colors().is_some()));
+        eng.dabs.clear();
+        eng.batches.clear();
+
+        let up = mk(9, PenPhase::Up, 152.0, 64.0, 220);
+        input.push(up).unwrap();
+        eng.capture_queued_contact(up);
+        eng.render_frame_at(220_000_000).unwrap();
+        assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![green_c], "last admitted feeding primary sets swatch, not refused blue");
+        assert!(!matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }), "refused stroke is ineligible for amendment");
+        let full_streamed = eng.backend.persistent.clone();
+        eng.rebuild_completed = true;
+        eng.build_full_scene();
+        let completed_prim: Vec<Dab> = eng.dabs.iter().copied().filter(|d| !d.is_second_tip()).collect();
+        let full_prim: Vec<Dab> = full_streamed.iter().copied().filter(|d| !d.is_second_tip()).collect();
+        let completed_child: Vec<Dab> = eng.dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+        let full_child: Vec<Dab> = full_streamed.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(completed_prim, full_prim, "completed replay matches split drains");
+        assert_eq!(completed_child, full_child);
+
+        let keep_p = (full_prim.len() / 2).max(1) as u32;
+        let keep_c = (full_child.len() / 2) as u32;
+        eng.completed_dab_limit = Some((keep_p, keep_c));
+        eng.rebuild_completed = true;
+        eng.build_full_scene();
+        let limited_prim: Vec<Dab> = eng.dabs.iter().copied().filter(|d| !d.is_second_tip()).collect();
+        let limited_child: Vec<Dab> = eng.dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(limited_prim, full_prim[..keep_p as usize], "closing prefix limit applies separately after wet expansion");
+        assert_eq!(limited_child, full_child[..keep_c as usize]);
     }
 
     #[test]
