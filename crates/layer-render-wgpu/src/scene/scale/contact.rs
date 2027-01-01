@@ -188,7 +188,7 @@ fn local_reach(r: &WgpuRasterizer, packet: FramePacket<'_>, target: SourceTarget
         if batch.target != target {
             continue;
         }
-        if batch.style.is_stamp() {
+        if batch.style.uses_stamp_storage() {
             if !stamp_added {
                 stamp_added = true;
                 out.extend(r.stamp_frame_damage_regions(target).map(|rect| rect.translated(phase)));
@@ -373,7 +373,7 @@ impl Cache {
     }
     pub(crate) fn release_ending_stamp_contact_inputs(&mut self, packet: FramePacket<'_>, sources: &crate::scene::sources::DecodedTiles, device: &crate::PipelineDevice, queue: &wgpu::Queue) {
         if self.gesture.as_ref().is_some_and(|c| c.stamp_stroke.is_some()
-            && packet.dab_batches.iter().any(|b| b.kind == DabBatchKind::Persistent && b.style.is_stamp() && b.stroke_end && b.stroke_id == c.stroke && b.target == c.target)) {
+            && packet.dab_batches.iter().any(|b| b.kind == DabBatchKind::Persistent && crate::uses_stamp_storage_batch(b) && b.stroke_end && b.stroke_id == c.stroke && b.target == c.target)) {
             self.release_contact_holds(false, sources, device, queue);
         }
     }
@@ -440,7 +440,7 @@ impl Cache {
         let preview_level=std::sync::OnceLock::new();
         let (Some(guard),Some(composed),Some(generation))=(Guard::capture(r,packet,target,&preview_level),frame.target_versions(target),r.raster_generation(target)) else {return Ok(());};
         let stamp_stroke=r.stamp_active_stroke(target).filter(|&id|id==stroke);
-        if packet.dab_batches.iter().any(|batch|batch.style.is_stamp()) && stamp_stroke.is_none() {return Ok(());}
+        if packet.dab_batches.iter().any(crate::uses_stamp_storage_batch) && stamp_stroke.is_none() {return Ok(());}
         let stamp=stamp_stroke.map(|_| {
             let roots=r.stamp_overlay_signature(target).unwrap_or_default();
             let prior=frame.stamp_view(target);

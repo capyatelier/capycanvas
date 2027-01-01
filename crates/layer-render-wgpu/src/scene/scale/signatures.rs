@@ -291,7 +291,7 @@ impl Prepared {
             match PreviewDeclaration::capture_all(r,packet,declared.quality,declared.preview_inputs.clone(),declared.fill.clone()) {
                 Ok(previews)=>declared.previews=previews.into_iter().map(|(id,preview)|(id,Arc::new(preview))).collect(),
                 Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=> {
-                    for target in packet.dab_batches.iter().filter(|batch|crate::preview_batch(batch) && !batch.style.is_stamp()).map(|batch|batch.target).chain(declared.fill.as_ref().map(|fill|fill.target)) {
+                    for target in packet.dab_batches.iter().filter(|batch|crate::preview_batch(batch) && !crate::uses_stamp_storage_batch(batch)).map(|batch|batch.target).chain(declared.fill.as_ref().map(|fill|fill.target)) {
                         if !needed.contains(&target) {needed.push(target);}
                     }
                 },
@@ -342,7 +342,7 @@ impl Prepared {
             match PreviewDeclaration::from_scene_all(packet,declared.rasters.clone(),declared.preview_inputs.clone(),declared.quality,declared.fill.clone(),None) {
                 Ok(previews)=>previews.into_iter().map(|(id,preview)|(id,Arc::new(preview))).collect(),
                 Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=> {
-                    for target in packet.dab_batches.iter().filter(|batch|crate::preview_batch(batch) && !batch.style.is_stamp()).map(|batch|batch.target).chain(declared.fill.as_ref().map(|fill|fill.target)) {
+                    for target in packet.dab_batches.iter().filter(|batch|crate::preview_batch(batch) && !crate::uses_stamp_storage_batch(batch)).map(|batch|batch.target).chain(declared.fill.as_ref().map(|fill|fill.target)) {
                         declared.rasters.remove(&target);declared.captures.remove(&target);
                     }
                     IdMap::default()
@@ -549,6 +549,16 @@ impl Prepared {
             if local.is_empty() {return Ok((ContentVersion::derive(name.0,&[]),local));}
             let versions=self.source_versions(id)?;let plane=source_plane(id);
             inputs.push(if global {versions.root(plane)}else {versions.region(plane,local)});
+            if let Some(view)=s.stamp_versions.get(&id) && view.roots().tip_id!=0 {
+                let empty=raster::contents::empty_tree();
+                let touches=if global {
+                    view.roots().tip.root()!=empty.root()
+                } else {
+                    let bounds=raster::contents::page_bounds(local);
+                    view.roots().tip.region_version(bounds).matches(&empty.region_version(bounds))!=Some(true)
+                };
+                if touches {name.add(&(view.roots().tip_id,view.roots().tip_level));}
+            }
             if watercolor.is_some() {inputs.push(if global {versions.root(RasterPlane::WatercolorWetness)}else {versions.region(RasterPlane::WatercolorWetness,local)});}
         }
         if let Some(preview)=s.previews.get(&id) && preview.affects(local) {
@@ -1111,7 +1121,7 @@ struct PreviewRequest {plane:usize,bounds:[u32;4],stage:PreviewStage,pass:Previe
 impl PreviewDeclaration {
     fn preview_targets(packet:FramePacket<'_>,fill:Option<&layer_render::FillPreview>)->Result<Vec<SourceTarget>,GpuRasterError> {
         let mut targets=Vec::new();
-        for batch in packet.dab_batches.iter().filter(|batch|crate::preview_batch(batch) && !batch.style.is_stamp()) {
+        for batch in packet.dab_batches.iter().filter(|batch|crate::preview_batch(batch) && !crate::uses_stamp_storage_batch(batch)) {
             if !targets.contains(&batch.target) {targets.push(batch.target);}
         }
         if let Some(fill)=fill && !targets.contains(&fill.target) {targets.push(fill.target);}
@@ -1166,7 +1176,7 @@ impl PreviewDeclaration {
             let target_fill=fill.as_ref().filter(|fill|fill.target==target).cloned();
             let target_stamps=stamps.as_ref().filter(|_|single).cloned();
             let stamped=target_stamps.is_some() && target_fill.is_none();
-            let commands:Vec<PreviewCommand>=packet.dab_batches.iter().enumerate().filter(|(_,batch)|crate::preview_batch(batch) && !batch.style.is_stamp() && batch.target==target).map(|(index,batch)| {
+            let commands:Vec<PreviewCommand>=packet.dab_batches.iter().enumerate().filter(|(_,batch)|crate::preview_batch(batch) && !crate::uses_stamp_storage_batch(batch) && batch.target==target).map(|(index,batch)| {
                 let end=batch.first_dab.checked_add(batch.dab_count).ok_or(GpuRasterError::InvalidDabRange)?;
                 let dabs=packet.dabs.get(batch.first_dab as usize..end as usize).ok_or(GpuRasterError::InvalidDabRange)?;
                 let outputs=if target.is_coverage() {page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(target))).collect()}else {plans[index].iter().map(|tile|tile.coordinate).collect()};

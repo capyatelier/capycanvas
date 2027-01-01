@@ -592,8 +592,8 @@ impl WgpuRasterizer {
     fn close_generation(&self,packet:FramePacket<'_>)->Option<(u64,bool)> {
         let operation=packet.operation();
         if operation.0==0 {return packet.commit_rasters.then_some((packet.scene.revision(),false));}
-        let lifts=packet.commit_rasters && packet.dab_batches.iter().any(|batch|batch.stroke_id==operation && batch.kind==DabBatchKind::Persistent && batch.stroke_end && !crate::is_stamp_batch(batch));
-        self.drawn.prefix().filter(|(stroke,_)|*stroke==operation && packet.dab_batches.iter().all(|batch|!batch.stroke_start && (lifts || batch.dab_count==0 && !crate::is_stamp_batch(batch)))).map(|(_,generation)|(generation,true))
+        let lifts=packet.commit_rasters && packet.dab_batches.iter().any(|batch|batch.stroke_id==operation && batch.kind==DabBatchKind::Persistent && batch.stroke_end && !crate::uses_stamp_storage_batch(batch));
+        self.drawn.prefix().filter(|(stroke,_)|*stroke==operation && packet.dab_batches.iter().all(|batch|!batch.stroke_start && (lifts || batch.dab_count==0 && !crate::uses_stamp_storage_batch(batch)))).map(|(_,generation)|(generation,true))
     }
     fn presented(&self,generation:u64,finishes:bool,packet:FramePacket<'_>)->bool {
         finishes || self.memory.lane.borrow().presented==Some(generation) || self.presents_commit(packet)

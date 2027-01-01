@@ -89,7 +89,7 @@ impl Sources {
                 let source = self.entries.get_mut(&id).unwrap();
                 source.raster = packet.scene.paint_source(handle).unwrap().raster.identity();
                 let watercolor = source.watercolor;
-                source.damage=Damage::from_regions(packet.dab_batches.iter().zip(batch_tiles).filter(|(batch,_)|batch.target==id).flat_map(|(batch,tiles)|tiles.iter()
+                source.damage=Damage::from_regions(packet.dab_batches.iter().zip(batch_tiles).filter(|(batch,_)|batch.target==id && !crate::uses_stamp_storage_batch(batch)).flat_map(|(batch,tiles)|tiles.iter()
                     .filter(move |tile|batch.kind!=DabBatchKind::Preview || !r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(id,tile.coordinate))).map(Damage::tile_region))
                     .chain(r.stamp_frame_damage_regions(id)).chain(r.transform_damage.iter().filter(|(target,_)|*target==id).map(|(_,region)|*region)))
                     .expand(watercolor.map_or(0,|style|style.radius()),source.extent).intersect(PixelRect::full(source.extent)).map(|region|region.translated(source.phase));

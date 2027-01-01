@@ -224,6 +224,7 @@ fn stamp_style(
         native_grain: true,
         grain_ceiling_mapped: false,
         wide_on_screen: false,
+        pooled_contact: false,
         symmetry: None,
     }
 }
@@ -1447,6 +1448,7 @@ mod blocks;
 mod press;
 mod tip_level;
 mod reduce_box;
+mod contact_f32;
 
 #[test]
 fn live_resolve_equals_merged_exactly_across_depths_and_masks() {

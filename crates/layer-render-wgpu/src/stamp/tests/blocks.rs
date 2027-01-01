@@ -3289,7 +3289,7 @@ fn cancel_and_undo_while_waiting_release_stamp_reservation() {
         ..packet(doc.scene(), extent)
     };
     let expected = 2 * 16 * StorageMode::Scalar.slot_bytes() + r.stamp_finish_need(tid, None);
-    assert!(r.reserve_stamp(pkt));
+    assert!(r.reserve_stamp(pkt, &[]));
     assert!(r.stamp_reservation.is_some());
     assert_eq!(r.raster_tiers.admitted.used(), expected);
 
@@ -3297,7 +3297,7 @@ fn cancel_and_undo_while_waiting_release_stamp_reservation() {
     assert!(r.stamp_reservation.is_none());
     assert_eq!(r.raster_tiers.admitted.used(), 0);
 
-    assert!(r.reserve_stamp(pkt));
+    assert!(r.reserve_stamp(pkt, &[]));
     assert_eq!(r.raster_tiers.admitted.used(), expected);
     let undo_pkt = FramePacket { dabs: &[], dab_batches: &[], ..packet(doc.scene(), extent) };
     let _ = r.submission_turn(undo_pkt, None);

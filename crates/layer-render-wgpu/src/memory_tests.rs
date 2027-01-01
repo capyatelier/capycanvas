@@ -3775,13 +3775,13 @@ fn reserve_stamp_retires_consumed_restore_dependencies_before_admitting() {
         }
     }
     r.memory.claim(Some(stroke));
-    let mut reserved = r.reserve_stamp(stamp_frame);
+    let mut reserved = r.reserve_stamp(stamp_frame, &[]);
     crate::test_support::wait_until("the stamp reservation is admitted or refused", || {
         if reserved || r.lane_exhausted() { return Ok(()); }
         complete(&r);
         r.device.retirement_handle().flush().unwrap();
         r.refresh_memory_limits();
-        reserved = r.reserve_stamp(stamp_frame);
+        reserved = r.reserve_stamp(stamp_frame, &[]);
         Err(reserved)
     });
     assert_eq!(protected(&r), 0, "reserve_stamp must retire the consumed restore plan's dependency protection");

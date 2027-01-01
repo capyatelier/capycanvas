@@ -608,7 +608,7 @@ impl WgpuRasterizer {
                 outputs.extend(wetness.into_iter().map(|c|(target,Output::Wetness(c))));
                 transforms.push(((target,index),plan));continue;
             }
-            if is_stamp_batch(batch) {
+            if uses_stamp_storage_batch(batch) {
                 continue;
             }
             if let Some(source)=coverage {
@@ -1143,9 +1143,13 @@ impl WgpuRasterizer {
             && target.awaits(&prepared.blob) && target.held(&prepared.blob).is_none() {target.scalars.push(prepared);}
     }
     pub(crate) fn prepare_raster_restores(&mut self,packet:FramePacket<'_>)->bool {
-        if self.snapshot_worker && packet.dab_batches.is_empty() {return self.raster_restore_backing_ready(packet);}
+        if self.snapshot_worker && packet.dab_batches.is_empty() {
+            self.release_stamp_reservation();
+            return self.raster_restore_backing_ready(packet);
+        }
         let mut plans=match brush_tiles::plan_packet(packet,|target|packet.scene.target_extent(target)) {Ok(plans)=>plans,Err(_)=>return true,};
         liquify::Liquify::extend_required_plans(self,packet,&mut plans);
+        if !self.reserve_stamp(packet,&plans) {return false;}
         self.prepare_raster_outputs(packet,&plans)
     }
     pub(crate) fn prepare_brush_inputs(&mut self,preview:&BTreeSet<SourceTarget>,contact:Option<Arc<scene::PreviewStamps>>)
@@ -1232,8 +1236,10 @@ impl WgpuRasterizer {
         for (batch,tiles) in packet.dab_batches.iter().zip(plans) {
             if matches!(batch.target,SourceTarget::Paint(_)) {
                 let coordinates=required.entry(batch.target).or_default();
-                coordinates.extend(tiles.iter().flat_map(|tile|source_access::neighborhood(tile.coordinate,self.material_offsets(batch))));
-                coordinates.extend(tiles.iter().map(|tile|tile.coordinate));
+                if !is_pooled_contact_batch(batch) {
+                    coordinates.extend(tiles.iter().flat_map(|tile|source_access::neighborhood(tile.coordinate,self.material_offsets(batch))));
+                    coordinates.extend(tiles.iter().map(|tile|tile.coordinate));
+                }
                 if batch.style.stamp_starts_from_canvas(false)
                     || batch.style.stamp_wet_mix() && (batch.kind!=DabBatchKind::Preview || batch.stroke_id.is_transient()) {
                     let extent=packet.scene.target_extent(batch.target);
@@ -1248,7 +1254,10 @@ impl WgpuRasterizer {
                 }
             }
         }
-        for batch in packet.dab_batches.iter().filter(|batch|batch.target.is_coverage() && !is_stamp_batch(batch)) {
+        if let Some(pooled) = self.build_pooled_contact_plan(packet, plans) {
+            self.collect_pooled_mixed_base_pages(packet, &pooled.persistent_runs, &mut required);
+        }
+        for batch in packet.dab_batches.iter().filter(|batch|batch.target.is_coverage() && !uses_stamp_storage_batch(batch)) {
             required.entry(batch.target).or_default().extend(page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(batch.target))));
         }
         for &(target,c) in &self.wet_plan.required {required.entry(target).or_default().insert(c);}
@@ -1277,7 +1286,7 @@ impl WgpuRasterizer {
         let (outputs,fresh_starts,transforms)=self.raster_outputs(packet,plans);
         for (target,output) in outputs.iter().filter(|(_,output)|!output.preview()) {required.entry(*target).or_default().insert(output.coordinate());}
         if self.preview_from_persistent(packet.dab_batches) && !Self::sparse_preview(packet.dab_batches) {
-            for batch in packet.dab_batches.iter().filter(|batch|preview_batch(batch) && matches!(batch.target,SourceTarget::Paint(_))) {
+            for batch in packet.dab_batches.iter().filter(|batch|preview_batch(batch) && !uses_stamp_storage_batch(batch) && matches!(batch.target,SourceTarget::Paint(_))) {
                 let offsets=self.material_offsets(batch);
                 required.entry(batch.target).or_default().extend(rectangular_preview_pages(&outputs,batch,packet.scene.target_extent(batch.target))
                     .flat_map(|coordinate|source_access::neighborhood(coordinate,offsets)));
@@ -1354,7 +1363,7 @@ impl WgpuRasterizer {
         self.restore_preflight.as_ref().is_some_and(|restore|restore.failure.is_some())
     }
     pub(crate) fn non_stamp_publication<'a>(&self,packet:FramePacket<'a>)->Option<(SourceTarget,&'a RasterRevision)> {
-        packet.stamp_publication.filter(|(t,r)|r.try_data().is_none() && self.stamp.merging_target()!=Some(*t) && !packet.dab_batches.iter().any(|b|b.kind==DabBatchKind::Persistent && is_stamp_batch(b) && b.stroke_end && b.target==*t))
+        packet.stamp_publication.filter(|(t,r)|r.try_data().is_none() && self.stamp.merging_target()!=Some(*t) && !packet.dab_batches.iter().any(|b|b.kind==DabBatchKind::Persistent && uses_stamp_storage_batch(b) && b.stroke_end && b.target==*t))
     }
     fn prepare_native_admission_for_frame(&mut self,packet:FramePacket<'_>)->bool {
         if self.native_edit.is_none() || self.restore_preflight.as_ref().is_some_and(|restore|restore.native.is_some() || !restore.awaits_capture) {return true;}

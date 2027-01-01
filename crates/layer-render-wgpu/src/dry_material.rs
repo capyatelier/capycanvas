@@ -591,7 +591,9 @@ impl WgpuRasterizer {
     }
 
     pub(super) fn in_place_dry_material(&self, batch: &DabBatch) -> bool {
-        (batch.kind == DabBatchKind::Persistent || batch.target.is_coverage()) && pointwise(&batch.style) && !batch.style.is_stamp()
+        (batch.kind == DabBatchKind::Persistent || batch.target.is_coverage())
+            && pointwise(&batch.style)
+            && !batch.style.uses_stamp_storage()
             && self.pipelines.dry_material.in_place()
     }
 

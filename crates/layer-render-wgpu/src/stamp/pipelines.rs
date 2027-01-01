@@ -1,6 +1,6 @@
 use super::binning::{
-    AccumUniform, CopyParams, FinishSecondParams, PaperToothUniform, PromoteParams,
-    PromoteReducedParams, ResolveParams, SwatchReduceParams, WetDepositUniform,
+    AccumUniform, ContactPromoteParams, CopyParams, FinishSecondParams, PaperToothUniform,
+    PromoteParams, PromoteReducedParams, ResolveParams, SwatchReduceParams, WetDepositUniform,
 };
 use super::pool::StorageMode;
 use crate::{Deferred, PipelineDevice, bindings, compose_wgsl, working_color};
@@ -108,6 +108,7 @@ enum ResolveOut {
 
 const RESOLVE_SCALAR_IO: &str = r#"
 const IS_SCALAR: bool = true;
+const CONTACT_IS_MIXED: bool = false;
 const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
 const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
 @group(0) @binding(3) var<storage, read> stroke_buf: array<vec2<u32>>;
@@ -148,6 +149,18 @@ fn read_stroke_alpha_2x2(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
 fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, read_stroke_alpha(slot, lx, ly));
 }
+fn read_contact_mixed_cov(slot: u32, lx: u32, ly: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_tip(idx: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_mixed_tip(idx: u32) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+fn read_contact_mixed_tip_cov(idx: u32) -> f32 {
+    return 0.0;
+}
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return params.constant_color.rgb;
 }
@@ -155,6 +168,7 @@ fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
 
 const RESOLVE_COLOR_SDR_IO: &str = r#"
 const IS_SCALAR: bool = false;
+const CONTACT_IS_MIXED: bool = false;
 const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
 const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
 @group(0) @binding(3) var<storage, read> stroke_buf: array<vec2<u32>>;
@@ -178,6 +192,18 @@ fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
     let ba = unpack2x16unorm(raw.y);
     return vec4<f32>(rg.x, rg.y, ba.x, ba.y);
 }
+fn read_contact_mixed_cov(slot: u32, lx: u32, ly: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_tip(idx: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_mixed_tip(idx: u32) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+fn read_contact_mixed_tip_cov(idx: u32) -> f32 {
+    return 0.0;
+}
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return working_unassociate(raw);
 }
@@ -185,6 +211,7 @@ fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
 
 const RESOLVE_COLOR_HDR16_IO: &str = r#"
 const IS_SCALAR: bool = false;
+const CONTACT_IS_MIXED: bool = false;
 const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
 const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
 @group(0) @binding(3) var<storage, read> stroke_buf: array<vec2<u32>>;
@@ -208,6 +235,18 @@ fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
     let a = f32(raw.y >> 16u) / 65535.0;
     return vec4<f32>(rg.x, rg.y, b, a);
 }
+fn read_contact_mixed_cov(slot: u32, lx: u32, ly: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_tip(idx: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_mixed_tip(idx: u32) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+fn read_contact_mixed_tip_cov(idx: u32) -> f32 {
+    return 0.0;
+}
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return working_unassociate(raw);
 }
@@ -215,6 +254,7 @@ fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
 
 const RESOLVE_COLOR_F32_IO: &str = r#"
 const IS_SCALAR: bool = false;
+const CONTACT_IS_MIXED: bool = false;
 const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
 const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
 @group(0) @binding(3) var<storage, read> stroke_buf: array<vec4<f32>>;
@@ -232,8 +272,109 @@ fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
     }
     return stroke_buf[idx];
 }
+fn read_contact_mixed_cov(slot: u32, lx: u32, ly: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_tip(idx: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_mixed_tip(idx: u32) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+fn read_contact_mixed_tip_cov(idx: u32) -> f32 {
+    return 0.0;
+}
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return working_unassociate(raw);
+}
+"#;
+
+const RESOLVE_CONTACT_F32_IO: &str = r#"
+const IS_SCALAR: bool = true;
+const CONTACT_IS_MIXED: bool = false;
+const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
+const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
+@group(0) @binding(3) var<storage, read> stroke_buf: array<f32>;
+@group(0) @binding(7) var<storage, read> preview_buf: array<f32>;
+fn read_field_word(slot: u32, lx: u32, ly: u32) -> u32 {
+    return 0u;
+}
+fn read_stroke_alpha(slot: u32, lx: u32, ly: u32) -> f32 {
+    let idx = (slot & PREVIEW_SLOT_MASK) * 4096u + ly * 64u + lx;
+    if (slot & PREVIEW_SLOT_BIT) != 0u {
+        return preview_buf[idx];
+    }
+    return stroke_buf[idx];
+}
+fn read_stroke_alpha_2x2(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, read_stroke_alpha(slot, lx, ly));
+}
+fn read_contact_mixed_cov(slot: u32, lx: u32, ly: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_tip(idx: u32) -> f32 {
+    return preview_buf[idx];
+}
+fn read_contact_mixed_tip(idx: u32) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+fn read_contact_mixed_tip_cov(idx: u32) -> f32 {
+    return 0.0;
+}
+fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
+    return params.constant_color.rgb;
+}
+"#;
+
+const RESOLVE_CONTACT_MIXED_IO: &str = r#"
+const IS_SCALAR: bool = false;
+const CONTACT_IS_MIXED: bool = true;
+const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
+const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
+@group(0) @binding(3) var<storage, read> stroke_buf: array<f32>;
+@group(0) @binding(7) var<storage, read> preview_buf: array<f32>;
+fn read_field_word(slot: u32, lx: u32, ly: u32) -> u32 {
+    return 0u;
+}
+fn read_stroke_alpha(slot: u32, lx: u32, ly: u32) -> f32 {
+    return 0.0;
+}
+fn read_stroke_alpha_2x2(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
+    let base = ((slot & PREVIEW_SLOT_MASK) * 4096u + ly * 64u + lx) * 5u;
+    return vec4<f32>(
+        stroke_buf[base],
+        stroke_buf[base + 1u],
+        stroke_buf[base + 2u],
+        stroke_buf[base + 3u],
+    );
+}
+fn read_contact_mixed_cov(slot: u32, lx: u32, ly: u32) -> f32 {
+    let base = ((slot & PREVIEW_SLOT_MASK) * 4096u + ly * 64u + lx) * 5u;
+    return stroke_buf[base + 4u];
+}
+fn read_contact_tip(idx: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_mixed_tip(idx: u32) -> vec4<f32> {
+    let base = idx * 5u;
+    return vec4<f32>(
+        preview_buf[base],
+        preview_buf[base + 1u],
+        preview_buf[base + 2u],
+        preview_buf[base + 3u],
+    );
+}
+fn read_contact_mixed_tip_cov(idx: u32) -> f32 {
+    return preview_buf[idx * 5u + 4u];
+}
+fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
+    return params.constant_color.rgb;
 }
 "#;
 
@@ -249,6 +390,9 @@ fn box_slot_empty(start: vec2<u32>, box_size: vec2<u32>) -> bool {
     }
     if slot_at(tx, ty) >= 0 {
         return false;
+    }
+    if RESOLVE_ROUTE == ROUTE_CONTACT {
+        return params.preview_slots.x < 0;
     }
     let preview_shift = (params.out_origin_reduce.z >> 4u) & 0xfu;
     if preview_shift > 0u && preview_slot_at(start, preview_shift) >= 0 {
@@ -304,6 +448,7 @@ pub(crate) const SECOND_MODES: [StorageMode; 4] =
 
 const RESOLVE_REDUCED_COMMON: &str = r#"
 const IS_SCALAR: bool = false;
+const CONTACT_IS_MIXED: bool = false;
 const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
 const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
 @group(0) @binding(3) var<storage, read> stroke_buf: array<vec2<u32>>;
@@ -329,6 +474,18 @@ fn box_slot_empty(start: vec2<u32>, box_size: vec2<u32>) -> bool {
 }
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
     return params.constant_color.rgb;
+}
+fn read_contact_mixed_cov(slot: u32, lx: u32, ly: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_tip(idx: u32) -> f32 {
+    return 0.0;
+}
+fn read_contact_mixed_tip(idx: u32) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+fn read_contact_mixed_tip_cov(idx: u32) -> f32 {
+    return 0.0;
 }
 fn read_field_word(slot: u32, lx: u32, ly: u32) -> u32 {
     return 0u;
@@ -578,6 +735,8 @@ fn resolve_io(mode: StorageMode) -> [&'static str; 2] {
         StorageMode::ColorHdr16 => [RESOLVE_COLOR_HDR16_IO, FIELD_READ_PAIRS],
         StorageMode::ColorF32 => [RESOLVE_COLOR_F32_IO, FIELD_READ_WIDE],
         StorageMode::ReducedSingle | StorageMode::ReducedAnchor4 => [RESOLVE_REDUCED_COMMON, ""],
+        StorageMode::ContactF32 => [RESOLVE_CONTACT_F32_IO, ""],
+        StorageMode::ContactMixed => [RESOLVE_CONTACT_MIXED_IO, ""],
     }
 }
 
@@ -630,6 +789,7 @@ pub(crate) enum ResolveRoute {
     OrderedDirect,
     OrderedSeparate,
     Fast,
+    Contact,
 }
 
 pub(crate) fn least_share_shift(route: ResolveRoute) -> u32 {
@@ -660,6 +820,13 @@ const RESOLVE_EDGED_ONLY: &[(&str, f64)] = &[("RESOLVE_WET_EDGE", 1.0)];
 const RESOLVE_PLAIN_SECOND_ONLY: &[(&str, f64)] = &[("RESOLVE_ROUTE", 5.0), ("RESOLVE_SECOND", 1.0)];
 const RESOLVE_PLAIN_EDGED_SECOND_ONLY: &[(&str, f64)] = &[("RESOLVE_ROUTE", 5.0), ("RESOLVE_WET_EDGE", 1.0), ("RESOLVE_SECOND", 1.0)];
 const RESOLVE_ORDERED_SECOND_ONLY: &[(&str, f64)] = &[("RESOLVE_ROUTE", 2.0), ("RESOLVE_SECOND", 1.0)];
+const RESOLVE_CONTACT_ONLY: &[(&str, f64)] = &[("RESOLVE_ROUTE", 6.0)];
+const CONTACT_ACCUM_CONSTANTS: [&[(&str, f64)]; 4] = [
+    &[("CONTACT_COPIES", 0.0), ("CONTACT_HARD", 0.0)],
+    &[("CONTACT_COPIES", 1.0), ("CONTACT_HARD", 0.0)],
+    &[("CONTACT_COPIES", 0.0), ("CONTACT_HARD", 1.0)],
+    &[("CONTACT_COPIES", 1.0), ("CONTACT_HARD", 1.0)],
+];
 const EDGE_DEPTH_ONLY: &[(&str, f64)] = &[("ACCUM_EDGE_DEPTH", 1.0)];
 const FAST_MODES: [StorageMode; 2] = [StorageMode::Scalar, StorageMode::ColorSdr];
 
@@ -730,7 +897,66 @@ fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode, paper: bool
                 DIRECT_PACK_WGSL, ACCUM_GRAIN_SAMPLE, include_str!("accum_color.wgsl"),
             ]).into_owned()
         }
+        StorageMode::ContactF32 | StorageMode::ContactMixed => unreachable!("contact storage uses contact_accum_wgsl"),
     }
+}
+
+pub(crate) fn contact_accum_wgsl(space: layer_core::color::RgbSpace) -> String {
+    let working = working_color::source(space);
+    compose_wgsl(&[
+        working.as_str(),
+        include_str!("../brush_types.wgsl"),
+        include_str!("../brush_textures.wgsl"),
+        include_str!("../selection_clip.wgsl"),
+        include_str!("../brush_math.wgsl"),
+        include_str!("../paper_sample.wgsl"),
+        include_str!("../round_fade.wgsl"),
+        include_str!("../analytic_coverage.wgsl"),
+        include_str!("../brush_coverage.wgsl"),
+        include_str!("../contact_field.wgsl"),
+        include_str!("../contact.wgsl"),
+        include_str!("../relief_absent.wgsl"),
+        include_str!("../brush_footprint.wgsl"),
+        include_str!("../brush_alpha.wgsl"),
+        include_str!("../preview.wgsl"),
+        include_str!("../contact_step.wgsl"),
+        include_str!("contact_accum.wgsl"),
+    ])
+    .replace("override CONTACT_FLAGS: u32 = 4294967295u;", "const CONTACT_FLAGS: u32 = 4294967295u;")
+    .replace("override CONTACT_ABSENT: u32 = 0u;", "const CONTACT_ABSENT: u32 = 64u;")
+    .replace("override FOOTPRINT_GRAIN: bool = true;", "const FOOTPRINT_GRAIN: bool = true;")
+}
+
+pub(crate) fn contact_accum_mixed_wgsl(space: layer_core::color::RgbSpace) -> String {
+    let working = working_color::source(space);
+    compose_wgsl(&[
+        working.as_str(),
+        include_str!("../blend_codes.wgsl"),
+        include_str!("../brush_types.wgsl"),
+        include_str!("../brush_textures.wgsl"),
+        include_str!("../selection_clip.wgsl"),
+        include_str!("../brush_math.wgsl"),
+        include_str!("../paper_sample.wgsl"),
+        include_str!("../round_fade.wgsl"),
+        include_str!("../analytic_coverage.wgsl"),
+        include_str!("../brush_coverage.wgsl"),
+        include_str!("../contact_field.wgsl"),
+        include_str!("../contact.wgsl"),
+        include_str!("../relief_absent.wgsl"),
+        include_str!("../brush_footprint.wgsl"),
+        include_str!("../brush_alpha.wgsl"),
+        include_str!("../preview.wgsl"),
+        include_str!("../contact_step.wgsl"),
+        include_str!("contact_accum_mixed.wgsl"),
+    ])
+    .replace("override CONTACT_FLAGS: u32 = 4294967295u;", "const CONTACT_FLAGS: u32 = 4294967295u;")
+    .replace("override CONTACT_ABSENT: u32 = 0u;", "const CONTACT_ABSENT: u32 = 64u;")
+    .replace("override FOOTPRINT_GRAIN: bool = true;", "const FOOTPRINT_GRAIN: bool = true;")
+}
+
+pub(crate) fn contact_promote_wgsl(space: layer_core::color::RgbSpace) -> String {
+    let working = working_color::source(space);
+    compose_wgsl(&[working.as_str(), include_str!("contact_promote.wgsl")]).into_owned()
 }
 
 fn promote_wgsl() -> String {
@@ -1060,12 +1286,13 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize, paper: b
 
 #[derive(Clone)]
 pub(crate) struct ResolvePipelines {
-    pub plain: [[Deferred<wgpu::ComputePipeline>; StorageMode::COUNT]; 2],
+    pub plain: [[Deferred<wgpu::ComputePipeline>; StorageMode::STAMP_MODES.len()]; 2],
     pub plain_edged: [[Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()]; 2],
     pub direct: [[Deferred<wgpu::ComputePipeline>; 2]; 2],
     pub ordered: [[Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()]; 2],
     pub wet: [[[Deferred<wgpu::ComputePipeline>; WET_MODES.len()]; 2]; 2],
     pub fast: [[Deferred<wgpu::ComputePipeline>; FAST_MODES.len()]; 2],
+    pub contact: [[Deferred<wgpu::ComputePipeline>; 2]; 2],
     pub plain_second: [[[Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()]; 2]; 2],
     pub ordered_second: [[Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()]; 2],
     pub wet_second: [[[Deferred<wgpu::ComputePipeline>; WET_MODES.len()]; 2]; 2],
@@ -1082,12 +1309,14 @@ impl ResolvePipelines {
         };
         let f32_m = StorageMode::ColorF32;
         Self {
-            plain: [0, 1].map(|h| StorageMode::ALL.map(|m| make(h, m, "plain", RESOLVE_PLAIN_ONLY))),
+            plain: [0, 1].map(|h| StorageMode::STAMP_MODES.map(|m| make(h, m, "plain", RESOLVE_PLAIN_ONLY))),
             plain_edged: [0, 1].map(|h| SECOND_MODES.map(|m| make(h, m, "edged", RESOLVE_PLAIN_EDGED_ONLY))),
             direct: [0, 1].map(|h| [("packed", &[("RESOLVE_ROUTE", 1.0)][..]), ("direct", &[("RESOLVE_ROUTE", 3.0)][..])].map(|(l, c)| make(h, f32_m, l, c))),
             ordered: [0, 1].map(|h| SECOND_MODES.map(|m| make(h, m, "ordered", &[("RESOLVE_ROUTE", 2.0)]))),
             wet: [(RESOLVE_WET_ONLY, "wet"), (RESOLVE_WET_EDGED_ONLY, "wet edged")].map(|(c, l)| [0, 1].map(|h| WET_MODES.map(|m| make(h, m, l, c)))),
             fast: [0, 1].map(|h| FAST_MODES.map(|m| make(h, m, "fast", &[("RESOLVE_FAST", 1.0)]))),
+            contact: [StorageMode::ContactF32, StorageMode::ContactMixed]
+                .map(|m| [0, 1].map(|h| make(h, m, "contact", RESOLVE_CONTACT_ONLY))),
             plain_second: [(RESOLVE_PLAIN_SECOND_ONLY, "plain second"), (RESOLVE_PLAIN_EDGED_SECOND_ONLY, "plain edged second")].map(|(c, l)| [0, 1].map(|h| SECOND_MODES.map(|m| make(h, m, l, c)))),
             ordered_second: [0, 1].map(|h| SECOND_MODES.map(|m| make(h, m, "ordered second", RESOLVE_ORDERED_SECOND_ONLY))),
             wet_second: [(RESOLVE_WET_SECOND_ONLY, "wet second"), (RESOLVE_WET_EDGED_SECOND_ONLY, "wet edged second")].map(|(c, l)| [0, 1].map(|h| WET_MODES.map(|m| make(h, m, l, c)))),
@@ -1106,12 +1335,16 @@ impl ResolvePipelines {
             };
         }
         match route {
-            ResolveRoute::Plain => &self.plain[h][mode.index()],
+            ResolveRoute::Plain => { debug_assert!(!mode.is_contact()); &self.plain[h][mode.index()] }
             ResolveRoute::PlainEdged => &self.plain_edged[h][pos(&SECOND_MODES)],
             ResolveRoute::Wet | ResolveRoute::WetEdged => &self.wet[usize::from(route == ResolveRoute::WetEdged)][h][pos(&WET_MODES)],
             ResolveRoute::OrderedPacked | ResolveRoute::OrderedDirect => { debug_assert_eq!(mode, StorageMode::ColorF32); &self.direct[h][usize::from(route == ResolveRoute::OrderedDirect)] }
             ResolveRoute::OrderedSeparate => &self.ordered[h][pos(&SECOND_MODES)],
             ResolveRoute::Fast => &self.fast[h][pos(&FAST_MODES)],
+            ResolveRoute::Contact => {
+                debug_assert!(mode.is_contact());
+                &self.contact[usize::from(mode.is_contact_mixed())][h]
+            }
         }
     }
 }
@@ -1119,6 +1352,9 @@ impl ResolvePipelines {
 #[derive(Clone)]
 pub(crate) struct StampPipelines {
     pub accum_data_layout: crate::bindings::Layout,
+    pub contact_accum_data_layout: crate::bindings::Layout,
+    pub contact_accum_mixed_data_layout: crate::bindings::Layout,
+    pub contact_promote_layout: crate::bindings::Layout,
     pub accum_tex_layout: crate::bindings::Layout,
     pub accum_tex_paper_layout: crate::bindings::Layout,
     pub resolve_layout: crate::bindings::Layout,
@@ -1139,7 +1375,10 @@ pub(crate) struct StampPipelines {
     pub wet_walk_weigh_layout: crate::bindings::Layout,
     pub wet_walk_layout: crate::bindings::Layout,
     pub wet_deposit_data_layout: crate::bindings::Layout,
-    pub accum: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; StorageMode::COUNT],
+    pub accum: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; StorageMode::STAMP_MODES.len()],
+    pub contact_accum: [Deferred<wgpu::ComputePipeline>; 4],
+    pub contact_accum_mixed: [Deferred<wgpu::ComputePipeline>; 4],
+    pub contact_promote: Deferred<wgpu::ComputePipeline>,
     pub accum_paper: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; SECOND_MODES.len()],
     pub accum_color_fast: [Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS],
     pub accum_edge_depth: Deferred<wgpu::ComputePipeline>,
@@ -1202,7 +1441,12 @@ impl StampPipelines {
         )
     }
 
-    pub fn new(device: &PipelineDevice, target_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &PipelineDevice,
+        style_layout: &wgpu::BindGroupLayout,
+        target_layout: &wgpu::BindGroupLayout,
+        advanced_texture_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
         let accum_data_layout = bindings::layout(
             device,
             "stamp accum data",
@@ -1210,6 +1454,42 @@ impl StampPipelines {
                 bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
                 bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
                 bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+            ],
+        );
+        let contact_accum_data_layout = bindings::layout(
+            device,
+            "contact accum data",
+            &[
+                bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+                bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+                bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+            ],
+        );
+        let contact_accum_mixed_data_layout = bindings::layout(
+            device,
+            "contact accum mixed data",
+            &[
+                bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+                bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+                bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+                bindings::float_texture(3, wgpu::ShaderStages::COMPUTE, device),
+            ],
+        );
+        let contact_promote_layout = bindings::layout(
+            device,
+            "contact promote",
+            &[
+                bindings::buffer(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Uniform,
+                    false,
+                    NonZeroU64::new(std::mem::size_of::<ContactPromoteParams>() as u64),
+                ),
+                bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+                bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+                bindings::buffer(3, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+                bindings::float_texture(4, wgpu::ShaderStages::COMPUTE, device),
             ],
         );
         let paper_entries = [
@@ -1409,6 +1689,15 @@ impl StampPipelines {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts, immediate_size: 0 })
         };
         let accum_pl_layout = pl("stamp accum layout", &[Some(&accum_data_layout), Some(&accum_tex_layout), Some(target_layout)]);
+        let contact_accum_pl_layout = pl(
+            "contact accum layout",
+            &[Some(style_layout), Some(target_layout), Some(&contact_accum_data_layout), Some(advanced_texture_layout)],
+        );
+        let contact_accum_mixed_pl_layout = pl(
+            "contact accum mixed layout",
+            &[Some(style_layout), Some(target_layout), Some(&contact_accum_mixed_data_layout), Some(advanced_texture_layout)],
+        );
+        let contact_promote_pl_layout = pl("contact promote layout", &[Some(&contact_promote_layout)]);
         let accum_paper_pl_layout = pl("stamp accum paper layout", &[Some(&accum_data_layout), Some(&accum_tex_paper_layout), Some(target_layout)]);
         let resolve_pl_layout = pl("stamp resolve layout", &[Some(&resolve_layout), Some(target_layout)]);
         let resolve_half_pl_layout = pl("stamp resolve half layout", &[Some(&resolve_half_layout), Some(target_layout)]);
@@ -1430,14 +1719,7 @@ impl StampPipelines {
         let wet_deposit_pl_layout = pl("stamp wet deposit layout", &[Some(&wet_deposit_data_layout), Some(&accum_tex_layout)]);
         let wet_deposit_paper_pl_layout = pl("stamp wet deposit paper layout", &[Some(&wet_deposit_data_layout), Some(&accum_tex_paper_layout)]);
 
-        let modes = [
-            StorageMode::Scalar,
-            StorageMode::ColorSdr,
-            StorageMode::ColorHdr16,
-            StorageMode::ColorF32,
-            StorageMode::ReducedSingle,
-            StorageMode::ReducedAnchor4,
-        ];
+        let modes = StorageMode::STAMP_MODES;
         let space = device.working_space();
         let sampling = device.float_sampling_wgsl();
         let accum_shaders = modes.map(|mode| {
@@ -1447,6 +1729,36 @@ impl StampPipelines {
             let used = accum_mode_used(modes[i]);
             accum_variants(device, format!("stamp accum {:?}", modes[i]), &accum_pl_layout, &accum_shaders[i], used, false)
         });
+        let contact_accum_shader = Deferred::wgsl(device, "contact accum", contact_accum_wgsl(space));
+        let contact_accum = std::array::from_fn(|i| {
+            Deferred::compute_with_constants(
+                device,
+                format!("contact accum {i}"),
+                &contact_accum_pl_layout,
+                &contact_accum_shader,
+                "main",
+                CONTACT_ACCUM_CONSTANTS[i],
+            )
+        });
+        let contact_accum_mixed_shader = Deferred::wgsl(device, "contact accum mixed", contact_accum_mixed_wgsl(space));
+        let contact_accum_mixed = std::array::from_fn(|i| {
+            Deferred::compute_with_constants(
+                device,
+                format!("contact accum mixed {i}"),
+                &contact_accum_mixed_pl_layout,
+                &contact_accum_mixed_shader,
+                "main",
+                CONTACT_ACCUM_CONSTANTS[i],
+            )
+        });
+        let contact_promote_shader = Deferred::wgsl(device, "contact promote", contact_promote_wgsl(space));
+        let contact_promote = Deferred::compute(
+            device,
+            "contact promote",
+            &contact_promote_pl_layout,
+            &contact_promote_shader,
+            "main",
+        );
         let accum_paper = std::array::from_fn(|i| {
             let mode = SECOND_MODES[i];
             let shader = Deferred::wgsl(device, "stamp accum paper", accum_wgsl(space, mode, true));
@@ -1459,10 +1771,10 @@ impl StampPipelines {
         let accum_edge_depth = Deferred::compute_with_constants(
             device, "stamp accum edge depth", &accum_pl_layout, &accum_shaders[StorageMode::Scalar.index()], "main", EDGE_DEPTH_ONLY,
         );
-        let resolve_shaders = modes.map(|mode| {
+        let resolve_shaders = StorageMode::ALL.map(|mode| {
             Deferred::wgsl(device, "stamp resolve", resolve_wgsl(space, sampling, mode, ResolveOut::Rgba32Float))
         });
-        let resolve_half_shaders = modes.map(|mode| {
+        let resolve_half_shaders = StorageMode::ALL.map(|mode| {
             Deferred::wgsl(device, "stamp resolve half", resolve_wgsl(space, sampling, mode, ResolveOut::Rgba16Float))
         });
         let resolve_sets = [
@@ -1562,6 +1874,9 @@ impl StampPipelines {
 
         Self {
             accum_data_layout,
+            contact_accum_data_layout,
+            contact_accum_mixed_data_layout,
+            contact_promote_layout,
             accum_tex_layout,
             accum_tex_paper_layout,
             resolve_layout,
@@ -1583,6 +1898,9 @@ impl StampPipelines {
             wet_walk_layout,
             wet_deposit_data_layout,
             accum,
+            contact_accum,
+            contact_accum_mixed,
+            contact_promote,
             accum_paper,
             accum_color_fast,
             accum_edge_depth,
@@ -1619,7 +1937,50 @@ impl StampPipelines {
     fn paper_mode_index(mode: StorageMode) -> Option<usize> { SECOND_MODES.iter().position(|&m| m == mode) }
 
     pub fn accum_pipeline(&self, mode: StorageMode, variant: usize) -> &Deferred<wgpu::ComputePipeline> {
+        debug_assert!(!mode.is_contact());
         &self.accum[mode.index()][variant]
+    }
+
+    pub fn contact_accum_pipeline(&self, copies: bool, hard: bool) -> &Deferred<wgpu::ComputePipeline> {
+        &self.contact_accum[usize::from(copies) | (usize::from(hard) << 1)]
+    }
+
+    pub fn contact_accum_mixed_pipeline(&self, copies: bool, hard: bool) -> &Deferred<wgpu::ComputePipeline> {
+        &self.contact_accum_mixed[usize::from(copies) | (usize::from(hard) << 1)]
+    }
+
+    pub fn contact_resolve_pipelines(&self, include_half: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        self.contact_mode_resolve_pipelines(StorageMode::ContactF32, include_half)
+    }
+
+    pub fn contact_mixed_resolve_pipelines(&self, include_half: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        self.contact_mode_resolve_pipelines(StorageMode::ContactMixed, include_half)
+    }
+
+    fn contact_mode_resolve_pipelines(&self, mode: StorageMode, include_half: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        [Some(false), include_half.then_some(true)]
+            .into_iter()
+            .flatten()
+            .flat_map(move |half| {
+                [
+                    self.color_resolve_entry(mode, half, ResolveRoute::Contact, false, false),
+                    self.color_resolve_entry(mode, half, ResolveRoute::Contact, false, true),
+                ]
+            })
+    }
+
+    pub fn contact_pipelines(&self, copies: bool, hard: bool, include_half: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        std::iter::once(self.contact_accum_pipeline(copies, hard))
+            .chain(self.contact_resolve_pipelines(include_half))
+    }
+
+    pub fn contact_mixed_pipelines(&self, copies: bool, hard: bool, include_half: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        [
+            self.contact_accum_mixed_pipeline(copies, hard),
+            &self.contact_promote,
+        ]
+        .into_iter()
+        .chain(self.contact_mixed_resolve_pipelines(include_half))
     }
 
     pub fn accum_pipeline_for(&self, mode: StorageMode, variant: usize, paper: bool) -> &Deferred<wgpu::ComputePipeline> {
@@ -1628,7 +1989,8 @@ impl StampPipelines {
     }
 
     pub fn accum_pipelines(&self, mode: StorageMode, variants: u32) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        (0..ACCUM_VARIANTS).filter(move |v| variants & (1 << v) != 0).map(move |v| self.accum_pipeline(mode, v))
+        (!mode.is_contact()).then_some(0..ACCUM_VARIANTS).into_iter().flatten()
+            .filter(move |v| variants & (1 << v) != 0).map(move |v| self.accum_pipeline(mode, v))
     }
 
     pub fn accum_paper_pipelines(&self, mode: StorageMode, variants: u32) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
@@ -2091,7 +2453,20 @@ mod tests {
                 let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);
                 check_resolve(&format!("stamp resolve fast {mode:?}"), &src, &[("RESOLVE_FAST", 1.0)]);
             }
+            for contact_mode in [StorageMode::ContactF32, StorageMode::ContactMixed] {
+                let contact_src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, contact_mode, out);
+                check_resolve(&format!("stamp resolve contact {contact_mode:?}"), &contact_src, RESOLVE_CONTACT_ONLY);
+            }
         }
+        for (label, src) in [
+            ("contact accum", contact_accum_wgsl(layer_core::color::RgbSpace::Srgb)),
+            ("contact accum mixed", contact_accum_mixed_wgsl(layer_core::color::RgbSpace::Srgb)),
+        ] {
+            for (i, constants) in CONTACT_ACCUM_CONSTANTS.iter().enumerate() {
+                check(&format!("{label} {i}"), &src, constants);
+            }
+        }
+        check("contact promote", &contact_promote_wgsl(layer_core::color::RgbSpace::Srgb), &[]);
         for mode in [StorageMode::Scalar, StorageMode::ColorF32] {
             let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, ResolveOut::Mask);
             check(&format!("stamp resolve mask {mode:?}"), &src, &[]);
@@ -2182,6 +2557,123 @@ mod tests {
         ] {
             for required in ["paper_tooth_tex", "paper_tooth_sampler", "paper_tooth_frame"] {
                 assert!(src.contains(required), "paper WGSL must contain {required}");
+            }
+        }
+    }
+
+    #[test]
+    fn contact_f32_wgsl_validates_within_storage_buffer_limit() {
+        let count_resources = |module: &naga::Module, info: &naga::valid::ModuleInfo, ep_idx: usize| {
+            let ep_info = info.get_entry_point(ep_idx);
+            let mut storage = 0usize;
+            let mut sampled_textures = 0usize;
+            for (handle, gv) in module.global_variables.iter() {
+                if ep_info[handle].is_empty() {
+                    continue;
+                }
+                if matches!(gv.space, naga::AddressSpace::Storage { .. }) {
+                    storage += 1;
+                }
+                if matches!(
+                    module.types[gv.ty].inner,
+                    naga::TypeInner::Image { class: naga::ImageClass::Sampled { .. }, .. }
+                ) {
+                    sampled_textures += 1;
+                }
+            }
+            (storage, sampled_textures)
+        };
+        for space in [layer_core::color::RgbSpace::Srgb, layer_core::color::RgbSpace::DisplayP3] {
+            for (label, accum_src) in [
+                ("contact_accum", contact_accum_wgsl(space)),
+                ("contact_accum_mixed", contact_accum_mixed_wgsl(space)),
+            ] {
+                let module = naga::front::wgsl::parse_str(&accum_src).unwrap();
+                let info = naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::empty(),
+                )
+                .validate(&module)
+                .unwrap();
+                assert!(crate::shader_limits::tests::dynamic_buffer_vector_accesses(&module, &info, true).is_empty());
+                assert_eq!(crate::shader_limits::tests::spirv_dynamic_buffer_vector_chains(&module, &info, "main"), 0);
+                assert!(crate::shader_limits::tests::loop_depth(&module, &module.entry_points[0].function.body) <= 3);
+                let (storage, textures) = count_resources(&module, &info, 0);
+                assert!(storage <= 4, "{label} ({space:?}) uses {storage} storage buffers");
+                assert!(textures <= 16, "{label} ({space:?}) uses {textures} sampled textures");
+                let total_storage = module
+                    .global_variables
+                    .iter()
+                    .filter(|(_, gv)| matches!(gv.space, naga::AddressSpace::Storage { .. }))
+                    .count();
+                assert!(total_storage <= 4, "{label} ({space:?}) declares {total_storage} storage buffers");
+                for constants in CONTACT_ACCUM_CONSTANTS {
+                    let map: naga::back::PipelineConstants = constants.iter().map(|&(k, v)| (k.to_owned(), v)).collect();
+                    naga::back::pipeline_constants::process_overrides(
+                        &module,
+                        &info,
+                        Some((naga::ShaderStage::Compute, "main")),
+                        &map,
+                    )
+                    .unwrap();
+                }
+            }
+            let promote_src = contact_promote_wgsl(space);
+            let pmod = naga::front::wgsl::parse_str(&promote_src).unwrap();
+            let pinfo = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&pmod)
+            .unwrap();
+            assert!(crate::shader_limits::tests::dynamic_buffer_vector_accesses(&pmod, &pinfo, true).is_empty());
+            assert_eq!(crate::shader_limits::tests::spirv_dynamic_buffer_vector_chains(&pmod, &pinfo, "main"), 0);
+            assert_eq!(crate::shader_limits::tests::loop_depth(&pmod, &pmod.entry_points[0].function.body), 0);
+            let (p_storage, p_textures) = count_resources(&pmod, &pinfo, 0);
+            assert!(p_storage <= 4, "contact_promote ({space:?}) uses {p_storage} storage buffers");
+            assert!(p_textures <= 16, "contact_promote ({space:?}) uses {p_textures} sampled textures");
+            for filterable in [false, true] {
+                let sampling = crate::pipeline_device::float_sampling_wgsl(filterable);
+                for out in [ResolveOut::Rgba32Float, ResolveOut::Rgba16Float] {
+                    for contact_mode in [StorageMode::ContactF32, StorageMode::ContactMixed] {
+                        let resolve_src = resolve_wgsl(space, sampling, contact_mode, out);
+                        let rmod = naga::front::wgsl::parse_str(&resolve_src).unwrap();
+                        let rinfo = naga::valid::Validator::new(
+                            naga::valid::ValidationFlags::all(),
+                            naga::valid::Capabilities::empty(),
+                        )
+                        .validate(&rmod)
+                        .unwrap();
+                        assert!(crate::shader_limits::tests::dynamic_buffer_vector_accesses(&rmod, &rinfo, true).is_empty());
+                        let total_resolve_storage = rmod
+                            .global_variables
+                            .iter()
+                            .filter(|(_, gv)| matches!(gv.space, naga::AddressSpace::Storage { .. }))
+                            .count();
+                        assert!(total_resolve_storage <= 4, "contact resolve {contact_mode:?} declares {total_resolve_storage} storage buffers");
+                        for (ep_idx, ep) in rmod.entry_points.iter().enumerate() {
+                            let (ep_storage, ep_textures) = count_resources(&rmod, &rinfo, ep_idx);
+                            assert!(ep_storage <= 4, "contact resolve {contact_mode:?} {} uses {ep_storage} storage buffers", ep.name);
+                            assert!(ep_textures <= 16, "contact resolve {contact_mode:?} {} uses {ep_textures} sampled textures", ep.name);
+                            assert!(crate::shader_limits::tests::loop_depth(&rmod, &ep.function.body) <= 3);
+                            let map: naga::back::PipelineConstants =
+                                RESOLVE_CONTACT_ONLY.iter().map(|&(k, v)| (k.to_owned(), v)).collect();
+                            naga::back::pipeline_constants::process_overrides(
+                                &rmod,
+                                &rinfo,
+                                Some((naga::ShaderStage::Compute, &ep.name)),
+                                &map,
+                            )
+                            .unwrap();
+                            if !filterable {
+                                assert_eq!(
+                                    crate::shader_limits::tests::spirv_dynamic_buffer_vector_chains(&rmod, &rinfo, &ep.name),
+                                    0
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }

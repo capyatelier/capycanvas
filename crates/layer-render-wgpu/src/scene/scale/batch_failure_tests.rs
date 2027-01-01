@@ -495,7 +495,7 @@ fn pending_level_4_stamp_group_survives_blocked_step_and_encode_failure() {
         rendering: BrushRendering { blend_mode: BrushBlendMode::Normal, accumulation: BrushAccumulation::Flow, anti_aliasing: true, ..Default::default() },
         wet_mix: Default::default(), transport: None, deform: Default::default(), blender: Default::default(),
         contact: None, full_contacts_cover_end_pose: false, liquify: None, retouch: None, selection: None,
-        ordered_stamp: false, classic_tip_lod: false, sharp_grain: false, recursive_mixing: false, wide_on_screen: false,
+        ordered_stamp: false, classic_tip_lod: false, sharp_grain: false, recursive_mixing: false, wide_on_screen: false, pooled_contact: false,
         burnt_edge_blend: BrushBlendMode::Multiply, gamma_blend: false, native_grain: true, grain_ceiling_mapped: false, symmetry: None,
     };
     let setup = |decoded: &[[u32; 2]]| {

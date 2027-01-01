@@ -65,6 +65,32 @@ pub(crate) fn dab_tilt_fade(dab: &Dab, display_shift: u32) -> [f32; 2] {
     [fade[0] * scale, fade[1] * scale]
 }
 
+pub(crate) const CONTACT_JOB_FRESH: u32 = 1;
+pub(crate) const CONTACT_JOB_DENSE: u32 = 2;
+pub(crate) const CONTACT_JOB_HAS_BASE: u32 = 4;
+pub(crate) const CONTACT_JOB_BASE_U8: u32 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContactSlotJob {
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub slot_idx: u32,
+    pub flags: u32,
+    pub clip_min: u32,
+    pub clip_max: u32,
+    pub dab_start: u32,
+    pub dab_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContactPromoteParams {
+    pub pigment_opacity: [f32; 4],
+    pub page_origin_extent: [u32; 4],
+    pub flags_count: [u32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TileJob {
@@ -399,6 +425,8 @@ unsafe impl PodBytes for [u32; 2] {}
 unsafe impl PodBytes for [u32; 4] {}
 unsafe impl PodBytes for [f32; 4] {}
 unsafe impl PodBytes for TileJob {}
+unsafe impl PodBytes for ContactSlotJob {}
+unsafe impl PodBytes for ContactPromoteParams {}
 unsafe impl PodBytes for CompactDab {}
 unsafe impl PodBytes for DabExtra {}
 unsafe impl PodBytes for AccumUniform {}

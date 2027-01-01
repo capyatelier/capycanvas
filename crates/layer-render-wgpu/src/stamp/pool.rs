@@ -19,11 +19,23 @@ pub(crate) enum StorageMode {
     ColorF32 = 3,
     ReducedSingle = 4,
     ReducedAnchor4 = 5,
+    ContactF32 = 6,
+    ContactMixed = 7,
 }
 
 impl StorageMode {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 8;
     pub const ALL: [Self; Self::COUNT] = [
+        Self::Scalar,
+        Self::ColorSdr,
+        Self::ColorHdr16,
+        Self::ColorF32,
+        Self::ReducedSingle,
+        Self::ReducedAnchor4,
+        Self::ContactF32,
+        Self::ContactMixed,
+    ];
+    pub const STAMP_MODES: [Self; 6] = [
         Self::Scalar,
         Self::ColorSdr,
         Self::ColorHdr16,
@@ -32,6 +44,8 @@ impl StorageMode {
         Self::ReducedAnchor4,
     ];
     pub const BY_RANK_DESC: [Self; Self::COUNT] = [
+        Self::ContactMixed,
+        Self::ContactF32,
         Self::ColorF32,
         Self::ColorHdr16,
         Self::ColorSdr,
@@ -45,8 +59,10 @@ impl StorageMode {
             Self::ReducedSingle => (32 * 32 * 2) as u64,
             Self::ReducedAnchor4 => (32 * 32 * 8) as u64,
             Self::Scalar => (SLOT_SIDE * SLOT_SIDE * 2) as u64,
+            Self::ContactF32 => (SLOT_SIDE * SLOT_SIDE * 4) as u64,
             Self::ColorSdr | Self::ColorHdr16 => (SLOT_SIDE * SLOT_SIDE * 8) as u64,
             Self::ColorF32 => (SLOT_SIDE * SLOT_SIDE * 16) as u64,
+            Self::ContactMixed => (SLOT_SIDE * SLOT_SIDE * 5 * 4) as u64,
         }
     }
 
@@ -58,6 +74,14 @@ impl StorageMode {
         matches!(self, Self::ReducedSingle | Self::ReducedAnchor4)
     }
 
+    pub const fn is_contact(self) -> bool {
+        matches!(self, Self::ContactF32 | Self::ContactMixed)
+    }
+
+    pub const fn is_contact_mixed(self) -> bool {
+        matches!(self, Self::ContactMixed)
+    }
+
     pub const fn rank(self) -> u8 {
         match self {
             Self::ReducedSingle => 0,
@@ -66,6 +90,8 @@ impl StorageMode {
             Self::ColorSdr => 3,
             Self::ColorHdr16 => 4,
             Self::ColorF32 => 5,
+            Self::ContactF32 => 6,
+            Self::ContactMixed => 7,
         }
     }
 }
@@ -109,7 +135,8 @@ impl SlotPool {
             .min(limits.max_buffer_size);
         let max_wg_slots = ((limits.max_compute_workgroups_per_dimension / 16) * 16)
             .clamp(1, Self::MAX_BLOCK_SLOTS);
-        ((max_bytes / mode.slot_bytes()).min(u64::from(max_wg_slots)) as u32).max(1)
+        let slots = (max_bytes / mode.slot_bytes()).min(u64::from(max_wg_slots)) as u32;
+        ((slots / 16) * 16).max(1)
     }
 
     pub fn with_initial_capacity(
@@ -520,6 +547,23 @@ impl BlockPool {
     }
 
     pub fn first_reserved(&self) -> u32 { self.blocks.first().and_then(Option::as_ref).map_or(0, |b| b.reserved) }
+
+    pub fn first_growth_bytes(&mut self, count: usize) -> u64 {
+        if count == 0 {
+            return 0;
+        }
+        self.reclaim_completed();
+        match self.blocks.first_mut().and_then(Option::as_mut) {
+            Some(b0) => b0.growth_bytes(count),
+            None => {
+                let cap = (count as u32)
+                    .max(SlotPool::INITIAL_SLOTS)
+                    .next_power_of_two()
+                    .min(self.block_max_slots);
+                u64::from(cap) * self.mode.slot_bytes()
+            }
+        }
+    }
 
     pub fn extra_rooms(&mut self) -> Vec<u32> {
         self.reclaim_completed();

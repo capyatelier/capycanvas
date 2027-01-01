@@ -492,6 +492,7 @@ pub struct DabStyle {
     pub native_grain: bool,
     pub grain_ceiling_mapped: bool,
     pub wide_on_screen: bool,
+    pub pooled_contact: bool,
     pub symmetry: Option<DabSymmetry>,
 }
 impl DabStyle {
@@ -514,6 +515,10 @@ impl DabStyle {
 
     pub fn is_stamp(&self) -> bool {
         layer_core::is_stamp_config(self.execution, self.contact)
+    }
+
+    pub fn uses_stamp_storage(&self) -> bool {
+        self.is_stamp() || self.pooled_contact
     }
 
     pub fn hard_contact(&self) -> bool {
@@ -785,6 +790,7 @@ impl DabStyle {
             native_grain: brush.supports_native_stamp_grain(),
             grain_ceiling_mapped: brush.changes(layer_core::BrushTarget::GrainInteriorStreaks),
             wide_on_screen: false,
+            pooled_contact: false,
             symmetry: None,
         }
     }
@@ -1224,6 +1230,7 @@ pub fn stamp_second_style(style: &DabStyle, second: &SecondBrushStyle) -> DabSty
         symmetry: style.symmetry,
         paper: second.style.paper.clone().or_else(|| style.paper.clone()),
         grain_seed: second.style.grain_seed.or_else(|| style.grain_seed.map(|s| s ^ 0x5345_4332)),
+        pooled_contact: false,
         ..second.style.clone()
     }
 }
@@ -1246,6 +1253,7 @@ fn stamp_field_style(style: &DabStyle, tip: BrushTip, anti_aliasing: bool) -> Da
         selection: None,
         second_brush: None,
         second_color_tip: None,
+        pooled_contact: false,
         ..style.clone()
     }
 }

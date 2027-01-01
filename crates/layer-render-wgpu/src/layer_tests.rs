@@ -398,6 +398,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         native_grain,
         grain_ceiling_mapped,
         wide_on_screen: false,
+        pooled_contact: false,
         symmetry: None,
     }
 }

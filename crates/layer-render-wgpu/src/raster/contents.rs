@@ -100,6 +100,8 @@ impl StampView {
             if p.base.pages[i].root() == base.pages[i].root()
                 && p.roots.committed.root() == roots.committed.root()
                 && p.roots.tip.root() == roots.tip.root()
+                && p.roots.tip_id == roots.tip_id
+                && p.roots.tip_level == roots.tip_level
             {
                 return Self { base: base.clone(), plane, roots, visible };
             }

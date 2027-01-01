@@ -206,7 +206,7 @@ impl Needs {
         for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
             let style = layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)};
             let plan = BrushPassPlan::for_target(&style, mask);
-            if pointwise(&style) && !style.is_stamp() {
+            if pointwise(&style) && !style.uses_stamp_storage() {
                 for extra in reach.any_size().batch_variants(&style).filter(|&extra| !reach.required_variants(&style).any(|required| required == extra)) {
                     for coverage in [Some(plan.coverage), plan.coverage.then_some(false)].into_iter().flatten() {
                         self.compute.push(r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra));
@@ -369,6 +369,24 @@ impl Needs {
             }
             return;
         }
+        if style.pooled_contact {
+            let include_half = crate::stamp::draws_half_pages(r.document_color.depth, false);
+            self.compute.extend(
+                r.pipelines
+                    .stamp
+                    .contact_pipelines(style.copies() > 1, style.hard_contact(), include_half)
+                    .cloned(),
+            );
+            if style.mode == DabMode::Paint && reach.varies_color() {
+                self.compute.extend(
+                    r.pipelines
+                        .stamp
+                        .contact_mixed_pipelines(style.copies() > 1, style.hard_contact(), include_half)
+                        .cloned(),
+                );
+            }
+            return;
+        }
         if watercolor::simulates(style) {
             self.compute.extend(watercolor::pipelines(r).required_kernels().iter().cloned());
             self.compute.extend(crate::frame_timing::MarkerPipeline::of(&r.device).map(|marker| marker.pipeline.clone()));
@@ -406,7 +424,7 @@ impl Needs {
         if style.selection.is_some() {
             self.compute.extend(r.selection_clip.pipelines().map(Clone::clone));
         }
-        if style.is_stamp() || mask || watercolor::simulates(style) { return; }
+        if style.uses_stamp_storage() || mask || watercolor::simulates(style) { return; }
         if style.execution == BrushExecution::Liquify {
             let pipelines = r.recipes.liquify.get().unwrap();
             let reconstruct = style.liquify.as_ref().map_or(&pipelines.reconstruct[..], |context| std::slice::from_ref(pipelines.reconstruct_for(context.current.domain)));

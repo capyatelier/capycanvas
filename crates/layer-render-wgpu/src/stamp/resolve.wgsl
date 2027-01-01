@@ -35,6 +35,7 @@ const ROUTE_PACKED: u32 = 1u;
 const ROUTE_ORDERED: u32 = 2u;
 const ROUTE_DIRECT: u32 = 3u;
 const ROUTE_WET: u32 = 4u;
+const ROUTE_CONTACT: u32 = 6u;
 
 const RESOLVE_ERASE: u32 = 1u;
 const RESOLVE_ALPHA_LOCKED: u32 = 4u;
@@ -320,6 +321,55 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         return untouched_value(base, mode_flags, convert_mode);
     }
     let world = vec2<f32>(world_u) + vec2<f32>(0.5);
+    if RESOLVE_ROUTE == ROUTE_CONTACT {
+        if CONTACT_IS_MIXED {
+            if params.constant_color.a <= 0.0 {
+                return untouched_value(base, mode_flags, convert_mode);
+            }
+            if params.preview_slots.x >= 0 {
+                let tip_pitch = u32(params.preview_slots.y);
+                let tip_idx = u32(params.preview_slots.x) + local_u.y * tip_pitch + local_u.x;
+                if read_contact_mixed_tip_cov(tip_idx) <= 0.0 {
+                    return untouched_value(base, mode_flags, convert_mode);
+                }
+                *touched = true;
+                return finalize_color_out(read_contact_mixed_tip(tip_idx), convert_mode);
+            }
+            let slot = slot_at((local_u.x >> 6u) + 1u, (local_u.y >> 6u) + 1u);
+            if slot < 0 {
+                return untouched_value(base, mode_flags, convert_mode);
+            }
+            let lx = local_u.x & 63u;
+            let ly = local_u.y & 63u;
+            if read_contact_mixed_cov(u32(slot), lx, ly) <= 0.0 {
+                return untouched_value(base, mode_flags, convert_mode);
+            }
+            *touched = true;
+            return finalize_color_out(read_stroke_texel(u32(slot), lx, ly), convert_mode);
+        }
+        var c = read_stroke_sample(vec2<i32>(local_u), world, mode_flags).a;
+        if params.preview_slots.x >= 0 {
+            let tip_shift = u32(params.preview_slots.z);
+            let tip_pitch = u32(params.preview_slots.y);
+            let tip_idx = u32(params.preview_slots.x)
+                + (local_u.y >> tip_shift) * tip_pitch
+                + (local_u.x >> tip_shift);
+            let tip = read_contact_tip(tip_idx);
+            c = c + (1.0 - c) * tip;
+        }
+        let a = clamp(c * params.constant_color.a, 0.0, 1.0);
+        if a <= 0.0 {
+            return untouched_value(base, mode_flags, convert_mode);
+        }
+        *touched = true;
+        if (mode_flags & RESOLVE_ERASE) != 0u {
+            return finalize_color_out(base * (1.0 - a), convert_mode);
+        }
+        let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
+        let dst = select(base, working_encode(base), perceptual);
+        let mixed = dst * (1.0 - a) + vec4<f32>(params.constant_color.rgb * a, a);
+        return finalize_color_out(select(mixed, working_decode(mixed), perceptual), convert_mode);
+    }
     let edge_code = params.flags.z >> 8u;
     if RESOLVE_ROUTE == ROUTE_PACKED || RESOLVE_ROUTE == ROUTE_DIRECT {
         let slot = slot_at((local_u.x >> 6u) + 1u, (local_u.y >> 6u) + 1u);

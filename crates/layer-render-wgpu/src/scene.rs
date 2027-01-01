@@ -308,6 +308,30 @@ fn material_run_end(jobs:&[Job],start:usize,unit_ends:&[usize])->usize {
     }
     jobs.len()
 }
+fn tip_slice_end(jobs: &[Job], start: usize, end: usize, cap: Option<u64>) -> usize {
+    let Some(cap) = cap else { return end; };
+    let mut slice_end = start;
+    let mut slice_bytes = 0u64;
+    let mut seen = IdSet::default();
+    for (j, job) in jobs.iter().enumerate().take(end).skip(start) {
+        if let Job::StampResolve(sr) = job
+            && let Some(tip) = sr.contact_tip_request()
+            && !seen.contains(&tip)
+        {
+            let (_, next_bytes) = tip.next_offset(slice_bytes);
+            if slice_bytes > 0 && next_bytes > cap {
+                while slice_end > start && matches!(jobs[slice_end - 1], Job::Clear(..)) {
+                    slice_end -= 1;
+                }
+                return slice_end;
+            }
+            seen.insert(tip);
+            slice_bytes = next_bytes;
+        }
+        slice_end = j + 1;
+    }
+    end
+}
 #[derive(Default)]
 struct DisjointReduceRun<'a> { output: Option<&'a wgpu::Texture>, rects: Vec<PixelRect> }
 impl<'a> DisjointReduceRun<'a> {
@@ -2952,7 +2976,12 @@ impl Scene {
                 Job::DecodedTile(source)=>if let Some(pipeline)=source.pipeline(&r.scene_pipelines.source) {render(pipeline);},
                 Job::Transform(region)=>region.pipelines(r).into_iter().flatten().for_each(&mut render),
                 Job::Watercolor {..}=>if material_compute(&self.jobs,i,&[start]) {compute(&r.pipelines.watercolor_compute.1);}else {render(&r.pipelines.watercolor_composite);},
-                Job::StampResolve(job)=>compute(job.pipeline(&r.pipelines.stamp)),
+                Job::StampResolve(job)=>{
+                    compute(job.pipeline(&r.pipelines.stamp));
+                    if let Some(tip) = job.contact_tip_request() {
+                        r.stamp.require_contact_tip_pipelines(&r.pipelines.stamp, tip, &mut compute);
+                    }
+                },
                 _=>{},
             }
         }
@@ -3153,7 +3182,7 @@ impl Scene {
                 continue;
             }
             if material_compute(jobs,i,unit_ends) {
-                let end=material_run_end(jobs,i,unit_ends);
+                let end=tip_slice_end(jobs,i,material_run_end(jobs,i,unit_ends),r.stamp.contact_tip_scratch_cap());
                 let mut draws = Vec::new();
                 let mut resamples = Vec::new();
                 let mut stamp_jobs = Vec::new();
