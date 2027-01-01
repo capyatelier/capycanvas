@@ -2504,7 +2504,7 @@ impl DabGenerator {
             } else {
                 self.next_random()
             };
-            let Some(image) = (if several { self.next_image(evaluated, brush, variant) } else { Some(0) }) else { return (copy_seed, 0) };
+            let Some(image) = (if several { self.next_image(evaluated, brush, variant) } else { Some(0) }) else { return (copy_seed, particle) };
             if (self.is_ordered() && self.path.emitted_copies >= 400_000) || !self.consume_dab_budget() {
                 return (copy_seed, particle);
             }
@@ -6340,5 +6340,73 @@ mod tests {
         brush.spacing = 0.04;
         let (wide_step, _) = step_of(&brush);
         assert!((wide_step - 6.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn missing_later_tip_image_keeps_taper_record_copies_matching_prints() {
+        let mut brush = layer_core::BrushSnapshot {
+            diameter: 20.0,
+            spacing: 0.5,
+            flow: 1.0,
+            shape: layer_core::BrushShape { count: 2, ..Default::default() },
+            taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [1.0, 1.0], ..Default::default() },
+            mappings: std::sync::Arc::from([layer_core::BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                curve: layer_core::BrushCurve::LINEAR,
+                rule: None,
+            }]),
+            tip: layer_core::BrushTip::Masks {
+                assets: std::sync::Arc::from([layer_core::AssetId::from("test:a")]),
+                order: layer_core::BrushTipOrder::Repeat,
+            },
+            tip_images: std::sync::Arc::from([layer_core::BrushTipImage {
+                when: vec![layer_core::BrushCondition {
+                    sensor: BrushSensor::Random,
+                    range: [None, Some(0.2)],
+                }],
+                weight: 1.0,
+                rules: std::sync::Arc::from([]),
+            }]),
+            ..Default::default()
+        };
+        brush.stabilization.strength = 0.0;
+        let pts: Vec<_> = (0..16u32)
+            .map(|i| crate::test_support::point(20.0 + 10.0 * i as f32, 20.0, 1.0, 5_000 * i))
+            .collect();
+        let mut g = DabGenerator::new(RgbSpace::Srgb);
+        g.reset_for_stroke(StrokeId(510), &brush);
+        assert!(g.begin_taper(&brush));
+        let mut dabs = Vec::new();
+        for &p in &pts {
+            g.append_committed(p, &brush, &mut dabs);
+        }
+        g.finish(&brush, &mut dabs);
+        let recorded: usize = g.records.iter().map(|r| usize::from(r.copies)).sum();
+        assert!(!dabs.is_empty());
+        assert!(g.records.iter().any(|r| r.copies == 1), "partial copy group keeps its surviving copy");
+        assert_eq!(recorded, dabs.len(), "taper record copies must match emitted prints");
+
+        let mut never = brush.clone();
+        never.tip_images = std::sync::Arc::from([layer_core::BrushTipImage {
+            when: vec![layer_core::BrushCondition {
+                sensor: BrushSensor::Pressure,
+                range: [Some(0.5), Some(1.0)],
+            }],
+            weight: 1.0,
+            rules: std::sync::Arc::from([]),
+        }]);
+        let mut g0 = DabGenerator::new(RgbSpace::Srgb);
+        g0.reset_for_stroke(StrokeId(510), &never);
+        assert!(g0.begin_taper(&never));
+        let mut dabs0 = Vec::new();
+        g0.append_committed(crate::test_support::point(20.0, 20.0, 0.2, 0), &never, &mut dabs0);
+        g0.finish(&never, &mut dabs0);
+        assert!(dabs0.is_empty() && g0.records.is_empty(), "missing first image emits no print and no record");
     }
 }
