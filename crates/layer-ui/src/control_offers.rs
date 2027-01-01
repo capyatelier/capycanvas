@@ -1133,7 +1133,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn publish_controls(&mut self, next: &mut UiSnapshot) {
         self.sync_phone_bound_sliders();
-        if !self.has_deferred_edits() && self.controls.resuming_down.is_none() { self.controls.pressed.clear(); }
+        self.release_pressed_offers_if_idle();
         let bind = |offers: &Option<Arc<Offers>>, [s, k]: [Option<ToolSetting>; 2], bm: bool| match offers {
             Some(o) => [s.map(|f| slider_binding_from(o, ToolbarNumericBinding::BrushSize, f, bm)), k.map(|f| slider_binding_from(o, ToolbarNumericBinding::BrushStrength, f, bm))],
             None => [None, None],
@@ -1677,7 +1677,10 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn note_admitted_control(&mut self) { self.engine.complete_liquify_momentum(); self.engine.backend_mut().shader_input(); }
     fn prepare_or_defer_control(&mut self, original: &UiAction, action: &UiAction) -> GateResult<Option<UiChange>> {
-        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition && self.applies_open_mode(action) { self.prepare_document_action()?; }
+        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition {
+            self.finish_for_validated_choice(action)?;
+            if self.applies_open_mode(action) { self.prepare_document_action()?; }
+        }
         Ok(self.defer_control_action(original, action).then(|| self.changed(regions::BRUSH | regions::COMMANDS, true)))
     }
     fn mark_admitted(mut res: GateResult<UiChange>) -> GateResult<UiChange> { if let Ok(c) = &mut res { c.control_admitted = true; } res }
@@ -1737,8 +1740,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     if !owns_curve || self.conflicts_for(EditPlaces::BRUSH_CURVE, Some(id)) {
                         return self.end_contact_by_id(id, true);
                     }
-                    self.controls.active_brush_curve = None;
-                    let mut change = self.within_owned_edit(EditPlaces::BRUSH_CURVE, |s| s.dispatch(action))?;
+                    let mut change = self.within_owned_edit(EditPlaces::BRUSH_CURVE, |s| s.dispatch_action(action))?;
+                    if self.brush_settings.as_ref().is_none_or(|s| s.curve_drag.is_none()) { self.controls.active_brush_curve = None; }
                     change.regions |= extra_regions;
                     return Ok(change);
                 }
@@ -1789,7 +1792,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn dispatch_double_tap(
         &mut self, original: UiAction, target: (ControlRef, u64), fallback: Option<Box<ControlInput>>,
-        preview: Option<&UiAction>, places: EditPlaces,
+        preview: Option<&UiAction>, (places, writes_brush): (EditPlaces, bool),
         run: impl FnOnce(&mut Self, Option<ContactId>) -> GateResult<UiChange>,
     ) -> GateResult<UiChange> {
         let (source, presented) = target;
@@ -1798,7 +1801,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             self.controls.last_tap = None;
             return match fallback { Some(fb) => self.dispatch_control(*fb), None => Ok(UiChange::default()) };
         }
-        self.controls.last_tap = None;
         if let Some(action) = preview
             && ((self.rendering_suspended && !Self::action_without_renderer(action))
                 || (self.workspace_read_only() && !action.admitted_while_workspace_busy())
@@ -1807,8 +1809,13 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             return self.cancel_double_tap_owner(fallback_id);
         }
         if fallback_id.is_none() && self.conflicts(places) {
+            self.controls.last_tap = None;
             return Ok(UiChange::default());
         }
+        if writes_brush && !self.workspace_read_only() && self.has_pending_brush_op() && self.queue_outer_brush_end() {
+            return Self::mark_admitted(Ok(UiChange::default()));
+        }
+        self.controls.last_tap = None;
         self.note_admitted_control();
         if let Some(action) = preview && let Some(deferred) = self.prepare_or_defer_control(&original, action)? {
             return Self::mark_admitted(Ok(deferred));
@@ -1874,9 +1881,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 if matches!(kind, OfferKind::OpenBarEditor(_, _)) {
                     return self.cancel_double_tap_owner(fallback_id);
                 }
-                let preview = action.as_ref().clone();
-                let places = self.edit_action(&action).places;
-                self.dispatch_double_tap(original, (source, presented), fallback, Some(&preview), places,
+                let writes = self.action_writes_brush(&action);
+                self.dispatch_double_tap(original, (source, presented), fallback, Some(&action.clone()), (self.edit_action(&action).places, writes),
                     |s, c| s.acting_on(surface, |s| s.dispatch_admitted_control(kind, *action, c)))
             }
             ControlInput::DoubleTapReset { source, fallback } => {
@@ -1885,9 +1891,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 let Some((surface, OfferKind::Reset(plan), _, presented)) = self.resolve_offer_in(source, false) else {
                     return self.cancel_double_tap_owner(fallback_id);
                 };
-                let preview = plan.preview_action().cloned();
-                let places = self.reset_plan_places(&plan);
-                self.dispatch_double_tap(original, (source, presented), fallback, preview.as_ref(), places,
+                let writes = match &plan { ResetPlan::Action(a) => self.action_writes_brush(a), ResetPlan::ToggleTo { invoke, .. } => self.action_writes_brush(invoke), ResetPlan::Compound(v) => v.iter().any(|a| self.action_writes_brush(a)) };
+                self.dispatch_double_tap(original, (source, presented), fallback, plan.preview_action().cloned().as_ref(), (self.reset_plan_places(&plan), writes),
                     |s, c| s.acting_on(surface, |s| s.execute_reset_plan(plan, c)))
             }
             ControlInput::OpenEditor { .. } => Ok(UiChange::default()),
@@ -2004,7 +2009,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 return if finish { self.cancel_rejected_contact(id) } else { Ok(UiChange::default()) };
             };
             let res = self.step_setting_edit(id, finish, value);
-            if finish && res.is_ok() { self.finish_bar_tap(surface, tap); }
+            if finish && res.is_ok() && !self.controls.has_active_control_edit(id) { self.finish_bar_tap(surface, tap); }
             return Self::mark_admitted(res);
         }
         if self.controls.active_effect.as_ref().is_some_and(|e| e.id == id) {
@@ -2044,9 +2049,11 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             if !valid_epoch {
                 return if finish { self.cancel_rejected_contact(id) } else { Ok(UiChange::default()) };
             }
-            if finish { self.controls.active_brush_curve = None; }
-            let res = self.within_owned_edit(EditPlaces::BRUSH_CURVE, |s| Ok(s.dispatch(action)?));
-            if finish && res.is_ok() { self.controls.last_tap = Some(LastTap::at(tap_instance)); }
+            let res = self.within_owned_edit(EditPlaces::BRUSH_CURVE, |s| s.dispatch_action(action));
+            if finish && res.is_ok() && self.brush_settings.as_ref().is_none_or(|s| s.curve_drag.is_none()) {
+                self.controls.active_brush_curve = None;
+                self.controls.last_tap = Some(LastTap::at(tap_instance));
+            }
             return Self::mark_admitted(res);
         }
         Ok(UiChange::default())
@@ -2162,18 +2169,117 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn holds_setting(&self, e: &HeldEdit, id: &str) -> bool { matches!(e.owner, Owner::Setting(k) if self.controls.setting(k).is_some_and(|a| a.setting_id == id)) }
 
+    pub(crate) fn release_pressed_offers_if_idle(&mut self) {
+        if !self.has_deferred_edits() && self.controls.resuming_down.is_none() && self.brush_queue_idle() { self.controls.pressed.clear(); }
+    }
+
+    pub(crate) fn action_writes_brush(&self, action: &UiAction) -> bool {
+        let is_brush = |id: &str| matches!(self.setting_route(id), crate::session::SettingRoute::Brush | crate::session::SettingRoute::FigurePen(_));
+        match action.unscoped() {
+            UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } => is_brush(id),
+            UiAction::StepToolSetting { id, .. } => is_brush(self.step_tool_setting_target(id).or_else(|| (id != "strength").then(|| self.bound_setting(id)).flatten()).map_or(id.as_str(), |f| f.id)),
+            UiAction::SetBrushSize { .. } => is_brush(self.size_setting()),
+            UiAction::SetBrushOpacity { .. } => !self.selection_brush_active(),
+            UiAction::SetBrushStrength { .. } => ToolbarNumericBinding::BrushStrength.field(&self.state).is_none_or(|f| is_brush(f.id)),
+            UiAction::Bubble { action: BubbleAction::ResetRing { id, position } } => self.bubble_ring_setting(*id, *position).is_some_and(is_brush),
+            UiAction::Bubble { action: BubbleAction::Tap { .. } | BubbleAction::Choose { .. } }
+            | UiAction::SelectBrush { .. } | UiAction::SelectEraserBrush { .. } | UiAction::SelectToolGroup { .. }
+            | UiAction::SelectBrushSet { .. } | UiAction::SelectLibrarySet { .. } | UiAction::CycleTool { .. } | UiAction::BrushLibrary { .. } => true,
+            _ => self.edit_action(action).places.overlaps(EditPlaces::BRUSH.union(EditPlaces::BRUSH_CURVE)),
+        }
+    }
+
+    fn held_writer_needs_gate(&self, held: &HeldEdit) -> bool {
+        match held.owner {
+            Owner::Setting(_) | Owner::Ring => self.setting_of(held).is_some_and(|s| match &s.kind {
+                SettingEditKind::Brush(b) => !b.writes.is_empty(),
+                SettingEditKind::LiveBrush { before_value, latest_value, .. } => (*latest_value - *before_value).abs() > f32::EPSILON || self.engine.live_edit_preview_active(),
+                _ => false,
+            }),
+            Owner::BrushCurve => self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).is_some_and(|d| {
+                d.preset == self.state.brush.preset && self.tools.curve_points(d.preset, d.key).ok().is_some_and(|stored| {
+                    crate::brush_settings::same_curve_points(&stored, &d.baseline) && !crate::brush_settings::same_curve_points(&d.live_points, &d.baseline)
+                })
+            }),
+            _ => false,
+        }
+    }
+
+    fn held_finish_action(&self, held: &HeldEdit) -> Option<UiAction> {
+        if let Some(id) = held.id { return Some(ControlInput::lost(id)); }
+        match held.owner {
+            Owner::Ring => self.bubble_state.ring_up_action(),
+            Owner::Setting(k) => self.controls.setting(k).map(|s| UiAction::ToolSettingContact { id: s.setting_id.clone(), phase: ContactPhase::Up, value: None, gesture_id: 0 }),
+            Owner::BrushCurve => self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref().map(|d| {
+                let point = d.index.and_then(|i| {
+                    let live = *d.live_points.get(i)?;
+                    let o = d.baseline.get(i).copied().filter(|_| d.baseline.len() == d.live_points.len())
+                        .unwrap_or([(d.press[0] / d.extent[0]).clamp(0., 1.), (1. - d.press[1] / d.extent[1]).clamp(0., 1.)]);
+                    Some([d.press[0] + (live[0] - o[0]) * d.extent[0], d.press[1] - (live[1] - o[1]) * d.extent[1]])
+                }).unwrap_or(d.press);
+                UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key: d.key }, action: CurveEditorAction::Contact { epoch: s.curve_epoch, phase: ContactPhase::Up, point, extent: d.extent, pick_radius: None, contact: None } }
+            })),
+            _ => None,
+        }
+    }
+
+    fn finish_one_held(&mut self, held: &HeldEdit, cancel: bool) -> GateResult<UiChange> {
+        let mut ch = self.end_held(held.owner, cancel)?;
+        if ch.regions == 0 { ch = self.changed(regions::BRUSH, false); }
+        if let Some(s) = held.surface { self.controls.revocations[s.index()] = self.controls.revocations[s.index()].wrapping_add(1); }
+        if cancel { self.controls.last_tap = None; }
+        Ok(ch)
+    }
+
     pub(crate) fn retire_controls(&mut self, end: RetireEnd, pick: impl Fn(&Self, &HeldEdit) -> bool) -> GateResult<UiChange> {
         let cancel = end == RetireEnd::Cancel;
-        let owners: Vec<(Owner, Option<ControlSurface>)> = self.held_edits().into_iter().filter(|e| pick(self, e)).map(|e| (e.owner, e.surface)).collect();
-        let mut out = UiChange::default();
-        for (owner, surface) in owners {
-            let mut ch = self.end_held(owner, cancel)?;
-            if ch.regions == 0 { ch = self.changed(regions::BRUSH, false); }
-            if let Some(s) = surface { self.controls.revocations[s.index()] = self.controls.revocations[s.index()].wrapping_add(1); }
-            if cancel { self.controls.last_tap = None; }
-            out = out.merged(ch);
+        let owners: Vec<HeldEdit> = self.held_edits().into_iter().filter(|e| pick(self, e)).collect();
+        let queue = !cancel && !self.workspace_read_only() && self.has_pending_brush_op() && self.has_active_brush_dispatch();
+        let (mut out, mut deferred) = (UiChange::default(), false);
+        for held in owners {
+            if queue && self.held_writer_needs_gate(&held) {
+                if let Some(action) = self.held_finish_action(&held) && !Self::action_contact_key(&action).is_some_and(|(k, _)| self.contact_key_ended(&k)) {
+                    self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::Action(action));
+                }
+                deferred = true;
+            } else {
+                out = out.merged(self.finish_one_held(&held, cancel)?);
+            }
+        }
+        if deferred {
+            if out.regions != 0 || out.canvas_wake { self.defer_publication(out); }
+            return self.check_session_gate().map(|()| UiChange::default());
         }
         Ok(out)
+    }
+
+    pub(crate) fn finish_for_validated_choice(&mut self, action: &UiAction) -> GateResult<()> {
+        if self.held_edits().iter().all(|e| !self.holds_brush_or_tool(e)) { return Ok(()); }
+        let valid_brush = |id: u32, erasing: bool| {
+            let r = if self.tools.exists(id) { id } else { self.state.library_faces.fallback_brush(id).unwrap_or(id) };
+            self.tools.exists(r) && (!(erasing || self.tools.is_native_eraser(r)) || self.tools.can_erase(r))
+        };
+        let valid_tool = |t: &LayerCanvasTool| match t {
+            LayerCanvasTool::Crop => !self.cropping() && self.canvas_geometry_refusal().is_none(),
+            LayerCanvasTool::Transform => !self.operation.active() && self.transform_refusal().is_none(),
+            _ => true,
+        };
+        let valid = match action.unscoped() {
+            UiAction::SelectBrush { id } => valid_brush(*id, false),
+            UiAction::SelectEraserBrush { id } => valid_brush(*id, true),
+            UiAction::Invoke { command } => self.command_disabled_reason(*command).is_none() && match *command {
+                CommandId::Crop => valid_tool(&LayerCanvasTool::Crop),
+                CommandId::ScaleRotate => valid_tool(&LayerCanvasTool::Transform),
+                CommandId::RefineEdge => self.refine_refusal().is_none(),
+                cmd => CommandId::TOOLS.contains(&cmd),
+            },
+            UiAction::Layer { action: LayerAction::Tool { tool } } => valid_tool(tool),
+            UiAction::SelectToolGroup { .. } | UiAction::SelectBrushSet { .. } | UiAction::SelectLibrarySet { .. } | UiAction::CycleTool { .. } => true,
+            UiAction::PreviousTool => self.previous_tool_restore().is_some(),
+            _ => false,
+        };
+        if valid { self.retire_for_choice()?; }
+        Ok(())
     }
 
     pub(crate) fn defer_retire_controls(&mut self, end: RetireEnd, pick: impl Fn(&Self, &HeldEdit) -> bool) -> GateResult<()> {
@@ -2188,7 +2294,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         match self.defer_retire_controls(end, pick) { Err(GateError::Failed(e)) => Err(e), _ => Ok(()) }
     }
     pub(crate) fn retire_for_choice(&mut self) -> GateResult<()> {
-        self.defer_retire_controls(RetireEnd::Cancel, Self::holds_live_brush)?;
         self.defer_retire_controls(RetireEnd::Finish, Self::holds_brush_or_tool)
     }
     pub(crate) fn retire_for_choice_str(&mut self) -> Result<(), String> {

@@ -2238,18 +2238,32 @@ fn edit_last_stroke_picture_color_toggle_and_gray_texture_swap_match_fresh_paint
 }
 
 #[test]
-fn edit_last_stroke_tool_and_brush_choice_cancels_held_size_while_refused_choice_keeps_it() {
-    for choice in [CommandId::Pencil, CommandId::Crop] {
+fn edit_last_stroke_tool_and_brush_choice_finishes_held_size_while_refused_choice_keeps_it() {
+    let setup = || {
         let mut s = session(Platform::Gtk);
         select_dry_paintbrush(&mut s);
         s.dispatch(UiAction::SetBrushSize { value: 92.0 }).unwrap();
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
         invoke(&mut s, CommandId::EditLastStroke);
         draw_live_stroke(&mut s, 10_000_000);
+        s
+    };
+    for choice in [CommandId::Pencil, CommandId::Crop] {
+        let mut explicit = setup();
+        let exp_ref = test_setting_ref(&mut explicit, ControlSurface::Toolbar, "size");
+        let exp_cid = UiSession::<Recorder>::test_contact_id(809);
+        explicit.dispatch(ControlInput::down(exp_ref, exp_cid, explicit.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 92.0))).unwrap();
+        explicit.dispatch(ControlInput::moved(exp_cid, test_setting_action("size", ContactPhase::Move, 42.0))).unwrap();
+        live_frame(&mut explicit, 120_000_000);
+        explicit.dispatch(ControlInput::up(exp_cid, test_setting_action("size", ContactPhase::Up, 42.0))).unwrap();
+        drain_live_settle(&mut explicit, 140_000_000);
+        invoke(&mut explicit, choice);
+        live_frame(&mut explicit, 200_000_000);
+
+        let mut s = setup();
         let target = s.engine.document().working.target.unwrap();
         let raster_before = s.engine.document().target_raster(target).unwrap().identity();
         let settles_before = s.engine.backend().live_settle_submits;
-        let undo_before = s.engine.undo_len();
         let size_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
         let cid = UiSession::<Recorder>::test_contact_id(810);
 
@@ -2261,20 +2275,18 @@ fn edit_last_stroke_tool_and_brush_choice_cancels_held_size_while_refused_choice
         assert!(!s.controls.active_settings.is_empty(), "{choice:?}: refused choice keeps held slider");
 
         invoke(&mut s, choice);
-        live_frame(&mut s, 140_000_000);
+        drain_live_settle(&mut s, 140_000_000);
         let lift = s.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 64.0))).unwrap();
-        assert!(!lift.control_admitted, "{choice:?}: lift after cancelled choice is ignored");
-        live_frame(&mut s, 160_000_000);
+        assert!(!lift.control_admitted, "{choice:?}: late lift after finished choice is ignored");
+        live_frame(&mut s, 200_000_000);
 
         let space = s.engine.document().composition().color.space;
         let saved_pb = s.tools.brush_in_for(DefaultBrushPreset::Paintbrush as u32, space, false).unwrap();
-        assert_eq!(saved_pb.diameter, 92.0, "{choice:?}: paintbrush keeps 92");
-        assert_eq!(s.engine.document().target_raster(target).unwrap().identity(), raster_before, "{choice:?}: line keeps 92");
-        assert_eq!(s.engine.backend().live_settle_submits, settles_before, "{choice:?}: no settle submitted");
-        assert!(s.engine.backend().restored_rasters.contains(&(target, raster_before)), "{choice:?}: preview restored to original line");
-        assert!(s.engine.backend().canvas_batches.is_empty(), "{choice:?}: no new persistent stroke batch");
-        assert_eq!(s.engine.undo_len(), undo_before, "{choice:?}: no extra document undo step");
-        assert!(!s.brush_history.can(false), "{choice:?}: no extra brush undo step");
+        assert_eq!(saved_pb.diameter, 42.0, "{choice:?}: paintbrush finishes at 42");
+        assert_ne!(s.engine.document().target_raster(target).unwrap().identity(), raster_before, "{choice:?}: line updated to 42");
+        assert_eq!(s.engine.backend().live_settle_submits, settles_before + 1, "{choice:?}: one settle submitted");
+        assert_eq!(s.engine.undo_len(), explicit.engine.undo_len(), "{choice:?}: same drawing undo steps as explicit Up + choice");
+        assert_eq!(s.brush_history.can(false), explicit.brush_history.can(false), "{choice:?}: same brush undo availability as explicit Up + choice");
         assert!(s.controls.active_settings.is_empty());
 
         if choice == CommandId::Pencil {
@@ -2291,5 +2303,62 @@ fn edit_last_stroke_tool_and_brush_choice_cancels_held_size_while_refused_choice
             assert!(s.dispatch(ControlInput::down(angle_ref, cid2, s.state.phone.turn_generation, test_setting_action("crop_angle", ContactPhase::Down, 0.0))).unwrap().control_admitted);
             assert!(s.dispatch(ControlInput::up(cid2, test_setting_action("crop_angle", ContactPhase::Up, 0.2))).unwrap().control_admitted);
         }
+    }
+}
+
+#[test]
+fn edit_last_stroke_size_waits_once_and_projects_up_during_pending_rename() {
+    use crate::{BrushLibraryAction, LibraryKey};
+    for kept in [false, true] {
+        let mut s = session(Platform::Gtk);
+        select_dry_paintbrush(&mut s);
+        let pb = DefaultBrushPreset::Paintbrush as u32;
+        s.dispatch(UiAction::SetBrushSize { value: 92.0 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        invoke(&mut s, CommandId::EditLastStroke);
+        draw_live_stroke(&mut s, 10_000_000);
+        s.configure_workspace_manager(ManagedWorkspace {
+            id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+        }).unwrap();
+        s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+
+        let size_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+        let cid = UiSession::<Recorder>::test_contact_id(820);
+        assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 92.0))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(cid, test_setting_action("size", ContactPhase::Move, 42.0))).unwrap().control_admitted);
+        let settles_before = s.engine.backend().live_settle_submits;
+
+        let up = s.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 64.0))).unwrap();
+        assert!(up.control_admitted, "kept={kept}: queued Up reports admitted");
+        assert!((s.state.brush.diameter - 64.0).abs() < 1e-3, "kept={kept}: Up projects 64 immediately");
+        assert_eq!(s.queued_brush_actions().count(), 1);
+        assert!(!s.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted, "kept={kept}: late Cancel after queued Up ignored");
+        s.input(UiInput::Blur).unwrap();
+        assert!((s.state.brush.diameter - 64.0).abs() < 1e-3, "kept={kept}: Blur leaves projected 64");
+
+        let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+            HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+            _ => None,
+        }).unwrap();
+        if kept {
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        } else {
+            s.finish_rejected_brush_op(op.history_step_id());
+        }
+        drain_live_settle(&mut s, 140_000_000);
+        assert!((s.tools.brush(pb).unwrap().diameter - 64.0).abs() < 1e-3, "kept={kept}: stored 64");
+        assert!((s.state.brush.diameter - 64.0).abs() < 1e-3, "kept={kept}: visible 64");
+        assert_eq!(s.engine.backend().live_settle_submits, settles_before + 1, "kept={kept}: one settle");
+        assert!(!s.has_queued_brush_input());
+
+        let cid2 = UiSession::<Recorder>::test_contact_id(821);
+        let size_ref2 = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+        assert!(s.dispatch(ControlInput::down(size_ref2, cid2, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 64.0))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(cid2, test_setting_action("size", ContactPhase::Up, 50.0))).unwrap().control_admitted);
+        drain_live_settle(&mut s, 200_000_000);
+        assert!((s.tools.brush(pb).unwrap().diameter - 50.0).abs() < 1e-3);
     }
 }

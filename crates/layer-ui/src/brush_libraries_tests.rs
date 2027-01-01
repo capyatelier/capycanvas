@@ -1198,6 +1198,198 @@ fn duplicating_a_set_while_holding_spacing_finishes_source_and_copies_held_value
 }
 
 #[test]
+fn brush_slider_waits_once_projects_up_seals_tails_and_orders_choice_across_rename_replies() {
+    use crate::{BrushLibraryAction, BrushSettingsAction, SetKey};
+    let cid = |serial| ContactId::new(1, std::num::NonZeroU64::new(serial).unwrap());
+    let size = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let gpen = DefaultBrushPreset::GPen as u32;
+
+    for kept in [false, true] {
+        for before_down in [false, true] {
+            for end in ["up", "lost", "cancel"] {
+                let mut s = open_brush_library(DefaultBrushPreset::GPen);
+                s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+                manage_workspace(&mut s);
+                let controls = s.test_controls();
+                let size_ref = controls.find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+                    .or_else(|| controls.find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None))).unwrap();
+
+                if before_down { rename_main(&mut s, "Desk"); }
+                let id = cid(1);
+                assert!(s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+                if !before_down { rename_main(&mut s, "Desk"); }
+
+                match end {
+                    "up" => {
+                        let up = s.dispatch(ControlInput::up(id, size(ContactPhase::Up, Some(64.0)))).unwrap();
+                        assert!(up.control_admitted, "kept={kept} before_down={before_down}: Up admitted");
+                        assert!((s.state.brush.diameter - 64.0).abs() < 1e-3, "kept={kept} before_down={before_down}: 64 visible before reply");
+                        assert!((s.tools.brush(gpen).unwrap().diameter - 18.0).abs() < 1e-3);
+                        assert_eq!(s.queued_brush_actions().count(), 1);
+                        assert!(!s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(90.0)))).unwrap().control_admitted);
+                        assert!(!s.dispatch(ControlInput::cancel(id)).unwrap().control_admitted);
+                        assert!(!s.dispatch(ControlInput::lost(id)).unwrap().control_admitted);
+                        s.input(UiInput::Blur).unwrap();
+                        assert!((s.state.brush.diameter - 64.0).abs() < 1e-3);
+                        assert_eq!(s.queued_brush_actions().count(), 1);
+
+                        answer_library_step(&mut s, kept);
+                        assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+                        assert!((s.state.brush.diameter - 64.0).abs() < 1e-3);
+                    }
+                    "lost" => {
+                        assert!(s.dispatch(ControlInput::lost(id)).unwrap().control_admitted);
+                        assert!((s.state.brush.diameter - 42.0).abs() < 1e-3);
+                        assert_eq!(s.queued_brush_actions().count(), 1);
+                        assert!(!s.dispatch(ControlInput::cancel(id)).unwrap().control_admitted);
+                        assert!(!s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(90.0)))).unwrap().control_admitted);
+
+                        answer_library_step(&mut s, kept);
+                        assert!((s.tools.brush(gpen).unwrap().diameter - 42.0).abs() < 1e-3);
+                        assert!((s.state.brush.diameter - 42.0).abs() < 1e-3);
+                    }
+                    "cancel" => {
+                        assert!(s.dispatch(ControlInput::cancel(id)).unwrap().control_admitted);
+                        assert!((s.state.brush.diameter - 18.0).abs() < 1e-3);
+                        assert_eq!(s.queued_brush_actions().count(), 0);
+                        answer_library_step(&mut s, kept);
+                        assert!((s.tools.brush(gpen).unwrap().diameter - 18.0).abs() < 1e-3);
+                        assert!((s.state.brush.diameter - 18.0).abs() < 1e-3);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(!s.has_queued_brush_input());
+                assert!(s.controls.active_settings.is_empty());
+                let size_ref2 = s.test_controls().find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+                    .or_else(|| s.test_controls().find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None))).unwrap();
+                let id2 = cid(2);
+                assert!(s.dispatch(ControlInput::down(size_ref2, id2, 0, size(ContactPhase::Down, Some(30.0)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::up(id2, size(ContactPhase::Up, Some(72.0)))).unwrap().control_admitted);
+                assert!((s.tools.brush(gpen).unwrap().diameter - 72.0).abs() < 1e-3);
+            }
+        }
+
+        for choice in [CommandId::Pencil, CommandId::Crop] {
+            let mut s = open_brush_library(DefaultBrushPreset::GPen);
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            manage_workspace(&mut s);
+            let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+                .or_else(|| s.test_controls().find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None))).unwrap();
+            rename_main(&mut s, "Desk");
+            let id = cid(3);
+            assert!(s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+
+            invoke(&mut s, choice);
+            assert_eq!(s.state.brush.preset, gpen, "kept={kept} {choice:?}: stays on old brush while waiting");
+            assert!(!s.cropping(), "kept={kept} {choice:?}: Crop waits behind sealed Size");
+            assert_eq!(s.queued_brush_actions().count(), 2);
+
+            answer_library_step(&mut s, kept);
+            assert!((s.tools.brush(gpen).unwrap().diameter - 42.0).abs() < 1e-3, "kept={kept} {choice:?}: GPen finished at 42");
+            if choice == CommandId::Pencil {
+                assert_eq!(s.state.brush.preset, DefaultBrushPreset::Pencil as u32);
+            } else {
+                assert!(s.cropping());
+            }
+            assert!(!s.has_queued_brush_input());
+        }
+
+        let mut s = session(Platform::Gtk);
+        let ab = DefaultBrushPreset::Airbrush as u32;
+        s.select_brush(ab).unwrap();
+        let ab_set = ResolvedLibrary::of(&s.tools).set_of(ab).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        manage_workspace(&mut s);
+        let before = s.tools.brush(ab).unwrap().spacing;
+        let moved = (before + 0.25).min(0.9);
+        let sp = |phase, value| UiAction::ToolSettingContact { id: "spacing".into(), phase, value, gesture_id: 0 };
+        let sp_ref = s.test_controls().find_action(ControlSurface::BrushSettings, &sp(ContactPhase::Down, None)).unwrap();
+        rename_main(&mut s, "Desk");
+        let id = cid(4);
+        assert!(s.dispatch(ControlInput::down(sp_ref, id, 0, sp(ContactPhase::Down, Some(before)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(id, sp(ContactPhase::Move, Some(moved)))).unwrap().control_admitted);
+        let sets_before: Vec<SetKey> = ResolvedLibrary::of(&s.tools).all_sets().to_vec();
+        brush_library(&mut s, BrushLibraryAction::DuplicateSet { set: ab_set }).unwrap();
+        assert_eq!(s.queued_brush_actions().count(), 2, "kept={kept}: Lost then DuplicateSet queued");
+        answer_library_step(&mut s, kept);
+        assert!((s.tools.brush(ab).unwrap().spacing - moved).abs() < 1e-4, "kept={kept}: spacing saved before DuplicateSet");
+        assert!(s.has_pending_brush_op(), "kept={kept}: DuplicateSet submitted after Lost drained");
+        answer_library_step(&mut s, true);
+        let resolved = ResolvedLibrary::of(&s.tools);
+        let copied_set = resolved.all_sets().iter().copied().find(|set| !sets_before.contains(set)).unwrap();
+        let idx = resolved.brushes_of(ab_set).iter().position(|&b| b == ab).unwrap();
+        assert!((s.tools.brush(resolved.brushes_of(copied_set)[idx]).unwrap().spacing - moved).abs() < 1e-4);
+        assert!(!s.has_queued_brush_input());
+    }
+}
+
+#[test]
+fn brush_curve_and_double_tap_wait_once_during_pending_rename() {
+    use crate::{BrushCurveKey, BrushSettingsAction, CurveEditorAction, CurveEditorTarget};
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let gpen = DefaultBrushPreset::GPen as u32;
+
+    for kept in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(gpen).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        let key = BrushCurveKey::parse("size@pressure").unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::EditPenCurve { setting: "size@pressure".into() } }).unwrap();
+        manage_workspace(&mut s);
+
+        let before_pts = s.tools.curve_points(gpen, key).unwrap();
+        let epoch = s.brush_settings.as_ref().unwrap().curve_epoch;
+        let target = CurveEditorTarget::BrushInput { key };
+        let curve_act = |phase, point| UiAction::CurveEditor {
+            target: target.clone(),
+            action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+        };
+        let curve_ref = s.test_controls().find_action(ControlSurface::BrushSettings, &curve_act(ContactPhase::Down, [0.0, 100.0])).unwrap();
+
+        rename_main(&mut s, "Desk");
+        let id = cid(1, 1);
+        assert!(s.dispatch(ControlInput::down(curve_ref, id, 0, curve_act(ContactPhase::Down, [50.0, 50.0]))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(id, curve_act(ContactPhase::Move, [50.0, 35.0]))).unwrap().control_admitted);
+        let up = s.dispatch(ControlInput::up(id, curve_act(ContactPhase::Up, [50.0, 20.0]))).unwrap();
+        assert!(up.control_admitted, "kept={kept}: curve Up admitted");
+        assert_eq!(s.queued_brush_actions().count(), 1);
+        assert_eq!(s.tools.curve_points(gpen, key).unwrap(), before_pts, "kept={kept}: storage unchanged while waiting");
+        assert!(!s.dispatch(ControlInput::cancel(id)).unwrap().control_admitted, "kept={kept}: late Cancel ignored");
+
+        answer_library_step(&mut s, kept);
+        let after_pts = s.tools.curve_points(gpen, key).unwrap();
+        assert_ne!(after_pts, before_pts, "kept={kept}: curve committed once");
+        assert!(!s.has_queued_brush_input());
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+        if s.has_pending_brush_op() { answer_library_step(&mut s, true); }
+        assert_eq!(s.tools.curve_points(gpen, key).unwrap(), before_pts, "kept={kept}: one Undo restores curve");
+
+        let size = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+        let default_size = s.tools.brush(gpen).unwrap().diameter;
+        s.dispatch(UiAction::SetBrushSize { value: 60.0 }).unwrap();
+        let controls = s.test_controls();
+        let size_ref = controls.find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None)).unwrap();
+        let reset_ref = controls.find_action(ControlSurface::Toolbar, &UiAction::ResetToolSetting { id: "size".into() }).unwrap();
+        let (tap1, tap2) = (cid(2, 1), cid(2, 2));
+        assert!(s.dispatch(ControlInput::down(size_ref, tap1, 0, size(ContactPhase::Down, Some(60.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(tap1, size(ContactPhase::Up, Some(60.0)))).unwrap().control_admitted);
+        rename_main(&mut s, "Bench");
+        assert!(s.dispatch(ControlInput::down(size_ref, tap2, 0, size(ContactPhase::Down, Some(60.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(tap2, size(ContactPhase::Move, Some(80.0)))).unwrap().control_admitted);
+        let fb = ControlInput::Up { id: tap2, action: Box::new(size(ContactPhase::Up, Some(80.0))) };
+        assert!(s.dispatch(ControlInput::double_tap(reset_ref, UiAction::ResetToolSetting { id: "size".into() }, Some(fb))).unwrap().control_admitted);
+        assert_eq!(s.queued_brush_actions().count(), 1);
+        assert!((s.tools.brush(gpen).unwrap().diameter - 60.0).abs() < 1e-3, "kept={kept}: double-tap reset waits");
+        assert!(!s.dispatch(ControlInput::cancel(tap2)).unwrap().control_admitted);
+        answer_library_step(&mut s, kept);
+        assert!((s.tools.brush(gpen).unwrap().diameter - default_size).abs() < 1e-3, "kept={kept}: double-tap reset completes whole on reply");
+        assert!(!s.has_queued_brush_input());
+    }
+}
+
+#[test]
 fn a_brush_drops_beside_brushes_and_onto_the_set_looked_at() {
     use crate::{BrushLibraryAction, SetKey};
     let mut s = open_brush_library(DefaultBrushPreset::GPen);

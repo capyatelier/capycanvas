@@ -990,18 +990,39 @@ impl<R: CanvasRenderer> UiSession<R> {
             let (writes, tip_link, err) = match value {
                 Some(v) => match self.plan_brush_preview(Some(key), preset, erasing, figure_outline, &setting_id, surface, link_origin, v) {
                     Ok((w, l)) if !w.is_empty() => (w, l, None),
-                    Ok(_) => (saved.0, saved.1, None),
-                    Err(_) if !saved.0.is_empty() => (saved.0, saved.1, None),
+                    Ok(_) => (saved.0.clone(), saved.1, None),
+                    Err(_) if !saved.0.is_empty() => (saved.0.clone(), saved.1, None),
                     Err(e) => (Vec::new(), None, Some(e)),
                 },
-                None => (saved.0, saved.1, None),
+                None => (saved.0.clone(), saved.1, None),
             };
+            if err.is_none() && !writes.is_empty() && !self.workspace_read_only() && self.has_pending_brush_op() {
+                let mut r = 0;
+                if writes != saved.0 || tip_link != saved.1 {
+                    if let Some(ActiveSettingEdit { kind: SettingEditKind::Brush(b), .. }) = self.controls.setting_mut(key) { (b.writes, b.tip_link) = (writes, tip_link); }
+                    if let Some(v) = value { self.note_brush_move_ui(&setting_id, v); }
+                    self.sync_brush_preview_display(preset, erasing)?;
+                    r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
+                }
+                return if self.queue_outer_brush_end() { Ok(if r != 0 { self.changed(r, false) } else { UiChange::default() }) } else { Err(GateError::Deferred) };
+            }
             if !writes.is_empty() { self.check_session_gate()?; }
             Some((preset, erasing, figure_outline, writes, tip_link, err))
         } else {
-            if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { before_value, latest_value, .. }, .. }) = self.controls.setting(key)
-                && ((value.unwrap_or(*latest_value) - *before_value).abs() > f32::EPSILON || self.engine.live_edit_preview_active())
-            { self.check_session_gate()?; }
+            if let Some(edit) = self.controls.setting(key)
+                && let SettingEditKind::LiveBrush { preset, before_value, latest_value, engine_gesture_id, .. } = edit.kind
+                && ((value.unwrap_or(latest_value) - before_value).abs() > f32::EPSILON || self.engine.live_edit_preview_active())
+            {
+                if !self.workspace_read_only() && self.has_pending_brush_op() {
+                    let (setting_id, surface) = (edit.setting_id.clone(), edit.surface);
+                    if let Some(v) = value && (v - latest_value).abs() > f32::EPSILON {
+                        self.acting_on(surface, |s| s.move_live_brush_edit(true, preset, &setting_id, v, engine_gesture_id))?;
+                        if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { latest_value, .. }, .. }) = self.controls.setting_mut(key) { *latest_value = v; }
+                    }
+                    return if self.queue_outer_brush_end() { Ok(self.changed(regions::BRUSH, true)) } else { Err(GateError::Deferred) };
+                }
+                self.check_session_gate()?;
+            }
             None
         };
         let Some(edit) = self.controls.take_setting(key) else { return Ok(UiChange::default()); };

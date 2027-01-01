@@ -173,14 +173,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         for (at, _) in self.brush_op_queue.queued.iter_mut().filter(|(at, _)| at.meets(from)) { *at = to; }
     }
 
+    pub(crate) fn has_active_brush_dispatch(&self) -> bool { self.brush_op_queue.active_action.is_some() }
+    pub(crate) fn brush_queue_idle(&self) -> bool { self.brush_op_queue.queued.is_empty() && self.brush_op_queue.replayed.is_none() }
     fn queue_brush_input(&mut self, input: QueuedBrushInput) {
-        let at = self.drawing_point();
-        self.brush_op_queue.queued.push_back((at, input));
+        if let QueuedBrushInput::Action(UiAction::Control { input }) = &input { self.controls.keep_pressed(input); }
+        self.brush_op_queue.queued.push_back((self.drawing_point(), input));
     }
 
     pub(crate) fn discard_queued_brush_inputs(&mut self) -> bool {
         let had = !self.brush_op_queue.queued.is_empty();
         self.brush_op_queue.queued.clear();
+        self.release_pressed_offers_if_idle();
         had
     }
 
@@ -201,6 +204,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             Ok(self.queue_brush_input_if_pending(input))
         }
+    }
+
+    pub(crate) fn queue_outer_brush_end(&mut self) -> bool {
+        if self.workspace_read_only() || !self.has_pending_brush_op() { return false; }
+        let Some(action) = self.brush_op_queue.active_action.take() else { return false; };
+        self.queue_brush_input(QueuedBrushInput::Action(action));
+        true
     }
 
     pub(crate) fn queue_brush_input_if_pending(&mut self, input: QueuedBrushInput) -> bool {

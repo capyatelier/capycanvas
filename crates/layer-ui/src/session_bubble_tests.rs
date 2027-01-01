@@ -1585,12 +1585,21 @@ fn strength_ring_drag_during_rename_keeps_storage_unchanged_and_settles_on_reply
 
             match end {
                 "up" => {
-                    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: strength.arc.point(0.75), contact: Some(c) }).unwrap();
+                    let up = act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: strength.arc.point(0.75), contact: Some(c) }).unwrap();
+                    assert!(up.control_admitted, "up kept={kept}: admitted while waiting");
+                    let preview = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+                    assert!((preview - 0.75).abs() < 0.011, "up kept={kept}: 0.75 visible immediately ({preview})");
                     assert!((s.tools.brush(preset).unwrap().flow - stored_before).abs() < 1e-6, "up waits for rename reply");
+                    assert!(!act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: strength.arc.point(0.25), contact: Some(c) }).unwrap().control_admitted);
                     answer_rename(&mut s, kept);
                     let got = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
                     assert!((got - 0.75).abs() < 0.011, "up kept={kept}: visible={got}");
                     assert!((s.tools.brush(preset).unwrap().flow - 0.75).abs() < 0.011, "up kept={kept}: stored");
+                    assert!(!s.has_queued_brush_input());
+                    let c2 = cid(2);
+                    assert!(act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: strength.arc.point(0.40), contact: Some(c2) }).unwrap().control_admitted);
+                    assert!(act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: strength.arc.point(0.60), contact: Some(c2) }).unwrap().control_admitted);
+                    assert!((s.tools.brush(preset).unwrap().flow - 0.60).abs() < 0.011);
                 }
                 "lost" => {
                     s.dispatch(ControlInput::lost(c)).unwrap();

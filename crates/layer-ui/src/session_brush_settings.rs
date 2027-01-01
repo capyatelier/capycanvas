@@ -335,6 +335,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     _ => {
                         if matches!(action, brush_settings::BrushMenuAction::Duplicate | brush_settings::BrushMenuAction::SaveAsNew) {
+                            self.defer_retire_controls(control_offers::RetireEnd::Finish, |s, e| s.holds_brush_preset(e, id))?;
                             self.check_session_gate()?;
                         }
                         let erasing = self.brush_settings.as_ref().is_some_and(|s| s.family == Some(crate::BrushSetFamily::Eraser))
@@ -1411,16 +1412,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if action_epoch != epoch {
                     return Ok(());
                 }
+                let radius = pick_radius.unwrap_or(super::effects::curves::CURVE_PICK_RADIUS_PRECISE);
+                let hit = point_count.is_none_or(|count| count == points.len())
+                    .then(|| super::effects::curves::removable_hit(&points, first_point, point, extent, radius))
+                    .flatten();
+                if hit.is_some() { self.check_session_gate()?; }
+                let session = self.brush_settings.as_mut().unwrap();
                 if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.key == key) {
                     transient_changed = true;
                 }
-                let radius = pick_radius.unwrap_or(super::effects::curves::CURVE_PICK_RADIUS_PRECISE);
-                if point_count.is_some_and(|count| count != points.len()) {
-                    session.curve_selected.remove(&key);
-                } else if let Some(index) = super::effects::curves::removable_hit(&points, first_point, point, extent, radius) {
+                if let Some(index) = hit {
                     points.remove(index);
                     session.curve_selected.remove(&key);
                     commit_points = Some(points);
+                } else if point_count.is_some_and(|count| count != points.len()) {
+                    session.curve_selected.remove(&key);
                 }
             }
             crate::CurveEditorAction::Key { epoch: action_epoch, key_event, pressed, modifiers, .. } => {
@@ -1545,7 +1551,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             .is_some_and(|d| d.key == key && d.preset == preset && self.tools.curve_points(preset, key).ok().is_some_and(|stored| {
                 brush_settings::same_curve_points(&stored, &d.baseline) && !brush_settings::same_curve_points(&d.live_points, &d.baseline)
             }));
-        if will_commit { self.check_session_gate()?; }
+        if will_commit {
+            if !self.workspace_read_only() && self.has_pending_brush_op() {
+                let _ = self.reconfigure_active_brush();
+                if self.edit_last_stroke.enabled
+                    && let Some(pts) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == preset && d.key == key).map(|d| d.live_points.clone())
+                {
+                    let gid = self.edit_last_stroke.active_curve_gesture.unwrap_or_else(|| { let g = self.edit_last_stroke.alloc_gesture_id(); self.edit_last_stroke.active_curve_gesture = Some(g); g });
+                    self.on_live_brush_curve_edited(key, pts, true, gid);
+                }
+                self.refresh_brush_settings();
+                if self.queue_outer_brush_end() { return Ok(true); }
+            }
+            self.check_session_gate()?;
+        }
         let Some(drag) = self.brush_settings.as_mut().and_then(|s| s.curve_drag.take_if(|d| d.key == key)) else {
             return Ok(false);
         };

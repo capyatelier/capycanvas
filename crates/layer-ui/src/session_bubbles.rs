@@ -81,6 +81,9 @@ pub(crate) struct Bubbles {
 impl Bubbles {
     pub(crate) fn wheel_contact(&self) -> Option<(Option<ContactId>, bool)> { self.wheel.map(|w| (w.contact, w.part.is_some())) }
     pub(super) fn ring_info(&self) -> Option<(u32, &'static str, ContactId, Option<ContactId>)> { self.ring.as_ref().map(|r| (r.id, r.resolved_id, r.setting_key, r.contact)) }
+    pub(crate) fn ring_up_action(&self) -> Option<UiAction> {
+        self.ring.as_ref().map(|r| UiAction::Bubble { action: BubbleAction::Ring { id: r.id, phase: ContactPhase::Up, position: r.at, contact: None } })
+    }
     pub(crate) fn clear_ring_key(&mut self, key: ContactId) { if self.ring.as_ref().is_some_and(|r| r.setting_key == key) { self.ring = None; } }
     pub(crate) fn has_wheel(&self) -> bool { self.wheel.is_some() }
     pub(super) fn moving(&self)->bool {self.drag.is_some()||self.pending_drag.is_some()}
@@ -266,7 +269,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             self.step_setting_edit(ring.setting_key, true, sample)
         };
-        if !matches!(result, Err(GateError::Deferred)) {
+        if self.controls.setting(ring.setting_key).is_none() {
             self.bubble_state.clear_ring_key(ring.setting_key);
         }
         let mut change = result?;
@@ -873,6 +876,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.deferred_contact_ended(contact) {
                     return Ok(UiChange::default());
                 }
+                let has_owner = self.bubble_state.ring_info().is_some_and(|(_, _, _, cid)| cid == Some(contact))
+                    || self.bubble_state.wheel_contact().is_some_and(|(cid, _)| cid == Some(contact));
+                if !has_owner { return Ok(UiChange::default()); }
+                if !self.workspace_read_only() && self.has_pending_brush_op()
+                    && self.action_writes_brush(&UiAction::Bubble { action: (*then).clone() }) && self.queue_outer_brush_end()
+                {
+                    return Ok(UiChange { control_admitted: true, ..Default::default() });
+                }
                 let cancelled = self.retire_controls(control_offers::RetireEnd::Cancel, |_, e| {
                     matches!(e.owner, control_offers::Owner::Ring | control_offers::Owner::Wheel) && e.id == Some(contact)
                 })?;
@@ -1241,7 +1252,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             let cur = self.shown_setting_value(ring.resolved_id).unwrap_or(0.0) as f64;
             let sample = ring.numeric.resolve(cur, NumericOperation::Position { position: ring.arc.fraction(position) as f64 }).ok().map(|r| r.value as f32);
             let mut change = if phase == ContactPhase::Up {
-                self.finish_bubble_ring(&ring, false, sample)?
+                let c = self.finish_bubble_ring(&ring, false, sample)?;
+                if let Some(r) = self.bubble_state.ring.as_mut().filter(|r| r.setting_key == ring.setting_key) { r.at = position; }
+                c
             } else {
                 let c = match sample.map(|v| self.step_setting_edit(ring.setting_key, false, Some(v))) {
                     Some(Ok(c)) => c, Some(Err(GateError::Deferred)) => return Err(GateError::Deferred), _ => UiChange::default(),

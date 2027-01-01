@@ -133,13 +133,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn run_brush_library_op(&mut self, op: BrushLibraryOp) -> GateResult<u32> {
-        self.check_session_gate()?;
         if self.finish_kept_name(&op) { return Ok(crate::regions::BRUSH); }
         let mut copied = Vec::new();
         copied_brush_ids(&self.tools, &op, &mut copied);
         if !copied.is_empty() {
             self.defer_retire_controls(control_offers::RetireEnd::Finish, |s, e| copied.iter().any(|&id| s.holds_brush_preset(e, id)))?;
         }
+        self.check_session_gate()?;
         let at = self.drawing_point();
         let result = if self.managed_workspace.is_some() {
             self.request_pending_brush_op(WorkspaceCommand::BrushLibraryOp { op: Box::new(op) }).map(|()| crate::regions::HOST)
@@ -198,7 +198,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.move_queued_brush_inputs(before, self.drawing_point_now());
         }
         if replayed && self.refresh_commands() { combined = combined.merged(self.changed(crate::regions::COMMANDS, false)); }
+        self.release_pressed_offers_if_idle();
         combined
+    }
+
+    fn brush_curve_drag_valid(&self) -> bool {
+        self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).is_some_and(|d| {
+            d.preset == self.state.brush.preset
+                && self.tools.curve_points(d.preset, d.key).ok().is_some_and(|stored| brush_settings::same_curve_points(&stored, &d.baseline))
+        })
+    }
+
+    fn revalidate_brush_curve_drag(&mut self) -> bool {
+        let had = self.brush_settings.as_ref().is_some_and(|s| s.curve_drag.is_some());
+        if had && !self.brush_curve_drag_valid() {
+            if let Some(s) = self.brush_settings.as_mut() { s.curve_drag = None; s.curve_epoch = s.curve_epoch.wrapping_add(1); }
+            self.controls.active_brush_curve = None;
+            return true;
+        }
+        false
     }
 
     fn finish_tools_sync(
@@ -208,7 +226,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         brush_before: Option<layer_core::BrushSnapshot>,
         notify_dropped: bool,
     ) -> Result<(), String> {
-        let previews_dropped = self.revalidate_brush_previews();
+        let previews_dropped = self.revalidate_brush_previews() | self.revalidate_brush_curve_drag();
         let (active_after, before) = (self.state.brush.preset, Arc::clone(&self.state.library_faces.resolved));
         let erasing = active_tool_before == Tool::Eraser;
         if !self.tools.exists(active_after) || (erasing && !self.tools.can_erase(active_after)) {
@@ -223,12 +241,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if active_after == active_before {
             let brush_after = self.tools.brush_in_for(active_after, self.engine.document().composition().color.space, erasing).ok();
             let tool_after = if erasing { Some(Tool::Eraser) } else { self.tools.tool_of(active_after) };
+            let has_curve_drag = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).is_some_and(|d| d.preset == active_after);
             if brush_after != brush_before || tool_after.is_some_and(|t| t != active_tool_before) {
                 self.activate_brush_keeping_memory(active_after, erasing)?;
                 if notify_dropped {
                     self.on_live_brush_switched();
                 }
-            } else if previews_dropped || self.has_brush_preview_for(active_after, erasing) {
+            } else if previews_dropped || has_curve_drag || self.has_brush_preview_for(active_after, erasing) {
                 self.reconfigure_active_brush_with(false)?;
             }
         }
@@ -336,11 +355,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let BrushOpEffect::History { redo, step_id, applied_values } = receipt.effect {
             let committed = self.brush_history.commit_step(redo, step_id, &self.tools, at);
             let (named, arrived) = committed.as_ref().map(|step| (step.named.clone(), step.arrived.clone())).unwrap_or_default();
+            let keep_curve = self.brush_curve_drag_valid();
             if let Some(session) = self.brush_settings.as_mut() {
-                session.curve_epoch = session.curve_epoch.wrapping_add(1);
-                session.naming = false;
-                session.renaming = None;
+                if !keep_curve { session.curve_drag = None; session.curve_epoch = session.curve_epoch.wrapping_add(1); }
+                (session.naming, session.renaming) = (false, None);
             }
+            if !keep_curve { self.controls.active_brush_curve = None; }
             let (before_active, fallback_active, values_delta) = if let Some(c) = committed {
                 let mut settings_changed = false;
                 for (id, bm) in c.restore_bookmarks {

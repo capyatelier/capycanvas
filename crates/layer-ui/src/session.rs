@@ -374,7 +374,7 @@ pub enum StrokeLifecycle {
 
 type PhoneSheetSig = Option<(PhoneSheetIdentity, Option<CanvasBarContext>)>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TipLink {
     pub(crate) preset: u32,
     pub(crate) other: &'static str,
@@ -4301,7 +4301,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(UiChange::default());
         }
         let edit = self.edit_action(&action);
-        if let Some((Some(id), control_offers::EditContactPhase::Move | control_offers::EditContactPhase::End)) = edit.contact && self.deferred_contact_ended(id) {
+        if let Some((key, control_offers::EditContactPhase::Move | control_offers::EditContactPhase::End)) = Self::action_contact_key(&action) && self.contact_key_ended(&key) {
             return Ok(UiChange::default());
         }
         let down_id = edit.down_id();
@@ -4334,7 +4334,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let transforming = self.operation.active() || self.objects.placing();
         let cropping = self.cropping();
         let revision = self.engine.document().revision;
-        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition && self.applies_open_mode(&action) { self.prepare_document_action()?; }
+        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition {
+            self.finish_for_validated_choice(&action)?;
+            if self.applies_open_mode(&action) { self.prepare_document_action()?; }
+        }
         if self.defer_document_action(&action) { return Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)); }
         self.dispatch_admitted_action(action, transforming, cropping, revision)
     }
@@ -8909,6 +8912,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.curve_drag = None;
                 session.curve_epoch = session.curve_epoch.wrapping_add(1);
             }
+            self.controls.active_brush_curve = None;
         }
         self.dismiss_other_brush_refusal(id);
         Ok(())

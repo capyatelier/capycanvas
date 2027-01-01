@@ -19,6 +19,10 @@ pub(super) enum EditInput {
     Action(UiAction),
     Pen { event: PenEvent, camera: Camera, pressure:layer_engine::PressureCurve, tilt:layer_engine::TiltCurve, modifiers: Modifiers, outline_map: Option<Option<layer_render::OutlineMap>> },
 }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ContactKey {
+    Tagged(ContactId), Setting(String), Ring(u32), Wheel(u32), Intensity(u32), Curve(CurveEditorTarget), Effect, Color,
+}
 pub(super) struct DeferredEdit {
     drawing: (u64, u64),
     pub(super) input: EditInput,
@@ -1096,18 +1100,40 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn has_queued_brush_contact(&self, id: ContactId) -> bool {
         self.queued_brush_actions().any(|action| Self::action_contact(action).and_then(|(cid, _)| cid) == Some(id))
     }
+    pub(crate) fn action_contact_key(action: &UiAction) -> Option<(ContactKey, control_offers::EditContactPhase)> {
+        let (id, phase) = Self::action_contact(action)?;
+        if let Some(cid) = id { return Some((ContactKey::Tagged(cid), phase)); }
+        let key = match action.unscoped() {
+            UiAction::ToolSettingContact { id, .. } => ContactKey::Setting(id.clone()),
+            UiAction::Bubble { action: crate::BubbleAction::Ring { id, .. } } => ContactKey::Ring(*id),
+            UiAction::Bubble { action: crate::BubbleAction::Wheel { id, .. } } => ContactKey::Wheel(*id),
+            UiAction::Bubble { action: crate::BubbleAction::Intensity { id, .. } } => ContactKey::Intensity(*id),
+            UiAction::CurveEditor { target, .. } => ContactKey::Curve(target.clone()),
+            UiAction::Effect { .. } => ContactKey::Effect,
+            UiAction::ColorContact { .. } | UiAction::ScopedColorContact { .. } => ContactKey::Color,
+            _ => return None,
+        };
+        Some((key, phase))
+    }
+    pub(crate) fn contact_key_ended(&self, key: &ContactKey) -> bool {
+        let mut last = None;
+        for action in self.live_queued_actions() {
+            if let Some((k, p @ (control_offers::EditContactPhase::Down | control_offers::EditContactPhase::End))) = Self::action_contact_key(action) && &k == key { last = Some(p); }
+        }
+        last == Some(control_offers::EditContactPhase::End)
+    }
     pub(crate) fn deferred_contact_ended(&self, id: ContactId) -> bool {
-        self.live_queued_actions().any(|action| matches!(Self::action_contact(action), Some((Some(cid), control_offers::EditContactPhase::End)) if cid == id))
+        self.contact_key_ended(&ContactKey::Tagged(id))
     }
     fn open_queued_downs(&self) -> Vec<control_offers::EditAction> {
         let mut open = Vec::new();
         for action in self.live_queued_actions() {
             let edit = self.edit_action(action);
-            let k = (edit.contact_id(), match action { UiAction::ToolSettingContact { id, .. } if edit.contact_id().is_none() => Some(id.as_str()), _ => None });
-            match edit.contact {
-                Some((_, control_offers::EditContactPhase::Down)) => open.push((k, edit)),
-                Some((_, control_offers::EditContactPhase::End)) => open.retain(|(ek, _)| *ek != k),
-                _ => {}
+            let Some((k, phase)) = Self::action_contact_key(action) else { continue; };
+            match phase {
+                control_offers::EditContactPhase::Down => open.push((k, edit)),
+                control_offers::EditContactPhase::End => open.retain(|(ek, _)| *ek != k),
+                control_offers::EditContactPhase::Move => {}
             }
         }
         open.into_iter().map(|(_, edit)| edit).collect()
@@ -1230,7 +1256,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         WaitingOutline { start, live, corners: corners.len() }
     }
     pub(super) fn open_polygon_corners(&self) -> usize { self.waiting_outline().corners }
-    pub(super) fn has_deferred_edits(&self) -> bool { !self.deferred_edits.is_empty() }
+    pub(crate) fn has_deferred_edits(&self) -> bool { !self.deferred_edits.is_empty() }
     fn deferred_command(&self, edit: &DeferredEdit) -> Option<CommandId> {
         let EditInput::Action(action) = &edit.input else { return None; };
         self.deferred_action_preview(action).and_then(mode_command)
