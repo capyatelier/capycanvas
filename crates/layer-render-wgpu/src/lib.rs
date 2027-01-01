@@ -2722,21 +2722,16 @@ impl WgpuRasterizer {
         if stamp_reqs.contact_promote {
             self.require_brush([&self.pipelines.stamp.contact_promote], &mut compiling.compute);
         }
-        if stamp_reqs.second_accum_variants != 0 {
-            let variants = stamp_reqs.second_accum_variants;
-            self.require_brush(
-                self.pipelines.stamp.accum_pipelines(stamp::pool::StorageMode::Scalar, variants),
-                &mut compiling.compute,
-            );
-            if stamp_reqs.second_paper {
+        for (paper, variants) in [(false, stamp_reqs.second_accum_variants[0]), (true, stamp_reqs.second_accum_variants[1])] {
+            if variants != 0 {
                 self.require_brush(
-                    self.pipelines.stamp.accum_paper_pipelines(stamp::pool::StorageMode::Scalar, variants),
+                    self.pipelines.stamp.second_accum_pipelines(variants, paper),
                     &mut compiling.compute,
                 );
             }
-            if stamp_reqs.second_finish {
-                self.require_brush([&self.pipelines.stamp.finish_second], &mut compiling.compute);
-            }
+        }
+        if stamp_reqs.second_finish {
+            self.require_brush([&self.pipelines.stamp.finish_second], &mut compiling.compute);
         }
         for (i, mode) in stamp::pipelines::SECOND_MODES.into_iter().enumerate() {
             for edged in [false, true] {

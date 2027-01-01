@@ -2703,6 +2703,51 @@ mod gpu_tests {
     }
 
     #[test]
+    fn paper_tooth_second_tip_brushes_need_no_extra_kernels_at_pen_down() {
+        let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let document = Document::new(layer_core::authored::PortableId::random(), 128, 128,
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        let target = document.drawing_target().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for preset in [layer_core::DefaultBrushPreset::GouacheFlat, layer_core::DefaultBrushPreset::SoftLayeredGouache] {
+            let brush = layer_core::default_brush(preset);
+            let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
+            renderer.prepare_startup(&document, &brush, false).unwrap();
+            crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready,
+                format_args!("{preset:?} startup timed out"));
+            let style = brush_style(&document, &brush, StrokeTool::Brush);
+            let sec = crate::stamp::second_field(&style, false).expect("second tip");
+            let st = crate::stamp::second_accum_style(&style, sec);
+            assert!(st.grain_eligibility().paper_tooth, "{preset:?} second tip uses paper tooth");
+            assert!(!renderer.pipelines.stamp.accum_pipeline(crate::stamp::pool::StorageMode::Scalar, 0).ready(),
+                "{preset:?} does not prepare unused plain Scalar accumulate");
+            let mut init = crate::test_support::packet(document.scene(), [128; 2]);
+            init.reset_layers = true;
+            crate::test_support::submit_ready(&mut renderer, init).unwrap();
+            let primary = crate::tests::test_dab([64., 64.], [0.8, 0.2, 0.1, 1.], 0.8);
+            let mut second = primary;
+            second.texture_sign[0] = 4.0;
+            let dabs = [primary, second];
+            let batch = DabBatch {
+                dab_count: dabs.len() as u32,
+                stroke_start: true,
+                stroke_end: false,
+                ..crate::test_support::dab_batch(target, style, layer_core::Rect::from_extent([128; 2]))
+            };
+            let packet = FramePacket {
+                dabs: &dabs,
+                dab_batches: std::slice::from_ref(&batch),
+                ..crate::test_support::packet(document.scene(), [128; 2])
+            };
+            assert!(renderer.brush_batches_wait(packet).is_none(),
+                "{preset:?} must not wait for extra kernels at pen down");
+            crate::test_support::submit_ready(&mut renderer, packet).unwrap();
+        }
+        drop(reference);
+        finish_shader_compiler_shutdown();
+    }
+
+    #[test]
     fn a_mask_brush_has_nothing_left_to_prepare_at_its_first_stroke() {
         use layer_core::DefaultBrushPreset::*;
         let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();

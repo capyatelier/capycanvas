@@ -2607,9 +2607,8 @@ pub(crate) struct StampPacketRequirements {
     pub second_plain: [[bool; 2]; 4],
     pub second_ordered: [bool; 4],
     pub second_wet: [[bool; 2]; 2],
-    pub second_paper: bool,
     pub second_finish: bool,
-    pub second_accum_variants: u32,
+    pub second_accum_variants: [u32; 2],
     pub edge_depth: bool,
     pub accum_variants: u32,
     pub promote: bool,
@@ -2633,8 +2632,7 @@ impl StampPacketRequirements {
             return;
         }
         let st = second_accum_style(style, second);
-        self.second_accum_variants |= 1 << accum_variant(&st, false);
-        self.second_paper |= st.grain_eligibility().paper_tooth;
+        self.second_accum_variants[usize::from(st.grain_eligibility().paper_tooth)] |= 1 << accum_variant(&st, false);
         self.second_finish |= second_may_need_finish(&st);
         self.copy_slots = true;
         match style_resolve_route(style, false) {

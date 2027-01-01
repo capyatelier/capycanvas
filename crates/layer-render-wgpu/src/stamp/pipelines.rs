@@ -2023,6 +2023,17 @@ impl StampPipelines {
             .chain([self.color_resolve_entry(mode, false, route, second, true)])
     }
 
+    pub fn second_accum_pipelines(
+        &self,
+        variants: u32,
+        second_paper: bool,
+    ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        let plain_variants = if second_paper { 0 } else { variants };
+        let paper_variants = if second_paper { variants } else { 0 };
+        self.accum_pipelines(StorageMode::Scalar, plain_variants)
+            .chain(self.accum_paper_pipelines(StorageMode::Scalar, paper_variants))
+    }
+
     pub fn second_pipelines(
         &self,
         mode: StorageMode,
@@ -2032,10 +2043,7 @@ impl StampPipelines {
         second_paper: bool,
         needs_finish: bool,
     ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        let plain_variants = if second_paper { 0 } else { variants };
-        let paper_variants = if second_paper { variants } else { 0 };
-        self.accum_pipelines(StorageMode::Scalar, plain_variants)
-            .chain(self.accum_paper_pipelines(StorageMode::Scalar, paper_variants))
+        self.second_accum_pipelines(variants, second_paper)
             .chain([Some(&self.copy_slots), needs_finish.then_some(&self.finish_second)].into_iter().flatten())
             .chain(self.color_resolves(mode, include_half, route, true))
     }
