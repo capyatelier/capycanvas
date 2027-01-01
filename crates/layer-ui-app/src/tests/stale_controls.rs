@@ -15541,3 +15541,233 @@ fn a_resting_finger_keeps_its_brush_rail_when_the_pen_lands_on_paper() {
         }
     }
 }
+
+#[test]
+fn a_pen_starts_a_stroke_through_the_preview_of_a_held_brush_rail() {
+    use ctk_runtime::router::{PenPhase, RouterAction};
+
+    let feed_paper = |h: &mut ReproHarness, actions: &[RouterAction]| -> usize {
+        let mut count = 0;
+        for act in actions {
+            if let RouterAction::ContentContact { batch, .. } = act {
+                for sample in batch.samples() {
+                    let ev = layer_engine::PenEvent {
+                        view_revision: h.session.state().camera.revision,
+                        flags: layer_engine::SampleFlags::PRIMARY,
+                        ..layer_engine::PenEvent::from_sample(batch, sample, h.seq)
+                    };
+                    h.seq += 1;
+                    h.session.pen(ev);
+                    count += 1;
+                }
+                let _ = h.session.frame(h.now + MS, h.now + 16 * MS).unwrap();
+            }
+        }
+        count
+    };
+    let setup_scaled = |vp: [f32; 2], scale: f32, hand: ctk::DrawingHand, phone_grid: bool| {
+        let phys = [(vp[0] * scale) as u32, (vp[1] * scale) as u32];
+        let mut session = test_session_with_preset(Platform::Android, phys, WorkspacePreset::Painter);
+        if phone_grid {
+            let mut ws = session.state().workspace.clone();
+            ws.layout.phone_grid = Some(WorkspacePreset::Painter.phone_grid_from(1));
+            let _ = session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        }
+        let mut h = ReproHarness::from_session(session, Platform::Android, vp, WorkspacePreset::Painter);
+        h.scale = scale;
+        let snap = apply_host_measurements(&mut h.session, vp, scale, 2);
+        h.snap = snap;
+        h.host.update_snapshot(h.snap.clone(), 0);
+        h.settle();
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::FillView });
+        let scene = h.build();
+        let mut r = Box::new(crate::tests::TestRouter::new());
+        r.set_layout(vp, scale);
+        r.set_palm(hand, false);
+        r.sync(scene.scene.hit_regions);
+        (Box::new(h), r)
+    };
+    let setup_toolbar = || {
+        let vp = [960.0, 600.0];
+        let scale = 2.0;
+        let (h, r) = setup_scaled(vp, scale, ctk::DrawingHand::Right, false);
+        let find_rail = |h: &ReproHarness, is_size: bool| {
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+                Some((_, PanelPart::Slider { id, track_offset, numeric, .. }))
+                    if (is_size && matches!(id, crate::SliderId::ToolbarSize(_)))
+                        || (!is_size && matches!(id, crate::SliderId::ToolbarStrength(_))) =>
+                    Some((track_offset.translate(rect.x, rect.y), numeric.clone())),
+                _ => None,
+            }).expect("toolbar rail")
+        };
+        let sz = find_rail(&h, true);
+        let st = find_rail(&h, false);
+        (h, r, vp, scale, sz, st)
+    };
+    let knob_at = |(tr, num): &(ctk_scene::Rect, layer_ui::NumericControl), val: f32| {
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(num, val).0;
+        [tr.x + tr.width * 0.5, tr.max_y() - tr.height * fill]
+    };
+    let card_and_bookmark = |scene: &crate::BuiltScene, h: &ReproHarness| {
+        let pop = scene.scene.hit_regions.popover().expect("preview popover");
+        let card = scene.scene.hit_regions.surface_bounds(pop.id).expect("preview bounds");
+        let bm = h.host.build_accessibility_tree().nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("slider-bookmark"))
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+            .expect("bookmark bounds");
+        (card, bm)
+    };
+
+    for is_size in [false, true] {
+        for pen_lifts_first in [true, false] {
+            for edge_inside in [true, false] {
+                let case = format!("toolbar size={is_size} pen_lifts_first={pen_lifts_first} edge_inside={edge_inside}");
+                let (mut h, mut r, vp, scale, sz, st) = setup_toolbar();
+                let (tr, num) = if is_size { &sz } else { &st };
+                let init_val = if is_size { 8.0 } else { 1.0 };
+                let target_val = if is_size { 40.0 } else { 0.38 };
+                let knob = knob_at(&( *tr, num.clone()), init_val);
+                let target_pt = knob_at(&(*tr, num.clone()), target_val);
+                let undo_before = h.session.engine().undo_len();
+
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, knob, (vp, scale), 10 * MS);
+                let built = h.build();
+                let (card, bm) = card_and_bookmark(&built, &h);
+                let body_pt = [card.x + card.width * 0.5, card.max_y() - 20.0];
+                let bm_pt = [bm.x + bm.width * 0.5, bm.y + bm.height * 0.5];
+                assert!(built.scene.hit_regions.opaque_hit_for(body_pt, ctk_scene::HitPointerKind::Pen).is_none(), "{case}: pen passes through held card body");
+                assert!(built.scene.hit_regions.opaque_hit_for(body_pt, ctk_scene::HitPointerKind::Mouse).is_some(), "{case}: mouse still hits card body");
+                assert!(built.scene.hit_regions.opaque_hit_for(body_pt, ctk_scene::HitPointerKind::Touch).is_some(), "{case}: touch still hits card body");
+                assert!(built.scene.hit_regions.opaque_hit_for(bm_pt, ctk_scene::HitPointerKind::Pen).is_some(), "{case}: bookmark stays pen-hittable");
+                r.sync(built.scene.hit_regions);
+
+                let pen_logical = if edge_inside {
+                    [card.max_x() - 2.0, card.max_y() - 24.0]
+                } else {
+                    [card.max_x() + 2.0, card.max_y() - 24.0]
+                };
+                let pen_down_phys = [pen_logical[0] * scale, pen_logical[1] * scale];
+                let pen_beyond_phys = [(card.max_x() + 120.0) * scale, (card.max_y() - 10.0) * scale];
+                let tilt = [0.35, 0.40];
+
+                h.now = 70 * MS;
+                let (down_acts, down_out) = r.pen(&mut h.host, PenPhase::Down, pen_down_phys, tilt, (vp, scale), 70 * MS);
+                assert_eq!(feed_paper(&mut h, &down_acts), 1, "{case}: pen Down reaches paper first");
+                assert!(down_out.ops.is_empty(), "{case}: no UI pen action or rollback: {:?}", down_out.ops);
+
+                h.now = 90 * MS;
+                let (mv_acts, _) = r.pen(&mut h.host, PenPhase::Move, pen_beyond_phys, tilt, (vp, scale), 90 * MS);
+                assert_eq!(feed_paper(&mut h, &mv_acts), 1, "{case}: stroke continues beyond card");
+
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, target_pt, (vp, scale), 110 * MS);
+                if pen_lifts_first {
+                    h.now = 130 * MS;
+                    let (up_acts, _) = r.pen(&mut h.host, PenPhase::Up, pen_beyond_phys, tilt, (vp, scale), 130 * MS);
+                    assert_eq!(feed_paper(&mut h, &up_acts), 1);
+                    let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+                    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, target_pt, (vp, scale), 150 * MS);
+                } else {
+                    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, target_pt, (vp, scale), 130 * MS);
+                    h.now = 150 * MS;
+                    let (up_acts, _) = r.pen(&mut h.host, PenPhase::Up, pen_beyond_phys, tilt, (vp, scale), 150 * MS);
+                    assert_eq!(feed_paper(&mut h, &up_acts), 1);
+                    let _ = h.session.frame(h.now + 50 * MS, h.now + 66 * MS).unwrap();
+                }
+                assert_eq!(h.session.engine().undo_len(), undo_before + 1, "{case}: one undoable stroke");
+                assert!(!h.host.has_pointer_capture(), "{case}: no leaked UI capture");
+                if is_size {
+                    assert!((h.session.state().brush.diameter - 40.0).abs() < 4.0, "{case}: Size ~40, got {}", h.session.state().brush.diameter);
+                } else {
+                    let flow = h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value;
+                    assert!((flow - 0.38).abs() < 0.08, "{case}: Strength ~0.38, got {flow}");
+                }
+            }
+        }
+    }
+
+    {
+        let (mut hm, _, _, _, _, st_m) = setup_toolbar();
+        let st_m_knob = knob_at(&st_m, 1.0);
+        let _ = hm.send_mouse(PointerPhase::Down, st_m_knob, 10);
+        let bm_held = hm.build();
+        let (cm, _) = card_and_bookmark(&bm_held, &hm);
+        assert!(
+            bm_held.scene.hit_regions.opaque_hit_for([cm.x + cm.width * 0.5, cm.max_y() - 20.0], ctk_scene::HitPointerKind::Pen).is_some(),
+            "mouse-held preview card keeps pen hit"
+        );
+        let _ = hm.send_mouse(PointerPhase::Up, st_m_knob, 20);
+    }
+
+    {
+        let (mut h2, mut r2, vp, scale, sz, st) = setup_toolbar();
+        let sz_knob = knob_at(&sz, 8.0);
+        let st_knob = knob_at(&st, 1.0);
+        let _ = routed_touch(&mut h2, &mut r2, 1, PointerPhase::Down, sz_knob, (vp, scale), 10 * MS);
+        let _ = routed_touch(&mut h2, &mut r2, 2, PointerPhase::Down, st_knob, (vp, scale), 20 * MS);
+        let _ = routed_touch(&mut h2, &mut r2, 2, PointerPhase::Move, [st_knob[0], st_knob[1] + 24.0], (vp, scale), 30 * MS);
+        let b_two = h2.build();
+        let (c_str, _) = card_and_bookmark(&b_two, &h2);
+        assert!(b_two.scene.hit_regions.opaque_hit_for([c_str.x + c_str.width * 0.5, c_str.max_y() - 20.0], ctk_scene::HitPointerKind::Pen).is_none(), "two owners: Strength card passes pen");
+        let _ = routed_touch(&mut h2, &mut r2, 2, PointerPhase::Up, [st_knob[0], st_knob[1] + 24.0], (vp, scale), 40 * MS);
+        let b_surv = h2.build();
+        let (c_sz, _) = card_and_bookmark(&b_surv, &h2);
+        assert!(b_surv.scene.hit_regions.opaque_hit_for([c_sz.x + c_sz.width * 0.5, c_sz.max_y() - 20.0], ctk_scene::HitPointerKind::Pen).is_none(), "surviving touch owner still passes pen");
+        let _ = routed_touch(&mut h2, &mut r2, 1, PointerPhase::Up, sz_knob, (vp, scale), 50 * MS);
+        let b_idle = h2.build();
+        let (c_idle, _) = card_and_bookmark(&b_idle, &h2);
+        assert!(b_idle.scene.hit_regions.opaque_hit_for([c_idle.x + c_idle.width * 0.5, c_idle.max_y() - 20.0], ctk_scene::HitPointerKind::Pen).is_some(), "release back to idle restores pen hit on card body");
+    }
+
+    {
+        let (mut hc, mut rc, vp, scale, _, st_c) = setup_toolbar();
+        let st_c_knob = knob_at(&st_c, 1.0);
+        let _ = routed_touch(&mut hc, &mut rc, 1, PointerPhase::Down, st_c_knob, (vp, scale), 10 * MS);
+        let bc_held = hc.build();
+        let (cc_held, _) = card_and_bookmark(&bc_held, &hc);
+        assert!(bc_held.scene.hit_regions.opaque_hit_for([cc_held.x + cc_held.width * 0.5, cc_held.max_y() - 20.0], ctk_scene::HitPointerKind::Pen).is_none());
+        let _ = routed_touch(&mut hc, &mut rc, 1, PointerPhase::Cancel, st_c_knob, (vp, scale), 20 * MS);
+        let bc_can = hc.build();
+        if let Some(pop) = bc_can.scene.hit_regions.popover() {
+            let cc = bc_can.scene.hit_regions.surface_bounds(pop.id).unwrap();
+            assert!(bc_can.scene.hit_regions.opaque_hit_for([cc.x + cc.width * 0.5, cc.max_y() - 20.0], ctk_scene::HitPointerKind::Pen).is_some(), "cancelled touch owner restores pen hit");
+        }
+    }
+
+    {
+        let p_vp = [411.0, 869.0];
+        let p_scale = 2.0;
+        let (mut hp, mut rp) = setup_scaled(p_vp, p_scale, ctk::DrawingHand::Left, true);
+        let p_knob = ReproHarness::center(hp.phone_part_rect(PhonePart::Slider(1)).expect("phone strength knob"));
+        let _ = routed_touch(&mut hp, &mut rp, 1, PointerPhase::Down, p_knob, (p_vp, p_scale), 10 * MS);
+        let pb = hp.build();
+        let (p_card, p_bm) = card_and_bookmark(&pb, &hp);
+        let p_body = [p_card.x + p_card.width * 0.5, p_card.max_y() - 20.0];
+        assert!(pb.scene.hit_regions.opaque_hit_for(p_body, ctk_scene::HitPointerKind::Pen).is_none(), "phone held preview passes pen");
+        assert!(pb.scene.hit_regions.opaque_hit_for(p_body, ctk_scene::HitPointerKind::Mouse).is_some(), "phone held preview keeps mouse");
+        assert!(pb.scene.hit_regions.opaque_hit_for(p_body, ctk_scene::HitPointerKind::Touch).is_some(), "phone held preview keeps touch");
+        assert!(pb.scene.hit_regions.opaque_hit_for(ReproHarness::center(p_bm), ctk_scene::HitPointerKind::Pen).is_some(), "phone bookmark keeps pen");
+        rp.sync(pb.scene.hit_regions);
+
+        let p_undo = hp.session.engine().undo_len();
+        hp.now = 70 * MS;
+        let (p_down, p_out) = rp.pen(&mut hp.host, PenPhase::Down, [p_body[0] * p_scale, p_body[1] * p_scale], [-0.35, 0.40], (p_vp, p_scale), 70 * MS);
+        assert_eq!(feed_paper(&mut hp, &p_down), 1, "phone pen Down through held preview reaches paper");
+        assert!(p_out.ops.is_empty());
+        let (p_mv, _) = rp.pen(&mut hp.host, PenPhase::Move, [(p_card.x - 40.0).max(20.0) * p_scale, p_body[1] * p_scale], [-0.35, 0.40], (p_vp, p_scale), 90 * MS);
+        assert_eq!(feed_paper(&mut hp, &p_mv), 1);
+        hp.now = 110 * MS;
+        let (p_up, _) = rp.pen(&mut hp.host, PenPhase::Up, [(p_card.x - 40.0).max(20.0) * p_scale, p_body[1] * p_scale], [-0.35, 0.40], (p_vp, p_scale), 110 * MS);
+        assert_eq!(feed_paper(&mut hp, &p_up), 1);
+        let _ = hp.session.frame(hp.now + 50 * MS, hp.now + 66 * MS).unwrap();
+        assert_eq!(hp.session.engine().undo_len(), p_undo + 1);
+        let _ = routed_touch(&mut hp, &mut rp, 1, PointerPhase::Up, p_knob, (p_vp, p_scale), 130 * MS);
+        let pb_idle = hp.build();
+        let (p_idle_card, _) = card_and_bookmark(&pb_idle, &hp);
+        assert!(pb_idle.scene.hit_regions.opaque_hit_for([p_idle_card.x + p_idle_card.width * 0.5, p_idle_card.max_y() - 20.0], ctk_scene::HitPointerKind::Pen).is_some(), "phone release back to idle restores pen hit");
+    }
+}

@@ -2474,9 +2474,10 @@ impl PhoneSlidersComponent {
             let strength_val = rail_vals.iter().flatten().find(|(b, _, _)| *b == layer_ui::ToolbarNumericBinding::BrushStrength).map(|(_, v, _)| *v)
                 .or_else(|| snap.controls.resolve_toolbar_slider(layer_ui::ToolbarNumericBinding::BrushStrength).map(|b| b.field.value));
             let strength_active = ctx.state().phone.sliders.slider().contacts().any(|(_, t, _)| t.binding == layer_ui::ToolbarNumericBinding::BrushStrength);
+            let body_filter = ctx.state().phone.sliders.slider().preview_body_filter(idx as u32);
             let stamp = (!crate::panels::toolbar::preview_uses_sample(bound.map(|b| b.binding).or(Some(binding)), snap.stroke_active, strength_active, strength_val))
                 .then(|| ctx.state().panels.shared.toolbar_stamp.get()).flatten().map(|&(id, w, h, e, _, u)| (id, w, h, e.to_bits(), u));
-            Some((idx, generation, show_bookmark, view_scale.to_bits(), stamp))
+            Some((idx, generation, show_bookmark, view_scale.to_bits(), body_filter, stamp))
         });
         let second_tap = inputs.read(move |ctx| {
             let (index, tap) = ctx.state().phone.sliders.second_tap()?;
@@ -2520,12 +2521,13 @@ impl PhoneSlidersComponent {
                         thumb_transform,
                     })
                 });
-                let preview = preview.map(|(index, generation, show_bookmark, view_scale_bits, stamp)| PhoneSliderPreviewMount {
+                let preview = preview.map(|(index, generation, show_bookmark, view_scale_bits, body_filter, stamp)| PhoneSliderPreviewMount {
                     index,
                     generation,
                     show_bookmark,
                     stamp_texture: stamp.map(|(id, w, h, e, untinted)| (id, w, h, f32::from_bits(e), untinted)),
                     view_scale: f32::from_bits(view_scale_bits),
+                    body_filter,
                     on_screen: values.get(index).and_then(Option::as_ref).is_some_and(|value| value.6),
                     swipe: ctx.state().phone.sliders.slider().preview_swipe(),
                     localizer: loc.as_ref(),

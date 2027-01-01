@@ -1114,6 +1114,7 @@ pub enum HitPointerFilter {
     TouchOnly,
     NonTouch,
     MouseOnly,
+    NonPen,
 }
 
 impl HitPointerFilter {
@@ -1123,6 +1124,7 @@ impl HitPointerFilter {
             Self::TouchOnly => matches!(kind, HitPointerKind::Touch),
             Self::NonTouch => !matches!(kind, HitPointerKind::Touch),
             Self::MouseOnly => matches!(kind, HitPointerKind::Mouse),
+            Self::NonPen => !matches!(kind, HitPointerKind::Pen),
         }
     }
 

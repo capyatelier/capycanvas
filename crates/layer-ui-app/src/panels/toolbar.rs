@@ -241,7 +241,8 @@ impl PanelModule for ToolbarPanel {
         }
         if let Some((tile_id, control, value, handle_rect, show_bookmark, bookmarked)) = preview_target {
             let strength_active = self.tiles.brush_slider.contacts().any(|(_, t, _)| t.binding == ToolbarNumericBinding::BrushStrength);
-            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, (strength_active, strength_value), handle_rect, body, self.preview_generation(), self.tiles.brush_slider.preview_swipe());
+            let body_filter = self.tiles.brush_slider.preview_body_filter(tile_id);
+            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, (strength_active, strength_value), body_filter, handle_rect, body, self.preview_generation(), self.tiles.brush_slider.preview_swipe());
         }
     }
 
@@ -386,6 +387,7 @@ impl ToolbarInteraction {
         if ended {
             out = out.with_release().with_rebuild();
             if overlapped { out = out.veto_tap(); }
+            self.bump_rev();
         }
         let id = brush_slider_id(tile);
         match change {
@@ -549,7 +551,7 @@ pub(crate) fn preview_uses_sample(binding: Option<ToolbarNumericBinding>, stroke
 fn paint_preview_overlay(
     ctx: &mut PanelContentContext<'_>, tile_id: u32, control: ToolbarControl,
     show_bookmark: bool, bookmarked: bool, tile_style: layer_ui::TileStyle, axis: Axis,
-    value: f32, strength: (bool, Option<f32>), handle_rect: Rect, strip_rect: Rect, generation: u64, swipe: &PreviewSwipe,
+    value: f32, strength: (bool, Option<f32>), body_filter: ctk_scene::HitPointerFilter, handle_rect: Rect, strip_rect: Rect, generation: u64, swipe: &PreviewSwipe,
 ) {
     let bound = control.slider().and_then(|binding| ctx.snapshot.controls.resolve_toolbar_slider(binding));
     let on_screen = bound.is_some_and(|bound| bound.field.numeric.on_screen);
@@ -576,6 +578,7 @@ fn paint_preview_overlay(
             generation,
             steer,
             swipe,
+            body_filter,
         },
         card_hit,
         |_, painted, label| { painted_bm = Some((painted, label.to_owned())); },

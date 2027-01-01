@@ -380,6 +380,13 @@ impl<K: Copy> BrushSliderState<K> {
     pub fn is_contact_on(&self, tile_id: u32) -> bool {
         self.contacts.values().any(|c| c.tile.id == tile_id && c.pick.is_none())
     }
+    pub fn preview_body_filter(&self, tile_id: u32) -> ctk_scene::HitPointerFilter {
+        if self.contacts.iter().any(|(press, c)| c.tile.id == tile_id && press.source.held_preview_filter() == ctk_scene::HitPointerFilter::NonPen) {
+            ctk_scene::HitPointerFilter::NonPen
+        } else {
+            ctk_scene::HitPointerFilter::All
+        }
+    }
     pub fn shows_preview(&self) -> bool { self.preview_tile.is_some() }
     pub fn painted_preview(&self, now_ns: u64) -> Option<u32> { self.preview_tile.or_else(|| self.preview_swipe.leaving(now_ns)) }
     pub fn preview_swipe(&self) -> &PreviewSwipe { &self.preview_swipe }
@@ -1432,6 +1439,7 @@ pub struct BrushSliderPreviewMountSpec<'a> {
     pub generation: u64,
     pub steer: ctk_scene::SteerKey,
     pub swipe: &'a PreviewSwipe,
+    pub body_filter: ctk_scene::HitPointerFilter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1713,11 +1721,12 @@ pub fn mount_brush_slider_preview<T, O>(
         ctx.record_damage(pl.outline.bounds());
         if leaving { return; }
         ctx.in_popup(entry, |ctx| {
-            ctx.shaped_hit(
+            ctx.shaped_hit_filtered(
                 pl.outline.rect,
                 pl.outline.shape,
                 pl.outline.radii(),
                 ctk_scene::CursorIcon::Default,
+                spec.body_filter,
                 card_hit,
             );
             if let Some(bookmark) = pl.bookmark {

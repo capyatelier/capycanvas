@@ -1191,9 +1191,22 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         cursor: impl Into<crate::HoverCursors>,
         target: T,
     ) -> Option<Rect> {
+        self.shaped_hit_filtered(rect, shape, radii, cursor, ctk_scene::HitPointerFilter::All, target)
+    }
+
+    pub fn shaped_hit_filtered(
+        &mut self,
+        rect: Rect,
+        shape: ShapeKind,
+        radii: Radii,
+        cursor: impl Into<crate::HoverCursors>,
+        filter: ctk_scene::HitPointerFilter,
+        target: T,
+    ) -> Option<Rect> {
         self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
-        self.out.hits.push_shaped(world, shape, radii, cursor, true, sid, target);
+        let id = self.out.hits.push_shaped(world, shape, radii, cursor, true, sid, target);
+        if filter != ctk_scene::HitPointerFilter::All { self.out.hits.set_pointer_filter(id, filter); }
         Some(world)
     }
 

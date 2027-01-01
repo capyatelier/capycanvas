@@ -65,6 +65,10 @@ impl PointerSource {
         matches!(self, Self::Touch { .. })
     }
 
+    pub const fn held_preview_filter(self) -> ctk_scene::HitPointerFilter {
+        if self.is_touch() { ctk_scene::HitPointerFilter::NonPen } else { ctk_scene::HitPointerFilter::All }
+    }
+
     pub const fn is_pen(self) -> bool {
         matches!(self, Self::Pen { .. })
     }

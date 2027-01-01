@@ -740,6 +740,16 @@ fn hit_regions_filter_touch_and_non_touch_sources() {
     assert!(built.opaque_hit_sampled_for([7.0, 40.0], crate::HitPointerKind::Mouse, &[], &[]).is_some());
     assert!(built.opaque_hit_sampled_for([7.0, 40.0], crate::HitPointerKind::Pen, &[], &[]).is_none());
     assert!(built.opaque_hit_sampled_for([7.0, 40.0], crate::HitPointerKind::Touch, &[], &[]).is_none());
+
+    let mut non_pen = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
+    let under = non_pen.push(Rect::new(0.0, 0.0, 40.0, 40.0), true, None);
+    let card = non_pen.push(Rect::new(0.0, 0.0, 80.0, 80.0), true, None);
+    non_pen.set_pointer_filter(card, HitPointerFilter::NonPen);
+    let built = non_pen.build();
+    assert_eq!(built.opaque_hit_for([20.0, 20.0], crate::HitPointerKind::Mouse).map(|r| r.id), Some(card));
+    assert_eq!(built.opaque_hit_for([20.0, 20.0], crate::HitPointerKind::Touch).map(|r| r.id), Some(card));
+    assert_eq!(built.opaque_hit_for([20.0, 20.0], crate::HitPointerKind::Pen).map(|r| r.id), Some(under));
+    assert!(built.opaque_hit_for([60.0, 60.0], crate::HitPointerKind::Pen).is_none());
 }
 
 #[test]
