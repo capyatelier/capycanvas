@@ -178,7 +178,10 @@ impl<B: CanvasRenderer> UiSession<B> {
         target != RechooseTarget::Paint || (!self.engine.live_edit_settle_pending() && self.pen.free_slots() >= needed)
     }
     fn redirect_stroke(&mut self, next: Redirect) {
-        let first = self.rulers.choosing.active.as_ref().unwrap().first;
+        let (old_down, first) = {
+            let r = self.rulers.choosing.active.as_ref().unwrap();
+            ((r.device_id, r.active_down_seq), r.first)
+        };
         let cancel = self.rechoose_cancel_event(first, next.cancel_ts);
         let down_seq = self.alloc_rechoose_seq();
         let down = PenEvent {
@@ -189,11 +192,18 @@ impl<B: CanvasRenderer> UiSession<B> {
             flags: SampleFlags(first.flags.0 & !SampleFlags::CORRECTION.0),
             ..first
         };
+        let retained = if next.reset_leg { Vec::new() } else { next.replay.iter().map(|e| e.sequence).collect() };
         let _ = self.deliver_paint_event(next.target, cancel);
-        self.engine.set_ruler_override(down_seq, next.chosen);
-        let _ = self.deliver_paint_event(next.target, down);
+        self.engine.set_ruler_redirect(down_seq, next.chosen, old_down, retained);
+        if self.deliver_paint_event(next.target, down).is_err() {
+            self.engine.take_ruler_override(down_seq);
+            return;
+        }
         for &mv in &next.replay {
             let _ = self.deliver_paint_event(next.target, mv);
+        }
+        if next.target == RechooseTarget::Paint {
+            self.engine.bind_redirect_held_ink(old_down, (first.device_id, down_seq));
         }
         if let Some(r) = self.rulers.choosing.active.as_mut() {
             if next.reset_leg {
@@ -1530,5 +1540,137 @@ mod tests {
         let dabs = canvas_dabs(&s);
         assert!(dabs.iter().any(|d| d.center.distance(far_pt) < 12.), "full arc before pause stays after shorter pull and lift");
         assert!(dabs.iter().all(|d| curve.at(curve.follow(None, d.center)).distance(d.center) < 1.0));
+    }
+
+    #[test]
+    fn ruler_redirects_transfer_held_spray_and_rebind_attached_ink_and_retire_old_key() {
+        let mut s = page_session();
+        let [w, h] = s.engine.document().composition().size;
+        let p = Perspective::preset(PerspectivePreset::TwoPoint, Point { x: w as f32, y: h as f32 }, None);
+        let r = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(p));
+        s.layer_edit(s.engine.document().ruler_edit(vec![r]).unwrap()).unwrap();
+        s.sync_ruler_snapping();
+        let mut spray = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter: 20.0,
+            spacing: 0.25,
+            flow: 1.0,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            path: layer_core::BrushPath { continuous_rate_hz: 100.0, ..Default::default() },
+            mappings: std::sync::Arc::from([]),
+            ..Default::default()
+        };
+        spray.stabilization.strength = 0.0;
+        s.engine.set_brush(spray.clone()).unwrap();
+        settle_frames(&mut s, 10_000_000);
+        let down_ink = layer_core::StrokeInk::from_brush(&spray);
+        let unit = s.ruler_unit();
+        let start = [400., 700.];
+        let t0 = 1_000_000_000u64;
+        let hook = [start[0] + 10. * unit, start[1] - 3. * unit];
+        let steer = [start[0] + 3. * unit, start[1] - 42. * unit];
+        let end = [start[0], start[1] - 110. * unit];
+
+        let ev_d = pen_event_at(&s, 10, PenPhase::Down, start, t0, 1.0, SampleFlags::PRIMARY);
+        s.pen(ev_d);
+        s.pen(pen_event_at(&s, 11, PenPhase::Move, hook, t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
+        s.engine.set_held_ink((ev_d.device_id, 10), layer_core::StrokeInk { diameter: 40.0, ..down_ink });
+        s.frame(t0 + 130_000_000, t0 + 130_000_000).unwrap();
+        s.pen(pen_event_at(&s, 12, PenPhase::Move, steer, t0 + 140_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t0 + 140_000_000, t0 + 140_000_000).unwrap();
+        let redirected_seq = s.rulers.choosing.active.as_ref().unwrap().active_down_seq;
+        assert_ne!(redirected_seq, 10);
+        s.engine.set_held_ink((ev_d.device_id, 10), layer_core::StrokeInk { diameter: 60.0, ..down_ink });
+        s.frame(t0 + 260_000_000, t0 + 260_000_000).unwrap();
+        s.pen(pen_event_at(&s, 13, PenPhase::Move, end, t0 + 270_000_000, 1.0, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 14, PenPhase::Up, end, t0 + 280_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t0 + 290_000_000);
+        let dabs_open = canvas_dabs(&s);
+        assert!(dabs_open.iter().any(|d| (d.radii[0] * 2.0 - 40.0).abs() < 1e-2), "open redirect keeps transferred 40 px schedule");
+        assert!(dabs_open.iter().all(|d| d.radii[0] * 2.0 < 50.0), "retired old key is ignored after redirect");
+
+        s.engine.backend_mut().canvas_batches.clear();
+        let t_multi = 2_000_000_000u64;
+        let hook_multi = [start[0] + 14. * unit, start[1] - 6. * unit];
+        let dm = pen_event_at(&s, 30, PenPhase::Down, start, t_multi, 1.0, SampleFlags::PRIMARY);
+        s.pen(dm);
+        s.pen(pen_event_at(&s, 31, PenPhase::Move, hook_multi, t_multi + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t_multi + 10_000_000, t_multi + 10_000_000).unwrap();
+        s.frame(t_multi + 120_000_000, t_multi + 120_000_000).unwrap();
+        s.engine.set_held_ink((dm.device_id, 30), layer_core::StrokeInk { diameter: 40.0, ..down_ink });
+        s.frame(t_multi + 130_000_000, t_multi + 130_000_000).unwrap();
+        s.frame(t_multi + 140_000_000, t_multi + 140_000_000).unwrap();
+        s.pen(pen_event_at(&s, 32, PenPhase::Move, steer, t_multi + 150_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t_multi + 150_000_000, t_multi + 150_000_000).unwrap();
+        assert_ne!(s.rulers.choosing.active.as_ref().unwrap().active_down_seq, 30);
+        s.pen(pen_event_at(&s, 33, PenPhase::Up, steer, t_multi + 160_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t_multi + 170_000_000);
+        let dabs_multi = canvas_dabs(&s);
+        let widths_40 = dabs_multi.iter().filter(|d| (d.radii[0] * 2.0 - 40.0).abs() < 1e-2).count();
+        assert!(widths_40 >= 2, "multi-fill redirect drains all fills on retained Move (expected >=2 40 px prints, got {widths_40})");
+
+        s.engine.backend_mut().canvas_batches.clear();
+        let t1 = 3_000_000_000u64;
+        let d2 = pen_event_at(&s, 50, PenPhase::Down, start, t1, 1.0, SampleFlags::PRIMARY);
+        s.pen(d2);
+        s.pen(pen_event_at(&s, 51, PenPhase::Move, [start[0] + 40. * unit, start[1] - 4. * unit], t1 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t1 + 10_000_000, t1 + 10_000_000).unwrap();
+        s.pen(pen_event_at(&s, 52, PenPhase::Move, start, t1 + 20_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t1 + 20_000_000, t1 + 20_000_000).unwrap();
+        s.frame(t1 + 580_000_000, t1 + 580_000_000).unwrap();
+        assert!(s.held_perspective_constraint().is_some(), "paused at origin for reset leg");
+        let mut moved_brush = spray.clone();
+        moved_brush.diameter = 40.0;
+        s.engine.set_brush(moved_brush).unwrap();
+        s.engine.set_held_ink((d2.device_id, 50), layer_core::StrokeInk { diameter: 40.0, ..down_ink });
+        s.pen(pen_event_at(&s, 53, PenPhase::Move, [start[0], start[1] - 30. * unit], t1 + 590_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t1 + 590_000_000, t1 + 590_000_000).unwrap();
+        s.frame(t1 + 710_000_000, t1 + 710_000_000).unwrap();
+        s.pen(pen_event_at(&s, 54, PenPhase::Up, [start[0], start[1] - 30. * unit], t1 + 720_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t1 + 730_000_000);
+        let dabs_reset = canvas_dabs(&s);
+        assert!(dabs_reset.iter().any(|d| (d.radii[0] * 2.0 - 20.0).abs() < 1e-2), "reset leg keeps frozen Down size");
+        assert!(dabs_reset.iter().any(|d| (d.radii[0] * 2.0 - 40.0).abs() < 1e-2), "reset leg rebinds held ink after retained Move");
+
+        s.engine.backend_mut().canvas_batches.clear();
+        s.engine.set_brush(spray.clone()).unwrap();
+        settle_frames(&mut s, 4_000_000_000);
+        let t2 = 5_000_000_000u64;
+        let d3 = pen_event_at(&s, 80, PenPhase::Down, start, t2, 1.0, SampleFlags::PRIMARY);
+        s.pen(d3);
+        s.pen(pen_event_at(&s, 81, PenPhase::Move, [start[0] + 40. * unit, start[1] - 4. * unit], t2 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t2 + 10_000_000, t2 + 10_000_000).unwrap();
+        s.pen(pen_event_at(&s, 82, PenPhase::Move, start, t2 + 20_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t2 + 20_000_000, t2 + 20_000_000).unwrap();
+        s.frame(t2 + 580_000_000, t2 + 580_000_000).unwrap();
+        assert!(s.held_perspective_constraint().is_some());
+        s.pen(pen_event_at(&s, 83, PenPhase::Move, [start[0] + 30. * unit, start[1] - 3. * unit], t2 + 590_000_000, 1.0, SampleFlags::PRIMARY));
+        s.frame(t2 + 590_000_000, t2 + 590_000_000).unwrap();
+        assert_eq!(s.rulers.choosing.active.as_ref().unwrap().active_down_seq, 80, "same-ray resume keeps key");
+        s.engine.set_held_ink((d3.device_id, 80), layer_core::StrokeInk { diameter: 40.0, ..down_ink });
+        s.frame(t2 + 710_000_000, t2 + 710_000_000).unwrap();
+        s.pen(pen_event_at(&s, 84, PenPhase::Up, [start[0] + 30. * unit, start[1] - 3. * unit], t2 + 720_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t2 + 730_000_000);
+        assert!(canvas_dabs(&s).iter().any(|d| (d.radii[0] * 2.0 - 40.0).abs() < 1e-2), "kept key still accepts held ink after same-ray resume");
+
+        let mut gs = page_session();
+        put_perspective(&mut gs, PerspectivePreset::TwoPoint);
+        gs.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } } }).unwrap();
+        gs.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+        gs.set_ruler_control("ruler_grid_size", 64., true).unwrap();
+        gs.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGridSnap }).unwrap();
+        invoke(&mut gs, CommandId::Brush);
+        gs.engine.set_brush(spray).unwrap();
+        settle_frames(&mut gs, 10_000_000);
+        gs.engine.backend_mut().canvas_batches.clear();
+        let t3 = 7_000_000_000u64;
+        let dg = pen_event_at(&gs, 90, PenPhase::Down, [400., 700.], t3, 1.0, SampleFlags::PRIMARY);
+        gs.pen(dg);
+        gs.frame(t3 + 300_000_000, t3 + 300_000_000).unwrap();
+        assert!(canvas_dabs(&gs).is_empty(), "no spray clock while GridTap Down waits outside the engine");
+        gs.pen(pen_event_at(&gs, 91, PenPhase::Up, [400., 700.], t3 + 310_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut gs, t3 + 320_000_000);
     }
 }

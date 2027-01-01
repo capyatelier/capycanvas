@@ -245,3 +245,25 @@ fn version_five_keeps_the_starting_picture_ahead_of_contacts_and_their_settings(
     recorder.stop(StopReason::Manual);
     assert!(!read(recorder.bytes().unwrap().as_slice()).unwrap().iter().any(|record| matches!(record, Record::Picture(_))));
 }
+
+#[test]
+fn timed_ink_records_preserve_multiple_entries_at_one_ordinal_and_final_silence() {
+    let mut recorder = Recorder::default();
+    recorder.start("test").unwrap();
+    let policy = Policy { config: Default::default(), transform: [1., 0., 0., 1., 0., 0.] };
+    recorder.begin(100, policy, || r#"{"stroke":9}"#.into());
+    let ink = layer_core::StrokeInk { diameter: 40.0, flow: 0.5, color: [1.0; 4], secondary: [0.0; 4] };
+    let e0 = layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 1, elapsed_micros: 20_000, second: false, ink };
+    let e1 = layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 0, elapsed_micros: 20_000, second: true, ink };
+    recorder.timed_ink(0, 120_000, Some(e0));
+    recorder.timed_ink(0, 120_000, Some(e1));
+    recorder.timed_ink(0, 150_000, None);
+    recorder.end(false);
+    recorder.stop(StopReason::Manual);
+    let records = read(recorder.bytes().unwrap().as_slice()).unwrap();
+    let timed: Vec<_> = records.iter().filter_map(|r| match r {
+        Record::TimedInk { contact, ordinal, silence_micros, entry } => Some((*contact, *ordinal, *silence_micros, *entry)),
+        _ => None,
+    }).collect();
+    assert_eq!(timed, vec![(1, 0, 120_000, Some(e0)), (1, 0, 120_000, Some(e1)), (1, 0, 150_000, None)]);
+}

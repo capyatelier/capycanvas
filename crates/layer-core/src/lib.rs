@@ -2856,6 +2856,12 @@ impl StrokeInk {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TimedInkChange {
+    pub rest_sample: u32, pub point_count: u32, pub silence_micros: u32,
+    pub ordinal: u32, pub elapsed_micros: u32, pub second: bool, pub ink: StrokeInk,
+}
+
 /// Bounded contact data for live dynamics, taper and late sensor corrections.
 /// Never part of document persistence or undo history.
 #[derive(Clone, Debug, PartialEq)]
@@ -2869,6 +2875,7 @@ pub struct Stroke {
     pub taper_cuts: Arc<[u32]>,
     pub rests: Arc<[(u32, u32)]>,
     pub ink_changes: Option<Arc<[(u32, StrokeInk)]>>,
+    pub timed_ink_changes: Option<Arc<[TimedInkChange]>>,
     pub bounds: Rect,
     /// Captured at contact start; replay must not use today's alpha lock.
     pub alpha_locked: bool,
@@ -2891,13 +2898,13 @@ impl Stroke {
         Self::new_with_ink(id, target, tool, brush, points, None)
     }
 
-    pub fn new_with_ink(
-        id: StrokeId,
-        target: SourceTarget,
-        tool: StrokeTool,
-        mut brush: BrushSnapshot,
-        points: impl Into<Arc<[StrokePoint]>>,
-        ink_changes: Option<Arc<[(u32, StrokeInk)]>>,
+    pub fn new_with_ink(id: StrokeId, target: SourceTarget, tool: StrokeTool, brush: BrushSnapshot, points: impl Into<Arc<[StrokePoint]>>, ink_changes: Option<Arc<[(u32, StrokeInk)]>>) -> Result<Self, DocumentError> {
+        Self::new_with_timed_ink(id, target, tool, brush, points, ink_changes, None)
+    }
+
+    pub fn new_with_timed_ink(
+        id: StrokeId, target: SourceTarget, tool: StrokeTool, mut brush: BrushSnapshot,
+        points: impl Into<Arc<[StrokePoint]>>, ink_changes: Option<Arc<[(u32, StrokeInk)]>>, timed_ink_changes: Option<Arc<[TimedInkChange]>>,
     ) -> Result<Self, DocumentError> {
         brush.validate().map_err(DocumentError::InvalidBrush)?;
         brush.prepare_motion_kernels(None);
@@ -2923,8 +2930,10 @@ impl Stroke {
             points = owned.into();
         }
         let ink_changes = ink_changes.filter(|changes| !changes.is_empty());
+        let timed_ink_changes = timed_ink_changes.filter(|changes| !changes.is_empty());
         let base = brush.resolved_diameter();
-        let peak = ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)));
+        let real_peak = ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)));
+        let peak = timed_ink_changes.as_deref().map_or(real_peak, |t| t.iter().fold(real_peak, |p, e| p.max(e.ink.diameter)));
         let radius = if peak > base { BrushSnapshot { diameter: peak, ..brush.clone() }.conservative_radius() } else { brush.conservative_radius() };
         let mut bounds = Rect::EMPTY;
         for point in points.iter() {
@@ -2940,6 +2949,7 @@ impl Stroke {
             taper_cuts: Arc::default(),
             rests: Arc::default(),
             ink_changes,
+            timed_ink_changes,
             bounds,
             alpha_locked: false,
             barrel_twist: false,
@@ -2952,14 +2962,28 @@ impl Stroke {
         })
     }
 
+    pub fn has_ink_changes(&self) -> bool { self.ink_changes.is_some() || self.timed_ink_changes.is_some() }
+
+    pub fn last_ink_colors(&self) -> Option<[[f32; 4]; 2]> {
+        let real = self.ink_changes.as_deref().and_then(|c| c.last()).map(|&(idx, i)| (idx.saturating_add(1), [i.color, i.secondary]));
+        let timed = self.timed_ink_changes.as_deref().and_then(|c| c.last()).map(|e| (e.point_count, [e.ink.color, e.ink.secondary]));
+        match (real, timed) {
+            (Some((ri, rc)), Some((ti, tc))) => Some(if ti >= ri { tc } else { rc }),
+            (Some((_, c)), None) | (None, Some((_, c))) => Some(c),
+            (None, None) => None,
+        }
+    }
+
     pub fn peak_diameter(&self) -> f32 {
         let base = self.brush.resolved_diameter();
-        self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)))
+        let d = self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)));
+        self.timed_ink_changes.as_deref().map_or(d, |c| c.iter().fold(d, |p, e| p.max(e.ink.diameter)))
     }
 
     pub fn peak_flow(&self) -> f32 {
         let base = self.brush.flow.clamp(0.0, 1.0);
-        self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.flow)))
+        let f = self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.flow)));
+        self.timed_ink_changes.as_deref().map_or(f, |c| c.iter().fold(f, |p, e| p.max(e.ink.flow)))
     }
 }
 

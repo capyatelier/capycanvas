@@ -66,6 +66,7 @@ impl Recording {
     pub fn ink(&self, ordinal: u32, ink: layer_core::StrokeInk) {
         self.record(|r| r.ink(ordinal, ink));
     }
+    pub fn timed_ink(&self, ordinal: u32, silence_micros: u32, entry: Option<layer_core::TimedInkChange>) { self.record(|r| r.timed_ink(ordinal, silence_micros, entry)); }
     pub fn end(&self, cancelled: bool) {
         self.record(|r| r.end(cancelled));
     }
@@ -105,6 +106,7 @@ pub enum Record {
         ordinal: u32,
         ink: layer_core::StrokeInk,
     },
+    TimedInk { contact: u64, ordinal: u32, silence_micros: u32, entry: Option<layer_core::TimedInkChange> },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -317,6 +319,9 @@ impl Recorder {
         if self.live() && self.contact_start.is_some() {
             self.append(Record::Ink { contact: self.contacts, ordinal, ink });
         }
+    }
+    pub fn timed_ink(&mut self, ordinal: u32, silence_micros: u32, entry: Option<layer_core::TimedInkChange>) {
+        if self.live() && self.contact_start.is_some() { self.append(Record::TimedInk { contact: self.contacts, ordinal, silence_micros, entry }); }
     }
     pub fn observe(&mut self, event: PenEvent) {
         if let Some(start) = self.contact_start {

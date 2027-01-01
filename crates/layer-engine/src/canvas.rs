@@ -163,6 +163,15 @@ struct ActiveStroke {
     last_real_frame_ns: Option<u64>,
     rests: Vec<(u32, u32)>,
     ink_changes: Vec<(u32, StrokeInk)>,
+    timed_ink_changes: Vec<layer_core::TimedInkChange>,
+    down_key: (u64, u64),
+    sample_sequences: Vec<u64>,
+    held_ink: Option<StrokeInk>,
+    held_ink_barrier: Option<(usize, StrokeInk)>,
+    accepted_real_ink: VecDeque<(usize, StrokeInk, bool)>,
+    recorded_holds_clock: bool,
+    prior_rest_silences: Vec<(u32, u32)>,
+    timed_recorded_at: Option<(u32, u32, u32)>,
     ink_scale: f32,
     last_fed_ink: Option<[[f32; 4]; 2]>,
     pending_start: [bool; 2],
@@ -205,6 +214,25 @@ impl ActiveStroke {
     }
     fn accepts_live_pigment(&self) -> bool {
         !self.brush.is_stamp() && self.tool == StrokeTool::Brush && matches!(self.target, SourceTarget::Paint(_)) && self.brush.color_rgba_linear[3] > 0.0
+    }
+    fn resolve_live_ink(&self, raw_ink: StrokeInk) -> Option<StrokeInk> {
+        if !self.accepts_live_ink() { return None; }
+        let raw_d = if raw_ink.diameter.is_finite() { raw_ink.diameter * self.ink_scale } else { self.brush.resolved_diameter() };
+        let (lower, upper) = self.brush.size_bounds_for(raw_d);
+        let sanitize = |raw: [f32; 4], fallback: [f32; 4]| {
+            if raw.iter().all(|v| v.is_finite()) { [raw[0], raw[1], raw[2], raw[3].clamp(0.0, 1.0)] } else { fallback }
+        };
+        let pigment = self.accepts_live_pigment();
+        Some(StrokeInk {
+            diameter: raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER),
+            flow: if (!self.brush.is_stamp() || self.accepts_live_strength()) && raw_ink.flow.is_finite() {
+                raw_ink.flow.clamp(0.0, 1.0)
+            } else { self.brush.flow.clamp(0.0, 1.0) },
+            color: if pigment { sanitize(raw_ink.color, self.brush.color_rgba_linear) } else { self.brush.color_rgba_linear },
+            secondary: if pigment && self.brush.follows_live_secondary() {
+                sanitize(raw_ink.secondary, self.brush.color_dynamics.secondary_color_rgba_linear)
+            } else { self.brush.color_dynamics.secondary_color_rgba_linear },
+        })
     }
 }
 
@@ -313,6 +341,11 @@ impl ContactSettings {
     }
 }
 
+fn tracks_timed_ruler(brush: &BrushSnapshot, ruler: Option<layer_core::RulerConstraint>) -> bool {
+    ruler.is_some() && (brush.path.continuous_rate_hz > 0.0
+        || brush.active_second_brush().is_some_and(|s| s.brush.path.continuous_rate_hz > 0.0))
+}
+
 #[derive(Default)]
 struct QueuedInkChanges { popped: u64, entries: VecDeque<(u64, StrokeInk)> }
 impl QueuedInkChanges {
@@ -323,12 +356,15 @@ impl QueuedInkChanges {
         if let Some(last) = self.entries.back_mut().filter(|(at, _)| *at == target) { last.1 = ink; }
         else { self.entries.push_back((target, ink)); }
     }
-    fn take_on_pop(&mut self) -> Option<StrokeInk> {
-        if self.entries.is_empty() { return None; }
+    fn take_on_pop(&mut self, keep_clock: bool) -> Option<StrokeInk> {
+        if self.entries.is_empty() {
+            if keep_clock { self.popped = self.popped.saturating_add(1); } else { self.popped = 0; }
+            return None;
+        }
         self.popped = self.popped.saturating_add(1);
         let mut taken = None;
         while self.entries.front().is_some_and(|&(at, _)| at <= self.popped) { taken = self.entries.pop_front().map(|(_, ink)| ink); }
-        if self.entries.is_empty() { self.popped = 0; }
+        if self.entries.is_empty() && !keep_clock { self.popped = 0; }
         taken
     }
 }
@@ -359,6 +395,15 @@ impl CompletedStroke {
     }
 }
 
+struct QueuedTimedReplay((u64, u64), Arc<[layer_core::TimedInkChange]>, u32, bool);
+
+struct RulerRedirect {
+    old_down: (u64, u64),
+    retained_sequences: Vec<u64>,
+    transferred_timed: Vec<layer_core::TimedInkChange>,
+    transferred_rests: Vec<(u32, u32)>,
+}
+
 pub struct CanvasEngine<B: CanvasRenderer> {
     settings: ContactSettings,
     used_colors: Vec<layer_core::color::RgbColor>,
@@ -368,7 +413,10 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     input: InputConsumer<PenEvent>,
     queued_contacts: VecDeque<((u64, u64), ContactSettings, Option<crate::live_edit::ProvisionalLiveContact>)>,
     queued_ink_changes: QueuedInkChanges,
-    ruler_overrides: Vec<(u64, layer_core::RulerConstraint)>,
+    queued_timed_replays: VecDeque<QueuedTimedReplay>,
+    pending_held_ink: Vec<((u64, u64), u64, StrokeInk)>,
+    ruler_overrides: Vec<(u64, layer_core::RulerConstraint, Option<RulerRedirect>)>,
+    pending_redirect: Option<(u64, RulerRedirect)>,
     contact_settings: Option<ContactSettings>,
     view: ViewState,
     transforms: VecDeque<ViewTransform>,
@@ -531,7 +579,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             input,
             queued_contacts: VecDeque::new(),
             queued_ink_changes: QueuedInkChanges::default(),
+            queued_timed_replays: VecDeque::new(),
+            pending_held_ink: Vec::new(),
             ruler_overrides: Vec::new(),
+            pending_redirect: None,
             contact_settings: None,
             view,
             transforms,
@@ -674,7 +725,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
-        let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,queued_ink_changes:_,ruler_overrides:_,contact_settings:_,
+        let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,queued_ink_changes:_,queued_timed_replays:_,pending_held_ink:_,ruler_overrides:_,pending_redirect:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,retiring_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
@@ -784,7 +835,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.editor = Editor::new(document);
         self.queued_contacts.clear();
         self.queued_ink_changes.clear();
+        self.queued_timed_replays.clear();
+        self.pending_held_ink.clear();
         self.ruler_overrides.clear();
+        self.pending_redirect = None;
         self.contact_settings = None;
         self.clone_stroke = None;
         self.retouch_points.clear();
@@ -2392,7 +2446,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             && let Some(stroke) = pending.stroke
         {
             self.live_edit.too_long_generation = None;
-            let last_ink = stroke.ink_changes.is_some().then(|| {
+            let last_ink = stroke.has_ink_changes().then(|| {
                 let b = pending.chosen_brush.as_ref().unwrap_or(&stroke.brush);
                 [b.color_rgba_linear, b.color_dynamics.secondary_color_rgba_linear]
             });
@@ -2704,12 +2758,37 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.settings.active_guide = guide;
     }
     pub fn set_ruler_override(&mut self, down_sequence: u64, constraint: layer_core::RulerConstraint) {
-        self.ruler_overrides.retain(|(seq, _)| *seq != down_sequence);
-        self.ruler_overrides.push((down_sequence, constraint));
+        self.ruler_overrides.retain(|(seq, ..)| *seq != down_sequence);
+        self.ruler_overrides.push((down_sequence, constraint, None));
+    }
+    pub fn set_ruler_redirect(&mut self, down_sequence: u64, constraint: layer_core::RulerConstraint, old_down: (u64, u64), retained_sequences: Vec<u64>) {
+        self.ruler_overrides.retain(|(seq, ..)| *seq != down_sequence);
+        self.ruler_overrides.push((down_sequence, constraint, Some(RulerRedirect {
+            old_down, retained_sequences, transferred_timed: Vec::new(), transferred_rests: Vec::new(),
+        })));
+    }
+    pub fn bind_redirect_held_ink(&mut self, old_down: (u64, u64), new_down: (u64, u64)) {
+        let mut attached = self.pending_held_ink.iter().rposition(|(k, ..)| *k == old_down).map(|p| self.pending_held_ink.remove(p).2);
+        if let Some(active) = self.active_stroke.as_mut().filter(|a| a.down_key == old_down) {
+            let fallback = active.held_ink_barrier.take().map(|(_, ink)| ink).or_else(|| active.held_ink.take());
+            if attached.is_none() { attached = fallback; }
+            self.dab_generator.set_pending_held_ink(None);
+        }
+        if let Some(ink) = attached {
+            let after = self.queued_ink_changes.popped.saturating_add(self.input.len() as u64);
+            self.pending_held_ink.retain(|(k, ..)| *k != new_down);
+            self.pending_held_ink.push((new_down, after, ink));
+        }
     }
     pub fn take_ruler_override(&mut self, down_sequence: u64) -> Option<layer_core::RulerConstraint> {
-        let pos = self.ruler_overrides.iter().rposition(|(seq, _)| *seq == down_sequence)?;
+        let pos = self.ruler_overrides.iter().rposition(|(seq, ..)| *seq == down_sequence)?;
         Some(self.ruler_overrides.remove(pos).1)
+    }
+    fn take_ruler_override_for_down(&mut self, down_sequence: u64) -> Option<layer_core::RulerConstraint> {
+        let pos = self.ruler_overrides.iter().rposition(|(seq, ..)| *seq == down_sequence)?;
+        let (seq, constraint, redir) = self.ruler_overrides.remove(pos);
+        self.pending_redirect = redir.map(|r| (seq, r));
+        Some(constraint)
     }
     pub fn active_ruler_constraint(&self) -> Option<layer_core::RulerConstraint> {
         self.active_stroke.as_ref().and_then(|s| s.ruler)
@@ -3713,6 +3792,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .is_some_and(|e| e.phase == PenPhase::Up || e.flags.contains(SampleFlags::CORRECTION));
         let silence = self.rest_silence_micros(timestamp_ns, awaiting_boundary);
         self.advance_finalized_prefix(silence);
+        self.apply_ready_held_ink();
         if silence > 0 {
             self.append_rest(silence);
         }
@@ -4018,34 +4098,25 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let (Some(now_ns), Some(active)) = (timestamp_ns, self.active_stroke.as_ref()) else { return 0; };
         let timed = active.brush.path.continuous_rate_hz > 0.0
             || active.brush.active_second_brush().is_some_and(|s| s.brush.path.continuous_rate_hz > 0.0);
-        if !timed || self.builder.real_points().len() >= MAX_CONTACT_POINTS { return 0; }
+        if !timed || active.recorded_holds_clock || self.builder.real_points().len() >= MAX_CONTACT_POINTS { return 0; }
         active.last_real_frame_ns.map_or(0, |last_ns| (now_ns.saturating_sub(last_ns) / 1_000).min(u64::from(u32::MAX)) as u32)
     }
 
     fn observe_live_hold(&mut self, timestamp_ns: Option<u64>, awaiting_boundary: bool) {
-        if awaiting_boundary || self.pending_up.is_some() {
-            return;
-        }
-        let Some(now_ns) = timestamp_ns else {
-            return;
-        };
-        let count = self.builder.real_points().len();
-        if count == 0 || count >= MAX_CONTACT_POINTS {
-            return;
-        }
-        let Some(active) = self.active_stroke.as_mut() else {
-            return;
-        };
-        if !active.live_eligible_brush || !active.brush.is_stamp() {
-            return;
-        }
-        let Some(last_ns) = active.last_real_frame_ns else {
-            return;
-        };
+        if awaiting_boundary || self.pending_up.is_some() { return; }
+        let (Some(now_ns), Some(last_ns)) = (
+            timestamp_ns,
+            self.active_stroke.as_ref().filter(|a| !a.recorded_holds_clock).and_then(|a| a.last_real_frame_ns),
+        ) else { return; };
         let silence = (now_ns.saturating_sub(last_ns) / 1_000).min(u64::from(u32::MAX)) as u32;
-        if silence == 0 {
-            return;
-        }
+        if silence > 0 { self.record_live_hold(silence); }
+    }
+
+    fn record_live_hold(&mut self, silence: u32) {
+        let count = self.builder.real_points().len();
+        if count == 0 || count >= MAX_CONTACT_POINTS { return; }
+        let Some(active) = self.active_stroke.as_mut() else { return; };
+        if !active.live_eligible_brush || !active.brush.is_stamp() { return; }
         let mark = count.min(u32::MAX as usize) as u32;
         if let Some(last) = active.live_holds.last_mut().filter(|(n, _)| *n == mark)
             && silence.saturating_sub(active.live_hold_anchor_silence) < 250_000
@@ -4071,6 +4142,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             silence_micros, &active.brush, if chunked { &mut self.pending_chunk_dabs } else { &mut self.dabs },
         ) else { return; };
         let mark = count.min(u32::MAX as usize) as u32;
+        self.collect_recorded_timed(silence_micros);
         let active = self.active_stroke.as_mut().expect("stroke remains active");
         let untapered_stamp = active.brush.is_stamp() && active.taper.is_none();
         if untapered_stamp {
@@ -4128,9 +4200,19 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn append_real_point(&mut self, index: usize, terminal: bool) {
+        self.apply_ready_held_ink();
+        if let Some(active) = self.active_stroke.as_mut() {
+            while active.accepted_real_ink.front().is_some_and(|&(idx, ..)| idx <= index) {
+                let (_, next, changed) = active.accepted_real_ink.pop_front().unwrap();
+                active.held_ink = None;
+                let has_timed = !active.timed_ink_changes.is_empty() || self.dab_generator.timed_schedule().is_some();
+                self.dab_generator.set_pending_held_ink((!changed && has_timed).then_some(next));
+            }
+        }
         let point = self.builder.real_points()[index];
         self.append_real_dab(Some((point, index)), terminal);
         self.finalized_real_points = index + 1;
+        self.apply_ready_held_ink();
         if self.ink_observed && !self.holds_back_dabs() {
             self.batch_ink_through(index + 1);
         }
@@ -4215,7 +4297,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         while self.input.pop().is_some() {}
         self.queued_contacts.clear();
         self.queued_ink_changes.clear();
+        self.queued_timed_replays.clear();
+        self.pending_held_ink.clear();
         self.ruler_overrides.clear();
+        self.pending_redirect = None;
         self.contact_settings = None;
         self.handed_rasters = Default::default();
         self.retiring_publications.clear();
@@ -4367,7 +4452,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let kept = self.builder.real_points().len();
                 stroke.rests.retain(|&(n, _)| (n as usize) <= kept);
                 stroke.live_holds.retain(|&(n, _)| (n as usize) <= kept);
+                if !stroke.sample_sequences.is_empty() { stroke.sample_sequences.truncate(kept); }
                 stroke.ink_changes.retain(|&(index, _)| (index as usize) < kept);
+                stroke.timed_ink_changes.retain(|e| (e.point_count as usize) <= kept);
+                if let Some(sched) = self.dab_generator.timed_schedule().cloned() {
+                    let filtered: Vec<_> = sched.iter().copied().filter(|e| (e.point_count as usize) <= kept).collect();
+                    self.dab_generator.set_timed_schedule((!filtered.is_empty()).then(|| Arc::from(filtered)));
+                }
                 if stroke.ink_changes.len() <= 1 || stroke.ink_changes.iter().all(|&(_, ink)| ink == StrokeInk::from_brush(&stroke.brush)) {
                     stroke.ink_changes.clear();
                 }
@@ -4453,7 +4544,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 } else {
                     self.cancel_live_edit_preview(None);
                 }
-                let settings = down.unwrap_or_else(|| self.contact_settings());
+                let settings = down.unwrap_or_else(|| {
+                    self.ruler_overrides.iter().rev()
+                        .find_map(|(seq, _, r)| (*seq == event.sequence).then_some(r.as_ref()?.old_down))
+                        .and_then(|old| {
+                            self.queued_contacts.iter().rev().find_map(|(k, s, _)| (*k == old).then(|| s.clone()))
+                                .or_else(|| self.active_stroke.as_ref().filter(|a| a.down_key == old).and_then(|_| self.contact_settings.clone()))
+                        })
+                        .unwrap_or_else(|| self.contact_settings())
+                });
                 let target_generation = self.live_edit.next_target_generation();
                 let contact = settings.live_contact.unwrap_or(crate::live_edit::LiveContactMetadata {
                     preset_id: 0,
@@ -4510,6 +4609,102 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
+    pub fn set_held_ink(&mut self, down: (u64, u64), ink: StrokeInk) {
+        if !ink.diameter.is_finite() { return; }
+        let live = self.active_stroke.as_ref().is_some_and(|a| a.down_key == down && self.pending_up.is_none() && a.live_provisional.as_ref().is_none_or(|p| !p.ended))
+            || self.queued_contacts.iter().any(|(k, _, p)| *k == down && p.as_ref().is_none_or(|p| !p.ended));
+        if !live { return; }
+        let after = self.queued_ink_changes.popped.saturating_add(self.input.len() as u64);
+        self.pending_held_ink.retain(|(k, ..)| *k != down);
+        self.pending_held_ink.push((down, after, ink));
+        if after <= self.queued_ink_changes.popped { self.promote_pending_held_ink(); }
+    }
+    fn promote_pending_held_ink(&mut self) {
+        if self.pending_up.is_some() { return; }
+        let Some(down) = self.active_stroke.as_ref().map(|a| a.down_key) else { return; };
+        let Some(pos) = self.pending_held_ink.iter().position(|&(k, after, _)| k == down && after <= self.queued_ink_changes.popped) else { return; };
+        let (_, _, raw_ink) = self.pending_held_ink.remove(pos);
+        if let Some(active) = self.active_stroke.as_mut() {
+            active.held_ink_barrier = Some((self.builder.real_points().len(), raw_ink));
+        }
+        self.apply_ready_held_ink();
+    }
+    fn apply_ready_held_ink(&mut self) {
+        if self.pending_up.is_some() { return; }
+        let Some(active) = self.active_stroke.as_mut() else { return; };
+        if let Some((after_pts, raw_ink)) = active.held_ink_barrier && self.finalized_real_points >= after_pts {
+            active.held_ink_barrier = None;
+            active.held_ink = Some(raw_ink);
+            if let Some(resolved) = active.resolve_live_ink(raw_ink) { self.dab_generator.set_pending_held_ink(Some(resolved)); }
+        }
+    }
+    fn collect_recorded_timed(&mut self, silence_micros: u32) {
+        let Some(active) = self.active_stroke.as_mut() else { return; };
+        let start = active.timed_ink_changes.len();
+        self.dab_generator.drain_recorded_timed(&mut active.timed_ink_changes);
+        if !self.recording.is_active() { return; }
+        let ord = active.real_events;
+        if active.timed_ink_changes.len() > start {
+            for (p_ord, p_silence) in active.prior_rest_silences.drain(..) {
+                if p_ord < ord { self.recording.timed_ink(p_ord, p_silence, None); }
+            }
+            for &entry in &active.timed_ink_changes[start..] {
+                self.recording.timed_ink(ord, entry.silence_micros, Some(entry));
+                active.timed_recorded_at = Some((ord, entry.silence_micros, entry.silence_micros));
+            }
+        }
+        if silence_micros > 0 {
+            if active.timed_ink_changes.is_empty() {
+                if let Some(last) = active.prior_rest_silences.last_mut().filter(|(o, _)| *o == ord) { last.1 = last.1.max(silence_micros); }
+                else { active.prior_rest_silences.push((ord, silence_micros)); }
+            } else if let Some((r_ord, _, max_s)) = &mut active.timed_recorded_at && *r_ord == ord { *max_s = (*max_s).max(silence_micros); }
+            else { active.timed_recorded_at = Some((ord, 0, silence_micros)); }
+        }
+    }
+    fn flush_recorded_timed_silence(&mut self) {
+        if let Some((ord, sent, max_s)) = self.active_stroke.as_mut().and_then(|a| a.timed_recorded_at.take()) && max_s > sent {
+            self.recording.timed_ink(ord, max_s, None);
+        }
+    }
+    fn active_timed_ink_arc(&self, active: &ActiveStroke) -> Option<Arc<[layer_core::TimedInkChange]>> {
+        match (self.dab_generator.timed_schedule(), active.timed_ink_changes.is_empty()) {
+            (Some(s), true) => Some(Arc::clone(s)),
+            (None, false) => Some(Arc::from(active.timed_ink_changes.as_slice())),
+            (Some(s), false) => Some(s.iter().chain(&active.timed_ink_changes).copied().collect()),
+            (None, true) => None,
+        }
+    }
+    fn transfer_redirect_before_cancel(&mut self) {
+        let Some(active) = self.active_stroke.as_ref() else { return; };
+        let Some((_, _, Some(redir))) = self.ruler_overrides.iter_mut().find(|(_, _, r)| r.as_ref().is_some_and(|r| r.old_down == active.down_key)) else { return; };
+        let sched = self.dab_generator.timed_schedule().map_or(&[][..], |s| s.as_ref());
+        if redir.retained_sequences.is_empty() || (active.rests.is_empty() && active.timed_ink_changes.is_empty() && sched.is_empty()) { return; }
+        let mut map = Vec::with_capacity(redir.retained_sequences.len() + 1);
+        if !active.sample_sequences.is_empty() { map.push((0u32, 0u32)); }
+        for (i, &seq) in redir.retained_sequences.iter().enumerate() {
+            if let Some(old) = active.sample_sequences.iter().enumerate().skip(1).find_map(|(idx, &s)| (s == seq).then_some(idx as u32)) { map.push((old, i as u32 + 1)); }
+        }
+        let lookup = |old: u32| map.iter().find_map(|&(o, n)| (o == old).then_some(n));
+        for &e in sched.iter().chain(&active.timed_ink_changes) {
+            if let (Some(rs), Some(end)) = (lookup(e.rest_sample), e.point_count.checked_sub(1).and_then(lookup)) {
+                redir.transferred_timed.push(layer_core::TimedInkChange { rest_sample: rs, point_count: end + 1, ..e });
+            }
+        }
+        for &(mark, silence) in &active.rests {
+            if let Some(end) = mark.checked_sub(1).and_then(lookup) { redir.transferred_rests.push((end + 1, silence)); }
+        }
+    }
+    fn apply_pending_redirect(&mut self, device_id: u64, down_seq: u64) {
+        let Some((seq, redir)) = self.pending_redirect.take() else { return; };
+        if seq != down_seq || self.active_stroke.is_none() { return; }
+        if !redir.transferred_timed.is_empty() { self.dab_generator.set_timed_schedule(Some(Arc::from(redir.transferred_timed))); }
+        let mut queued = Vec::new();
+        for (mark, silence) in redir.transferred_rests {
+            if mark == 1 { self.replay_timed_silence(silence); }
+            else if let Some(&mv_seq) = redir.retained_sequences.get((mark - 2) as usize) { queued.push(QueuedTimedReplay((device_id, mv_seq), Arc::default(), silence, false)); }
+        }
+        for item in queued.into_iter().rev() { self.queued_timed_replays.push_front(item); }
+    }
     pub fn queue_ink_change(&mut self, event: PenEvent, ink: StrokeInk) {
         if !event.flags.contains(SampleFlags::CORRECTION) && !event.flags.contains(SampleFlags::PREDICTED)
             && matches!(event.phase, PenPhase::Move | PenPhase::Up) && ink.diameter.is_finite()
@@ -4517,9 +4712,23 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.queued_ink_changes.push(self.input.len(), ink);
         }
     }
+    pub fn queue_timed_ink_replay(&mut self, event: PenEvent, entries: impl Into<Arc<[layer_core::TimedInkChange]>>, silence_micros: u32) {
+        let entries = entries.into();
+        if !event.flags.contains(SampleFlags::CORRECTION) && !event.flags.contains(SampleFlags::PREDICTED)
+            && matches!(event.phase, PenPhase::Down | PenPhase::Move | PenPhase::Up)
+            && (event.phase == PenPhase::Down || !entries.is_empty() || silence_micros > 0)
+        { self.queued_timed_replays.push_back(QueuedTimedReplay((event.device_id, event.sequence), entries, silence_micros, true)); }
+    }
+    fn replay_timed_silence(&mut self, silence_micros: u32) {
+        if silence_micros == 0 || self.active_stroke.is_none() { return; }
+        self.advance_finalized_prefix(silence_micros);
+        self.record_live_hold(silence_micros);
+        self.append_rest(silence_micros);
+    }
     fn pop_input(&mut self) -> Option<(PenEvent, Option<StrokeInk>)> {
         let event = self.input.pop()?;
-        Some((event, self.queued_ink_changes.take_on_pop()))
+        let ink = self.queued_ink_changes.take_on_pop(!self.pending_held_ink.is_empty());
+        Some((event, ink))
     }
 
     fn sync_clone_source(&mut self, generation: u64, source: CloneSource) {
@@ -4639,7 +4848,28 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     break;
                 };
                 let first = self.dabs.len();
+                let key = (event.device_id, event.sequence);
+                let mut replays = Vec::new();
+                if !event.flags.contains(SampleFlags::CORRECTION) && !event.flags.contains(SampleFlags::PREDICTED) {
+                    while self.queued_timed_replays.front().is_some_and(|q| q.0 == key) { replays.push(self.queued_timed_replays.pop_front().unwrap()); }
+                }
+                if event.phase != PenPhase::Down {
+                    for q in &replays {
+                        if q.3 && let Some(active) = self.active_stroke.as_mut() { active.recorded_holds_clock = true; }
+                        if !q.1.is_empty() { self.dab_generator.set_timed_schedule(Some(Arc::clone(&q.1))); }
+                    }
+                }
                 self.process_captured_event(event, ink)?;
+                if event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION) {
+                    if self.active_stroke.as_ref().is_none_or(|a| a.down_key != key) { self.pending_held_ink.retain(|(k, ..)| *k != key); }
+                    self.apply_pending_redirect(event.device_id, event.sequence);
+                }
+                for QueuedTimedReplay(_, entries, silence, rec) in replays {
+                    if rec && let Some(active) = self.active_stroke.as_mut() { active.recorded_holds_clock = true; }
+                    if event.phase == PenPhase::Down && !entries.is_empty() { self.dab_generator.set_timed_schedule(Some(entries)); }
+                    self.replay_timed_silence(silence);
+                }
+                self.promote_pending_held_ink();
                 self.wet_input_consumed();
                 if !event.flags.contains(SampleFlags::CORRECTION)
                     && (event.phase == PenPhase::Up
@@ -4752,33 +4982,19 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if len > prev {
             self.cut_ordered_destep(len - 1, event.surface_position);
             if !event.flags.contains(SampleFlags::PREDICTED) && !event.flags.contains(SampleFlags::CORRECTION)
-                && let Some(active) = self.active_stroke.as_mut()
+                && self.active_stroke.is_some()
             {
+                self.flush_recorded_timed_silence();
+                let popped = self.queued_ink_changes.popped;
+                let active = self.active_stroke.as_mut().unwrap();
+                if tracks_timed_ruler(&active.brush, active.ruler) { active.sample_sequences.resize(len, event.sequence); }
                 active.real_events = active.real_events.saturating_add(1);
                 let ordinal = active.real_events;
-                if let Some(raw_ink) = ink && active.accepts_live_ink() && prev > 0 {
-                    let raw_d = if raw_ink.diameter.is_finite() { raw_ink.diameter * active.ink_scale } else { active.brush.resolved_diameter() };
-                    let (lower, upper) = active.brush.size_bounds_for(raw_d);
-                    let sanitize = |raw: [f32; 4], fallback: [f32; 4]| {
-                        if raw.iter().all(|v| v.is_finite()) { [raw[0], raw[1], raw[2], raw[3].clamp(0.0, 1.0)] } else { fallback }
-                    };
-                    let pigment = active.accepts_live_pigment();
-                    let color = if pigment { sanitize(raw_ink.color, active.brush.color_rgba_linear) } else { active.brush.color_rgba_linear };
-                    let secondary = if pigment && active.brush.follows_live_secondary() {
-                        sanitize(raw_ink.secondary, active.brush.color_dynamics.secondary_color_rgba_linear)
-                    } else {
-                        active.brush.color_dynamics.secondary_color_rgba_linear
-                    };
-                    let next = StrokeInk {
-                        diameter: raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER),
-                        flow: if (!active.brush.is_stamp() || active.accepts_live_strength()) && raw_ink.flow.is_finite() {
-                            raw_ink.flow.clamp(0.0, 1.0)
-                        } else { active.brush.flow.clamp(0.0, 1.0) },
-                        color,
-                        secondary,
-                    };
+                if let Some(raw_ink) = ink && prev > 0 && let Some(next) = active.resolve_live_ink(raw_ink) {
+                    let down_key = active.down_key;
                     let current = active.ink_changes.last().map_or_else(|| StrokeInk::from_brush(&active.brush), |&(_, v)| v);
-                    if next != current {
+                    let changed = next != current;
+                    if changed {
                         let space = self.editor.document().composition().color.space;
                         let start = (prev - 1) as u32;
                         if active.ink_changes.last().is_none_or(|&(last, _)| last < start) { active.ink_changes.push((start, current)); }
@@ -4788,6 +5004,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         active.ink_changes.push(((len - 1) as u32, next));
                         self.recording.ink(ordinal, raw_ink);
                     }
+                    if active.held_ink.is_some() || active.held_ink_barrier.is_some() || !active.timed_ink_changes.is_empty() || self.dab_generator.timed_schedule().is_some() {
+                        active.accepted_real_ink.push_back((len - 1, next, changed));
+                    }
+                    self.pending_held_ink.retain(|&(k, after, _)| k != down_key || after >= popped);
                 }
             }
         }
@@ -4853,7 +5073,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     ) -> (Option<layer_core::RulerConstraint>, Option<crate::input::CurveStep>) {
         let point = transform.map(event.surface_position);
         let mut ruler = if event.phase == PenPhase::Down {
-            self.take_ruler_override(event.sequence).or_else(|| {
+            self.take_ruler_override_for_down(event.sequence).or_else(|| {
                 self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers_for(self.settings.active_guide), point, reach, None))
             })
         } else { active };
@@ -5056,6 +5276,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     watercolor: !is_mask && style.execution == BrushExecution::Watercolor && style.mode == layer_render::DabMode::Paint,
                 };
                 let input_scale = brush.stabilization.input_scale;
+                let track_seq = tracks_timed_ruler(&brush, ruler);
                 let active = ActiveStroke {
                     paint_color: (!is_mask
                         && tool == StrokeTool::Brush
@@ -5090,6 +5311,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     last_real_frame_ns: self.frame_clock_ns,
                     rests: Vec::new(),
                     ink_changes: Vec::new(),
+                    timed_ink_changes: Vec::new(),
+                    down_key: (event.device_id, event.sequence),
+                    sample_sequences: if track_seq { vec![event.sequence] } else { Vec::new() },
+                    held_ink: None,
+                    held_ink_barrier: None,
+                    accepted_real_ink: VecDeque::new(),
+                    recorded_holds_clock: false,
+                    prior_rest_silences: Vec::new(),
+                    timed_recorded_at: None,
                     ink_scale,
                     last_fed_ink: None,
                     pending_start: [false; 2],
@@ -5229,7 +5459,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 self.commit_active(offset)?;
             }
-            PenPhase::Cancel => self.cancel_active(),
+            PenPhase::Cancel => { self.transfer_redirect_before_cancel(); self.cancel_active(); }
             PenPhase::Hover => {}
         }
         Ok(())
@@ -5261,6 +5491,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if terminal {
             damage = damage.union(self.dab_generator.finish(&active.brush, &mut self.dabs));
         }
+        self.collect_recorded_timed(0);
         let point_index = input.map_or(self.builder.real_points().len(), |(_, index)| index);
         let has_taper = self.active_stroke.as_ref().expect("stroke remains active").taper.is_some();
         if has_taper {
@@ -5830,6 +6061,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let mut generator = DabGenerator::new(self.document().composition().color.space);
             generator.reset_for_stroke_with_context(active.id, &active.brush, active.ordered_context);
             generator.set_barrel_twist(active.barrel_twist);
+            if let Some(timed) = self.active_timed_ink_arc(active) {
+                generator.set_timed_schedule(Some(timed));
+            }
             let point_count = self.finalized_real_points;
             if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
                 let mut replay_dabs = Vec::new();
@@ -5923,6 +6157,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .filter(|active| active.brush.is_stamp() && self.stamp_journal.has_unpublished())
             .map(|active| (active.target, active.id));
         if let Some(active) = &self.active_stroke {
+            let down_key = active.down_key;
+            self.pending_held_ink.retain(|(k, ..)| *k != down_key);
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, active.id, false);
             self.stamp_journal.cancel(active.id);
             self.ink_ledger.withdraw(active.id);
@@ -5951,7 +6187,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.finish_persistent_stroke();
         self.batch_ink_through(self.builder.real_points().len());
         self.replay_retouch_misses().map_err(EngineError::Document)?;
+        self.flush_recorded_timed_silence();
         let active = self.active_stroke.take().expect("stroke is active");
+        self.pending_held_ink.retain(|(k, ..)| *k != active.down_key);
+        self.dab_generator.set_pending_held_ink(None);
         if self.ink_observed {
             let shown = self.ink.filter(|shown| shown.stroke == active.id).map_or(0, |shown| shown.through_ns);
             let tail = self.ink_ledger.seal(active.id)
@@ -5987,15 +6226,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let down_primary = active.brush.color_rgba_linear;
         let last_fed_ink = active.last_fed_ink;
         let ink_changes = (!active.ink_changes.is_empty()).then(|| Arc::from(active.ink_changes));
-        let mut stroke = Stroke::new_with_ink(
-            active.id,
-            active.target,
-            active.tool,
-            active.brush,
-            points,
-            ink_changes,
-        )
-        .map_err(EngineError::Document)?;
+        let timed_ink_changes = match (self.dab_generator.timed_schedule().cloned(), active.timed_ink_changes.is_empty()) {
+            (Some(s), true) => Some(s),
+            (None, false) => Some(Arc::from(active.timed_ink_changes)),
+            (Some(s), false) => Some(s.iter().chain(&active.timed_ink_changes).copied().collect()),
+            (None, true) => None,
+        };
+        let mut stroke = Stroke::new_with_timed_ink(active.id, active.target, active.tool, active.brush, points, ink_changes, timed_ink_changes)
+            .map_err(EngineError::Document)?;
         stroke.pen_up = pen_up;
         stroke.alpha_locked = alpha_locked;
         stroke.blend_space = active.style.blend_space;
@@ -6167,12 +6405,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         publication: Option<layer_core::raster::RasterRevision>,
         provisional: Option<crate::live_edit::ProvisionalLiveContact>,
     ) -> CompletedStroke {
-        let last_ink = stroke.ink_changes.as_deref().map(|changes| {
-            last_fed_ink.unwrap_or_else(|| changes.last().map_or(
-                [stroke.brush.color_rgba_linear, stroke.brush.color_dynamics.secondary_color_rgba_linear],
-                |&(_, i)| [i.color, i.secondary],
-            ))
-        });
+        let last_ink = stroke.has_ink_changes().then(|| crate::live_edit::stroke_last_ink(&stroke, last_fed_ink));
         let chosen_brush = if let Some([last_primary, last_secondary]) = last_ink {
             let mut chosen = chosen_brush.unwrap_or_else(|| stroke.brush.clone());
             let scale = stroke.ordered_context.map_or(1.0, |ctx| ctx.diameter_scale(&chosen));
@@ -6955,6 +7188,7 @@ mod tests {
             taper_cuts: std::sync::Arc::from([]),
             rests: std::sync::Arc::from([]),
             ink_changes: None,
+            timed_ink_changes: None,
             bounds: layer_core::Rect::EMPTY,
             alpha_locked: false,
             barrel_twist: false,
@@ -7023,6 +7257,7 @@ mod tests {
             taper_cuts: std::sync::Arc::from([]),
             rests: std::sync::Arc::from([(1, 100_000)]),
             ink_changes: None,
+            timed_ink_changes: None,
             bounds: layer_core::Rect::EMPTY,
             alpha_locked: false,
             barrel_twist: false,
@@ -23498,5 +23733,945 @@ mod tests {
             assert_eq!(main[3].contact[2].to_bits(), live_main_t[3].contact[2].to_bits(), "{label}: print 3 phase matches live");
             assert_eq!(split_tips(dabs), split_tips(&clean_d), "{label}: full stroke matches live");
         }
+    }
+
+    #[test]
+    fn supplied_timed_schedule_replays_two_rates_silent_tick_tapered_parent_worker_and_one_packet() {
+        let mut child = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter: 10.0,
+            spacing: 0.25,
+            flow: 1.0,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            path: layer_core::BrushPath { continuous_rate_hz: 50.0, ..Default::default() },
+            mappings: Arc::from([]),
+            ..Default::default()
+        };
+        child.stabilization.strength = 0.0;
+        let mut brush = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter: 20.0,
+            spacing: 0.25,
+            flow: 1.0,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            path: layer_core::BrushPath { continuous_rate_hz: 100.0, ..Default::default() },
+            mappings: Arc::from([]),
+            second_brush: Some(layer_core::BrushSecond {
+                brush: Box::new(child.clone()),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 1.0,
+                size_ratio: 0.5,
+                size_offset: 0.0,
+                main_size: Some(20.0),
+                main_flow: Some(1.0),
+            }),
+            ..Default::default()
+        };
+        brush.stabilization.strength = 0.0;
+        let down = StrokeInk::from_brush(&brush);
+        let big = StrokeInk { diameter: 40.0, ..down };
+        let silent = StrokeInk { diameter: 40.0, flow: 0.0, ..down };
+        let schedule = vec![
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 1, elapsed_micros: 20_000, second: false, ink: big },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 0, elapsed_micros: 20_000, second: true, ink: big },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 130_000, ordinal: 2, elapsed_micros: 30_000, second: false, ink: silent },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 140_000, ordinal: 3, elapsed_micros: 40_000, second: false, ink: big },
+        ];
+
+        let (mut input, mut eng) = engine("spray-a-one-packet", 512, 256);
+        eng.set_brush(brush.clone()).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        eng.render_frame_at(1_000_000).unwrap();
+        let down_ev = PenEvent { timestamp_ns: 1_000_000, pressure: 1.0, ..event(1, PenPhase::Down, 100.0) };
+        let up_ev = PenEvent { timestamp_ns: 141_000_000, pressure: 1.0, ..event(2, PenPhase::Up, 100.0) };
+        input.push(down_ev).unwrap();
+        eng.capture_queued_contact(down_ev);
+        eng.queue_timed_ink_replay(down_ev, schedule.clone(), 140_000);
+        input.push(up_ev).unwrap();
+        eng.capture_queued_contact(up_ev);
+        eng.render_frame_at(141_000_000).unwrap();
+
+        let stroke = eng.completed_stroke.clone().unwrap();
+        assert!(stroke.ink_changes.is_none() && stroke.has_ink_changes());
+        assert_eq!(stroke.peak_diameter(), 40.0);
+        assert!(stroke.bounds.max.x - stroke.bounds.min.x > brush.conservative_radius() * 2.0);
+        assert!(eng.live_edit.has_ink_profile(None));
+        let split = |dabs: &[Dab]| -> (Vec<Dab>, Vec<Dab>) {
+            (dabs.iter().copied().filter(|d| !d.is_second_tip()).collect(), dabs.iter().copied().filter(|d| d.is_second_tip()).collect())
+        };
+        let (live_main, live_child) = split(&eng.backend.persistent);
+        assert_eq!(live_main.len(), 4, "Down + tick 0 (20px) + tick 1 (40px) + tick 3 (40px, tick 2 silent)");
+        assert_eq!(live_child.len(), 3, "Down (10px) + tick 0 (20px) + tick 1 (20px)");
+        assert!((live_main[1].radii[0] * 2.0 - 20.0).abs() < 1e-3 && live_main[1].live.size_scale == 1.0);
+        assert!((live_main[2].radii[0] * 2.0 - 40.0).abs() < 1e-3 && (live_main[2].live.size_scale - 2.0).abs() < 1e-4);
+        assert!(!live_main[2].live.run_start && live_main[3].live.run_start, "tick 3 marks resume after silent tick 2");
+        assert!((live_child[1].radii[0] * 2.0 - 20.0).abs() < 1e-3 && (live_child[1].live.size_scale - 2.0).abs() < 1e-4);
+        assert!((live_child[2].radii[0] * 2.0 - 20.0).abs() < 1e-3 && (live_child[2].live.size_scale - 2.0).abs() < 1e-4);
+
+        let mut replayed = Vec::new();
+        DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut replayed);
+        assert_eq!(split(&replayed), (live_main.clone(), live_child.clone()));
+
+        let accepted = eng.live_edit.editable.as_ref().unwrap().accepted_brush().clone();
+        assert_eq!(accepted.resolved_diameter(), 40.0);
+        let editable = eng.live_edit.editable.as_ref().unwrap();
+        let (_, style) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &accepted, None).unwrap();
+        assert_eq!(style.diameter, 20.0, "timed-only live-edit style uses scaled Down");
+        assert_eq!(style.second_brush.as_deref().unwrap().style.diameter, 10.0);
+
+        let job = crate::LiveEditDabJob {
+            id: 1,
+            target_generation: 1,
+            is_settle: true,
+            stroke: Arc::new((*stroke).clone()),
+            live_holds: Arc::from([(1, 140_000)]),
+            last_ink: None,
+            seed_stroke_id: stroke.id,
+            brush: accepted.clone(),
+            space: layer_core::color::RgbSpace::Srgb,
+            max_dabs: crate::MAX_LIVE_EDIT_DABS,
+        };
+        let direct = job.clone().run().0.unwrap().0;
+        let worker = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+        assert_eq!(split(&direct), (live_main.clone(), live_child.clone()));
+        assert_eq!(split(&worker), (live_main, live_child));
+
+        let mut faster = accepted;
+        faster.path.continuous_rate_hz = 200.0;
+        let fast_job = crate::LiveEditDabJob { brush: faster, ..job };
+        let fast_direct = fast_job.clone().run().0.unwrap().0;
+        let fast_worker = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(fast_job.encode_request().unwrap())).0.unwrap().0;
+        assert_eq!(fast_direct, fast_worker);
+        let fast_main = split(&fast_direct).0;
+        assert!((fast_main[1].radii[0] * 2.0 - 20.0).abs() < 1e-3);
+        assert!((fast_main[2].radii[0] * 2.0 - 20.0).abs() < 1e-3);
+        assert!((fast_main[3].radii[0] * 2.0 - 20.0).abs() < 1e-3, "200 Hz ticks before 120 ms stay at Down size");
+        assert!((fast_main[4].radii[0] * 2.0 - 40.0).abs() < 1e-3, "200 Hz switches to 40 px only at 120 ms boundary");
+
+        let mut tapered = brush.clone();
+        tapered.path.continuous_rate_hz = 0.0;
+        tapered.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2.0, 2.0], ..Default::default() };
+        tapered.mappings = Arc::from([layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.8,
+            output_bias: 0.2,
+            curve: layer_core::BrushCurve::LINEAR,
+            rule: None,
+        }]);
+        let tdown = StrokeInk::from_brush(&tapered);
+        let tbig = StrokeInk { diameter: 40.0, ..tdown };
+        let tsched = vec![layer_core::TimedInkChange {
+            rest_sample: 1, point_count: 2, silence_micros: 140_000, ordinal: 1, elapsed_micros: 40_000, second: true, ink: tbig,
+        }];
+        let (mut tin, mut teng) = engine("spray-a-tapered-parent", 512, 256);
+        teng.set_brush(tapered.clone()).unwrap();
+        teng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        teng.render_frame_at(1_000_000).unwrap();
+        let ev1 = PenEvent { timestamp_ns: 1_000_000, pressure: 1.0, ..event(1, PenPhase::Down, 300.0) };
+        let ev2 = PenEvent { timestamp_ns: 9_000_000, pressure: 1.0, ..event(2, PenPhase::Move, 340.0) };
+        let ev3 = PenEvent { timestamp_ns: 149_000_000, pressure: 1.0, ..event(3, PenPhase::Up, 340.0) };
+        tin.push(ev1).unwrap();
+        teng.capture_queued_contact(ev1);
+        tin.push(ev2).unwrap();
+        teng.capture_queued_contact(ev2);
+        teng.queue_timed_ink_replay(ev2, tsched, 140_000);
+        teng.render_frame_at(149_000_000).unwrap();
+        let before_rebuild = split(&teng.backend.persistent).1;
+        assert_eq!(before_rebuild.len(), 19);
+        assert!((before_rebuild[17].radii[0] * 2.0 - 10.0).abs() < 1e-3);
+        assert!((before_rebuild[18].radii[0] * 2.0 - 20.0).abs() < 1e-3 && (before_rebuild[18].live.size_scale - 2.0).abs() < 1e-4);
+        teng.rebuild_all = true;
+        teng.render_frame_at(149_000_000).unwrap();
+        assert_eq!(split(&teng.backend.persistent).1, before_rebuild, "active rebuild preserves tapered child timed schedule");
+        tin.push(ev3).unwrap();
+        teng.capture_queued_contact(ev3);
+        teng.render_frame_at(149_000_000).unwrap();
+        let tstroke = teng.completed_stroke.clone().unwrap();
+        let mut trep_dabs = Vec::new();
+        let mut trep_batches = Vec::new();
+        let mut tgen = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        tgen.reset_for_replay(&tstroke);
+        replay_tapered(&tstroke, &mut tgen, &DabStyle::for_brush(&tstroke.brush, tstroke.tool), None, &mut trep_dabs, &mut trep_batches);
+        assert_eq!(split(&trep_dabs).1, before_rebuild, "replay_tapered preserves tapered child timed schedule");
+        let mut tpeak = tapered;
+        tpeak.diameter = 40.0;
+        let tjob = crate::LiveEditDabJob {
+            id: 2,
+            target_generation: 1,
+            is_settle: true,
+            stroke: Arc::new((*tstroke).clone()),
+            live_holds: tstroke.rests.clone(),
+            last_ink: None,
+            seed_stroke_id: tstroke.id,
+            brush: tpeak,
+            space: layer_core::color::RgbSpace::Srgb,
+            max_dabs: crate::MAX_LIVE_EDIT_DABS,
+        };
+        let tdirect = tjob.clone().run().0.unwrap().0;
+        let tworker = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(tjob.encode_request().unwrap())).0.unwrap().0;
+        assert_eq!(split(&tdirect).1, before_rebuild);
+        assert_eq!(split(&tworker).1, before_rebuild);
+    }
+
+    #[test]
+    fn held_spray_live_delivery_rates_silence_refusal_queue_order_ordered_departure_and_recording() {
+        let split = |dabs: &[Dab]| -> (Vec<Dab>, Vec<Dab>) {
+            (dabs.iter().copied().filter(|d| !d.is_second_tip()).collect(), dabs.iter().copied().filter(|d| d.is_second_tip()).collect())
+        };
+        let mk = |seq: u64, phase: PenPhase, x: f32, ts_ns: u64| {
+            let mut e = event(seq, phase, x);
+            e.surface_position.y = 128.0;
+            e.pressure = 1.0;
+            e.timestamp_ns = ts_ns;
+            e
+        };
+        let make_spray = |rate_hz: f32, filter: layer_core::InputFilter, child_rate: Option<f32>, child_linked_flow: bool| {
+            let mut b = layer_core::BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse,
+                diameter: 20.0,
+                spacing: 0.25,
+                flow: 1.0,
+                opacity: 1.0,
+                stamp_opacity: 1.0,
+                path: layer_core::BrushPath { continuous_rate_hz: rate_hz, ..Default::default() },
+                mappings: Arc::from([]),
+                ..Default::default()
+            };
+            b.stabilization.filter = filter;
+            b.stabilization.strength = 0.0;
+            if let Some(cr) = child_rate {
+                let mut child = b.clone();
+                child.diameter = 10.0;
+                child.path.continuous_rate_hz = cr;
+                b.second_brush = Some(layer_core::BrushSecond {
+                    brush: Box::new(child),
+                    join: layer_core::SecondBrushJoin::Normal,
+                    strength: 1.0,
+                    size_ratio: 0.5,
+                    size_offset: 0.0,
+                    main_size: Some(20.0),
+                    main_flow: child_linked_flow.then_some(1.0),
+                });
+            }
+            b
+        };
+
+        let b1 = make_spray(100.0, layer_core::InputFilter::Causal, None, false);
+        let d1 = StrokeInk::from_brush(&b1);
+        let (mut i1, mut e1) = engine("spray-b-check1", 512, 256);
+        e1.set_brush(b1.clone()).unwrap();
+        e1.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        e1.render_frame_at(1_000_000).unwrap();
+        let down1 = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        i1.push(down1).unwrap();
+        e1.capture_queued_contact(down1);
+        e1.render_frame_at(1_000_000).unwrap();
+        assert_eq!(e1.backend.persistent.len(), 1);
+        e1.render_frame_at(101_000_000).unwrap();
+        assert_eq!(e1.backend.persistent.len(), 1, "0 extra prints at 100 ms");
+        e1.render_frame_at(111_000_000).unwrap();
+        assert_eq!(e1.backend.persistent.len(), 2, "1 extra print at 110 ms");
+        e1.set_held_ink((down1.device_id, down1.sequence), StrokeInk { diameter: 30.0, ..d1 });
+        e1.set_held_ink((down1.device_id, down1.sequence), StrokeInk { diameter: 40.0, ..d1 });
+        e1.set_held_ink((down1.device_id + 1, down1.sequence), StrokeInk { diameter: 10.0, ..d1 });
+        e1.render_frame_at(121_000_000).unwrap();
+        assert_eq!(e1.backend.persistent.len(), 3, "2 extra prints at 120 ms");
+        assert!((e1.backend.persistent[1].radii[0] * 2.0 - 20.0).abs() < 1e-3);
+        assert!((e1.backend.persistent[2].radii[0] * 2.0 - 40.0).abs() < 1e-3);
+        assert_eq!(e1.backend.persistent[2].live.size_scale, 2.0);
+        let up1 = mk(2, PenPhase::Up, 100.0, 121_000_000);
+        i1.push(up1).unwrap();
+        e1.capture_queued_contact(up1);
+        e1.render_frame_at(121_000_000).unwrap();
+        let s1 = e1.completed_stroke.clone().unwrap();
+        assert_eq!(s1.timed_ink_changes.as_deref().map(<[_]>::len), Some(1));
+
+        let b2 = make_spray(100.0, layer_core::InputFilter::Causal, Some(50.0), false);
+        let d2 = StrokeInk::from_brush(&b2);
+        let run_two_rate = |skip_frames: bool| {
+            let (mut inp, mut eng) = engine("spray-b-check2", 512, 256);
+            eng.set_brush(b2.clone()).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.recording.lock().unwrap().start("test").unwrap();
+            eng.render_frame_at(1_000_000).unwrap();
+            let ev_d = mk(1, PenPhase::Down, 100.0, 1_000_000);
+            inp.push(ev_d).unwrap();
+            eng.capture_queued_contact(ev_d);
+            eng.render_frame_at(1_000_000).unwrap();
+            eng.render_frame_at(111_000_000).unwrap();
+            eng.set_held_ink((ev_d.device_id, ev_d.sequence), StrokeInk { diameter: 40.0, flow: 0.5, ..d2 });
+            if !skip_frames {
+                eng.render_frame_at(121_000_000).unwrap();
+                let (m120, c120) = split(&eng.backend.persistent);
+                assert_eq!((m120.len(), c120.len()), (3, 2));
+                assert!((c120[1].radii[0] * 2.0 - 20.0).abs() < 1e-3);
+                assert_eq!(m120[2].live.size_scale, 2.0);
+                assert_eq!(c120[1].live.size_scale, 2.0);
+                assert!((c120[1].flow - 1.0).abs() < 1e-4, "unlinked child preserves own Strength");
+                eng.render_frame_at(131_000_000).unwrap();
+            } else {
+                eng.render_frame_at(131_000_000).unwrap();
+            }
+            let dup = mk(2, PenPhase::Move, 100.0, 141_000_000);
+            inp.push(dup).unwrap();
+            eng.capture_queued_contact(dup);
+            eng.render_frame_at(141_000_000).unwrap();
+            let (m140, c140) = split(&eng.backend.persistent);
+            assert_eq!((m140.len() - 1, c140.len() - 1), (4, 2), "4 main extras and 2 child extras at 140 ms");
+            let ev_u = mk(3, PenPhase::Up, 100.0, 141_000_000);
+            inp.push(ev_u).unwrap();
+            eng.capture_queued_contact(ev_u);
+            eng.render_frame_at(141_000_000).unwrap();
+            eng.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+            let rec = eng.recording.lock().unwrap().bytes().unwrap();
+            (eng.completed_stroke.clone().unwrap(), eng.backend.persistent.clone(), rec)
+        };
+        let (s2, d2_smooth, rec_bytes) = run_two_rate(false);
+        let (s2_skip, d2_skip, _) = run_two_rate(true);
+        assert_eq!(split(&d2_smooth), split(&d2_skip), "skipped frames match smooth frames");
+        let strip_s = |list: Option<&[layer_core::TimedInkChange]>| -> Vec<_> {
+            list.unwrap_or(&[]).iter().map(|e| (e.rest_sample, e.point_count, e.ordinal, e.elapsed_micros, e.second, e.ink)).collect()
+        };
+        assert_eq!(strip_s(s2.timed_ink_changes.as_deref()), strip_s(s2_skip.timed_ink_changes.as_deref()));
+        let mut rep2 = Vec::new();
+        DabGenerator::generate(&s2, layer_core::color::RgbSpace::Srgb, &mut rep2);
+        assert_eq!(split(&rep2), split(&d2_smooth));
+        let mut peak2 = b2.clone();
+        peak2.diameter = 40.0;
+        let job2 = crate::LiveEditDabJob {
+            id: 10, target_generation: 1, is_settle: true, stroke: Arc::new((*s2).clone()),
+            live_holds: Arc::from([(1, 130_000)]), last_ink: None, seed_stroke_id: s2.id,
+            brush: peak2, space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
+        };
+        let w2 = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job2.encode_request().unwrap())).0.unwrap().0;
+        assert_eq!(split(&w2), split(&d2_smooth), "worker identity within 250 ms hold matches live");
+
+        let recs = crate::recording::read(rec_bytes.as_slice()).unwrap();
+        let mut by_ord: std::collections::BTreeMap<u32, (Vec<layer_core::TimedInkChange>, u32)> = Default::default();
+        for r in &recs {
+            if let crate::recording::Record::TimedInk { ordinal, silence_micros, entry, .. } = r {
+                let slot = by_ord.entry(*ordinal).or_default();
+                if let Some(e) = entry { slot.0.push(*e); }
+                slot.1 = slot.1.max(*silence_micros);
+            }
+        }
+        assert_eq!(by_ord[&0].0.len(), 2, "recording keeps both lanes at ordinal 0");
+        assert_eq!(by_ord[&0].1, 130_000, "recording preserves final consumed silence at ordinal 0");
+        let (mut rin, mut reng) = engine("spray-b-one-packet", 512, 256);
+        reng.set_brush(b2.clone()).unwrap();
+        reng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        reng.render_frame_at(1_000_000).unwrap();
+        let (r_d, r_m, r_u) = (mk(1, PenPhase::Down, 100.0, 1_000_000), mk(2, PenPhase::Move, 100.0, 141_000_000), mk(3, PenPhase::Up, 100.0, 141_000_000));
+        rin.push(r_d).unwrap();
+        reng.capture_queued_contact(r_d);
+        reng.queue_timed_ink_replay(r_d, by_ord[&0].0.clone(), by_ord[&0].1);
+        rin.push(r_m).unwrap();
+        reng.capture_queued_contact(r_m);
+        rin.push(r_u).unwrap();
+        reng.capture_queued_contact(r_u);
+        reng.render_frame_at(141_000_000).unwrap();
+        assert_eq!(split(&reng.backend.persistent), split(&d2_smooth), "one-packet recorded playback matches live");
+
+        let (mut cin, mut ceng) = engine("spray-b-return-down", 512, 256);
+        ceng.set_brush(b2.clone()).unwrap();
+        ceng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        ceng.render_frame_at(1_000_000).unwrap();
+        let cd = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        cin.push(cd).unwrap();
+        ceng.capture_queued_contact(cd);
+        ceng.render_frame_at(1_000_000).unwrap();
+        ceng.set_held_ink((cd.device_id, cd.sequence), StrokeInk { diameter: 30.0, ..d2 });
+        ceng.render_frame_at(111_000_000).unwrap();
+        ceng.set_held_ink((cd.device_id, cd.sequence), d2);
+        ceng.render_frame_at(121_000_000).unwrap();
+        let cu = mk(2, PenPhase::Up, 100.0, 121_000_000);
+        cin.push(cu).unwrap();
+        ceng.capture_queued_contact(cu);
+        ceng.render_frame_at(121_000_000).unwrap();
+        let cs = ceng.completed_stroke.clone().unwrap();
+        let ct = cs.timed_ink_changes.as_deref().unwrap();
+        assert!(ct.iter().all(|e| !e.second) && ct.len() == 2, "return to Down is a real change for the faster lane alone");
+
+        let mut b3 = make_spray(100.0, layer_core::InputFilter::Causal, None, false);
+        b3.shape.count = 2;
+        b3.path.jitter_along = 10.0;
+        b3.path.jitter_across = 10.0;
+        let d3 = StrokeInk::from_brush(&b3);
+        let (mut i3, mut e3) = engine("spray-b-check3", 512, 256);
+        let mut chosen_seed = 0u32;
+        for seed in 1..64u32 {
+            b3.seed = seed;
+            let mut g = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+            g.reset_for_stroke(layer_core::StrokeId(1), &b3);
+            let mut out = Vec::new();
+            g.append_committed(crate::test_support::point(256.0, 128.0, 1.0, 0), &b3, &mut out);
+            g.append_rest(110_000, &b3, &mut out);
+            g.set_pending_held_ink(Some(StrokeInk { flow: 0.0, ..d3 }));
+            g.append_rest(130_000, &b3, &mut out);
+            g.set_pending_held_ink(Some(StrokeInk { diameter: 30.0, flow: 1.0, ..d3 }));
+            let before = out.len();
+            g.append_rest(140_000, &b3, &mut out);
+            if out.len() == before + 2 && out[before].center.x + out[before].radii[0] < 256.0 && out[before + 1].center.x - out[before + 1].radii[0] >= 256.0 {
+                chosen_seed = seed;
+                break;
+            }
+        }
+        assert_ne!(chosen_seed, 0);
+        b3.seed = chosen_seed;
+        e3.set_brush(b3.clone()).unwrap();
+        e3.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        e3.render_frame_at(1_000_000).unwrap();
+        let ev3 = mk(1, PenPhase::Down, 256.0, 1_000_000);
+        i3.push(ev3).unwrap();
+        e3.capture_queued_contact(ev3);
+        e3.render_frame_at(1_000_000).unwrap();
+        e3.render_frame_at(111_000_000).unwrap();
+        e3.set_held_ink((ev3.device_id, ev3.sequence), StrokeInk { flow: 0.0, ..d3 });
+        e3.render_frame_at(131_000_000).unwrap();
+        let count_after_silent = e3.backend.persistent.len();
+        e3.set_held_ink((ev3.device_id, ev3.sequence), StrokeInk { diameter: 30.0, flow: 1.0, ..d3 });
+        {
+            let room = &mut e3.active_stroke.as_mut().unwrap().room;
+            room.added.clear();
+            room.added.insert([1, 0]);
+            room.free = 0;
+        }
+        e3.render_frame_at(141_000_000).unwrap();
+        let resumed = &e3.backend.persistent[count_after_silent..];
+        assert_eq!(resumed.len(), 1, "first copy in [0,0] refused, second copy in [1,0] survives");
+        assert!(resumed[0].live.run_start && (resumed[0].live.size_scale - 1.5).abs() < 1e-4);
+        assert_eq!(e3.active_stroke.as_ref().unwrap().timed_ink_changes.last().unwrap().ordinal, 3, "setting stays at ordinal 3");
+        e3.active_stroke.as_mut().unwrap().room.free = 64;
+
+        let leave = mk(2, PenPhase::Move, 360.0, 151_000_000);
+        let ret = mk(3, PenPhase::Move, 256.0, 161_000_000);
+        i3.push(leave).unwrap();
+        e3.capture_queued_contact(leave);
+        i3.push(ret).unwrap();
+        e3.capture_queued_contact(ret);
+        e3.render_frame_at(161_000_000).unwrap();
+        let after_ret = e3.backend.persistent.len();
+        e3.render_frame_at(260_000_000).unwrap();
+        assert_eq!(e3.backend.persistent.len(), after_ret, "new clock enforces fresh 100 ms delay");
+        e3.render_frame_at(271_000_000).unwrap();
+        assert!(e3.backend.persistent.len() > after_ret);
+
+        let bo = make_spray(100.0, layer_core::InputFilter::Ordered, None, false);
+        let do_ink = StrokeInk::from_brush(&bo);
+        let (mut io, mut eo) = engine("spray-b-ordered-depart", 512, 256);
+        eo.set_brush(bo.clone()).unwrap();
+        eo.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        eo.render_frame_at(1_000_000).unwrap();
+        let od = mk(1, PenPhase::Down, 20.0, 1_000_000);
+        let om1 = mk(2, PenPhase::Move, 60.0, 11_000_000);
+        io.push(od).unwrap();
+        eo.capture_queued_contact(od);
+        io.push(om1).unwrap();
+        eo.capture_queued_contact(om1);
+        eo.render_frame_at(11_000_000).unwrap();
+        eo.set_held_ink((od.device_id, od.sequence), StrokeInk { diameter: 40.0, ..do_ink });
+        eo.render_frame_at(121_000_000).unwrap();
+        let om2 = mk(3, PenPhase::Move, 100.0, 131_000_000);
+        let ou = mk(4, PenPhase::Up, 100.0, 141_000_000);
+        io.push(om2).unwrap();
+        eo.capture_queued_contact(om2);
+        eo.queue_ink_change(om2, StrokeInk { diameter: 40.0, ..do_ink });
+        io.push(ou).unwrap();
+        eo.capture_queued_contact(ou);
+        eo.render_frame_at(141_000_000).unwrap();
+        let os = eo.completed_stroke.clone().unwrap();
+        let incoming: Vec<_> = eo.backend.persistent.iter().filter(|d| d.center.x > 22.0 && d.center.x < 58.0).collect();
+        let outgoing: Vec<_> = eo.backend.persistent.iter().filter(|d| d.center.x > 65.0).collect();
+        assert!(!incoming.is_empty() && incoming.iter().all(|d| (d.radii[0] * 2.0 - 20.0).abs() < 1e-3), "incoming ordered span stays untouched");
+        assert!(!outgoing.is_empty() && outgoing.iter().all(|d| (d.radii[0] * 2.0 - 40.0).abs() < 1e-3), "outgoing ordered span departs with timed ink");
+        let mut orep = Vec::new();
+        DabGenerator::generate(&os, layer_core::color::RgbSpace::Srgb, &mut orep);
+        assert_eq!(orep, eo.backend.persistent, "ordered rest departure replays bit-for-bit");
+
+        let (mut qin, mut qeng) = engine("spray-b-queue-order", 512, 256);
+        qeng.set_brush(b1.clone()).unwrap();
+        qeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        qeng.render_frame_at(1_000_000).unwrap();
+        let qd = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        let qm1 = mk(2, PenPhase::Move, 100.0, 111_000_000);
+        let qm2 = mk(3, PenPhase::Move, 100.0, 121_000_000);
+        qin.push(qd).unwrap();
+        qeng.capture_queued_contact(qd);
+        qin.push(qm1).unwrap();
+        qeng.capture_queued_contact(qm1);
+        qeng.set_held_ink((qd.device_id, qd.sequence), StrokeInk { diameter: 40.0, ..d1 });
+        qin.push(qm2).unwrap();
+        qeng.capture_queued_contact(qm2);
+        qeng.render_frame_at(121_000_000).unwrap();
+        assert_eq!(qeng.backend.persistent.len(), 3);
+        assert!((qeng.backend.persistent[1].radii[0] * 2.0 - 20.0).abs() < 1e-3, "earlier Move pops before later slider change");
+        assert!((qeng.backend.persistent[2].radii[0] * 2.0 - 40.0).abs() < 1e-3, "popping earlier Move preserves later slider change");
+
+        let (mut sin, mut seng) = engine("spray-b-supersede-and-correction", 512, 256);
+        seng.set_brush(b1.clone()).unwrap();
+        seng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        seng.render_frame_at(1_000_000).unwrap();
+        let sd = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        sin.push(sd).unwrap();
+        seng.capture_queued_contact(sd);
+        seng.render_frame_at(1_000_000).unwrap();
+        seng.set_held_ink((sd.device_id, sd.sequence), StrokeInk { diameter: 40.0, ..d1 });
+        let sm = mk(2, PenPhase::Move, 100.0, 111_000_000);
+        sin.push(sm).unwrap();
+        seng.capture_queued_contact(sm);
+        seng.queue_ink_change(sm, StrokeInk { diameter: 30.0, ..d1 });
+        seng.render_frame_at(111_000_000).unwrap();
+        assert!((seng.backend.persistent.last().unwrap().radii[0] * 2.0 - 30.0).abs() < 1e-3, "newer real ink supersedes older unconsumed held setting");
+        let mut corr = sm;
+        corr.flags = SampleFlags::CORRECTION;
+        corr.pressure = 0.5;
+        sin.push(corr).unwrap();
+        seng.render_frame_at(121_000_000).unwrap();
+        assert_eq!(seng.backend.persistent.len(), 3);
+
+        let mut tchild = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse, diameter: 10.0, spacing: 0.25, flow: 1.0, opacity: 1.0, stamp_opacity: 1.0,
+            path: layer_core::BrushPath { continuous_rate_hz: 50.0, ..Default::default() }, mappings: Arc::from([]), ..Default::default()
+        };
+        tchild.stabilization.strength = 0.0;
+        let mut tbrush = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse, diameter: 20.0, spacing: 0.25, flow: 1.0, opacity: 1.0, stamp_opacity: 1.0,
+            taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2.0, 2.0], ..Default::default() },
+            mappings: Arc::from([layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Pressure, target: layer_core::BrushTarget::Diameter, combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.0, input_max: 1.0, output_scale: 0.8, output_bias: 0.2, curve: layer_core::BrushCurve::LINEAR, rule: None,
+            }]),
+            second_brush: Some(layer_core::BrushSecond {
+                brush: Box::new(tchild), join: layer_core::SecondBrushJoin::Normal, strength: 1.0,
+                size_ratio: 0.5, size_offset: 0.0, main_size: Some(20.0), main_flow: None,
+            }),
+            ..Default::default()
+        };
+        tbrush.stabilization.strength = 0.0;
+        let tdown = StrokeInk::from_brush(&tbrush);
+        let (mut tin, mut teng) = engine("spray-b-tapered-live-held", 512, 256);
+        teng.set_brush(tbrush.clone()).unwrap();
+        teng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        teng.render_frame_at(1_000_000).unwrap();
+        let td = mk(1, PenPhase::Down, 300.0, 1_000_000);
+        let tm = mk(2, PenPhase::Move, 340.0, 9_000_000);
+        tin.push(td).unwrap();
+        teng.capture_queued_contact(td);
+        tin.push(tm).unwrap();
+        teng.capture_queued_contact(tm);
+        teng.render_frame_at(9_000_000).unwrap();
+        teng.render_frame_at(129_000_000).unwrap();
+        teng.set_held_ink((td.device_id, td.sequence), StrokeInk { diameter: 40.0, ..tdown });
+        teng.render_frame_at(149_000_000).unwrap();
+        let tu = mk(3, PenPhase::Up, 340.0, 149_000_000);
+        tin.push(tu).unwrap();
+        teng.capture_queued_contact(tu);
+        teng.render_frame_at(149_000_000).unwrap();
+        let live_tc = split(&teng.backend.persistent).1;
+        assert_eq!(live_tc.len(), 19);
+        assert!((live_tc[18].radii[0] * 2.0 - 20.0).abs() < 1e-3);
+        let ts = teng.completed_stroke.clone().unwrap();
+        let mut trep_d = Vec::new();
+        let mut trep_b = Vec::new();
+        let mut tg = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        tg.reset_for_replay(&ts);
+        replay_tapered(&ts, &mut tg, &DabStyle::for_brush(&ts.brush, ts.tool), None, &mut trep_d, &mut trep_b);
+        assert_eq!(split(&trep_d).1, live_tc, "tapered parent with live held child keeps 19 hits on both paths");
+    }
+
+    #[test]
+    fn spray_hold_phase_single_ordered_run_start_and_recorded_clock_with_late_frame() {
+        let split = |dabs: &[Dab]| -> (Vec<Dab>, Vec<Dab>) {
+            (dabs.iter().copied().filter(|d| !d.is_second_tip()).collect(), dabs.iter().copied().filter(|d| d.is_second_tip()).collect())
+        };
+        let mk = |seq: u64, phase: PenPhase, x: f32, ts_ns: u64| {
+            let mut e = event(seq, phase, x);
+            e.surface_position.y = 128.0;
+            e.pressure = 1.0;
+            e.timestamp_ns = ts_ns;
+            e
+        };
+        let make_pair = |filter: layer_core::InputFilter| {
+            let mut child = layer_core::BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse, diameter: 10.0, spacing: 0.25, flow: 1.0, opacity: 1.0, stamp_opacity: 1.0,
+                path: layer_core::BrushPath { continuous_rate_hz: 50.0, ..Default::default() }, mappings: Arc::from([]), ..Default::default()
+            };
+            child.stabilization.strength = 0.0;
+            let mut main = layer_core::BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse, diameter: 20.0, spacing: 0.25, flow: 1.0, opacity: 1.0, stamp_opacity: 1.0,
+                path: layer_core::BrushPath { continuous_rate_hz: 100.0, ..Default::default() }, mappings: Arc::from([]),
+                second_brush: Some(layer_core::BrushSecond {
+                    brush: Box::new(child), join: layer_core::SecondBrushJoin::Normal, strength: 1.0,
+                    size_ratio: 0.5, size_offset: 0.0, main_size: Some(20.0), main_flow: Some(1.0),
+                }),
+                ..Default::default()
+            };
+            main.stabilization.strength = 0.0;
+            main.stabilization.filter = filter;
+            main
+        };
+
+        let ord_pair = make_pair(layer_core::InputFilter::Ordered);
+        let down = StrokeInk::from_brush(&ord_pair);
+        let big = StrokeInk { diameter: 40.0, ..down };
+        let silent = StrokeInk { diameter: 40.0, flow: 0.0, ..down };
+        let sched_mv = vec![
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 5_000, ordinal: 1, elapsed_micros: 20_000, second: false, ink: big },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 5_000, ordinal: 0, elapsed_micros: 20_000, second: true, ink: big },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 15_000, ordinal: 2, elapsed_micros: 30_000, second: false, ink: silent },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 25_000, ordinal: 3, elapsed_micros: 40_000, second: false, ink: big },
+        ];
+        let (mut in1, mut e1) = engine("spray-fix-1-hold-not-lift", 512, 256);
+        e1.set_brush(ord_pair.clone()).unwrap();
+        e1.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        e1.render_frame_at(1_000_000).unwrap();
+        let d1 = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        let m1 = mk(2, PenPhase::Move, 100.1, 116_000_000);
+        let m2 = mk(3, PenPhase::Move, 100.1, 151_000_000);
+        let u1 = mk(4, PenPhase::Up, 100.1, 181_000_000);
+        in1.push(d1).unwrap();
+        e1.capture_queued_contact(d1);
+        e1.queue_timed_ink_replay(d1, Vec::new(), 110_000);
+        in1.push(m1).unwrap();
+        e1.capture_queued_contact(m1);
+        e1.queue_timed_ink_replay(m1, sched_mv.clone(), 25_000);
+        in1.push(m2).unwrap();
+        e1.capture_queued_contact(m2);
+        e1.queue_ink_change(m2, StrokeInk { diameter: 35.0, ..down });
+        in1.push(u1).unwrap();
+        e1.capture_queued_contact(u1);
+        e1.render_frame_at(181_000_000).unwrap();
+        let (m1_dabs, c1_dabs) = split(&e1.backend.persistent);
+        let s1 = e1.completed_stroke.clone().unwrap();
+        let mut r1 = Vec::new();
+        DabGenerator::generate(&s1, layer_core::color::RgbSpace::Srgb, &mut r1);
+        assert_eq!(split(&r1), (m1_dabs.clone(), c1_dabs.clone()), "one-packet hold matches stroke replay");
+        assert_eq!(m1_dabs[2].contact[2], 0.0, "first enlarged main print has phase 0");
+        assert_eq!(c1_dabs[1].contact[2], 0.0, "first enlarged child print has phase 0");
+
+        let (mut in2, mut e2) = engine("spray-fix-2-single-run-start", 512, 256);
+        e2.set_brush(ord_pair.clone()).unwrap();
+        e2.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        e2.render_frame_at(1_000_000).unwrap();
+        let d2 = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        in2.push(d2).unwrap();
+        e2.capture_queued_contact(d2);
+        e2.render_frame_at(111_000_000).unwrap();
+        let m2a = mk(2, PenPhase::Move, 100.1, 116_000_000);
+        in2.push(m2a).unwrap();
+        e2.capture_queued_contact(m2a);
+        e2.render_frame_at(116_000_000).unwrap();
+        e2.dab_generator.set_timed_schedule(Some(Arc::from(sched_mv)));
+        e2.render_frame_at(141_000_000).unwrap();
+        let m2b = mk(3, PenPhase::Move, 102.0, 151_000_000);
+        in2.push(m2b).unwrap();
+        e2.capture_queued_contact(m2b);
+        e2.queue_ink_change(m2b, big);
+        e2.render_frame_at(151_000_000).unwrap();
+        let u2 = mk(4, PenPhase::Up, 106.0, 181_000_000);
+        in2.push(u2).unwrap();
+        e2.capture_queued_contact(u2);
+        e2.render_frame_at(181_000_000).unwrap();
+        let (m2_dabs, c2_dabs) = split(&e2.backend.persistent);
+        let starts: Vec<bool> = m2_dabs.iter().map(|d| d.live.run_start).collect();
+        assert_eq!(starts, vec![false, false, false, true, false], "silent tick starts one run only");
+        assert!(c2_dabs.iter().all(|d| !d.live.run_start), "sibling never inherits main run start");
+        let s2 = e2.completed_stroke.clone().unwrap();
+        let mut r2 = Vec::new();
+        DabGenerator::generate(&s2, layer_core::color::RgbSpace::Srgb, &mut r2);
+        assert_eq!(split(&r2), (m2_dabs, c2_dabs));
+
+        let causal_pair = make_pair(layer_core::InputFilter::Causal);
+        let cdown = StrokeInk::from_brush(&causal_pair);
+        let cbig = StrokeInk { diameter: 40.0, ..cdown };
+        let csilent = StrokeInk { diameter: 40.0, flow: 0.0, ..cdown };
+        let csched = vec![
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 5_000, ordinal: 1, elapsed_micros: 20_000, second: false, ink: cbig },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 5_000, ordinal: 0, elapsed_micros: 20_000, second: true, ink: cbig },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 15_000, ordinal: 2, elapsed_micros: 30_000, second: false, ink: csilent },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 2, silence_micros: 25_000, ordinal: 3, elapsed_micros: 40_000, second: false, ink: cbig },
+        ];
+        let (mut in3, mut e3) = engine("spray-fix-3-recorded-clock", 512, 256);
+        e3.set_brush(causal_pair.clone()).unwrap();
+        e3.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        e3.render_frame_at(1_000_000).unwrap();
+        let cd = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        let cm1 = mk(2, PenPhase::Move, 100.1, 116_000_000);
+        let cm2 = mk(3, PenPhase::Move, 135.0, 151_000_000);
+        let cu = mk(4, PenPhase::Up, 160.0, 181_000_000);
+        in3.push(cd).unwrap();
+        e3.capture_queued_contact(cd);
+        e3.queue_timed_ink_replay(cd, Vec::new(), 110_000);
+        in3.push(cm1).unwrap();
+        e3.capture_queued_contact(cm1);
+        e3.queue_timed_ink_replay(cm1, csched, 25_000);
+        e3.render_frame_at(116_000_000).unwrap();
+        e3.render_frame_at(176_000_000).unwrap();
+        in3.push(cm2).unwrap();
+        e3.capture_queued_contact(cm2);
+        in3.push(cu).unwrap();
+        e3.capture_queued_contact(cu);
+        e3.render_frame_at(241_000_000).unwrap();
+        let (m3_dabs, c3_dabs) = split(&e3.backend.persistent);
+        assert_eq!((m3_dabs.len(), c3_dabs.len()), (13, 22), "late idle frame adds no extra prints to recorded contact");
+        let s3 = e3.completed_stroke.clone().unwrap();
+        let ed3 = e3.live_edit.editable.as_ref().unwrap();
+        let j3 = crate::LiveEditDabJob {
+            id: 3, target_generation: 1, is_settle: true, stroke: Arc::new((*s3).clone()),
+            live_holds: ed3.live_holds.clone(), last_ink: None, seed_stroke_id: s3.id,
+            brush: ed3.accepted_brush().clone(), space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
+        };
+        let d3 = j3.clone().run().0.unwrap().0;
+        let w3 = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(j3.encode_request().unwrap())).0.unwrap().0;
+        assert_eq!(split(&d3), (m3_dabs.clone(), c3_dabs.clone()), "direct live edit stays at 13/22");
+        assert_eq!(split(&w3), (m3_dabs, c3_dabs), "worker live edit stays at 13/22");
+    }
+
+    #[test]
+    fn spray_corrections_redirect_multi_fill_recording_split_frames_rate_double_ignored_down_and_ordinary_allocs() {
+        let split = |dabs: &[Dab]| -> (Vec<Dab>, Vec<Dab>) {
+            (dabs.iter().copied().filter(|d| !d.is_second_tip()).collect(), dabs.iter().copied().filter(|d| d.is_second_tip()).collect())
+        };
+        let mk = |seq: u64, phase: PenPhase, x: f32, ts_ns: u64| {
+            let mut e = event(seq, phase, x);
+            e.surface_position.y = 128.0;
+            e.pressure = 1.0;
+            e.timestamp_ns = ts_ns;
+            e
+        };
+        let make_brush = |rate_hz: f32, filter: layer_core::InputFilter, child_rate: Option<f32>| {
+            let mut b = layer_core::BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse, diameter: 20.0, spacing: 0.25, flow: 1.0, opacity: 1.0, stamp_opacity: 1.0,
+                path: layer_core::BrushPath { continuous_rate_hz: rate_hz, ..Default::default() }, mappings: Arc::from([]), ..Default::default()
+            };
+            b.stabilization.strength = 0.0;
+            b.stabilization.filter = filter;
+            if let Some(cr) = child_rate {
+                let mut child = b.clone();
+                child.diameter = 10.0;
+                child.path.continuous_rate_hz = cr;
+                b.second_brush = Some(layer_core::BrushSecond {
+                    brush: Box::new(child), join: layer_core::SecondBrushJoin::Normal, strength: 1.0,
+                    size_ratio: 0.5, size_offset: 0.0, main_size: Some(20.0), main_flow: Some(1.0),
+                });
+            }
+            b
+        };
+
+        let b100 = make_brush(100.0, layer_core::InputFilter::Causal, None);
+        let d100 = StrokeInk::from_brush(&b100);
+        let ruler = layer_core::Ruler::new(
+            layer_core::authored::PortableId::random(),
+            layer_core::RulerGeometry::Straight { start: Point { x: 0.0, y: 128.0 }, end: Point { x: 512.0, y: 128.0 }, parallel: false },
+        );
+        let constraint = layer_core::choose_ruler(std::slice::from_ref(&ruler), Point { x: 100.0, y: 128.0 }, 32.0, None).unwrap();
+        for &change_size in &[true, false] {
+            let (mut inp, mut eng) = engine("spray-fix2-redirect-multi-fill", 512, 256);
+            eng.set_brush(b100.clone()).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.render_frame_at(1_000_000).unwrap();
+            let ev_d = mk(1, PenPhase::Down, 100.0, 1_000_000);
+            let ev_m = mk(2, PenPhase::Move, 110.0, 11_000_000);
+            eng.set_ruler_override(1, constraint);
+            inp.push(ev_d).unwrap();
+            eng.capture_queued_contact(ev_d);
+            inp.push(ev_m).unwrap();
+            eng.capture_queued_contact(ev_m);
+            eng.render_frame_at(11_000_000).unwrap();
+            eng.render_frame_at(121_000_000).unwrap();
+            if change_size { eng.set_held_ink((ev_d.device_id, 1), StrokeInk { diameter: 40.0, ..d100 }); }
+            eng.render_frame_at(131_000_000).unwrap();
+            eng.render_frame_at(141_000_000).unwrap();
+            let cancel = PenEvent { phase: PenPhase::Cancel, sequence: 3, timestamp_ns: 145_000_000, ..ev_d };
+            let redir_d = PenEvent { phase: PenPhase::Down, sequence: 4, timestamp_ns: 1_000_000, ..ev_d };
+            let steer = mk(5, PenPhase::Move, 135.0, 150_000_000);
+            eng.set_ruler_redirect(4, constraint, (ev_d.device_id, 1), vec![2]);
+            inp.push(cancel).unwrap();
+            eng.capture_queued_contact(cancel);
+            inp.push(redir_d).unwrap();
+            eng.capture_queued_contact(redir_d);
+            inp.push(ev_m).unwrap();
+            eng.capture_queued_contact(ev_m);
+            eng.bind_redirect_held_ink((ev_d.device_id, 1), (ev_d.device_id, 4));
+            eng.render_frame_at(145_000_000).unwrap();
+            assert!(eng.queued_timed_replays.is_empty(), "all fills for retained Move drain cleanly");
+            let held_at_110: Vec<f32> = eng.backend.persistent.iter().filter(|d| (d.center.x - 110.0).abs() < 1e-2).map(|d| (d.radii[0] * 2.0).round()).collect();
+            let want = if change_size { vec![20.0, 20.0, 40.0, 40.0] } else { vec![20.0, 20.0, 20.0, 20.0] };
+            assert_eq!(held_at_110, want, "retained Move replays moving print plus all three fills in order");
+            inp.push(steer).unwrap();
+            eng.capture_queued_contact(steer);
+            eng.render_frame_at(150_000_000).unwrap();
+        }
+
+        for filter in [layer_core::InputFilter::Causal, layer_core::InputFilter::Ordered] {
+            let bp = make_brush(100.0, filter, Some(50.0));
+            let dp = StrokeInk::from_brush(&bp);
+            let (mut inp, mut eng) = engine("spray-fix2-recording-split", 512, 256);
+            eng.set_brush(bp.clone()).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.render_frame_at(1_000_000).unwrap();
+            eng.recording.lock().unwrap().start("spray-fix2-recording-split").unwrap();
+            let d = mk(1, PenPhase::Down, 100.0, 1_000_000);
+            let m1 = mk(2, PenPhase::Move, 100.0, 11_000_000);
+            inp.push(d).unwrap();
+            eng.capture_queued_contact(d);
+            inp.push(m1).unwrap();
+            eng.capture_queued_contact(m1);
+            eng.render_frame_at(11_000_000).unwrap();
+            eng.set_held_ink((d.device_id, 1), StrokeInk { diameter: 40.0, ..dp });
+            eng.render_frame_at(121_000_000).unwrap();
+            eng.set_held_ink((d.device_id, 1), dp);
+            let m2 = mk(3, PenPhase::Move, 100.0, 141_000_000);
+            let m3 = mk(4, PenPhase::Move, 100.0, 151_000_000);
+            inp.push(m2).unwrap();
+            eng.capture_queued_contact(m2);
+            inp.push(m3).unwrap();
+            eng.capture_queued_contact(m3);
+            eng.render_frame_at(151_000_000).unwrap();
+            let m4 = mk(5, PenPhase::Move, 140.0, 161_000_000);
+            let u = mk(6, PenPhase::Up, 140.0, 171_000_000);
+            inp.push(m4).unwrap();
+            eng.capture_queued_contact(m4);
+            inp.push(u).unwrap();
+            eng.capture_queued_contact(u);
+            eng.render_frame_at(171_000_000).unwrap();
+            eng.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+            let live_split = split(&eng.backend.persistent);
+            let main_w: Vec<f32> = live_split.0.iter().take(5).map(|d| (d.radii[0] * 2.0).round()).collect();
+            assert_eq!(main_w, vec![20.0, 40.0, 40.0, 20.0, 20.0]);
+            let recs = crate::recording::read(eng.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+            let mut entries = Vec::new();
+            let mut silences = std::collections::HashMap::<u32, u32>::new();
+            for rec in recs {
+                if let crate::recording::Record::TimedInk { ordinal, silence_micros, entry, .. } = rec {
+                    if let Some(e) = entry { entries.push(e); }
+                    if silence_micros > 0 { silences.entry(ordinal).and_modify(|s| *s = (*s).max(silence_micros)).or_insert(silence_micros); }
+                }
+            }
+            let (mut pinp, mut peng) = engine("spray-fix2-recording-play", 512, 256);
+            peng.set_brush(bp).unwrap();
+            peng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            peng.render_frame_at(1_000_000).unwrap();
+            pinp.push(d).unwrap();
+            peng.capture_queued_contact(d);
+            peng.queue_timed_ink_replay(d, entries, silences.remove(&0).unwrap_or(0));
+            pinp.push(m1).unwrap();
+            peng.capture_queued_contact(m1);
+            if let Some(s) = silences.remove(&1) { peng.queue_timed_ink_replay(m1, Vec::new(), s); }
+            peng.render_frame_at(121_000_000).unwrap();
+            pinp.push(m2).unwrap();
+            peng.capture_queued_contact(m2);
+            if let Some(s) = silences.remove(&2) { peng.queue_timed_ink_replay(m2, Vec::new(), s); }
+            peng.render_frame_at(141_000_000).unwrap();
+            pinp.push(m3).unwrap();
+            peng.capture_queued_contact(m3);
+            if let Some(s) = silences.remove(&3) { peng.queue_timed_ink_replay(m3, Vec::new(), s); }
+            peng.render_frame_at(151_000_000).unwrap();
+            pinp.push(m4).unwrap();
+            peng.capture_queued_contact(m4);
+            pinp.push(u).unwrap();
+            peng.capture_queued_contact(u);
+            peng.render_frame_at(171_000_000).unwrap();
+            assert_eq!(split(&peng.backend.persistent), live_split, "contact-grouped replay matches live across split frames");
+        }
+
+        for (orig_rate, new_rate, hold_ns) in [(60.0f32, 120.0f32, 117_667_000u64), (30.0f32, 60.0f32, 134_334_000u64)] {
+            let br = make_brush(orig_rate, layer_core::InputFilter::Causal, None);
+            let dr = StrokeInk::from_brush(&br);
+            let (mut inp, mut eng) = engine("spray-fix2-rate-double", 512, 256);
+            eng.set_brush(br.clone()).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.render_frame_at(1_000_000).unwrap();
+            let d = mk(1, PenPhase::Down, 100.0, 1_000_000);
+            inp.push(d).unwrap();
+            eng.capture_queued_contact(d);
+            eng.render_frame_at(1_000_000).unwrap();
+            eng.set_held_ink((d.device_id, 1), StrokeInk { diameter: 40.0, ..dr });
+            eng.render_frame_at(hold_ns).unwrap();
+            let u = mk(2, PenPhase::Up, 100.0, hold_ns);
+            inp.push(u).unwrap();
+            eng.capture_queued_contact(u);
+            eng.render_frame_at(hold_ns).unwrap();
+            let stroke = eng.completed_stroke.clone().unwrap();
+            let ed = eng.live_edit.editable.as_ref().unwrap();
+            let mut doubled = ed.accepted_brush().clone();
+            doubled.path.continuous_rate_hz = new_rate;
+            let job = crate::LiveEditDabJob {
+                id: 99, target_generation: 1, is_settle: true, stroke: Arc::new((*stroke).clone()),
+                live_holds: ed.live_holds.clone(), last_ink: None, seed_stroke_id: stroke.id,
+                brush: doubled, space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
+            };
+            let direct = job.clone().run().0.unwrap().0;
+            let worker = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+            let widths: Vec<f32> = direct.iter().map(|d| (d.radii[0] * 2.0).round()).collect();
+            assert_eq!(widths, vec![20.0, 20.0, 40.0], "rate doubling keeps enlarged print on tick two");
+            assert_eq!(worker, direct);
+        }
+
+        let (mut iin, mut ieng) = engine("spray-fix2-ignored-down", 512, 256);
+        ieng.set_brush(b100.clone()).unwrap();
+        ieng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        ieng.render_frame_at(1_000_000).unwrap();
+        let d1 = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        let d2 = mk(2, PenPhase::Down, 140.0, 2_000_000);
+        let u1 = mk(3, PenPhase::Up, 100.0, 3_000_000);
+        iin.push(d1).unwrap();
+        ieng.capture_queued_contact(d1);
+        iin.push(d2).unwrap();
+        ieng.capture_queued_contact(d2);
+        ieng.set_held_ink((d2.device_id, 2), StrokeInk { diameter: 40.0, ..d100 });
+        iin.push(u1).unwrap();
+        ieng.capture_queued_contact(u1);
+        ieng.render_frame_at(3_000_000).unwrap();
+        assert!(ieng.pending_held_ink.is_empty(), "ignored Down drops its pending held ink");
+        ieng.backend.persistent.clear();
+        let d2_reuse = mk(2, PenPhase::Down, 140.0, 10_000_000);
+        iin.push(d2_reuse).unwrap();
+        ieng.capture_queued_contact(d2_reuse);
+        ieng.render_frame_at(10_000_000).unwrap();
+        ieng.render_frame_at(120_000_000).unwrap();
+        let reuse_w: Vec<f32> = ieng.backend.persistent.iter().map(|d| (d.radii[0] * 2.0).round()).collect();
+        assert_eq!(reuse_w, vec![20.0, 20.0], "reused key stays at Down size");
+
+        let untimed = make_brush(0.0, layer_core::InputFilter::Causal, None);
+        let (mut uin, mut ueng) = engine("spray-fix2-ordinary-allocs", 1024, 256);
+        ueng.set_brush(untimed).unwrap();
+        ueng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        ueng.render_frame_at(1_000_000).unwrap();
+        let ud = mk(1, PenPhase::Down, 10.0, 1_000_000);
+        uin.push(ud).unwrap();
+        ueng.capture_queued_contact(ud);
+        for i in 1..1_024u64 {
+            let mv = mk(i + 1, PenPhase::Move, 10.0 + (i % 500) as f32, 1_000_000 + i * 1_000_000);
+            uin.push(mv).unwrap();
+            ueng.capture_queued_contact(mv);
+            if i % 64 == 0 { ueng.render_frame_at(1_000_000 + i * 1_000_000).unwrap(); }
+        }
+        ueng.render_frame_at(1_025_000_000).unwrap();
+        let a_untimed = ueng.active_stroke.as_ref().unwrap();
+        assert_eq!(a_untimed.sample_sequences.capacity(), 0);
+        assert_eq!(a_untimed.prior_rest_silences.capacity(), 0);
+        assert_eq!(a_untimed.accepted_real_ink.capacity(), 0);
+
+        let (mut tin, mut teng) = engine("spray-fix2-timed-no-recorder", 512, 256);
+        teng.set_brush(b100).unwrap();
+        teng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        teng.render_frame_at(1_000_000).unwrap();
+        let td = mk(1, PenPhase::Down, 100.0, 1_000_000);
+        tin.push(td).unwrap();
+        teng.capture_queued_contact(td);
+        teng.render_frame_at(1_000_000).unwrap();
+        for i in 1..=32u64 {
+            teng.render_frame_at(101_000_000 + i * 10_000_000).unwrap();
+        }
+        let a_timed = teng.active_stroke.as_ref().unwrap();
+        assert_eq!(a_timed.sample_sequences.capacity(), 0);
+        assert_eq!(a_timed.prior_rest_silences.capacity(), 0);
     }
 }

@@ -192,18 +192,21 @@ pub struct LiveEditDabJob {
 
 pub struct LiveEditDabOutput(pub(crate) Result<(Vec<Dab>, Rect), LiveEditNotice>);
 
-fn stroke_last_ink(stroke: &Stroke, last_ink: Option<[[f32; 4]; 2]>) -> [[f32; 4]; 2] {
-    last_ink.unwrap_or_else(|| stroke.ink_changes.as_deref().and_then(|c| c.last()).map_or(
-        [stroke.brush.color_rgba_linear, stroke.brush.color_dynamics.secondary_color_rgba_linear],
-        |&(_, ink)| [ink.color, ink.secondary],
-    ))
+pub(crate) fn stroke_last_ink(stroke: &Stroke, last_ink: Option<[[f32; 4]; 2]>) -> [[f32; 4]; 2] {
+    last_ink.or_else(|| stroke.last_ink_colors()).unwrap_or([stroke.brush.color_rgba_linear, stroke.brush.color_dynamics.secondary_color_rgba_linear])
+}
+
+fn brush_spray_rates(brush: &BrushSnapshot) -> [f32; 2] {
+    [brush.path.continuous_rate_hz, brush.active_second_brush().map_or(0.0, |s| s.brush.path.continuous_rate_hz)]
 }
 
 impl LiveEditDabJob {
     pub fn run(self) -> LiveEditDabOutput {
         let second_flow = self.stroke.brush.second_brush.as_ref().map(|s| (s.brush.flow, s.main_flow));
-        let original_ink = self.stroke.ink_changes.as_deref()
-            .map(|changes| (layer_core::StrokeInk::from_brush(&self.stroke.brush), stroke_last_ink(&self.stroke, self.last_ink), second_flow, changes));
+        let original_ink = self.stroke.has_ink_changes().then(|| (
+            layer_core::StrokeInk::from_brush(&self.stroke.brush), stroke_last_ink(&self.stroke, self.last_ink), second_flow,
+            self.stroke.ink_changes.as_deref().unwrap_or(&[]), self.stroke.timed_ink_changes.as_deref().unwrap_or(&[]), brush_spray_rates(&self.stroke.brush),
+        ));
         LiveEditDabOutput(generate_live_dabs(
             &self.stroke.points, &self.stroke.taper_cuts, &self.live_holds, original_ink, self.stroke.pen_up,
             self.stroke.barrel_twist, self.stroke.ordered_context, self.seed_stroke_id, &self.brush, self.space, self.max_dabs,
@@ -224,12 +227,14 @@ impl LiveEditDabJob {
             max_dabs: self.max_dabs,
         };
         let mut bytes = bincode::serde::encode_to_vec(&request, bincode::config::standard()).map_err(|e| e.to_string())?;
-        if let Some(changes) = self.stroke.ink_changes.as_deref() {
+        if self.stroke.has_ink_changes() {
             let suffix = LiveEditInkSuffix {
                 down: layer_core::StrokeInk::from_brush(&self.stroke.brush),
                 last: stroke_last_ink(&self.stroke, self.last_ink),
                 second_flow: self.stroke.brush.second_brush.as_ref().map(|s| (s.brush.flow, s.main_flow)),
-                changes: changes.to_vec(),
+                changes: self.stroke.ink_changes.as_deref().unwrap_or(&[]).to_vec(),
+                timed: self.stroke.timed_ink_changes.as_deref().unwrap_or(&[]).to_vec(),
+                orig_rates: brush_spray_rates(&self.stroke.brush),
             };
             bytes.extend(bincode::serde::encode_to_vec(&suffix, bincode::config::standard()).map_err(|e| e.to_string())?);
         }
@@ -559,9 +564,9 @@ impl LiveEditState {
         if latest_provisional.is_some() { return false; }
         if let Some(p) = self.pending_original.as_ref() {
             return !p.invalidated && self.contact_generation_valid(&p.contact) && p.original_complete
-                && p.stroke.as_deref().is_some_and(|s| s.ink_changes.is_some());
+                && p.stroke.as_deref().is_some_and(Stroke::has_ink_changes);
         }
-        self.editable.as_ref().filter(|e| self.contact_generation_valid(&e.contact)).is_some_and(|e| e.stroke.ink_changes.is_some())
+        self.editable.as_ref().filter(|e| self.contact_generation_valid(&e.contact)).is_some_and(|e| e.stroke.has_ink_changes())
     }
 
     pub fn invalidate_pending_original(&mut self, notify: bool) {
@@ -839,10 +844,13 @@ pub(crate) fn resolve_live_brush_and_style(
     brush.prepare_motion_kernels(editable.stroke.brush.motion_kernels.0.as_ref());
     let mut style = crate::canvas::prepare_stroke_style(renderer, &mut brush, editable.stroke.tool);
     if let Some(ctx) = editable.stroke.ordered_context { crate::canvas::size_for_view(renderer, ctx, &mut brush, &mut style, editable.stroke.tool); }
-    if let Some(changes) = editable.stroke.ink_changes.as_deref().filter(|c| !c.is_empty()) {
+    if editable.stroke.has_ink_changes() {
         let down = layer_core::StrokeInk::from_brush(&editable.stroke.brush);
         let second_flow = editable.stroke.brush.second_brush.as_ref().map(|s| (s.brush.flow, s.main_flow));
-        let (down_brush, _) = scale_live_down(&brush, down, second_flow, changes);
+        let down_brush = scale_live_down_brush(
+            &brush, down, second_flow, editable.stroke.ink_changes.as_deref().unwrap_or(&[]),
+            editable.stroke.timed_ink_changes.as_deref().unwrap_or(&[]),
+        ).0;
         style = crate::canvas::stroke_style(renderer, &down_brush, editable.stroke.tool);
     }
     style.stroke_color = Some(DabGenerator::stroke_color_for(
@@ -921,41 +929,58 @@ pub(crate) fn stage_tapered_stroke(
     Some(replica)
 }
 
-type LiveInkProfile<'a> = (layer_core::StrokeInk, [[f32; 4]; 2], Option<(f32, Option<f32>)>, &'a [(u32, layer_core::StrokeInk)]);
+type LiveInkProfile<'a> = (
+    layer_core::StrokeInk, [[f32; 4]; 2], Option<(f32, Option<f32>)>,
+    &'a [(u32, layer_core::StrokeInk)], &'a [layer_core::TimedInkChange], [f32; 2],
+);
 
-fn scale_live_down(
-    brush: &BrushSnapshot,
-    down: layer_core::StrokeInk,
-    second_flow: Option<(f32, Option<f32>)>,
-    changes: &[(u32, layer_core::StrokeInk)],
-) -> (BrushSnapshot, Option<Vec<(u32, layer_core::StrokeInk)>>) {
-    let orig_peak_d = changes.iter().fold(down.diameter, |p, &(_, i)| p.max(i.diameter));
-    let orig_peak_f = changes.iter().fold(down.flow, |p, &(_, i)| p.max(i.flow));
+fn scale_live_down_brush(
+    brush: &BrushSnapshot, down: layer_core::StrokeInk, second_flow: Option<(f32, Option<f32>)>,
+    changes: &[(u32, layer_core::StrokeInk)], timed: &[layer_core::TimedInkChange],
+) -> (BrushSnapshot, f32, f32, f32, f32, bool, bool) {
+    let orig_peak_d = timed.iter().fold(changes.iter().fold(down.diameter, |p, &(_, i)| p.max(i.diameter)), |p, e| p.max(e.ink.diameter));
+    let orig_peak_f = timed.iter().fold(changes.iter().fold(down.flow, |p, &(_, i)| p.max(i.flow)), |p, e| p.max(e.ink.flow));
     let (req_peak_d, req_peak_f) = (brush.resolved_diameter(), brush.flow.clamp(0.0, 1.0));
     let same_d = orig_peak_d <= 0.0 || (req_peak_d - orig_peak_d).abs() <= 1e-6 * orig_peak_d;
-    let same_f = (orig_peak_f == 0.0 && req_peak_f == 0.0)
-        || (orig_peak_f > 0.0 && (req_peak_f - orig_peak_f).abs() <= 1e-6 * orig_peak_f);
+    let same_f = (orig_peak_f == 0.0 && req_peak_f == 0.0) || (orig_peak_f > 0.0 && (req_peak_f - orig_peak_f).abs() <= 1e-6 * orig_peak_f);
     let mut down_brush = brush.clone();
-    if let (Some((f, mf)), Some(s)) = (second_flow, down_brush.second_brush.as_mut()) {
-        (s.brush.flow, s.main_flow) = (f, mf);
-    }
+    if let (Some((f, mf)), Some(s)) = (second_flow, down_brush.second_brush.as_mut()) { (s.brush.flow, s.main_flow) = (f, mf); }
     (down_brush.color_rgba_linear, down_brush.color_dynamics.secondary_color_rgba_linear) = (down.color, down.secondary);
+    down_brush.diameter = if same_d { down.diameter } else {
+        let v = down.diameter * (req_peak_d / orig_peak_d);
+        let (lo, hi) = brush.size_bounds_for(v);
+        v.clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER)
+    };
+    down_brush.flow = if same_f { down.flow } else if orig_peak_f <= 0.0 { req_peak_f } else { (down.flow * (req_peak_f / orig_peak_f)).clamp(0.0, 1.0) };
+    (down_brush, orig_peak_d, orig_peak_f, req_peak_d, req_peak_f, same_d, same_f)
+}
+
+#[allow(clippy::type_complexity)]
+fn scale_live_down(
+    brush: &BrushSnapshot, down: layer_core::StrokeInk, second_flow: Option<(f32, Option<f32>)>,
+    changes: &[(u32, layer_core::StrokeInk)], timed: &[layer_core::TimedInkChange], orig_rates: [f32; 2],
+) -> (BrushSnapshot, Option<Vec<(u32, layer_core::StrokeInk)>>, Option<Arc<[layer_core::TimedInkChange]>>) {
+    let (down_brush, opd, opf, rpd, rpf, same_d, same_f) = scale_live_down_brush(brush, down, second_flow, changes, timed);
+    let new_rates = brush_spray_rates(&down_brush);
+    let remap = |e: layer_core::TimedInkChange| {
+        let (orig_r, new_r) = (orig_rates[usize::from(e.second)], new_rates[usize::from(e.second)]);
+        if orig_r == new_r || new_r <= 0.0 { e } else {
+            let ordinal = (f64::from(e.elapsed_micros.saturating_sub(1)) * f64::from(new_r) / 1_000_000.0).floor().min(f64::from(u32::MAX)) as u32;
+            layer_core::TimedInkChange { ordinal, ..e }
+        }
+    };
     if same_d && same_f {
-        (down_brush.diameter, down_brush.flow) = (down.diameter, down.flow);
-        (down_brush, None)
-    } else {
-        let scale_d = |d: f32| if same_d { d } else {
-            let v = d * (req_peak_d / orig_peak_d);
-            let (lo, hi) = brush.size_bounds_for(v);
-            v.clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER)
-        };
-        let scale_f = |f: f32| if same_f { f } else if orig_peak_f <= 0.0 { req_peak_f } else { (f * (req_peak_f / orig_peak_f)).clamp(0.0, 1.0) };
-        (down_brush.diameter, down_brush.flow) = (scale_d(down.diameter), scale_f(down.flow));
-        let scaled = changes.iter().map(|&(idx, i)| (idx, layer_core::StrokeInk {
-            diameter: scale_d(i.diameter), flow: scale_f(i.flow), ..i
-        })).collect();
-        (down_brush, Some(scaled))
+        let tm = (!timed.is_empty()).then(|| if orig_rates == new_rates { Arc::from(timed) } else { timed.iter().copied().map(remap).collect() });
+        return (down_brush, None, tm);
     }
+    let scale = |i: layer_core::StrokeInk| {
+        let diameter = if same_d { i.diameter } else { let v = i.diameter * (rpd / opd); let (lo, hi) = brush.size_bounds_for(v); v.clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER) };
+        let flow = if same_f { i.flow } else if opf <= 0.0 { rpf } else { (i.flow * (rpf / opf)).clamp(0.0, 1.0) };
+        layer_core::StrokeInk { diameter, flow, ..i }
+    };
+    let scaled = (!changes.is_empty()).then(|| changes.iter().map(|&(idx, i)| (idx, scale(i))).collect());
+    let tm = (!timed.is_empty()).then(|| timed.iter().copied().map(|e| { let e = remap(e); layer_core::TimedInkChange { ink: scale(e.ink), ..e } }).collect());
+    (down_brush, scaled, tm)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,9 +999,10 @@ fn generate_live_dabs(
 ) -> Result<(Vec<Dab>, Rect), LiveEditNotice> {
     let mut scaled_brush = None;
     let scaled_changes;
+    let mut timed_schedule = None;
     let mut color_shift = None;
     let (brush, ink_changes): (&BrushSnapshot, &[(u32, layer_core::StrokeInk)]) = match original_ink {
-        Some((down, [orig_last_c, orig_last_s], second_flow, changes)) if !changes.is_empty() => {
+        Some((down, [orig_last_c, orig_last_s], second_flow, changes, timed, orig_rates)) if !changes.is_empty() || !timed.is_empty() => {
             let (req_c, req_s) = (brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear);
             let (same_c, same_s) = (req_c[..3] == orig_last_c[..3], req_s[..3] == orig_last_s[..3]);
             if !same_c || !same_s {
@@ -985,8 +1011,8 @@ fn generate_live_dabs(
                     (!same_s).then(|| crate::brush::ColorSlotShift::new(space, orig_last_s, req_s)),
                 ]);
             }
-            let (down_brush, scaled) = scale_live_down(brush, down, second_flow, changes);
-            scaled_changes = scaled;
+            let (down_brush, scaled, tm) = scale_live_down(brush, down, second_flow, changes, timed, orig_rates);
+            (scaled_changes, timed_schedule) = (scaled, tm);
             (scaled_brush.insert(down_brush), scaled_changes.as_deref().unwrap_or(changes))
         }
         _ => (brush, &[]),
@@ -994,6 +1020,7 @@ fn generate_live_dabs(
     let mut generator = DabGenerator::new(space);
     let ctx = ordered_context.unwrap_or_else(|| layer_core::OrderedStrokeContext::for_view(true, brush.stabilization.input_scale, 1.0));
     generator.reset_for_stroke_with_context(seed_stroke_id, brush, ctx);
+    generator.set_timed_schedule(timed_schedule);
     generator.set_color_shift(color_shift);
     generator.set_barrel_twist(barrel_twist);
     generator.set_dab_budget(Some(max_dabs));
@@ -1050,7 +1077,12 @@ struct LiveEditDabRequest {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct LiveEditInkSuffix { down: layer_core::StrokeInk, last: [[f32; 4]; 2], second_flow: Option<(f32, Option<f32>)>, changes: Vec<(u32, layer_core::StrokeInk)> }
+struct LiveEditInkSuffix {
+    down: layer_core::StrokeInk, last: [[f32; 4]; 2], second_flow: Option<(f32, Option<f32>)>,
+    changes: Vec<(u32, layer_core::StrokeInk)>,
+    #[serde(default)] timed: Vec<layer_core::TimedInkChange>,
+    #[serde(default)] orig_rates: [f32; 2],
+}
 
 type PackedDab = ([f32; 32], f32, f32, bool);
 
@@ -1100,7 +1132,7 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
     let mut brush: BrushSnapshot = serde_json::from_slice(&req.brush_json).map_err(|e| e.to_string())?;
     brush.prepare_motion_kernels(None);
-    let original_ink = suffix.as_ref().map(|s| (s.down, s.last, s.second_flow, s.changes.as_slice()));
+    let original_ink = suffix.as_ref().map(|s| (s.down, s.last, s.second_flow, s.changes.as_slice(), s.timed.as_slice(), s.orig_rates));
     let result = generate_live_dabs(
         &req.points, &req.taper_cuts, &req.live_holds, original_ink, req.pen_up, req.barrel_twist,
         req.ordered_context, StrokeId(req.seed_stroke_id), &brush, req.space, req.max_dabs,

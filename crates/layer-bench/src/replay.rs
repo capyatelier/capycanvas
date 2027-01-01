@@ -67,7 +67,7 @@ struct Cue {
 
 enum Input {
     Sample { stroke: usize, sample: [f64; 6], phase: PenPhase },
-    Recorded { event: PenEvent, transform: ViewTransform, contact: usize, begins: bool, ink: Option<layer_core::StrokeInk> },
+    Recorded { event: PenEvent, transform: ViewTransform, contact: usize, begins: bool, ink: Option<layer_core::StrokeInk>, timed: Option<(std::sync::Arc<[layer_core::TimedInkChange]>, u32)> },
 }
 
 impl Cue {
@@ -153,7 +153,7 @@ pub fn run(path: &Path, directory: &Path) -> Result<(), Box<dyn Error>> {
             }
             match cue.input {
                 Input::Sample { stroke, sample, phase } => touch(&mut canvas, sample, phase, &brushes[stroke], (START + cue.at).as_nanos() as u64)?,
-                Input::Recorded { event, transform, contact, begins, ink } => replay(&mut canvas, &contacts[contact], event, transform, begins, ink)?,
+                Input::Recorded { event, transform, contact, begins, ink, ref timed } => replay(&mut canvas, &contacts[contact], event, transform, begins, ink, timed.as_ref())?,
             }
             next += 1;
         }
@@ -181,7 +181,8 @@ pub fn run(path: &Path, directory: &Path) -> Result<(), Box<dyn Error>> {
 
 fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
     let records = recording::read(File::open(path).map_err(|error| format!("{}: {error}", path.display()))?)?;
-    let (mut package, mut begins, mut raw, mut inks) = (Vec::new(), VecDeque::new(), Vec::new(), HashMap::new());
+    let (mut package, mut begins, mut raw, mut inks, mut contact_timed, mut timed_silences) =
+        (Vec::new(), VecDeque::new(), Vec::new(), HashMap::new(), HashMap::<u64, Vec<layer_core::TimedInkChange>>::new(), HashMap::<(u64, u32), u32>::new());
     let mut records = records.into_iter().peekable();
     while let Some(record) = records.next() {
         match record {
@@ -194,6 +195,14 @@ fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
             }
             Record::Raw { delivery_ns, event, transform, .. } => raw.push((delivery_ns, event, transform)),
             Record::Ink { contact, ordinal, ink } => { inks.insert((contact, ordinal), ink); }
+            Record::TimedInk { contact, ordinal, silence_micros, entry } => {
+                let list = contact_timed.entry(contact).or_default();
+                if let Some(entry) = entry { list.push(entry); }
+                if silence_micros > 0 {
+                    let slot = timed_silences.entry((contact, ordinal)).or_default();
+                    *slot = (*slot).max(silence_micros);
+                }
+            }
             _ => {}
         }
     }
@@ -229,18 +238,23 @@ fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
             contact
         };
         let Some(contact) = contact else { continue };
-        let ink = if real && !event.flags.contains(SampleFlags::CORRECTION) && event.is_finite() && matches!(event.phase, PenPhase::Move | PenPhase::Up) {
-            ordinals[contact].1 += 1;
-            inks.remove(&ordinals[contact])
-        } else { None };
+        let (ink, timed) = if real && !event.flags.contains(SampleFlags::CORRECTION) && event.is_finite() {
+            if begins_here {
+                let id = ordinals[contact].0;
+                (None, contact_timed.remove(&id).map(|entries| (std::sync::Arc::from(entries), timed_silences.remove(&ordinals[contact]).unwrap_or(0))))
+            } else if matches!(event.phase, PenPhase::Move | PenPhase::Up) {
+                ordinals[contact].1 += 1;
+                (inks.remove(&ordinals[contact]), timed_silences.remove(&ordinals[contact]).map(|s| (std::sync::Arc::default(), s)))
+            } else { (None, None) }
+        } else { (None, None) };
         if !event.flags.contains(SampleFlags::CORRECTION) { included.insert((event.device_id, event.sequence), contact); }
-        fed.push((delivery_ns, event, transform, contact, begins_here, ink));
+        fed.push((delivery_ns, event, transform, contact, begins_here, ink, timed));
     }
     let &(first, _, transform, ..) = fed.first().ok_or("the recording has no strokes to replay")?;
     let offset = fed.iter().filter(|(_, event, ..)| !event.flags.contains(SampleFlags::PREDICTED))
         .map(|&(delivery_ns, event, ..)| i128::from(delivery_ns) - i128::from(event.timestamp_ns)).min().unwrap_or_default();
     let origin = (START + lead).as_nanos() as i128 - i128::from(first) + offset;
-    let cues = fed.into_iter().map(|(delivery_ns, mut event, transform, contact, begins, ink)| {
+    let cues = fed.into_iter().map(|(delivery_ns, mut event, transform, contact, begins, ink, timed)| {
         let at = lead + Duration::from_nanos(delivery_ns.saturating_sub(first));
         let played = &mut contacts[contact];
         if begins { played.start = at; }
@@ -251,7 +265,7 @@ fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
             (*left, *top, *right, *bottom) = (left.min(point.x), top.min(point.y), right.max(point.x), bottom.max(point.y));
         }
         event.timestamp_ns = (origin + i128::from(event.timestamp_ns)).max(0) as u64;
-        Cue { at, input: Input::Recorded { event, transform, contact, begins, ink } }
+        Cue { at, input: Input::Recorded { event, transform, contact, begins, ink, timed } }
     }).collect();
     Ok(Recorded { document, transform, cues, contacts })
 }
@@ -267,13 +281,16 @@ fn picture(package: Vec<u8>) -> Result<Document, String> {
     }
 }
 
-fn replay(canvas: &mut Canvas, played: &Played, event: PenEvent, transform: ViewTransform, begins: bool, ink: Option<layer_core::StrokeInk>) -> Result<(), String> {
+fn replay(canvas: &mut Canvas, played: &Played, event: PenEvent, transform: ViewTransform, begins: bool, ink: Option<layer_core::StrokeInk>, timed: Option<&(std::sync::Arc<[layer_core::TimedInkChange]>, u32)>) -> Result<(), String> {
     if begins { prepare(canvas, &played.settings)?; }
     let [width_px, height_px] = canvas.engine.document().composition().size;
     canvas.engine.set_view(ViewState { width_px, height_px, document_to_surface: played.policy.transform }, transform);
     canvas.submit(&[event])?;
     canvas.engine.capture_queued_contact(event);
     if let Some(ink) = ink { canvas.engine.queue_ink_change(event, ink); }
+    if let Some((entries, silence)) = timed {
+        canvas.engine.queue_timed_ink_replay(event, std::sync::Arc::clone(entries), *silence);
+    }
     Ok(())
 }
 
