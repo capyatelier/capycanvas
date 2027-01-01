@@ -249,3 +249,217 @@ fn natural_evaluator_reuses_unchanged_tables_and_tracks_three_point_edit_and_sha
     let expected_shared = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]]).sample(0.5);
     assert!((pressure_curve_at(&after_shared, layer_core::BrushTarget::Diameter, 0.5) - expected_shared).abs() < 0.02);
 }
+
+#[test]
+fn lifting_or_resetting_a_pressure_curve_leaves_a_held_size_alone() {
+    use crate::{BrushSettingsAction, ContactId, ControlInput, ControlSurface, CurveEditorAction, LayerCanvasTool};
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let key = curve_key("size@pressure");
+    let size_act = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+
+    for size_first in [true, false] {
+        for curve_lifts_first in [true, false] {
+            let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::EditPenCurve { setting: "size@pressure".into() } }).unwrap();
+            let before_pts = s.tools.curve_points(gpen, key).unwrap();
+            let epoch = s.brush_settings.as_ref().unwrap().curve_epoch;
+            let curve_act = |phase, point| UiAction::CurveEditor {
+                target: CurveEditorTarget::BrushInput { key },
+                action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+            };
+            let controls = s.test_controls();
+            let size_ref = controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let curve_ref = controls.find_action(ControlSurface::BrushSettings, &curve_act(ContactPhase::Down, [0.0, 100.0])).unwrap();
+            let sid = cid(201, 1);
+            let k_id = cid(202, 1);
+
+            if size_first {
+                s.dispatch(ControlInput::down(size_ref, sid, 0, size_act(ContactPhase::Down, Some(42.0)))).unwrap();
+                s.dispatch(ControlInput::down(curve_ref, k_id, 0, curve_act(ContactPhase::Down, [50.0, 50.0]))).unwrap();
+                s.dispatch(ControlInput::moved(k_id, curve_act(ContactPhase::Move, [50.0, 20.0]))).unwrap();
+            } else {
+                s.dispatch(ControlInput::down(curve_ref, k_id, 0, curve_act(ContactPhase::Down, [50.0, 50.0]))).unwrap();
+                s.dispatch(ControlInput::moved(k_id, curve_act(ContactPhase::Move, [50.0, 20.0]))).unwrap();
+                s.dispatch(ControlInput::down(size_ref, sid, 0, size_act(ContactPhase::Down, Some(42.0)))).unwrap();
+            }
+            assert!((s.engine.configured_brush().diameter - 42.0).abs() < 1e-3);
+            assert!((s.tools.brush(gpen).unwrap().diameter - 18.0).abs() < 1e-3);
+
+            if curve_lifts_first {
+                s.dispatch(ControlInput::up(k_id, curve_act(ContactPhase::Up, [50.0, 20.0]))).unwrap();
+                let edited_pts = s.tools.curve_points(gpen, key).unwrap();
+                assert_ne!(edited_pts, before_pts, "curve committed on lift");
+                assert!((s.engine.configured_brush().diameter - 42.0).abs() < 1e-3, "held Size preview survives curve lift");
+                assert!((s.state.brush.diameter - 42.0).abs() < 1e-3);
+                assert!((s.tools.brush(gpen).unwrap().diameter - 18.0).abs() < 1e-3);
+
+                assert!(!s.state.brush_settings.as_ref().unwrap().can_undo, "undo disabled while Size is held");
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                s.input(UiInput::Key { key: "z".into(), modifiers: Modifiers { command: true, ..Default::default() }, pressed: true, repeat: false, latin: None, editing: false, divider: None }).unwrap();
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), edited_pts, "undo refused while Size is held");
+                assert!((s.engine.configured_brush().diameter - 42.0).abs() < 1e-3);
+
+                s.dispatch(ControlInput::moved(sid, size_act(ContactPhase::Move, Some(56.0)))).unwrap();
+                assert!((s.engine.configured_brush().diameter - 56.0).abs() < 1e-3, "Size contact still moves");
+                s.dispatch(ControlInput::up(sid, size_act(ContactPhase::Up, Some(64.0)))).unwrap();
+                assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3, "64 stored");
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), edited_pts, "curve still stored");
+
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), before_pts, "undo reverts curve");
+                assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+            } else {
+                s.dispatch(ControlInput::moved(sid, size_act(ContactPhase::Move, Some(56.0)))).unwrap();
+                s.dispatch(ControlInput::up(sid, size_act(ContactPhase::Up, Some(64.0)))).unwrap();
+                assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+                assert!(s.brush_settings.as_ref().unwrap().curve_drag.is_some());
+
+                s.dispatch(ControlInput::up(k_id, curve_act(ContactPhase::Up, [50.0, 20.0]))).unwrap();
+                let edited_pts = s.tools.curve_points(gpen, key).unwrap();
+                assert_ne!(edited_pts, before_pts);
+                assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), before_pts, "undo reverts curve");
+                assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+            }
+        }
+    }
+
+    let opacity_act = |phase, value| UiAction::ToolSettingContact { id: "opacity".into(), phase, value, gesture_id: 0 };
+    for setting_first in [true, false] {
+        for curve_lifts_first in [true, false] {
+            let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+            s.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.4 }).unwrap();
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::EditPenCurve { setting: "size@pressure".into() } }).unwrap();
+            let before_pts = s.tools.curve_points(gpen, key).unwrap();
+            let epoch = s.brush_settings.as_ref().unwrap().curve_epoch;
+            let curve_act = |phase, point| UiAction::CurveEditor {
+                target: CurveEditorTarget::BrushInput { key },
+                action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+            };
+            let controls = s.test_controls();
+            let op_ref = controls.find_action(ControlSurface::Toolbar, &opacity_act(ContactPhase::Down, None)).unwrap();
+            let curve_ref = controls.find_action(ControlSurface::BrushSettings, &curve_act(ContactPhase::Down, [0.0, 100.0])).unwrap();
+            let oid = cid(211, 1);
+            let k_id = cid(212, 1);
+
+            if setting_first {
+                s.dispatch(ControlInput::down(op_ref, oid, 0, opacity_act(ContactPhase::Down, Some(0.6)))).unwrap();
+                s.dispatch(ControlInput::down(curve_ref, k_id, 0, curve_act(ContactPhase::Down, [50.0, 50.0]))).unwrap();
+                s.dispatch(ControlInput::moved(k_id, curve_act(ContactPhase::Move, [50.0, 20.0]))).unwrap();
+            } else {
+                s.dispatch(ControlInput::down(curve_ref, k_id, 0, curve_act(ContactPhase::Down, [50.0, 50.0]))).unwrap();
+                s.dispatch(ControlInput::moved(k_id, curve_act(ContactPhase::Move, [50.0, 20.0]))).unwrap();
+                s.dispatch(ControlInput::down(op_ref, oid, 0, opacity_act(ContactPhase::Down, Some(0.6)))).unwrap();
+            }
+
+            if curve_lifts_first {
+                s.dispatch(ControlInput::up(k_id, curve_act(ContactPhase::Up, [50.0, 20.0]))).unwrap();
+                let edited_pts = s.tools.curve_points(gpen, key).unwrap();
+                assert_ne!(edited_pts, before_pts);
+                assert!((s.engine.configured_brush().opacity - 0.6).abs() < 1e-3);
+                assert!(!s.state.brush_settings.as_ref().unwrap().can_undo);
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), edited_pts);
+
+                s.dispatch(ControlInput::moved(oid, opacity_act(ContactPhase::Move, Some(0.75)))).unwrap();
+                s.dispatch(ControlInput::up(oid, opacity_act(ContactPhase::Up, Some(0.85)))).unwrap();
+                assert!((s.tools.brush(gpen).unwrap().opacity - 0.85).abs() < 1e-3);
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), edited_pts);
+
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                assert!((s.tools.brush(gpen).unwrap().opacity - 0.4).abs() < 1e-3, "first undo reverts opacity only");
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), edited_pts);
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), before_pts, "second undo reverts curve");
+            } else {
+                s.dispatch(ControlInput::moved(oid, opacity_act(ContactPhase::Move, Some(0.75)))).unwrap();
+                s.dispatch(ControlInput::up(oid, opacity_act(ContactPhase::Up, Some(0.85)))).unwrap();
+                assert!((s.tools.brush(gpen).unwrap().opacity - 0.85).abs() < 1e-3);
+                assert!(!s.state.brush_settings.as_ref().unwrap().can_undo, "undo disabled while curve is held");
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                s.input(UiInput::Key { key: "z".into(), modifiers: Modifiers { command: true, ..Default::default() }, pressed: true, repeat: false, latin: None, editing: false, divider: None }).unwrap();
+                assert!((s.tools.brush(gpen).unwrap().opacity - 0.85).abs() < 1e-3, "undo refused while curve is held");
+
+                s.dispatch(ControlInput::up(k_id, curve_act(ContactPhase::Up, [50.0, 20.0]))).unwrap();
+                let edited_pts = s.tools.curve_points(gpen, key).unwrap();
+                assert_ne!(edited_pts, before_pts);
+
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                assert_eq!(s.tools.curve_points(gpen, key).unwrap(), before_pts, "first undo reverts curve only");
+                assert!((s.tools.brush(gpen).unwrap().opacity - 0.85).abs() < 1e-3);
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                assert!((s.tools.brush(gpen).unwrap().opacity - 0.4).abs() < 1e-3, "second undo reverts opacity");
+            }
+        }
+    }
+
+    {
+        let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::EditPenCurve { setting: "size@pressure".into() } }).unwrap();
+        let default_pts = s.tools.curve_points(gpen, key).unwrap();
+        let epoch = s.brush_settings.as_ref().unwrap().curve_epoch;
+        let curve_act = |phase, point| UiAction::CurveEditor {
+            target: CurveEditorTarget::BrushInput { key },
+            action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+        };
+        let curve_ref = s.test_controls().find_action(ControlSurface::BrushSettings, &curve_act(ContactPhase::Down, [0.0, 100.0])).unwrap();
+        let k0 = cid(203, 1);
+        s.dispatch(ControlInput::down(curve_ref, k0, 0, curve_act(ContactPhase::Down, [50.0, 50.0]))).unwrap();
+        s.dispatch(ControlInput::moved(k0, curve_act(ContactPhase::Move, [50.0, 20.0]))).unwrap();
+        s.dispatch(ControlInput::up(k0, curve_act(ContactPhase::Up, [50.0, 20.0]))).unwrap();
+        let edited_pts = s.tools.curve_points(gpen, key).unwrap();
+        assert_ne!(edited_pts, default_pts);
+
+        let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+        let sid = cid(204, 1);
+        s.dispatch(ControlInput::down(size_ref, sid, 0, size_act(ContactPhase::Down, Some(42.0)))).unwrap();
+        s.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, action: CurveEditorAction::Reset }).unwrap();
+        assert_eq!(s.tools.curve_points(gpen, key).unwrap(), default_pts, "curve reset stored");
+        assert!((s.engine.configured_brush().diameter - 42.0).abs() < 1e-3, "held Size preview survives curve reset");
+        assert!((s.tools.brush(gpen).unwrap().diameter - 18.0).abs() < 1e-3);
+
+        assert!(!s.state.brush_settings.as_ref().unwrap().can_undo, "undo disabled while Size is held after curve reset");
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+        s.input(UiInput::Key { key: "z".into(), modifiers: Modifiers { command: true, ..Default::default() }, pressed: true, repeat: false, latin: None, editing: false, divider: None }).unwrap();
+        assert_eq!(s.tools.curve_points(gpen, key).unwrap(), default_pts, "undo refused while Size is held after curve reset");
+
+        s.dispatch(ControlInput::moved(sid, size_act(ContactPhase::Move, Some(56.0)))).unwrap();
+        assert!((s.engine.configured_brush().diameter - 56.0).abs() < 1e-3);
+        s.dispatch(ControlInput::up(sid, size_act(ContactPhase::Up, Some(64.0)))).unwrap();
+        assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+        assert_eq!(s.tools.curve_points(gpen, key).unwrap(), default_pts);
+
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+        assert_eq!(s.tools.curve_points(gpen, key).unwrap(), edited_pts);
+        assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+    }
+
+    {
+        let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::EditPenCurve { setting: "size@pressure".into() } }).unwrap();
+        let default_pts = s.tools.curve_points(gpen, key).unwrap();
+        let epoch = s.brush_settings.as_ref().unwrap().curve_epoch;
+        let curve_act = |phase, point| UiAction::CurveEditor {
+            target: CurveEditorTarget::BrushInput { key },
+            action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+        };
+        s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+        s.dispatch(curve_act(ContactPhase::Down, [50.0, 50.0])).unwrap();
+        s.dispatch(curve_act(ContactPhase::Move, [50.0, 20.0])).unwrap();
+        s.dispatch(curve_act(ContactPhase::Up, [50.0, 20.0])).unwrap();
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint, "curve edit while another tool is active selects the brush");
+        assert_ne!(s.tools.curve_points(gpen, key).unwrap(), default_pts);
+
+        s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+        s.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, action: CurveEditorAction::Reset }).unwrap();
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint, "curve reset while another tool is active selects the brush");
+        assert_eq!(s.tools.curve_points(gpen, key).unwrap(), default_pts);
+    }
+}

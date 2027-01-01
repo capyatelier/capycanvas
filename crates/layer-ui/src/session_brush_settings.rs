@@ -1286,12 +1286,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
+    fn refresh_brush_curve_edit(&mut self, preset: u32) -> GateResult<()> {
+        if preset == self.state.brush.preset && self.brush_editable() {
+            self.reconfigure_active_brush()?;
+            if !self.is_erasing() {
+                self.remember_vector_pen(preset);
+            }
+            Ok(())
+        } else {
+            self.select_brush_preserving_use(preset)
+        }
+    }
+
     pub(super) fn commit_brush_curve(&mut self, preset: u32, key: crate::BrushCurveKey, points: Vec<[f32; 2]>) -> GateResult<()> {
         self.edit_last_stroke.active_curve_gesture = None;
         let live_points = points.clone();
         self.try_mutate_session(|m| m.tools.set_curve(preset, key, points))?;
         self.observe_brush_values(preset);
-        self.select_brush_preserving_use(preset)?;
+        self.refresh_brush_curve_edit(preset)?;
         self.on_live_brush_curve_edited(key, live_points, false, 0);
         Ok(())
     }
@@ -1507,7 +1519,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.edit_last_stroke.active_curve_gesture = None;
             if self.mutate_session(|m| m.tools.reset_curve(preset, key))? {
                 self.observe_brush_values(preset);
-                self.select_brush_preserving_use(preset)?;
+                self.refresh_brush_curve_edit(preset)?;
                 self.on_live_brush_curves_reset(vec![key]);
             } else {
                 self.reconfigure_active_brush()?;
