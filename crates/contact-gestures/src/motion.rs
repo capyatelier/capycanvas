@@ -25,6 +25,7 @@ pub const QUICK_PINCH_OUT_MIN: f32 = 1.3333334;
 pub const QUICK_PINCH_MAX_SIN_TURN: f32 = 0.45;
 const QUICK_PINCH_MAX_REVERSAL: f32 = 1.05;
 const QUICK_PINCH_MAX_DRIFT_SLOP: f32 = 3.0;
+const CROSSING_TURN: f64 = std::f64::consts::PI * 5.0 / 6.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PairMotion { pub origins: [Point; 2], pub current: [Point; 2] }
@@ -147,8 +148,9 @@ pub(super) fn reduce_transform([(a0, b0), (a1, b1)]: [(Point, Point); 2]) -> Opt
     } else {
         1.0
     };
-    let rotation = if prev_radius > 0.0 && curr_radius > 0.0 && (ux + vx).hypot(uy + vy) > 0.0 {
-        (ux * vy - uy * vx).atan2(ux * vx + uy * vy)
+    let rotation = if prev_radius > 0.0 && curr_radius > 0.0 {
+        let turn = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+        if turn.abs() <= CROSSING_TURN { turn } else { 0.0 }
     } else {
         0.0
     };

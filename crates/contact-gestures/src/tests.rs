@@ -1147,3 +1147,26 @@ fn canvas_single_hold_settles_and_uses_three_quarters_while_default_and_multi_fi
     default.contact(1, Phase::Move, Some([108.0, 100.0]), base + 50 * ms, policy, true);
     assert_eq!(default.repeat_deadline(), None);
 }
+
+#[test]
+fn crossing_fingers_drop_large_turn_while_keeping_scale_and_pan_and_drives_tracks_drivers() {
+    let policy = Policy::logical(1.);
+    let mut c = Contacts::default();
+    c.contact(1, Phase::Down, Some([80.0, 100.0]), 10, policy, true);
+    c.contact(2, Phase::Down, Some([100.0, 100.0]), 20, policy, true);
+    assert!(c.drives(1) && c.drives(2) && !c.drives(3));
+    assert_eq!(c.contact(1, Phase::Move, Some([130.0, 100.0]), 30, policy, true), Some(Intent::Transform));
+    let t = c.transform().unwrap();
+    assert!((t.scale - 1.5).abs() < 1e-5 && t.rotation.abs() < 1e-6);
+    assert!((t.to[0] - t.from[0] - 25.0).abs() < 1e-4 && (t.to[1] - t.from[1]).abs() < 1e-4);
+    let deg133 = 133.0_f32.to_radians();
+    let (s, co) = deg133.sin_cos();
+    c.contact(1, Phase::Move, Some([100.0 + 30.0 * co, 100.0 + 30.0 * s]), 40, policy, true);
+    let t2 = c.transform().unwrap();
+    assert!((t2.rotation - deg133).abs() < 1e-3 && (t2.scale - 1.0).abs() < 1e-5);
+    c.contact(3, Phase::Down, Some([200.0, 200.0]), 300_000_000, policy, true);
+    assert!(c.drives(1) && c.drives(2) && !c.drives(3));
+    c.contact(3, Phase::Cancel, None, 310_000_000, policy, true);
+    c.contact(1, Phase::Up, None, 320_000_000, policy, true);
+    assert!(!c.drives(1) && c.drives(2));
+}

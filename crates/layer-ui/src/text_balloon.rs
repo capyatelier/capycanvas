@@ -924,6 +924,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some((layer, id, path.clone(), to_canvas))
     }
 
+    pub(super) fn balloon_active_body_corners(&self) -> Option<(OccurrenceHandle, ItemId, [[f64; 2]; 4])> {
+        let (layer, id, path, to_canvas) = self.selected_single_balloon()?;
+        let recipe = path.balloon.as_deref()?;
+        let key = self.active_balloon_body_key(layer, id, recipe);
+        let body = recipe.body(key).or_else(|| recipe.bodies.first())?;
+        let m = to_canvas.compose(body_frame_transform(body));
+        let [x, y, w, h] = body.frame;
+        Some((layer, id, [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|p| m.map(p))))
+    }
+
     pub(super) fn balloon_style_for_new(&self, em: f64) -> Arc<Style> {
         let mut entries = vec![PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::WHITE), unknown: None })];
         if self.balloons.options.outline {

@@ -84,6 +84,8 @@ pub use tool_slots::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource
 use tool_slots::ToolControlGroup;
 #[path = "gesture_input.rs"]
 mod gesture_input;
+#[path = "element_pinch.rs"]
+mod element_pinch;
 #[path = "layer_gestures.rs"]
 pub(super) mod layer_gestures;
 #[path = "source_edit.rs"]
@@ -434,6 +436,8 @@ pub struct UiSession<R: CanvasRenderer> {
     workspace_attention: bool,
     host_attention: bool,
     touch: TouchGesture,
+    touch_box: Option<element_pinch::Seed>,
+    element_pinch: Option<element_pinch::Pair>,
     navigation: navigation::Navigation,
     straight_line: straight_line::StraightLineState,
     navigator_drag: Option<[f32; 2]>,
@@ -793,6 +797,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             workspace_attention: false,
             host_attention: false,
             touch: TouchGesture::default(),
+            touch_box: None,
+            element_pinch: None,
             navigation: Default::default(),
             straight_line: Default::default(),
             navigator_drag: None,
@@ -1624,7 +1630,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                 reply.change = reply.change.merged(self.close_surfaces(dismiss_surfaces)?);
             }
         }
-        if !silent_touch && self.finger_input(&input, cancel_reason, &mut reply)? { return Ok(reply); }
+        let mut pinch_claimed = false;
+        if !silent_touch && let UiInput::Pointer { id, phase, kind: PointerKind::Touch, position, time_ns, .. } = input {
+            match phase {
+                ContactPhase::Down if self.element_pinch.is_none() => {
+                    if !self.touch.contacts.active() && self.interaction.pointer.is_none() && self.touch_box.is_none() {
+                        self.pinch_seed_down(id, position, time_ns);
+                    } else if self.touch_box.is_some() {
+                        pinch_claimed = self.pinch_try_claim(id, position, time_ns, &mut reply)?;
+                    }
+                }
+                ContactPhase::Cancel if self.pinch_owns_touch() && self.touch.contacts.drives(id) => {
+                    let change = self.pinch_cancel(true)?;
+                    reply.change = reply.change.merged(change);
+                }
+                _ => {}
+            }
+        }
+        if !silent_touch && !pinch_claimed && self.finger_input(&input, cancel_reason, &mut reply)? { return Ok(reply); }
         if !silent_touch && !self.workspace_transition && !self.workspace_read_only()
             && let UiInput::Pointer { id, phase: ContactPhase::Down, kind: PointerKind::Touch, .. } = &input
             && self.navigation_idle()
@@ -1641,6 +1664,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => None,
         };
         let gesture = self.recognize_touch_gesture(&input);
+        if self.touch.contacts.motion_withdrawn() && self.pinch_owns_touch() {
+            let change = self.pinch_cancel(false)?;
+            reply.change = reply.change.merged(change);
+        }
         let withdraw_view = self.touch.contacts.motion_withdrawn()
             || (matches!(input, UiInput::Pointer { phase: ContactPhase::Down, kind: PointerKind::Touch, .. })
                 && self.touch.contacts.suspends_navigation()
@@ -1657,6 +1684,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.touch.contacts.active() {
             self.touch.navigation_only = false;
             self.quick_menu.tap_count = 0;
+            self.touch_box = None;
         }
         reply.change.canvas_wake |= self.touch_repeat_pending();
         Ok(reply)
@@ -1673,7 +1701,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             reply.change = reply.change.merged(change);
         }
     }
-    #[allow(clippy::too_many_arguments)]
     fn route_recognized_input(
         &mut self,
         mut input: UiInput,
@@ -1716,6 +1743,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !silent_touch { self.fill_touch_input(&input); }
         let mut secondary_release = false;
         let mut right_click_toggle: Option<(u32, [f32; 2])> = None;
+        let mut pinch_consumed_gesture = false;
         if let UiInput::Pointer { id, phase, button, position, .. } = &mut input
             && *button == PointerButton::Secondary
         {
@@ -2008,6 +2036,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(reply);
                         }
+                        if self.pinch_owns_touch() {
+                            let mode = self.operation.active() || self.objects.placing();
+                            let change = self.pinch_cancel(true)?;
+                            reply.change = reply.change.merged(change);
+                            if !mode {
+                                reply.handled = true;
+                                return Ok(reply);
+                            }
+                        }
                         if self.cancel_trial_handle_drag() {
                             self.interaction.pointer = None;
                             reply.change = reply.change.merged(self.changed(regions::SETTINGS_BAR, true));
@@ -2138,13 +2175,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && phase == ContactPhase::Down && self.interaction.pointer.is_none()
                     && !self.touch.is_active() && single_touch
                     && (matches!(self.navigation_mode(), Some(NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate | NavigationMode::PickLayer))
-                        || (self.finger_drawing() && self.navigation_mode().is_some()));
+                        || ((self.finger_drawing() || self.object_touch_hit(position)) && self.navigation_mode().is_some()));
                 let transform_contact = !silent_touch && kind == PointerKind::Touch
                     && (self.interaction.pointer.is_some_and(|contact| contact.id == id && contact.kind == kind)
                         || (phase == ContactPhase::Down && self.interaction.pointer.is_none()
-                            && !self.touch.is_active() && single_touch && !finger_pan && self.object_touch_hit(position)));
+                            && !self.touch.is_active() && single_touch
+                            && self.finger_may_grab_handle(false)
+                            && self.object_touch_hit(position)));
                 let finger_contact = !silent_touch && kind == PointerKind::Touch && self.finger.owns(id);
-                if kind == PointerKind::Touch && !transform_contact && !navigation_contact && !finger_contact {
+                if kind == PointerKind::Touch && self.pinch_owns_touch() {
+                    let g = gesture.map(|(g, _)| g);
+                    if matches!(g, Some(crate::interaction::TouchGesture::Tap(_) | crate::interaction::TouchGesture::Hold | crate::interaction::TouchGesture::Scrub)) {
+                        let change = self.pinch_cancel(false)?;
+                        reply.change = reply.change.merged(change);
+                    } else {
+                        pinch_consumed_gesture = self.pinch_step(g, &mut reply)?;
+                    }
+                    reply.handled = true;
+                } else if kind == PointerKind::Touch && !transform_contact && !navigation_contact && !finger_contact {
                     if self.touch.contacts.decided() == Some(contact_gestures::Intent::Scrub) {
                         reply.handled = true;
                     } else if self.interaction.pointer.is_none() && !self.state.settings_open {
@@ -2245,6 +2293,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.change = reply.change.merged(self.changed(qm_cancel, false));
                 }
                 self.navigation.indirect_pinch = None;
+                let change = self.pinch_cancel(true)?;
+                reply.change = reply.change.merged(change);
                 let finger_contact = self.finger.has_contact()
                     || self.finger.raw.is_some()
                     || self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch);
@@ -2319,7 +2369,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             reply.change = reply.change.merged(change);
             reply.handled = true;
         }
-        if let Some((gesture, time_ns)) = gesture {
+        if !pinch_consumed_gesture && let Some((gesture, time_ns)) = gesture {
             self.perform_touch_gesture(gesture, time_ns, &mut reply)?;
         }
         self.complete_recognized_touch(touch_end, settled, &mut reply);
@@ -3446,7 +3496,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let active = document.working.occurrence;
         let scene = document.scene();
         let editable = active.and_then(|handle| scene.occurrence(handle)).is_some_and(|occurrence| occurrence.kind() == LayerKind::Paint);
-        let idle = self.canvas_idle();
+        let idle = self.canvas_idle()
+            || (self.pinch_live_edit()
+                && !self.paint_contact_busy()
+                && (matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform | CommandId::Undo)
+                    || held_actions::selects_tool(&UiAction::Invoke { command: id })));
         let object_enabled = self.object_command_enabled(id);
         if object_enabled.is_none() && let Some(enabled) = self.vector_command_enabled(id) {
             return (enabled, self.vector_command_selected(id));
@@ -3663,7 +3717,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::CloneFlipVertical
             | CommandId::CloneResetOffset => self.clone_command_enabled(id),
             CommandId::Undo => {
-                if let Some(ready) = self.text_history_ready(false) {
+                if self.pinch_live_edit() && !self.paint_contact_busy() {
+                    true
+                } else if let Some(ready) = self.text_history_ready(false) {
                     ready
                 } else if self.rulers.matching.is_some() {
                     self.canvas_contact_idle() && self.rulers.matching.as_ref().is_some_and(|m| !m.history.is_empty())
@@ -4340,6 +4396,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(self.discard_trial());
             }
             return Ok(UiChange::default());
+        }
+        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition
+            && self.pinch_owns_touch() && !action.is_host_report()
+        {
+            if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::ApplyTransform }) || self.applies_open_mode(&action) {
+                let change = self.pinch_commit_for_command()?;
+                self.defer_publication(change);
+            } else if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::CancelTransform }) {
+                let change = self.pinch_cancel(true)?;
+                self.defer_publication(change);
+            } else if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::Undo }) {
+                let was_live = self.pinch_live_edit();
+                let change = self.pinch_cancel(true)?;
+                if was_live {
+                    return Ok(change);
+                }
+                self.defer_publication(change);
+            }
         }
         let transforming = self.operation.active() || self.objects.placing();
         let cropping = self.cropping();
@@ -7119,6 +7193,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let under_cursor = self.cursor.event.filter(|_| rotated)
             .map(|event| self.state.camera.input_transform().map(event.surface_position));
         if resized || rotated {
+            let change = self.pinch_cancel(false)?;
+            self.defer_publication(change);
             if rotated {
                 self.finish_fill_reveal();
             }
@@ -7318,6 +7394,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.content_bounds.busy()
             || self.conversion_busy()
             || self.notices.publishing()
+            || self.pinch_waiting()
             || self.canvas_transition_edges_changed()
     }
     pub fn frame_deferring_publication(&mut self, now_ns: u64, presentation_ns: u64) -> Result<(), String> {
@@ -7580,12 +7657,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn sync_previews(&mut self, now_ns: u64, presentation_ns: u64) -> (Option<[u64; 2]>, bool) {
-        let waiting = self.vector_moves.transform_waiting() || self.vector_points.waiting() || self.vector_correct.waiting() || self.vector_lines.erase_waiting() || self.effect_preview_waiting();
+        let waiting = self.vector_moves.transform_waiting() || self.pinch_waiting() || self.vector_points.waiting() || self.vector_correct.waiting() || self.vector_lines.erase_waiting() || self.effect_preview_waiting();
         if !waiting || (presentation_ns > now_ns && presentation_ns <= self.preview_target) { return (None, false); }
         self.preview_target = presentation_ns;
         let before = self.engine.document().revision;
         let trial_before = self.filter_trial.as_ref().map(|t| t.candidate.revision);
         self.sync_vector_transform();
+        self.sync_element_pinch();
         if let Err(error) = self.sync_vector_points().and_then(|()| self.sync_vector_correct()).and_then(|()| self.sync_vector_erase()) {
             let _ = self.cancel_layer_gesture();
             self.cancel_vector_erase();
@@ -9835,6 +9913,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.canvas_object_hit_snapshot()
             .is_some_and(|hit| hit.hit_surface(position))
     }
+    pub(super) fn finger_canvas_available(&self) -> bool {
+        self.navigation_mode().is_none()
+            && !self.touch.navigation_only
+            && !self.zen_peek.swiping()
+            && !self.workspace_transition
+            && !self.workspace_read_only()
+            && !self.state.settings_open
+            && !self.interaction.facts.popup_open
+            && self.state.command_search.is_none()
+            && self.eyedropper.picking.previous.is_none()
+    }
+    pub(super) fn finger_may_grab_handle(&self, open_text: bool) -> bool {
+        self.finger_canvas_available() && match self.finger_effective_mode() {
+            FingerDrawing::On | FingerDrawing::Object => true,
+            FingerDrawing::MoveCanvas => open_text,
+            FingerDrawing::Off | FingerDrawing::Auto | FingerDrawing::Eraser | FingerDrawing::Lasso | FingerDrawing::Blend => false,
+        }
+    }
     fn single_touch_down(&self, id: u64) -> bool {
         !self.finger.withdrawn
             && (!self.touch.contacts.active()
@@ -9903,7 +9999,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn live_contact_idle(&self, navigation: bool) -> bool {
         !self.non_paint_canvas_contact()
             && !self.trial_handle_dragging()
-            && (navigation || self.layer_interaction.path.is_empty())
+            && (navigation || (!self.pinch_live_edit() && self.layer_interaction.path.is_empty()))
     }
     fn contact_idle(&self, navigation: bool) -> bool {
         self.live_contact_idle(navigation) && !self.deferred_contact().unwrap_or(self.pen_contact)
@@ -11527,6 +11623,7 @@ mod tests {
     include!("held_action_tests.rs");
     include!("gesture_tests.rs");
     include!("finger_tests.rs");
+    include!("element_pinch_tests.rs");
     include!("rotation_snap_tests.rs");
     include!("keymap_tests.rs");
     include!("binding_tests.rs");

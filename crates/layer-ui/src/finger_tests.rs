@@ -4056,8 +4056,8 @@ fn selected_image_box_session(mode: FingerDrawing) -> (UiSession<Recorder>, laye
 #[test]
 fn second_finger_on_transform_scale_moves_canvas_without_grabbing_box() {
     for (mode, delay_ms, nudge_first, order) in [
-        (FingerDrawing::Object, 20, false, 0), (FingerDrawing::Object, 200, true, 1), (FingerDrawing::Object, 499, false, 2),
-        (FingerDrawing::On, 20, true, 3), (FingerDrawing::On, 200, false, 0), (FingerDrawing::On, 499, true, 1),
+        (FingerDrawing::Object, 20, false, 2), (FingerDrawing::Object, 200, true, 3), (FingerDrawing::Object, 499, false, 2),
+        (FingerDrawing::On, 20, true, 3), (FingerDrawing::On, 200, false, 2), (FingerDrawing::On, 499, true, 3),
     ] {
         let mut s = filled_selection_session();
         s.state.settings.finger_drawing = mode;
@@ -4074,14 +4074,14 @@ fn second_finger_on_transform_scale_moves_canvas_without_grabbing_box() {
     let mut s = filled_selection_session();
     s.state.settings.finger_drawing = FingerDrawing::Object;
     invoke(&mut s, CommandId::ScaleRotate);
-    let (in_a, in_b) = box_surface_pair(&s, s.transform_document_bounds().unwrap(), 0);
+    let (in_a, out) = box_surface_pair(&s, s.transform_document_bounds().unwrap(), 2);
     let quad_before = s.operation.quad();
     finger_sample(&mut s, 1, ContactPhase::Down, in_a, 100);
-    assert!(!finger_sample(&mut s, 2, ContactPhase::Down, in_b, 140).paint);
+    assert!(!finger_sample(&mut s, 2, ContactPhase::Down, out, 140).paint);
     finger_sample(&mut s, 1, ContactPhase::Up, in_a, 180);
     assert!(!finger_sample(&mut s, 3, ContactPhase::Down, in_a, 200).paint, "returning finger while survivor stays down must not grab box");
     finger_sample(&mut s, 3, ContactPhase::Move, [in_a[0] + 60., in_a[1] + 40.], 230);
-    finger_sample(&mut s, 2, ContactPhase::Up, in_b, 260);
+    finger_sample(&mut s, 2, ContactPhase::Up, out, 260);
     finger_sample(&mut s, 3, ContactPhase::Up, [in_a[0] + 60., in_a[1] + 40.], 270);
     finger_frames(&mut s, 275);
     assert_eq!(s.operation.quad(), quad_before);
@@ -4156,8 +4156,8 @@ fn second_finger_on_warp_moves_canvas_leaving_nodes_tangents_and_split_unchanged
 #[test]
 fn second_finger_on_selected_vector_or_image_moves_canvas_without_grabbing() {
     for (mode, delay_ms, nudge_first, order) in [
-        (FingerDrawing::Object, 20, false, 0), (FingerDrawing::Object, 200, true, 1), (FingerDrawing::Object, 499, false, 3),
-        (FingerDrawing::On, 20, true, 0), (FingerDrawing::On, 200, false, 1), (FingerDrawing::On, 499, true, 3),
+        (FingerDrawing::Object, 20, false, 2), (FingerDrawing::Object, 200, true, 3), (FingerDrawing::Object, 499, false, 2),
+        (FingerDrawing::On, 20, true, 3), (FingerDrawing::On, 200, false, 2), (FingerDrawing::On, 499, true, 3),
     ] {
         let (mut s, layer, item) = selected_vector_box_session(mode);
         let bounds_before = s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(item).unwrap();

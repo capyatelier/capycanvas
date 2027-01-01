@@ -389,6 +389,73 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_commands();
         Ok(true)
     }
+    pub(super) fn active_image_box(&self) -> Option<(bool, BTreeSet<ImageObjectHandle>, [[f64; 2]; 4])> {
+        if self.object_target().is_none() || !matches!(self.finger_object_tool(), LayerCanvasTool::Move | LayerCanvasTool::Transform) {
+            return None;
+        }
+        let placing = self.objects.placing();
+        if !placing && self.selected_object_position_lock().is_some() { return None; }
+        let objects = self.selected_objects();
+        if objects.is_empty() { return None; }
+        Some((placing, objects, self.session_frame()?.corners()))
+    }
+    pub(super) fn image_body_offset(&self, objects: &BTreeSet<ImageObjectHandle>) -> Option<[f64; 2]> {
+        let g = self.objects.gesture.as_ref().filter(|g| g.nudge.is_none() && g.handle == ObjectHandle::Move && g.moved && !g.copy)?;
+        (g.start.len() == objects.len() && g.start.iter().all(|(h, _)| objects.contains(h))).then_some([g.delta.0[4], g.delta.0[5]])
+    }
+    pub(super) fn image_scale_limits(&self) -> Option<[f64; 2]> {
+        let frame = self.objects.gesture.as_ref().map(|g| g.frame).or_else(|| self.session_frame())?;
+        Some([frame.min_uniform_scale(), 1e6])
+    }
+    pub(super) fn image_pinch_begin(&mut self, placing: bool, objects: &BTreeSet<ImageObjectHandle>, join_move: bool) -> bool {
+        if self.objects.placing() != placing { return false; }
+        if !placing && self.selected_object_position_lock().is_some() { return false; }
+        if self.objects.gesture.as_ref().is_some_and(|g| g.nudge.is_some()) {
+            let _ = self.finish_object_gesture(true);
+        }
+        if join_move {
+            let Some(origin) = self.objects.gesture.as_ref()
+                .filter(|g| g.nudge.is_none() && g.handle == ObjectHandle::Move && g.moved && !g.copy
+                    && g.start.len() == objects.len() && g.start.iter().all(|(h, _)| objects.contains(h)))
+                .map(|g| g.frame.unit.map([0.5, 0.5]).map(f64::round))
+            else { return false; };
+            let snapping = self.object_snapping(origin);
+            if let Some(g) = self.objects.gesture.as_mut() && g.snapping.is_none() {
+                g.snapping = snapping;
+            }
+            return true;
+        }
+        if self.objects.gesture.is_some() || self.selected_objects() != *objects { return false; }
+        if self.require_document_idle_except_placement().is_err() { return false; }
+        let Some(frame) = self.session_frame() else { return false; };
+        let doc = self.engine.document();
+        let Ok(start) = objects.iter().map(|h| Ok((*h, doc.scene().object(*h).ok_or("Unknown image")?.affine))).collect::<Result<Vec<_>, String>>() else { return false; };
+        let press = frame.unit.map([0.5, 0.5]);
+        let snapping = self.object_snapping(press.map(f64::round));
+        self.objects.gesture = Some(Gesture { handle: ObjectHandle::Move, nudge: None, press, setup: None, copy: false, start,
+            frame, delta: Affine64::default(), snapping, moved: false, pivot: false });
+        self.layer_interaction.changed = true;
+        true
+    }
+    pub(super) fn image_pinch_apply(&mut self, sim: Affine64) -> Result<bool, String> {
+        let units = self.ruler_reach() / 12.;
+        let Some(gesture) = self.objects.gesture.as_mut() else { return Ok(false); };
+        let mut delta = sim;
+        if let Some((snapping, origin)) = &mut gesture.snapping {
+            let bounds = gesture.frame.moved(delta).unit.bounds([1, 1]);
+            let press = Point { x: (gesture.press[0] - origin[0]) as f32, y: (gesture.press[1] - origin[1]) as f32 };
+            let correction = snapping.correction(rect(bounds, *origin), press, None, None, units);
+            if correction != Point::default() {
+                delta = translation([f64::from(correction.x), f64::from(correction.y)]).compose(delta);
+            }
+            snapping.retain_guides(rect(gesture.frame.moved(delta).unit.bounds([1, 1]), *origin), units);
+        }
+        if !gesture.moved && delta == Affine64::default() { return Ok(true); }
+        self.move_objects(delta)?;
+        let accepted = self.objects.gesture.as_ref().is_some_and(|g| g.delta == delta);
+        if accepted { self.objects.changed = true; }
+        Ok(accepted)
+    }
     pub(super) fn object_snap_targets(&self) -> Vec<(Option<OccurrenceHandle>, [[f64; 2]; 2])> {
         let canvas = self.engine.document().composition().size.map(f64::from);
         let wide = |r: Rect| [[f64::from(r.min.x), f64::from(r.min.y)], [f64::from(r.max.x), f64::from(r.max.y)]];
@@ -488,7 +555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::PlacementOriginalSize | CommandId::ScaleRotate => idle && selected && movable,
             CommandId::TransformNearest | CommandId::TransformBilinear => idle && selected && editable,
             CommandId::ResetTransform => self.objects.placing() || !self.session_changes().is_empty(),
-            CommandId::ApplyTransform | CommandId::CancelTransform if self.objects.placing() => !self.objects.dragging(),
+            CommandId::ApplyTransform | CommandId::CancelTransform if self.objects.placing() => !self.objects.dragging() || (self.pinch_live_edit() && !self.paint_contact_busy()),
             _ => return None,
         })
     }

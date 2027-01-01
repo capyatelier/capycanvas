@@ -42,7 +42,7 @@ pub(super) struct FingerToolHold {
 pub(super) struct FingerInput {
     pub(super) device: DeviceClass,
     rejected: BTreeSet<u64>,
-    pen: Option<u64>,
+    pub(super) pen: Option<u64>,
     contact: Option<Contact>,
     pub raw: Option<u64>,
     pub withdrawn: bool,
@@ -99,6 +99,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             merged.cancel_paint |= r.cancel_paint;
             merged.paint_cancelled |= r.paint_cancelled;
         }
+        let change = self.pinch_cancel(true)?;
+        merged.change = merged.change.merged(change);
         if self.finger.raw.is_some() || self.finger.has_contact() { self.withdraw_finger(&mut merged)?; }
         if self.touch.contacts.active() { self.touch.clear(); }
         Ok(merged)
@@ -255,6 +257,24 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn release_finger_cursor(&mut self) {
         if self.cursor.event.is_some_and(|event| event.tool == layer_engine::ToolKind::Finger) { self.cursor.place(None); }
     }
+    pub(super) fn detach_finger_stream(&mut self, reply: &mut InputReply) {
+        self.finger.contact = None;
+        if let Some(raw) = self.finger.raw.take() {
+            let _ = self.take_pen_cancel(raw, layer_engine::ToolKind::Finger);
+            self.retire_finger_contact(raw);
+            if self.live_pen_device == Some(raw) {
+                self.live_pen_device = None;
+            }
+        }
+        self.release_finger_cursor();
+        self.vector_taps.clear_sequence();
+        if self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch) {
+            self.interaction.pointer = None;
+        }
+        self.finger.withdrawn = true;
+        reply.cancel_paint = true;
+        reply.paint_cancelled = true;
+    }
     pub(super) fn withdraw_finger(&mut self, reply: &mut InputReply) -> Result<(), String> {
         let contact = self.finger.contact.take();
         let pointer = self.interaction.pointer.filter(|pointer| pointer.kind == PointerKind::Touch);
@@ -348,16 +368,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                             return Ok(true);
                         }
                     } else if !self.trying()
-                        && (self.finger_drawing()
-                            || (self.finger_effective_mode() == FingerDrawing::Object && self.object_touch_hit(position))
-                            || self.finger_types(position))
                         && self.interaction.pointer.is_none()
-                        && (!self.uses_fill_gesture() || self.finger_tool_command().is_some()) && self.navigation_mode().is_none()
-                        && !self.zen_peek.swiping()
-                        && !self.workspace_transition && !self.workspace_read_only() && !self.state.settings_open
-                        && !self.interaction.facts.popup_open && self.state.command_search.is_none()
-                        && self.eyedropper.picking.previous.is_none()
-                        && !self.touch.contacts.active() {
+                        && !self.touch.contacts.active()
+                        && (!self.uses_fill_gesture() || self.finger_tool_command().is_some())
+                        && ((self.finger_drawing() && self.finger_canvas_available())
+                            || (self.finger_may_grab_handle(false) && self.object_touch_hit(position))
+                            || (self.finger_may_grab_handle(true) && self.finger_types(position))) {
                         self.finger.contact = Some(Contact { id, time_ns, camera: self.state.camera.clone(), draft: None });
                     }
                 }
@@ -377,6 +393,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiInput::Pointer { id, phase, kind, .. } if kind != PointerKind::Touch => {
                 if phase == ContactPhase::Down {
+                    let change = self.pinch_cancel(true)?;
+                    reply.change = reply.change.merged(change);
                     self.withdraw_finger(reply)?;
                     self.finger.withdrawn = false;
                     self.finger.rejected.extend(self.touch.contacts.ids());

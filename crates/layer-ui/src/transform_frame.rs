@@ -49,6 +49,10 @@ impl Frame {
     pub fn corners(self) -> [[f64; 2]; 4] {
         self.corners.unwrap_or_else(|| UNIT_CORNERS.map(|u| self.unit.map(u)))
     }
+    pub fn min_uniform_scale(self) -> f64 {
+        let [a, b, c, d, _, _] = self.unit.0;
+        (1. / a.hypot(b).max(f64::MIN_POSITIVE)).max(1. / c.hypot(d).max(f64::MIN_POSITIVE)).min(1.)
+    }
     pub fn hit(self, point: [f64; 2], reach: f64) -> Option<FrameHandle> {
         let scale = scale_reach(self.corners(), point, reach);
         self.handles(reach).into_iter().map(|(handle, at)| ((at[0] - point[0]).hypot(at[1] - point[1]), handle))

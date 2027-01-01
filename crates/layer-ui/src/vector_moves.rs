@@ -382,19 +382,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (min, size) = ([x0 + ox, y0 + oy], [(x1 - x0).max(1e-3), (y1 - y0).max(1e-3)]);
         Some(Frame { unit: Affine64([size[0], 0., 0., size[1], min[0], min[1]]), pivot: [min[0] + size[0] * 0.5, min[1] + size[1] * 0.5], corners: None })
     }
-    fn begin_vector_transform(&mut self, layer: OccurrenceHandle, point: [f64; 2], tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>) -> Option<Gesture> {
-        if self.selected_single_balloon().is_some() { return None; }
-        let frame = self.vector_frame()?;
-        let handle = frame.hit(point, f64::from(self.ruler_reach())).filter(|handle| matches!(handle, FrameHandle::Scale(_) | FrameHandle::Rotate))?;
-        let items = self.selected_vector_items()?.items.clone();
+    fn start_vector_transform_gesture(
+        &mut self,
+        layer: OccurrenceHandle,
+        items: Arc<BTreeSet<ItemId>>,
+        frame: Frame,
+        handle: FrameHandle,
+        press: [f64; 2],
+        tap: Option<(ItemId, ([f64; 2], f64))>,
+    ) -> Option<Gesture> {
         let original = self.engine.document().scene().vector_layer(layer)?.clone();
         let motion_items = super::text_balloon::motion_items_with_balloon_texts(&original, &items);
         let mut balloons = original.subtree_balloon_ids(&items);
         let balloon_words = self.text_layout_ref().is_some() && original.has_links() && super::text_balloon::balloons_have_words(&original, &balloons);
         balloons.retain(|id| items.contains(id));
         let start_angle = vector_rotation_start(&original, &items);
+        let (tap_item, tap_local) = tap.map_or((None, None), |(id, local)| (Some(id), Some(local)));
         self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform: translation([0.; 2]) }));
-        Some(Gesture::Transform { layer, items, motion_items, frame, handle, press: point, start_angle, original, latest: None, delta: None, balloon_words, balloons, tap_item, tap_local, strayed: false })
+        Some(Gesture::Transform { layer, items, motion_items, frame, handle, press, start_angle, original, latest: None, delta: None, balloon_words, balloons, tap_item, tap_local, strayed: false })
+    }
+    fn begin_vector_transform(&mut self, layer: OccurrenceHandle, point: [f64; 2], tap: Option<(ItemId, ([f64; 2], f64))>) -> Option<Gesture> {
+        if self.selected_single_balloon().is_some() { return None; }
+        let frame = self.vector_frame()?;
+        let handle = frame.hit(point, f64::from(self.ruler_reach())).filter(|handle| matches!(handle, FrameHandle::Scale(_) | FrameHandle::Rotate))?;
+        let items = self.selected_vector_items()?.items.clone();
+        self.start_vector_transform_gesture(layer, items, frame, handle, point, tap)
     }
     pub(super) fn sync_vector_transform(&mut self) {
         let Some(Gesture::Transform { latest, .. }) = &mut self.vector_moves.gesture else { return };
@@ -403,27 +415,108 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn transform_vector_items(&mut self, point: [f64; 2], modifiers: Modifiers) {
         let unit = f64::from(self.ruler_unit());
-        let Some(Gesture::Transform { layer, items, original, motion_items, frame, handle, press, start_angle, balloon_words, balloons, .. }) = &self.vector_moves.gesture else { return };
+        let Some(Gesture::Transform { frame, handle, press, start_angle, .. }) = &self.vector_moves.gesture else { return };
         let Some(transform) = frame.delta(*handle, *press, point, modifiers, false, FrameTurn { start: *start_angle, unit }) else { return };
+        self.apply_vector_transform(transform);
+    }
+    fn apply_vector_transform(&mut self, transform: Affine64) -> bool {
+        let Some(Gesture::Transform { layer, items, original, motion_items, handle, balloon_words, balloons, .. }) = &self.vector_moves.gesture else { return false };
         let layer = *layer;
         let motion = layer_render::VectorMotion { owner: layer, items: motion_items.clone(), transform };
         let reshaped = if *balloon_words && !transform.is_turn_and_even_scale() {
-            let Ok(moved) = self.transformed_vector_items(layer, original, items, transform) else { return };
-            if !super::text_balloon::balloons_keep_room(original, &moved) { return; }
+            let Ok(moved) = self.transformed_vector_items(layer, original, items, transform) else { return false };
+            if !super::text_balloon::balloons_keep_room(original, &moved) { return false; }
             (!moved.texts_to_lay_out(original).is_empty()).then(|| (original.clone(), moved))
         } else {
             let local = self.vector_delta(layer, original, transform);
-            if matches!(handle, FrameHandle::Scale(_)) && !balloons.iter().all(|&id| original.balloon_stays_whole(id, local)) { return; }
+            if matches!(handle, FrameHandle::Scale(_)) && !balloons.iter().all(|&id| original.balloon_stays_whole(id, local)) { return false; }
             None
         };
         if let Some(Gesture::Transform { delta, .. }) = &mut self.vector_moves.gesture { *delta = Some(transform); }
         if let Some((original, moved)) = reshaped {
             self.engine.backend_mut().set_vector_motion(None);
             if let Err(error) = self.show_moved_object(layer, original, moved, TextEditMode::Preview) { self.notify(error); }
-            return;
+            return true;
         }
         if self.text_edits.has_pending_move() { self.cancel_pending_text_edit(); }
         self.engine.backend_mut().set_vector_motion(Some(motion));
+        true
+    }
+    pub(super) fn active_vector_box(&self) -> Option<(VectorItemSelection, [[f64; 2]; 4])> {
+        if self.typing.open() || self.choosing_text_path() || self.choosing_balloon_target() { return None; }
+        let layer = self.vector_move_layer()?;
+        if self.engine.document().is_locked(layer) || self.engine.document().is_position_locked(layer) { return None; }
+        let sel = self.selected_vector_items().filter(|s| s.layer == layer && !s.items.is_empty())?;
+        let shift = match &self.vector_moves.gesture {
+            Some(Gesture::Drag { layer: l, offset, moved: true, .. }) if *l == layer => *offset,
+            _ => [0.; 2],
+        };
+        let corners = if let Some((blayer, _, c)) = self.balloon_active_body_corners() && blayer == layer {
+            c
+        } else {
+            self.vector_frame()?.corners()
+        };
+        Some((sel.clone(), corners.map(|[x, y]| [x + shift[0], y + shift[1]])))
+    }
+    pub(super) fn vector_body_offset(&self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>) -> Option<[f64; 2]> {
+        let Gesture::Drag { layer: l, items: cur, offset, nudge: None, copy: false, original: None, moved: true, .. } = self.vector_moves.gesture.as_ref()? else {
+            return None;
+        };
+        (*l == layer && **cur == *items).then_some(*offset)
+    }
+    pub(super) fn vector_scale_limits(&self, layer: OccurrenceHandle) -> Option<[f64; 2]> {
+        let frame = match &self.vector_moves.gesture {
+            Some(Gesture::Transform { layer: l, frame, .. }) if *l == layer => *frame,
+            _ => self.vector_frame()?,
+        };
+        Some([frame.min_uniform_scale(), 1e6])
+    }
+    pub(super) fn vector_pinch_begin(&mut self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>, join_move: bool) -> bool {
+        if self.engine.document().is_locked(layer) || self.engine.document().is_position_locked(layer) { return false; }
+        if matches!(self.vector_moves.gesture, Some(Gesture::Drag { nudge: Some(_), .. })) {
+            let _ = self.finish_vector_move(None);
+        }
+        let joined_offset = if join_move {
+            match self.vector_moves.gesture.take() {
+                Some(Gesture::Drag { layer: l, items: cur, offset, nudge: None, copy: false, original: None, moved: true, .. }) if l == layer && *cur == *items => {
+                    Some(offset)
+                }
+                other => { self.vector_moves.gesture = other; return false; }
+            }
+        } else {
+            if self.vector_moves.gesture.is_some() { return false; }
+            None
+        };
+        let Some(sel) = self.selected_vector_items().filter(|s| s.layer == layer && *s.items == *items) else { return false; };
+        let items = sel.items.clone();
+        let Some(frame) = self.vector_frame() else { return false; };
+        let press = frame.unit.map([0.5, 0.5]);
+        let Some(gesture) = self.start_vector_transform_gesture(layer, items, frame, FrameHandle::Scale([1., 1.]), press, None) else {
+            return false;
+        };
+        self.vector_taps.clear_sequence();
+        self.vector_moves.gesture = Some(gesture);
+        if let Some(offset) = joined_offset {
+            self.apply_vector_transform(translation(offset));
+        }
+        true
+    }
+    pub(super) fn vector_pinch_apply(&mut self, layer: OccurrenceHandle, sim: Affine64) -> Result<bool, String> {
+        if !matches!(&self.vector_moves.gesture, Some(Gesture::Transform { layer: l, .. }) if *l == layer) {
+            return Ok(false);
+        }
+        let accepted = self.apply_vector_transform(sim);
+        if accepted { self.layer_interaction.changed = true; }
+        Ok(accepted)
+    }
+    pub(super) fn vector_pinch_end(&mut self, apply: bool) -> Result<bool, String> {
+        if self.vector_moves.gesture.is_none() { return Ok(false); }
+        if apply {
+            self.finish_vector_move(None)?;
+            Ok(true)
+        } else {
+            Ok(self.cancel_vector_move())
+        }
     }
     fn vector_delta(&self, layer: OccurrenceHandle, original: &VectorObject, delta: Affine64) -> Affine64 {
         let [ox, oy] = self.engine.document().scene().occurrence_offset64(layer);
@@ -606,7 +699,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.set_active_balloon_body(layer, bid, bkey);
                 }
                 let selected: BTreeSet<ItemId> = self.selected_vector_items().map(|s| (*s.items).clone()).unwrap_or_default();
-                if let Some(gesture) = self.begin_vector_transform(layer, point, mouse_transform_tap, mouse_transform_tap.map(|_| (local, reach))) {
+                if let Some(gesture) = self.begin_vector_transform(layer, point, mouse_transform_tap.map(|id| (id, (local, reach)))) {
                     if let Some((lock, holder)) = self.engine.document().position_lock_holder(layer) {
                         self.engine.backend_mut().set_vector_motion(None);
                         return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());

@@ -749,6 +749,27 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn finger_stroke_waits(&self) -> bool {
         self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Pen { event, .. } if event.tool == layer_engine::ToolKind::Finger))
     }
+    pub(super) fn retire_finger_contact(&mut self, device_id: u64) -> bool {
+        let mut removed_any = false;
+        while let Some(index) = self.held_contact(device_id) {
+            self.retire_contact_at(index, false);
+            removed_any = true;
+        }
+        let mut removed = 0usize;
+        self.deferred_edits.retain(|edit| {
+            let drop_it = matches!(&edit.input, EditInput::Pen { event, .. }
+                if event.tool == layer_engine::ToolKind::Finger && event.device_id == device_id);
+            if drop_it { removed += 1; }
+            !drop_it
+        });
+        if removed > 0 {
+            self.deferred_pen_count = self.deferred_pen_count.saturating_sub(removed);
+            self.clear_contact_samples(device_id);
+            self.refresh_commands();
+            removed_any = true;
+        }
+        removed_any
+    }
     pub fn holding_input(&self) -> bool {
         self.deferred_pen_count > 0
     }

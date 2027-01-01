@@ -368,6 +368,9 @@ impl Contacts {
         let mut drivers = self.points.iter().enumerate().filter_map(|(i, p)| (!p.leaving).then_some(i));
         Some([drivers.next()?, drivers.next()?])
     }
+    pub fn drives(&self, id: u64) -> bool {
+        self.points.iter().filter(|p| !p.leaving).take(2).any(|p| p.id == id)
+    }
     pub fn pair_motion(&self) -> Option<PairMotion> {
         let [a, b] = self.driving_indices()?;
         Some(PairMotion { origins: self.chord.pair_origin?, current: [self.points[a].position, self.points[b].position] })

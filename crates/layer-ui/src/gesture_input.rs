@@ -41,7 +41,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let calibration = self.eyedropper.picking.previous.is_some()
                     && self.eyedropper.calibration.is_some()
                     && !indirect;
-                if !indirect && phase == ContactPhase::Down && !known && !self.navigation_idle() && !self.finger.recognizing() && !calibration {
+                if !indirect && phase == ContactPhase::Down && !known && !self.navigation_idle() && !self.finger.recognizing() && !self.pinch_owns_touch() && !calibration {
                     return None;
                 }
                 if phase == ContactPhase::Down {
@@ -59,11 +59,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !self.state.settings_open
                     && !self.interaction.facts.popup_open
                     && self.state.command_search.is_none()
-                    && (self.interaction.pointer.is_none() || self.finger.recognizing() || nav_pointer)
+                    && (self.interaction.pointer.is_none() || self.finger.recognizing() || self.pinch_owns_touch() || nav_pointer)
                     && (self.eyedropper.picking.previous.is_none() || (calibration
                         && (self.touch.contacts.only(id) || !self.touch.contacts.active())))
-                    && (self.touch_canvas_idle() || self.finger.recognizing())
-                    && (self.finger.recognizing() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.navigation_only || self.touch.contacts.active() || !self.object_touch_hit(position));
+                    && (self.touch_canvas_idle() || self.finger.recognizing() || self.pinch_owns_touch())
+                    && (self.finger.recognizing() || self.pinch_owns_touch() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.navigation_only || self.touch.contacts.active() || !self.object_touch_hit(position));
                 if phase == ContactPhase::Down && eligible && self.eyedropper.picking.previous.is_none() {
                     if !self.touch.contacts.active() {
                         self.capture_gesture_camera(!indirect);
@@ -179,16 +179,22 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn advance_touch_gestures(&mut self, now_ns: u64) -> Result<UiChange, String> {
-        if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some()
-            || self.workspace_transition || self.workspace_read_only() || (!self.touch_canvas_idle() && !self.finger.recognizing()) {
-            self.touch.contacts.cancel();
-        }
         let mut reply = InputReply::default();
+        if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some()
+            || self.workspace_transition || self.workspace_read_only() || (!self.touch_canvas_idle() && !self.finger.recognizing() && !self.pinch_owns_touch()) {
+            self.touch.contacts.cancel();
+            let change = self.pinch_cancel(true)?;
+            reply.change = reply.change.merged(change);
+        }
         if !self.touch_repeat_pending() { return Ok(reply.change); }
         let single = self.finger_hold_contact();
         if let Some(gesture) = self.touch.contacts.advance(now_ns) {
             if let Some((id, position)) = single {
                 return self.hold_finger_picker(id, position, now_ns);
+            }
+            if self.pinch_owns_touch() {
+                let change = self.pinch_cancel(false)?;
+                reply.change = reply.change.merged(change);
             }
             self.perform_touch_gesture(gesture, now_ns, &mut reply)?;
         }

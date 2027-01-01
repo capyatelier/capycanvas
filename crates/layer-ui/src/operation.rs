@@ -89,6 +89,7 @@ enum Handle {
     Edge(usize),
     Node(u32),
     Tangent(u32, u8),
+    Pair,
 }
 /// A warp `mesh` maps the source first; `inner` then maps the source, or the
 /// mesh's hull, onto a quad before the pose, which acts about the `frame`
@@ -1347,6 +1348,130 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.update_transform()?;
         Ok(true)
     }
+    pub(super) fn active_transform_box(&self) -> Option<(u64, [[f64; 2]; 4])> {
+        if self.content_bounds.opening_transform() { return None; }
+        let t = self.operation.current.as_ref()?;
+        if t.pixel_move || t.layer_move || t.mode == TransformMode::Warp || t.split.is_some() { return None; }
+        let corners = t.corners().map(|p| { let q = t.basis.map(p); [f64::from(q.x), f64::from(q.y)] });
+        Some((t.serial, corners))
+    }
+    pub(super) fn transform_body_offset(&self, serial: u64) -> Option<[f64; 2]> {
+        let t = self.operation.current.as_ref().filter(|t| t.serial == serial)?;
+        let drag = t.drag.as_ref().filter(|d| matches!(d.handle, Handle::Move) && d.current != d.press)?;
+        let start = center(Rect::around(t.corners_of(&drag.start).map(|p| t.basis.map(p))));
+        let now = center(Rect::around(t.corners_of(&t.accepted).map(|p| t.basis.map(p))));
+        Some([f64::from(now.x - start.x), f64::from(now.y - start.y)])
+    }
+    pub(super) fn transform_scale_limits(&self, serial: u64) -> Option<[f64; 2]> {
+        let t = self.operation.current.as_ref().filter(|t| t.serial == serial)?;
+        let base = t.drag.as_ref().map_or(&t.geometry, |d| &d.start);
+        let sx = f64::from(base.pose.scale[0].abs()).max(0.001);
+        let sy = f64::from(base.pose.scale[1].abs()).max(0.001);
+        let min = (0.001 / sx).max(0.001 / sy);
+        let max = (100. / sx).min(100. / sy);
+        Some([min, max.max(min)])
+    }
+    pub(super) fn transform_pinch_begin(&mut self, serial: u64, join_move: bool) -> bool {
+        let _ = self.finish_transform_nudge(true);
+        let snapping = self.transform_snapping();
+        let Some(t) = self.operation.current.as_mut().filter(|t| t.serial == serial && !t.pixel_move && !t.layer_move && t.mode != TransformMode::Warp && t.split.is_none()) else {
+            return false;
+        };
+        let press = center(Rect::around(t.corners().map(|p| t.basis.map(p))));
+        if join_move {
+            let Some(drag) = t.drag.as_mut().filter(|d| matches!(d.handle, Handle::Move)) else {
+                return false;
+            };
+            drag.handle = Handle::Pair;
+            drag.press = press;
+            if drag.snapping.is_none() { drag.snapping = snapping; }
+        } else {
+            t.drag = Some(Drag {
+                handle: Handle::Pair,
+                press,
+                current: press,
+                start: t.geometry.clone(),
+                anchor: t.reference_point(),
+                snapping,
+            });
+        }
+        self.layer_interaction.path.clear();
+        true
+    }
+    pub(super) fn transform_pinch_apply(&mut self, serial: u64, sim: layer_core::authored::Affine64) -> Result<bool, String> {
+        let units = self.ruler_reach() / 12.;
+        let Some(t) = self.operation.current.as_mut().filter(|t| t.serial == serial) else {
+            return Ok(false);
+        };
+        let Some(drag) = t.drag.as_mut().filter(|d| matches!(d.handle, Handle::Pair)) else {
+            return Ok(false);
+        };
+        let basis = layer_core::authored::Affine64(t.basis.0.map(f64::from));
+        let Some(basis_inv) = basis.inverse() else {
+            return Ok(false);
+        };
+        let local_sim = basis_inv.compose(sim).compose(basis);
+        let [a, b, ..] = local_sim.0;
+        let k = a.hypot(b) as f32;
+        let theta = b.atan2(a) as f32;
+        if !k.is_finite() || k <= 0. || !theta.is_finite() {
+            return Ok(false);
+        }
+        let mut next = drag.start.clone();
+        let frame_center = center(next.frame);
+        let base_center = add(frame_center, next.pose.offset);
+        let mapped = local_sim.map([f64::from(base_center.x), f64::from(base_center.y)]);
+        let next_center = Point { x: mapped[0] as f32, y: mapped[1] as f32 };
+        if !next_center.x.is_finite() || !next_center.y.is_finite() {
+            return Ok(false);
+        }
+        next.pose.offset = sub(next_center, frame_center);
+        next.pose.scale = [next.pose.scale[0] * k, next.pose.scale[1] * k];
+        let pi = std::f32::consts::PI;
+        next.pose.angle = (next.pose.angle + theta + pi).rem_euclid(std::f32::consts::TAU) - pi;
+        if local_sim != layer_core::authored::Affine64::default() {
+            next.exact_affine = None;
+        }
+        let press_center = drag.press;
+        let mut snapping = drag.snapping.take();
+        t.geometry = next;
+        if let Some(snapping) = snapping.as_mut() {
+            let bounds = Rect::around(t.corners().map(|p| t.basis.map(p)));
+            let correction = snapping.correction(bounds, press_center, None, None, units);
+            if correction != Point::default() && let Some(inv) = t.basis.inverse() {
+                let delta = sub(inv.map(correction), inv.map(Point::default()));
+                t.geometry.pose.offset = add(t.geometry.pose.offset, delta);
+            }
+            let actual = Rect::around(t.corners().map(|p| t.basis.map(p)));
+            snapping.retain_guides(actual, units);
+        }
+        if let Some(drag) = t.drag.as_mut() {
+            drag.snapping = snapping;
+        }
+        self.update_transform()?;
+        self.operation.changed = true;
+        Ok(true)
+    }
+    pub(super) fn transform_pinch_end(&mut self, serial: u64, apply: bool) -> Result<bool, String> {
+        if !self.operation.current.as_ref().is_some_and(|t| t.serial == serial && t.drag.as_ref().is_some_and(|d| matches!(d.handle, Handle::Pair))) {
+            return Ok(false);
+        }
+        if !apply {
+            let cancelled = self.cancel_transform_drag()?;
+            self.operation.changed |= cancelled;
+            return Ok(cancelled);
+        }
+        if let Some(t) = self.operation.current.as_mut() {
+            t.drag = None;
+        }
+        self.layer_interaction.path.clear();
+        if let Err(cause) = self.update_transform() {
+            self.notify(cause);
+            let _ = self.update_transform();
+        }
+        self.operation.changed = true;
+        Ok(true)
+    }
     pub(super) fn hash_operation_hits(&self, h: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         if let Some(c) = &self.operation.crop {
@@ -1409,7 +1534,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(t) = &mut self.operation.current else {
             return Ok(false);
         };
-        let Some(drag) = t.drag.clone() else {
+        let Some(drag) = t.drag.clone().filter(|d| !matches!(d.handle, Handle::Pair)) else {
             return Ok(false);
         };
         let current = drag.current;
@@ -1790,17 +1915,17 @@ impl Transaction {
     fn quad(&self) -> [Point; 4] {
         quad_of(self.outer_bounds(), self.geometry.inner, self.pose_affine())
     }
-    fn corners(&self) -> [Point; 4] {
+    fn corners_of(&self, g: &Geometry) -> [Point; 4] {
         match self.mode {
-            TransformMode::Distort => self.quad(),
+            TransformMode::Distort | TransformMode::Warp => quad_of(self.outer_bounds(), g.inner, g.pose.affine(center(g.frame))),
             TransformMode::Free => {
-                let affine = self.pose_affine();
-                [0, 2, 4, 6].map(|i| affine.map(local_handle(self.geometry.frame, HANDLES[i])))
-            }
-            TransformMode::Warp => {
-                self.quad()
+                let affine = g.pose.affine(center(g.frame));
+                [0, 2, 4, 6].map(|i| affine.map(local_handle(g.frame, HANDLES[i])))
             }
         }
+    }
+    fn corners(&self) -> [Point; 4] {
+        self.corners_of(&self.geometry)
     }
     fn handles(&self, reach: f32) -> Vec<(Handle, Point)> {
         let mut handles: Vec<(Handle, Point)> = match self.mode {
@@ -2055,7 +2180,7 @@ impl Transaction {
                 q[(i + 1) % 4] = add(q[(i + 1) % 4], delta);
             }
             Handle::Move => q = q.map(|c| add(c, delta)),
-            Handle::Scale(_) | Handle::Rotate | Handle::Node(_) | Handle::Tangent(..) | Handle::Pivot => return drag.start.inner,
+            Handle::Scale(_) | Handle::Rotate | Handle::Node(_) | Handle::Tangent(..) | Handle::Pivot | Handle::Pair => return drag.start.inner,
         }
         let inverse = outer.inverse()?;
         Projective::rect_to_quad(bounds, q.map(|c| inverse.map(c)))
@@ -2134,7 +2259,7 @@ impl Transaction {
                     pose = next;
                 }
             }
-            Handle::Corner(_) | Handle::Edge(_) | Handle::Node(_) | Handle::Tangent(..) | Handle::Pivot => {}
+            Handle::Corner(_) | Handle::Edge(_) | Handle::Node(_) | Handle::Tangent(..) | Handle::Pivot | Handle::Pair => {}
             Handle::Scale(side) => {
                 let start = pose.affine(pivot);
                 let moving = local_handle(self.geometry.frame, side);

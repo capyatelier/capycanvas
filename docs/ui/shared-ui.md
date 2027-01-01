@@ -594,7 +594,12 @@ renderer-owned composite through the GPU viewport presenter. Only explicit
 exports and visual tests read pixels back. Camera movement uses the same
 forward/inverse transform for drawing and display. Shared `TouchGesture` navigates with two fingers (anchored pan/zoom/rotation),
 ignores late extra fingers and pans until the last lifts; three or more fingers
-never navigate. In Object mode — and in Auto after a pen has drawn, or on desktops — one
+never navigate. Two fingers that land inside the box of an open transform or of
+selected images, paths, shapes, texts or balloons scale, turn and move that box
+instead (`element_pinch.rs`), evenly and as one Undo step. A side shorter than
+120 points counts as 120. This works wherever one finger can grab the box's
+handles, never in Warp, and a finger already dragging the box can be joined at
+any time. In Object mode — and in Auto after a pen has drawn, or on desktops — one
 finger never draws, fills, starts a marquee or moves a whole paint layer or
 selected pixels; with a drawing, fill, selection or figure tool active it taps
 any visible unlocked text, balloon, path, shape, image or ruler line to select
