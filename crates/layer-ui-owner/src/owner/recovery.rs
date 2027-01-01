@@ -78,6 +78,7 @@ enum LaneReply { Done(Done), Reopened(Option<Reopened>), Missing }
 pub struct RecoveryReply(pub(crate) Done);
 impl RecoveryReply {
     pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, Done::Restored(..) | Done::Copied { .. }) }
+    pub(super) fn leaves_drawing(&self) -> bool { self.opens_drawing() || matches!(self.0, Done::Reopened(..)) }
 }
 
 enum Prompt { Drawing(String), SetAside(PathBuf) }

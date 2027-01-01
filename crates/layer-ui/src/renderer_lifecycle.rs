@@ -259,8 +259,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         !self.rendering_suspended && (self.holding_input() && self.files.pending.is_none()
             || self.engine.has_pending_input() || self.engine.has_active_stroke() || self.engine.raster_backing_pending())
     }
-    pub fn painted_for_switch(&self) -> bool {
-        !self.finishing_paint() && (self.rendering_suspended || self.parking_capture_fresh())
+    pub fn painted_for_switch(&self, include_checking: bool) -> bool {
+        !self.finishing_paint() && !self.waiting_on_brush_write(include_checking) && (self.rendering_suspended || self.parking_capture_fresh())
     }
     pub fn can_close_session(&self) -> bool {
         self.parkable(&[], true)

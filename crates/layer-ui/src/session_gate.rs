@@ -174,6 +174,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn has_active_brush_dispatch(&self) -> bool { self.brush_op_queue.active_action.is_some() }
+    pub(crate) fn replaying_brush_input(&self) -> bool { self.brush_op_queue.replayed.is_some() }
     pub(crate) fn brush_queue_idle(&self) -> bool { self.brush_op_queue.queued.is_empty() && self.brush_op_queue.replayed.is_none() }
     fn queue_brush_input(&mut self, input: QueuedBrushInput) {
         if let QueuedBrushInput::Action(UiAction::Control { input }) = &input { self.controls.keep_pressed(input); }

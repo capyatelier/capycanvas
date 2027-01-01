@@ -2239,6 +2239,15 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub fn waiting_on_brush_write(&self, include_checking: bool) -> bool {
+        let waiting = match self.workspace_access {
+            crate::WorkspaceAccess::Writable => self.has_pending_brush_op(),
+            crate::WorkspaceAccess::Checking if include_checking => self.has_queued_brush_input(),
+            _ => false,
+        };
+        waiting && self.held_edits().iter().any(|e| self.held_writer_needs_gate(e))
+    }
+
     fn held_writer_needs_gate(&self, held: &HeldEdit) -> bool {
         match held.owner {
             Owner::Setting(_) | Owner::Ring => self.setting_of(held).is_some_and(|s| match &s.kind {
@@ -2350,7 +2359,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         match self.retire_for_choice() { Err(GateError::Failed(e)) => Err(e), _ => Ok(()) }
     }
     pub(crate) fn try_retire_controls(&mut self, end: RetireEnd, pick: impl Fn(&Self, &HeldEdit) -> bool) { let _ = self.defer_retire_controls(end, pick); }
-    pub(crate) fn retire_controls_teardown(&mut self) {
+    pub fn retire_controls_teardown(&mut self) {
         let r = self.poll_deferred_edits(false);
         if r != 0 { self.defer_publication(UiChange { regions: r, ..Default::default() }); }
         self.try_retire_controls(RetireEnd::Finish, |_, _| true);

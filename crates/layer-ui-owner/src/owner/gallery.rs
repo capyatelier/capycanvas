@@ -444,7 +444,10 @@ async fn gallery_package_writer(
 
 pub struct GalleryReply(pub(crate) GalleryDone);
 impl GalleryReply {
-    pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, GalleryDone::Opened { .. } | GalleryDone::OpenChecked { .. } | GalleryDone::SingleImported { .. }) }
+    pub(super) fn opens_drawing(&self) -> bool {
+        matches!(self.0, GalleryDone::Opened { .. } | GalleryDone::OpenChecked { .. } | GalleryDone::SingleImported { .. })
+            || matches!(&self.0, GalleryDone::Mutated { result: Ok(_), close_tabs, .. } if !close_tabs.is_empty())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

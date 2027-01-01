@@ -1305,6 +1305,7 @@ fn retire_session_for_switch(
 ) -> (Option<CanvasTransition>, StartGate) {
     let discarded = session.discard_trial();
     session.defer_publication(discarded);
+    session.retire_controls_teardown();
     let reduced_motion = session.state().reduced_motion;
     let transition = session
         .engine()
@@ -2610,6 +2611,7 @@ impl OwnerRuntime {
         };
         let change = controller.tick(&mut self.session, wall_now_ms());
         let changed = self.apply_workspace_change(change);
+        self.service_document_close();
         self.advance_window_close();
         self.drain_queued_requests();
         changed
@@ -2660,7 +2662,7 @@ impl OwnerRuntime {
         if ended.regions != 0 || ended.needs_present() {
             self.publish_snapshot(ended, SnapshotSource::Action);
         }
-        if self.switch.is_some() || self.session.finishing_paint() {
+        if self.switch.is_some() || self.session.finishing_paint() || self.session.waiting_on_brush_write(false) {
             self.hold_switch();
             self.window_close_queued = true;
             return;
@@ -2724,11 +2726,11 @@ impl OwnerRuntime {
     }
 
     fn painted_for_held(&self) -> bool {
-        if self.held_switches.is_empty() { !self.session.finishing_paint() } else { self.session.painted_for_switch() }
+        if self.held_switches.is_empty() { !self.session.finishing_paint() && !self.session.waiting_on_brush_write(false) } else { self.session.painted_for_switch(!self.window_close_queued) }
     }
 
     fn hold_until_painted(&mut self, message: OwnerMsg) -> Option<OwnerMsg> {
-        if !leaves_drawing(&message) || self.switch.is_none() && self.session.painted_for_switch() { return Some(message); }
+        if !leaves_drawing(&message) || self.switch.is_none() && self.session.painted_for_switch(true) { return Some(message); }
         self.hold_switch();
         if let (OwnerMsg::SelectDrawingTab(_), Some(OwnerMsg::SelectDrawingTab(_))) = (&message, self.held_switches.back()) { self.held_switches.pop_back(); }
         self.held_switches.push_back(message);
@@ -2764,6 +2766,7 @@ impl OwnerRuntime {
     fn service_document_close(&mut self) {
         if self.close_state != WindowCloseState::Open
             || !self.session.state().document_file.close_ready
+            || self.session.waiting_on_brush_write(true)
         {
             return;
         }
@@ -5291,7 +5294,7 @@ fn leaves_drawing(message: &OwnerMsg) -> bool {
         #[cfg(any(test, feature = "bench"))]
         OwnerMsg::OpenProject(..) => true,
         OwnerMsg::Gallery(reply) => reply.opens_drawing(),
-        OwnerMsg::Recovery(reply) => reply.opens_drawing(),
+        OwnerMsg::Recovery(reply) => reply.leaves_drawing(),
         OwnerMsg::Dispatch(action, _) | OwnerMsg::DispatchAsync { action, .. } => action.leaves_drawing(),
         _ => false,
     }
@@ -15123,6 +15126,350 @@ mod tests {
                 undoes
             }).count();
             assert_eq!(strokes, 2, "switches {switches}, brush ready {brush_ready}");
+        }
+    }
+
+    #[test]
+    fn leaving_a_drawing_waits_for_a_pending_brush_write_before_switching_closing_or_quitting() {
+        use layer_core::DefaultBrushPreset;
+        use layer_ui::brush_library::{BrushLibraryAction, LibraryKey};
+        use layer_ui::{BrushCurveKey, BrushSettingsAction, ContactId, ContactPhase, ControlInput, ControlSurface, CurveEditorAction, CurveEditorTarget, HostRequestKind, ManagedWorkspace, WorkspaceAccess, WorkspaceCommand};
+
+        let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+        let size_act = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+        let gpen = DefaultBrushPreset::GPen as u32;
+        let setup_managed = |owner: &mut super::fixture::OwnerFixture| {
+            let baseline = owner.session().durable_workspace().layout;
+            owner.app_mut().rt.session.configure_workspace_manager(ManagedWorkspace {
+                id: "test".into(), name: "Painting".into(), baseline,
+                switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+            }).unwrap();
+        };
+        let open_two_tabs = |owner: &mut super::fixture::OwnerFixture, stay_on_b: bool| {
+            let tab_a = owner.runtime().drawing_tabs.selected();
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+            owner.settle(8);
+            open_blank(owner);
+            assert!(settle_until(owner, |o| o.runtime().drawing_tabs.order().len() == 2));
+            let tab_b = owner.runtime().drawing_tabs.selected();
+            if !stay_on_b {
+                owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+                assert!(settle_until(owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+            }
+            setup_managed(owner);
+            (tab_a, tab_b)
+        };
+        let rename_main = |owner: &mut super::fixture::OwnerFixture, name: &str| {
+            owner.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: name.into() } });
+            owner.settle(8);
+            assert!(owner.session().state().requests.iter().any(|r| matches!(&r.kind, HostRequestKind::Workspace { command: WorkspaceCommand::BrushLibraryOp { .. } })));
+        };
+        let answer_rename = |owner: &mut super::fixture::OwnerFixture, kept: bool| {
+            let op = owner.session().state().requests.iter().rev().find_map(|r| match &r.kind {
+                HostRequestKind::Workspace { command: WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+                _ => None,
+            }).unwrap();
+            let change = if kept {
+                let loc = owner.session().localization().clone();
+                let mut tools = owner.session().editing_state().tools;
+                let mut slots = owner.session().editing_state().tool_slots;
+                let receipt = op.apply(&mut tools, &mut slots, &loc).unwrap();
+                owner.app_mut().rt.session.apply_accepted_brush_op(None, None, receipt).unwrap()
+            } else {
+                owner.app_mut().rt.session.finish_rejected_brush_op(op.history_step_id())
+            };
+            owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+            owner.app_mut().rt.service_document_close();
+            owner.app_mut().rt.advance_window_close();
+            owner.app_mut().rt.drain_queued_requests();
+        };
+
+        for kept in [true, false] {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+            let (tab_a, tab_b) = open_two_tabs(&mut owner, false);
+
+            owner.dispatch(UiAction::SetBrushSize { value: 18.0 });
+            owner.settle(8);
+            rename_main(&mut owner, "Desk");
+            let size_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let id = cid(101, 1);
+            owner.dispatch(ControlInput::down(size_ref, id, 0, size_act(ContactPhase::Down, Some(18.0))));
+            owner.dispatch(ControlInput::moved(id, size_act(ContactPhase::Move, Some(42.0))));
+            owner.dispatch(ControlInput::up(id, size_act(ContactPhase::Up, Some(64.0))));
+            owner.settle(8);
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 18.0).abs() < 1e-3);
+
+            owner.send(OwnerMsg::SelectDrawingTab(tab_b.to_string()));
+            for _ in 0..8 { owner.turn(); }
+            assert_eq!(owner.runtime().drawing_tabs.selected(), tab_a, "kept={kept}: tab switch waits for queued brush write");
+            assert!(owner.runtime().switch.is_some());
+
+            answer_rename(&mut owner, kept);
+            assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_b));
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3, "kept={kept}: 64 stored once");
+
+            let b_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let bid = cid(102, 1);
+            owner.dispatch(ControlInput::down(b_ref, bid, 0, size_act(ContactPhase::Down, Some(64.0))));
+            owner.dispatch(ControlInput::moved(bid, size_act(ContactPhase::Move, Some(33.0))));
+            owner.dispatch(ControlInput::up(bid, size_act(ContactPhase::Up, Some(33.0))));
+            owner.settle(8);
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 33.0).abs() < 1e-3);
+
+            owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+            assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 33.0).abs() < 1e-3, "kept={kept}: returning to A keeps B's value");
+        }
+
+        {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+            let (tab_a, tab_b) = open_two_tabs(&mut owner, false);
+
+            owner.dispatch(UiAction::SetBrushSize { value: 18.0 });
+            owner.settle(8);
+            rename_main(&mut owner, "StillDown");
+            let size_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let id = cid(103, 1);
+            owner.dispatch(ControlInput::down(size_ref, id, 0, size_act(ContactPhase::Down, Some(18.0))));
+            owner.dispatch(ControlInput::moved(id, size_act(ContactPhase::Move, Some(42.0))));
+            owner.settle(8);
+
+            owner.send(OwnerMsg::SelectDrawingTab(tab_b.to_string()));
+            for _ in 0..8 { owner.turn(); }
+            assert_eq!(owner.runtime().drawing_tabs.selected(), tab_a, "still-down drag holds tab switch");
+            answer_rename(&mut owner, true);
+            assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_b));
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 42.0).abs() < 1e-3, "still-down drag finished at 42 before switching");
+        }
+
+        {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+            let (tab_a, tab_b) = open_two_tabs(&mut owner, false);
+
+            owner.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
+            let key = BrushCurveKey::parse("size@pressure").unwrap();
+            owner.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::EditPenCurve { setting: "size@pressure".into() } });
+            owner.settle(8);
+            let before_curves = owner.session().editing_state().tools.curves.get(&gpen).cloned();
+            let epoch = owner.session().state().brush_settings.as_ref().unwrap().pen.active.iter()
+                .find(|i| i.curve_target == CurveEditorTarget::BrushInput { key }).unwrap().curve.controls.epoch;
+            let curve = |phase, point| UiAction::CurveEditor {
+                target: CurveEditorTarget::BrushInput { key },
+                action: CurveEditorAction::Contact { epoch, phase, point, extent: [100., 100.], pick_radius: None, contact: None },
+            };
+            let cref = owner.runtime().snapshot.controls.find_action(ControlSurface::BrushSettings, &curve(ContactPhase::Down, [0., 100.])).unwrap();
+            rename_main(&mut owner, "Curve");
+            let id = cid(104, 1);
+            owner.dispatch(ControlInput::down(cref, id, 0, curve(ContactPhase::Down, [50., 50.])));
+            owner.dispatch(ControlInput::moved(id, curve(ContactPhase::Move, [50., 25.])));
+            owner.dispatch(ControlInput::up(id, curve(ContactPhase::Up, [50., 20.])));
+            owner.settle(8);
+            owner.send(OwnerMsg::SelectDrawingTab(tab_b.to_string()));
+            for _ in 0..8 { owner.turn(); }
+            assert_eq!(owner.runtime().drawing_tabs.selected(), tab_a, "queued curve write holds tab switch");
+            answer_rename(&mut owner, true);
+            assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_b));
+            assert_ne!(owner.session().editing_state().tools.curves.get(&gpen).cloned(), before_curves);
+        }
+
+        {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+            let (tab_a, tab_b) = open_two_tabs(&mut owner, true);
+
+            owner.dispatch(UiAction::SetBrushSize { value: 18.0 });
+            owner.settle(8);
+            rename_main(&mut owner, "CloseHold");
+            let size_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let id = cid(105, 1);
+            owner.dispatch(ControlInput::down(size_ref, id, 0, size_act(ContactPhase::Down, Some(18.0))));
+            owner.dispatch(ControlInput::moved(id, size_act(ContactPhase::Move, Some(42.0))));
+            owner.dispatch(ControlInput::up(id, size_act(ContactPhase::Up, Some(64.0))));
+            owner.settle(8);
+            owner.send(OwnerMsg::CloseDrawingTab(tab_b.to_string()));
+            for _ in 0..8 { owner.turn(); }
+            assert_eq!(owner.runtime().drawing_tabs.order().len(), 2, "Close waits for queued brush write");
+            answer_rename(&mut owner, true);
+            assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.order().len() == 1 && o.runtime().drawing_tabs.selected() == tab_a));
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+        }
+
+        {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+            setup_managed(&mut owner);
+            owner.dispatch(UiAction::SetBrushSize { value: 18.0 });
+            owner.settle(8);
+            rename_main(&mut owner, "ServiceClose");
+            let size_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let id = cid(106, 1);
+            owner.dispatch(ControlInput::down(size_ref, id, 0, size_act(ContactPhase::Down, Some(18.0))));
+            owner.dispatch(ControlInput::moved(id, size_act(ContactPhase::Move, Some(42.0))));
+            owner.dispatch(ControlInput::up(id, size_act(ContactPhase::Up, Some(64.0))));
+            owner.settle(8);
+
+            let close_change = owner.app_mut().rt.session.request_document_close().unwrap();
+            owner.app_mut().rt.publish_snapshot(close_change, SnapshotSource::Action);
+            assert!(owner.session().state().document_file.close_ready);
+            let before_owner = owner.session().engine().document().owner;
+            owner.app_mut().rt.service_document_close();
+            assert_eq!(owner.session().engine().document().owner, before_owner, "service_document_close returns while brush write waits");
+
+            let del_reply = gallery::GalleryReply(gallery::GalleryDone::Mutated {
+                result: Ok(Vec::new()),
+                close_tabs: vec![layer_ui::gallery::GalleryRef::pending(layer_ui::gallery::FolderId::primary(), layer_ui::gallery::DrawingKey::new(1).unwrap())],
+                renamed_stack: None,
+                clear_selection: false,
+            });
+            assert!(del_reply.opens_drawing(), "deleting open gallery tabs leaves drawing");
+            let noop_mut = gallery::GalleryReply(gallery::GalleryDone::Mutated {
+                result: Ok(Vec::new()), close_tabs: Vec::new(), renamed_stack: None, clear_selection: false,
+            });
+            assert!(!noop_mut.opens_drawing(), "other gallery mutations keep moving");
+            let opened_path = OpenedPath {
+                result: Err("noop".into()),
+                origin: requests::OpenOrigin::External(mpsc::channel().0),
+                file: None,
+                display_name: None,
+            };
+            let reopen_reply = recovery::RecoveryReply(recovery::Done::Reopened(recovery::PendingOpen::Path(Box::new(opened_path)), None, None));
+            assert!(!reopen_reply.opens_drawing(), "Reopened keeps restore check unblocked");
+            assert!(reopen_reply.leaves_drawing(), "Reopened waits on switch hold");
+
+            answer_rename(&mut owner, true);
+            assert_ne!(owner.session().engine().document().owner, before_owner, "service_document_close runs after workspace progress");
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+        }
+
+        {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+            setup_managed(&mut owner);
+            owner.dispatch(UiAction::SetBrushSize { value: 18.0 });
+            owner.settle(8);
+            rename_main(&mut owner, "QuitHold");
+            let size_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let id = cid(107, 1);
+            owner.dispatch(ControlInput::down(size_ref, id, 0, size_act(ContactPhase::Down, Some(18.0))));
+            owner.dispatch(ControlInput::moved(id, size_act(ContactPhase::Move, Some(42.0))));
+            owner.dispatch(ControlInput::up(id, size_act(ContactPhase::Up, Some(64.0))));
+            owner.settle(8);
+
+            owner.send(OwnerMsg::RequestClose);
+            for _ in 0..8 { owner.turn(); }
+            assert!(!owner.closing() && owner.runtime().window_close_queued && owner.runtime().switch.is_some(), "Quit waits without spinning while writable brush write is pending");
+
+            answer_rename(&mut owner, true);
+            assert!(settle_until(&mut owner, |o| o.closing()), "Quit completes once brush write drains");
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+        }
+
+        for access in [WorkspaceAccess::Checking, WorkspaceAccess::OwnerLost] {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+            let target_tab = if access == WorkspaceAccess::OwnerLost {
+                Some(open_two_tabs(&mut owner, false).1)
+            } else {
+                setup_managed(&mut owner);
+                None
+            };
+
+            owner.dispatch(UiAction::SetBrushSize { value: 18.0 });
+            owner.settle(8);
+            rename_main(&mut owner, "Access");
+            let size_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let id = cid(108, 1);
+            owner.dispatch(ControlInput::down(size_ref, id, 0, size_act(ContactPhase::Down, Some(18.0))));
+            owner.dispatch(ControlInput::moved(id, size_act(ContactPhase::Move, Some(42.0))));
+            owner.dispatch(ControlInput::up(id, size_act(ContactPhase::Up, Some(64.0))));
+            owner.settle(8);
+
+            let _ = owner.app_mut().rt.session.set_workspace_access(access);
+            if access == WorkspaceAccess::Checking {
+                assert!(owner.session().waiting_on_brush_write(true), "Checking keeps ordinary departure held for queued brush end");
+                assert!(!owner.session().waiting_on_brush_write(false), "Quit never waits for Resume during Checking");
+                owner.send(OwnerMsg::RequestClose);
+                assert!(settle_until(&mut owner, |o| o.closing()), "Quit proceeds during Checking");
+            } else {
+                let tab_b = target_tab.unwrap();
+                assert!(!owner.session().waiting_on_brush_write(true) && !owner.session().waiting_on_brush_write(false), "OwnerLost unblocks hold");
+                owner.send(OwnerMsg::SelectDrawingTab(tab_b.to_string()));
+                assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_b), "OwnerLost unblocks tab switch");
+            }
+        }
+
+        let open_two_clean_tabs = |owner: &mut super::fixture::OwnerFixture| {
+            let tab_a = owner.runtime().drawing_tabs.selected();
+            owner.app_mut().rt.drawing_tabs.startup_replaceable = false;
+            open_blank(owner);
+            assert!(settle_until(owner, |o| o.runtime().drawing_tabs.order().len() == 2));
+            let tab_b = owner.runtime().drawing_tabs.selected();
+            owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+            assert!(settle_until(owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+            setup_managed(owner);
+            (tab_a, tab_b)
+        };
+        for kept in [true, false] {
+            for shutdown in [false, true] {
+                for quit_before_tab in [false, true] {
+                    let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+                    let (tab_a, tab_b) = open_two_clean_tabs(&mut owner);
+                    owner.dispatch(UiAction::SetBrushSize { value: 18.0 });
+                    owner.settle(8);
+                    rename_main(&mut owner, "QuitChecking");
+                    let size_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+                    let id = cid(109, 1);
+                    owner.dispatch(ControlInput::down(size_ref, id, 0, size_act(ContactPhase::Down, Some(18.0))));
+                    owner.dispatch(ControlInput::moved(id, size_act(ContactPhase::Move, Some(42.0))));
+                    owner.dispatch(ControlInput::up(id, size_act(ContactPhase::Up, Some(64.0))));
+                    owner.settle(8);
+
+                    let quit_msg = || if shutdown { OwnerMsg::SessionShutdown } else { OwnerMsg::RequestClose };
+                    if quit_before_tab {
+                        owner.send(quit_msg());
+                        owner.send(OwnerMsg::SelectDrawingTab(tab_b.to_string()));
+                        for _ in 0..8 { owner.turn(); }
+                        assert_eq!(owner.runtime().drawing_tabs.selected(), tab_a);
+                        assert!(!owner.closing() && owner.runtime().window_close_queued);
+                        let _ = owner.app_mut().rt.session.set_workspace_access(WorkspaceAccess::Checking);
+                        answer_rename(&mut owner, kept);
+                    } else {
+                        owner.send(OwnerMsg::SelectDrawingTab(tab_b.to_string()));
+                        for _ in 0..8 { owner.turn(); }
+                        assert_eq!(owner.runtime().drawing_tabs.selected(), tab_a);
+                        let _ = owner.app_mut().rt.session.set_workspace_access(WorkspaceAccess::Checking);
+                        answer_rename(&mut owner, kept);
+                        for _ in 0..8 { owner.turn(); }
+                        assert_eq!(owner.runtime().drawing_tabs.selected(), tab_a, "tab stays held during Checking before Quit");
+                        owner.send(quit_msg());
+                    }
+                    assert!(settle_until(&mut owner, |o| o.closing()), "kept={kept} shutdown={shutdown} quit_before_tab={quit_before_tab}: Quit closes");
+                    assert_eq!(owner.runtime().drawing_tabs.selected(), tab_b, "held tab message ran before closing");
+                }
+            }
+        }
+        for kept in [true, false] {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), DefaultBrushPreset::GPen);
+            let (tab_a, tab_b) = open_two_clean_tabs(&mut owner);
+            owner.dispatch(UiAction::SetBrushSize { value: 18.0 });
+            owner.settle(8);
+            rename_main(&mut owner, "RestoreWritable");
+            let size_ref = owner.runtime().snapshot.controls.find_action(ControlSurface::Toolbar, &size_act(ContactPhase::Down, None)).unwrap();
+            let id = cid(110, 1);
+            owner.dispatch(ControlInput::down(size_ref, id, 0, size_act(ContactPhase::Down, Some(18.0))));
+            owner.dispatch(ControlInput::moved(id, size_act(ContactPhase::Move, Some(42.0))));
+            owner.dispatch(ControlInput::up(id, size_act(ContactPhase::Up, Some(64.0))));
+            owner.settle(8);
+
+            owner.send(OwnerMsg::SelectDrawingTab(tab_b.to_string()));
+            for _ in 0..8 { owner.turn(); }
+            assert_eq!(owner.runtime().drawing_tabs.selected(), tab_a);
+            let _ = owner.app_mut().rt.session.set_workspace_access(WorkspaceAccess::Checking);
+            answer_rename(&mut owner, kept);
+            for _ in 0..8 { owner.turn(); }
+            assert_eq!(owner.runtime().drawing_tabs.selected(), tab_a);
+            let change = owner.app_mut().rt.session.set_workspace_access(WorkspaceAccess::Writable);
+            owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+            owner.send(OwnerMsg::RequestClose);
+            assert!(settle_until(&mut owner, |o| o.closing()), "kept={kept}: Quit closes after Writable restored");
+            assert_eq!(owner.runtime().drawing_tabs.selected(), tab_b);
+            assert!((owner.session().editing_state().tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3, "kept={kept}: 64 stored when Writable restored before Quit");
         }
     }
 

@@ -162,14 +162,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.op_conflicts_held_presets(op, &held)
     }
 
+    pub(super) fn finish_copy_sources(&mut self, ids: &[u32]) -> GateResult<()> {
+        if !ids.is_empty() && !self.replaying_brush_input() {
+            self.defer_retire_controls(control_offers::RetireEnd::Finish, |s, e| ids.iter().any(|&id| s.holds_brush_preset(e, id)))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn run_brush_library_op(&mut self, op: BrushLibraryOp) -> GateResult<u32> {
         if self.brush_op_conflicts_held(&op) { return Ok(0); }
         if self.finish_kept_name(&op) { return Ok(crate::regions::BRUSH); }
         let mut copied = Vec::new();
         copied_brush_ids(&self.tools, &op, &mut copied);
-        if !copied.is_empty() {
-            self.defer_retire_controls(control_offers::RetireEnd::Finish, |s, e| copied.iter().any(|&id| s.holds_brush_preset(e, id)))?;
-        }
+        self.finish_copy_sources(&copied)?;
         self.check_session_gate()?;
         let at = self.drawing_point();
         let result = if self.managed_workspace.is_some() {

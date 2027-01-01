@@ -362,6 +362,7 @@ impl<R:CanvasRenderer> UiSession<R> {
     }
     pub fn request_session_close(&mut self)->Result<UiChange,String> {
         let _ = self.discard_trial_internal();
+        self.retire_controls_teardown();
         self.require_document_snapshot_idle()?;
         if self.files.pending.is_some() {return Err("Wait for the current file operation".into());}
         self.finish_closing_capture();

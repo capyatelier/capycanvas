@@ -1326,6 +1326,72 @@ fn brush_slider_waits_once_projects_up_seals_tails_and_orders_choice_across_rena
 }
 
 #[test]
+fn duplicate_set_before_drag_copies_before_value_and_reverse_order_copies_dragged_value() {
+    use crate::{BrushLibraryAction, BrushMenuAction, BrushSettingsAction};
+    let cid = |serial| ContactId::new(91, std::num::NonZeroU64::new(serial).unwrap());
+    let size = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let pen_set = SetKey::Builtin(ToolGroup::Pen);
+
+    for (drag_first, kept) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(gpen).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        manage_workspace(&mut s);
+        let sets_before: Vec<SetKey> = ResolvedLibrary::of(&s.tools).all_sets().to_vec();
+        let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None)).unwrap();
+
+        rename_main(&mut s, "Desk");
+        let id = cid(1);
+        if drag_first {
+            assert!(s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::up(id, size(ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+            brush_library(&mut s, BrushLibraryAction::DuplicateSet { set: pen_set }).unwrap();
+        } else {
+            brush_library(&mut s, BrushLibraryAction::DuplicateSet { set: pen_set }).unwrap();
+            assert!(s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::up(id, size(ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+        }
+        s.dispatch(UiAction::Invoke { command: CommandId::Pencil }).unwrap();
+
+        answer_library_step(&mut s, kept);
+        assert!(s.has_pending_brush_op(), "drag_first={drag_first} kept={kept}: DuplicateSet submitted");
+        assert_eq!(s.state.brush.preset, gpen, "drag_first={drag_first} kept={kept}: Pencil waits behind copy");
+
+        answer_library_step(&mut s, true);
+        let resolved = ResolvedLibrary::of(&s.tools);
+        let copied_set = resolved.all_sets().iter().copied().find(|set| !sets_before.contains(set)).unwrap();
+        let idx = resolved.brushes_of(pen_set).iter().position(|&b| b == gpen).unwrap();
+        let copy_id = resolved.brushes_of(copied_set)[idx];
+        let expected_copy = if drag_first { 64.0 } else { 18.0 };
+        assert!((s.tools.brush(copy_id).unwrap().diameter - expected_copy).abs() < 1e-3, "drag_first={drag_first} kept={kept}: copy gets {expected_copy}");
+        assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3, "drag_first={drag_first} kept={kept}: source gets 64");
+        assert_eq!(s.state.brush.preset, DefaultBrushPreset::Pencil as u32, "drag_first={drag_first} kept={kept}: Pencil runs after copy reply");
+        assert!(!s.has_queued_brush_input());
+    }
+
+    let mut ms = session(Platform::Gtk);
+    ms.select_brush(gpen).unwrap();
+    ms.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    manage_workspace(&mut ms);
+    let before_brushes: Vec<u32> = ms.tools.brushes.keys().copied().collect();
+    let size_ref = ms.test_controls().find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None)).unwrap();
+    rename_main(&mut ms, "Desk");
+    ms.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Menu { id: gpen, action: BrushMenuAction::Duplicate } }).unwrap();
+    let id = cid(2);
+    assert!(ms.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+    assert!(ms.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+    assert!(ms.dispatch(ControlInput::up(id, size(ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+    answer_library_step(&mut ms, true);
+    answer_library_step(&mut ms, true);
+    let copy_id = ms.tools.brushes.keys().copied().find(|id| !before_brushes.contains(id)).unwrap();
+    assert!((ms.tools.brush(copy_id).unwrap().diameter - 18.0).abs() < 1e-3, "queued menu Duplicate keeps original 18");
+    assert!((ms.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3, "source still receives later 64");
+}
+
+#[test]
 fn brush_curve_and_double_tap_wait_once_during_pending_rename() {
     use crate::{BrushCurveKey, BrushSettingsAction, CurveEditorAction, CurveEditorTarget};
     let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());

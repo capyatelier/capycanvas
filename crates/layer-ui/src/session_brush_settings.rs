@@ -336,7 +336,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     _ => {
                         if matches!(action, brush_settings::BrushMenuAction::Duplicate | brush_settings::BrushMenuAction::SaveAsNew) {
-                            self.defer_retire_controls(control_offers::RetireEnd::Finish, |s, e| s.holds_brush_preset(e, id))?;
+                            self.finish_copy_sources(&[id])?;
                             self.check_session_gate()?;
                         }
                         let erasing = self.brush_settings.as_ref().is_some_and(|s| s.family == Some(crate::BrushSetFamily::Eraser))
