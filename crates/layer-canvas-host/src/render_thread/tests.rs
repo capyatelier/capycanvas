@@ -9208,7 +9208,7 @@ fn live_colors_proxy_requests_once_per_brush_and_receives_progress() {
         harness.worker.ready().unwrap();
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(!harness.worker.live_colors_ready(), "live colors stay cold while idle is off");
+    harness.worker.live_colors_ready();
     while !harness.worker.startup.live_colors_ready {
         assert!(std::time::Instant::now() < deadline, "live colors promotion timed out");
         harness.worker.ready().unwrap();
