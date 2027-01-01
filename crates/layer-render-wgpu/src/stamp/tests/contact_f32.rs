@@ -1188,11 +1188,12 @@ fn contact_f32_tip_overlay_reduced_stride_private_page_and_estimates() {
         )]),
         ends: false,
     };
+    let same_block_plan = contact::PooledContactPlan::from_runs(vec![existing_new_slots_run]);
     let same_block_bytes =
-        r.plan_contact_extra_bytes(packet(doc.scene(), extent), &[existing_new_slots_run], 0);
+        r.plan_contact_extra_bytes(packet(doc.scene(), extent), &same_block_plan, 0);
     assert_eq!(same_block_bytes, 0, "existing block 0 capacity 64 covers remaining slots on page [0,0]");
 
-    let two_runs = [
+    let two_runs = vec![
         contact::PooledStrokeRun {
             target: tid,
             stroke_id: StrokeId(20),
@@ -1214,7 +1215,8 @@ fn contact_f32_tip_overlay_reduced_stride_private_page_and_estimates() {
             ends: true,
         },
     ];
-    let multi_run_bytes = r.plan_contact_extra_bytes(packet(doc.scene(), extent), &two_runs, 0);
+    let multi_run_plan = contact::PooledContactPlan::from_runs(two_runs);
+    let multi_run_bytes = r.plan_contact_extra_bytes(packet(doc.scene(), extent), &multi_run_plan, 0);
     assert_eq!(
         multi_run_bytes,
         64 * StorageMode::ContactF32.slot_bytes(),
@@ -1349,7 +1351,7 @@ fn contact_f32_513_pages_discard_and_reuse() {
     let mut tiles_512 = crate::brush_tiles::plan_packet(pkt_512, |t| r.target_extent(t)).unwrap();
     let plan_512 = r.build_pooled_contact_plan(pkt_512, &tiles_512).unwrap();
     assert_eq!(
-        r.plan_contact_extra_bytes(pkt_512, &plan_512.persistent_runs, 0),
+        r.plan_contact_extra_bytes(pkt_512, &plan_512, 0),
         128 * 1024 * 1024,
         "513th page at 128 MiB limit must estimate one extra 128 MiB block"
     );
@@ -1500,7 +1502,7 @@ fn contact_f32_513_pages_discard_and_reuse() {
     let plan_promote = r.build_pooled_contact_plan(pkt_promote_511, &tiles_promote).unwrap();
     assert!(plan_promote.persistent_runs[0].pages[&page_511].mixed);
     assert_eq!(
-        r.plan_contact_extra_bytes(pkt_promote_511, &plan_promote.persistent_runs, 0),
+        r.plan_contact_extra_bytes(pkt_promote_511, &plan_promote, 0),
         u64::from(SlotPool::INITIAL_SLOTS) * StorageMode::ContactMixed.slot_bytes(),
         "promoting one page on cold ContactMixed pool must charge block 0 initial capacity"
     );
@@ -3983,4 +3985,592 @@ fn contact_f32_pressure_during_promotion_and_windowed_finish() {
     }
     let after_fail_px = canonical_pixels(&mut r);
     assert_eq!(after_fail_px, pred_px, "predecessor pixels must remain intact after failed capture");
+}
+
+#[test]
+fn contact_f32_tip_scratch_min_page_refuses_cleanly_on_opening_and_color_change() {
+    let extent = [256, 256];
+    let color = doc_color();
+    let (doc, tid) = make_case_doc(extent, "tip min page refusal", BlendSpace::Perceptual, false);
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        host_default_bytes: Some(2 << 30),
+        override_bytes: Some(2 << 30),
+        ..Default::default()
+    });
+    let roomy = layer_core::DeviceMemoryFacts {
+        budget_bytes: Some(512 << 20),
+        ..Default::default()
+    };
+    let mut r = *WgpuRasterizer::new_native_headless_in(color, roomy, budget.clone()).unwrap();
+    let device = r.factory.memory_device();
+    r.compilation.blocking(|| {
+        for p in r
+            .pipelines
+            .stamp
+            .contact_pipelines(false, false, true)
+            .chain(r.pipelines.stamp.contact_mixed_pipelines(false, false, true))
+        {
+            let _ = &**p;
+        }
+    });
+    submit_settled(&mut r, packet(doc.scene(), extent));
+    complete(&r);
+
+    let mut style = preset_style(DefaultBrushPreset::GPen);
+    style.blend_space = BlendSpace::Perceptual;
+    style.opacity = 0.85;
+    style.pooled_contact = true;
+
+    let red = [0.85f32, 0.14, 0.12];
+    let blue = [0.12f32, 0.28, 0.88];
+    let mk_dab = |xy: [f32; 2], rgb: [f32; 3]| Dab {
+        center: Point { x: xy[0], y: xy[1] },
+        radii: [48.0, 48.0],
+        previous: [48.0, 48.0, 1.0, 0.0],
+        contact: [0.9, 0.0, 0.0, 0.0],
+        previous_contact: [0.9, 0.0, 0.0, 0.0],
+        hardness: 0.8,
+        flow: 0.85,
+        ..dab([rgb[0], rgb[1], rgb[2], 1.0])
+    };
+    let exhaust_display = |r: &mut WgpuRasterizer| -> crate::residency::Charge {
+        let pin_bytes = roomy.budget_bytes.unwrap();
+        budget.update_device(
+            device,
+            layer_core::DeviceMemoryFacts {
+                fixed_bytes: pin_bytes,
+                ..roomy
+            },
+        );
+        let pin = r.scene_tiers.display.charge(pin_bytes);
+        r.publish_memory();
+        budget.flush_reports();
+        r.memory.invalidate_limits();
+        r.refresh_memory_limits();
+        pin
+    };
+    let restore_display = |r: &mut WgpuRasterizer, pin: crate::residency::Charge| {
+        drop(pin);
+        budget.update_device(device, roomy);
+        r.publish_memory();
+        budget.flush_reports();
+        r.memory.invalidate_limits();
+        r.refresh_memory_limits();
+    };
+    let drive_refusal = |r: &mut WgpuRasterizer, pkt: FramePacket<'_>| -> GpuRasterError {
+        for _ in 0..8 {
+            match r.submission_turn(pkt, None) {
+                layer_render::SubmissionTurn::Refused(_, err) => return err,
+                layer_render::SubmissionTurn::Held => {
+                    assert!(
+                        r.held_frame.is_some() || r.lane_waits(),
+                        "held tip packet must have a wake-up rather than stalling silently"
+                    );
+                    complete(r);
+                    r.reconcile_stamp_frame();
+                }
+                layer_render::SubmissionTurn::Ready(ready) => {
+                    return r.submit_ready(ready, pkt).expect_err("exhausted tip must refuse");
+                }
+            }
+        }
+        panic!("exhausted tip packet stayed Held without refusing");
+    };
+
+    let d_open = [mk_dab([128.0, 128.0], red)];
+    let mut b_open = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_open.stroke_id = StrokeId(1);
+    b_open.kind = DabBatchKind::Preview;
+    b_open.dab_count = 1;
+    b_open.stroke_start = true;
+    b_open.stroke_end = false;
+    let pin = exhaust_display(&mut r);
+    let err = drive_refusal(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_open,
+            dab_batches: std::slice::from_ref(&b_open),
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert!(WgpuRasterizer::is_memory_refusal(&err));
+    assert_eq!(r.stamp.contact_tip_scratch.capacity_bytes(), 0);
+
+    restore_display(&mut r, pin);
+    let d_red = [mk_dab([112.0, 128.0], red), mk_dab([144.0, 128.0], red)];
+    let mut b_pers = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_pers.stroke_id = StrokeId(2);
+    b_pers.kind = DabBatchKind::Persistent;
+    b_pers.first_dab = 0;
+    b_pers.dab_count = 1;
+    b_pers.stroke_start = true;
+    b_pers.stroke_end = false;
+    let mut b_tip_red = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_tip_red.stroke_id = StrokeId(2);
+    b_tip_red.kind = DabBatchKind::Preview;
+    b_tip_red.first_dab = 1;
+    b_tip_red.dab_count = 1;
+    b_tip_red.stroke_start = false;
+    b_tip_red.stroke_end = false;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_red,
+            dab_batches: &[b_pers, b_tip_red],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    assert!(r.stamp.has_contact_tail());
+    let scalar_cap = r.stamp.contact_tip_scratch.capacity_bytes();
+    assert_eq!(scalar_cap, crate::stamp::contact::CONTACT_TIP_PAGE_BYTES);
+    let red_tip_px = canonical_pixels(&mut r);
+
+    let d_blue = [mk_dab([144.0, 128.0], blue)];
+    let mut b_tip_blue = dab_batch(tid, style, Rect::from_extent(extent));
+    b_tip_blue.stroke_id = StrokeId(2);
+    b_tip_blue.kind = DabBatchKind::Preview;
+    b_tip_blue.dab_count = 1;
+    b_tip_blue.stroke_start = false;
+    b_tip_blue.stroke_end = false;
+    let pin = exhaust_display(&mut r);
+    let err_mixed = drive_refusal(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_blue,
+            dab_batches: std::slice::from_ref(&b_tip_blue),
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert!(WgpuRasterizer::is_memory_refusal(&err_mixed));
+    assert!(r.stamp.has_contact_tail());
+    assert_eq!(r.stamp.contact_tip_scratch.capacity_bytes(), scalar_cap);
+
+    restore_display(&mut r, pin);
+    assert_eq!(canonical_pixels(&mut r), red_tip_px);
+}
+
+#[test]
+fn contact_f32_discarded_tip_withdrawal_keeps_scratch_until_reconciled() {
+    let extent = [256, 256];
+    let color = doc_color();
+    let (doc, tid) = make_case_doc(extent, "tip scratch checkpoint", BlendSpace::Perceptual, false);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_settled(&mut r, packet(doc.scene(), extent));
+    complete(&r);
+
+    let mut style = preset_style(DefaultBrushPreset::GPen);
+    style.blend_space = BlendSpace::Perceptual;
+    style.opacity = 0.85;
+    style.pooled_contact = true;
+
+    let red = [0.85f32, 0.14, 0.12];
+    let mk_dab = |xy: [f32; 2]| Dab {
+        center: Point { x: xy[0], y: xy[1] },
+        radii: [44.0, 44.0],
+        previous: [44.0, 44.0, 1.0, 0.0],
+        contact: [0.9, 0.0, 0.0, 0.0],
+        previous_contact: [0.9, 0.0, 0.0, 0.0],
+        hardness: 0.8,
+        flow: 0.85,
+        ..dab([red[0], red[1], red[2], 1.0])
+    };
+    let d_init = [mk_dab([104.0, 128.0]), mk_dab([152.0, 128.0])];
+    let mut b_pers = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_pers.stroke_id = StrokeId(1);
+    b_pers.kind = DabBatchKind::Persistent;
+    b_pers.first_dab = 0;
+    b_pers.dab_count = 1;
+    b_pers.stroke_start = true;
+    b_pers.stroke_end = false;
+    let mut b_tip = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_tip.stroke_id = StrokeId(1);
+    b_tip.kind = DabBatchKind::Preview;
+    b_tip.first_dab = 1;
+    b_tip.dab_count = 1;
+    b_tip.stroke_start = false;
+    b_tip.stroke_end = false;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_init,
+            dab_batches: &[b_pers, b_tip],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    assert!(r.stamp.has_contact_tail());
+    assert!(r.stamp.contact_tip_scratch.capacity_bytes() >= crate::stamp::contact::CONTACT_TIP_PAGE_BYTES);
+    let with_tip_px = canonical_pixels(&mut r);
+
+    r.test.discard_frame = true;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(r.stamp.has_contact_tail());
+    assert!(r.stamp.contact_tip_scratch.capacity_bytes() >= crate::stamp::contact::CONTACT_TIP_PAGE_BYTES);
+    assert_eq!(canonical_pixels(&mut r), with_tip_px);
+
+    let d_replace = [mk_dab([128.0, 128.0])];
+    let mut b_replace = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_replace.stroke_id = StrokeId(2);
+    b_replace.kind = DabBatchKind::Persistent;
+    b_replace.dab_count = 1;
+    b_replace.stroke_start = true;
+    b_replace.stroke_end = false;
+    r.test.discard_frame = true;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_replace,
+            dab_batches: std::slice::from_ref(&b_replace),
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(r.stamp.has_contact_tail());
+    assert!(r.stamp.contact_tip_scratch.capacity_bytes() >= crate::stamp::contact::CONTACT_TIP_PAGE_BYTES);
+    assert_eq!(canonical_pixels(&mut r), with_tip_px);
+
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    r.reconcile_stamp_frame();
+    assert!(!r.stamp.has_contact_tail());
+    assert_eq!(r.stamp.contact_tip_scratch.capacity_bytes(), 0);
+
+    r.stamp.cancel_all();
+    r.reconcile_stamp_frame();
+    let d_open = [mk_dab([128.0, 128.0])];
+    let mut b_open = dab_batch(tid, style, Rect::from_extent(extent));
+    b_open.stroke_id = StrokeId(3);
+    b_open.kind = DabBatchKind::Preview;
+    b_open.dab_count = 1;
+    b_open.stroke_start = true;
+    b_open.stroke_end = false;
+    r.test.discard_frame = true;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_open,
+            dab_batches: std::slice::from_ref(&b_open),
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(!r.stamp.has_contact_tail());
+    assert!(!r.stamp.contact_tip_scratch.is_reserved());
+    assert_eq!(r.stamp.contact_tip_scratch.capacity_bytes(), 0);
+}
+
+#[test]
+fn contact_f32_unified_plan_presizes_block0_prefers_resident_over_hole_and_skips_distant_mixed_kernels() {
+    let extent = [256 * 12, 256];
+    let color = doc_color();
+    let (doc, tid) = make_case_doc(extent, "unified plan", BlendSpace::Perceptual, false);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_settled(&mut r, packet(doc.scene(), extent));
+    complete(&r);
+
+    let mut style = preset_style(DefaultBrushPreset::GPen);
+    style.blend_space = BlendSpace::Perceptual;
+    style.opacity = 0.85;
+    style.pooled_contact = true;
+
+    let red = [0.85f32, 0.14, 0.12];
+    let blue = [0.12f32, 0.28, 0.88];
+    let page_dab = |px: u32, rgb: [f32; 3]| Dab {
+        center: Point {
+            x: px as f32 * PAGE_SIZE as f32 + 128.0,
+            y: 128.0,
+        },
+        radii: [120.0, 120.0],
+        previous: [120.0, 120.0, 1.0, 0.0],
+        contact: [0.9, 0.0, 0.0, 0.0],
+        previous_contact: [0.9, 0.0, 0.0, 0.0],
+        hardness: 0.9,
+        flow: 0.85,
+        ..dab([rgb[0], rgb[1], rgb[2], 1.0])
+    };
+
+    let d_seed = [page_dab(0, red), page_dab(1, red)];
+    let mut b_seed = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_seed.stroke_id = StrokeId(1);
+    b_seed.dab_count = d_seed.len() as u32;
+    b_seed.stroke_start = true;
+    b_seed.stroke_end = false;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_seed,
+            dab_batches: std::slice::from_ref(&b_seed),
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    assert_eq!(
+        r.stamp.pools[StorageMode::ContactF32.index()]
+            .as_ref()
+            .unwrap()
+            .first_capacity(),
+        SlotPool::INITIAL_SLOTS
+    );
+
+    let d_distant = [page_dab(10, blue)];
+    let mut b_distant = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_distant.stroke_id = StrokeId(1);
+    b_distant.dab_count = 1;
+    b_distant.stroke_start = false;
+    b_distant.stroke_end = false;
+    let pkt_distant = FramePacket {
+        blend_space: BlendSpace::Perceptual,
+        dabs: &d_distant,
+        dab_batches: std::slice::from_ref(&b_distant),
+        ..packet(doc.scene(), extent)
+    };
+    let tiles_distant = crate::brush_tiles::plan_packet(pkt_distant, |t| r.target_extent(t)).unwrap();
+    let plan_distant = r.build_pooled_contact_plan(pkt_distant, &tiles_distant).unwrap();
+    let reqs_distant = r.stamp.packet_requirements(
+        &r.device,
+        &pkt_distant,
+        color.space,
+        color.depth,
+        false,
+        Some(&plan_distant),
+        |s, m| r.dispatched_accum_variants(s, m),
+    );
+    assert!(reqs_distant.contact_resolve);
+    assert!(reqs_distant.contact_accum.iter().any(|&v| v));
+    assert!(!reqs_distant.contact_mixed_resolve);
+    assert!(!reqs_distant.contact_mixed_accum.iter().any(|&v| v));
+    assert!(!reqs_distant.contact_promote);
+
+    let d_fresh_mixed_tip = [page_dab(11, red), page_dab(11, blue), page_dab(11, red)];
+    let mut b_fm_pers = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_fm_pers.stroke_id = StrokeId(1);
+    b_fm_pers.first_dab = 0;
+    b_fm_pers.dab_count = 2;
+    b_fm_pers.stroke_start = false;
+    b_fm_pers.stroke_end = false;
+    let mut b_fm_prev = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_fm_prev.stroke_id = StrokeId(1);
+    b_fm_prev.kind = DabBatchKind::Preview;
+    b_fm_prev.first_dab = 2;
+    b_fm_prev.dab_count = 1;
+    b_fm_prev.stroke_start = false;
+    b_fm_prev.stroke_end = false;
+    let pkt_fm = FramePacket {
+        blend_space: BlendSpace::Perceptual,
+        dabs: &d_fresh_mixed_tip,
+        dab_batches: &[b_fm_pers, b_fm_prev],
+        ..packet(doc.scene(), extent)
+    };
+    let tiles_fm = crate::brush_tiles::plan_packet(pkt_fm, |t| r.target_extent(t)).unwrap();
+    let plan_fm = r.build_pooled_contact_plan(pkt_fm, &tiles_fm).unwrap();
+    let reqs_fm = r.stamp.packet_requirements(
+        &r.device,
+        &pkt_fm,
+        color.space,
+        color.depth,
+        false,
+        Some(&plan_fm),
+        |s, m| r.dispatched_accum_variants(s, m),
+    );
+    assert!(reqs_fm.contact_mixed_resolve);
+    assert!(reqs_fm.contact_mixed_accum.iter().any(|&v| v));
+    assert!(
+        reqs_fm.contact_promote,
+        "fresh mixed persistent page with scalar predicted tip must require contact_promote to seed scratch"
+    );
+
+    let d_two: Vec<Dab> = (2..10u32).map(|px| page_dab(px, red)).collect();
+    let mut b_two_0 = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_two_0.stroke_id = StrokeId(1);
+    b_two_0.first_dab = 0;
+    b_two_0.dab_count = 4;
+    b_two_0.stroke_start = false;
+    b_two_0.stroke_end = false;
+    let mut b_two_1 = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_two_1.stroke_id = StrokeId(1);
+    b_two_1.first_dab = 4;
+    b_two_1.dab_count = 4;
+    b_two_1.stroke_start = false;
+    b_two_1.stroke_end = false;
+    let pkt_two = FramePacket {
+        blend_space: BlendSpace::Perceptual,
+        dabs: &d_two,
+        dab_batches: &[b_two_0, b_two_1],
+        ..packet(doc.scene(), extent)
+    };
+    let tiles_two = crate::brush_tiles::plan_packet(pkt_two, |t| r.target_extent(t)).unwrap();
+    let plan_two = r.build_pooled_contact_plan(pkt_two, &tiles_two).unwrap();
+    let planned_bytes = r.plan_contact_extra_bytes(pkt_two, &plan_two, 0);
+    assert_eq!(planned_bytes, 256 * StorageMode::ContactF32.slot_bytes());
+    r.test.discard_frame = true;
+    submit_ready(&mut r, pkt_two).unwrap();
+    assert_eq!(
+        r.stamp.pools[StorageMode::ContactF32.index()]
+            .as_ref()
+            .unwrap()
+            .first_capacity(),
+        SlotPool::INITIAL_SLOTS,
+        "discarding pre-sized block 0 growth must roll back capacity to 64"
+    );
+    submit_ready(&mut r, pkt_two).unwrap();
+    complete(&r);
+    assert_eq!(
+        r.stamp.pools[StorageMode::ContactF32.index()]
+            .as_ref()
+            .unwrap()
+            .first_capacity(),
+        256
+    );
+    let mut b_end = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_end.stroke_id = StrokeId(1);
+    b_end.dab_count = 0;
+    b_end.stroke_start = false;
+    b_end.stroke_end = true;
+    submit_settled(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &[],
+            dab_batches: std::slice::from_ref(&b_end),
+            ..packet(doc.scene(), extent)
+        },
+    );
+    complete(&r);
+    r.stamp.reclaim_completed();
+
+    r.stamp.pools[StorageMode::ContactF32.index()]
+        .as_mut()
+        .unwrap()
+        .release_all_idle_blocks();
+    r.stamp.pools[StorageMode::ContactF32.index()]
+        .as_mut()
+        .unwrap()
+        .set_block_max_slots(64);
+    let d_fill = [
+        page_dab(0, red),
+        page_dab(1, red),
+        page_dab(2, red),
+        page_dab(3, red),
+    ];
+    let mut b_fill = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_fill.stroke_id = StrokeId(2);
+    b_fill.dab_count = d_fill.len() as u32;
+    b_fill.stroke_start = true;
+    b_fill.stroke_end = false;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_fill,
+            dab_batches: std::slice::from_ref(&b_fill),
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    let d_b1 = [page_dab(4, red)];
+    let mut b_b1 = dab_batch(tid, style.clone(), Rect::from_extent(extent));
+    b_b1.stroke_id = StrokeId(3);
+    b_b1.dab_count = 1;
+    b_b1.stroke_start = true;
+    b_b1.stroke_end = false;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &d_b1,
+            dab_batches: std::slice::from_ref(&b_b1),
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    r.stamp.reclaim_completed();
+    r.stamp.pools[StorageMode::ContactF32.index()]
+        .as_mut()
+        .unwrap()
+        .release_all_idle_blocks();
+    assert_eq!(
+        r.stamp.pools[StorageMode::ContactF32.index()]
+            .as_ref()
+            .unwrap()
+            .first_capacity(),
+        0,
+        "block 0 must be released (None hole) while block 1 stays resident"
+    );
+    assert_eq!(
+        r.stamp.pools[StorageMode::ContactF32.index()]
+            .as_ref()
+            .unwrap()
+            .block_count(),
+        1
+    );
+    let storage_before = r.stamp.pools[StorageMode::ContactF32.index()]
+        .as_ref()
+        .unwrap()
+        .storage_bytes();
+    let d_reuse = [page_dab(5, red)];
+    let mut b_reuse = dab_batch(tid, style, Rect::from_extent(extent));
+    b_reuse.stroke_id = StrokeId(3);
+    b_reuse.dab_count = 1;
+    b_reuse.stroke_start = false;
+    b_reuse.stroke_end = false;
+    let pkt_reuse = FramePacket {
+        blend_space: BlendSpace::Perceptual,
+        dabs: &d_reuse,
+        dab_batches: std::slice::from_ref(&b_reuse),
+        ..packet(doc.scene(), extent)
+    };
+    let tiles_reuse = crate::brush_tiles::plan_packet(pkt_reuse, |t| r.target_extent(t)).unwrap();
+    let plan_reuse = r.build_pooled_contact_plan(pkt_reuse, &tiles_reuse).unwrap();
+    assert_eq!(
+        r.plan_contact_extra_bytes(pkt_reuse, &plan_reuse, 0),
+        0,
+        "page fitting into resident block 1 must ask for 0 bytes even when block 0 is a None hole"
+    );
+    submit_ready(&mut r, pkt_reuse).unwrap();
+    complete(&r);
+    assert_eq!(
+        r.stamp.active.as_ref().unwrap().page_blocks[StorageMode::ContactF32.index()][&[5, 0]].0,
+        1
+    );
+    assert_eq!(
+        r.stamp.pools[StorageMode::ContactF32.index()]
+            .as_ref()
+            .unwrap()
+            .storage_bytes(),
+        storage_before
+    );
+    assert_eq!(
+        r.stamp.pools[StorageMode::ContactF32.index()]
+            .as_ref()
+            .unwrap()
+            .first_capacity(),
+        0
+    );
 }

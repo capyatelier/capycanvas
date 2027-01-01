@@ -1921,7 +1921,11 @@ fn gtk_one_page_stroke_early_undo_keeps_settled_prefix_capturable_until_worker_p
     assert!(session.capture_session().is_ok());
     assert!(session.command(layer_ui::CommandId::Redo).enabled);
 
-    pub_rev.publish(Ok(layer_core::raster::RasterData::default())).unwrap();
+    let descriptor = session.engine().document().composition().color.paint_descriptor();
+    let pixels = [40u8, 80, 120, 255].repeat((layer_core::raster::TILE_SIZE * layer_core::raster::TILE_SIZE) as usize);
+    let painted = layer_core::raster::RasterTile::backed(layer_core::raster::TileBlob::encode(descriptor, &pixels).unwrap());
+    let key = layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [0, 0] };
+    pub_rev.publish(Ok(layer_core::raster::RasterData { tiles: [(key, painted)].into_iter().collect(), watercolor: None })).unwrap();
     drop(held_frame);
     in_flight.store(0, Ordering::Release);
     session.frame(46_000_000, 46_000_000).unwrap();
@@ -10492,4 +10496,782 @@ fn clock_owner_6_render_thread_color_preparation_uses_stopped_warp_phase_2_5_und
     worker.renderer.wait_idle().unwrap();
     let actual = worker.renderer.readback_srgb_rgba8().unwrap();
     assert_eq!(actual, expected, "render_thread color preparation must draw warp at phase 2.5");
+}
+
+#[test]
+fn render_worker_tracks_settling_roots_for_pooled_contact_and_zero_dab_up() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        1024,
+        1024,
+        layer_core::DocumentNames {
+            paint: "Paint".into(),
+            paper: "Paper".into(),
+        },
+    );
+    let target = document.working.target.unwrap();
+    let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
+    worker.geometry = Some(Geometry {
+        epoch: 0,
+        position: [0; 2],
+        scale: OutputScale::ONE,
+        corner_radius: 0.0,
+    });
+    let mut gpen = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+    gpen.diameter = layer_engine::POOLED_ABOVE_PX + 1.0;
+    let mut style = layer_render::DabStyle::for_brush(&gpen, layer_core::StrokeTool::Brush);
+    style.pooled_contact = true;
+    assert!(!style.is_stamp() && style.uses_stamp_storage());
+
+    let dab = Dab {
+        center: layer_core::Point { x: 512.0, y: 512.0 },
+        radii: [1024.5; 2],
+        rotation: [1.0, 0.0],
+        dilution: 0.0,
+        motion: [0.0; 2],
+        color_rgba_linear: [0.85, 0.15, 0.1, 1.0],
+        flow: 1.0,
+        hardness: 1.0,
+        texture_sign: [1.0; 2],
+        material: [0.0; 4],
+        previous: [0.0; 4],
+        contact: [0.0; 4],
+        previous_contact: [0.0; 4],
+        live: Default::default(),
+    };
+
+    for (stroke_id, dabs, stroke_start) in [
+        (layer_core::StrokeId(1), std::slice::from_ref(&dab), true),
+        (layer_core::StrokeId(2), &[][..], false),
+    ] {
+        let unpublished = layer_core::raster::RasterRevision::pending();
+        let batch = DabBatch {
+            preview_end: None,
+            stroke_id,
+            target,
+            kind: layer_render::DabBatchKind::Persistent,
+            stroke_start,
+            stroke_end: true,
+            held_preview: false,
+            first_dab: 0,
+            dab_count: dabs.len() as u32,
+            first_stroke_dab: 0,
+            style: style.clone(),
+            damage: layer_core::Rect {
+                min: layer_core::Point { x: 0.0, y: 0.0 },
+                max: layer_core::Point { x: 1024.0, y: 1024.0 },
+            },
+        };
+        let packet = FramePacket {
+            document_extent: [1024, 1024],
+            view: ViewState {
+                width_px: 1024,
+                height_px: 1024,
+                document_to_surface: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            },
+            dabs,
+            dab_batches: &[batch],
+            stamp_publication: Some((target, &unpublished)),
+            ..timed_packet(&document)
+        };
+        assert_eq!(
+            worker.submit_when_ready(packet, None),
+            std::task::Poll::Ready(Ok(()))
+        );
+        assert!(
+            worker.has_pending_submission(),
+            "pooled contact stroke_id={stroke_id:?} dabs={} must populate settling_roots",
+            dabs.len()
+        );
+        let display = layer_render::StampDisplay { hidden: Some(stroke_id) };
+        worker.set_stamp_display(display);
+        worker.set_stamp_display(display);
+        unpublished.publish(Ok(layer_core::raster::RasterData::default())).unwrap();
+        assert!(!worker.has_pending_submission());
+        let drained: Vec<_> = commands.try_iter().collect();
+        assert!(drained.iter().any(|c| matches!(
+            c,
+            Command::Frame(frame, _)
+                if frame.stamp_publication.as_ref().is_some_and(|(t, r)| *t == target && r.identity() == unpublished.identity())
+        )));
+        assert_eq!(
+            drained.iter().filter(|c| matches!(c, Command::StampDisplay(d) if *d == display)).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn pooled_contact_giant_then_pencil_real_pixels_undo_save_reopen_and_loss() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue,
+    };
+
+    let extent = [512u32, 512];
+    let doc = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames {
+            paint: "Paint".into(),
+            paper: "Paper".into(),
+        },
+    );
+    let target = doc.working.target.unwrap();
+    let view = ViewState {
+        width_px: extent[0],
+        height_px: extent[1],
+        document_to_surface: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let transform = ViewTransform {
+        revision: 1,
+        surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let mut renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    renderer.resize_surface(extent[0], extent[1]).unwrap();
+    let (mut input, mut eng) = {
+        let (tx, rx) = input_queue(256);
+        (tx, CanvasEngine::new(renderer, doc, rx, view, transform).unwrap())
+    };
+    eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+
+    let pump = |e: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            e.render_frame().unwrap();
+            e.backend_mut().wait_idle().unwrap();
+            let _ = e.poll_stamp_publication().unwrap();
+            if !e.has_pending_input() && !e.has_pending_document_edits() && !e.has_active_stroke() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "engine failed to settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        e.render_frame().unwrap();
+        e.backend_mut().wait_idle().unwrap();
+    };
+    let center_px = |e: &mut CanvasEngine<WgpuRasterizer>| -> [u8; 4] {
+        let rgba = e.backend_mut().readback_srgb_rgba8().unwrap();
+        let idx = ((256 * extent[0] + 256) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    let mk_ev = |seq: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        sequence: seq,
+        timestamp_ns: seq * 8_000_000,
+        device_id: 1,
+        tool: ToolKind::Pen,
+        phase,
+        surface_position: layer_core::Point { x, y },
+        pressure: 1.0,
+        distance: 0.0,
+        tilt_radians: [0.0, 0.0],
+        twist_radians: 0.0,
+        view_revision: 1,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    pump(&mut eng);
+    let blank = center_px(&mut eng);
+
+    let mut giant = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+    giant.diameter = layer_engine::POOLED_ABOVE_PX + 1.0;
+    giant.color_rgba_linear = [0.85, 0.1, 0.1, 1.0];
+    giant.stabilization.strength = 0.0;
+    giant.taper.mode = layer_core::TaperMode::Off;
+    eng.set_brush(giant.clone()).unwrap();
+    let d1 = mk_ev(1, PenPhase::Down, 256.0, 256.0);
+    eng.capture_queued_contact(d1);
+    input.push(d1).unwrap();
+    input.push(mk_ev(2, PenPhase::Up, 260.0, 256.0)).unwrap();
+
+    let mut pencil = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+    pencil.diameter = 120.0;
+    pencil.color_rgba_linear = [0.05, 0.15, 0.9, 1.0];
+    pencil.stabilization.strength = 0.0;
+    pencil.taper.mode = layer_core::TaperMode::Off;
+    eng.set_brush(pencil).unwrap();
+    let d2 = mk_ev(3, PenPhase::Down, 220.0, 256.0);
+    eng.capture_queued_contact(d2);
+    input.push(d2).unwrap();
+    input.push(mk_ev(4, PenPhase::Move, 256.0, 256.0)).unwrap();
+    input.push(mk_ev(5, PenPhase::Up, 292.0, 256.0)).unwrap();
+
+    pump(&mut eng);
+    assert_eq!(eng.undo_len(), 2);
+    let over_giant = center_px(&mut eng);
+    assert!(over_giant[2] > over_giant[0] && over_giant[3] > 200, "blue Pencil must paint over red giant: {over_giant:?}");
+
+    assert!(eng.undo().unwrap());
+    pump(&mut eng);
+    let giant_only = center_px(&mut eng);
+    assert!(giant_only[0] > 200 && giant_only[2] < 120, "undo must restore red giant: {giant_only:?}");
+
+    assert!(eng.undo().unwrap());
+    pump(&mut eng);
+    assert_eq!(center_px(&mut eng), blank, "second undo must restore blank");
+
+    assert!(eng.redo().unwrap());
+    pump(&mut eng);
+    assert_eq!(center_px(&mut eng), giant_only, "redo must restore published giant");
+
+    let capture = eng.capture_artwork(1).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut bytes = Vec::new();
+    layer_core::package::codec::PreparedPackage::prepare(&capture, None, &cancel)
+        .unwrap()
+        .write(&mut bytes, &cancel)
+        .unwrap();
+    let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+    let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } =
+        layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap()
+    else {
+        panic!("expected saved artwork");
+    };
+    let reopened = layer_core::Document::from_artwork(artwork).unwrap();
+    let mut r2 = WgpuRasterizer::new_native_headless(reopened.composition().color).unwrap();
+    r2.resize_surface(extent[0], extent[1]).unwrap();
+    let (_tx2, mut eng2) = {
+        let (tx, rx) = input_queue(32);
+        (tx, CanvasEngine::new(r2, reopened, rx, view, transform).unwrap())
+    };
+    pump(&mut eng2);
+    assert_eq!(center_px(&mut eng2), giant_only, "saved and reopened giant must match");
+
+    let durable_rev = eng.document().target_raster(target).unwrap().identity();
+    let mut green_giant = giant;
+    green_giant.color_rgba_linear = [0.05, 0.9, 0.1, 1.0];
+    eng.set_brush(green_giant).unwrap();
+    let d3 = mk_ev(6, PenPhase::Down, 256.0, 256.0);
+    eng.capture_queued_contact(d3);
+    input.push(d3).unwrap();
+    input.push(mk_ev(7, PenPhase::Move, 264.0, 256.0)).unwrap();
+    eng.render_frame().unwrap();
+    eng.discard_unsubmitted_input();
+    pump(&mut eng);
+    assert_eq!(eng.document().target_raster(target).unwrap().identity(), durable_rev);
+    assert_eq!(center_px(&mut eng), giant_only, "loss before publication must leave only durable giant paint");
+}
+
+#[test]
+fn pooled_contact_live_color_change_red_to_blue_matches_ordinary_undo_save_and_reopen() {
+    use layer_core::StrokeInk;
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    struct OrdinaryPath(WgpuRasterizer);
+    impl CanvasRenderer for OrdinaryPath {
+        type Error = <WgpuRasterizer as CanvasRenderer>::Error;
+        fn wet_status(&mut self) -> layer_render::WetStatus { self.0.wet_status() }
+        fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.0.end_wash(target, pending); }
+        fn set_display_rate(&mut self, hertz: u32) { self.0.set_display_rate(hertz); }
+        fn is_preparation_pending(error: &Self::Error) -> bool { WgpuRasterizer::is_preparation_pending(error) }
+        fn is_memory_refusal(error: &Self::Error) -> bool { WgpuRasterizer::is_memory_refusal(error) }
+        fn is_renderer_unavailable(error: &Self::Error) -> bool { WgpuRasterizer::is_renderer_unavailable(error) }
+        fn document_color(&self) -> layer_core::color::DocumentColor { self.0.document_color() }
+        fn supports_tiled_sources(&self) -> bool { false }
+        fn supports_raster_damage(&self) -> bool { self.0.supports_raster_damage() }
+        fn submission_turn(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
+            self.0.submission_turn(packet, preview)
+        }
+        fn submit_ready(&mut self, ready: layer_render::ReadySubmission, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+            self.0.submit_ready(ready, packet)
+        }
+        fn submit_when_ready(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.0.submit_when_ready(packet, preview)
+        }
+        fn poll_pending(&mut self, view: ViewState) -> Result<(), Self::Error> { self.0.poll_pending(view) }
+        fn has_pending_submission(&self) -> bool { self.0.has_pending_submission() }
+        fn set_stamp_display(&mut self, display: layer_render::StampDisplay) { self.0.set_stamp_display(display); }
+        fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: layer_core::StrokeId) { self.0.cancel_active_stamp(target, stroke_id); }
+        fn set_working_layer(&mut self, layer: Option<layer_core::OccurrenceHandle>) { self.0.set_working_layer(layer); }
+        fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.0.take_refused_stroke() }
+        fn can_submit(&self) -> bool { self.0.can_submit() }
+        fn can_capture_raster(&self) -> bool { self.0.can_capture_raster() }
+        fn next_frame(&self) -> layer_render::FrameDemand { self.0.next_frame() }
+        fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), Self::Error> { self.0.resize_surface(width, height) }
+        fn prepare_asset(&mut self, asset: &AssetId, image: HostImage<'_>) -> Result<(), Self::Error> { self.0.prepare_asset(asset, image) }
+        fn release_asset(&mut self, asset: &AssetId) { self.0.release_asset(asset); }
+        fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> { self.0.submit(packet) }
+        fn retire_stroke_sources(&mut self) { self.0.retire_stroke_sources(); }
+        fn take_retouch_miss(&mut self) -> Option<layer_core::StrokeId> { self.0.take_retouch_miss() }
+    }
+
+    let extent = [768u32, 512];
+    let make_doc = || {
+        layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames {
+                paint: "Paint".into(),
+                paper: "Paper".into(),
+            },
+        )
+    };
+    let doc_pooled = make_doc();
+    let doc_ord = make_doc();
+    let view = ViewState {
+        width_px: extent[0],
+        height_px: extent[1],
+        document_to_surface: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let transform = ViewTransform {
+        revision: 1,
+        surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+
+    let mut r_pooled = WgpuRasterizer::new_native_headless(doc_pooled.composition().color).unwrap();
+    r_pooled.resize_surface(extent[0], extent[1]).unwrap();
+    let (mut in_pooled, mut eng_pooled) = {
+        let (tx, rx) = input_queue(256);
+        (tx, CanvasEngine::new(r_pooled, doc_pooled, rx, view, transform).unwrap())
+    };
+    eng_pooled
+        .set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() })
+        .unwrap();
+
+    let mut r_ord = WgpuRasterizer::new_native_headless(doc_ord.composition().color).unwrap();
+    r_ord.resize_surface(extent[0], extent[1]).unwrap();
+    let (mut in_ord, mut eng_ord) = {
+        let (tx, rx) = input_queue(256);
+        (tx, CanvasEngine::new(OrdinaryPath(r_ord), doc_ord, rx, view, transform).unwrap())
+    };
+    eng_ord
+        .set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() })
+        .unwrap();
+
+    let pump_pooled = |e: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            e.render_frame().unwrap();
+            e.backend_mut().wait_idle().unwrap();
+            let _ = e.poll_stamp_publication().unwrap();
+            if !e.has_pending_input()
+                && !e.has_pending_document_edits()
+                && !e.has_active_stroke()
+                && !matches!(
+                    e.frame_demand(),
+                    layer_render::FrameDemand::Work | layer_render::FrameDemand::Animate
+                )
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "pooled engine failed to settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        e.render_frame().unwrap();
+        e.backend_mut().wait_idle().unwrap();
+    };
+    let pump_ord = |e: &mut CanvasEngine<OrdinaryPath>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            e.render_frame().unwrap();
+            e.backend_mut().0.wait_idle().unwrap();
+            let _ = e.poll_stamp_publication().unwrap();
+            if !e.has_pending_input()
+                && !e.has_pending_document_edits()
+                && !e.has_active_stroke()
+                && !matches!(
+                    e.frame_demand(),
+                    layer_render::FrameDemand::Work | layer_render::FrameDemand::Animate
+                )
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "ordinary engine failed to settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        e.render_frame().unwrap();
+        e.backend_mut().0.wait_idle().unwrap();
+    };
+    let mk_ev = |seq: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        sequence: seq,
+        timestamp_ns: seq * 8_000_000,
+        device_id: 1,
+        tool: ToolKind::Pen,
+        phase,
+        surface_position: layer_core::Point { x, y },
+        pressure: 1.0,
+        distance: 0.0,
+        tilt_radians: [0.0, 0.0],
+        twist_radians: 0.0,
+        view_revision: 1,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    pump_pooled(&mut eng_pooled);
+    pump_ord(&mut eng_ord);
+    let blank = eng_pooled.backend_mut().readback_srgb_rgba8().unwrap();
+
+    let red = [0.88f32, 0.12, 0.10, 1.0];
+    let blue = [0.08f32, 0.24, 0.90, 1.0];
+    let red_color = RgbColor::from_linear(RgbSpace::Srgb, red).unwrap();
+    let blue_color = RgbColor::from_linear(RgbSpace::Srgb, blue).unwrap();
+
+    let mut giant = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+    giant.diameter = layer_engine::POOLED_ABOVE_PX + 1.0;
+    giant.opacity = 0.75;
+    giant.flow = 0.55;
+    giant.color_rgba_linear = red;
+    giant.stabilization.strength = 0.0;
+    giant.taper.mode = layer_core::TaperMode::Off;
+
+    eng_pooled.set_brush(giant.clone()).unwrap();
+    eng_pooled.set_paint_color(red_color);
+    eng_ord.set_brush(giant.clone()).unwrap();
+    eng_ord.set_paint_color(red_color);
+
+    let subs_pooled = eng_pooled.backend().metrics().submissions;
+    let subs_ord = eng_ord.backend().0.metrics().submissions;
+    let d1 = mk_ev(1, PenPhase::Down, 180.0, 256.0);
+    let m1 = mk_ev(2, PenPhase::Move, 260.0, 256.0);
+    eng_pooled.capture_queued_contact(d1);
+    in_pooled.push(d1).unwrap();
+    in_pooled.push(m1).unwrap();
+    eng_ord.capture_queued_contact(d1);
+    in_ord.push(d1).unwrap();
+    in_ord.push(m1).unwrap();
+
+    let prefix_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while eng_pooled.has_pending_input()
+        || eng_pooled.backend().metrics().submissions == subs_pooled
+        || eng_pooled.backend().has_pending_submission()
+        || eng_ord.has_pending_input()
+        || eng_ord.backend().0.metrics().submissions == subs_ord
+        || eng_ord.backend().0.has_pending_submission()
+    {
+        eng_pooled.render_frame().unwrap();
+        eng_pooled.backend_mut().wait_idle().unwrap();
+        eng_ord.render_frame().unwrap();
+        eng_ord.backend_mut().0.wait_idle().unwrap();
+        assert!(std::time::Instant::now() < prefix_deadline, "prefix frames did not submit");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(eng_pooled.has_active_stroke() && !eng_pooled.has_pending_document_edits());
+    assert!(eng_ord.has_active_stroke() && !eng_ord.has_pending_document_edits());
+
+    let blue_ink = StrokeInk {
+        color: blue,
+        ..StrokeInk::from_brush(&giant)
+    };
+    let m2 = mk_ev(3, PenPhase::Move, 520.0, 256.0);
+    let u = mk_ev(4, PenPhase::Up, 580.0, 256.0);
+    in_pooled.push(m2).unwrap();
+    eng_pooled.queue_ink_change(m2, blue_ink);
+    in_pooled.push(u).unwrap();
+    in_ord.push(m2).unwrap();
+    eng_ord.queue_ink_change(m2, blue_ink);
+    in_ord.push(u).unwrap();
+
+    pump_pooled(&mut eng_pooled);
+    pump_ord(&mut eng_ord);
+
+    assert_eq!(eng_pooled.undo_len(), 1);
+    assert_eq!(eng_ord.undo_len(), 1);
+    assert_eq!(eng_pooled.take_used_colors().collect::<Vec<_>>(), vec![blue_color]);
+    assert_eq!(eng_ord.take_used_colors().collect::<Vec<_>>(), vec![blue_color]);
+
+    let pooled_rgba = eng_pooled.backend_mut().readback_srgb_rgba8().unwrap();
+    let ord_rgba = eng_ord.backend_mut().0.readback_srgb_rgba8().unwrap();
+    assert_eq!(pooled_rgba.len(), ord_rgba.len());
+    let mut max_diff = 0i32;
+    let mut worst_px = 0usize;
+    for (i, (a, b)) in pooled_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(ord_rgba.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let d = (0..4).map(|c| (i32::from(a[c]) - i32::from(b[c])).abs()).max().unwrap();
+        if d > max_diff {
+            max_diff = d;
+            worst_px = i;
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "pooled red->blue differs from ordinary by {max_diff} at px {worst_px}: pooled={:?} ord={:?}",
+        &pooled_rgba[worst_px * 4..worst_px * 4 + 4],
+        &ord_rgba[worst_px * 4..worst_px * 4 + 4],
+    );
+    let mid = ((256 * extent[0] + 384) * 4) as usize;
+    assert!(
+        pooled_rgba[mid] > 80 && pooled_rgba[mid + 2] > 120 && pooled_rgba[mid + 3] > 180,
+        "expected blended red+blue pixels at center, got {:?}",
+        &pooled_rgba[mid..mid + 4],
+    );
+
+    let capture = eng_pooled.capture_artwork(1).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut bytes = Vec::new();
+    layer_core::package::codec::PreparedPackage::prepare(&capture, None, &cancel)
+        .unwrap()
+        .write(&mut bytes, &cancel)
+        .unwrap();
+    let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+    let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } =
+        layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap()
+    else {
+        panic!("expected saved artwork");
+    };
+    let reopened = layer_core::Document::from_artwork(artwork).unwrap();
+    let mut r_reopen = WgpuRasterizer::new_native_headless(reopened.composition().color).unwrap();
+    r_reopen.resize_surface(extent[0], extent[1]).unwrap();
+    let (_tx_reopen, mut eng_reopen) = {
+        let (tx, rx) = input_queue(32);
+        (tx, CanvasEngine::new(r_reopen, reopened, rx, view, transform).unwrap())
+    };
+    pump_pooled(&mut eng_reopen);
+    assert_eq!(
+        eng_reopen.backend_mut().readback_srgb_rgba8().unwrap(),
+        pooled_rgba,
+        "saved and reopened red->blue giant stroke must match"
+    );
+
+    assert!(eng_pooled.undo().unwrap());
+    pump_pooled(&mut eng_pooled);
+    assert_eq!(
+        eng_pooled.backend_mut().readback_srgb_rgba8().unwrap(),
+        blank,
+        "one Undo must restore the blank canvas"
+    );
+}
+
+#[test]
+fn pooled_contact_memory_refusal_at_promotion_keeps_prefix_used_color_and_next_stroke() {
+    use layer_core::StrokeInk;
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let doc_extent = [2048u32, 2048];
+    let extent = [512u32, 512];
+    let doc = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        doc_extent[0],
+        doc_extent[1],
+        layer_core::DocumentNames {
+            paint: "Paint".into(),
+            paper: "Paper".into(),
+        },
+    );
+    let view = ViewState {
+        width_px: extent[0],
+        height_px: extent[1],
+        document_to_surface: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let transform = ViewTransform {
+        revision: 1,
+        surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        host_default_bytes: Some(2 << 30),
+        override_bytes: Some(2 << 30),
+        ..Default::default()
+    });
+    let roomy = layer_core::DeviceMemoryFacts {
+        budget_bytes: Some(512 << 20),
+        ..Default::default()
+    };
+    let mut renderer = *WgpuRasterizer::new_native_headless_in(
+        doc.composition().color,
+        roomy,
+        budget.clone(),
+    )
+    .unwrap();
+    let device = renderer.renderer_factory().memory_device();
+    renderer.resize_surface(extent[0], extent[1]).unwrap();
+    let (mut input, mut eng) = {
+        let (tx, rx) = input_queue(256);
+        (tx, CanvasEngine::new(renderer, doc, rx, view, transform).unwrap())
+    };
+    eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+
+    let pump = |e: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            e.render_frame().unwrap();
+            e.backend_mut().wait_idle().unwrap();
+            let _ = e.poll_stamp_publication().unwrap();
+            if !e.has_pending_input()
+                && !e.has_pending_document_edits()
+                && !e.has_active_stroke()
+                && !matches!(
+                    e.frame_demand(),
+                    layer_render::FrameDemand::Work | layer_render::FrameDemand::Animate
+                )
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "engine failed to settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        e.render_frame().unwrap();
+        e.backend_mut().wait_idle().unwrap();
+    };
+    let center_px = |e: &mut CanvasEngine<WgpuRasterizer>| -> [u8; 4] {
+        let rgba = e.backend_mut().readback_srgb_rgba8().unwrap();
+        let idx = ((256 * doc_extent[0] + 256) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    let mk_ev = |seq: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        sequence: seq,
+        timestamp_ns: seq * 8_000_000,
+        device_id: 1,
+        tool: ToolKind::Pen,
+        phase,
+        surface_position: layer_core::Point { x, y },
+        pressure: 1.0,
+        distance: 0.0,
+        tilt_radians: [0.0, 0.0],
+        twist_radians: 0.0,
+        view_revision: 1,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    pump(&mut eng);
+
+    let red = [0.88f32, 0.12, 0.10, 1.0];
+    let blue = [0.08f32, 0.24, 0.90, 1.0];
+    let green = [0.10f32, 0.82, 0.18, 1.0];
+    let red_color = RgbColor::from_linear(RgbSpace::Srgb, red).unwrap();
+    let green_color = RgbColor::from_linear(RgbSpace::Srgb, green).unwrap();
+
+    let mut giant = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+    giant.diameter = layer_engine::POOLED_ABOVE_PX + 1.0;
+    giant.opacity = 0.85;
+    giant.flow = 1.0;
+    giant.color_rgba_linear = red;
+    giant.stabilization.filter = layer_core::InputFilter::Causal;
+    giant.stabilization.strength = 0.0;
+    giant.taper.mode = layer_core::TaperMode::Off;
+    eng.set_brush(giant.clone()).unwrap();
+    eng.set_paint_color(red_color);
+
+    let subs_before = eng.backend().metrics().submissions;
+    let d1 = mk_ev(1, PenPhase::Down, 180.0, 256.0);
+    let m1a = mk_ev(2, PenPhase::Move, 260.0, 256.0);
+    let m1b = mk_ev(3, PenPhase::Move, 260.0, 256.0);
+    eng.capture_queued_contact(d1);
+    input.push(d1).unwrap();
+    input.push(m1a).unwrap();
+    input.push(m1b).unwrap();
+    let prefix_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while eng.has_pending_input()
+        || eng.backend().metrics().submissions == subs_before
+        || eng.backend().has_pending_submission()
+    {
+        eng.render_frame().unwrap();
+        eng.backend_mut().wait_idle().unwrap();
+        assert!(std::time::Instant::now() < prefix_deadline, "red prefix frame did not submit");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(eng.has_active_stroke() && !eng.has_pending_document_edits());
+    assert_eq!(eng.metrics().stroke_memory_refusals, 0);
+    let red_prefix_rgba = eng.backend_mut().readback_srgb_rgba8().unwrap();
+    let red_center = center_px(&mut eng);
+    assert!(
+        red_center[0] > 200 && red_center[0] > red_center[2].saturating_add(30) && red_center[3] == 255,
+        "red prefix must draw before promotion refusal: {red_center:?}"
+    );
+
+    budget.flush_reports();
+    let snap = budget
+        .snapshot()
+        .devices
+        .into_iter()
+        .find(|d| d.device == device)
+        .unwrap();
+    budget.update_device(
+        device,
+        layer_core::DeviceMemoryFacts {
+            fixed_bytes: snap.limit_bytes,
+            ..roomy
+        },
+    );
+    budget.flush_reports();
+
+    let blue_ink = StrokeInk {
+        color: blue,
+        ..StrokeInk::from_brush(&giant)
+    };
+    let m2 = mk_ev(4, PenPhase::Move, 420.0, 256.0);
+    let u1 = mk_ev(5, PenPhase::Up, 480.0, 256.0);
+    input.push(m2).unwrap();
+    eng.queue_ink_change(m2, blue_ink);
+    input.push(u1).unwrap();
+
+    let refusal_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while eng.metrics().stroke_memory_refusals == 0 {
+        eng.render_frame().unwrap();
+        eng.backend_mut().wait_idle().unwrap();
+        let _ = eng.poll_stamp_publication().unwrap();
+        assert!(
+            std::time::Instant::now() < refusal_deadline,
+            "promotion under exhausted budget did not trigger memory refusal"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(eng.metrics().stroke_memory_refusals, 1);
+
+    budget.update_device(device, roomy);
+    budget.flush_reports();
+    pump(&mut eng);
+
+    assert_eq!(eng.undo_len(), 1);
+    assert_eq!(
+        eng.take_used_colors().collect::<Vec<_>>(),
+        vec![red_color],
+        "Used color must be the last color really drawn (red), not the refused blue"
+    );
+    let after_refusal_rgba = eng.backend_mut().readback_srgb_rgba8().unwrap();
+    let (max_diff, worst_px) = after_refusal_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(red_prefix_rgba.as_chunks::<4>().0.iter())
+        .enumerate()
+        .map(|(i, (a, b))| {
+            let d = (0..4)
+                .map(|c| (i32::from(a[c]) - i32::from(b[c])).abs())
+                .max()
+                .unwrap();
+            (d, i)
+        })
+        .max_by_key(|&(d, _)| d)
+        .unwrap_or((0, 0));
+    assert!(
+        max_diff <= 1,
+        "paint drawn before promotion refusal must stay unchanged (max_diff={max_diff} at px {worst_px}: before={:?} after={:?}, center before={red_center:?} after={:?})",
+        &red_prefix_rgba[worst_px * 4..worst_px * 4 + 4],
+        &after_refusal_rgba[worst_px * 4..worst_px * 4 + 4],
+        center_px(&mut eng),
+    );
+
+    let mut next_brush = giant;
+    next_brush.color_rgba_linear = green;
+    next_brush.opacity = 1.0;
+    next_brush.flow = 1.0;
+    eng.set_brush(next_brush).unwrap();
+    eng.set_paint_color(green_color);
+    let d2 = mk_ev(6, PenPhase::Down, 256.0, 256.0);
+    eng.capture_queued_contact(d2);
+    input.push(d2).unwrap();
+    input.push(mk_ev(7, PenPhase::Up, 264.0, 256.0)).unwrap();
+    pump(&mut eng);
+
+    assert_eq!(eng.metrics().stroke_memory_refusals, 1);
+    assert_eq!(eng.undo_len(), 2);
+    assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![green_color]);
+    let after_next = center_px(&mut eng);
+    assert!(
+        after_next[1] > 180 && after_next[1] > after_next[0] && after_next[3] > 200,
+        "next stroke after refusal must paint cleanly: {after_next:?}"
+    );
 }

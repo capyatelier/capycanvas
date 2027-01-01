@@ -253,6 +253,19 @@ pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_ro
 pub use art_layers::{
     GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerEditTarget, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
 };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PenRoute {
+    DropPredicted,
+    Blocked,
+    SelectionBrush,
+    SelectionMaskToolNotice,
+    Region,
+    Navigation,
+    Eyedropper,
+    LayerTool,
+    Paint(ruler_choosing::RechooseTarget),
+}
+
 #[path = "application_menu.rs"]
 mod application_menu;
 #[path = "command_catalog.rs"]
@@ -6902,24 +6915,107 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn pen_inner(&mut self, event: PenEvent, down: Option<&layer_engine::ContactSettings>, ink: Option<layer_core::StrokeInk>) -> Result<(), PenEvent> {
-        let finger_object = event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open();
+    fn pen_route(
+        &self,
+        event: &PenEvent,
+        down: Option<&layer_engine::ContactSettings>,
+    ) -> PenRoute {
+        let finger_object = event.tool == layer_engine::ToolKind::Finger
+            && self.finger.object.is_some()
+            && !self.typing.open();
         if event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && (finger_object || self.layer_interaction.tool != LayerCanvasTool::Paint)
         {
-            return Ok(());
+            return PenRoute::DropPredicted;
         }
         if self.rendering_suspended
             || self.content_bounds.baking()
             || self.workspace_transition
             || (self.workspace_read_only() && event.phase == PenPhase::Down)
         {
-            self.retire_paint_contact_if_held(&event);
+            return PenRoute::Blocked;
+        }
+        if self.trying() && self.eyedropper.picking.previous.is_none() {
+            return PenRoute::Blocked;
+        }
+        if !finger_object && self.paints_selection() {
+            return PenRoute::SelectionBrush;
+        }
+        if !finger_object
+            && self.selection_masks.target().is_some()
+            && !self.tonal_active()
+            && !matches!(
+                self.layer_interaction.tool,
+                LayerCanvasTool::Hand
+                    | LayerCanvasTool::Zoom
+                    | LayerCanvasTool::RotateView
+                    | LayerCanvasTool::Region { fill: true, .. }
+                    | LayerCanvasTool::Gradient { .. }
+            )
+        {
+            return PenRoute::SelectionMaskToolNotice;
+        }
+        if !finger_object
+            && self.layer_interaction.tool.region().is_some()
+            && !matches!(
+                self.layer_interaction.tool,
+                LayerCanvasTool::EncloseFill { .. }
+            )
+        {
+            return PenRoute::Region;
+        }
+        if !finger_object && self.layer_interaction.tool.navigation().is_some() {
+            return PenRoute::Navigation;
+        }
+        let kind = PointerKind::from(event.tool);
+        if !finger_object
+            && (self.eyedropper.picking.previous.is_some()
+                || self
+                    .eyedropper
+                    .picking
+                    .consumed
+                    .contains(&(kind, event.device_id)))
+        {
+            return PenRoute::Eyedropper;
+        }
+        if finger_object || self.layer_interaction.tool != LayerCanvasTool::Paint {
+            return PenRoute::LayerTool;
+        }
+        let target = self.rechoose_target(event).unwrap_or_else(|| {
+            if self.vector_lines.erasing()
+                || (event.phase == PenPhase::Down
+                    && self.vector_erasing_layer_for(event, down).is_some())
+            {
+                ruler_choosing::RechooseTarget::VectorErase(self.state.settings.vector_eraser)
+            } else if self.vector_lines.active()
+                || (event.phase == PenPhase::Down && self.vector_drawing_layer_for(down).is_some())
+            {
+                ruler_choosing::RechooseTarget::VectorLine
+            } else {
+                ruler_choosing::RechooseTarget::Paint
+            }
+        });
+        PenRoute::Paint(target)
+    }
+
+    pub(super) fn contact_paints_current_layer(
+        &self,
+        event: &PenEvent,
+        down: Option<&layer_engine::ContactSettings>,
+    ) -> bool {
+        !self.typing.open()
+            && matches!(
+                self.pen_route(event, down),
+                PenRoute::Paint(ruler_choosing::RechooseTarget::Paint)
+            )
+    }
+
+    fn pen_inner(&mut self, event: PenEvent, down: Option<&layer_engine::ContactSettings>, ink: Option<layer_core::StrokeInk>) -> Result<(), PenEvent> {
+        let route = self.pen_route(&event, down);
+        if matches!(route, PenRoute::DropPredicted) {
             return Ok(());
         }
-        if self.trying()
-            && self.eyedropper.picking.previous.is_none()
-        {
+        if matches!(route, PenRoute::Blocked) {
             self.retire_paint_contact_if_held(&event);
             return Ok(());
         }
@@ -6931,36 +7027,34 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             self.notify(error);
         }
-        if !finger_object && self.paints_selection() {
-            self.retire_paint_contact_if_held(&event);
-            if let Err(error) = self.selection_brush_pen(event) { self.notify(error); }
-            return Ok(());
-        }
-        if !finger_object && self.selection_masks.target().is_some() && !self.tonal_active()
-            && !matches!(self.layer_interaction.tool, LayerCanvasTool::Hand | LayerCanvasTool::Zoom | LayerCanvasTool::RotateView | LayerCanvasTool::Region { fill: true, .. } | LayerCanvasTool::Gradient { .. }) {
-            self.retire_paint_contact_if_held(&event);
-            if event.phase == PenPhase::Down { self.raise_message_notice(MessageId::COMMANDS_SELECTION_MASK_TOOLS); }
-            return Ok(());
-        }
-        if !finger_object && self.layer_interaction.tool.region().is_some()
-            && !matches!(self.layer_interaction.tool, LayerCanvasTool::EncloseFill { .. }) {
-            self.retire_paint_contact_if_held(&event);
-            if self.contact_waits_for_raster_backing(&event) { return Err(event); }
-            self.region_pen(event);
-            return Ok(());
-        }
-        if !finger_object && self.layer_interaction.tool.navigation().is_some() {
-            self.retire_paint_contact_if_held(&event);
-            return Ok(());
-        }
-        let kind = PointerKind::from(event.tool);
-        if !finger_object && (self.eyedropper.picking.previous.is_some()
-            || self.eyedropper.picking.consumed.contains(&(kind, event.device_id))) {
-            self.retire_paint_contact_if_held(&event);
-            if event.phase == PenPhase::Hover {
-                self.cursor_input(Some(event));
-            } else {
-                if let Ok(Some(picked)) = self.color_picker_input(&UiInput::Pointer {
+        match route {
+            PenRoute::DropPredicted | PenRoute::Blocked => Ok(()),
+            PenRoute::SelectionBrush => {
+                self.retire_paint_contact_if_held(&event);
+                if let Err(error) = self.selection_brush_pen(event) { self.notify(error); }
+                Ok(())
+            }
+            PenRoute::SelectionMaskToolNotice => {
+                self.retire_paint_contact_if_held(&event);
+                if event.phase == PenPhase::Down { self.raise_message_notice(MessageId::COMMANDS_SELECTION_MASK_TOOLS); }
+                Ok(())
+            }
+            PenRoute::Region => {
+                self.retire_paint_contact_if_held(&event);
+                if self.contact_waits_for_raster_backing(&event) { return Err(event); }
+                self.region_pen(event);
+                Ok(())
+            }
+            PenRoute::Navigation => {
+                self.retire_paint_contact_if_held(&event);
+                Ok(())
+            }
+            PenRoute::Eyedropper => {
+                let kind = PointerKind::from(event.tool);
+                self.retire_paint_contact_if_held(&event);
+                if event.phase == PenPhase::Hover {
+                    self.cursor_input(Some(event));
+                } else if let Ok(Some(picked)) = self.color_picker_input(&UiInput::Pointer {
                     id: event.device_id, phase: match event.phase {
                         PenPhase::Down => ContactPhase::Down, PenPhase::Up => ContactPhase::Up,
                         PenPhase::Cancel => ContactPhase::Cancel, _ => ContactPhase::Move,
@@ -6971,44 +7065,30 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }) {
                     self.defer_publication(picked);
                 }
+                Ok(())
             }
-            return Ok(());
-        }
-        let layer_tool = finger_object || self.layer_interaction.tool != LayerCanvasTool::Paint;
-        if layer_tool {
-            if event.phase == PenPhase::Down {
-                if !self.drop_held_controls() { return Err(event); }
-                self.engine.invalidate_live_edit();
-            }
-            self.retire_paint_contact_if_held(&event);
-            if self.contact_waits_for_raster_backing(&event) { return Err(event); }
-            if let Err(error) = self.layer_pen(event) {
-                let _ = self.cancel_layer_gesture();
-                self.notify(error);
-            }
-            if matches!(event.phase, PenPhase::Down | PenPhase::Up | PenPhase::Cancel) {
-                let settled = if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) { self.settle_open_step() } else { 0 };
-                if settled != 0 || self.refresh_commands() {
-                    self.defer_publication(UiChange { regions: regions::COMMANDS, ..Default::default() });
+            PenRoute::LayerTool => {
+                if event.phase == PenPhase::Down {
+                    if !self.drop_held_controls() { return Err(event); }
+                    self.engine.invalidate_live_edit();
                 }
+                self.retire_paint_contact_if_held(&event);
+                if self.contact_waits_for_raster_backing(&event) { return Err(event); }
+                if let Err(error) = self.layer_pen(event) {
+                    let _ = self.cancel_layer_gesture();
+                    self.notify(error);
+                }
+                if matches!(event.phase, PenPhase::Down | PenPhase::Up | PenPhase::Cancel) {
+                    let settled = if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) { self.settle_open_step() } else { 0 };
+                    if settled != 0 || self.refresh_commands() {
+                        self.defer_publication(UiChange { regions: regions::COMMANDS, ..Default::default() });
+                    }
+                }
+                self.input_pending = true;
+                Ok(())
             }
-            self.input_pending = true;
-            return Ok(());
+            PenRoute::Paint(target) => self.rechoose_pen(target, event, down, ink),
         }
-        let target = self.rechoose_target(&event).unwrap_or_else(|| {
-            if self.vector_lines.erasing()
-                || (event.phase == PenPhase::Down && self.vector_erasing_layer_for(&event, down).is_some())
-            {
-                ruler_choosing::RechooseTarget::VectorErase(self.state.settings.vector_eraser)
-            } else if self.vector_lines.active()
-                || (event.phase == PenPhase::Down && self.vector_drawing_layer_for(down).is_some())
-            {
-                ruler_choosing::RechooseTarget::VectorLine
-            } else {
-                ruler_choosing::RechooseTarget::Paint
-            }
-        });
-        self.rechoose_pen(target, event, down, ink)
     }
 
     fn deliver_paint_event(
@@ -7529,6 +7609,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (undo_before, redo_before, _) = self.provisional_history_state();
         let command_activity = (self.canvas_idle(), self.navigation_idle(), undo_before, redo_before);
         let stamp_revision = self.engine.document().revision;
+        let memory_refusals = self.engine.metrics().stroke_memory_refusals;
         if let Err(cause) = self.engine.poll_stamp_publication() {
             return Err(error(cause));
         }
@@ -7570,7 +7651,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let clone_source = self.engine.clone_source();
         let budget_completions=self.engine.metrics().input_budget_completions;
         let tile_refusals=self.engine.metrics().saved_tile_refusals;
-        let memory_refusals=self.engine.metrics().stroke_memory_refusals;
         self.engine.settle_wet().map_err(error)?;
         changed |= self.poll_wet_refusals() | self.poll_file_boundary() | self.poll_parking();
         self.refresh_flowing_wet()?;

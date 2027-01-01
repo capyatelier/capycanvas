@@ -1613,6 +1613,95 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_stamp_display(display);
     }
 
+    fn selects_paint_layer(&self, action: &UiAction) -> bool {
+        if self.selection_masks.quick()
+            || self.selection_masks.target().is_some()
+            || self.operation.active()
+            || self.objects.placing()
+            || self.trying()
+            || self.typing.open()
+            || self.engine.document().working.inspect_mask.is_some()
+        {
+            return false;
+        }
+        let id = match action.unscoped() {
+            UiAction::SelectLayer { id }
+            | UiAction::Layer {
+                action:
+                    LayerAction::Select { id, mask: false }
+                    | LayerAction::SelectContent { id }
+                    | LayerAction::SelectRow {
+                        id,
+                        extend: false,
+                        toggle: false,
+                    },
+            } => *id,
+            UiAction::Layer {
+                action: LayerAction::SelectAdjacent { above },
+            } => {
+                let Some(id) = self.adjacent_layer_row(*above) else {
+                    return false;
+                };
+                id
+            }
+            _ => return false,
+        };
+        let Ok(handle) = occurrence_handle(id) else {
+            return false;
+        };
+        let doc = self.engine.document();
+        let scene = doc.scene();
+        scene
+            .occurrence(handle)
+            .is_some_and(|o| o.kind() == LayerKind::Paint)
+            && matches!(scene.source_target(handle), Some(SourceTarget::Paint(_)))
+            && !layer_core::paper::is_paper_layer(scene, handle)
+            && !self.layer_interaction.hidden_by_group(doc, handle)
+    }
+
+    fn action_passes_raster_backing(&self, action: &UiAction) -> bool {
+        let action = action.unscoped();
+        held_actions::selects_tool(action)
+            || configures_brush(action)
+            || (self.files.pending.is_none()
+                && !self.region_tools.publishing_edit()
+                && (configures_transform(action)
+                    || (self.selects_paint_layer(action)
+                        && self.engine.settled_stamp_copy_pending())))
+    }
+
+    fn contact_passes_stamp_copy(
+        &self,
+        event: &PenEvent,
+        start: Option<&CapturedPenStart>,
+    ) -> bool {
+        if self.files.pending.is_some()
+            || self.file_boundary_pending()
+            || self.region_tools.publishing_edit()
+            || self.fill_waits_for_commit()
+            || self.finger_tool_pending(event)
+        {
+            return false;
+        }
+        if starts_contact(event) {
+            if start.is_some_and(|s| s.resolved.is_none()) {
+                return false;
+            }
+            let resolved = start.and_then(|s| s.resolved.as_ref());
+            if !self.engine.settled_stamp_copy_open()
+                || !self.contact_paints_current_layer(event, resolved)
+                || !self.engine.down_uses_stamp_storage_for(event, resolved)
+            {
+                return false;
+            }
+            return self.engine.settled_stamp_copy_pending();
+        }
+        matches!(event.phase, PenPhase::Move | PenPhase::Cancel)
+            && self.pen_contact
+            && self.live_pen_device == Some(event.device_id)
+            && self.contact_paints_current_layer(event, None)
+    }
+
     fn edits_pending(&self, action: &UiAction) -> bool {
         let brush_replay = self.replaying_brush_input()
             && (configures_brush(action.unscoped()) || held_actions::selects_tool(action.unscoped()));
@@ -1627,8 +1716,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (self.pen_contact && edits_layers(action))
             || ((history || workspace) && (self.region_tools.publishing_edit() || self.files.pending.is_some()))
             || (workspace && self.stroke_lifecycle() == StrokeLifecycle::Committing)
-            || (self.engine.raster_backing_pending() && !held_actions::selects_tool(action) && !configures_brush(action)
-                && !(configures_transform(action) && self.files.pending.is_none() && !self.region_tools.publishing_edit()))
+            || (self.engine.raster_backing_pending() && !self.action_passes_raster_backing(action))
             || ((self.engine.has_pending_stroke() || self.engine.has_active_stroke())
                 && !held_actions::selects_tool(action) && !configures_brush(action))
             || (history && self.engine.history_waits_for_wet())
@@ -1880,11 +1968,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             EditInput::Action(action) => self.deferred_action_preview(action),
             EditInput::Pen { .. } => None,
         };
-        self.applying_mode() || (self.engine.raster_backing_pending()
-            && !matches!(&edit.input, EditInput::Action(_) if preview.is_none_or(|action| configures_transform(action) || configures_brush(action) || held_actions::selects_tool(action)))
-            && !matches!(&edit.input, EditInput::Pen { event, .. } if event.flags.contains(layer_engine::SampleFlags::CORRECTION))) || self.files.pending.is_some()
+        let passes_backing = match &edit.input {
+            EditInput::Action(_) => preview.is_none_or(|action| self.action_passes_raster_backing(action)),
+            EditInput::Pen { event, start, .. } => {
+                event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+                    || self.contact_passes_stamp_copy(event, start.as_deref())
+            }
+        };
+        self.applying_mode() || (self.engine.raster_backing_pending() && !passes_backing) || self.files.pending.is_some()
             || matches!(&edit.input, EditInput::Action(_)) && self.fill_waits_for_commit()
-            || matches!(&edit.input, EditInput::Pen { event, start, .. } if starts_contact(event) && (self.engine.live_edit_settle_pending() || start.as_deref().is_some_and(|s| s.blocked_by(self.queued_start_deps(None))) || !self.contact_paint_ready_for(event, start.as_deref())) || self.contact_waits_for_raster_backing(event))
+            || matches!(&edit.input, EditInput::Pen { event, start, .. } if starts_contact(event) && (self.engine.live_edit_settle_pending() || start.as_deref().is_some_and(|s| s.blocked_by(self.queued_start_deps(None))) || !self.contact_paint_ready_for(event, start.as_deref())) || (!passes_backing && self.contact_waits_for_raster_backing(event)))
             || edit.capture.is_some_and(|(capture, _)| self.engine.wet_capture(capture).is_none())
             || matches!(preview, Some(UiAction::Invoke { command: CommandId::Undo | CommandId::Redo }) if self.engine.history_waits_for_wet())
             || (self.engine.live_edit_settle_pending()

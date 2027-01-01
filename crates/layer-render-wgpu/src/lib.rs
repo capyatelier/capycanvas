@@ -2669,12 +2669,20 @@ impl WgpuRasterizer {
                 self.require_brush(&required.compute, &mut compiling.compute);
             }
         }
+        let pooled_plan = if packet.dab_batches.iter().any(is_pooled_contact_batch) {
+            brush_tiles::plan_packet(packet, |target| packet.scene.target_extent(target))
+                .ok()
+                .and_then(|plans| self.build_pooled_contact_plan(packet, &plans))
+        } else {
+            None
+        };
         let stamp_reqs = self.stamp.packet_requirements(
             &self.device,
             &packet,
             self.device.working_space(),
             self.document_color.depth,
             self.live_edit_frame.is_some(),
+            pooled_plan.as_ref(),
             |style, mask| self.dispatched_accum_variants(style, mask),
         );
         let include_half = stamp_reqs.half;
@@ -4494,6 +4502,7 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: StrokeId) {
         self.stamp.cancel_active_target(target, stroke_id);
+        self.stamp.clear_contact_tip_reservation();
         self.release_stamp_reservation();
     }
     fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
@@ -5349,6 +5358,7 @@ impl WgpuRasterizer {
         self.frame_pace.start(&self.device, &self.queue);
         self.activate_presentation(packet.scene);
         if let Err(error) = self.prepare_moving_projection(packet) {
+            self.stamp.clear_contact_tip_reservation();
             self.release_stamp_reservation();
             self.pooled_contact_plan = None;
             return Err(error);
@@ -5359,6 +5369,9 @@ impl WgpuRasterizer {
         let had_settling = self.settling.is_some();
         let result = self.submit_frame_inner(packet, native_commit, false, settling, begun, now);
         self.reconcile_stamp_frame();
+        if result.is_err() || self.metrics.submissions == submitted {
+            self.stamp.clear_contact_tip_reservation();
+        }
         if self.wash_work.is_none() { self.abandon_wet(); }
         self.wet_plan = Default::default();
         self.wet_growth_reservation = None;
@@ -6093,6 +6106,7 @@ impl WgpuRasterizer {
             Some(live) if live.mode == layer_render::LiveEditFrameMode::Settle => (live.step_work, false),
             _ => (layer_render::paint_work(packet.dab_batches, packet.dabs, |t| self.target_extent(t)), false),
         };
+        self.prepare_pooled_contact_blocks(&mut encoder)?;
         for (index, batch) in packet.dab_batches.iter().enumerate() {
             if index >= leading {
                 self.run_wet(index, painting, frame_start, &mut encoder)?;

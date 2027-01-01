@@ -530,6 +530,48 @@ impl DabStyle {
         layer_core::is_hard_contact(self.execution, self.contact, self.rendering)
     }
 
+    pub fn supports_pooled_contact(
+        &self,
+        color: layer_core::color::DocumentColor,
+        brush: &layer_core::BrushSnapshot,
+    ) -> bool {
+        color.space == layer_core::color::RgbSpace::Srgb
+            && color.depth == layer_core::color::SampleDepth::U8
+            && matches!(
+                self.blend_space,
+                layer_core::BlendSpace::Linear | layer_core::BlendSpace::Perceptual
+            )
+            && self.execution == BrushExecution::Dry
+            && self.rendering.accumulation == layer_core::BrushAccumulation::Uniform
+            && self.rendering.blend_mode == layer_core::BrushBlendMode::Normal
+            && matches!(self.mode, DabMode::Paint | DabMode::Erase)
+            && !self.is_stamp()
+            && self.contact.is_some_and(|c| c.dry.is_none())
+            && self.transport.is_none()
+            && self.retouch.is_none()
+            && self.second_brush.is_none()
+            && self.second_color_tip.is_none()
+            && !self.wet_mix.is_active()
+            && !brush.wet_mix.is_active()
+            && self.rendering.wet_edge <= 0.0
+            && self.rendering.burnt_edge <= 0.0
+            && !self.recursive_mixing
+            && !brush.is_recursive_mixing()
+            && (self.mode == DabMode::Erase
+                || (!brush.dab_color_varies()
+                    && !brush.active_tip_colors()
+                    && !self
+                        .tip_colors
+                        .iter()
+                        .any(|c| c.is_some_and(layer_core::PictureColor::is_active))
+                    && brush.active_ribbon_color().is_none()
+                    && self
+                        .grain
+                        .as_ref()
+                        .and_then(|g| g.color)
+                        .is_none_or(|c| !c.is_active())))
+    }
+
     pub fn edge_softening(&self) -> EdgeSoftening {
         match self.rendering.anti_aliasing_strength {
             AntiAliasingStrength::Weak => EdgeSoftening { stamp_pixels: 1.0, ink_pixels: 1.0, thin_stamp_paint: 2.0, picture_lod: 0.0 },
@@ -926,6 +968,7 @@ pub const MATERIAL_TILE_CELLS: u64 = 8_192;
 pub const STAMP_SLOT_SIDE: u32 = 64;
 pub const MAX_WET_STAMP_PLOTS: usize = 32;
 pub const MIX_ONE_BATCH_BUDGET: u64 = 2_048;
+pub const POOLED_ABOVE_PX: f32 = 2048.0;
 
 pub fn stamp_mix_as_one_batchable(style: &DabStyle) -> bool {
     style.wet_mix.mix_as_one && style.copies() == 1 && style.mode == DabMode::Paint

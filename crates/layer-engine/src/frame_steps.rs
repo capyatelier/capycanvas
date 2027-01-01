@@ -125,6 +125,27 @@ fn is_split_stamp(batch: &DabBatch, pair_limit: Option<u64>) -> bool {
     }
 }
 
+fn is_journal_end(batch: &DabBatch) -> bool {
+    batch.kind == DabBatchKind::Persistent
+        && batch.style.uses_stamp_storage()
+        && batch.stroke_end
+}
+
+fn is_pooled_start(batch: &DabBatch) -> bool {
+    !matches!(batch.kind, DabBatchKind::RasterOperation(_))
+        && batch.style.pooled_contact
+        && batch.stroke_start
+}
+
+pub(super) fn has_completed_material_edit(batches: &[DabBatch]) -> bool {
+    batches.iter().any(|b| {
+        matches!(b.kind, DabBatchKind::RasterOperation(_))
+            || (b.kind == DabBatchKind::Persistent
+                && !b.style.uses_stamp_storage()
+                && b.stroke_end)
+    })
+}
+
 pub(super) fn paint_work(document: &Document, batches: &[DabBatch], dabs: &[Dab]) -> u64 {
     layer_render::paint_work(batches, dabs, |target| document.target_extent(target))
 }
@@ -176,8 +197,11 @@ impl FrameSteps {
                 || batch.damage.max.y - batch.damage.min.y > Self::SIDE as f32
         ));
         let stamp_split = batches.iter().enumerate().any(|(i, b)| {
-            b.kind == DabBatchKind::Persistent && b.style.is_stamp() && b.stroke_end
-                && batches[i + 1..].iter().any(|next| next.kind != DabBatchKind::Preview)
+            (is_journal_end(b)
+                && batches[i + 1..]
+                    .iter()
+                    .any(|next| next.kind != DabBatchKind::Preview || next.stroke_id != b.stroke_id))
+                || (is_pooled_start(b) && has_completed_material_edit(&batches[..i]))
         });
         let live = pair_limit.is_some() && batches.iter().any(|b| is_split_stamp(b, pair_limit));
         let work = if live { 0 } else { paint_work(document, batches, dabs) };
@@ -193,6 +217,12 @@ impl FrameSteps {
 
     fn following(end: usize, batches: &[DabBatch], pair_limit: Option<u64>) -> Option<Self> {
         (end < batches.len()).then_some(Self { batch: end, pair_limit, ..Self::default() })
+    }
+
+    pub(super) fn starts_pooled_contact(&self, batches: &[DabBatch]) -> bool {
+        self.dab_offset == 0
+            && self.resume.is_none()
+            && batches.get(self.batch).is_some_and(is_pooled_start)
     }
 
     pub fn next<'a>(
@@ -273,13 +303,19 @@ impl FrameSteps {
         while let Some(next_batch) = batches.get(end).filter(|b| {
             !matches!(b.kind, DabBatchKind::RasterOperation(_)) && !is_split_stamp(b, self.pair_limit)
         }) {
+            if end > self.batch
+                && is_pooled_start(next_batch)
+                && has_completed_material_edit(&batches[self.batch..end])
+            {
+                break;
+            }
             let more = paint_work(document, std::slice::from_ref(next_batch), dabs);
             if end > self.batch && cells.saturating_add(more) > grant {
                 break;
             }
             cells = cells.saturating_add(more);
             end += 1;
-            if next_batch.kind == DabBatchKind::Persistent && next_batch.style.is_stamp() && next_batch.stroke_end {
+            if is_journal_end(next_batch) {
                 break;
             }
         }

@@ -711,6 +711,15 @@ pub struct RasterData {
     pub watercolor: Option<RasterWatercolor>,
 }
 impl RasterData {
+    pub fn same_tiles(&self, other: &Self) -> bool {
+        self.watercolor == other.watercolor
+            && self.tiles.len() == other.tiles.len()
+            && self
+                .tiles
+                .iter()
+                .zip(other.tiles.iter())
+                .all(|((ka, ta), (kb, tb))| ka == kb && ta.same_capture(tb))
+    }
     pub fn has_plane(&self, plane: RasterPlane) -> bool {
         self.tiles.range(TileKey { plane, coordinate: [0; 2] }..=TileKey { plane, coordinate: [u32::MAX; 2] }).next().is_some()
     }
@@ -829,6 +838,13 @@ impl RasterRevision {
     }
     pub fn is_empty(&self) -> bool {
         matches!(self.try_data(), Some(Ok(data)) if data.tiles.is_empty() && data.watercolor.is_none())
+    }
+    pub fn same_tiles(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || matches!(
+                (self.try_data(), other.try_data()),
+                (Some(Ok(a)), Some(Ok(b))) if a.same_tiles(&b)
+            )
     }
     pub fn content_fingerprint(&self) -> Option<u64> {
         let data = self.try_data()?.ok()?;

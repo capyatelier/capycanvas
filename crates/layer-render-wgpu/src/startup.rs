@@ -199,12 +199,15 @@ impl Needs {
         for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
             let style = layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)};
             self.style(r, &style, reach, mask, true);
+            if let Some(large) = large_style(document, brush, &style, mask) { self.style(r, &large, reach, mask, true); }
         }
     }
     pub(super) fn sizes(&mut self, r: &WgpuRasterizer, document: &Document, brush: &BrushSnapshot, selection: Option<Arc<layer_core::Selection>>) {
         let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
         let selection = selection.or_else(|| document.working.selection.clone().map(Arc::new));
         let reach = dry_material::Reach::of(brush);
+        let pooled_backend = r.native_edit.is_some() && r.document_color == document.composition().color;
+        let include_half = crate::stamp::draws_half_pages(r.document_color.depth, false);
         for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
             let style = layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)};
             let plan = BrushPassPlan::for_target(&style, mask);
@@ -213,6 +216,16 @@ impl Needs {
                     for coverage in [Some(plan.coverage), plan.coverage.then_some(false)].into_iter().flatten() {
                         self.compute.push(r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra));
                     }
+                }
+            }
+            if pooled_backend && !mask && style.supports_pooled_contact(r.document_color, brush) {
+                let hard = style.hard_contact();
+                let primary_copies = style.symmetry.is_some();
+                self.compute.extend(r.pipelines.stamp.contact_pipelines(primary_copies, hard, include_half).cloned());
+                self.compute.push(r.pipelines.stamp.contact_accum_pipeline(!primary_copies, hard).clone());
+                if style.mode == DabMode::Paint {
+                    self.compute.extend(r.pipelines.stamp.contact_mixed_pipelines(primary_copies, hard, include_half).cloned());
+                    self.compute.push(r.pipelines.stamp.contact_accum_mixed_pipeline(!primary_copies, hard).clone());
                 }
             }
         }
@@ -388,19 +401,12 @@ impl Needs {
         }
         if style.pooled_contact {
             let include_half = crate::stamp::draws_half_pages(r.document_color.depth, false);
-            self.compute.extend(
-                r.pipelines
-                    .stamp
-                    .contact_pipelines(style.copies() > 1, style.hard_contact(), include_half)
-                    .cloned(),
-            );
-            if style.mode == DabMode::Paint && reach.varies_color() {
-                self.compute.extend(
-                    r.pipelines
-                        .stamp
-                        .contact_mixed_pipelines(style.copies() > 1, style.hard_contact(), include_half)
-                        .cloned(),
-                );
+            let pipelines = &r.pipelines.stamp;
+            for copies in [Some(false), style.symmetry.is_some().then_some(true)].into_iter().flatten() {
+                self.compute.extend(pipelines.contact_pipelines(copies, style.hard_contact(), include_half).cloned());
+                if style.mode == DabMode::Paint && reach.varies_color() {
+                    self.compute.extend(pipelines.contact_mixed_pipelines(copies, style.hard_contact(), include_half).cloned());
+                }
             }
             return;
         }
@@ -520,6 +526,7 @@ pub struct ShaderBrushKey {
     second: (u8, [bool; 2], Vec<layer_core::AssetId>),
     wet: Option<(u8, u8)>,
     stamp: [(u8, u32); 2],
+    pooled_contact: [Option<[bool; 2]>; 2],
     paper_tooth: Option<layer_core::AssetId>,
 }
 fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> layer_render::DabStyle {
@@ -533,6 +540,10 @@ fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> 
     style.symmetry = document.symmetry().filter(|_| style.execution.mirrors()).map(|guide| layer_render::DabSymmetry { guide, placed: false });
     style
 }
+fn large_style(document: &Document, brush: &BrushSnapshot, style: &layer_render::DabStyle, mask: bool) -> Option<layer_render::DabStyle> {
+    (!mask && style.diameter > layer_render::POOLED_ABOVE_PX && style.supports_pooled_contact(document.composition().color, brush))
+        .then(|| layer_render::DabStyle { pooled_contact: true, ..style.clone() })
+}
 impl ShaderBrushKey {
     pub fn new(document: &Document, brush: &BrushSnapshot) -> Self {
         let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
@@ -545,6 +556,8 @@ impl ShaderBrushKey {
         let mut style = brush_style(document, brush, StrokeTool::Brush);
         let paint = BrushPassPlan::for_target(&style, mask);
         let paint_stamp = stamp_of(&style);
+        let pooled_of = |s: &layer_render::DabStyle| (!mask && s.supports_pooled_contact(color, brush)).then(|| [s.hard_contact(), s.diameter > layer_render::POOLED_ABOVE_PX]);
+        let paint_pooled = pooled_of(&style);
         let wet_f32 = crate::stamp::binning::style_storage(&style, mask, color.space, color.depth) == crate::stamp::pool::StorageMode::ColorF32;
         let wet = (style.stamp_wet_mix() && !mask)
             .then(|| (crate::stamp::wet_variant(wet_f32, &style) as u8, crate::stamp::load_spread(&style)));
@@ -552,6 +565,7 @@ impl ShaderBrushKey {
         style.mode = DabMode::Erase;
         let erase = BrushPassPlan::for_target(&style, mask);
         let erase_stamp = stamp_of(&style);
+        let erase_pooled = pooled_of(&style);
         Self {
             textures: WgpuRasterizer::texture_set_key(&style),
             mask_tip: style.tip.is_mask(),
@@ -576,6 +590,7 @@ impl ShaderBrushKey {
             ),
             wet,
             stamp: [paint_stamp, erase_stamp],
+            pooled_contact: [paint_pooled, erase_pooled],
             paper_tooth,
         }
     }
@@ -929,6 +944,7 @@ impl WgpuRasterizer {
         if painting.symmetry.is_some() {
             strokes.stroke(self, &layer_render::DabStyle { symmetry: None, ..painting.clone() }, reach, mask, true);
         }
+        if let Some(large) = large_style(document, brush, painting, mask) { strokes.stroke(self, &large, reach, mask, true); }
         strokes.require_generation(&startup.compiler, STARTUP_BRUSH, generation);
         if let Some(native) = &self.native_edit {
             let saving: Vec<_> = native.required_pipelines(document.composition().color.depth).cloned().collect();
@@ -942,9 +958,11 @@ impl WgpuRasterizer {
             if painting.symmetry.is_some() {
                 live.stroke(self, &layer_render::DabStyle { symmetry: None, ..painting.clone() }, live_reach, false, true);
             }
+            if let Some(large) = large_style(document, brush, painting, mask) { live.stroke(self, &large, live_reach, false, true); }
         }
         let mut eraser = Needs::default();
         eraser.stroke(self, erasing, reach, mask, true);
+        if let Some(large) = large_style(document, brush, erasing, mask) { eraser.stroke(self, &large, reach, mask, true); }
         for (needs, style) in [(&mut strokes, painting), (&mut eraser, erasing)] {
             needs.style_helpers(self, style, mask, true);
         }
@@ -2838,6 +2856,53 @@ mod gpu_tests {
                 let packet = FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch),
                     ..crate::test_support::packet(document.scene(), [128; 2]) };
                 assert!(renderer.brush_batches_wait(packet).is_none(), "{preset:?} {tool:?} {kind:?} waits for shaders at pen down");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pen_made_large_has_nothing_left_to_prepare_whatever_layer_was_selected() {
+        let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let document = Document::new(layer_core::authored::PortableId::random(), 128, 128,
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        let mut nothing_selected = document.clone();
+        nothing_selected.working.occurrence = None;
+        nothing_selected.working.target = None;
+        let mut mirrored = document.clone();
+        mirrored.apply(mirrored.ruler_edit(vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(), layer_core::RulerGeometry::Symmetry {
+            center: layer_core::Point { x: 64., y: 64. }, end: layer_core::Point { x: 64., y: 0. }, mode: layer_core::SymmetryMode::Mirror, sections: 2,
+        })]).unwrap()).unwrap();
+        let small = BrushSnapshot { diameter: 60., ..layer_core::default_brush(layer_core::DefaultBrushPreset::GPen) };
+        let large = BrushSnapshot { diameter: 10000., ..small.clone() };
+        let dab = crate::tests::test_dab([64.; 2], [1.; 4], 1.);
+        for (shown, drawn) in [(&document, &document), (&nothing_selected, &document), (&mirrored, &mirrored)] {
+            let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
+            renderer.prepare_startup(shown, &small, false).unwrap();
+            assert!(renderer.startup_needs_update(shown, &large, false), "a size over the limit prepares the large path");
+            renderer.prepare_startup(shown, &large, false).unwrap();
+            crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(60),
+                |progress| progress.brush_ready, format_args!("large pen preparation timed out"));
+            for (tool, kind) in [StrokeTool::Brush, StrokeTool::Eraser].into_iter().flat_map(|tool| [DabBatchKind::Persistent, DabBatchKind::Preview].map(|kind| (tool, kind))) {
+                for placed in [false, drawn.symmetry().is_some()] {
+                    let mut style = layer_render::DabStyle { pooled_contact: true, ..brush_style(drawn, &large, tool) };
+                    if let Some(symmetry) = &mut style.symmetry { symmetry.placed = placed; }
+                    let dabs = vec![dab; style.copies()];
+                    let batch = DabBatch { kind, dab_count: dabs.len() as u32, ..crate::test_support::dab_batch(drawn.drawing_target().unwrap(), style, layer_core::Rect::from_extent([128; 2])) };
+                    let packet = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch),
+                        ..crate::test_support::packet(drawn.scene(), [128; 2]) };
+                    assert!(renderer.brush_batches_wait(packet).is_none(), "{tool:?} {kind:?} waits for shaders at pen down, copies placed: {placed}");
+                }
+            }
+            renderer.shader_idle(false, false);
+            renderer.live_colors_ready();
+            crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(60),
+                |progress| progress.live_colors_ready, format_args!("large pen color change timed out"));
+            let style = layer_render::DabStyle { pooled_contact: true, ..brush_style(drawn, &large, StrokeTool::Brush) };
+            let dabs: Vec<_> = [[1.; 4], [0.1, 0.2, 0.9, 1.]].into_iter().flat_map(|color| vec![crate::tests::test_dab([64.; 2], color, 1.); style.copies()]).collect();
+            for kind in [DabBatchKind::Persistent, DabBatchKind::Preview] {
+                let batch = DabBatch { kind, dab_count: dabs.len() as u32, ..crate::test_support::dab_batch(drawn.drawing_target().unwrap(), style.clone(), layer_core::Rect::from_extent([128; 2])) };
+                let packet = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..crate::test_support::packet(drawn.scene(), [128; 2]) };
+                assert!(renderer.brush_batches_wait(packet).is_none(), "{kind:?} waits for shaders when the color changes in a large stroke");
             }
         }
     }

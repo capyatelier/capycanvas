@@ -2950,7 +2950,7 @@ impl CanvasRenderer for RenderWorker {
         let stamp_end = packet.commit_rasters
             && packet.dab_batches.iter().any(|b| {
                 b.kind == layer_render::DabBatchKind::Persistent
-                    && b.style.is_stamp()
+                    && b.style.uses_stamp_storage()
                     && b.stroke_end
             });
         let healing_end = packet.dab_batches.iter().any(|b| b.stroke_end && b.style.execution.heals());

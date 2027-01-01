@@ -29,7 +29,7 @@ pub mod recording;
 pub use brush::{DabGenerator, can_sharpen, can_taper, ordered_filter, supports_timed_emission, supports_tip_variation};
 #[cfg(feature = "bench")]
 pub use canvas::CommitRecord;
-pub use canvas::{written_paint, CanvasEngine, ContactSettings, EngineError, EngineMetrics, LiquifyMember, LiquifyTarget, MAX_CONTACT_POINTS, ScenePreview, StrokeRefusal, WetCapture, WetCaptureError};
+pub use canvas::{written_paint, CanvasEngine, ContactSettings, EngineError, EngineMetrics, LiquifyMember, LiquifyTarget, MAX_CONTACT_POINTS, POOLED_ABOVE_PX, ScenePreview, StrokeRefusal, WetCapture, WetCaptureError};
 pub use feedback::{FeedbackConfigError, InstantFeedbackConfig};
 pub use input::{
     InputConsumer, InputProducer, PenEvent, PenInput, PenPhase, PressureCurve, TiltCurve, SampleFlags, ToolKind,

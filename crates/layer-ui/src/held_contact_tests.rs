@@ -4368,6 +4368,605 @@ fn unready_live_colors_keep_old_color_while_size_follows_and_apply_when_ready() 
     }
 }
 
+fn publish_unbacked_held(s: &mut UiSession<Recorder>) -> (SourceTarget, layer_core::raster::RasterRevision, layer_core::raster::RasterTile) {
+    use layer_core::raster::{RasterData, RasterPlane, RasterTile, TileKey};
+    let (target, rev) = s.renderer_mut().held_publications.pop().expect("held stamp publication");
+    let plane = if target.is_coverage() { RasterPlane::Mask } else { RasterPlane::Color };
+    let descriptor = plane.descriptor(s.engine.document().composition().color);
+    let tile = RasterTile::pending(descriptor);
+    let mut data = RasterData::default();
+    data.tiles.insert(TileKey { plane, coordinate: [0, 0] }, tile.clone());
+    rev.publish(Ok(data)).unwrap();
+    (target, rev, tile)
+}
+fn back_held_tile(tile: &layer_core::raster::RasterTile, fill: u8) {
+    let bytes = vec![fill; tile.descriptor().byte_len([layer_core::raster::TILE_SIZE; 2]).unwrap()];
+    tile.publish(Ok(layer_core::raster::TileBlob::encode(tile.descriptor(), &bytes).unwrap())).unwrap();
+}
+fn setup_two_layer_stamp_copy_session(pooled: bool) -> (
+    UiSession<Recorder>,
+    OccurrenceHandle,
+    SourceTarget,
+    OccurrenceHandle,
+    SourceTarget,
+) {
+    let mut s = session(Platform::Gtk);
+    s.renderer_mut().tiled_sources = true;
+    s.engine
+        .set_instant_feedback(layer_engine::InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+    s.frame(1, 1).unwrap();
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let target_a = s.engine.document().working.target.unwrap();
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let target_b = s.engine.document().working.target.unwrap();
+    layer(&mut s, LayerAction::Select { id: occurrence_token(layer_a), mask: false });
+    if pooled {
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 2400.0 }).unwrap();
+    } else {
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 32.0 }).unwrap();
+    }
+    s.dispatch(UiAction::SetColor { rgba: [1.0, 0.0, 0.0, 1.0] }).unwrap();
+    settle(&mut s);
+    (s, layer_a, target_a, layer_b, target_b)
+}
+#[test]
+fn pending_stamp_copy_allows_ordered_layer_select_color_and_eligible_down_and_same_layer() {
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    for pooled in [true, false] {
+        for queued_during_settle in [false, true] {
+            let tag = format!("pooled={pooled} queued={queued_during_settle}");
+            let (mut s, _layer_a, target_a, layer_b, target_b) = setup_two_layer_stamp_copy_session(pooled);
+            let layer_b_id = occurrence_token(layer_b);
+            let undo_base = s.engine.undo_len();
+            s.renderer_mut().hold_captures = true;
+            pen_at(&mut s, 1, PenPhase::Down, [180., 220.]);
+            pen_at(&mut s, 2, PenPhase::Move, [240., 220.]);
+            pen_at(&mut s, 3, PenPhase::Up, [280., 220.]);
+            s.frame(20_000_000, 20_000_000).unwrap();
+            assert!(s.engine.raster_backing_pending(), "{tag}");
+            let tile1 = if queued_during_settle {
+                s.renderer_mut().settling = true;
+                s.dispatch(UiAction::SelectLayer { id: layer_b_id }).unwrap();
+                s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+                pen_at(&mut s, 4, PenPhase::Down, [320., 300.]);
+                pen_at(&mut s, 5, PenPhase::Move, [380., 300.]);
+                pen_at(&mut s, 6, PenPhase::Up, [420., 300.]);
+                assert_ne!(s.engine.document().working.occurrence, Some(layer_b), "{tag}");
+                assert!(!s.engine.has_active_stroke(), "{tag}");
+                let (_, _, tile1) = publish_unbacked_held(&mut s);
+                s.renderer_mut().settling = false;
+                assert!(s.engine.settled_stamp_copy_pending(), "{tag}");
+                assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work, "{tag}");
+                s.renderer_mut().recorded_dabs.clear();
+                s.frame(40_000_000, 40_000_000).unwrap();
+                assert!(s.holding_input(), "{tag}: Up stays in deferred_edits until host copy completes");
+                tile1
+            } else {
+                let (_, _, tile1) = publish_unbacked_held(&mut s);
+                assert!(s.engine.settled_stamp_copy_pending(), "{tag}");
+                s.dispatch(UiAction::SelectLayer { id: layer_b_id }).unwrap();
+                s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+                assert_eq!(s.engine.document().working.occurrence, Some(layer_b), "{tag}");
+                s.renderer_mut().recorded_dabs.clear();
+                pen_at(&mut s, 4, PenPhase::Down, [320., 300.]);
+                pen_at(&mut s, 5, PenPhase::Move, [380., 300.]);
+                pen_at(&mut s, 6, PenPhase::Up, [420., 300.]);
+                s.frame(40_000_000, 40_000_000).unwrap();
+                tile1
+            };
+            assert_eq!(s.engine.document().working.occurrence, Some(layer_b), "{tag}");
+            assert!(s.engine.has_active_stroke(), "{tag}: second contact starts without waiting for host copy");
+            assert_eq!(s.engine.metrics().committed_strokes, 1, "{tag}: second Up stays behind host copy");
+            assert_eq!(s.engine.undo_len(), undo_base, "{tag}");
+            assert!(!s.renderer_mut().recorded_dabs.is_empty(), "{tag}");
+            let blue_linear = s.engine.configured_brush().color_rgba_linear;
+            assert!(
+                s.renderer_mut().recorded_dabs.iter().all(|d| (d.color_rgba_linear[2] - blue_linear[2]).abs() < 1e-4),
+                "{tag}: second stroke uses new color"
+            );
+            back_held_tile(&tile1, 77);
+            s.renderer_mut().hold_captures = false;
+            settle(&mut s);
+            assert!(!s.engine.has_active_stroke() && !s.holding_input() && s.deferred_edits.is_empty(), "{tag}");
+            assert_eq!(s.engine.metrics().committed_strokes, 2, "{tag}");
+            assert_eq!(s.engine.undo_len(), undo_base + 2, "{tag}");
+            assert_ne!(s.engine.document().target_raster(target_a).unwrap().identity(), 0);
+            assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), 0);
+        }
+        let (mut same, layer_a, target_a, _layer_b, _target_b) = setup_two_layer_stamp_copy_session(pooled);
+        let undo_base = same.engine.undo_len();
+        same.renderer_mut().hold_captures = true;
+        pen_at(&mut same, 1, PenPhase::Down, [180., 220.]);
+        pen_at(&mut same, 2, PenPhase::Move, [240., 220.]);
+        pen_at(&mut same, 3, PenPhase::Up, [280., 220.]);
+        same.frame(20_000_000, 20_000_000).unwrap();
+        let (_, pub1, tile1) = publish_unbacked_held(&mut same);
+        assert!(same.engine.settled_stamp_copy_pending());
+        same.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+        same.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut same, 4, PenPhase::Down, [320., 300.]);
+        pen_at(&mut same, 5, PenPhase::Move, [380., 300.]);
+        pen_at(&mut same, 6, PenPhase::Up, [420., 300.]);
+        same.frame(40_000_000, 40_000_000).unwrap();
+        assert_eq!(same.engine.document().working.occurrence, Some(layer_a));
+        assert!(same.engine.has_active_stroke());
+        assert!(!same.renderer_mut().recorded_dabs.is_empty());
+        assert_eq!(same.engine.metrics().committed_strokes, 1);
+        back_held_tile(&tile1, 91);
+        same.renderer_mut().hold_captures = false;
+        settle(&mut same);
+        assert_eq!(same.engine.undo_len(), undo_base + 2);
+        assert_ne!(same.engine.document().target_raster(target_a).unwrap().identity(), pub1.identity());
+        let (mut edit_wait, layer_a, _ta, _lb, _tb) = setup_two_layer_stamp_copy_session(pooled);
+        let before_opacity = edit_wait.engine.document().scene().occurrence(layer_a).unwrap().opacity;
+        edit_wait.renderer_mut().hold_captures = true;
+        pen_at(&mut edit_wait, 1, PenPhase::Down, [180., 220.]);
+        pen_at(&mut edit_wait, 2, PenPhase::Up, [260., 220.]);
+        edit_wait.frame(20_000_000, 20_000_000).unwrap();
+        let (_, _, edit_tile) = publish_unbacked_held(&mut edit_wait);
+        assert!(edit_wait.engine.settled_stamp_copy_pending());
+        edit_wait.dispatch(UiAction::SetLayerOpacity { id: None, opacity: 0.4 }).unwrap();
+        assert_eq!(edit_wait.engine.document().scene().occurrence(layer_a).unwrap().opacity, before_opacity);
+        back_held_tile(&edit_tile, 55);
+        edit_wait.renderer_mut().hold_captures = false;
+        settle(&mut edit_wait);
+        assert!((edit_wait.engine.document().scene().occurrence(layer_a).unwrap().opacity - 0.4).abs() < 1e-4);
+    }
+}
+#[test]
+fn pending_stamp_copy_undo_between_strokes_and_failed_copy_keep_clean_paint() {
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    for pooled in [true, false] {
+        let (mut s, _layer_a, target_a, layer_b, target_b) = setup_two_layer_stamp_copy_session(pooled);
+        let s0_a = s.engine.document().target_raster(target_a).unwrap().identity();
+        let s0_b = s.engine.document().target_raster(target_b).unwrap().identity();
+        let layer_b_id = occurrence_token(layer_b);
+        let undo_base = s.engine.undo_len();
+        s.renderer_mut().hold_captures = true;
+        pen_at(&mut s, 1, PenPhase::Down, [180., 220.]);
+        pen_at(&mut s, 2, PenPhase::Move, [240., 220.]);
+        pen_at(&mut s, 3, PenPhase::Up, [280., 220.]);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        let (_, _, tile1) = publish_unbacked_held(&mut s);
+        assert!(s.engine.settled_stamp_copy_pending());
+        invoke(&mut s, CommandId::Undo);
+        s.dispatch(UiAction::SelectLayer { id: layer_b_id }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+        pen_at(&mut s, 4, PenPhase::Down, [320., 300.]);
+        pen_at(&mut s, 5, PenPhase::Move, [380., 300.]);
+        pen_at(&mut s, 6, PenPhase::Up, [420., 300.]);
+        s.frame(40_000_000, 40_000_000).unwrap();
+        assert!(!s.engine.has_active_stroke(), "pooled={pooled}: Undo must stay ahead of later selection and Down");
+        assert_ne!(s.engine.document().working.occurrence, Some(layer_b));
+        back_held_tile(&tile1, 64);
+        s.renderer_mut().hold_captures = false;
+        settle(&mut s);
+        assert_eq!(s.engine.undo_len(), undo_base + 1, "pooled={pooled}: Undo undid S1 before S2 ran");
+        assert_eq!(s.engine.document().target_raster(target_a).unwrap().identity(), s0_a);
+        assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), s0_b);
+        let (mut s2, _la, target_a2, layer_b2, target_b2) = setup_two_layer_stamp_copy_session(pooled);
+        let s0_b2 = s2.engine.document().target_raster(target_b2).unwrap().identity();
+        let layer_b2_id = occurrence_token(layer_b2);
+        let undo_base2 = s2.engine.undo_len();
+        s2.renderer_mut().hold_captures = true;
+        pen_at(&mut s2, 1, PenPhase::Down, [180., 220.]);
+        pen_at(&mut s2, 2, PenPhase::Move, [240., 220.]);
+        pen_at(&mut s2, 3, PenPhase::Up, [280., 220.]);
+        s2.frame(20_000_000, 20_000_000).unwrap();
+        let (_, pub1_2, tile1_2) = publish_unbacked_held(&mut s2);
+        s2.dispatch(UiAction::SelectLayer { id: layer_b2_id }).unwrap();
+        s2.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+        pen_at(&mut s2, 4, PenPhase::Down, [320., 300.]);
+        pen_at(&mut s2, 5, PenPhase::Move, [380., 300.]);
+        pen_at(&mut s2, 6, PenPhase::Up, [420., 300.]);
+        invoke(&mut s2, CommandId::Undo);
+        s2.frame(40_000_000, 40_000_000).unwrap();
+        assert!(s2.engine.has_active_stroke());
+        back_held_tile(&tile1_2, 64);
+        s2.renderer_mut().hold_captures = false;
+        settle(&mut s2);
+        assert_eq!(s2.engine.undo_len(), undo_base2 + 1, "pooled={pooled}: Undo after S2 Up must undo S2 and keep S1");
+        assert_eq!(s2.engine.document().target_raster(target_a2).unwrap().identity(), pub1_2.identity());
+        assert_eq!(s2.engine.document().target_raster(target_b2).unwrap().identity(), s0_b2);
+        for same_layer in [false, true] {
+            let (mut f, _fa, fta, fb, ftb) = setup_two_layer_stamp_copy_session(pooled);
+            let fs0_a = f.engine.document().target_raster(fta).unwrap().identity();
+            let fs0_b = f.engine.document().target_raster(ftb).unwrap().identity();
+            let fbase = f.engine.undo_len();
+            f.renderer_mut().hold_captures = true;
+            pen_at(&mut f, 1, PenPhase::Down, [180., 220.]);
+            pen_at(&mut f, 2, PenPhase::Move, [240., 220.]);
+            pen_at(&mut f, 3, PenPhase::Up, [280., 220.]);
+            f.frame(20_000_000, 20_000_000).unwrap();
+            let (_, fpub1, ftile1) = publish_unbacked_held(&mut f);
+            if !same_layer {
+                f.dispatch(UiAction::SelectLayer { id: occurrence_token(fb) }).unwrap();
+            }
+            f.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+            pen_at(&mut f, 4, PenPhase::Down, [320., 300.]);
+            pen_at(&mut f, 5, PenPhase::Move, [380., 300.]);
+            pen_at(&mut f, 6, PenPhase::Up, [420., 300.]);
+            f.frame(40_000_000, 40_000_000).unwrap();
+            assert!(f.engine.has_active_stroke());
+            ftile1.publish(Err("host copy failed".into())).unwrap();
+            f.renderer_mut().hold_captures = false;
+            f.renderer_mut().reset_submits = 0;
+            f.renderer_mut().restored_rasters.clear();
+            settle(&mut f);
+            assert!(!f.engine.has_active_stroke() && f.deferred_edits.is_empty());
+            assert_eq!(f.engine.undo_len(), fbase + 1, "pooled={pooled} same_layer={same_layer}");
+            assert!(f.renderer_mut().restored_rasters.contains(&(fta, fs0_a)));
+            if same_layer {
+                assert!(f.renderer_mut().reset_submits > 0);
+                assert_ne!(f.engine.document().target_raster(fta).unwrap().identity(), fs0_a);
+                assert_ne!(f.engine.document().target_raster(fta).unwrap().identity(), fpub1.identity());
+                invoke(&mut f, CommandId::Undo);
+                settle(&mut f);
+                assert_eq!(f.engine.document().target_raster(fta).unwrap().identity(), fs0_a);
+            } else {
+                assert_eq!(f.engine.document().target_raster(fta).unwrap().identity(), fs0_a);
+                assert_ne!(f.engine.document().target_raster(ftb).unwrap().identity(), fs0_b);
+            }
+        }
+    }
+}
+#[test]
+fn pending_stamp_copy_save_close_and_ineligible_brush_wait_for_host_copy() {
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let save_ids = |s: &UiSession<Recorder>| {
+        s.state
+            .requests
+            .iter()
+            .filter_map(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } }).then_some(r.id))
+            .collect::<Vec<_>>()
+    };
+    let close_ids = |s: &UiSession<Recorder>| {
+        s.state
+            .requests
+            .iter()
+            .filter_map(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::ConfirmClose { .. } }).then_some(r.id))
+            .collect::<Vec<_>>()
+    };
+    for pooled in [true, false] {
+        let (mut s, _la, target_a, layer_b, target_b) = setup_two_layer_stamp_copy_session(pooled);
+        let SourceTarget::Paint(paint_a) = target_a else { panic!("paint a") };
+        let SourceTarget::Paint(paint_b) = target_b else { panic!("paint b") };
+        let s0_b = s.engine.document().target_raster(target_b).unwrap().identity();
+        s.renderer_mut().hold_captures = true;
+        pen_at(&mut s, 1, PenPhase::Down, [180., 220.]);
+        pen_at(&mut s, 2, PenPhase::Move, [240., 220.]);
+        pen_at(&mut s, 3, PenPhase::Up, [280., 220.]);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        let (_, pub1, tile1) = publish_unbacked_held(&mut s);
+        s.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs }).unwrap();
+        s.dispatch(UiAction::SelectLayer { id: occurrence_token(layer_b) }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+        pen_at(&mut s, 4, PenPhase::Down, [320., 300.]);
+        pen_at(&mut s, 5, PenPhase::Up, [400., 300.]);
+        s.frame(40_000_000, 40_000_000).unwrap();
+        assert!(!s.engine.has_active_stroke(), "pooled={pooled}: nothing passes an earlier Save");
+        assert!(save_ids(&s).is_empty());
+        back_held_tile(&tile1, 70);
+        s.renderer_mut().hold_captures = false;
+        settle(&mut s);
+        let ids = save_ids(&s);
+        assert_eq!(ids.len(), 1, "pooled={pooled}");
+        let project = s
+            .capture_project_save(
+                ids[0],
+                DocumentLocation { uri: "file:///s1-only.capy".into(), name: "s1-only.capy".into() },
+            )
+            .unwrap();
+        assert_eq!(project.artwork.paint.get(paint_a).unwrap().raster.identity(), pub1.identity());
+        assert_eq!(project.artwork.paint.get(paint_b).unwrap().raster.identity(), s0_b);
+        s.complete_document_request(ids[0], Ok(true)).unwrap();
+        settle(&mut s);
+        assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), s0_b);
+        for closing in [false, true] {
+            let (mut s2, _la, target_a2, layer_b2, target_b2) = setup_two_layer_stamp_copy_session(pooled);
+            let SourceTarget::Paint(paint_a2) = target_a2 else { panic!("paint a") };
+            let SourceTarget::Paint(paint_b2) = target_b2 else { panic!("paint b") };
+            s2.renderer_mut().hold_captures = true;
+            pen_at(&mut s2, 1, PenPhase::Down, [180., 220.]);
+            pen_at(&mut s2, 2, PenPhase::Move, [240., 220.]);
+            pen_at(&mut s2, 3, PenPhase::Up, [280., 220.]);
+            s2.frame(20_000_000, 20_000_000).unwrap();
+            let (_, pub1_2, tile1_2) = publish_unbacked_held(&mut s2);
+            s2.dispatch(UiAction::SelectLayer { id: occurrence_token(layer_b2) }).unwrap();
+            s2.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+            pen_at(&mut s2, 4, PenPhase::Down, [320., 300.]);
+            pen_at(&mut s2, 5, PenPhase::Move, [380., 300.]);
+            pen_at(&mut s2, 6, PenPhase::Up, [420., 300.]);
+            s2.dispatch(UiAction::Invoke {
+                command: if closing { CommandId::CloseDocument } else { CommandId::SaveDocumentAs },
+            })
+            .unwrap();
+            s2.frame(40_000_000, 40_000_000).unwrap();
+            assert!(s2.engine.has_active_stroke());
+            assert!(save_ids(&s2).is_empty() && close_ids(&s2).is_empty());
+            assert!(!s2.can_close_session() && !s2.can_park_document());
+            assert!(s2.capture_artwork().is_err());
+            back_held_tile(&tile1_2, 80);
+            for step in 0..8u64 {
+                let ts = 60_000_000 + step * 20_000_000;
+                s2.frame(ts, ts).unwrap();
+                if !s2.renderer_mut().held_publications.is_empty() {
+                    break;
+                }
+            }
+            let (_, pub2_2, tile2_2) = publish_unbacked_held(&mut s2);
+            s2.frame(240_000_000, 240_000_000).unwrap();
+            assert!(
+                save_ids(&s2).is_empty() && close_ids(&s2).is_empty() && !s2.state.document_file.close_ready,
+                "pooled={pooled} closing={closing}: must still wait for S2 host copy"
+            );
+            assert!(!s2.can_close_session() && !s2.can_park_document());
+            back_held_tile(&tile2_2, 81);
+            s2.renderer_mut().hold_captures = false;
+            settle(&mut s2);
+            if closing {
+                assert_eq!(close_ids(&s2).len(), 1, "pooled={pooled}: close prompt fires after both strokes back");
+                assert_eq!(s2.engine.document().target_raster(target_a2).unwrap().identity(), pub1_2.identity());
+                assert_eq!(s2.engine.document().target_raster(target_b2).unwrap().identity(), pub2_2.identity());
+            } else {
+                let ids = save_ids(&s2);
+                assert_eq!(ids.len(), 1, "pooled={pooled}: save fires after both strokes back");
+                let project = s2
+                    .capture_project_save(
+                        ids[0],
+                        DocumentLocation { uri: "file:///both.capy".into(), name: "both.capy".into() },
+                    )
+                    .unwrap();
+                assert_eq!(project.artwork.paint.get(paint_a2).unwrap().raster.identity(), pub1_2.identity());
+                assert_eq!(project.artwork.paint.get(paint_b2).unwrap().raster.identity(), pub2_2.identity());
+            }
+        }
+        for (ineligible_preset, ineligible_size) in [
+            (DefaultBrushPreset::GPen, 48.0),
+            (DefaultBrushPreset::Pencil, 32.0),
+        ] {
+            let (mut s3, _la, _ta, layer_b3, target_b3) = setup_two_layer_stamp_copy_session(pooled);
+            let s0_b3 = s3.engine.document().target_raster(target_b3).unwrap().identity();
+            s3.renderer_mut().hold_captures = true;
+            pen_at(&mut s3, 1, PenPhase::Down, [180., 220.]);
+            pen_at(&mut s3, 2, PenPhase::Up, [280., 220.]);
+            s3.frame(20_000_000, 20_000_000).unwrap();
+            s3.renderer_mut().settling = true;
+            s3.dispatch(UiAction::SelectLayer { id: occurrence_token(layer_b3) }).unwrap();
+            s3.dispatch(UiAction::SelectBrush { id: ineligible_preset as u32 }).unwrap();
+            s3.dispatch(UiAction::SetBrushSize { value: ineligible_size }).unwrap();
+            s3.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+            pen_at(&mut s3, 3, PenPhase::Down, [320., 300.]);
+            pen_at(&mut s3, 4, PenPhase::Move, [380., 300.]);
+            pen_at(&mut s3, 5, PenPhase::Up, [420., 300.]);
+            let (_, _, tile1_3) = publish_unbacked_held(&mut s3);
+            s3.renderer_mut().settling = false;
+            s3.renderer_mut().recorded_dabs.clear();
+            s3.frame(40_000_000, 40_000_000).unwrap();
+            assert_eq!(s3.engine.document().working.occurrence, Some(layer_b3));
+            assert!(!s3.engine.has_active_stroke(), "pooled={pooled} {ineligible_preset:?}: ineligible brush must wait");
+            assert!(s3.holding_input());
+            assert!(s3.renderer_mut().recorded_dabs.is_empty());
+            back_held_tile(&tile1_3, 99);
+            s3.renderer_mut().hold_captures = false;
+            settle(&mut s3);
+            assert!(!s3.holding_input() && s3.deferred_edits.is_empty());
+            assert_ne!(s3.engine.document().target_raster(target_b3).unwrap().identity(), s0_b3);
+        }
+    }
+    for queued_during_settle in [false, true] {
+        let tag = format!("alpha-locked-after-layer-change queued={queued_during_settle}");
+        let (mut s, layer_a, _ta, layer_b, target_b) = setup_two_layer_stamp_copy_session(true);
+        let layer_a_id = occurrence_token(layer_a);
+        let layer_b_id = occurrence_token(layer_b);
+        layer(&mut s, LayerAction::AlphaLock { id: layer_b_id, value: true });
+        layer(&mut s, LayerAction::Select { id: layer_a_id, mask: false });
+        settle(&mut s);
+        let s0_b = s.engine.document().target_raster(target_b).unwrap().identity();
+        let (mut reference, _, _, ref_b, _) = setup_two_layer_stamp_copy_session(true);
+        let ref_b_id = occurrence_token(ref_b);
+        layer(&mut reference, LayerAction::AlphaLock { id: ref_b_id, value: true });
+        layer(&mut reference, LayerAction::Select { id: ref_b_id, mask: false });
+        reference.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+        settle(&mut reference);
+        reference.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut reference, 10, PenPhase::Down, [320., 300.]);
+        pen_at(&mut reference, 11, PenPhase::Move, [380., 300.]);
+        pen_at(&mut reference, 12, PenPhase::Up, [420., 300.]);
+        settle(&mut reference);
+        let expected_first = reference.renderer_mut().recorded_dabs.first().expect("reference first dab").center;
+        s.renderer_mut().hold_captures = true;
+        pen_at(&mut s, 1, PenPhase::Down, [180., 220.]);
+        pen_at(&mut s, 2, PenPhase::Move, [240., 220.]);
+        pen_at(&mut s, 3, PenPhase::Up, [280., 220.]);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        let tile1 = if queued_during_settle {
+            s.renderer_mut().settling = true;
+            s.dispatch(UiAction::SelectLayer { id: layer_b_id }).unwrap();
+            s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+            pen_at(&mut s, 10, PenPhase::Down, [320., 300.]);
+            pen_at(&mut s, 11, PenPhase::Move, [380., 300.]);
+            pen_at(&mut s, 12, PenPhase::Up, [420., 300.]);
+            let (_, _, tile1) = publish_unbacked_held(&mut s);
+            s.renderer_mut().settling = false;
+            s.renderer_mut().recorded_dabs.clear();
+            s.frame(40_000_000, 40_000_000).unwrap();
+            assert!(s.holding_input(), "{tag}");
+            tile1
+        } else {
+            let (_, _, tile1) = publish_unbacked_held(&mut s);
+            assert!(s.engine.settled_stamp_copy_pending(), "{tag}");
+            s.dispatch(UiAction::SelectLayer { id: layer_b_id }).unwrap();
+            s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+            s.renderer_mut().recorded_dabs.clear();
+            pen_at(&mut s, 10, PenPhase::Down, [320., 300.]);
+            pen_at(&mut s, 11, PenPhase::Move, [380., 300.]);
+            pen_at(&mut s, 12, PenPhase::Up, [420., 300.]);
+            s.frame(40_000_000, 40_000_000).unwrap();
+            assert!(s.engine.has_pending_input(), "{tag}");
+            tile1
+        };
+        assert_eq!(s.engine.document().working.occurrence, Some(layer_b), "{tag}");
+        assert!(!s.engine.has_active_stroke(), "{tag}: alpha-locked paint layer makes giant G-Pen ineligible");
+        assert!(s.renderer_mut().recorded_dabs.is_empty(), "{tag}");
+        back_held_tile(&tile1, 101);
+        s.renderer_mut().hold_captures = false;
+        settle(&mut s);
+        assert!(!s.holding_input() && s.deferred_edits.is_empty(), "{tag}");
+        assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), s0_b, "{tag}");
+        let actual_first = s.renderer_mut().recorded_dabs.first().expect("kept first dab").center;
+        assert!(
+            (actual_first.x - expected_first.x).abs() < 1e-3 && (actual_first.y - expected_first.y).abs() < 1e-3,
+            "{tag}: first point must be kept: actual={actual_first:?} expected={expected_first:?}"
+        );
+    }
+
+    for (start_size, before_down, during_press, expect_admit) in [
+        (2400.0f32, Some(48.0f32), None, false),
+        (48.0f32, Some(2400.0f32), None, true),
+        (48.0f32, None, Some(2400.0f32), false),
+    ] {
+        let tag = format!("size start={start_size} before={before_down:?} during={during_press:?}");
+        let (mut s, _layer_a, _ta, layer_b, target_b) = setup_two_layer_stamp_copy_session(true);
+        let s0_b = s.engine.document().target_raster(target_b).unwrap().identity();
+        let layer_b_id = occurrence_token(layer_b);
+        let expected_first = layer_core::Point { x: 320., y: 300. };
+
+        s.renderer_mut().hold_captures = true;
+        pen_at(&mut s, 1, PenPhase::Down, [180., 220.]);
+        pen_at(&mut s, 2, PenPhase::Move, [240., 220.]);
+        pen_at(&mut s, 3, PenPhase::Up, [280., 220.]);
+        s.frame(20_000_000, 20_000_000).unwrap();
+
+        s.renderer_mut().settling = true;
+        if (start_size - 2400.0).abs() > 1.0 {
+            s.dispatch(UiAction::SetBrushSize { value: start_size }).unwrap();
+        }
+        s.dispatch(UiAction::SelectLayer { id: layer_b_id }).unwrap();
+        if let Some(size) = before_down {
+            s.dispatch(UiAction::SetBrushSize { value: size }).unwrap();
+        }
+        pen_at(&mut s, 10, PenPhase::Down, [320., 300.]);
+        if let Some(size) = during_press {
+            s.dispatch(UiAction::SetBrushSize { value: size }).unwrap();
+        }
+        pen_at(&mut s, 11, PenPhase::Move, [380., 300.]);
+        pen_at(&mut s, 12, PenPhase::Up, [420., 300.]);
+
+        let (_, _, tile1) = publish_unbacked_held(&mut s);
+        s.renderer_mut().settling = false;
+        s.renderer_mut().recorded_dabs.clear();
+        s.frame(40_000_000, 40_000_000).unwrap();
+
+        assert_eq!(s.engine.document().working.occurrence, Some(layer_b), "{tag}");
+        assert_eq!(s.engine.has_active_stroke(), expect_admit, "{tag}");
+        if !expect_admit {
+            assert!(s.renderer_mut().recorded_dabs.is_empty(), "{tag}");
+        }
+
+        back_held_tile(&tile1, 103);
+        s.renderer_mut().hold_captures = false;
+        settle(&mut s);
+        assert!(!s.holding_input() && s.deferred_edits.is_empty(), "{tag}");
+        assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), s0_b, "{tag}");
+        if !expect_admit {
+            let actual_first = s.renderer_mut().recorded_dabs.first().expect("kept first dab").center;
+            assert!(
+                (actual_first.x - expected_first.x).abs() < 1e-3 && (actual_first.y - expected_first.y).abs() < 1e-3,
+                "{tag}: first point must be kept: actual={actual_first:?} expected={expected_first:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pending_stamp_copy_refused_move_raises_memory_notice() {
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let (mut s, _layer_a, target_a, layer_b, target_b) = setup_two_layer_stamp_copy_session(true);
+    let s0_b = s.engine.document().target_raster(target_b).unwrap().identity();
+    s.renderer_mut().hold_captures = true;
+
+    pen_at(&mut s, 1, PenPhase::Down, [180., 220.]);
+    pen_at(&mut s, 2, PenPhase::Move, [240., 220.]);
+    pen_at(&mut s, 3, PenPhase::Up, [280., 220.]);
+    s.frame(20_000_000, 20_000_000).unwrap();
+    let (_, pub1, tile1) = publish_unbacked_held(&mut s);
+
+    s.dispatch(UiAction::SelectLayer { id: occurrence_token(layer_b) }).unwrap();
+    s.renderer_mut().recorded_dabs.clear();
+    s.renderer_mut().canvas_batches.clear();
+    pen_at(&mut s, 10, PenPhase::Down, [300., 220.]);
+    pen_at(&mut s, 11, PenPhase::Move, [360., 220.]);
+    s.frame(40_000_000, 40_000_000).unwrap();
+    assert!(s.engine.has_active_stroke());
+    let b_id = s.renderer_mut().canvas_batches.last().expect("B batch").0;
+    let drawn_red = s.renderer_mut().recorded_dabs.len() as u64;
+    assert!(drawn_red > 0);
+
+    s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+    pen_at(&mut s, 12, PenPhase::Move, [400., 220.]);
+    s.frame(60_000_000, 60_000_000).unwrap();
+
+    back_held_tile(&tile1, 70);
+    s.renderer_mut().memory_refusals.push(layer_render::Refusal {
+        stroke: b_id,
+        drawn: drawn_red,
+        hits: 0,
+    });
+    s.frame(80_000_000, 80_000_000).unwrap();
+
+    assert_eq!(
+        s.state.notice.as_ref().map(|n| n.text.as_str()),
+        Some(s.localization().text(MessageId::COMMON_STROKE_MEMORY).as_ref())
+    );
+    assert_eq!(s.engine.document().target_raster(target_a).unwrap().identity(), pub1.identity());
+    assert!(s.engine.raster_backing_pending());
+    assert!(s.renderer_mut().held_publications.iter().any(|(t, _)| *t == target_b));
+    assert!(s.renderer_mut().canvas_batches.iter().any(|(id, _, _)| *id == b_id));
+
+    s.renderer_mut().hold_captures = false;
+    settle(&mut s);
+    assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), s0_b);
+}
+
+#[test]
+fn pending_stamp_copy_waiting_small_down_checks_stamp_storage_first() {
+    let (mut s, _layer_a, _ta, layer_b, _tb) = setup_two_layer_stamp_copy_session(false);
+    s.dispatch(UiAction::SetBrushSize { value: 512.0 }).unwrap();
+    s.renderer_mut().hold_captures = true;
+
+    pen_at(&mut s, 1, PenPhase::Down, [180., 220.]);
+    pen_at(&mut s, 2, PenPhase::Up, [280., 220.]);
+    s.frame(20_000_000, 20_000_000).unwrap();
+    s.renderer_mut().settling = true;
+
+    s.dispatch(UiAction::SelectLayer { id: occurrence_token(layer_b) }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 48.0 }).unwrap();
+    pen_at(&mut s, 10, PenPhase::Down, [320., 300.]);
+    let (_, _, tile1) = publish_unbacked_held(&mut s);
+    s.renderer_mut().settling = false;
+    s.frame(40_000_000, 40_000_000).unwrap();
+    assert!(s.holding_input() && !s.deferred_edits.is_empty());
+
+    tile1.publish(Err("probe failed scan order".into())).unwrap();
+    s.renderer_mut().supports_tiled_sources_calls.set(0);
+    assert!(s.deferred_edit_waits(s.deferred_edits.front().unwrap()));
+    assert_eq!(
+        s.renderer_mut().supports_tiled_sources_calls.get(),
+        1,
+        "waiting small Down must check stamp storage before scanning tiles in settled_stamp_copy_pending"
+    );
+}
+
 #[test]
 fn bubble_rings_feed_live_dry_stroke_independently_across_cancel_and_rename_replies() {
     use crate::{BrushLibraryAction, BubbleAction, BubbleGrab, LibraryKey, ToolbarControl};

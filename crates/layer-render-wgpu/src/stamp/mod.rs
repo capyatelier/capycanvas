@@ -1990,7 +1990,7 @@ struct ActiveSnapshot {
     fields: FieldSlots,
     preview_fields: PreviewFieldSlots,
     page_blocks: [IdMap<[u32; 2], (u32, u32)>; StorageMode::COUNT],
-    page_pigments: IdMap<[u32; 2], [f32; 3]>,
+    page_pigments_added: Vec<[u32; 2]>,
     contact_tail: Option<Arc<contact::PooledContactTail>>,
     second_needs_finish: bool,
 }
@@ -2806,7 +2806,7 @@ impl StampEngine {
                 released = true;
             }
         }
-        if !self.has_contact_tail() && !self.contact_tip_scratch.is_reserved() {
+        if !self.has_retained_contact_tail() && !self.contact_tip_scratch.is_reserved() {
             released |= self.contact_tip_scratch.clear();
         }
         if released {
@@ -2824,12 +2824,17 @@ impl StampEngine {
             || self.preview_tier.headroom(residency::Class::Refinement) == 0
         {
             self.release_idle_preview_pools();
-        } else if !self.has_contact_tail()
+        } else if !self.has_retained_contact_tail()
             && !self.contact_tip_scratch.is_reserved()
             && self.contact_tip_scratch.clear()
         {
             self.resolve_staging.bindings.clear();
         }
+    }
+
+    pub(crate) fn clear_contact_tip_reservation(&mut self) {
+        self.contact_tip_scratch.set_reserved(false);
+        self.reclaim_idle_preview_pools();
     }
 
     fn can_alloc_preview_modes(&mut self, device: &PipelineDevice, demand: &[(StorageMode, usize)]) -> bool {
@@ -2993,7 +2998,9 @@ impl StampEngine {
         active.fields = snap.fields;
         active.preview_fields = snap.preview_fields;
         active.page_blocks = snap.page_blocks;
-        active.page_pigments = snap.page_pigments;
+        for page in snap.page_pigments_added {
+            active.page_pigments.remove(&page);
+        }
         active.contact_tail = snap.contact_tail;
         active.second_needs_finish = snap.second_needs_finish;
     }
@@ -3057,7 +3064,7 @@ impl StampEngine {
                 fields: active.fields.clone(),
                 preview_fields: active.preview_fields.clone(),
                 page_blocks: active.page_blocks.clone(),
-                page_pigments: active.page_pigments.clone(),
+                page_pigments_added: Vec::new(),
                 contact_tail: active.contact_tail.clone(),
                 second_needs_finish: active.second_needs_finish,
             }))
@@ -3069,6 +3076,22 @@ impl StampEngine {
             state,
             retired_on_submit: Vec::new(),
         });
+    }
+
+    fn record_contact_page_pigment(&mut self, page: [u32; 2], rgb: [f32; 3]) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = active.page_pigments.entry(page) {
+            entry.insert(rgb);
+            if let Some(cp) = self.frame_checkpoint.as_mut()
+                && let FrameCheckpointState::Mutated(snap) = &mut cp.state
+                && snap.target == active.target
+                && snap.stroke_id == active.stroke_id
+            {
+                snap.page_pigments_added.push(page);
+            }
+        }
     }
 
     fn release_replaced_previews(&mut self, frame: submission::Submission) {
@@ -3122,6 +3145,7 @@ impl StampEngine {
         }
         if let Some(cp) = self.frame_checkpoint.take() {
             if cp.submission.discarded() {
+                self.contact_tip_scratch.set_reserved(false);
                 match cp.state {
                     FrameCheckpointState::Empty => {
                         self.active = None;
@@ -3195,7 +3219,7 @@ impl StampEngine {
         self.frame_page_damage.clear();
         self.frame_page_slots.clear();
         self.contact_tip_scratch.set_reserved(false);
-        if !self.has_contact_tail() && self.contact_tip_scratch.clear() {
+        if !self.has_retained_contact_tail() && self.contact_tip_scratch.clear() {
             self.resolve_staging.bindings.clear();
         }
     }
@@ -3414,6 +3438,7 @@ impl StampEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn packet_requirements(
         &self,
         device: &PipelineDevice,
@@ -3421,6 +3446,7 @@ impl StampEngine {
         space: layer_core::color::RgbSpace,
         depth: layer_core::color::SampleDepth,
         live_edit: bool,
+        pooled_plan: Option<&contact::PooledContactPlan>,
         variants_of: impl Fn(&DabStyle, bool) -> u32,
     ) -> StampPacketRequirements {
         let mut reqs = StampPacketRequirements::default();
@@ -3447,9 +3473,12 @@ impl StampEngine {
             if stroke.storage.is_contact() {
                 reqs.half |= draws_half_pages(depth, false);
                 if !stroke.committed_slots.is_empty() {
-                    let resident = precomputed.unwrap_or_else(|| stroke.resident_primary_modes());
-                    let has_scalar = resident[StorageMode::ContactF32.index()];
-                    let has_mixed = resident[StorageMode::ContactMixed.index()];
+                    let has_scalar_blocks = !stroke.page_blocks[StorageMode::ContactF32.index()].is_empty();
+                    let has_mixed_blocks = !stroke.page_blocks[StorageMode::ContactMixed.index()].is_empty();
+                    let has_scalar = has_scalar_blocks
+                        || (!has_mixed_blocks && stroke.storage == StorageMode::ContactF32);
+                    let has_mixed = has_mixed_blocks
+                        || (!has_scalar_blocks && stroke.storage == StorageMode::ContactMixed);
                     if has_scalar {
                         reqs.contact_resolve = true;
                     }
@@ -3478,6 +3507,9 @@ impl StampEngine {
                             tail_seeds |= stroke.page_primary_mode(page).is_some();
                         } else {
                             tail_scalar = true;
+                        }
+                        if tail_scalar && tail_mixed && tail_seeds {
+                            break;
                         }
                     }
                     if tail_scalar {
@@ -3565,84 +3597,142 @@ impl StampEngine {
             !packet.reset_layers && !packet.restore_rasters.iter().any(|(t, _)| *t == a.target)
         });
         let active_resident = active_contact.and_then(|a| {
-            let modes = a.mixed_primaries.then(|| a.resident_primary_modes());
+            let modes = (!a.storage.is_contact() && a.mixed_primaries).then(|| a.resident_primary_modes());
             mark_stroke_modes(&mut reqs, a, true, modes);
             modes
         });
-        let mut seen_contact_rgb: IdMap<(SourceTarget, StrokeId), [f32; 3]> = IdMap::default();
-        let mut seen_contact_persistent: crate::IdSet<(SourceTarget, StrokeId)> =
-            crate::IdSet::default();
-        for b in packet.dab_batches.iter().filter(|b| crate::is_pooled_contact_batch(b)) {
-            let variant = contact_accum_variant(&b.style);
-            reqs.half |= draws_half_pages(depth, false);
-            reqs.contact_resolve = true;
-            reqs.contact_accum[variant] = true;
-            if b.kind == DabBatchKind::Persistent && b.dab_count > 0 {
-                seen_contact_persistent.insert((b.target, b.stroke_id));
-            }
-            if b.style.mode != DabMode::Paint || b.dab_count == 0 {
-                continue;
-            }
-            let active_for_stroke = active_contact
-                .filter(|a| a.storage.is_contact() && a.target == b.target && a.stroke_id == b.stroke_id);
-            let active_has_mixed = active_for_stroke
-                .is_some_and(|a| !a.page_blocks[StorageMode::ContactMixed.index()].is_empty());
-            let has_committed = active_for_stroke.is_some_and(|a| !a.committed_slots.is_empty())
-                || seen_contact_persistent.contains(&(b.target, b.stroke_id));
-            let mut needs_mixed = active_has_mixed;
-            let mut needs_promote = b.kind == DabBatchKind::Preview && active_has_mixed;
-            let start = b.first_dab as usize;
-            let end = start.saturating_add(b.dab_count as usize);
-            let slice = packet.dabs.get(start..end).unwrap_or_default();
-            let perceptual = b.style.blend_space == BlendSpace::Perceptual;
-            let mut last_raw: Option<[f32; 3]> = None;
-            let mut last_prepared = [0.0f32; 3];
-            for dab in slice {
-                if dab.flow == 0.0 || dab.color_rgba_linear[3] <= 0.0 {
-                    continue;
+        if let Some(plan) = pooled_plan {
+            let mut active_consumed = false;
+            for op in &plan.persistent_ops {
+                if active_contact
+                    .is_some_and(|a| (a.target, a.stroke_id) != (op.target, op.stroke_id))
+                {
+                    active_consumed = true;
                 }
-                let raw = [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]];
-                let rgb = if last_raw == Some(raw) {
-                    last_prepared
-                } else {
-                    last_raw = Some(raw);
-                    last_prepared = if perceptual {
-                        crate::dry_material::encode_perceptual_rgb(raw, space)
+                let active_for_op = (!active_consumed).then_some(active_contact).flatten().filter(|a| {
+                    a.storage.is_contact() && a.target == op.target && a.stroke_id == op.stroke_id
+                });
+                let batch = &packet.dab_batches[op.batch_index];
+                let variant = contact_accum_variant(&batch.style);
+                let run = &plan.persistent_runs[op.run_index];
+                reqs.half |= draws_half_pages(depth, false);
+                for &page in op.pages.keys() {
+                    if run.pages[&page].mixed {
+                        reqs.contact_mixed_accum[variant] = true;
+                        reqs.contact_mixed_resolve = true;
+                        if active_for_op.is_some_and(|a| {
+                            a.page_blocks[StorageMode::ContactF32.index()].contains_key(&page)
+                        }) {
+                            reqs.contact_promote = true;
+                        }
                     } else {
-                        raw
-                    };
-                    last_prepared
-                };
-                match seen_contact_rgb.entry((b.target, b.stroke_id)) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(rgb);
+                        reqs.contact_accum[variant] = true;
+                        reqs.contact_resolve = true;
                     }
-                    std::collections::hash_map::Entry::Occupied(e) if *e.get() != rgb => {
-                        needs_mixed = true;
-                        if b.kind == DabBatchKind::Preview && has_committed {
-                            needs_promote = true;
+                }
+                if active_for_op.is_some() && op.ends_stroke {
+                    active_consumed = true;
+                }
+            }
+            if let Some(last) = plan.preview_batches.last() {
+                reqs.half |= draws_half_pages(depth, false);
+                struct PreviewPageState {
+                    pigment: Option<[f32; 3]>,
+                    mixed: bool,
+                    paint: bool,
+                    variant_bits: u8,
+                }
+                let mut page_states: BTreeMap<[u32; 2], PreviewPageState> = BTreeMap::new();
+                for pb in &plan.preview_batches {
+                    if pb.target != last.target || pb.stroke_id != last.stroke_id {
+                        continue;
+                    }
+                    let variant_bit = 1u8 << contact_accum_variant(&packet.dab_batches[pb.batch_index].style);
+                    for tile in &pb.tiles {
+                        let entry = page_states.entry(tile.coordinate).or_insert(PreviewPageState {
+                            pigment: tile.pigment,
+                            mixed: false,
+                            paint: pb.paint,
+                            variant_bits: 0,
+                        });
+                        if entry.pigment.is_none() {
+                            entry.pigment = tile.pigment;
+                        }
+                        entry.mixed |= tile.mixed;
+                        entry.paint |= pb.paint;
+                        entry.variant_bits |= variant_bit;
+                    }
+                }
+                let run = plan
+                    .persistent_runs
+                    .iter()
+                    .rev()
+                    .find(|r| r.target == last.target && r.stroke_id == last.stroke_id && !r.ends);
+                let active_for_preview = (!active_consumed)
+                    .then_some(active_contact)
+                    .flatten()
+                    .filter(|a| {
+                        a.storage.is_contact()
+                            && a.target == last.target
+                            && a.stroke_id == last.stroke_id
+                    });
+                for (page, state) in page_states {
+                    let (has_committed, committed_mixed, committed_pigment) =
+                        if let Some(pp) = run.and_then(|r| r.pages.get(&page)) {
+                            (true, pp.mixed, pp.pigment)
+                        } else if let Some(a) = active_for_preview {
+                            if a.page_blocks[StorageMode::ContactMixed.index()].contains_key(&page) {
+                                (true, true, None)
+                            } else if a.page_blocks[StorageMode::ContactF32.index()].contains_key(&page)
+                            {
+                                (
+                                    true,
+                                    false,
+                                    Some(a.page_pigments.get(&page).copied().unwrap_or(a.constant_rgb)),
+                                )
+                            } else {
+                                (false, false, None)
+                            }
+                        } else {
+                            (false, false, None)
+                        };
+                    let page_mixed = state.paint
+                        && (state.mixed
+                            || committed_mixed
+                            || committed_pigment
+                                .zip(state.pigment)
+                                .is_some_and(|(a, b)| a != b));
+                    if page_mixed {
+                        reqs.contact_mixed_resolve = true;
+                        for (v, flag) in reqs.contact_mixed_accum.iter_mut().enumerate() {
+                            if (state.variant_bits & (1u8 << v)) != 0 {
+                                *flag = true;
+                            }
+                        }
+                        if has_committed {
+                            reqs.contact_promote = true;
+                        }
+                    } else {
+                        reqs.contact_resolve = true;
+                        for (v, flag) in reqs.contact_accum.iter_mut().enumerate() {
+                            if (state.variant_bits & (1u8 << v)) != 0 {
+                                *flag = true;
+                            }
                         }
                     }
-                    _ => {}
-                }
-                if let Some(a) = active_for_stroke
-                    && a.page_pigments.iter().any(|(&page, &pigment)| {
-                        a.page_primary_mode(page) == Some(StorageMode::ContactF32) && pigment != rgb
-                    })
-                {
-                    needs_mixed = true;
-                    needs_promote = true;
-                }
-                if needs_mixed && (needs_promote || !has_committed) {
-                    break;
                 }
             }
-            if needs_mixed {
-                reqs.contact_mixed_accum[variant] = true;
-                reqs.contact_mixed_resolve = true;
-            }
-            if needs_promote {
-                reqs.contact_promote = true;
+        } else {
+            for b in packet.dab_batches.iter().filter(|b| crate::is_pooled_contact_batch(b)) {
+                let variant = contact_accum_variant(&b.style);
+                reqs.half |= draws_half_pages(depth, false);
+                reqs.contact_resolve = true;
+                reqs.contact_accum[variant] = true;
+                if b.style.mode == DabMode::Paint && b.dab_count > 0 {
+                    reqs.contact_mixed_accum[variant] = true;
+                    reqs.contact_mixed_resolve = true;
+                    reqs.contact_promote = true;
+                }
             }
         }
         self.walk_packet_batches(packet, packet.reset_layers, space, depth, live_edit, active_resident, |c| {
@@ -3875,6 +3965,21 @@ impl StampEngine {
 
     pub(crate) fn has_contact_tail(&self) -> bool {
         self.active.as_ref().is_some_and(|s| s.contact_tail.is_some())
+    }
+
+    fn has_retained_contact_tail(&self) -> bool {
+        self.has_contact_tail()
+            || self.frame_checkpoint.as_ref().is_some_and(|cp| {
+                let state_tail = match &cp.state {
+                    FrameCheckpointState::Empty => false,
+                    FrameCheckpointState::Mutated(snap) => snap.contact_tail.is_some(),
+                    FrameCheckpointState::Replaced(old, snap, _) => {
+                        old.contact_tail.is_some()
+                            || snap.as_ref().is_some_and(|s| s.contact_tail.is_some())
+                    }
+                };
+                state_tail || cp.retired_on_submit.iter().any(|s| s.contact_tail.is_some())
+            })
     }
 
     pub(crate) fn contact_tip_scratch_cap(&self) -> Option<u64> {
@@ -5376,6 +5481,41 @@ impl WgpuRasterizer {
         res
     }
 
+    fn alloc_planned_stamp_slots(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        mode: StorageMode,
+        coords: &[[u32; 2]],
+        page_reserve: u32,
+        run_index: usize,
+    ) -> Result<Vec<SlotRef>, GpuRasterError> {
+        if coords.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pool = self.stamp.pools[mode.index()]
+            .take()
+            .ok_or(GpuRasterError::Invariant("planned pooled contact pool missing"))?;
+        let mut page_blocks = std::mem::take(
+            &mut self.stamp.active.as_mut().expect("active stamp").page_blocks[mode.index()],
+        );
+        let alloc_plan = self
+            .pooled_contact_plan
+            .as_ref()
+            .and_then(|p| p.alloc_plan.as_ref())
+            .ok_or(GpuRasterError::Invariant("pooled contact allocation plan missing"))?;
+        let res = pool.alloc_planned(
+            &self.device,
+            encoder,
+            coords,
+            page_reserve,
+            &mut page_blocks,
+            |page| alloc_plan.page_blocks.get(&(run_index, page, mode)).copied(),
+        );
+        self.stamp.active.as_mut().expect("active stamp").page_blocks[mode.index()] = page_blocks;
+        self.stamp.pools[mode.index()] = Some(pool);
+        res
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn promote_slot_entries(
         &mut self,
@@ -6605,62 +6745,73 @@ impl WgpuRasterizer {
             }
         }
     }
-    fn reserve_contact_tip_scratch(&mut self, wanted_bytes: u64, min_page: u64) -> bool {
-        if wanted_bytes == 0 || min_page == 0 {
-            self.stamp.contact_tip_scratch.set_reserved(false);
-            return true;
+    fn grow_contact_tip_scratch(
+        &mut self,
+        wanted: u64,
+        min_page: u64,
+        display_min: Option<residency::Reservation>,
+    ) {
+        if wanted == 0 || min_page == 0 {
+            drop(display_min);
+            self.stamp.clear_contact_tip_reservation();
+            return;
         }
-        let max_cap = contact::ContactTipScratch::max_bytes(&self.device);
-        if min_page > max_cap {
-            self.stamp.contact_tip_scratch.set_reserved(false);
-            return false;
+        if let Some(display_min) = display_min {
+            let extra_avail = self.scene_tiers.display.headroom(residency::Class::Visible);
+            let avail = min_page.saturating_add(extra_avail);
+            let target = if avail >= wanted {
+                wanted
+            } else {
+                ((avail / min_page) * min_page).max(min_page)
+            };
+            let extra = (target > min_page)
+                .then(|| {
+                    self.admit_display(
+                        None,
+                        residency::Class::Visible,
+                        target - min_page,
+                        crate::frame_demand::Allowance::Fresh,
+                    )
+                    .ok()
+                })
+                .flatten();
+            let alloc_bytes = if extra.is_some() { target } else { min_page };
+            drop(extra);
+            drop(display_min);
+            self.stamp
+                .contact_tip_scratch
+                .replace(&self.device, &self.stamp.preview_tier, alloc_bytes);
+            self.stamp.resolve_staging.bindings.clear();
+            self.stamp.contact_tip_scratch.set_reserved(true);
+            return;
         }
-        let wanted = wanted_bytes.clamp(min_page, max_cap);
         let current = self.stamp.contact_tip_scratch.capacity_bytes();
-        if current >= wanted && current <= max_cap {
-            self.stamp.contact_tip_scratch.set_reserved(true);
-            return true;
-        }
-        if self.scene_tiers.display.headroom(residency::Class::Visible) < wanted {
-            self.stamp.release_idle_stamp_preview_pools();
-        }
-        let avail = self.scene_tiers.display.headroom(residency::Class::Visible);
-        let target = if avail >= wanted {
-            wanted
-        } else {
-            ((avail / min_page) * min_page).max(min_page)
-        };
-        if current >= min_page && current >= target {
-            self.stamp.contact_tip_scratch.set_reserved(true);
-            return true;
-        }
-        let admitted = self.admit_display(
-            None,
-            residency::Class::Visible,
-            target,
-            crate::frame_demand::Allowance::Fresh,
-        );
-        match admitted {
-            Ok(reservation) => {
-                self.note_restore_admission(&Ok::<(), crate::residency::Blocked>(()));
+        if current < wanted {
+            if self.scene_tiers.display.headroom(residency::Class::Visible) < wanted {
+                self.stamp.release_idle_stamp_preview_pools();
+            }
+            let avail = self.scene_tiers.display.headroom(residency::Class::Visible);
+            let target = if avail >= wanted {
+                wanted
+            } else {
+                ((avail / min_page) * min_page).max(min_page)
+            };
+            if target > current
+                && let Ok(reservation) = self.admit_display(
+                    None,
+                    residency::Class::Visible,
+                    target,
+                    crate::frame_demand::Allowance::Fresh,
+                )
+            {
+                drop(reservation);
                 self.stamp
                     .contact_tip_scratch
                     .replace(&self.device, &self.stamp.preview_tier, target);
-                drop(reservation);
                 self.stamp.resolve_staging.bindings.clear();
-                self.stamp.contact_tip_scratch.set_reserved(true);
-                true
-            }
-            Err(_) if current >= min_page => {
-                self.stamp.contact_tip_scratch.set_reserved(true);
-                true
-            }
-            Err(blocked) => {
-                self.note_restore_admission::<()>(&Err(blocked));
-                self.stamp.contact_tip_scratch.set_reserved(false);
-                false
             }
         }
+        self.stamp.contact_tip_scratch.set_reserved(true);
     }
 
     pub(crate) fn reserve_stamp(
@@ -6730,152 +6881,204 @@ impl WgpuRasterizer {
         let contact_bytes = pooled
             .as_ref()
             .filter(|p| p.has_persistent_work())
-            .map_or(0, |plan| self.plan_contact_extra_bytes(packet, &plan.persistent_runs, finish_need));
+            .map_or(0, |plan| self.plan_contact_extra_bytes(packet, plan, finish_need));
         let bytes = self
             .plan_stamp_extra_bytes(packet)
             .saturating_add(contact_bytes)
             .saturating_add(finish_need);
-        if bytes == 0 {
+        let tip_max_cap = contact::ContactTipScratch::max_bytes(&self.device);
+        if tip_wanted > 0 && tip_min_page > tip_max_cap {
             self.release_stamp_reservation();
-            return self.reserve_contact_tip_scratch(tip_wanted, tip_min_page);
+            let blocked = self
+                .scene_tiers
+                .display
+                .wanting(residency::Class::Authored, tip_min_page);
+            let blocked = self.hold_lane(blocked, crate::frame_demand::Allowance::Spent, None);
+            self.note_restore_admission::<()>(&Err(blocked));
+            self.stamp.contact_tip_scratch.set_reserved(false);
+            return false;
+        }
+        let tip_wanted = if tip_wanted > 0 && tip_min_page > 0 {
+            tip_wanted.clamp(tip_min_page, tip_max_cap)
+        } else {
+            0
+        };
+        let tip_current = self.stamp.contact_tip_scratch.capacity_bytes();
+        let tip_min_need = if tip_wanted > 0 && tip_current < tip_min_page {
+            tip_min_page
+        } else {
+            0
+        };
+        if bytes == 0 && tip_min_need == 0 {
+            self.release_stamp_reservation();
+            self.grow_contact_tip_scratch(tip_wanted, tip_min_page, None);
+            return true;
         }
         let op = { let p = packet.operation(); if p.0 != 0 { p } else { self.live_edit_frame.map_or(StrokeId(0), |f| f.attempt) } };
-        if let Some((_, held)) = &mut self.stamp_reservation { drop(held.split(held.bytes().saturating_sub(bytes))); }
-        if self.stamp_reservation.as_ref().is_none_or(|(id, held)| *id != op || held.bytes() < bytes) {
-            self.stamp_reservation = None;
+        let need_raster = if bytes == 0 {
+            self.release_stamp_reservation();
+            false
+        } else {
+            if let Some((_, held)) = &mut self.stamp_reservation {
+                drop(held.split(held.bytes().saturating_sub(bytes)));
+            }
+            self.stamp_reservation
+                .as_ref()
+                .is_none_or(|(id, held)| *id != op || held.bytes() < bytes)
+        };
+        let display_min = if need_raster || tip_min_need > 0 {
+            if bytes > 0 {
+                self.stamp_reservation = None;
+            }
             self.retire_consumed_restore_dependencies();
-            let admitted = self.admit_raster_working(bytes, crate::frame_demand::Allowance::Fresh);
+            if tip_min_need > 0
+                && self.scene_tiers.display.headroom(residency::Class::Visible) < tip_wanted
+            {
+                self.stamp.release_idle_stamp_preview_pools();
+            }
+            let admitted = self.admit_group(
+                bytes,
+                tip_min_need,
+                crate::frame_demand::Allowance::Fresh,
+            );
             self.note_restore_admission(&admitted);
-            self.stamp_reservation = admitted.ok().map(|r| (op, r));
-            if self.stamp_reservation.is_none() { return false; }
+            let Ok((display_min, raster_res)) = admitted else {
+                self.stamp.contact_tip_scratch.set_reserved(false);
+                return false;
+            };
+            if bytes > 0 {
+                self.stamp_reservation = Some((op, raster_res));
+            }
+            (tip_min_need > 0).then_some(display_min)
+        } else {
+            None
+        };
+        self.grow_contact_tip_scratch(tip_wanted, tip_min_page, display_min);
+        true
+    }
+
+    fn plan_pooled_contact_allocations(
+        &mut self,
+        active_valid: bool,
+        restored_targets: &[(SourceTarget, layer_core::raster::RasterRevision)],
+        plan: &contact::PooledContactPlan,
+    ) -> contact::ContactPacketAllocPlan {
+        const CONTACT_MODES: [StorageMode; 2] = [StorageMode::ContactF32, StorageMode::ContactMixed];
+        self.stamp.reconcile_pools();
+        let pools = CONTACT_MODES.map(|mode| {
+            self.stamp.pools[mode.index()]
+                .as_mut()
+                .map_or_else(
+                    || pool::PoolState {
+                        mode,
+                        max_slots: contact::contact_max_slots(&self.device, mode),
+                        blocks: Vec::new(),
+                    },
+                    BlockPool::snapshot_state,
+                )
+        });
+        let active = self.stamp.active.as_ref().filter(|a| {
+            active_valid
+                && a.storage.is_contact()
+                && !restored_targets.iter().any(|(t, _)| *t == a.target)
+        });
+        let active_identity = active.map(|a| (a.target, a.stroke_id));
+        contact::plan_contact_allocations(
+            pools,
+            &plan.persistent_runs,
+            &plan.persistent_ops,
+            active_identity,
+            |page| {
+                let a = active?;
+                let mode = a.page_primary_mode(page)?;
+                let block_idx = a.page_blocks[mode.index()].get(&page)?.0;
+                let mut claimed = 0u16;
+                for sy in 0..4u32 {
+                    for sx in 0..4u32 {
+                        if a.committed_slots
+                            .contains_key(&[page[0] * 4 + sx, page[1] * 4 + sy])
+                        {
+                            claimed |= 1u16 << (sy * 4 + sx);
+                        }
+                    }
+                }
+                Some((mode, block_idx, claimed))
+            },
+        )
+    }
+
+    pub(crate) fn prepare_pooled_contact_blocks(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+    ) -> Result<u64, GpuRasterError> {
+        const CONTACT_MODES: [StorageMode; 2] = [StorageMode::ContactF32, StorageMode::ContactMixed];
+        let Some(plan) = self.pooled_contact_plan.take() else {
+            return Ok(0);
+        };
+        if !plan.has_persistent_work() {
+            self.pooled_contact_plan = Some(plan);
+            return Ok(0);
         }
-        self.reserve_contact_tip_scratch(tip_wanted, tip_min_page)
+        let alloc_plan = self.plan_pooled_contact_allocations(true, &[], &plan);
+        if alloc_plan.overflow {
+            self.pooled_contact_plan = Some(plan);
+            return Err(GpuRasterError::StrokeMemory);
+        }
+        let mut allocated_bytes = 0u64;
+        for (mi, mode) in CONTACT_MODES.into_iter().enumerate() {
+            let targets = &alloc_plan.modes[mi].block_targets;
+            if targets.is_empty() {
+                continue;
+            }
+            let mut pool = self.stamp.pools[mode.index()]
+                .take()
+                .unwrap_or_else(|| BlockPool::new(&self.device, &self.raster_tiers.paint, mode));
+            let res = pool.prepare_planned_blocks(&self.device, encoder, targets, || {
+                self.stamp.release_idle_preview_pools();
+            });
+            self.stamp.pools[mode.index()] = Some(pool);
+            allocated_bytes = allocated_bytes.saturating_add(res?);
+        }
+        debug_assert_eq!(allocated_bytes, alloc_plan.extra_bytes());
+        let mut plan = plan;
+        plan.alloc_plan = Some(alloc_plan);
+        self.pooled_contact_plan = Some(plan);
+        Ok(allocated_bytes)
     }
 
     fn plan_contact_extra_bytes(
         &mut self,
         packet: layer_render::FramePacket<'_>,
-        runs: &[contact::PooledStrokeRun],
+        plan: &contact::PooledContactPlan,
         finish_need: u64,
     ) -> u64 {
         const CONTACT_MODES: [StorageMode; 2] = [StorageMode::ContactF32, StorageMode::ContactMixed];
-        if runs.is_empty() {
+        if !plan.has_persistent_work() {
             return 0;
         }
-        self.stamp.reconcile_pools();
-        let max_slots = CONTACT_MODES.map(|mode| {
-            self.stamp.pools[mode.index()]
-                .as_ref()
-                .map_or_else(|| contact::contact_max_slots(&self.device, mode), BlockPool::block_max_slots)
-        });
-        let reset = packet.reset_layers || packet.document_extent != self.document_extent;
-        let mut rooms = CONTACT_MODES.map(|mode| {
-            let max = max_slots[usize::from(mode.is_contact_mixed())];
-            self.stamp.pools[mode.index()]
-                .as_mut()
-                .map_or_else(|| vec![max], BlockPool::extra_rooms)
-        });
-        let active = self
-            .stamp
-            .active
-            .as_ref()
-            .filter(|a| !reset && !packet.restore_rasters.iter().any(|(t, _)| *t == a.target));
-        let mut active_consumed = false;
-        let mut b0_added_slots = [0u32; 2];
-        let mut extra_blocks = [0u64; 2];
-        let mut mode_used = [false; 2];
-        for run in runs {
-            let existing = (!active_consumed).then_some(active).flatten().filter(|a| {
-                a.target == run.target && a.stroke_id == run.stroke_id && a.storage.is_contact()
-            });
-            for (&page, page_plan) in &run.pages {
-                let mi = usize::from(page_plan.mixed);
-                let target_mode = CONTACT_MODES[mi];
-                mode_used[mi] = true;
-                if contact::CONTACT_PAGE_RESERVE > max_slots[mi] {
-                    return u64::MAX;
-                }
-                let claimed_mask = |a: &StrokeResources| {
-                    let mut claimed = 0u16;
-                    for sy in 0..4u32 {
-                        for sx in 0..4u32 {
-                            if a.committed_slots.contains_key(&[page[0] * 4 + sx, page[1] * 4 + sy]) {
-                                claimed |= 1u16 << (sy * 4 + sx);
-                            }
-                        }
-                    }
-                    claimed
-                };
-                if let Some(a) = existing
-                    && let Some(&(block_idx, _)) = a.page_blocks[target_mode.index()].get(&page)
-                {
-                    if block_idx == 0 {
-                        let added = (page_plan.slot_mask & !claimed_mask(a)).count_ones();
-                        b0_added_slots[mi] = b0_added_slots[mi].saturating_add(added);
-                    }
-                    continue;
-                }
-                let new_slots = if page_plan.mixed
-                    && let Some(a) = existing
-                    && a.page_blocks[StorageMode::ContactF32.index()].contains_key(&page)
-                {
-                    (claimed_mask(a) | page_plan.slot_mask).count_ones()
-                } else {
-                    page_plan.slot_mask.count_ones()
-                };
-                if let Some((block_idx, room)) = rooms[mi]
-                    .iter_mut()
-                    .enumerate()
-                    .find(|(_, r)| **r >= contact::CONTACT_PAGE_RESERVE)
-                {
-                    *room -= contact::CONTACT_PAGE_RESERVE;
-                    if block_idx == 0 {
-                        b0_added_slots[mi] = b0_added_slots[mi].saturating_add(new_slots);
-                    }
-                } else {
-                    extra_blocks[mi] = extra_blocks[mi].saturating_add(1);
-                    rooms[mi].push(max_slots[mi] - contact::CONTACT_PAGE_RESERVE);
-                }
-            }
-            if existing.is_some() && run.ends {
-                active_consumed = true;
-            }
-        }
-        let mut b0_bytes = [0u64; 2];
-        let mut extra_bytes = [0u64; 2];
-        for (mi, mode) in CONTACT_MODES.into_iter().enumerate() {
-            b0_bytes[mi] = if b0_added_slots[mi] == 0 {
-                0
-            } else if let Some(pool) = self.stamp.pools[mode.index()].as_mut() {
-                pool.first_growth_bytes(b0_added_slots[mi] as usize)
-            } else {
-                let cap = b0_added_slots[mi]
-                    .max(SlotPool::INITIAL_SLOTS)
-                    .next_power_of_two()
-                    .min(max_slots[mi]);
-                u64::from(cap).saturating_mul(mode.slot_bytes())
-            };
-            extra_bytes[mi] = extra_blocks[mi]
-                .saturating_mul(u64::from(max_slots[mi]))
-                .saturating_mul(mode.slot_bytes());
-        }
-        let total_b0 = b0_bytes[0].saturating_add(b0_bytes[1]);
-        let total_extra = extra_bytes[0].saturating_add(extra_bytes[1]);
-        let total = total_b0.saturating_add(total_extra);
+        let active_valid =
+            !(packet.reset_layers || packet.document_extent != self.document_extent);
+        let mut alloc = self.plan_pooled_contact_allocations(active_valid, packet.restore_rasters, plan);
+        let total = alloc.extra_bytes();
+        let has_extra_blocks = alloc
+            .modes
+            .iter()
+            .any(|m| m.block_targets.iter().any(|&(idx, _)| idx > 0));
         let need_total = total.saturating_add(finish_need);
         let over_headroom = need_total > 0
             && self.raster_tiers.raster.headroom(residency::Class::Authored) < need_total;
-        if (total_extra > 0 || over_headroom) && total < u64::MAX {
+        if (has_extra_blocks || over_headroom) && total < u64::MAX {
             self.stamp.release_idle_preview_pools();
             let mut released = false;
             for (idx, pool) in self.stamp.pools.iter_mut().enumerate() {
                 let Some(pool) = pool.as_mut() else {
                     continue;
                 };
-                let keep_b0 = CONTACT_MODES
-                    .iter()
-                    .enumerate()
-                    .any(|(mi, m)| m.index() == idx && mode_used[mi] && b0_bytes[mi] == 0);
+                let keep_b0 = CONTACT_MODES.iter().enumerate().any(|(mi, m)| {
+                    m.index() == idx
+                        && alloc.modes[mi].mode_used
+                        && !alloc.modes[mi].b0_grows_or_created
+                });
                 released |= if keep_b0 {
                     pool.release_idle_extra_blocks()
                 } else {
@@ -6884,9 +7087,14 @@ impl WgpuRasterizer {
             }
             if released {
                 self.stamp.resolve_staging.bindings.clear();
+                alloc = self.plan_pooled_contact_allocations(
+                    active_valid,
+                    packet.restore_rasters,
+                    plan,
+                );
             }
         }
-        total
+        alloc.extra_bytes()
     }
 
     pub(crate) fn plan_stamp_extra_bytes(&mut self, packet: layer_render::FramePacket<'_>) -> u64 {
@@ -7058,6 +7266,13 @@ impl WgpuRasterizer {
         tiles: &[crate::brush_tiles::BrushTile],
     ) -> Result<PixelRect, GpuRasterError> {
         self.stamp.reconcile_pools();
+        if self
+            .pooled_contact_plan
+            .as_ref()
+            .is_some_and(|p| p.alloc_plan.is_none())
+        {
+            self.prepare_pooled_contact_blocks(encoder)?;
+        }
         let extent = self.target_extent(batch.target);
         struct PlannedSlot {
             coord: [u32; 2],
@@ -7074,21 +7289,16 @@ impl WgpuRasterizer {
         let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         let mut page_pigments: Vec<([u32; 2], [f32; 3])> = Vec::new();
         let mut damage = PixelRect::EMPTY;
+        let run_index;
         {
-            let Some(plan) = self
-                .pooled_contact_plan
-                .as_ref()
-                .filter(|p| p.batch_has_persistent_work(batch_index))
-            else {
+            let Some(plan) = self.pooled_contact_plan.as_ref() else {
                 return Ok(PixelRect::EMPTY);
             };
-            let Some(run) = plan
-                .persistent_runs
-                .iter()
-                .find(|r| r.target == batch.target && r.stroke_id == batch.stroke_id)
-            else {
+            let Some(op) = plan.batch_op(batch_index) else {
                 return Ok(PixelRect::EMPTY);
             };
+            run_index = op.run_index;
+            let run = &plan.persistent_runs[run_index];
             for tile in tiles {
                 if tile.dabs.is_empty() {
                     continue;
@@ -7291,17 +7501,19 @@ impl WgpuRasterizer {
         let promote_slot_count = mixed_alloc_coords.len();
         mixed_alloc_coords.extend(missing_mixed.iter().copied());
 
-        let allocated_scalar = self.alloc_stamp_slots(
+        let allocated_scalar = self.alloc_planned_stamp_slots(
             encoder,
             StorageMode::ContactF32,
             &missing_scalar,
             contact::CONTACT_PAGE_RESERVE,
+            run_index,
         )?;
-        let allocated_mixed = self.alloc_stamp_slots(
+        let allocated_mixed = self.alloc_planned_stamp_slots(
             encoder,
             StorageMode::ContactMixed,
             &mixed_alloc_coords,
             contact::CONTACT_PAGE_RESERVE,
+            run_index,
         )?;
         let (promoted_slots, fresh_mixed_slots) = allocated_mixed.split_at(promote_slot_count);
 
@@ -7370,9 +7582,6 @@ impl WgpuRasterizer {
             if !mixed_pages.is_empty() {
                 active.mixed_primaries = true;
             }
-            for (page, rgb) in page_pigments {
-                active.page_pigments.entry(page).or_insert(rgb);
-            }
             let grouped = stroke_opacity < 1.0;
             for item in &planned {
                 let slot_ref = active.committed_slots[&item.coord];
@@ -7419,6 +7628,9 @@ impl WgpuRasterizer {
                 generation,
                 receipt,
             );
+        }
+        for (page, rgb) in page_pigments {
+            self.stamp.record_contact_page_pigment(page, rgb);
         }
         self.stamp.note_frame_page_damage(batch.target, &batch_page_rects);
         self.stamp.note_frame_page_slots(batch.target, &batch_page_slots);

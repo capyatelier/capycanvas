@@ -1812,6 +1812,7 @@ fn small_wet_stroke_is_ready_without_gather_pipelines_and_crossing_packet_waits(
         sdr.space,
         sdr.depth,
         false,
+        None,
         |s, m| r.dispatched_accum_variants(s, m),
     );
     assert_eq!(reqs_small.wet_gather, [false; WET_DEPOSIT_COPIES]);
@@ -1845,6 +1846,7 @@ fn small_wet_stroke_is_ready_without_gather_pipelines_and_crossing_packet_waits(
         sdr.space,
         sdr.depth,
         false,
+        None,
         |s, m| r.dispatched_accum_variants(s, m),
     );
     assert!(reqs_huge.wet_gather[base]);
@@ -1935,6 +1937,7 @@ fn small_wet_stroke_is_ready_without_gather_pipelines_and_crossing_packet_waits(
         sdr.space,
         sdr.depth,
         false,
+        None,
         |s, m| r2.dispatched_accum_variants(s, m),
     );
     assert!(reqs_promote.promote);
@@ -2089,6 +2092,7 @@ fn scalar_promoted_to_f32_before_wet_stroke_waits_for_gather() {
         f32_color.space,
         f32_color.depth,
         false,
+        None,
         |s, m| r.dispatched_accum_variants(s, m),
     );
     assert!(reqs.promote);
@@ -3419,7 +3423,7 @@ fn mixed_resident_pages_and_child_only_reservation_resolve_plan_and_retire_by_pa
         dab_batches: std::slice::from_ref(&revisit_batch),
         ..packet(doc.scene(), extent)
     };
-    let reqs = r.stamp.packet_requirements(&r.device, &revisit_pkt, sdr.space, sdr.depth, false, accum_variants);
+    let reqs = r.stamp.packet_requirements(&r.device, &revisit_pkt, sdr.space, sdr.depth, false, None, accum_variants);
     assert!(reqs.modes[StorageMode::Scalar.index()]);
     assert!(reqs.modes[StorageMode::ColorSdr.index()]);
     assert!(reqs.promote, "equal-rank revisit onto lower-ranked resident page requests promote");
@@ -3476,7 +3480,7 @@ fn uniform_single_mode_strokes_stay_on_single_mode_path_with_and_without_child()
         if with_child { next.push(make_dab([224.0, 224.0], 20.0, [1.0; 4], 1.0, 1.0).as_second_tip()); }
         let b2 = make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, next.len() as u32, style, extent);
         let pkt2 = FramePacket { dabs: &next, dab_batches: std::slice::from_ref(&b2), ..packet(doc.scene(), extent) };
-        let reqs = r.stamp.packet_requirements(&r.device, &pkt2, sdr.space, sdr.depth, false, accum_variants);
+        let reqs = r.stamp.packet_requirements(&r.device, &pkt2, sdr.space, sdr.depth, false, None, accum_variants);
         assert!(reqs.modes[expected.index()]);
         assert_eq!(reqs.modes[StorageMode::Scalar.index()], expected == StorageMode::Scalar);
         assert_eq!(reqs.modes[StorageMode::ColorSdr.index()], expected == StorageMode::ColorSdr);
@@ -3790,7 +3794,7 @@ fn partial_dry_grid_revisits_new_page_resumed_run_and_chunk_limit() {
         make_batch(tid_pkt, 1, DabBatchKind::Persistent, false, false, 1, 1, style.clone(), extent),
     ];
     let pkt = FramePacket { dabs: &rise_and_revisit, dab_batches: &batches, ..packet(doc_pkt.scene(), extent) };
-    let reqs = r_pkt.stamp.packet_requirements(&r_pkt.device, &pkt, sdr.space, sdr.depth, false, accum_variants);
+    let reqs = r_pkt.stamp.packet_requirements(&r_pkt.device, &pkt, sdr.space, sdr.depth, false, None, accum_variants);
     assert!(reqs.promote && reqs.modes[StorageMode::Scalar.index()] && reqs.modes[StorageMode::ColorSdr.index()]);
     assert_eq!(r_pkt.plan_stamp_extra_bytes(pkt), 16 * StorageMode::ColorSdr.slot_bytes());
     submit_ready(&mut r_pkt, pkt).unwrap();

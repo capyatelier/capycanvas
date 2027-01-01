@@ -96,6 +96,33 @@ impl StorageMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PoolBlockState {
+    pub reserved: u32,
+    pub next_fresh: u32,
+    pub free_len: u32,
+    pub capacity: u32,
+}
+
+impl PoolBlockState {
+    pub(crate) fn in_use(self) -> u32 {
+        self.next_fresh.saturating_sub(self.free_len)
+    }
+
+    pub(crate) fn alloc_slots(&mut self, count: u32) {
+        let from_free = count.min(self.free_len);
+        self.free_len -= from_free;
+        self.next_fresh = self.next_fresh.saturating_add(count - from_free);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PoolState {
+    pub mode: StorageMode,
+    pub max_slots: u32,
+    pub blocks: Vec<Option<PoolBlockState>>,
+}
+
 pub(super) struct ChargedBuffer {
     pub(super) buffer: wgpu::Buffer,
     pub(super) _charge: residency::Charge,
@@ -442,6 +469,38 @@ impl SlotPool {
         });
         Ok(slots)
     }
+
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        device: &PipelineDevice,
+        encoder: &mut submission::CommandEncoder,
+        target_capacity: u32,
+    ) -> Result<u64, GpuRasterError> {
+        self.reclaim_completed();
+        let target = target_capacity.min(self.max_slots);
+        if target <= self.capacity {
+            return Ok(0);
+        }
+        let old_capacity = self.capacity;
+        let old_bytes = u64::from(old_capacity) * self.mode.slot_bytes();
+        let new_bytes = u64::from(target) * self.mode.slot_bytes();
+        let new_buffer = Arc::new(ChargedBuffer {
+            buffer: Self::create_buffer(device, new_bytes),
+            _charge: self.tier.charge(new_bytes),
+        });
+        encoder.copy_buffer_to_buffer(&self.buffer.buffer, 0, &new_buffer.buffer, 0, old_bytes);
+        let old = std::mem::replace(&mut self.buffer, new_buffer);
+        #[cfg(not(target_arch = "wasm32"))]
+        encoder.retire(Arc::clone(&old));
+        self.capacity = target;
+        self.pending_allocs.push(PendingAlloc {
+            submission: encoder.submission(),
+            previous_next_fresh: self.next_fresh,
+            popped_free: Vec::new(),
+            previous_buffer: Some((old, old_capacity)),
+        });
+        Ok(new_bytes)
+    }
 }
 
 pub(crate) struct BlockPool {
@@ -506,8 +565,13 @@ impl BlockPool {
 
     fn release_idle_from(&mut self, start: usize) -> bool {
         let mut released = false;
-        for slot in self.blocks.iter_mut().skip(start) {
-            if slot.as_mut().is_some_and(SlotPool::is_idle) { *slot = None; released = true; }
+        for (idx, slot) in self.blocks.iter_mut().enumerate().skip(start) {
+            if !self.pending_blocks.iter().any(|(_, b)| *b as usize == idx)
+                && slot.as_mut().is_some_and(SlotPool::is_idle)
+            {
+                *slot = None;
+                released = true;
+            }
         }
         self.trim_trailing_none();
         released
@@ -548,21 +612,136 @@ impl BlockPool {
 
     pub fn first_reserved(&self) -> u32 { self.blocks.first().and_then(Option::as_ref).map_or(0, |b| b.reserved) }
 
-    pub fn first_growth_bytes(&mut self, count: usize) -> u64 {
-        if count == 0 {
-            return 0;
+    pub(crate) fn snapshot_state(&mut self) -> PoolState {
+        self.reclaim_completed();
+        PoolState {
+            mode: self.mode,
+            max_slots: self.block_max_slots,
+            blocks: self
+                .blocks
+                .iter()
+                .map(|slot| {
+                    slot.as_ref().map(|b| PoolBlockState {
+                        reserved: b.reserved,
+                        next_fresh: b.next_fresh,
+                        free_len: b.free.len() as u32,
+                        capacity: b.capacity,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn prepare_planned_blocks(
+        &mut self,
+        device: &PipelineDevice,
+        encoder: &mut submission::CommandEncoder,
+        planned_blocks: &[(u32, u32)],
+        mut release_preview: impl FnMut(),
+    ) -> Result<u64, GpuRasterError> {
+        if planned_blocks.is_empty() {
+            return Ok(0);
         }
         self.reclaim_completed();
-        match self.blocks.first_mut().and_then(Option::as_mut) {
-            Some(b0) => b0.growth_bytes(count),
-            None => {
-                let cap = (count as u32)
-                    .max(SlotPool::INITIAL_SLOTS)
-                    .next_power_of_two()
-                    .min(self.block_max_slots);
-                u64::from(cap) * self.mode.slot_bytes()
+        let sub = encoder.submission();
+        let mut allocated_bytes = 0u64;
+        for &(block_idx, target_cap) in planned_blocks {
+            let idx = block_idx as usize;
+            if idx >= self.blocks.len() {
+                self.blocks.resize_with(idx + 1, || None);
+            }
+            if let Some(pool) = self.blocks[idx].as_mut() {
+                if target_cap > pool.capacity {
+                    release_preview();
+                    allocated_bytes = allocated_bytes
+                        .saturating_add(pool.ensure_capacity(device, encoder, target_cap)?);
+                }
+            } else {
+                release_preview();
+                let cap = target_cap.max(1).min(self.block_max_slots);
+                self.blocks[idx] = Some(SlotPool::with_initial_capacity(
+                    device,
+                    &self.tier,
+                    self.mode,
+                    cap,
+                    self.block_max_slots,
+                ));
+                self.pending_blocks.push((sub.clone(), block_idx));
+                allocated_bytes =
+                    allocated_bytes.saturating_add(u64::from(cap) * self.mode.slot_bytes());
             }
         }
+        Ok(allocated_bytes)
+    }
+
+    pub(crate) fn alloc_planned(
+        &mut self,
+        device: &PipelineDevice,
+        encoder: &mut submission::CommandEncoder,
+        coords: &[[u32; 2]],
+        page_reserve: u32,
+        page_blocks: &mut IdMap<[u32; 2], (u32, u32)>,
+        planned_page_blocks: impl Fn([u32; 2]) -> Option<u32>,
+    ) -> Result<Vec<SlotRef>, GpuRasterError> {
+        if coords.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.reclaim_completed();
+        let mut by_page: BTreeMap<[u32; 2], usize> = BTreeMap::new();
+        for &c in coords {
+            *by_page.entry([c[0] / 4, c[1] / 4]).or_insert(0) += 1;
+        }
+        let mut block_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut new_pages: Vec<([u32; 2], u32)> = Vec::new();
+        for (&page, &count) in &by_page {
+            let b = if let Some(&(existing, _)) = page_blocks.get(&page) {
+                existing
+            } else {
+                let planned = planned_page_blocks(page).ok_or(GpuRasterError::Invariant(
+                    "pooled contact page missing from allocation plan",
+                ))?;
+                new_pages.push((page, planned));
+                planned
+            };
+            *block_counts.entry(b).or_insert(0) += count;
+        }
+        let sub = encoder.submission();
+        let mut reserves: BTreeMap<u32, u32> = BTreeMap::new();
+        for &(page, b) in &new_pages {
+            *reserves.entry(b).or_insert(0) += page_reserve;
+            page_blocks.insert(page, (b, page_reserve));
+        }
+        for (b, res) in reserves {
+            let block = self
+                .blocks
+                .get_mut(b as usize)
+                .and_then(Option::as_mut)
+                .ok_or(GpuRasterError::Invariant("planned pooled contact block missing"))?;
+            if !block.reserve_room(res, sub.clone()) {
+                return Err(GpuRasterError::StrokeMemory);
+            }
+        }
+        let mut allocated = BTreeMap::new();
+        for (b, count) in block_counts {
+            let block = self
+                .blocks
+                .get_mut(b as usize)
+                .and_then(Option::as_mut)
+                .ok_or(GpuRasterError::Invariant("planned pooled contact block missing"))?;
+            debug_assert_eq!(block.growth_bytes(count), 0);
+            allocated.insert(b, block.alloc_many(device, encoder, count)?);
+        }
+        let mut cursors: BTreeMap<u32, usize> = BTreeMap::new();
+        Ok(coords
+            .iter()
+            .map(|&c| {
+                let b = page_blocks[&[c[0] / 4, c[1] / 4]].0;
+                let cur = cursors.entry(b).or_insert(0);
+                let slot = allocated[&b][*cur];
+                *cur += 1;
+                SlotRef { block: b, slot }
+            })
+            .collect())
     }
 
     pub fn extra_rooms(&mut self) -> Vec<u32> {

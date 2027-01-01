@@ -57,6 +57,59 @@ const MAX_DITHER_BATCH_TILE_PASSES: u32 = 512;
 const MAX_SMUDGE_TRAVEL_DIAMETERS: f32 = 0.24;
 const MAX_SMUDGE_DAMAGE_DIAMETERS_SQUARED: f32 = 4.0;
 const WIDE_ON_SCREEN_PX: f32 = 100.0;
+pub use layer_render::POOLED_ABOVE_PX;
+
+pub(crate) fn pooled_contact_eligible(
+    document: &Document,
+    target: SourceTarget,
+    alpha_locked: bool,
+    brush: &BrushSnapshot,
+    style: &DabStyle,
+    supports_tiled_sources: bool,
+    cutoff: f32,
+) -> bool {
+    supports_tiled_sources
+        && !alpha_locked
+        && !style.alpha_locked
+        && style.diameter.is_finite()
+        && style.diameter > cutoff
+        && matches!(target, SourceTarget::Paint(_))
+        && document.scene().color_reduction(target).is_none()
+        && style.supports_pooled_contact(document.composition().color, brush)
+}
+
+fn resolved_paint_color(
+    space: layer_core::color::RgbSpace,
+    down_color: Option<layer_core::color::RgbColor>,
+    down_primary: [f32; 4],
+    last_fed_ink: Option<[[f32; 4]; 2]>,
+) -> Option<layer_core::color::RgbColor> {
+    let down_color = down_color?;
+    let [primary, _] = last_fed_ink?;
+    Some(if primary != down_primary {
+        layer_core::color::RgbColor::from_linear(space, primary).unwrap_or(down_color)
+    } else {
+        down_color
+    })
+}
+
+type InkPair = [[f32; 4]; 2];
+type FedInkMarks = Vec<(u64, InkPair)>;
+type CompletedFedInk = (StrokeId, u64, FedInkMarks);
+type AdmittedSample = (u64, u64, usize, Option<InkPair>);
+
+fn record_fed_ink(marks: &mut FedInkMarks, count: u64, ink: InkPair) {
+    if let Some(last) = marks.last_mut() {
+        if last.0 == count {
+            last.1 = ink;
+            return;
+        }
+        if last.1 == ink {
+            return;
+        }
+    }
+    marks.push((count, ink));
+}
 
 #[cfg(any(test, feature = "bench"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +228,8 @@ struct ActiveStroke {
     ink_scale: f32,
     last_fed_ink: Option<[[f32; 4]; 2]>,
     pending_start: [bool; 2],
+    emitted_primary_dabs: u64,
+    fed_ink_marks: Vec<(u64, [[f32; 4]; 2])>,
     real_events: u32,
     live_holds: Vec<(u32, u32)>,
     live_hold_anchor_silence: u32,
@@ -259,6 +314,8 @@ struct ContactState {
     ink: crate::ink_ledger::InkLedger,
     last_fed_ink: Option<[[f32; 4]; 2]>,
     pending_start: [bool; 2],
+    emitted_primary_dabs: u64,
+    fed_ink_marks: Vec<(u64, [[f32; 4]; 2])>,
 }
 
 #[derive(Clone, Debug)]
@@ -474,14 +531,17 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     completed_before: Option<layer_core::raster::RasterRevision>,
     completed_dab_limit: Option<(u32, u32)>,
     completed_room: Option<TileRoom>,
+    completed_pooled_contact: Option<StrokeId>,
+    completed_fed_ink: Option<CompletedFedInk>,
     stamp_journal: crate::stamp_journal::StampJournal,
+    deferred_refusals: VecDeque<layer_render::Refusal>,
     recently_published_stamp: Option<StrokeId>,
     stamp_failures: Vec<String>,
     completed_clone_start: Option<CloneSource>,
     late_clone: Option<LateClone>,
     restore_rasters: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
     handed_rasters: (Option<(u64, layer_core::Revision)>, Vec<layer_core::raster::RasterRevision>),
-    admitted_samples: Vec<(u64, u64, usize)>,
+    admitted_samples: Vec<AdmittedSample>,
     ink: Option<InkMark>,
     ink_ledger: crate::ink_ledger::InkLedger,
     preview_ink: Option<InkMark>,
@@ -640,7 +700,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             completed_before: None,
             completed_dab_limit: None,
             completed_room: None,
+            completed_pooled_contact: None,
+            completed_fed_ink: None,
             stamp_journal: crate::stamp_journal::StampJournal::new(),
+            deferred_refusals: VecDeque::new(),
             recently_published_stamp: None,
             stamp_failures: Vec::new(),
             completed_clone_start: None,
@@ -749,7 +812,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.live_edit.settle_pending()
             || self.batches.iter().any(|batch| {
                 matches!(batch.kind, DabBatchKind::RasterOperation(_))
-                    || (!batch.style.is_stamp() && batch.stroke_end)
+                    || (!batch.style.uses_stamp_storage() && batch.stroke_end)
             })
     }
 
@@ -764,7 +827,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,queued_ink_changes:_,queued_timed_replays:_,pending_held_ink:_,ruler_overrides:_,pending_redirect:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,retiring_publications:_,completed_before:_,
-            completed_dab_limit:_,completed_room:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
+            completed_dab_limit:_,completed_room:_,completed_pooled_contact:_,completed_fed_ink:_,stamp_journal:_,deferred_refusals:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,next_preview_revision:_,rebuild_all:_,composite_all:_,edited_behind_preview:_,raster_dirty:_,animation_origin_ns:_,animation_time,
             animation_seed:_,effects_paused:_,clocks,metrics:_,#[cfg(any(test, feature = "bench"))] commit_log:_,admitted_pen:_,predicting_tools:_,wet:_,live_edit:_}=self;
@@ -792,6 +855,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.recently_published_stamp = None;
         self.stamp_failures.clear();
         self.stamp_journal.clear();
+        self.deferred_refusals.clear();
         Ok(())
     }
 
@@ -888,6 +952,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.completed_before = None;
         self.completed_dab_limit = None;
         self.completed_room = None;
+        self.completed_pooled_contact = None;
+        self.completed_fed_ink = None;
+        self.deferred_refusals.clear();
         self.pending_frame = None;
         self.stroke_dabs.clear();
         self.pending_chunk_dabs.clear();
@@ -1009,6 +1076,32 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.stamp_journal.has_unpublished()
             || self.live_edit.settle_pending()
             || self.batches.iter().any(raster_edit_batch)
+    }
+
+    pub fn settled_stamp_copy_open(&self) -> bool {
+        self.stamp_journal.has_unpublished()
+            && self.stamp_journal.can_begin()
+            && self.active_stroke.is_none()
+            && !self.has_pending_input()
+            && self.pending_up.is_none()
+            && self.pending_frame.is_none()
+            && !self.backend.has_pending_submission()
+            && !self.live_edit.settle_pending()
+            && self.live_edit.pending_restore.is_none()
+            && !self.rebuild_completed
+            && !self.batches.iter().any(raster_edit_batch)
+    }
+
+    pub fn settled_stamp_copy_pending(&self) -> bool {
+        self.settled_stamp_copy_open() && self.stamp_journal.can_admit_next()
+    }
+
+    pub fn down_uses_stamp_storage_for(
+        &self,
+        event: &PenEvent,
+        settings: Option<&ContactSettings>,
+    ) -> bool {
+        self.down_uses_stamp_storage(event, settings.unwrap_or(&self.settings))
     }
 
     pub fn set_live_contact(&mut self, contact: Option<crate::live_edit::LiveContactMetadata>) {
@@ -2069,6 +2162,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.raster_dirty
             || self.stamp_journal.has_closing()
             || self.stamp_journal.has_ready_head()
+            || self.deferred_refusals.iter().any(|refusal| !self.defers_refusal(refusal))
             || self.live_edit.has_work_to_submit()
             || self.live_edit.has_ready_settle()
             || self.live_edit.has_ready_pending_original()
@@ -2096,7 +2190,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             };
         }
         let engine = if !self.capture_pending()
-            && (!self.pen_up_waiting() && (self.has_pending_input() || self.has_active_stroke())
+            && (!self.pen_up_waiting()
+                && !self.active_stroke_refusal_deferred()
+                && (self.has_pending_input() || self.has_active_stroke())
                 || self.plays_effects()
                 || self.wet.flowing())
         {
@@ -2373,13 +2469,25 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.release_completed_stroke();
         }
         self.queue_target_restore(entry.target);
-        if let Some(current) = self.document().target_raster(entry.target).cloned()
-            && let Some(active) = self.active_stroke.as_mut().filter(|a| a.target == entry.target)
-        {
-            active.before = current.clone();
-            active.room.before = current.try_data().and_then(Result::ok);
-            self.stamp_journal.update_active_predecessor(entry.target, current);
-            self.rebuild_all = true;
+        self.rebuild_all |= self.rebase_active_stroke(entry.target);
+    }
+
+    fn rebase_active_stroke(&mut self, target: SourceTarget) -> bool {
+        let Some(current) = self.document().target_raster(target).cloned() else { return false; };
+        let Some(active) = self.active_stroke.as_mut().filter(|active| active.target == target) else { return false; };
+        active.before = current.clone();
+        active.room.before = current.try_data().and_then(Result::ok);
+        self.stamp_journal.update_active_predecessor(target, current);
+        true
+    }
+
+    fn discard_pending_live_original(&mut self, stroke_id: StrokeId) {
+        if let Some(pending) = self.live_edit.pending_original.take() {
+            if pending.stroke_id == stroke_id {
+                self.live_edit.fail_settles_for(pending.target_generation, true);
+            } else {
+                self.live_edit.pending_original = Some(pending);
+            }
         }
     }
 
@@ -2387,13 +2495,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(entry) = self.stamp_journal.take_closed() else {
             return;
         };
-        if let Some(pending) = self.live_edit.pending_original.take() {
-            if pending.stroke_id == entry.stroke_id {
-                self.live_edit.fail_settles_for(pending.target_generation, true);
-            } else {
-                self.live_edit.pending_original = Some(pending);
-            }
-        }
+        self.discard_pending_live_original(entry.stroke_id);
         self.restore_failed_stamp_predecessor(entry, cause);
     }
 
@@ -2413,11 +2515,16 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 _ => "Could not save the stroke".to_owned(),
             };
             self.reject_stamp_head(cause);
+            self.refuse_reported_edits()?;
             return Ok(true);
         }
         if !pub_rev.host_backed() {
             return Ok(false);
         }
+        if self.refuse_reported_edits()? {
+            return self.publish_ready_stamp_head();
+        }
+        let head = self.stamp_journal.closed().expect("checked above");
         let target = head.target;
         let expected_owner = head.expected_owner;
         let expected_pred = head.predecessor.clone();
@@ -2427,9 +2534,25 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .is_some_and(|pred| self.document().target_raster(target) == Some(pred));
         if !matches_doc {
             self.reject_stamp_head("Stroke predecessor changed before publication".to_owned());
+            self.refuse_reported_edits()?;
             return Ok(true);
         }
         let entry = self.stamp_journal.take_closed().expect("checked above");
+        if let Some(pred) = expected_pred
+            && pub_rev.same_tiles(&pred)
+        {
+            self.discard_pending_live_original(entry.stroke_id);
+            if self
+                .completed_stroke
+                .as_ref()
+                .is_some_and(|stroke| stroke.id == entry.stroke_id)
+            {
+                self.release_completed_stroke();
+            }
+            self.rebase_active_stroke(target);
+            self.refuse_reported_edits()?;
+            return Ok(true);
+        }
         let pub_rev_for_live = pub_rev.clone();
         match self.editor.perform(Edit::SetRaster {
             target,
@@ -2455,17 +2578,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     self.recently_published_stamp = Some(entry.stroke_id);
                 }
                 self.promote_pending_live_original(entry.stroke_id, pub_rev_for_live);
+                self.refuse_reported_edits()?;
                 Ok(true)
             }
             Err(err) => {
-                if let Some(pending) = self.live_edit.pending_original.take() {
-                    if pending.stroke_id == entry.stroke_id {
-                        self.live_edit.fail_settles_for(pending.target_generation, true);
-                    } else {
-                        self.live_edit.pending_original = Some(pending);
-                    }
-                }
+                self.discard_pending_live_original(entry.stroke_id);
                 self.restore_failed_stamp_predecessor(entry, err.to_string());
+                self.refuse_reported_edits()?;
                 Ok(true)
             }
         }
@@ -2627,6 +2746,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.completed_before = None;
         self.completed_dab_limit = None;
         self.completed_room = None;
+        self.completed_pooled_contact = None;
+        self.completed_fed_ink = None;
         self.completed_clone_start = None;
         self.rebuild_completed = false;
         self.retiring_publications.retain(|revision| revision.try_data().is_none());
@@ -3131,7 +3252,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let mut operation_batches = Vec::new();
         let mut replacements = Vec::new();
         source_operations(self, &mut edit, &mut operation_batches, &mut replacements);
-        self.flush_pending_edits()?;
+        let allow_during_stamp_copy = !known_changed
+            && reservation.is_none()
+            && is_paint_layer_selection(self.document(), &edit)
+            && self.settled_stamp_copy_pending();
+        if !allow_during_stamp_copy {
+            self.flush_pending_edits()?;
+        }
         fn rebuild_needed(document: &Document, edit: &Edit) -> bool {
             match edit {
                 Edit::Composition(change) => change.value.as_ref().is_none_or(|next| document.artwork.compositions.get(change.handle)
@@ -3149,7 +3276,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(reservation) = reservation { self.editor.perform_reserved(edit, reservation)?; }
         else if known_changed { self.editor.perform_changed(edit)?; }
         else { self.editor.perform(edit)?; }
-        self.release_completed_stroke();
+        if !allow_during_stamp_copy {
+            self.release_completed_stroke();
+        }
         self.invalidate_live_edit();
         self.clear_provisional_contacts();
         self.recently_published_stamp = None;
@@ -3802,9 +3931,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(presentation_ns) = presentation_timestamp_ns { self.presented(presentation_ns); }
         let view = self.view();
         match self.backend.poll_pending(view) {
-            Err(error) if B::is_memory_refusal(&error) => if !self.refuse_reported_edits()? {
-                self.metrics.stroke_memory_refusals = self.metrics.stroke_memory_refusals.saturating_add(1);
-            },
+            Err(error) if B::is_memory_refusal(&error) => {
+                let drained = self.drain_reported_refusals();
+                if !self.flush_deferred_refusals()? && !drained {
+                    self.metrics.stroke_memory_refusals = self.metrics.stroke_memory_refusals.saturating_add(1);
+                }
+            }
             result => result.map_err(EngineError::Backend)?,
         }
         if let Some((cells, gpu_ms, live_preview)) = self.backend.take_paint_timing() {
@@ -3817,6 +3949,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         self.poll_wet().map_err(EngineError::Document)?;
         self.publish_ready_stamp_head()?;
+        if !self.deferred_refusals.is_empty() {
+            self.flush_deferred_refusals()?;
+        }
         self.poll_pending_live_original();
         self.poll_live_edit_outcomes();
         self.poll_live_edit_settle();
@@ -3836,7 +3971,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if self.settings.retouch.is_some() {
             self.refresh_retouch();
         }
-        let input_limit_finished=self.finish_over_budget_contact()?;
+        let refusal_deferred = self.active_stroke_refusal_deferred();
+        let input_limit_finished = !refusal_deferred && self.finish_over_budget_contact()?;
         let mut rebuilt = false;
         let replaying_completed = self.completed_replay_pending();
         if self.rebuild_all || self.rebuild_completed {
@@ -3844,7 +3980,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.build_full_scene();
             self.rebuild_all = false;
         }
-        if !input_limit_finished
+        if !refusal_deferred
+            && !input_limit_finished
             && !replaying_completed
             && !self
                 .batches
@@ -3853,25 +3990,29 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         {
             self.process_input()?;
         }
-        let awaiting_boundary = self
-            .input
-            .peek()
-            .is_some_and(|e| e.phase == PenPhase::Up || e.flags.contains(SampleFlags::CORRECTION));
-        let silence = self.rest_silence_micros(timestamp_ns, awaiting_boundary);
-        self.advance_finalized_prefix(silence);
-        self.apply_ready_held_ink();
-        if silence > 0 {
-            self.append_rest(silence);
+        if !refusal_deferred {
+            let awaiting_boundary = self
+                .input
+                .peek()
+                .is_some_and(|e| e.phase == PenPhase::Up || e.flags.contains(SampleFlags::CORRECTION));
+            let silence = self.rest_silence_micros(timestamp_ns, awaiting_boundary);
+            self.advance_finalized_prefix(silence);
+            self.apply_ready_held_ink();
+            if silence > 0 {
+                self.append_rest(silence);
+            }
+            self.observe_live_hold(timestamp_ns, awaiting_boundary);
+            self.release_taper(Release::Settled);
         }
-        self.observe_live_hold(timestamp_ns, awaiting_boundary);
-        self.release_taper(Release::Settled);
         if self.rebuild_all || self.rebuild_completed {
             rebuilt |= self.rebuild_all;
             self.build_full_scene();
             self.rebuild_all = false;
         }
-        let awaiting_up = self.input.peek().is_some_and(|e| e.phase == PenPhase::Up);
-        self.build_predicted_preview(timestamp_ns, presentation_timestamp_ns, awaiting_up);
+        if !refusal_deferred {
+            let awaiting_up = self.input.peek().is_some_and(|e| e.phase == PenPhase::Up);
+            self.build_predicted_preview(timestamp_ns, presentation_timestamp_ns, awaiting_up);
+        }
         self.prepare_live_edit_frame();
         self.composite_all |= rebuilt;
         crate::symmetry::place_copies(&mut self.batches, &mut self.dabs);
@@ -3937,8 +4078,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let next_step = step.as_ref().and_then(|(_, _, next)| *next);
         let dab_batches: &[DabBatch] = step.as_ref().map_or(&self.batches, |(batches, _, _)| batches);
         let stamp_end_split = next_step.is_some()
-            && dab_batches.last().is_some_and(|b| b.kind == DabBatchKind::Persistent && b.style.is_stamp() && b.stroke_end);
-        let commit_rasters = next_step.is_none() || stamp_end_split;
+            && dab_batches.last().is_some_and(|b| {
+                b.kind == DabBatchKind::Persistent
+                    && b.style.uses_stamp_storage()
+                    && b.stroke_end
+            });
+        let pooled_start_split = next_step
+            .is_some_and(|next| next.starts_pooled_contact(&self.batches))
+            && frame_steps::has_completed_material_edit(dab_batches);
+        let commit_rasters = next_step.is_none() || stamp_end_split || pooled_start_split;
         let (ink, credited, settled) = self.published_ink(dab_batches, frame.ink, commit_rasters);
         let live_tag = self.live_edit.frame_tag.map(|mut tag| {
             let plan = step.as_ref().map(|(_, plan, _)| *plan);
@@ -3953,7 +4101,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     let pub_rev = head.publication.as_ref()?;
                     let ends_head = dab_batches.iter().any(|batch| {
                         batch.kind == DabBatchKind::Persistent
-                            && batch.style.is_stamp()
+                            && batch.style.uses_stamp_storage()
                             && batch.stroke_id == head.stroke_id
                             && batch.stroke_end
                     });
@@ -4026,10 +4174,27 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             Err((refusal, error)) => {
                 for restore in layer_render::refuse_wet_restores(&mut self.backend, packet.restore_rasters) { self.wet.acknowledge(restore); }
                 if B::is_memory_refusal(&error) {
-                    if let Some(refusal) = refusal { return self.refuse_operation(refusal); }
-                    let (drawn, hits) = self.admitted_samples.last().filter(|_| self.active_stroke.as_ref().is_some_and(|active| active.id == operation)).map_or((0, 0), |(dabs, hits, _)| (*dabs, *hits));
+                    if let Some(refusal) = refusal {
+                        self.queue_refusal(refusal);
+                        return self.refuse_reported_edits().map(drop);
+                    }
+                    let (drawn, hits) = self
+                        .admitted_samples
+                        .last()
+                        .filter(|_| {
+                            self.active_stroke.as_ref().is_some_and(|active| active.id == operation)
+                                || (self
+                                    .stamp_journal
+                                    .closed()
+                                    .is_some_and(|closed| closed.stroke_id == operation)
+                                    && self
+                                        .completed_stroke
+                                        .as_ref()
+                                        .is_some_and(|stroke| stroke.id == operation))
+                        })
+                        .map_or((0, 0), |(dabs, hits, _, _)| (*dabs, *hits));
                     let refusal = self.backend.take_refused_stroke().unwrap_or(layer_render::Refusal { stroke: operation, drawn, hits });
-                    self.refuse_operation(refusal)?;
+                    self.queue_refusal(refusal);
                     return self.refuse_reported_edits().map(drop);
                 }
                 Err(EngineError::Backend(error))
@@ -4042,7 +4207,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             for batch in packet
                 .dab_batches
                 .iter()
-                .filter(|b| b.kind == DabBatchKind::Persistent && b.style.is_stamp() && b.stroke_end)
+                .filter(|b| {
+                    b.kind == DabBatchKind::Persistent
+                        && b.style.uses_stamp_storage()
+                        && b.stroke_end
+                })
             {
                 self.stamp_journal.finalize_seal(batch.stroke_id);
             }
@@ -4050,13 +4219,75 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.ink_ledger = Default::default();
             self.unsettled_strokes.clear();
         }
-        if result.is_ok() && let Some(active) = &self.active_stroke {
-            let own = |batch: &&DabBatch| batch.stroke_id == active.id && batch.target == active.target && batch.kind == DabBatchKind::Persistent;
-            if packet.dab_batches.iter().filter(own).any(|batch| batch.stroke_start) { self.admitted_samples.clear(); }
-            let dabs: u64 = packet.dab_batches.iter().filter(own).map(|batch| u64::from(batch.primary_count(packet.dabs))).sum();
-            let hits: u64 = packet.dab_batches.iter().filter(own).map(|batch| u64::from(batch.dab_count)).sum::<u64>() - dabs;
-            let (total, total_hits, samples) = self.admitted_samples.last().copied().unwrap_or_default();
-            if dabs + hits != 0 { self.admitted_samples.push((total + dabs, total_hits + hits, if commit_rasters { self.finalized_real_points } else { samples })); }
+        if result.is_ok() {
+            let stroke_info = self
+                .active_stroke
+                .as_ref()
+                .map(|active| {
+                    (
+                        active.id,
+                        active.target,
+                        crate::symmetry::placed_copies(&active.style) as u64,
+                        active.fed_ink_marks.as_slice(),
+                        true,
+                    )
+                })
+                .or_else(|| {
+                    let closed = self.stamp_journal.closed()?;
+                    self.completed_stroke
+                        .as_ref()
+                        .filter(|stroke| stroke.id == closed.stroke_id)
+                        .map(|stroke| {
+                            let (copies, marks) = self
+                                .completed_fed_ink
+                                .as_ref()
+                                .filter(|(id, _, _)| *id == stroke.id)
+                                .map_or((1, &[][..]), |(_, copies, marks)| (*copies, marks.as_slice()));
+                            (stroke.id, stroke.target, copies, marks, false)
+                        })
+                });
+            if let Some((stroke_id, target, copies, marks, is_active)) = stroke_info {
+                let own = |batch: &&DabBatch| {
+                    batch.stroke_id == stroke_id
+                        && batch.target == target
+                        && batch.kind == DabBatchKind::Persistent
+                };
+                if packet.dab_batches.iter().filter(own).any(|batch| batch.stroke_start) {
+                    self.admitted_samples.clear();
+                }
+                let dabs: u64 = packet
+                    .dab_batches
+                    .iter()
+                    .filter(own)
+                    .map(|batch| u64::from(batch.primary_count(packet.dabs)))
+                    .sum();
+                let hits: u64 = packet
+                    .dab_batches
+                    .iter()
+                    .filter(own)
+                    .map(|batch| u64::from(batch.dab_count))
+                    .sum::<u64>()
+                    - dabs;
+                let (total, total_hits, samples, prev_ink) =
+                    self.admitted_samples.last().copied().unwrap_or_default();
+                if dabs + hits != 0 {
+                    let new_total = total + dabs;
+                    let unplaced = new_total / copies.max(1);
+                    let ink = marks
+                        .iter()
+                        .rev()
+                        .find(|&&(mark, _)| mark <= unplaced)
+                        .map(|&(_, ink)| ink)
+                        .or(prev_ink);
+                    let next_samples = if is_active && commit_rasters {
+                        self.finalized_real_points
+                    } else {
+                        samples
+                    };
+                    self.admitted_samples
+                        .push((new_total, total_hits + hits, next_samples, ink));
+                }
+            }
         }
         if result.is_ok() {
             let active = self.active_stroke.as_ref().map(|active| active.id);
@@ -4066,6 +4297,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
         self.metrics.frames = self.metrics.frames.saturating_add(1);
         if result.is_ok() && next_step.is_some() {
+            if commit_rasters {
+                self.editor.finish_raster_submission();
+                let handed = Some((self.document().owner, self.document().revision));
+                if self.handed_rasters.0 != handed {
+                    self.handed_rasters = (handed, pending_rasters(self.document()).cloned().collect());
+                }
+            }
             self.restore_rasters.clear();
             self.pending_frame = Some(PreparedFrame {
                 reset: false, time: frame.time, steps: next_step, held: false, shared_dabs, live_work: 0, ink: frame.ink, waiting_up: frame.waiting_up,
@@ -4375,10 +4613,58 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.renderer_stopped();
     }
 
+    fn defers_refusal(&self, refusal: &layer_render::Refusal) -> bool {
+        refusal.drawn > 0
+            && self.stamp_journal.has_unpublished()
+            && self.stamp_journal.active_stroke_id() == Some(refusal.stroke)
+    }
+
+    fn active_stroke_refusal_deferred(&self) -> bool {
+        self.active_stroke.as_ref().is_some_and(|active| {
+            self.deferred_refusals
+                .iter()
+                .any(|refusal| refusal.stroke == active.id)
+        })
+    }
+
+    fn queue_refusal(&mut self, refusal: layer_render::Refusal) {
+        if self.defers_refusal(&refusal) {
+            if layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, refusal.stroke, false)
+                && self.batches.is_empty()
+            {
+                self.pending_frame = None;
+            }
+            self.pending_up = None;
+        }
+        self.deferred_refusals.push_back(refusal);
+    }
+
+    fn drain_reported_refusals(&mut self) -> bool {
+        let mut drained = false;
+        while let Some(refusal) = self.backend.take_refused_stroke() {
+            drained = true;
+            self.queue_refusal(refusal);
+        }
+        drained
+    }
+
+    fn flush_deferred_refusals(&mut self) -> Result<bool, EngineError<B::Error>> {
+        let mut carried_out = false;
+        while let Some(index) = self
+            .deferred_refusals
+            .iter()
+            .position(|refusal| !self.defers_refusal(refusal))
+        {
+            let refusal = self.deferred_refusals.remove(index).unwrap();
+            self.refuse_operation(refusal)?;
+            carried_out = true;
+        }
+        Ok(carried_out)
+    }
+
     fn refuse_reported_edits(&mut self) -> Result<bool, EngineError<B::Error>> {
-        let mut reported = false;
-        while let Some(refusal) = self.backend.take_refused_stroke() { reported = true; self.refuse_operation(refusal)?; }
-        Ok(reported)
+        self.drain_reported_refusals();
+        self.flush_deferred_refusals()
     }
 
     fn refuse_operation(&mut self, refusal: layer_render::Refusal) -> Result<(), EngineError<B::Error>> {
@@ -4450,6 +4736,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.restore_rasters.retain(|(target, root)| self.wet.awaits_restore(*target, root.identity()));
             return;
         }
+        self.deferred_refusals.retain(|refusal| refusal.stroke != stroke);
         if let Some(pending) = self.live_edit.pending_original.take() {
             if pending.stroke_id == stroke {
                 self.live_edit.fail_settles_for(pending.target_generation, true);
@@ -4475,7 +4762,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let (stroke, start) = self.completed_stroke.as_ref().zip(self.completed_clone_start)
             .filter(|_| self.completed_publication.as_ref().is_some_and(|publication| publication.try_data().is_none()))?;
         let shift = layer_core::offsets::point(self.editor.document().target_offset(stroke.target));
-        let ends = self.admitted_samples.iter().filter(|(_, _, samples)| (1..=stroke.points.len()).contains(samples)).filter_map(|(dabs, _, samples)| {
+        let ends = self.admitted_samples.iter().filter(|(_, _, samples, _)| (1..=stroke.points.len()).contains(samples)).filter_map(|(dabs, _, samples, _)| {
             let last = stroke.points[samples - 1].position;
             self.settings.clone_source.source_of(layer_core::Point { x: last.x + shift.x, y: last.y + shift.y }).map(|end| (*dabs, end))
         }).collect();
@@ -4488,12 +4775,43 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let active = self.active_stroke.as_ref().is_some_and(|active| active.id == id);
         if !active && self.completed_stroke.as_ref().is_none_or(|stroke| stroke.id != id) { return Ok(false); }
         if active
-            && self.active_stroke.as_ref().is_some_and(|stroke| stroke.brush.is_stamp())
+            && self
+                .active_stroke
+                .as_ref()
+                .is_some_and(|stroke| stroke.style.uses_stamp_storage())
             && self.stamp_journal.has_unpublished()
         {
             return Ok(false);
         }
-        let samples = self.admitted_samples.iter().rev().find(|(dabs, drawn_hits, samples)| *dabs <= drawn && *drawn_hits <= hits && *samples != 0).map_or(usize::MAX, |(_, _, samples)| *samples);
+        let copies = if let Some(stroke) = self.active_stroke.as_ref().filter(|_| active) {
+            if !stroke.persistent_started {
+                return Ok(false);
+            }
+            crate::symmetry::placed_copies(&stroke.style) as u64
+        } else {
+            self.completed_fed_ink
+                .as_ref()
+                .filter(|(stroke_id, _, _)| *stroke_id == id)
+                .map_or(1, |(_, copies, _)| *copies)
+        };
+        let keep: (u32, u32) = [drawn, hits]
+            .map(|dabs| (dabs / copies.max(1)).min(u64::from(u32::MAX)) as u32)
+            .into();
+        if keep.0 == 0 && keep.1 == 0 {
+            return Ok(false);
+        }
+        let samples = self
+            .admitted_samples
+            .iter()
+            .rev()
+            .find(|(dabs, drawn_hits, samples, _)| *dabs <= drawn && *drawn_hits <= hits && *samples != 0)
+            .map_or(usize::MAX, |(_, _, samples, _)| *samples);
+        let admitted_ink = self
+            .admitted_samples
+            .iter()
+            .rev()
+            .find(|(dabs, drawn_hits, _, _)| *dabs <= drawn && *drawn_hits <= hits)
+            .and_then(|(_, _, _, ink)| *ink);
         if !active && self.completed_clone_start.is_some()
             && let Some(stroke) = self.completed_stroke.as_ref().filter(|stroke| samples < stroke.points.len())
         {
@@ -4501,6 +4819,55 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.settings.clone_source.end_stroke(layer_core::Point { x: last.x + offset.x, y: last.y + offset.y });
         }
         let mut keep_pending_stamp = false;
+        if !active
+            && let Some(entry) = self.stamp_journal.closed().filter(|entry| entry.stroke_id == id)
+        {
+            let down_paint_color = entry.down_paint_color;
+            let pending_pub = entry
+                .publication
+                .as_ref()
+                .is_some_and(|pub_rev| pub_rev.try_data().is_none());
+            if let Some(completed) = self.completed_stroke.as_ref() {
+                let updated = resolved_paint_color(
+                    self.document().composition().color.space,
+                    down_paint_color,
+                    completed.brush.color_rgba_linear,
+                    admitted_ink,
+                );
+                self.stamp_journal.update_closed_paint_color(id, updated);
+            }
+            if pending_pub {
+                keep_pending_stamp = true;
+                self.completed_dab_limit = Some(keep);
+                if let Some(completed) = self.completed_stroke.as_mut()
+                    && samples < completed.points.len()
+                {
+                    let stroke = completed.make_mut();
+                    let mut points = stroke.points.to_vec();
+                    points.truncate(samples);
+                    let kept = points.len();
+                    stroke.points = Arc::from(points);
+                    let mut rests = stroke.rests.to_vec();
+                    rests.retain(|&(n, _)| (n as usize) <= kept);
+                    stroke.rests = Arc::from(rests);
+                    if let Some(changes) = stroke.ink_changes.as_ref() {
+                        let mut retained: Vec<_> = changes
+                            .iter()
+                            .copied()
+                            .filter(|&(index, _)| (index as usize) < kept)
+                            .collect();
+                        if retained.len() <= 1
+                            || retained
+                                .iter()
+                                .all(|&(_, ink)| ink == StrokeInk::from_brush(&stroke.brush))
+                        {
+                            retained.clear();
+                        }
+                        stroke.ink_changes = (!retained.is_empty()).then(|| Arc::from(retained));
+                    }
+                }
+            }
+        }
         if active || self.batches.iter().any(|batch| batch.stroke_id == id) {
             (self.pending_frame, self.pending_up) = (None, None);
             self.liquify_preview.clear();
@@ -4512,9 +4879,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .map_or_else(Vec::new, |taper| taper.cuts().to_vec());
                 (stroke.taper, stroke.retouch_missed) = (None, false);
                 let target = stroke.target;
-                let is_stamp = stroke.brush.is_stamp();
-                let copies = crate::symmetry::placed_copies(&stroke.style) as u64;
-                let keep = [drawn, hits].map(|dabs| (dabs / copies).min(u64::from(u32::MAX)) as u32).into();
+                let uses_stamp_storage = stroke.style.uses_stamp_storage();
+                stroke.last_fed_ink = admitted_ink;
                 self.builder.truncate_real(samples);
                 let kept = self.builder.real_points().len();
                 stroke.rests.retain(|&(n, _)| (n as usize) <= kept);
@@ -4531,7 +4897,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 self.commit_active(layer_core::offsets::point(self.document().target_offset(target)))?;
                 self.live_edit.invalidate_pending_original_stroke(id);
-                keep_pending_stamp = is_stamp
+                keep_pending_stamp = uses_stamp_storage
                     && self
                         .completed_publication
                         .as_ref()
@@ -4543,11 +4909,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     {
                         completed.make_mut().taper_cuts = Arc::from(saved_taper_cuts);
                     }
-                    self.stamp_journal.finalize_seal(id);
                 }
             }
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, id, true);
-            self.rebuild_completed = false;
+            self.rebuild_completed = keep_pending_stamp && self.rebuild_all;
+        }
+        if keep_pending_stamp
+            && !self
+                .batches
+                .iter()
+                .any(|b| b.stroke_id == id && b.kind == DabBatchKind::Persistent && b.stroke_end)
+        {
+            self.stamp_journal.finalize_seal(id);
         }
         if !keep_pending_stamp {
             self.release_completed_stroke();
@@ -4580,6 +4953,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.clear_provisional_contacts();
         self.recently_published_stamp = None;
         self.stamp_journal.clear();
+        self.deferred_refusals.clear();
     }
 
     /// Retired asynchronous frame producers have published their failures.
@@ -4589,7 +4963,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if discarded > 0 {
             self.stamp_journal
                 .fail_unpublished("Failed raster recovery cleared pending stamps");
-            self.stamp_journal.clear();
+            self.stamp_journal.take_closed();
+            let drawing = self.stamp_journal.active_stroke_id();
+            self.deferred_refusals.retain(|refusal| Some(refusal.stroke) == drawing);
+            if let Some(target) = self.active_stroke.as_ref().map(|active| active.target) {
+                self.rebase_active_stroke(target);
+            }
             self.invalidate_live_edit();
             self.recently_published_stamp = None;
         }
@@ -4865,15 +5244,16 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     break;
                 }
                 if self.active_stroke.is_none()
-                    && let Some(down_key) = self
+                    && let Some(down_event) = self
                         .input
                         .peek()
+                        .map(|event| *event)
                         .filter(|event| {
                             event.phase == PenPhase::Down
                                 && !event.flags.contains(SampleFlags::CORRECTION)
                         })
-                        .map(|event| (event.device_id, event.sequence))
                 {
+                    let down_key = (down_event.device_id, down_event.sequence);
                     let next_gen = self.provisional_generation_for_down(down_key);
                     if self
                         .live_edit
@@ -4883,17 +5263,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     {
                         self.cancel_live_edit_preview(None);
                     }
-                    let down_settings = self
-                        .queued_contacts
-                        .front()
-                        .filter(|(found, _, _)| *found == down_key)
-                        .map_or(&self.settings, |(_, settings, _)| settings);
-                    let down_is_stamp =
-                        down_settings.retouch.is_none() && down_settings.brush.is_stamp();
-                    let stamp_blocked = if down_is_stamp {
-                        !self.stamp_journal.can_admit_next()
+                    let stamp_blocked = if self.stamp_journal.head().is_none() {
+                        false
+                    } else if !self.stamp_journal.can_begin() {
+                        true
                     } else {
-                        self.stamp_journal.head().is_some()
+                        let down_settings = self
+                            .queued_contacts
+                            .front()
+                            .filter(|(found, _, _)| *found == down_key)
+                            .map_or(&self.settings, |(_, settings, _)| settings);
+                        !self.down_uses_stamp_storage(&down_event, down_settings)
+                            || !self.stamp_journal.can_admit_next()
                     };
                     if stamp_blocked
                         || self.live_edit.has_settle_before(next_gen)
@@ -5012,13 +5393,37 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn resolve_ordered_context(
         &self, event: &PenEvent, tool: StrokeTool, brush: &BrushSnapshot, zoom: f32, in_pad: bool, guided: bool,
     ) -> layer_core::OrderedStrokeContext {
+        self.resolve_ordered_context_with(
+            event,
+            tool,
+            brush,
+            zoom,
+            in_pad,
+            guided,
+            self.settings.display_scale,
+            self.settings.finger_pressure_enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_ordered_context_with(
+        &self,
+        event: &PenEvent,
+        tool: StrokeTool,
+        brush: &BrushSnapshot,
+        zoom: f32,
+        in_pad: bool,
+        guided: bool,
+        display_scale: f32,
+        finger_pressure_enabled: bool,
+    ) -> layer_core::OrderedStrokeContext {
         let is_pen = event.tool.is_pen();
         let tilt_measured = is_pen
             && (event.flags.contains(SampleFlags::MEASURED_TILT) || event.tilt_radians != [0.; 2]);
         let slot = match (tool, brush.execution) {
             (StrokeTool::Eraser, _) => 2, (_, BrushExecution::Smudge) => 1, _ => 0,
         };
-        let finger_force = (!is_pen && self.settings.finger_pressure_enabled)
+        let finger_force = (!is_pen && finger_pressure_enabled)
             .then(|| brush.options.as_ref().map_or(1.0, |o| o.finger_pressure[slot]).clamp(0.0, 1.0));
         let [va, vb] = [self.view.document_to_surface[0], self.view.document_to_surface[1]];
         let view_rotation = if !in_pad && va.hypot(vb) > 1e-6 { vb.atan2(va) } else { 0.0 };
@@ -5029,10 +5434,113 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         { u32::MAX } else { 0 };
         layer_core::OrderedStrokeContext {
             is_pen, tilt_measured, zoom: layer_core::OrderedStrokeContext::positive_or_one(zoom),
-            display_scale: self.settings.display_scale,
+            display_scale,
             pressure_enabled: is_pen || finger_force.is_some(), finger_force,
             view_rotation, in_pad, exact: event.flags.contains(SampleFlags::EXACT), guided, destep_until, ..Default::default()
         }
+    }
+
+    fn peek_down_ruler(
+        &self,
+        event: &PenEvent,
+        transform: ViewTransform,
+        settings: &ContactSettings,
+    ) -> Option<layer_core::RulerConstraint> {
+        self.ruler_overrides
+            .iter()
+            .rev()
+            .find(|(seq, ..)| *seq == event.sequence)
+            .map(|(_, constraint, _)| *constraint)
+            .or_else(|| {
+                let point = transform.map(event.surface_position);
+                settings.ruler_snapping.and_then(|reach| {
+                    layer_core::choose_ruler(
+                        self.document().working_rulers_for(settings.active_guide),
+                        point,
+                        reach,
+                        None,
+                    )
+                })
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_down_style(
+        &self,
+        event: &PenEvent,
+        settings: &ContactSettings,
+        target: StrokeTarget,
+        brush: &mut BrushSnapshot,
+        tool: &mut StrokeTool,
+        zoom: f32,
+        guided: bool,
+    ) -> (DabStyle, layer_core::OrderedStrokeContext, Option<BrushSnapshot>) {
+        if target.mask {
+            *brush = brush.normalized_for_mask();
+            brush.color_rgba_linear = [1.0, 1.0, 1.0, brush.color_rgba_linear[3]];
+            brush.color_dynamics = Default::default();
+            brush.stabilization.strength = 0.;
+            if target.inverted {
+                *tool = if *tool == StrokeTool::Brush {
+                    StrokeTool::Eraser
+                } else {
+                    StrokeTool::Brush
+                };
+            }
+        }
+        let mut style = prepare_stroke_style(&self.backend, brush, *tool);
+        let ordered_context = self.resolve_ordered_context_with(
+            event,
+            *tool,
+            brush,
+            zoom,
+            false,
+            guided,
+            settings.display_scale,
+            settings.finger_pressure_enabled,
+        );
+        let chosen_brush = size_for_view(&self.backend, ordered_context, brush, &mut style, *tool);
+        style.wide_on_screen = style.diameter * zoom >= WIDE_ON_SCREEN_PX;
+        style.alpha_locked = target.alpha_locked;
+        style.blend_space = if target.mask {
+            layer_core::BlendSpace::Linear
+        } else {
+            self.document().composition().blend
+        };
+        style.retouch = settings
+            .retouch
+            .map(|source| Retouch::for_target(self.document(), target.target, source));
+        style.pooled_contact = pooled_contact_eligible(
+            self.document(),
+            target.target,
+            target.alpha_locked,
+            brush,
+            &style,
+            self.backend.supports_tiled_sources(),
+            POOLED_ABOVE_PX,
+        );
+        (style, ordered_context, chosen_brush)
+    }
+
+    fn down_uses_stamp_storage(&self, event: &PenEvent, settings: &ContactSettings) -> bool {
+        if settings.retouch.is_some() {
+            return false;
+        }
+        let mut tool = settings.tool_for(event);
+        let transform = self.event_transform(event);
+        let ruler = self.peek_down_ruler(event, transform, settings);
+        let guided = ruler.is_some_and(|r| r.is_curved());
+        let mut brush = self.stroke_brush_with(&settings.brush, event, guided);
+        if brush.execution == BrushExecution::Liquify {
+            return false;
+        }
+        let Ok(stroke_target) = self.stroke_target_for(tool, false) else {
+            return false;
+        };
+        let zoom = view_zoom(transform.surface_to_document);
+        let (style, _, _) =
+            self.resolve_down_style(event, settings, stroke_target, &mut brush, &mut tool, zoom, guided);
+        style.uses_stamp_storage()
     }
 
     pub(super) fn cut_ordered_destep(&mut self, index: usize, surface_position: layer_core::Point) {
@@ -5233,12 +5741,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     });
                     if resolved_targets.is_empty() { return Ok(()); }
                 }
+                let stroke_target = resolved_targets.remove(0);
                 let StrokeTarget {
                     target,
                     mask: is_mask,
                     alpha_locked,
-                    inverted,
-                } = resolved_targets.remove(0);
+                    ..
+                } = stroke_target;
                 let primary_offset = layer_core::offsets::point(self.document().target_offset(target));
                 let liquify_document_space = is_liquify && !is_mask;
                 let primary_delta = if liquify_document_space {
@@ -5258,26 +5767,19 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let live_eligible_brush =
                     crate::live_edit::is_live_edit_eligible(&brush, raw_tool, Some(target));
                 if is_mask {
-                    brush = brush.normalized_for_mask();
-                    brush.color_rgba_linear = [1.0, 1.0, 1.0, brush.color_rgba_linear[3]];
-                    brush.color_dynamics = Default::default();
                     feedback.enabled = false;
-                    brush.stabilization.strength = 0.;
-                    if inverted {
-                        tool = if tool == StrokeTool::Brush {
-                            StrokeTool::Eraser
-                        } else {
-                            StrokeTool::Brush
-                        };
-                    }
                 }
                 let zoom = view_zoom(pre_guide);
-                let mut style = prepare_stroke_style(&self.backend, &mut brush, tool);
-                let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false, guided);
-                let chosen_brush = size_for_view(&self.backend, ordered_context, &mut brush, &mut style, tool);
-                style.wide_on_screen = style.diameter * zoom >= WIDE_ON_SCREEN_PX;
+                let (mut style, ordered_context, chosen_brush) = self.resolve_down_style(
+                    &event,
+                    &self.settings,
+                    stroke_target,
+                    &mut brush,
+                    &mut tool,
+                    zoom,
+                    guided,
+                );
                 let ink_scale = chosen_brush.as_ref().map_or(1.0, |chosen| ordered_context.diameter_scale(chosen));
-                style.alpha_locked = alpha_locked;
                 if brush.execution == BrushExecution::Liquify
                     && let SourceTarget::Paint(handle) = target
                     && let Some(source) = self.document().scene().paint(handle)
@@ -5285,13 +5787,23 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     style.liquify = Some(std::sync::Arc::new(layer_core::liquify::Context::for_source(source, alpha_locked)));
                 }
                 self.late_clone = self.late_clone();
-                style.blend_space = if is_mask { layer_core::BlendSpace::Linear } else { self.document().composition().blend };
                 style.paper = style.needs_document_paper().then(|| self.document().paper_binding(target));
-                style.retouch = self.settings.retouch.map(|source| Retouch::for_target(self.document(), target, source));
                 let into_target = layer_core::offsets::point(self.document().target_offset(target).map(|v| -v));
                 style.selection = self.document().working.selection.as_ref().map(|selection| std::sync::Arc::new(selection.translated(into_target)));
                 style.symmetry = self.stroke_symmetry(&style).map(|guide| layer_render::DabSymmetry { guide: guide.translated(into_target), placed: false });
-                let free_tiles = layer_core::ProjectLimits::default().tile_capacity().saturating_sub(self.document().saved_tiles());
+                let saved_tiles = self
+                    .stamp_journal
+                    .closed()
+                    .and_then(|entry| {
+                        entry
+                            .publication
+                            .as_ref()
+                            .map(|pub_rev| self.document().saved_tiles_replacing(entry.target, pub_rev))
+                    })
+                    .unwrap_or_else(|| self.document().saved_tiles());
+                let free_tiles = layer_core::ProjectLimits::default()
+                    .tile_capacity()
+                    .saturating_sub(saved_tiles);
                 let extra_targets: Vec<ExtraLiquifyTarget> = resolved_targets.into_iter().filter_map(|member| {
                     let SourceTarget::Paint(handle) = member.target else { return None; };
                     let doc = self.document();
@@ -5322,20 +5834,29 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         room: member_room,
                     })
                 }).collect();
-                let before = if brush.is_stamp() {
+                let before = if style.uses_stamp_storage() {
                     self.stamp_journal
                         .closed_publication(target)
                         .unwrap_or_else(|| self.document().target_raster(target).unwrap().clone())
                 } else {
                     self.document().target_raster(target).unwrap().clone()
                 };
-                if brush.is_stamp() {
-                    let admitted = self.stamp_journal.begin(id, target, Some(before.clone()));
-                    debug_assert!(admitted);
+                if style.uses_stamp_storage() {
+                    self.stamp_journal
+                        .begin(id, target, Some(before.clone()))
+                        .map_err(EngineError::Document)?;
                 }
                 self.recently_published_stamp = None;
                 self.stash_retiring_publications();
-                (self.completed_stroke, self.completed_before, self.completed_dab_limit, self.completed_room, self.completed_clone_start) = (None, None, None, None, None);
+                (
+                    self.completed_stroke,
+                    self.completed_before,
+                    self.completed_dab_limit,
+                    self.completed_room,
+                    self.completed_pooled_contact,
+                    self.completed_fed_ink,
+                    self.completed_clone_start,
+                ) = (None, None, None, None, None, None, None);
                 self.admitted_samples.clear();
                 let room = TileRoom {
                     before: before.try_data().and_then(Result::ok),
@@ -5396,6 +5917,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     ink_scale,
                     last_fed_ink: None,
                     pending_start: [false; 2],
+                    emitted_primary_dabs: 0,
+                    fed_ink_marks: Vec::new(),
                     real_events: 0,
                     live_holds: Vec::new(),
                     live_hold_anchor_silence: 0,
@@ -5641,7 +6164,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let kept = self.dabs.len();
         if track_ink && kept > start {
             let extent = self.editor.document().target_extent(active.target);
-            note_last_fed_ink(&self.dabs[start..kept], &active.style, &active.brush, extent, &mut active.last_fed_ink);
+            note_last_fed_ink(
+                &self.dabs[start..kept],
+                &active.style,
+                &active.brush,
+                extent,
+                &mut active.last_fed_ink,
+                &mut active.emitted_primary_dabs,
+                &mut active.fed_ink_marks,
+            );
         }
         if active.room.refused && !refused {
             self.metrics.saved_tile_refusals = self.metrics.saved_tile_refusals.saturating_add(1);
@@ -5667,6 +6198,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             ink: self.ink_ledger.clone(),
             last_fed_ink: active.last_fed_ink,
             pending_start: active.pending_start,
+            emitted_primary_dabs: active.emitted_primary_dabs,
+            fed_ink_marks: active.fed_ink_marks.clone(),
         }
     }
 
@@ -5682,6 +6215,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         std::mem::swap(&mut self.ink_ledger, &mut state.ink);
         std::mem::swap(&mut active.last_fed_ink, &mut state.last_fed_ink);
         std::mem::swap(&mut active.pending_start, &mut state.pending_start);
+        std::mem::swap(&mut active.emitted_primary_dabs, &mut state.emitted_primary_dabs);
+        std::mem::swap(&mut active.fed_ink_marks, &mut state.fed_ink_marks);
         state
     }
 
@@ -5736,7 +6271,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             );
             if !slice.is_empty() {
                 let extent = *extent.get_or_insert_with(|| self.editor.document().target_extent(active.target));
-                note_last_fed_ink(slice, &active.style, &active.brush, extent, &mut active.last_fed_ink);
+                note_last_fed_ink(
+                    slice,
+                    &active.style,
+                    &active.brush,
+                    extent,
+                    &mut active.last_fed_ink,
+                    &mut active.emitted_primary_dabs,
+                    &mut active.fed_ink_marks,
+                );
             }
         });
         if self.ink_observed && taper.released() > held {
@@ -6000,6 +6543,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             style.retouch = stroke.retouch.clone();
             style.paper = stroke.paper.clone();
             style.symmetry = stroke.symmetry.map(|guide| layer_render::DabSymmetry { guide, placed: false });
+            style.pooled_contact = self.completed_pooled_contact == Some(stroke.id);
             let wet_stamp = style.stamp_wet_mix() && !stroke.target.is_coverage();
             let raw_limit = if wet_stamp { None } else { self.completed_dab_limit };
             let mut generator = DabGenerator::new(self.document().composition().color.space);
@@ -6064,7 +6608,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     );
                 }
             }
-            let (id, target, is_stamp, down) = (stroke.id, stroke.target, stroke.brush.is_stamp(), wet_down(&stroke.brush));
+            let (id, target, uses_stamp_storage, down) = (stroke.id, stroke.target, style.uses_stamp_storage(), wet_down(&stroke.brush));
             self.rebuild_wet_batches(id, target, &style, down, self.completed_room.clone(), self.completed_dab_limit, 0);
             if let Some(batch) = self
                 .batches
@@ -6073,7 +6617,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .find(|batch| batch.stroke_id == id)
             {
                 batch.stroke_end = true;
-            } else if is_stamp {
+            } else if uses_stamp_storage {
                 self.batches.push(DabBatch {
                     preview_end: None,
                     stroke_id: id,
@@ -6191,11 +6735,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let keep_unpublished_stamp = self
             .active_stroke
             .as_ref()
-            .filter(|active| active.brush.is_stamp() && self.stamp_journal.has_unpublished())
+            .filter(|active| {
+                (active.style.uses_stamp_storage() && self.stamp_journal.has_unpublished())
+                    || (active.style.pooled_contact && !active.persistent_started)
+            })
             .map(|active| (active.target, active.id));
         if let Some(active) = &self.active_stroke {
             let down_key = active.down_key;
             self.pending_held_ink.retain(|(k, ..)| *k != down_key);
+            self.deferred_refusals.retain(|refusal| refusal.stroke != active.id);
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, active.id, false);
             self.stamp_journal.cancel(active.id);
             self.ink_ledger.withdraw(active.id);
@@ -6250,11 +6798,20 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.settings.clone_source
                 .end_stroke(layer_core::Point { x: last.position.x + offset.x, y: last.position.y + offset.y });
         }
-        if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) && !active.persistent_started {
+        if (matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) || active.style.pooled_contact)
+            && !active.persistent_started
+        {
             if let Some(p) = provisional {
                 self.live_edit.fail_settles_for(p.target_generation, true);
             }
-            self.batches.retain(|b| b.stroke_id != active.id);
+            layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, active.id, false);
+            if active.style.pooled_contact {
+                self.stamp_journal.cancel(active.id);
+                self.backend.cancel_active_stamp(active.target, active.id);
+                self.composite_all = true;
+            }
+            self.ink_ledger.withdraw(active.id);
+            self.unsettled_strokes.retain(|queued| *queued != active.id);
             self.finalized_real_points = 0;
             return Ok(());
         }
@@ -6262,6 +6819,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let alpha_locked = active.style.alpha_locked;
         let down_primary = active.brush.color_rgba_linear;
         let last_fed_ink = active.last_fed_ink;
+        let uses_stamp_storage = active.style.uses_stamp_storage();
+        let pooled_contact = active.style.pooled_contact;
+        let fed_copies = crate::symmetry::placed_copies(&active.style) as u64;
+        let fed_ink_marks = active.fed_ink_marks;
         let ink_changes = (!active.ink_changes.is_empty()).then(|| Arc::from(active.ink_changes));
         let timed_ink_changes = match (self.dab_generator.timed_schedule().cloned(), active.timed_ink_changes.is_empty()) {
             (Some(s), true) => Some(s),
@@ -6283,25 +6844,32 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.paper = active.style.paper.clone();
         stroke.symmetry = active.style.symmetry.map(|symmetry| symmetry.guide);
         let drawn_damage = stroke.symmetry.map_or(active.damage, |guide| guide.reach(active.damage));
-        let is_stamp = stroke.brush.is_stamp();
         let tile_bound = active.room.bound(&active.before);
         let stroke_drawn_complete = !active.room.refused && active.persistent_started;
-        let published_paint_color = active.persistent_started.then_some(active.paint_color).flatten().zip(last_fed_ink).map(|(down_color, [primary, _])| {
-            if primary != down_primary {
-                layer_core::color::RgbColor::from_linear(self.document().composition().color.space, primary).unwrap_or(down_color)
-            } else { down_color }
-        });
-        if is_stamp {
+        let published_paint_color = active.persistent_started
+            .then(|| {
+                resolved_paint_color(
+                    self.document().composition().color.space,
+                    active.paint_color,
+                    down_primary,
+                    last_fed_ink,
+                )
+            })
+            .flatten();
+        if uses_stamp_storage {
             let expected_owner = self.document().owner;
             let publication = layer_core::raster::RasterRevision::pending();
             publication.bound_pending_tiles(tile_bound);
-            self.stamp_journal.mark_closing(
-                active.id,
-                Some(publication.clone()),
-                expected_owner,
-                published_paint_color,
-                active.persistent_started,
-            );
+            self.stamp_journal
+                .mark_closing(
+                    active.id,
+                    Some(publication.clone()),
+                    expected_owner,
+                    published_paint_color,
+                    active.paint_color,
+                    active.persistent_started,
+                )
+                .map_err(EngineError::Document)?;
             let keep_room = active.room.refused && active.style.stamp_wet_mix() && !active.target.is_coverage();
             let completed_room = keep_room.then(|| active.room.replay_start());
             let completed_stroke = self.capture_live_pending_original(
@@ -6326,6 +6894,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.completed_stroke = Some(completed_stroke);
             self.completed_dab_limit = None;
             self.completed_room = completed_room;
+            self.completed_pooled_contact = pooled_contact.then_some(active.id);
+            self.completed_fed_ink = Some((active.id, fed_copies, fed_ink_marks));
             self.completed_before = Some(active.before);
             self.completed_clone_start = None;
             self.completed_publication = Some(publication);
@@ -6401,6 +6971,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.completed_stroke = Some(completed_stroke);
         self.completed_dab_limit = None;
         self.completed_room = None;
+        self.completed_pooled_contact = None;
+        self.completed_fed_ink = Some((active.id, fed_copies, fed_ink_marks));
         self.completed_before = Some(active.before);
         self.completed_clone_start = active.clone_start;
         self.completed_publication = Some(publication);
@@ -6625,6 +7197,29 @@ pub(crate) fn size_for_view(
     Some(std::mem::replace(brush, sized))
 }
 
+fn is_paint_layer_selection(document: &Document, edit: &Edit) -> bool {
+    let Edit::Working(next) = edit else {
+        return false;
+    };
+    let current = &document.working;
+    next.selection == current.selection
+        && next.selection_overlays == current.selection_overlays
+        && next.solo_visibility == current.solo_visibility
+        && next.inspect_mask.is_none()
+        && current.inspect_mask.is_none()
+        && next.view_origin == current.view_origin
+        && next.vector_items == current.vector_items
+        && matches!(next.target, Some(SourceTarget::Paint(_)))
+        && next.occurrence.is_some_and(|handle| {
+            let scene = document.scene();
+            scene
+                .occurrence(handle)
+                .is_some_and(|o| o.kind() == layer_core::LayerKind::Paint)
+                && scene.source_target(handle) == next.target
+                && !layer_core::paper::is_paper_layer(scene, handle)
+        })
+}
+
 pub(crate) fn prepare_stroke_style(
     renderer: &impl CanvasRenderer,
     brush: &mut BrushSnapshot,
@@ -6732,26 +7327,51 @@ fn admit_raw_dabs(
     (refused_mask, start_offsets)
 }
 
-fn note_last_fed_ink(
-    dabs: &[Dab], style: &DabStyle, brush: &BrushSnapshot, extent: [u32; 2],
-    last_fed_ink: &mut Option<[[f32; 4]; 2]>,
-) {
-    if brush.moves_paint_only() { return; }
-    let (check_corners, stamp, wet, target) = (
-        crate::brush::sharpens(brush), style.is_stamp(), style.stamp_wet_mix(), Rect::from_extent(extent),
-    );
-    for d in dabs.iter().rev() {
-        if d.is_second_tip() || d.is_completion() || (check_corners && crate::brush::is_corner_dab(d))
-            || !crate::live_edit::live_dab_is_fed(style, d)
-        { continue; }
-        if style.placements(*d).any(|p| if wet {
+fn dab_reaches_target(dab: &Dab, style: &DabStyle, extent: [u32; 2]) -> bool {
+    let (stamp, wet) = (style.is_stamp(), style.stamp_wet_mix());
+    let target = Rect::from_extent(extent);
+    style.placements(*dab).any(|p| {
+        if wet {
             layer_render::stamp_wet_valid_dab(style, p, extent).is_some()
         } else if stamp {
             layer_render::stamp_dab_full_pixel_bounds(&p, style, extent, 0).is_some()
-        } else { !p.bounds().intersect(target).is_empty() }) {
-            *last_fed_ink = Some(d.live.base_colors().unwrap_or([brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear]));
-            break;
+        } else {
+            !p.bounds().intersect(target).is_empty()
         }
+    })
+}
+
+fn note_last_fed_ink(
+    dabs: &[Dab],
+    style: &DabStyle,
+    brush: &BrushSnapshot,
+    extent: [u32; 2],
+    last_fed_ink: &mut Option<InkPair>,
+    emitted_primary_dabs: &mut u64,
+    fed_ink_marks: &mut FedInkMarks,
+) {
+    let check_corners = crate::brush::sharpens(brush);
+    let default_ink = [
+        brush.color_rgba_linear,
+        brush.color_dynamics.secondary_color_rgba_linear,
+    ];
+    for d in dabs {
+        if d.is_second_tip() {
+            continue;
+        }
+        *emitted_primary_dabs = emitted_primary_dabs.saturating_add(1);
+        if d.is_completion() || brush.moves_paint_only() || !crate::live_edit::live_dab_is_fed(style, d) {
+            continue;
+        }
+        if check_corners && crate::brush::is_corner_dab(d) {
+            continue;
+        }
+        if !dab_reaches_target(d, style, extent) {
+            continue;
+        }
+        let ink = d.live.base_colors().unwrap_or(default_ink);
+        *last_fed_ink = Some(ink);
+        record_fed_ink(fed_ink_marks, *emitted_primary_dabs, ink);
     }
 }
 
@@ -7327,7 +7947,7 @@ mod tests {
         let count = |dabs: &[Dab]| (dabs.iter().filter(|dab| !dab.is_second_tip()).count() as u64, dabs.iter().filter(|dab| dab.is_second_tip()).count() as u64);
         let drawn = count(&engine.backend().persistent);
         assert!(drawn.1 > drawn.0, "hits outpace the held first tip: {drawn:?}");
-        let admitted = engine.admitted_samples.last().map(|(dabs, hits, _)| (*dabs, *hits));
+        let admitted = engine.admitted_samples.last().map(|(dabs, hits, _, _)| (*dabs, *hits));
         assert_eq!(admitted, Some(drawn), "a refusal keeps the first-tip and second-tip prefixes apart");
         let stroke = layer_core::Stroke {
             id: StrokeId(77),
@@ -8264,6 +8884,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stroke_that_cannot_be_saved_leaves_the_stamp_stroke_drawn_after_it() {
+        let (mut input, mut canvas) = engine("Refused before a stamp stroke", 128, 128);
+        canvas.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+        canvas.render_frame().unwrap();
+        let checkpoint = canvas.checkpoint();
+        let target = canvas.document().working.target.unwrap();
+        let base = canvas.document().target_raster(target).unwrap().identity();
+        canvas.backend_mut().hold_captures = true;
+        input.push(event(1, PenPhase::Down, 20.)).unwrap();
+        input.push(event(2, PenPhase::Up, 80.)).unwrap();
+        canvas.render_frame().unwrap();
+        let mut stamp = default_brush(DefaultBrushPreset::Paintbrush);
+        stamp.diameter = 24.;
+        canvas.set_brush(stamp).unwrap();
+        input.push(event(3, PenPhase::Down, 30.)).unwrap();
+        input.push(event(4, PenPhase::Move, 50.)).unwrap();
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        let second = canvas.stamp_journal.active_stroke_id();
+        assert!(second.is_some() && canvas.has_active_stroke(), "the stamp stroke draws while the first one is saved");
+        canvas.backend_mut().refuse_queued = true;
+        canvas.render_frame_at(2_000_000_000).unwrap();
+        assert_eq!(canvas.stamp_journal.active_stroke_id(), second, "the stroke being drawn keeps its place");
+        canvas.backend_mut().hold_captures = false;
+        canvas.backend_mut().settling = None;
+        input.push(event(5, PenPhase::Up, 70.)).unwrap();
+        for frame in 3..8 { canvas.render_frame_at(frame * 1_000_000_000).unwrap(); }
+        assert!(!canvas.has_active_stroke() && !canvas.stamp_journal.has_unpublished(), "the stamp stroke is saved");
+        assert_ne!(canvas.document().target_raster(target).unwrap().identity(), base);
+        assert!(canvas.undo().unwrap() && canvas.checkpoint() == checkpoint && !canvas.undo().unwrap(), "only the stamp stroke is in history");
+        assert_eq!(canvas.document().target_raster(target).unwrap().identity(), base);
+    }
+
+    #[test]
     fn a_refusal_the_renderer_reports_for_a_queued_frame_cancels_the_contact_painting() {
         let (mut input, mut canvas) = engine("Refused queued frame", 128, 128);
         input.push(event(1, PenPhase::Down, 20.)).unwrap();
@@ -8348,9 +9001,30 @@ mod tests {
         batches: Vec<(StrokeId, bool, bool, bool)>,
     }
 
+    struct SubmittedBatchInfo {
+        stroke_id: StrokeId,
+        kind: DabBatchKind,
+        pooled_contact: bool,
+        mode: layer_render::DabMode,
+        stroke_start: bool,
+        stroke_end: bool,
+        dab_count: u32,
+    }
+
+    struct SubmittedPacketInfo {
+        commit_rasters: bool,
+        stamp_publication: Option<(SourceTarget, u64)>,
+        batches: Vec<SubmittedBatchInfo>,
+    }
+
+    type CanSubmitHook = std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>>;
+
     #[derive(Default)]
     pub(crate) struct RecordingRenderer {
         color: layer_core::color::DocumentColor,
+        tiled_sources: bool,
+        supports_tiled_sources_calls: std::cell::Cell<usize>,
+        on_can_submit: CanSubmitHook,
         prepared_color: Option<layer_core::color::DocumentColor>,
         fail_color_adoption: bool,
         color_adoptions: usize,
@@ -8376,6 +9050,7 @@ mod tests {
         persistent: Vec<Dab>,
         persistent_batches: Vec<(StrokeId, bool, bool, u32)>,
         packet_batches: Vec<RecordedPacket>,
+        submitted_packets: Vec<SubmittedPacketInfo>,
         mixed_stroke_end: bool,
         frame_cells: u64,
         timing_model: Option<(f64, f64)>,
@@ -8446,6 +9121,11 @@ mod tests {
         fn document_color(&self) -> layer_core::color::DocumentColor {
             self.color
         }
+        fn supports_tiled_sources(&self) -> bool {
+            self.supports_tiled_sources_calls
+                .set(self.supports_tiled_sources_calls.get() + 1);
+            self.tiled_sources
+        }
         fn tip_bounds(&self, _: &AssetId) -> Option<layer_render::TipBounds> { self.tip_bounds }
         fn set_shared_dabs(&mut self, dabs: Option<Arc<[Dab]>>) {
             if let Some(d) = dabs {
@@ -8510,7 +9190,23 @@ mod tests {
                 layer_render::FrameDemand::Wait
             }
         }
-        fn can_submit(&self) -> bool { !(self.slot_full && !self.slot_opened.get()) }
+        fn can_submit(&self) -> bool {
+            let fire = {
+                let mut hook = self.on_can_submit.borrow_mut();
+                match hook.as_mut() {
+                    Some((remaining, _)) if *remaining > 1 => {
+                        *remaining -= 1;
+                        None
+                    }
+                    Some(_) => hook.take().map(|(_, f)| f),
+                    None => None,
+                }
+            };
+            if let Some(f) = fire {
+                f();
+            }
+            !(self.slot_full && !self.slot_opened.get())
+        }
         fn waits_for_frame_slot(&self) -> bool { self.slot_full && !self.slot_opened.get() }
         fn submission_turn(&mut self, packet: FramePacket<'_>, _preview: Option<&layer_render::TransformPreview>) -> SubmissionTurn<Self::Error> {
             if std::mem::take(&mut self.pending_preparation)
@@ -8573,7 +9269,24 @@ mod tests {
                 commit_rasters: packet.commit_rasters,
                 batches: packet.dab_batches.iter()
                     .filter(|b| b.kind == DabBatchKind::Persistent)
-                    .map(|b| (b.stroke_id, b.style.is_stamp(), b.stroke_start, b.stroke_end))
+                    .map(|b| (b.stroke_id, b.style.uses_stamp_storage(), b.stroke_start, b.stroke_end))
+                    .collect(),
+            });
+            self.submitted_packets.push(SubmittedPacketInfo {
+                commit_rasters: packet.commit_rasters,
+                stamp_publication: packet.stamp_publication.map(|(t, r)| (t, r.identity())),
+                batches: packet
+                    .dab_batches
+                    .iter()
+                    .map(|b| SubmittedBatchInfo {
+                        stroke_id: b.stroke_id,
+                        kind: b.kind,
+                        pooled_contact: b.style.pooled_contact,
+                        mode: b.style.mode,
+                        stroke_start: b.stroke_start,
+                        stroke_end: b.stroke_end,
+                        dab_count: b.dab_count,
+                    })
                     .collect(),
             });
             self.restored_rasters = packet.restore_rasters.iter().map(|(target, raster)| (*target, raster.identity())).collect();
@@ -27561,5 +28274,1977 @@ mod tests {
             DabGenerator::generate(&pst_split, layer_core::color::RgbSpace::Srgb, &mut p_gen);
             assert_eq!(p_gen, p_split, "Pinch ({start_strength}) split delivery matches DabGenerator::generate");
         }
+    }
+
+    fn pooled_gpen(diameter: f32) -> BrushSnapshot {
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = diameter;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        brush
+    }
+
+    fn roundtrip_artwork_capture(capture: &layer_core::authored::ArtworkCapture) -> Document {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut bytes = Vec::new();
+        layer_core::package::codec::PreparedPackage::prepare(capture, None, &cancel)
+            .unwrap()
+            .write(&mut bytes, &cancel)
+            .unwrap();
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } =
+            layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap()
+        else {
+            panic!("expected editable document");
+        };
+        Document::from_artwork(artwork).unwrap()
+    }
+
+    #[test]
+    fn pooled_contact_down_table_explicit_cutoffs_and_mid_stroke_boundary_crossings() {
+        assert_eq!(POOLED_ABOVE_PX, 2048.0);
+        let (_, engine_base) = engine("pooled down table", 512, 512);
+        let doc = engine_base.document().clone();
+        let target = doc.working.target.unwrap();
+        let mask_target = SourceTarget::Coverage(layer_core::authored::CoverageHandle::from_index(0));
+
+        let check = |d: &Document, t: SourceTarget, alpha_locked: bool, brush: &BrushSnapshot, tool: StrokeTool, tiled: bool, cutoff: f32| {
+            let mut style = DabStyle::for_brush(brush, tool);
+            style.alpha_locked = alpha_locked;
+            style.blend_space = d.composition().blend;
+            pooled_contact_eligible(d, t, alpha_locked, brush, &style, tiled, cutoff)
+        };
+
+        let g2048 = pooled_gpen(2048.0);
+        let g2049 = pooled_gpen(2049.0);
+        let gsmall = pooled_gpen(24.0);
+        let mut gzero = pooled_gpen(24.0);
+        gzero.diameter = 0.0;
+        let mut pencil = default_brush(DefaultBrushPreset::Pencil);
+        pencil.diameter = 4096.0;
+        let mut stamp = default_brush(DefaultBrushPreset::Paintbrush);
+        stamp.diameter = 4096.0;
+
+        assert!(!check(&doc, target, false, &g2048, StrokeTool::Brush, true, POOLED_ABOVE_PX));
+        assert!(check(&doc, target, false, &g2048, StrokeTool::Brush, true, 0.0));
+        assert!(check(&doc, target, false, &g2049, StrokeTool::Brush, true, POOLED_ABOVE_PX));
+        assert!(check(&doc, target, false, &g2049, StrokeTool::Brush, true, 0.0));
+        assert!(!check(&doc, target, false, &gsmall, StrokeTool::Brush, true, POOLED_ABOVE_PX));
+        assert!(check(&doc, target, false, &gsmall, StrokeTool::Brush, true, 0.0));
+        let mut zero_style = DabStyle::for_brush(&gzero, StrokeTool::Brush);
+        zero_style.diameter = 0.0;
+        assert!(!pooled_contact_eligible(&doc, target, false, &gzero, &zero_style, true, 0.0));
+
+        assert!(check(&doc, target, false, &g2049, StrokeTool::Eraser, true, POOLED_ABOVE_PX));
+        assert!(!check(&doc, target, false, &g2048, StrokeTool::Eraser, true, POOLED_ABOVE_PX));
+        assert!(check(&doc, target, false, &g2048, StrokeTool::Eraser, true, 0.0));
+
+        let mut varied = g2049.clone();
+        varied.color_dynamics.stamp_hue_jitter = 0.25;
+        assert!(!check(&doc, target, false, &varied, StrokeTool::Brush, true, 0.0));
+        assert!(check(&doc, target, false, &varied, StrokeTool::Eraser, true, POOLED_ABOVE_PX));
+
+        assert!(!check(&doc, target, false, &pencil, StrokeTool::Brush, true, 0.0));
+        assert!(!check(&doc, target, false, &stamp, StrokeTool::Brush, true, 0.0));
+        assert!(!check(&doc, target, true, &g2049, StrokeTool::Brush, true, 0.0));
+        assert!(!check(&doc, mask_target, false, &g2049, StrokeTool::Brush, true, 0.0));
+        assert!(!check(&doc, target, false, &g2049, StrokeTool::Brush, false, 0.0));
+
+        let mut doc_p3 = doc.clone();
+        composition_mut(&mut doc_p3).color.space = layer_core::color::RgbSpace::DisplayP3;
+        assert!(!check(&doc_p3, target, false, &g2049, StrokeTool::Brush, true, 0.0));
+        let mut doc_u16 = doc.clone();
+        composition_mut(&mut doc_u16).color.depth = layer_core::color::SampleDepth::U16;
+        assert!(!check(&doc_u16, target, false, &g2049, StrokeTool::Brush, true, 0.0));
+        let mut doc_perceptual = doc.clone();
+        composition_mut(&mut doc_perceptual).blend = layer_core::BlendSpace::Perceptual;
+        assert!(check(&doc_perceptual, target, false, &g2049, StrokeTool::Brush, true, POOLED_ABOVE_PX));
+        let mut doc_reduced = doc.clone();
+        let owner = doc_reduced.target_owner(target).unwrap();
+        doc_reduced.artwork.occurrences.get_mut(owner).unwrap().color_reduction =
+            Some(layer_core::color::ColorReduction::Grayscale);
+        assert!(!check(&doc_reduced, target, false, &g2049, StrokeTool::Brush, true, 0.0));
+
+        let mut mult = g2049.clone();
+        mult.rendering.blend_mode = layer_core::BrushBlendMode::Multiply;
+        assert!(!check(&doc, target, false, &mult, StrokeTool::Brush, true, 0.0));
+        let mut flow_acc = g2049.clone();
+        flow_acc.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+        assert!(!check(&doc, target, false, &flow_acc, StrokeTool::Brush, true, 0.0));
+        let mut wet_edge = g2049.clone();
+        wet_edge.rendering.wet_edge = 0.5;
+        assert!(!check(&doc, target, false, &wet_edge, StrokeTool::Brush, true, 0.0));
+        let mut wet_mix = g2049.clone();
+        wet_mix.wet_mix.dilution = 0.3;
+        assert!(!check(&doc, target, false, &wet_mix, StrokeTool::Brush, true, 0.0));
+        let mut recursive = g2049.clone();
+        recursive.options = Some(Arc::new(layer_core::BrushOptions { recursive_mixing: true, ..Default::default() }));
+        assert!(!check(&doc, target, false, &recursive, StrokeTool::Brush, true, 0.0));
+        let mut style_second = DabStyle::for_brush(&g2049, StrokeTool::Brush);
+        style_second.second_color_tip = Some(layer_core::TipSecondColor::default());
+        assert!(!pooled_contact_eligible(&doc, target, false, &g2049, &style_second, true, 0.0));
+        let mut style_second_brush = DabStyle::for_brush(&g2049, StrokeTool::Brush);
+        style_second_brush.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: DabStyle::for_brush(&g2049, StrokeTool::Brush),
+            join: layer_core::SecondBrushJoin::Multiply,
+            strength: 1.0,
+        }));
+        assert!(!pooled_contact_eligible(&doc, target, false, &g2049, &style_second_brush, true, 0.0));
+        let mut style_retouch = DabStyle::for_brush(&g2049, StrokeTool::Brush);
+        style_retouch.retouch = Some(Retouch::for_target(&doc, target, RetouchSource::References));
+        assert!(!pooled_contact_eligible(&doc, target, false, &g2049, &style_retouch, true, 0.0));
+
+        let (mut input, mut eng) = engine("pooled queued dispatch", 512, 512);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let cases = [
+            (g2048.clone(), ToolKind::Pen, false, layer_render::DabMode::Paint),
+            (g2049.clone(), ToolKind::Pen, true, layer_render::DabMode::Paint),
+            (gsmall.clone(), ToolKind::Pen, false, layer_render::DabMode::Paint),
+            (g2049.clone(), ToolKind::Eraser, true, layer_render::DabMode::Erase),
+            (pencil.clone(), ToolKind::Pen, false, layer_render::DabMode::Paint),
+        ];
+        let mut seq = 1u64;
+        for (brush, tool, _, _) in &cases {
+            eng.set_brush(brush.clone()).unwrap();
+            let d = PenEvent { tool: *tool, ..event(seq, PenPhase::Down, 80.0) };
+            let m = PenEvent { tool: *tool, ..event(seq + 1, PenPhase::Move, 180.0) };
+            let u = PenEvent { tool: *tool, ..event(seq + 2, PenPhase::Up, 220.0) };
+            eng.capture_queued_contact(d);
+            input.push(d).unwrap();
+            input.push(m).unwrap();
+            input.push(u).unwrap();
+            seq += 3;
+        }
+        eng.set_brush(gsmall.clone()).unwrap();
+        for _ in 0..32 {
+            eng.render_frame().unwrap();
+            if !eng.has_pending_input() && !eng.has_pending_document_edits() {
+                break;
+            }
+        }
+        let mut observed: Vec<(StrokeId, bool, layer_render::DabMode)> = Vec::new();
+        for pkt in &eng.backend().submitted_packets {
+            for b in &pkt.batches {
+                if b.kind == DabBatchKind::Persistent && b.stroke_start {
+                    observed.push((b.stroke_id, b.pooled_contact, b.mode));
+                }
+            }
+        }
+        assert_eq!(observed.len(), cases.len());
+        for (idx, ((_, pooled, mode), (_, _, exp_pooled, exp_mode))) in observed.iter().zip(&cases).enumerate() {
+            assert_eq!((*pooled, *mode), (*exp_pooled, *exp_mode), "queued case {idx}");
+        }
+
+        let (mut no_tile_in, mut no_tile_eng) = engine("no tiled sources", 512, 512);
+        no_tile_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        no_tile_eng.set_brush(g2049.clone()).unwrap();
+        no_tile_in.push(event(1, PenPhase::Down, 80.0)).unwrap();
+        no_tile_in.push(event(2, PenPhase::Up, 180.0)).unwrap();
+        no_tile_eng.render_frame().unwrap();
+        assert!(no_tile_eng.backend().submitted_packets.iter().flat_map(|p| &p.batches).all(|b| !b.pooled_contact));
+
+        for (start_d, mid_d, expect_pooled) in [(2048.0, 4096.0, false), (2049.0, 64.0, true)] {
+            let (mut x_in, mut x_eng) = engine("cross boundary", 512, 512);
+            x_eng.backend_mut().tiled_sources = true;
+            x_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let b = pooled_gpen(start_d);
+            x_eng.set_brush(b.clone()).unwrap();
+            let d = event(1, PenPhase::Down, 40.0);
+            let m1 = event(2, PenPhase::Move, 140.0);
+            let m2 = event(3, PenPhase::Move, 260.0);
+            let u = event(4, PenPhase::Up, 340.0);
+            x_eng.capture_queued_contact(d);
+            x_in.push(d).unwrap();
+            x_in.push(m1).unwrap();
+            x_eng.render_frame().unwrap();
+            x_in.push(m2).unwrap();
+            x_eng.queue_ink_change(m2, StrokeInk { diameter: mid_d, ..StrokeInk::from_brush(&b) });
+            x_eng.render_frame().unwrap();
+            x_in.push(u).unwrap();
+            x_eng.render_frame().unwrap();
+            let batches: Vec<_> = x_eng
+                .backend()
+                .submitted_packets
+                .iter()
+                .flat_map(|p| &p.batches)
+                .filter(|batch| batch.kind == DabBatchKind::Persistent)
+                .collect();
+            assert!(!batches.is_empty());
+            assert!(
+                batches.iter().all(|batch| batch.pooled_contact == expect_pooled),
+                "start={start_d} -> mid={mid_d} must stay pooled={expect_pooled}"
+            );
+        }
+    }
+
+    #[test]
+    fn pooled_contact_hatching_ordinary_pooled_pencil_held_split_and_multi_finish_packets() {
+        for (split_steps, hold_captures, hold_split) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let (mut input, mut eng) = engine("ordinary pooled pencil", 512, 512);
+            eng.backend_mut().tiled_sources = true;
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            if split_steps {
+                eng.paint_grant.cells = 1;
+            }
+            eng.backend_mut().hold_captures = hold_captures;
+
+            let small = pooled_gpen(48.0);
+            let giant = pooled_gpen(2049.0);
+            let mut pencil = default_brush(DefaultBrushPreset::Pencil);
+            pencil.diameter = 48.0;
+            pencil.stabilization.strength = 0.0;
+            pencil.taper.mode = layer_core::TaperMode::Off;
+
+            let mut seq = 1u64;
+            let mut queue_stroke = |brush: &BrushSnapshot, xs: &[f32]| {
+                eng.set_brush(brush.clone()).unwrap();
+                for (i, &x) in xs.iter().enumerate() {
+                    let phase = if i == 0 {
+                        PenPhase::Down
+                    } else if i + 1 == xs.len() {
+                        PenPhase::Up
+                    } else {
+                        PenPhase::Move
+                    };
+                    let ev = event(seq, phase, x);
+                    if i == 0 {
+                        eng.capture_queued_contact(ev);
+                    }
+                    input.push(ev).unwrap();
+                    seq += 1;
+                }
+            };
+
+            queue_stroke(&small, &[30.0, 120.0, 180.0]);
+            queue_stroke(&small, &[40.0, 130.0, 190.0]);
+            queue_stroke(&giant, &[60.0, 180.0, 260.0]);
+            queue_stroke(&pencil, &[80.0, 160.0, 240.0]);
+
+            let mut held_once = false;
+            for _ in 0..48 {
+                if hold_split && !held_once && eng.stamp_journal.has_closing() {
+                    eng.backend_mut().held = true;
+                    held_once = true;
+                    let undo_before = eng.undo_len();
+                    eng.render_frame().unwrap();
+                    assert!(eng.pending_frame.is_some());
+                    assert!(eng.stamp_journal.has_closing(), "held step cannot seal");
+                    assert_eq!(eng.undo_len(), undo_before, "held step cannot publish");
+                    eng.backend_mut().held = false;
+                }
+                if hold_captures && eng.backend().settling.is_some() {
+                    eng.backend_mut().hold_captures = false;
+                }
+                eng.render_frame().unwrap();
+                if !eng.has_pending_input()
+                    && eng.pending_frame.is_none()
+                    && eng.backend().settling.is_none()
+                    && !eng.has_pending_document_edits()
+                {
+                    break;
+                }
+            }
+            assert!(!eng.backend().mixed_stroke_end);
+            assert_eq!(eng.undo_len(), 4);
+
+            let mut saw_pooled_end = false;
+            let mut pooled_seals = 0usize;
+            for pkt in &eng.backend().submitted_packets {
+                let persistent: Vec<_> = pkt.batches.iter().filter(|b| b.kind == DabBatchKind::Persistent).collect();
+                if persistent.is_empty() {
+                    continue;
+                }
+                let has_pooled = persistent.iter().any(|b| b.pooled_contact);
+                let has_non_pooled = persistent.iter().any(|b| !b.pooled_contact);
+                assert!(!(has_pooled && has_non_pooled), "pooled and non-pooled shared a packet");
+                if has_pooled && persistent.iter().any(|b| b.stroke_end) {
+                    assert!(pkt.commit_rasters);
+                    assert!(pkt.stamp_publication.is_some());
+                    saw_pooled_end = true;
+                    pooled_seals += 1;
+                }
+            }
+            assert!(saw_pooled_end);
+            assert_eq!(pooled_seals, 1, "exactly one seal per nonempty pooled owner");
+        }
+
+        let (mut z_in, mut z_eng) = engine("zero dab up pooled", 512, 512);
+        z_eng.backend_mut().tiled_sources = true;
+        z_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let z_brush = pooled_gpen(2049.0);
+        z_eng.set_brush(z_brush.clone()).unwrap();
+        let d = event(1, PenPhase::Down, 100.0);
+        let m1 = event(2, PenPhase::Move, 200.0);
+        let m2 = event(3, PenPhase::Move, 204.0);
+        let u = event(4, PenPhase::Up, 204.0);
+        z_eng.capture_queued_contact(d);
+        z_in.push(d).unwrap();
+        z_in.push(m1).unwrap();
+        z_in.push(m2).unwrap();
+        z_eng.queue_ink_change(m2, StrokeInk { flow: 0.0, ..StrokeInk::from_brush(&z_brush) });
+        z_eng.render_frame().unwrap();
+        z_in.push(u).unwrap();
+        z_eng.render_frame().unwrap();
+        let end_pkts: Vec<_> = z_eng
+            .backend()
+            .submitted_packets
+            .iter()
+            .filter(|p| p.batches.iter().any(|b| b.pooled_contact && b.stroke_end))
+            .collect();
+        assert_eq!(end_pkts.len(), 1);
+        assert!(end_pkts[0].commit_rasters);
+        assert!(end_pkts[0].stamp_publication.is_some());
+        assert_eq!(end_pkts[0].batches.last().unwrap().dab_count, 0);
+        assert_eq!(z_eng.undo_len(), 1);
+
+        let (_, mut direct) = engine("direct multi-finish frame steps", 512, 512);
+        direct.backend_mut().tiled_sources = true;
+        let target = direct.document().working.target.unwrap();
+        let ord_style = DabStyle::for_brush(&pooled_gpen(48.0), StrokeTool::Brush);
+        let mut pool_style = DabStyle::for_brush(&pooled_gpen(2049.0), StrokeTool::Brush);
+        pool_style.pooled_contact = true;
+        let mut pen_brush = default_brush(DefaultBrushPreset::Pencil);
+        pen_brush.diameter = 48.0;
+        let pen_style = DabStyle::for_brush(&pen_brush, StrokeTool::Brush);
+        let sample_dab = Dab {
+            center: Point { x: 120.0, y: 120.0 },
+            radii: [24.0, 24.0],
+            rotation: [1.0, 0.0],
+            dilution: 0.0,
+            motion: [0.0, 0.0],
+            color_rgba_linear: [0.8, 0.2, 0.1, 1.0],
+            flow: 1.0,
+            hardness: 1.0,
+            texture_sign: [1.0, 0.0],
+            material: [0.0; 4],
+            previous: [0.0; 4],
+            contact: [0.0; 4],
+            previous_contact: [0.0; 4],
+            live: Default::default(),
+        };
+        let mk_batch = |id: u64, first: u32, style: DabStyle, start: bool, end: bool| DabBatch {
+            preview_end: None,
+            stroke_id: StrokeId(id),
+            target,
+            kind: DabBatchKind::Persistent,
+            stroke_start: start,
+            stroke_end: end,
+            held_preview: false,
+            first_dab: first,
+            dab_count: 1,
+            first_stroke_dab: 0,
+            style,
+            damage: Rect { min: Point { x: 96.0, y: 96.0 }, max: Point { x: 144.0, y: 144.0 } },
+        };
+        let before = direct.document().target_raster(target).unwrap().clone();
+        let pub_ord = layer_core::raster::RasterRevision::pending();
+        direct.editor.perform(Edit::SetRaster { target, revision: pub_ord.clone() }).unwrap();
+        let pub_pool = layer_core::raster::RasterRevision::pending();
+        assert!(direct.stamp_journal.begin(StrokeId(2), target, Some(pub_ord.clone())).is_ok());
+        assert!(direct
+            .stamp_journal
+            .mark_closing(
+                StrokeId(2),
+                Some(pub_pool.clone()),
+                direct.document().owner,
+                None,
+                None,
+                true,
+            )
+            .is_ok());
+        direct.dabs = vec![sample_dab, sample_dab, sample_dab];
+        direct.batches = vec![
+            mk_batch(1, 0, ord_style.clone(), true, true),
+            mk_batch(2, 1, pool_style.clone(), true, true),
+            mk_batch(3, 2, pen_style.clone(), true, true),
+        ];
+        let (steps, _) = frame_steps::FrameSteps::new(
+            direct.document(),
+            &direct.batches,
+            &direct.dabs,
+            u64::MAX / 4,
+            Some(1),
+        );
+        assert!(steps.is_some(), "multi-finish ordinary -> pooled -> pencil must split");
+        direct.pending_frame = Some(PreparedFrame {
+            reset: false,
+            time: 0.0,
+            steps,
+            held: false,
+            shared_dabs: None,
+            live_work: 0,
+            ink: None,
+            waiting_up: false,
+        });
+        let before_count = direct.backend().submitted_packets.len();
+        direct.render_frame().unwrap();
+        assert!(pub_ord.try_data().is_some(), "ordinary prefix must commit before pooled start");
+        assert!(pub_pool.try_data().is_none(), "pooled stroke has not submitted yet");
+        assert!(direct.stamp_journal.has_closing());
+        direct.render_frame().unwrap();
+        assert!(pub_pool.try_data().is_some(), "pooled stroke must commit on its own packet");
+        assert!(!direct.stamp_journal.has_closing());
+        direct.render_frame().unwrap();
+        let multi = &direct.backend().submitted_packets[before_count..];
+        assert_eq!(multi.len(), 3);
+        assert!(multi[0].commit_rasters && multi[0].batches.len() == 1 && multi[0].batches[0].stroke_id == StrokeId(1));
+        assert!(multi[1].commit_rasters && multi[1].batches.len() == 1 && multi[1].batches[0].stroke_id == StrokeId(2));
+        assert_eq!(multi[1].stamp_publication, Some((target, pub_pool.identity())));
+        assert!(multi[2].commit_rasters && multi[2].batches.len() == 1 && multi[2].batches[0].stroke_id == StrokeId(3));
+        assert_ne!(before.identity(), pub_ord.identity());
+
+        let two_pooled = vec![
+            mk_batch(10, 0, pool_style.clone(), true, true),
+            mk_batch(11, 1, pool_style, true, true),
+        ];
+        let (two_steps, _) = frame_steps::FrameSteps::new(
+            direct.document(),
+            &two_pooled,
+            &[sample_dab, sample_dab],
+            u64::MAX / 4,
+            Some(1),
+        );
+        let first = two_steps.expect("two pooled finishes must split");
+        let (s1, _, next) = first.next(direct.document(), &two_pooled, &[sample_dab, sample_dab], u64::MAX / 4);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].stroke_id, StrokeId(10));
+        let (s2, _, after) = next.unwrap().next(direct.document(), &two_pooled, &[sample_dab, sample_dab], u64::MAX / 4);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].stroke_id, StrokeId(11));
+        assert!(after.is_none());
+    }
+
+    #[test]
+    fn pooled_contact_holds_private_data_and_host_backing_gates_before_pencil_and_handles_failed_backing() {
+        let (mut input, mut eng) = engine("pooled gates before pencil", 512, 256);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let color = eng.document().composition().color;
+        let target = eng.document().working.target.unwrap();
+        let s0 = eng.document().target_raster(target).unwrap().identity();
+        eng.backend_mut().hold_captures = true;
+
+        eng.set_brush(pooled_gpen(2049.0)).unwrap();
+        let d1 = event(1, PenPhase::Down, 40.0);
+        eng.capture_queued_contact(d1);
+        input.push(d1).unwrap();
+        input.push(event(2, PenPhase::Move, 140.0)).unwrap();
+        input.push(event(3, PenPhase::Up, 200.0)).unwrap();
+        eng.render_frame().unwrap();
+        assert_eq!(eng.metrics().committed_strokes, 1);
+        let pub1 = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        assert!(pub1.try_data().is_none());
+
+        let mut pencil = default_brush(DefaultBrushPreset::Pencil);
+        pencil.diameter = 32.0;
+        pencil.stabilization.strength = 0.0;
+        pencil.taper.mode = layer_core::TaperMode::Off;
+        eng.set_brush(pencil.clone()).unwrap();
+        let d2 = event(4, PenPhase::Down, 80.0);
+        eng.capture_queued_contact(d2);
+        input.push(d2).unwrap();
+        input.push(event(5, PenPhase::Move, 180.0)).unwrap();
+        input.push(event(6, PenPhase::Up, 240.0)).unwrap();
+
+        eng.render_frame().unwrap();
+        assert!(eng.has_pending_input() && !eng.has_active_stroke() && eng.undo_len() == 0, "gate 1 holds Pencil while private data is pending");
+
+        let tile1 = publish_unbacked(&pub1, color);
+        eng.backend_mut().settling = None;
+        assert!(pub1.try_data().is_some() && !pub1.host_backed());
+        eng.render_frame().unwrap();
+        assert!(eng.has_pending_input() && !eng.has_active_stroke() && eng.undo_len() == 0, "gate 2 holds Pencil while host backing is pending");
+
+        back_tile(&tile1);
+        eng.backend_mut().hold_captures = false;
+        eng.render_frame().unwrap();
+        assert!(!eng.has_pending_input() && !eng.has_active_stroke());
+        assert_eq!(eng.undo_len(), 2);
+        let after_pencil = eng.document().target_raster(target).unwrap().identity();
+        assert_ne!(after_pencil, pub1.identity());
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), pub1.identity());
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), s0);
+        assert!(eng.redo().unwrap());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), pub1.identity());
+        assert!(eng.redo().unwrap());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), after_pencil);
+
+        let (mut f_in, mut f_eng) = engine("pooled failed backing before pencil", 512, 256);
+        f_eng.backend_mut().tiled_sources = true;
+        f_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let f_target = f_eng.document().working.target.unwrap();
+        let f_s0 = f_eng.document().target_raster(f_target).unwrap().identity();
+        f_eng.backend_mut().hold_captures = true;
+        f_eng.set_brush(pooled_gpen(2049.0)).unwrap();
+        let fd1 = event(1, PenPhase::Down, 40.0);
+        f_eng.capture_queued_contact(fd1);
+        f_in.push(fd1).unwrap();
+        f_in.push(event(2, PenPhase::Up, 140.0)).unwrap();
+        f_eng.render_frame().unwrap();
+        let f_pub1 = f_eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        let f_tile1 = publish_unbacked(&f_pub1, color);
+        f_eng.backend_mut().settling = None;
+
+        f_eng.set_brush(pencil).unwrap();
+        let fd2 = event(3, PenPhase::Down, 80.0);
+        f_eng.capture_queued_contact(fd2);
+        f_in.push(fd2).unwrap();
+        f_in.push(event(4, PenPhase::Up, 180.0)).unwrap();
+        f_eng.render_frame().unwrap();
+        assert!(f_eng.has_pending_input() && f_eng.undo_len() == 0);
+
+        f_tile1.publish(Err("tile backing failed".into())).unwrap();
+        f_eng.backend_mut().hold_captures = false;
+        f_eng.render_frame().unwrap();
+        assert_eq!(f_eng.take_stamp_failures().len(), 1);
+        assert_eq!(f_eng.undo_len(), 1);
+        assert_ne!(f_eng.document().target_raster(f_target).unwrap().identity(), f_s0);
+        assert!(f_eng.undo().unwrap());
+        assert_eq!(f_eng.document().target_raster(f_target).unwrap().identity(), f_s0);
+    }
+
+    #[test]
+    fn pooled_contact_tapered_live_profile_corrected_end_silent_tail_used_once_and_edit_last() {
+        let dab_bits = |d: Dab| {
+            [
+                d.center.x, d.center.y, d.radii[0], d.radii[1], d.rotation[0], d.rotation[1],
+                d.motion[0], d.motion[1], d.color_rgba_linear[0], d.color_rgba_linear[1],
+                d.color_rgba_linear[2], d.color_rgba_linear[3], d.flow, d.hardness,
+                d.texture_sign[0], d.texture_sign[1], d.material[0], d.material[1], d.material[2],
+                d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
+                d.contact[0], d.contact[1], d.contact[2], d.contact[3],
+                d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
+                d.dilution,
+            ]
+            .map(f32::to_bits)
+        };
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let yellow = [1.0, 1.0, 0.0, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let blue_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, blue).unwrap();
+
+        let (mut input, mut eng) = engine("pooled tapered live profile", 512, 256);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig {
+            enabled: true,
+            prediction_horizon_micros: 24_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = 2400.0;
+        brush.flow = 0.8;
+        brush.color_rgba_linear = red;
+        brush.stabilization.strength = 0.0;
+        brush.taper = layer_core::BrushTaper {
+            mode: layer_core::TaperMode::Fixed,
+            fixed_widths: [2.0, 2.0],
+            ..Default::default()
+        };
+        eng.set_paint_color(red_color);
+        eng.set_brush(brush.clone()).unwrap();
+        eng.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: 1,
+            contact_generation: 1,
+            primary_color_linear: red,
+        }));
+        let target = eng.document().working.target.unwrap();
+        let before_rev = eng.document().target_raster(target).unwrap().identity();
+        eng.backend_mut().hold_captures = true;
+
+        let push_ev = |eng: &mut CanvasEngine<RecordingRenderer>, input: &mut InputProducer<PenEvent>, seq: u64, ts_ms: u64, phase: PenPhase, x: f32, flags: SampleFlags, ink: Option<StrokeInk>| {
+            let ev = PenEvent {
+                sequence: seq,
+                timestamp_ns: ts_ms * 1_000_000,
+                phase,
+                surface_position: Point { x, y: 120.0 },
+                pressure: 0.9,
+                flags,
+                ..event(seq, phase, x)
+            };
+            input.push(ev).unwrap();
+            if phase == PenPhase::Down {
+                eng.capture_queued_contact(ev);
+            }
+            if let Some(change) = ink {
+                eng.queue_ink_change(ev, change);
+            }
+        };
+
+        push_ev(&mut eng, &mut input, 1, 10, PenPhase::Down, 20.0, SampleFlags::PRIMARY, None);
+        push_ev(&mut eng, &mut input, 2, 18, PenPhase::Move, 60.0, SampleFlags::PRIMARY, None);
+        push_ev(&mut eng, &mut input, 3, 26, PenPhase::Move, 100.0, SampleFlags::PRIMARY, Some(StrokeInk {
+            diameter: 3200.0,
+            color: blue,
+            ..StrokeInk::from_brush(&brush)
+        }));
+        push_ev(&mut eng, &mut input, 4, 34, PenPhase::Move, 140.0, SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::PREDICTED.0), Some(StrokeInk {
+            diameter: 3200.0,
+            color: green,
+            ..StrokeInk::from_brush(&brush)
+        }));
+        eng.render_frame_at(34_000_000).unwrap();
+        push_ev(&mut eng, &mut input, 5, 42, PenPhase::Move, 150.0, SampleFlags::PRIMARY, None);
+        push_ev(&mut eng, &mut input, 6, 50, PenPhase::Move, 170.0, SampleFlags::PRIMARY, Some(StrokeInk {
+            diameter: 3200.0,
+            flow: 0.0,
+            color: blue,
+            ..StrokeInk::from_brush(&brush)
+        }));
+        push_ev(&mut eng, &mut input, 7, 54, PenPhase::Move, 195.0, SampleFlags::PRIMARY, Some(StrokeInk {
+            diameter: 3200.0,
+            flow: 0.0,
+            color: yellow,
+            ..StrokeInk::from_brush(&brush)
+        }));
+        push_ev(&mut eng, &mut input, 8, 58, PenPhase::Up, 220.0, SampleFlags::PRIMARY, None);
+        push_ev(&mut eng, &mut input, 8, 62, PenPhase::Up, 226.0, SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), None);
+        eng.render_frame_at(200_000_000).unwrap();
+
+        assert!(eng.take_used_colors().next().is_none(), "Used must stay empty before publication");
+        assert_eq!(eng.live_edit_status(), crate::LiveEditStatus::PendingPublication);
+        assert_eq!(eng.live_edit_accepted_brush().unwrap().diameter, 3200.0);
+        assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, blue);
+        assert!(eng.backend().submitted_packets.iter().flat_map(|p| &p.batches).filter(|b| b.kind == DabBatchKind::Persistent).all(|b| b.pooled_contact));
+
+        let orig_persistent = eng.backend().persistent.clone();
+        assert!(!orig_persistent.is_empty());
+
+        let replay_stroke = eng.completed_stroke.clone().unwrap();
+        eng.rebuild_completed = true;
+        eng.build_full_scene();
+        assert!(eng.batches.iter().all(|b| b.style.pooled_contact), "replay must restore pooled_contact bit");
+        assert_eq!(eng.dabs.len(), orig_persistent.len());
+        for (i, (a, b)) in eng.dabs.iter().zip(&orig_persistent).enumerate() {
+            assert_eq!(dab_bits(*a), dab_bits(*b), "replayed dab {i}");
+        }
+        eng.dabs.clear();
+        eng.batches.clear();
+        eng.restore_rasters.clear();
+        let _ = replay_stroke;
+
+        eng.backend_mut().hold_captures = false;
+        eng.render_frame_at(220_000_000).unwrap();
+        let used: Vec<_> = eng.take_used_colors().collect();
+        assert_eq!(used, vec![blue_color], "Used must report Blue once ignoring predicted Green and silent tail Yellow");
+        assert!(matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+        assert_eq!(eng.live_edit_accepted_brush().unwrap().diameter, 3200.0);
+
+        let recolor = [0.2, 0.7, 0.4];
+        assert_eq!(
+            eng.settle_last_stroke(crate::LiveBrushEdit::ink_color(false, recolor)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        eng.render_frame_at(300_000_000).unwrap();
+        let job = eng.take_live_edit_dab_job().expect("edit last settle job");
+        let jid = job.id;
+        let out = job.run();
+        let settle_before = eng.backend().submitted_packets.len();
+        eng.complete_live_edit_dab_job(jid, out);
+        for step in 1..=6u64 {
+            eng.render_frame_at(300_000_000 + step * 16_000_000).unwrap();
+        }
+        assert!(!eng.live_edit_settle_pending());
+        let settle_batches: Vec<_> = eng.backend().submitted_packets[settle_before..]
+            .iter()
+            .flat_map(|p| &p.batches)
+            .filter(|b| b.kind == DabBatchKind::Persistent)
+            .collect();
+        assert!(!settle_batches.is_empty());
+        assert!(settle_batches.iter().all(|b| !b.pooled_contact), "Edit Last replacement must stay non-pooled");
+        assert_eq!(eng.undo_len(), 1);
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), before_rev);
+    }
+
+    #[test]
+    fn pooled_contact_refusal_before_first_hit_at_promotion_prefix_and_cancel_preview_only() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let green_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, green).unwrap();
+
+        let (mut r0_in, mut r0_eng) = engine("refuse before first hit", 512, 256);
+        r0_eng.backend_mut().tiled_sources = true;
+        r0_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut brush = pooled_gpen(2400.0);
+        brush.color_rgba_linear = red;
+        r0_eng.set_paint_color(red_color);
+        r0_eng.set_brush(brush.clone()).unwrap();
+        let r0_target = r0_eng.document().working.target.unwrap();
+        let r0_before = r0_eng.document().target_raster(r0_target).unwrap().identity();
+        r0_eng.backend_mut().refuse_memory = true;
+        let d = event(1, PenPhase::Down, 40.0);
+        r0_eng.capture_queued_contact(d);
+        r0_in.push(d).unwrap();
+        r0_in.push(event(2, PenPhase::Move, 120.0)).unwrap();
+        r0_in.push(event(3, PenPhase::Up, 180.0)).unwrap();
+        r0_eng.render_frame().unwrap();
+        assert!(r0_eng.stamp_journal.head().is_none());
+        assert_eq!(r0_eng.metrics().stroke_memory_refusals, 1);
+        assert_eq!(r0_eng.undo_len(), 0);
+        assert!(r0_eng.take_used_colors().next().is_none());
+        assert_eq!(r0_eng.document().target_raster(r0_target).unwrap().identity(), r0_before);
+
+        for lifted in [false, true] {
+            let (mut input, mut eng) = engine("refuse at promotion after visible ink", 512, 256);
+            eng.backend_mut().tiled_sources = true;
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_paint_color(red_color);
+            eng.set_brush(brush.clone()).unwrap();
+            let target = eng.document().working.target.unwrap();
+            let before = eng.document().target_raster(target).unwrap().identity();
+
+            let d1 = event(1, PenPhase::Down, 30.0);
+            let m1 = event(2, PenPhase::Move, 90.0);
+            let m2 = event(3, PenPhase::Move, 150.0);
+            eng.capture_queued_contact(d1);
+            input.push(d1).unwrap();
+            input.push(m1).unwrap();
+            input.push(m2).unwrap();
+            eng.queue_ink_change(m2, StrokeInk { color: green, ..StrokeInk::from_brush(&brush) });
+            eng.render_frame_at(1_000_000_000).unwrap();
+            let drawn = eng.backend().persistent_dabs;
+            assert!(drawn > 0 && eng.has_active_stroke());
+
+            let m3 = event(4, PenPhase::Move, 220.0);
+            input.push(m3).unwrap();
+            eng.queue_ink_change(m3, StrokeInk { color: blue, ..StrokeInk::from_brush(&brush) });
+            if lifted {
+                input.push(event(5, PenPhase::Up, 280.0)).unwrap();
+            }
+            eng.backend_mut().refuse_memory = true;
+            eng.render_frame_at(2_000_000_000).unwrap();
+            eng.backend_mut().refuse_memory = false;
+            assert!(!eng.has_active_stroke(), "lifted={lifted}");
+            assert!(eng.take_used_colors().next().is_none(), "lifted={lifted}: not published yet");
+
+            if !lifted {
+                input.push(event(5, PenPhase::Move, 260.0)).unwrap();
+                input.push(event(6, PenPhase::Up, 300.0)).unwrap();
+            }
+            for step in 3..10u64 {
+                eng.render_frame_at(step * 1_000_000_000).unwrap();
+            }
+            assert_eq!(eng.backend().persistent_dabs, drawn, "lifted={lifted}: refused Blue tail must not draw");
+            assert_eq!(eng.metrics().stroke_memory_refusals, 1, "lifted={lifted}: single refusal notice");
+            assert_eq!(eng.undo_len(), 1, "lifted={lifted}: exactly one undo entry");
+            assert_eq!(
+                eng.take_used_colors().collect::<Vec<_>>(),
+                vec![green_color],
+                "lifted={lifted}: Used color must be admitted Green, never refused Blue"
+            );
+            assert!(eng.undo().unwrap());
+            assert_eq!(eng.document().target_raster(target).unwrap().identity(), before);
+            assert!(eng.redo().unwrap());
+            assert_ne!(eng.document().target_raster(target).unwrap().identity(), before);
+        }
+
+        let (mut c_in, mut c_eng) = engine("cancel preview-only pooled", 512, 256);
+        c_eng.backend_mut().tiled_sources = true;
+        c_eng.set_instant_feedback(InstantFeedbackConfig {
+            enabled: true,
+            prediction_horizon_micros: 24_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tapered = pooled_gpen(2400.0);
+        tapered.taper = layer_core::BrushTaper {
+            mode: layer_core::TaperMode::Fixed,
+            fixed_widths: [2.0, 2.0],
+            ..Default::default()
+        };
+        c_eng.set_paint_color(red_color);
+        c_eng.set_brush(tapered).unwrap();
+        let c_target = c_eng.document().working.target.unwrap();
+        let c_before = c_eng.document().target_raster(c_target).unwrap().identity();
+        let cd = PenEvent { timestamp_ns: 10_000_000, ..event(1, PenPhase::Down, 80.0) };
+        c_eng.capture_queued_contact(cd);
+        c_in.push(cd).unwrap();
+        c_eng.render_frame_at(10_000_000).unwrap();
+        assert!(c_eng.has_active_stroke());
+        assert!(!c_eng.active_stroke.as_ref().unwrap().persistent_started);
+        assert!(c_eng.backend().preview_batches.iter().any(|b| b.3 > 0));
+        let active_id = c_eng.active_stroke.as_ref().unwrap().id;
+        c_in.push(PenEvent { timestamp_ns: 20_000_000, ..event(2, PenPhase::Cancel, 80.0) }).unwrap();
+        c_eng.render_frame_at(20_000_000).unwrap();
+        assert!(!c_eng.has_active_stroke());
+        assert!(c_eng.stamp_journal.head().is_none());
+        assert!(c_eng.backend().cancelled_stamps.contains(&(c_target, active_id)));
+        assert_eq!(c_eng.undo_len(), 0);
+        assert!(c_eng.take_used_colors().next().is_none());
+        assert_eq!(c_eng.document().target_raster(c_target).unwrap().identity(), c_before);
+
+        let (mut z_in, mut z_eng) = engine("zero flow pooled up withdraws cleanly", 512, 256);
+        z_eng.backend_mut().tiled_sources = true;
+        z_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut zero_flow = pooled_gpen(2400.0);
+        zero_flow.flow = 0.0;
+        z_eng.set_paint_color(red_color);
+        z_eng.set_brush(zero_flow).unwrap();
+        let z_target = z_eng.document().working.target.unwrap();
+        let zd = event(1, PenPhase::Down, 60.0);
+        z_eng.capture_queued_contact(zd);
+        z_in.push(zd).unwrap();
+        z_in.push(event(2, PenPhase::Move, 140.0)).unwrap();
+        z_in.push(event(3, PenPhase::Up, 200.0)).unwrap();
+        z_eng.render_frame().unwrap();
+        assert!(z_eng.stamp_journal.head().is_none());
+        assert_eq!(z_eng.undo_len(), 0);
+        assert!(z_eng.take_used_colors().next().is_none());
+        assert!(!z_eng.backend().cancelled_stamps.is_empty());
+        assert_eq!(z_eng.backend().cancelled_stamps[0].0, z_target);
+    }
+
+    #[test]
+    fn pooled_contact_queued_undo_redo_save_reopen_and_loss_before_publication() {
+        let (mut input, mut eng) = engine("pooled undo redo save loss", 512, 256);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let target = eng.document().working.target.unwrap();
+        let SourceTarget::Paint(paint_h) = target else { unreachable!() };
+
+        eng.set_brush(pooled_gpen(48.0)).unwrap();
+        let d1 = event(1, PenPhase::Down, 30.0);
+        eng.capture_queued_contact(d1);
+        input.push(d1).unwrap();
+        input.push(event(2, PenPhase::Up, 110.0)).unwrap();
+        eng.render_frame().unwrap();
+        assert_eq!(eng.undo_len(), 1);
+        let s1_rev = eng.document().target_raster(target).unwrap().identity();
+
+        eng.backend_mut().hold_captures = true;
+        eng.set_brush(pooled_gpen(2400.0)).unwrap();
+        let d2 = event(3, PenPhase::Down, 60.0);
+        eng.capture_queued_contact(d2);
+        input.push(d2).unwrap();
+        input.push(event(4, PenPhase::Move, 140.0)).unwrap();
+        input.push(event(5, PenPhase::Up, 200.0)).unwrap();
+        eng.render_frame().unwrap();
+
+        assert!(eng.raster_edit_pending());
+        assert!(eng.undo().is_err(), "undo across unpublished pooled Up must not remove stroke 1");
+        assert_eq!(eng.undo_len(), 1);
+        assert!(eng.capture_artwork(1).is_err(), "artwork save waits for pending pooled stroke");
+        assert!(!eng.session_capture_pending(), "session recovery may take preceding complete edit");
+        let mid_session = eng.capture_session(1).unwrap();
+        assert_eq!(mid_session.artwork().artwork.paint.get(paint_h).unwrap().raster.identity(), s1_rev);
+
+        let pending_id = eng.stamp_display_chain().1.expect("pending pooled stroke id");
+        eng.set_stamp_display(layer_render::StampDisplay { hidden: Some(pending_id) });
+        assert_eq!(eng.backend().stamp_display.hidden, Some(pending_id));
+
+        eng.backend_mut().hold_captures = false;
+        eng.render_frame().unwrap();
+        assert_eq!(eng.undo_len(), 2);
+        let s2_rev = eng.document().target_raster(target).unwrap().identity();
+        assert_ne!(s2_rev, s1_rev);
+
+        eng.set_stamp_display(layer_render::StampDisplay::default());
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), s1_rev);
+        assert!(eng.redo().unwrap());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), s2_rev);
+
+        let saved = eng.capture_artwork(2).unwrap();
+        let reopened = roundtrip_artwork_capture(&saved);
+        assert!(reopened.target_raster(target).unwrap().try_data().is_some_and(|d| d.is_ok()));
+
+        eng.backend_mut().hold_captures = true;
+        let d3 = event(6, PenPhase::Down, 80.0);
+        eng.capture_queued_contact(d3);
+        input.push(d3).unwrap();
+        input.push(event(7, PenPhase::Up, 180.0)).unwrap();
+        eng.render_frame().unwrap();
+        let pub3 = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        assert!(pub3.try_data().is_none());
+        let retired_before = eng.backend().retired_sources;
+
+        eng.discard_unsubmitted_input();
+        assert!(pub3.failed(), "device loss before publication must fail unpublished pooled work");
+        assert!(eng.stamp_journal.head().is_none());
+        assert!(eng.backend().retired_sources > retired_before, "loss must release pins");
+        assert_eq!(eng.undo_len(), 2);
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), s2_rev);
+        let after_loss = roundtrip_artwork_capture(&eng.capture_artwork(3).unwrap());
+        assert_eq!(
+            after_loss.target_raster(target).unwrap().try_data().unwrap().unwrap().tiles.len(),
+            reopened.target_raster(target).unwrap().try_data().unwrap().unwrap().tiles.len(),
+        );
+    }
+
+    #[test]
+    fn mirrored_watercolor_short_prefix_refusal_keeps_visible_wash() {
+        let (mut input, mut eng) = engine("mirrored watercolor short prefix", 512, 256);
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::WatercolorWash);
+        brush.diameter = 40.0;
+        brush.spacing = 0.8;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        eng.set_brush(brush).unwrap();
+        eng.apply_edit(rulers_edit(eng.document(), vec![mirrored_at(256.0)])).unwrap();
+        eng.render_frame().unwrap();
+        eng.backend_mut().hold_captures = true;
+        let target = eng.document().working.target.unwrap();
+        let undo_before = eng.undo_len();
+
+        let d1 = event(1, PenPhase::Down, 80.0);
+        eng.capture_queued_contact(d1);
+        input.push(d1).unwrap();
+        eng.render_frame().unwrap();
+        let stroke_id = eng.active_stroke.as_ref().unwrap().id;
+        assert_eq!(eng.backend().persistent.len(), 1);
+
+        input.push(event(2, PenPhase::Move, 140.0)).unwrap();
+        input.push(event(3, PenPhase::Up, 180.0)).unwrap();
+        eng.render_frame().unwrap();
+        assert!(!eng.has_active_stroke());
+        assert_eq!(eng.undo_len(), undo_before + 1);
+        let pub_rev = eng.document().target_raster(target).unwrap().clone();
+
+        eng.backend_mut().refusals.push(layer_render::Refusal {
+            stroke: stroke_id,
+            drawn: 1,
+            hits: 0,
+        });
+        assert!(eng.refuse_reported_edits().unwrap());
+        assert_eq!(eng.undo_len(), undo_before + 1);
+        assert!(!pub_rev.failed());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), pub_rev.identity());
+    }
+
+    #[test]
+    fn edit_last_refused_tail_cannot_promote_before_poll_pending() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+
+        for through_flush in [false, true] {
+            let (mut input, mut eng) = engine("edit last refused tail", 512, 256);
+            eng.backend_mut().tiled_sources = true;
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let mut brush = pooled_gpen(2400.0);
+            brush.color_rgba_linear = red;
+            eng.set_paint_color(red_color);
+            eng.set_brush(brush.clone()).unwrap();
+            eng.set_live_contact(Some(crate::LiveContactMetadata {
+                preset_id: 1,
+                contact_generation: 1,
+                primary_color_linear: red,
+            }));
+            eng.backend_mut().hold_captures = true;
+
+            let push_ev = |eng: &mut CanvasEngine<RecordingRenderer>, input: &mut InputProducer<PenEvent>, seq: u64, phase: PenPhase, x: f32, ink: Option<StrokeInk>| {
+                let ev = PenEvent {
+                    sequence: seq,
+                    timestamp_ns: seq * 10_000_000,
+                    phase,
+                    surface_position: Point { x, y: 120.0 },
+                    pressure: 0.9,
+                    ..event(seq, phase, x)
+                };
+                input.push(ev).unwrap();
+                if phase == PenPhase::Down {
+                    eng.capture_queued_contact(ev);
+                }
+                if let Some(change) = ink {
+                    eng.queue_ink_change(ev, change);
+                }
+            };
+
+            push_ev(&mut eng, &mut input, 1, PenPhase::Down, 20.0, None);
+            push_ev(&mut eng, &mut input, 2, PenPhase::Move, 60.0, None);
+            eng.render_frame_at(20_000_000).unwrap();
+            let stroke_id = eng.active_stroke.as_ref().unwrap().id;
+            let drawn = eng.backend().persistent.len() as u64;
+            assert!(drawn > 0);
+
+            push_ev(&mut eng, &mut input, 3, PenPhase::Move, 140.0, Some(StrokeInk {
+                color: blue,
+                ..StrokeInk::from_brush(&brush)
+            }));
+            push_ev(&mut eng, &mut input, 4, PenPhase::Up, 200.0, None);
+            eng.render_frame_at(40_000_000).unwrap();
+            let pub_rev = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+            assert!(pub_rev.try_data().is_none());
+
+            eng.backend_mut().refusals.push(layer_render::Refusal {
+                stroke: stroke_id,
+                drawn,
+                hits: 0,
+            });
+            publish_backed(&pub_rev, layer_core::raster::RasterPlane::Color, eng.backend().color);
+
+            if through_flush {
+                eng.flush_pending_edits().unwrap();
+            } else {
+                assert!(eng.poll_stamp_publication().unwrap());
+            }
+
+            assert_eq!(eng.undo_len(), 1);
+            assert!(eng.backend().refusals.is_empty());
+            let used: Vec<_> = eng.take_used_colors().collect();
+            assert_eq!(used, vec![red_color], "through_flush={through_flush}");
+            assert!(
+                !matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }),
+                "through_flush={through_flush}: refused tail must not promote Edit Last"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_completed_replay_refusal_keeps_live_source_endpoint() {
+        for next_down_before_refusal in [false, true] {
+            let (mut input, mut eng) =
+                engine_with(RecordingRenderer::default(), retouch_document(), view(64, 64), TRANSFORM);
+            eng.apply_edit(references(eng.document(), [photo_handle()].into())).unwrap();
+            let mut brush = default_brush(DefaultBrushPreset::CloneStamp);
+            brush.stabilization.strength = 0.0;
+            eng.set_brush(brush).unwrap();
+            eng.set_retouch(Some(RetouchSource::References));
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_clone_source(CloneSource { point: Some(Point { x: 40.0, y: 30.0 }), ..CloneSource::default() });
+            let at = |sequence: u64, phase, x, y| PenEvent { surface_position: Point { x, y }, ..event(sequence, phase, x) };
+
+            let mut inked = 0;
+            for (sequence, phase, x, y) in [
+                (1, PenPhase::Down, 8.0, 16.0),
+                (40, PenPhase::Move, 20.0, 44.0),
+                (80, PenPhase::Move, 32.0, 16.0),
+            ] {
+                let before = eng.backend().persistent_dabs;
+                input.push(at(sequence, phase, x, y)).unwrap();
+                eng.render_frame().unwrap();
+                if eng.backend().persistent_dabs > before {
+                    inked = eng.builder.real_points().len();
+                }
+            }
+            assert!(inked > 1);
+            let stroke_id = eng.active_stroke.as_ref().unwrap().id;
+            let live_drawn = eng.backend().persistent_dabs as u64;
+            let last = eng.builder.real_points()[inked - 1].position;
+            let offset = eng.clone_source().offset.unwrap();
+            let expected_source = Some(Point { x: last.x + offset[0], y: last.y + offset[1] });
+
+            eng.backend_mut().retouch_misses.push(stroke_id);
+            eng.backend_mut().hold_captures = true;
+            input.push(at(120, PenPhase::Move, 52.0, 44.0)).unwrap();
+            input.push(at(121, PenPhase::Up, 56.0, 20.0)).unwrap();
+            eng.render_frame().unwrap();
+            assert!(eng.backend().saw_reset);
+            assert_ne!(eng.clone_source().point, expected_source);
+
+            if next_down_before_refusal {
+                input.push(at(200, PenPhase::Down, 12.0, 20.0)).unwrap();
+                eng.render_frame().unwrap();
+                assert!(eng.has_active_stroke());
+            }
+
+            eng.backend_mut().refusals.push(layer_render::Refusal {
+                stroke: stroke_id,
+                drawn: live_drawn,
+                hits: 0,
+            });
+            assert!(eng.refuse_reported_edits().unwrap());
+            assert_eq!(
+                eng.clone_source().point,
+                expected_source,
+                "next_down_before_refusal={next_down_before_refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn pooled_contact_outside_target_creates_no_edit_and_keeps_redo() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let blue_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, blue).unwrap();
+
+        let (mut input, mut eng) = engine("pooled outside target", 512, 256);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let target = eng.document().working.target.unwrap();
+
+        let mut small = pooled_gpen(48.0);
+        small.color_rgba_linear = red;
+        eng.set_paint_color(red_color);
+        eng.set_brush(small).unwrap();
+        let d0 = event(1, PenPhase::Down, 40.0);
+        eng.capture_queued_contact(d0);
+        input.push(d0).unwrap();
+        input.push(event(2, PenPhase::Up, 120.0)).unwrap();
+        eng.render_frame().unwrap();
+        assert_eq!(eng.undo_len(), 1);
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.undo_len(), 0);
+        assert!(eng.editor.can_redo());
+        let _: Vec<_> = eng.take_used_colors().collect();
+        let before_rev = eng.document().target_raster(target).unwrap().clone();
+
+        let mut giant = pooled_gpen(2400.0);
+        giant.color_rgba_linear = blue;
+        eng.set_paint_color(blue_color);
+        eng.set_brush(giant).unwrap();
+        eng.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: 2,
+            contact_generation: 1,
+            primary_color_linear: blue,
+        }));
+        eng.backend_mut().hold_captures = true;
+
+        let outside = |seq: u64, phase, x, y| PenEvent {
+            sequence: seq,
+            timestamp_ns: seq * 10_000_000,
+            phase,
+            surface_position: Point { x, y },
+            pressure: 0.9,
+            ..event(seq, phase, x)
+        };
+        let d1 = outside(10, PenPhase::Down, -2000.0, 120.0);
+        eng.capture_queued_contact(d1);
+        input.push(d1).unwrap();
+        input.push(outside(11, PenPhase::Move, -2100.0, 120.0)).unwrap();
+        eng.render_frame_at(110_000_000).unwrap();
+        input.push(outside(12, PenPhase::Up, -2200.0, 120.0)).unwrap();
+        eng.render_frame_at(120_000_000).unwrap();
+        let pub_outside = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        pub_outside
+            .publish(Ok((*before_rev.try_data().unwrap().unwrap()).clone()))
+            .unwrap();
+        eng.backend_mut().hold_captures = false;
+        eng.backend_mut().settling = None;
+        eng.render_frame_at(130_000_000).unwrap();
+
+        assert!(eng.stamp_journal.head().is_none());
+        assert_eq!(eng.undo_len(), 0);
+        assert!(eng.editor.can_redo());
+        assert!(eng.take_used_colors().next().is_none());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), before_rev.identity());
+        assert!(!matches!(
+            eng.live_edit_status(),
+            crate::LiveEditStatus::Ready { .. } | crate::LiveEditStatus::PendingPublication
+        ));
+
+        let d2 = outside(20, PenPhase::Down, 120.0, 120.0);
+        eng.capture_queued_contact(d2);
+        input.push(d2).unwrap();
+        input.push(outside(21, PenPhase::Move, 160.0, 120.0)).unwrap();
+        eng.render_frame_at(210_000_000).unwrap();
+        input.push(outside(22, PenPhase::Up, 160.0, 120.0)).unwrap();
+        eng.render_frame_at(220_000_000).unwrap();
+
+        assert_eq!(eng.undo_len(), 1);
+        assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![blue_color]);
+
+        let (mut cin, mut ceng) = engine("pooled sharpened corner tip hits target", 512, 256);
+        ceng.backend_mut().tiled_sources = true;
+        ceng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let ctarget = ceng.document().working.target.unwrap();
+        let cbefore = ceng.document().target_raster(ctarget).unwrap().identity();
+        let target_rect = Rect::from_extent([512, 256]);
+        let mut sharp = pooled_gpen(2400.0);
+        sharp.color_rgba_linear = blue;
+        sharp.corner_sharpness = 1.0;
+        ceng.set_paint_color(blue_color);
+        ceng.set_brush(sharp).unwrap();
+
+        let mut seq = 1u64;
+        let corner_ev = |seq: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+            sequence: seq,
+            timestamp_ns: seq * 10_000_000,
+            phase,
+            surface_position: Point { x, y },
+            pressure: 1.0,
+            ..event(seq, phase, x)
+        };
+        let vertex = [-2100.0f32, 120.0f32];
+        let mut pts = Vec::new();
+        for step in (0..=10).rev() {
+            let t = step as f32 / 10.0;
+            pts.push((vertex[0] - 3500.0 * t, vertex[1] - 617.0 * t));
+        }
+        for step in 1..=10 {
+            let t = step as f32 / 10.0;
+            pts.push((vertex[0] - 3500.0 * t, vertex[1] + 617.0 * t));
+        }
+        for (idx, &(x, y)) in pts.iter().enumerate() {
+            let phase = if idx == 0 {
+                PenPhase::Down
+            } else if idx + 1 == pts.len() {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            let ev = corner_ev(seq, phase, x, y);
+            if phase == PenPhase::Down {
+                ceng.capture_queued_contact(ev);
+            }
+            cin.push(ev).unwrap();
+            seq += 1;
+        }
+        ceng.render_frame_at(seq * 10_000_000).unwrap();
+
+        assert!(
+            ceng.backend()
+                .persistent
+                .iter()
+                .filter(|d| !crate::brush::is_corner_dab(d))
+                .all(|d| d.bounds().intersect(target_rect).is_empty()),
+            "body dabs must stay outside target"
+        );
+        assert!(
+            ceng.backend()
+                .persistent
+                .iter()
+                .any(|d| crate::brush::is_corner_dab(d) && !d.bounds().intersect(target_rect).is_empty()),
+            "sharpened corner tip must reach target"
+        );
+        assert_eq!(ceng.undo_len(), 1);
+        assert_ne!(ceng.document().target_raster(ctarget).unwrap().identity(), cbefore);
+        assert!(ceng.take_used_colors().next().is_none());
+    }
+
+    #[test]
+    fn pooled_contact_next_down_admits_after_settlement_and_handles_layer_switch_failure_and_ineligible_brushes() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let blue_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, blue).unwrap();
+        let make_giant = |rgba: [f32; 4]| {
+            let mut b = pooled_gpen(2400.0);
+            b.color_rgba_linear = rgba;
+            b
+        };
+        let add_paint_layer = |eng: &mut CanvasEngine<RecordingRenderer>| {
+            let (handle, target, edits) = paint_insert(eng.document(), empty_paint(eng.document()), "Layer 2", 0);
+            eng.apply_edit(Edit::Batch(edits)).unwrap();
+            (handle, target)
+        };
+
+        let (mut input, mut eng) = engine("pooled-next-down-other-layer", 512, 256);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let color = eng.document().composition().color;
+        let layer_a = eng.document().working.occurrence.unwrap();
+        let target_a = eng.document().working.target.unwrap();
+        let s0_a = eng.document().target_raster(target_a).unwrap().identity();
+        let (layer_b, target_b) = add_paint_layer(&mut eng);
+        let s0_b = eng.document().target_raster(target_b).unwrap().identity();
+        eng.set_active_layer(layer_a).unwrap();
+        eng.render_frame().unwrap();
+        let undo_base = eng.undo_len();
+        eng.backend_mut().hold_captures = true;
+
+        eng.set_paint_color(red_color);
+        eng.set_brush(make_giant(red)).unwrap();
+        let d1 = event(1, PenPhase::Down, 40.0);
+        eng.capture_queued_contact(d1);
+        input.push(d1).unwrap();
+        input.push(event(2, PenPhase::Move, 100.0)).unwrap();
+        input.push(event(3, PenPhase::Up, 140.0)).unwrap();
+        eng.render_frame().unwrap();
+        assert_eq!(eng.metrics().committed_strokes, 1);
+        assert!(!eng.settled_stamp_copy_pending());
+        assert!(eng.set_active_layer(layer_b).is_err());
+
+        let pub1 = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        let tile1 = publish_unbacked(&pub1, color);
+        eng.backend_mut().settling = None;
+        assert!(eng.settled_stamp_copy_pending());
+
+        eng.set_active_layer(layer_b).unwrap();
+        assert_eq!(eng.document().working.occurrence, Some(layer_b));
+        assert_eq!(eng.document().working.target, Some(target_b));
+        assert_eq!(eng.undo_len(), undo_base);
+        assert!(eng.stamp_journal.has_unpublished());
+
+        eng.set_paint_color(blue_color);
+        eng.set_brush(make_giant(blue)).unwrap();
+        let d2 = event(4, PenPhase::Down, 160.0);
+        assert!(eng.settled_stamp_copy_pending() && eng.down_uses_stamp_storage_for(&d2, None));
+        eng.capture_queued_contact(d2);
+        let persistent_before = eng.backend().persistent.len();
+        input.push(d2).unwrap();
+        input.push(event(5, PenPhase::Move, 220.0)).unwrap();
+        input.push(event(6, PenPhase::Up, 260.0)).unwrap();
+        eng.render_frame().unwrap();
+
+        assert!(eng.has_active_stroke());
+        assert_eq!(eng.active_stroke.as_ref().unwrap().target, target_b);
+        assert!(eng.backend().persistent.len() > persistent_before);
+        assert!(eng.backend().persistent[persistent_before..].iter().all(|d| d.color_rgba_linear == blue));
+        assert_eq!(eng.metrics().committed_strokes, 1);
+        assert!(eng.has_pending_input());
+        let expected_free = layer_core::ProjectLimits::default()
+            .tile_capacity()
+            .saturating_sub(eng.document().saved_tiles_replacing(target_a, &pub1));
+        assert_eq!(
+            eng.active_stroke.as_ref().unwrap().room.free + eng.active_stroke.as_ref().unwrap().room.added.len(),
+            expected_free
+        );
+
+        back_tile(&tile1);
+        eng.render_frame().unwrap();
+        assert_eq!(eng.undo_len(), undo_base + 1);
+        assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), pub1.identity());
+        assert_eq!(eng.metrics().committed_strokes, 2);
+        let pub2 = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        publish_backed(&pub2, layer_core::raster::RasterPlane::Color, color);
+        eng.backend_mut().hold_captures = false;
+        eng.backend_mut().settling = None;
+        eng.render_frame().unwrap();
+
+        assert_eq!(eng.undo_len(), undo_base + 2);
+        assert!(!eng.has_active_stroke() && !eng.has_pending_input() && !eng.stamp_journal.has_unpublished());
+        assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), pub1.identity());
+        assert_eq!(eng.document().target_raster(target_b).unwrap().identity(), pub2.identity());
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.document().target_raster(target_b).unwrap().identity(), s0_b);
+        assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), pub1.identity());
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), s0_a);
+
+        let (mut same_in, mut same_eng) = engine("pooled-next-down-same-layer", 512, 256);
+        same_eng.backend_mut().tiled_sources = true;
+        same_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let same_target = same_eng.document().working.target.unwrap();
+        let same_s0 = same_eng.document().target_raster(same_target).unwrap().identity();
+        same_eng.backend_mut().hold_captures = true;
+        same_eng.set_paint_color(red_color);
+        same_eng.set_brush(make_giant(red)).unwrap();
+        let sd1 = event(1, PenPhase::Down, 40.0);
+        same_eng.capture_queued_contact(sd1);
+        same_in.push(sd1).unwrap();
+        same_in.push(event(2, PenPhase::Move, 100.0)).unwrap();
+        same_in.push(event(3, PenPhase::Up, 140.0)).unwrap();
+        same_eng.render_frame().unwrap();
+        let spub1 = same_eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        let stile1 = publish_unbacked(&spub1, color);
+        same_eng.backend_mut().settling = None;
+
+        same_eng.set_paint_color(blue_color);
+        same_eng.set_brush(make_giant(blue)).unwrap();
+        let sd2 = event(4, PenPhase::Down, 160.0);
+        same_eng.capture_queued_contact(sd2);
+        same_in.push(sd2).unwrap();
+        same_in.push(event(5, PenPhase::Move, 220.0)).unwrap();
+        same_in.push(event(6, PenPhase::Up, 260.0)).unwrap();
+        same_eng.render_frame().unwrap();
+        assert!(same_eng.has_active_stroke());
+        assert_eq!(same_eng.active_stroke.as_ref().unwrap().before.identity(), spub1.identity());
+        assert!(same_eng.has_pending_input());
+
+        back_tile(&stile1);
+        same_eng.backend_mut().hold_captures = false;
+        same_eng.render_frame().unwrap();
+        same_eng.render_frame().unwrap();
+        assert_eq!(same_eng.undo_len(), 2);
+        assert!(!same_eng.has_active_stroke() && !same_eng.has_pending_input());
+        assert!(same_eng.undo().unwrap());
+        assert_eq!(same_eng.document().target_raster(same_target).unwrap().identity(), spub1.identity());
+        assert!(same_eng.undo().unwrap());
+        assert_eq!(same_eng.document().target_raster(same_target).unwrap().identity(), same_s0);
+
+        for same_layer in [false, true] {
+            let (mut fin, mut feng) = engine("pooled-next-down-s1-fails", 512, 256);
+            feng.backend_mut().tiled_sources = true;
+            feng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let fa = feng.document().working.occurrence.unwrap();
+            let fta = feng.document().working.target.unwrap();
+            let fs0_a = feng.document().target_raster(fta).unwrap().identity();
+            let (fb, ftb) = add_paint_layer(&mut feng);
+            let fs0_b = feng.document().target_raster(ftb).unwrap().identity();
+            feng.set_active_layer(fa).unwrap();
+            feng.render_frame().unwrap();
+            let base_undo = feng.undo_len();
+            feng.backend_mut().hold_captures = true;
+
+            feng.set_paint_color(red_color);
+            feng.set_brush(make_giant(red)).unwrap();
+            let fd1 = event(1, PenPhase::Down, 40.0);
+            feng.capture_queued_contact(fd1);
+            fin.push(fd1).unwrap();
+            fin.push(event(2, PenPhase::Move, 100.0)).unwrap();
+            fin.push(event(3, PenPhase::Up, 140.0)).unwrap();
+            feng.render_frame().unwrap();
+            let fpub1 = feng.stamp_journal.head().unwrap().publication.clone().unwrap();
+            let ftile1 = publish_unbacked(&fpub1, color);
+            feng.backend_mut().settling = None;
+
+            if !same_layer {
+                feng.set_active_layer(fb).unwrap();
+            }
+            feng.set_paint_color(blue_color);
+            feng.set_brush(make_giant(blue)).unwrap();
+            let fd2 = event(4, PenPhase::Down, 160.0);
+            feng.capture_queued_contact(fd2);
+            fin.push(fd2).unwrap();
+            fin.push(event(5, PenPhase::Move, 220.0)).unwrap();
+            fin.push(event(6, PenPhase::Up, 260.0)).unwrap();
+            feng.render_frame().unwrap();
+            assert!(feng.has_active_stroke() && feng.has_pending_input());
+
+            ftile1.publish(Err("s1 host copy failed".into())).unwrap();
+            feng.backend_mut().hold_captures = false;
+            feng.backend_mut().saw_reset = false;
+            feng.backend_mut().restored_rasters.clear();
+            feng.backend_mut().submitted_packets.clear();
+            feng.render_frame().unwrap();
+            assert!(feng.backend().restored_rasters.contains(&(fta, fs0_a)), "same_layer={same_layer}");
+            feng.render_frame().unwrap();
+
+            assert_eq!(feng.take_stamp_failures().len(), 1, "same_layer={same_layer}");
+            assert!(!feng.has_active_stroke() && !feng.has_pending_input() && !feng.stamp_journal.has_unpublished());
+            assert_eq!(feng.undo_len(), base_undo + 1, "same_layer={same_layer}");
+            if same_layer {
+                assert!(feng.backend().saw_reset);
+                assert_ne!(feng.document().target_raster(fta).unwrap().identity(), fs0_a);
+                assert_ne!(feng.document().target_raster(fta).unwrap().identity(), fpub1.identity());
+                assert!(feng.undo().unwrap());
+                assert_eq!(feng.document().target_raster(fta).unwrap().identity(), fs0_a);
+            } else {
+                assert_eq!(feng.document().target_raster(fta).unwrap().identity(), fs0_a);
+                assert_ne!(feng.document().target_raster(ftb).unwrap().identity(), fs0_b);
+                assert!(feng.undo().unwrap());
+                assert_eq!(feng.document().target_raster(ftb).unwrap().identity(), fs0_b);
+            }
+        }
+
+        let mut small_gpen = pooled_gpen(48.0);
+        small_gpen.color_rgba_linear = blue;
+        let mut cutoff_gpen = pooled_gpen(POOLED_ABOVE_PX);
+        cutoff_gpen.color_rgba_linear = blue;
+        let mut pencil = default_brush(DefaultBrushPreset::Pencil);
+        pencil.diameter = 32.0;
+        pencil.stabilization.strength = 0.0;
+        pencil.taper.mode = layer_core::TaperMode::Off;
+        for (label, next_brush, lock_alpha) in [
+            ("gpen-48", small_gpen, false),
+            ("gpen-2048", cutoff_gpen, false),
+            ("pencil", pencil, false),
+            ("gpen-2400-alpha-locked", make_giant(blue), true),
+        ] {
+            let (mut iin, mut ieng) = engine(label, 512, 256);
+            ieng.backend_mut().tiled_sources = true;
+            ieng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let ia = ieng.document().working.occurrence.unwrap();
+            let itarget = ieng.document().working.target.unwrap();
+            let (ib, _) = add_paint_layer(&mut ieng);
+            if lock_alpha {
+                let mut occ = ieng.document().artwork.occurrences.get(ib).unwrap().clone();
+                occ.alpha_locked = true;
+                let edit = Edit::Occurrence(
+                    layer_core::RecordChange::replace(&ieng.document().artwork.occurrences, ib, Some(occ)).unwrap(),
+                );
+                ieng.apply_edit(edit).unwrap();
+            }
+            ieng.set_active_layer(ia).unwrap();
+            ieng.render_frame().unwrap();
+            let base_undo = ieng.undo_len();
+            ieng.backend_mut().hold_captures = true;
+
+            ieng.set_brush(make_giant(red)).unwrap();
+            let id1 = event(1, PenPhase::Down, 40.0);
+            ieng.capture_queued_contact(id1);
+            iin.push(id1).unwrap();
+            iin.push(event(2, PenPhase::Up, 140.0)).unwrap();
+            ieng.render_frame().unwrap();
+            let ipub1 = ieng.stamp_journal.head().unwrap().publication.clone().unwrap();
+            let itile1 = publish_unbacked(&ipub1, color);
+            ieng.backend_mut().settling = None;
+
+            if lock_alpha {
+                ieng.set_active_layer(ib).unwrap();
+            }
+            ieng.set_brush(next_brush).unwrap();
+            let id2 = event(3, PenPhase::Down, 160.0);
+            assert!(
+                !(ieng.settled_stamp_copy_pending() && ieng.down_uses_stamp_storage_for(&id2, None)),
+                "{label}"
+            );
+            ieng.capture_queued_contact(id2);
+            let before_dabs = ieng.backend().persistent.len();
+            iin.push(id2).unwrap();
+            iin.push(event(4, PenPhase::Move, 220.0)).unwrap();
+            iin.push(event(5, PenPhase::Up, 260.0)).unwrap();
+            ieng.render_frame().unwrap();
+            assert!(!ieng.has_active_stroke(), "{label}: ineligible brush must wait for host copy");
+            assert_eq!(ieng.backend().persistent.len(), before_dabs, "{label}");
+            assert!(ieng.has_pending_input(), "{label}");
+
+            back_tile(&itile1);
+            ieng.backend_mut().hold_captures = false;
+            ieng.render_frame().unwrap();
+            ieng.render_frame().unwrap();
+            assert_eq!(ieng.undo_len(), base_undo + 2, "{label}");
+            if lock_alpha {
+                assert_eq!(ieng.document().target_raster(itarget).unwrap().identity(), ipub1.identity(), "{label}");
+            } else {
+                assert_ne!(ieng.document().target_raster(itarget).unwrap().identity(), ipub1.identity(), "{label}");
+                assert!(ieng.undo().unwrap(), "{label}");
+                assert_eq!(ieng.document().target_raster(itarget).unwrap().identity(), ipub1.identity(), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn refused_move_of_active_pooled_stroke_defers_until_head_publishes_and_keeps_prefix() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let blue_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, blue).unwrap();
+        let make_giant = |rgba: [f32; 4]| {
+            let mut b = pooled_gpen(2400.0);
+            b.color_rgba_linear = rgba;
+            b
+        };
+        let add_paint_layer = |eng: &mut CanvasEngine<RecordingRenderer>| {
+            let (handle, target, edits) = paint_insert(eng.document(), empty_paint(eng.document()), "Layer 2", 0);
+            eng.apply_edit(Edit::Batch(edits)).unwrap();
+            (handle, target)
+        };
+
+        for (same_layer, a_fails, refuse_while_unbacked) in [
+            (false, false, false),
+            (true, false, false),
+            (false, false, true),
+            (false, true, false),
+            (true, true, false),
+        ] {
+            let tag = format!("same={same_layer} a_fails={a_fails} early={refuse_while_unbacked}");
+            let (mut input, mut eng) = engine("refused-move-deferred", 512, 256);
+            eng.backend_mut().tiled_sources = true;
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let color = eng.document().composition().color;
+            let layer_a = eng.document().working.occurrence.unwrap();
+            let target_a = eng.document().working.target.unwrap();
+            let s0_a = eng.document().target_raster(target_a).unwrap().identity();
+            let (layer_b, target_b_other) = add_paint_layer(&mut eng);
+            let target_b = if same_layer { target_a } else { target_b_other };
+            let s0_b = eng.document().target_raster(target_b).unwrap().identity();
+            eng.set_active_layer(layer_a).unwrap();
+            eng.render_frame().unwrap();
+            let base_undo = eng.undo_len();
+            eng.backend_mut().hold_captures = true;
+
+            eng.set_paint_color(red_color);
+            eng.set_brush(make_giant(red)).unwrap();
+            let d1 = event(1, PenPhase::Down, 40.0);
+            eng.capture_queued_contact(d1);
+            input.push(d1).unwrap();
+            input.push(event(2, PenPhase::Move, 100.0)).unwrap();
+            input.push(event(3, PenPhase::Up, 140.0)).unwrap();
+            eng.render_frame().unwrap();
+            let pub_a = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+            let tile_a = publish_unbacked(&pub_a, color);
+            eng.backend_mut().settling = None;
+
+            if !same_layer {
+                eng.set_active_layer(layer_b).unwrap();
+            }
+            eng.set_paint_color(red_color);
+            eng.set_brush(make_giant(red)).unwrap();
+            let d2 = event(10, PenPhase::Down, 160.0);
+            eng.capture_queued_contact(d2);
+            eng.backend_mut().persistent_dabs = 0;
+            input.push(d2).unwrap();
+            input.push(event(11, PenPhase::Move, 220.0)).unwrap();
+            eng.render_frame().unwrap();
+            assert!(eng.has_active_stroke(), "{tag}");
+            let b_id = eng.active_stroke.as_ref().unwrap().id;
+            let drawn_red = eng.backend().persistent_dabs as u64;
+            assert!(drawn_red > 0, "{tag}");
+
+            eng.set_paint_color(blue_color);
+            let blue_brush = make_giant(blue);
+            eng.set_brush(blue_brush.clone()).unwrap();
+            let m2 = event(12, PenPhase::Move, 280.0);
+            eng.queue_ink_change(m2, StrokeInk::from_brush(&blue_brush));
+            input.push(m2).unwrap();
+            eng.render_frame().unwrap();
+            eng.backend_mut().refusals.push(layer_render::Refusal {
+                stroke: b_id,
+                drawn: drawn_red,
+                hits: 0,
+            });
+            if refuse_while_unbacked {
+                assert!(!eng.refuse_reported_edits().unwrap(), "{tag}: active B with drawn>0 must defer");
+                assert!(eng.has_active_stroke(), "{tag}: B stays active while A is unpublished");
+                assert_eq!(eng.metrics().stroke_memory_refusals, 0, "{tag}: warning waits for carry-out");
+                let persistent_before = eng.backend().persistent.len();
+                input.push(event(13, PenPhase::Move, 320.0)).unwrap();
+                eng.render_frame().unwrap();
+                assert_eq!(
+                    eng.backend().persistent.len(),
+                    persistent_before,
+                    "{tag}: B takes no more ink while deferred"
+                );
+                assert_eq!(eng.metrics().stroke_memory_refusals, 0, "{tag}");
+            }
+
+            if a_fails {
+                tile_a.publish(Err("a host copy failed".into())).unwrap();
+            } else {
+                back_tile(&tile_a);
+            }
+            eng.backend_mut().cancelled_stamps.clear();
+            assert!(eng.poll_stamp_publication().unwrap(), "{tag}");
+
+            assert!(!eng.has_active_stroke(), "{tag}: B carried out in the same poll");
+            assert_eq!(eng.metrics().stroke_memory_refusals, 1, "{tag}");
+            assert!(
+                !eng.backend().cancelled_stamps.contains(&(target_b, b_id)),
+                "{tag}: B's red prefix must not be cancelled"
+            );
+            assert_eq!(eng.stamp_journal.pending_stroke_id(), Some(b_id), "{tag}");
+            assert!(eng.stamp_journal.has_closing(), "{tag}");
+            assert_eq!(
+                eng.stamp_journal.closed().unwrap().paint_color,
+                Some(red_color),
+                "{tag}: kept prefix keeps red color, not refused blue"
+            );
+
+            eng.backend_mut().hold_captures = false;
+            eng.backend_mut().saw_reset = false;
+            eng.backend_mut().submitted_packets.clear();
+            eng.render_frame().unwrap();
+            if same_layer && a_fails {
+                assert!(eng.backend().saw_reset, "{tag}");
+                let b_replay = eng
+                    .backend()
+                    .submitted_packets
+                    .iter()
+                    .flat_map(|p| p.batches.iter())
+                    .find(|b| b.stroke_id == b_id && b.stroke_end)
+                    .expect("B replay batch");
+                assert!(b_replay.dab_count > 0, "{tag}: same-layer replay must redraw B's red prefix");
+            }
+            eng.render_frame().unwrap();
+
+            assert!(!eng.stamp_journal.has_unpublished(), "{tag}");
+            if a_fails {
+                assert_eq!(eng.take_stamp_failures().len(), 1, "{tag}");
+                assert_eq!(eng.undo_len(), base_undo + 1, "{tag}");
+                if !same_layer {
+                    assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), s0_a, "{tag}");
+                }
+                assert_ne!(eng.document().target_raster(target_b).unwrap().identity(), s0_b, "{tag}");
+                assert!(eng.undo().unwrap(), "{tag}");
+                assert_eq!(eng.document().target_raster(target_b).unwrap().identity(), s0_b, "{tag}");
+            } else {
+                assert_eq!(eng.undo_len(), base_undo + 2, "{tag}");
+                assert_ne!(eng.document().target_raster(target_b).unwrap().identity(), s0_b, "{tag}");
+                assert!(eng.undo().unwrap(), "{tag}");
+                if same_layer {
+                    assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), pub_a.identity(), "{tag}");
+                    assert!(eng.undo().unwrap(), "{tag}");
+                    assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), s0_a, "{tag}");
+                } else {
+                    assert_eq!(eng.document().target_raster(target_b).unwrap().identity(), s0_b, "{tag}");
+                    assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), pub_a.identity(), "{tag}");
+                }
+            }
+            let used: Vec<_> = eng.take_used_colors().collect();
+            assert_eq!(used.last().copied(), Some(red_color), "{tag}");
+        }
+
+        let (mut input, mut eng) = engine("refused-zero-and-head-go-immediately", 512, 256);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let color = eng.document().composition().color;
+        let layer_a = eng.document().working.occurrence.unwrap();
+        let (layer_b, _) = add_paint_layer(&mut eng);
+        eng.set_active_layer(layer_a).unwrap();
+        eng.render_frame().unwrap();
+        eng.backend_mut().hold_captures = true;
+        eng.set_brush(make_giant(red)).unwrap();
+        let d1 = event(1, PenPhase::Down, 40.0);
+        eng.capture_queued_contact(d1);
+        input.push(d1).unwrap();
+        input.push(event(2, PenPhase::Up, 140.0)).unwrap();
+        eng.render_frame().unwrap();
+        let a_id = eng.stamp_journal.pending_stroke_id().unwrap();
+        let pub_a = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        let _tile_a = publish_unbacked(&pub_a, color);
+        eng.backend_mut().settling = None;
+
+        eng.set_active_layer(layer_b).unwrap();
+        let d2 = event(10, PenPhase::Down, 160.0);
+        eng.capture_queued_contact(d2);
+        input.push(d2).unwrap();
+        input.push(event(11, PenPhase::Move, 220.0)).unwrap();
+        eng.render_frame().unwrap();
+        let b_id = eng.active_stroke.as_ref().unwrap().id;
+
+        eng.backend_mut().refusals.push(layer_render::Refusal { stroke: b_id, drawn: 0, hits: 0 });
+        assert!(eng.refuse_reported_edits().unwrap());
+        assert!(!eng.has_active_stroke());
+        assert_eq!(eng.stamp_journal.pending_stroke_id(), Some(a_id));
+        assert_eq!(eng.metrics().stroke_memory_refusals, 1);
+
+        let d3 = event(20, PenPhase::Down, 160.0);
+        eng.capture_queued_contact(d3);
+        eng.backend_mut().persistent_dabs = 0;
+        input.push(d3).unwrap();
+        input.push(event(21, PenPhase::Move, 220.0)).unwrap();
+        eng.render_frame().unwrap();
+        let c_id = eng.active_stroke.as_ref().unwrap().id;
+        let c_drawn = eng.backend().persistent_dabs as u64;
+        assert!(c_drawn > 0);
+        eng.backend_mut().refusals.push(layer_render::Refusal { stroke: c_id, drawn: c_drawn, hits: 0 });
+        eng.backend_mut().refusals.push(layer_render::Refusal { stroke: a_id, drawn: 0, hits: 0 });
+        assert!(eng.refuse_reported_edits().unwrap());
+        assert!(!eng.has_active_stroke());
+        assert_eq!(eng.stamp_journal.pending_stroke_id(), Some(c_id));
+        assert_eq!(eng.metrics().stroke_memory_refusals, 3);
+    }
+
+    #[test]
+    fn backing_failure_between_gate_and_begin_still_opens_journal_and_commits_second_stroke() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let make_giant = |rgba: [f32; 4]| {
+            let mut b = pooled_gpen(2400.0);
+            b.color_rgba_linear = rgba;
+            b
+        };
+        for same_layer in [false, true] {
+            let tag = format!("same_layer={same_layer}");
+            let (mut input, mut eng) = engine("fail-between-gate-and-begin", 512, 256);
+            eng.backend_mut().tiled_sources = true;
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let color = eng.document().composition().color;
+            let layer_a = eng.document().working.occurrence.unwrap();
+            let target_a = eng.document().working.target.unwrap();
+            let s0_a = eng.document().target_raster(target_a).unwrap().identity();
+            let (layer_b, target_b_other, edits) =
+                paint_insert(eng.document(), empty_paint(eng.document()), "Layer 2", 0);
+            eng.apply_edit(Edit::Batch(edits)).unwrap();
+            let target_b = if same_layer { target_a } else { target_b_other };
+            let s0_b = eng.document().target_raster(target_b).unwrap().identity();
+            eng.set_active_layer(layer_a).unwrap();
+            eng.render_frame().unwrap();
+            let base_undo = eng.undo_len();
+            eng.backend_mut().hold_captures = true;
+
+            eng.set_brush(make_giant(red)).unwrap();
+            let d1 = event(1, PenPhase::Down, 40.0);
+            eng.capture_queued_contact(d1);
+            input.push(d1).unwrap();
+            input.push(event(2, PenPhase::Move, 100.0)).unwrap();
+            input.push(event(3, PenPhase::Up, 140.0)).unwrap();
+            eng.render_frame().unwrap();
+            let pub_a = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+            let tile_a = publish_unbacked(&pub_a, color);
+            eng.backend_mut().settling = None;
+
+            if !same_layer {
+                eng.set_active_layer(layer_b).unwrap();
+            }
+            eng.set_brush(make_giant(blue)).unwrap();
+            let d2 = event(10, PenPhase::Down, 160.0);
+            eng.capture_queued_contact(d2);
+            input.push(d2).unwrap();
+            input.push(event(11, PenPhase::Move, 220.0)).unwrap();
+            input.push(event(12, PenPhase::Up, 260.0)).unwrap();
+            let failing_tile = tile_a.clone();
+            *eng.backend().on_can_submit.borrow_mut() = Some((
+                2,
+                Box::new(move || {
+                    failing_tile
+                        .publish(Err("backing failed between gate and begin".into()))
+                        .unwrap();
+                }),
+            ));
+            eng.render_frame().unwrap();
+            assert!(eng.backend().on_can_submit.borrow().is_none(), "{tag}: hook must fire");
+            assert!(eng.has_active_stroke(), "{tag}");
+            let b_id = eng.active_stroke.as_ref().unwrap().id;
+            assert_eq!(eng.stamp_journal.active_stroke_id(), Some(b_id), "{tag}");
+            assert!(!eng.stamp_journal.has_unpublished(), "{tag}");
+
+            eng.backend_mut().hold_captures = false;
+            eng.render_frame().unwrap();
+            eng.render_frame().unwrap();
+
+            assert_eq!(eng.take_stamp_failures().len(), 1, "{tag}");
+            assert!(!eng.has_active_stroke() && !eng.stamp_journal.has_unpublished(), "{tag}");
+            assert_eq!(eng.undo_len(), base_undo + 1, "{tag}");
+            assert_eq!(eng.metrics().committed_strokes, 2, "{tag}");
+            assert_ne!(b_id, StrokeId(0));
+            if !same_layer {
+                assert_eq!(eng.document().target_raster(target_a).unwrap().identity(), s0_a, "{tag}");
+            }
+            assert_ne!(eng.document().target_raster(target_b).unwrap().identity(), s0_b, "{tag}");
+            assert!(eng.undo().unwrap(), "{tag}");
+            assert_eq!(eng.document().target_raster(target_b).unwrap().identity(), s0_b, "{tag}");
+        }
+    }
+
+    #[test]
+    fn unchanged_stamp_publication_creates_no_edit_and_preserves_redo_and_active_predecessor() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let blue_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, blue).unwrap();
+
+        let (mut input, mut eng) = engine("clipped-sweep-no-edit", 512, 256);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let target = eng.document().working.target.unwrap();
+
+        let mut small = pooled_gpen(48.0);
+        small.color_rgba_linear = red;
+        eng.set_paint_color(red_color);
+        eng.set_brush(small).unwrap();
+        let d0 = event(1, PenPhase::Down, 40.0);
+        eng.capture_queued_contact(d0);
+        input.push(d0).unwrap();
+        input.push(event(2, PenPhase::Up, 120.0)).unwrap();
+        eng.render_frame().unwrap();
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.undo_len(), 0);
+        assert!(eng.editor.can_redo());
+        let _: Vec<_> = eng.take_used_colors().collect();
+        let before_rev = eng.document().target_raster(target).unwrap().clone();
+
+        let mut giant = pooled_gpen(2400.0);
+        giant.color_rgba_linear = blue;
+        eng.set_paint_color(blue_color);
+        eng.set_brush(giant).unwrap();
+        eng.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: 2,
+            contact_generation: 1,
+            primary_color_linear: blue,
+        }));
+        eng.backend_mut().hold_captures = true;
+
+        let sweep = |seq: u64, phase, y| PenEvent {
+            sequence: seq,
+            timestamp_ns: seq * 10_000_000,
+            phase,
+            surface_position: Point { x: -1770.0, y },
+            pressure: 1.0,
+            ..event(seq, phase, -1770.0)
+        };
+        let d1 = sweep(10, PenPhase::Down, 40.0);
+        eng.capture_queued_contact(d1);
+        input.push(d1).unwrap();
+        input.push(sweep(11, PenPhase::Move, 120.0)).unwrap();
+        input.push(sweep(12, PenPhase::Up, 200.0)).unwrap();
+        eng.render_frame_at(120_000_000).unwrap();
+        let pub_rev = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        let unchanged = (*before_rev.try_data().unwrap().unwrap()).clone();
+        pub_rev.publish(Ok(unchanged)).unwrap();
+        eng.backend_mut().settling = None;
+        assert!(eng.poll_stamp_publication().unwrap());
+
+        assert!(eng.stamp_journal.head().is_none());
+        assert_eq!(eng.undo_len(), 0);
+        assert!(eng.editor.can_redo());
+        assert!(eng.take_used_colors().next().is_none());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), before_rev.identity());
+        assert!(!matches!(
+            eng.live_edit_status(),
+            crate::LiveEditStatus::Ready { .. } | crate::LiveEditStatus::PendingPublication
+        ));
+
+        assert!(eng.redo().unwrap());
+        let painted_rev = eng.document().target_raster(target).unwrap().clone();
+        assert_eq!(eng.undo_len(), 1);
+        let _: Vec<_> = eng.take_used_colors().collect();
+
+        let d2 = sweep(20, PenPhase::Down, 40.0);
+        eng.capture_queued_contact(d2);
+        input.push(d2).unwrap();
+        input.push(sweep(21, PenPhase::Move, 120.0)).unwrap();
+        input.push(sweep(22, PenPhase::Up, 200.0)).unwrap();
+        eng.render_frame_at(220_000_000).unwrap();
+        let pub_noop = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        pub_noop
+            .publish(Ok((*painted_rev.try_data().unwrap().unwrap()).clone()))
+            .unwrap();
+        eng.backend_mut().settling = None;
+
+        let d3 = event(30, PenPhase::Down, 120.0);
+        eng.capture_queued_contact(d3);
+        input.push(d3).unwrap();
+        input.push(event(31, PenPhase::Move, 180.0)).unwrap();
+        eng.process_input().unwrap();
+        assert!(eng.has_active_stroke());
+        assert_eq!(eng.active_stroke.as_ref().unwrap().before.identity(), pub_noop.identity());
+
+        assert!(eng.poll_stamp_publication().unwrap());
+        assert_eq!(eng.undo_len(), 1);
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), painted_rev.identity());
+        assert_eq!(eng.active_stroke.as_ref().unwrap().before.identity(), painted_rev.identity());
+
+        eng.backend_mut().hold_captures = false;
+        input.push(event(32, PenPhase::Up, 220.0)).unwrap();
+        eng.render_frame_at(320_000_000).unwrap();
+        eng.render_frame_at(330_000_000).unwrap();
+        assert_eq!(eng.undo_len(), 2);
+        assert_ne!(eng.document().target_raster(target).unwrap().identity(), painted_rev.identity());
+        assert!(eng.undo().unwrap());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), painted_rev.identity());
+    }
+
+    #[test]
+    fn waiting_small_down_checks_stamp_storage_before_can_admit_next() {
+        let (mut input, mut eng) = engine("small-down-order", 512, 256);
+        eng.backend_mut().tiled_sources = true;
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let color = eng.document().composition().color;
+        let mut stamp = default_brush(DefaultBrushPreset::Paintbrush);
+        stamp.diameter = 512.0;
+        stamp.stabilization.strength = 0.0;
+        stamp.taper.mode = layer_core::TaperMode::Off;
+        eng.set_brush(stamp).unwrap();
+        eng.backend_mut().hold_captures = true;
+
+        let d1 = event(1, PenPhase::Down, 40.0);
+        eng.capture_queued_contact(d1);
+        input.push(d1).unwrap();
+        input.push(event(2, PenPhase::Up, 140.0)).unwrap();
+        eng.render_frame().unwrap();
+        let pub_a = eng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        let tile_a = publish_unbacked(&pub_a, color);
+        eng.backend_mut().settling = None;
+        tile_a.publish(Err("probe failed scan order".into())).unwrap();
+
+        eng.set_brush(pooled_gpen(48.0)).unwrap();
+        let d_small = event(10, PenPhase::Down, 160.0);
+        eng.capture_queued_contact(d_small);
+        input.push(d_small).unwrap();
+        eng.backend().supports_tiled_sources_calls.set(0);
+        eng.process_input().unwrap();
+        assert!(!eng.has_active_stroke());
+        assert_eq!(
+            eng.backend().supports_tiled_sources_calls.get(),
+            1,
+            "small Down must check stamp storage before scanning tiles in can_admit_next"
+        );
+
+        let _ = eng.pop_input();
+        eng.set_brush(pooled_gpen(2400.0)).unwrap();
+        let d_large = event(20, PenPhase::Down, 160.0);
+        eng.capture_queued_contact(d_large);
+        input.push(d_large).unwrap();
+        eng.backend().supports_tiled_sources_calls.set(0);
+        eng.process_input().unwrap();
+        assert!(!eng.has_active_stroke(), "failed head still blocks eligible Down via can_admit_next");
+        assert_eq!(eng.backend().supports_tiled_sources_calls.get(), 1);
     }
 }

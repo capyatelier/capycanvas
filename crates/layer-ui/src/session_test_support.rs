@@ -38,6 +38,7 @@ pub(crate) struct Recorder {
     pub(crate) color: layer_core::color::DocumentColor,
     pub(crate) prepared_color: Option<layer_core::color::DocumentColor>,
     pub(crate) tiled_sources: bool,
+    pub(crate) supports_tiled_sources_calls: std::cell::Cell<usize>,
     pub(crate) telemetry_enabled: bool,
     pub(crate) pending_operations: Vec<(SourceTarget, RasterOperation)>,
     pub(crate) last_style: Option<layer_render::DabStyle>,
@@ -269,7 +270,11 @@ impl CanvasRenderer for Recorder {
         self.color = color;
         Ok(true)
     }
-    fn supports_tiled_sources(&self) -> bool { self.tiled_sources }
+    fn supports_tiled_sources(&self) -> bool {
+        self.supports_tiled_sources_calls
+            .set(self.supports_tiled_sources_calls.get() + 1);
+        self.tiled_sources
+    }
     fn region_fits(&self, extent: [u32; 2]) -> bool { self.region_pixels.is_none_or(|limit| u64::from(extent[0]) * u64::from(extent[1]) <= limit) }
     fn snap_loading_progress(&self) -> Option<(u16, u16)> { self.snap_loading }
     fn snap_selection_available(&self, extent: [u32; 2]) -> bool { !self.snap_unavailable && self.region_fits(extent) }

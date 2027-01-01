@@ -7211,7 +7211,7 @@ fn m3_blocker4_preflight_filters_off_canvas_dabs_and_classifies_promotion() {
         dab_batches: &combined_batches,
         ..packet(doc.scene(), extent)
     };
-    let reqs = r.stamp.packet_requirements(&r.device, &combined_packet, color.space, color.depth, false, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&r.device, &combined_packet, color.space, color.depth, false, None, |s, m| r.dispatched_accum_variants(s, m));
     assert!(reqs.modes[StorageMode::ColorSdr.index()]);
     assert!(!reqs.modes[StorageMode::ColorF32.index()]);
     assert!(reqs.promote);
@@ -7474,7 +7474,7 @@ fn serialized_undo_undo_redo_layer_switch_and_clipped_s2_match_serial() {
         assert!(c_s.renderer_mut().stamp.merge_pending());
         send_stroke(&mut c_s, &brush2, &pts_off_canvas, &mut c_clock, &mut c_seq, false);
         settle_session(&mut c_s, &mut c_clock);
-        assert_eq!(c_s.engine().undo_len(), 2);
+        assert_eq!(c_s.engine().undo_len(), 1, "a stroke that changes nothing adds no undo step");
         assert_eq!(crate::test_support::max_error(&canonical_pixels(c_s.renderer_mut()), &expected_s1), 0.0);
         c_s.renderer_mut().stamp.reclaim_completed();
         for m in 0..StorageMode::COUNT {
@@ -11523,7 +11523,7 @@ fn a_packet_ending_one_wet_stroke_and_starting_a_two_colour_one_needs_both_wet_p
         make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, plain, extent),
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, two, extent),
     ];
-    let reqs = r.stamp.packet_requirements(&r.device, &FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&r.device, &FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, None, |s, m| r.dispatched_accum_variants(s, m));
     assert_eq!(used_wet_deposits(&reqs), [0, 2], "both the one-colour and the two-colour wet pipelines are required");
 }
 
@@ -11544,7 +11544,7 @@ fn a_pigment_wet_stroke_needs_its_own_wet_pipelines() {
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, style(ColorMixSpace::Paint), extent),
         make_batch(tid, 3, DabBatchKind::Persistent, true, false, 2, 1, textured_style.clone(), extent),
     ];
-    let reqs = r.stamp.packet_requirements(&r.device, &FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&r.device, &FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, None, |s, m| r.dispatched_accum_variants(s, m));
     assert_eq!(used_wet_deposits(&reqs), [0, 4, super::WET_DEPOSIT_PLAIN_PAINT], "Oklab, textured pigment, and plain pigment wet strokes use separate wet pipelines");
     let plain_paint = style(ColorMixSpace::Paint);
     assert_eq!(super::wet_deposit_variant(false, &plain_paint, Some(0)), super::WET_DEPOSIT_PLAIN_PAINT);
