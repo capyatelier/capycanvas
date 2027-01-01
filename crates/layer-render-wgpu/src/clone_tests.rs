@@ -439,3 +439,238 @@ fn retouch_source_promotion_keeps_the_ready_display_window() {
         assert!(engine.backend().metrics.frame_composited_pages.is_empty(), "promotion alone cannot invalidate display windows");
     }
 }
+
+#[test]
+fn clone_live_size_flip_seam_overlap_cold_miss_zero_start_and_aligned_zero_tail() {
+    use layer_core::StrokeInk;
+
+    let run_flipped_seam = |cold: bool, wheel_only: bool| {
+        let (mut input, mut engine) = cloner(document(EXTENT), TARGET, RetouchSource::References, false);
+        let original = source_row(engine.backend_mut(), 0..2);
+        let mut brush = clone_brush();
+        brush.diameter = 16.;
+        brush.stabilization.strength = 0.;
+        engine.set_brush(brush.clone()).unwrap();
+        let down = StrokeInk::from_brush(&brush);
+        let wide = StrokeInk { diameter: 96., ..down };
+        let narrow = StrokeInk { diameter: 16., ..down };
+        let wheel = StrokeInk { color: [0.9, 0.1, 0.2, 1.], secondary: [0.1, 0.9, 0.2, 1.], ..down };
+        source_at(&mut engine, 620., 140., |s| { s.flip = [true, false]; s.aligned = true; });
+        if cold {
+            crate::test_support::evict_sources(engine.backend_mut());
+            crate::test_support::evict_published_pages(engine.backend_mut());
+        }
+        let rev_before = engine.document().revision;
+        let misses_before = counts(&engine).misses;
+        let steps: &[([f32; 2], Option<StrokeInk>)] = if wheel_only {
+            &[
+                ([160., 140.], None),
+                ([220., 140.], Some(wheel)),
+                ([300., 140.], Some(wheel)),
+                ([380., 140.], Some(wheel)),
+                ([260., 140.], Some(wheel)),
+            ]
+        } else {
+            &[
+                ([160., 140.], None),
+                ([210., 140.], Some(down)),
+                ([256., 140.], Some(wide)),
+                ([310., 140.], Some(wide)),
+                ([370., 140.], Some(narrow)),
+                ([420., 140.], Some(narrow)),
+                ([290., 140.], Some(narrow)),
+            ]
+        };
+        for (idx, &(pos, ink)) in steps.iter().enumerate() {
+            let phase = if idx == 0 { PenPhase::Down } else if idx + 1 == steps.len() { PenPhase::Up } else { PenPhase::Move };
+            let ev = pen(idx as u64 + 1, phase, pos, SampleFlags::PRIMARY);
+            input.push(ev).unwrap();
+            engine.capture_queued_contact(ev);
+            if let Some(i) = ink { engine.queue_ink_change(ev, i); }
+            let submitted = engine.backend().submitted_updates();
+            wait_until("clone live step submitted", || {
+                engine.render_frame().unwrap();
+                if engine.backend().submitted_updates() == submitted && engine.has_pending_input() { Err(submitted) } else { Ok(()) }
+            });
+        }
+        flush(&mut engine);
+        if cold {
+            assert!(counts(&engine).misses > misses_before, "cold source triggers delayed miss replay");
+        }
+        assert_eq!(engine.document().revision, rev_before + 1, "cold={cold}: one final revision");
+        (engine, original)
+    };
+
+    let (mut warm_eng, original) = run_flipped_seam(false, false);
+    let [ox, oy] = offset_of(&warm_eng);
+    assert_eq!([ox, oy], [780, 0]);
+    let warm_pages = target_pages(warm_eng.backend_mut());
+    let px = pixels(warm_eng.backend_mut(), TARGET);
+    for (x, y) in [(175, 140), (254, 140), (258, 140), (295, 140), (295, 112), (295, 168), (400, 140)] {
+        let (sx, sy) = ((ox - x as i64 - 1) as u32, (y as i64 + oy) as u32);
+        assert_eq!(px(x, y), original(sx, sy), "flipped seam/overlap ({x},{y}) -> ({sx},{sy})");
+    }
+    assert_eq!(px(175, 112), [0.; 4], "opening narrow segment stays narrow");
+    assert_eq!(px(405, 112), [0.; 4], "narrowed tail stays narrow");
+
+    let (mut cold_eng, _) = run_flipped_seam(true, false);
+    assert_eq!(target_pages(cold_eng.backend_mut()), warm_pages, "cold source delayed miss replay matches warm output");
+    assert!(cold_eng.undo().unwrap());
+    flush(&mut cold_eng);
+    assert!(target_pages(cold_eng.backend_mut()).iter().all(|(_, p)| p.iter().all(|c| c[3] == 0.)), "one Undo clears repaired cold clone");
+
+    let (mut wheel_eng, _) = run_flipped_seam(false, true);
+    let (mut base_in, mut base_eng) = cloner(document(EXTENT), TARGET, RetouchSource::References, false);
+    let mut base_brush = clone_brush();
+    base_brush.diameter = 16.;
+    base_brush.stabilization.strength = 0.;
+    base_eng.set_brush(base_brush).unwrap();
+    source_at(&mut base_eng, 620., 140., |s| { s.flip = [true, false]; s.aligned = true; });
+    for (idx, pos) in [[160., 140.], [220., 140.], [300., 140.], [380., 140.], [260., 140.]].into_iter().enumerate() {
+        let phase = if idx == 0 { PenPhase::Down } else if idx == 4 { PenPhase::Up } else { PenPhase::Move };
+        draw(&mut base_eng, &mut base_in, pen(idx as u64 + 1, phase, pos, SampleFlags::PRIMARY));
+    }
+    flush(&mut base_eng);
+    assert_eq!(target_pages(wheel_eng.backend_mut()), target_pages(base_eng.backend_mut()), "wheel-only color edit is a no-op");
+
+    let (mut zin, mut zeng) = cloner(document(EXTENT), TARGET, RetouchSource::References, false);
+    let zorig = source_row(zeng.backend_mut(), 0..2);
+    let mut zbrush = clone_brush();
+    zbrush.diameter = 48.;
+    zbrush.flow = 0.;
+    zbrush.stabilization.strength = 0.;
+    zeng.set_brush(zbrush.clone()).unwrap();
+    let z0 = StrokeInk::from_brush(&zbrush);
+    let z1 = StrokeInk { flow: 1., ..z0 };
+    source_at(&mut zeng, 190., 140., |s| s.aligned = true);
+    for (idx, (pos, ink)) in [
+        ([180., 140.], None),
+        ([270., 140.], Some(z0)),
+        ([330., 140.], Some(z1)),
+        ([390., 140.], Some(z1)),
+        ([450., 140.], Some(z0)),
+        ([510., 140.], Some(z0)),
+    ].into_iter().enumerate() {
+        let phase = if idx == 0 { PenPhase::Down } else if idx == 5 { PenPhase::Up } else { PenPhase::Move };
+        let ev = pen(idx as u64 + 1, phase, pos, SampleFlags::PRIMARY);
+        zin.push(ev).unwrap();
+        zeng.capture_queued_contact(ev);
+        if let Some(i) = ink { zeng.queue_ink_change(ev, i); }
+        zeng.render_frame().unwrap();
+    }
+    flush(&mut zeng);
+    let zoff = offset_of(&zeng);
+    assert_eq!(zoff, [10, 0], "zero-Strength start anchors at Down before crossing seam");
+    assert_eq!(zeng.clone_source().point, Some(Point { x: 520., y: 140. }), "zero tail advances aligned source to lift");
+    let zpx = pixels(zeng.backend_mut(), TARGET);
+    assert_eq!(zpx(210, 140), [0.; 4], "silent start before seam paints nothing");
+    for x in [350, 375] {
+        let (sx, sy) = shifted(x, 140, zoff);
+        assert_eq!(zpx(x, 140), zorig(sx, sy), "post-seam rise uses Down origin at x={x}");
+    }
+    assert_eq!(zpx(490, 140), [0.; 4], "silent tail paints nothing");
+}
+
+#[test]
+fn clone_live_strength_overlap_zero_gap_split_selection_and_alpha_lock() {
+    use layer_core::StrokeInk;
+
+    let mut solid_doc = document(EXTENT);
+    let SourceTarget::Paint(photo) = PHOTO else { unreachable!() };
+    solid_doc.artwork.paint.get_mut(photo).unwrap().base = Some(layer_core::authored::PaintBase::new(
+        rgba8_source(EXTENT, |_, _| [240, 60, 40, 255]).into(),
+    ));
+    let expected_src = [240u8, 60, 40, 255].map(linear);
+
+    let run_overlap = |doc: Document, opacity: f32, split: bool, with_selection: bool, alpha_lock: bool| {
+        let mut doc = doc;
+        if alpha_lock {
+            let SourceTarget::Paint(th) = TARGET else { unreachable!() };
+            doc.artwork.paint.get_mut(th).unwrap().base = Some(layer_core::authored::PaintBase::new(
+                rgba8_source(EXTENT, |x, y| if (120..240).contains(&y) && x % 2 == 0 { [20, 80, 200, 255] } else { [0, 0, 0, 0] }).into(),
+            ));
+            let edit = occurrence_edit(&doc, TARGET_USE, |o| o.alpha_locked = true);
+            doc.apply(edit).unwrap();
+        }
+        let (mut input, mut engine) = cloner(doc, TARGET, RetouchSource::References, false);
+        if with_selection {
+            let mut working = engine.document().working.clone();
+            working.selection = Some(Selection::polygon(
+                [[140., 0.], [340., 0.], [340., 512.], [140., 512.]].map(|[x, y]| Point { x, y }).to_vec(),
+            ).unwrap());
+            engine.apply_edit(Edit::Working(working)).unwrap();
+        }
+        let mut brush = clone_brush();
+        brush.diameter = 48.;
+        brush.hardness = 1.;
+        brush.opacity = opacity;
+        brush.flow = 0.8;
+        brush.stabilization.strength = 0.;
+        engine.set_brush(brush.clone()).unwrap();
+        source_at(&mut engine, 120., 340., |_| {});
+        let f80 = StrokeInk::from_brush(&brush);
+        let f20 = StrokeInk { flow: 0.2, ..f80 };
+        let f00 = StrokeInk { flow: 0.0, ..f80 };
+        let f60 = StrokeInk { flow: 0.6, ..f80 };
+        let events: &[([f32; 2], Option<StrokeInk>)] = &[
+            ([120., 180.], None),
+            ([240., 180.], Some(f80)),
+            ([240., 180.], Some(f20)),
+            ([170., 180.], Some(f20)),
+            ([310., 180.], Some(f20)),
+            ([330., 180.], Some(f00)),
+            ([430., 180.], Some(f00)),
+            ([450., 180.], Some(f60)),
+            ([540., 180.], Some(f60)),
+        ];
+        for (idx, &(pos, ink)) in events.iter().enumerate() {
+            let phase = if idx == 0 { PenPhase::Down } else if idx + 1 == events.len() { PenPhase::Up } else { PenPhase::Move };
+            let ev = pen(idx as u64 + 1, phase, pos, SampleFlags::PRIMARY);
+            input.push(ev).unwrap();
+            engine.capture_queued_contact(ev);
+            if let Some(i) = ink { engine.queue_ink_change(ev, i); }
+            if split {
+                engine.render_frame().unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+            }
+        }
+        flush(&mut engine);
+        engine
+    };
+
+    for opacity in [1.0, 0.7] {
+        let mut split_eng = run_overlap(solid_doc.clone(), opacity, true, false, false);
+        let mut unsplit_eng = run_overlap(solid_doc.clone(), opacity, false, false, false);
+        let spx = pixels(split_eng.backend_mut(), TARGET);
+        let upx = pixels(unsplit_eng.backend_mut(), TARGET);
+        for x in [180, 210, 285, 380, 500] {
+            let (a, b) = (spx(x, 180), upx(x, 180));
+            for c in 0..4 {
+                assert!((a[c] - b[c]).abs() < 2e-3, "opacity={opacity} x={x} c={c}: split {a:?} != unsplit {b:?}");
+            }
+        }
+        let eff = |f: f32| f * opacity;
+        assert!((spx(200, 180)[3] - eff(0.8)).abs() < 0.02, "opacity={opacity}: 80->20 overlap keeps 80% on center: {:?}", spx(200, 180));
+        assert!((spx(285, 180)[3] - eff(0.2)).abs() < 0.02, "opacity={opacity}: 20% paints untouched area: {:?}", spx(285, 180));
+        assert_eq!(spx(380, 180), [0.; 4], "opacity={opacity}: zero interval paints nothing");
+        assert!((spx(500, 180)[3] - eff(0.6)).abs() < 0.02, "opacity={opacity}: resume paints 60%: {:?}", spx(500, 180));
+    }
+
+    let mut sel_eng = run_overlap(solid_doc.clone(), 1.0, true, true, false);
+    let sel_px = pixels(sel_eng.backend_mut(), TARGET);
+    assert!((sel_px(200, 180)[3] - 0.8).abs() < 0.02, "inside selection keeps 80% overlap");
+    assert!((sel_px(285, 180)[3] - 0.2).abs() < 0.02, "inside selection takes 20% untouched");
+    assert_eq!(sel_px(500, 180), [0.; 4], "outside selection stays untouched after resume");
+
+    let mut al_eng = run_overlap(solid_doc, 1.0, true, false, true);
+    let al_px = pixels(al_eng.backend_mut(), TARGET);
+    let bg = [20u8, 80, 200, 255].map(linear);
+    assert_eq!(al_px(201, 180)[3], 0., "alpha lock preserves transparent pixels");
+    assert_eq!(al_px(285, 180)[3], 0., "alpha lock preserves transparent pixels at 20%");
+    assert!((al_px(200, 180)[3] - 1.).abs() < 1e-4);
+    assert!(al_px(200, 180)[0] > al_px(286, 180)[0] && al_px(286, 180)[0] > bg[0] + 0.05 && al_px(200, 180)[0] <= expected_src[0] + 1e-3,
+        "alpha lock blends 80% > 20% > background on opaque pixels: center={:?}, outer={:?}, bg={:?}",
+        al_px(200, 180), al_px(286, 180), bg);
+    assert!((al_px(380, 180)[0] - bg[0]).abs() < 1e-3, "alpha lock keeps background across zero interval");
+    assert!(al_px(500, 180)[0] > al_px(286, 180)[0] && al_px(500, 180)[0] < al_px(200, 180)[0], "alpha lock blends 60% between 20% and 80%");
+}

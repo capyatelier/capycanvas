@@ -394,10 +394,12 @@ pub(crate) fn can_paint_dry_live(brush: &BrushSnapshot) -> bool {
         || (brush.execution == layer_core::BrushExecution::Dry
             && (brush.contact.is_some() && brush.resolved_opacity() > 0.
                 || brush.is_stamp() && brush.transport.is_none() && brush.dry_style_opacity() > 0.))
+        || (brush.execution.retouches() && brush.contact.is_some() && brush.resolved_opacity() > 0.)
         || (brush.execution == layer_core::BrushExecution::Smudge && brush.resolved_opacity() > 0.)
 }
 fn is_uniform_dry(brush: &BrushSnapshot) -> bool {
-    brush.execution == layer_core::BrushExecution::Dry && brush.contact.is_some_and(|c| c.dry.is_none())
+    (brush.execution == layer_core::BrushExecution::Dry || brush.execution.retouches())
+        && brush.contact.is_some_and(|c| c.dry.is_none())
         && brush.rendering.accumulation == layer_core::BrushAccumulation::Uniform
 }
 #[derive(Clone, Copy, Debug)]
@@ -2101,7 +2103,7 @@ impl DabGenerator {
     }
 
     fn swept_rest_change(&self, prev: DynamicPoint, next_ink: Option<StrokeInk>, brush: &BrushSnapshot) -> Option<bool> {
-        if !is_swept_contact(brush) || brush.execution.retouches() { return None; }
+        if !is_swept_contact(brush) { return None; }
         if prev.base_ink.is_none() && next_ink.is_none() { return None; }
         let (a, b) = (pose_ink(prev, brush), next_ink.unwrap_or_else(|| StrokeInk::from_brush(brush)));
         let width = a.diameter != b.diameter;
@@ -4710,6 +4712,110 @@ mod tests {
             let end = dabs.last().unwrap();
             assert_eq!(end.center.x, 10., "{preset:?}");
             assert_eq!(end.radii, dabs[0].radii, "{preset:?}: the stroke ends at its width");
+        }
+    }
+
+    #[test]
+    fn retouching_endpoint_already_emitted_and_residual_span_handle_release_and_size() {
+        let target = layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1));
+        for preset in [
+            layer_core::DefaultBrushPreset::CloneStamp,
+            layer_core::DefaultBrushPreset::HealingBrush,
+            layer_core::DefaultBrushPreset::SpotHealingBrush,
+        ] {
+            for with_pressure_size in [false, true] {
+                let mut brush = layer_core::default_brush(preset);
+                brush.diameter = 120.;
+                brush.flow = 0.8;
+                brush.stabilization.strength = 0.;
+                if !with_pressure_size {
+                    brush.mappings = Arc::from([]);
+                }
+                let down = StrokeInk::from_brush(&brush);
+                let narrow = StrokeInk { diameter: 36., ..down };
+                let silent = StrokeInk { flow: 0., ..down };
+
+                let emitted_pts = vec![point(0., 0.5, 0), point(100., 0.5, 16_000), point(100., 0., 24_000)];
+                let emitted_plain = Stroke::new(StrokeId(10), target, layer_core::StrokeTool::Brush, brush.clone(), emitted_pts.clone()).unwrap();
+                let mut plain_dabs = Vec::new();
+                DabGenerator::generate(&emitted_plain, RgbSpace::Srgb, &mut plain_dabs);
+                assert_eq!(plain_dabs.len(), 2, "{preset:?} pressure={with_pressure_size}: already-emitted stationary release stamps nothing extra");
+                assert_eq!(plain_dabs.last().unwrap().center.x, 100.);
+                assert_eq!(plain_dabs.last().unwrap().radii, plain_dabs[0].radii, "{preset:?} pressure={with_pressure_size}: stationary release cannot shrink an emitted repair");
+                assert!(plain_dabs.iter().all(|d| d.texture_sign == [1., 1.]), "fixed retouch stroke keeps texture_sign untouched");
+
+                let emitted_resize = Stroke::new_with_ink(
+                    StrokeId(11), target, layer_core::StrokeTool::Brush, brush.clone(), emitted_pts,
+                    Some(Arc::from([(1, down), (2, narrow)])),
+                ).unwrap();
+                let mut resize_dabs = Vec::new();
+                DabGenerator::generate(&emitted_resize, RgbSpace::Srgb, &mut resize_dabs);
+                assert_eq!(resize_dabs.len(), 2, "{preset:?} pressure={with_pressure_size}: final Size change on already-emitted lift stamps nothing extra");
+                assert_eq!(resize_dabs.last().unwrap().radii, plain_dabs.last().unwrap().radii);
+
+                let residual_pts = vec![point(0., 0.5, 0), point(5., 0.5, 16_000), point(10., 0.5, 32_000), point(10., 0., 40_000)];
+                let residual_plain = Stroke::new(StrokeId(12), target, layer_core::StrokeTool::Brush, brush.clone(), residual_pts.clone()).unwrap();
+                let mut res_plain_dabs = Vec::new();
+                DabGenerator::generate(&residual_plain, RgbSpace::Srgb, &mut res_plain_dabs);
+                assert_eq!(res_plain_dabs.len(), 2, "{preset:?} pressure={with_pressure_size}: residual span flushes once");
+                assert_eq!(res_plain_dabs.last().unwrap().center.x, 10.);
+                assert_eq!(res_plain_dabs.last().unwrap().radii, res_plain_dabs[0].radii, "{preset:?} pressure={with_pressure_size}: residual release keeps width");
+
+                let residual_resize = Stroke::new_with_ink(
+                    StrokeId(13), target, layer_core::StrokeTool::Brush, brush.clone(), residual_pts.clone(),
+                    Some(Arc::from([(2, down), (3, narrow)])),
+                ).unwrap();
+                let mut res_resize_dabs = Vec::new();
+                DabGenerator::generate(&residual_resize, RgbSpace::Srgb, &mut res_resize_dabs);
+                assert_eq!(res_resize_dabs.len(), 2, "{preset:?} pressure={with_pressure_size}: residual span with final Size change keeps old width");
+                assert_eq!(res_resize_dabs.last().unwrap().center.x, 10.);
+                assert_eq!(res_resize_dabs.last().unwrap().radii, res_plain_dabs.last().unwrap().radii,
+                    "{preset:?} pressure={with_pressure_size}: residual resize keeps last radius of residual_plain");
+
+                let residual_zero = Stroke::new_with_ink(
+                    StrokeId(14), target, layer_core::StrokeTool::Brush, brush.clone(), residual_pts,
+                    Some(Arc::from([(2, down), (3, silent)])),
+                ).unwrap();
+                let mut res_zero_dabs = Vec::new();
+                DabGenerator::generate(&residual_zero, RgbSpace::Srgb, &mut res_zero_dabs);
+                assert_eq!(res_zero_dabs.len(), 2, "{preset:?} pressure={with_pressure_size}: residual zero keeps both contacts up to stop");
+                assert_eq!(res_zero_dabs.last().unwrap().center.x, 10.);
+                assert_eq!(res_zero_dabs.last().unwrap().radii, res_plain_dabs.last().unwrap().radii);
+                assert!((res_zero_dabs.last().unwrap().flow - res_plain_dabs.last().unwrap().flow).abs() < 1e-6);
+            }
+
+            let mut zero_opacity = layer_core::default_brush(preset);
+            zero_opacity.opacity = 0.;
+            zero_opacity.flow = 0.;
+            zero_opacity.stabilization.strength = 0.;
+            assert!(!can_paint_dry_live(&zero_opacity), "{preset:?}: zero opacity stays inactive");
+
+            let mut zero_start = layer_core::default_brush(preset);
+            zero_start.diameter = 40.;
+            zero_start.flow = 0.;
+            zero_start.opacity = 1.;
+            zero_start.stabilization.strength = 0.;
+            assert!(can_paint_dry_live(&zero_start), "{preset:?}: zero flow with positive opacity tracks input");
+            let z0 = StrokeInk::from_brush(&zero_start);
+            let hi = StrokeInk { flow: 0.8, ..z0 };
+            let lo = StrokeInk { flow: 0.2, ..z0 };
+            let gap_pts = vec![
+                point(0., 1., 0), point(30., 1., 8_000), point(60., 1., 16_000),
+                point(90., 1., 24_000), point(120., 1., 32_000), point(150., 1., 40_000),
+                point(180., 1., 48_000),
+            ];
+            let gap_stroke = Stroke::new_with_ink(
+                StrokeId(15), target, layer_core::StrokeTool::Brush, zero_start, gap_pts,
+                Some(Arc::from([(1, z0), (2, hi), (3, lo), (4, z0), (5, z0), (6, hi)])),
+            ).unwrap();
+            let mut gap_dabs = Vec::new();
+            DabGenerator::generate(&gap_stroke, RgbSpace::Srgb, &mut gap_dabs);
+            assert!(gap_dabs.iter().all(|d| d.flow > 0.), "{preset:?}: no zero-flow dabs emitted");
+            assert!(gap_dabs.iter().all(|d| d.center.x >= 30.), "{preset:?}: silent prefix emits nothing");
+            assert!(gap_dabs.iter().any(|d| d.texture_sign[0] == 3.), "{preset:?}: uniform retouch marks changing flow");
+            assert!(!gap_dabs.iter().any(|d| d.center.x > 120.5 && d.center.x < 150.5), "{preset:?}: zero gap emits nothing inside silent span");
+            let resumed = gap_dabs.iter().find(|d| d.center.x > 150.5).expect("resumes after gap");
+            assert!(((resumed.center.x - resumed.motion[0]) - 150.).abs() < 1e-3, "{preset:?}: resumed run anchors at gap end without bridging: center={:?}, motion={:?}", resumed.center, resumed.motion);
         }
     }
 
@@ -8832,6 +8938,9 @@ mod tests {
             (DefaultBrushPreset::GPen, StrokeTool::Brush),
             (DefaultBrushPreset::HardEraser, StrokeTool::Eraser),
             (DefaultBrushPreset::Pencil, StrokeTool::Brush),
+            (DefaultBrushPreset::CloneStamp, StrokeTool::Brush),
+            (DefaultBrushPreset::HealingBrush, StrokeTool::Brush),
+            (DefaultBrushPreset::SpotHealingBrush, StrokeTool::Brush),
         ] {
             let brush = make_brush(preset, false, false);
             let down = StrokeInk::from_brush(&brush);
@@ -8872,7 +8981,7 @@ mod tests {
                 assert!(d_zero.iter().all(|d| d.center.x <= 90.0 + 1e-3),
                     "{preset:?} held={held}: Strength->0 emits nothing past x=90: {d_zero:?}");
 
-                if tool == StrokeTool::Brush {
+                if tool == StrokeTool::Brush && brush.follows_live_color() {
                     let d_col = run(&brush, tool, pts.clone(), Some(vec![(change_idx - 1, down), (change_idx, to_blue)]));
                     let inc_col: Vec<&Dab> = d_col.iter().filter(|d| d.center.x <= 90.0 + 1e-3).collect();
                     let dep_col: Vec<&Dab> = d_col.iter().filter(|d| crosses_220(d)).collect();

@@ -214,6 +214,9 @@ impl ActiveStroke {
         if matches!(self.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
             return matches!(self.target, SourceTarget::Paint(_));
         }
+        if self.brush.execution.retouches() && self.brush.contact.is_some() {
+            return self.style.retouch.is_some() && matches!(self.target, SourceTarget::Paint(_));
+        }
         self.brush.execution == BrushExecution::Dry
             && self.brush.transport.is_none()
             && self.brush.active_second_brush().is_none()
@@ -27102,6 +27105,169 @@ mod tests {
             assert_eq!(zreng.backend.persistent.len(), after_down, "{zero_rate:?}: zero rate does not spray at rest");
             assert!(zreng.active_stroke.as_ref().unwrap().timed_ink_changes.is_empty());
         }
+    }
+
+    #[test]
+    fn retouch_live_size_strength_mapping_wheel_noop_zero_tail_correction_and_cancel() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, flags: SampleFlags, ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure: 1., tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase, flags, tool: ToolKind::Pen,
+        };
+        let setup = |preset: DefaultBrushPreset, with_source: bool| {
+            let (input, mut eng) = engine_with(RecordingRenderer::default(), retouch_document(), view(512, 256), TRANSFORM);
+            eng.apply_edit(references(eng.document(), [photo_handle()].into())).unwrap();
+            eng.set_retouch(Some(RetouchSource::References));
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let mut brush = default_brush(preset);
+            brush.diameter = 16.;
+            brush.flow = 0.8;
+            brush.stabilization.strength = 0.;
+            brush.color_rgba_linear = [0.2, 0.4, 0.6, 1.];
+            brush.color_dynamics.secondary_color_rgba_linear = [0.7, 0.3, 0.1, 1.];
+            eng.set_brush(brush.clone()).unwrap();
+            if with_source {
+                eng.set_clone_source(CloneSource { point: Some(Point { x: 40., y: 50. }), flip: [true, false], aligned: true, ..CloneSource::default() });
+            }
+            eng.render_frame().unwrap();
+            (input, eng, brush)
+        };
+
+        for preset in [DefaultBrushPreset::CloneStamp, DefaultBrushPreset::HealingBrush, DefaultBrushPreset::SpotHealingBrush] {
+            let needs_source = preset != DefaultBrushPreset::SpotHealingBrush;
+            let (mut inp, mut eng, brush) = setup(preset, needs_source);
+            let target = eng.document().working.target;
+            assert!(!crate::live_edit::is_live_edit_eligible(&brush, StrokeTool::Brush, target), "{preset:?} excluded from Edit Last Stroke");
+            let wide_lo = StrokeInk { diameter: 96., flow: 0.25, color: [0.9, 0.1, 0.1, 1.], secondary: [0.1, 0.9, 0.1, 1.] };
+            let d1 = mk(1, PenPhase::Down, 60., 80., SampleFlags::PRIMARY, 10);
+            inp.push(d1).unwrap();
+            eng.capture_queued_contact(d1);
+            eng.render_frame_at(10_000_000).unwrap();
+            let after_down = eng.backend().persistent.len();
+            eng.set_held_ink((1, 1), wide_lo);
+            eng.render_frame_at(320_000_000).unwrap();
+            assert_eq!(eng.backend().persistent.len(), after_down, "{preset:?}: slider event at rest prints nothing");
+
+            let m2 = mk(2, PenPhase::Move, 180., 80., SampleFlags::PRIMARY, 330);
+            let u3 = mk(3, PenPhase::Up, 260., 80., SampleFlags::PRIMARY, 340);
+            for (ev, ink) in [(m2, wide_lo), (u3, StrokeInk { diameter: 16., flow: 0.5, ..wide_lo })] {
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                eng.queue_ink_change(ev, ink);
+            }
+            eng.render_frame_at(340_000_000).unwrap();
+            let completed = eng.completed_stroke.clone().expect("completed retouch stroke");
+            assert!(completed.ink_changes.is_some(), "{preset:?} records live Size/Strength changes");
+            let dabs = eng.backend().persistent.clone();
+            assert!(dabs.iter().any(|d| (d.radii[0] * 2. - 96.).abs() < 1.), "{preset:?} widens to 96");
+            assert!(dabs.iter().any(|d| (d.flow - 0.25).abs() < 0.05), "{preset:?} follows live flow");
+            assert!(dabs.iter().all(|d| d.color_rgba_linear == brush.color_rgba_linear), "{preset:?} freezes pigment at Down");
+            assert!(dabs.iter().all(|d| d.live.base_colors().is_none()), "{preset:?} freezes secondary color");
+
+            let (mut win, mut weng, wbrush) = setup(preset, needs_source);
+            let (mut bin, mut beng, _) = setup(preset, needs_source);
+            let wheel_only = StrokeInk { color: [0.9, 0.2, 0.1, 1.], secondary: [0.1, 0.8, 0.3, 1.], ..StrokeInk::from_brush(&wbrush) };
+            for (seq, phase, x, ms) in [(1, PenPhase::Down, 60., 10), (2, PenPhase::Move, 180., 20), (3, PenPhase::Up, 260., 30)] {
+                let ev = mk(seq, phase, x, 80., SampleFlags::PRIMARY, ms);
+                win.push(ev).unwrap();
+                weng.capture_queued_contact(ev);
+                if seq > 1 { weng.queue_ink_change(ev, wheel_only); }
+                bin.push(ev).unwrap();
+                beng.capture_queued_contact(ev);
+            }
+            weng.render_frame_at(30_000_000).unwrap();
+            beng.render_frame_at(30_000_000).unwrap();
+            assert!(weng.completed_stroke.as_ref().unwrap().ink_changes.is_none(), "{preset:?}: wheel-only edit is a no-op");
+            assert_eq!(weng.backend().persistent, beng.backend().persistent, "{preset:?}: wheel-only edit matches unedited dabs");
+            assert!(weng.backend().persistent.iter().all(|d| d.texture_sign == [1., 1.]), "{preset:?}: unedited keeps fixed texture_sign");
+
+            let (mut nsin, mut nseng, mut non_swept) = setup(preset, needs_source);
+            non_swept.contact = None;
+            nseng.set_brush(non_swept).unwrap();
+            let ns_down = StrokeInk::from_brush(nseng.configured_brush());
+            let ns_edit = StrokeInk { diameter: 64., flow: 0.3, ..ns_down };
+            for (seq, phase, x, ms) in [(1, PenPhase::Down, 60., 10), (2, PenPhase::Move, 180., 20), (3, PenPhase::Up, 240., 30)] {
+                let ev = mk(seq, phase, x, 80., SampleFlags::PRIMARY, ms);
+                nsin.push(ev).unwrap();
+                nseng.capture_queued_contact(ev);
+                if seq > 1 { nseng.queue_ink_change(ev, ns_edit); }
+            }
+            nseng.render_frame_at(30_000_000).unwrap();
+            assert!(nseng.completed_stroke.as_ref().unwrap().ink_changes.is_none(), "{preset:?}: non-swept retouch stays excluded");
+        }
+
+        let (mut zin, mut zeng, mut zbrush) = setup(DefaultBrushPreset::CloneStamp, true);
+        zbrush.flow = 0.;
+        zeng.set_brush(zbrush.clone()).unwrap();
+        let z0 = StrokeInk::from_brush(&zbrush);
+        let z_hi = StrokeInk { diameter: 64., flow: 0.85, ..z0 };
+        let z_tail = StrokeInk { diameter: 24., flow: 0., ..z0 };
+        for (seq, phase, x, ink, ms) in [
+            (1, PenPhase::Down, 80., None, 10),
+            (2, PenPhase::Move, 140., Some(z0), 20),
+            (3, PenPhase::Move, 220., Some(z_hi), 30),
+            (4, PenPhase::Move, 280., Some(z_tail), 40),
+            (5, PenPhase::Up, 320., Some(z_tail), 50),
+        ] {
+            let ev = mk(seq, phase, x, 100., SampleFlags::PRIMARY, ms);
+            zin.push(ev).unwrap();
+            zeng.capture_queued_contact(ev);
+            if let Some(i) = ink { zeng.queue_ink_change(ev, i); }
+            zeng.render_frame_at(ms * 1_000_000).unwrap();
+        }
+        let z_stroke = zeng.completed_stroke.clone().expect("zero-start zero-tail clone completed");
+        let z_retouch = z_stroke.retouch.clone().expect("clone retouch mapping");
+        assert_eq!(z_retouch.flip, [true, false]);
+        assert_eq!(z_retouch.offset, [40. + 80., 50. - 100.], "zero-start fixes mapping at Down");
+        assert_eq!(zeng.clone_source().point, Some(Point { x: 40. - (320. - 80.), y: 50. }), "zero tail still advances aligned source to lift");
+        let live_dabs = zeng.backend().persistent.clone();
+        assert!(!live_dabs.is_empty());
+        zeng.backend_mut().persistent.clear();
+        zeng.backend_mut().retouch_misses.push(z_stroke.id);
+        zeng.render_frame_at(60_000_000).unwrap();
+        assert_eq!(zeng.backend().persistent, live_dabs, "delayed miss replay preserves recorded ink and original mapping");
+        assert!(zeng.backend().styles.iter().all(|s| s.retouch == Some(z_retouch.clone())));
+
+        let (mut cin, mut ceng, cbrush) = setup(DefaultBrushPreset::CloneStamp, true);
+        let c_edit = StrokeInk { diameter: 72., flow: 0.4, ..StrokeInk::from_brush(&cbrush) };
+        let est = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        let cd1 = mk(1, PenPhase::Down, 80., 100., est, 10);
+        let cm2 = mk(2, PenPhase::Move, 180., 100., SampleFlags::PRIMARY, 20);
+        cin.push(cd1).unwrap();
+        ceng.capture_queued_contact(cd1);
+        cin.push(cm2).unwrap();
+        ceng.capture_queued_contact(cm2);
+        ceng.queue_ink_change(cm2, c_edit);
+        ceng.render_frame_at(20_000_000).unwrap();
+        let corr = mk(1, PenPhase::Down, 95., 112., SampleFlags::CORRECTION, 10);
+        cin.push(corr).unwrap();
+        ceng.render_frame_at(25_000_000).unwrap();
+        let cu3 = mk(3, PenPhase::Up, 240., 100., SampleFlags::PRIMARY, 30);
+        cin.push(cu3).unwrap();
+        ceng.capture_queued_contact(cu3);
+        ceng.queue_ink_change(cu3, c_edit);
+        ceng.render_frame_at(30_000_000).unwrap();
+        let c_stroke = ceng.completed_stroke.as_ref().unwrap();
+        assert_eq!(c_stroke.retouch.as_ref().unwrap().offset, [40. + 95., 50. - 112.], "corrected first point reanchors clone mapping");
+        assert!(c_stroke.ink_changes.is_some());
+
+        let (mut xin, mut xeng, xbrush) = setup(DefaultBrushPreset::CloneStamp, true);
+        let before_src = xeng.clone_source();
+        let before_undo = xeng.undo_len();
+        let x_edit = StrokeInk { diameter: 84., flow: 0.35, ..StrokeInk::from_brush(&xbrush) };
+        for (seq, phase, x, ink, ms) in [
+            (1, PenPhase::Down, 80., None, 10),
+            (2, PenPhase::Move, 180., Some(x_edit), 20),
+            (3, PenPhase::Cancel, 220., Some(x_edit), 30),
+        ] {
+            let ev = mk(seq, phase, x, 100., SampleFlags::PRIMARY, ms);
+            xin.push(ev).unwrap();
+            xeng.capture_queued_contact(ev);
+            if let Some(i) = ink { xeng.queue_ink_change(ev, i); }
+            xeng.render_frame_at(ms * 1_000_000).unwrap();
+        }
+        assert_eq!(xeng.undo_len(), before_undo, "Cancel leaves history untouched");
+        assert_eq!(xeng.clone_source(), before_src, "Cancel preserves aligned source");
     }
 
     #[test]

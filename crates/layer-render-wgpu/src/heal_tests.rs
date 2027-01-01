@@ -553,3 +553,112 @@ fn each_healing_stroke_is_one_undo_step() {
         assert!(!engine.can_undo());
     }
 }
+
+#[test]
+fn heal_and_spot_heal_live_size_strength_seam_narrow_replay_cancel_undo_redo_and_reopen() {
+    use layer_core::StrokeInk;
+
+    let doc = photo(|x, y| {
+        if (x as f32 - 512.).hypot(y as f32 - 256.) < 14. {
+            grey(0.95)
+        } else {
+            grey(texture_and_gradient(x, y))
+        }
+    });
+
+    for preset in [DefaultBrushPreset::HealingBrush, DefaultBrushPreset::SpotHealingBrush] {
+        let (mut input, mut engine) = healer(doc.clone(), preset, 24., false);
+        let mut brush = engine.configured_brush().clone();
+        brush.flow = 0.6;
+        brush.stabilization.strength = 0.;
+        engine.set_brush(brush.clone()).unwrap();
+        if preset == DefaultBrushPreset::HealingBrush {
+            source_at(&mut engine, 180., 256.);
+        } else {
+            engine.set_clone_source(CloneSource::default());
+        }
+        let down = StrokeInk::from_brush(&brush);
+        let wide = StrokeInk { diameter: 96., flow: 1.0, ..down };
+        let narrow = StrokeInk { diameter: 24., flow: 0.85, ..down };
+        let path: &[([f32; 2], Option<StrokeInk>)] = &[
+            ([440., 256.], None),
+            ([490., 256.], Some(wide)),
+            ([540., 256.], Some(wide)),
+            ([600., 256.], Some(narrow)),
+            ([620., 256.], Some(narrow)),
+        ];
+        for (idx, &(pos, ink)) in path.iter().enumerate() {
+            let phase = if idx == 0 { PenPhase::Down } else if idx + 1 == path.len() { PenPhase::Up } else { PenPhase::Move };
+            let ev = pen(idx as u64 + 1, phase, pos, SampleFlags::PRIMARY);
+            input.push(ev).unwrap();
+            engine.capture_queued_contact(ev);
+            if let Some(i) = ink { engine.queue_ink_change(ev, i); }
+            engine.render_frame().unwrap();
+        }
+        flush(&mut engine);
+        assert_eq!(counts(&engine).heals, 1, "{preset:?}: one final heal solve");
+        if preset == DefaultBrushPreset::SpotHealingBrush {
+            assert_eq!(engine.clone_source(), CloneSource::default(), "Spot Heal needs no origin");
+        }
+        let live_pages = target_pages(engine.backend_mut());
+        let px = pixels(engine.backend_mut(), TARGET);
+        assert!(px(512, 224)[3] > 0.5, "{preset:?}: wide middle across seam covers offset row");
+        assert_eq!(px(612, 224)[3], 0., "{preset:?}: narrowed lift stays narrow");
+
+        let (mut rin, mut reng) = healer(doc.clone(), preset, 24., false);
+        reng.set_brush(brush.clone()).unwrap();
+        if preset == DefaultBrushPreset::HealingBrush {
+            source_at(&mut reng, 180., 256.);
+        } else {
+            reng.set_clone_source(CloneSource::default());
+        }
+        for (idx, &(pos, ink)) in path.iter().enumerate() {
+            let phase = if idx == 0 { PenPhase::Down } else if idx + 1 == path.len() { PenPhase::Up } else { PenPhase::Move };
+            let ev = pen(idx as u64 + 1, phase, pos, SampleFlags::PRIMARY);
+            rin.push(ev).unwrap();
+            reng.capture_queued_contact(ev);
+            if let Some(i) = ink { reng.queue_ink_change(ev, i); }
+        }
+        flush(&mut reng);
+        assert_eq!(counts(&reng).heals, 1, "{preset:?}: single-frame recorded profile solves once");
+        let rec_pages = target_pages(reng.backend_mut());
+        assert_eq!(live_pages.len(), rec_pages.len(), "{preset:?}: same solve window pages");
+        for ((ca, pa), (cb, pb)) in live_pages.iter().zip(&rec_pages) {
+            assert_eq!(ca, cb);
+            for (i, (a, b)) in pa.iter().zip(pb).enumerate() {
+                for ch in 0..4 {
+                    assert!((a[ch] - b[ch]).abs() < 1e-4, "{preset:?} page {ca:?} px {i} ch {ch}: {a:?} vs {b:?}");
+                }
+            }
+        }
+
+        let reopened_doc = Document::from_artwork(engine.document().artwork.clone()).unwrap();
+        let (_, mut reopened) = healer(reopened_doc, preset, 24., false);
+        assert_eq!(target_pages(reopened.backend_mut()), live_pages, "{preset:?}: reopened output matches");
+
+        assert!(engine.undo().unwrap());
+        flush(&mut engine);
+        assert!(target_pages(engine.backend_mut()).iter().all(|(_, p)| p.iter().all(|c| c[3] == 0.)), "{preset:?}: one Undo clears healed stroke");
+        assert!(engine.redo().unwrap());
+        flush(&mut engine);
+        assert_eq!(target_pages(engine.backend_mut()), live_pages, "{preset:?}: Redo restores healed output");
+
+        let (mut cin, mut ceng) = healer(doc.clone(), preset, 24., false);
+        ceng.set_brush(brush).unwrap();
+        if preset == DefaultBrushPreset::HealingBrush {
+            source_at(&mut ceng, 180., 256.);
+        }
+        for (idx, &(pos, ink)) in path.iter().enumerate() {
+            let phase = if idx == 0 { PenPhase::Down } else if idx + 1 == path.len() { PenPhase::Cancel } else { PenPhase::Move };
+            let ev = pen(idx as u64 + 1, phase, pos, SampleFlags::PRIMARY);
+            cin.push(ev).unwrap();
+            ceng.capture_queued_contact(ev);
+            if let Some(i) = ink { ceng.queue_ink_change(ev, i); }
+            ceng.render_frame().unwrap();
+        }
+        flush(&mut ceng);
+        assert_eq!(counts(&ceng).heals, 0, "{preset:?}: Cancel runs no heal solve");
+        assert!(!ceng.can_undo(), "{preset:?}: Cancel leaves history empty");
+        assert!(target_pages(ceng.backend_mut()).iter().all(|(_, p)| p.iter().all(|c| c[3] == 0.)), "{preset:?}: Cancel leaves target untouched");
+    }
+}
