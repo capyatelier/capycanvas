@@ -920,6 +920,9 @@ enum ParentedTarget {
     WideChild,
     HoldDragChild,
     ImmediateHandle,
+    HoldingV,
+    AdjustTrack,
+    AdjustTrackWithMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -939,6 +942,9 @@ enum ParentedEvent {
     HoldDragMoved,
     HandleMoved,
     HandleTap,
+    ViewportHeld,
+    TrackHeld,
+    Track(PointerPhase, f32),
 }
 
 struct ParentedComponent {
@@ -946,6 +952,7 @@ struct ParentedComponent {
     inner_h: ScrollView,
     inner_v: ScrollView,
     fitting_v: ScrollView,
+    holding_v: ScrollView,
     eager_downs: usize,
 }
 
@@ -956,6 +963,7 @@ impl Default for ParentedComponent {
             inner_h: ScrollView::new(ScrollAreaKey(11)),
             inner_v: ScrollView::new(ScrollAreaKey(12)),
             fitting_v: ScrollView::new(ScrollAreaKey(13)),
+            holding_v: ScrollView::new(ScrollAreaKey(14)),
             eager_downs: 0,
         }
     }
@@ -967,6 +975,7 @@ struct ParentedCtx {
     inner_v: ScrollBinding,
     fitting_v: ScrollBinding,
     no_view_v: ScrollBinding,
+    holding_v: ScrollBinding,
 }
 
 impl ParentedCtx {
@@ -998,6 +1007,7 @@ impl ParentedCtx {
             inner_v: make(&mut tree, Rect::new(10.0, 100.0, 260.0, 80.0), 300.0, contact_gestures::Axis::Vertical),
             fitting_v: make(&mut tree, Rect::new(320.0, 0.0, 120.0, 120.0), 0.0, contact_gestures::Axis::Vertical),
             no_view_v: make(&mut tree, Rect::new(320.0, 140.0, 120.0, 120.0), 300.0, contact_gestures::Axis::Vertical),
+            holding_v: make(&mut tree, Rect::new(320.0, 270.0, 260.0, 120.0), 300.0, contact_gestures::Axis::Vertical),
         }
     }
 }
@@ -1018,8 +1028,13 @@ impl Component for ParentedComponent {
             ParentedTarget::InnerV => Some(ctx.inner_v),
             ParentedTarget::FittingV => Some(ctx.fitting_v),
             ParentedTarget::NoViewV => Some(ctx.no_view_v),
+            ParentedTarget::HoldingV => Some(ctx.holding_v),
             _ => None,
         }
+    }
+
+    fn holds_for_context(_ctx: &Self::EventCtx<'_>, target: &Self::Target) -> bool {
+        matches!(target, ParentedTarget::HoldingV | ParentedTarget::AdjustTrackWithMenu)
     }
 
     fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, target: &Self::Target) -> Option<&'a mut ScrollView> {
@@ -1028,6 +1043,7 @@ impl Component for ParentedComponent {
             ParentedTarget::InnerH => Some(&mut self.inner_h),
             ParentedTarget::InnerV => Some(&mut self.inner_v),
             ParentedTarget::FittingV => Some(&mut self.fitting_v),
+            ParentedTarget::HoldingV => Some(&mut self.holding_v),
             _ => None,
         }
     }
@@ -1040,6 +1056,9 @@ impl Component for ParentedComponent {
             ParentedTarget::PullOutChild => (GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::ExitOrHold)).into(),
             ParentedTarget::HoldDragChild => Pickup::Hold.offers().into(),
             ParentedTarget::ImmediateHandle => Pickup::Immediate.offers().into(),
+            ParentedTarget::HoldingV => GestureOffers::NONE.into(),
+            ParentedTarget::AdjustTrack | ParentedTarget::AdjustTrackWithMenu =>
+                GestureOffers::drag_control(ev.source, GestureOffers::TAP | GestureOffers::adjust(crate::DragClaim::Horizontal)).into(),
             _ => crate::LeafOffers::NONE,
         }
     }
@@ -1122,6 +1141,16 @@ impl Component for ParentedComponent {
                 }
                 PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
             },
+            (Some(ParentedTarget::HoldingV), ComponentInput::LongPress(_)) => Update::intent(ParentedEvent::ViewportHeld),
+            (Some(ParentedTarget::AdjustTrackWithMenu), ComponentInput::LongPress(_)) => Update::intent(ParentedEvent::TrackHeld),
+            (Some(ParentedTarget::AdjustTrack | ParentedTarget::AdjustTrackWithMenu), ComponentInput::Pointer(ev, _)) => {
+                let update = Update::intent(ParentedEvent::Track(ev.phase, ev.pos[0]));
+                match ev.phase {
+                    PointerPhase::Down => update.with_capture(),
+                    PointerPhase::Move => update,
+                    PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => update.with_release(),
+                }
+            }
             _ => Update::ignored(),
         }
     }
@@ -1392,6 +1421,152 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         send(&mut c, &mut ctx, &hits, mouse, Up, [190.0, 200.0], 50_000_000, &mut events);
         assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0);
         assert!(!c.has_capture());
+    }
+}
+
+struct HeldTrackRig {
+    components: Components<ParentedComponent>,
+    ctx: ParentedCtx,
+    hits: OwnedHits<ParentedTarget, u8>,
+    source: PointerSource,
+    events: Vec<ParentedEvent>,
+}
+
+impl HeldTrackRig {
+    const TRACK: [f32; 2] = [350.0, 302.0];
+    const TRACK_WITH_MENU: [f32; 2] = [350.0, 342.0];
+    const EMPTY: [f32; 2] = [350.0, 375.0];
+
+    fn new(source: PointerSource, hold_ms: u32, overflow: f32) -> Self {
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        components.push(ParentedComponent::default());
+        components.set_gesture_policy(contact_gestures::Policy { hold_ms, ..contact_gestures::Policy::logical(1.0) });
+        let mut ctx = ParentedCtx::new();
+        ctx.holding_v.max_scroll_y = overflow;
+        let hits = Self::hits(&ctx, true);
+        Self { components, ctx, hits, source, events: Vec::new() }
+    }
+
+    fn hits(ctx: &ParentedCtx, with_track: bool) -> OwnedHits<ParentedTarget, u8> {
+        use crate::hit::ScrollViewportMark as M;
+        let viewport = if ctx.holding_v.max_scroll_y > 0.0 { M::Overflowing } else { M::Fitting };
+        let scroll = Some(ctx.holding_v.scroll_id);
+        let mut entries = vec![
+            entry(None, ctx.holding_v.viewport_rect, scroll, viewport, ParentedTarget::HoldingV),
+            entry(Some(0), Rect::new(330.0, 330.0, 180.0, 24.0), scroll, M::None, ParentedTarget::AdjustTrackWithMenu),
+        ];
+        if with_track { entries.push(entry(Some(0), Rect::new(330.0, 290.0, 180.0, 24.0), scroll, M::None, ParentedTarget::AdjustTrack)); }
+        let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0, |_| None);
+        hits
+    }
+
+    fn collect(&mut self, update: Update<ParentedEvent>) {
+        self.events.extend(update.ops.into_iter().filter_map(|op| match op { UpdateOp::Intent(event) => Some(event), _ => None }));
+    }
+
+    fn send(&mut self, phase: PointerPhase, pos: [f32; 2], ms: u64) {
+        let event = PointerEvent::from_source(self.source, phase, pos, [600.0, 400.0], ms * 1_000_000);
+        let current = self.hits.hit_test_owned_for(pos, self.source).map(|(_, owner, target, rect)| (RoutedHit { owner, target: *target }, rect));
+        let (update, _) = self.components.route_mounted_pointer(&mut self.ctx, &self.hits, &[], event, current);
+        self.collect(update);
+    }
+
+    fn tick(&mut self, ms: u64) {
+        for tick in self.components.tick_gesture(&mut self.ctx, ms * 1_000_000) { self.collect(tick.update); }
+    }
+
+    fn scrolled(&self) -> f32 { self.components.get(&0).unwrap().holding_v.offset_y() }
+
+    fn assert_one_adjustment(&mut self, from: f32, to: f32, case: &str) {
+        let events = std::mem::take(&mut self.events);
+        assert!(events.iter().all(|e| matches!(e, ParentedEvent::Track(..))), "{case}: only the track acts: {events:?}");
+        assert_eq!(events.first(), Some(&ParentedEvent::Track(PointerPhase::Down, from)), "{case}: {events:?}");
+        assert_eq!(events.last(), Some(&ParentedEvent::Track(PointerPhase::Up, to)), "{case}: {events:?}");
+        assert!(from == to || events.contains(&ParentedEvent::Track(PointerPhase::Move, to)), "{case}: {events:?}");
+        for phase in [PointerPhase::Down, PointerPhase::Up] {
+            assert_eq!(events.iter().filter(|e| matches!(e, ParentedEvent::Track(p, _) if *p == phase)).count(), 1, "{case}: {events:?}");
+        }
+        assert!(!self.components.has_capture(), "{case}: capture leaked");
+    }
+}
+
+#[test]
+fn a_resting_contact_stays_with_the_control_it_can_adjust_inside_a_viewport_that_opens_a_menu() {
+    use PointerPhase::*;
+
+    let [x, y] = HeldTrackRig::TRACK;
+    for (device, source) in [("finger", PointerSource::Touch { id: 1 }), ("pen", PointerSource::Pen { tool_id: 7 })] {
+        for (hold_ms, overflow) in [(400, 300.0), (250, 300.0), (400, 0.0)] {
+            let due = 10 + hold_ms as u64;
+            for ticks in [true, false] {
+                let case = |journey: &str| format!("{device}, hold {hold_ms} ms, overflow {overflow}, ticks {ticks}: {journey}");
+                let rested = || {
+                    let mut rig = HeldTrackRig::new(source, hold_ms, overflow);
+                    rig.send(Down, [x, y], 10);
+                    if ticks { rig.tick(due); } else { rig.send(Move, [x + 3.0, y], due + 2); }
+                    rig
+                };
+
+                let mut rig = rested();
+                rig.send(Move, [x + 12.0, y], due + 30);
+                rig.send(Move, [x + 40.0, y], due + 60);
+                rig.send(Up, [x + 40.0, y], due + 90);
+                rig.assert_one_adjustment(x, x + 40.0, &case("drag"));
+                assert_eq!(rig.scrolled(), 0.0, "{}", case("drag"));
+
+                let mut rig = rested();
+                rig.send(Up, [x, y], due + 90);
+                rig.assert_one_adjustment(x, x, &case("stationary release"));
+
+                if overflow == 0.0 { continue; }
+                let mut rig = rested();
+                rig.send(Move, [x, y - 20.0], due + 30);
+                rig.send(Up, [x, y - 20.0], due + 60);
+                assert!(rig.events.is_empty() && (rig.scrolled() - 20.0).abs() < 1.0, "{}: {:?}, scrolled {}", case("scroll"), rig.events, rig.scrolled());
+
+                for removed in [false, true] {
+                    let mut rig = rested();
+                    if removed {
+                        let all = std::mem::replace(&mut rig.hits, HeldTrackRig::hits(&rig.ctx, false));
+                        rig.components.reconcile_long_press_target(&rig.hits);
+                        rig.send(Move, [x + 40.0, y], due + 30);
+                        rig.send(Up, [x + 40.0, y], due + 60);
+                        rig.hits = all;
+                    } else {
+                        rig.send(Cancel, [x, y], due + 30);
+                    }
+                    assert!(rig.events.is_empty() && !rig.components.has_capture(), "{}: {:?}", case("cancel or removal"), rig.events);
+                    rig.send(Down, [x, y], due + 500);
+                    rig.send(Move, [x + 40.0, y], due + 520);
+                    rig.send(Up, [x + 40.0, y], due + 540);
+                    rig.assert_one_adjustment(x, x + 40.0, &case("next press"));
+                }
+            }
+
+            let case = format!("{device}, hold {hold_ms} ms, overflow {overflow}");
+            let mut rig = HeldTrackRig::new(source, hold_ms, overflow);
+            rig.send(Down, [x, y], 10);
+            rig.send(Up, [x, y], due + 50);
+            rig.assert_one_adjustment(x, x, &format!("{case}: late release before any tick"));
+
+            let mut rig = HeldTrackRig::new(source, hold_ms, overflow);
+            rig.send(Down, HeldTrackRig::EMPTY, 10);
+            rig.tick(due);
+            rig.send(Up, HeldTrackRig::EMPTY, due + 50);
+            assert_eq!(rig.events, [ParentedEvent::ViewportHeld], "{case}: the empty viewport keeps its hold");
+
+            let [x, y] = HeldTrackRig::TRACK_WITH_MENU;
+            let mut rig = HeldTrackRig::new(source, hold_ms, overflow);
+            rig.send(Down, [x, y], 10);
+            rig.tick(due);
+            assert_eq!(rig.events, [ParentedEvent::TrackHeld], "{case}: a control's own hold still fires");
+            rig.events.clear();
+            rig.send(Move, [x + 12.0, y], due + 30);
+            rig.send(Move, [x + 40.0, y], due + 60);
+            rig.send(Up, [x + 40.0, y], due + 90);
+            rig.assert_one_adjustment(x, x + 40.0, &format!("{case}: drag after the control's own hold"));
+        }
     }
 }
 

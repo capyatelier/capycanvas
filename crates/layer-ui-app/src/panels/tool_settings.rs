@@ -10881,4 +10881,104 @@ mod tests {
         assert_eq!(bar_expanded(&host, "canvas-bar-more"), Some(false));
         assert!(quad_lit(&s5.scene, bar_copy_r) && !quad_lit(&s5.scene, more_r));
     }
+
+    fn contact_step(
+        s: &mut UiSession<TestRenderer>,
+        host: &mut WorkspaceHost,
+        snap: &mut Arc<UiSnapshot>,
+        (source, vp): (ctk::PointerSource, [f32; 2]),
+        phase: PointerPhase,
+        pos: [f32; 2],
+        at_ns: u64,
+    ) {
+        let mut t_ns = at_ns;
+        let actions = host.dispatch_pointer(PointerEvent::from_source(source, phase, pos, vp, at_ns)).into_ui_actions().collect();
+        sync_host_at(s, host, snap, &mut t_ns, vp, actions);
+    }
+
+    const HELD_BY: [ctk::PointerSource; 2] = [ctk::PointerSource::Touch { id: 1 }, ctk::PointerSource::Pen { tool_id: 1 }];
+
+    #[test]
+    fn fill_tolerance_held_in_the_more_drawer_still_drags_and_still_lets_the_phone_sheet_travel() {
+        const MS: u64 = 1_000_000;
+        for (label, platform, vp, is_phone) in [
+            ("desktop", Platform::Gtk, [1366.0, 900.0], false),
+            ("phone", Platform::Android, [390.0, 844.0], true),
+        ] {
+            for source in HELD_BY {
+                for moves_sheet in [false, true] {
+                    if moves_sheet && !is_phone { continue; }
+                    let case = format!("{label}, {source:?}, moves_sheet {moves_sheet}");
+                    let preset = layer_ui::WorkspacePreset::Painter;
+                    let (mut s, mut host, mut snap, mut t_ns) = preset_host(platform, preset, vp);
+                    let shown = if is_phone { s.state().workspace.layout.phone_tool_settings_bar(preset) } else { s.state().workspace.layout.tool_settings_bar };
+                    let mut setup = vec![UiAction::Invoke { command: CommandId::Fill }];
+                    if !shown { setup.insert(0, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }); }
+                    sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, setup);
+                    open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+                    let track = find_slider_rect(&host, true, &SliderId::ToolSetting("tolerance")).unwrap_or_else(|| panic!("{case}: drawer tolerance"));
+                    let on_track = |fraction: f32| [track.x + track.width * fraction, track.y + track.height * 0.5];
+                    let untouched = setting_value(&s, "tolerance");
+                    let grip_y = |host: &mut WorkspaceHost| a11y_bounds(host, "phone-sheet-grip").map(|(_, r)| r.y);
+                    let sheet_at = grip_y(&mut host);
+                    let (from, down) = (on_track(0.3), t_ns + 1_000 * MS);
+                    let contact = (source, vp);
+
+                    contact_step(&mut s, &mut host, &mut snap, contact, PointerPhase::Down, from, down);
+                    let ticked = host.tick_timers(down + 400 * MS).into_ui_actions().collect();
+                    t_ns = down + 400 * MS;
+                    sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ticked);
+                    assert!(!host.menu_live(), "{case}: resting on the track opens no panel menu");
+
+                    let to = if moves_sheet { [from[0], from[1] + 60.0] } else { on_track(0.8) };
+                    let first = if moves_sheet { [from[0], from[1] + 12.0] } else { [from[0] + 12.0, from[1]] };
+                    contact_step(&mut s, &mut host, &mut snap, contact, PointerPhase::Move, first, down + 430 * MS);
+                    contact_step(&mut s, &mut host, &mut snap, contact, PointerPhase::Move, to, down + 480 * MS);
+                    if moves_sheet {
+                        let travel = grip_y(&mut host).unwrap() - sheet_at.unwrap();
+                        assert!((travel - 60.0).abs() < 2.0, "{case}: the sheet follows by 60, got {travel}");
+                        assert_eq!(setting_value(&s, "tolerance"), untouched, "{case}");
+                    } else {
+                        assert!((setting_value(&s, "tolerance") - 0.8).abs() < 0.05, "{case}: {}", setting_value(&s, "tolerance"));
+                        assert_eq!(grip_y(&mut host), sheet_at, "{case}: the sheet stays");
+                    }
+                    contact_step(&mut s, &mut host, &mut snap, contact, PointerPhase::Up, to, down + 540 * MS);
+                    assert!(!host.menu_live() && !host.has_pointer_capture(), "{case}: the lift leaves nothing behind");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hardness_held_in_brush_settings_opens_its_own_menu_and_a_drag_closes_it_and_carries_on() {
+        use layer_ui_kit::components::form::FormTarget;
+        const MS: u64 = 1_000_000;
+        let vp = [1366.0, 900.0];
+        for source in HELD_BY {
+            let (mut s, mut host, mut snap, mut t_ns) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Painter, vp);
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 },
+                UiAction::Invoke { command: CommandId::EditBrush },
+            ]);
+            t_ns += 1_000 * MS;
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, Vec::new());
+            let node = crate::tests::dialog_node(crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Setting("hardness")), FormTarget::Slider);
+            let track = host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds()).expect("Hardness slider");
+            let on_track = |fraction: f64| [(track.x0 + (track.x1 - track.x0) * fraction) as f32, ((track.y0 + track.y1) * 0.5) as f32];
+            let (from, to, down) = (on_track(0.3), on_track(0.65), t_ns + 1_000 * MS);
+            let contact = (source, vp);
+
+            contact_step(&mut s, &mut host, &mut snap, contact, PointerPhase::Down, from, down);
+            let ticked = host.tick_timers(down + 400 * MS).into_ui_actions().collect();
+            t_ns = down + 400 * MS;
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ticked);
+            assert!(host.menu_live(), "{source:?}: a hold on Hardness opens its menu");
+            contact_step(&mut s, &mut host, &mut snap, contact, PointerPhase::Move, [from[0] + 12.0, from[1]], down + 430 * MS);
+            contact_step(&mut s, &mut host, &mut snap, contact, PointerPhase::Move, to, down + 480 * MS);
+            assert!(!host.menu_live(), "{source:?}: the drag closes the menu");
+            assert!((setting_value(&s, "hardness") - 0.65).abs() < 0.05, "{source:?}: {}", setting_value(&s, "hardness"));
+            contact_step(&mut s, &mut host, &mut snap, contact, PointerPhase::Up, to, down + 540 * MS);
+            assert!(!host.has_pointer_capture(), "{source:?}");
+        }
+    }
 }

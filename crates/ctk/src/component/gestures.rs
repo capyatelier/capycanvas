@@ -400,8 +400,10 @@ impl<C: Component> MountedContacts<C> {
     pub(super) fn deadline(&self) -> Option<u64> {
         if self.suppressed || self.left || self.tap_retired || self.winner.is_some() { return None; }
         let first = self.paths.first()?;
-        let declared_hold = (self.holds() || first.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0))
-            && first.iter().any(|(_, offers)| offers.admits(Intent::Hold, self.paths.len()));
+        let adjusts = self.paths.len() == 1 && first.first().is_some_and(|(_, o)| o.adjusts());
+        let holders = if adjusts { &first[..1] } else { &first[..] };
+        let declared_hold = (self.holds() || holders.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0))
+            && holders.iter().any(|(_, offers)| offers.admits(Intent::Hold, self.paths.len()));
         let silent_exit_hold = self.paths.len() == 1
             && !self.exit_drag_ready
             && first.first().is_some_and(|(_, o)| o.is_exit_or_hold());

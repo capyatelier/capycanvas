@@ -15280,3 +15280,88 @@ fn pen_and_finger_scroll_stops_when_the_pen_takes_a_tool_setting() {
     let flow_value = h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value;
     assert!((flow_value - 0.9).abs() < 0.08, "pen drags Strength to 0.9: {flow_value}");
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SettingContact { Pen, Finger }
+
+impl SettingContact {
+    fn send(self, h: &mut ReproHarness, r: &mut crate::tests::TestRouter, phase: PointerPhase, pos: [f32; 2], now_ns: u64) {
+        use ctk_runtime::router::PenPhase;
+        h.now = now_ns;
+        match (self, phase) {
+            (Self::Finger, _) => { let at = (h.viewport, 1.0); routed_touch(h, r, 1, phase, pos, at, now_ns); }
+            (Self::Pen, PointerPhase::Down) => routed_pen(h, r, PenPhase::Down, pos, now_ns),
+            (Self::Pen, PointerPhase::Move) => routed_pen(h, r, PenPhase::Move, pos, now_ns),
+            (Self::Pen, _) => routed_pen(h, r, PenPhase::Up, pos, now_ns),
+        }
+        r.sync(h.build().scene.hit_regions);
+    }
+}
+
+#[test]
+fn a_tool_setting_held_before_it_moves_takes_the_drag_alone_and_beside_another_setting() {
+    use SettingContact::{Finger, Pen};
+
+    const REST: u64 = 50;
+    let setting = |h: &ReproHarness, id: &'static str, value: f64| {
+        let (_, track, numeric) = find_tool_panel_slider(h, id);
+        slider_point_for(track, &numeric, value)
+    };
+    let value = |h: &ReproHarness, id: &str| f64::from(h.snap.tool_setting(id).unwrap().value);
+    let near = |id: &str, a: f64, b: f64| (a - b).abs() < if id == "size" { 8.0 } else { 0.08 };
+    let travel = |id: &str| if id == "size" { [20.0, 160.0, 60.0] } else { [0.3, 0.8, 0.55] };
+
+    for (held, other) in [("flow", "size"), ("size", "flow")] {
+        for holder in [Pen, Finger] {
+            for (beside, holder_lifts_first) in [(false, true), (true, true), (true, false)] {
+                let case = format!("{holder:?} rests on {held}, beside {other}: {beside}, lifts first: {holder_lifts_first}");
+                let mover = if holder == Pen { Finger } else { Pen };
+                let (mut h, mut r) = routed_tool_settings_harness();
+                let t0 = h.now + MS;
+                let at = |ms: u64| t0 + ms * MS;
+                let [from, to, _] = travel(held).map(|v| setting(&h, held, v));
+                let [other_from, other_to, other_end] = travel(other).map(|v| setting(&h, other, v));
+                let (pen, finger) = if holder == Pen { (from, other_to) } else { (other_to, from) };
+                r.set_palm(if finger[0] < pen[0] { ctk::DrawingHand::Right } else { ctk::DrawingHand::Left }, false);
+                let untouched = value(&h, held);
+                if beside {
+                    mover.send(&mut h, &mut r, PointerPhase::Down, other_from, at(10));
+                    mover.send(&mut h, &mut r, PointerPhase::Move, other_to, at(30));
+                    assert!(near(other, value(&h, other), travel(other)[1]), "{case}: {}", value(&h, other));
+                }
+
+                holder.send(&mut h, &mut r, PointerPhase::Down, from, at(REST));
+                holder.send(&mut h, &mut r, PointerPhase::Move, [from[0] + 6.8, from[1]], at(REST + 392));
+                h.now = at(REST + 400);
+                let ticked = h.host.tick_timers(h.now);
+                apply_routed(&mut h, ticked);
+                r.sync(h.build().scene.hit_regions);
+                assert!(!h.host.menu_live(), "{case}: resting on a setting opens no menu");
+                assert_eq!(value(&h, held), untouched, "{case}: resting alone changes nothing");
+
+                holder.send(&mut h, &mut r, PointerPhase::Move, [from[0] + 10.0, from[1]], at(REST + 429));
+                holder.send(&mut h, &mut r, PointerPhase::Move, to, at(REST + 520));
+                assert!(near(held, value(&h, held), travel(held)[1]), "{case}: {}", value(&h, held));
+
+                let (holder_end, mover_end) = (at(REST + 600), at(REST + 640));
+                let other_value = if beside {
+                    mover.send(&mut h, &mut r, PointerPhase::Move, other_end, at(REST + 540));
+                    assert!(near(other, value(&h, other), travel(other)[2]), "{case}: {}", value(&h, other));
+                    travel(other)[2]
+                } else {
+                    value(&h, other)
+                };
+                if beside && !holder_lifts_first {
+                    mover.send(&mut h, &mut r, PointerPhase::Up, other_end, holder_end);
+                    holder.send(&mut h, &mut r, PointerPhase::Up, to, mover_end);
+                } else {
+                    holder.send(&mut h, &mut r, PointerPhase::Up, to, holder_end);
+                    if beside { mover.send(&mut h, &mut r, PointerPhase::Up, other_end, mover_end); }
+                }
+                assert!(near(held, value(&h, held), travel(held)[1]), "{case}: {}", value(&h, held));
+                assert!(near(other, value(&h, other), other_value), "{case}: {}", value(&h, other));
+                assert!(!h.host.has_pointer_capture() && !h.host.menu_live(), "{case}: both contacts let go");
+            }
+        }
+    }
+}
