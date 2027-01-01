@@ -763,22 +763,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.controls.active_settings.iter().any(|e| matches!(&e.kind, SettingEditKind::Brush(b) if b.preset == preset && b.erasing == erasing))
     }
 
-    fn brush_setting_target(&self, id: &str) -> Option<(u32, bool, bool)> {
-        if matches!(id, SIMPLIFY_AMOUNT | TEXT_BEND | text_balloon::BALLOON_MARGIN | "liquify_amount" | "drying_time"
-            | rulers::GUIDE_OPACITY | rulers::GUIDE_THICKNESS | rulers::GUIDE_LINES)
-            || ["tonal_", "selection_", "transform_", "figure_", "crop_", "ruler_"].iter().any(|p| id.starts_with(p))
-            || self.refining_edge()
-            || (self.layer_interaction.tool.region().is_some()
-                || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. })) && id != "opacity"
-        { return None; }
-        if id == "size" {
-            if self.selected_vector_outline_width().is_some()
-                || matches!(self.layer_interaction.tool, LayerCanvasTool::Text | LayerCanvasTool::Balloon | LayerCanvasTool::CorrectLine) { return None; }
-            if matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) && let Some(pen) = self.vector_figure_pen() { return Some((pen, false, true)); }
-        }
-        (self.tool_setting_offered(id) || self.bound_setting(id).is_some()).then_some((self.state.brush.preset, self.is_erasing(), false))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn plan_brush_preview(
         &mut self, exclude: Option<ContactId>, preset: u32, erasing: bool, figure_outline: bool,
@@ -886,14 +870,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         let shown = self.shown_setting_value(&setting_id);
         let open_text_before = self.open_text_layer();
         let mut brush_sync = None;
-        let (kind, mut change) = if setting_id == "size" && (self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) {
+        use crate::session::SettingRoute::*;
+        let route = self.setting_route(&setting_id);
+        let brush_target = match route {
+            FigurePen(pen) => Some((pen, false, true)),
+            Brush => Some((self.state.brush.preset, self.is_erasing(), false)),
+            OutlineWidth | Liquify | Simplify | TextBend | TextSize | BalloonMargin | CorrectLine
+            | DryingTime | Tonal | Region | SelectionBrush | Selection | Transform | Figure
+            | Crop | RefineEdge | GuideLook | Ruler => None,
+        };
+        let (kind, mut change) = if route == OutlineWidth {
             let gid = self.edit_last_stroke.alloc_gesture_id();
             let (r, wake) = self.edit_selected_vector_width(initial_value, Some(ContactPhase::Down), gid)?.unwrap_or((regions::BRUSH, false));
             (SettingEditKind::VectorWidth { engine_gesture_id: gid }, self.changed(r, wake))
-        } else if setting_id == "liquify_amount" {
+        } else if route == Liquify {
             self.liquify_contact(ContactPhase::Down)?;
             (SettingEditKind::Liquify, self.changed(regions::BRUSH | regions::COMMANDS, true))
-        } else if let Some((preset, erasing, figure_outline)) = self.brush_setting_target(&setting_id) {
+        } else if let Some((preset, erasing, figure_outline)) = brush_target {
+            if route == Brush { self.require_setting_offered(route, &setting_id)?; }
             if !figure_outline && self.edit_last_stroke.enabled {
                 let before_value = tool_settings::value(self.engine.configured_brush(), &setting_id).ok_or("This setting is not used by the selected tool")?;
                 let gid = self.edit_last_stroke.alloc_gesture_id();

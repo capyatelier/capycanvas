@@ -9049,104 +9049,102 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingRoute {
+    Simplify, TextBend, OutlineWidth, TextSize, BalloonMargin, FigurePen(u32), CorrectLine, Liquify,
+    DryingTime, Tonal, Region, SelectionBrush, Selection, Transform, Figure, Crop, RefineEdge, GuideLook, Ruler, Brush,
+}
+
+impl<R: CanvasRenderer> UiSession<R> {
+    pub(crate) fn setting_route(&self, id: &str) -> SettingRoute {
+        use SettingRoute::*;
+        if id == SIMPLIFY_AMOUNT { Simplify }
+        else if id == TEXT_BEND { TextBend }
+        else if id == "size" && (self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) { OutlineWidth }
+        else if id == "size" && matches!(self.layer_interaction.tool, LayerCanvasTool::Text | LayerCanvasTool::Balloon) { TextSize }
+        else if id == text_balloon::BALLOON_MARGIN { BalloonMargin }
+        else if id == "size" && matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) && let Some(pen) = self.vector_figure_pen() { FigurePen(pen) }
+        else if id == "size" && self.layer_interaction.tool == LayerCanvasTool::CorrectLine { CorrectLine }
+        else if id == "liquify_amount" { Liquify }
+        else if id == "drying_time" { DryingTime }
+        else if id.starts_with("tonal_") { Tonal }
+        else if (self.layer_interaction.tool.region().is_some()
+            || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
+            && id != "opacity" && !id.starts_with("selection_") { Region }
+        else if id.starts_with("selection_brush_") { SelectionBrush }
+        else if id.starts_with("selection_") { Selection }
+        else if id.starts_with("transform_") { Transform }
+        else if id.starts_with("figure_") { Figure }
+        else if id.starts_with("crop_") { Crop }
+        else if self.refining_edge() { RefineEdge }
+        else if [rulers::GUIDE_OPACITY, rulers::GUIDE_THICKNESS, rulers::GUIDE_LINES].contains(&id) { GuideLook }
+        else if id.starts_with("ruler_") { Ruler }
+        else { Brush }
+    }
+
+    pub(crate) fn require_setting_offered(&self, route: SettingRoute, id: &str) -> Result<(), String> {
+        use SettingRoute::*;
+        if matches!(route, Simplify | TextBend | OutlineWidth | TextSize | BalloonMargin | FigurePen(_) | CorrectLine | Liquify | DryingTime | Tonal)
+            || self.tool_setting_offered(id) || self.bound_setting(id).is_some()
+        {
+            Ok(())
+        } else {
+            Err("This setting is not used by the selected tool".into())
+        }
+    }
 
     pub(super) fn apply_tool_setting(&mut self, id: String, value: f32, record_history: bool) -> GateResult<(u32, bool, bool)> {
         use regions::{BRUSH, COMMANDS, DOCUMENT, SETTINGS, SETTINGS_BAR};
-        if id == SIMPLIFY_AMOUNT {
-            self.set_simplify_amount(value)?;
-            return Ok((SETTINGS_BAR, true, false));
-        }
-        if id == TEXT_BEND {
-            self.set_text_bend(value)?;
-            return Ok((SETTINGS_BAR, true, false));
-        }
-        if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None, 0)? {
-            return Ok((regions, wake, false));
-        }
-        if id == "size" && matches!(self.layer_interaction.tool, LayerCanvasTool::Text | LayerCanvasTool::Balloon) {
-            let change = self.set_text_size(value)?;
-            return Ok((change.regions, change.canvas_wake, false));
-        }
-        if id == text_balloon::BALLOON_MARGIN {
-            self.set_balloon_margin_setting(value)?;
-            self.refresh_tools();
-            return Ok((BRUSH, false, false));
-        }
-        if id == "size" && self.set_vector_figure_width(value)? {
-            return Ok((BRUSH, false, false));
-        }
-        if id == "size" && self.set_correct_line_size(value)? {
-            return Ok((BRUSH, true, false));
-        }
-        if id == "liquify_amount" {
-            self.adjust_liquify(value)?;
-            return Ok((if self.liquify_preview_active() { BRUSH } else { BRUSH | DOCUMENT | COMMANDS }, true, false));
-        }
-        if id == "drying_time" {
-            if !self.tool_setting_offered(&id) {
-                return Err("This setting is not used by the selected tool".into());
+        use SettingRoute::*;
+        let route = self.setting_route(&id);
+        self.require_setting_offered(route, &id)?;
+        match route {
+            Simplify => { self.set_simplify_amount(value)?; Ok((SETTINGS_BAR, true, false)) }
+            TextBend => { self.set_text_bend(value)?; Ok((SETTINGS_BAR, true, false)) }
+            OutlineWidth => Ok(self.edit_selected_vector_width(Some(value), None, 0)?.map_or((0, false, false), |(r, wake)| (r, wake, false))),
+            TextSize => { let change = self.set_text_size(value)?; Ok((change.regions, change.canvas_wake, false)) }
+            BalloonMargin => { self.set_balloon_margin_setting(value)?; self.refresh_tools(); Ok((BRUSH, false, false)) }
+            FigurePen(_) => { self.set_vector_figure_width(value)?; Ok((BRUSH, false, false)) }
+            CorrectLine => { self.set_correct_line_size(value)?; Ok((BRUSH, true, false)) }
+            Liquify => { self.adjust_liquify(value)?; Ok((if self.liquify_preview_active() { BRUSH } else { BRUSH | DOCUMENT | COMMANDS }, true, false)) }
+            DryingTime => {
+                if !self.tool_setting_offered(&id) { return Err("This setting is not used by the selected tool".into()); }
+                let changed_drying = self.set_watercolor_drying(value)?;
+                Ok((if changed_drying { BRUSH | SETTINGS } else { 0 }, false, changed_drying))
             }
-            let changed_drying = self.set_watercolor_drying(value)?;
-            return Ok((if changed_drying { BRUSH | SETTINGS } else { 0 }, false, changed_drying));
+            Tonal => {
+                if !self.tonal_active() { return Err("Choose Tonal range first".into()); }
+                self.selection_tools.options.tonal.edit(&id, value, &self.state.localization)?;
+                self.queue_tonal(None)?;
+                self.refresh_tools();
+                Ok((BRUSH | COMMANDS, true, false))
+            }
+            Region => { self.edit_region_setting(&id, value)?; self.refresh_tools(); Ok((BRUSH, false, false)) }
+            SelectionBrush => { self.selection_tools.options.brush.edit(&id, value, &self.state.localization)?; self.refresh_tools(); Ok((BRUSH, true, false)) }
+            Selection => {
+                self.selection_tools.options.edit(&id, value, &self.state.localization)?;
+                self.abandon_region();
+                if self.tonal_active() { self.queue_tonal(None)?; }
+                self.refresh_tools();
+                Ok((BRUSH, true, false))
+            }
+            Transform => { self.set_transform_control(&id, value)?; Ok((BRUSH, true, false)) }
+            Figure => { self.figure_options.edit(&id, value, &self.state.localization)?; self.refresh_tools(); Ok((BRUSH, false, false)) }
+            Crop => { self.set_crop_control(&id, value)?; Ok((BRUSH | DOCUMENT, true, false)) }
+            RefineEdge => { self.set_edge_control(&id, value)?; Ok((BRUSH | DOCUMENT, true, false)) }
+            GuideLook => Ok((BRUSH | DOCUMENT | SETTINGS, true, self.set_guide_look(&id, value)?)),
+            Ruler => { self.set_ruler_control(&id, value, record_history)?; Ok((BRUSH | DOCUMENT, true, false)) }
+            Brush => {
+                if let Some(entry) = tool_settings::dynamic(&id).filter(|_| value == 0.0) && let Some(session) = self.brush_settings.as_mut() {
+                    session.held_responses.insert(entry.id);
+                }
+                let edits = self.setting_edits(&id, value);
+                self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), record_history, false)?;
+                Ok((BRUSH, self.edit_last_stroke.enabled, false))
+            }
         }
-        if id.starts_with("tonal_") {
-            if !self.tonal_active() { return Err("Choose Tonal range first".into()); }
-            self.selection_tools.options.tonal.edit(&id, value, &self.state.localization)?;
-            self.queue_tonal(None)?;
-            self.refresh_tools();
-            return Ok((BRUSH | COMMANDS, true, false));
-        } else if !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() {
-            return Err("This setting is not used by the selected tool".into());
-        }
-        if (self.layer_interaction.tool.region().is_some() || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
-            && id != "opacity" && !id.starts_with("selection_")
-        {
-            self.edit_region_setting(&id, value)?;
-            self.refresh_tools();
-            return Ok((BRUSH, false, false));
-        }
-        if id.starts_with("selection_brush_") {
-            self.selection_tools.options.brush.edit(&id, value, &self.state.localization)?;
-            self.refresh_tools();
-            return Ok((BRUSH, true, false));
-        }
-        if id.starts_with("selection_") {
-            self.selection_tools.options.edit(&id, value, &self.state.localization)?;
-            self.abandon_region();
-            if self.tonal_active() { self.queue_tonal(None)?; }
-            self.refresh_tools();
-            return Ok((BRUSH, true, false));
-        }
-        if id.starts_with("transform_") {
-            self.set_transform_control(&id, value)?;
-            return Ok((BRUSH, true, false));
-        }
-        if id.starts_with("figure_") {
-            self.figure_options.edit(&id, value, &self.state.localization)?;
-            self.refresh_tools();
-            return Ok((BRUSH, false, false));
-        }
-        if id.starts_with("crop_") {
-            self.set_crop_control(&id, value)?;
-            return Ok((BRUSH | DOCUMENT, true, false));
-        }
-        if self.refining_edge() {
-            self.set_edge_control(&id, value)?;
-            return Ok((BRUSH | DOCUMENT, true, false));
-        }
-        if [rulers::GUIDE_OPACITY, rulers::GUIDE_THICKNESS, rulers::GUIDE_LINES].contains(&id.as_str()) {
-            return Ok((BRUSH | DOCUMENT | SETTINGS, true, self.set_guide_look(&id, value)?));
-        }
-        if id.starts_with("ruler_") {
-            self.set_ruler_control(&id, value, record_history)?;
-            return Ok((BRUSH | DOCUMENT, true, false));
-        }
-        if let Some(entry) = tool_settings::dynamic(&id).filter(|_| value == 0.0) && let Some(session) = self.brush_settings.as_mut() {
-            session.held_responses.insert(entry.id);
-        }
-        let edits = self.setting_edits(&id, value);
-        self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), record_history, false)?;
-        Ok((BRUSH, self.edit_last_stroke.enabled, false))
     }
 
     pub(super) fn plan_setting_edits(

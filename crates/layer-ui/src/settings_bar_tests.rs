@@ -4096,3 +4096,155 @@ fn five_sliders_fit_on_wide_bar_and_overflow_line_marks_exact_prefix() {
     assert!(phone_sc2.items.iter().any(|r| r.id == sc2.entries[extra_idx].id));
     assert_eq!(sc2.overflow_line_index(|id| phone_sc2.items.iter().any(|r| r.id == id)), None);
 }
+
+#[test]
+fn setting_route_places_and_edit_kind_cover_every_variant() {
+    use crate::control_offers::{BarTap, ContactId, EditPlaces, SettingEditKind};
+    use crate::session::SettingRoute;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind { VectorWidth, Liquify, Brush { figure_outline: bool }, Setting }
+
+    let route_index = |r: SettingRoute| -> usize {
+        use SettingRoute::*;
+        match r {
+            Simplify => 0, TextBend => 1, OutlineWidth => 2, TextSize => 3, BalloonMargin => 4,
+            FigurePen(_) => 5, CorrectLine => 6, Liquify => 7, DryingTime => 8, Tonal => 9,
+            Region => 10, SelectionBrush => 11, Selection => 12, Transform => 13, Figure => 14,
+            Crop => 15, RefineEdge => 16, GuideLook => 17, Ruler => 18, Brush => 19,
+        }
+    };
+    fn vector_session() -> UiSession<Recorder> {
+        use layer_core::authored::vector::{
+            Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject,
+        };
+        let mut s = session(Platform::Gtk);
+        layer(&mut s, LayerAction::NewVector);
+        let handle = s.engine.document().working.occurrence.unwrap();
+        let geom = PathGeometry::new(vec![Subpath::new(&[Anchor::corner([150., 220.]), Anchor::corner([450., 220.])], false)]).unwrap();
+        let style = Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 24.))]);
+        let edit = s.engine.document()
+            .vector_object_edit(handle, VectorObject::from_records(vec![Record::Path(PathItem::new(ItemId(1), Arc::new(geom), Arc::new(style)))]))
+            .unwrap();
+        s.engine.apply_edit(edit).unwrap();
+        s.refresh_document();
+        s
+    }
+    fn selected_outline_session() -> UiSession<Recorder> {
+        let mut s = vector_session();
+        invoke(&mut s, CommandId::Move);
+        let pt = surface_at(&s, [300., 220.]);
+        press(&mut s, 10, &[pt, pt]);
+        assert!(s.selected_vector_outline_width().is_some());
+        s
+    }
+    fn figure_pen_session() -> UiSession<Recorder> {
+        let mut s = vector_session();
+        invoke(&mut s, CommandId::Figure);
+        s
+    }
+    fn refine_edge_session() -> UiSession<Recorder> {
+        let mut s = filled_selection_session();
+        invoke(&mut s, CommandId::RefineEdge);
+        assert!(s.refining_edge());
+        s
+    }
+    let tool_session = |cmd: CommandId| move || {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, cmd);
+        s
+    };
+    let vector_tool_session = |cmd: CommandId| move || {
+        let mut s = vector_session();
+        invoke(&mut s, cmd);
+        s
+    };
+    let expected_pen = figure_pen_session().vector_figure_pen().expect("vector figure pen");
+
+    type MakeSession = Box<dyn Fn() -> UiSession<Recorder>>;
+    let cases: Vec<(&str, &str, MakeSession, SettingRoute, EditPlaces, Kind)> = vec![
+        ("simplify", SIMPLIFY_AMOUNT, Box::new(|| session(Platform::Gtk)), SettingRoute::Simplify, EditPlaces::DRAWING, Kind::Setting),
+        ("text_bend", TEXT_BEND, Box::new(|| session(Platform::Gtk)), SettingRoute::TextBend, EditPlaces::DRAWING, Kind::Setting),
+        ("outline_width", "size", Box::new(selected_outline_session), SettingRoute::OutlineWidth, EditPlaces::DRAWING, Kind::VectorWidth),
+        ("text_size", "size", Box::new(tool_session(CommandId::Text)), SettingRoute::TextSize, EditPlaces::DRAWING, Kind::Setting),
+        ("balloon_margin", text_balloon::BALLOON_MARGIN, Box::new(tool_session(CommandId::Balloon)), SettingRoute::BalloonMargin, EditPlaces::DRAWING, Kind::Setting),
+        ("figure_pen", "size", Box::new(figure_pen_session), SettingRoute::FigurePen(expected_pen), EditPlaces::BRUSH, Kind::Brush { figure_outline: true }),
+        ("correct_line", "size", Box::new(vector_tool_session(CommandId::CorrectLine)), SettingRoute::CorrectLine, EditPlaces::BRUSH, Kind::Setting),
+        ("liquify", "liquify_amount", Box::new(tool_session(CommandId::Liquify)), SettingRoute::Liquify, EditPlaces::DRAWING, Kind::Liquify),
+        ("drying_time", "drying_time", Box::new(|| { let mut s = session(Platform::Gtk); s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap(); s }), SettingRoute::DryingTime, EditPlaces::BRUSH, Kind::Setting),
+        ("tonal", "tonal_tolerance", Box::new(tool_session(CommandId::TonalSelect)), SettingRoute::Tonal, EditPlaces::DRAWING, Kind::Setting),
+        ("region_fill", "tolerance", Box::new(tool_session(CommandId::Fill)), SettingRoute::Region, EditPlaces::BRUSH, Kind::Setting),
+        ("region_lasso_grain", "grain_depth", Box::new(tool_session(CommandId::LassoFill)), SettingRoute::Region, EditPlaces::BRUSH, Kind::Setting),
+        ("region_gradient_grain", "grain_depth", Box::new(tool_session(CommandId::Gradient)), SettingRoute::Region, EditPlaces::BRUSH, Kind::Setting),
+        ("selection_brush", "selection_brush_size", Box::new(tool_session(CommandId::SelectionBrush)), SettingRoute::SelectionBrush, EditPlaces::BRUSH, Kind::Setting),
+        ("selection", "selection_feather", Box::new(tool_session(CommandId::Select)), SettingRoute::Selection, EditPlaces::BRUSH, Kind::Setting),
+        ("transform", "transform_scale", Box::new(|| session(Platform::Gtk)), SettingRoute::Transform, EditPlaces::DRAWING, Kind::Setting),
+        ("figure", "figure_roundness", Box::new(tool_session(CommandId::Figure)), SettingRoute::Figure, EditPlaces::BRUSH, Kind::Setting),
+        ("crop", "crop_angle", Box::new(tool_session(CommandId::Crop)), SettingRoute::Crop, EditPlaces::DRAWING, Kind::Setting),
+        ("refine_edge", "size", Box::new(refine_edge_session), SettingRoute::RefineEdge, EditPlaces::DRAWING, Kind::Setting),
+        ("refine_edge_drying_places", "drying_time", Box::new(refine_edge_session), SettingRoute::DryingTime, EditPlaces::DRAWING, Kind::Setting),
+        ("guide_look", rulers::GUIDE_OPACITY, Box::new(|| session(Platform::Gtk)), SettingRoute::GuideLook, EditPlaces::DRAWING, Kind::Setting),
+        ("ruler", "ruler_divisions", Box::new(|| session(Platform::Gtk)), SettingRoute::Ruler, EditPlaces::DRAWING, Kind::Setting),
+        ("brush", "size", Box::new(|| session(Platform::Gtk)), SettingRoute::Brush, EditPlaces::BRUSH, Kind::Brush { figure_outline: false }),
+        ("region_opacity_brush", "opacity", Box::new(tool_session(CommandId::Fill)), SettingRoute::Brush, EditPlaces::BRUSH, Kind::Brush { figure_outline: false }),
+    ];
+
+    let mut seen = [false; 20];
+    let cid = ContactId::new(1, std::num::NonZeroU64::new(1).unwrap());
+    for (name, id, make, want_route, want_places, want_kind) in cases {
+        let mut s = make();
+        let route = s.setting_route(id);
+        assert_eq!(route, want_route, "{name}: route");
+        assert_eq!(s.setting_places(id), want_places, "{name}: places");
+        seen[route_index(route)] = true;
+        s.begin_setting_edit(ControlSurface::Toolbar, id.into(), cid, None, false, false, BarTap::default()).unwrap();
+        let got_kind = match &s.controls.setting(cid).expect("active setting").kind {
+            SettingEditKind::VectorWidth { .. } => Kind::VectorWidth,
+            SettingEditKind::Liquify => Kind::Liquify,
+            SettingEditKind::Brush(b) => Kind::Brush { figure_outline: b.figure_outline },
+            SettingEditKind::LiveBrush { .. } => Kind::Brush { figure_outline: false },
+            SettingEditKind::Setting { .. } => Kind::Setting,
+        };
+        assert_eq!(got_kind, want_kind, "{name}: kind");
+    }
+    assert!(seen.iter().all(|&hit| hit), "every SettingRoute variant covered: {seen:?}");
+
+    let mut scrub = selected_outline_session();
+    scrub.begin_vector_width_scrub(77);
+    scrub.layer_interaction.tool = LayerCanvasTool::Paint;
+    assert!(scrub.selected_vector_outline_width().is_none());
+    assert_eq!(scrub.setting_route("size"), SettingRoute::OutlineWidth);
+    assert_eq!(scrub.setting_places("size"), EditPlaces::DRAWING);
+    scrub.begin_setting_edit(ControlSurface::Toolbar, "size".into(), cid, None, false, false, BarTap::default()).unwrap();
+    assert!(matches!(scrub.controls.setting(cid).unwrap().kind, SettingEditKind::VectorWidth { .. }));
+}
+
+#[test]
+fn unoffered_brush_setting_down_refuses_before_editing_in_normal_and_live_modes() {
+    use crate::control_offers::{BarTap, ContactId};
+    use crate::session_gate::GateError;
+
+    let cid = ContactId::new(1, std::num::NonZeroU64::new(1).unwrap());
+    for live in [false, true] {
+        let mut s = session(Platform::Gtk);
+        let preset = s.state.brush.preset;
+        s.dispatch(UiAction::SetBrushSize { value: 32.0 }).unwrap();
+        if live {
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+            invoke(&mut s, CommandId::EditLastStroke);
+        }
+        let stored_before = s.tools.brush(preset).unwrap().diameter;
+        let shown_before = s.state.brush.diameter;
+        assert!((stored_before - 32.0).abs() < 1e-3);
+        assert!((shown_before - 32.0).abs() < 1e-3);
+
+        invoke(&mut s, CommandId::Move);
+        if live { s.edit_last_stroke.enabled = true; }
+        let err = s.begin_setting_edit(ControlSurface::Toolbar, "size".into(), cid, Some(90.0), false, false, BarTap::default()).unwrap_err();
+        assert!(matches!(err, GateError::Failed(ref msg) if msg == "This setting is not used by the selected tool"), "live={live}: {err:?}");
+        assert!(s.controls.active_settings.is_empty(), "live={live}: no active setting left behind");
+        assert!((s.tools.brush(preset).unwrap().diameter - stored_before).abs() < 1e-3, "live={live}: stored size unchanged");
+        assert!((s.state.brush.diameter - shown_before).abs() < 1e-3, "live={live}: shown size unchanged");
+        assert!((s.engine.configured_brush().diameter - shown_before).abs() < 1e-3, "live={live}: engine brush unchanged");
+    }
+}

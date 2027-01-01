@@ -1353,23 +1353,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn setting_places(&self, id: &str) -> EditPlaces {
-        if id == SIMPLIFY_AMOUNT
-            || id == TEXT_BEND
-            || id == text_balloon::BALLOON_MARGIN
-            || id == "liquify_amount"
-            || id.starts_with("tonal_")
-            || id.starts_with("transform_")
-            || id.starts_with("crop_")
-            || id.starts_with("ruler_")
-            || [rulers::GUIDE_OPACITY, rulers::GUIDE_THICKNESS, rulers::GUIDE_LINES].contains(&id)
-            || self.refining_edge()
-            || (id == "size" && (self.selected_vector_outline_width().is_some()
-                || self.vector_moves.width_scrub.is_some()
-                || matches!(self.layer_interaction.tool, LayerCanvasTool::Text | LayerCanvasTool::Balloon)))
-        {
-            EditPlaces::DRAWING
-        } else {
-            EditPlaces::BRUSH
+        use crate::session::SettingRoute::*;
+        match self.setting_route(id) {
+            Simplify | TextBend | OutlineWidth | TextSize | BalloonMargin | Liquify | Tonal | Transform | Crop | RefineEdge | GuideLook | Ruler => EditPlaces::DRAWING,
+            FigurePen(_) | CorrectLine | DryingTime | Region | SelectionBrush | Selection | Figure | Brush => {
+                if self.refining_edge() { EditPlaces::DRAWING } else { EditPlaces::BRUSH }
+            }
         }
     }
 
