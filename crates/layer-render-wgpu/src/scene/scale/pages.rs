@@ -882,7 +882,7 @@ impl Store {
         }
         self.expected=Some(frame);self.victims.epoch+=1;
     }
-    fn touch(&mut self,key:&Key) {self.changes.push(Change::Page(key.clone()));}
+    fn touch(&mut self,key:&Key) {if key.source.is_none() {self.changes.push(Change::Page(key.clone()));}}
     fn confirm(&mut self) {
         let changes=&mut self.changes;
         self.unconfirmed.retain(|(submission,key)| {
@@ -944,7 +944,6 @@ impl Store {
             self.submission_slots+=(page.coverage.submissions.capacity()-submissions) as u64;
             self.clock+=1;
             page.written_at=self.clock;
-            self.changes.push(Change::Page(key.clone()));
         }
         let before=page.versions.capacity();
         page.versions.insert(coordinate,recorded);
@@ -1374,8 +1373,7 @@ impl Store {
         page.priority=self.victims.inflation.saturating_add(page.value);self.victims.touch(page);
         let pin=page.pin(&self.pinned);encoder.hold(pin);
         let coordinate=coordinates(area,page.coverage.written.level).next().expect("nonempty committed unit");
-        self.changes.push(Change::Page(key.clone()));
-        if key.source.is_none() {self.unconfirmed.push((encoder.submission(),key.clone()));}
+        if key.source.is_none() {self.changes.push(Change::Page(key.clone()));self.unconfirmed.push((encoder.submission(),key.clone()));}
         page.versions.remove(&coordinate);
         if let Some(Accepted {recorded,..})=accepted {
             assert!(recorded.key==key && recorded.region==area);
@@ -1968,7 +1966,7 @@ impl Cells {
             Some(events)=>for change in events {
                 match change {
                     Change::Reset=>for cell in &mut self.cells {cell.invalidate();},
-                    Change::Page(key) if key.source.is_none() && key.extent==plan.extent && key.level==plan.level && key.expression==template.expression=>
+                    Change::Page(key) if key.extent==plan.extent && key.level==plan.level && key.expression==template.expression=>
                         for index in Self::reached(plan,key.plan().bounds) {
                             let cell=&mut self.cells[index];
                             if !cell.current || key.format==wgpu::TextureFormat::Rgba32Float && cell.shown.as_ref().is_some_and(|shown|!shown.exact) {cell.queue();}
@@ -3251,6 +3249,20 @@ pub(super) mod query_tests {
             for _ in 0..=Changes::KEPT {store.changes.push(Change::Keys(cache.plan.level+1,DocRect::default(),None));}
         }
         assert_eq!(project(&mut r),PixelRect::EMPTY,"an overflowed log copies no unchanged cell into the window");
+    }
+
+    #[test]
+    fn more_written_layer_tiles_than_the_change_log_keeps_leave_every_cell_current() {
+        let document=super::super::tests::document_at([1024,512]);
+        let (r,_)=settled_view(&document);
+        let cache=r.scale_display.as_ref().unwrap();
+        assert!(table(cache).cells.iter().all(quiet));
+        {
+            let key=Key {source:Some(SourceTarget::Paint(layer_core::PaintHandle::from_index(0))),..cache.page_key(cache.graph.root.clone().unwrap(),cache.plan.bounds)};
+            let mut store=cache.pages.lock().unwrap();
+            for _ in 0..=Changes::KEPT {store.touch(&key);}
+        }
+        assert!(table(cache).cells.iter().all(quiet),"layer tiles that no cell reads mark no cell out of date");
     }
 
     #[test]
