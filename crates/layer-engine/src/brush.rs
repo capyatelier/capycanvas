@@ -1719,8 +1719,7 @@ impl DabGenerator {
         let (mut done_pts, mut exceeded) = (0usize, false);
         let damage = generator.append_points_checked(
             &stroke.points, &stroke.rests, &stroke.brush, stroke.pen_up, output, |g, out| {
-                let total = (out.len() - start) + g.second_hits.len()
-                    + g.second.as_ref().map_or(0, |s| s.staged_taper.len());
+                let total = (out.len() - start) + g.pending_second_dabs();
                 if g.budget_exceeded() || max_dabs.is_some_and(|cap| total > cap) {
                     exceeded = true;
                     return false;
@@ -1860,14 +1859,24 @@ impl DabGenerator {
         }
     }
 
-    fn forward_second(&mut self, f: impl FnOnce(&mut SecondGenerator, &mut Vec<Dab>) -> Rect) -> Rect {
-        if self.budget_exceeded { return Rect::EMPTY; }
-        let Some(second) = self.second.as_mut() else { return Rect::EMPTY; };
+    pub(crate) fn pending_second_dabs(&self) -> usize {
+        self.second_hits.len() + self.second.as_ref().map_or(0, |s| s.staged_taper.len())
+    }
+
+    fn reserve_second_budget(&mut self) -> bool {
+        if self.budget_exceeded { return false; }
+        let pending = self.pending_second_dabs();
+        let Some(second) = self.second.as_mut() else { return false; };
         if let Some(limit) = self.dab_budget {
-            let used = self.budget_emitted + self.second_hits.len() + second.staged_taper.len();
-            if used >= limit { self.budget_exceeded = true; return Rect::EMPTY; }
+            if self.budget_emitted.saturating_add(pending) >= limit { self.budget_exceeded = true; return false; }
             second.generator.dab_budget = Some(limit.saturating_sub(self.budget_emitted));
         }
+        true
+    }
+
+    fn forward_second(&mut self, f: impl FnOnce(&mut SecondGenerator, &mut Vec<Dab>) -> Rect) -> Rect {
+        if !self.reserve_second_budget() { return Rect::EMPTY; }
+        let Some(second) = self.second.as_mut() else { return Rect::EMPTY; };
         let mut raw = std::mem::take(&mut second.scratch);
         raw.clear();
         f(second, &mut raw);
@@ -1882,6 +1891,7 @@ impl DabGenerator {
     }
 
     fn forward_second_rest(&mut self, silence_micros: u32) -> Option<Rect> {
+        if !self.reserve_second_budget() { return None; }
         let second = self.second.as_mut()?;
         let mut raw = std::mem::take(&mut second.scratch);
         raw.clear();

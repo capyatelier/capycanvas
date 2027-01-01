@@ -786,6 +786,7 @@ pub(crate) fn resolve_live_brush_and_style(
 pub(crate) fn stage_tapered_stroke(
     points: &[layer_core::StrokePoint],
     taper_cuts: &[u32],
+    mut rests: &[(u32, u32)],
     pen_up: bool,
     brush: &BrushSnapshot,
     generator: &mut DabGenerator,
@@ -807,8 +808,11 @@ pub(crate) fn stage_tapered_stroke(
         } else {
             generator.append_committed(point, brush, &mut fed);
         }
+        generator.append_rests_after(end, &mut rests, brush, &mut fed);
         staged_count = staged_count.saturating_add(fed.len());
-        if generator.budget_exceeded() || max_dabs.is_some_and(|limit| staged_count > limit) {
+        if generator.budget_exceeded()
+            || max_dabs.is_some_and(|limit| staged_count.saturating_add(generator.pending_second_dabs()) > limit)
+        {
             return None;
         }
         replica.stage(generator, fed.drain(..), end);
@@ -818,7 +822,9 @@ pub(crate) fn stage_tapered_stroke(
     }
     generator.finish(brush, &mut fed);
     staged_count = staged_count.saturating_add(fed.len());
-    if generator.budget_exceeded() || max_dabs.is_some_and(|limit| staged_count > limit) {
+    if generator.budget_exceeded()
+        || max_dabs.is_some_and(|limit| staged_count.saturating_add(generator.pending_second_dabs()) > limit)
+    {
         return None;
     }
     replica.stage(generator, fed.drain(..), count);
@@ -850,7 +856,7 @@ fn generate_live_dabs(
         return Ok((dabs, Rect::EMPTY));
     }
     if crate::brush::tapers(brush) {
-        let mut replica = stage_tapered_stroke(points, taper_cuts, pen_up, brush, &mut generator, Some(max_dabs))
+        let mut replica = stage_tapered_stroke(points, taper_cuts, live_holds, pen_up, brush, &mut generator, Some(max_dabs))
             .ok_or(LiveEditNotice::TooManyDabs)?;
         let mut exceeded = false;
         replica.release(&generator, brush, Release::All, |slice| {

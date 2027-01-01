@@ -5658,9 +5658,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 generator.begin_taper(&active.brush);
                 let mut replica = HeldStroke::with_cuts(held.cuts());
                 let mut fed = Vec::new();
+                let mut rests = active.rests.as_slice();
                 for (index, point) in self.builder.real_points()[..held.fed() as usize].iter().copied().enumerate() {
                     let end = index as u32 + 1;
                     generator.append_committed(point, &active.brush, &mut fed);
+                    generator.append_rests_after(end, &mut rests, &active.brush, &mut fed);
                     replica.stage(&mut generator, fed.drain(..), end);
                     if replica.at_cut(end) {
                         replica.seal();
@@ -6067,6 +6069,7 @@ fn replay_tapered(
     let mut replica = crate::live_edit::stage_tapered_stroke(
         &stroke.points,
         &stroke.taper_cuts,
+        &stroke.rests,
         stroke.pen_up,
         &stroke.brush,
         generator,
@@ -20816,5 +20819,116 @@ mod tests {
         publish_backed(&second_root, layer_core::raster::RasterPlane::Color, engine.document().composition().color);
         engine.poll_completed_stroke();
         assert_eq!(engine.backend().retired_sources, retired + 1, "the second stroke's release retires once it resolves");
+    }
+
+    #[test]
+    fn tapered_main_with_spraying_child_keeps_held_hits_on_rebuild_replay_and_live_edit() {
+        let mut child = layer_core::BrushSnapshot {
+            diameter: 10.0,
+            spacing: 0.25,
+            flow: 1.0,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            path: layer_core::BrushPath { continuous_rate_hz: 50.0, ..Default::default() },
+            mappings: Arc::from([]),
+            ..Default::default()
+        };
+        child.stabilization.strength = 0.0;
+        let mut brush = layer_core::BrushSnapshot {
+            diameter: 20.0,
+            spacing: 0.25,
+            flow: 1.0,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2.0, 2.0], ..Default::default() },
+            mappings: Arc::from([layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Pressure,
+                target: layer_core::BrushTarget::Diameter,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                curve: layer_core::BrushCurve::LINEAR,
+                rule: None,
+            }]),
+            second_brush: Some(layer_core::BrushSecond {
+                brush: Box::new(child),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 1.0,
+                size_ratio: 0.5,
+                size_offset: 0.0,
+                main_size: Some(20.0),
+                main_flow: None,
+            }),
+            ..Default::default()
+        };
+        brush.stabilization.strength = 0.0;
+
+        let (mut input, mut eng) = engine("tapered-held-spray", 512, 256);
+        eng.set_brush(brush.clone()).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        eng.render_frame_at(1_000_000).unwrap();
+
+        let mk = |seq: u64, phase: PenPhase, x: f32, ts_ns: u64| {
+            let mut e = event(seq, phase, x);
+            e.surface_position.y = 128.0;
+            e.pressure = 1.0;
+            e.timestamp_ns = ts_ns;
+            e
+        };
+        input.push(mk(1, PenPhase::Down, 300.0, 1_000_000)).unwrap();
+        input.push(mk(2, PenPhase::Move, 340.0, 9_000_000)).unwrap();
+        eng.render_frame_at(9_000_000).unwrap();
+        eng.render_frame_at(149_000_000).unwrap();
+
+        let live_child_before_up: Vec<Dab> = eng.backend.persistent.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(live_child_before_up.len(), 19, "live emits 17 moving + 2 timed child hits");
+
+        eng.rebuild_all = true;
+        eng.render_frame_at(149_000_000).unwrap();
+        let rebuilt_child: Vec<Dab> = eng.backend.persistent.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(rebuilt_child, live_child_before_up, "active rebuild keeps held child spray hits");
+
+        input.push(mk(3, PenPhase::Up, 340.0, 149_000_000)).unwrap();
+        eng.render_frame_at(149_000_000).unwrap();
+        let stroke = eng.completed_stroke.clone().unwrap();
+        let live_child: Vec<Dab> = eng.backend.persistent.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(live_child.len(), 19);
+
+        let mut replayed_dabs = Vec::new();
+        let mut replayed_batches = Vec::new();
+        let mut generator = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        generator.reset_for_replay(&stroke);
+        let style = DabStyle::for_brush(&stroke.brush, stroke.tool);
+        replay_tapered(&stroke, &mut generator, &style, None, &mut replayed_dabs, &mut replayed_batches);
+        let replay_child: Vec<Dab> = replayed_dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(replay_child, live_child, "replay_tapered keeps all 19 child hits");
+
+        let mut limited_dabs = Vec::new();
+        let mut limited_batches = Vec::new();
+        let mut gen_lim = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        gen_lim.reset_for_replay(&stroke);
+        replay_tapered(&stroke, &mut gen_lim, &style, Some((5, 18)), &mut limited_dabs, &mut limited_batches);
+        assert_eq!(limited_dabs.iter().filter(|d| !d.is_second_tip()).count(), 5);
+        assert_eq!(limited_dabs.iter().filter(|d| d.is_second_tip()).count(), 18);
+
+        let job = crate::LiveEditDabJob {
+            id: 1,
+            target_generation: 1,
+            is_settle: true,
+            stroke: Arc::new((*stroke).clone()),
+            live_holds: stroke.rests.clone(),
+            seed_stroke_id: stroke.id,
+            brush: brush.clone(),
+            space: layer_core::color::RgbSpace::Srgb,
+            max_dabs: crate::MAX_LIVE_EDIT_DABS,
+        };
+        let edited_dabs = job.clone().run().0.unwrap().0;
+        let edited_child: Vec<Dab> = edited_dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(edited_child, live_child, "live edit keeps all 19 child hits");
+
+        let capped = crate::LiveEditDabJob { max_dabs: edited_dabs.len() - 1, ..job }.run().0;
+        assert_eq!(capped, Err(crate::LiveEditNotice::TooManyDabs), "child hits count against live-edit budget");
     }
 }

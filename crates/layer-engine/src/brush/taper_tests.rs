@@ -1490,7 +1490,7 @@ fn staged_and_whole(brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext
     let mut replay = DabGenerator::new(RgbSpace::Srgb);
     start(&mut replay);
     let mut whole = Vec::new();
-    crate::live_edit::stage_tapered_stroke(points, held.cuts(), true, brush, &mut replay, None)
+    crate::live_edit::stage_tapered_stroke(points, held.cuts(), &[], true, brush, &mut replay, None)
         .unwrap()
         .release(&replay, brush, Release::All, |slice| whole.extend_from_slice(slice));
     Staged { live, whole, before_hold, capped }
