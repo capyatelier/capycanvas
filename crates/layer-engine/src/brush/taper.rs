@@ -12,7 +12,9 @@ use std::collections::{HashMap, VecDeque};
 
 const PROPORTIONAL_LIMIT_WIDTHS: f32 = 50.;
 const MAX_HELD_CONTACTS: usize = 16384;
-const MAX_HELD_BYTES: usize = 4 << 20;
+const MAX_HELD_WEIGHT: usize = 4 << 20;
+const HELD_RECORD_WEIGHT: usize = 92;
+const HELD_PRINT_WEIGHT: usize = 132;
 const MAX_HELD_PAGES: usize = 256;
 const PREVIEW_RUN: usize = 32;
 const MAX_INSERTIONS: f32 = 64.;
@@ -369,10 +371,10 @@ impl TaperPlan {
         start && (self.lengths[1] <= 0. || last.pose.stroke_distance <= self.edge(length, cap))
     }
 
-    fn overfilled(&self, [records, tiles, pages]: [usize; 3]) -> bool {
+    pub(super) fn overfilled(&self, [records, tiles, pages]: [usize; 3]) -> bool {
         records > 1
             && (records > MAX_HELD_CONTACTS
-                || records * std::mem::size_of::<ContactRecord>() + tiles * std::mem::size_of::<Dab>() > MAX_HELD_BYTES
+                || records * HELD_RECORD_WEIGHT + tiles * HELD_PRINT_WEIGHT > MAX_HELD_WEIGHT
                 || pages > self.pages)
     }
 

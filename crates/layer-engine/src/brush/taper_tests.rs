@@ -2027,3 +2027,79 @@ fn preview_and_staged(brush: &BrushSnapshot, generator: &DabGenerator, held: &He
     held.present(&mut tip, brush, 1., None, 0, &mut output);
     (output, released)
 }
+
+#[test]
+fn very_long_tapered_stroke_keeps_main_freeze_bounds_and_hash() {
+    let mut brush = layer_core::BrushSnapshot {
+        tip: layer_core::BrushTip::AnalyticEllipse,
+        diameter: 400.0,
+        spacing: 0.005,
+        flow: 1.0,
+        opacity: 1.0,
+        stamp_opacity: 1.0,
+        taper: taper(TaperMode::Proportional, [0.5, 0.5]),
+        mappings: std::sync::Arc::from([layer_core::BrushMapping {
+            sensor: BrushSensor::Pressure,
+            target: BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.95,
+            output_bias: 0.05,
+            curve: layer_core::BrushCurve::LINEAR,
+            rule: None,
+        }]),
+        ..Default::default()
+    };
+    brush.stabilization.strength = 0.0;
+    let plan = TaperPlan::new(&brush).unwrap();
+    assert!(!plan.overfilled([16_384, 16_384, 1]));
+    assert!(plan.overfilled([16_385, 16_385, 1]));
+    assert!(!plan.overfilled([1_903, 30_448, 1]));
+    assert!(plan.overfilled([1_904, 30_464, 1]));
+
+    let mut pts = Vec::new();
+    let mut t = 0u32;
+    for leg in 0..17usize {
+        let (a, b) = if leg % 2 == 0 { (64.0_f32, 364.0_f32) } else { (364.0_f32, 64.0_f32) };
+        if leg == 0 {
+            pts.push(crate::test_support::point(a, 128.0, 0.1, t));
+            t += 8_000;
+        }
+        pts.push(crate::test_support::point(b, 128.0, 0.1, t));
+        t += 8_000;
+    }
+    let stroke = layer_core::Stroke::new(
+        StrokeId(991),
+        layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+        layer_core::StrokeTool::Brush,
+        brush,
+        pts,
+    )
+    .unwrap();
+    let mut dabs = Vec::new();
+    DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+    assert_eq!(dabs.len(), 17_587);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: f32| {
+        for b in v.to_bits().to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for d in &dabs {
+        for v in [
+            d.center.x, d.center.y, d.radii[0], d.radii[1], d.rotation[0], d.rotation[1],
+            d.motion[0], d.motion[1], d.color_rgba_linear[0], d.color_rgba_linear[1],
+            d.color_rgba_linear[2], d.color_rgba_linear[3], d.flow, d.hardness,
+            d.texture_sign[0], d.texture_sign[1], d.material[0], d.material[1], d.material[2], d.material[3],
+            d.previous[0], d.previous[1], d.previous[2], d.previous[3],
+            d.contact[0], d.contact[1], d.contact[2], d.contact[3],
+            d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
+            d.dilution,
+        ] {
+            mix(v);
+        }
+    }
+    assert_eq!(hash, 0xfa73_ca6e_0168_9ce0);
+}
