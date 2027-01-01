@@ -25,8 +25,8 @@ use binning::{
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
     RESOLVE_SHARP_GRAIN, ResolveParams, SwatchReduceParams,
-    TileJob, WetDepositUniform, WetPickupDab, WetPickupUniform, WetPlot, WetWalkDab, WetWalkUniform, as_bytes,
-    bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
+    TileJob, WetBatch, WetDepositUniform, WetPickupDab, WetPickupUniform, WetPlot, WetWalkDab, WetWalkUniform, as_bytes,
+    bin_dabs_shifted, bin_wet_dabs, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
     hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
     RULE_UNIFORM_OVER, rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted,
@@ -1466,7 +1466,7 @@ fn sharp_grain_host(view: &wgpu::TextureView, sharp: bool, lod: f32) -> ([u32; 4
     ([s.width, s.height, max_lvl, 0], lod.round().max(0.0).min(max_lvl as f32))
 }
 
-fn accum_flags(style: &DabStyle, binned: &BinnedBatch) -> u32 {
+fn accum_flags<T>(style: &DabStyle, binned: &BinnedBatch<T>) -> u32 {
     let mut f = 0u32;
     if binned.has_grain { f |= FLAG_HAS_GRAIN; }
     if style.grain.as_ref().is_some_and(|g| g.invert) { f |= FLAG_INVERT_GRAIN; }
@@ -1558,20 +1558,15 @@ fn wet_second_view(r: &WgpuRasterizer, style: &DabStyle) -> Result<Option<(wgpu:
 }
 
 fn build_wet_jobs(
-    binned: &BinnedBatch,
+    binned: &WetBatch,
     dab_count: u32,
     slot_for: impl Fn([u32; 2]) -> SlotRef,
     amount_slot_for: impl Fn([u32; 2]) -> SlotRef,
 ) -> Vec<WetJob> {
     let mut jobs = Vec::with_capacity(binned.sub_tiles.len());
-    for (slot_coord, origin, range) in &binned.sub_tiles {
-        let mut mask = 0u32;
-        for cd in &binned.dabs[range.start as usize..range.end as usize] {
-            let plot = cd.ay_packed[3] as usize;
-            mask |= 1u32 << plot;
-        }
-        let color = slot_for(*slot_coord);
-        let amount = amount_slot_for(*slot_coord);
+    for &(slot_coord, origin, mask) in &binned.sub_tiles {
+        let color = slot_for(slot_coord);
+        let amount = amount_slot_for(slot_coord);
         jobs.push((
             color.block,
             amount.block,
@@ -1626,7 +1621,7 @@ fn prepare_wet_microbatch(
     chunk: &[Dab],
     extent: [u32; 2],
     cursor: &mut WetCursor,
-    binned: &BinnedBatch,
+    binned: &WetBatch,
     max_pickups: usize,
     slot_for: impl Fn([u32; 2]) -> Option<SlotRef>,
     amount_slot_for: impl Fn([u32; 2]) -> SlotRef,
@@ -6511,14 +6506,14 @@ impl WgpuRasterizer {
         } else {
             layer_render::stamp_wet_groups(&style, &valid, extent, exchanged)
         };
-        let mut binned_chunks: Vec<(&[Dab], BinnedBatch)> = Vec::new();
+        let mut binned_chunks: Vec<(&[Dab], WetBatch)> = Vec::new();
         let mut missing_set: BTreeSet<[u32; 2]> = BTreeSet::new();
         {
             let active = self.stamp.active.as_ref().unwrap();
             for chunk in groups {
-                let mut binned = bin_dabs_shifted(
+                let mut binned = bin_wet_dabs(
                     &style, chunk, extent, tip.metrics(), space, storage, relief,
-                    grain_tile, grain_axes, grain_extent, None, 0, None, 0, tile_clip.map(|(_, ts)| ([0, 0, u32::MAX, u32::MAX], ts)), None,
+                    grain_tile, grain_axes, grain_extent, None, tile_clip.map(|(_, ts)| ([0, 0, u32::MAX, u32::MAX], ts)),
                 );
                 if let Some(([x0, y0, x1, y1], _)) = tile_clip {
                     binned.sub_tiles.retain(|(_, o, _)| (x0..x1).contains(&o[0]) && (y0..y1).contains(&o[1]));
@@ -8132,9 +8127,9 @@ impl WgpuRasterizer {
             let second_view = wet_second_view(self, &style)?;
             let (mut initialized, mut cursor) = (false, WetCursor::default());
             for group in layer_render::stamp_wet_strip_groups(&style, &primaries, src_extent) {
-                let binned = bin_dabs_shifted(
+                let binned = bin_wet_dabs(
                     &style, group, src_extent, tip.metrics(), space, storage, relief,
-                    grain.1, grain.2, grain_extent, None, 0, stroke_scale, 0, None, None,
+                    grain.1, grain.2, grain_extent, stroke_scale, None,
                 );
                 if binned.radii.is_empty() { continue; }
                 let max_pickups = if wet_second(&style).is_some() { 3 } else { 1 };

@@ -11288,11 +11288,11 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
     let mut dab = make_dab([32.25, 32.5], 1.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
     dab.material = [0.0, 0.5, 1.0, 0.0];
     let expanded = layer_render::stamp_expand_wet_dabs(&style, &[dab], &mut None);
-    let binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let binned = bin_wet_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, None);
     let (pickup, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [64, 64], &mut WetCursor::default(), &binned, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
     let [_, _, rx, ry] = pickup[0].dabs[0].center_radii;
-    let [_, _, ax, _] = binned.dabs[0].c_ax;
-    let ay = f32::from_bits(binned.dabs[0].ay_packed[1]);
+    let [_, _, ax, _] = binned.encoded[0].c_ax;
+    let ay = f32::from_bits(binned.encoded[0].ay_packed[1]);
     assert!((rx * ax - 1.0).abs() < 1e-5 && (ry * ay - 1.0).abs() < 1e-5, "pickup radii {rx}, {ry} must invert the deposit axes {ax}, {ay}");
 }
 
@@ -11655,7 +11655,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     };
     let last_exchange = |dabs: &[Dab]| {
         let expanded = layer_render::stamp_expand_wet_dabs(&style, dabs, &mut None);
-        let binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+        let binned = bin_wet_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, None);
         let (pickup, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [128, 64], &mut WetCursor::default(), &binned, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
         pickup[0].dabs.last().unwrap().rot_fresh_kept
     };
@@ -22520,4 +22520,175 @@ fn mix_as_one_offset_layer_edge_matches_single_dab_strokes() {
         assert!(live_diff <= 1, "{label}: live batched vs single diff={live_diff}/255");
         assert!(settled_diff <= 1, "{label}: settled batched vs single diff={settled_diff}/255");
     }
+}
+
+#[test]
+fn live_stamp_stroke_matches_unmoved_layer_across_offsets_and_edge_inside_document() {
+    use crate::test_support::float_pixels;
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace};
+
+    let doc_extent = [768u32, 768u32];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let blend = BlendSpace::Perceptual;
+    let doc_base = |dx: i64, dy: i64, region: [i64; 4]| -> [u8; 4] {
+        if dx >= region[0] && dx < region[2] && dy >= region[1] && dy < region[3] {
+            [
+                (30 + (dx / 4).clamp(0, 190)) as u8,
+                (40 + (dy / 4).clamp(0, 180)) as u8,
+                (60 + ((dx + dy) / 8).clamp(0, 160)) as u8,
+                220,
+            ]
+        } else {
+            [0, 0, 0, 0]
+        }
+    };
+    let make_doc = |offset: [i64; 2], domain: [u32; 2], base: Option<Arc<layer_core::color::source::SourceImage>>| {
+        let mut doc = doc_with_color(doc_extent, color);
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = blend;
+        occurrence_mut(&mut doc).offset = offset;
+        paint_mut(&mut doc).domain = domain;
+        if let Some(src) = base {
+            paint_mut(&mut doc).base = Some(PaintBase::new(src.into()));
+        }
+        doc
+    };
+
+    let dry_style = stamp_style(BrushAccumulation::Flow, 0.85, blend, BrushBlendMode::Normal);
+    let mut wet_brush = wet_test_brush(
+        BrushWetMix { charge: 0.55, dilution: 0.35, pull: 0.65, blur: 0.2, mix_space: ColorMixSpace::Classic, ..Default::default() },
+        BrushAccumulation::Flow,
+    );
+    wet_brush.diameter = 64.0;
+    wet_brush.opacity = 1.0;
+    let wet_style = DabStyle::for_brush(&wet_brush, StrokeTool::Brush);
+    let mut mix_one_brush = wet_test_brush(
+        BrushWetMix { charge: 0.45, dilution: 0.4, pull: 0.75, mix_space: ColorMixSpace::Classic, mix_as_one: true, ..Default::default() },
+        BrushAccumulation::Flow,
+    );
+    mix_one_brush.diameter = 64.0;
+    mix_one_brush.opacity = 1.0;
+    let mix_one_style = DabStyle::for_brush(&mix_one_brush, StrokeTool::Brush);
+
+    type StepDab = ([f32; 2], f32, [f32; 4]);
+    let offset_steps: &[&[StepDab]] = &[
+        &[([380.0, 220.0], 28.0, [0.9, 0.2, 0.15, 1.0]), ([412.0, 240.0], 28.0, [0.85, 0.25, 0.18, 1.0])],
+        &[([498.0, 270.0], 30.0, [0.2, 0.75, 0.3, 1.0]), ([530.0, 294.0], 30.0, [0.22, 0.7, 0.35, 1.0])],
+        &[([556.0, 502.0], 28.0, [0.18, 0.35, 0.9, 1.0]), ([586.0, 526.0], 28.0, [0.2, 0.3, 0.88, 1.0])],
+        &[([612.0, 548.0], 26.0, [0.85, 0.65, 0.15, 1.0])],
+    ];
+    let edge_steps: &[&[StepDab]] = &[
+        &[([244.0, 244.0], 22.0, [0.9, 0.2, 0.15, 1.0]), ([258.0, 256.0], 20.0, [0.85, 0.25, 0.18, 1.0])],
+        &[([272.0, 270.0], 18.0, [0.2, 0.75, 0.3, 1.0])],
+        &[([284.0, 282.0], 15.0, [0.18, 0.35, 0.9, 1.0])],
+        &[([260.0, 276.0], 16.0, [0.85, 0.65, 0.15, 1.0])],
+    ];
+
+    let max_err = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
+        a.iter().zip(b).flat_map(|(p, q)| (0..4).map(move |c| (p[c] - q[c]).abs())).fold(0.0f32, f32::max)
+    };
+    let mut r_ref = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut r_test = WgpuRasterizer::new_native_headless(color).unwrap();
+    CanvasRenderer::set_navigator_visible(&mut r_ref, false);
+    CanvasRenderer::set_navigator_visible(&mut r_test, false);
+    let mut failures = Vec::new();
+    let mut stroke_id = 1u64;
+
+    let geoms = [
+        ("off_0_0", [0i64, 0], doc_extent, [320i64, 64, 720, 720], offset_steps),
+        ("off_3_5", [3, 5], doc_extent, [320, 64, 720, 720], offset_steps),
+        ("off_m3_m5", [-3, -5], doc_extent, [320, 64, 720, 720], offset_steps),
+        ("off_300_5", [300, 5], doc_extent, [320, 64, 720, 720], offset_steps),
+        ("edge_301_299", [0, 0], [301, 299], [0, 0, 301, 299], edge_steps),
+    ];
+
+    for (geom_name, offset, domain, base_region, steps) in geoms {
+        let base_ref = rgba8_source(doc_extent, move |x, y| doc_base(i64::from(x), i64::from(y), base_region));
+        let base_test = rgba8_source(domain, move |x, y| doc_base(i64::from(x) + offset[0], i64::from(y) + offset[1], base_region));
+        for (brush_name, style, has_base) in [
+            ("wet", &wet_style, true),
+            ("wet_mix_as_one", &mix_one_style, true),
+            ("dry", &dry_style, false),
+        ] {
+            for divisor in [1u32, 2, 8, 16] {
+                let view = stamp_zoom_view(doc_extent, 1.0 / divisor as f32);
+                let mut doc_ref = make_doc([0, 0], doc_extent, has_base.then(|| base_ref.clone()));
+                let mut doc_test = make_doc(offset, domain, has_base.then(|| base_test.clone()));
+                let (tid_ref, tid_test) = (target(&doc_ref), target(&doc_test));
+                submit_settled(&mut r_ref, FramePacket { view, blend_space: blend, reset_layers: true, composite_all: true, ..packet(doc_ref.scene(), doc_extent) });
+                submit_settled(&mut r_test, FramePacket { view, blend_space: blend, reset_layers: true, composite_all: true, ..packet(doc_test.scene(), doc_extent) });
+
+                let sid = stroke_id;
+                stroke_id += 1;
+                let mut seq = 0usize;
+                for (step_idx, step_dabs) in steps.iter().enumerate() {
+                    let is_start = step_idx == 0;
+                    let is_end = step_idx + 1 == steps.len();
+                    let make_step_dabs = |off: [i64; 2], seq_start: usize| -> Vec<Dab> {
+                        let raw: Vec<Dab> = step_dabs.iter().enumerate().map(|(i, &(pos, rad, rgba))| {
+                            let mut d = make_dab([pos[0] - off[0] as f32, pos[1] - off[1] as f32], rad, rgba, 0.78, 0.85);
+                            if style.stamp_wet_mix() {
+                                d.dilution = style.wet_mix.dilution;
+                                d.material = [0.0, style.wet_mix.pull, style.wet_mix.charge, 0.0];
+                                d.contact = [1.0, 0.0, (seq_start + i) as f32 * 0.25, 1.0];
+                            }
+                            d
+                        }).collect();
+                        if style.stamp_wet_mix() {
+                            layer_render::stamp_expand_wet_dabs(style, &raw, &mut None)
+                        } else {
+                            raw
+                        }
+                    };
+                    let dabs_ref = make_step_dabs([0, 0], seq);
+                    let dabs_test = make_step_dabs(offset, seq);
+                    seq += step_dabs.len();
+                    let batch_ref = [make_batch(tid_ref, sid, DabBatchKind::Persistent, is_start, is_end, 0, dabs_ref.len() as u32, style.clone(), doc_extent)];
+                    let batch_test = [make_batch(tid_test, sid, DabBatchKind::Persistent, is_start, is_end, 0, dabs_test.len() as u32, style.clone(), domain)];
+                    let rev_ref = RasterRevision::pending();
+                    let rev_test = RasterRevision::pending();
+                    let p_ref = FramePacket {
+                        view, blend_space: blend, composite_all: false,
+                        dabs: &dabs_ref, dab_batches: &batch_ref,
+                        time_seconds: 0.016 * (step_idx + 1) as f32,
+                        stamp_publication: is_end.then_some((tid_ref, &rev_ref)),
+                        ..packet(doc_ref.scene(), doc_extent)
+                    };
+                    let p_test = FramePacket {
+                        view, blend_space: blend, composite_all: false,
+                        dabs: &dabs_test, dab_batches: &batch_test,
+                        time_seconds: 0.016 * (step_idx + 1) as f32,
+                        stamp_publication: is_end.then_some((tid_test, &rev_test)),
+                        ..packet(doc_test.scene(), doc_extent)
+                    };
+                    if is_end {
+                        submit_ready(&mut r_ref, p_ref).unwrap();
+                        submit_ready(&mut r_test, p_test).unwrap();
+                        crate::test_support::finish_pending(&mut r_ref, view).unwrap();
+                        crate::test_support::finish_pending(&mut r_test, view).unwrap();
+                        paint_mut(&mut doc_ref).raster = rev_ref;
+                        paint_mut(&mut doc_test).raster = rev_test;
+                        submit_settled(&mut r_ref, FramePacket { view, blend_space: blend, composite_all: false, time_seconds: 0.2, ..packet(doc_ref.scene(), doc_extent) });
+                        submit_settled(&mut r_test, FramePacket { view, blend_space: blend, composite_all: false, time_seconds: 0.2, ..packet(doc_test.scene(), doc_extent) });
+                    } else {
+                        submit_ready(&mut r_ref, p_ref).unwrap();
+                        submit_ready(&mut r_test, p_test).unwrap();
+                        complete(&r_ref);
+                        complete(&r_test);
+                        assert!(r_test.stamp.has_active(), "{brush_name}/{geom_name}/1/{divisor}/step{step_idx}: stroke must stay active");
+                        assert!(r_test.scale_display.as_ref().unwrap().contact_id().is_some(), "{brush_name}/{geom_name}/1/{divisor}/step{step_idx}: must draw in contact");
+                    }
+                    let px_ref = float_pixels(&r_ref, r_ref.scale_display.as_ref().unwrap().texture());
+                    let px_test = float_pixels(&r_test, r_test.scale_display.as_ref().unwrap().texture());
+                    let err = max_err(&px_test, &px_ref);
+                    let tol = if style.wet_mix.mix_as_one && offset != [0, 0] { 0.005 } else { 2e-3 };
+                    if err > tol {
+                        failures.push(format!("{brush_name}/{geom_name}/1/{divisor}/step{step_idx}(end={is_end}): max_err={err:.5}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "live/settled mismatches against unmoved layer:\n{}", failures.join("\n"));
 }

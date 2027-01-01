@@ -1,5 +1,5 @@
 use super::pool::{SLOT_SIDE, StorageMode};
-use crate::{IdMap, paper};
+use crate::paper;
 use layer_core::{
     BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, GrainBlendMode, GrainPlacement,
     color::{RgbSpace, SampleDepth},
@@ -824,7 +824,7 @@ pub(crate) fn stroke_grain_transform(
     (tile, rot_axes, grain_lod([rate_x, rate_y]))
 }
 
-pub(crate) struct BinnedBatch {
+pub(crate) struct BinnedBatch<T = std::ops::Range<u32>> {
     pub tile_size: u32,
     pub dabs: Vec<CompactDab>,
     pub encoded: Vec<CompactDab>,
@@ -832,13 +832,15 @@ pub(crate) struct BinnedBatch {
     pub extras: Vec<DabExtra>,
     pub radii: Vec<[f32; 2]>,
     pub touched_slots: Vec<[u32; 2]>,
-    pub sub_tiles: Vec<([u32; 2], [u32; 2], std::ops::Range<u32>)>,
+    pub sub_tiles: Vec<([u32; 2], [u32; 2], T)>,
     pub has_extra: bool,
     pub has_grain: bool,
     pub moving_grain: bool,
     pub fractional_ceiling: bool,
     pub tilt_fade: bool,
 }
+
+pub(crate) type WetBatch = BinnedBatch<u32>;
 
 pub(crate) fn dab_needs_f32_coverage(rule: BrushAccumulation, dab: &Dab) -> bool {
     let (eff_flow, cap) = dab_flow_cap(rule, dab);
@@ -1254,13 +1256,114 @@ pub(crate) fn bin_dabs(
     )
 }
 
+type DabBound = (u32, u32, u32, u32, f32, Option<[f32; 4]>);
+
+fn dab_tiles(
+    bounds: &[DabBound], encoded: &[CompactDab], tile_size: u32, pad: u32, extent: [u32; 2], idx: usize,
+) -> impl Iterator<Item = [u32; 2]> {
+    let (x0, y0, x1, y1, radius2, oriented_rect) = bounds[idx];
+    let [cx, cy, ax0, ax1] = encoded[idx].c_ax;
+    let (ay0, ay1) = (f32::from_bits(encoded[idx].ay_packed[0]), f32::from_bits(encoded[idx].ay_packed[1]));
+    let (side, pad_f) = (tile_size as f32, pad as f32);
+    (y0..y1).flat_map(move |ty| {
+        let mut row = x0..x1;
+        if radius2.is_finite() {
+            let dy = ((cy - (ty as f32 + 0.5) * side).abs() - 0.5 * side).max(0.0);
+            let dx = (radius2 - dy * dy).max(0.0).sqrt() + 1.0;
+            row.start = x0.max((cx - dx).floor() as u32 / tile_size);
+            row.end = x1.min(((cx + dx).ceil() as u32).div_ceil(tile_size));
+        }
+        let (py0, py1) = (ty * tile_size, ((ty + 1) * tile_size).min(extent[1]));
+        let (my, hy) = (0.5 * (py0 + py1) as f32 - cy, 0.5 * (py1 - py0) as f32 + pad_f);
+        row.filter(move |&tx| {
+            let Some([lx0, ly0, lx1, ly1]) = oriented_rect else { return true; };
+            let (px0, px1) = (tx * tile_size, ((tx + 1) * tile_size).min(extent[0]));
+            let (mx, hx) = (0.5 * (px0 + px1) as f32 - cx, 0.5 * (px1 - px0) as f32 + pad_f);
+            let (mid_u, rad_u) = (mx * ax0 + my * ax1, hx * ax0.abs() + hy * ax1.abs());
+            let (mid_v, rad_v) = (mx * ay0 + my * ay1, hx * ay0.abs() + hy * ay1.abs());
+            mid_u + rad_u >= lx0 && mid_u - rad_u <= lx1 && mid_v + rad_v >= ly0 && mid_v - rad_v <= ly1
+        })
+        .map(move |tx| [tx, ty])
+    })
+}
+
+#[derive(Clone, Copy)]
+struct SlotRow { x0: u32, len: u32, offset: usize }
+
+struct SlotGrid { side: u32, cells: usize, y0: u32, rows: Vec<SlotRow>, slots: Vec<u32>, data: Vec<u32> }
+
+impl SlotGrid {
+    fn new(bounds: &[DabBound], tile_size: u32) -> Self {
+        let side = SLOT_SIDE / tile_size;
+        let cells = (side as usize).checked_mul(side as usize).expect("slot cells overflow");
+        let (mut y0, mut y1) = (u32::MAX, 0u32);
+        for b in bounds.iter().filter(|b| b.0 < b.2 && b.1 < b.3) {
+            y0 = y0.min(b.1 / side);
+            y1 = y1.max(b.3.div_ceil(side));
+        }
+        let mut rows = vec![SlotRow { x0: u32::MAX, len: 0, offset: 0 }; y1.saturating_sub(y0) as usize];
+        for b in bounds.iter().filter(|b| b.0 < b.2 && b.1 < b.3) {
+            let (sx0, sx1) = (b.0 / side, b.2.div_ceil(side));
+            for row in &mut rows[(b.1 / side - y0) as usize..(b.3.div_ceil(side) - y0) as usize] {
+                row.x0 = row.x0.min(sx0);
+                row.len = row.len.max(sx1);
+            }
+        }
+        let mut total = 0usize;
+        for row in &mut rows {
+            if row.len > row.x0 {
+                row.len -= row.x0;
+                row.offset = total;
+                total = total.checked_add(row.len as usize).expect("stamp slot grid overflow");
+            } else {
+                *row = SlotRow { x0: 0, len: 0, offset: total };
+            }
+        }
+        Self { side, cells, y0, rows, slots: vec![0; total], data: Vec::new() }
+    }
+    fn at(&self, [tx, ty]: [u32; 2]) -> (usize, usize) {
+        let row = self.rows[(ty / self.side - self.y0) as usize];
+        (row.offset + (tx / self.side - row.x0) as usize,
+         (ty % self.side) as usize * self.side as usize + (tx % self.side) as usize)
+    }
+    fn cell_index(&self, tile: [u32; 2]) -> usize { let (si, local) = self.at(tile); (self.slots[si] as usize - 1) * self.cells + local }
+    fn cell_mut(&mut self, tile: [u32; 2]) -> &mut u32 {
+        let (si, local) = self.at(tile);
+        if self.slots[si] == 0 {
+            let next = self.data.len().checked_add(self.cells).expect("stamp cell grid overflow");
+            self.data.resize(next, 0);
+            self.slots[si] = (next / self.cells) as u32;
+        }
+        &mut self.data[(self.slots[si] as usize - 1) * self.cells + local]
+    }
+    fn finish<T>(&mut self, batch: &mut BinnedBatch<T>, mut emit: impl FnMut(&mut u32) -> Option<T>) {
+        batch.touched_slots.reserve(self.data.len() / self.cells);
+        batch.sub_tiles.reserve(self.data.len());
+        let ts = batch.tile_size;
+        for (ry, row) in self.rows.iter().enumerate() {
+            let sy = self.y0 + ry as u32;
+            for (dx, &slot) in self.slots[row.offset..row.offset + row.len as usize].iter().enumerate() {
+                if slot == 0 { continue; }
+                let coord = [row.x0 + dx as u32, sy];
+                batch.touched_slots.push(coord);
+                let base = (slot as usize - 1) * self.cells;
+                for (cell, entry) in self.data[base..base + self.cells].iter_mut().enumerate() {
+                    if let Some(value) = emit(entry) {
+                        batch.sub_tiles.push((coord, [coord[0] * SLOT_SIDE + cell as u32 % self.side * ts, coord[1] * SLOT_SIDE + cell as u32 / self.side * ts], value));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn bin_dabs_shifted(
+fn prepare_bins<T>(
     style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
     storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
     grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32, stroke_scale: Option<[f32; 2]>,
     first_stroke_dab: u64, tile_clip: Option<([u32; 4], u32)>, edit_stream: Option<&[Dab]>,
-) -> BinnedBatch {
+) -> (BinnedBatch<T>, Vec<DabBound>) {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let rule = style.rendering.accumulation;
     let direct = storage == StorageMode::ColorF32 && style.stamp_direct_feedback(false);
@@ -1425,101 +1528,326 @@ pub(crate) fn bin_dabs_shifted(
         extras.push(DabExtra::EMPTY);
     }
 
-    let tiles = |idx: usize| {
-        let (x0, y0, x1, y1, radius2, oriented_rect) = bounds[idx];
-        let [cx, cy, ax0, ax1] = encoded[idx].c_ax;
-        let ay0 = f32::from_bits(encoded[idx].ay_packed[0]);
-        let ay1 = f32::from_bits(encoded[idx].ay_packed[1]);
-        let side = tile_size as f32;
-        let pad_f = pad as f32;
-        (y0..y1).flat_map(move |ty| {
-            let mut row = x0..x1;
-            if radius2.is_finite() {
-                let dy = ((cy - (ty as f32 + 0.5) * side).abs() - 0.5 * side).max(0.0);
-                let dx = (radius2 - dy * dy).max(0.0).sqrt() + 1.0;
-                row.start = x0.max((cx - dx).floor() as u32 / tile_size);
-                row.end = x1.min(((cx + dx).ceil() as u32).div_ceil(tile_size));
-            }
-            let (py0, py1) = (ty * tile_size, ((ty + 1) * tile_size).min(extent[1]));
-            let (my, hy) = (0.5 * (py0 + py1) as f32 - cy, 0.5 * (py1 - py0) as f32 + pad_f);
-            row.filter(move |&tx| {
-                let Some([lx0, ly0, lx1, ly1]) = oriented_rect else { return true; };
-                let (px0, px1) = (tx * tile_size, ((tx + 1) * tile_size).min(extent[0]));
-                let (mx, hx) = (0.5 * (px0 + px1) as f32 - cx, 0.5 * (px1 - px0) as f32 + pad_f);
-                let (mid_u, rad_u) = (mx * ax0 + my * ax1, hx * ax0.abs() + hy * ax1.abs());
-                let (mid_v, rad_v) = (mx * ay0 + my * ay1, hx * ay0.abs() + hy * ay1.abs());
-                mid_u + rad_u >= lx0 && mid_u - rad_u <= lx1 && mid_v + rad_v >= ly0 && mid_v - rad_v <= ly1
-            })
-            .map(move |tx| [tx, ty])
-        })
-    };
-    let mut tile_counts: IdMap<[u32; 2], u32> = IdMap::default();
-    let mut total_intersections = 0usize;
-    for tile in (0..bounds.len()).flat_map(tiles) {
-        *tile_counts.entry(tile).or_insert(0) += 1;
-        total_intersections += 1;
+    (BinnedBatch {
+        tile_size, dabs: Vec::new(), encoded, sources, extras, radii, touched_slots: Vec::new(), sub_tiles: Vec::new(),
+        has_extra, has_grain, moving_grain, fractional_ceiling, tilt_fade,
+    }, bounds)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bin_dabs_shifted(
+    style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
+    storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
+    grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32, stroke_scale: Option<[f32; 2]>,
+    first_stroke_dab: u64, tile_clip: Option<([u32; 4], u32)>, edit_stream: Option<&[Dab]>,
+) -> BinnedBatch {
+    let (mut batch, bounds) = prepare_bins(
+        style, dabs, extent, tip, space, storage, relief, grain_tile, grain_axes,
+        grain_extent, reduced_pitch, display_shift, stroke_scale, first_stroke_dab, tile_clip, edit_stream,
+    );
+    let (pad, copies, mut grid, mut total) = (reduced_pitch.unwrap_or(0), style.copies(), SlotGrid::new(&bounds, batch.tile_size), 0usize);
+    for tile in (0..bounds.len()).flat_map(|i| dab_tiles(&bounds, &batch.encoded, batch.tile_size, pad, extent, i)) {
+        *grid.cell_mut(tile) += 1;
+        total += 1;
     }
-
-    let mut keys: Vec<[u32; 2]> = tile_counts.keys().copied().collect();
-    keys.sort_unstable_by_key(|&[tx, ty]| {
-        let sx = (tx * tile_size) / SLOT_SIDE;
-        let sy = (ty * tile_size) / SLOT_SIDE;
-        (sy, sx, ty, tx)
-    });
-
-    let mut tile_cursors: IdMap<[u32; 2], u32> = IdMap::with_capacity_and_hasher(keys.len(), Default::default());
-    let mut sub_tiles = Vec::with_capacity(keys.len());
-    let mut touched_slots = Vec::new();
     let mut cursor = 0u32;
-    for tile in keys {
-        let count = tile_counts[&tile];
-        let start = cursor;
-        cursor += count;
-        tile_cursors.insert(tile, start);
-        let px_x = tile[0] * tile_size;
-        let px_y = tile[1] * tile_size;
-        let slot_coord = [px_x / SLOT_SIDE, px_y / SLOT_SIDE];
-        if touched_slots.last() != Some(&slot_coord) {
-            touched_slots.push(slot_coord);
-        }
-        sub_tiles.push((slot_coord, [px_x, px_y], start..cursor));
-    }
-
-    let mut compact_stream = vec![
-        CompactDab {
-            c_ax: [0.0; 4],
-            ay_packed: [0; 4],
-        };
-        total_intersections
-    ];
-    let mut tile_contacts: IdMap<[u32; 2], u32> = IdMap::default();
-    for (idx, dab) in encoded.iter().enumerate() {
-        for tile in tiles(idx) {
-            let mut dab = *dab;
+    grid.finish(&mut batch, |count| { let start = cursor; cursor += std::mem::replace(count, start); (cursor != start).then_some(start..cursor) });
+    batch.dabs = vec![CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }; total];
+    let mut contacts = vec![u32::MAX; if copies > 1 { grid.data.len() } else { 0 }];
+    for (idx, &dab) in batch.encoded.iter().enumerate() {
+        for tile in dab_tiles(&bounds, &batch.encoded, batch.tile_size, pad, extent, idx) {
+            let (mut dab, cell) = (dab, grid.cell_index(tile));
             if copies > 1 {
-                let contact = sources[idx] / copies as u32;
-                let joins = tile_contacts.insert(tile, contact) == Some(contact);
+                let contact = batch.sources[idx] / copies as u32;
+                let joins = std::mem::replace(&mut contacts[cell], contact) == contact;
                 dab.ay_packed[0] = dab.ay_packed[0] & !JOINS_CONTACT | if joins { JOINS_CONTACT } else { 0 };
             }
-            let pos = tile_cursors.get_mut(&tile).unwrap();
-            compact_stream[*pos as usize] = dab;
-            *pos += 1;
+            batch.dabs[grid.data[cell] as usize] = dab;
+            grid.data[cell] += 1;
+        }
+    }
+    batch
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bin_wet_dabs(
+    style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
+    storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
+    grain_extent: [u32; 2], stroke_scale: Option<[f32; 2]>, tile_clip: Option<([u32; 4], u32)>,
+) -> WetBatch {
+    let (mut batch, bounds) = prepare_bins(
+        style, dabs, extent, tip, space, storage, relief, grain_tile, grain_axes,
+        grain_extent, None, 0, stroke_scale, 0, tile_clip, None,
+    );
+    let n = batch.encoded.len();
+    assert!(n == batch.sources.len() && n == batch.radii.len() && (n == 0 || (batch.has_extra && batch.extras.len() == n)));
+    assert!(n <= layer_render::MAX_WET_STAMP_PLOTS, "wet batch has {n} plots");
+    let mut grid = SlotGrid::new(&bounds, batch.tile_size);
+    for i in 0..n {
+        for tile in dab_tiles(&bounds, &batch.encoded, batch.tile_size, 0, extent, i) { *grid.cell_mut(tile) |= 1u32 << i; }
+    }
+    grid.finish(&mut batch, |mask| (*mask != 0).then_some(*mask));
+    batch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_bin_dabs(
+        style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
+        storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
+        grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32, stroke_scale: Option<[f32; 2]>,
+        first_stroke_dab: u64, tile_clip: Option<([u32; 4], u32)>, edit_stream: Option<&[Dab]>,
+    ) -> BinnedBatch {
+        let (mut batch, bounds) = prepare_bins(
+            style, dabs, extent, tip, space, storage, relief, grain_tile, grain_axes,
+            grain_extent, reduced_pitch, display_shift, stroke_scale, first_stroke_dab, tile_clip, edit_stream,
+        );
+        let (pad, copies) = (reduced_pitch.unwrap_or(0), style.copies());
+        let mut by_key: BTreeMap<[u32; 4], Vec<(usize, CompactDab)>> = BTreeMap::new();
+        for (idx, &dab) in batch.encoded.iter().enumerate() {
+            for [tx, ty] in dab_tiles(&bounds, &batch.encoded, batch.tile_size, pad, extent, idx) {
+                let (sx, sy) = ((tx * batch.tile_size) / SLOT_SIDE, (ty * batch.tile_size) / SLOT_SIDE);
+                by_key.entry([sy, sx, ty, tx]).or_default().push((idx, dab));
+            }
+        }
+        for ([sy, sx, ty, tx], hits) in by_key {
+            let slot = [sx, sy];
+            if batch.touched_slots.last() != Some(&slot) { batch.touched_slots.push(slot); }
+            let start = batch.dabs.len() as u32;
+            let mut last_contact = None;
+            for (idx, mut dab) in hits {
+                if copies > 1 {
+                    let contact = batch.sources[idx] / copies as u32;
+                    let joins = last_contact == Some(contact);
+                    last_contact = Some(contact);
+                    dab.ay_packed[0] = dab.ay_packed[0] & !JOINS_CONTACT | if joins { JOINS_CONTACT } else { 0 };
+                }
+                batch.dabs.push(dab);
+            }
+            batch.sub_tiles.push((slot, [tx * batch.tile_size, ty * batch.tile_size], start..batch.dabs.len() as u32));
+        }
+        batch
+    }
+
+    fn test_dab(x: f32, y: f32, r: f32, flow: f32) -> Dab {
+        Dab {
+            center: layer_core::Point { x, y },
+            radii: [r, r],
+            rotation: [1.0, 0.0],
+            motion: [1.0, 0.0],
+            texture_sign: [1.0, 1.0],
+            hardness: 0.8,
+            flow,
+            dilution: 0.2,
+            color_rgba_linear: [0.3, 0.5, 0.7, 1.0],
+            previous: [0.0; 4],
+            contact: [1.0; 4],
+            previous_contact: [0.0; 4],
+            material: [0.0, 0.5, 1.0, 0.0],
         }
     }
 
-    BinnedBatch {
-        tile_size,
-        dabs: compact_stream,
-        encoded,
-        sources,
-        extras,
-        radii,
-        touched_slots,
-        sub_tiles,
-        has_extra,
-        has_grain,
-        moving_grain,
-        fractional_ceiling,
-        tilt_fade,
+    fn assert_dry_matches(label: &str, actual: &BinnedBatch, expected: &BinnedBatch) {
+        assert_eq!(actual.tile_size, expected.tile_size, "{label}: tile_size");
+        assert_eq!(actual.touched_slots, expected.touched_slots, "{label}: touched_slots");
+        assert_eq!(actual.sub_tiles, expected.sub_tiles, "{label}: sub_tiles");
+        assert_eq!(actual.sources, expected.sources, "{label}: sources");
+        assert_eq!(actual.radii, expected.radii, "{label}: radii");
+        assert_eq!(actual.dabs.len(), expected.dabs.len(), "{label}: dabs len");
+        for (i, (a, e)) in actual.dabs.iter().zip(&expected.dabs).enumerate() {
+            assert_eq!(a.c_ax.map(f32::to_bits), e.c_ax.map(f32::to_bits), "{label}: dab {i} c_ax");
+            assert_eq!(a.ay_packed, e.ay_packed, "{label}: dab {i} ay_packed");
+        }
+        assert_eq!(actual.extras.len(), expected.extras.len(), "{label}: extras len");
+        for (i, (a, e)) in actual.extras.iter().zip(&expected.extras).enumerate() {
+            assert_eq!(a.hit_id, e.hit_id, "{label}: extra {i} hit_id");
+            assert_eq!(a.color.map(f32::to_bits), e.color.map(f32::to_bits), "{label}: extra {i} color");
+        }
+    }
+
+    #[test]
+    fn array_binning_matches_reference_order_joins_mirrors_edges_and_modes() {
+        let tip = TipMetrics { side: 64, coverage: &[1.0], ..Default::default() };
+        let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        let style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        let mut mirrored = style.clone();
+        mirrored.symmetry = Some(layer_render::DabSymmetry {
+            guide: layer_core::Symmetry {
+                center: layer_core::Point { x: 128.0, y: 128.0 },
+                axis: layer_core::Point { x: 0.0, y: 1.0 },
+                mode: layer_core::SymmetryMode::Mirror,
+                sections: 2,
+            },
+            placed: true,
+        });
+
+        let aba_dabs = vec![
+            test_dab(124.0, 128.0, 16.0, 1.0),
+            test_dab(132.0, 128.0, 16.0, 1.0),
+            test_dab(128.0, 128.0, 16.0, 1.0),
+            test_dab(128.0, 128.0, 16.0, 1.0),
+            test_dab(124.0, 128.0, 16.0, 1.0),
+            test_dab(-200.0, 128.0, 16.0, 1.0),
+        ];
+        let actual_aba = bin_dabs_shifted(&mirrored, &aba_dabs, [257, 259], tip, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 10, None, None);
+        let expected_aba = ref_bin_dabs(&mirrored, &aba_dabs, [257, 259], tip, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 10, None, None);
+        assert_dry_matches("aba mirrored odd edge", &actual_aba, &expected_aba);
+        let middle = actual_aba.sub_tiles.iter().find(|(_, o, _)| o[0] <= 128 && o[0] + actual_aba.tile_size > 128 && o[1] <= 128 && o[1] + actual_aba.tile_size > 128).unwrap();
+        let joins: Vec<bool> = actual_aba.dabs[middle.2.start as usize..middle.2.end as usize].iter().map(|d| (d.ay_packed[0] & JOINS_CONTACT) != 0).collect();
+        assert_eq!(joins, vec![false, true, false, true, false]);
+
+        let zero_bounds = [layer_render::TipBounds::of_bytes(&vec![0u8; 64 * 64], 64, 64)];
+        let mut culled_style = style.clone();
+        culled_style.tip_bounds = std::sync::Arc::from(zero_bounds.as_slice());
+        let culled_tip = TipMetrics { side: 64, coverage: &[0.0], bounds: &zero_bounds, ..Default::default() };
+        let empty = bin_dabs_shifted(&style, &[], [257, 259], tip, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, None, None);
+        assert!(empty.sub_tiles.is_empty() && empty.touched_slots.is_empty() && empty.dabs.is_empty() && empty.encoded.is_empty());
+        let culled = bin_dabs_shifted(&culled_style, &[test_dab(64.0, 64.0, 16.0, 1.0)], [257, 259], culled_tip, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, None, None);
+        assert!(culled.sub_tiles.is_empty() && culled.touched_slots.is_empty() && culled.dabs.is_empty() && culled.encoded.len() == 1);
+
+        let spread = vec![test_dab(10.0, 10.0, 12.0, 1.0), test_dab(256.0, 258.0, 12.0, 1.0), test_dab(130.0, 70.0, 40.0, 1.0)];
+        for forced in [16u32, 32, 64] {
+            let a = bin_dabs_shifted(&style, &spread, [257, 259], tip, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, Some(([0, 0, 257, 259], forced)), Some(&spread));
+            let e = ref_bin_dabs(&style, &spread, [257, 259], tip, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, Some(([0, 0, 257, 259], forced)), Some(&spread));
+            assert_dry_matches(&format!("forced {forced}"), &a, &e);
+        }
+        let a_red = bin_dabs_shifted(&style, &spread, [257, 259], tip, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], Some(4), 0, None, 0, None, None);
+        let e_red = ref_bin_dabs(&style, &spread, [257, 259], tip, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], Some(4), 0, None, 0, None, None);
+        assert_dry_matches("reduced pitch", &a_red, &e_red);
+        let a_shift = bin_dabs_shifted(&style, &spread, [65, 65], tip, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 2, None, 0, None, None);
+        let e_shift = ref_bin_dabs(&style, &spread, [65, 65], tip, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 2, None, 0, None, None);
+        assert_dry_matches("display shift 2", &a_shift, &e_shift);
+    }
+
+    #[test]
+    fn wet_binning_masks_match_dry_ranges_including_bit_31_symmetry_empty_ink_and_strip_clip() {
+        let compare_wet_to_dry = |label: &str, style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, tile_clip: Option<([u32; 4], u32)>| {
+            let dry = bin_dabs_shifted(style, dabs, extent, tip, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, tile_clip, None);
+            let wet = bin_wet_dabs(style, dabs, extent, tip, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, tile_clip);
+            assert!(wet.dabs.is_empty(), "{label}: wet batch skips compact dab stream");
+            assert_eq!(wet.tile_size, dry.tile_size, "{label}: tile_size");
+            assert_eq!(wet.touched_slots, dry.touched_slots, "{label}: touched_slots");
+            assert_eq!(wet.sources, dry.sources, "{label}: sources");
+            assert_eq!(wet.radii, dry.radii, "{label}: radii");
+            assert_eq!(wet.encoded.len(), dry.encoded.len(), "{label}: encoded len");
+            assert_eq!(wet.extras.len(), dry.extras.len(), "{label}: extras len");
+            let expected_tiles: Vec<([u32; 2], [u32; 2], u32)> = dry.sub_tiles.iter().map(|(slot, origin, range)| {
+                let mut mask = 0u32;
+                for cd in &dry.dabs[range.start as usize..range.end as usize] {
+                    mask |= 1u32 << (cd.ay_packed[3] as usize);
+                }
+                (*slot, *origin, mask)
+            }).collect();
+            assert_eq!(wet.sub_tiles, expected_tiles, "{label}: sub_tiles masks");
+            wet
+        };
+
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.wet_mix = layer_core::BrushWetMix { pull: 0.5, dilution: 0.2, ..Default::default() };
+        let style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        let tip = TipMetrics { side: 64, coverage: &[1.0], ..Default::default() };
+
+        let dabs_32: Vec<Dab> = (0..32).map(|i| test_dab(32.0 + (i as f32) * 2.0, 32.0, 20.0, 1.0)).collect();
+        let wet_32 = compare_wet_to_dry("32 plots bit 31", &style, &dabs_32, [256, 128], tip, None);
+        assert!(wet_32.sub_tiles.iter().any(|(_, _, m)| (m & (1u32 << 31)) != 0), "bit 31 must be set");
+
+        let mut sym = style.clone();
+        sym.symmetry = Some(layer_render::DabSymmetry {
+            guide: layer_core::Symmetry {
+                center: layer_core::Point { x: 64.0, y: 64.0 },
+                axis: layer_core::Point { x: 0.0, y: 1.0 },
+                mode: layer_core::SymmetryMode::Rotate,
+                sections: 4,
+            },
+            placed: true,
+        });
+        let sym_dabs = vec![
+            test_dab(32.0, 32.0, 16.0, 1.0),
+            test_dab(-200.0, 32.0, 16.0, 1.0),
+            test_dab(96.0, 32.0, 16.0, 1.0),
+            test_dab(96.0, -200.0, 16.0, 1.0),
+        ];
+        compare_wet_to_dry("filtered symmetry", &sym, &sym_dabs, [128, 128], tip, None);
+
+        let right_only = [layer_render::TipBounds::of_bytes(&{
+            let mut m = vec![0u8; 64 * 64];
+            for y in 0..64 { for x in 48..64 { m[y * 64 + x] = 255; } }
+            m
+        }, 64, 64)];
+        let mut sparse = style.clone();
+        sparse.tip = BrushTip::Mask(layer_core::AssetId::from("test:sparse"));
+        sparse.tip_bounds = std::sync::Arc::from(right_only.as_slice());
+        let sparse_tip = TipMetrics { side: 64, coverage: &[0.25], bounds: &right_only, ..Default::default() };
+        let empty_ink_first = vec![
+            Dab { texture_sign: [-1.0, 1.0], ..test_dab(5.0, 32.0, 20.0, 1.0) },
+            test_dab(64.0, 32.0, 20.0, 1.0),
+        ];
+        let wet_sparse = compare_wet_to_dry("empty ink survivor keeps index", &sparse, &empty_ink_first, [128, 64], sparse_tip, None);
+        assert_eq!(wet_sparse.encoded.len(), 2);
+        assert!(wet_sparse.sub_tiles.iter().all(|(_, _, m)| (*m & 1) == 0 && (*m & 2) != 0));
+
+        let strip_dabs = vec![test_dab(32.0, 32.0, 20.0, 1.0), test_dab(200.0, 32.0, 20.0, 1.0)];
+        let mut wet_strip = compare_wet_to_dry("donor outside strip", &style, &strip_dabs, [256, 64], tip, Some(([0, 0, u32::MAX, u32::MAX], 32)));
+        assert!(wet_strip.touched_slots.contains(&[0, 0]) && wet_strip.touched_slots.contains(&[3, 0]));
+        wet_strip.sub_tiles.retain(|(_, o, _)| (128..256).contains(&o[0]) && (0..64).contains(&o[1]));
+        assert!(!wet_strip.sub_tiles.is_empty());
+        assert!(wet_strip.touched_slots.contains(&[0, 0]), "donor outside strip stays in touched_slots");
+        wet_strip.sub_tiles.retain(|(_, o, _)| (1024..2048).contains(&o[0]));
+        assert!(wet_strip.sub_tiles.is_empty() && !wet_strip.radii.is_empty(), "no-write strip preserves radii");
+    }
+
+    #[test]
+    fn slot_grid_row_spans_stay_compact_for_opposite_corner_symmetry_copies() {
+        let extent = [16384u32, 16384u32];
+        let tip = TipMetrics { side: 64, coverage: &[1.0], ..Default::default() };
+        let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        let mut style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        style.symmetry = Some(layer_render::DabSymmetry {
+            guide: layer_core::Symmetry {
+                center: layer_core::Point { x: 8192.0, y: 8192.0 },
+                axis: layer_core::Point { x: 0.0, y: 1.0 },
+                mode: layer_core::SymmetryMode::Rotate,
+                sections: 2,
+            },
+            placed: true,
+        });
+        let corners = [
+            test_dab(16.0, 16.0, 10.0, 1.0),
+            test_dab(16368.0, 16368.0, 10.0, 1.0),
+        ];
+        let (prepared, bounds): (BinnedBatch, Vec<DabBound>) = prepare_bins(
+            &style, &corners, extent, tip, RgbSpace::Srgb, StorageMode::Scalar, 0.0,
+            [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, None, None,
+        );
+        let grid = SlotGrid::new(&bounds, prepared.tile_size);
+        assert_eq!(grid.rows.len(), 256);
+        assert_eq!(grid.slots.len(), 2);
+
+        let actual = bin_dabs_shifted(
+            &style, &corners, extent, tip, RgbSpace::Srgb, StorageMode::Scalar, 0.0,
+            [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, None, None,
+        );
+        let expected = ref_bin_dabs(
+            &style, &corners, extent, tip, RgbSpace::Srgb, StorageMode::Scalar, 0.0,
+            [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, None, None,
+        );
+        assert_eq!(actual.touched_slots, vec![[0, 0], [255, 255]]);
+        assert_dry_matches("opposite corner symmetry 16384", &actual, &expected);
+
+        let mut wet_brush = brush;
+        wet_brush.wet_mix = layer_core::BrushWetMix { pull: 0.5, dilution: 0.2, ..Default::default() };
+        let mut wet_style = DabStyle::for_brush(&wet_brush, layer_core::StrokeTool::Brush);
+        wet_style.symmetry = style.symmetry;
+        let wet = bin_wet_dabs(
+            &wet_style, &corners, extent, tip, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0,
+            [0.0; 4], [0.0; 4], [1, 1], None, None,
+        );
+        assert_eq!(wet.touched_slots, vec![[0, 0], [255, 255]]);
+        assert!(wet.sub_tiles.iter().any(|(s, _, m)| *s == [0, 0] && *m == 1));
+        assert!(wet.sub_tiles.iter().any(|(s, _, m)| *s == [255, 255] && *m == 2));
     }
 }

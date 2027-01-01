@@ -1238,7 +1238,7 @@ impl WgpuRasterizer {
                     || batch.style.stamp_wet_mix() && (batch.kind!=DabBatchKind::Preview || batch.stroke_id.is_transient()) {
                     let extent=packet.scene.target_extent(batch.target);
                     let dabs=packet.dabs.get(batch.first_dab as usize..batch.first_dab as usize+batch.dab_count as usize).unwrap_or_default();
-                    coordinates.extend(layer_render::stamp_touched_pages(&batch.style,dabs,extent,0));
+                    layer_render::extend_stamp_touched_pages(coordinates,&batch.style,dabs,extent,0,false);
                 }
                 if let DabBatchKind::RasterOperation(index)=batch.kind {
                     let extent=packet.scene.target_extent(batch.target);let bounds=batch_pixel_rect(batch,extent);

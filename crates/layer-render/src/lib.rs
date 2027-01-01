@@ -1794,9 +1794,20 @@ pub fn extend_stamp_touched_pages(
     pad: u32,
     is_mask: bool,
 ) {
-    let sx_max = extent[0].div_ceil(STAMP_SLOT_SIDE);
-    let sy_max = extent[1].div_ceil(STAMP_SLOT_SIDE);
     let tile = layer_core::raster::TILE_SIZE;
+    let axis_pages = |min: u32, max: u32, limit: u32, dab_pad: u32| -> std::ops::Range<u32> {
+        if dab_pad == 0 {
+            return (min / tile)..max.div_ceil(tile);
+        }
+        let a = min.saturating_sub(dab_pad) / STAMP_SLOT_SIDE;
+        let b = max.saturating_add(dab_pad).min(limit).div_ceil(STAMP_SLOT_SIDE);
+        if a >= b {
+            return 0..0;
+        }
+        let lo = a.saturating_mul(STAMP_SLOT_SIDE).saturating_sub(dab_pad);
+        let hi = b.saturating_mul(STAMP_SLOT_SIDE).min(limit).saturating_add(dab_pad).min(limit);
+        (lo / tile)..hi.div_ceil(tile)
+    };
     let normal_second = stamp_second_field(style, is_mask)
         .filter(|s| s.join.paints_outside_main())
         .map(|s| stamp_second_style(style, s));
@@ -1806,28 +1817,10 @@ pub fn extend_stamp_touched_pages(
             return;
         }
         if let Some((min_x, min_y, max_x, max_y)) = stamp_dab_pixel_bounds_for_style(&dab, dab_style, extent, 0) {
-            let sx0 = min_x.saturating_sub(dab_pad) / STAMP_SLOT_SIDE;
-            let sy0 = min_y.saturating_sub(dab_pad) / STAMP_SLOT_SIDE;
-            let sx1 = max_x.saturating_add(dab_pad).min(extent[0]).div_ceil(STAMP_SLOT_SIDE).min(sx_max);
-            let sy1 = max_y.saturating_add(dab_pad).min(extent[1]).div_ceil(STAMP_SLOT_SIDE).min(sy_max);
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let smin_x = sx * STAMP_SLOT_SIDE;
-                    let smin_y = sy * STAMP_SLOT_SIDE;
-                    if smin_x >= extent[0] || smin_y >= extent[1] {
-                        continue;
-                    }
-                    let smax_x = (smin_x + STAMP_SLOT_SIDE).min(extent[0]);
-                    let smax_y = (smin_y + STAMP_SLOT_SIDE).min(extent[1]);
-                    let ex0 = smin_x.saturating_sub(dab_pad);
-                    let ey0 = smin_y.saturating_sub(dab_pad);
-                    let ex1 = smax_x.saturating_add(dab_pad).min(extent[0]);
-                    let ey1 = smax_y.saturating_add(dab_pad).min(extent[1]);
-                    for py in (ey0 / tile)..ey1.div_ceil(tile) {
-                        for px in (ex0 / tile)..ex1.div_ceil(tile) {
-                            pages.insert([px, py]);
-                        }
-                    }
+            let px_range = axis_pages(min_x, max_x, extent[0], dab_pad);
+            for py in axis_pages(min_y, max_y, extent[1], dab_pad) {
+                for px in px_range.clone() {
+                    pages.insert([px, py]);
                 }
             }
         }
@@ -3822,6 +3815,123 @@ mod tests {
             assert!(lens_33.len() >= 2, "33 valid plots must split before plot 33: {lens_33:?}");
             assert_eq!(lens_2, vec![1, 1], "fallback box union 66x63=4158 must split: {lens_2:?}");
             assert_eq!(lens_single, vec![1], "single large fallback dab must stay intact with larger step");
+        }
+
+        #[test]
+        fn stamp_touched_pages_box_matches_slot_union_across_edges_pads_second_and_offsets() {
+            fn old_extend(
+                pages: &mut std::collections::BTreeSet<[u32; 2]>,
+                style: &DabStyle,
+                dabs: &[Dab],
+                extent: [u32; 2],
+                pad: u32,
+                is_mask: bool,
+            ) {
+                let sx_max = extent[0].div_ceil(STAMP_SLOT_SIDE);
+                let sy_max = extent[1].div_ceil(STAMP_SLOT_SIDE);
+                let tile = layer_core::raster::TILE_SIZE;
+                let normal_second = stamp_second_field(style, is_mask)
+                    .filter(|s| s.join.paints_outside_main())
+                    .map(|s| stamp_second_style(style, s));
+                let mut record = |dab_style: &DabStyle, raw_dab: Dab, dab_pad: u32| {
+                    let dab = stamp_hairline(raw_dab, dab_style, 0);
+                    if !stamp_dab_is_fed(dab_style.rendering.accumulation, &dab) {
+                        return;
+                    }
+                    if let Some((min_x, min_y, max_x, max_y)) = stamp_dab_pixel_bounds_for_style(&dab, dab_style, extent, 0) {
+                        let sx0 = min_x.saturating_sub(dab_pad) / STAMP_SLOT_SIDE;
+                        let sy0 = min_y.saturating_sub(dab_pad) / STAMP_SLOT_SIDE;
+                        let sx1 = max_x.saturating_add(dab_pad).min(extent[0]).div_ceil(STAMP_SLOT_SIDE).min(sx_max);
+                        let sy1 = max_y.saturating_add(dab_pad).min(extent[1]).div_ceil(STAMP_SLOT_SIDE).min(sy_max);
+                        for sy in sy0..sy1 {
+                            for sx in sx0..sx1 {
+                                let smin_x = sx * STAMP_SLOT_SIDE;
+                                let smin_y = sy * STAMP_SLOT_SIDE;
+                                if smin_x >= extent[0] || smin_y >= extent[1] {
+                                    continue;
+                                }
+                                let smax_x = (smin_x + STAMP_SLOT_SIDE).min(extent[0]);
+                                let smax_y = (smin_y + STAMP_SLOT_SIDE).min(extent[1]);
+                                let ex0 = smin_x.saturating_sub(dab_pad);
+                                let ey0 = smin_y.saturating_sub(dab_pad);
+                                let ex1 = smax_x.saturating_add(dab_pad).min(extent[0]);
+                                let ey1 = smax_y.saturating_add(dab_pad).min(extent[1]);
+                                for py in (ey0 / tile)..ey1.div_ceil(tile) {
+                                    for px in (ex0 / tile)..ex1.div_ceil(tile) {
+                                        pages.insert([px, py]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                for &raw_dab in dabs {
+                    if raw_dab.is_second_tip() {
+                        if let Some(second_style) = normal_second.as_ref() {
+                            record(second_style, stamp_second_hit(&raw_dab), 0);
+                        }
+                    } else {
+                        record(style, raw_dab, pad);
+                    }
+                }
+            }
+
+            let make_dab = |x: f32, y: f32, r: f32, flow: f32, second: bool| Dab {
+                center: Point { x, y },
+                radii: [r, r],
+                rotation: [1.0, 0.0],
+                motion: [1.0, 0.0],
+                texture_sign: [1.0, 1.0],
+                hardness: 0.8,
+                flow,
+                dilution: 0.0,
+                color_rgba_linear: [0.3, 0.5, 0.7, 1.0],
+                previous: [0.0; 4],
+                contact: [if second { -1.0 } else { 1.0 }, 0.0, 0.0, 0.0],
+                previous_contact: [0.0; 4],
+                material: [0.0, 0.5, 1.0, 0.0],
+            };
+
+            let base_brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+            let base_style = DabStyle::for_brush(&base_brush, layer_core::StrokeTool::Brush);
+            let mut off_center_style = base_style.clone();
+            off_center_style.tip_bounds = std::sync::Arc::from([TipBounds::of_bytes(&{
+                let mut m = vec![0u8; 64 * 64];
+                for y in 40..60 {
+                    for x in 40..60 {
+                        m[y * 64 + x] = 255;
+                    }
+                }
+                m
+            }, 64, 64)]);
+            let mut second_brush = base_brush.clone();
+            second_brush.second_brush = Some(layer_core::BrushSecond {
+                strength: 1.0,
+                join: layer_core::SecondBrushJoin::Normal,
+                ..Default::default()
+            });
+            let second_style = DabStyle::for_brush(&second_brush, layer_core::StrokeTool::Brush);
+
+            let cases = [
+                (&base_style, [63, 63], 0, false, vec![make_dab(0.0, 0.0, 1.0, 1.0, false), make_dab(62.5, 62.5, 2.0, 1.0, false)]),
+                (&base_style, [64, 64], 4, false, vec![make_dab(63.0, 63.0, 1.0, 1.0, false)]),
+                (&base_style, [255, 255], 4, false, vec![make_dab(190.0, 250.0, 10.0, 1.0, false)]),
+                (&base_style, [256, 256], 0, false, vec![make_dab(255.0, 255.0, 2.0, 1.0, false)]),
+                (&base_style, [257, 259], 0, false, vec![make_dab(255.5, 256.5, 2.0, 1.0, false), make_dab(10.0, 10.0, 5.0, 0.0, false)]),
+                (&base_style, [257, 259], 4, false, vec![make_dab(256.0, 258.0, 1.0, 1.0, false), make_dab(64.0, 64.0, 1.0, 1.0, false)]),
+                (&base_style, [1024, 512], 4, false, vec![make_dab(260.0, 260.0, 1.0, 1.0, false), make_dab(760.0, 10.0, 20.0, 1.0, false), make_dab(765.0, 25.0, 20.0, 1.0, false)]),
+                (&off_center_style, [1024, 512], 4, false, vec![make_dab(256.0, 256.0, 30.0, 1.0, false), make_dab(500.0, 128.0, 80.0, 1.0, false)]),
+                (&second_style, [1024, 512], 4, false, vec![make_dab(200.0, 200.0, 30.0, 1.0, true), make_dab(600.0, 300.0, 50.0, 1.0, false)]),
+                (&second_style, [1024, 512], 4, true, vec![make_dab(200.0, 200.0, 30.0, 1.0, true)]),
+                (&base_style, [8192, 8192], 0, false, vec![make_dab(4096.0, 4096.0, 4000.0, 1.0, false)]),
+            ];
+            for (idx, (style, extent, pad, is_mask, dabs)) in cases.iter().enumerate() {
+                let mut expected = std::collections::BTreeSet::new();
+                let mut actual = std::collections::BTreeSet::new();
+                old_extend(&mut expected, style, dabs, *extent, *pad, *is_mask);
+                extend_stamp_touched_pages(&mut actual, style, dabs, *extent, *pad, *is_mask);
+                assert_eq!(actual, expected, "case {idx} extent={extent:?} pad={pad} is_mask={is_mask}");
+            }
         }
     }
 
