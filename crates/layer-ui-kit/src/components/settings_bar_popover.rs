@@ -236,15 +236,14 @@ impl SettingsBarPopover {
         SettingsBarPopoverRow { row, eye, action, icon, label, label_span, control, grip }
     }
 
-    fn row_foreground(theme: &CapyTheme, visible: bool, dragged: bool, enabled: bool) -> ctk_scene::Color {
-        let base = if dragged { theme.palette.text.with_alpha(theme.metrics.form.drag_source_opacity) }
-            else if visible { theme.palette.text } else { theme.palette.secondary_text };
+    fn row_foreground(theme: &CapyTheme, dragged: bool, enabled: bool) -> ctk_scene::Color {
+        let base = if dragged { theme.palette.text.with_alpha(theme.metrics.form.drag_source_opacity) } else { theme.palette.text };
         if enabled { base } else { base.with_alpha(base.0[3] * theme.metrics.form.disabled_opacity) }
     }
 
     pub fn paint_row_decoration<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: &SettingsBarPopoverRow, item: SettingsBarRowDecoration<'_>) {
         super::form::paint_eye_toggle(ctx, theme, row.eye, item.visible, true, item.eye_state);
-        let fg = Self::row_foreground(theme, item.visible, item.dragged, item.enabled);
+        let fg = Self::row_foreground(theme, item.dragged, item.enabled);
         if let Some(icon) = item.icon && !row.icon.is_empty() { ctx.declare(row.icon).icon(icon, fg, Some(theme.metrics.icon.md)).finish(); }
         if !row.label.is_empty() { paint_text_styled(ctx, row.label, item.label, theme.metrics.typography.body, fg, TextAlign::Start, Some(1)); }
         super::form::paint_reorder_grip(ctx, theme, row.grip);
@@ -260,7 +259,7 @@ impl SettingsBarPopover {
         if fill.0[3] > 0.0 || focus.is_some() {
             ctx.declare(row.action).radius(m.radius.control).fill(fill).focus_ring(focus).finish();
         }
-        let fg = Self::row_foreground(theme, item.visible, item.dragged, item.enabled);
+        let fg = Self::row_foreground(theme, item.dragged, item.enabled);
         if let Some(icon) = item.icon && !row.icon.is_empty() {
             ctx.declare(row.icon).icon(icon, fg, Some(m.icon.md)).finish();
         }
@@ -542,6 +541,60 @@ mod tests {
             assert!(extra_cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == theme.palette.selection.0)));
             for icon in [theme.metrics.icons.submenu_arrow, "layer-close-symbolic", theme.metrics.icons.submenu_back] {
                 assert!(extra_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon: id, .. } if id.as_str() == icon)), "missing {icon}");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_rows_keep_full_name_and_icon_color_while_fading_only_the_eye() {
+        let vp = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        let opener = Rect::new(500.0, 740.0, 36.0, 36.0);
+        let colors = |cmds: &[DrawCmd]| {
+            let label = cmds.iter().find_map(|c| match c {
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Grow" => Some(run.color),
+                _ => None,
+            }).expect("row label");
+            let icon = cmds.iter().find_map(|c| match c {
+                DrawCmd::Icon { icon, tint, .. } if icon.as_str() == "selection-grow" => Some(*tint),
+                _ => None,
+            }).expect("row icon");
+            let eye = cmds.iter().find_map(|c| match c {
+                DrawCmd::Icon { icon, tint, .. } if icon.as_str() == "layer-eye-symbolic" || icon.as_str() == "layer-eye-hidden-symbolic" => Some(*tint),
+                _ => None,
+            }).expect("eye icon");
+            (label, icon, eye)
+        };
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for command in [false, true] {
+                let paint = |visible: bool, enabled: bool| {
+                    let (_, cmds) = capture([1280.0, 800.0], |ctx| {
+                        let p = SettingsBarPopover::paint(ctx, &theme, opener, vp, "Selection", "Reset", 1, SettingsBarPopoverOptions::default());
+                        let r = p.row(&theme, 0, true, false);
+                        if command {
+                            SettingsBarPopover::paint_command_row(ctx, &theme, &r, SettingsBarCommandRow {
+                                icon: Some("selection-grow"), label: "Grow", shortcut: None, has_submenu: false,
+                                visible, dragged: false, enabled, eye_state: Interaction::NONE, action_state: Interaction::NONE,
+                            });
+                        } else {
+                            SettingsBarPopover::paint_row_decoration(ctx, &theme, &r, SettingsBarRowDecoration {
+                                icon: Some("selection-grow"), label: "Grow", visible, dragged: false, enabled, eye_state: Interaction::NONE,
+                            });
+                        }
+                    });
+                    colors(&cmds)
+                };
+                let (shown_lbl, shown_ic, shown_eye) = paint(true, true);
+                let (hidden_lbl, hidden_ic, hidden_eye) = paint(false, true);
+                let (shown_dis_lbl, shown_dis_ic, _) = paint(true, false);
+                let (hidden_dis_lbl, hidden_dis_ic, _) = paint(false, false);
+                assert_eq!(hidden_lbl, shown_lbl, "hidden enabled label matches shown (command={command})");
+                assert_eq!(hidden_ic, shown_ic, "hidden enabled icon matches shown (command={command})");
+                assert_eq!(hidden_lbl, theme.palette.text.0);
+                assert_eq!(hidden_dis_lbl, shown_dis_lbl, "hidden disabled label matches shown disabled (command={command})");
+                assert_eq!(hidden_dis_ic, shown_dis_ic, "hidden disabled icon matches shown disabled (command={command})");
+                assert!(hidden_dis_lbl[3] < hidden_lbl[3], "disabled label stays fainter (command={command})");
+                assert!(hidden_dis_ic[3] < hidden_ic[3], "disabled icon stays fainter (command={command})");
+                assert!(hidden_eye[3] < shown_eye[3], "hidden eye stays fainter than shown eye (command={command})");
             }
         }
     }
