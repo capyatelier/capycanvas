@@ -55,6 +55,7 @@ gallery-folder-browser = 브라우저 저장 공간
 gallery-folder-on-my-ipad = 나의 iPad
 gallery-folder-on-my-iphone = 나의 iPhone
 gallery-notice-conflict = “{ $name }”의 두 사본을 모두 보관했습니다. 이 기기의 사본은 “{ $copy }”(으)로 저장되었습니다.
+gallery-notice-folder-kept = “{ $name }” 안에 다른 파일이 있어 삭제하지 않았습니다.
 gallery-notice-icloud-off = iCloud Drive가 꺼져 있습니다. 새 작품은 이 기기에 저장됩니다.
 gallery-notice-icloud-on = iCloud Drive가 켜져 있습니다. 새 작품은 iCloud Drive에 저장됩니다.
 gallery-notice-safari-storage = 7일 동안 { common-app-name }를 열지 않으면 Safari가 브라우저에 저장된 작품을 삭제할 수 있습니다. 홈 화면에 추가하거나 사본을 내보내세요.

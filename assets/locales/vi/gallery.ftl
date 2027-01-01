@@ -55,6 +55,7 @@ gallery-folder-browser = Bộ nhớ trình duyệt
 gallery-folder-on-my-ipad = Trên iPad
 gallery-folder-on-my-iphone = Trên iPhone
 gallery-notice-conflict = Đã giữ cả hai bản sao của “{ $name }”. Bản sao của bạn được lưu là “{ $copy }”.
+gallery-notice-folder-kept = “{ $name }” không bị xóa vì bên trong còn có tệp khác.
 gallery-notice-icloud-off = iCloud Drive đang tắt. Bản vẽ mới được lưu trên thiết bị này.
 gallery-notice-icloud-on = iCloud Drive đang bật. Bản vẽ mới được lưu trong iCloud Drive.
 gallery-notice-safari-storage = Safari có thể xóa bản vẽ lưu trong trình duyệt nếu bạn không mở Capy Canvas trong 7 ngày. Hãy thêm vào Màn hình chính hoặc xuất bản sao.

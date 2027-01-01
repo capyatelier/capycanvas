@@ -303,7 +303,7 @@ impl<S: GalleryStore> FolderGallery<S> {
         let validated = validate_stack_path(name).map_err(map_name_error)?;
         let children = match self.store.list(folder, &validated).await.and_then(Listing::whole) {
             Ok(children) if children.iter().all(|e| !e.is_dir && matches!(e.name.as_str(), ".DS_Store" | "Thumbs.db")) => children,
-            Ok(_) => return Err(GalleryBackendError::Invalid(format!("{validated} still has files in it"))),
+            Ok(_) => return Err(GalleryBackendError::HoldsOtherFiles(stack_leaf(&validated).to_owned())),
             Err(GalleryBackendError::NotFound(_)) => return Ok(()),
             Err(err) => return Err(err),
         };

@@ -5395,7 +5395,15 @@ impl OwnerRuntime {
                         self.gallery.state.banner = Some(access);
                         access_error = true;
                     }
-                    self.session.notify_window(error.to_string());
+                    let notice = match error {
+                        GalleryBackendError::HoldsOtherFiles(name) => {
+                            let mut args = FluentArgs::new();
+                            args.set("name", name.as_str());
+                            self.localization.format(MessageId::GALLERY_NOTICE_FOLDER_KEPT, &args)
+                        }
+                        other => other.to_string(),
+                    };
+                    self.session.notify_window(notice);
                 } else if clear_selection && same_location {
                     self.gallery.state.select_mode = false;
                     self.gallery.state.clear_selection();
@@ -19828,10 +19836,15 @@ mod tests {
         write_blank_capy(&gallery_dir.join("Full/Page.capy"));
         write_blank_capy(&gallery_dir.join("Nested/Sub/Deep.capy"));
         std::fs::write(gallery_dir.join("Holds/notes.txt"), b"keep").unwrap();
-        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
         assert!(settle_until(&mut owner, |owner| {
-            folder_names(owner) == ["Empty", "Full", "Holds", "Nested", "Nested/Sub"]
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && folder_names(owner) == ["Empty", "Full", "Holds", "Nested", "Nested/Sub"]
                 && owner.runtime().gallery.state.drawings.len() == 3
+        }));
+        owner.report_launch_presented();
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().session.launch_state(owner.runtime().launch_readiness()).finished
         }));
 
         let loose = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "Loose").unwrap().id.clone();
@@ -19854,6 +19867,7 @@ mod tests {
         assert!(owner.runtime().gallery.state.select_mode);
         assert!(owner.runtime().gallery.state.selected.is_empty());
         assert_eq!(owner.runtime().gallery.state.selected_folders, std::collections::BTreeSet::from(["Holds".to_owned()]));
+        assert_eq!(owner.notice().as_deref(), Some("“Holds” wasn’t deleted because it has other files in it."));
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterTrash });
         owner.dispatch(UiAction::Gallery { action: GalleryAction::ToggleSelectMode });

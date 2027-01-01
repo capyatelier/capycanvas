@@ -55,6 +55,7 @@ gallery-folder-browser = ブラウザーのストレージ
 gallery-folder-on-my-ipad = このiPad内
 gallery-folder-on-my-iphone = このiPhone内
 gallery-notice-conflict = 「{ $name }」の両方のコピーを保持しました。このデバイスのコピーは「{ $copy }」として保存されました。
+gallery-notice-folder-kept = 「{ $name }」には他のファイルが入っているため、削除されませんでした。
 gallery-notice-icloud-off = iCloud Drive はオフです。新しい作品はこのデバイスに保存されます。
 gallery-notice-icloud-on = iCloud Drive はオンです。新しい作品は iCloud Drive に保存されます。
 gallery-notice-safari-storage = { common-app-name }を 7 日間開かないと、Safari によってブラウザー内の作品が削除されることがあります。ホーム画面に追加するか、コピーを書き出してください。

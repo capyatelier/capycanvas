@@ -55,6 +55,7 @@ gallery-folder-browser = 浏览器存储空间
 gallery-folder-on-my-ipad = 我的 iPad
 gallery-folder-on-my-iphone = 我的 iPhone
 gallery-notice-conflict = 已保留“{ $name }”的两个版本，你的副本已存为“{ $copy }”。
+gallery-notice-folder-kept = “{ $name }”中还有其他文件，因此未被删除。
 gallery-notice-icloud-off = iCloud 云盘已关闭。新作品将保存在此设备上。
 gallery-notice-icloud-on = iCloud 云盘已开启。新作品将保存在 iCloud 云盘中。
 gallery-notice-safari-storage = 如果 7 天未打开{ common-app-name }，Safari 可能会删除保存在浏览器中的作品。请添加到主屏幕，或导出副本。

@@ -55,6 +55,7 @@ gallery-folder-browser = พื้นที่จัดเก็บของเ�
 gallery-folder-on-my-ipad = ใน iPad ของฉัน
 gallery-folder-on-my-iphone = ใน iPhone ของฉัน
 gallery-notice-conflict = เก็บสำเนาทั้งสองของ “{ $name }” ไว้แล้ว สำเนาของคุณถูกบันทึกเป็น “{ $copy }”
+gallery-notice-folder-kept = ไม่ได้ลบ “{ $name }” เพราะยังมีไฟล์อื่นอยู่ข้างใน
 gallery-notice-icloud-off = iCloud Drive ปิดอยู่ ภาพวาดใหม่จะถูกบันทึกไว้บนอุปกรณ์นี้
 gallery-notice-icloud-on = iCloud Drive เปิดอยู่ ภาพวาดใหม่จะถูกบันทึกไว้ใน iCloud Drive
 gallery-notice-safari-storage = Safari อาจลบภาพวาดที่เก็บไว้ในเบราว์เซอร์หากคุณไม่เปิด { common-app-name } เป็นเวลา 7 วัน เพิ่มไปยังหน้าจอโฮม หรือส่งออกสำเนาไว้

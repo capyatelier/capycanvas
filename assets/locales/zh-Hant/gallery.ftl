@@ -55,6 +55,7 @@ gallery-folder-browser = 瀏覽器儲存空間
 gallery-folder-on-my-ipad = 我的 iPad
 gallery-folder-on-my-iphone = 我的 iPhone
 gallery-notice-conflict = 已保留「{ $name }」的兩份複本，你的版本已另存為「{ $copy }」。
+gallery-notice-folder-kept = 「{ $name }」中還有其他檔案，因此未被刪除。
 gallery-notice-icloud-off = iCloud 雲碟已關閉。新作品將儲存在此裝置上。
 gallery-notice-icloud-on = iCloud 雲碟已開啟。新作品將儲存在 iCloud 雲碟中。
 gallery-notice-safari-storage = 如果 7 天未開啟{ common-app-name }，Safari 可能會刪除儲存在瀏覽器中的作品。請加入主畫面，或匯出複本。

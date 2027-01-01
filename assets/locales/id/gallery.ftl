@@ -55,6 +55,7 @@ gallery-folder-browser = Penyimpanan browser
 gallery-folder-on-my-ipad = Di iPad Saya
 gallery-folder-on-my-iphone = Di iPhone Saya
 gallery-notice-conflict = Kedua salinan “{ $name }” disimpan. Salinan Anda disimpan sebagai “{ $copy }”.
+gallery-notice-folder-kept = “{ $name }” tidak dihapus karena berisi berkas lain di dalamnya.
 gallery-notice-icloud-off = iCloud Drive mati. Gambar baru disimpan di perangkat ini.
 gallery-notice-icloud-on = iCloud Drive aktif. Gambar baru disimpan di iCloud Drive.
 gallery-notice-safari-storage = Safari dapat menghapus gambar yang disimpan di browser jika Anda tidak membuka Capy Canvas selama 7 hari. Tambahkan ke Layar Utama, atau ekspor salinan.

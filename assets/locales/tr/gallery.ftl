@@ -55,6 +55,7 @@ gallery-folder-browser = Tarayıcı depolama alanı
 gallery-folder-on-my-ipad = iPad'imde
 gallery-folder-on-my-iphone = iPhone'umda
 gallery-notice-conflict = “{ $name }” dosyasının her iki kopyası da korundu. Sizin kopyanız “{ $copy }” olarak kaydedildi.
+gallery-notice-folder-kept = “{ $name }” içinde başka dosyalar olduğu için silinmedi.
 gallery-notice-icloud-off = iCloud Drive kapalı. Yeni çizimler bu cihaza kaydedilir.
 gallery-notice-icloud-on = iCloud Drive açık. Yeni çizimler iCloud Drive’a kaydedilir.
 gallery-notice-safari-storage = Capy Canvas’ı 7 gün boyunca açmazsanız Safari tarayıcıda saklanan çizimleri silebilir. Ana Ekrana ekleyin veya kopyalarını dışa aktarın.

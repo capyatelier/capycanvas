@@ -110,6 +110,7 @@ pub enum GalleryBackendError {
     AlreadyExists(String),
     CannotCreateBeside(String),
     Unverified { written: Vec<DestinationFingerprint>, cause: Box<GalleryBackendError> },
+    HoldsOtherFiles(String),
     Invalid(String),
     Io(String),
 }
@@ -133,6 +134,7 @@ impl std::fmt::Display for GalleryBackendError {
             | Self::AlreadyExists(m) | Self::CannotCreateBeside(m)
             | Self::Invalid(m) | Self::Io(m) => f.write_str(m),
             Self::DiskFull { detail, .. } => f.write_str(detail),
+            Self::HoldsOtherFiles(name) => write!(f, "{name} still has files in it"),
             Self::Unverified { cause, .. } => cause.fmt(f),
         }
     }

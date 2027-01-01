@@ -64,6 +64,7 @@ gallery-folder-browser = Stockage du navigateur
 gallery-folder-on-my-ipad = Sur mon iPad
 gallery-folder-on-my-iphone = Sur mon iPhone
 gallery-notice-conflict = Les deux copies de « { $name } » ont été conservées. Votre copie a été enregistrée sous « { $copy } ».
+gallery-notice-folder-kept = « { $name } » n’a pas été supprimé car il contient d’autres fichiers.
 gallery-notice-icloud-off = iCloud Drive est désactivé. Les nouveaux dessins sont enregistrés sur cet appareil.
 gallery-notice-icloud-on = iCloud Drive est activé. Les nouveaux dessins sont enregistrés dans iCloud Drive.
 gallery-notice-safari-storage = Safari peut supprimer les dessins conservés dans le navigateur si vous n’ouvrez pas Capy Canvas pendant 7 jours. Ajoutez-le à l’écran d’accueil ou exportez des copies.

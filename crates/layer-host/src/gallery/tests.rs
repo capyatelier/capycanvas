@@ -405,14 +405,15 @@ fn partial_gallery_batches_return_both_moved_files_and_the_later_error() {
     let b = FolderGallery::with_memory_cache(MemoryStore::new(true, false));
     let (primary, fallback) = (FolderId::primary(), FolderId::fallback());
     let pkg = sample_package_bytes([64, 64], [10, 20, 30, 255]);
-    b.store().put_file(&primary, "Holds/Page.capy", pkg.clone(), 1_000);
-    b.store().put_file(&primary, "Holds/notes.txt", b"keep".to_vec(), 1_000);
-    let page = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Holds/Page.capy").unwrap() };
-    let deleted = block(b.delete_folders(&[(primary.clone(), "Holds".into())], std::slice::from_ref(&page), 2_000));
+    b.store().put_file(&primary, "Nested/Holds/Page.capy", pkg.clone(), 1_000);
+    b.store().put_file(&primary, "Nested/Holds/notes.txt", b"keep".to_vec(), 1_000);
+    let page = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Nested/Holds/Page.capy").unwrap() };
+    let dirs = vec![(primary.clone(), "Nested/Holds".into()), (primary.clone(), "Nested".into())];
+    let deleted = block(b.delete_folders(&dirs, std::slice::from_ref(&page), 2_000));
     assert_eq!(deleted.files.len(), 1);
     assert_eq!(deleted.files[0].0, page);
-    assert!(deleted.error.is_some());
-    assert!(b.store().has_dir(&primary, "Holds"));
+    assert_eq!(deleted.error, Some(GalleryBackendError::HoldsOtherFiles("Holds".into())));
+    assert!(b.store().has_dir(&primary, "Nested/Holds"));
 
     b.store().put_file(&primary, "A.capy", pkg.clone(), 1_000);
     let a = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("A.capy").unwrap() };

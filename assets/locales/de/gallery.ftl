@@ -61,6 +61,7 @@ gallery-folder-browser = Browser-Speicher
 gallery-folder-on-my-ipad = Auf meinem iPad
 gallery-folder-on-my-iphone = Auf meinem iPhone
 gallery-notice-conflict = Beide Kopien von „{ $name }“ wurden behalten. Deine Kopie wurde als „{ $copy }“ gespeichert.
+gallery-notice-folder-kept = „{ $name }“ wurde nicht gelöscht, weil noch andere Dateien darin sind.
 gallery-notice-icloud-off = iCloud Drive ist aus. Neue Zeichnungen werden auf diesem Gerät gespeichert.
 gallery-notice-icloud-on = iCloud Drive ist an. Neue Zeichnungen werden in iCloud Drive gespeichert.
 gallery-notice-safari-storage = Safari löscht möglicherweise im Browser gespeicherte Zeichnungen, wenn du Capy Canvas 7 Tage lang nicht öffnest. Zum Home-Bildschirm hinzufügen oder Kopien exportieren.

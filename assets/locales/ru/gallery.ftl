@@ -63,6 +63,7 @@ gallery-folder-browser = Хранилище браузера
 gallery-folder-on-my-ipad = На iPad
 gallery-folder-on-my-iphone = На iPhone
 gallery-notice-conflict = Сохранены обе копии «{ $name }». Ваша копия сохранена как «{ $copy }».
+gallery-notice-folder-kept = Папка «{ $name }» не удалена, так как в ней есть другие файлы.
 gallery-notice-icloud-off = iCloud Drive выключен. Новые рисунки сохраняются на этом устройстве.
 gallery-notice-icloud-on = iCloud Drive включён. Новые рисунки сохраняются в iCloud Drive.
 gallery-notice-safari-storage = Safari может удалить рисунки, хранящиеся в браузере, если не открывать { common-app-name } 7 дней. Добавьте приложение на экран «Домой» или экспортируйте копии.
