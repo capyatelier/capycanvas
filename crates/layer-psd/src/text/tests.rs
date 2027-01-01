@@ -171,6 +171,7 @@ fn stroke(paint: Paint, width: f64) -> Stroke {
         join: Join::Miter,
         miter_limit: 4.0,
         profile: None,
+        ink_profile: None,
         unknown: None,
     }
 }

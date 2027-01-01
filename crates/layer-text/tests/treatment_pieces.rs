@@ -79,6 +79,7 @@ fn stroke_w(paint: Paint, width: f64) -> PaintEntry {
         join: Default::default(),
         miter_limit: Stroke::DEFAULT_MITER_LIMIT,
         profile: None,
+        ink_profile: None,
         unknown: None,
     })
 }

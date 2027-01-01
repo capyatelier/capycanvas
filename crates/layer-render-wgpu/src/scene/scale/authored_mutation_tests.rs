@@ -168,7 +168,7 @@ fn fill(value:&Fill)->Changes<Fill> {
 }
 
 fn stroke(value:&Stroke)->Changes<Stroke> {
-    let Stroke {paint:ink,width,cap,join,miter_limit,profile,unknown:_}=value;
+    let Stroke {paint:ink,width,cap,join,miter_limit,profile,ink_profile:_,unknown:_}=value;
     let tapered=Arc::new(WidthProfile::new(vec![WidthKnot::new(0,0.,0.2,1.),WidthKnot::new(0,1.,1.,0.2)]).unwrap());
     let mut changes=vec![
         ("Stroke.width",Stroke {width:width*2.,..value.clone()}),

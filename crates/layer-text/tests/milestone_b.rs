@@ -290,6 +290,7 @@ fn shared_outline_nested_opacity_hidden_decorations_replacements_and_pair_kern()
             join: Default::default(),
             miter_limit: Stroke::DEFAULT_MITER_LIMIT,
             profile: None,
+            ink_profile: None,
             unknown: None,
         })),
         StepEntry::Contents { unknown: None },

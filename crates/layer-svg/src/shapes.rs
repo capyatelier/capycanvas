@@ -1003,6 +1003,7 @@ impl<'a, 'input> ShapeBuilder<'a, 'input, '_> {
             join: stroke_params.join,
             miter_limit: stroke_params.miter_limit,
             profile: None,
+            ink_profile: None,
             unknown: None,
         };
 

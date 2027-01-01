@@ -672,8 +672,15 @@ impl StepList {
     pub fn has_nonlinear_step(&self) -> bool {
         self.entries.iter().any(|e| matches!(e, StepEntry::Map { op, .. } if !matches!(op.as_ref(), StepOp::Affine(_))))
     }
-    pub(crate) fn has_valid_maps(&self) -> bool {
-        self.entries.iter().all(|e| !matches!(e, StepEntry::Map { op, .. } if crate::authored::vector::map::PlaneMap::new(op).is_none()))
+    pub(crate) fn validate(&self, map_err: &'static str) -> Result<(), &'static str> {
+        for entry in self.entries.iter() {
+            match entry {
+                StepEntry::Paint(PaintEntry::Stroke(s)) if s.ink_profile.is_some() => return Err("Ink profiles apply only to path strokes"),
+                StepEntry::Map { op, .. } if crate::authored::vector::map::PlaneMap::new(op).is_none() => return Err(map_err),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -835,7 +842,7 @@ impl TextItem {
         if self.links.len() > MAX_LIST { return Err("Text link table exceeds admission"); }
         if self.name.as_deref().is_some_and(|n| n.len() > crate::authored::MAX_NAME_BYTES) { return Err("Text name exceeds admission"); }
         if self.steps.as_ref().is_some_and(|s| s.entries.len() > crate::package::vector_records::MAX_RECORDS) { return Err("Text steps exceed admission"); }
-        if self.steps.as_ref().is_some_and(|s| !s.has_valid_maps()) { return Err("Text step map exceeds numerical support"); }
+        if let Some(s) = &self.steps { s.validate("Text step map exceeds numerical support")?; }
         self.placement.validate().map_err(|_| "Invalid text placement")?;
         if self.links.iter().any(|id| id.0 == 0 || id.0 == u64::MAX) { return Err("Text link identity must be valid"); }
         Ok(())
@@ -862,7 +869,7 @@ impl GroupItem {
         if self.id.0 == 0 || self.id.0 == u64::MAX { return Err("A group item requires a valid identity"); }
         if self.name.as_deref().is_some_and(|n| n.len() > crate::authored::MAX_NAME_BYTES) { return Err("Group name exceeds admission"); }
         if self.steps.as_ref().is_some_and(|s| s.entries.len() > crate::package::vector_records::MAX_RECORDS) { return Err("Group steps exceed admission"); }
-        if self.steps.as_ref().is_some_and(|s| !s.has_valid_maps()) { return Err("Group step map exceeds numerical support"); }
+        if let Some(s) = &self.steps { s.validate("Group step map exceeds numerical support")?; }
         self.placement.validate().map_err(|_| "Invalid group placement")?;
         if !self.opacity.is_finite() || !(0.0..=1.0).contains(&self.opacity) { return Err("Invalid group opacity"); }
         if let Some(clip) = &self.clip {

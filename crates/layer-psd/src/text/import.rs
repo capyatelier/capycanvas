@@ -286,6 +286,7 @@ fn letter_paint(style: &TypeStyle, colors: &PsdColorPlan) -> Option<Style> {
             join: Join::Miter,
             miter_limit: MITER_LIMIT,
             profile: None,
+            ink_profile: None,
             unknown: None,
         }));
         if outline.under_fill {

@@ -3493,6 +3493,7 @@ fn r10_wire_bound_exceeds_encoded_len_for_every_record_kind() {
                 join: [Join::Miter, Join::Round, Join::Bevel][rng.pick(3)],
                 miter_limit: if rng.pick(2) == 0 { Stroke::DEFAULT_MITER_LIMIT } else { 8.0 },
                 profile,
+                ink_profile: None,
                 unknown: make_unknown(rng),
             })
         }

@@ -736,21 +736,22 @@ fn erasing_a_layer_splits_or_removes_only_touched_paths_with_fresh_ids() {
     assert!(object.erase(&mut index, &Eraser { from: [505., 505.], to: [505., 505.], radius: 5. }, EraseMode::Touched).is_none());
 }
 
+fn preserved_vector_layer(image: &crate::Image, bytes: &[u8], records: u64) -> crate::Editor {
+    let mut object = crate::ImageObject::new(image.clone());
+    object.affine = crate::authored::Affine64([1., 0., 0., 1., 40., 30.]);
+    object.vector = Some(crate::authored::PreservedVector(Arc::from([(serde_json::json!({"records": records}), crate::authored::Resource::new(Arc::<[u8]>::from(bytes)))]), Arc::default(), Some(records + 7)));
+    let mut editor = crate::Editor::new(crate::Document::from_artwork(crate::Artwork::new([200, 150]).unwrap()).unwrap());
+    let (_, edit) = editor.document().create_object_layer_edit("Newer", object, None, 0).unwrap();
+    editor.perform(edit).unwrap();
+    editor
+}
+
 #[test]
 fn newer_vector_layers_open_from_their_fallback_locked_and_save_back_unchanged() {
     let image: crate::Image = crate::color::source::rgba8_source([32, 24], |x, y| [x as u8 * 8, y as u8 * 10, 90, 255]).into();
     let unknown = record_bytes(900 << 4, 7, &[(1 << 5, vec![1, 2, 3])]);
     let readable = encode_chunk(&chunk(vec![line(3, &[[0., 0.], [10., 10.]], 2.)]));
-    let layer = |bytes: &[u8], records: u64| {
-        let mut object = crate::ImageObject::new(image.clone());
-        object.affine = crate::authored::Affine64([1., 0., 0., 1., 40., 30.]);
-        object.vector = Some(crate::authored::PreservedVector(Arc::from([(serde_json::json!({"records": records}), crate::authored::Resource::new(Arc::<[u8]>::from(bytes)))]), Arc::default(), Some(records + 7)));
-        let mut editor = crate::Editor::new(crate::Document::from_artwork(crate::Artwork::new([200, 150]).unwrap()).unwrap());
-        let (_, edit) = editor.document().create_object_layer_edit("Newer", object, None, 0).unwrap();
-        editor.perform(edit).unwrap();
-        editor
-    };
-    let saved = save(&layer(&unknown, 1));
+    let saved = save(&preserved_vector_layer(&image, &unknown, 1));
     let reopened = open(saved.clone());
     assert!(reopened.vectors.is_empty(), "this reader cannot read the paths");
     let (_, _, object) = reopened.objects.iter().next().expect("the layer shows its fallback image");
@@ -772,8 +773,65 @@ fn newer_vector_layers_open_from_their_fallback_locked_and_save_back_unchanged()
     let restored = loaded.editor.document().artwork.objects.iter().next().unwrap().2;
     assert_eq!(&**restored.vector.as_ref().unwrap().0[0].1.storage(), &unknown[..], "sessions keep the paths too");
 
-    let current = open(save(&layer(&readable, 1)));
+    let current = open(save(&preserved_vector_layer(&image, &readable, 1)));
     assert!(current.objects.is_empty() && vector(&current).path_count() == 1, "a reader that knows every record opens the paths and drops the fallback");
+}
+
+#[test]
+fn required_ink_on_stroke_preserves_locked_picture_and_paths() {
+    let image: crate::Image = crate::color::source::rgba8_source([32, 24], |x, y| [x as u8 * 8, y as u8 * 10, 90, 255]).into();
+    let with_stroke_unknown = |tag: u64, value: Vec<u8>| {
+        let Record::Path(mut path) = line(3, &[[0., 0.], [10., 10.]], 2.) else { unreachable!() };
+        let mut entries = path.style.entries.to_vec();
+        let PaintEntry::Stroke(stroke) = &mut entries[0] else { unreachable!() };
+        assert!(stroke.ink_profile.is_none());
+        stroke.unknown = Some(Arc::from([UnknownProperty { tag, value: value.into() }]));
+        path.style = Arc::new(Style::new(entries));
+        encode_chunk(&chunk(vec![Record::Path(path)]))
+    };
+    let mut ink_payload = Vec::new();
+    put_varuint(&mut ink_payload, 2);
+    for values in [[0.0f32, 1.0, 0.0, 0.0, 1.0, 1.0], [1.0f32, 0.0, 0.0, 1.0, 0.5, 0.0]] {
+        put_varuint(&mut ink_payload, 0);
+        for v in values { ink_payload.extend_from_slice(&v.to_le_bytes()); }
+    }
+    let ink_bytes = with_stroke_unknown(tag_word(28, 0, ValueClass::Data), ink_payload);
+    let future_bytes = with_stroke_unknown(tag_word(904, 0, ValueClass::Data), vec![1, 2, 3]);
+    let expected_affine = crate::authored::Affine64([1., 0., 0., 1., 40., 30.]);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for bytes in [&ink_bytes, &future_bytes] {
+        assert!(is_unsupported(decode_chunk(bytes, 1, &mut Reading::default())));
+        let check_preserved = |document: &crate::Document| {
+            assert!(document.artwork.vectors.is_empty());
+            let (_, _, object) = document.artwork.objects.iter().next().expect("fallback picture opens");
+            assert_eq!((object.image.extent, object.affine), ([32, 24], expected_affine));
+            let preserved = object.vector.as_ref().expect("paths stay preserved");
+            assert_eq!(preserved.0.len(), 1);
+            assert_eq!(&**preserved.0[0].1.storage(), &bytes[..]);
+            let occurrence = *document.scene().order().iter().find(|h| document.scene().object_layer(**h).is_some()).unwrap();
+            assert!(document.is_locked(occurrence));
+        };
+        let saved = save(&preserved_vector_layer(&image, bytes, 1));
+        let document = crate::Document::from_artwork(open(saved.clone())).unwrap();
+        check_preserved(&document);
+        let again = crate::Document::from_artwork(open(save(&crate::Editor::new(document)))).unwrap();
+        check_preserved(&again);
+        let editor = crate::Editor::new(crate::Document::from_artwork(open(saved)).unwrap());
+        let capture = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+        let session = super::session_store::tests::SavedSession::new(&capture, serde_json::json!({}), &cancel).unwrap();
+        let restored = session.load().unwrap();
+        check_preserved(restored.editor.document());
+    }
+    let plain_record = Record::Path(plain_line(1, [0., 0.], [10., 10.], 2.));
+    let width_record = line(3, &[[0., 0.], [10., 10.]], 2.);
+    assert!(!VectorObject::from_records(vec![plain_record.clone()]).uses_newer_required());
+    assert!(!VectorObject::from_records(vec![plain_record.clone()]).needs_fallback());
+    assert!(!VectorObject::from_records(vec![width_record.clone()]).uses_newer_required());
+    assert!(!VectorObject::from_records(vec![width_record.clone()]).needs_fallback());
+    let plain_bytes = encode_chunk(&chunk(vec![plain_record]));
+    let width_bytes = encode_chunk(&chunk(vec![width_record]));
+    assert_eq!(plain_bytes, [16, 1, 50, 32, 11, 1, 2, 0, 0, 0, 0, 0, 128, 40, 128, 40, 108, 35, 48, 0, 32, 236, 1, 24, 64, 0, 21, 160, 3, 18, 0, 0, 205, 204, 204, 61, 0, 0, 128, 62, 0, 0, 0, 63, 0, 0, 128, 63, 128, 2, 2, 128, 4]);
+    assert_eq!(width_bytes, [16, 3, 104, 32, 27, 1, 2, 0, 7, 0, 0, 255, 3, 128, 2, 128, 4, 255, 1, 7, 128, 40, 128, 40, 255, 3, 128, 2, 128, 4, 255, 1, 108, 73, 48, 0, 70, 236, 1, 24, 64, 0, 21, 160, 3, 18, 0, 0, 205, 204, 204, 61, 0, 0, 128, 62, 0, 0, 0, 63, 0, 0, 128, 63, 128, 2, 2, 128, 4, 160, 2, 1, 1, 192, 2, 1, 1, 128, 3, 27, 3, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63, 0, 0, 128, 63, 0, 0, 0, 63, 0, 6, 205, 204, 76, 62]);
 }
 
 #[test]

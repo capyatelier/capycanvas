@@ -12,6 +12,8 @@ pub mod map;
 mod ops;
 mod outline;
 #[cfg(test)]
+mod ink_profile_tests;
+#[cfg(test)]
 mod ops_tests;
 mod plan;
 mod points;
@@ -289,6 +291,50 @@ impl WidthProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InkStop { pub segment: u32, pub t: f32, pub rgba: [f32; 4], pub flow: f32 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct InkProfile { stops: Box<[InkStop]> }
+impl InkProfile {
+    pub fn new(stops: Vec<InkStop>) -> Result<Self, &'static str> {
+        if stops.is_empty() { return Err("An ink profile requires a stop"); }
+        if stops.len() > crate::package::vector_records::MAX_PROPERTY_BYTES / 25 { return Err("Ink profile exceeds property admission"); }
+        for stop in &stops {
+            if !(0.0..=1.0).contains(&stop.t) { return Err("Ink stop parameter is outside the segment"); }
+            if !stop.rgba[..3].iter().all(|v| v.is_finite()) || !(0.0..=1.0).contains(&stop.rgba[3]) || !(0.0..=1.0).contains(&stop.flow) {
+                return Err("Ink stop values must be finite with alpha and flow between 0 and 1");
+            }
+        }
+        if stops.windows(2).any(|w| (w[0].segment, w[0].t) >= (w[1].segment, w[1].t)) { return Err("Ink stops must be ordered along the path"); }
+        Ok(Self { stops: stops.into() })
+    }
+    pub fn stops(&self) -> &[InkStop] { &self.stops }
+    pub fn segment_stops(&self, segment: u32) -> &[InkStop] {
+        &self.stops[self.stops.partition_point(|s| s.segment < segment)..self.stops.partition_point(|s| s.segment <= segment)]
+    }
+    pub fn at(&self, segment: u32, t: f64) -> InkStop {
+        let after = self.stops.partition_point(|s| (s.segment, f64::from(s.t)) <= (segment, t));
+        if after == 0 { return InkStop { segment, t: t as f32, ..self.stops[0] }; }
+        let a = self.stops[after - 1];
+        if after == self.stops.len() || (a.segment, f64::from(a.t)) == (segment, t) { return InkStop { segment, t: t as f32, ..a }; }
+        let b = self.stops[after];
+        let dist = |s0: u32, t0: f64, s1: u32, t1: f64| {
+            if s0 == s1 { t1 - t0 } else { f64::from(s1 - s0 - 1) + (1. - t0) + t1 }
+        };
+        let da = dist(a.segment, f64::from(a.t), segment, t).max(0.);
+        let db = dist(segment, t, b.segment, f64::from(b.t)).max(0.);
+        let sum = da + db;
+        let (wa, wb) = if sum > 0. { (db / sum, da / sum) } else { (1., 0.) };
+        let mix = |u: f32, v: f32| (f64::from(u) * wa + f64::from(v) * wb) as f32;
+        InkStop { segment, t: t as f32, rgba: std::array::from_fn(|i| mix(a.rgba[i], b.rgba[i])), flow: mix(a.flow, b.flow) }
+    }
+    pub fn validate_for(&self, segments: usize) -> Result<(), &'static str> {
+        if self.stops.last().is_some_and(|s| s.segment as usize >= segments) { return Err("Ink stop names a missing segment"); }
+        Ok(())
+    }
+    pub(crate) fn wire_bound(&self) -> usize { 16usize.saturating_add(self.stops.len().saturating_mul(29)) }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OpaqueRecord { pub kind: u64, pub id: u64, pub properties: Arc<[u8]> }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -324,6 +370,7 @@ pub struct Stroke {
     pub join: Join,
     pub miter_limit: f64,
     pub profile: Option<Arc<WidthProfile>>,
+    pub ink_profile: Option<Arc<InkProfile>>,
     pub unknown: Unknown,
 }
 impl Stroke {
@@ -360,7 +407,7 @@ impl Stroke {
     pub const DEFAULT_WIDTH: f64 = 1.;
     pub const DEFAULT_MITER_LIMIT: f64 = 4.;
     pub fn new(paint: Paint, width: f64) -> Self {
-        Self { paint, width, cap: Cap::Butt, join: Join::Miter, miter_limit: Self::DEFAULT_MITER_LIMIT, profile: None, unknown: None }
+        Self { paint, width, cap: Cap::Butt, join: Join::Miter, miter_limit: Self::DEFAULT_MITER_LIMIT, profile: None, ink_profile: None, unknown: None }
     }
     pub fn reach(&self) -> f64 {
         let half = self.width * 0.5 * self.profile.as_ref().map_or(1., |p| p.max_factor());
@@ -371,6 +418,33 @@ impl Stroke {
     pub fn validate(&self) -> Result<(), &'static str> {
         if !(self.width.is_finite() && self.width >= 0. && self.width < MAX_COORDINATE) { return Err("Stroke width must be finite, nonnegative and within the admitted range"); }
         if !(self.miter_limit.is_finite() && self.miter_limit >= 1.) { return Err("Miter limit must be at least one"); }
+        if self.ink_profile.is_some() && !matches!(self.paint, Paint::Color { .. }) { return Err("Ink profile requires a color stroke"); }
+        Ok(())
+    }
+    pub fn set_ink(&mut self, stops: Vec<InkStop>, segments: usize) -> Result<(), &'static str> {
+        let Paint::Color { color, unknown } = &mut self.paint else { return Err("Ink profile requires a color stroke"); };
+        if stops.is_empty() {
+            if self.ink_profile.is_none() { return Ok(()); }
+            if segments > 0 { return Err("Ink profile cannot be cleared on geometry with segments"); }
+            self.ink_profile = None;
+            self.unknown = retained(&self.unknown, true);
+            return Ok(());
+        }
+        let profile = InkProfile::new(stops)?;
+        profile.validate_for(segments)?;
+        if self.ink_profile.as_deref() == Some(&profile) { return Ok(()); }
+        let first = profile.stops[0];
+        let constant = profile.stops[1..].iter().all(|s| s.rgba == first.rgba && s.flow == first.flow);
+        let rgba = if constant { [first.rgba[0], first.rgba[1], first.rgba[2], (f64::from(first.rgba[3]) * f64::from(first.flow)) as f32] } else { first.rgba };
+        let color_changed = color.linear_in(color.space).ok() != Some(rgba);
+        let next_color = color_changed.then(|| RgbColor::from_linear(color.space, rgba).map_err(|_| "Ink color exceeds supported color range")).transpose()?;
+        let stroke_changed = !constant || self.ink_profile.is_some() || color_changed;
+        if let Some(next_color) = next_color {
+            *color = next_color;
+            *unknown = retained(unknown, true);
+        }
+        self.ink_profile = (!constant).then(|| Arc::new(profile));
+        if stroke_changed { self.unknown = retained(&self.unknown, true); }
         Ok(())
     }
 }
@@ -582,6 +656,7 @@ impl PathItem {
         for stroke in self.style.strokes() {
             stroke.validate()?;
             if let Some(profile) = &stroke.profile { profile.validate_for(self.geometry.segment_count())?; }
+            if let Some(ink) = &stroke.ink_profile { ink.validate_for(self.geometry.segment_count())?; }
         }
         Ok(())
     }
@@ -850,7 +925,7 @@ fn path_uses_newer_required(path: &PathItem) -> bool {
     for entry in path.style.entries.iter() {
         match entry {
             PaintEntry::Fill(fill) if open == 0 => if paint_uses_newer_required(&fill.paint) || unknown_has_required(&fill.unknown) { return true; },
-            PaintEntry::Stroke(stroke) if open == 0 => if paint_uses_newer_required(&stroke.paint) || unknown_has_required(&stroke.unknown) { return true; },
+            PaintEntry::Stroke(stroke) if open == 0 => if stroke.ink_profile.is_some() || paint_uses_newer_required(&stroke.paint) || unknown_has_required(&stroke.unknown) { return true; },
             PaintEntry::Opaque(opaque) => {
                 if opaque.kind == 0 { open = open.saturating_sub(1); }
                 else {
@@ -1235,8 +1310,12 @@ impl VectorChunk {
         }
         fn entry_wire(e: &PaintEntry) -> usize {
             match e {
-                PaintEntry::Fill(f) => 16 + paint_wire(&f.paint) + unknown_wire(&f.unknown),
-                PaintEntry::Stroke(s) => 64 + paint_wire(&s.paint) + s.profile.as_ref().map_or(0, |p| 8 + p.knots().len() * 18) + unknown_wire(&s.unknown),
+                PaintEntry::Fill(f) => 16usize.saturating_add(paint_wire(&f.paint)).saturating_add(unknown_wire(&f.unknown)),
+                PaintEntry::Stroke(s) => 64usize
+                    .saturating_add(paint_wire(&s.paint))
+                    .saturating_add(s.profile.as_ref().map_or(0, |p| 8 + p.knots().len() * 18))
+                    .saturating_add(s.ink_profile.as_deref().map_or(0, InkProfile::wire_bound))
+                    .saturating_add(unknown_wire(&s.unknown)),
                 PaintEntry::Opaque(o) => 24 + o.properties.len(),
             }
         }
@@ -1253,7 +1332,7 @@ impl VectorChunk {
             for record in self.records() {
                 match record {
                     Record::Path(path) => {
-                        let style_wire: usize = path.style.entries.iter().map(entry_wire).sum();
+                        let style_wire: usize = path.style.entries.iter().map(entry_wire).fold(0usize, usize::saturating_add);
                         bytes = bytes
                             .saturating_add(32 + path.geometry.subpaths().len() * 16 + path.geometry.anchor_count() * 32)
                             .saturating_add(path.clip.as_ref().map_or(0, |c| 16 + c.0.anchor_count() * 32))
@@ -1269,6 +1348,10 @@ impl VectorChunk {
                             PaintEntry::Opaque(o) => o.properties.len(),
                             PaintEntry::Fill(_) => 0,
                         }).sum::<usize>()));
+                        parts.extend(path.style.strokes().filter_map(|s| s.ink_profile.as_ref()).map(|ink| (
+                            Arc::as_ptr(ink) as usize,
+                            2 * std::mem::size_of::<usize>() + std::mem::size_of::<InkProfile>() + std::mem::size_of_val(ink.stops()),
+                        )));
                     }
                     Record::Text(text) => {
                         bytes = bytes
@@ -2326,6 +2409,7 @@ pub(crate) fn record_wire_bound(record: &Record) -> usize {
             PaintEntry::Fill(f) => 64usize.saturating_add(paint(&f.paint)).saturating_add(unk(&f.unknown)),
             PaintEntry::Stroke(s) => 192usize.saturating_add(paint(&s.paint))
                 .saturating_add(s.profile.as_ref().map_or(0, |p| 16usize.saturating_add(p.knots().len().saturating_mul(24))))
+                .saturating_add(s.ink_profile.as_deref().map_or(0, InkProfile::wire_bound))
                 .saturating_add(unk(&s.unknown)),
             PaintEntry::Opaque(o) => 32usize.saturating_add(o.properties.len()),
         }

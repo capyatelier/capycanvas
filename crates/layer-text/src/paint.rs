@@ -124,12 +124,7 @@ pub fn bake_paint_entry(entry: &PaintEntry, boxes: GradientBoxes) -> Result<Pain
         })),
         PaintEntry::Stroke(s) => Ok(PaintEntry::Stroke(Stroke {
             paint: bake_paint(&s.paint, boxes)?,
-            width: s.width,
-            cap: s.cap,
-            join: s.join,
-            miter_limit: s.miter_limit,
-            profile: s.profile.clone(),
-            unknown: s.unknown.clone(),
+            ..s.clone()
         })),
         PaintEntry::Opaque(o) => Ok(PaintEntry::Opaque(o.clone())),
     }

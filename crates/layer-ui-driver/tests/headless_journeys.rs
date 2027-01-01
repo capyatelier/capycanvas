@@ -10207,6 +10207,7 @@ fn readings_walk_all_seven_jobs_in_light_dark_vertical_and_phones() {
                 join: Join::Round,
                 miter_limit: Stroke::DEFAULT_MITER_LIMIT,
                 profile: None,
+                ink_profile: None,
                 unknown: None,
             }),
         ]));
