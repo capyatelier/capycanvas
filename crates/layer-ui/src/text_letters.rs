@@ -537,6 +537,7 @@ pub(super) fn apply_entries_with_delta(
 }
 
 pub(super) struct LetterDrag {
+    pub(super) picked: TextRange,
     story: Arc<Story>,
     plane: TextPlane,
     entries: Vec<LetterEntry>,
@@ -555,10 +556,13 @@ impl LetterDrag {
             let drawn = plane.derivative(entry.pre_pivot_old).unwrap_or_default().compose(entry.basis.matrix_local_to_frame());
             Some(adj.transform.turn * affine_det(drawn).signum())
         }).unwrap_or(0.0);
-        Some(Self { story: story.clone(), plane, entries, start_turn, held, shown: held, handle, press })
+        Some(Self { picked, story: story.clone(), plane, entries, start_turn, held, shown: held, handle, press })
     }
 
     pub(super) fn story(&self) -> &Arc<Story> { &self.story }
+    pub(super) fn move_offset(&self) -> [f64; 2] {
+        [self.shown.letters.unit.0[4] - self.held.letters.unit.0[4], self.shown.letters.unit.0[5] - self.held.letters.unit.0[5]]
+    }
 
     pub(super) fn to(&mut self, point: [f64; 2], modifiers: Modifiers, unit: f64) -> Option<Story> {
         let delta = match self.handle {
@@ -566,6 +570,10 @@ impl LetterDrag {
             FrameHandle::Scale(handle) => self.scaled(handle, point, modifiers)?,
             FrameHandle::Move | FrameHandle::Pivot => translation([point[0] - self.press[0], point[1] - self.press[1]]),
         };
+        self.apply_delta(delta)
+    }
+
+    pub(super) fn apply_delta(&mut self, delta: Affine64) -> Option<Story> {
         let (story, pivots) = apply_entries_with_delta(&self.entries, &self.plane, &self.story, delta)?;
         self.shown = LetterBox { letters: self.held.letters.moved(delta), ..self.held };
         for (entry, pivot) in self.entries.iter_mut().zip(pivots) { entry.last_pre_pivot = pivot; }

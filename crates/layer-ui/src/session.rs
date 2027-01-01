@@ -2221,7 +2221,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let camera_nav = !paint && !trial_swallows
                             && matches!(self.navigation_mode(), Some(NavigationMode::Pan | NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate));
                         let navigation = (!paint && !trial_swallows).then(|| self.begin_navigation(button, position));
-                        let keep_touch = finger_contact || (kind == PointerKind::Touch && navigation.is_some());
+                        let keep_touch = finger_contact || (kind == PointerKind::Touch && (navigation.is_some() || (trial_swallows && self.text_distort_active())));
                         if kind == PointerKind::Touch && camera_nav {
                             self.capture_gesture_camera(true);
                             self.add_gesture_camera_member(id, position);
@@ -3746,7 +3746,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             CommandId::Redo => {
-                if let Some(ready) = self.text_history_ready(true) {
+                if self.pinch_live_edit() {
+                    false
+                } else if let Some(ready) = self.text_history_ready(true) {
                     ready
                 } else if self.rulers.matching.is_some() {
                     false
@@ -4384,6 +4386,27 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.complete_liquify_momentum();
             self.engine.backend_mut().shader_input();
         }
+        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition
+            && self.pinch_owns_touch() && !action.is_host_report()
+        {
+            if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::ApplyTransform }
+                | UiAction::Text { action: TextAction::Done }
+                | UiAction::TextShape { action: TextShapeAction::Apply, .. }) || self.applies_open_mode(&action) {
+                let change = self.pinch_commit_for_command()?;
+                self.defer_publication(change);
+            } else if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::CancelTransform }
+                | UiAction::TextShape { action: TextShapeAction::Cancel | TextShapeAction::Reset | TextShapeAction::Bend, .. }) {
+                let change = self.pinch_cancel(true)?;
+                self.defer_publication(change);
+            } else if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::Undo }) {
+                let was_live = self.pinch_live_edit();
+                let change = self.pinch_cancel(true)?;
+                if was_live {
+                    return Ok(change);
+                }
+                self.defer_publication(change);
+            }
+        }
         if self.trying()
             && matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo })
         {
@@ -4395,24 +4418,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(self.discard_trial());
             }
             return Ok(UiChange::default());
-        }
-        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition
-            && self.pinch_owns_touch() && !action.is_host_report()
-        {
-            if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::ApplyTransform }) || self.applies_open_mode(&action) {
-                let change = self.pinch_commit_for_command()?;
-                self.defer_publication(change);
-            } else if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::CancelTransform }) {
-                let change = self.pinch_cancel(true)?;
-                self.defer_publication(change);
-            } else if matches!(action.unscoped(), UiAction::Invoke { command: CommandId::Undo }) {
-                let was_live = self.pinch_live_edit();
-                let change = self.pinch_cancel(true)?;
-                if was_live {
-                    return Ok(change);
-                }
-                self.defer_publication(change);
-            }
         }
         let transforming = self.operation.active() || self.objects.placing();
         let cropping = self.cropping();

@@ -464,12 +464,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         (*l == layer && **cur == *items).then_some(*offset)
     }
-    pub(super) fn vector_scale_limits(&self, layer: OccurrenceHandle) -> Option<[f64; 2]> {
-        let frame = match &self.vector_moves.gesture {
-            Some(Gesture::Transform { layer: l, frame, .. }) if *l == layer => *frame,
-            _ => self.vector_frame()?,
-        };
-        Some([frame.min_uniform_scale(), 1e6])
+    pub(super) fn vector_scale_limits(&self) -> Option<[f64; 2]> {
+        Some([self.vector_frame()?.min_uniform_scale(), 1e6])
     }
     pub(super) fn vector_pinch_begin(&mut self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>, join_move: bool) -> bool {
         if self.engine.document().is_locked(layer) || self.engine.document().is_position_locked(layer) { return false; }

@@ -54,16 +54,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                     *fit = self.state.camera.view();
                 }
                 let nav_pointer = !indirect && self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.navigation.is_some());
+                let distort_touch = !indirect && self.text_distort_active() && self.finger_may_grab_handle(false);
                 let eligible = !self.workspace_transition
                     && !self.workspace_read_only()
                     && !self.state.settings_open
                     && !self.interaction.facts.popup_open
                     && self.state.command_search.is_none()
-                    && (self.interaction.pointer.is_none() || self.finger.recognizing() || self.pinch_owns_touch() || nav_pointer)
+                    && (self.interaction.pointer.is_none() || self.finger.recognizing() || self.pinch_owns_touch() || nav_pointer || (distort_touch && self.text_shape_dragging()))
                     && (self.eyedropper.picking.previous.is_none() || (calibration
                         && (self.touch.contacts.only(id) || !self.touch.contacts.active())))
                     && (self.touch_canvas_idle() || self.finger.recognizing() || self.pinch_owns_touch())
-                    && (self.finger.recognizing() || self.pinch_owns_touch() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.navigation_only || self.touch.contacts.active() || !self.object_touch_hit(position));
+                    && (self.finger.recognizing() || self.pinch_owns_touch() || distort_touch || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.navigation_only || self.touch.contacts.active() || !self.object_touch_hit(position));
                 if phase == ContactPhase::Down && eligible && self.eyedropper.picking.previous.is_none() {
                     if !self.touch.contacts.active() {
                         self.capture_gesture_camera(!indirect);
@@ -146,7 +147,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn finger_working_on_object(&self) -> bool {
         self.vector_moves.working_on_object() || self.balloons.working_on_object()
-            || self.objects.working_on_object() || self.rulers.working_on_object() || self.typing.working_on_letters()
+            || self.objects.working_on_object() || self.rulers.working_on_object()
+            || self.typing.working_on_letters() || self.pending_letter_handle()
     }
 
     fn finger_hold_contact(&self) -> Option<(u64, [f32; 2])> {

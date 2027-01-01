@@ -404,8 +404,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         (g.start.len() == objects.len() && g.start.iter().all(|(h, _)| objects.contains(h))).then_some([g.delta.0[4], g.delta.0[5]])
     }
     pub(super) fn image_scale_limits(&self) -> Option<[f64; 2]> {
-        let frame = self.objects.gesture.as_ref().map(|g| g.frame).or_else(|| self.session_frame())?;
-        Some([frame.min_uniform_scale(), 1e6])
+        Some([self.session_frame()?.min_uniform_scale(), 1e6])
     }
     pub(super) fn image_pinch_begin(&mut self, placing: bool, objects: &BTreeSet<ImageObjectHandle>, join_move: bool) -> bool {
         if self.objects.placing() != placing { return false; }

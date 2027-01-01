@@ -15,6 +15,7 @@ const DRAWER_GAP: f32 = 12.;
 pub(super) enum Edge { Border, Side { end: bool } }
 
 pub(super) enum Press {
+    Pending { start: [f64; 2], reach: f64, taps: u8 },
     Draw { start: [f64; 2], end: [f64; 2] },
     Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool, changed: bool, before: Option<(OccurrenceHandle, VectorObject)> },
     Select { start: [f64; 2], grip: [f64; 2], dragged: bool, still: LetterMarks },
@@ -36,6 +37,7 @@ impl ShownLetters {
 
 impl TextTyping {
     pub(in crate::session) fn layer_before_drag(&self) -> Option<(OccurrenceHandle, VectorObject)> {
+        if let Some(pinch) = &self.pinch { return pinch.before.clone(); }
         match self.press.as_ref()? {
             Press::Edge { dragged: true, before, .. } | Press::Slide { dragged: true, before, .. } | Press::Letters { dragged: true, before, .. } => before.clone(),
             _ => None,
@@ -200,6 +202,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         waiting.map(|(_, around)| around).or_else(|| self.box_around(&self.shown_letters()?))
     }
     fn moves_letters(&self) -> bool { matches!(&self.typing.press, Some(Press::Letters { drag, dragged: true, .. }) if drag.handle == FrameHandle::Move) }
+    pub(in crate::session) fn pending_letter_handle(&self) -> bool {
+        let Some(Press::Pending { start, .. }) = self.typing.press else { return false };
+        let marks = self.letter_marks();
+        marks.around.is_some_and(|a| self.letter_handle_at(a, start).is_some())
+            || marks.grips.iter().any(|g| far(g.ball, start) <= GRIP_REACH_PT * self.document_per_logical_point())
+    }
     fn letter_handle_at(&self, around: LetterBox, point: Spot) -> Option<FrameHandle> { around.hit(point, self.letter_box_size().reach * self.document_per_logical_point()) }
     fn letter_under(&self, point: Spot, reach: f64) -> Option<TextRange> {
         self.shown_letters()?.letter_at(point, reach)
@@ -225,26 +233,174 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.typing.press = Some(Press::Letters { drag: Box::new(drag), tap, start: point, dragged: false, changed: false, before: self.open_text_layer() });
         Ok(true)
     }
+    fn apply_letter_drag(&mut self, next: impl FnOnce(&mut LetterDrag) -> Option<Story>) -> bool {
+        let (Some(Press::Letters { drag, changed, .. }), Some(v)) = (&mut self.typing.press, &mut self.typing.visit) else { return false };
+        let Some(story) = next(drag) else { return false };
+        if story != *v.words.story {
+            if !std::mem::replace(changed, true) { v.step += 1; }
+            v.words.story = Arc::new(story);
+            v.reframed();
+        }
+        true
+    }
     fn drag_letters(&mut self, point: Spot) {
         let (modifiers, unit) = (self.interaction.modifiers, self.document_per_logical_point());
-        let (Some(Press::Letters { drag, changed, .. }), Some(visit)) = (&mut self.typing.press, &mut self.typing.visit) else { return };
-        let Some(story) = drag.to(point, modifiers, unit).filter(|story| *story != *visit.words.story) else { return };
-        if !std::mem::replace(changed, true) { visit.step += 1; }
-        visit.words.story = Arc::new(story);
-        visit.reframed();
+        self.apply_letter_drag(|drag| drag.to(point, modifiers, unit));
+    }
+    fn finish_letters(&mut self, drag: LetterDrag, dismiss_keyboard: bool) {
+        let keyboard_open = dismiss_keyboard && self.state.phone.keyboard > 0.;
+        if let Some(visit) = &mut self.typing.visit {
+            visit.released_letters = Some((visit.revision, drag.shown));
+            if keyboard_open && visit.words.story != *drag.story() { visit.wants_keyboard = false; }
+        }
+    }
+    fn undo_text_step(&mut self) -> Result<bool, String> {
+        if !self.typing.visit.as_ref().is_some_and(|v| v.committed == Some(v.step) && v.place.is_some() && !v.undo.is_empty()) { return Ok(false); }
+        self.text_history(false)?;
+        if let Some(visit) = &mut self.typing.visit { visit.redo.clear(); }
+        Ok(true)
     }
     pub(in crate::session) fn take_back_letters(&mut self) -> Result<bool, String> {
         let Some(Press::Letters { drag, changed, .. }) = self.typing.press.take_if(|press| matches!(press, Press::Letters { .. })) else { return Ok(false) };
         self.layer_interaction.changed = true;
-        let Some(visit) = self.typing.visit.as_mut().filter(|_| changed) else { return Ok(true) };
-        if visit.committed == Some(visit.step) {
-            self.text_history(false)?;
-            if let Some(visit) = &mut self.typing.visit { visit.redo.clear(); }
-            return Ok(true);
+        if !changed || self.undo_text_step()? { return Ok(true); }
+        if let Some(visit) = self.typing.visit.as_mut() {
+            visit.token = Arc::default();
+            visit.words.story = drag.story().clone();
+            visit.reframed();
         }
-        visit.words.story = drag.story().clone();
-        visit.reframed();
         Ok(true)
+    }
+    pub(in crate::session) fn capture_text_draft(&self) -> Option<TextDraft> {
+        self.typing.visit.as_ref().map(|v| TextDraft { id: v.id, story: v.words.story.clone(), caret: v.words.caret(), follow: v.follow, frame: v.frame.clone(), placement: v.placement, slip: v.slip, first_baseline: v.first_baseline, pulled_sides: v.pulled_sides, waiting: v.waiting.len(), step: v.step })
+    }
+    pub(in crate::session) fn restore_text_draft(&mut self, d: TextDraft) -> Result<(), String> {
+        let Some(v) = self.typing.visit.as_mut().filter(|v| v.id == d.id) else { return Ok(()) };
+        let mut idx = 0;
+        v.waiting.retain(|a| { let keep = idx < d.waiting || !matches!(a, TextAction::Reach { .. }); idx += 1; keep });
+        let own_step = v.words.story == d.story && v.step == d.step + 1 && v.committed == Some(v.step);
+        if !(own_step && self.undo_text_step()?) && let Some(v) = self.typing.visit.as_mut().filter(|v| v.id == d.id) {
+            if (v.frame != d.frame) || v.placement != d.placement || v.slip != d.slip || v.first_baseline != d.first_baseline || v.pulled_sides != d.pulled_sides {
+                (v.frame, v.placement, v.slip, v.first_baseline, v.pulled_sides) = (d.frame, d.placement, d.slip, d.first_baseline, d.pulled_sides);
+                v.revision += 1;
+            }
+            (v.token, v.asked) = (Arc::default(), 0);
+        }
+        if let Some(v) = self.typing.visit.as_mut().filter(|v| v.id == d.id && v.words.story == d.story) {
+            (v.words.selection, v.words.style, v.follow) = (d.caret.selection, d.caret.style, d.follow);
+            if v.settled() && let Some(s) = v.shown.as_mut() { s.caret = v.words.caret(); }
+        }
+        Ok(())
+    }
+    pub(in crate::session) fn active_letter_box(&self) -> Option<(u32, TextRange, [[f64; 2]; 4])> {
+        let v = self.typing.visit.as_ref().filter(|v| !self.reading_open() && v.place.is_none_or(|p| !self.engine.document().is_locked(p.layer)))?;
+        Some((v.id, self.shown_letters()?.highlighted?, self.letter_box()?.frame().corners()))
+    }
+    pub(in crate::session) fn letters_body_offset(&self, id: u32, range: TextRange) -> Option<[f64; 2]> {
+        self.typing.visit.as_ref().filter(|v| v.id == id)?;
+        let Some(Press::Letters { drag, dragged: true, .. }) = self.typing.press.as_ref() else { return None };
+        (drag.picked == range && drag.handle == FrameHandle::Move).then(|| drag.move_offset())
+    }
+    pub(in crate::session) fn letters_pinch_begin(&mut self, id: u32, range: TextRange, join_move: bool) -> bool {
+        if self.typing.visit.as_ref().is_none_or(|v| v.id != id) { return false; }
+        if join_move {
+            let Some(Press::Letters { drag, tap, dragged: true, .. }) = &mut self.typing.press else { return false };
+            return (drag.picked == range && drag.handle == FrameHandle::Move).then(|| *tap = None).is_some();
+        }
+        if self.settle_text().is_err() { return false; }
+        let Some(shown) = self.shown_letters().filter(|s| s.highlighted == Some(range)) else { return false };
+        let Some(drag) = shown.geometry().zip(self.box_around(&shown))
+            .and_then(|(l, a)| LetterDrag::new(&shown.laid.words.story, l, range, (shown.plane.clone(), a), (FrameHandle::Move, [0.; 2])))
+        else { return false };
+        self.typing.press = Some(Press::Letters { drag: Box::new(drag), tap: None, start: [0.; 2], dragged: true, changed: false, before: self.open_text_layer() });
+        true
+    }
+    pub(in crate::session) fn letters_pinch_apply(&mut self, id: u32, sim: Affine64) -> Result<bool, String> {
+        Ok(self.typing.visit.as_ref().is_some_and(|v| v.id == id) && self.apply_letter_drag(|drag| drag.apply_delta(sim)))
+    }
+    pub(in crate::session) fn letters_pinch_end(&mut self, apply: bool) -> Result<bool, String> {
+        let unchanged = matches!(&self.typing.press, Some(Press::Letters { drag, changed: true, .. }) if self.typing.visit.as_ref().is_some_and(|v| *v.words.story == **drag.story()));
+        if !apply || unchanged { return self.take_back_letters(); }
+        let Some(Press::Letters { drag, changed, .. }) = self.typing.press.take_if(|p| matches!(p, Press::Letters { .. })) else { return Ok(false) };
+        if changed { self.finish_letters(*drag, false); }
+        Ok(changed)
+    }
+    pub(in crate::session) fn active_text_box(&self) -> Option<(u32, [[f64; 2]; 4])> {
+        let v = self.typing.visit.as_ref().filter(|v| !self.reading_open() && !v.is_area()
+            && v.place.is_none_or(|p| !self.engine.document().is_locked(p.layer) && !self.engine.document().is_position_locked(p.layer)))?;
+        let (shown, plane) = (self.shown_laid()?, self.typing_plane()?);
+        let (cs, to_canvas, plane) = (corners(v.shown_bounds(shown, true)), v.outer.compose(shown.placement), &plane);
+        let inv = to_canvas.inverse()?;
+        let r = (0..4).flat_map(|s| parts(plane).filter_map(move |t| plane.map(between(cs[s], cs[(s + 1) % 4], t))))
+            .fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |r, p| {
+                let [x, y] = inv.map(p);
+                [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)]
+            });
+        (r[0] <= r[2] && r[1] <= r[3]).then(|| (v.id, corners(r).map(|p| to_canvas.map(p))))
+    }
+    pub(in crate::session) fn text_body_offset(&self, id: u32) -> Option<[f64; 2]> {
+        let v = self.typing.visit.as_ref().filter(|v| v.id == id)?;
+        let Some(Press::Edge { edge: Edge::Border, held, dragged: true, .. }) = self.typing.press.as_ref() else { return None };
+        Some(minus(v.outer.compose(v.placement).map([0.; 2]), v.outer.compose(held.placement).map([0.; 2])))
+    }
+    pub(in crate::session) fn text_pinch_begin(&mut self, id: u32, join_move: bool) -> bool {
+        if self.typing.visit.as_ref().is_none_or(|v| v.id != id) { return false; }
+        let (base, joined, before) = if join_move {
+            let Some(Press::Edge { edge: Edge::Border, held, dragged: true, changed, before, .. }) =
+                self.typing.press.take_if(|p| matches!(p, Press::Edge { edge: Edge::Border, dragged: true, .. })) else { return false };
+            (held.placement, changed, before)
+        } else {
+            if self.settle_text().is_err() { return false; }
+            (self.typing.visit.as_ref().filter(|v| v.id == id).map_or_else(Affine64::default, |v| v.placement), false, self.open_text_layer())
+        };
+        let Some(restore) = self.typing.visit.as_ref().filter(|v| v.id == id).map(|v| v.placement) else { return false };
+        self.typing.pinch = Some(TextPinch { base, restore, joined, before });
+        true
+    }
+    pub(in crate::session) fn text_pinch_apply(&mut self, id: u32, sim: Affine64) -> Result<bool, String> {
+        let (Some(v), Some(p)) = (self.typing.visit.as_ref().filter(|v| v.id == id), self.typing.pinch.as_ref()) else { return Ok(false) };
+        let Some(inv) = v.outer.inverse() else { return Ok(false) };
+        self.preview_text_placement(inv.compose(sim).compose(v.outer).compose(p.base))
+    }
+    pub(in crate::session) fn text_pinch_end(&mut self, id: u32, apply: bool) -> Result<bool, String> {
+        let Some(pinch) = self.typing.pinch.take() else { return Ok(false) };
+        let current = self.typing.visit.as_ref().filter(|v| v.id == id).map(|v| v.placement);
+        let _ = self.preview_text_placement(pinch.restore);
+        if apply && let Some(next) = current { self.settle_text()?; return self.place_text(next, !pinch.joined); }
+        if !apply && pinch.joined && !self.undo_text_step()? { let _ = self.preview_text_placement(pinch.base); }
+        Ok(!apply && pinch.joined)
+    }
+    pub(super) fn preview_text_placement(&mut self, next: Affine64) -> Result<bool, String> {
+        let next = next.canonical();
+        if !next.0.iter().all(|v| v.is_finite()) || next.inverse().is_none() { return Ok(false); }
+        if let Some(p) = self.typing.visit.as_ref().and_then(|v| v.place) && let Some(obj) = self.engine.document().scene().vector_layer(p.layer) {
+            let Ok(moved) = obj.place_item(p.item, next) else { return Ok(false) };
+            self.engine.preview_edit(self.engine.document().vector_object_edit(p.layer, moved).map_err(error)?).map_err(error)?;
+        }
+        if let Some(v) = self.typing.visit.as_mut() {
+            v.placement = next;
+            if let Some(s) = v.shown.as_mut() { s.laid = Arc::new(Laid { placement: next, ..(*s.laid).clone() }); }
+        }
+        self.layer_interaction.changed = true;
+        Ok(true)
+    }
+    fn place_text(&mut self, next: Affine64, new_step: bool) -> Result<bool, String> {
+        let next = next.canonical();
+        let moved = self.typing.visit.as_mut().and_then(|v| {
+            if next.0.iter().zip(v.placement.0).all(|(a, b)| (a - b).abs() <= 1e-9) { return None; }
+            if new_step { v.step += 1; }
+            v.placement = next;
+            if v.settled() && !v.waits() && let Some(laid) = v.shown.as_ref().filter(|s| s.laid.result.is_some() || v.place.is_none()).map(|s| (*s.laid).clone()) {
+                v.reframed();
+                v.asked = v.revision;
+                return Some(Some(Laid { placement: next, revision: v.revision, step: v.step, ..laid }));
+            }
+            v.pulled_sides = [false; 2];
+            v.reframed();
+            Some(None)
+        });
+        if let Some(immediate) = moved { if let Some(laid) = immediate { self.show_text(laid)?; } return Ok(true); }
+        Ok(false)
     }
 
     fn text_edge(&self, point: [f64; 2], reach: f64) -> Option<Option<Edge>> {
@@ -393,8 +549,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.typing.press = Some(select(still));
         Ok(())
     }
+    fn resolve_pending(&mut self, point: Option<[f64; 2]>) -> Result<bool, String> {
+        let slop = f64::from(self.interaction.touch_policy.slop) * self.document_per_surface_pixel();
+        let Some(Press::Pending { start, reach, taps }) = self.typing.press.take_if(|p| matches!(*p, Press::Pending { start, .. } if point.is_none_or(|pt| far(start, pt) >= slop))) else { return Ok(false) };
+        self.press_text(start, reach, taps)?;
+        Ok(true)
+    }
     fn drag_text(&mut self, point: [f64; 2]) -> Result<(), String> {
         let (threshold, least) = (self.vector_drag_threshold(), self.text_size());
+        self.resolve_pending(Some(point))?;
         if let Some(Press::Slide { end, start, foot, dragged, changed, .. }) = &self.typing.press && (*dragged || far(*start, point) > threshold) {
             let (end, foot, already_changed) = (*end, *foot, *changed);
             let frame = self.text_slid(end, [point[0] + foot[0], point[1] + foot[1]]);
@@ -424,30 +587,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(Press::Edge { edge: Edge::Border, start, held, dragged, changed, .. }) if *dragged || far(*start, point) > threshold => {
                 *dragged = true;
                 let (from, held_placement, already_changed) = (*start, held.placement, *changed);
-                let moved = self.typing.visit.as_mut().and_then(|visit| {
-                    let next = if point == from {
-                        held_placement.canonical()
-                    } else {
-                        visit.outer.inverse()?.compose(translation(minus(point, from))).compose(visit.outer).compose(held_placement).canonical()
-                    };
-                    if next.0.iter().zip(visit.placement.0).all(|(a, b)| (a - b).abs() <= 1e-9) { return None; }
-                    if !already_changed { visit.step += 1; }
-                    visit.placement = next;
-                    if visit.settled() && !visit.waits()
-                        && let Some(laid) = visit.shown.as_ref().filter(|s| s.laid.result.is_some() || visit.place.is_none()).map(|s| (*s.laid).clone())
-                    {
-                        visit.reframed();
-                        visit.asked = visit.revision;
-                        return Some(Some(Laid { placement: next, revision: visit.revision, step: visit.step, ..laid }));
-                    }
-                    visit.pulled_sides = [false; 2];
-                    visit.reframed();
-                    Some(None)
-                });
-                if let Some(immediate) = moved {
-                    if let Some(Press::Edge { changed, .. }) = &mut self.typing.press { *changed = true; }
-                    if let Some(laid) = immediate { self.show_text(laid)?; }
-                }
+                let next = if point == from { Some(held_placement) } else {
+                    self.typing.visit.as_ref().and_then(|v| Some(v.outer.inverse()?.compose(translation(minus(point, from))).compose(v.outer).compose(held_placement)))
+                };
+                if let Some(next) = next && self.place_text(next, !already_changed)?
+                    && let Some(Press::Edge { changed, .. }) = &mut self.typing.press { *changed = true; }
             }
             Some(Press::Edge { edge: Edge::Side { end }, start, held, dragged, changed, .. }) if *dragged || far(*start, point) > threshold => {
                 *dragged = true;
@@ -456,7 +600,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             Some(Press::ReadingTap { start, dragged }) => *dragged |= far(*start, point) > threshold,
-            Some(Press::Edge { .. } | Press::Slide { .. } | Press::Letters { .. } | Press::Outside) | None => (),
+            Some(Press::Pending { .. } | Press::Edge { .. } | Press::Slide { .. } | Press::Letters { .. } | Press::Outside) | None => (),
         }
         Ok(())
     }
@@ -480,14 +624,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.begin_text([start[0].min(point[0]), start[1].min(point[1])], Some(size.map(|side| side.max(least))))
             }
             Some(Press::Edge { tap, dragged: false, .. } | Press::Letters { tap: Some(tap), dragged: false, .. }) => self.text_reach(point, tap),
-            Some(Press::Letters { drag, changed: true, .. }) => {
-                let keyboard_open = self.state.phone.keyboard > 0.;
-                if let Some(visit) = &mut self.typing.visit {
-                    visit.released_letters = Some((visit.revision, drag.shown));
-                    if keyboard_open && visit.words.story != *drag.story() { visit.wants_keyboard = false; }
-                }
-                Ok(())
-            }
+            Some(Press::Letters { drag, changed: true, .. }) => { self.finish_letters(*drag, true); Ok(()) }
             Some(Press::ReadingTap { dragged: false, .. }) => self.tap_during_reading(point, reach),
             Some(Press::Outside) => self.leave_text(),
             _ => Ok(()),
@@ -512,7 +649,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let spec = contact_gestures::TapSpec { clock: contact_gestures::TapClock::DownToDown, min_gap_ns: 0, max_count: 3, ..self.vector_tap_spec(event.tool) };
                 let taps = self.typing.taps.down(None, device, event.device_id, position, event.timestamp_ns, spec).map_or(1, |hit| hit.count);
                 self.typing.touched = event.tool == ToolKind::Finger || self.typing.touched && self.typing.open();
-                self.press_text(point, self.vector_pick_reach(event.tool), taps)?;
+                let reach = self.vector_pick_reach(event.tool);
+                if event.tool == ToolKind::Finger && self.typing.open() && !self.reading_open() {
+                    if self.typing.visit.as_ref().is_some_and(|v| v.words.marked.is_none()) { self.finish_open_word(true); }
+                    self.typing.press = Some(Press::Pending { start: point, reach, taps });
+                } else {
+                    self.press_text(point, reach, taps)?;
+                }
             }
             PenPhase::Move => {
                 self.typing.taps.moved(device, event.device_id, position, event.timestamp_ns);
@@ -521,6 +664,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Up => {
                 self.typing.taps.up(device, event.device_id, position, event.timestamp_ns, true);
                 self.drag_text(point)?;
+                self.resolve_pending(None)?;
                 self.release_text(point, self.vector_pick_reach(event.tool))?;
             }
             PenPhase::Cancel if self.take_back_letters()? => (),

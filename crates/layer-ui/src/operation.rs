@@ -1364,9 +1364,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn transform_scale_limits(&self, serial: u64) -> Option<[f64; 2]> {
         let t = self.operation.current.as_ref().filter(|t| t.serial == serial)?;
-        let base = t.drag.as_ref().map_or(&t.geometry, |d| &d.start);
-        let sx = f64::from(base.pose.scale[0].abs()).max(0.001);
-        let sy = f64::from(base.pose.scale[1].abs()).max(0.001);
+        let sx = f64::from(t.geometry.pose.scale[0].abs()).max(0.001);
+        let sy = f64::from(t.geometry.pose.scale[1].abs()).max(0.001);
         let min = (0.001 / sx).max(0.001 / sy);
         let max = (100. / sx).min(100. / sy);
         Some([min, max.max(min)])

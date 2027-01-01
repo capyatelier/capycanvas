@@ -1,13 +1,16 @@
 use super::*;
 use super::transform_frame::{inside_quad, translation};
-use layer_core::authored::{Affine64, ImageObjectHandle, OccurrenceHandle, vector::ItemId};
+use layer_core::authored::{Affine64, ImageObjectHandle, OccurrenceHandle, text::TextRange, vector::ItemId};
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) const PINCH_MIN_SIDE: f32 = 120.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PinchTarget {
+    TextDistort(u32),
     Transform(u64),
+    Letters { visit: u32, range: TextRange },
+    Text(u32),
     Images { placing: bool, objects: BTreeSet<ImageObjectHandle> },
     Vector { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>> },
 }
@@ -28,6 +31,7 @@ pub(super) struct Pair {
     doc_owner: u64,
     target: PinchTarget,
     camera: Camera,
+    limits: [f64; 2],
     screen: Affine64,
     scale: f64,
     turn: f64,
@@ -37,20 +41,20 @@ pub(super) struct Pair {
 }
 
 impl Pair {
-    fn new(doc_owner: u64, target: PinchTarget, camera: Camera, offset: Option<[f64; 2]>, started: bool) -> Self {
+    fn new(doc_owner: u64, target: PinchTarget, camera: Camera, limits: [f64; 2], offset: Option<[f64; 2]>, started: bool) -> Self {
         let screen = offset.map_or_else(Affine64::default, |d| {
             let m = camera.view().document_to_surface.map(f64::from);
             translation([m[0] * d[0] + m[2] * d[1], m[1] * d[0] + m[3] * d[1]])
         });
-        Self { doc_owner, target, camera, screen, scale: 1., turn: 0., accepted: (screen, 1., 0.), dirty: false, started }
+        Self { doc_owner, target, camera, limits, screen, scale: 1., turn: 0., accepted: (screen, 1., 0.), dirty: false, started }
     }
 
-    fn add_step(&mut self, step: contact_gestures::Transform, limits: [f64; 2]) -> bool {
+    fn add_step(&mut self, step: contact_gestures::Transform) -> bool {
         let (ratio, rot) = (f64::from(step.scale), f64::from(step.rotation));
         if !ratio.is_finite() || ratio <= 0. || !rot.is_finite() || !step.from.iter().chain(&step.to).all(|v| v.is_finite()) {
             return false;
         }
-        let clamped = (self.scale * ratio).clamp(limits[0], limits[1]);
+        let clamped = (self.scale * ratio).clamp(self.limits[0], self.limits[1]);
         let eff_scale = clamped / self.scale;
         self.scale = clamped;
         let prev_turn = layer_core::Catch::TURN.apply(self.turn);
@@ -110,22 +114,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn active_pinch_box(&self) -> Option<(PinchTarget, [[f64; 2]; 4], bool)> {
-        if let Some((serial, corners)) = self.active_transform_box() {
-            return Some((PinchTarget::Transform(serial), corners, self.finger_may_grab_handle(false)));
-        }
-        if let Some((placing, objects, corners)) = self.active_image_box() {
-            return Some((PinchTarget::Images { placing, objects }, corners, self.finger_may_grab_handle(false)));
-        }
-        if let Some((sel, corners)) = self.active_vector_box() {
-            return Some((PinchTarget::Vector { layer: sel.layer, items: sel.items }, corners, self.finger_may_grab_handle(false)));
-        }
-        None
+        if let Some((id, c)) = self.active_text_distort_box() { return Some((PinchTarget::TextDistort(id), c, self.finger_may_grab_handle(false))); }
+        if let Some((serial, c)) = self.active_transform_box() { return Some((PinchTarget::Transform(serial), c, self.finger_may_grab_handle(false))); }
+        if let Some((visit, range, c)) = self.active_letter_box() { return Some((PinchTarget::Letters { visit, range }, c, self.finger_may_grab_handle(true))); }
+        if let Some((id, c)) = self.active_text_box() { return Some((PinchTarget::Text(id), c, self.finger_may_grab_handle(true))); }
+        if let Some((placing, objects, c)) = self.active_image_box() { return Some((PinchTarget::Images { placing, objects }, c, self.finger_may_grab_handle(false))); }
+        self.active_vector_box().map(|(s, c)| (PinchTarget::Vector { layer: s.layer, items: s.items }, c, self.finger_may_grab_handle(false)))
     }
 
     fn target_box(&self, doc_owner: u64, target: &PinchTarget) -> Option<[[f64; 2]; 4]> {
         if self.engine.document().owner != doc_owner { return None; }
         match target {
+            PinchTarget::TextDistort(id) => self.active_text_distort_box().filter(|(cur, _)| *cur == *id).map(|(_, c)| c),
             PinchTarget::Transform(serial) => self.active_transform_box().filter(|(s, _)| *s == *serial).map(|(_, c)| c),
+            PinchTarget::Letters { visit, range } => self.active_letter_box().filter(|(v, r, _)| *v == *visit && *r == *range).map(|(_, _, c)| c),
+            PinchTarget::Text(id) => self.active_text_box().filter(|(cur, _)| *cur == *id).map(|(_, c)| c),
             PinchTarget::Images { placing, objects } => self.active_image_box()
                 .filter(|(p, o, _)| *p == *placing && o == objects)
                 .map(|(_, _, c)| c),
@@ -137,23 +140,34 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn target_body_offset(&self, target: &PinchTarget) -> Option<[f64; 2]> {
         match target {
+            PinchTarget::TextDistort(_) => None,
             PinchTarget::Transform(serial) => self.transform_body_offset(*serial),
+            PinchTarget::Letters { visit, range } => self.letters_body_offset(*visit, *range),
+            PinchTarget::Text(id) => self.text_body_offset(*id),
             PinchTarget::Images { objects, .. } => self.image_body_offset(objects),
             PinchTarget::Vector { layer, items } => self.vector_body_offset(*layer, items),
         }
     }
 
-    fn target_scale_limits(&self, target: &PinchTarget) -> [f64; 2] {
+    fn target_scale_limits(&self, target: &PinchTarget, c: [[f64; 2]; 4]) -> [f64; 2] {
         match target {
+            PinchTarget::TextDistort(_) | PinchTarget::Text(_) => {
+                let s = (c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1]).max((c[2][0] - c[1][0]).hypot(c[2][1] - c[1][1])).max(1.);
+                [(1. / s).max(1e-3), 100.]
+            }
             PinchTarget::Transform(serial) => self.transform_scale_limits(*serial).unwrap_or([0.001, 100.]),
+            PinchTarget::Letters { .. } => [text_letters::MIN_LETTER_SCALE, text_letters::MAX_LETTER_SCALE],
             PinchTarget::Images { .. } => self.image_scale_limits().unwrap_or([1e-3, 1e6]),
-            PinchTarget::Vector { layer, .. } => self.vector_scale_limits(*layer).unwrap_or([1e-3, 1e6]),
+            PinchTarget::Vector { .. } => self.vector_scale_limits().unwrap_or([1e-3, 1e6]),
         }
     }
 
     fn begin_pinch_target(&mut self, target: &PinchTarget, join_move: bool) -> bool {
         match target {
+            PinchTarget::TextDistort(id) => self.text_distort_pinch_begin(*id),
             PinchTarget::Transform(serial) => self.transform_pinch_begin(*serial, join_move),
+            PinchTarget::Letters { visit, range } => self.letters_pinch_begin(*visit, *range, join_move),
+            PinchTarget::Text(id) => self.text_pinch_begin(*id, join_move),
             PinchTarget::Images { placing, objects } => self.image_pinch_begin(*placing, objects, join_move),
             PinchTarget::Vector { layer, items } => self.vector_pinch_begin(*layer, items, join_move),
         }
@@ -161,7 +175,10 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn apply_pinch_target(&mut self, target: &PinchTarget, sim: Affine64) -> Result<bool, String> {
         match target {
+            PinchTarget::TextDistort(id) => self.text_distort_pinch_apply(*id, sim),
             PinchTarget::Transform(serial) => self.transform_pinch_apply(*serial, sim),
+            PinchTarget::Letters { visit, .. } => self.letters_pinch_apply(*visit, sim),
+            PinchTarget::Text(id) => self.text_pinch_apply(*id, sim),
             PinchTarget::Images { .. } => self.image_pinch_apply(sim),
             PinchTarget::Vector { layer, .. } => self.vector_pinch_apply(*layer, sim),
         }
@@ -169,7 +186,10 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn end_pinch_target(&mut self, target: &PinchTarget, apply: bool) -> Result<bool, String> {
         match target {
+            PinchTarget::TextDistort(id) => self.text_distort_pinch_end(*id, apply),
             PinchTarget::Transform(serial) => self.transform_pinch_end(*serial, apply),
+            PinchTarget::Letters { .. } => self.letters_pinch_end(apply),
+            PinchTarget::Text(id) => self.text_pinch_end(*id, apply),
             PinchTarget::Images { .. } => self.finish_object_gesture(apply),
             PinchTarget::Vector { .. } => self.vector_pinch_end(apply),
         }
@@ -190,7 +210,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn pinch_seed_down(&mut self, id: u64, position: [f32; 2], time_ns: u64) {
         if self.finger.pen.is_some() || self.touch_box.is_some() || self.element_pinch.is_some()
             || self.touch.contacts.active() || self.interaction.pointer.is_some()
-            || self.trying() || !self.finger_canvas_available()
+            || (self.trying() && !self.text_distort_active()) || !self.finger_canvas_available()
         {
             return;
         }
@@ -205,7 +225,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn pinch_try_claim(&mut self, id: u64, position: [f32; 2], time_ns: u64, reply: &mut InputReply) -> Result<bool, String> {
         let Some(seed) = self.touch_box.take() else { return Ok(false); };
         if self.element_pinch.is_some() || self.finger.pen.is_some() || id == seed.first_id
-            || self.trying() || !self.finger_canvas_available()
+            || (self.trying() && !self.text_distort_active()) || !self.finger_canvas_available()
             || self.touch.contacts.decided() == Some(crate::interaction::TouchGesture::Hold) || !seed.permitted
         {
             return Ok(false);
@@ -222,8 +242,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 reply.change = reply.change.merged(change);
             }
             self.detach_finger_stream(reply);
+            let limits = self.target_scale_limits(&seed.target, seed.corners);
             if !self.begin_pinch_target(&seed.target, true) { return Ok(false); }
-            self.element_pinch = Some(Pair::new(seed.doc_owner, seed.target, self.state.camera.clone(), Some(offset), true));
+            self.element_pinch = Some(Pair::new(seed.doc_owner, seed.target, self.state.camera.clone(), limits, Some(offset), true));
             return Ok(true);
         }
         if time_ns.saturating_sub(seed.first_ns) > contact_gestures::CHORD_NS { return Ok(false); }
@@ -236,13 +257,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             reply.change = reply.change.merged(change);
         }
         if self.finger.has_contact() || self.finger.raw.is_some() { self.withdraw_finger(reply)?; }
+        if self.cancel_text_shape_drag() {
+            if self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch) { self.interaction.pointer = None; }
+            reply.change = reply.change.merged(self.changed(regions::SETTINGS_BAR, true));
+        }
         if self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.navigation.is_some()) {
             let change = self.cancel_navigation_contact()?;
             reply.change = reply.change.merged(change);
         }
-        if self.target_box(seed.doc_owner, &seed.target).is_none() { return Ok(false); }
+        let Some(corners) = self.target_box(seed.doc_owner, &seed.target) else { return Ok(false); };
+        let limits = self.target_scale_limits(&seed.target, corners);
         self.finger.withdrawn = true;
-        self.element_pinch = Some(Pair::new(seed.doc_owner, seed.target, self.state.camera.clone(), None, false));
+        self.element_pinch = Some(Pair::new(seed.doc_owner, seed.target, self.state.camera.clone(), limits, None, false));
         Ok(true)
     }
 
@@ -253,12 +279,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             reply.change = reply.change.merged(change);
             return Ok(false);
         }
-        let target = pair.target.clone();
-        if self.touch.contacts.repeat_fingers() > 1 && let Some(step) = self.touch.contacts.transform() {
-            let limits = self.target_scale_limits(&target);
-            if let Some(pair) = self.element_pinch.as_mut() && pair.add_step(step, limits) {
-                reply.change.canvas_wake = true;
-            }
+        if self.touch.contacts.repeat_fingers() > 1 && let Some(step) = self.touch.contacts.transform()
+            && let Some(pair) = self.element_pinch.as_mut() && pair.add_step(step)
+        {
+            reply.change.canvas_wake = true;
         }
         let quick = matches!(gesture, Some(crate::interaction::TouchGesture::QuickPinch { .. }));
         if !self.touch.contacts.active() {

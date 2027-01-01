@@ -320,6 +320,7 @@ struct Burst { kind: EditKind, at: Instant, start: u64, caret: SelectionRange }
 struct DroppedWord { words: Words, at: Instant }
 
 struct Visit {
+    id: u32,
     place: Option<Place>,
     path: Option<Place>,
     balloon: Option<super::text_balloon::BalloonVisit>,
@@ -412,12 +413,13 @@ impl Visit {
         self.burst = (!finishing_composition && !empty_delete).then_some(Burst { kind, at: now, start, caret: self.words.selection });
     }
     fn finish_open_word(&mut self, restore_recent_drop: bool) -> bool {
+        let clear_mark = |s: &mut Shown| if s.laid.words.marked.is_some() { s.laid = Arc::new(Laid { words: Words { marked: None, ..s.laid.words.clone() }, ..(*s.laid).clone() }); };
         if self.words.finish_marked() {
-            self.dropped = None;
-            self.burst = None;
+            (self.dropped, self.burst) = (None, None);
             self.ime_reset += 1;
-            if let Some(shown) = self.shown.as_mut().filter(|shown| shown.revision == self.revision) {
-                shown.caret = self.words.caret();
+            if let Some(shown) = self.shown.as_mut() {
+                if shown.revision == self.revision { shown.caret = self.words.caret(); }
+                clear_mark(shown);
             }
             return true;
         }
@@ -430,9 +432,8 @@ impl Visit {
             self.ime_reset += 1;
             self.revision += 1;
             if let Some(shown) = self.shown.as_mut().filter(|shown| shown.laid.words.story == self.words.story && !shown.laid.waits()) {
-                shown.revision = self.revision;
-                shown.caret = self.words.caret();
-                self.asked = self.revision;
+                (shown.revision, shown.caret, self.asked) = (self.revision, self.words.caret(), self.revision);
+                clear_mark(shown);
             }
             return true;
         }
@@ -480,6 +481,9 @@ struct Lift { before: [f32; 2], after: u64 }
 struct FontTrial { before: Option<Words>, was: Option<Arc<str>>, undo: usize, picked: Option<(FontPick, Option<FontGroup>)>, view: Option<(Camera, u64)> }
 
 
+pub(super) struct TextDraft { id: u32, story: Arc<Story>, caret: Caret, follow: TextFollow, frame: Arc<Frame>, placement: Affine64, slip: [f64; 2], first_baseline: Option<[f64; 2]>, pulled_sides: [bool; 2], waiting: usize, step: u64 }
+struct TextPinch { base: Affine64, restore: Affine64, joined: bool, before: Option<(OccurrenceHandle, VectorObject)> }
+
 #[derive(Default)]
 pub(super) struct TextTyping {
     visit: Option<Visit>,
@@ -495,6 +499,7 @@ pub(super) struct TextTyping {
     next: Option<Words>,
     next_size: Option<f64>,
     press: Option<canvas::Press>,
+    pinch: Option<TextPinch>,
     touched: bool,
     tapped: u64,
     lifted: Option<Lift>,
@@ -507,8 +512,10 @@ pub(super) struct TextTyping {
 }
 impl TextTyping {
     pub(super) fn open(&self) -> bool { self.visit.is_some() }
+    pub(super) fn pinching(&self) -> bool { self.pinch.is_some() }
+    pub(super) fn press_pending(&self) -> bool { matches!(self.press, Some(canvas::Press::Pending { .. })) }
     pub(super) fn dragging(&self) -> bool {
-        matches!(
+        self.pinch.is_some() || matches!(
             self.press,
             Some(
                 canvas::Press::Edge { dragged: true, .. }
@@ -545,6 +552,14 @@ pub(super) struct TypingSteadyKey {
     engine_redo: bool,
     modified: bool,
     name: Option<Arc<str>>,
+}
+
+fn is_empty_write(write: &TextWrite) -> bool {
+    write.commit.is_none()
+        && write.preedit.as_deref().is_none_or(str::is_empty)
+        && write.delete_before == 0
+        && write.delete_after == 0
+        && write.selection.is_none()
 }
 
 fn same_letter_layout(a_story: &Story, a_frame: &Frame, b_story: &Story, b_frame: &Frame) -> bool {
@@ -599,11 +614,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn take_text_layout(&mut self) -> Option<TextLayoutJob> {
         let layout = self.typing.layout.clone()?;
         let preview = self.take_reading_preview_job().map(|job| LayoutWork::ReadingPreview(Box::new(job)));
-        let area_sources = preview.is_none().then(|| self.typing.visit.as_ref().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).and_then(|visit| self.area_sources_for_visit(visit))).flatten();
-        let typed = self.typing.visit.as_mut().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).map(|visit| {
+        let area_sources = (preview.is_none() && self.typing.pinch.is_none()).then(|| self.typing.visit.as_ref().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).and_then(|visit| self.area_sources_for_visit(visit))).flatten();
+        let typed = self.typing.pinch.is_none().then(|| self.typing.visit.as_mut().filter(|visit| (!visit.settled() || visit.waits()) && visit.asked != visit.revision).map(|visit| {
             visit.asked = visit.revision;
             LayoutWork::Typed(Box::new(visit.typed_text(area_sources)))
-        });
+        })).flatten();
         let work = preview.or(typed).or_else(|| self.take_edit_layout_job().map(LayoutWork::Edit))
             .or_else(|| self.take_paths_job().map(LayoutWork::Paths))
             .or_else(|| self.next_unset_layers().map(LayoutWork::Unset))?;
@@ -628,6 +643,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(if shown { self.changed(regions::DOCUMENT, true) } else { UiChange::default() });
             }
         };
+        if self.typing.pinch.is_some() {
+            if let Some(visit) = self.typing.visit.as_mut() { visit.asked = 0; }
+            return Ok(UiChange::default());
+        }
         let wanted = self.typing.visit.as_ref().is_some_and(|visit| Arc::ptr_eq(&laid.token, &visit.token)
             && visit.shown.as_ref().is_none_or(|shown| laid.revision > shown.revision || laid.revision == shown.revision && shown.laid.waits()));
         if !wanted { return Ok(UiChange::default()); }
@@ -693,6 +712,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), links: None, placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), letters: Arc::default(), revision: laid_out, step: 0 };
         let shown = Some(Shown { place, caret: words.caret(), laid: Arc::new(laid), revision: laid_out, foreign: false });
         self.typing.visit = Some(Visit {
+            id: crate::next_dialog_id(),
             place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], pulled_sides: [false; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
             pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None, released_letters: None, wants_keyboard: true, follow: TextFollow::Words,
@@ -927,6 +947,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             TextAction::Font { pick, group } if self.typing.fonts_for.is_some() => self.dress_selected_text(pick, group)?,
             action => {
+                let keep_pinch = matches!(&action, TextAction::Write { write } if is_empty_write(write));
+                if self.typing.open() && self.pinch_owns_touch() && !keep_pinch {
+                    let c = self.pinch_commit_for_command()?;
+                    self.defer_publication(c);
+                    self.settle_text()?;
+                }
                 self.remember_text(&action)?;
                 if let Some(visit) = &mut self.typing.visit { visit.waiting.push_back(action); }
                 self.run_text()?;
@@ -976,6 +1002,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let app_lang = self.localization().language().tag();
         let clip = matches!(action, TextAction::Paste { .. }).then(|| self.typing.clip.clone()).flatten();
         let reached = if let TextAction::Reach { point, .. } = action { self.typed_spot(point) } else { None };
+        let keep_marked = self.typing.press_pending() || self.pinch_owns_touch();
         let Some(visit) = &mut self.typing.visit else { return Ok(()) };
         let map = visit.map().cloned().unwrap_or_else(|| Arc::new(EditMap::empty(WritingMode::HorizontalTb)));
         let before = visit.words.clone();
@@ -986,13 +1013,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if write.ime_reset.is_some_and(|seq| seq < visit.ime_reset) {
                     return Ok(());
                 }
-                let empty_write = write.commit.is_none()
-                    && write.preedit.as_deref().is_none_or(str::is_empty)
-                    && write.delete_before == 0
-                    && write.delete_after == 0
-                    && write.selection.is_none();
-                if empty_write {
+                if is_empty_write(&write) {
                     if before.marked.is_some() {
+                        if keep_marked { visit.finish_open_word(false); return Ok(()); }
                         visit.dropped = Some(DroppedWord { words: before.clone(), at: Instant::now() });
                     }
                 } else {
@@ -1145,7 +1168,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn typing_font(&self) -> Option<Arc<str>> { self.font_in_use() }
     #[cfg(test)]
     pub(super) fn set_typing_selection(&mut self, selection: SelectionRange) {
-        if let Some(visit) = &mut self.typing.visit { visit.words.selection = selection; }
+        if let Some(v) = &mut self.typing.visit { v.words.selection = selection; if let Some(s) = &mut v.shown { s.caret = v.words.caret(); } }
     }
     fn starting_font(&self) -> FontPick {
         self.typing.font.clone().unwrap_or_else(|| self.typing.shelf.starting(&self.state.settings.fonts, self.localization().language()))
@@ -1615,11 +1638,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn close_text(&mut self) -> Result<(Option<Place>, Option<super::text_balloon::BalloonVisit>), String> {
+        if self.typing.open() && self.pinch_owns_touch() { let c = self.pinch_commit_for_command()?; self.defer_publication(c); }
         self.commit_or_drop_reading()?;
         self.finish_open_word(false);
         self.settle_text()?;
         let Some(visit) = self.typing.visit.take() else { return Ok((None, None)) };
-        (self.typing.press, self.layer_interaction.changed) = (None, true);
+        (self.typing.press, self.typing.pinch, self.layer_interaction.changed) = (None, None, true);
         self.typing.taps.clear();
         let balloon = visit.balloon;
         let created_balloon = balloon.is_some_and(|b| b.created_path);

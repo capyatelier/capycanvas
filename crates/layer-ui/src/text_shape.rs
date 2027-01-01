@@ -45,6 +45,7 @@ pub(super) struct ShapeDraft {
     grip: Spot,
     pub(super) perspective: bool,
     grab: Option<Grab>,
+    pinch: Option<(VectorObject, Affine64)>,
 }
 
 fn through(maps: &[PlaneMap], at: Spot) -> Option<Spot> { maps.iter().try_fold(at, |at, map| map.map(at)) }
@@ -222,6 +223,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             grip: [0.; 2],
             perspective: operation::Operation::DEFAULT_PERSPECTIVE,
             grab: None,
+            pinch: None,
         };
         draft.measure();
         if shaping == Shaping::Bend && draft.text().is_some_and(|text| text.bend().is_none()) { draft.bend_to(Bend { amount: OPENING_BEND, ..bend }); }
@@ -326,6 +328,31 @@ impl<R: CanvasRenderer> UiSession<R> {
             offset: [at[0] - pointer[0], at[1] - pointer[1]], moved: false, before: (draft.shown.clone(), draft.bend),
         });
         true
+    }
+    pub(super) fn text_distort_active(&self) -> bool { self.text_shape.as_ref().is_some_and(|d| d.shaping == Shaping::Distort) }
+    pub(super) fn active_text_distort_box(&self) -> Option<(u32, [[f64; 2]; 4])> {
+        self.text_shape.as_ref().filter(|d| d.shaping == Shaping::Distort).and_then(|d| Some((d.id, d.corners()?)))
+    }
+    pub(super) fn text_distort_pinch_begin(&mut self, id: u32) -> bool {
+        let Some(d) = self.text_shape.as_mut().filter(|d| d.id == id && d.shaping == Shaping::Distort) else { return false };
+        d.pinch = Some((d.shown.clone(), d.to_canvas));
+        true
+    }
+    pub(super) fn text_distort_pinch_apply(&mut self, id: u32, sim: Affine64) -> Result<bool, String> {
+        let Some(d) = self.text_shape.as_mut().filter(|d| d.id == id && d.shaping == Shaping::Distort) else { return Ok(false) };
+        let Some((base, to_canvas)) = d.pinch.as_ref() else { return Ok(false) };
+        let Some(pl) = base.text_item(d.item).map(|t| t.placement) else { return Ok(false) };
+        let Some(inv) = to_canvas.inverse() else { return Ok(false) };
+        let next = pl.compose(inv).compose(sim).compose(*to_canvas).canonical();
+        let Ok(moved) = base.place_item(d.item, next) else { return Ok(false) };
+        (d.shown, d.to_canvas) = (moved, sim.compose(*to_canvas));
+        self.show_text_shape();
+        Ok(true)
+    }
+    pub(super) fn text_distort_pinch_end(&mut self, id: u32, apply: bool) -> Result<bool, String> {
+        let Some((base, to_canvas)) = self.text_shape.as_mut().filter(|d| d.id == id).and_then(|d| d.pinch.take()) else { return Ok(false) };
+        if !apply && let Some(d) = self.text_shape.as_mut() { (d.shown, d.to_canvas) = (base, to_canvas); self.show_text_shape(); }
+        Ok(true)
     }
     pub(super) fn text_shape_dragging(&self) -> bool { self.text_shape.as_ref().is_some_and(|draft| draft.grab.is_some()) }
     pub(super) fn text_shape_input(&mut self, id: u64, kind: PointerKind, phase: ContactPhase, position: [f32; 2]) -> Option<UiChange> {

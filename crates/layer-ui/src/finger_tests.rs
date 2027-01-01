@@ -2870,8 +2870,8 @@ fn finger_object_handle_and_started_body_drag_do_not_open_color_picker() {
         };
         assert!(treatment(&s).transform.unwrap().turn.abs() > 0.1, "letter_handle: turn kept");
 
-        let (c2, u1) = (letter_center(&s), s.engine.undo_len());
-        drag_with_pause(&mut s, 52, c2, [c2[0] + 5., c2[1]], [c2[0] + 45., c2[1] + 20.], 2_000, "letter_body");
+        let (c2, step, u1) = (letter_center(&s), f64::from(s.touch_policy().slop) * 1.3, s.engine.undo_len());
+        drag_with_pause(&mut s, 52, c2, [c2[0] + step, c2[1]], [c2[0] + 45., c2[1] + 20.], 2_000, "letter_body");
         lay_out(&mut s);
         assert_eq!(s.engine.undo_len(), u1 + 1, "letter_body: one undo step");
         assert!(treatment(&s).offset.unwrap()[0].value.abs() > 0.2, "letter_body: move kept");
