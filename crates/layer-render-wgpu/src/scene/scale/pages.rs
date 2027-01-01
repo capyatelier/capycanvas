@@ -517,13 +517,15 @@ impl Recorded {
         Some(if self.version.matches(&expected)==Some(true) {Accuracy::Exact}else {Accuracy::Display})
     }
 }
-fn recorded_matches(records:&[Recorded],frame:&SignatureFrame,area:PixelRect,required_input_level:u32)->bool {
+fn recorded_shows(records:&[Recorded],frame:&SignatureFrame,area:PixelRect,required_input_level:u32,accuracy:Accuracy)->bool {
     if area.is_empty() {return false;}
-    if let [recorded]=records {return recorded.written.intersect(area)==area && recorded.matches(frame,required_input_level);}
+    let ok=|recorded:&Recorded|recorded.shows_as(frame,&recorded.key.expression,required_input_level)
+        .is_some_and(|shown|accuracy==Accuracy::Display || shown==Accuracy::Exact);
+    if let [recorded]=records {return recorded.written.intersect(area)==area && ok(recorded);}
     let mut missing=vec![area];
     for recorded in records {
         if recorded.written.intersect(area).is_empty() {continue;}
-        if !recorded.matches(frame,required_input_level) {return false;}
+        if !ok(recorded) {return false;}
         missing=missing.into_iter().flat_map(|part|part.subtract(recorded.written)).filter(|part|!part.is_empty()).collect();
     }
     missing.is_empty()
@@ -553,11 +555,13 @@ fn authored_matches(records:&[Recorded],frame:&SignatureFrame,authored:layer_cor
     }
     missing.is_empty()
 }
-fn publication_matches(frame:&SignatureFrame,key:&Key,area:PixelRect,input_level:u32,held:Option<(layer_core::raster::ContentStamp,&[Recorded])>)->bool {
+fn publication_shows(frame:&SignatureFrame,key:&Key,area:PixelRect,input_level:u32,held:Option<(layer_core::raster::ContentStamp,&[Recorded])>,accuracy:Accuracy)->bool {
     let Ok(authored)=frame.authored_revision(&key.expression) else {return false;};
     match held {
         Some((previous,records)) if previous==authored=>
-            !records.iter().any(|record|record.key.level>key.level && !record.written.intersect(area).is_empty()) && recorded_matches(records,frame,area,input_level),
+            !records.iter().any(|record|!record.written.intersect(area).is_empty()
+                && (record.key.level>key.level || record.key.extent!=key.extent || record.key.color!=key.color || record.key.blend_space!=key.blend_space))
+            && recorded_shows(records,frame,area,input_level,accuracy),
         _=>false,
     }
 }
@@ -2083,17 +2087,22 @@ impl Cache {
     pub(crate) fn waiting_for_name(&self,r:&WgpuRasterizer)->bool {
         self.waiting_cells(r) || self.overview.as_ref().is_some_and(|overview|overview.waiting_for_name(r))
     }
-    pub(super) fn presented_matches_expected(&self)->bool {
+    pub(super) fn presented_matches_expected(&self)->bool {self.presented_shows_expected(Accuracy::Exact)}
+    pub(super) fn presented_displays_expected(&self)->bool {self.presented_shows_expected(Accuracy::Display)}
+    fn presented_shows_expected(&self,accuracy:Accuracy)->bool {
         if self.gesture.is_some() {return self.cells.lock().unwrap().cells.iter().all(|cell|cell.derived || !cell.queued);}
         let Some(frame)=self.pages.lock().unwrap().expected().cloned() else {return false;};
-        self.presents(&frame)
+        self.presents_as(&frame,accuracy)
     }
-    fn presents(&self,frame:&Arc<SignatureFrame>)->bool {
+    fn presents(&self,frame:&Arc<SignatureFrame>)->bool {self.presents_as(frame,Accuracy::Exact)}
+    fn presents_as(&self,frame:&Arc<SignatureFrame>,accuracy:Accuracy)->bool {
+        let Some(root)=self.pixels.committed_root() else {return false;};
+        if root.image().plan!=self.plan || root.image().texture.format()!=self.precision.format() {return false;}
         let Some(expression)=self.graph.content.as_ref().or(self.graph.root.as_ref()) else {return false;};
         let key=self.page_key(expression.clone(),self.plan.bounds);
-        if let Some(matches)=self.pixels.committed_root().and_then(|root|root.current_at(frame,&key)) {return matches;}
-        let held=self.pixels.committed_root().and_then(|root|root.authored.map(|authored|(authored,root.versions.as_slice())));
-        publication_matches(frame,&key,self.plan.bounds,self.required_input_level(),held)
+        if let Some(matches)=root.current_at(frame,&key) {return matches;}
+        let held=root.authored.map(|authored|(authored,root.versions.as_slice()));
+        publication_shows(frame,&key,self.plan.bounds,self.required_input_level(),held,accuracy)
     }
     pub(super) fn hold_current(&mut self,frame:&Arc<SignatureFrame>) {
         if self.presents(frame) {self.pixels.hold_current(frame);}
@@ -2772,7 +2781,7 @@ impl Cache {
             .or_else(||self.overview.as_deref_mut().and_then(|overview|overview.pixels.take_changes(source,since)))
             .unwrap_or_else(||(new_take(),source.image.plan.bounds))
     }
-    pub(super) fn current_window(&self,reader:&Cache)->Option<WindowSource> {
+    pub(super) fn current_window(&self,reader:&Cache,accuracy:Accuracy)->Option<WindowSource> {
         #[cfg(test)] crate::test_support::PassCounts {navigator_checks:1,..Default::default()}.record();
         if self.transform.is_some() || self.plan.bounds!=PixelRect::full(self.plan.extent) || reader.plan.bounds!=self.plan.bounds {return None;}
         let store=self.pages.lock().unwrap();let frame=store.expected()?;
@@ -2780,8 +2789,9 @@ impl Cache {
         [self.pixels.committed_root(),self.pixels.committed_next()].into_iter().flatten().filter(|window|window.image.plan.level>=0 && window.image.plan.level<=reader.plan.level)
             .filter_map(|window|match window.current_at(frame,&key) {
                 Some(true)=>Some((window,window.current.clone().map(|current|Current {derived:true,..current}))),
-                _=>publication_matches(frame,&key,reader.plan.bounds,reader.required_input_level(),
-                    window.authored.map(|authored|(authored,window.versions.as_slice()))).then_some((window,None)),
+                Some(false)=>None,
+                None=>publication_shows(frame,&key,reader.plan.bounds,reader.required_input_level(),
+                    window.authored.map(|authored|(authored,window.versions.as_slice())),accuracy).then_some((window,None)),
             })
             .max_by_key(|(window,_)|window.image.plan.level)
             .map(|(window,current)|WindowSource {image:window.image.clone(),versions:window.versions.clone(),current,authored:window.authored})
@@ -5322,14 +5332,14 @@ mod freshness_tests {
         let output=Key {level:1,..source.clone()};let area=source.plan().bounds;
         let authored=frame.authored_revision(&output.expression).unwrap();
         assert!(written.matches(&frame,2));
-        assert!(publication_matches(&frame,&output,area,2,Some((authored,std::slice::from_ref(&written)))),
+        assert!(publication_shows(&frame,&output,area,2,Some((authored,std::slice::from_ref(&written))),Accuracy::Exact),
             "a coarser reader derived from a current finer window publishes its records");
         let coarser=Recorded {key:Key {level:2,..source.clone()},..written.clone()};
-        assert!(!publication_matches(&frame,&output,area,2,Some((authored,&[coarser]))),
+        assert!(!publication_shows(&frame,&output,area,2,Some((authored,&[coarser])),Accuracy::Exact),
             "a coarser record never publishes a finer reader");
         let same_level=accepted(&store,&output);
         assert_eq!(same_level.input_level,0);
-        assert!(publication_matches(&frame,&output,area,2,Some((authored,&[same_level]))),
+        assert!(publication_shows(&frame,&output,area,2,Some((authored,&[same_level])),Accuracy::Exact),
             "a target-level producer may retain finer exact inputs");
     }
 
@@ -5341,16 +5351,16 @@ mod freshness_tests {
         let authored=frame.authored_revision(&key.expression).unwrap();
         let next=Key {expression:Arc::new(graph::Expression::Opacity {input:key.expression.clone(),opacity:0.25f32.to_bits()}),..key.clone()};
         assert!(written.matches(&frame,0));
-        assert!(publication_matches(&frame,&key,key.plan().bounds,0,Some((authored,std::slice::from_ref(&written)))));
-        assert!(!publication_matches(&frame,&next,next.plan().bounds,0,Some((authored,&[written]))));
+        assert!(publication_shows(&frame,&key,key.plan().bounds,0,Some((authored,std::slice::from_ref(&written))),Accuracy::Exact));
+        assert!(!publication_shows(&frame,&next,next.plan().bounds,0,Some((authored,&[written])),Accuracy::Exact));
     }
     #[test]
     fn clipped_copies_keep_the_input_footprint_without_claiming_unwritten_window_pixels() {
         let (document,target)=fixture();let frame=frame(&document);let key=key(target);
         let mut store=Store::default();store.set_expected(frame.clone());let written=accepted(&store,&key);
         let clipped=written.clipped(PixelRect::new(0,0,128,256)).unwrap();assert_eq!(clipped.region,written.region);
-        assert!(recorded_matches(std::slice::from_ref(&clipped),&frame,clipped.written,0));
-        assert!(!recorded_matches(&[clipped],&frame,key.plan().bounds,0));
+        assert!(recorded_shows(std::slice::from_ref(&clipped),&frame,clipped.written,0,Accuracy::Exact));
+        assert!(!recorded_shows(&[clipped],&frame,key.plan().bounds,0,Accuracy::Exact));
     }
     #[test]
     fn a_new_authored_input_is_needed_even_while_its_canonical_comparison_is_unresolved() {
@@ -5362,7 +5372,7 @@ mod freshness_tests {
         assert!(pending.expected_key(&key,key.plan().bounds,0).unwrap().resolved().is_none());
         assert!(!old.matches(&pending,0));assert!(!coverage(&old,&pending).ready(key.plan().bounds,Accuracy::Display));
         let authored=before.authored_revision(&key.expression).unwrap();
-        assert!(!publication_matches(&pending,&key,key.plan().bounds,0,Some((authored,&[old]))));
+        assert!(!publication_shows(&pending,&key,key.plan().bounds,0,Some((authored,&[old])),Accuracy::Exact));
     }
     #[test]
     fn current_required_quality_is_not_inferred_from_a_historical_coarse_witness() {
@@ -5371,8 +5381,8 @@ mod freshness_tests {
         let written=store.prepare_write(key.clone(),key.plan().bounds,Accuracy::Display,2).unwrap().accepted.unwrap().recorded;
         let authored=frame.authored_revision(&key.expression).unwrap();
         assert!(written.matches(&frame,2));assert!(!written.matches(&frame,0));
-        assert!(!publication_matches(&frame,&key,key.plan().bounds,0,Some((authored,std::slice::from_ref(&written)))));
-        assert!(publication_matches(&frame,&key,key.plan().bounds,2,Some((authored,&[written]))));
+        assert!(!publication_shows(&frame,&key,key.plan().bounds,0,Some((authored,std::slice::from_ref(&written))),Accuracy::Exact));
+        assert!(publication_shows(&frame,&key,key.plan().bounds,2,Some((authored,&[written])),Accuracy::Exact));
     }
 
     #[test]
@@ -5599,7 +5609,7 @@ mod stage2_tests {
 
         let recorded=store.pages[&key_32f].versions[&[0,0]].clone();
         let authored=initial_frame.authored_revision(&key_32f.expression).unwrap();
-        assert!(!recorded_matches(std::slice::from_ref(&recorded),&initial_frame,PixelRect::EMPTY,0));
+        assert!(!recorded_shows(std::slice::from_ref(&recorded),&initial_frame,PixelRect::EMPTY,0,Accuracy::Exact));
         assert!(!authored_matches(std::slice::from_ref(&recorded),&initial_frame,authored,PixelRect::EMPTY));
         assert!(store.pages[&key_32f].matches(Some(&initial_frame),PixelRect::EMPTY,0));
         assert!(!store.pages[&key_32f].matches(None,PixelRect::EMPTY,0));

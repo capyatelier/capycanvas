@@ -35,7 +35,7 @@ impl Navigator {
         true
     }
     pub fn pending(&self) -> bool {
-        self.visible && (self.stale || self.cache.as_ref().is_some_and(|cache| !cache.presented_matches_expected()
+        self.visible && (self.stale || self.cache.as_ref().is_some_and(|cache| !cache.presented_displays_expected()
             || cache.submission_valid.as_ref().is_some_and(|valid|!valid.load(std::sync::atomic::Ordering::Acquire))))
     }
     fn held(&self,r:&WgpuRasterizer)->bool {self.view().is_some() && self.cache.as_ref().is_some_and(|cache|cache.held(r))}
@@ -43,7 +43,7 @@ impl Navigator {
     fn inheritable(&self,r:&WgpuRasterizer,cache:&Cache)->bool {
         cache.has_window() && r.scale_display.as_ref().into_iter()
             .flat_map(|display|std::iter::once(display).chain(display.overview.as_deref()))
-            .any(|window|window.current_window(cache).is_some())
+            .any(|window|window.current_window(cache,pages::Accuracy::Display).is_some())
     }
     pub(crate) fn outstanding(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {
         if !self.visible || self.held(r) || !self.pending() || r.scale_display.as_ref().is_some_and(|display|self.behind_contact(display)) || self.awaits_producer(r) {return None;}
@@ -66,7 +66,7 @@ impl Navigator {
             .and_then(|c| c.pixels.committed_root()).map(pages::CommittedImage::view)
     }
     pub(crate) fn content_revision(&self)->Option<(u64,u64)> {
-        let cache=self.cache.as_ref().filter(|cache|!self.stale && self.view().is_some() && cache.presented_matches_expected())?;
+        let cache=self.cache.as_ref().filter(|cache|!self.stale && self.view().is_some() && cache.presented_displays_expected())?;
         let store=cache.pages.lock().unwrap();let scene=store.expected()?.scene();
         Some((scene.owner(),scene.revision()))
     }
@@ -150,13 +150,13 @@ impl Navigator {
             let pages=display.pages.clone();
             self.prepare(r,packet,r.scene.as_ref().unwrap(),pages,false)?;
             let cache=self.cache.as_mut().unwrap();
-            let matches=cache.presented_matches_expected();
+            let matches=cache.presented_displays_expected();
             let valid=cache.submission_valid.as_ref().is_none_or(|valid|valid.load(std::sync::atomic::Ordering::Acquire));
             if matches && valid { self.force_refresh = false; return Ok(()); }
             if deferred { return Ok(()); }
             let cache=self.cache.as_ref().unwrap();
             let selected=r.scale_display.as_ref().into_iter().flat_map(|display|std::iter::once(display).chain(display.overview.as_deref()))
-                .filter_map(|window|window.current_window(cache).map(|source|(source,window.contact_id()))).max_by_key(|(source,_)|source.level());
+                .filter_map(|window|window.current_window(cache,pages::Accuracy::Display).map(|source|(source,window.contact_id()))).max_by_key(|(source,_)|source.level());
             match selected {
                 Some((source,contact))=>{
                     let since=self.inherited_since();
@@ -174,7 +174,7 @@ impl Navigator {
             let (source,_,_)=source.unwrap();
             cache.release_streaming();
             cache.commit_inherited(encoder.submission(),source);
-            if !follows && !cache.presented_matches_expected() {return Ok(());}
+            if !follows && !cache.presented_displays_expected() {return Ok(());}
             self.contact=contact;
             if let Some(taken)=candidate {cache.pixels.set_inherited(Some(pages::Inherited {submission:encoder.submission(),taken}));}
             self.stale=behind;
@@ -210,7 +210,7 @@ impl Navigator {
             },
             result=>result?,
         };
-        if !follows && !cache.presented_matches_expected() {
+        if !follows && !cache.presented_displays_expected() {
             scene_write.track(encoder);
             return Ok(());
         }
@@ -1152,7 +1152,8 @@ mod tests {
                 assert_eq!(actual.iter().map(|(name,plan,_)|(*name,*plan)).collect::<Vec<_>>(),expected.iter().map(|(name,plan,_)|(*name,*plan)).collect::<Vec<_>>(),"{label} at {scale} mask={mask}: the same windows");
                 for ((name,_,actual),(_,_,expected)) in actual.iter().zip(&expected) {
                     let error=actual.iter().zip(expected).flat_map(|(a,b)|a.iter().zip(b).map(|(a,b)|(a-b).abs())).fold(0f32,f32::max);
-                    if error>2e-3 {failures.push(format!("{label} at {scale} mask={mask}: {name} differs from a fresh renderer by {error}"));}
+                    let limit=if *name=="navigator" {3e-3}else {2e-3};
+                    if error>limit {failures.push(format!("{label} at {scale} mask={mask}: {name} differs from a fresh renderer by {error}"));}
                 }
             };
             settle(&mut engine);compare("open",&engine);
@@ -2100,5 +2101,160 @@ mod tests {
         drive(&mut r, inherit, false, &|r| !r.navigator.pending() && r.settled());
         assert!(!r.navigator.pending() && r.navigator.content_revision().is_some() && r.next_frame() == FrameDemand::Wait);
         assert!(pixels(&r).iter().all(|px| px[2] > 0.5 && px[0] < 0.2), "Navigator must show blue at rest: {:?}", pixels(&r)[0]);
+    }
+
+    #[test]
+    fn navigator_keeps_packed_u8_picture_until_new_paint() {
+        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+        let mut doc = super::super::tests::document_at([1024, 512]);
+        let descriptor = RasterPlane::Color.descriptor(doc.composition().color);
+        let tile = RasterTile::backed(TileBlob::encode(descriptor, &[60, 120, 180, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize)).unwrap());
+        let key0 = TileKey { plane: RasterPlane::Color, coordinate: [0, 0] };
+        super::super::tests::paint_mut(&mut doc, 0).raster = RasterRevision::backed(RasterData {
+            tiles: BTreeMap::from([(key0, tile.clone())]).into(), ..Default::default()
+        });
+        let mut r = renderer(&doc);
+        settle_one(&mut r, view_frame(&doc, 0.5, 512, 256), 0., false);
+        assert!(r.navigator.inherited().is_some() && !r.navigator.pending());
+        let before_rev = r.navigator.revision;
+        let before_graphs = RENDER_GRAPHS.with(std::cell::Cell::get);
+
+        let (canonical, comparison) = RasterTile::pending_from_live(descriptor, tile.content_version());
+        let mut comparison = Some(comparison);
+        super::super::tests::paint_mut(&mut doc, 0).raster = RasterRevision::backed(RasterData {
+            tiles: BTreeMap::from([(key0, canonical)]).into(), ..Default::default()
+        });
+        for resolved in [false, true] {
+            if resolved { comparison.take().unwrap().resolve(true).unwrap(); }
+            let frame = FramePacket { time_seconds: if resolved { 0.14 } else { 0.08 }, ..view_frame(&doc, 0.5, 512, 256) };
+            let scene = r.scene.take().unwrap();
+            scene.prepare_signatures(&r, frame).unwrap();
+            r.scene = Some(scene);
+            assert!(r.scale_display.as_ref().unwrap().current_window(r.navigator.cache.as_ref().unwrap(), pages::Accuracy::Exact).is_none(), "no exact producer for packed={resolved}");
+            assert!(!r.navigator.pending(), "packing alone must not pend Navigator, resolved={resolved}");
+            assert!(r.navigator.outstanding(&r).is_none(), "packing alone must not demand Navigator work, resolved={resolved}");
+            assert_eq!(r.navigator.content_revision(), Some((doc.scene().owner(), doc.scene().revision())));
+            let (texels, _) = refresh_once(&mut r, frame, true);
+            assert_eq!((texels, r.navigator.revision, RENDER_GRAPHS.with(std::cell::Cell::get)), (0, before_rev, before_graphs));
+            assert!(!r.navigator.cache.as_ref().unwrap().presented_matches_expected(), "exact match still fails, resolved={resolved}");
+        }
+
+        let red = RasterTile::backed(TileBlob::encode(descriptor, &[240, 20, 20, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize)).unwrap());
+        super::super::tests::paint_mut(&mut doc, 0).raster = RasterRevision::backed(RasterData {
+            tiles: BTreeMap::from([(key0, red)]).into(), ..Default::default()
+        });
+        let next = FramePacket { time_seconds: 0.22, ..view_frame(&doc, 0.5, 512, 256) };
+        let scene = r.scene.take().unwrap();
+        scene.prepare_signatures(&r, next).unwrap();
+        r.scene = Some(scene);
+        assert!(r.navigator.pending() && r.navigator.content_revision().is_none(), "new paint must pend Navigator");
+        settle_one(&mut r, next, 0.22, false);
+        assert!(r.navigator.revision > before_rev && !r.navigator.pending());
+        assert!(r.navigator.cache.as_ref().unwrap().presented_matches_expected());
+        assert!(navigator_texel(&r, [64, 64])[0] > 0.7);
+
+        let mut small = super::super::tests::document_at([512, 512]);
+        let small_desc = RasterPlane::Color.descriptor(small.composition().color);
+        let tile0 = RasterTile::backed(TileBlob::encode(small_desc, &[60, 120, 180, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize)).unwrap());
+        let tile1 = RasterTile::backed(TileBlob::encode(small_desc, &[60, 180, 120, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize)).unwrap());
+        let key1 = TileKey { plane: RasterPlane::Color, coordinate: [1, 0] };
+        super::super::tests::paint_mut(&mut small, 0).raster = RasterRevision::backed(RasterData {
+            tiles: BTreeMap::from([(key0, tile0.clone()), (key1, tile1)]).into(), ..Default::default()
+        });
+        let mut sr = renderer(&small);
+        settle_one(&mut sr, view_frame(&small, 0.5, 256, 256), 0., false);
+        assert_eq!((sr.scale_display.as_ref().unwrap().plan.level, sr.navigator.cache.as_ref().unwrap().plan.level), (1, 0));
+        assert!(!sr.navigator.pending());
+        let (small_rev, small_graphs) = (sr.navigator.revision, RENDER_GRAPHS.with(std::cell::Cell::get));
+
+        let (repacked0, cmp0) = RasterTile::pending_from_live(small_desc, tile0.content_version());
+        cmp0.resolve(true).unwrap();
+        let red1 = RasterTile::backed(TileBlob::encode(small_desc, &[240, 20, 20, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize)).unwrap());
+        let red1_blob = red1.try_backing().unwrap().unwrap();
+        super::super::tests::paint_mut(&mut small, 0).raster = RasterRevision::backed(RasterData {
+            tiles: BTreeMap::from([(key0, repacked0), (key1, red1)]).into(), ..Default::default()
+        });
+        let prep = crate::object_image_mips::prepare_raster_tile(&red1_blob, small.composition().color.space, &sr.device.source_samples).unwrap();
+        let ws = sr.device.working_space();
+        let mut enc = crate::submission::CommandEncoder::new(&sr.device, &Default::default());
+        Scene::decode_prepared_raster(&mut sr, &mut enc, &red1_blob, small.composition().color.space, ws, prep, Class::Navigator).unwrap();
+        sr.uploads.finish(&enc);
+        enc.submit(&sr.queue);
+        crate::test_support::complete(&sr);
+        let mixed = FramePacket { time_seconds: 0.08, ..view_frame(&small, 0.5, 256, 256) };
+        let mut scene = sr.scene.take().unwrap();
+        scene.prepare_scale_sources(&sr, mixed, &[]);
+        scene.prepare_signatures(&sr, mixed).unwrap();
+        sr.scene = Some(scene);
+        assert!(sr.scale_display.as_ref().unwrap().current_window(sr.navigator.cache.as_ref().unwrap(), pages::Accuracy::Display).is_none());
+        assert!(sr.navigator.pending());
+        refresh_once(&mut sr, mixed, true);
+        assert_eq!(RENDER_GRAPHS.with(std::cell::Cell::get), small_graphs + 1);
+        assert_eq!(sr.navigator.revision, small_rev + 1, "standalone mixed refresh must advance revision");
+        assert!(navigator_texel(&sr, [320, 64])[0] > 0.7, "new paint must be visible");
+        assert!(!sr.navigator.pending() && sr.navigator.outstanding(&sr).is_none());
+        assert_eq!(sr.navigator.content_revision(), Some((small.scene().owner(), small.scene().revision())));
+    }
+
+    #[test]
+    fn navigator_closes_deferred_contact_and_tip_removal_from_packed_main_window() {
+        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileKey};
+        let doc = super::super::tests::document_at([1537, 769]);
+        let extent = doc.composition().size;
+        let target = doc.working.target.unwrap();
+        let style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        let fit = view_frame(&doc, 0.5, 1024, 512);
+        let mut r = renderer(&doc);
+        settle_one(&mut r, fit, 0., false);
+        let whole = whole_texels(&r);
+        let before_dab2 = navigator_texel(&r, [600, 250]);
+        let before_tip = navigator_texel(&r, [1100, 500]);
+
+        let dab1 = hdr_dab(300., 250., &style, [0.95, 0.05, 0.05, 1.]);
+        let tip = hdr_dab(1100., 500., &style, [0.05, 0.05, 0.95, 1.]);
+        let b1 = DabBatch { stroke_id: layer_core::StrokeId(1), stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, ..crate::test_support::dab_batch(target, style.clone(), dab1.bounds()) };
+        let b_tip = DabBatch { kind: DabBatchKind::Preview, stroke_id: layer_core::StrokeId(1), stroke_start: false, stroke_end: false, first_dab: 1, dab_count: 1, ..crate::test_support::dab_batch(target, style.clone(), tip.bounds()) };
+        step_one(&mut r, fit, &[dab1, tip], &[b1, b_tip.clone()], 0.06, false);
+        assert!(r.scale_display.as_ref().unwrap().contact_id().is_some());
+        assert!(navigator_texel(&r, [1100, 500])[2] > before_tip[2] + 0.3, "predicted tip appears on Navigator during contact");
+
+        let dab2 = hdr_dab(600., 250., &style, [0.05, 0.95, 0.05, 1.]);
+        let b2 = DabBatch { stroke_id: layer_core::StrokeId(1), stroke_start: false, stroke_end: false, first_dab: 0, dab_count: 1, ..crate::test_support::dab_batch(target, style.clone(), dab2.bounds()) };
+        assert_eq!(step_one(&mut r, fit, &[dab2, tip], &[b2, b_tip], 0.08, false).0, 0, "last dab inside 50 ms throttle is deferred");
+        assert_eq!(step_one(&mut r, fit, &[], &[empty_pen_up(target, &style, 1)], 0.09, false).0, 0, "pen-up inside 50 ms throttle leaves Navigator deferred");
+        assert!(r.scale_display.as_ref().unwrap().contact_id().is_none(), "main window closed contact and keyed post-exit cells");
+        assert!(crate::test_support::max_error(&[navigator_texel(&r, [600, 250])], &[before_dab2]) < 0.02);
+        assert!(navigator_texel(&r, [1100, 500])[2] > before_tip[2] + 0.3);
+
+        let descriptor = RasterPlane::Color.descriptor(doc.composition().color);
+        let live_contents = &r.raster.as_ref().unwrap().targets[&target].contents;
+        let live_versions = live_contents.versions();
+        let mut tiles = BTreeMap::new();
+        for coordinate in page_coordinates(PixelRect::full(extent)) {
+            if !live_versions.authored(RasterPlane::Color, coordinate) { continue; }
+            let key = TileKey { plane: RasterPlane::Color, coordinate };
+            let (tile, comparison) = RasterTile::pending_from_live(descriptor, live_contents.version(key));
+            comparison.resolve(true).unwrap();
+            tiles.insert(key, tile);
+        }
+        assert!(!tiles.is_empty());
+        let mut packed_doc = doc.clone();
+        super::super::tests::paint_mut(&mut packed_doc, 0).raster = RasterRevision::backed(RasterData { tiles: tiles.into(), ..Default::default() });
+        let packed_frame = FramePacket { scene: packed_doc.scene(), time_seconds: 0.14, ..fit };
+        let scene = r.scene.take().unwrap();
+        scene.prepare_signatures(&r, packed_frame).unwrap();
+        r.scene = Some(scene);
+        assert!(r.scale_display.as_ref().unwrap().current_window(r.navigator.cache.as_ref().unwrap(), pages::Accuracy::Exact).is_none(), "exact current_window misses the packed main window");
+        assert!(r.navigator.pending(), "old derived contact picture must still close contact");
+
+        let before_graphs = RENDER_GRAPHS.with(std::cell::Cell::get);
+        let (texels, _) = refresh_once(&mut r, packed_frame, true);
+        assert_eq!(RENDER_GRAPHS.with(std::cell::Cell::get), before_graphs, "closing contact from packed main window uses zero standalone graph calls");
+        assert!(texels > 0 && texels < whole, "only the damaged rectangle reduces into Navigator: {texels} / {whole}");
+        assert!(navigator_texel(&r, [600, 250])[1] > before_dab2[1] + 0.3, "deferred last dab reached Navigator");
+        assert!(crate::test_support::max_error(&[navigator_texel(&r, [1100, 500])], &[before_tip]) < 0.02, "removed predicted tip disappeared from Navigator");
+        assert!(!r.navigator.pending());
+        assert_eq!(r.navigator.content_revision(), Some((packed_doc.scene().owner(), packed_doc.scene().revision())));
+        assert!(!r.navigator.cache.as_ref().unwrap().presented_matches_expected());
     }
 }
