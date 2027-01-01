@@ -1100,24 +1100,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.live_queued_actions().any(|action| matches!(Self::action_contact(action), Some((Some(cid), control_offers::EditContactPhase::End)) if cid == id))
     }
     fn open_queued_downs(&self) -> Vec<control_offers::EditAction> {
-        let mut open: Vec<control_offers::EditAction> = Vec::new();
+        let mut open = Vec::new();
         for action in self.live_queued_actions() {
             let edit = self.edit_action(action);
+            let k = (edit.contact_id(), match action { UiAction::ToolSettingContact { id, .. } if edit.contact_id().is_none() => Some(id.as_str()), _ => None });
             match edit.contact {
-                Some((_, control_offers::EditContactPhase::Down)) => open.push(edit),
-                Some((cid, control_offers::EditContactPhase::End)) => open.retain(|entry| entry.contact_id() != cid),
-                Some((_, control_offers::EditContactPhase::Move)) | None => {}
+                Some((_, control_offers::EditContactPhase::Down)) => open.push((k, edit)),
+                Some((_, control_offers::EditContactPhase::End)) => open.retain(|(ek, _)| *ek != k),
+                _ => {}
             }
         }
-        open
+        open.into_iter().map(|(_, edit)| edit).collect()
     }
     pub(crate) fn queued_edit_places(&self, ignore_id: Option<ContactId>) -> control_offers::EditPlaces {
         self.open_queued_downs().into_iter()
             .filter(|e| !(ignore_id.is_some() && e.contact_id() == ignore_id))
             .fold(control_offers::EditPlaces::NONE, |acc, e| acc.union(e.places))
-    }
-    pub(crate) fn queued_uses_active_setting(&self, ignore_id: Option<ContactId>) -> bool {
-        self.open_queued_downs().into_iter().any(|e| !(ignore_id.is_some() && e.contact_id() == ignore_id) && e.uses_active_setting)
     }
     pub(crate) fn defer_control_tail(&mut self, original: UiAction) {
         self.defer_captured(EditInput::Action(original), None);

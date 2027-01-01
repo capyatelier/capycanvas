@@ -8,6 +8,7 @@ use crate::brush_settings::{BrushSettingsAction, EditLastStrokeBar, TipTarget};
 
 const LAST_STROKE_OUTLINE_DURATION_NS: u64 = 450_000_000;
 const SESSION_GESTURE_PREFIX: u64 = 0x01 << 56;
+const ZERO_SETTING_STREAM: u64 = u64::MAX - 256;
 
 type RulePlace = (TipTarget, layer_core::BrushTarget, layer_core::BrushSensor, usize);
 type ResolvedMappingCurve = (RulePlace, layer_core::BrushCurve);
@@ -311,10 +312,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn has_active_live_slider(&self) -> bool {
-        matches!(
-            self.controls.active_setting,
-            Some(control_offers::ActiveSettingEdit { kind: control_offers::SettingEditKind::LiveBrush { .. }, .. })
-        )
+        self.controls.active_settings.iter().any(|e| matches!(e.kind, control_offers::SettingEditKind::LiveBrush { .. }))
     }
 
     pub(super) fn disable_edit_last_stroke(&mut self, end: control_offers::RetireEnd) -> u32 {
@@ -740,10 +738,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.tool_settings.iter().find(|s| s.id == id).map(|s| s.value).or_else(|| self.bound_setting(id).map(|s| s.value))
     }
 
+    fn phone_rail_control(&self, setting_id: &str) -> ToolbarControl {
+        if self.resolve_slider_field(ToolbarNumericBinding::BrushSize).is_some_and(|f| f.id == setting_id) { ToolbarControl::BrushSizeSlider } else { ToolbarControl::BrushStrengthSlider }
+    }
+    fn clear_phone_slider_for(&mut self, surface: ControlSurface, setting_id: &str) -> bool {
+        surface == ControlSurface::PhoneRails && self.state.phone.slider.is_some_and(|(c, ..)| c == self.phone_rail_control(setting_id)) && self.state.phone.slider.take().is_some()
+    }
+
     pub(super) fn drop_held_controls(&mut self) -> bool {
         if let Ok(released) = self.retire_controls(control_offers::RetireEnd::Finish, |s, e| {
             s.holds_live_brush(e)
-                || (e.owner == control_offers::Owner::Setting && s.controls.active_setting.as_ref().is_some_and(|a| {
+                || matches!(e.owner, control_offers::Owner::Setting(key) if s.controls.setting(key).is_some_and(|a| {
                     matches!(a.kind, control_offers::SettingEditKind::Setting { brush_preset: None, .. }) && !s.is_preference_setting(&a.setting_id)
                 }))
         }) && (released.regions != 0 || released.canvas_wake) {
@@ -753,35 +758,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn dispatch_tool_setting_contact(&mut self, id: String, phase: ContactPhase, value: Option<f32>, gesture_id: u64) -> GateResult<UiChange> {
-        let legacy_zero = gesture_id == 0;
-        let cid = if legacy_zero { ContactId::new(u64::MAX, std::num::NonZeroU64::MIN) } else { ContactId::new(u64::MAX - (gesture_id >> 56), std::num::NonZeroU64::new(gesture_id).unwrap()) };
-        let matches = |e: &ActiveSettingEdit| e.setting_id == id && if legacy_zero { e.legacy_zero } else { !e.legacy_zero && e.id == cid };
+        let tagged = Self::setting_contact_id(gesture_id);
+        let active_key = self.controls.active_settings.iter()
+            .find(|e| e.setting_id == id && tagged.map_or(e.legacy_zero, |cid| !e.legacy_zero && e.id == cid))
+            .map(|e| e.id);
         match phase {
             ContactPhase::Down => {
-                if id != "liquify_amount" && !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() {
-                    return Err("This setting is not used by the selected tool".into());
-                }
-                let result = self.begin_setting_edit(ControlSurface::Toolbar, id, cid, value, legacy_zero, crate::control_offers::BarTap::default());
-                if !legacy_zero && !matches!(result, Err(GateError::Deferred)) {
-                    self.controls.record_contact(cid);
-                }
+                if id != "liquify_amount" && !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() { return Err("This setting is not used by the selected tool".into()); }
+                let key = tagged.unwrap_or_else(|| ContactId::new(ZERO_SETTING_STREAM, std::num::NonZeroU64::new(self.edit_last_stroke.alloc_gesture_id()).unwrap()));
+                let result = self.begin_setting_edit(ControlSurface::Toolbar, id, key, value, tagged.is_none(), crate::control_offers::BarTap::default());
+                if let Some(cid) = tagged && !matches!(result, Err(GateError::Deferred)) { self.controls.record_contact(cid); }
                 result
             }
-            ContactPhase::Move => {
-                if self.controls.active_setting.as_ref().is_some_and(matches) { return self.step_setting_edit(false, value); }
-                Ok(UiChange::default())
-            }
-            ContactPhase::Up => {
-                if self.controls.active_setting.as_ref().is_some_and(matches) { return self.step_setting_edit(true, value); }
-                Ok(UiChange::default())
-            }
-            ContactPhase::Cancel => {
-                if self.controls.active_setting.as_ref().is_some_and(matches) {
-                    let r = self.cancel_active_setting_edit();
-                    return Ok(if r != 0 { self.changed(r, true) } else { UiChange::default() });
-                }
-                Ok(UiChange::default())
-            }
+            ContactPhase::Move => active_key.map_or_else(|| Ok(UiChange::default()), |key| self.step_setting_edit(key, false, value)),
+            ContactPhase::Up => active_key.map_or_else(|| Ok(UiChange::default()), |key| self.step_setting_edit(key, true, value)),
+            ContactPhase::Cancel => Ok(match active_key.map_or(0, |key| self.cancel_active_setting_edit(key)) { 0 => UiChange::default(), r => self.changed(r, true) }),
         }
     }
 
@@ -825,28 +816,24 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         };
         if surface == ControlSurface::PhoneRails && let Some(before) = shown {
-            let control = if self.resolve_slider_field(ToolbarNumericBinding::BrushSize).is_some_and(|f| f.id == setting_id) {
-                ToolbarControl::BrushSizeSlider
-            } else {
-                ToolbarControl::BrushStrengthSlider
-            };
+            let control = self.phone_rail_control(&setting_id);
             self.state.phone.slider = Some((control, before, self.state.toolbar_context()));
             if change.regions == 0 { change = self.changed(regions::BRUSH, false); }
         }
         let refresh_step = self.is_step_setting(&setting_id);
-        self.controls.active_setting = Some(ActiveSettingEdit { id, legacy_zero, surface, setting_id, tap, kind, open_text_before });
+        self.controls.active_settings.push(ActiveSettingEdit { id, legacy_zero, surface, setting_id, tap, kind, open_text_before });
         if refresh_step && self.refresh_commands() {
             change = change.merged(self.changed(regions::COMMANDS, false));
         }
         Ok(change)
     }
 
-    pub(crate) fn step_setting_edit(&mut self, finish: bool, value: Option<f32>) -> GateResult<UiChange> {
+    pub(crate) fn step_setting_edit(&mut self, key: ContactId, finish: bool, value: Option<f32>) -> GateResult<UiChange> {
         if !finish {
             let Some(v) = value else { return Ok(UiChange::default()); };
-            let ActiveSettingEdit { setting_id, surface, .. } = self.controls.active_setting.as_ref().unwrap();
-            let (setting_id, surface) = (setting_id.clone(), *surface);
-            return match &mut self.controls.active_setting.as_mut().unwrap().kind {
+            let Some(edit) = self.controls.setting(key) else { return Ok(UiChange::default()); };
+            let (setting_id, surface) = (edit.setting_id.clone(), edit.surface);
+            return match &mut self.controls.setting_mut(key).unwrap().kind {
                 SettingEditKind::VectorWidth { engine_gesture_id } => {
                     let gid = *engine_gesture_id;
                     let (r, wake) = self.edit_selected_vector_width(Some(v), Some(ContactPhase::Move), gid)?.unwrap_or((0, false));
@@ -860,7 +847,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 SettingEditKind::LiveBrush { preset, engine_gesture_id, .. } => {
                     let (preset, gid) = (*preset, *engine_gesture_id);
                     self.acting_on(surface, |s| s.move_live_brush_edit(true, preset, &setting_id, v, gid))?;
-                    if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { latest_value, .. }, .. }) = self.controls.active_setting.as_mut() {
+                    if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { latest_value, .. }, .. }) = self.controls.setting_mut(key) {
                         *latest_value = v;
                     }
                     Ok(self.changed(regions::BRUSH, true))
@@ -874,13 +861,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             };
         }
-        if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { before_value, latest_value, .. }, .. }) = self.controls.active_setting.as_ref()
+        if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { before_value, latest_value, .. }, .. }) = self.controls.setting(key)
             && ((value.unwrap_or(*latest_value) - *before_value).abs() > f32::EPSILON || self.engine.live_edit_preview_active())
         {
             self.check_session_gate()?;
         }
-        let Some(edit) = self.controls.active_setting.take() else { return Ok(UiChange::default()); };
-        let cleared_rail = edit.surface == ControlSurface::PhoneRails && self.state.phone.slider.take().is_some();
+        let Some(edit) = self.controls.take_setting(key) else { return Ok(UiChange::default()); };
+        let cleared_rail = self.clear_phone_slider_for(edit.surface, &edit.setting_id);
         match edit.kind {
             SettingEditKind::VectorWidth { engine_gesture_id } => {
                 let (r, wake) = self.edit_selected_vector_width(value, Some(ContactPhase::Up), engine_gesture_id)?.unwrap_or((regions::BRUSH, false));
@@ -930,7 +917,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let r = self.settle_open_step() | if cleared_rail { regions::BRUSH } else { 0 };
                         Ok(if r != 0 { self.changed(r, false) } else { UiChange::default() })
                     }
-                    None if self.commit_ruler_preview(false)? => {
+                    None if edit.setting_id.starts_with("ruler_") && self.commit_ruler_preview(false)? => {
                         self.refresh_tools();
                         Ok(self.changed(regions::BRUSH | regions::DOCUMENT, true))
                     }
@@ -946,9 +933,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(crate) fn cancel_active_setting_edit(&mut self) -> u32 {
-        let Some(edit) = self.controls.active_setting.take() else { return 0; };
-        if edit.surface == ControlSurface::PhoneRails { self.state.phone.slider = None; }
+    pub(crate) fn cancel_active_setting_edit(&mut self, key: ContactId) -> u32 {
+        let Some(edit) = self.controls.take_setting(key) else { return 0; };
+        self.clear_phone_slider_for(edit.surface, &edit.setting_id);
         match edit.kind {
             SettingEditKind::VectorWidth { engine_gesture_id } => {
                 if self.cancel_vector_width_scrub_for(engine_gesture_id) { regions::BRUSH | regions::DOCUMENT } else { regions::BRUSH }
@@ -972,7 +959,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let mut r = regions::BRUSH | regions::DOCUMENT;
                     if self.refresh_commands() { r |= regions::COMMANDS; }
                     r
-                } else if self.cancel_ruler_preview() {
+                } else if edit.setting_id.starts_with("ruler_") && self.cancel_ruler_preview() {
                     regions::BRUSH | regions::DOCUMENT
                 } else {
                     let _ = self.apply_tool_setting(edit.setting_id, before_value, false);

@@ -2299,11 +2299,11 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
         set_sel(&mut s, None);
         assert!(s.state.canvas_bar.is_none());
 
-        assert!(s.controls.active_setting.is_some(), "sketch={sketch} {id}: drag stayed live through selection bar changes");
+        assert!(s.controls.active_settings.iter().any(|e| e.setting_id == id), "sketch={sketch} {id}: drag stayed live through selection bar changes");
         send(&mut s, ContactPhase::Move, end_val);
         send(&mut s, ContactPhase::Up, end_val);
         assert!((s.state.tool_settings.iter().find(|f| f.id == id).unwrap().value - end_val).abs() < 1e-3);
-        assert!(s.controls.active_setting.is_none());
+        assert!(s.controls.active_settings.is_empty());
     }
 
     let mut sw = sketch_session();
@@ -2314,7 +2314,7 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
     sw.dispatch(ControlInput::down(tol_ref, cid, sw.state.phone.turn_generation, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Down, value: Some(initial_tol), gesture_id: 0 })).unwrap();
     sw.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Move, value: Some(0.6), gesture_id: 0 })).unwrap();
     invoke(&mut sw, CommandId::Pen);
-    assert!(sw.controls.active_setting.is_none());
+    assert!(sw.controls.active_settings.is_empty());
     assert!((sw.region_tools.tolerance - 0.6).abs() < 1e-3, "tool switch finishes held tolerance at its last value");
     let late = sw.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Up, value: Some(0.6), gesture_id: 0 })).unwrap();
     assert_eq!(late.regions, 0);
@@ -2356,7 +2356,7 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
         } else {
             assert!(!s.operation.active(), "{mode}: transform ended");
         }
-        assert!(s.controls.active_setting.is_none(), "{mode}: nothing left held");
+        assert!(s.controls.active_settings.is_empty(), "{mode}: nothing left held");
         let expected_undo = undo_before + usize::from(mode == "transform-button");
         assert_eq!(s.engine.undo_len(), expected_undo, "{mode}: transform-button applies held angle; escape and undo revert it");
         let late = s.dispatch(ControlInput::cancel(cid)).unwrap();

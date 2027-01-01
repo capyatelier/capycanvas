@@ -2258,7 +2258,7 @@ fn edit_last_stroke_tool_and_brush_choice_cancels_held_size_while_refused_choice
         live_frame(&mut s, 120_000_000);
 
         assert!(s.dispatch(UiAction::SelectBrush { id: u32::MAX }).is_err());
-        assert!(s.controls.active_setting.is_some(), "{choice:?}: refused choice keeps held slider");
+        assert!(!s.controls.active_settings.is_empty(), "{choice:?}: refused choice keeps held slider");
 
         invoke(&mut s, choice);
         live_frame(&mut s, 140_000_000);
@@ -2275,7 +2275,7 @@ fn edit_last_stroke_tool_and_brush_choice_cancels_held_size_while_refused_choice
         assert!(s.engine.backend().canvas_batches.is_empty(), "{choice:?}: no new persistent stroke batch");
         assert_eq!(s.engine.undo_len(), undo_before, "{choice:?}: no extra document undo step");
         assert!(!s.brush_history.can(false), "{choice:?}: no extra brush undo step");
-        assert!(s.controls.active_setting.is_none());
+        assert!(s.controls.active_settings.is_empty());
 
         if choice == CommandId::Pencil {
             assert_eq!(s.state.brush.preset, DefaultBrushPreset::Pencil as u32);

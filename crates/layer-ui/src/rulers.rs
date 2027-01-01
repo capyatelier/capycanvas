@@ -1011,7 +1011,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         if prompt { self.cancel_perspective_prompt(); }
         if preview {
             self.try_retire_controls(control_offers::RetireEnd::Cancel, |s, e| {
-                e.owner == control_offers::Owner::Setting && s.controls.active_setting.as_ref().is_some_and(|a| a.setting_id.starts_with("ruler_") || s.rulers.preview.is_some())
+                matches!(e.owner, control_offers::Owner::Setting(key) if s.controls.setting(key).is_some_and(|a| a.setting_id.starts_with("ruler_")))
             });
             self.cancel_ruler_preview();
         }

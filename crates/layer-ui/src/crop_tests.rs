@@ -547,7 +547,7 @@ fn crop_steps_ratio_orientation_straighten_fit_live_delete_and_slider_undo() {
     s.dispatch(ControlInput::moved(cid1, UiAction::ToolSettingContact { id: "crop_angle".into(), phase: ContactPhase::Move, value: Some(-0.3), gesture_id: 0 })).unwrap();
     assert!((crop_frame(&s).angle + 0.3).abs() < 1e-4);
     invoke(&mut s, CommandId::Undo);
-    assert!(s.cropping() && s.controls.active_setting.is_none());
+    assert!(s.cropping() && s.controls.active_settings.is_empty());
     assert_eq!(crop_frame(&s), f_typed);
     let late = s.dispatch(ControlInput::moved(cid1, UiAction::ToolSettingContact { id: "crop_angle".into(), phase: ContactPhase::Move, value: Some(-0.4), gesture_id: 0 })).unwrap();
     assert_eq!(late.regions, 0);

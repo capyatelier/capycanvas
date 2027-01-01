@@ -29,7 +29,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn held_value_of_open_text(&self) -> Option<(OccurrenceHandle, VectorObject)> {
         if !self.typing.open() { return None; }
-        self.controls.active_setting.as_ref().and_then(|held| held.open_text_before.clone()).or_else(|| self.color_history.open_text_before_contact())
+        self.controls.active_settings.iter().find_map(|h| self.is_quiet_text_setting(&h.setting_id).then(|| h.open_text_before.clone()).flatten()).or_else(|| self.color_history.open_text_before_contact())
     }
     fn text_motion_from(&self, layer: OccurrenceHandle, resting: VectorObject, shown: Option<&TextMotion>) -> Option<TextMotion> {
         if self.scene_preview_owner.is_some_and(|owner| owner != ScenePreviewOwner::TextMotion) { return None; }

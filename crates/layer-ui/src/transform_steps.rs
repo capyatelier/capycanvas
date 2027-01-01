@@ -61,7 +61,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (self.refining_edge() && setting_id == super::refine_edge::EDGE_WIDTH)
     }
     pub(super) fn step_setting_held(&self) -> bool {
-        self.controls.active_setting.as_ref().is_some_and(|e| self.is_step_setting(&e.setting_id))
+        self.controls.active_settings.iter().any(|e| self.is_step_setting(&e.setting_id))
     }
     pub(super) fn settle_open_step(&mut self) -> u32 {
         if self.operation.dragging() || self.operation.nudging() || self.objects.busy()

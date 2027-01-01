@@ -4309,13 +4309,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let owner_unavailable = (self.rendering_suspended && !Self::action_without_renderer(&action))
             || (self.workspace_read_only() && !action.admitted_while_workspace_busy())
             || (self.workspace_transition && !action.is_host_report());
-        if !owner_unavailable {
-            let setting_busy = edit.uses_active_setting && !edit.places.is_empty()
-                && (self.controls.active_setting.is_some() || self.queued_uses_active_setting(down_id));
-            if self.conflicts_for(edit.places, down_id) || setting_busy {
-                if let Some(id) = down_id { self.controls.record_contact(id); }
-                return Ok(UiChange::default());
-            }
+        if !owner_unavailable && self.conflicts_for(edit.places, down_id) {
+            if let Some(id) = down_id { self.controls.record_contact(id); }
+            return Ok(UiChange::default());
         }
         if !action.is_host_report() {
             self.engine.complete_liquify_momentum();
@@ -7588,7 +7584,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.typing.dragging()
             || (self.text_edits.is_preview() && !self.tries_fonts())
             || self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_text)
-            || self.controls.active_setting.as_ref().is_some_and(|e| self.is_quiet_text_setting(&e.setting_id))
+            || self.controls.active_settings.iter().any(|e| self.is_quiet_text_setting(&e.setting_id))
             || self.vector_moves.color_scrub.as_ref().is_some_and(vector_properties::VectorRestyleScrub::recolors_texts)
             || (self.typing.open() && self.color_history.has_contact())
     }
@@ -8238,7 +8234,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !redo && self.remove_vector_path_point()? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if !redo && self.rulers.preview.is_some() {
                     let ch = self.retire_controls(control_offers::RetireEnd::Cancel, |s, e| {
-                        e.owner == control_offers::Owner::Setting && s.controls.active_setting.as_ref().is_some_and(|a| a.setting_id.starts_with("ruler_"))
+                        matches!(e.owner, control_offers::Owner::Setting(key) if s.controls.setting(key).is_some_and(|a| a.setting_id.starts_with("ruler_")))
                     })?;
                     self.cancel_ruler_preview();
                     return Ok((BRUSH | DOCUMENT | COMMANDS | ch.regions, true));

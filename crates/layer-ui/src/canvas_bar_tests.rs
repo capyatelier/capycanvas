@@ -2540,7 +2540,7 @@ fn transform_steps_gestures_sliders_nudges_and_refusals() {
     s.dispatch(ControlInput::down(angle_ref2, cid3, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.4), gesture_id: 0 })).unwrap();
     s.dispatch(ControlInput::moved(cid3, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Move, value: Some(0.9), gesture_id: 0 })).unwrap();
     invoke(&mut s, CommandId::Undo);
-    assert!(s.operation.active() && s.controls.active_setting.is_none());
+    assert!(s.operation.active() && s.controls.active_settings.is_empty());
     assert_eq!(s.operation.quad(), after_angle);
     assert!(s.command(CommandId::Undo).enabled);
     let late = s.dispatch(ControlInput::moved(cid3, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Move, value: Some(1.2), gesture_id: 0 })).unwrap();
@@ -2550,7 +2550,7 @@ fn transform_steps_gestures_sliders_nudges_and_refusals() {
     let cid4 = UiSession::<Recorder>::test_contact_id(9104);
     s.dispatch(ControlInput::down(angle_ref3, cid4, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.4), gesture_id: 0 })).unwrap();
     invoke(&mut s, CommandId::Undo);
-    assert!(s.operation.active() && s.controls.active_setting.is_none());
+    assert!(s.operation.active() && s.controls.active_settings.is_empty());
     assert_eq!(s.operation.quad(), start_quad);
 
     let angle_ref4 = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.0 }).unwrap();
@@ -2559,7 +2559,7 @@ fn transform_steps_gestures_sliders_nudges_and_refusals() {
     let angled_quad = s.operation.quad();
     assert_ne!(angled_quad, start_quad);
     invoke(&mut s, CommandId::TransformFlipHorizontal);
-    assert!(s.controls.active_setting.is_none());
+    assert!(s.controls.active_settings.is_empty());
     assert_ne!(s.operation.quad(), angled_quad);
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.operation.quad(), angled_quad);
