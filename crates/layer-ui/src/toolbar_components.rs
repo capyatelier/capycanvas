@@ -156,7 +156,7 @@ pub enum ChoiceReset {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-#[expect(clippy::large_enum_variant, reason = "Tool option publications retain inline range fields without allocating")]
+#[allow(clippy::large_enum_variant, reason = "Tool option publications retain inline range fields without allocating")]
 pub enum ToolOption {
     Checklist {
         id: &'static str,
