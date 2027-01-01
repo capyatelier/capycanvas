@@ -3038,3 +3038,423 @@ fn stroke_with_image_tip_and_texture_keeps_pinned_set_unchanged_through_moves_an
     flood_fillers(&mut s, 61);
     assert!(!s.papers.uploaded_tips.contains(&tip1_id) && !s.papers.uploaded_tips.contains(&tip2_id), "cancelled stroke tips must evict after switch");
 }
+
+#[test]
+fn stroke_controls_participate_across_rename_replies_edit_last_stroke_and_detachment() {
+    use crate::{BrushLibraryAction, BrushSettingsAction, LibraryKey};
+    let size_act = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let answer_rename = |s: &mut UiSession<Recorder>, kept: bool| {
+        let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+            HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+            _ => None,
+        }).unwrap();
+        if kept {
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        } else {
+            s.finish_rejected_brush_op(op.history_step_id());
+        }
+    };
+    let manage = |s: &mut UiSession<Recorder>| {
+        s.configure_workspace_manager(ManagedWorkspace {
+            id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+        }).unwrap();
+    };
+
+    for kept in [false, true] {
+        for (release_before_lift, unchanged_up) in [(true, false), (true, true), (false, false)] {
+            let mut s = session(Platform::Gtk);
+            s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+            let preset = s.state.brush.preset;
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            invoke(&mut s, CommandId::EditLastStroke);
+            pen_at(&mut s, 1, PenPhase::Down, [120., 120.]);
+            pen_at(&mut s, 2, PenPhase::Move, [180., 120.]);
+            pen_at(&mut s, 3, PenPhase::Up, [180., 120.]);
+            settle(&mut s);
+            assert_eq!(s.engine.live_edit_preset_id(), Some(preset));
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+            assert!(!s.brush_history.can(false));
+            manage(&mut s);
+            s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+            assert!(s.has_pending_brush_op());
+            let settles_before = s.engine.backend().live_settle_submits;
+
+            pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
+            pen_at(&mut s, 11, PenPhase::Move, [160., 220.]);
+            let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+            let cid = UiSession::<Recorder>::test_contact_id(301);
+            assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, size_act(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+            assert!(matches!(s.controls.setting(cid).unwrap().kind, control_offers::SettingEditKind::Brush(ref b) if b.participated));
+            let moved = if unchanged_up { 64.0 } else { 42.0 };
+            assert!(s.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(moved)))).unwrap().control_admitted);
+            if release_before_lift {
+                let up = s.dispatch(ControlInput::up(cid, size_act(ContactPhase::Up, Some(64.0)))).unwrap();
+                assert!(up.control_admitted);
+                if unchanged_up { assert_eq!(up.regions, 0); }
+                assert!((s.state.brush.diameter - 64.0).abs() < 1e-3);
+                assert!((s.tools.brush(preset).unwrap().diameter - 18.0).abs() < 1e-3);
+                pen_at(&mut s, 12, PenPhase::Up, [200., 220.]);
+                settle(&mut s);
+            } else {
+                pen_at(&mut s, 12, PenPhase::Up, [200., 220.]);
+                settle(&mut s);
+                let up = s.dispatch(ControlInput::up(cid, size_act(ContactPhase::Up, Some(64.0)))).unwrap();
+                assert!(up.control_admitted);
+            }
+            assert_eq!(s.queued_brush_actions().count(), 1);
+            assert!(!s.dispatch(ControlInput::lost(cid)).unwrap().control_admitted);
+            assert_eq!(s.queued_brush_actions().count(), 1);
+            answer_rename(&mut s, kept);
+            settle(&mut s);
+            assert!((s.tools.brush(preset).unwrap().diameter - 64.0).abs() < 1e-3, "kept={kept} before={release_before_lift} unchanged={unchanged_up}");
+            assert!((s.state.brush.diameter - 64.0).abs() < 1e-3);
+            assert!(!s.has_queued_brush_input() && s.controls.active_settings.is_empty());
+            assert_eq!(s.engine.backend().live_settle_submits, settles_before, "no amendment settle");
+            assert_eq!(s.engine.live_edit_preset_id(), Some(preset), "stroke remains editable");
+        }
+    }
+
+    for kept in [false, true] {
+        let mut sealed = session(Platform::Gtk);
+        sealed.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        let preset = sealed.state.brush.preset;
+        sealed.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        manage(&mut sealed);
+        sealed.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+        let size_ref = sealed.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(305);
+        assert!(sealed.dispatch(ControlInput::down(size_ref, cid, sealed.state.phone.turn_generation, size_act(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+        assert!(sealed.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+        assert!(sealed.dispatch(ControlInput::up(cid, size_act(ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+        assert!(matches!(sealed.controls.setting(cid).unwrap().kind, control_offers::SettingEditKind::Brush(ref b) if !b.participated));
+        pen_at(&mut sealed, 1, PenPhase::Down, [120., 220.]);
+        assert!(matches!(sealed.controls.setting(cid).unwrap().kind, control_offers::SettingEditKind::Brush(ref b) if b.participated));
+        pen_at(&mut sealed, 2, PenPhase::Move, [180., 220.]);
+        pen_at(&mut sealed, 3, PenPhase::Up, [180., 220.]);
+        settle(&mut sealed);
+        answer_rename(&mut sealed, kept);
+        settle(&mut sealed);
+        assert!((sealed.tools.brush(preset).unwrap().diameter - 64.0).abs() < 1e-3);
+        assert_eq!(sealed.engine.live_edit_preset_id(), Some(preset), "kept={kept}: sealed preview marked at pen Down keeps stroke editable");
+    }
+
+    let mut direct = session(Platform::Gtk);
+    direct.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    let preset = direct.state.brush.preset;
+    direct.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    direct.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+    invoke(&mut direct, CommandId::EditLastStroke);
+    pen_at(&mut direct, 1, PenPhase::Down, [120., 120.]);
+    pen_at(&mut direct, 2, PenPhase::Move, [180., 120.]);
+    pen_at(&mut direct, 3, PenPhase::Up, [180., 120.]);
+    settle(&mut direct);
+    let settles_before = direct.engine.backend().live_settle_submits;
+    pen_at(&mut direct, 10, PenPhase::Down, [120., 220.]);
+    let ch_size = direct.dispatch(UiAction::SetBrushSize { value: 48.0 }).unwrap();
+    assert!(!ch_size.canvas_wake);
+    let ch_str = direct.dispatch(UiAction::SetBrushStrength { value: 0.5 }).unwrap();
+    assert!(!ch_str.canvas_wake);
+    pen_at(&mut direct, 11, PenPhase::Move, [180., 220.]);
+    pen_at(&mut direct, 12, PenPhase::Up, [180., 220.]);
+    settle(&mut direct);
+    assert_eq!(direct.engine.backend().live_settle_submits, settles_before);
+    assert_eq!(direct.engine.live_edit_preset_id(), Some(preset));
+    assert!((direct.tools.brush(preset).unwrap().diameter - 48.0).abs() < 1e-3);
+
+    let mut detach = session(Platform::Gtk);
+    detach.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    let gpen = detach.state.brush.preset;
+    let pencil = DefaultBrushPreset::Pencil as u32;
+    manage(&mut detach);
+    pen_at(&mut detach, 1, PenPhase::Down, [150., 150.]);
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+    assert!(detach.dispatch(UiAction::SelectBrush { id: u32::MAX }).is_err());
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds, "rejected choice keeps attachment");
+    detach.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds, "same-preset refresh keeps attachment");
+    detach.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+    detach.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
+    assert_eq!(detach.state.brush.preset, gpen);
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds, "delayed choice keeps attachment until installed");
+    answer_rename(&mut detach, true);
+    assert_eq!(detach.state.brush.preset, pencil);
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Ordinary, "installed choice detaches without slider");
+    assert_eq!(detach.working_write(None, pencil, false, None), WorkingWrite::Ordinary, "installed choice detaches without slider");
+    detach.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Ordinary, "away and back does not reattach");
+    pen_at(&mut detach, 2, PenPhase::Up, [160., 150.]);
+    settle(&mut detach);
+
+    pen_at(&mut detach, 3, PenPhase::Down, [150., 180.]);
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+    invoke(&mut detach, CommandId::Lasso);
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Ordinary, "tool switch detaches");
+    detach.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Ordinary, "tool switch away and back does not reattach");
+    pen_at(&mut detach, 4, PenPhase::Up, [160., 180.]);
+    settle(&mut detach);
+
+    let mut eraser = session(Platform::Gtk);
+    eraser.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    eraser.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Eraser), erase: true };
+    let e_down = PenEvent { tool: layer_engine::ToolKind::Eraser, ..fixed_event(&eraser, 1, PenPhase::Down) };
+    eraser.pen(e_down);
+    let eraser_preset = eraser.state.brush.preset;
+    assert!(eraser.is_erasing() && eraser.working_write(None, eraser_preset, true, None) == WorkingWrite::Feeds);
+    eraser.dispatch(UiAction::SetBrushSize { value: 36.0 }).unwrap();
+    eraser.pen(PenEvent { phase: PenPhase::Up, sequence: 2, ..e_down });
+    settle(&mut eraser);
+    assert_eq!(eraser.engine.live_edit_preset_id(), Some(eraser_preset));
+
+    let mut swap = session(Platform::Android);
+    swap.set_device_class(DeviceClass::Tablet);
+    swap.state.settings.finger_drawing = FingerDrawing::Eraser;
+    invoke(&mut swap, CommandId::Eraser);
+    let ep = swap.state.brush.preset;
+    swap.dispatch(UiAction::SetBrushSize { value: 20.0 }).unwrap();
+    invoke(&mut swap, CommandId::EditLastStroke);
+    pen_at(&mut swap, 1, PenPhase::Down, [120., 120.]);
+    pen_at(&mut swap, 2, PenPhase::Up, [160., 120.]);
+    settle(&mut swap);
+    let fdown = PenEvent { tool: layer_engine::ToolKind::Finger, device_id: 9, ..fixed_event(&swap, 10, PenPhase::Down) };
+    swap.pen(fdown);
+    assert!(swap.finger_tool_held());
+    swap.dispatch(UiAction::SetBrushSize { value: 44.0 }).unwrap();
+    assert!(swap.live_stroke.is_none());
+    swap.pen(PenEvent { phase: PenPhase::Up, sequence: 11, ..fdown });
+    settle(&mut swap);
+    assert!((swap.tools.brush(ep).unwrap().diameter - 44.0).abs() < 1e-3);
+}
+
+fn drain_live_edit_jobs(s: &mut UiSession<Recorder>, start_ns: u64) {
+    let mut now = start_ns;
+    for _ in 0..24 {
+        while let Some(job) = s.take_live_edit_dab_job() {
+            let id = job.id;
+            let out = job.run();
+            let _ = s.complete_live_edit_dab_job(id, out, now);
+        }
+        s.frame(now, now).unwrap();
+        now += 16_000_000;
+        while let Some(job) = s.take_live_edit_dab_job() {
+            let id = job.id;
+            let out = job.run();
+            let _ = s.complete_live_edit_dab_job(id, out, now);
+        }
+        if !s.engine.live_edit_settle_pending() && !s.engine.has_pending_document_edits() && s.deferred_edits.is_empty() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn waiting_lasso_tap_keeps_next_pens_binding() {
+    for choice in [DefaultBrushPreset::GPen, DefaultBrushPreset::Pencil] {
+        let mut s = session(Platform::Gtk);
+        let preset = choice as u32;
+        s.select_brush(preset).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        assert!(!s.edit_last_stroke.enabled);
+        invoke(&mut s, CommandId::Lasso);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        s.renderer_mut().painting_unready = true;
+
+        s.pen(fixed_event(&s, 1, PenPhase::Down));
+        s.pen(fixed_event(&s, 2, PenPhase::Up));
+        s.dispatch(UiAction::SelectBrush { id: preset }).unwrap();
+        s.pen(fixed_event(&s, 10, PenPhase::Down));
+
+        s.renderer_mut().painting_unready = false;
+        s.frame(40_000_000, 40_000_000).unwrap();
+        s.frame(60_000_000, 60_000_000).unwrap();
+        assert_eq!(s.working_write(None, preset, false, None), WorkingWrite::Feeds);
+
+        s.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap();
+        s.pen(fixed_event(&s, 11, PenPhase::Up));
+        settle(&mut s);
+
+        assert_eq!(s.engine.metrics().committed_strokes, 1);
+        assert_eq!(s.engine.live_edit_preset_id(), Some(preset), "preset={preset}");
+        assert!((s.tools.brush(preset).unwrap().diameter - 43.0).abs() < 1e-3);
+
+        s.dispatch(UiAction::SetBrushSize { value: 29.0 }).unwrap();
+        assert_eq!(s.engine.live_edit_preset_id(), None, "after-Up write invalidates");
+    }
+}
+
+#[test]
+fn failed_contact_stranded_working_writes_only_update_settings() {
+    let size_act = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+
+    for edit_last in [true, false] {
+        for kind in ["size", "strength", "wrapped_size"] {
+            let mut s = session(Platform::Gtk);
+            let preset = DefaultBrushPreset::GPen as u32;
+            s.select_brush(preset).unwrap();
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+            if edit_last { invoke(&mut s, CommandId::EditLastStroke); }
+            pen_at(&mut s, 1, PenPhase::Down, [120., 120.]);
+            pen_at(&mut s, 2, PenPhase::Move, [180., 120.]);
+            pen_at(&mut s, 3, PenPhase::Up, [180., 120.]);
+            settle(&mut s);
+            assert_eq!(s.engine.live_edit_preset_id(), Some(preset));
+            let settles_before = s.engine.backend().live_settle_submits;
+
+            s.renderer_mut().painting_unready = true;
+            pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
+            pen_at(&mut s, 11, PenPhase::Move, [160., 220.]);
+            match kind {
+                "size" => { s.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap(); }
+                "strength" => { s.dispatch(UiAction::SetBrushStrength { value: 0.4 }).unwrap(); }
+                _ => {
+                    let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+                    let cid = UiSession::<Recorder>::test_contact_id(401);
+                    assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, size_act(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+                    assert!(s.dispatch(ControlInput::moved(cid, size_act(ContactPhase::Move, Some(43.0)))).unwrap().control_admitted);
+                    assert!(s.dispatch(ControlInput::up(cid, size_act(ContactPhase::Up, Some(43.0)))).unwrap().control_admitted);
+                }
+            }
+            s.renderer_mut().brush_unavailable = true;
+            s.frame(60_000_000, 60_000_000).unwrap();
+            s.renderer_mut().brush_unavailable = false;
+            s.renderer_mut().painting_unready = false;
+            drain_live_edit_jobs(&mut s, 80_000_000);
+
+            assert_eq!(s.engine.metrics().committed_strokes, 1, "edit_last={edit_last} kind={kind}");
+            assert_eq!(s.engine.backend().live_settle_submits, settles_before, "edit_last={edit_last} kind={kind}");
+            assert_eq!(s.engine.live_edit_preset_id(), Some(preset), "edit_last={edit_last} kind={kind}");
+            let accepted = s.engine.live_edit_accepted_brush().unwrap();
+            assert!((accepted.diameter - 18.0).abs() < 1e-3, "edit_last={edit_last} kind={kind}");
+            assert!((accepted.flow - 1.0).abs() < 1e-3, "edit_last={edit_last} kind={kind}");
+            if kind == "strength" {
+                assert!((s.tools.brush(preset).unwrap().flow - 0.4).abs() < 1e-3);
+            } else {
+                assert!((s.tools.brush(preset).unwrap().diameter - 43.0).abs() < 1e-3);
+                assert!((s.state.brush.diameter - 43.0).abs() < 1e-3);
+            }
+
+            pen_at(&mut s, 20, PenPhase::Down, [120., 260.]);
+            assert_eq!(s.working_write(None, preset, false, None), WorkingWrite::Feeds);
+            s.dispatch(UiAction::SetBrushSize { value: 55.0 }).unwrap();
+            pen_at(&mut s, 21, PenPhase::Move, [180., 260.]);
+            pen_at(&mut s, 22, PenPhase::Up, [180., 260.]);
+            drain_live_edit_jobs(&mut s, 500_000_000);
+            assert_eq!(s.engine.metrics().committed_strokes, 2);
+            assert_eq!(s.engine.live_edit_preset_id(), Some(preset));
+            assert!((s.tools.brush(preset).unwrap().diameter - 55.0).abs() < 1e-3);
+
+            let settles_after_two = s.engine.backend().live_settle_submits;
+            s.dispatch(UiAction::SetBrushSize { value: 29.0 }).unwrap();
+            drain_live_edit_jobs(&mut s, 900_000_000);
+            if edit_last {
+                assert!(s.engine.backend().live_settle_submits > settles_after_two, "genuine after-Up edit amends");
+                assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 29.0).abs() < 1e-3);
+            } else {
+                assert_eq!(s.engine.live_edit_preset_id(), None, "genuine after-Up edit invalidates");
+            }
+        }
+    }
+}
+
+#[test]
+fn older_eraser_end_delivery_keeps_later_press_binding() {
+    let mut s = session(Platform::Gtk);
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let pencil = DefaultBrushPreset::Pencil as u32;
+    s.select_brush(gpen).unwrap();
+    s.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Eraser), erase: true };
+    s.renderer_mut().painting_unready = true;
+
+    let e_down = PenEvent { tool: layer_engine::ToolKind::Eraser, ..fixed_event(&s, 1, PenPhase::Down) };
+    let e_up = PenEvent { phase: PenPhase::Up, sequence: 2, ..e_down };
+    s.pen(e_down);
+    s.pen(e_up);
+    s.pen(fixed_event(&s, 10, PenPhase::Down));
+
+    s.renderer_mut().painting_unready = false;
+    s.frame(40_000_000, 40_000_000).unwrap();
+    s.frame(60_000_000, 60_000_000).unwrap();
+
+    assert_eq!(s.live_stroke, Some(StrokeBinding { key: (1, 10), target: Some((gpen, false)), raster_paint: Some(true) }));
+    assert!(s.contact_samples.iter().any(|(d, _, p)| *d == 1 && *p == Some(StrokeBinding { key: (1, 10), target: Some((gpen, false)), raster_paint: Some(true) })));
+    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+
+    s.pen(fixed_event(&s, 11, PenPhase::Up));
+    settle(&mut s);
+
+    s.pen(fixed_event(&s, 20, PenPhase::Down));
+    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+    s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
+    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Ordinary);
+    s.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Ordinary);
+    s.pen(fixed_event(&s, 21, PenPhase::Up));
+    settle(&mut s);
+}
+
+#[test]
+fn library_queue_preserves_open_stroke_tag_across_replies() {
+    use crate::{BrushLibraryAction, LibraryKey};
+    let answer_rename = |s: &mut UiSession<Recorder>, kept: bool| {
+        let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+            HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+            _ => None,
+        }).unwrap();
+        if kept {
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        } else {
+            s.finish_rejected_brush_op(op.history_step_id());
+        }
+    };
+
+    for edit_last in [true, false] {
+        for kept in [false, true] {
+            let mut s = session(Platform::Gtk);
+            let preset = DefaultBrushPreset::GPen as u32;
+            s.select_brush(preset).unwrap();
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            if edit_last { invoke(&mut s, CommandId::EditLastStroke); }
+            s.configure_workspace_manager(ManagedWorkspace {
+                id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+                switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+            }).unwrap();
+            s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+            assert!(s.has_pending_brush_op());
+            let settles_before = s.engine.backend().live_settle_submits;
+
+            pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
+            pen_at(&mut s, 11, PenPhase::Move, [160., 220.]);
+            s.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap();
+            pen_at(&mut s, 12, PenPhase::Up, [180., 220.]);
+            settle(&mut s);
+
+            answer_rename(&mut s, kept);
+            drain_live_edit_jobs(&mut s, 400_000_000);
+
+            assert!((s.tools.brush(preset).unwrap().diameter - 43.0).abs() < 1e-3, "edit_last={edit_last} kept={kept}");
+            assert!((s.state.brush.diameter - 43.0).abs() < 1e-3);
+            assert_eq!(s.engine.backend().live_settle_submits, settles_before, "edit_last={edit_last} kept={kept}");
+            assert_eq!(s.engine.live_edit_preset_id(), Some(preset), "edit_last={edit_last} kept={kept}");
+            assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 18.0).abs() < 1e-3, "edit_last={edit_last} kept={kept}");
+
+            s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Studio".into() } }).unwrap();
+            let settles_after_up = s.engine.backend().live_settle_submits;
+            s.dispatch(UiAction::SetBrushSize { value: 52.0 }).unwrap();
+            answer_rename(&mut s, kept);
+            drain_live_edit_jobs(&mut s, 800_000_000);
+            assert!((s.tools.brush(preset).unwrap().diameter - 52.0).abs() < 1e-3);
+            if edit_last {
+                assert!(s.engine.backend().live_settle_submits > settles_after_up, "after-Up queued write still amends");
+                assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 52.0).abs() < 1e-3);
+            } else {
+                assert_eq!(s.engine.live_edit_preset_id(), None, "after-Up queued write still invalidates");
+            }
+        }
+    }
+}

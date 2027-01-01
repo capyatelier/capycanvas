@@ -146,7 +146,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn finger_tool_borrowing(&self) -> bool {
         self.finger.tool_hold.as_ref().is_some_and(|h| !h.swapped)
     }
-    fn finger_tool_wanted(&self, event: &PenEvent) -> Option<CommandId> {
+    pub(super) fn finger_tool_swapped(&self) -> bool { self.finger.tool_hold.as_ref().is_some_and(|h| h.swapped) }
+    pub(super) fn finger_tool_wanted(&self, event: &PenEvent) -> Option<CommandId> {
         if event.tool != layer_engine::ToolKind::Finger || event.phase != PenPhase::Down
             || event.flags.contains(layer_engine::SampleFlags::PREDICTED) || self.finger.tool_hold.is_some() { return None; }
         self.finger_tool_command()
@@ -186,8 +187,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.deferred_change = earlier.merged(UiChange { regions: settled.regions & regions::HOST, ..settled });
     }
     pub(super) fn set_canvas_tool(&mut self, tool: LayerCanvasTool) {
+        let prev = self.layer_interaction.tool;
         self.layer_interaction.tool = tool;
-        if !self.finger_tool_borrowing() { self.state.layer_tools.tool = tool; }
+        if !self.finger_tool_borrowing() {
+            self.state.layer_tools.tool = tool;
+            if tool != prev && !self.finger_tool_swapped() { self.detach_stroke_controls(); }
+        }
     }
     pub(crate) fn finger_tool_held(&self) -> bool { self.finger_tool_borrowing() }
     pub(crate) fn swap_held_finger_brush(&mut self) {
@@ -266,6 +271,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.live_pen_device == Some(raw) {
                 self.live_pen_device = None;
             }
+            self.end_live_stroke(Some(raw));
         }
         self.cancel_perspective_rechoose();
         self.sync_stroke_pinned_masks();

@@ -91,10 +91,12 @@ impl From<&str> for GateError {
 
 pub(crate) type GateResult<T> = Result<T, GateError>;
 
+type QueuedBrushEntry = (DrawingPoint, QueuedBrushInput, crate::control_offers::EditPlaces, Option<(u64, u64)>);
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BrushOpQueue {
     pending: Option<DrawingPoint>,
-    queued: VecDeque<(DrawingPoint, QueuedBrushInput, crate::control_offers::EditPlaces)>,
+    queued: VecDeque<QueuedBrushEntry>,
     replayed: Option<DrawingPoint>,
     active_action: Option<UiAction>,
     deferred: bool,
@@ -142,11 +144,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn queued_brush_entries(&self) -> impl Iterator<Item = (&QueuedBrushInput, crate::control_offers::EditPlaces)> {
-        self.brush_op_queue.queued.iter().map(|(_, input, places)| (input, *places))
+        self.brush_op_queue.queued.iter().map(|(_, input, places, _)| (input, *places))
     }
 
     pub(crate) fn queued_brush_inputs(&self) -> impl Iterator<Item = &QueuedBrushInput> {
-        self.brush_op_queue.queued.iter().map(|(_, input, _)| input)
+        self.brush_op_queue.queued.iter().map(|(_, input, ..)| input)
     }
 
     pub(crate) fn queued_brush_actions(&self) -> impl Iterator<Item = &UiAction> {
@@ -157,7 +159,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn queued_brush_actions_with_places(&self) -> impl Iterator<Item = (&UiAction, crate::control_offers::EditPlaces)> {
-        self.brush_op_queue.queued.iter().filter_map(|(_, input, places)| match input {
+        self.brush_op_queue.queued.iter().filter_map(|(_, input, places, _)| match input {
             QueuedBrushInput::Action(action) => Some((action, *places)),
             _ => None,
         })
@@ -169,33 +171,33 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn brush_op_pending_here(&self) -> bool {
         let here = self.drawing_point();
-        self.brush_op_queue.pending.is_some_and(|at| at.meets(here) || self.brush_op_queue.queued.iter().any(|(at, _, _)| at.meets(here)))
+        self.brush_op_queue.pending.is_some_and(|at| at.meets(here) || self.brush_op_queue.queued.iter().any(|(at, ..)| at.meets(here)))
     }
 
     pub(crate) fn drawing_point(&self) -> DrawingPoint {
         self.brush_op_queue.replayed.unwrap_or_else(|| self.drawing_point_now())
     }
 
-    pub(crate) fn pop_queued_brush_input(&mut self) -> Option<QueuedBrushInput> {
+    pub(crate) fn pop_queued_brush_input(&mut self) -> Option<(QueuedBrushInput, Option<(u64, u64)>)> {
         let ready = !self.has_pending_brush_op()
             && matches!(self.workspace_access, crate::WorkspaceAccess::Writable | crate::WorkspaceAccess::Closed);
         let next = ready.then(|| self.brush_op_queue.queued.pop_front()).flatten();
-        self.brush_op_queue.replayed = next.as_ref().map(|(at, _, _)| *at);
-        next.map(|(_, input, _)| input)
+        self.brush_op_queue.replayed = next.as_ref().map(|(at, ..)| *at);
+        next.map(|(_, input, _, stroke)| (input, stroke))
     }
 
     pub(crate) fn move_queued_brush_inputs(&mut self, from: DrawingPoint, to: DrawingPoint) {
-        for (at, _, _) in self.brush_op_queue.queued.iter_mut().filter(|(at, _, _)| at.meets(from)) { *at = to; }
+        for (at, ..) in self.brush_op_queue.queued.iter_mut().filter(|(at, ..)| at.meets(from)) { *at = to; }
     }
 
     pub(crate) fn has_active_brush_dispatch(&self) -> bool { self.brush_op_queue.active_action.is_some() }
     pub(crate) fn replaying_brush_input(&self) -> bool { self.brush_op_queue.replayed.is_some() }
     pub(crate) fn brush_queue_idle(&self) -> bool { self.brush_op_queue.queued.is_empty() && self.brush_op_queue.replayed.is_none() }
     fn queue_brush_input(&mut self, input: QueuedBrushInput) {
-        let places = match &input {
+        let (places, stroke) = match &input {
             QueuedBrushInput::Action(action) => {
                 if let UiAction::Control { input } = action { self.controls.keep_pressed(input); }
-                match Self::action_contact(action) {
+                let places = match Self::action_contact(action) {
                     Some((_, crate::control_offers::EditContactPhase::Move | crate::control_offers::EditContactPhase::End)) => crate::control_offers::EditPlaces::NONE,
                     _ => match action {
                         UiAction::Control { input: crate::ControlInput::Activate { source, action: inner } } => {
@@ -203,11 +205,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         _ => self.edit_action(action).places,
                     },
-                }
+                };
+                let stroke = self.replaying_deferred_stroke
+                    .unwrap_or_else(|| self.deferred_stroke_tag(action, self.deferred_action_preview(action), places));
+                (places, stroke)
             }
-            _ => crate::control_offers::EditPlaces::NONE,
+            _ => (crate::control_offers::EditPlaces::NONE, None),
         };
-        self.brush_op_queue.queued.push_back((self.drawing_point(), input, places));
+        self.brush_op_queue.queued.push_back((self.drawing_point(), input, places, stroke));
     }
 
     pub(crate) fn discard_queued_brush_inputs(&mut self) -> bool {

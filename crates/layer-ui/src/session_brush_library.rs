@@ -194,7 +194,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn drain_queued_brush_actions(&mut self) -> UiChange {
         let mut combined = UiChange::default();
         let mut replayed = false;
-        while let Some(input) = self.pop_queued_brush_input() {
+        while let Some((input, stroke)) = self.pop_queued_brush_input() {
             replayed = true;
             let before = self.drawing_point_now();
             if let QueuedBrushInput::Action(UiAction::Invoke { command: command @ (CommandId::Undo | CommandId::Redo) }) = &input
@@ -203,7 +203,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 QueuedBrushInput::Action(action) => {
                     let closing = self.workspace_access == crate::WorkspaceAccess::Closed;
                     if closing { self.workspace_access = crate::WorkspaceAccess::Writable; }
+                    let previous_stroke = self.replaying_deferred_stroke;
+                    self.replaying_deferred_stroke = Some(stroke);
                     let result = self.dispatch(action).map_err(GateError::Failed);
+                    self.replaying_deferred_stroke = previous_stroke;
                     if closing { self.workspace_access = crate::WorkspaceAccess::Closed; }
                     result
                 }

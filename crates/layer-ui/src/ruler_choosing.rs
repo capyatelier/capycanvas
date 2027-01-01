@@ -155,6 +155,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                 if r.target == RechooseTarget::Paint { self.pen_contact = false; }
             }
         }
+        self.end_live_stroke(Some(r.device_id));
         self.sync_stroke_pinned_masks();
         self.layer_interaction.changed = true;
         true
@@ -264,6 +265,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                         let _ = self.deliver_paint_event(prev.target, cancel, None);
                     }
                 }
+                self.end_live_stroke(Some(prev.device_id));
             }
             let origin = self.state.camera.input_transform().map(event.surface_position);
             let constraint = self.choose_tool_ruler(origin, true)
@@ -274,6 +276,8 @@ impl<B: CanvasRenderer> UiSession<B> {
                 RechooseTarget::VectorErase(_) => self.vector_erasing_layer_for(&event, down).is_some_and(|l| !self.engine.document().is_locked(l)),
             };
             if accepted && let Some(constraint) = constraint.filter(|snap| snap.has_grid_snap()) {
+                if !self.drop_held_controls() { return Err(event); }
+                if target != RechooseTarget::Paint { self.engine.invalidate_live_edit(); }
                 if target == RechooseTarget::Paint && down.is_none() { self.sync_live_contact_metadata(); }
                 self.rulers.choosing.active = Some(PerspectiveRechoose {
                     device_id: event.device_id, first: event, orig_first_seq: event.sequence, active_down_seq: event.sequence,
@@ -281,10 +285,12 @@ impl<B: CanvasRenderer> UiSession<B> {
                     down: down.cloned().unwrap_or_else(|| self.engine.contact_settings()), phase: RechoosePhase::GridTap,
                 });
                 self.pen_contact = true;
+                if target == RechooseTarget::Paint { self.confirm_raster_paint(&event); }
                 self.layer_interaction.changed = true;
                 return Ok(());
             }
             self.deliver_paint_event(target, event, down)?;
+            if target == RechooseTarget::Paint && accepted { self.confirm_raster_paint(&event); }
             let started = match target {
                 RechooseTarget::Paint => accepted,
                 RechooseTarget::VectorLine => self.vector_lines.active(),
@@ -1884,5 +1890,70 @@ mod tests {
             let expected: &[u64] = if later_diameter > 40. { &[1] } else { &[1, 3] };
             assert_eq!(remaining, expected, "later_diameter={later_diameter}: wider sweep removes later-leg witness whole without cutting path 1: {remaining:?}");
         }
+    }
+
+    #[test]
+    fn grid_tap_press_finishes_live_brush_amendment_and_waits_for_settlement() {
+        let mut s = page_session();
+        put_perspective(&mut s, PerspectivePreset::TwoPoint);
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } } }).unwrap();
+        s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+        s.set_ruler_control("ruler_grid_size", 64., true).unwrap();
+        s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGridSnap }).unwrap();
+        invoke(&mut s, CommandId::Brush);
+        s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+        let pb = s.state.brush.preset;
+        s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+        invoke(&mut s, CommandId::EditLastStroke);
+        let t0 = 1_000_000_000u64;
+        s.pen(pen_event_at(&s, 1, PenPhase::Down, [300., 300.], t0, 1.0, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 2, PenPhase::Move, [380., 300.], t0 + 10_000_000, 1.0, SampleFlags::PRIMARY));
+        s.pen(pen_event_at(&s, 3, PenPhase::Up, [380., 300.], t0 + 20_000_000, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut s, t0 + 30_000_000);
+        assert_eq!(s.engine.live_edit_preset_id(), Some(pb));
+
+        let gguide = s.selected_ruler().unwrap().geometry.perspective().unwrap();
+        let gmap = gguide.grid_map(s.page_size().x).unwrap();
+        let gsize = gguide.grid.unwrap().size;
+        let gpress = gmap.map(Point { x: gsize * 0.35, y: gsize * 0.35 }).unwrap();
+
+        let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid1 = UiSession::<Recorder>::test_contact_id(501);
+        let down_a = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(24.0), gesture_id: 0 };
+        let move_a = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(42.0), gesture_id: 0 };
+        assert!(s.dispatch(ControlInput::down(size_ref, cid1, s.state.phone.turn_generation, down_a)).unwrap().control_admitted);
+        assert!(matches!(s.controls.setting(cid1).unwrap().kind, control_offers::SettingEditKind::LiveBrush { .. }));
+        assert!(s.dispatch(ControlInput::moved(cid1, move_a)).unwrap().control_admitted);
+        s.frame(t0 + 60_000_000, t0 + 60_000_000).unwrap();
+        let settles_before = s.engine.backend().live_settle_submits;
+
+        s.pen(pen_event_at(&s, 10, PenPhase::Down, [gpress.x, gpress.y], t0 + 80_000_000, 1.0, SampleFlags::PRIMARY));
+        assert!(s.controls.active_settings.is_empty(), "grid tap Down must finish held LiveBrush amendment");
+        let mut now = t0 + 96_000_000;
+        for _ in 0..40 {
+            s.frame(now, now).unwrap();
+            now += 16_000_000;
+            if let Some(job) = s.engine.take_live_edit_dab_job() {
+                let id = job.id;
+                let out = job.run();
+                s.engine.complete_live_edit_dab_job(id, out);
+            }
+            if !s.engine.live_edit_settle_pending() && s.rulers.choosing.active.is_some() { break; }
+        }
+        assert!(s.engine.backend().live_settle_submits > settles_before, "previous amendment settled");
+        assert!(s.rulers.choosing.active.is_some(), "grid tap accepted after settlement");
+        assert_eq!(s.working_write(None, pb, false, None), crate::session::deferred_edits::WorkingWrite::Feeds, "grid tap owns controls");
+
+        let size_ref2 = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid2 = UiSession::<Recorder>::test_contact_id(502);
+        let down_b = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.0), gesture_id: 0 };
+        let up_b = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(56.0), gesture_id: 0 };
+        assert!(s.dispatch(ControlInput::down(size_ref2, cid2, s.state.phone.turn_generation, down_b)).unwrap().control_admitted);
+        assert!(matches!(s.controls.setting(cid2).unwrap().kind, control_offers::SettingEditKind::Brush(ref b) if b.participated));
+        assert!(s.dispatch(ControlInput::up(cid2, up_b)).unwrap().control_admitted);
+        s.pen(pen_event_at(&s, 11, PenPhase::Up, [gpress.x, gpress.y], now, 1.0, SampleFlags::PRIMARY));
+        settle_frames(&mut s, now + 16_000_000);
+        assert_eq!(s.engine.live_edit_preset_id(), Some(pb));
+        assert!((s.tools.brush(pb).unwrap().diameter - 56.0).abs() < 1e-3);
     }
 }

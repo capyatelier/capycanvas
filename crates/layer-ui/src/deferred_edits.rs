@@ -57,12 +57,17 @@ pub(super) enum EditInput {
 pub(crate) enum ContactKey {
     Tagged(ContactId), Setting(String), Ring(u32), Wheel(u32), Intensity(u32), Curve(CurveEditorTarget), Effect, Color,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StrokeBinding { pub(crate) key: (u64, u64), pub(crate) target: Option<(u32, bool)>, pub(crate) raster_paint: Option<bool> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkingWrite { Ordinary, Feeds, SettingsOnly }
 pub(super) struct DeferredEdit {
     drawing: (u64, u64),
     pub(super) input: EditInput,
     capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>,
     pub(super) action_seq: Option<u64>,
     pub(super) places: control_offers::EditPlaces,
+    pub(super) stroke: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -513,9 +518,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn defer_edit(&mut self, input: EditInput) {
-        self.defer_captured(input, None, control_offers::EditPlaces::NONE);
+        self.defer_captured(input, None, control_offers::EditPlaces::NONE, None);
     }
-    fn defer_captured(&mut self, input: EditInput, capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>, places: control_offers::EditPlaces) {
+    fn defer_captured(&mut self, input: EditInput, capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>, places: control_offers::EditPlaces, stroke: Option<(u64, u64)>) {
         let is_action = matches!(input, EditInput::Action(_));
         let action_seq = is_action.then(|| self.active_dispatch_seq.take()).flatten();
         if matches!(input, EditInput::Pen { .. }) { self.deferred_pen_count += 1; }
@@ -526,6 +531,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             capture,
             action_seq,
             places,
+            stroke,
         });
     }
     fn pen_edit_with(&self, event: PenEvent, start: Option<Box<CapturedPenStart>>) -> EditInput {
@@ -807,27 +813,106 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn clear_contact_samples(&mut self, id: u64) {
-        self.contact_samples.retain(|(contact, _)| *contact != id);
+        self.contact_samples.retain(|(contact, _, _)| *contact != id);
+    }
+    pub(crate) fn clear_press_binding(&mut self, key: (u64, u64)) {
+        for (_, _, press) in &mut self.contact_samples { if press.is_some_and(|p| p.key == key) { *press = None; } }
+    }
+    pub(crate) fn end_live_stroke(&mut self, device_id: Option<u64>) {
+        let Some(stroke) = self.live_stroke.take_if(|s| device_id.is_none_or(|id| s.key.0 == id)) else { return; };
+        self.clear_press_binding(stroke.key);
+    }
+    pub(crate) fn detach_stroke_controls(&mut self) {
+        self.live_stroke = None;
+        for (_, _, press) in &mut self.contact_samples { if press.is_some_and(|p| p.raster_paint == Some(true)) { *press = None; } }
+    }
+    fn mark_participating_previews(&mut self, preset: u32, erasing: bool) {
+        use control_offers::EditPlaces as P;
+        for edit in &mut self.controls.active_settings {
+            if matches!(edit.places.without(P::RING), P::SIZE | P::STRENGTH)
+                && let control_offers::SettingEditKind::Brush(b) = &mut edit.kind && !b.figure_outline && b.preset == preset && b.erasing == erasing
+            { b.participated = true; }
+        }
+    }
+    fn may_raster_paint(&self, event: &PenEvent, canvas_tool: LayerCanvasTool, selection_mask: bool, down: Option<&layer_engine::ContactSettings>) -> bool {
+        canvas_tool == LayerCanvasTool::Paint && !selection_mask
+            && !(event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open())
+            && self.eyedropper.picking.previous.is_none() && !self.eyedropper.picking.consumed.contains(&(PointerKind::from(event.tool), event.device_id))
+            && !self.vector_lines.erasing() && self.vector_erasing_layer_for(event, down).is_none()
+            && !self.vector_lines.active() && self.vector_drawing_layer_for(down).is_none()
+            && down.map_or_else(|| self.engine.stroke_refusal(event), |d| self.engine.stroke_refusal_for(event, d)).is_none()
+    }
+    fn eraser_end_changes_tool(&self, event: &PenEvent) -> bool {
+        (event.tool == layer_engine::ToolKind::Eraser && self.state.settings.eraser_end.tool.is_some()) != self.interaction.eraser_end
+    }
+    fn bind_press_at_down(&mut self, event: &PenEvent, start: Option<&CapturedPenStart>, existing_only: bool) {
+        if event.tool == layer_engine::ToolKind::Finger && (self.finger_tool_borrowing() || (!existing_only && !self.deferred_edits.is_empty() && self.finger_tool_wanted(event).is_some())) { return; }
+        let key = contact_key(event);
+        let (target, raster_paint) = if self.eraser_end_changes_tool(event) { if existing_only { return; } (None, None) }
+            else if let Some(bs) = start.and_then(|s| s.brush.as_ref()) {
+                let ok = self.may_raster_paint(event, bs.canvas_tool, bs.selection_mask, start.and_then(|s| s.resolved.as_ref()));
+                (Some((bs.preset, bs.brush_tool == Tool::Eraser)), (!ok).then_some(false))
+            } else if existing_only { return; }
+            else if start.is_some() && self.queued_start_deps(Some(event)).overlaps(control_offers::StartDeps::DESTINATION) { (None, None) }
+            else {
+                let ok = self.may_raster_paint(event, self.layer_interaction.tool, self.selection_masks.target().is_some(), None);
+                (Some((self.state.brush.preset, self.is_erasing())), (!ok).then_some(false))
+            };
+        let Some((_, _, press)) = self.contact_samples.iter_mut().find(|(c, _, p)| *c == event.device_id && (!existing_only || p.is_some_and(|p| p.key == key))) else { return; };
+        *press = Some(StrokeBinding { key, target, raster_paint });
+        if raster_paint != Some(false) && let Some((preset, erasing)) = target { self.mark_participating_previews(preset, erasing); }
+    }
+    pub(crate) fn confirm_raster_paint(&mut self, event: &PenEvent) {
+        if !(event.tool == layer_engine::ToolKind::Finger && self.finger_tool_borrowing()) {
+            self.live_stroke = Some(StrokeBinding { key: contact_key(event), target: None, raster_paint: Some(true) });
+        }
+    }
+    pub(crate) fn finish_confirmed_stroke_target(&mut self, target: (u32, bool)) {
+        let Some(stroke) = self.live_stroke.as_mut() else { return; };
+        stroke.target = Some(target);
+        let confirmed = *stroke;
+        if let Some((_, _, press)) = self.contact_samples.iter_mut().find(|(c, _, p)| *c == confirmed.key.0 && p.is_some_and(|p| p.key == confirmed.key)) { *press = Some(confirmed); }
+        self.mark_participating_previews(target.0, target.1);
+    }
+    fn open_press_key(&self) -> Option<(u64, u64)> {
+        (!self.finger_tool_swapped()).then(|| self.contact_samples.iter().rev().find_map(|(_, _, p)| p.filter(|p| p.raster_paint != Some(false)).map(|p| p.key))).flatten()
+    }
+    pub(crate) fn working_write(&self, id: Option<&str>, preset: u32, erasing: bool, surface: Option<ControlSurface>) -> WorkingWrite {
+        if id.is_some_and(|id| self.working_setting_narrow_place(id, surface).is_none()) || self.finger_tool_swapped() {
+            return WorkingWrite::Ordinary;
+        }
+        if let Some(tag) = self.replaying_deferred_stroke {
+            return match tag {
+                None => WorkingWrite::Ordinary,
+                Some(k) if self.live_stroke.is_some_and(|s| s.key == k && s.raster_paint == Some(true) && s.target == Some((preset, erasing))) => WorkingWrite::Feeds,
+                Some(_) => WorkingWrite::SettingsOnly,
+            };
+        }
+        if self.contact_samples.iter().any(|(_, _, p)| p.is_some_and(|p| p.raster_paint != Some(false) && p.target == Some((preset, erasing)))) {
+            WorkingWrite::Feeds
+        } else {
+            WorkingWrite::Ordinary
+        }
     }
     fn record_contact_sample(&mut self, event: &PenEvent) -> Option<usize> {
         if !real(event) { return None; }
         match event.phase {
             PenPhase::Down => {
                 self.clear_contact_samples(event.device_id);
-                self.contact_samples.push((event.device_id, 1));
+                self.contact_samples.push((event.device_id, 1, None));
                 Some(1)
             }
             PenPhase::Move => {
-                if let Some((_, count)) = self.contact_samples.iter_mut().find(|(contact, _)| *contact == event.device_id) {
+                if let Some((_, count, _)) = self.contact_samples.iter_mut().find(|(contact, _, _)| *contact == event.device_id) {
                     *count += 1;
                     Some(*count)
                 } else {
-                    self.contact_samples.push((event.device_id, 1));
+                    self.contact_samples.push((event.device_id, 1, None));
                     Some(1)
                 }
             }
             PenPhase::Up => {
-                let count = self.contact_samples.iter().position(|(contact, _)| *contact == event.device_id)
+                let count = self.contact_samples.iter().position(|(contact, _, _)| *contact == event.device_id)
                     .map_or(1, |index| self.contact_samples.swap_remove(index).1 + 1);
                 Some(count)
             }
@@ -850,6 +935,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let EditInput::Pen { event: queued, .. } = &mut self.deferred_edits[pos].input {
                 if queued.phase == PenPhase::Move {
                     queued.phase = PenPhase::Up;
+                    let boundary = self.advance_contact_boundary(pos + 1, id);
+                    if boundary > pos + 1 { let up = self.deferred_edits.remove(pos).unwrap(); self.deferred_edits.insert(boundary - 1, up); }
                     self.raise_message_notice(MessageId::COMMON_STROKE_INPUT_LIMIT);
                     return;
                 }
@@ -929,6 +1016,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let held = starts
             && (start.as_deref().is_some_and(|s| s.resolved.is_none()) || !self.contact_paint_ready_for(&event, start.as_deref()));
         if held && start.is_none() { start = Some(Box::new(self.capture_pen_start(&event))); }
+        if starts { self.bind_press_at_down(&event, start.as_deref(), false); }
         if held && self.deferred_edits.is_empty() && self.contact_assets_status(&event, start.as_deref()).0 {
             self.papers.held_asset_wait = self.frame_clock.map(|(now, _)| (contact_key(&event), now));
         }
@@ -936,7 +1024,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             match self.region_tap_capture(&event) {
                 Ok(Some(capture)) => {
                     let start = start.or_else(|| starts.then(|| Box::new(self.capture_pen_start(&event))));
-                    self.defer_captured(self.pen_edit_with(event, start), Some((capture, Some(self.layer_interaction.tool))), control_offers::EditPlaces::NONE);
+                    self.defer_captured(self.pen_edit_with(event, start), Some((capture, Some(self.layer_interaction.tool))), control_offers::EditPlaces::NONE, None);
                     if starts { self.sync_stroke_pinned_masks(); }
                     self.refresh_commands();
                     return;
@@ -948,6 +1036,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !held && (self.deferred_edits.is_empty() || self.contact_end(&event) == Some(0)) {
             if let Err((event, start)) = self.pen_ready(event, start) {
                 let start = start.or_else(|| starts.then(|| Box::new(self.capture_pen_start(&event))));
+                if starts { self.bind_press_at_down(&event, start.as_deref(), false); }
                 self.defer_pen_with(event, sample_count, start);
             }
             if starts { self.sync_stroke_pinned_masks(); }
@@ -1129,22 +1218,34 @@ impl<R: CanvasRenderer> UiSession<R> {
             if event.device_id == id && real(event) && matches!(event.phase, PenPhase::Up | PenPhase::Cancel)));
         (!ended).then_some(index)
     }
+    fn contact_boundary_key(&self, device_id: u64, up_to: usize) -> Option<(u64, u64)> {
+        self.deferred_edits.iter().take(up_to).rev().find_map(|edit| match &edit.input {
+            EditInput::Pen { event, .. } if event.device_id == device_id && starts_contact(event) => Some(contact_key(event)),
+            _ => None,
+        }).or_else(|| self.live_stroke.filter(|s| s.key.0 == device_id).map(|s| s.key))
+    }
+    fn advance_contact_boundary(&self, mut pos: usize, device_id: u64) -> usize {
+        if !self.deferred_edits.get(pos).is_some_and(|e| matches!(e.input, EditInput::Action(_)) && e.stroke.is_some_and(|k| k.0 == device_id)) {
+            return pos;
+        }
+        let Some(key) = self.contact_samples.iter().find_map(|(c, _, p)| (*c == device_id).then_some(p.map(|p| p.key)).flatten())
+            .or_else(|| self.contact_boundary_key(device_id, pos)) else { return pos; };
+        while self.deferred_edits.get(pos).is_some_and(|e| matches!(e.input, EditInput::Action(_)) && e.stroke == Some(key)) { pos += 1; }
+        pos
+    }
     fn contact_end(&self, event: &PenEvent) -> Option<usize> {
         if starts_contact(event) { return None; }
+        let correction = event.flags.contains(layer_engine::SampleFlags::CORRECTION);
         if let Some(pos) = self.deferred_edits.iter().rposition(|edit| matches!(&edit.input, EditInput::Pen { event: queued, .. } if queued.device_id == event.device_id)) {
             let EditInput::Pen { event: last, .. } = &self.deferred_edits[pos].input else { unreachable!() };
             if !(real(last) && matches!(last.phase, PenPhase::Up | PenPhase::Cancel)) {
-                return Some(pos + 1);
+                return Some(if correction { pos + 1 } else { self.advance_contact_boundary(pos + 1, event.device_id) });
             }
-            if event.flags.contains(layer_engine::SampleFlags::CORRECTION) && self.held_contact(event.device_id).is_none() {
-                return Some(pos + 1);
-            }
+            if correction && self.held_contact(event.device_id).is_none() { return Some(pos + 1); }
             return None;
         }
-        (self.pen_contact
-            || (self.live_pen_device == Some(event.device_id) && self.live_pen_contact())
-            || event.flags.contains(layer_engine::SampleFlags::CORRECTION))
-            .then_some(0)
+        (self.pen_contact || (self.live_pen_device == Some(event.device_id) && self.live_pen_contact()) || correction)
+            .then(|| if correction { 0 } else { self.advance_contact_boundary(0, event.device_id) })
     }
     fn finish_retired_contact(&mut self, device_id: u64, retired: RetiredContact, track_discard: bool, spend_undo: bool) {
         self.deferred_pen_count = self.deferred_pen_count.saturating_sub(retired.removed);
@@ -1202,8 +1303,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn discard_deferred_from(&mut self, start: usize) {
         for edit in self.deferred_edits.split_off(start) {
-            if matches!(edit.input, EditInput::Pen { .. }) {
+            if let EditInput::Pen { event, .. } = &edit.input {
                 self.deferred_pen_count = self.deferred_pen_count.saturating_sub(1);
+                if starts_contact(event) { for (_, _, p) in &mut self.contact_samples { if p.is_some_and(|b| b.key == contact_key(event)) { *p = None; } } }
             }
             self.release_deferred(&edit);
         }
@@ -1426,8 +1528,36 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|(_, id, _)| !(ignore_id.is_some() && *id == ignore_id))
             .fold(control_offers::EditPlaces::NONE, |acc, (_, _, places)| acc.union(places))
     }
+    pub(crate) fn deferred_stroke_tag(&self, original: &UiAction, preview: Option<&UiAction>, places: control_offers::EditPlaces) -> Option<(u64, u64)> {
+        let key = self.open_press_key()?;
+        if self.typing.open() || self.selection_masks.target().is_some() || self.restyling_vector_paths().is_some() { return None; }
+        let ok_place = |p: control_offers::EditPlaces| matches!(p.without(control_offers::EditPlaces::RING), control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH | control_offers::EditPlaces::COLOR);
+        if let Some((ck, phase)) = Self::action_contact_key(original) && phase != control_offers::EditContactPhase::Down {
+            if let UiAction::Bubble { action: BubbleAction::AfterCancel { then, .. } } = original.unscoped()
+                && held_actions::selects_tool(&UiAction::Bubble { action: (**then).clone() }) { return None; }
+            let down_places = self.deferred_edits.iter().rev().find_map(|edit| match &edit.input {
+                EditInput::Action(a) if Self::action_contact_key(a) == Some((ck.clone(), control_offers::EditContactPhase::Down)) => Some(edit.places),
+                _ => None,
+            }).or_else(|| self.held_edits().into_iter().find_map(|h| match &ck {
+                ContactKey::Tagged(id) => h.id == Some(*id),
+                ContactKey::Setting(name) => self.setting_of(&h).is_some_and(|s| s.setting_id == *name),
+                ContactKey::Ring(bid) => h.owner == control_offers::Owner::Ring && self.bubble_state.ring_info().is_some_and(|(id, ..)| id == *bid),
+                ContactKey::Wheel(bid) | ContactKey::Intensity(bid) => h.owner == control_offers::Owner::Wheel && self.color_history.bubble_id() == Some(*bid),
+                ContactKey::Color => matches!(h.owner, control_offers::Owner::Color | control_offers::Owner::Wheel),
+                ContactKey::Curve(_) | ContactKey::Effect => false,
+            }.then_some(h.places)))?;
+            return ok_place(down_places).then_some(key);
+        }
+        match preview?.unscoped() {
+            UiAction::Invoke { command: CommandId::ResetMaskColors | CommandId::SwapMaskColors } => None,
+            UiAction::ScopedColorContact { scope, .. } if !scope.matches(self.color_edit_context()) => None,
+            UiAction::ColorEdit { context, .. } if context.mask.is_some() => None,
+            _ => ok_place(places).then_some(key),
+        }
+    }
     pub(crate) fn defer_control_tail(&mut self, original: UiAction) {
-        self.defer_captured(EditInput::Action(original), None, control_offers::EditPlaces::NONE);
+        let stroke = self.deferred_stroke_tag(&original, None, control_offers::EditPlaces::NONE);
+        self.defer_captured(EditInput::Action(original), None, control_offers::EditPlaces::NONE, stroke);
         self.sync_stamp_display();
         self.refresh_commands();
     }
@@ -1451,11 +1581,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((Some(id), control_offers::EditContactPhase::Down)) = Self::action_contact(original) {
             self.controls.record_contact(id);
         }
+        let stroke = self.deferred_stroke_tag(original, Some(preview), places);
         let stored = match Self::action_contact(original) {
             Some((_, control_offers::EditContactPhase::Move | control_offers::EditContactPhase::End)) => control_offers::EditPlaces::NONE,
             _ => places,
         };
-        self.defer_captured(EditInput::Action(original.clone()), capture.map(|capture| (capture, None)), stored);
+        self.defer_captured(EditInput::Action(original.clone()), capture.map(|capture| (capture, None)), stored, stroke);
         self.sync_stamp_display();
         self.refresh_commands();
         true
@@ -1555,7 +1686,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.document_file.close_ready || self.rendering_suspended
             || edit.drawing != (self.engine.document().owner, self.state.document_file.epoch)
     }
-    fn deferred_action_preview<'a>(&'a self, action: &'a UiAction) -> Option<&'a UiAction> {
+    pub(crate) fn deferred_action_preview<'a>(&'a self, action: &'a UiAction) -> Option<&'a UiAction> {
         match action {
             UiAction::Control { input } => self.preview_deferred_control_action(input),
             other => Some(other),
@@ -1622,6 +1753,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let (event, pressure, tilt) = (*event, pressure.clone(), tilt.clone());
                 let had_brush = captured.brush.is_some();
                 self.fill_pen_start(captured, &event, &pressure, &tilt, false);
+                if !had_brush && captured.brush.is_some() { self.bind_press_at_down(&event, Some(captured), true); }
                 if !had_brush && captured.brush.is_some() && self.contact_assets_status(&event, Some(captured)).0
                     && self.papers.held_asset_wait.is_none_or(|(key, _)| key != contact_key(&event))
                 {
@@ -1671,15 +1803,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let applying = mode_command(&action) == Some(CommandId::ApplyTransform);
                     let previous_seq = self.active_dispatch_seq;
                     let previous_resuming = self.controls.resuming_down;
+                    let previous_stroke = self.replaying_deferred_stroke;
                     self.active_dispatch_seq = edit.action_seq;
                     self.controls.resuming_down = match Self::action_contact(&action) {
                         Some((id, control_offers::EditContactPhase::Down)) => id,
                         Some((_, control_offers::EditContactPhase::Move | control_offers::EditContactPhase::End)) | None => None,
                     };
+                    self.replaying_deferred_stroke = Some(edit.stroke);
                     let result = match capture {
                         Some(capture) => self.with_wet_capture(capture, |session| session.dispatch(action)),
                         None => self.dispatch(action),
                     };
+                    self.replaying_deferred_stroke = previous_stroke;
                     self.controls.resuming_down = previous_resuming;
                     self.active_dispatch_seq = previous_seq;
                     match result {

@@ -456,6 +456,146 @@ mod clipboard_checks {
     }
 
     #[test]
+    fn waiting_working_setters_stay_between_pen_samples_and_stop_at_boundaries() {
+        use crate::session::deferred_edits::EditInput;
+        let kind_of = |edit: &crate::session::deferred_edits::DeferredEdit| -> &'static str {
+            match &edit.input {
+                EditInput::Pen { event, .. } => match event.phase {
+                    PenPhase::Down => "down",
+                    PenPhase::Move => "move",
+                    PenPhase::Up => "up",
+                    PenPhase::Cancel => "cancel",
+                    PenPhase::Hover => "hover",
+                },
+                EditInput::Action(UiAction::Invoke { command: CommandId::Undo }) => "undo",
+                EditInput::Action(UiAction::SetBrushSize { .. }) => "size",
+                EditInput::Action(UiAction::SelectBrush { .. }) => "brush",
+                EditInput::Action(UiAction::Control { input }) => match input {
+                    ControlInput::Activate { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, .. } if id == "size") => "wrap_size",
+                    ControlInput::Down { .. } => "ctl_down",
+                    ControlInput::Move { .. } => "ctl_move",
+                    ControlInput::Lost { .. } => "ctl_lost",
+                    ControlInput::Cancel { .. } => "ctl_cancel",
+                    _ => "ctl_other",
+                },
+                EditInput::Action(UiAction::SetToolSetting { id, .. }) if id == "hardness" => "hardness",
+                EditInput::Action(UiAction::SetColor { .. }) => "color",
+                _ => "other",
+            }
+        };
+        let queue_kinds = |s: &UiSession<Recorder>| -> Vec<&'static str> {
+            s.deferred_edits.iter().map(kind_of).collect()
+        };
+        let queued_undo_session = |toolbar: bool| {
+            let mut s = clip_session();
+            s.dispatch(UiAction::SetBrushSize { value: 19. }).unwrap();
+            if toolbar { s.dispatch(UiAction::SetLayerOpacity { id: None, opacity: 0.5 }).unwrap(); }
+            else { invoke(&mut s, CommandId::AddLayer); }
+            s.frame(2, 2).unwrap();
+            s.renderer_mut().settling = true;
+            shortcut(&mut s, "z");
+            s
+        };
+
+        for toolbar in [false, true] {
+            let mut s = queued_undo_session(toolbar);
+            pen_at(&mut s, 10, PenPhase::Down, [100., 100.]);
+            let act = if toolbar {
+                s.test_wrap_control(ControlSurface::ToolPanel, UiAction::SetToolSetting { id: "size".into(), value: 43. }).unwrap()
+            } else { UiAction::SetBrushSize { value: 43. } };
+            s.dispatch(act).unwrap();
+            pen_at(&mut s, 11, PenPhase::Up, [110., 100.]);
+            assert_eq!(queue_kinds(&s), vec!["undo", "down", if toolbar { "wrap_size" } else { "size" }, "up"], "toolbar={toolbar}");
+        }
+
+        let mut after_up = queued_undo_session(false);
+        pen_at(&mut after_up, 10, PenPhase::Down, [100., 100.]);
+        pen_at(&mut after_up, 11, PenPhase::Up, [110., 100.]);
+        after_up.dispatch(UiAction::SetBrushSize { value: 43. }).unwrap();
+        assert_eq!(queue_kinds(&after_up), vec!["undo", "down", "up", "size"]);
+
+        let mut boundary = queued_undo_session(false);
+        pen_at(&mut boundary, 10, PenPhase::Down, [100., 100.]);
+        boundary.dispatch(UiAction::SetBrushSize { value: 43. }).unwrap();
+        boundary.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
+        pen_at(&mut boundary, 11, PenPhase::Up, [110., 100.]);
+        assert_eq!(queue_kinds(&boundary), vec!["undo", "down", "size", "up", "brush"]);
+
+        let mut non_working = queued_undo_session(false);
+        pen_at(&mut non_working, 10, PenPhase::Down, [100., 100.]);
+        non_working.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.3 }).unwrap();
+        pen_at(&mut non_working, 11, PenPhase::Up, [110., 100.]);
+        assert_eq!(queue_kinds(&non_working), vec!["undo", "down", "up", "hardness"]);
+
+        for tail in ["lost", "cancel"] {
+            let mut s = queued_undo_session(true);
+            let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+            let cid = UiSession::<Recorder>::test_contact_id(91);
+            pen_at(&mut s, 10, PenPhase::Down, [100., 100.]);
+            let down = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(25.), gesture_id: 0 };
+            let mv = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(43.), gesture_id: 0 };
+            assert!(s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, down)).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(cid, mv)).unwrap().control_admitted);
+            let end = if tail == "lost" { ControlInput::lost(cid) } else { ControlInput::cancel(cid) };
+            assert!(s.dispatch(end).unwrap().control_admitted);
+            pen_at(&mut s, 11, PenPhase::Up, [110., 100.]);
+            let expected_end = if tail == "lost" { "ctl_lost" } else { "ctl_cancel" };
+            assert_eq!(queue_kinds(&s), vec!["undo", "down", "ctl_down", "ctl_move", expected_end, "up"]);
+        }
+
+        let mut mask = clip_session();
+        invoke(&mut mask, CommandId::QuickMask);
+        mask.frame(2, 2).unwrap();
+        mask.renderer_mut().settling = true;
+        shortcut(&mut mask, "z");
+        pen_at(&mut mask, 10, PenPhase::Down, [100., 100.]);
+        mask.dispatch(UiAction::SetColor { rgba: [0.2, 0.4, 0.8, 1.0] }).unwrap();
+        pen_at(&mut mask, 11, PenPhase::Up, [110., 100.]);
+        let kinds = queue_kinds(&mask);
+        let up_pos = kinds.iter().position(|k| *k == "up").unwrap();
+        if let Some(color_pos) = kinds.iter().position(|k| *k == "color") {
+            assert!(up_pos < color_pos, "mask color must not move before Up: {kinds:?}");
+        }
+
+        let mut overflow = queued_undo_session(false);
+        pen_at(&mut overflow, 1, PenPhase::Down, [100., 100.]);
+        for i in 2..=layer_engine::MAX_CONTACT_POINTS {
+            pen_at(&mut overflow, i as u64, PenPhase::Move, [100. + i as f32 * 0.2, 100.]);
+        }
+        overflow.dispatch(UiAction::SetBrushSize { value: 43. }).unwrap();
+        pen_at(&mut overflow, (layer_engine::MAX_CONTACT_POINTS + 1) as u64, PenPhase::Move, [160., 100.]);
+        let kinds = queue_kinds(&overflow);
+        let size_pos = kinds.iter().position(|k| *k == "size").unwrap();
+        let up_pos = kinds.iter().rposition(|k| *k == "up").unwrap();
+        assert!(size_pos < up_pos, "overflow must keep tagged setter before promoted Up: size={size_pos} up={up_pos}");
+
+        let mut retired = queued_undo_session(false);
+        pen_at(&mut retired, 10, PenPhase::Down, [100., 100.]);
+        retired.dispatch(UiAction::SetBrushSize { value: 43. }).unwrap();
+        let cancel = {
+            let mut e = event(&retired, 11, PenPhase::Cancel, 1.);
+            e.surface_position = on_surface(&retired, Point { x: 100., y: 100. });
+            e
+        };
+        retired.admit_pen(cancel);
+        pen_at(&mut retired, 20, PenPhase::Down, [140., 100.]);
+        pen_at(&mut retired, 21, PenPhase::Up, [150., 100.]);
+        assert_eq!(queue_kinds(&retired), vec!["undo", "size", "down", "up"]);
+        retired.renderer_mut().settling = false;
+        for tick in 3..15 { retired.frame(tick, tick).unwrap(); }
+        assert_eq!(retired.state.brush.diameter, 43.);
+        assert_eq!(retired.engine.metrics().committed_strokes, 1);
+
+        let mut stray = queued_undo_session(false);
+        let preset = stray.state.brush.preset;
+        pen_at(&mut stray, 10, PenPhase::Move, [100., 100.]);
+        assert_eq!(stray.working_write(None, preset, false, None), crate::session::deferred_edits::WorkingWrite::Ordinary);
+        stray.dispatch(UiAction::SetBrushSize { value: 43. }).unwrap();
+        pen_at(&mut stray, 11, PenPhase::Up, [110., 100.]);
+        assert_eq!(queue_kinds(&stray), vec!["undo", "move", "up", "size"]);
+    }
+
+    #[test]
     fn queued_contact_keeps_its_capture_coordinates_after_many_navigation_changes() {
         let draw = |deferred| {
             let mut s = clip_session();

@@ -589,6 +589,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_perspective_rechoose();
         self.pen_contact = false;
         self.live_pen_device = None;
+        self.end_live_stroke(None);
         self.discard_render_requests();
         self.retire_renderer_work();
         self.rendering_suspended = true;

@@ -424,7 +424,9 @@ pub struct UiSession<R: CanvasRenderer> {
     pen_contact: bool,
     live_pen_device: Option<u64>,
     discarded_contacts: Vec<u64>,
-    contact_samples: Vec<(u64, usize)>,
+    contact_samples: Vec<(u64, usize, Option<deferred_edits::StrokeBinding>)>,
+    pub(crate) live_stroke: Option<deferred_edits::StrokeBinding>,
+    pub(crate) replaying_deferred_stroke: Option<Option<(u64, u64)>>,
     deferred_pen_count: usize,
     rendering_suspended: bool,
     frame_clock: Option<(u64, web_time::Instant)>,
@@ -786,6 +788,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             finger: finger_input::FingerInput::new(platform),
             discarded_contacts: Vec::new(),
             contact_samples: Vec::new(),
+            live_stroke: None,
+            replaying_deferred_stroke: None,
             deferred_pen_count: 0,
             rendering_suspended: false,
             frame_clock: None,
@@ -5919,15 +5923,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                 NumericControl::brush_size().validate(value, MessageId::TOOL_SETTING_SIZE).map_err(|reason| reason.message(&self.state.localization))?;
                 let preset = self.state.brush.preset;
                 let erasing = self.is_erasing();
+                let ordinary = self.working_write(Some("size"), preset, erasing, None) == deferred_edits::WorkingWrite::Ordinary;
                 self.try_mutate_session(|m| m.tools.set_override_for(preset, "size", value, erasing, m.localization))?;
                 self.state.brush.diameter = value;
                 self.apply_brush_inner(false)?;
-                if self.edit_last_stroke.enabled {
+                if ordinary && self.edit_last_stroke.enabled {
                     self.on_live_brush_settings_edited(vec![("size".into(), value)], None);
-                } else {
+                } else if ordinary {
                     self.invalidate_live_edit_for_brush_change();
                 }
-                (BRUSH, self.edit_last_stroke.enabled)
+                (BRUSH, ordinary && self.edit_last_stroke.enabled)
             }
             UiAction::SetBrushOpacity { value } => {
                 if !self.tool_setting_offered("opacity") && self.bound_setting("opacity").is_none() {
@@ -6762,6 +6767,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             self.eraser_end(&mut event);
         }
+        let stroke_target = start.as_deref().and_then(|s| s.brush.as_ref())
+            .map_or((self.state.brush.preset, self.is_erasing()), |b| (b.preset, b.brush_tool == Tool::Eraser));
         self.capture_finger_draft(&event);
         if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             self.engine.set_instant_feedback(self.state.settings.feedback_config_for_input(
@@ -6799,9 +6806,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
         {
             match event.phase {
-                PenPhase::Down if self.live_pen_contact() => self.live_pen_device = Some(event.device_id),
-                PenPhase::Up | PenPhase::Cancel if self.live_pen_device == Some(event.device_id) => {
-                    self.live_pen_device = None;
+                PenPhase::Down => {
+                    if self.live_pen_contact() { self.live_pen_device = Some(event.device_id); }
+                    if self.live_stroke.is_some_and(|s| s.key == (event.device_id, event.sequence)) { self.finish_confirmed_stroke_target(stroke_target); }
+                    else { self.clear_press_binding((event.device_id, event.sequence)); }
+                }
+                PenPhase::Up | PenPhase::Cancel => {
+                    if self.live_pen_device == Some(event.device_id) { self.live_pen_device = None; }
+                    self.end_live_stroke(Some(event.device_id));
                 }
                 _ => {}
             }
@@ -6854,6 +6866,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             if self.cancel_perspective_rechoose() { return; }
             self.pen_contact = false;
+            self.end_live_stroke(Some(event.device_id));
             if self.engine.has_active_stroke() || self.engine.has_pending_input() {
                 let cancel = PenEvent { phase: PenPhase::Cancel, ..*event };
                 if self.pen.push(cancel).is_ok() {
@@ -9052,6 +9065,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
         if switched && !self.finger_tool_borrowing() {
+            if !self.finger_tool_swapped() { self.detach_stroke_controls(); }
             self.on_live_brush_switched();
             self.brush_history.seed(id, &self.tools.values(id));
             if let Some(session) = self.brush_settings.as_mut() {
@@ -9298,8 +9312,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.held_responses.insert(entry.id);
                 }
                 let edits = self.setting_edits(&id, value);
-                self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), record_history, false)?;
-                Ok((BRUSH, self.edit_last_stroke.enabled, false))
+                let mode = self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), record_history, false)?;
+                Ok((BRUSH, self.edit_last_stroke.enabled && mode == deferred_edits::WorkingWrite::Ordinary, false))
             }
         }
     }
@@ -9333,7 +9347,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> GateResult<()> {
-        self.edit_brush_inner(edits, Vec::new(), true, true)
+        self.edit_brush_inner(edits, Vec::new(), true, true).map(|_| ())
     }
 
     pub(super) fn edit_brush_with_curve_reset<'a>(
@@ -9341,7 +9355,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         edits: impl IntoIterator<Item = (&'a str, f32)>,
         reset_curve_keys: Vec<crate::BrushCurveKey>,
     ) -> GateResult<()> {
-        self.edit_brush_inner(edits, reset_curve_keys, true, true)
+        self.edit_brush_inner(edits, reset_curve_keys, true, true).map(|_| ())
     }
 
     pub(super) fn finish_brush_edit_post(&mut self, preset: u32, tip_image: Option<&str>, record_history: bool, invalidate_live: bool) {
@@ -9356,7 +9370,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         reset_curve_keys: Vec<crate::BrushCurveKey>,
         record_history: bool,
         expand: bool,
-    ) -> GateResult<()> {
+    ) -> GateResult<deferred_edits::WorkingWrite> {
         self.check_session_gate()?;
         let preset = self.state.brush.preset;
         let erasing = self.is_erasing();
@@ -9368,6 +9382,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             edits.into_iter().flat_map(|(id, value)| tool_settings::written(id, value, self.engine.configured_brush())).collect()
         } else {
             edits.into_iter().map(|(id, value)| (id.to_owned(), value)).collect()
+        };
+        let mode = if reset_curve_keys.is_empty() && edits.len() == 1 {
+            self.working_write(Some(&edits[0].0), preset, erasing, self.controls.acting)
+        } else {
+            deferred_edits::WorkingWrite::Ordinary
         };
         let tip_image = edits.iter().find(|(id, _)| tool_settings::tip_image_of(id).is_some()).map(|(id, _)| id.clone());
         for (id, value) in edits {
@@ -9386,6 +9405,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.finish_brush_edit_post(preset, tip_image.as_deref(), record_history, false);
         self.apply_brush_inner(false)?;
+        if mode != deferred_edits::WorkingWrite::Ordinary { return Ok(mode); }
         if live_enabled {
             let second_tip_fallback = applied
                 .iter()
@@ -9400,7 +9420,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if edited_any || !reset_curve_keys.is_empty() {
             self.invalidate_live_edit_for_brush_change();
         }
-        Ok(())
+        Ok(mode)
     }
 
     fn apply_brush(&mut self) -> Result<(), String> {

@@ -1455,6 +1455,15 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         self.setting_places_for(id, self.controls.acting)
     }
 
+    pub(crate) fn working_setting_narrow_place(&self, id: &str, surface: Option<ControlSurface>) -> Option<EditPlaces> {
+        if self.refining_edge() || self.setting_route(id) != crate::session::SettingRoute::Brush || !tool_settings::is_working_setting(id) { return None; }
+        let preset = self.state.brush.preset;
+        let linked = self.prepared_brush_in_for(preset, self.engine.document().composition().color.space, self.is_erasing()).ok().is_some_and(|b| {
+            self.brush_tip_link_origin(&b, preset, id, surface).is_some() || tool_settings::written(id, tool_settings::value(&b, id).unwrap_or(0.0), &b).len() != 1
+        });
+        (!linked).then_some(if id == "size" { EditPlaces::SIZE } else { EditPlaces::STRENGTH })
+    }
+
     pub(crate) fn setting_places_for(&self, id: &str, surface: Option<ControlSurface>) -> EditPlaces {
         use crate::session::SettingRoute::*;
         match self.setting_route(id) {
@@ -1465,16 +1474,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             Brush => {
                 if self.refining_edge() { return EditPlaces::DRAWING; }
                 let preset = self.state.brush.preset;
+                let narrow = self.working_setting_narrow_place(id, surface);
+                if let Some(place) = narrow && self.working_write(None, preset, self.is_erasing(), None) != crate::session::deferred_edits::WorkingWrite::Ordinary { return place; }
                 if self.edit_last_stroke.enabled && self.engine.live_edit_preset_id() == Some(preset) {
                     return EditPlaces::BRUSH.union(EditPlaces::DRAWING);
                 }
-                if !tool_settings::is_working_setting(id) { return EditPlaces::BRUSH; }
-                let linked = self.prepared_brush_in_for(preset, self.engine.document().composition().color.space, self.is_erasing())
-                    .ok().is_some_and(|b| {
-                        self.brush_tip_link_origin(&b, preset, id, surface).is_some()
-                            || tool_settings::written(id, tool_settings::value(&b, id).unwrap_or(0.0), &b).len() != 1
-                    });
-                if linked { EditPlaces::BRUSH } else if id == "size" { EditPlaces::SIZE } else { EditPlaces::STRENGTH }
+                narrow.unwrap_or(EditPlaces::BRUSH)
             }
         }
     }
