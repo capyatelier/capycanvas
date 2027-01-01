@@ -323,13 +323,16 @@ impl Cache {
     }
     pub(in crate::scene) fn holds_contact_frame(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
         let Some(contact)=self.gesture.as_ref().filter(|contact|contact.exit.get().is_none()) else {return false;};
-        if self.ends_contact(packet) || !self.contact_holds(r,packet) || !contact.frame.holds_scene(packet.scene)
+        if self.ends_contact(packet) || !self.contact_holds(r,packet)
             || Guard::capture(r,packet,contact.target,&contact.preview_level).as_ref()!=Some(&contact.guard)
             || r.stamp_active_stroke(contact.target)!=contact.stamp_stroke {return false;}
+        let adopted=if contact.frame.holds_scene(packet.scene) {None}
+            else {let Some(next)=contact.frame.adoptable_scene(r,packet) else {return false;};Some(next)};
         let Some(now)=r.raster_generation(contact.target) else {return false;};
         let mut base=contact.generation.lock().unwrap();
         let delta=|index:usize|now[index].checked_sub(base[index]);
         if delta(2).is_none() || delta(0)!=delta(2) || delta(1)!=delta(2) {return false;}
+        if let Some(next)=adopted && !contact.frame.install_adopted_scene(next) {return false;}
         *base=now;true
     }
     pub(super) fn end_held_frame(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->Result<(),GpuRasterError> {

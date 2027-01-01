@@ -3324,6 +3324,18 @@ impl StampEngine {
         })
     }
 
+    pub fn pending_private_publication(&self, target: SourceTarget, scene_rev: &RasterRevision, current_rev: &RasterRevision) -> Option<u64> {
+        if self.hidden_predecessor(target).is_some() || current_rev.failed() { return None; }
+        let p = self.predecessor.as_ref()?;
+        let pub_rev = p.publication_rev.as_ref()?;
+        (p.target == target && !p.adopted
+            && p.predecessor_rev.identity() == scene_rev.identity()
+            && pub_rev.identity() == current_rev.identity()
+            && scene_rev.identity() != current_rev.identity()
+            && !pub_rev.failed())
+            .then_some(pub_rev.identity())
+    }
+
     pub fn note_private_publication(
         &mut self,
         target: SourceTarget,

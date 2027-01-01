@@ -131,7 +131,9 @@ impl Capture {
 struct Definition { version:ContentVersion, global:bool }
 #[derive(Clone)]
 pub(crate) struct Snapshot {
-    pub scene: SceneSnapshot,
+    scene: SceneSnapshot,
+    adopted_scene: std::sync::OnceLock<SceneSnapshot>,
+    pending_adoption: Option<(layer_core::authored::PaintHandle, u64)>,
     rasters: IdMap<SourceTarget, raster::contents::Versions>,
     captures: IdMap<SourceTarget, Capture>,
     previews: IdMap<SourceTarget, Arc<PreviewDeclaration>>,
@@ -149,7 +151,31 @@ fn same_artwork_roots(a:&layer_core::authored::Artwork,b:&layer_core::authored::
         && a.objects.same_root(&b.objects) && a.vectors.same_root(&b.vectors)
         && a.coverage.same_root(&b.coverage) && a.effects.same_root(&b.effects)
 }
+fn same_non_paint_artwork(a:&layer_core::authored::Artwork,b:&layer_core::authored::Artwork)->bool {
+    a.id==b.id && a.root==b.root && a.default_output==b.default_output
+        && a.compositions.same_root(&b.compositions) && a.stacks.same_root(&b.stacks)
+        && a.occurrences.same_root(&b.occurrences) && a.objects.same_root(&b.objects)
+        && a.vectors.same_root(&b.vectors) && a.coverage.same_root(&b.coverage)
+        && a.effects.same_root(&b.effects) && a.selections.same_root(&b.selections)
+        && a.guides.same_root(&b.guides) && a.outputs.same_root(&b.outputs)
+        && a.import_reports.same_root(&b.import_reports) && a.import_notes.same_root(&b.import_notes)
+        && (Arc::ptr_eq(&a.metadata,&b.metadata) || a.metadata==b.metadata)
+        && (Arc::ptr_eq(&a.extensions,&b.extensions) || a.extensions==b.extensions)
+}
+fn same_paint_with_adoption(a:&layer_core::authored::Store<layer_core::authored::PaintSource>,b:&layer_core::authored::Store<layer_core::authored::PaintSource>,paint:layer_core::authored::PaintHandle,pub_id:u64)->bool {
+    a.capacity()==b.capacity() && paint.index()<a.capacity() as u32 && (0..a.capacity()).all(|index| {
+        let h=layer_core::authored::PaintHandle::from_index(index as u32);
+        a.id(h)==b.id(h) && if h==paint {
+            a.get(h).zip(b.get(h)).is_some_and(|(old,new)| old.domain==new.domain && old.base==new.base
+                && (Arc::ptr_eq(&old.operations,&new.operations) || old.operations==new.operations)
+                && new.raster.identity()==pub_id && !new.raster.failed() && new.raster.host_backed())
+        } else {
+            match (a.shared(h),b.shared(h)) { (Some(x),Some(y))=>Arc::ptr_eq(x,y), (None,None)=>true, _=>false }
+        }
+    })
+}
 impl Snapshot {
+    fn effective_scene(&self)->&SceneSnapshot {self.adopted_scene.get().unwrap_or(&self.scene)}
     fn effective_versions(&self,id:SourceTarget)->Option<&raster::contents::Versions> {self.stamp_versions.get(&id).map(raster::contents::StampView::visible).or_else(||self.rasters.get(&id))}
     fn preview_level(&self,id:SourceTarget)->u32 {self.previews.get(&id).map_or(0,|preview|preview.quality.level)}
     fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:Option<DocRect>,input_level:i32,moving:bool)->u32 {
@@ -176,7 +202,7 @@ impl Snapshot {
         changed
     }
     fn continues(&self,before:&Self)->bool {
-        let (scene,previous)=(&self.scene,&before.scene);
+        let (scene,previous)=(self.effective_scene(),before.effective_scene());
         let version=|version:&ContentVersion|version.identity();
         scene.owner!=0 && scene.owner==previous.owner && scene.revision==previous.revision && scene.scope==previous.scope
             && scene.offset==previous.offset && scene.context.phases==previous.context.phases && self.context==before.context && self.moving==before.moving
@@ -263,10 +289,22 @@ impl Prepared {
     pub fn capture_from(r:&WgpuRasterizer,packet:FramePacket<'_>,mut declared:Declared,previous:Option<&Self>)->Result<Self,GpuRasterError> {
         declared.declarations=r.raster_declarations();
         let reads=Reads::of(packet)?;
+        let mut pending_adoption=None;
         for target in &reads.targets {
             #[cfg(test)] record_read();
             if !declared.rasters.contains_key(target) {
-                match r.raster_versions(packet.scene,*target) {Ok(versions)=>{declared.rasters.insert(*target,versions);},Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>{},Err(error)=>return Err(error)}
+                match r.raster_versions(packet.scene,*target) {
+                    Ok(versions)=>{
+                        declared.rasters.insert(*target,versions);
+                        if let SourceTarget::Paint(paint)=*target && r.live_preserved_target!=Some(*target) && r.stamp.display_base_versions(*target).is_none()
+                            && let Some(scene_rev)=packet.scene.raster(*target) && let Some(current)=r.raster.as_ref().and_then(|rt|rt.targets.get(target))
+                            && let Some(pub_id)=r.stamp.pending_private_publication(*target,scene_rev,&current.revision) {
+                            pending_adoption=Some((paint,pub_id));
+                        }
+                    },
+                    Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>{},
+                    Err(error)=>return Err(error),
+                }
             }
         }
         let mut needed=Vec::new();
@@ -322,6 +360,11 @@ impl Prepared {
                 snapshot.stamp_versions.insert(target,raster::contents::StampView::update(base,source_plane(target),sig,prior));
             }
         }
+        snapshot.pending_adoption=pending_adoption.filter(|&(paint,_)| {
+            let target=SourceTarget::Paint(paint);
+            !r.stamp.has_hidden_display() && snapshot.rasters.contains_key(&target) && !snapshot.captures.contains_key(&target)
+                && r.transforms.as_ref().is_none_or(|transforms|!transforms.display_source(target))
+        });
         Ok(prepared)
     }
     #[cfg(test)]
@@ -365,7 +408,7 @@ impl Prepared {
             }).collect();
             (motion.clone(),ContentVersion::derive(recipe(&motion.transform.0.map(f64::to_bits)),&inputs))
         });
-        let mut prepared=Self::from_snapshot(Arc::new(Snapshot {scene:packet.scene.snapshot(),rasters:declared.rasters,captures:declared.captures,
+        let mut prepared=Self::from_snapshot(Arc::new(Snapshot {scene:packet.scene.snapshot(),adopted_scene:std::sync::OnceLock::new(),pending_adoption:None,rasters:declared.rasters,captures:declared.captures,
             previews,vector_preview,vector_motion,effects,moving:None,watercolor,stamp_versions:IdMap::default(),context:context.0}));
         prepared.declarations=declared.declarations;Ok(prepared)
     }
@@ -437,14 +480,31 @@ impl Prepared {
         Self::capture_from(r,packet,Declared::live(r),previous).map(Arc::new)
     }
     pub(super) fn holds_scene(&self,scene:SceneView<'_>)->bool {
-        let held=&self.snapshot.scene;
+        let held=self.snapshot.effective_scene();
         scene.owner()!=0 && scene.owner()==held.owner && scene.revision()==held.revision && scene.offset()==held.offset
             && scene.scope().map_or(held.scope==Default::default(),|scope|*scope==held.scope)
             && same_artwork_roots(scene.artwork(),&held.artwork)
     }
-    pub(super) fn scene_snapshot(&self)->SceneSnapshot {self.snapshot.scene.clone()}
+    pub(super) fn adoptable_scene(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->Option<SceneSnapshot> {
+        if self.snapshot.adopted_scene.get().is_some() || packet.reset_layers || !packet.restore_rasters.is_empty() || r.stamp.has_hidden_display() {return None;}
+        let (paint,pub_id)=self.snapshot.pending_adoption?;
+        let (scene,held,target)=(packet.scene,&self.snapshot.scene,SourceTarget::Paint(paint));
+        let current=r.raster.as_ref().and_then(|rt|rt.targets.get(&target))?;
+        let ok=scene.owner()!=0 && scene.owner()==held.owner && held.revision.checked_add(1)==Some(scene.revision())
+            && scene.offset()==held.offset && scene.scope().map_or(held.scope==Default::default(),|scope|*scope==held.scope)
+            && packet.document_extent==scene.composition().size
+            && r.live_preserved_target!=Some(target) && r.stamp.display_base_versions(target).is_none()
+            && r.transforms.as_ref().is_none_or(|t|!t.display_source(target))
+            && current.revision.identity()==pub_id && !current.revision.failed()
+            && same_non_paint_artwork(&held.artwork,scene.artwork())
+            && same_paint_with_adoption(&held.artwork.paint,&scene.artwork().paint,paint,pub_id);
+        let next=ok.then(||scene.snapshot())?;
+        (next.context.phases==held.context.phases && (Arc::ptr_eq(&next.index,&held.index) || next.index==held.index)).then_some(next)
+    }
+    pub(super) fn install_adopted_scene(&self,next:SceneSnapshot)->bool {self.snapshot.adopted_scene.set(next).is_ok()}
+    pub(super) fn scene_snapshot(&self)->SceneSnapshot {self.snapshot.effective_scene().clone()}
     pub(super) fn same_committed_scene(&self,other:&SceneSnapshot)->bool {
-        let now=&self.snapshot.scene;
+        let now=self.snapshot.effective_scene();
         now.owner==other.owner && now.artwork.id==other.artwork.id && now.artwork.root==other.artwork.root
             && now.offset==other.offset && now.scope==other.scope && now.context.phases==other.context.phases
             && same_artwork_roots(&now.artwork,&other.artwork)
@@ -484,6 +544,7 @@ impl Prepared {
     pub(super) fn composed(&self,target:SourceTarget,versions:raster::contents::Versions,stamp:Option<raster::contents::StampView>)->Self {self.advanced(target,versions,None,stamp)}
     pub(super) fn advanced(&self,target:SourceTarget,versions:raster::contents::Versions,preview:Option<Arc<PreviewDeclaration>>,stamp:Option<raster::contents::StampView>)->Self {
         let mut snapshot=(*self.snapshot).clone();
+        if let Some(adopted)=snapshot.adopted_scene.take() {snapshot.scene=adopted;snapshot.pending_adoption=None;}
         match stamp {
             Some(view) => { snapshot.stamp_versions.insert(target,view); }
             None => { snapshot.stamp_versions.remove(&target); }
@@ -511,7 +572,7 @@ impl Prepared {
         let mut context=Recipe::new();context.add(&(key.color,key.format));context.tag(&key.blend_space);
         Ok(ContentVersion::derive(context.0,&[version]))
     }
-    pub(super) fn scene(&self)->SceneView<'_> {self.snapshot.scene.view()}
+    pub(super) fn scene(&self)->SceneView<'_> {self.snapshot.effective_scene().view()}
     pub(super) fn authored_revision(&self,node:&graph::Node)->Result<ContentStamp,GpuRasterError> {Ok(self.authored_version(node)?.authored())}
     fn evaluate(&self,request:Request,parent:Option<&Request>)->Result<ContentVersion,GpuRasterError> {
         if let Some(version)=self.memo.lock().unwrap().get(&request,parent) {return Ok(version);}
@@ -532,11 +593,11 @@ impl Prepared {
         Ok(version.unwrap())
     }
     fn source_versions(&self,id:SourceTarget)->Result<&raster::contents::Versions,GpuRasterError> {
-        self.snapshot.effective_versions(id).ok_or(if self.snapshot.scene.view().source_owner(id).is_some() {GpuRasterError::NotReady}else {GpuRasterError::StaleExpression})
+        self.snapshot.effective_versions(id).ok_or(if self.snapshot.effective_scene().view().source_owner(id).is_some() {GpuRasterError::NotReady}else {GpuRasterError::StaleExpression})
     }
     fn source_version(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],request:&Request,pigment_only:bool)->Result<(ContentVersion,PixelRect),GpuRasterError> {
         let (region,input_level,global)=(request.region(),request.input_level,request.global);
-        let s=&self.snapshot;let scene=s.scene.view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(id,frame,extent));
+        let s=&self.snapshot;let scene=s.effective_scene().view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(id,frame,extent));
         if let SourceTarget::Coverage(coverage)=id && let Some((use_,source))=scene.source_owner(id).and_then(|owner|scene.mask(owner)).filter(|(use_,_)|use_.source==coverage) {
             name.add(&(use_.inverted,source.default_coverage.to_bits()));
         }
@@ -567,7 +628,7 @@ impl Prepared {
         Ok((ContentVersion::derive(name.0,&inputs),local))
     }
     fn selected_placement(&self,node:&graph::Expression,reach:Option<(DocRect,u32)>)->Result<Option<ContentStamp>,GpuRasterError> {
-        let scene=self.snapshot.scene.view();let mut name=Recipe::new();
+        let scene=self.snapshot.effective_scene().view();let mut name=Recipe::new();
         match node {
             graph::Expression::Source {id,..}=>name.add(&(scene.target_offset(*id),scene.target_extent(*id))),
             graph::Expression::Objects {content,..}=> {
@@ -594,7 +655,7 @@ impl Prepared {
             let child=Request::new(node,region,level,input_level,global,false);
             self.memo.lock().unwrap().get(&child,Some(request)).unwrap_or_else(||{missing.borrow_mut().push(child);ContentVersion::derive(0,&[])})
         };
-        let s=&self.snapshot;let scene=s.scene.view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(s.context,level,input_level,global));
+        let s=&self.snapshot;let scene=s.effective_scene().view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(s.context,level,input_level,global));
         if !source_chunk {name.add(&self.selected_placement(node,(!global).then_some((region,input_level)))?);}
         match node.as_ref() {
             E::Color(color)=>name.add(&(0,color)),
@@ -707,7 +768,7 @@ impl Prepared {
     fn authored_from_inputs(&self,node:&graph::Node)->Result<Authored,GpuRasterError> {
         let key=Expression(node.clone());if let Some(entry)=self.authored.lock().unwrap().get(&key) {return Ok(entry.clone());}
         let input=|node:&graph::Node|self.authored.lock().unwrap().get(&Expression(node.clone())).cloned().ok_or(GpuRasterError::Invariant("authored input is missing"));
-        use graph::Expression as E;let s=&self.snapshot;let scene=s.scene.view();let mut name=Recipe::new();name.add(&s.context);name.add(&self.selected_placement(node,None)?);let mut inputs=Vec::new();
+        use graph::Expression as E;let s=&self.snapshot;let scene=s.effective_scene().view();let mut name=Recipe::new();name.add(&s.context);name.add(&self.selected_placement(node,None)?);let mut inputs=Vec::new();
         let mut reads:Arc<[SourceTarget]>=Arc::from([]);
         let mut child=|node:&graph::Node,inputs:&mut Vec<ContentVersion>|->Result<(),GpuRasterError> {let child=input(node)?;read_together(&mut reads,&child.reads);inputs.push(child.version);Ok(())};
         match node.as_ref() {

@@ -20049,6 +20049,324 @@ fn second_stamp_stroke_paints_after_300_page_first_stroke_while_worker_is_held()
     assert!(engine.document().target_raster(tid).unwrap().host_backed());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn contact_survives_private_takeover_and_resets_on_other_edits() {
+    use layer_core::authored::{CoverageSource, Guides, MaskUse, SavedSelection};
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+    use layer_core::{DefaultBrushPreset, DeviceMemoryFacts, Edit, MemoryBudget, MemoryFacts, Point, RecordChange, Selection, default_brush};
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    use layer_render::CanvasRenderer;
+    use std::time::{Duration, Instant};
+
+    let extent = [1024u32, 512];
+    let zoom = 1.0f32;
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let view = layer_render::ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [zoom, 0.0, 0.0, zoom, 0.0, 0.0] };
+    let inv = ViewTransform { revision: 0, surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
+
+    let mk_engine = || {
+        let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let (layer1, tid1) = crate::test_support::add_paint(&mut artwork, "paint 1", extent);
+        let (layer2, tid2) = crate::test_support::add_paint(&mut artwork, "paint 2", extent);
+        let descriptor = RasterPlane::Color.descriptor(color);
+        let far_tile1 = RasterTile::backed(TileBlob::encode(descriptor, &[40, 180, 70, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize)).unwrap());
+        let far_tile2 = RasterTile::backed(TileBlob::encode(descriptor, &[180, 120, 40, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize)).unwrap());
+        let (SourceTarget::Paint(p1), SourceTarget::Paint(p2)) = (tid1, tid2) else { unreachable!() };
+        artwork.paint.get_mut(p1).unwrap().raster = RasterRevision::backed(RasterData {
+            tiles: BTreeMap::from([(TileKey { plane: RasterPlane::Color, coordinate: [3, 1] }, far_tile1)]).into(),
+            ..Default::default()
+        });
+        artwork.paint.get_mut(p2).unwrap().raster = RasterRevision::backed(RasterData {
+            tiles: BTreeMap::from([(TileKey { plane: RasterPlane::Color, coordinate: [3, 0] }, far_tile2)]).into(),
+            ..Default::default()
+        });
+        let mut doc = layer_core::Document::from_artwork(artwork).unwrap();
+        doc.working.occurrence = Some(layer1);
+        doc.working.target = Some(tid1);
+        let (input, consumer) = input_queue(256);
+        let budget = MemoryBudget::with_facts(MemoryFacts { host_default_bytes: Some(2 << 30), override_bytes: Some(2 << 30), ..Default::default() });
+        let facts = DeviceMemoryFacts { budget_bytes: Some(2 << 30), unified: true, ..Default::default() };
+        let r = crate::memory::memory_tests::renderer_in_budget(color, facts, budget).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        (engine, input, layer1, tid1, layer2, tid2)
+    };
+    let step = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        engine.backend_mut().poll_startup().unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        engine.render_frame_at(*ts).unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        *ts += 10_000_000;
+    };
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            step(engine, ts);
+            if engine.backend().artwork_frame.is_some()
+                && !engine.has_active_stroke()
+                && !engine.has_pending_input()
+                && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending()
+                && !engine.backend().has_pending_submission()
+                && !engine.backend().stamp.merge_pending()
+                && engine.backend().next_frame() == layer_render::FrameDemand::Wait
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "did not settle: {:?}", engine.backend().outstanding_terms());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let push_point = |input: &mut layer_engine::InputProducer<PenEvent>, seq: &mut u64, ts: &mut u64, phase: PenPhase, x: f32, y: f32| {
+        input.push(PenEvent {
+            device_id: 1, sequence: *seq, timestamp_ns: *ts, view_revision: 0, phase, tool: ToolKind::Pen,
+            surface_position: Point { x, y }, pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, flags: SampleFlags::PRIMARY,
+        }).unwrap();
+        *seq += 1;
+        *ts += 10_000_000;
+    };
+    let fresh_match = |r: &WgpuRasterizer, doc: &layer_core::Document, label: &str| {
+        let mut fresh = WgpuRasterizer::new_native_headless(color).unwrap();
+        let p = FramePacket { composite_all: false, blend_space: doc.composition().blend, view, ..packet(doc.scene(), extent) };
+        submit_settled(&mut fresh, p);
+        let actual = crate::test_support::float_pixels(r, r.scale_display.as_ref().unwrap().texture());
+        let expected = crate::test_support::float_pixels(&fresh, fresh.scale_display.as_ref().unwrap().texture());
+        let err = crate::test_support::max_error(&actual, &expected);
+        assert!(err < 3e-3, "{label}: display differs from fresh renderer by {err}");
+    };
+    let brush_with = |rgba: [f32; 4]| {
+        let mut b = default_brush(DefaultBrushPreset::Paintbrush);
+        b.diameter = 64.0;
+        b.grain = None;
+        b.stabilization.strength = 0.0;
+        b.taper.mode = layer_core::TaperMode::Off;
+        b.color_rgba_linear = rgba;
+        b
+    };
+
+    let enter_held_stroke2 = |stroke2_on_layer2: bool| {
+        let (mut engine, mut input, layer1, tid1, layer2, tid2) = mk_engine();
+        let (mut seq, mut ts) = (1u64, 10_000_000u64);
+        engine.set_brush(brush_with([0.9, 0.15, 0.1, 1.0])).unwrap();
+        settle(&mut engine, &mut ts);
+        let rev0 = engine.document().target_raster(tid1).unwrap().clone();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Down, 128.0, 128.0);
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 192.0, 128.0);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while engine.has_pending_input() || engine.backend().stamp.active.as_ref().is_none_or(|a| a.committed_pages.is_empty()) {
+            assert!(Instant::now() < deadline, "stroke 1 did not draw");
+            step(&mut engine, &mut ts);
+        }
+        let stroke1_id = engine.backend().stamp.active.as_ref().unwrap().stroke_id;
+
+        let hold = engine.backend().prioritize_raster_presentation();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 192.0, 128.0);
+        while engine.has_pending_input() || engine.backend().stamp.merge_pending() { step(&mut engine, &mut ts); }
+        let pub_rev1 = engine.backend().raster.as_ref().unwrap().targets[&tid1].revision.clone();
+        assert_ne!(pub_rev1.identity(), rev0.identity());
+        assert!(!pub_rev1.host_backed());
+        if stroke2_on_layer2 {
+            engine.set_active_layer(layer2).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                step(&mut engine, &mut ts);
+                if engine.backend().scale_display.as_ref().is_some_and(|d| {
+                    let cells = d.shown_cells();
+                    !cells.is_empty() && cells.into_iter().all(|(_, exact)| exact == Some(true))
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "layer switch did not settle display");
+            }
+        }
+        let rev_before = engine.document().scene().revision();
+        engine.set_brush(brush_with([0.1, 0.2, 0.95, 1.0])).unwrap();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Down, 128.0, 384.0);
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 160.0, 384.0);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while engine.has_pending_input()
+            || !engine.backend().stamp.active.as_ref().is_some_and(|a| a.stroke_id != stroke1_id && !a.committed_pages.is_empty())
+            || engine.backend().scale_display.as_ref().and_then(|d| d.contact_id()).is_none()
+        {
+            assert!(Instant::now() < deadline, "stroke 2 did not enter contact");
+            step(&mut engine, &mut ts);
+        }
+        let cid = engine.backend().scale_display.as_ref().unwrap().contact_id().unwrap();
+        assert_eq!(engine.document().scene().revision(), rev_before);
+        assert!(!pub_rev1.host_backed());
+        (engine, input, seq, ts, hold, layer1, tid1, layer2, tid2, rev0, pub_rev1, rev_before, cid)
+    };
+
+    for stroke2_on_layer2 in [false, true] {
+        let label = if stroke2_on_layer2 { "different layer" } else { "same layer" };
+        let (mut engine, mut input, mut seq, mut ts, hold, _l1, _t1, _l2, _t2, _rev0, pub_rev1, rev_before, cid) = enter_held_stroke2(stroke2_on_layer2);
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pub_rev1.host_backed() {
+            assert!(Instant::now() < deadline, "{label}: stroke 1 did not finish backing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = engine.poll_stamp_publication().unwrap();
+        assert_eq!(engine.document().scene().revision(), rev_before + 1, "{label}: document adopted stroke 1");
+
+        let unrelated_exact = |engine: &CanvasEngine<WgpuRasterizer>| {
+            let cells: Vec<_> = engine.backend().scale_display.as_ref().unwrap().shown_cells().into_iter()
+                .filter(|(coord, _)| coord[0] >= 2)
+                .collect();
+            !cells.is_empty() && cells.into_iter().all(|(_, exact)| exact == Some(true))
+        };
+        assert!(unrelated_exact(&engine), "{label}: unrelated cells start exact");
+
+        let counts_takeover = crate::test_support::PassCounts::snapshot();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 180.0, 384.0);
+        while engine.has_pending_input() { step(&mut engine, &mut ts); }
+        let takeover_units = crate::test_support::PassCounts::snapshot().delta(counts_takeover).destination_units;
+        assert_eq!(engine.backend().scale_display.as_ref().unwrap().contact_id(), Some(cid), "{label}: contact must survive takeover");
+        assert!(takeover_units <= 2 && unrelated_exact(&engine), "{label}: takeover must not reset unrelated cells (units={takeover_units})");
+
+        let counts_next = crate::test_support::PassCounts::snapshot();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 200.0, 384.0);
+        while engine.has_pending_input() { step(&mut engine, &mut ts); }
+        let next_units = crate::test_support::PassCounts::snapshot().delta(counts_next).destination_units;
+        assert_eq!(engine.backend().scale_display.as_ref().unwrap().contact_id(), Some(cid), "{label}: contact must hold across the following dab");
+        assert!(next_units <= 2 && unrelated_exact(&engine), "{label}: following dab must not reset unrelated cells (units={next_units})");
+
+        let hold2 = engine.backend().prioritize_raster_presentation();
+        let counts_exit = crate::test_support::PassCounts::snapshot();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 200.0, 384.0);
+        while engine.has_pending_input() || engine.backend().scale_display.as_ref().unwrap().contact_id().is_some() { step(&mut engine, &mut ts); }
+        let exit_units = crate::test_support::PassCounts::snapshot().delta(counts_exit).destination_units;
+        assert_eq!(
+            engine.backend().scale_display.as_ref().unwrap().content_revision(),
+            Some((engine.document().scene().owner(), rev_before + 1)),
+            "{label}: exit must report adopted revision"
+        );
+        assert!(exit_units <= 2 && unrelated_exact(&engine), "{label}: exit must not reset unrelated cells (units={exit_units})");
+        drop(hold2);
+        settle(&mut engine, &mut ts);
+        assert!(engine.take_stamp_failures().is_empty());
+        assert_eq!(engine.undo_len(), 2);
+        fresh_match(engine.backend(), engine.document(), label);
+    }
+
+    for neg in ["second_paint", "guide", "saved_selection", "mask"] {
+        let (mut engine, _input, _seq, _ts, hold, layer1, tid1, _layer2, tid2, _rev0, pub_rev1, rev_before, cid) = enter_held_stroke2(true);
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pub_rev1.host_backed() {
+            assert!(Instant::now() < deadline, "{neg}: stroke 1 did not back");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut mutated = engine.document().clone();
+        let descriptor = RasterPlane::Color.descriptor(color);
+        let edit = match neg {
+            "second_paint" => {
+                let yellow = RasterTile::backed(TileBlob::encode(descriptor, &[240, 230, 20, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize)).unwrap());
+                let rev2 = RasterRevision::backed(RasterData { tiles: BTreeMap::from([(TileKey { plane: RasterPlane::Color, coordinate: [2, 0] }, yellow)]).into(), ..Default::default() });
+                Edit::Batch(vec![Edit::SetRaster { target: tid1, revision: pub_rev1.clone() }, Edit::SetRaster { target: tid2, revision: rev2 }])
+            }
+            "guide" => Edit::Batch(vec![
+                Edit::SetRaster { target: tid1, revision: pub_rev1.clone() },
+                Edit::Guides(RecordChange::insert(&mutated.artwork.guides, Guides { rulers: Vec::new() })),
+            ]),
+            "saved_selection" => Edit::Batch(vec![
+                Edit::SetRaster { target: tid1, revision: pub_rev1.clone() },
+                Edit::SavedSelection(RecordChange::insert(&mutated.artwork.selections, SavedSelection { selection: Selection::full() })),
+            ]),
+            "mask" => {
+                let cov = RecordChange::insert(&mutated.artwork.coverage, CoverageSource { domain: extent, raster: Default::default(), default_coverage: 0.0, operations: Arc::default() });
+                let mut occ = mutated.artwork.occurrences.get(layer1).unwrap().clone();
+                occ.mask = Some(MaskUse { source: cov.handle, enabled: true, linked: true, inverted: false, offset: [0, 0] });
+                let occ_edit = RecordChange::replace(&mutated.artwork.occurrences, layer1, Some(occ)).unwrap();
+                Edit::Batch(vec![Edit::SetRaster { target: tid1, revision: pub_rev1.clone() }, Edit::Coverage(cov), Edit::Occurrence(occ_edit)])
+            }
+            _ => unreachable!(),
+        };
+        mutated.apply(edit).unwrap();
+        assert_eq!(mutated.scene().revision(), rev_before + 1);
+        let r = engine.backend_mut();
+        let p = FramePacket { composite_all: false, blend_space: mutated.composition().blend, view, ..packet(mutated.scene(), extent) };
+        submit_ready(r, p).unwrap();
+        complete(r);
+        assert_ne!(r.scale_display.as_ref().unwrap().contact_id(), Some(cid), "{neg}: must invalidate contact");
+        r.stamp.cancel_all();
+        submit_settled(r, p);
+        fresh_match(r, &mutated, neg);
+    }
+
+    {
+        let (mut engine, mut input, mut seq, mut ts, hold, _l1, tid1, _l2, _t2, rev0, pub_rev1, _rev_before, _cid) = enter_held_stroke2(true);
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pub_rev1.host_backed() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = engine.poll_stamp_publication().unwrap();
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Cancel, 160.0, 384.0);
+        settle(&mut engine, &mut ts);
+        assert_eq!(engine.undo_len(), 1);
+
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Down, 128.0, 384.0);
+        while engine.has_pending_input() || engine.backend().scale_display.as_ref().and_then(|d| d.contact_id()).is_none() { step(&mut engine, &mut ts); }
+        let cid_undo = engine.backend().scale_display.as_ref().unwrap().contact_id().unwrap();
+        let mut undone = engine.document().clone();
+        undone.apply(Edit::SetRaster { target: tid1, revision: rev0.clone() }).unwrap();
+        let r = engine.backend_mut();
+        let p_undo = FramePacket { composite_all: false, blend_space: undone.composition().blend, view, ..packet(undone.scene(), extent) };
+        submit_ready(r, p_undo).unwrap();
+        complete(r);
+        assert_ne!(r.scale_display.as_ref().unwrap().contact_id(), Some(cid_undo), "undo must invalidate contact");
+        r.stamp.cancel_all();
+        submit_settled(r, p_undo);
+        fresh_match(r, &undone, "undo");
+
+        let style = DabStyle::for_brush(&brush_with([0.1, 0.2, 0.95, 1.0]), StrokeTool::Brush);
+        let dab = make_dab([128.0, 384.0], 32.0, [0.1, 0.2, 0.95, 1.0], 1.0, 1.0);
+        let batch = make_batch(_t2, 99, DabBatchKind::Persistent, true, false, 0, 1, style, extent);
+        submit_ready(r, FramePacket { dabs: &[dab], dab_batches: &[batch], ..p_undo }).unwrap();
+        complete(r);
+        let cid_redo = r.scale_display.as_ref().unwrap().contact_id().unwrap();
+        let mut redone = undone.clone();
+        redone.apply(Edit::SetRaster { target: tid1, revision: pub_rev1 }).unwrap();
+        let p_redo = FramePacket { composite_all: false, blend_space: redone.composition().blend, view, ..packet(redone.scene(), extent) };
+        submit_ready(r, p_redo).unwrap();
+        complete(r);
+        assert_ne!(r.scale_display.as_ref().unwrap().contact_id(), Some(cid_redo), "redo without pending proof must invalidate contact");
+        r.stamp.cancel_all();
+        submit_settled(r, p_redo);
+        fresh_match(r, &redone, "redo");
+    }
+
+    {
+        let (mut engine, mut input, mut seq, mut ts, hold, _l1, _t1, _l2, _t2, _rev0, pub_rev1, _rev_before, cid_fail) = enter_held_stroke2(true);
+        let data = pub_rev1.try_data().unwrap().unwrap();
+        for tile in data.tiles.values() {
+            let _ = tile.fail(layer_core::raster::RasterFailure::Failed("injected backing failure".into()));
+        }
+        assert!(pub_rev1.failed());
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while engine.backend().raster_backing_landed().is_some() {
+            assert!(Instant::now() < deadline, "backing worker did not drain");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine.backend().raster.as_ref().unwrap().set_backing_error(None);
+        let _ = engine.poll_stamp_publication().unwrap();
+        assert_eq!(engine.take_stamp_failures().len(), 1, "failed backing must report rejection");
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Move, 224.0, 384.0);
+        while engine.has_pending_input() { step(&mut engine, &mut ts); }
+        assert_ne!(engine.backend().scale_display.as_ref().unwrap().contact_id(), Some(cid_fail), "failed backing must invalidate contact");
+        push_point(&mut input, &mut seq, &mut ts, PenPhase::Up, 224.0, 384.0);
+        settle(&mut engine, &mut ts);
+        assert_eq!(engine.undo_len(), 1, "only stroke 2 survives after stroke 1 backing failure");
+        fresh_match(engine.backend(), engine.document(), "failed_backing");
+    }
+}
+
 #[test]
 fn a_finishing_stroke_steps_through_what_is_free_instead_of_page_by_page_under_a_low_cache_limit() {
     let [window, _] = finish_windows_under_a_low_cache_limit(1367, 1367);
