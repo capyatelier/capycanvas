@@ -4038,3 +4038,183 @@ fn partial_dry_preview_refuses_lower_page_across_chunks_and_child_only() {
         assert!(active.preview_slots.is_empty() && active.preview_fields[SECOND_HITS].is_empty());
     }
 }
+
+#[test]
+fn one_batch_dry_color_split_1000_slots_late_hdr_copy_groups_and_child_prefix() {
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let blue = [0.1, 0.2, 0.9, 1.0];
+    let hdr = [1.5, 0.2, 0.1, 1.0];
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+
+    {
+        let extent = [4248u32, 2832];
+        let doc = paint_document(extent, "1000-slot-split");
+        let tid = target(&doc);
+        let mut grid = Vec::with_capacity(1001);
+        for y in 0..25u32 {
+            for x in 0..40u32 {
+                grid.push(make_dab([32.0 + 64.0 * x as f32, 32.0 + 64.0 * y as f32], 10.0, red, 0.5, 0.5));
+            }
+        }
+        let mut blue_dab = make_dab([32.0, 32.0], 10.0, blue, 0.5, 0.5);
+        blue_dab.live = blue_dab.live.with_base_colors(Some([blue, blue]));
+        let mut one_batch = grid.clone();
+        one_batch.push(blue_dab);
+
+        let mut r_two = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+        submit_ready(&mut r_two, FramePacket {
+            reset_layers: true,
+            dabs: &grid,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, grid.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        assert_eq!(r_two.stamp.active.as_ref().unwrap().storage, StorageMode::Scalar);
+        assert_eq!(r_two.stamp.active.as_ref().unwrap().committed_slots.len(), 1000);
+        submit_ready(&mut r_two, FramePacket {
+            dabs: std::slice::from_ref(&blue_dab),
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+
+        let mut r_one = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+        submit_ready(&mut r_one, FramePacket {
+            reset_layers: true,
+            dabs: &one_batch,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, one_batch.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        {
+            let a = r_one.stamp.active.as_ref().unwrap();
+            assert_eq!(a.storage, StorageMode::ColorSdr);
+            assert!(a.mixed_primaries);
+            assert_eq!(a.committed_slots.len(), 1000);
+            assert_eq!(a.page_primary_mode([0, 0]), Some(StorageMode::ColorSdr));
+            assert_eq!(a.page_blocks[StorageMode::ColorSdr.index()].len(), 1, "only page [0,0] converted");
+            assert_eq!(a.page_blocks[StorageMode::Scalar.index()].len(), r_two.stamp.active.as_ref().unwrap().page_blocks[StorageMode::Scalar.index()].len());
+        }
+        let live_one = canonical_pixels(&mut r_one);
+        let live_two = canonical_pixels(&mut r_two);
+        assert!(pixel_at(&live_one, extent[0], 32, 32)[2] > pixel_at(&live_one, extent[0], 96, 32)[2]);
+        assert_pixels_exact(&live_one, &live_two, "1000-slot one-batch live matches two-step live");
+        drop(live_one);
+        drop(live_two);
+
+        submit_settled(&mut r_one, FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        });
+        submit_settled(&mut r_two, FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        });
+        assert_pixels_exact(&canonical_pixels(&mut r_one), &canonical_pixels(&mut r_two), "1000-slot one-batch settled matches two-step settled");
+    }
+
+    {
+        let extent = [1024u32, 256];
+        let doc = paint_document(extent, "late-hdr-split");
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+        let red_p0 = make_dab([32.0, 32.0], 14.0, red, 0.8, 0.8);
+        let mut same_rgb_diff_base = make_dab([96.0, 32.0], 14.0, red, 0.8, 0.8);
+        same_rgb_diff_base.live = same_rgb_diff_base.live.with_base_colors(Some([red, blue]));
+        let mut off_canvas_blue = make_dab([-200.0, -200.0], 10.0, blue, 0.8, 0.8);
+        off_canvas_blue.live = off_canvas_blue.live.with_base_colors(Some([blue, blue]));
+        let mut blue_p1 = make_dab([288.0, 32.0], 14.0, blue, 0.8, 0.8);
+        blue_p1.live = blue_p1.live.with_base_colors(Some([blue, blue]));
+        let return_red_p2 = make_dab([544.0, 32.0], 14.0, red, 0.8, 0.8);
+        let mut hdr_p3 = make_dab([800.0, 32.0], 14.0, hdr, 0.8, 0.8);
+        hdr_p3.live = hdr_p3.live.with_base_colors(Some([hdr, hdr]));
+        let dabs = [red_p0, same_rgb_diff_base, off_canvas_blue, blue_p1, return_red_p2, hdr_p3];
+        let slices = binning::plan_batch_slices(&style, &dabs, extent, false, RgbSpace::Srgb, SampleDepth::U8, None, true);
+        assert_eq!(slices.1, 3, "Scalar -> ColorSdr (keeps return-to-Down) -> ColorHdr16");
+        assert_eq!((slices.0[0].range, slices.0[0].storage), ((0, 3), StorageMode::Scalar));
+        assert_eq!((slices.0[1].range, slices.0[1].storage), ((3, 5), StorageMode::ColorSdr));
+        assert_eq!((slices.0[2].range, slices.0[2].storage), ((5, 6), StorageMode::ColorHdr16));
+
+        submit_ready(&mut r, FramePacket {
+            reset_layers: true,
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        let a = r.stamp.active.as_ref().unwrap();
+        assert_eq!(a.storage, StorageMode::ColorHdr16);
+        assert!(a.mixed_primaries);
+        assert_eq!(a.page_primary_mode([0, 0]), Some(StorageMode::Scalar));
+        assert_eq!(a.page_primary_mode([1, 0]), Some(StorageMode::ColorSdr));
+        assert_eq!(a.page_primary_mode([2, 0]), Some(StorageMode::ColorSdr));
+        assert_eq!(a.page_primary_mode([3, 0]), Some(StorageMode::ColorHdr16));
+
+        let same_only = [red_p0, same_rgb_diff_base, off_canvas_blue];
+        let same_slices = binning::plan_batch_slices(&style, &same_only, extent, false, RgbSpace::Srgb, SampleDepth::U8, None, true);
+        assert_eq!(same_slices.1, 1);
+        assert_eq!(same_slices.0[0].storage, StorageMode::Scalar);
+    }
+
+    {
+        let extent = [512u32, 256];
+        let mut sym_style = style.clone();
+        sym_style.symmetry = Some(layer_render::DabSymmetry {
+            guide: Symmetry { center: Point { x: 256.0, y: 128.0 }, axis: Point { x: 0.0, y: -1.0 }, mode: SymmetryMode::Mirror, sections: 2 },
+            placed: true,
+        });
+        let unfed_copy0 = make_dab([32.0, 32.0], 14.0, [0.0, 1.0, 0.0, 1.0], 0.0, 0.0);
+        let fed_red_copy1 = make_dab([480.0, 32.0], 14.0, red, 0.8, 0.8);
+        let mut off_copy0 = make_dab([-100.0, 32.0], 14.0, blue, 0.8, 0.8);
+        off_copy0.live = off_copy0.live.with_base_colors(Some([blue, blue]));
+        let mut vis_blue_copy1 = make_dab([400.0, 32.0], 14.0, blue, 0.8, 0.8);
+        vis_blue_copy1.live = vis_blue_copy1.live.with_base_colors(Some([blue, blue]));
+        let grouped = [unfed_copy0, fed_red_copy1, off_copy0, vis_blue_copy1];
+        let dec = binning::classify_batch_dabs(&sym_style, &grouped[..2], extent, false, RgbSpace::Srgb, SampleDepth::U8, None);
+        assert_eq!(dec.first_rgb, Some([red[0], red[1], red[2]]), "classify_batch_dabs skips unfed copy 0");
+        let slices = binning::plan_batch_slices(&sym_style, &grouped, extent, false, RgbSpace::Srgb, SampleDepth::U8, None, true);
+        assert_eq!(slices.1, 2);
+        assert_eq!((slices.0[0].range, slices.0[0].storage, slices.0[0].first_rgb), ((0, 2), StorageMode::Scalar, Some([red[0], red[1], red[2]])));
+        assert_eq!((slices.0[1].range, slices.0[1].storage), ((2, 4), StorageMode::ColorSdr));
+
+        let mut sec_style = style.clone();
+        sec_style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: style.clone(),
+            join: SecondBrushJoin::Multiply,
+            strength: 0.8,
+        }));
+        let child_pre = make_dab([32.0, 32.0], 14.0, red, 0.8, 0.8).as_second_tip();
+        let prim_red = make_dab([32.0, 32.0], 14.0, red, 0.8, 0.8);
+        let mut prim_blue = make_dab([288.0, 32.0], 14.0, blue, 0.8, 0.8);
+        prim_blue.live = prim_blue.live.with_base_colors(Some([blue, blue]));
+        let child_post = make_dab([288.0, 32.0], 14.0, blue, 0.8, 0.8).as_second_tip();
+        let mixed = [child_pre, prim_red, prim_blue, child_post];
+        let sec_slices = binning::plan_batch_slices(&sec_style, &mixed, extent, false, RgbSpace::Srgb, SampleDepth::U8, None, true);
+        assert_eq!(sec_slices.1, 2);
+        assert_eq!((sec_slices.0[0].range, sec_slices.0[0].storage), ((0, 2), StorageMode::Scalar));
+        assert_eq!((sec_slices.0[1].range, sec_slices.0[1].storage), ((2, 4), StorageMode::ColorSdr));
+
+        let doc = paint_document(extent, "child-prefix-multiply");
+        let tid = target(&doc);
+        let (mut r_one, mut r_two) = (
+            WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap(),
+            WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap(),
+        );
+        submit_ready(&mut r_one, FramePacket {
+            reset_layers: true,
+            dabs: &mixed,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, mixed.len() as u32, sec_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        submit_ready(&mut r_two, FramePacket {
+            reset_layers: true,
+            dabs: &mixed[..2],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 2, sec_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        submit_ready(&mut r_two, FramePacket {
+            dabs: &mixed[2..],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 2, sec_style, extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+        assert_pixels_exact(&canonical_pixels(&mut r_one), &canonical_pixels(&mut r_two), "child-prefix + Multiply one-batch matches two-step");
+    }
+}

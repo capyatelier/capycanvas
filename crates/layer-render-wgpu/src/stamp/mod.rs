@@ -14,7 +14,7 @@ use crate::{
     page_coordinates, page_rect, paper, residency, resident, submission::{self, ColorPass},
 };
 use binning::{
-    AccumUniform, BinnedBatch, CompactDab, CopyParams, FINISH_HARD_CUT, FINISH_INVERT_GRAIN,
+    AccumUniform, BatchSlices, BinnedBatch, CompactDab, CopyParams, FINISH_HARD_CUT, FINISH_INVERT_GRAIN,
     FINISH_NO_AA, FINISH_ORDERED, FINISH_PER_STROKE_GRAIN, FINISH_SHARP_GRAIN, FLAG_ALPHA_LOCKED,
     FLAG_CLASSIC_LOD, FLAG_DIRECT_FEEDBACK, FLAG_DIRECT_SEPARATE, FLAG_FRACTIONAL_CEILING,
     FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN, FLAG_NO_AA,
@@ -24,11 +24,12 @@ use binning::{
     RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
-    RESOLVE_SHARP_GRAIN, ResolveParams, SwatchReduceParams,
+    RESOLVE_SHARP_GRAIN, RawStorageSlice, ResolveParams, SwatchReduceParams,
     TileJob, WetBatch, WetDepositUniform, WetPickupDab, WetPickupUniform, WetPlot, WetWalkDab, WetWalkUniform, as_bytes,
-    bin_dabs_shifted, bin_wet_dabs, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
-    dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
-    hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
+    bin_dabs_shifted, bin_wet_dabs, classify_storage, classify_storage_for, contact_uniform,
+    dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, first_fed_rgb,
+    grain_lod, grain_mode_code, hairline, hairlines, max_storage, native_quant_params, needs_per_dab_blend,
+    pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, plan_batch_slices, resolve_batch_grain,
     RULE_UNIFORM_OVER, rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted,
     wet_paint_load, wet_unevened,
 };
@@ -868,20 +869,35 @@ fn stroke_fallback_rgb(
     style.stroke_color.map(|rgb| encode_dab_rgb(rgb, space, style.blend_space, style.mode))
 }
 
-fn first_fed_rgb(
-    style: &DabStyle,
-    dabs: &[Dab],
-    space: layer_core::color::RgbSpace,
-) -> Option<[f32; 3]> {
-    let rule = style.rendering.accumulation;
-    dabs.iter().find(|d| dab_is_fed(rule, d)).map(|d| {
-        encode_dab_rgb(
-            [d.color_rgba_linear[0], d.color_rgba_linear[1], d.color_rgba_linear[2]],
-            space,
-            style.blend_space,
-            style.mode,
-        )
-    })
+type LiveSlicePlan = (StorageMode, Option<[f32; 3]>, Option<(usize, usize)>);
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_batch_slices(
+    batch: &DabBatch, dabs: &[Dab], extent: [u32; 2], is_mask: bool, space: layer_core::color::RgbSpace,
+    depth: layer_core::color::SampleDepth, existing: Option<(StorageMode, [f32; 3])>, live_edit: bool,
+) -> (BatchSlices, Option<[f32; 3]>, Option<(usize, usize)>) {
+    let b_start = (batch.first_dab as usize).min(dabs.len());
+    let b_end = b_start.saturating_add(batch.dab_count as usize).min(dabs.len());
+    let allow = dry_color_growth(&batch.style, is_mask);
+    if !live_edit {
+        let mut planned = plan_batch_slices(&batch.style, &dabs[b_start..b_end], extent, is_mask, space, depth, existing, allow);
+        for s in &mut planned.0[..planned.1] { s.range = (b_start + s.range.0, b_start + s.range.1); }
+        return (planned, None, None);
+    }
+    let logical = plan_batch_slices(&batch.style, dabs, extent, is_mask, space, depth, None, allow);
+    let list = logical.as_slice();
+    let stroke_rgb = list[0].first_rgb;
+    let prefix = (list.len() > 1 && list[0].storage == StorageMode::Scalar).then_some(list[0].range);
+    if list.len() == 1 || b_start >= b_end {
+        return (BatchSlices::single(RawStorageSlice { range: (b_start, b_end), ..list[0] }), stroke_rgb, None);
+    }
+    let mut out = BatchSlices::empty();
+    for l in list {
+        let (s, e) = (b_start.max(l.range.0), b_end.min(l.range.1));
+        if s < e { out.push(RawStorageSlice { range: (s, e), ..*l }); }
+    }
+    if out.1 == 0 { out.push(RawStorageSlice { range: (b_start, b_end), storage: list[0].storage, first_rgb: None }); }
+    (out, stroke_rgb, prefix)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3331,46 +3347,41 @@ impl StampEngine {
                 if batch.kind != DabBatchKind::Persistent || !crate::is_stamp_batch(batch)
                     || crate::layer_masks::MaskRenderer::is_mask(packet.scene, batch.target) != is_mask
                 { continue; }
-                let range = packet.dabs.get(batch.first_dab as usize..batch.first_dab.saturating_add(batch.dab_count) as usize).unwrap_or_default();
-                let classify_dabs = if live_edit { packet.dabs } else { range };
                 let extent = packet.scene.target_extent(batch.target);
-                let continues = sim.as_ref().is_some_and(|s| s.0 == batch.target && s.1 == batch.stroke_id);
-                let empty_stroke = continues && !sim.as_ref().unwrap().4;
-                let prev_storage = sim.as_ref().filter(|_| continues).map(|s| s.2);
-                let resident_modes = sim.as_ref().filter(|_| continues).map_or([false; StorageMode::COUNT], |s| s.6);
-                let existing = sim.as_ref().filter(|s| continues && s.4).map(|s| (s.2, s.3));
-                let decision = classify_batch_dabs(&batch.style, classify_dabs, extent, is_mask, space, depth, existing);
+                let existing0 = sim.as_ref().filter(|s| s.0 == batch.target && s.1 == batch.stroke_id && s.4).map(|s| (s.2, s.3));
+                let (slices, live_rgb, live_prefix) = resolve_batch_slices(batch, packet.dabs, extent, is_mask, space, depth, existing0, live_edit);
                 let (wet_mix, edged, second) = (!is_mask && batch.style.stamp_wet_mix(), wet_edge(&batch.style, is_mask), second_field(&batch.style, is_mask));
-                let has_primary = decision.first_rgb.is_some();
-                let promote = continues && !empty_stroke && has_primary && decision.storage.rank() > prev_storage.unwrap().rank();
-                let partial_rise = promote && dry_color_growth(&batch.style, is_mask) && decision.storage.rank() > StorageMode::Scalar.rank();
-                let mixed = sim.as_ref().filter(|_| continues).is_some_and(|s| s.5) || partial_rise;
-                let storage = if has_primary { decision.storage } else { prev_storage.unwrap_or(decision.storage) };
-                let reduced = (!wet_mix).then(|| qualify::static_reduced_mode_for_style(&batch.style, is_mask)).flatten();
-                visit(&BatchClass { batch, is_mask, dabs: range, extent, continues, empty_stroke, prev_storage, storage, mixed, resident_modes, has_primary, promote, wet_mix, edged, second, reduced });
-                if let Some(rgb) = decision.first_rgb {
-                    if !continues {
-                        let mut modes = [false; StorageMode::COUNT];
-                        modes[decision.storage.index()] = true;
-                        sim = Some((batch.target, batch.stroke_id, decision.storage, rgb, true, false, modes));
-                    } else if let Some(s) = sim.as_mut() {
-                        if !s.4 {
-                            s.2 = decision.storage;
-                            s.3 = rgb;
-                            s.5 = false;
-                            s.6 = [false; StorageMode::COUNT];
-                            s.6[decision.storage.index()] = true;
-                        } else if promote {
-                            s.2 = decision.storage;
-                            if partial_rise { s.5 = true; } else { s.5 = false; s.6 = [false; StorageMode::COUNT]; }
-                            s.6[decision.storage.index()] = true;
+                let reduced_style = (!wet_mix).then(|| qualify::static_reduced_mode_for_style(&batch.style, is_mask)).flatten();
+                for (slice_idx, slice) in slices.as_slice().iter().enumerate() {
+                    let range = packet.dabs.get(slice.range.0..slice.range.1).unwrap_or_default();
+                    let continues = sim.as_ref().is_some_and(|st| st.0 == batch.target && st.1 == batch.stroke_id);
+                    let empty_stroke = continues && !sim.as_ref().unwrap().4;
+                    let prev_storage = sim.as_ref().filter(|_| continues).map(|st| st.2);
+                    let resident_modes = sim.as_ref().filter(|_| continues).map_or([false; StorageMode::COUNT], |st| st.6);
+                    let has_primary = !range.is_empty() && slice.first_rgb.is_some();
+                    let target_storage = prev_storage.map_or(slice.storage, |prev| max_storage(prev, slice.storage));
+                    let promote = continues && !empty_stroke && has_primary && target_storage.rank() > prev_storage.unwrap().rank();
+                    let partial_rise = promote && dry_color_growth(&batch.style, is_mask) && target_storage.rank() > StorageMode::Scalar.rank();
+                    let mixed = sim.as_ref().filter(|_| continues).is_some_and(|st| st.5) || partial_rise;
+                    let storage = if has_primary { target_storage } else { prev_storage.unwrap_or(slice.storage) };
+                    let reduced = if !live_edit || (live_prefix.is_some() && slice.storage == StorageMode::Scalar) { reduced_style } else { None };
+                    let stroke_end = batch.stroke_end && slice_idx + 1 == slices.1;
+                    visit(&BatchClass { batch, is_mask, dabs: range, extent, continues, empty_stroke, prev_storage, storage, mixed, resident_modes, has_primary, promote, wet_mix, edged, second, reduced, stroke_end });
+                    if let Some(rgb) = has_primary.then_some(live_rgb.or(slice.first_rgb)).flatten() {
+                        if !continues {
+                            let mut modes = [false; StorageMode::COUNT];
+                            modes[storage.index()] = true;
+                            sim = Some((batch.target, batch.stroke_id, storage, rgb, true, false, modes));
+                        } else if let Some(st) = sim.as_mut() {
+                            if !st.4 { (st.2, st.3, st.5, st.6) = (storage, rgb, false, [false; StorageMode::COUNT]); st.6[storage.index()] = true; }
+                            else if promote { st.2 = storage; if partial_rise { st.5 = true; } else { st.5 = false; st.6 = [false; StorageMode::COUNT]; } st.6[storage.index()] = true; }
+                            st.4 = true;
                         }
-                        s.4 = true;
+                    } else if !continues && second.is_some() && range.iter().any(|d| d.is_second_tip()) {
+                        sim = Some((batch.target, batch.stroke_id, slice.storage, [0.0; 3], false, false, [false; StorageMode::COUNT]));
                     }
-                } else if !continues && second.is_some() && range.iter().any(|d| d.is_second_tip()) {
-                    sim = Some((batch.target, batch.stroke_id, decision.storage, [0.0; 3], false, false, [false; StorageMode::COUNT]));
+                    if stroke_end { sim = None; }
                 }
-                if batch.stroke_end { sim = None; }
             }
         }
     }
@@ -3582,10 +3593,14 @@ impl StampEngine {
     }
 
     fn clear_preview_for(&mut self, frame_sub: Option<submission::Submission>) {
+        self.clear_active_preview(frame_sub, true);
+    }
+
+    fn clear_active_preview(&mut self, frame_sub: Option<submission::Submission>, drop_if_empty: bool) {
         let Some(active) = self.active.as_ref() else {
             return;
         };
-        let committed_empty = active.committed_empty();
+        let committed_empty = drop_if_empty && active.committed_empty();
         if committed_empty
             && let Some(frame) = frame_sub
         {
@@ -3999,7 +4014,7 @@ struct BatchClass<'a> {
     continues: bool, empty_stroke: bool, prev_storage: Option<StorageMode>, storage: StorageMode,
     mixed: bool, resident_modes: [bool; StorageMode::COUNT],
     has_primary: bool, promote: bool, wet_mix: bool, edged: bool,
-    second: Option<&'a layer_render::SecondBrushStyle>, reduced: Option<StorageMode>,
+    second: Option<&'a layer_render::SecondBrushStyle>, reduced: Option<StorageMode>, stroke_end: bool,
 }
 
 struct PageBits { pw: u32, ph: u32, stride: usize, words: Vec<u64> }
@@ -5475,13 +5490,14 @@ impl WgpuRasterizer {
             entry.2 = entry.2.max(res);
         };
         let live_edit = self.live_edit_frame.is_some();
+        let live_unclipped = self.live_edit_frame.is_none_or(|f| f.sub_range.is_none());
         self.stamp.walk_packet_batches(&packet, reset, self.device.working_space(), self.document_color.depth, live_edit, None, |c| {
             if !c.continues { flush(&mut cur, &mut rooms, &mut total); }
-            if c.dabs.is_empty() { if c.batch.stroke_end { flush(&mut cur, &mut rooms, &mut total); } return; }
+            if c.dabs.is_empty() { if c.stroke_end { flush(&mut cur, &mut rooms, &mut total); } return; }
             let empty_active = c.empty_stroke || active.is_some_and(|a| a.target == c.batch.target && a.stroke_id == c.batch.stroke_id && a.committed_slots.is_empty());
             let st = cur.get_or_insert_with(|| StrokePages {
                 target: c.batch.target, stroke_id: c.batch.stroke_id, extent: c.extent,
-                reduced: if c.continues && !empty_active { c.prev_storage.filter(|m| m.is_reduced()) } else if !live_edit { c.reduced } else { None },
+                reduced: if c.continues && !empty_active { c.prev_storage.filter(|m| m.is_reduced()) } else if !live_edit || live_unclipped { c.reduced } else { None },
                 modes: std::array::from_fn(|_| None),
             });
             let (pm, s_idx) = (c.storage, StorageMode::Scalar.index());
@@ -5528,7 +5544,7 @@ impl WgpuRasterizer {
                     st.modes[s_idx].as_mut().unwrap().0.mark_dab(second_hit_dab(&dab), ss, c.extent, 0);
                 }
             }
-            if c.batch.stroke_end { flush(&mut cur, &mut rooms, &mut total); }
+            if c.stroke_end { flush(&mut cur, &mut rooms, &mut total); }
         });
         flush(&mut cur, &mut rooms, &mut total);
         if total > 0 && total < u64::MAX {
@@ -5555,26 +5571,50 @@ impl WgpuRasterizer {
         view: layer_render::ViewState,
         allow_display_preview: bool,
     ) -> Result<PixelRect, GpuRasterError> {
-        let range = &dabs[batch.first_dab as usize..][..batch.dab_count as usize];
+        let b_start = (batch.first_dab as usize).min(dabs.len());
+        let b_end = b_start.saturating_add(batch.dab_count as usize).min(dabs.len());
+        let range = &dabs[b_start..b_end];
         if preview && let Some(active) = self.stamp.active.as_ref().filter(|a| a.target == batch.target && a.stroke_id == batch.stroke_id)
             && active.preview_dabs_require_promotion(&batch.style, range, active.extent, active.storage)
         {
             return Ok(PixelRect::EMPTY);
         }
-        let is_mask = batch.target.is_coverage();
-        let split = range.iter().any(|dab| dab.is_second_tip())
-            .then(|| range.iter().partition::<Vec<Dab>, _>(|dab| dab.is_second_tip()));
-        let (hits, primaries) = split.as_ref().map_or((&[][..], range), |(hits, primaries)| (hits, primaries));
-        let opens = !hits.is_empty() && second_field(&batch.style, is_mask).is_some();
-        let damage = self.encode_stamp_primaries(encoder, batch, primaries, dabs, opens, preview, view, allow_display_preview)?;
-        if !damage.is_empty()
-            && wet_edge(&batch.style, is_mask)
-            && !self.encode_edge_depth(encoder, &batch.style, is_mask, primaries, dabs, preview)?
-        {
-            return Ok(PixelRect::EMPTY);
+        let (is_mask, extent, live_edit) = (batch.target.is_coverage(), self.target_extent(batch.target), self.live_edit_frame.is_some());
+        let (slices, live_rgb, live_prefix) = if preview || !(live_edit || range.iter().any(|d| d.live.has_colors)) {
+            (BatchSlices::single(RawStorageSlice { range: (b_start, b_end), storage: StorageMode::Scalar, first_rgb: None }), None, None)
+        } else {
+            let existing = self.stamp.active.as_ref()
+                .filter(|a| a.target == batch.target && a.stroke_id == batch.stroke_id && !a.committed_slots.is_empty())
+                .map(|a| (a.storage, a.constant_rgb));
+            resolve_batch_slices(batch, dabs, extent, is_mask, self.device.working_space(), self.document_color.depth, existing, live_edit)
+        };
+        let mut total_damage = PixelRect::EMPTY;
+        for (idx, slice) in slices.as_slice().iter().enumerate() {
+            let (s, e) = slice.range;
+            let sub_range = &dabs[s..e];
+            let sub_batch = (slices.1 > 1).then(|| layer_render::DabBatch {
+                stroke_start: batch.stroke_start && idx == 0,
+                stroke_end: batch.stroke_end && idx + 1 == slices.1,
+                first_dab: s as u32, dab_count: (e - s) as u32,
+                first_stroke_dab: batch.first_stroke_dab.saturating_add((s - b_start) as u64),
+                ..batch.clone()
+            });
+            let cur_batch = sub_batch.as_ref().unwrap_or(batch);
+            let live_plan = (!preview && live_edit).then_some((slice.storage, live_rgb, live_prefix.filter(|_| slice.storage == StorageMode::Scalar)));
+            let split = sub_range.iter().any(|dab| dab.is_second_tip())
+                .then(|| sub_range.iter().partition::<Vec<Dab>, _>(|dab| dab.is_second_tip()));
+            let (hits, primaries) = split.as_ref().map_or((&[][..], sub_range), |(hits, primaries)| (hits, primaries));
+            let opens = !hits.is_empty() && second_field(&cur_batch.style, is_mask).is_some();
+            let damage = self.encode_stamp_primaries(encoder, cur_batch, primaries, dabs, opens, preview, view, allow_display_preview, live_plan)?;
+            if !damage.is_empty() && wet_edge(&cur_batch.style, is_mask)
+                && !self.encode_edge_depth(encoder, &cur_batch.style, is_mask, primaries, dabs, preview)?
+            {
+                return Ok(PixelRect::EMPTY);
+            }
+            let slice_damage = if hits.is_empty() { damage } else { damage.union(self.encode_second_hits(encoder, cur_batch, hits, dabs, preview)?) };
+            total_damage = total_damage.union(slice_damage);
         }
-        if hits.is_empty() { return Ok(damage); }
-        Ok(damage.union(self.encode_second_hits(encoder, batch, hits, dabs, preview)?))
+        Ok(total_damage)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5588,6 +5628,7 @@ impl WgpuRasterizer {
         preview: bool,
         view: layer_render::ViewState,
         allow_display_preview: bool,
+        live_plan: Option<LiveSlicePlan>,
     ) -> Result<PixelRect, GpuRasterError> {
         self.stamp.reconcile_pools();
         let extent = self.target_extent(batch.target);
@@ -5713,68 +5754,62 @@ impl WgpuRasterizer {
             && (!preview || (a.preview_slots.is_empty() && a.display_preview_slots.is_empty())));
         let (planned_storage, mut next_reduced, promote_needed, constant_rgb) = if let Some(active) = active.filter(|_| !active_empty) {
             if active.storage.is_reduced() {
-                let checked = active.reduced.as_ref().and_then(|cert| {
-                    qualify::check_batch_cert(
-                        cert.plan,
-                        cert.pitch,
-                        Some(cert),
-                        &style,
-                        slice,
-                        &tip,
-                        grain_identity,
-                        extent,
-                        space,
-                        is_mask,
-                        is_float,
-                        relief,
-                        active.constant_rgb,
-                    )
-                });
+                let checked = live_plan.is_none_or(|(m, _, _)| m.rank() <= StorageMode::Scalar.rank())
+                    .then_some(active.reduced.as_ref()).flatten()
+                    .and_then(|cert| qualify::check_batch_cert(
+                        cert.plan, cert.pitch, Some(cert), &style, slice, &tip,
+                        grain_identity, extent, space, is_mask, is_float, relief, active.constant_rgb,
+                    ));
                 if let Some(updated) = checked {
                     (active.storage, Some(updated), false, active.constant_rgb)
                 } else {
-                    let full = classify_storage_for(
-                        &style,
-                        slice,
-                        is_mask,
-                        space,
-                        doc_depth,
-                        Some((active.storage, active.constant_rgb)),
+                    let full = live_plan.map_or_else(
+                        || classify_storage_for(&style, slice, is_mask, space, doc_depth, Some((active.storage, active.constant_rgb))),
+                        |(m, _, _)| m,
                     );
                     (full, None, true, active.constant_rgb)
                 }
             } else {
-                let (target_mode, promote) = self.stamp.required_storage(
-                    batch.target,
-                    batch.stroke_id,
-                    &style,
-                    slice,
-                    is_mask,
-                    space,
-                    doc_depth,
-                );
+                let (target_mode, promote) = match live_plan {
+                    Some((m, _, _)) => (m, m.rank() > active.storage.rank()),
+                    None => self.stamp.required_storage(batch.target, batch.stroke_id, &style, slice, is_mask, space, doc_depth),
+                };
                 let planned = if promote { target_mode } else { active.storage };
                 (planned, active.reduced.clone(), promote, active.constant_rgb)
             }
         } else {
             let mut whole = std::borrow::Cow::Borrowed(slice);
-            if self.live_edit_frame.is_some() && all_dabs.len() != raw_slice.len() {
+            if live_plan.is_none() && self.live_edit_frame.is_some() && all_dabs.len() != raw_slice.len() {
                 whole = binning::filter_active_dabs(&style, all_dabs, extent);
                 if disk_clip_mask && batch.style.opacity != 1.0 {
                     for dab in whole.to_mut() { dab.flow *= batch.style.opacity; }
                 }
             }
-            let rgb = first_fed_rgb(&style, &whole, space)
+            let rgb = live_plan.and_then(|(_, rgb, _)| rgb)
+                .or_else(|| first_fed_rgb(&style, &whole, space))
                 .or(active.map(|a| a.constant_rgb))
                 .or_else(|| stroke_fallback_rgb(&style, space))
                 .unwrap_or([0.0; 3]);
             let depth = active.map_or(grain_depth, |a| a.grain_depth);
-            let cert = self.live_edit_frame.is_none().then(|| qualify::try_initial_reduced(
-                &style, &whole, &tip, grain_identity, extent, space, is_mask, is_float, depth, relief, rgb,
-            )).flatten();
+            let cert = match live_plan {
+                Some((_, _, Some((ps, pe)))) if sub_range.is_none() => qualify::try_initial_reduced(
+                    &style, &binning::filter_active_dabs(&style, &all_dabs[ps..pe], extent),
+                    &tip, grain_identity, extent, space, is_mask, is_float, depth, relief, rgb,
+                ),
+                Some(_) => None,
+                None => self.live_edit_frame.is_none().then(|| qualify::try_initial_reduced(
+                    &style, &whole, &tip, grain_identity, extent, space, is_mask, is_float, depth, relief, rgb,
+                )).flatten(),
+            };
             match cert {
                 Some(cert) => (cert.plan.mode, Some(cert), false, rgb),
-                None => (classify_storage(&style, &whole, is_mask, space, doc_depth), None, false, rgb),
+                None => {
+                    let mode = live_plan.map_or_else(
+                        || classify_storage(&style, &whole, is_mask, space, doc_depth),
+                        |(m, _, _)| active.map_or(m, |a| max_storage(a.storage, m)),
+                    );
+                    (mode, None, false, rgb)
+                }
             }
         };
 
@@ -5954,13 +5989,15 @@ impl WgpuRasterizer {
                 if !need_new && !preview {
                     if active_empty {
                         let _ = self.stamp.note_preview_clear_damage();
-                        self.stamp.clear_preview_for(Some(encoder.submission()));
+                        self.stamp.clear_active_preview(Some(encoder.submission()), false);
                         let active = self.stamp.active.as_mut().unwrap();
                         active.storage = planned_storage;
                         active.mixed_primaries = false;
                         active.reduced = next_reduced.take();
                         active.saved_reduced = None;
-                        if let Some(rgb) = first_fed_rgb(&style, slice, space) {
+                        if live_plan.and_then(|(_, rgb, _)| rgb).is_none()
+                            && let Some(rgb) = first_fed_rgb(&style, slice, space)
+                        {
                             active.constant_rgb = rgb;
                         }
                     } else if promote_needed {

@@ -213,7 +213,7 @@ impl ActiveStroke {
             && matches!(self.target, SourceTarget::Paint(_) | SourceTarget::Coverage(_))
     }
     fn accepts_live_pigment(&self) -> bool {
-        !self.brush.is_stamp() && self.tool == StrokeTool::Brush && matches!(self.target, SourceTarget::Paint(_)) && self.brush.color_rgba_linear[3] > 0.0
+        crate::live_edit::accepts_live_pigment(&self.brush, self.tool, self.target, self.style.retouch.is_some(), self.brush.color_rgba_linear[3])
     }
     fn resolve_live_ink(&self, raw_ink: StrokeInk) -> Option<StrokeInk> {
         if !self.accepts_live_ink() { return None; }
@@ -6301,6 +6301,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let is_stamp = stroke.brush.is_stamp();
         let tile_bound = active.room.bound(&active.before);
         let stroke_drawn_complete = !active.room.refused && active.persistent_started;
+        let published_paint_color = active.persistent_started.then_some(active.paint_color).flatten().zip(last_fed_ink).map(|(down_color, [primary, _])| {
+            if primary != down_primary {
+                layer_core::color::RgbColor::from_linear(self.document().composition().color.space, primary).unwrap_or(down_color)
+            } else { down_color }
+        });
         if is_stamp {
             let expected_owner = self.document().owner;
             let publication = layer_core::raster::RasterRevision::pending();
@@ -6309,7 +6314,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 active.id,
                 Some(publication.clone()),
                 expected_owner,
-                active.paint_color,
+                published_paint_color,
                 active.persistent_started,
             );
             let completed_stroke = self.capture_live_pending_original(
@@ -6411,16 +6416,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.completed_clone_start = active.clone_start;
         self.completed_publication = Some(publication);
         self.completed_extra_publications = extra_publications;
-        if active.persistent_started
-            && let Some(down_color) = active.paint_color
-            && let Some([primary, _]) = last_fed_ink
-        {
-            let space = self.document().composition().color.space;
-            let color = if primary != down_primary {
-                layer_core::color::RgbColor::from_linear(space, primary).unwrap_or(down_color)
-            } else {
-                down_color
-            };
+        if let Some(color) = published_paint_color {
             self.used_colors.retain(|c| *c != color);
             if self.used_colors.len() == 64 {
                 self.used_colors.remove(0);
@@ -23114,7 +23110,8 @@ mod tests {
         assert!(paint_s.ink_changes.is_some());
         assert!(paint_d.first().unwrap().flow < 0.3 && paint_d.last().unwrap().flow > 0.85);
         assert!(paint_d.last().unwrap().radii[0] * 2.0 > 55.0, "stamp size follows live changes");
-        assert_eq!(paint_d.last().unwrap().color_rgba_linear[..3], [0.8, 0.2, 0.1], "stamp color stays at Down until 5B");
+        assert_eq!(paint_d.first().unwrap().color_rgba_linear[..3], [0.8, 0.2, 0.1]);
+        assert_eq!(paint_d.last().unwrap().color_rgba_linear[..3], [0.1, 0.8, 0.2]);
 
         let (mask_s, mask_d) = run_case(dry_stamp.clone(), StrokeTool::Brush, true, None);
         assert!(mask_s.ink_changes.is_some());
@@ -23149,6 +23146,7 @@ mod tests {
         assert!(tm_s.ink_changes.is_some());
         assert!(tm_d.last().unwrap().radii[0] * 2.0 > 55.0, "threshold brush follows Size");
         assert!(tm_d.iter().all(|d| (d.flow - 0.2).abs() < 1e-4));
+        assert_eq!(tm_d.last().unwrap().color_rgba_linear[..3], [0.1, 0.8, 0.2], "threshold freezes Strength while pigment moves");
 
         let mut thresh_child = dry_stamp.clone();
         let mut child_t = dry_stamp.clone();
@@ -23166,6 +23164,7 @@ mod tests {
         let (tc_s, tc_d) = run_case(thresh_child.clone(), StrokeTool::Brush, false, None);
         assert!(tc_s.ink_changes.is_some(), "threshold child follows Size while keeping both tips at Down Strength");
         assert!(tc_d.iter().all(|d| (d.flow - 0.2).abs() < 1e-4));
+        assert!(tc_d.iter().filter(|d| !d.is_second_tip()).all(|d| d.color_rgba_linear[..3] == [0.8, 0.2, 0.1]), "active Normal keeps pigment at Down");
 
         let (tc_mask_s, tc_mask_d) = run_case(thresh_child, StrokeTool::Brush, true, None);
         assert!(tc_mask_s.ink_changes.is_some(), "mask disables child so main follows Strength");
@@ -25080,7 +25079,7 @@ mod tests {
             direct
         };
 
-        for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Pencil] {
+        for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Pencil, DefaultBrushPreset::Paintbrush] {
             for taper_mode in [layer_core::TaperMode::Off, layer_core::TaperMode::Fixed] {
                 let tag = format!("{preset:?} {taper_mode:?}");
                 let (mut eng, brush, style) = run_case(preset, taper_mode, None, &[
@@ -25129,12 +25128,22 @@ mod tests {
                 assert!(close_rgb(settled_on.last().unwrap().color_rgba_linear, green), "{tag}: last on-target blue becomes green: {:?}", settled_on.last().unwrap().color_rgba_linear);
 
                 let (mut eng, _, _) = run_case(preset, taper_mode, None, &[
-                    (1, PenPhase::Down, 490.0, None, false),
-                    (2, PenPhase::Move, 518.0, Some(blue), false),
-                    (3, PenPhase::Up, 518.0, None, false),
+                    (1, PenPhase::Down, 400.0, None, false),
+                    (2, PenPhase::Move, 513.0, Some(blue), false),
+                    (3, PenPhase::Move, 560.0, None, false),
+                    (4, PenPhase::Up, 560.0, None, false),
                 ]);
-                assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![blue_color], "{tag}: inside-to-outside-center sweep crossing edge records blue");
+                assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![blue_color], "{tag}: outside-center print reaching edge records blue");
                 assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, blue);
+                if !brush.is_stamp() {
+                    let (mut eng, _, _) = run_case(preset, taper_mode, None, &[
+                        (1, PenPhase::Down, 490.0, None, false),
+                        (2, PenPhase::Move, 518.0, Some(blue), false),
+                        (3, PenPhase::Up, 518.0, None, false),
+                    ]);
+                    assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![blue_color], "{tag}: inside-to-outside-center sweep crossing edge records blue");
+                    assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, blue);
+                }
 
                 let (mut eng, _, _) = run_case(preset, taper_mode, None, &[
                     (1, PenPhase::Down, 350.0, None, true),
@@ -25154,6 +25163,493 @@ mod tests {
                 assert!(eng.take_used_colors().next().is_none(), "{tag}: entirely outside contact adds no used color");
                 assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, red, "{tag}: entirely outside contact falls back to Down red");
             }
+        }
+    }
+
+    #[test]
+    fn stamp_live_pigment_taper_spray_mirror_secondary_picture_and_publication() {
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.2, 0.9, 1.0];
+        let green = [0.1, 0.85, 0.2, 1.0];
+        let yellow = [0.9, 0.85, 0.1, 1.0];
+        let purple = [0.6, 0.1, 0.8, 1.0];
+        let srgb = layer_core::color::RgbSpace::Srgb;
+        let red_c = layer_core::color::RgbColor::from_linear(srgb, red).unwrap();
+        let blue_c = layer_core::color::RgbColor::from_linear(srgb, blue).unwrap();
+        let green_c = layer_core::color::RgbColor::from_linear(srgb, green).unwrap();
+
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, ts_ms: u64| PenEvent {
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: ts_ms * 1_000_000,
+            view_revision: 0,
+            surface_position: Point { x, y },
+            pressure: 0.9,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase,
+            tool: ToolKind::Pen,
+            flags: SampleFlags::PRIMARY,
+        };
+
+        for with_multiply in [false, true] {
+            let (mut inp, mut eng) = engine("stamp-pigment-mirror-taper", 512, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+            brush.diameter = 20.0;
+            brush.spacing = 0.25;
+            brush.flow = 0.7;
+            brush.color_rgba_linear = red;
+            brush.stabilization.strength = 0.0;
+            brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2.0, 2.0], ..Default::default() };
+            brush.grain = Some(layer_core::BrushGrain {
+                placement: layer_core::GrainPlacement::FollowsStroke,
+                repeat_length: 2.0,
+                depth: 0.6,
+                ..Default::default()
+            });
+            if with_multiply {
+                let mut child = brush.clone();
+                child.grain = None;
+                child.taper = Default::default();
+                brush.second_brush = Some(layer_core::BrushSecond {
+                    brush: Box::new(child),
+                    join: layer_core::SecondBrushJoin::Multiply,
+                    strength: 0.8,
+                    size_ratio: 1.0,
+                    size_offset: 0.0,
+                    main_size: None,
+                    main_flow: None,
+                });
+            }
+            eng.apply_edit(rulers_edit(eng.document(), vec![mirrored_at(256.0)])).unwrap();
+            eng.set_paint_color(red_c);
+            eng.set_brush(brush.clone()).unwrap();
+
+            let base_ink = StrokeInk::from_brush(&brush);
+            for (seq, phase, x, ink) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 80.0, None),
+                (3, PenPhase::Move, 120.0, Some(StrokeInk { color: blue, diameter: 28.0, ..base_ink })),
+                (4, PenPhase::Move, 160.0, None),
+                (5, PenPhase::Move, 200.0, Some(StrokeInk { color: green, diameter: 28.0, ..base_ink })),
+                (6, PenPhase::Up, 230.0, None),
+            ] {
+                let ev = mk(seq, phase, x, 100.0, seq * 16);
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+            }
+            eng.render_frame_at(128_000_000).unwrap();
+            let local = eng.backend.persistent.clone();
+            let local_main: Vec<Dab> = local.iter().copied().filter(|d| !d.is_second_tip()).collect();
+            assert!(!local_main.is_empty());
+            assert_eq!(local_main.first().unwrap().live.base_colors(), None);
+            assert!(local_main.iter().any(|d| d.live.base_colors().is_some_and(|p| p[0] == blue)));
+            assert!(local_main.iter().any(|d| d.live.base_colors().is_some_and(|p| p[0] == green)));
+            if with_multiply {
+                assert!(local.iter().filter(|d| d.is_second_tip()).all(|d| d.live.base_colors().is_none()));
+            }
+            assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![green_c]);
+            assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, green);
+
+            assert_eq!(
+                eng.settle_last_stroke(crate::LiveBrushEdit::ink_color(false, [yellow[0], yellow[1], yellow[2]])),
+                crate::LiveEditSubmitResult::Accepted,
+            );
+            eng.render_frame_at(160_000_000).unwrap();
+            let job = eng.take_live_edit_dab_job().expect("color shift job");
+            let job_id = job.id;
+            let wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+            let out = job.run();
+            let direct = out.0.as_ref().unwrap().0.clone();
+            assert_eq!(direct, wire, "multiply={with_multiply}: worker matches direct including Follows Stroke periods and live fields");
+            let direct_main: Vec<Dab> = direct.iter().copied().filter(|d| !d.is_second_tip()).collect();
+            assert_eq!(direct_main.last().unwrap().color_rgba_linear[..3], yellow[..3]);
+            assert_ne!(direct_main.first().unwrap().color_rgba_linear[..3], yellow[..3]);
+            assert_eq!(
+                direct_main.iter().map(|d| d.previous[0].to_bits()).collect::<Vec<_>>(),
+                local_main.iter().step_by(2).map(|d| d.previous[0].to_bits()).collect::<Vec<_>>(),
+            );
+            eng.complete_live_edit_dab_job(job_id, out);
+            for step in 1..=6u64 { eng.render_frame_at(160_000_000 + step * 16_000_000).unwrap(); }
+            assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, yellow);
+
+            let mut bigger = eng.live_edit_accepted_brush().unwrap().clone();
+            bigger.diameter = 40.0;
+            assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(bigger)), crate::LiveEditSubmitResult::Accepted);
+            eng.render_frame_at(300_000_000).unwrap();
+            let job2 = eng.take_live_edit_dab_job().expect("second size edit job");
+            let wire2 = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job2.encode_request().unwrap())).0.unwrap().0;
+            let direct2 = job2.run().0.unwrap().0;
+            assert_eq!(direct2, wire2);
+            let last2 = direct2.iter().rev().find(|d| !d.is_second_tip()).copied().unwrap();
+            assert_eq!(last2.color_rgba_linear[..3], yellow[..3]);
+            let (_, style2) = crate::live_edit::resolve_live_brush_and_style(
+                eng.backend(), eng.document(), eng.live_edit.editable.as_ref().unwrap(),
+                eng.live_edit_accepted_brush().unwrap(), None,
+            ).unwrap();
+            assert_ne!(style2.stroke_color.unwrap(), [yellow[0], yellow[1], yellow[2]], "fallback stroke_color uses restyled shifted Down, not last color");
+        }
+
+        let (mut tin, mut teng) = engine("stamp-thin-pins-small-pigment-step", 512, 256);
+        let mut thin_b = layer_core::BrushSnapshot {
+            diameter: 20.0, spacing: 0.1, flow: 0.25, opacity: 1.0, stamp_opacity: 1.0, hardness: 0.3,
+            color_rgba_linear: [0.5, 0.5, 0.5, 1.0], mappings: Arc::from([layer_core::BrushMapping::pressure_size()]),
+            taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [10.0, 10.0], pointiness: 0.5, ..Default::default() },
+            ..Default::default()
+        };
+        thin_b.stabilization.strength = 0.0;
+        let tiny_shift = [0.51, 0.5, 0.5, 1.0];
+        teng.set_brush(thin_b.clone()).unwrap();
+        for i in 0..16u64 {
+            let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+            let ev = mk(i + 1, phase, 20.0 + i as f32 * 10.0, 80.0, (i + 1) * 10);
+            tin.push(ev).unwrap();
+            teng.capture_queued_contact(ev);
+            if i == 8 { teng.queue_ink_change(ev, StrokeInk { color: tiny_shift, ..StrokeInk::from_brush(&thin_b) }); }
+        }
+        teng.render_frame_at(170_000_000).unwrap();
+        let prev_dabs = teng.backend.preview.clone();
+        assert!(prev_dabs.iter().any(|d| d.live.base_colors().is_none()), "preview keeps pre-step color");
+        assert!(prev_dabs.iter().any(|d| d.live.base_colors().is_some_and(|p| p[0] == tiny_shift)), "preview pins small pigment step despite same_look tolerance");
+
+        let (mut sin, mut seng) = engine("stamp-spray-timed-final-and-silent-tail", 512, 256);
+        seng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut spray = default_brush(DefaultBrushPreset::Paintbrush);
+        spray.diameter = 18.0;
+        spray.flow = 0.8;
+        spray.color_rgba_linear = red;
+        spray.stabilization.strength = 0.0;
+        spray.path.continuous_rate_hz = 25.0;
+        spray.taper.mode = layer_core::TaperMode::Off;
+        seng.set_paint_color(red_c);
+        seng.set_brush(spray.clone()).unwrap();
+        let down_ev = mk(1, PenPhase::Down, 100.0, 100.0, 10);
+        sin.push(down_ev).unwrap();
+        seng.capture_queued_contact(down_ev);
+        seng.render_frame_at(10_000_000).unwrap();
+        seng.set_held_ink((1, 1), StrokeInk { color: blue, ..StrokeInk::from_brush(&spray) });
+        seng.render_frame_at(220_000_000).unwrap();
+        seng.set_held_ink((1, 1), StrokeInk { flow: 0.0, color: green, ..StrokeInk::from_brush(&spray) });
+        seng.render_frame_at(320_000_000).unwrap();
+        let up_ev = mk(2, PenPhase::Up, 100.0, 100.0, 330);
+        sin.push(up_ev).unwrap();
+        seng.capture_queued_contact(up_ev);
+        seng.render_frame_at(340_000_000).unwrap();
+        assert_eq!(seng.take_used_colors().collect::<Vec<_>>(), vec![blue_c], "silent timed green tail must leave last fed at timed blue");
+        assert_eq!(seng.live_edit_accepted_brush().unwrap().color_rgba_linear, blue);
+        assert_eq!(seng.settle_last_stroke(crate::LiveBrushEdit::replace(seng.live_edit_accepted_brush().unwrap().clone())), crate::LiveEditSubmitResult::Accepted);
+        seng.render_frame_at(360_000_000).unwrap();
+        let sjob = seng.take_live_edit_dab_job().expect("spray worker job");
+        let swire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(sjob.encode_request().unwrap())).0.unwrap().0;
+        assert_eq!(sjob.run().0.unwrap().0, swire);
+        assert_eq!(swire.last().unwrap().color_rgba_linear[..3], blue[..3]);
+
+        for sec_src in [layer_core::SecondColorSource::ColorPanel, layer_core::SecondColorSource::Brush] {
+            let (mut oin, mut oeng) = engine("stamp-onesided-secondary", 256, 256);
+            oeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let mut os = default_brush(DefaultBrushPreset::Paintbrush);
+            os.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+            os.color_rgba_linear = red;
+            os.color_dynamics.secondary_color_source = sec_src;
+            os.color_dynamics.secondary_color_rgba_linear = purple;
+            os.mappings = Arc::from([layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Pressure,
+                target: layer_core::BrushTarget::SecondaryColor,
+                combine: layer_core::BrushCombine::Add,
+                input_min: 0.0, input_max: 1.0, output_scale: 1.0, output_bias: 0.0,
+                curve: layer_core::BrushCurve::LINEAR, rule: None,
+            }]);
+            os.stabilization.strength = 0.0;
+            os.taper.mode = layer_core::TaperMode::Off;
+            oeng.set_brush(os.clone()).unwrap();
+            for (seq, phase, x) in [(1, PenPhase::Down, 20.0), (2, PenPhase::Move, 80.0), (3, PenPhase::Up, 140.0)] {
+                let ev = mk(seq, phase, x, 64.0, seq * 10);
+                oin.push(ev).unwrap();
+                oeng.capture_queued_contact(ev);
+                if seq == 2 { oeng.queue_ink_change(ev, StrokeInk { secondary: yellow, ..StrokeInk::from_brush(&os) }); }
+            }
+            oeng.render_frame_at(50_000_000).unwrap();
+            let last_rgb = oeng.backend.persistent.last().unwrap().color_rgba_linear;
+            if sec_src == layer_core::SecondColorSource::ColorPanel {
+                assert!((last_rgb[1] - yellow[1]).abs() < 0.05, "panel 100% secondary follows live change");
+            } else {
+                assert!((last_rgb[1] - purple[1]).abs() < 0.05, "fixed secondary stays fixed");
+            }
+        }
+
+        let (mut pin, mut peng) = engine("stamp-mixed-picture", 256, 256);
+        peng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut pic = default_brush(DefaultBrushPreset::Paintbrush);
+        pic.tip = layer_core::BrushTip::Masks {
+            assets: Arc::from([layer_core::AssetId::from("test:pic0"), layer_core::AssetId::from("test:pic1")]),
+            order: layer_core::BrushTipOrder::Repeat,
+        };
+        pic.tip_colors = Arc::from([Some(layer_core::PictureColor::Picture), Some(layer_core::PictureColor::Main)]);
+        pic.color_rgba_linear = red;
+        pic.stabilization.strength = 0.0;
+        pic.taper.mode = layer_core::TaperMode::Off;
+        peng.set_brush(pic.clone()).unwrap();
+        for (seq, phase, x) in [(1, PenPhase::Down, 20.0), (2, PenPhase::Move, 80.0), (3, PenPhase::Move, 140.0), (4, PenPhase::Up, 200.0)] {
+            let ev = mk(seq, phase, x, 64.0, seq * 10);
+            pin.push(ev).unwrap();
+            peng.capture_queued_contact(ev);
+            if seq == 3 { peng.queue_ink_change(ev, StrokeInk { color: blue, ..StrokeInk::from_brush(&pic) }); }
+        }
+        peng.render_frame_at(60_000_000).unwrap();
+        assert!(peng.backend.persistent.iter().any(|d| d.color_rgba_linear[..3] == [1.0, 1.0, 1.0]), "Picture tip stays pure picture");
+        assert!(peng.backend.persistent.iter().any(|d| d.color_rgba_linear[..3] == blue[..3]), "Main tip follows live pigment");
+
+        let (mut jin, mut jeng) = engine("stamp-rapid-lifts-rejected-and-child-only", 512, 256);
+        jeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut jb = default_brush(DefaultBrushPreset::Paintbrush);
+        jb.diameter = 20.0;
+        jb.flow = 0.8;
+        jb.color_rgba_linear = red;
+        jb.stabilization.strength = 0.0;
+        jb.taper.mode = layer_core::TaperMode::Off;
+        jeng.set_paint_color(red_c);
+        jeng.set_brush(jb.clone()).unwrap();
+        jeng.backend_mut().hold_captures = true;
+        for (seq, phase, x, col) in [(1, PenPhase::Down, 20.0, None), (2, PenPhase::Move, 60.0, Some(blue)), (3, PenPhase::Up, 80.0, None)] {
+            let ev = mk(seq, phase, x, 60.0, seq * 10);
+            jin.push(ev).unwrap();
+            if let Some(c) = col { jeng.queue_ink_change(ev, StrokeInk { color: c, ..StrokeInk::from_brush(&jb) }); }
+        }
+        jeng.render_frame_at(40_000_000).unwrap();
+        assert!(jeng.take_used_colors().next().is_none(), "stamp color held until backed");
+        jeng.backend_mut().hold_captures = false;
+        jeng.render_frame_at(50_000_000).unwrap();
+        jeng.backend_mut().hold_captures = true;
+        for (seq, phase, x, col) in [(4, PenPhase::Down, 20.0, None), (5, PenPhase::Move, 60.0, Some(green)), (6, PenPhase::Up, 80.0, None)] {
+            let ev = mk(seq, phase, x, 120.0, 50 + seq * 10);
+            jin.push(ev).unwrap();
+            if let Some(c) = col { jeng.queue_ink_change(ev, StrokeInk { color: c, ..StrokeInk::from_brush(&jb) }); }
+        }
+        jeng.render_frame_at(130_000_000).unwrap();
+        jeng.backend_mut().hold_captures = false;
+        jeng.render_frame_at(140_000_000).unwrap();
+        assert_eq!(jeng.take_used_colors().collect::<Vec<_>>(), vec![blue_c, green_c], "two rapid lifts publish in order");
+
+        jeng.backend_mut().hold_captures = true;
+        for (seq, phase, x, col) in [(7, PenPhase::Down, 20.0, None), (8, PenPhase::Move, 60.0, Some(yellow)), (9, PenPhase::Up, 80.0, None)] {
+            let ev = mk(seq, phase, x, 180.0, 150 + seq * 10);
+            jin.push(ev).unwrap();
+            if let Some(c) = col { jeng.queue_ink_change(ev, StrokeInk { color: c, ..StrokeInk::from_brush(&jb) }); }
+        }
+        jeng.render_frame_at(260_000_000).unwrap();
+        let failed_pub = jeng.stamp_journal.head().unwrap().publication.clone().unwrap();
+        failed_pub.publish(Err("backing failed".into())).unwrap();
+        assert!(jeng.poll_stamp_publication().unwrap());
+        assert!(jeng.take_used_colors().next().is_none(), "failed backing must never publish swatch");
+        jeng.backend_mut().hold_captures = false;
+
+        let mut child_only = jb.clone();
+        child_only.flow = 0.0;
+        let mut child_t = jb.clone();
+        child_t.flow = 0.8;
+        child_only.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(child_t),
+            join: layer_core::SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 1.0,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: None,
+        });
+        jeng.set_paint_color(red_c);
+        jeng.set_brush(child_only).unwrap();
+        for (seq, phase, x) in [(10, PenPhase::Down, 20.0), (11, PenPhase::Move, 80.0), (12, PenPhase::Up, 120.0)] {
+            jin.push(mk(seq, phase, x, 200.0, 300 + seq * 10)).unwrap();
+        }
+        jeng.render_frame_at(450_000_000).unwrap();
+        assert!(jeng.take_used_colors().next().is_none(), "child-only hit must never publish swatch");
+
+        let p3_swatch = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::DisplayP3, [0.95, 0.25, 0.15, 1.0]).unwrap();
+        let p3_lin = p3_swatch.linear_in(srgb).unwrap();
+        let mut p3_b = jb.clone();
+        p3_b.color_rgba_linear = p3_lin;
+        jeng.set_paint_color(p3_swatch);
+        jeng.set_brush(p3_b.clone()).unwrap();
+        for (seq, phase, x, col) in [(13, PenPhase::Down, 20.0, None), (14, PenPhase::Move, 60.0, Some(blue)), (15, PenPhase::Move, 100.0, Some(p3_lin)), (16, PenPhase::Up, 140.0, None)] {
+            let ev = mk(seq, phase, x, 80.0, 500 + seq * 10);
+            jin.push(ev).unwrap();
+            if let Some(c) = col { jeng.queue_ink_change(ev, StrokeInk { color: c, ..StrokeInk::from_brush(&p3_b) }); }
+        }
+        jeng.render_frame_at(700_000_000).unwrap();
+        assert_eq!(jeng.take_used_colors().collect::<Vec<_>>(), vec![p3_swatch], "return to Down preserves P3 tag");
+
+        let (mut rin, mut reng) = engine("stamp-resumed-group-taper-worker", 512, 256);
+        reng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut rb = default_brush(DefaultBrushPreset::Paintbrush);
+        rb.diameter = 16.0;
+        rb.flow = 0.0;
+        rb.color_rgba_linear = red;
+        rb.stabilization.strength = 0.0;
+        rb.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2.0, 2.0], ..Default::default() };
+        rb.grain = Some(layer_core::BrushGrain { placement: layer_core::GrainPlacement::FollowsStroke, repeat_length: 2.0, depth: 0.5, ..Default::default() });
+        reng.set_brush(rb.clone()).unwrap();
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 20.0, None),
+            (2, PenPhase::Move, 60.0, Some(StrokeInk { diameter: 32.0, flow: 0.8, color: blue, ..StrokeInk::from_brush(&rb) })),
+            (3, PenPhase::Move, 120.0, None),
+            (4, PenPhase::Up, 160.0, None),
+        ] {
+            let ev = mk(seq, phase, x, 100.0, seq * 10);
+            rin.push(ev).unwrap();
+            reng.capture_queued_contact(ev);
+            if let Some(i) = ink { reng.queue_ink_change(ev, i); }
+        }
+        reng.render_frame_at(80_000_000).unwrap();
+        let first_resumed = reng.backend.persistent.first().copied().expect("resumed dab");
+        let last_resumed = reng.backend.persistent.last().copied().expect("last resumed dab");
+        assert!(first_resumed.live.run_start);
+        assert!(first_resumed.live.size_scale > 1.0 && first_resumed.live.size_scale <= 2.0);
+        assert!(first_resumed.live.base_colors().is_some());
+        assert!((last_resumed.live.size_scale - 2.0).abs() < 1e-4);
+        assert_eq!(last_resumed.live.base_colors().unwrap()[0], blue);
+        assert_eq!(reng.settle_last_stroke(crate::LiveBrushEdit::replace(reng.live_edit_accepted_brush().unwrap().clone())), crate::LiveEditSubmitResult::Accepted);
+        reng.render_frame_at(100_000_000).unwrap();
+        let rjob = reng.take_live_edit_dab_job().expect("resumed worker job");
+        let rwire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(rjob.encode_request().unwrap())).0.unwrap().0;
+        assert_eq!(rwire, reng.backend.persistent, "resumed resized tapered stroke matches worker bit-for-bit");
+    }
+
+    #[test]
+    fn stamp_live_pigment_exclusions_normal_and_two_ink_picture() {
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.2, 0.9, 1.0];
+        let green = [0.1, 0.85, 0.2, 1.0];
+        let yellow = [0.9, 0.85, 0.1, 1.0];
+        let mk = |seq: u64, phase: PenPhase, x: f32, ts_ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y: 100.0 }, pressure: 0.9,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+
+        let make_normal = |strength: f32| {
+            let mut child = default_brush(DefaultBrushPreset::Paintbrush);
+            child.diameter = 16.0;
+            child.flow = 0.8;
+            child.stabilization.strength = 0.0;
+            child.taper.mode = layer_core::TaperMode::Off;
+            let mut b = child.clone();
+            b.diameter = 20.0;
+            b.color_rgba_linear = red;
+            b.path.continuous_rate_hz = 25.0;
+            b.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(child),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength,
+                size_ratio: 1.0,
+                size_offset: 0.0,
+                main_size: None,
+                main_flow: None,
+            });
+            b
+        };
+
+        let normal = make_normal(1.0);
+        let (mut nin, mut neng) = engine("stamp-normal-excluded", 512, 256);
+        neng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        neng.set_brush(normal.clone()).unwrap();
+        let d1 = mk(1, PenPhase::Down, 40.0, 10);
+        nin.push(d1).unwrap();
+        neng.capture_queued_contact(d1);
+        neng.render_frame_at(10_000_000).unwrap();
+        neng.set_held_ink((1, 1), StrokeInk { color: blue, ..StrokeInk::from_brush(&normal) });
+        neng.render_frame_at(120_000_000).unwrap();
+        assert!(neng.active_stroke.as_ref().unwrap().timed_ink_changes.is_empty(), "rejected color-only held change creates no timed entry");
+        neng.set_held_ink((1, 1), StrokeInk { diameter: 36.0, color: blue, ..StrokeInk::from_brush(&normal) });
+        neng.render_frame_at(240_000_000).unwrap();
+        for (seq, phase, x) in [(2, PenPhase::Move, 100.0), (3, PenPhase::Up, 160.0)] {
+            let ev = mk(seq, phase, x, 250 + seq * 10);
+            nin.push(ev).unwrap();
+            neng.capture_queued_contact(ev);
+            if seq == 2 { neng.queue_ink_change(ev, StrokeInk { diameter: 36.0, color: blue, ..StrokeInk::from_brush(&normal) }); }
+        }
+        neng.render_frame_at(320_000_000).unwrap();
+        let main_dabs: Vec<Dab> = neng.backend.persistent.iter().copied().filter(|d| !d.is_second_tip()).collect();
+        assert!(main_dabs.iter().all(|d| d.color_rgba_linear[..3] == red[..3]), "Normal keeps main red during stroke");
+        assert!(main_dabs.last().unwrap().radii[0] * 2.0 > 32.0, "Normal keeps Size live during wait");
+        assert!(matches!(neng.preview_last_stroke(1, crate::LiveBrushEdit::ink_color(false, [blue[0], blue[1], blue[2]])), crate::LiveEditSubmitResult::Declined(_)));
+
+        let mut next_blue = normal.clone();
+        next_blue.color_rgba_linear = blue;
+        neng.set_brush(next_blue).unwrap();
+        neng.backend.persistent.clear();
+        for (seq, phase, x) in [(4, PenPhase::Down, 40.0), (5, PenPhase::Up, 120.0)] {
+            nin.push(mk(seq, phase, x, 400 + seq * 10)).unwrap();
+        }
+        neng.render_frame_at(500_000_000).unwrap();
+        assert!(neng.backend.persistent.iter().filter(|d| !d.is_second_tip()).all(|d| d.color_rgba_linear[..3] == blue[..3]), "next stroke uses blue");
+
+        let zero_child = make_normal(0.0);
+        let (mut zin, mut zeng) = engine("stamp-zero-child-solo", 512, 256);
+        zeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        zeng.set_brush(zero_child.clone()).unwrap();
+        for (seq, phase, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 100.0), (3, PenPhase::Up, 160.0)] {
+            let ev = mk(seq, phase, x, seq * 10);
+            zin.push(ev).unwrap();
+            zeng.capture_queued_contact(ev);
+            if seq == 2 { zeng.queue_ink_change(ev, StrokeInk { color: blue, ..StrokeInk::from_brush(&zero_child) }); }
+        }
+        zeng.render_frame_at(60_000_000).unwrap();
+        assert_eq!(zeng.backend.persistent.last().unwrap().color_rgba_linear[..3], blue[..3], "zero child strength stays solo and changes pigment live");
+
+        let mut two_ink_tip = default_brush(DefaultBrushPreset::Paintbrush);
+        two_ink_tip.tip = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:two-ink"));
+        two_ink_tip.tip_colors = Arc::from([Some(layer_core::PictureColor::SecondColor)]);
+        two_ink_tip.color_rgba_linear = red;
+        two_ink_tip.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        two_ink_tip.color_dynamics.secondary_color_rgba_linear = green;
+        two_ink_tip.stabilization.strength = 0.0;
+        two_ink_tip.taper.mode = layer_core::TaperMode::Off;
+
+        let mut two_ink_ribbon = default_brush(DefaultBrushPreset::Paintbrush);
+        two_ink_ribbon.color_rgba_linear = red;
+        two_ink_ribbon.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        two_ink_ribbon.color_dynamics.secondary_color_rgba_linear = green;
+        two_ink_ribbon.grain = Some(layer_core::BrushGrain {
+            texture: Some(layer_core::AssetId::from("file:ribbon.png")),
+            placement: layer_core::GrainPlacement::FollowsStroke,
+            color: Some(layer_core::PictureColor::SecondColor),
+            depth: 1.0,
+            ..Default::default()
+        });
+        two_ink_ribbon.stabilization.strength = 0.0;
+        two_ink_ribbon.taper.mode = layer_core::TaperMode::Off;
+
+        for (label, b) in [("two_ink_tip", two_ink_tip), ("two_ink_ribbon", two_ink_ribbon)] {
+            assert!(b.active_two_ink(), "{label} must be active_two_ink");
+            let (mut ti_in, mut ti_eng) = engine(label, 512, 256);
+            ti_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            ti_eng.set_brush(b.clone()).unwrap();
+            for (seq, phase, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 100.0), (3, PenPhase::Up, 160.0)] {
+                let ev = mk(seq, phase, x, seq * 10);
+                ti_in.push(ev).unwrap();
+                ti_eng.capture_queued_contact(ev);
+                if seq == 2 { ti_eng.queue_ink_change(ev, StrokeInk { color: blue, secondary: yellow, ..StrokeInk::from_brush(&b) }); }
+            }
+            ti_eng.render_frame_at(60_000_000).unwrap();
+            assert!(ti_eng.completed_stroke.as_ref().unwrap().ink_changes.is_none(), "{label}: color-only change produces no ink_changes");
+            assert!(ti_eng.backend.persistent.iter().all(|d| d.color_rgba_linear[..3] == red[..3]), "{label}: stays red during stroke");
+            assert!(matches!(ti_eng.preview_last_stroke(1, crate::LiveBrushEdit::ink_color(false, [blue[0], blue[1], blue[2]])), crate::LiveEditSubmitResult::Declined(_)));
+            assert!(matches!(ti_eng.preview_last_stroke(2, crate::LiveBrushEdit::ink_color(true, [yellow[0], yellow[1], yellow[2]])), crate::LiveEditSubmitResult::Declined(_)));
+
+            let mut next = b.clone();
+            next.color_rgba_linear = blue;
+            next.color_dynamics.secondary_color_rgba_linear = yellow;
+            ti_eng.set_brush(next).unwrap();
+            ti_eng.backend.persistent.clear();
+            for (seq, phase, x) in [(4, PenPhase::Down, 40.0), (5, PenPhase::Up, 120.0)] {
+                ti_in.push(mk(seq, phase, x, 100 + seq * 10)).unwrap();
+            }
+            ti_eng.render_frame_at(200_000_000).unwrap();
+            assert!(ti_eng.backend.persistent.iter().all(|d| d.color_rgba_linear[..3] == blue[..3]), "{label}: next stroke uses new colors");
         }
     }
 }

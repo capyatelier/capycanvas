@@ -961,3 +961,69 @@ fn reduce_box_mixed_pages_seams_child_only_edge_and_partial_rebuild() {
     assert_levels_1_to_8_match_cpu("mixed_after_partial_p0", &mut r, color, tid, [0, 0], Some(&bv), [PAGE_SIZE; 2], true);
     assert_levels_1_to_8_match_cpu("mixed_after_partial_p1", &mut r, color, tid, [1, 0], Some(&bv), [PAGE_SIZE; 2], true);
 }
+
+#[test]
+fn reduce_box_one_batch_split_matches_two_step_and_cpu_at_l2_l3_l8() {
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let extent = [768u32, 256];
+    let view = crate::test_support::view(extent);
+    let base_pixels = pattern_base_f32();
+    let red = [0.9, 0.15, 0.1, 1.0];
+    let blue = [0.1, 0.25, 0.9, 1.0];
+    let style = stamp_style(BrushAccumulation::Flow, 0.85, BlendSpace::Perceptual, BrushBlendMode::Normal);
+
+    let step1 = [
+        make_dab([64.0, 96.0], 24.0, red, 0.9, 0.8),
+        make_dab([248.0, 96.0], 24.0, red, 0.9, 0.8),
+        make_dab([576.0, 96.0], 24.0, red, 0.9, 0.8),
+    ];
+    let mut blue_edge = make_dab([264.0, 96.0], 24.0, blue, 0.9, 0.8);
+    blue_edge.live = blue_edge.live.with_base_colors(Some([blue, blue]));
+    let mut blue_back = make_dab([128.0, 96.0], 24.0, blue, 0.9, 0.8);
+    blue_back.live = blue_back.live.with_base_colors(Some([blue, blue]));
+    let step2 = [blue_edge, blue_back];
+    let combined = [step1[0], step1[1], step1[2], step2[0], step2[1]];
+
+    let (doc_one, mut r_one) = (doc_with_color(extent, color), WgpuRasterizer::new_native_headless(color).unwrap());
+    let (doc_two, mut r_two) = (doc_with_color(extent, color), WgpuRasterizer::new_native_headless(color).unwrap());
+    let (tid_one, tid_two) = (target(&doc_one), target(&doc_two));
+    let (_bt1, bv1) = make_rgba32f_base(&r_one, &base_pixels);
+    let (_bt2, bv2) = make_rgba32f_base(&r_two, &base_pixels);
+
+    submit_ready(&mut r_one, FramePacket {
+        view, blend_space: BlendSpace::Perceptual, dabs: &combined,
+        dab_batches: &[make_batch(tid_one, 1, DabBatchKind::Persistent, true, false, 0, combined.len() as u32, style.clone(), extent)],
+        ..packet(doc_one.scene(), extent)
+    }).unwrap();
+    submit_ready(&mut r_two, FramePacket {
+        view, blend_space: BlendSpace::Perceptual, dabs: &step1,
+        dab_batches: &[make_batch(tid_two, 1, DabBatchKind::Persistent, true, false, 0, step1.len() as u32, style.clone(), extent)],
+        ..packet(doc_two.scene(), extent)
+    }).unwrap();
+    submit_ready(&mut r_two, FramePacket {
+        view, blend_space: BlendSpace::Perceptual, dabs: &step2,
+        dab_batches: &[make_batch(tid_two, 1, DabBatchKind::Persistent, false, false, 0, step2.len() as u32, style, extent)],
+        ..packet(doc_two.scene(), extent)
+    }).unwrap();
+
+    for page in [[0u32, 0], [1, 0], [2, 0]] {
+        assert_eq!(
+            r_one.stamp.active.as_ref().unwrap().page_primary_mode(page),
+            r_two.stamp.active.as_ref().unwrap().page_primary_mode(page),
+            "page {page:?} storage mode matches between single packet and two steps",
+        );
+        let full_one = dispatch_resolve(&mut r_one, color, tid_one, page, Some(&bv1), ResolveRegion { size: [PAGE_SIZE; 2], valid_size: [PAGE_SIZE; 2], ..ResolveRegion::full_page() }, None);
+        let full_two = dispatch_resolve(&mut r_two, color, tid_two, page, Some(&bv2), ResolveRegion { size: [PAGE_SIZE; 2], valid_size: [PAGE_SIZE; 2], ..ResolveRegion::full_page() }, None);
+        assert_pixels_close(&format!("full_{page:?}"), &full_one, &full_two, 1e-6);
+        for level in [2u32, 3, 8] {
+            let side = 1u32 << level;
+            let out_size = [PAGE_SIZE.div_ceil(side), PAGE_SIZE.div_ceil(side)];
+            let reg = ResolveRegion { size: out_size, valid_size: [PAGE_SIZE; 2], reduce_shift: level, reduce_perceptual: true, ..ResolveRegion::full_page() };
+            let got_one = dispatch_resolve(&mut r_one, color, tid_one, page, Some(&bv1), reg, None);
+            let got_two = dispatch_resolve(&mut r_two, color, tid_two, page, Some(&bv2), reg, None);
+            assert_pixels_close(&format!("one_vs_two_{page:?}_L{level}"), &got_one, &got_two, 1e-6);
+            let expected = cpu_reduce(&full_one, [PAGE_SIZE; 2], level, true, 0, color.space);
+            assert_pixels_close(&format!("one_vs_cpu_{page:?}_L{level}"), &got_one, &expected, 2e-4);
+        }
+    }
+}

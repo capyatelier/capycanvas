@@ -4338,3 +4338,290 @@ fn pen_wet_and_stamp_strokes_match_inline_and_in_steps() {
         }
     }
 }
+
+#[test]
+fn live_edit_profiled_dry_color_split_full_tiled_reduced_restyle_undo_redo_reopen() {
+    let extent = [768u32, 512];
+    let red = [0.9, 0.15, 0.1, 1.0];
+    let blue = [0.1, 0.25, 0.9, 1.0];
+    let green = [0.1, 0.85, 0.2, 1.0];
+    let make_doc = || {
+        let mut doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color =
+            DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let t = doc.working.target.unwrap();
+        (doc, t)
+    };
+    let make_eng = |d: Document| {
+        let renderer = WgpuRasterizer::new_native_headless(d.composition().color).unwrap();
+        let (p, c) = input_queue(256);
+        let e = CanvasEngine::new(renderer, d, c, view(extent), ViewTransform::IDENTITY).unwrap();
+        (p, e)
+    };
+
+    let mut brush = dry_brush(24.0, 0.8, 1.0);
+    brush.color_rgba_linear = red;
+    brush.flow = 0.8;
+    brush.spacing = 0.25;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+
+    let stroke_events = || {
+        let pts = [
+            (PenPhase::Down, 48.0f32, 96.0, None),
+            (PenPhase::Move, 180.0, 96.0, None),
+            (PenPhase::Move, 240.0, 96.0, None),
+            (PenPhase::Move, 280.0, 96.0, Some(blue)),
+            (PenPhase::Move, 600.0, 96.0, None),
+            (PenPhase::Move, 120.0, 96.0, None),
+            (PenPhase::Up, 96.0, 96.0, None),
+        ];
+        pts.into_iter().enumerate().map(|(i, (phase, x, y, col))| {
+            let ev = PenEvent {
+                device_id: 1,
+                sequence: i as u64 + 1,
+                timestamp_ns: (i as u64 + 1) * 16_000_000,
+                view_revision: 0,
+                surface_position: Point { x, y },
+                pressure: 0.9,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                phase,
+                tool: ToolKind::Pen,
+                flags: SampleFlags::PRIMARY,
+            };
+            (ev, col)
+        }).collect::<Vec<_>>()
+    };
+
+    let (doc, target) = make_doc();
+    let (mut p, mut e) = make_eng(doc);
+    let mut now = drive_until_settled(&mut e, 50_000_000);
+    let mut pres = crate::ViewportPresenter::for_surface(
+        e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+    ).unwrap();
+    set_brush_with_contact(&mut e, brush.clone(), 1);
+    for (ev, col) in stroke_events() {
+        p.push(ev).unwrap();
+        e.capture_queued_contact(ev);
+        if let Some(c) = col {
+            e.queue_ink_change(ev, layer_core::StrokeInk { color: c, ..layer_core::StrokeInk::from_brush(&brush) });
+        }
+    }
+    now = drive_until_settled(&mut e, now.max(1_000_000_000));
+    let live_tiles = settled_tiles(&e, target);
+    let live_disp = display_bytes(&e, &mut pres, extent);
+
+    let accepted = e.live_edit_accepted_brush().unwrap().clone();
+    assert_eq!(accepted.color_rgba_linear, blue);
+    assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(accepted.clone())), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut e);
+    now = drive_until_settled(&mut e, now);
+    let preview_disp = display_bytes(&e, &mut pres, extent);
+    let prev_diff = preview_disp.iter().zip(&live_disp).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    assert!(prev_diff <= 1, "profiled transient preview within <=1 code of live, got {prev_diff}");
+
+    assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(accepted.clone())), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut e);
+    now = drive_until_settled(&mut e, now);
+    let identity_tiles = settled_tiles(&e, target);
+    let id_max_diff = live_tiles.iter().map(|(k, va)| {
+        va.iter().zip(&identity_tiles[k]).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0)
+    }).max().unwrap_or(0);
+    assert!(id_max_diff <= 1, "identity settlement matches live within <=1 code on converted pages, got {id_max_diff}");
+
+    assert_eq!(e.settle_last_stroke(LiveBrushEdit::ink_color(false, [green[0], green[1], green[2]])), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut e);
+    now = drive_until_settled(&mut e, now);
+    let shifted_tiles = settled_tiles(&e, target);
+    assert_ne!(shifted_tiles, identity_tiles, "color shift repaints stroke");
+
+    assert!(e.undo().unwrap());
+    now = drive_until_settled(&mut e, now);
+    assert!(settled_tiles(&e, target).is_empty(), "single undo clears profiled stroke");
+    assert!(e.redo().unwrap());
+    let _ = drive_until_settled(&mut e, now);
+    assert_tiles_eq(&settled_tiles(&e, target), &shifted_tiles, "redo restores shifted profiled stroke");
+
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let capture = e.capture_artwork(1).unwrap();
+    let prepared = layer_core::package::codec::PreparedPackage::prepare(&capture, None, &cancelled).unwrap();
+    let mut saved = Vec::new();
+    prepared.write(&mut saved, &cancelled).unwrap();
+    let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(saved))).unwrap();
+    let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } = layer_core::package::codec::open(backing, layer_core::ProjectLimits::default(), &cancelled).unwrap() else {
+        panic!("expected editable package");
+    };
+    let reopened = Document::from_artwork(artwork).unwrap();
+    let re_target = reopened.scene().order().iter().copied().find_map(|h| reopened.scene().source_target(h)).unwrap();
+    let (_, mut re_eng) = make_eng(reopened);
+    let _ = drive_until_settled(&mut re_eng, 50_000_000);
+    assert_tiles_eq(&settled_tiles(&re_eng, re_target), &shifted_tiles, "reopened document preserves profiled stroke");
+
+    let (doc_r, target_r) = make_doc();
+    let tip_id = AssetId::from("test:live-edit-reduced-tip");
+    let tip_side = 32u32;
+    let tip_bytes: Vec<u8> = (0..tip_side * tip_side).map(|i| {
+        let x = ((i % tip_side) as f32 + 0.5) / tip_side as f32 * 2.0 - 1.0;
+        let y = ((i / tip_side) as f32 + 0.5) / tip_side as f32 * 2.0 - 1.0;
+        let t = 1.0 - (x * x + y * y).min(1.0);
+        ((t * t * t).clamp(0.0, 1.0) * 255.0).round() as u8
+    }).collect();
+    let prepare_tip = |r: &mut WgpuRasterizer| {
+        r.prepare_asset(&tip_id, HostImage { width: tip_side, height: tip_side, stride: tip_side, format: PixelFormat::R8Unorm, bytes: &tip_bytes }).unwrap();
+    };
+    let mut r_render = WgpuRasterizer::new_native_headless(doc_r.composition().color).unwrap();
+    prepare_tip(&mut r_render);
+    let mut r_brush = dry_brush(192.0, 0.0, 1.0);
+    r_brush.tip = BrushTip::Mask(tip_id.clone());
+    r_brush.rendering.accumulation = BrushAccumulation::Flow;
+    let r_style = DabStyle::for_brush(&r_brush, StrokeTool::Brush);
+    let make_b = |id: u64, start: bool, st: DabStyle| layer_render::DabBatch {
+        stroke_id: layer_core::StrokeId(id),
+        target: target_r,
+        kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: start,
+        stroke_end: false,
+        held_preview: false,
+        preview_end: None,
+        first_dab: 0,
+        dab_count: 2,
+        first_stroke_dab: 0,
+        style: st,
+        damage: layer_core::Rect::from_extent(extent),
+    };
+    let red_d = super::tests::make_dab([128.0, 128.0], 96.0, red, 0.025, 0.8);
+    let mut blue_d = super::tests::make_dab([640.0, 128.0], 96.0, blue, 0.5, 0.8);
+    blue_d.live = blue_d.live.with_base_colors(Some([blue, blue]));
+    let two_dabs = [red_d, blue_d];
+    let live_full = layer_render::LiveEditFrame::new(layer_core::StrokeId(5), 1, target_r, layer_render::LiveEditFrameMode::Settle);
+    r_render.set_live_edit_frame(Some(live_full));
+    let b_full = make_b(5, true, r_style.clone());
+    crate::test_support::submit_ready(&mut r_render, layer_render::FramePacket {
+        reset_layers: true,
+        dabs: &two_dabs,
+        dab_batches: &[b_full],
+        ..crate::test_support::packet(doc_r.scene(), extent)
+    }).unwrap();
+    {
+        let a = r_render.stamp.active.as_ref().unwrap();
+        assert_eq!(a.storage, super::StorageMode::ColorSdr);
+        assert!(a.mixed_primaries);
+        assert!(a.page_primary_mode([0, 0]).unwrap().is_reduced(), "unclipped profiled settle qualifies prefix for reduced storage");
+        assert_eq!(a.page_primary_mode([2, 0]), Some(super::StorageMode::ColorSdr));
+    }
+    let full_live_px = crate::test_support::canonical_pixels(&mut r_render);
+    let small_red = super::tests::make_dab([128.0, 128.0], 8.0, red, 0.025, 0.8);
+    let mut small_blue = super::tests::make_dab([640.0, 128.0], 8.0, blue, 0.5, 0.8);
+    small_blue.live = small_blue.live.with_base_colors(Some([blue, blue]));
+    let small_dabs = [small_red, small_blue];
+    let live_small = layer_render::LiveEditFrame::new(layer_core::StrokeId(7), 2, target_r, layer_render::LiveEditFrameMode::Settle);
+    r_render.set_live_edit_frame(Some(live_small));
+    crate::test_support::submit_ready(&mut r_render, layer_render::FramePacket {
+        reset_layers: true,
+        dabs: &small_dabs,
+        dab_batches: &[make_b(7, true, r_style.clone())],
+        ..crate::test_support::packet(doc_r.scene(), extent)
+    }).unwrap();
+    assert_eq!(
+        r_render.stamp.active.as_ref().unwrap().page_primary_mode([0, 0]),
+        Some(super::StorageMode::Scalar),
+        "restyled smaller diameter re-evaluates reduced qualification to Scalar",
+    );
+    r_render.set_live_edit_frame(None);
+
+    let mut r_tiled = WgpuRasterizer::new_native_headless(doc_r.composition().color).unwrap();
+    prepare_tip(&mut r_tiled);
+    let clip_right = layer_render::LiveEditFrame {
+        sub_range: Some(layer_render::StampSubRange { tile_clip: [512, 0, 768, 256], is_first: true, is_last: false }),
+        tile_size: Some(64),
+        ..layer_render::LiveEditFrame::new(layer_core::StrokeId(6), 1, target_r, layer_render::LiveEditFrameMode::Settle)
+    };
+    r_tiled.set_live_edit_frame(Some(clip_right));
+    let b_right = make_b(6, true, r_style.clone());
+    crate::test_support::submit_ready(&mut r_tiled, layer_render::FramePacket {
+        reset_layers: true,
+        dabs: &two_dabs,
+        dab_batches: &[b_right],
+        ..crate::test_support::packet(doc_r.scene(), extent)
+    }).unwrap();
+    assert_eq!(
+        r_tiled.stamp.active.as_ref().unwrap().constant_rgb,
+        [red[0], red[1], red[2]],
+        "clip with no prefix pixels must keep red starting constant, not blue",
+    );
+    let clip_left = layer_render::LiveEditFrame {
+        sub_range: Some(layer_render::StampSubRange { tile_clip: [0, 0, 256, 256], is_first: false, is_last: true }),
+        tile_size: Some(64),
+        ..layer_render::LiveEditFrame::new(layer_core::StrokeId(6), 1, target_r, layer_render::LiveEditFrameMode::Settle)
+    };
+    r_tiled.set_live_edit_frame(Some(clip_left));
+    let b_left = make_b(6, false, r_style);
+    crate::test_support::submit_ready(&mut r_tiled, layer_render::FramePacket {
+        dabs: &two_dabs,
+        dab_batches: &[b_left],
+        ..crate::test_support::packet(doc_r.scene(), extent)
+    }).unwrap();
+    let tiled_px = crate::test_support::canonical_pixels(&mut r_tiled);
+    assert!(crate::test_support::max_error(&full_live_px, &tiled_px) <= 1.0 / 255.0 + 1e-4, "tiled profiled settle matches full");
+    r_tiled.set_live_edit_frame(None);
+
+    let (doc_n, target_n) = make_doc();
+    let (mut pn, mut en) = make_eng(doc_n);
+    let mut n_now = drive_until_settled(&mut en, 50_000_000);
+    let mut normal_b = brush.clone();
+    normal_b.second_brush = Some(layer_core::BrushSecond {
+        brush: Box::new(brush.clone()),
+        join: layer_core::SecondBrushJoin::Normal,
+        strength: 1.0,
+        size_ratio: 1.0,
+        size_offset: 0.0,
+        main_size: None,
+        main_flow: None,
+    });
+    set_brush_with_contact(&mut en, normal_b.clone(), 2);
+    for (ev, col) in stroke_events().into_iter().take(6) {
+        pn.push(ev).unwrap();
+        en.capture_queued_contact(ev);
+        if let Some(c) = col {
+            en.queue_ink_change(ev, layer_core::StrokeInk { color: c, ..layer_core::StrokeInk::from_brush(&normal_b) });
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while en.backend().stamp.active.is_none() {
+        assert!(std::time::Instant::now() < deadline, "active normal stroke did not appear");
+        en.render_frame_at(n_now + 200_000_000).unwrap();
+        n_now += 16_000_000;
+        en.backend_mut().poll_pending(view(extent)).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    {
+        let a = en.backend().stamp.active.as_ref().expect("active normal stroke");
+        assert_eq!(a.storage, super::StorageMode::Scalar, "Normal exclusion causes no color-only promotion");
+        assert!(!a.mixed_primaries);
+    }
+    let up = stroke_events().into_iter().last().unwrap().0;
+    pn.push(up).unwrap();
+    en.capture_queued_contact(up);
+    n_now = drive_until_settled(&mut en, n_now + 400_000_000);
+    let normal_red = settled_tiles(&en, target_n);
+    let mut normal_blue = normal_b;
+    normal_blue.color_rgba_linear = blue;
+    set_brush_with_contact(&mut en, normal_blue, 2);
+    for (ev, _) in stroke_events() {
+        let mut ev2 = ev;
+        ev2.sequence += 20;
+        ev2.timestamp_ns += 500_000_000;
+        pn.push(ev2).unwrap();
+        en.capture_queued_contact(ev2);
+    }
+    let _ = drive_until_settled(&mut en, n_now + 1_000_000_000);
+    assert_ne!(settled_tiles(&en, target_n), normal_red, "next stroke with Normal paints blue");
+}

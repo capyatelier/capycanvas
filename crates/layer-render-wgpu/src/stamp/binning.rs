@@ -976,7 +976,7 @@ fn needs_f32_storage(style: &DabStyle, is_mask: bool) -> bool {
         || (style.ordered_stamp && style.rendering.alpha_cutoff_mode == layer_core::AlphaCutoffMode::Hard)
 }
 
-fn max_storage(a: StorageMode, b: StorageMode) -> StorageMode {
+pub(crate) fn max_storage(a: StorageMode, b: StorageMode) -> StorageMode {
     if a.rank() >= b.rank() { a } else { b }
 }
 
@@ -1145,9 +1145,33 @@ pub(crate) fn classify_storage(
     classify_storage_for(style, dabs, is_mask, space, depth, None)
 }
 
+pub(crate) fn first_fed_rgb(style: &DabStyle, dabs: &[Dab], space: RgbSpace) -> Option<[f32; 3]> {
+    let rule = style.rendering.accumulation;
+    dabs.iter().find(|d| !d.is_second_tip() && dab_is_fed(rule, d)).map(|d| {
+        encode_dab_rgb([d.color_rgba_linear[0], d.color_rgba_linear[1], d.color_rgba_linear[2]], space, style.blend_space, style.mode)
+    })
+}
+
 pub(crate) struct BatchDecision {
     pub storage: StorageMode,
     pub first_rgb: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawStorageSlice {
+    pub range: (usize, usize),
+    pub storage: StorageMode,
+    pub first_rgb: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BatchSlices(pub [RawStorageSlice; 4], pub usize);
+
+impl BatchSlices {
+    pub(crate) fn single(entry: RawStorageSlice) -> Self { Self([entry; 4], 1) }
+    pub(crate) fn empty() -> Self { Self([RawStorageSlice { range: (0, 0), storage: StorageMode::Scalar, first_rgb: None }; 4], 0) }
+    pub(crate) fn push(&mut self, entry: RawStorageSlice) { self.0[self.1] = entry; self.1 += 1; }
+    pub(crate) fn as_slice(&self) -> &[RawStorageSlice] { &self.0[..self.1] }
 }
 
 pub(crate) fn filter_active_dabs<'a>(
@@ -1181,15 +1205,52 @@ pub(crate) fn classify_batch_dabs(
 ) -> BatchDecision {
     let active_dabs = filter_active_dabs(style, dabs, extent);
     let storage = classify_storage_for(style, &active_dabs, is_mask, space, depth, existing);
-    let first_rgb = active_dabs.first().map(|dab| {
-        encode_dab_rgb(
-            [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]],
-            space,
-            style.blend_space,
-            style.mode,
-        )
-    });
-    BatchDecision { storage, first_rgb }
+    BatchDecision { storage, first_rgb: first_fed_rgb(style, &active_dabs, space) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_batch_slices(
+    style: &DabStyle, dabs: &[Dab], extent: [u32; 2], is_mask: bool, space: RgbSpace,
+    depth: SampleDepth, existing: Option<(StorageMode, [f32; 3])>, allow_split: bool,
+) -> BatchSlices {
+    if !allow_split || needs_f32_storage(style, is_mask) || !dabs.iter().any(|d| !d.is_second_tip() && d.live.has_colors) {
+        let dec = classify_batch_dabs(style, dabs, extent, is_mask, space, depth, existing);
+        return BatchSlices::single(RawStorageSlice { range: (0, dabs.len()), storage: dec.storage, first_rgb: dec.first_rgb });
+    }
+    let (copies, rule, floor) = (style.copies().max(1), style.rendering.accumulation, style_storage(style, is_mask, space, depth));
+    let mut cur_mode = existing.map_or(floor, |(m, _)| max_storage(if m.is_reduced() { StorageMode::Scalar } else { m }, floor));
+    let (mut stroke_rgb, mut slice_rgb, mut cur_start, mut cur_has_primary) = (existing.map(|(_, r)| r), None, 0usize, false);
+    let (mut first_base, mut same_run, mut out) = (None, true, BatchSlices::empty());
+
+    for (group_idx, group) in dabs.chunks(copies).enumerate() {
+        if !group.iter().any(|d| !d.is_second_tip() && dab_is_fed(rule, d) && layer_render::stamp_dab_full_pixel_bounds(d, style, extent, 0).is_some()) {
+            continue;
+        }
+        let first_fed = group.iter().find(|d| !d.is_second_tip() && dab_is_fed(rule, d)).unwrap();
+        let group_rgb = encode_dab_rgb([first_fed.color_rgba_linear[0], first_fed.color_rgba_linear[1], first_fed.color_rgba_linear[2]], space, style.blend_space, style.mode);
+        let group_base = first_fed.live.base_colors();
+        let next_mode = max_storage(classify_storage_for(style, group, is_mask, space, depth, stroke_rgb.map(|r| (cur_mode, r))), cur_mode);
+        if !cur_has_primary {
+            (cur_mode, slice_rgb, first_base, same_run, cur_has_primary) = (next_mode, Some(group_rgb), Some(group_base), true, true);
+            stroke_rgb.get_or_insert(group_rgb);
+            continue;
+        }
+        let same_base = first_base.is_some_and(|fb| {
+            group.iter().filter(|d| !d.is_second_tip() && dab_is_fed(rule, d)).all(|d| d.live.base_colors() == fb)
+        });
+        if next_mode.rank() > cur_mode.rank() {
+            if same_base && same_run { cur_mode = next_mode; } else {
+                let cut = group_idx * copies;
+                out.push(RawStorageSlice { range: (cur_start, cut), storage: cur_mode, first_rgb: slice_rgb });
+                (cur_start, cur_mode, slice_rgb, first_base, same_run) = (cut, next_mode, Some(group_rgb), Some(group_base), true);
+            }
+        } else if !same_base { same_run = false; }
+    }
+    let final_mode = if cur_has_primary { cur_mode } else if let Some((m, _)) = existing {
+        if !is_mask && (style.stamp_wet_mix() || style.has_active_picture_colors()) { max_storage(floor, m) } else { m }
+    } else { floor };
+    out.push(RawStorageSlice { range: (cur_start, dabs.len()), storage: final_mode, first_rgb: slice_rgb });
+    out
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -94,7 +94,7 @@ impl StampThin {
     }
 
     fn pair_fits(self, (a, ad, ac): (Dab, f32, u8), (b, bd, bc): (Dab, f32, u8), span: usize) -> bool {
-        if !self.skippable(&a, ac) || !self.skippable(&b, bc) || !stamp_fits(&a, &b, (bd - ad).max(0.)) { return false; }
+        if a.live.base_colors() != b.live.base_colors() || !self.skippable(&a, ac) || !self.skippable(&b, bc) || !stamp_fits(&a, &b, (bd - ad).max(0.)) { return false; }
         let (da, db) = (dab_dose(&a), dab_dose(&b));
         if span > 1 && (da > 0.) != (db > 0.) { return false; }
         if self.flow && span > 1 && !(self.opaque_hard(&a) && self.opaque_hard(&b)) {
@@ -106,7 +106,7 @@ impl StampThin {
 
     fn inner_ok(self, (a, b): (&Dab, &Dab), mid: &Dab, copies: u8, span: usize, scale: f32) -> bool {
         let (da, db, dm) = (dab_dose(a), dab_dose(b), dab_dose(mid));
-        self.skippable(mid, copies) && (dm > 0.) == (da > 0.)
+        mid.live.base_colors() == a.live.base_colors() && self.skippable(mid, copies) && (dm > 0.) == (da > 0.)
             && redundant_at(a, b, mid, scale, PREVIEW_SHARE).is_some_and(|t| {
                 same_look(a, b, mid, t, 0.02)
                     && (!self.flow || span <= 1 || (self.opaque_hard(a) && self.opaque_hard(b) && self.opaque_hard(mid))

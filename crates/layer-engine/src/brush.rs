@@ -406,7 +406,7 @@ impl ColorSlotShift {
             delta: [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
         }
     }
-    fn apply(self, space: RgbSpace, rgba: [f32; 4]) -> [f32; 4] {
+    pub(crate) fn apply(self, space: RgbSpace, rgba: [f32; 4]) -> [f32; 4] {
         if rgba[..3] == self.orig_last { return [self.requested[0], self.requested[1], self.requested[2], rgba[3]]; }
         let lab = to_oklab(space, rgba);
         let lin = layer_core::color::rgb::apply(

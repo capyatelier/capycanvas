@@ -788,11 +788,22 @@ pub(crate) fn is_authorized(editor: &Editor, editable: &EditableStroke, target_g
     true
 }
 
+pub(crate) fn accepts_live_pigment(
+    brush: &BrushSnapshot, tool: StrokeTool, target: SourceTarget, retouch: bool, down_alpha: f32,
+) -> bool {
+    tool == StrokeTool::Brush && matches!(target, SourceTarget::Paint(_)) && down_alpha > 0.0
+        && brush.execution == BrushExecution::Dry && brush.transport.is_none() && !retouch
+        && !brush.mixes_stamp_paint() && !brush.active_two_ink()
+        && if brush.is_stamp() {
+            !brush.active_second_brush().is_some_and(|s| s.join == layer_core::SecondBrushJoin::Normal)
+        } else { brush.active_second_brush().is_none() }
+}
+
 fn ink_color_eligible(editable: &EditableStroke, brush: &BrushSnapshot, secondary: bool) -> bool {
-    editable.stroke.tool == StrokeTool::Brush && matches!(editable.target, SourceTarget::Paint(_))
-        && editable.contact.primary_color_linear[3] > 0.0 && brush.execution == BrushExecution::Dry
-        && !brush.is_stamp() && brush.transport.is_none() && brush.active_second_brush().is_none()
-        && editable.stroke.retouch.is_none() && (!secondary || brush.follows_live_secondary())
+    let (retouch, alpha) = (editable.stroke.retouch.is_some(), editable.contact.primary_color_linear[3]);
+    accepts_live_pigment(&editable.stroke.brush, editable.stroke.tool, editable.target, retouch, alpha)
+        && accepts_live_pigment(brush, editable.stroke.tool, editable.target, retouch, alpha)
+        && (!secondary || brush.follows_live_secondary())
 }
 
 pub(crate) fn resolve_live_brush_and_style(
@@ -844,19 +855,25 @@ pub(crate) fn resolve_live_brush_and_style(
     brush.prepare_motion_kernels(editable.stroke.brush.motion_kernels.0.as_ref());
     let mut style = crate::canvas::prepare_stroke_style(renderer, &mut brush, editable.stroke.tool);
     if let Some(ctx) = editable.stroke.ordered_context { crate::canvas::size_for_view(renderer, ctx, &mut brush, &mut style, editable.stroke.tool); }
+    let mut down_for_style = None;
     if editable.stroke.has_ink_changes() {
         let down = layer_core::StrokeInk::from_brush(&editable.stroke.brush);
         let second_flow = editable.stroke.brush.second_brush.as_ref().map(|s| (s.brush.flow, s.main_flow));
-        let down_brush = scale_live_down_brush(
+        let mut down_brush = scale_live_down_brush(
             &brush, down, second_flow, editable.stroke.ink_changes.as_deref().unwrap_or(&[]),
             editable.stroke.timed_ink_changes.as_deref().unwrap_or(&[]),
         ).0;
+        let ([lc, ls], space) = (stroke_last_ink(&editable.stroke, editable.last_ink), doc.composition().color.space);
+        let (rc, rs) = (brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear);
+        if rc[..3] != lc[..3] { down_brush.color_rgba_linear = crate::brush::ColorSlotShift::new(space, lc, rc).apply(space, down.color); }
+        if rs[..3] != ls[..3] { down_brush.color_dynamics.secondary_color_rgba_linear = crate::brush::ColorSlotShift::new(space, ls, rs).apply(space, down.secondary); }
         style = crate::canvas::stroke_style(renderer, &down_brush, editable.stroke.tool);
+        down_for_style = Some(down_brush);
     }
     style.stroke_color = Some(DabGenerator::stroke_color_for(
         doc.composition().color.space,
         editable.seed_stroke_id,
-        &brush,
+        down_for_style.as_ref().unwrap_or(&brush),
     ));
     style.alpha_locked = editable.stroke.alpha_locked;
     style.blend_space = editable.stroke.blend_space;
