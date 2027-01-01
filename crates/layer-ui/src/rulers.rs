@@ -974,9 +974,17 @@ impl<B: CanvasRenderer> UiSession<B> {
         };
         self.rulers.preview = Some(ruler);
         if commit { self.commit_ruler_preview(false)?; }
+        self.refresh_file_state();
         self.refresh_tools();
         self.layer_interaction.changed = true;
         Ok(())
+    }
+    pub(super) fn has_changed_ruler_preview(&self) -> bool {
+        let Some(preview) = self.rulers.preview else { return false };
+        match self.engine.document().rulers().find(|r| r.id == preview.id) {
+            Some(saved) => preview.geometry != saved.geometry,
+            None => self.rulers.drag.as_ref().is_some_and(|d| !d.existing && d.moved && preview.geometry.validate().is_ok()),
+        }
     }
     pub(super) fn commit_ruler_preview(&mut self, creates: bool) -> Result<bool, String> {
         let Some(preview) = self.rulers.preview.take() else { return Ok(false) };
@@ -986,11 +994,13 @@ impl<B: CanvasRenderer> UiSession<B> {
             None if creates => self.put_ruler(preview)?,
             None => {}
         }
+        self.refresh_file_state();
         Ok(true)
     }
     pub(super) fn cancel_ruler_preview(&mut self) -> bool {
         let canceled = self.rulers.preview.take().is_some();
         if canceled {
+            self.refresh_file_state();
             self.refresh_tools();
             self.layer_interaction.changed = true;
         }
@@ -1450,6 +1460,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                             self.rulers.preview = None;
                             if !drag.existing { self.rulers.selected = None; }
                         }
+                        if self.refresh_file_modified() { self.files.pending_modified_change = true; }
                     }
                     self.layer_interaction.path.clear();
                 }
@@ -1512,6 +1523,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let drag = self.rulers.drag.as_ref().unwrap();
         let exact = if drag.original.geometry.ellipse().is_some() { square } else { exact };
         if drag.moved { self.rulers.preview = Some(Ruler { geometry: drag.geometry(exact, unit, page), ..drag.original }); }
+        if self.refresh_file_modified() { self.files.pending_modified_change = true; }
         true
     }
     pub(super) fn cancel_ruler_gesture(&mut self) {
@@ -1519,6 +1531,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let Some(drag) = self.rulers.drag.take() else { return };
         self.rulers.preview = None;
         if !drag.existing { self.rulers.selected = None; }
+        if self.refresh_file_modified() { self.files.pending_modified_change = true; }
     }
     pub(super) fn choose_tool_ruler(&self, point: Point, grid: bool) -> Option<RulerConstraint> {
         if !self.rulers.visible || !self.rulers.snapping { return None; }

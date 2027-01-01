@@ -4220,7 +4220,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             return self.dispatch_action(action);
         };
         let unscoped_color_body = self.color_history.has_unscoped_contact()
-            && !self.bubble_state.has_wheel()
             && matches!(&action, UiAction::Color { .. } | UiAction::SetColor { .. });
         let owned = if unscoped_color_body { self.color_contact_places() } else { control_offers::EditPlaces::NONE };
         let places = self.edit_action(&action).places.without(owned);
@@ -4425,6 +4424,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.defer_document_action(&action) { return Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)); }
         self.dispatch_admitted_action(action, transforming, cropping, revision)
     }
+    fn try_color_contact(&mut self, action: UiAction, down: bool, transforming: bool, cropping: bool, revision: u64) -> std::ops::ControlFlow<GateResult<UiChange>, UiAction> {
+        let ok = |phase: ContactPhase| (phase == ContactPhase::Down) == down;
+        match action {
+            UiAction::ScopedColorContact { scope, phase, action } if ok(phase) =>
+                std::ops::ControlFlow::Break(self.scoped_color_contact(scope, phase, action, |s, a| s.dispatch_admitted_action(UiAction::Color { action: a }, transforming, cropping, revision))),
+            UiAction::Bubble { action: BubbleAction::Wheel { id, phase, part, position, pointer, contact } } if ok(phase) =>
+                std::ops::ControlFlow::Break(self.bubble_color_admitted(id, phase, Some(part), position, pointer, contact, transforming, cropping, revision)),
+            UiAction::Bubble { action: BubbleAction::Intensity { id, phase, position, contact } } if ok(phase) =>
+                std::ops::ControlFlow::Break(self.bubble_color_admitted(id, phase, None, position, None, contact, transforming, cropping, revision)),
+            other => std::ops::ControlFlow::Continue(other),
+        }
+    }
     fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> GateResult<UiChange> {
         let action = match action {
             UiAction::LayerEdit { target, action } => {
@@ -4435,11 +4446,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             other => other,
         };
-        if let UiAction::ScopedColorContact { scope, phase, action } = action {
-            return self.scoped_color_contact(scope, phase, action, |session, action| {
-                session.dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
-            });
-        }
         self.end_holds_for_tool_choice(&action);
         let released_finger_object = self.drop_finger_object_for_action(&action);
         if let UiAction::CommandSearch { action } = action {
@@ -4467,16 +4473,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             | EffectAction::CurveKey{pressed:false,..}})
             || matches!(&action,UiAction::Effect{action:EffectAction::CurveKey{key_event,..}}
                 if key_event=="Escape" || self.property_editor.key().is_some() || self.filter_trial.as_ref().is_some_and(|t| t.editor.key().is_some()));
-        if let UiAction::Bubble { action: contact @ (
-            BubbleAction::Wheel { phase: ContactPhase::Move | ContactPhase::Up | ContactPhase::Cancel, .. }
-            | BubbleAction::Intensity { phase: ContactPhase::Move | ContactPhase::Up | ContactPhase::Cancel, .. }
-        ) } = action {
-            return self.bubble_action(contact);
-        }
         if let UiAction::ColorContact { phase: phase @ (ContactPhase::Move | ContactPhase::Up | ContactPhase::Cancel) } = action {
             let (regions, wake) = self.color_contact(phase)?;
             return Ok(self.changed(regions, wake));
         }
+        let action = match self.try_color_contact(action, false, transforming, cropping, revision) {
+            std::ops::ControlFlow::Break(result) => return result,
+            std::ops::ControlFlow::Continue(action) => action,
+        };
         if self.rendering_suspended && !continuing_effect_gesture && !Self::action_without_renderer(&action) {
             return Err(renderer_lifecycle::PAINTING_UNAVAILABLE.into());
         }
@@ -4502,6 +4506,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.workspace_transition && !continuing_effect_gesture && !action.is_host_report() && !canceling_workspace_gesture && !manager_input {
             return Err("A workspace change is in progress".into());
         }
+        let action = match self.try_color_contact(action, true, transforming, cropping, revision) {
+            std::ops::ControlFlow::Break(result) => return result,
+            std::ops::ControlFlow::Continue(action) => action,
+        };
         use regions::*;
         let model_revision = self.workspace_model_revision;
         let content_revision = self.workspace_content_revision;
@@ -5971,15 +5979,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::PrintProof { .. } => return Err(crate::ColorFeatureError::ProofInactive.proof_message(self.localization()).into()),
             UiAction::Color { action: action @ ColorAction::EditorMemory { .. } } => {
                 self.state.colors.apply(action.clone())
-                    .and_then(|()| self.selection_masks.colors.apply(action))
+                    .and_then(|()| self.selection_masks.colors.apply(action.clone()))
                     .map_err(|reason| reason.message(self.localization()))?;
+                self.color_history.apply_to_contact_start(None, action);
                 self.refresh_tools();
                 (BRUSH, false)
             }
             UiAction::Color { action } => {
                 let held = matches!(action, ColorAction::PickWheel { .. } | ColorAction::HdrIntensity { .. }).then(|| action.clone());
+                let readout = matches!(action, ColorAction::ToggleReadout);
                 if self.selection_masks.target().is_some() {
                     self.mask_color_action(action)?;
+                    if readout { self.color_history.apply_to_contact_start(Some(true), ColorAction::ToggleReadout); }
                     if let Some(held) = held { self.track_color_hold(&held); }
                     return Ok(self.changed(BRUSH | DOCUMENT, true));
                 }
@@ -5989,6 +6000,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.state.colors.set_document_depth(self.engine.document().composition().color.depth)?;
                 self.state.colors.apply(action).map_err(|reason|reason.message(self.localization()))?;
+                if readout { self.color_history.apply_to_contact_start(Some(false), ColorAction::ToggleReadout); }
                 self.state.brush.color = self.state.colors.preview(self.state.colors.definition());
                 self.apply_brush()?;
                 if let Some(held) = held { self.track_color_hold(&held); }
@@ -8738,8 +8750,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.next_request = id.checked_add(1).ok_or("Host request IDs exhausted")?;
         Ok(id)
     }
-    fn queue_host_request(&mut self, id: u32, kind: HostRequestKind) {
-        if matches!(kind, HostRequestKind::SaveSettings { .. }) {
+    fn project_committed_settings(&self, settings: &mut Settings) {
+        for edit in &self.controls.active_settings {
+            let control_offers::SettingEditKind::Setting { start: Some(start), .. } = edit.kind else { continue };
+            match start {
+                control_offers::SettingStart::Drying(v) => settings.watercolor_drying = v,
+                control_offers::SettingStart::GuideOpacity(v) => settings.guide_look.opacity = v,
+                control_offers::SettingStart::GuideThickness(v) => settings.guide_look.thickness = v,
+                control_offers::SettingStart::GuideLines(v) => settings.guide_look.lines = v,
+                _ => {}
+            }
+        }
+    }
+    fn queue_host_request(&mut self, id: u32, mut kind: HostRequestKind) {
+        if let HostRequestKind::SaveSettings { settings } = &mut kind {
+            self.project_committed_settings(settings);
             self.settings_changed = true;
         }
         self.state.requests.push(HostRequest { id, kind });
@@ -23626,6 +23651,12 @@ mod tests {
         let save_count = |s: &UiSession<Recorder>| {
             s.state.requests.iter().filter(|request| matches!(request.kind, HostRequestKind::SaveSettings { .. })).count()
         };
+        let last_saved = |s: &UiSession<Recorder>| {
+            s.state.requests.iter().rev().find_map(|request| match &request.kind {
+                HostRequestKind::SaveSettings { settings } => Some((**settings).clone()),
+                _ => None,
+            }).unwrap()
+        };
         let saves_before = save_count(&s);
         s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Down, value: Some(30.0), gesture_id: 0 }).unwrap();
         s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Move, value: Some(45.0), gesture_id: 0 }).unwrap();
@@ -23633,13 +23664,21 @@ mod tests {
         assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
         assert_eq!(s.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(WatercolorDrying::timed(45.0).evaporation().to_bits()));
 
-        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Up, value: Some(45.0), gesture_id: 0 }).unwrap();
+        s.retry_settings_save().unwrap();
         assert_eq!(save_count(&s), saves_before + 1);
-        let saved = s.state.requests.iter().rev().find_map(|request| match &request.kind {
-            HostRequestKind::SaveSettings { settings } => Some((**settings).clone()),
-            _ => None,
-        }).unwrap();
-        assert_eq!(saved.watercolor_drying, WatercolorDrying::timed(45.0));
+        assert_eq!(last_saved(&s).watercolor_drying, WatercolorDrying::timed(20.0));
+        assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
+        assert_eq!(s.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(WatercolorDrying::timed(45.0).evaporation().to_bits()));
+
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+        assert_eq!(save_count(&s), saves_before + 1);
+        assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(20.0));
+
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Down, value: Some(30.0), gesture_id: 0 }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Move, value: Some(45.0), gesture_id: 0 }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Up, value: Some(45.0), gesture_id: 0 }).unwrap();
+        assert_eq!(save_count(&s), saves_before + 2);
+        assert_eq!(last_saved(&s).watercolor_drying, WatercolorDrying::timed(45.0));
 
         s.dispatch(UiAction::SetToolSetting { id: "water_load".into(), value: 0.4 }).unwrap();
         s.select_brush(DefaultBrushPreset::FlatWash as u32).unwrap();

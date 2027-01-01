@@ -15,9 +15,9 @@ pub struct SelectionBrushOptions {
     pub pressure_size: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snap: bool,
-    size: f32,
-    hardness: f32,
-    opacity: f32,
+    pub(crate) size: f32,
+    pub(crate) hardness: f32,
+    pub(crate) opacity: f32,
 }
 impl Default for SelectionBrushOptions {
     fn default() -> Self {

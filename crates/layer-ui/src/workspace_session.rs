@@ -469,31 +469,54 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let needs_fallback = erasing && (tools.is_borrowed_eraser(preset) || !tools.legacy_readable_eraser(preset));
         let saved_preset = if needs_fallback { layer_core::DefaultBrushPreset::Eraser as u32 } else { preset };
+        use control_offers::SettingStart as S;
+        let color_ctx = self.color_edit_context();
+        let mut selection = self.selection_tools.options.clone();
+        let mut region_values = self.region_tools.values();
+        region_values.insert("tolerance".into(), self.settled_fill_options().0);
+        let mut region_edges = self.region_tools.refinement.edges;
+        for edit in &self.controls.active_settings {
+            let control_offers::SettingEditKind::Setting { start: Some(start), .. } = edit.kind else { continue };
+            match start {
+                S::TonalSoftness(v) => selection.tonal.softness = v,
+                S::TonalCustom(i, v) => selection.tonal.custom[i] = v,
+                S::SelBrushSize(v) => selection.brush.size = v,
+                S::SelBrushHardness(v) => selection.brush.hardness = v,
+                S::SelBrushOpacity(v) => selection.brush.opacity = v,
+                S::SelRatio(i, v) => selection.ratio[i] = v,
+                S::SelSize(i, v) => selection.size[i] = v,
+                S::SelFeather(v) => selection.feather = v,
+                S::SelSnap { polygon: true, distance } => selection.polygon.distance = distance,
+                S::SelSnap { polygon: false, distance } => selection.lasso.distance = distance,
+                S::RegionValue(id, v) => { region_values.insert(id.into(), v); }
+                S::RegionEdges(edges) => {
+                    region_edges = edges;
+                    region_values.insert("edge_offset".into(), match edges { layer_render::RegionEdges::GrowShrink(v) => v as f32, _ => 0. });
+                }
+                _ => {}
+            }
+        }
         EditingState {
             version: 4,
             preset: saved_preset,
             eraser_active: needs_fallback.then_some(preset),
             tools,
             tool_slots: ToolSlotMemory { ruler_parallel: self.rulers.parallel, ..self.state.tool_slots.clone() },
-            colors: self.state.colors.clone(),
-            mask_colors: self.selection_masks.colors.clone(),
+            colors: self.color_history.committed_colors(false, &self.state.colors, color_ctx).unwrap_or(&self.state.colors).clone(),
+            mask_colors: self.color_history.committed_colors(true, &self.selection_masks.colors, color_ctx).unwrap_or(&self.selection_masks.colors).clone(),
             color_library: self.state.color_library.clone(),
             canvas_tool,
-            selection: self.selection_tools.options.clone(),
-            region_values: {
-                let mut values = self.region_tools.values();
-                values.insert("tolerance".into(), self.settled_fill_options().0);
-                values
-            },
+            selection,
+            region_values,
             region_sources: self.region_tools.source,
             region_stop_at_colors: self.region_tools.stop_at_colors,
             fill_areas:self.region_tools.fill_areas,
             region_close_gaps: self.settled_fill_options().2,
             region_gap_reach:self.settled_fill_options().1,
-            region_edges: self.region_tools.refinement.edges,
+            region_edges,
             fill_scope: self.region_tools.scope,
             region_smooth_edges: self.region_tools.refinement.smooth_edges,
-            gradient: self.layer_interaction.gradient.clone(),
+            gradient: self.layer_interaction.gradient_before.as_ref().unwrap_or(&self.layer_interaction.gradient).clone(),
             figure: self.layer_interaction.figure,
         }
     }

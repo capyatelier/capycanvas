@@ -19,13 +19,36 @@ pub(crate) struct BrushSettingPreview {
     pub writes: tool_settings::SettingEdits, pub tip_link: Option<TipLink>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SettingStart {
+    Drying(WatercolorDrying), GuideOpacity(f32), GuideThickness(f32), GuideLines(u8),
+    TonalSoftness(f32), TonalCustom(usize, f32),
+    SelBrushSize(f32), SelBrushHardness(f32), SelBrushOpacity(f32),
+    SelRatio(usize, f32), SelSize(usize, f32), SelFeather(f32), SelSnap { polygon: bool, distance: f32 },
+    RegionValue(&'static str, f32), RegionEdges(layer_render::RegionEdges),
+}
+
+impl SettingStart {
+    pub(crate) fn value(self) -> f32 {
+        match self {
+            Self::Drying(v) => v.seconds(),
+            Self::GuideLines(v) => f32::from(v),
+            Self::RegionEdges(layer_render::RegionEdges::GrowShrink(v)) => v as f32,
+            Self::RegionEdges(_) => 0.,
+            Self::GuideOpacity(v) | Self::GuideThickness(v) | Self::TonalSoftness(v) | Self::TonalCustom(_, v)
+            | Self::SelBrushSize(v) | Self::SelBrushHardness(v) | Self::SelBrushOpacity(v) | Self::SelRatio(_, v)
+            | Self::SelSize(_, v) | Self::SelFeather(v) | Self::SelSnap { distance: v, .. } | Self::RegionValue(_, v) => v,
+        }
+    }
+}
+
 pub(crate) enum SettingEditKind {
     LiveBrush {
         preset: u32, before_value: f32, latest_value: f32,
         before_values: Box<crate::brush_settings::BrushValues>, engine_gesture_id: u64,
     },
     Brush(Box<BrushSettingPreview>),
-    Setting { before_value: f32 },
+    Setting { before_value: f32, start: Option<SettingStart> },
     VectorWidth { engine_gesture_id: u64 },
     Liquify,
 }
@@ -742,6 +765,49 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    fn capture_setting_start(&self, route: crate::session::SettingRoute, id: &str) -> Option<SettingStart> {
+        use crate::session::SettingRoute as R;
+        use SettingStart as S;
+        let (sel, reg) = (&self.selection_tools.options, &self.region_tools);
+        Some(match (route, id) {
+            (R::DryingTime, _) => S::Drying(self.state.settings.watercolor_drying),
+            (R::GuideLook, rulers::GUIDE_OPACITY) => S::GuideOpacity(self.state.settings.guide_look.opacity),
+            (R::GuideLook, rulers::GUIDE_THICKNESS) => S::GuideThickness(self.state.settings.guide_look.thickness),
+            (R::GuideLook, rulers::GUIDE_LINES) => S::GuideLines(self.state.settings.guide_look.lines),
+            (R::Tonal, "tonal_softness") => S::TonalSoftness(sel.tonal.softness),
+            (R::Tonal, "tonal_lower") => S::TonalCustom(0, sel.tonal.custom[0]),
+            (R::Tonal, "tonal_upper") => S::TonalCustom(1, sel.tonal.custom[1]),
+            (R::SelectionBrush, "selection_brush_size") => S::SelBrushSize(sel.brush.size),
+            (R::SelectionBrush, "selection_brush_hardness") => S::SelBrushHardness(sel.brush.hardness),
+            (R::SelectionBrush, "selection_brush_opacity") => S::SelBrushOpacity(sel.brush.opacity),
+            (R::Selection, "selection_ratio_width") => S::SelRatio(0, sel.ratio[0]),
+            (R::Selection, "selection_ratio_height") => S::SelRatio(1, sel.ratio[1]),
+            (R::Selection, "selection_feather") => S::SelFeather(sel.feather),
+            (R::Selection, "selection_width") => S::SelSize(0, sel.size[0]),
+            (R::Selection, "selection_height") => S::SelSize(1, sel.size[1]),
+            (R::Selection, "selection_snap_distance") => {
+                let polygon = sel.tool == SelectionTool::Polygon;
+                S::SelSnap { polygon, distance: if polygon { sel.polygon.distance } else { sel.lasso.distance } }
+            }
+            (R::Region, "tolerance") => S::RegionValue("tolerance", self.settled_fill_options().0),
+            (R::Region, "grain_depth") => S::RegionValue("grain_depth", reg.texture_strength),
+            (R::Region, refine_edge::EDGE_SIZE) => S::RegionValue(refine_edge::EDGE_SIZE, reg.edge_size),
+            (R::Region, "unfilled_size") => S::RegionValue("unfilled_size", reg.unfilled_size),
+            (R::Region, "edge_offset") => S::RegionEdges(reg.refinement.edges),
+            _ => return None,
+        })
+    }
+
+    fn preference_changed_from(&self, start: Option<SettingStart>) -> bool {
+        match start {
+            Some(SettingStart::Drying(v)) => self.state.settings.watercolor_drying != v,
+            Some(SettingStart::GuideOpacity(v)) => self.state.settings.guide_look.opacity != v,
+            Some(SettingStart::GuideThickness(v)) => self.state.settings.guide_look.thickness != v,
+            Some(SettingStart::GuideLines(v)) => self.state.settings.guide_look.lines != v,
+            _ => false,
+        }
+    }
+
     pub(crate) fn shown_setting_value(&self, id: &str) -> Option<f32> {
         self.state.tool_settings.iter().find(|s| s.id == id).map(|s| s.value).or_else(|| self.bound_setting(id).map(|s| s.value))
     }
@@ -914,12 +980,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (SettingEditKind::Brush(Box::new(BrushSettingPreview { preset, erasing, figure_outline, range, link_origin, writes, tip_link })), UiChange::default())
             }
         } else {
-            let before_value = shown.unwrap_or(0.0);
+            let start = self.capture_setting_start(route, &setting_id);
+            let before_value = start.map(SettingStart::value).or(shown).unwrap_or(0.0);
             let change = match initial_value {
                 Some(v) => { let (r, wake, _) = self.apply_tool_setting(setting_id.clone(), v, false)?; if r != 0 || wake { self.changed(r, wake) } else { UiChange::default() } }
                 None => UiChange::default(),
             };
-            (SettingEditKind::Setting { before_value }, change)
+            (SettingEditKind::Setting { before_value, start }, change)
         };
         if surface == ControlSurface::PhoneRails && let Some(before) = shown {
             let control = self.phone_rail_control(&setting_id);
@@ -1072,16 +1139,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             SettingEditKind::LiveBrush { preset, before_value, latest_value, before_values, engine_gesture_id } => self.acting_on(edit.surface, |s| {
                 s.finish_live_brush_edit(preset, &edit.setting_id, before_value, value.unwrap_or(latest_value), *before_values, engine_gesture_id)
             })?,
-            SettingEditKind::Setting { before_value } => {
-                let preference = self.preference_setting(&edit.setting_id);
+            SettingEditKind::Setting { start, .. } => {
                 match value {
                     Some(v) => {
                         let is_step = self.is_step_setting(&edit.setting_id);
-                        let (mut r, wake, save) = match self.acting_on(edit.surface, |s| s.apply_tool_setting(edit.setting_id.clone(), v, true)) {
+                        let (mut r, wake, _) = match self.acting_on(edit.surface, |s| s.apply_tool_setting(edit.setting_id.clone(), v, true)) {
                             Ok(applied) => applied,
                             Err(err) => { if is_step { let _ = self.restore_step_cursor(); } return Err(err); }
                         };
-                        if save || preference.is_some_and(|value| value != before_value) {
+                        if self.preference_changed_from(start) {
                             self.request_settings_save()?;
                             r |= regions::HOST | regions::SETTINGS;
                         }
@@ -1096,7 +1162,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.changed(regions::BRUSH | regions::DOCUMENT, true)
                     }
                     None => {
-                        if preference.is_some_and(|value| value != before_value) {
+                        if self.preference_changed_from(start) {
                             self.request_settings_save()?;
                             self.changed(regions::BRUSH | regions::HOST | regions::SETTINGS, false)
                         } else if cleared_rail { self.changed(regions::BRUSH, false) } else { UiChange::default() }
@@ -1126,7 +1192,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let _ = self.sync_brush_preview_display(b.preset, b.erasing);
                 regions::BRUSH
             }
-            SettingEditKind::Setting { before_value } => {
+            SettingEditKind::Setting { before_value, .. } => {
                 let preference = self.preference_setting(&edit.setting_id);
                 if self.is_step_setting(&edit.setting_id) {
                     if self.refining_edge() { let _ = self.apply_tool_setting(edit.setting_id, before_value, false); } else { let _ = self.restore_step_cursor(); }

@@ -323,6 +323,12 @@ pub(super) struct VectorRestyleScrub {
 
 impl VectorRestyleScrub {
     pub(super) fn recolors_texts(&self) -> bool { self.with_texts }
+    pub(super) fn has_changes(&self, document: &layer_core::Document) -> bool {
+        if document.is_locked(self.layer) { return false; }
+        let Some(current) = document.scene().vector_layer(self.layer) else { return false; };
+        if !current.same_root(&self.original) { return false; }
+        self.with_texts || self.latest.as_ref().is_some_and(|changes| !changes.is_empty())
+    }
     fn new(layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, original: VectorObject) -> Self {
         let positions = original.selected_paths(&items).into_iter().map(|(position, _)| position).collect();
         Self { layer, items, original, positions, latest: None, width: None, gesture_id: 0, fg_changed: false, bg_changed: false, with_texts: false, last_colors: None }
@@ -430,12 +436,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(scrub) = self.vector_moves.width_scrub.take() else { return Ok(false) };
         self.end_path_preview();
         let committed = self.commit_vector_restyle(scrub)?;
+        self.refresh_file_state();
         self.refresh_tools();
         Ok(committed)
     }
     pub(super) fn cancel_vector_width_scrub(&mut self) -> bool {
         let Some(_) = self.vector_moves.width_scrub.take() else { return false };
         self.end_path_preview();
+        self.refresh_file_state();
         self.refresh_tools();
         true
     }
@@ -501,11 +509,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !texts_shown { self.settle_pending_text_edit()?; }
                 if self.recolor_texts(layer, &items, preview.clone(), TextEditMode::Preview)? {
                     if let Some(scrub) = &mut self.vector_moves.color_scrub { scrub.with_texts = true; }
-                    return Ok((0, true));
+                    let doc = if self.refresh_file_modified() { regions::DOCUMENT } else { 0 };
+                    return Ok((doc, true));
                 }
             }
             self.preview_vector_paths(layer, items, preview);
-            return Ok((0, true));
+            let doc = if self.refresh_file_modified() { regions::DOCUMENT } else { 0 };
+            return Ok((doc, true));
         }
         let Some(mut restyle) = self.selected_restyle() else { return Ok((0, false)) };
         let paths = restyle.apply(|style| recolored_style(style, &fg, &bg, fg_changed, bg_changed));
@@ -556,8 +566,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             scrub.width = Some(value);
             let preview = scrub.apply(|style| resized_style(style, width));
             self.preview_vector_paths(layer, items, preview);
+            let doc = self.refresh_file_modified();
             self.refresh_tools();
-            return Ok(false);
+            return Ok(doc);
         }
         let Some(mut restyle) = self.selected_restyle() else { return Ok(false) };
         restyle.apply(|style| resized_style(style, width));

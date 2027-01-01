@@ -137,17 +137,21 @@ pub struct ColorContactScope {
     pointer: Option<crate::PointerKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contact: Option<crate::ContactId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bubble: Option<u32>,
 }
 impl ColorContactScope {
     pub fn new(id: u64, context: ColorEditContext, kind: ColorContactKind) -> Self {
-        Self { id, context: if kind == ColorContactKind::Wheel { context.for_wheel() } else { context }, kind, pointer: None, contact: None }
+        Self { id, context: if kind == ColorContactKind::Wheel { context.for_wheel() } else { context }, kind, pointer: None, contact: None, bubble: None }
     }
     pub fn by(self, pointer: Option<crate::PointerKind>) -> Self { Self { pointer, ..self } }
     pub fn with_contact(self, contact: Option<crate::ContactId>) -> Self { Self { contact, ..self } }
+    pub(crate) fn for_bubble(self, bubble: u32) -> Self { Self { bubble: Some(bubble), ..self } }
+    pub(crate) fn bubble(self) -> Option<u32> { self.bubble }
     pub(crate) fn pointer(self) -> Option<crate::PointerKind> { self.pointer }
     pub fn contact(self) -> Option<crate::ContactId> { self.contact }
     pub fn matches(self, context: ColorEditContext) -> bool {
-        self == Self::new(self.id, context, self.kind).by(self.pointer).with_contact(self.contact)
+        self.context == if self.kind == ColorContactKind::Wheel { context.for_wheel() } else { context }
     }
     pub(crate) fn same_paint_target(self, context: ColorEditContext) -> bool { self.context.same_paint_target(context) }
     pub(crate) fn accepts(self, action: &ColorAction) -> bool {

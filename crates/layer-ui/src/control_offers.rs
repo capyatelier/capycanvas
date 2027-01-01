@@ -483,7 +483,7 @@ pub(super) fn visit_enabled_menu_actions(sections: &[Vec<ContextMenuItem>], f: &
     }
 }
 
-pub(crate) use super::session_edit_last_stroke::{ActiveSettingEdit, SettingEditKind};
+pub(crate) use super::session_edit_last_stroke::{ActiveSettingEdit, SettingEditKind, SettingStart};
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum EffectEditKind {
@@ -1318,9 +1318,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         if let Some((_, setting, _, id)) = ring {
             held.push(HeldEdit { owner: Owner::Ring, id, places: self.setting_places(setting), surface: None });
         }
-        if let Some((id, is_wheel)) = self.bubble_state.wheel_contact() {
-            held.push(HeldEdit { owner: Owner::Wheel, id, places: self.bubble_color_places(is_wheel), surface: None });
-        }
         held.extend(self.controls.active_settings.iter().filter(|e| !e.ring_owned)
             .map(|e| HeldEdit { owner: Owner::Setting(e.id), id: (!e.legacy_zero).then_some(e.id), places: self.setting_places(&e.setting_id), surface: Some(e.surface) }));
         if let Some(e) = &self.controls.active_effect {
@@ -1334,7 +1331,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             held.push(HeldEdit { owner: Owner::BrushCurve, id: None, places: EditPlaces::BRUSH_CURVE, surface: Some(ControlSurface::BrushSettings) });
         }
         if self.color_history.has_contact() {
-            held.push(HeldEdit { owner: Owner::Color, id: self.color_history.active_contact_id(), places: self.color_contact_places(), surface: None });
+            let owner = if self.color_history.bubble_id().is_some() { Owner::Wheel } else { Owner::Color };
+            held.push(HeldEdit { owner, id: self.color_history.active_contact_id(), places: self.color_contact_places(), surface: None });
         }
         if let Some(g) = &self.sdr_gesture {
             held.push(HeldEdit { owner: Owner::Proof, id: g.contact, places: EditPlaces::DRAWING, surface: None });
@@ -2146,7 +2144,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             Owner::Effect => self.controls.active_effect.as_ref().is_some_and(|ef| matches!(ef.kind, EffectEditKind::ToolGradient))
                 || (self.controls.active_effect.is_none() && self.layer_interaction.gradient_before.is_some())
                 || self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_text),
-            Owner::Ring | Owner::Color => e.places.overlaps(EditPlaces::DRAWING),
+            Owner::Ring | Owner::Wheel | Owner::Color => e.places.overlaps(EditPlaces::DRAWING),
             _ => false,
         }
     }

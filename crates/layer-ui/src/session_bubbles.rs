@@ -65,6 +65,7 @@ pub(crate) struct Bubbles {
     halo: Option<(u32, u32)>,
     ring: Option<RingContact>,
     wheel: Option<WheelContact>,
+    wheel_seq: u64,
     beads: Option<BeadContact>,
     scroll: Vec<(u32, [f32; 2])>,
     pill: Option<u32>,
@@ -79,13 +80,14 @@ pub(crate) struct Bubbles {
 }
 
 impl Bubbles {
-    pub(crate) fn wheel_contact(&self) -> Option<(Option<ContactId>, bool)> { self.wheel.map(|w| (w.contact, w.part.is_some())) }
+    pub(crate) fn wheel_contact_id(&self) -> Option<ContactId> { self.wheel.and_then(|w| w.scope.contact()) }
+    pub(crate) fn clear_wheel_scope(&mut self, scope: ColorContactScope) { if self.wheel.is_some_and(|w| w.scope == scope) { self.wheel = None; } }
+    fn next_wheel_seq(&mut self) -> u64 { self.wheel_seq = self.wheel_seq.wrapping_add(1).max(1); self.wheel_seq }
     pub(super) fn ring_info(&self) -> Option<(u32, &'static str, ContactId, Option<ContactId>)> { self.ring.as_ref().map(|r| (r.id, r.resolved_id, r.setting_key, r.contact)) }
     pub(crate) fn ring_up_action(&self) -> Option<UiAction> {
         self.ring.as_ref().map(|r| UiAction::Bubble { action: BubbleAction::Ring { id: r.id, phase: ContactPhase::Up, position: r.at, contact: None } })
     }
     pub(crate) fn clear_ring_key(&mut self, key: ContactId) { if self.ring.as_ref().is_some_and(|r| r.setting_key == key) { self.ring = None; } }
-    pub(crate) fn has_wheel(&self) -> bool { self.wheel.is_some() }
     pub(super) fn moving(&self)->bool {self.drag.is_some()||self.pending_drag.is_some()}
     pub(super) fn chrome_in_motion(&self)->bool {self.moving()||self.desk.moving()||self.ring.is_some()||self.wheel.is_some()}
     pub(crate) fn open_chooser(&self) -> Option<u32> { self.chooser.map(|c| c.id) }
@@ -132,11 +134,9 @@ struct RingContact {
 #[derive(Clone, Copy, Debug)]
 struct WheelContact {
     id: u32,
-    context: ColorEditContext,
+    scope: ColorContactScope,
     part: Option<ColorWheelPart>,
     intensity: Option<f32>,
-    pointer: Option<crate::PointerKind>,
-    contact: Option<ContactId>,
 }
 
 fn control_face(state: &UiState, control: ToolbarControl) -> (String, &'static str, bool, bool) {
@@ -170,8 +170,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.bubbles().into_iter().map(|view| BubblePresentation {
             color: view.color.and_then(|layout| self.bubble_color_presentation(view.id, layout, colors)),
             wheel: view.color.map(|_| colors.clone()),
-            hold: self.bubble_state.wheel.filter(|wheel| wheel.id == view.id && wheel.context == self.color_wheel_context())
-                .and_then(|_| self.color_hold(None)),
+            hold: self.bubble_state.wheel.filter(|wheel| wheel.id == view.id && wheel.scope.matches(self.color_edit_context()))
+                .and_then(|wheel| self.color_hold(Some(wheel.scope))),
             reach: view.reach(),
             readout: view.readout_center(),
             pill: view.palette_bounds(),
@@ -189,7 +189,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn bubble_intensity_range(&self, id: u32, colors: &ColorState) -> [f32; 2] {
         let stops = self.bubble_state.wheel
-            .filter(|wheel| wheel.id == id && wheel.part.is_none() && wheel.context == self.color_wheel_context())
+            .filter(|wheel| wheel.id == id && wheel.part.is_none() && wheel.scope.matches(self.color_edit_context()))
             .and_then(|wheel| wheel.intensity).unwrap_or_else(|| colors.hdr_intensity());
         HdrIntensityArc::range(stops, colors.hdr_depth())
     }
@@ -254,12 +254,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    pub(super) fn bubble_wheel_pointer(&self) -> Option<crate::PointerKind> {
-        self.bubble_state.wheel.and_then(|wheel| wheel.pointer)
-    }
-
     pub(super) fn cancel_bubble_wheel(&mut self) -> Result<Option<UiChange>, String> {
-        self.bubble_state.wheel.map(|wheel| self.bubble_color(wheel.id, ContactPhase::Cancel, wheel.part, [0.; 2], None, wheel.contact)).transpose()
+        self.bubble_state.wheel.map(|wheel| self.finish_bubble_wheel(wheel.scope, ContactPhase::Cancel)).transpose()
     }
 
     fn finish_bubble_ring(&mut self, ring: &RingContact, cancel: bool, sample: Option<f32>) -> GateResult<UiChange> {
@@ -277,10 +273,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    fn finish_bubble_wheel(&mut self, phase: ContactPhase) -> Result<UiChange, String> {
-        self.bubble_state.wheel = None;
-        let places = self.color_contact_places().union(crate::control_offers::EditPlaces::COLOR);
-        let mut change = self.within_owned_edit(places, |s| s.dispatch(UiAction::ColorContact { phase }))?;
+    fn finish_bubble_wheel(&mut self, scope: ColorContactScope, phase: ContactPhase) -> Result<UiChange, String> {
+        let mut change = match self.scoped_color_contact(scope, phase, None, |_, _| unreachable!()) {
+            Ok(change) => change,
+            Err(GateError::Failed(err)) => return Err(err),
+            Err(GateError::Deferred) => UiChange::default(),
+        };
+        self.bubble_state.clear_wheel_scope(scope);
         change.regions |= regions::BUBBLES;
         Ok(change)
     }
@@ -291,8 +290,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn end_bubble_wheel(&mut self, cancel: bool) -> Result<Option<UiChange>, String> {
-        if self.bubble_state.wheel.is_none() { return Ok(None); }
-        let mut change = self.finish_bubble_wheel(if cancel { ContactPhase::Cancel } else { ContactPhase::Up })?;
+        let Some(wheel) = self.bubble_state.wheel else { return Ok(None); };
+        let mut change = self.finish_bubble_wheel(wheel.scope, if cancel { ContactPhase::Cancel } else { ContactPhase::Up })?;
         change.regions |= regions::BRUSH;
         Ok(Some(change))
     }
@@ -870,14 +869,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleAction::Drag { grab, phase, position, viewport, velocity, drop_under } => self.drag_bubble(grab, phase, position, viewport, velocity, drop_under),
             BubbleAction::Tap { id, position } => self.tap_bubble(id, position),
             BubbleAction::Ring { id, phase, position, contact } => self.bubble_ring(id, phase, position, contact),
-            BubbleAction::Wheel { id, phase, part, position, pointer, contact } => Ok(self.bubble_color(id, phase, Some(part), position, pointer, contact)?),
-            BubbleAction::Intensity { id, phase, position, contact } => Ok(self.bubble_color(id, phase, None, position, None, contact)?),
+            BubbleAction::Wheel { id, phase, part, position, pointer, contact } => self.bubble_color_action(id, phase, Some(part), position, pointer, contact),
+            BubbleAction::Intensity { id, phase, position, contact } => self.bubble_color_action(id, phase, None, position, None, contact),
             BubbleAction::AfterCancel { contact, then } => {
                 if self.deferred_contact_ended(contact) {
                     return Ok(UiChange::default());
                 }
                 let has_owner = self.bubble_state.ring_info().is_some_and(|(_, _, _, cid)| cid == Some(contact))
-                    || self.bubble_state.wheel_contact().is_some_and(|(cid, _)| cid == Some(contact));
+                    || self.bubble_state.wheel_contact_id() == Some(contact);
                 if !has_owner { return Ok(UiChange::default()); }
                 if !self.workspace_read_only() && self.has_pending_brush_op()
                     && self.action_writes_brush(&UiAction::Bubble { action: (*then).clone() }) && self.queue_outer_brush_end()
@@ -890,7 +889,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if cancelled.regions == 0 {
                     return Ok(UiChange::default());
                 }
-                let mut next = self.bubble_action(*then)?;
+                let mut next = self.dispatch_action(UiAction::Bubble { action: *then })?;
                 next.regions |= cancelled.regions;
                 next.canvas_wake |= cancelled.canvas_wake;
                 next.presentation_wake |= cancelled.presentation_wake;
@@ -1197,39 +1196,56 @@ impl<R: CanvasRenderer> UiSession<R> {
         rings.get(ring_at(&arcs, position)?).map(|r| r.setting)
     }
 
-    fn bubble_color(&mut self, id: u32, phase: ContactPhase, part: Option<ColorWheelPart>, position: [f32; 2], pointer: Option<crate::PointerKind>, contact: Option<ContactId>) -> Result<UiChange, String> {
-        if !position.into_iter().all(f32::is_finite) {
-            return Err("Invalid wheel position".into());
-        }
+    fn bubble_color_action(&mut self, id: u32, phase: ContactPhase, part: Option<ColorWheelPart>, position: [f32; 2], pointer: Option<crate::PointerKind>, contact: Option<ContactId>) -> GateResult<UiChange> {
+        let (transforming, cropping, revision) = (self.operation.active() || self.objects.placing(), self.cropping(), self.engine.document().revision);
+        self.bubble_color_admitted(id, phase, part, position, pointer, contact, transforming, cropping, revision)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bubble_color_admitted(
+        &mut self, id: u32, phase: ContactPhase, part: Option<ColorWheelPart>, position: [f32; 2],
+        pointer: Option<crate::PointerKind>, contact: Option<ContactId>,
+        transforming: bool, cropping: bool, revision: u64,
+    ) -> GateResult<UiChange> {
+        if !position.into_iter().all(f32::is_finite) { return Err("Invalid wheel position".into()); }
         if phase == ContactPhase::Down {
             if self.bubble(id)?.source.kind() != BubbleKind::Color { return Err("This bubble has no color wheel".into()); }
+            let slot = if self.selection_masks.target().is_some() { self.selection_masks.colors.slot } else { self.state.colors.slot };
+            if part.is_none() && (self.color_bubble(self.bubble(id)?).intensity.is_none() || slot == ColorSlot::Transparent) { return Ok(UiChange::default()); }
+            if let Some(old) = self.bubble_state.wheel.filter(|w| !w.scope.matches(self.color_edit_context())) {
+                let ended = self.finish_bubble_wheel(old.scope, ContactPhase::Up)?;
+                self.defer_publication(ended);
+            }
             let colors = if self.selection_masks.target().is_some() { &self.selection_masks.colors } else { &self.state.colors };
-            if part.is_none() && (self.color_bubble(self.bubble(id)?).intensity.is_none() || colors.slot == ColorSlot::Transparent) { return Ok(UiChange::default()); }
-            let places = self.bubble_color_places(part.is_some());
-            let wheel = WheelContact { id, context: self.color_wheel_context(),
-                intensity: colors.hdr_depth().is_float().then(|| colors.hdr_intensity()), part, pointer, contact };
-            let pressed = self.within_owned_edit(places, |s| s.dispatch(UiAction::ColorContact { phase }))?;
-            self.defer_publication(pressed);
-            if let Some(cid) = contact { self.controls.record_contact(cid); }
-            self.bubble_state.wheel = Some(wheel);
+            let intensity = colors.hdr_depth().is_float().then(|| colors.hdr_intensity());
+            let kind = if part.is_some() { ColorContactKind::Wheel } else { ColorContactKind::Intensity };
+            let scope = ColorContactScope::new(self.bubble_state.next_wheel_seq(), self.color_edit_context(), kind)
+                .by(pointer).with_contact(contact).for_bubble(id);
+            self.bubble_state.wheel = Some(WheelContact { id, scope, part, intensity });
         }
-        let Some(wheel) = self.bubble_state.wheel.filter(|wheel| wheel.id == id && wheel.contact == contact) else { return Ok(UiChange::default()); };
-        let phase = if wheel.context == self.color_wheel_context() { phase } else { ContactPhase::Up };
+        let Some(wheel) = self.bubble_state.wheel.filter(|w| w.id == id && w.scope.contact() == contact && w.part.is_some() == part.is_some()) else { return Ok(UiChange::default()); };
         if matches!(phase, ContactPhase::Cancel | ContactPhase::Up) {
-            let mut change = self.finish_bubble_wheel(phase)?;
+            let mut change = self.finish_bubble_wheel(wheel.scope, phase)?;
             if contact.is_some() { change.control_admitted = true; }
             return Ok(change);
         }
-        let action = if let Some(part) = wheel.part {
-            let layout = self.color_bubble(self.bubble(id)?);
-            ColorAction::PickWheel { part, point: layout.wheel_point(position), size: layout.wheel_size() }
-        } else {
-            let arc = self.color_bubble(self.bubble(id)?).intensity.ok_or("This bubble has no intensity control")?;
-            let colors = self.state.display_colors();
-            ColorAction::HdrIntensity { stops: arc.value(position, self.bubble_intensity_range(id, colors)) }
+        let run = (|| -> GateResult<UiChange> {
+            let action = if let Some(part) = wheel.part {
+                let layout = self.color_bubble(self.bubble(id)?);
+                ColorAction::PickWheel { part, point: layout.wheel_point(position), size: layout.wheel_size() }
+            } else {
+                let arc = self.color_bubble(self.bubble(id)?).intensity.ok_or("This bubble has no intensity control")?;
+                ColorAction::HdrIntensity { stops: arc.value(position, self.bubble_intensity_range(id, self.state.display_colors())) }
+            };
+            self.scoped_color_contact(wheel.scope, phase, Some(action), |session, action| {
+                session.dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
+            })
+        })();
+        let mut change = match run {
+            Ok(change) => change,
+            Err(err) => { if phase == ContactPhase::Down { self.bubble_state.clear_wheel_scope(wheel.scope); } return Err(err); }
         };
-        let places = self.color_contact_places().union(self.color_places(Some(&action)));
-        let mut change = self.within_owned_edit(places, |s| s.dispatch(UiAction::Color { action }))?;
+        if !self.color_history.contact_matches(wheel.scope) { self.bubble_state.clear_wheel_scope(wheel.scope); }
         change.regions |= regions::BUBBLES;
         if contact.is_some() { change.control_admitted = true; }
         Ok(change)

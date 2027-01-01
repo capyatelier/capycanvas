@@ -703,6 +703,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.state.document_file.busy = self.files.pending.is_some();
     }
+    pub(super) fn refresh_file_modified(&mut self) -> bool {
+        let before = self.state.document_file.modified;
+        self.refresh_file_state();
+        self.state.document_file.modified != before
+    }
+    fn has_changed_drawing_preview(&self) -> bool {
+        let doc = self.engine.document();
+        self.vector_moves.color_scrub.as_ref().is_some_and(|s| s.has_changes(doc))
+            || self.vector_moves.width_scrub.as_ref().is_some_and(|s| s.has_changes(doc))
+            || self.has_changed_ruler_preview()
+    }
     pub(super) fn files_modified(&mut self) -> bool {
         self.files.unpublished
             || !self.files.unverified_writes.is_empty()
@@ -710,6 +721,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.engine.has_stroke_outside_history()
             || self.engine.checkpoint() != self.files.saved_checkpoint
             || self.files.saved_rasters.changed(self.engine.document())
+            || self.has_changed_drawing_preview()
     }
     pub(super) fn refresh_flowing_wet(&mut self) -> Result<(), String> {
         let held = self.files.close_after || self.state.document_file.close_ready || self.files.pending.is_some() || !self.deferred_edits.is_empty()
@@ -2629,5 +2641,148 @@ mod close_tests {
         assert!(file.modified && !file.close_ready, "the save covers only its own checkpoint");
         assert_eq!(file.location.as_ref().map(|location| location.name.as_str()), Some("older.capy"));
         assert!(prompt(&session).is_some(), "the close asks about the later edit");
+    }
+
+    #[test]
+    fn plain_and_mode_saves_keep_changed_previews_dirty_and_match_lost_then_apply() {
+        use crate::{ColorAction, ColorContactKind, ColorContactScope, ColorWheelPart, ContactId, ContactPhase, ControlInput, ControlSurface, FigurePaint, FigureShape, LayerCanvasTool};
+        let loc = DocumentLocation { uri: "file:///preview-save.capy".into(), name: "preview-save.capy".into() };
+        let cid = |stream, n| ContactId::new(stream, std::num::NonZeroU64::new(n).unwrap());
+        let pen_at = |s: &UiSession<Recorder>, phase, x, y, seq| layer_engine::PenEvent {
+            surface_position: layer_core::Point { x, y },
+            ..crate::session::test_support::event(s, seq, phase, 0.8)
+        };
+
+        let mark_clean = |s: &mut UiSession<Recorder>| {
+            s.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+            let id = s.state.requests.last().unwrap().id;
+            s.capture_project_save(id, loc.clone()).unwrap();
+            s.complete_document_request(id, Ok(true)).unwrap();
+            assert!(!s.state.document_file.modified);
+        };
+        let mut rs = UiSession::blank_localized(Recorder::default(), [256, 256], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        rs.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+        rs.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: crate::RulerKind::Symmetry } } }).unwrap();
+        mark_clean(&mut rs);
+        let original_angle = rs.selected_ruler().unwrap().geometry;
+        let original_artwork = rs.engine.document().artwork.clone();
+
+        let down = rs.dispatch(UiAction::ToolSettingContact { id: "ruler_angle".into(), phase: ContactPhase::Down, value: Some(0.5), gesture_id: 0 }).unwrap();
+        assert!(rs.state.document_file.modified, "changed ruler preview marks document modified");
+        assert_ne!(down.regions & regions::DOCUMENT, 0);
+        rs.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        let save_id = rs.state.requests.last().unwrap().id;
+        let captured = rs.capture_project_save(save_id, loc.clone()).unwrap();
+        assert_eq!(*captured.artwork, original_artwork, "plain Save captures committed ruler");
+        rs.complete_document_request(save_id, Ok(true)).unwrap();
+        assert!(rs.state.document_file.modified, "completing plain Save keeps changed ruler preview dirty");
+        let cancel = rs.dispatch(UiAction::ToolSettingContact { id: "ruler_angle".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+        assert_ne!(cancel.regions & regions::DOCUMENT, 0);
+        assert!(!rs.state.document_file.modified, "Cancel restores prior cleanliness");
+        rs.dispatch(UiAction::ToolSettingContact { id: "ruler_angle".into(), phase: ContactPhase::Down, value: Some(0.5), gesture_id: 0 }).unwrap();
+        rs.dispatch(UiAction::ToolSettingContact { id: "ruler_angle".into(), phase: ContactPhase::Up, value: Some(0.5), gesture_id: 0 }).unwrap();
+        assert!(rs.state.document_file.modified, "Up commits ruler edit and keeps document modified");
+        assert_ne!(rs.selected_ruler().unwrap().geometry, original_angle);
+
+        let setup_vector = || {
+            let mut s = UiSession::blank_localized(Recorder::default(), [256, 256], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+            s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
+            s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Outline } } }).unwrap();
+            s.pen(pen_at(&s, layer_engine::PenPhase::Down, 40., 40., 1));
+            s.pen(pen_at(&s, layer_engine::PenPhase::Move, 140., 140., 2));
+            s.pen(pen_at(&s, layer_engine::PenPhase::Up, 140., 140., 3));
+            s.frame(16_000_000, 16_000_000).unwrap();
+            s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+            s.pen(pen_at(&s, layer_engine::PenPhase::Down, 40., 40., 4));
+            s.pen(pen_at(&s, layer_engine::PenPhase::Up, 40., 40., 5));
+            s.frame(32_000_000, 32_000_000).unwrap();
+            mark_clean(&mut s);
+            s
+        };
+        let mut vs = setup_vector();
+        let before_width_rev = vs.engine.document().revision;
+        let wd = vs.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(24.0), gesture_id: 0 }).unwrap();
+        assert!(vs.state.document_file.modified, "vector outline width scrub marks document modified");
+        assert_ne!(wd.regions & regions::DOCUMENT, 0);
+        vs.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        let vs_id = vs.state.requests.last().unwrap().id;
+        let vs_cap = vs.capture_project_save(vs_id, loc.clone()).unwrap();
+        assert_eq!(vs_cap.checkpoint.edit_checkpoint, vs.files.saved_checkpoint);
+        assert_eq!(vs.engine.document().revision, before_width_rev);
+        vs.complete_document_request(vs_id, Ok(true)).unwrap();
+        assert!(vs.state.document_file.modified, "plain Save keeps vector width preview dirty");
+        vs.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+        assert!(!vs.state.document_file.modified, "Cancel restores vector document cleanliness");
+
+        let scope = ColorContactScope::new(1, vs.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(cid(88, 1)));
+        let cd = vs.dispatch(UiAction::ScopedColorContact {
+            scope, phase: ContactPhase::Down,
+            action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [92., 62.], size: 160. }),
+        }).unwrap();
+        assert!(vs.state.document_file.modified, "vector color restyle scrub marks document modified");
+        assert_ne!(cd.regions & regions::DOCUMENT, 0);
+        vs.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        let vc_id = vs.state.requests.last().unwrap().id;
+        vs.capture_project_save(vc_id, loc.clone()).unwrap();
+        vs.complete_document_request(vc_id, Ok(true)).unwrap();
+        assert!(vs.state.document_file.modified, "plain Save keeps vector color preview dirty");
+        let cc = vs.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Cancel, action: None }).unwrap();
+        assert_ne!(cc.regions & regions::DOCUMENT, 0);
+        assert!(!vs.state.document_file.modified, "Cancel restores cleanliness after vector color scrub");
+
+        let setup_mode = || {
+            let mut s = UiSession::blank_localized(Recorder::default(), [256, 256], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+            s.dispatch(UiAction::Invoke { command: CommandId::Crop }).unwrap();
+            s.frame(16_000_000, 16_000_000).unwrap();
+            let color_id = cid(90, 1);
+            let scope = ColorContactScope::new(9, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(color_id));
+            s.dispatch(UiAction::ScopedColorContact {
+                scope, phase: ContactPhase::Down,
+                action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [90., 60.], size: 160. }),
+            }).unwrap();
+            let crop_ref = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::ToolSettingContact {
+                id: "crop_width".into(), phase: ContactPhase::Down, value: None, gesture_id: 0,
+            }).unwrap();
+            let crop_id = cid(91, 1);
+            assert!(s.dispatch(ControlInput::down(crop_ref, crop_id, 0, UiAction::ToolSettingContact {
+                id: "crop_width".into(), phase: ContactPhase::Down, value: Some(600.0), gesture_id: 0,
+            })).unwrap().control_admitted);
+            (s, color_id, crop_id)
+        };
+        for (cmd, succeed) in [
+            (CommandId::SaveDocument, true),
+            (CommandId::SaveDocument, false),
+            (CommandId::SaveDocumentAs, true),
+            (CommandId::SaveDocumentAs, false),
+        ] {
+            let (mut direct, color_a, crop_a) = setup_mode();
+            let (mut baseline, color_b, crop_b) = setup_mode();
+
+            direct.dispatch(UiAction::Invoke { command: cmd }).unwrap();
+            assert!(!direct.has_active_contact(crop_a), "{cmd:?} finished DRAWING crop_width");
+            assert!(direct.has_active_contact(color_a), "{cmd:?} preserved held COLOR contact");
+
+            baseline.dispatch(ControlInput::lost(crop_b)).unwrap();
+            baseline.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform }).unwrap();
+            baseline.dispatch(UiAction::Invoke { command: cmd }).unwrap();
+            assert!(baseline.has_active_contact(color_b));
+
+            let id_a = direct.state.requests.last().unwrap().id;
+            let id_b = baseline.state.requests.last().unwrap().id;
+            let cap_a = direct.capture_project_save(id_a, loc.clone()).unwrap();
+            let cap_b = baseline.capture_project_save(id_b, loc.clone()).unwrap();
+            let shape = |art: &layer_core::Artwork| (
+                art.compositions.iter().map(|(_, _, c)| c.size).collect::<Vec<_>>(),
+                art.occurrences.iter().map(|(_, _, o)| o.offset).collect::<Vec<_>>(),
+            );
+            assert_eq!(direct.engine.document().composition().size[0], 600);
+            assert_eq!(shape(&cap_a.artwork), shape(&cap_b.artwork), "{cmd:?} matches Lost then Apply");
+
+            let res = if succeed { Ok(true) } else { Err("disk full".into()) };
+            direct.complete_document_request(id_a, res.clone()).unwrap();
+            baseline.complete_document_request(id_b, res).unwrap();
+            assert_eq!(direct.state.document_file.modified, baseline.state.document_file.modified, "{cmd:?} succeed={succeed}");
+            assert_eq!(direct.state.document_file.modified, !succeed, "{cmd:?} succeed={succeed}");
+        }
     }
 }

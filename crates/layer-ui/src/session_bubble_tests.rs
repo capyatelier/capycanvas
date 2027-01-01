@@ -3616,3 +3616,236 @@ fn withdrawing_sole_finger_clears_bubble_stroke_fade_and_publishes_bubble_region
     let esc = s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
     assert!(esc.cancel_paint && !esc.paint_cancelled, "non-withdrawn cancellation leaves raw terminal ownership with the host");
 }
+
+#[test]
+fn bubble_wheel_shares_scoped_owner_and_projects_committed_editing_and_settings() {
+    use crate::control_offers::{ControlInput, ControlSurface};
+
+    let round_trip = |s: &UiSession<Recorder>| {
+        let json = serde_json::to_string(&s.editing_state()).unwrap();
+        let restored = EditingState::restore(&json, s.localization());
+        let mut copy = desk();
+        copy.restore_editing(restored).unwrap();
+        copy.editing_state()
+    };
+
+    let mut s = hdr_desk(layer_core::color::SampleDepth::F16, Platform::Windows);
+    let cid = |stream, n| crate::ContactId::new(stream, std::num::NonZeroU64::new(n).unwrap());
+    let wheel_id = take_ring(&mut s, FAR);
+    let brush_bubble = take_control(&mut s, ToolbarControl::Command { command: CommandId::DrawingBrush }, [FAR[0] - 200., FAR[1]]);
+    let size_ring_pos = view(&s, brush_bubble).rings[0].arc.point(0.5);
+    let hdr_arc = view(&s, wheel_id).color.unwrap().intensity.unwrap();
+    s.frame(0, 0).unwrap();
+
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
+    let committed_transparent = round_trip(&s);
+    assert_eq!(committed_transparent.colors.slot, ColorSlot::Transparent);
+
+    let wid = cid(70, 1);
+    let down = act(&mut s, BubbleAction::Wheel {
+        id: wheel_id, phase: ContactPhase::Down, part: ColorWheelPart::Field,
+        position: [20., -10.], pointer: Some(PointerKind::Touch), contact: Some(wid),
+    }).unwrap();
+    assert!(down.control_admitted);
+    assert_eq!(s.state.colors.slot, ColorSlot::Foreground);
+    assert!(s.scoped_color_hold().is_none(), "bubble hold must not leak into panel color_hold");
+    assert_eq!(
+        s.bubble_presentations().into_iter().find(|p| p.view.id == wheel_id).unwrap().hold.map(|h| h.held),
+        Some(crate::ColorHeld::FingerField),
+    );
+    assert_eq!(round_trip(&s).colors, committed_transparent.colors, "mid-drag editing_state keeps original Transparent slot and color");
+
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Cancel }).unwrap();
+    assert_eq!(s.state.colors.slot, ColorSlot::Foreground, "unscoped Cancel cannot cancel a bubble wheel");
+
+    let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &UiAction::ToolSettingContact {
+        id: "size".into(), phase: ContactPhase::Down, value: None, gesture_id: 0,
+    }).unwrap();
+    let sid = cid(71, 1);
+    let size_down = s.dispatch(ControlInput::down(size_ref, sid, 0, UiAction::ToolSettingContact {
+        id: "size".into(), phase: ContactPhase::Down, value: Some(42.0), gesture_id: 0,
+    })).unwrap();
+    assert!(size_down.control_admitted, "Size slider runs concurrently beside held bubble wheel");
+
+    let ring_id = cid(72, 1);
+    let after = act(&mut s, BubbleAction::AfterCancel {
+        contact: wid,
+        then: Box::new(BubbleAction::Ring { id: brush_bubble, phase: ContactPhase::Down, position: size_ring_pos, contact: Some(ring_id) }),
+    }).unwrap();
+    assert!(after.control_admitted);
+    assert_eq!(s.state.colors.slot, ColorSlot::Transparent, "AfterCancel cancelled the named wheel");
+    assert!(!s.has_active_contact(ring_id), "replacement Ring Down refused because toolbar Size occupies BRUSH");
+    s.dispatch(ControlInput::cancel(sid)).unwrap();
+
+    let hdr_id = cid(73, 1);
+    let ring_id2 = cid(72, 2);
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    assert!(act(&mut s, BubbleAction::Intensity { id: wheel_id, phase: ContactPhase::Down, position: hdr_arc.point(0.75), contact: Some(hdr_id) }).unwrap().control_admitted);
+    assert!(act(&mut s, BubbleAction::Ring { id: brush_bubble, phase: ContactPhase::Down, position: size_ring_pos, contact: Some(ring_id2) }).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::lost(hdr_id)).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::cancel(ring_id2)).unwrap().control_admitted);
+
+    invoke(&mut s, CommandId::QuickMask);
+    let mask_before = round_trip(&s).mask_colors;
+    let mid = cid(74, 1);
+    act(&mut s, BubbleAction::Wheel {
+        id: wheel_id, phase: ContactPhase::Down, part: ColorWheelPart::Field,
+        position: [-25., 15.], pointer: Some(PointerKind::Pen), contact: Some(mid),
+    }).unwrap();
+    assert_ne!(s.selection_masks.colors.definition(), mask_before.definition());
+    assert_eq!(round_trip(&s).mask_colors, mask_before, "Quick Mask drag keeps committed mask_colors");
+    s.dispatch(ControlInput::lost(mid)).unwrap();
+    assert_eq!(round_trip(&s).mask_colors.definition(), s.selection_masks.colors.definition(), "Lost commits mask_colors");
+    invoke(&mut s, CommandId::QuickMask);
+
+    let mut es = desk();
+    let base_grad = round_trip(&es).gradient;
+    es.object_tool(LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear }).unwrap();
+    let target = crate::GradientDestination::Tool { epoch: es.state.document_file.epoch };
+    let grad_ref = es.test_controls().find_action(ControlSurface::ToolPanel, &target.edit_action(crate::GradientEdit::Reset, None)).unwrap();
+    let gid = cid(75, 1);
+    es.dispatch(ControlInput::down(
+        grad_ref, gid, es.state.phone.turn_generation,
+        target.edit_action(crate::GradientEdit::Stop { index: None, position: 0.5, color: None, remove: false }, None),
+    )).unwrap();
+    es.dispatch(ControlInput::moved(
+        gid,
+        target.edit_action(crate::GradientEdit::Stop { index: Some(1), position: 0.75, color: None, remove: false }, None),
+    )).unwrap();
+    assert_ne!(es.layer_interaction.gradient, base_grad);
+    assert_eq!(round_trip(&es).gradient, base_grad, "tool gradient_before projected mid-drag");
+    es.dispatch(ControlInput::cancel(gid)).unwrap();
+    assert_eq!(round_trip(&es).gradient, base_grad);
+
+    es.object_tool(LayerCanvasTool::Selection { kind: SelectionTool::Tonal }).unwrap();
+    es.dispatch(UiAction::Tonal { action: crate::TonalAction::Preset { index: 7 } }).unwrap();
+    let tonal_before = round_trip(&es).selection.tonal;
+    es.dispatch(UiAction::ToolSettingContact { id: "tonal_lower".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 }).unwrap();
+    es.dispatch(UiAction::ToolSettingContact { id: "tonal_lower".into(), phase: ContactPhase::Move, value: Some(-2.0), gesture_id: 0 }).unwrap();
+    assert_eq!(round_trip(&es).selection.tonal, tonal_before, "valueless Down tonal_lower projects start");
+    es.dispatch(UiAction::ToolSettingContact { id: "tonal_lower".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+    assert_eq!(es.selection_tools.options.tonal, tonal_before);
+
+    es.object_tool(LayerCanvasTool::Selection { kind: SelectionTool::Brush }).unwrap();
+    let brush_before = round_trip(&es).selection.brush;
+    es.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Down, value: Some(90.0), gesture_id: 0 }).unwrap();
+    assert_eq!(round_trip(&es).selection.brush, brush_before, "selection brush projects start");
+    es.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Up, value: Some(90.0), gesture_id: 0 }).unwrap();
+    assert_eq!(round_trip(&es).selection.brush.size, 90.0);
+
+    es.object_tool(LayerCanvasTool::Selection { kind: SelectionTool::Polygon }).unwrap();
+    es.dispatch(UiAction::Invoke { command: CommandId::SelectionSnap }).unwrap();
+    let poly_before = round_trip(&es).selection;
+    es.dispatch(UiAction::ToolSettingContact { id: "selection_snap_distance".into(), phase: ContactPhase::Down, value: Some(40.0), gesture_id: 0 }).unwrap();
+    assert_eq!(round_trip(&es).selection.polygon.distance, poly_before.polygon.distance, "Polygon snap branch projects start");
+    es.dispatch(UiAction::ToolSettingContact { id: "selection_snap_distance".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+
+    es.object_tool(LayerCanvasTool::Selection { kind: SelectionTool::Rectangle }).unwrap();
+    es.dispatch(UiAction::Invoke { command: CommandId::SelectionFixedSize }).unwrap();
+    let rect_before = round_trip(&es).selection;
+    es.dispatch(UiAction::ToolSettingContact { id: "selection_width".into(), phase: ContactPhase::Down, value: Some(512.0), gesture_id: 0 }).unwrap();
+    assert_eq!(round_trip(&es).selection.size, rect_before.size);
+    es.dispatch(UiAction::ToolSettingContact { id: "selection_width".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+    es.dispatch(UiAction::ToolSettingContact { id: "selection_feather".into(), phase: ContactPhase::Down, value: Some(12.0), gesture_id: 0 }).unwrap();
+    assert_eq!(round_trip(&es).selection.feather, rect_before.feather);
+    es.dispatch(UiAction::ToolSettingContact { id: "selection_feather".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+
+    es.object_tool(LayerCanvasTool::Region { fill: true, source: crate::RegionSource::Auto }).unwrap();
+    es.dispatch(UiAction::Invoke { command: CommandId::EdgesGrowShrink }).unwrap();
+    es.dispatch(UiAction::SetToolSetting { id: "edge_offset".into(), value: 2.0 }).unwrap();
+    let reg_before = round_trip(&es);
+    assert_eq!(reg_before.region_edges, layer_render::RegionEdges::GrowShrink(2));
+    assert_eq!(reg_before.region_values.get("edge_offset"), Some(&2.0));
+    es.dispatch(UiAction::ToolSettingContact { id: "edge_offset".into(), phase: ContactPhase::Down, value: Some(6.0), gesture_id: 0 }).unwrap();
+    let mid_reg = round_trip(&es);
+    assert_eq!(mid_reg.region_edges, layer_render::RegionEdges::GrowShrink(2), "edge_offset projects region_edges");
+    assert_eq!(mid_reg.region_values.get("edge_offset"), Some(&2.0), "edge_offset projects region_values");
+    es.dispatch(UiAction::ToolSettingContact { id: "edge_offset".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+    es.dispatch(UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Down, value: Some(0.8), gesture_id: 0 }).unwrap();
+    assert_eq!(round_trip(&es).region_values.get("tolerance"), reg_before.region_values.get("tolerance"));
+    es.dispatch(UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+
+    es.object_tool(LayerCanvasTool::Ruler { kind: crate::RulerKind::Straight }).unwrap();
+    let guide_before = es.state.settings.guide_look;
+    let saves0 = es.state.requests.iter().filter(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })).count();
+    es.dispatch(UiAction::ToolSettingContact { id: "guide_opacity".into(), phase: ContactPhase::Down, value: Some(0.25), gesture_id: 0 }).unwrap();
+    assert_eq!(es.state.requests.iter().filter(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })).count(), saves0);
+    es.retry_settings_save().unwrap();
+    let saved_mid = es.state.requests.iter().rev().find_map(|r| match &r.kind { HostRequestKind::SaveSettings { settings } => Some(settings.guide_look), _ => None }).unwrap();
+    assert_eq!(saved_mid.opacity, guide_before.opacity, "retry SaveSettings projects guide_opacity start");
+    assert_eq!(es.state.settings.guide_look.opacity, 0.25);
+    es.dispatch(UiAction::ToolSettingContact { id: "guide_opacity".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
+    assert_eq!(es.state.settings.guide_look.opacity, guide_before.opacity);
+    assert_eq!(es.state.requests.iter().filter(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })).count(), saves0 + 1);
+    es.dispatch(UiAction::ToolSettingContact { id: "guide_opacity".into(), phase: ContactPhase::Down, value: Some(0.35), gesture_id: 0 }).unwrap();
+    es.dispatch(UiAction::ToolSettingContact { id: "guide_opacity".into(), phase: ContactPhase::Up, value: Some(0.35), gesture_id: 0 }).unwrap();
+    assert_eq!(es.state.requests.iter().filter(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })).count(), saves0 + 2);
+    let saved_end = es.state.requests.iter().rev().find_map(|r| match &r.kind { HostRequestKind::SaveSettings { settings } => Some(settings.guide_look), _ => None }).unwrap();
+    assert_eq!(saved_end.opacity, 0.35);
+
+    for access in [crate::WorkspaceAccess::Checking, crate::WorkspaceAccess::OwnerLost] {
+        let mut s = hdr_desk(layer_core::color::SampleDepth::F16, Platform::Gtk);
+        let wheel_a = take_ring(&mut s, FAR);
+        let wheel_b = take_ring(&mut s, [FAR[0] + 180., FAR[1]]);
+        s.frame(0, 0).unwrap();
+        let start_colors = s.state.colors.clone();
+        let aid = cid(76, 1);
+        act(&mut s, BubbleAction::Wheel {
+            id: wheel_a, phase: ContactPhase::Down, part: ColorWheelPart::Field,
+            position: [20., -15.], pointer: Some(PointerKind::Pen), contact: Some(aid),
+        }).unwrap();
+        let held_def = s.state.colors.definition();
+        assert_ne!(held_def, start_colors.definition());
+        let arc_pt = view(&s, wheel_b).color.unwrap().intensity.unwrap().point(0.75);
+
+        let _ = s.set_workspace_access(access);
+        assert!(act(&mut s, BubbleAction::Wheel {
+            id: wheel_b, phase: ContactPhase::Down, part: ColorWheelPart::Field,
+            position: [-20., 15.], pointer: Some(PointerKind::Pen), contact: Some(cid(77, 1)),
+        }).is_err());
+        assert!(act(&mut s, BubbleAction::Intensity {
+            id: wheel_b, phase: ContactPhase::Down, position: arc_pt, contact: Some(cid(78, 1)),
+        }).is_err());
+        let panel_scope = ColorContactScope::new(99, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(cid(79, 1)));
+        assert!(s.dispatch(UiAction::ScopedColorContact {
+            scope: panel_scope, phase: ContactPhase::Down,
+            action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [40., 40.], size: 160. }),
+        }).is_err());
+        assert!(s.has_active_contact(aid), "{access:?}: held wheel A remains active");
+        assert_eq!(s.state.colors.definition(), held_def, "{access:?}: live pick kept");
+        assert_eq!(round_trip(&s).colors.definition(), start_colors.definition(), "{access:?}: snapshot keeps original color");
+
+        let _ = s.set_workspace_access(crate::WorkspaceAccess::Writable);
+        s.dispatch(ControlInput::cancel(aid)).unwrap();
+        assert_eq!(s.state.colors.definition(), start_colors.definition(), "{access:?}: Cancel of A restores original color");
+    }
+
+    for mask in [false, true] {
+        let mut s = desk();
+        let wheel = take_ring(&mut s, FAR);
+        s.frame(0, 0).unwrap();
+        if mask { invoke(&mut s, CommandId::QuickMask); }
+        let start_colors = if mask { s.selection_masks.colors.clone() } else { s.state.colors.clone() };
+        let expected_readout = start_colors.readout.next();
+        let memory = crate::ColorEditorMemory { forms: [crate::ColorForm::LinearRgb, crate::ColorForm::Hsl, crate::ColorForm::Oklab], search: "ochre".into() };
+        let id = cid(80, 1);
+        act(&mut s, BubbleAction::Wheel {
+            id: wheel, phase: ContactPhase::Down, part: ColorWheelPart::Field,
+            position: [-25., 15.], pointer: Some(PointerKind::Pen), contact: Some(id),
+        }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::ToggleReadout }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::EditorMemory { memory: memory.clone(), shape: None } }).unwrap();
+
+        let snap = round_trip(&s);
+        let snap_colors = if mask { &snap.mask_colors } else { &snap.colors };
+        assert_eq!(snap_colors.definition(), start_colors.definition(), "mask={mask}: snapshot keeps original paint");
+        assert_eq!(snap_colors.readout, expected_readout, "mask={mask}: snapshot keeps ToggleReadout");
+        assert_eq!(crate::ColorEditor::for_slot(snap_colors, ColorSlot::Foreground).unwrap().memory(), &memory, "mask={mask}: snapshot keeps EditorMemory search");
+
+        s.dispatch(ControlInput::cancel(id)).unwrap();
+        let after = if mask { &s.selection_masks.colors } else { &s.state.colors };
+        assert_eq!(after.definition(), start_colors.definition(), "mask={mask}: Cancel restores original paint");
+        assert_eq!(after.readout, expected_readout, "mask={mask}: Cancel keeps ToggleReadout");
+        assert_eq!(crate::ColorEditor::for_slot(after, ColorSlot::Foreground).unwrap().memory(), &memory, "mask={mask}: Cancel keeps EditorMemory search");
+    }
+}
