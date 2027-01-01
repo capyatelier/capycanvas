@@ -313,24 +313,31 @@ struct DisjointReduceRun<'a> { output: Option<&'a wgpu::Texture>, rects: Vec<Pix
 impl<'a> DisjointReduceRun<'a> {
     fn reset(&mut self) { self.output = None; self.rects.clear(); }
     fn can_skip_barrier(&mut self, job: &'a Job) -> bool {
-        let Job::Reduce { output, sources, values, size, kernel, format } = job else { self.reset(); return false; };
-        let texture = output.texture();
-        let Some((written, rect)) = job.material_write() else { self.reset(); return false; };
-        let in_bounds = match kernel {
-            Reduction::Pages => values[2] == size[0] && values[3] == size[1]
-                && values[0].checked_add(size[0]).is_some_and(|x| x <= texture.width())
-                && values[1].checked_add(size[1]).is_some_and(|y| y <= texture.height()),
-            Reduction::Phased => {
-                let [lx, ly, hx, hy] = [values[14] & 0xffff, values[14] >> 16, values[15] & 0xffff, values[15] >> 16];
-                hx >= lx && hy >= ly && hx - lx == size[0] && hy - ly == size[1]
-                    && values[0].checked_add(hx).is_some_and(|x| x <= texture.width())
-                    && values[1].checked_add(hy).is_some_and(|y| y <= texture.height())
+        let (texture, rect, ok) = match job {
+            Job::StampResolve(stamp) => {
+                let (texture, rect) = (stamp.output.texture(), stamp.write_rect());
+                (texture, rect, rect.max_x() <= texture.width() && rect.max_y() <= texture.height() && stamp.base.texture() != texture)
             }
+            Job::Reduce { output, sources, values, size, kernel, format } => {
+                let texture = output.texture();
+                let Some((written, rect)) = job.material_write() else { self.reset(); return false; };
+                let in_bounds = match kernel {
+                    Reduction::Pages => values[2] == size[0] && values[3] == size[1]
+                        && values[0].checked_add(size[0]).is_some_and(|x| x <= texture.width())
+                        && values[1].checked_add(size[1]).is_some_and(|y| y <= texture.height()),
+                    Reduction::Phased => {
+                        let [lx, ly, hx, hy] = [values[14] & 0xffff, values[14] >> 16, values[15] & 0xffff, values[15] >> 16];
+                        hx >= lx && hy >= ly && hx - lx == size[0] && hy - ly == size[1]
+                            && values[0].checked_add(hx).is_some_and(|x| x <= texture.width())
+                            && values[1].checked_add(hy).is_some_and(|y| y <= texture.height())
+                    }
+                };
+                (texture, rect, in_bounds && written == texture && texture.format() == *format && sources.iter().all(|s| s.texture() != texture))
+            }
+            _ => { self.reset(); return false; }
         };
-        if !in_bounds || written != texture || rect.is_empty() || texture.format() != *format
-            || !matches!(*format, wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float)
-            || texture.mip_level_count() != 1 || texture.depth_or_array_layers() != 1
-            || sources.iter().any(|s| s.texture() == texture) { self.reset(); return false; }
+        if !ok || rect.is_empty() || !matches!(texture.format(), wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float)
+            || texture.mip_level_count() != 1 || texture.depth_or_array_layers() != 1 { self.reset(); return false; }
         let disjoint = self.output == Some(texture) && self.rects.iter().all(|prev| prev.intersect(rect).is_empty());
         if !disjoint { self.output = Some(texture); self.rects.clear(); }
         self.rects.push(rect);
@@ -378,7 +385,7 @@ impl Job {
             Self::Resample {size,..}|Self::VectorResample {size,..}|Self::Reduce {size,..}=>area(*size),
             Self::Draw {target,clip,..}=>clip.map_or_else(||texture(target),PixelRect::area),
             Self::Effect {target,..}|Self::Clear(target,_)|Self::Watercolor {target,..}=>texture(target),
-            Self::StampResolve(sr)=>u64::from(sr.work_pixels),
+            Self::StampResolve(job)=>job.work(),
             Self::Fold(fold)=>u64::from(PAGE_SIZE).pow(2)*fold.layers,
             Self::Vector(job)=>texture(&job.output),
             Self::Copy {width,height,..}=>area([*width,*height]),
@@ -718,8 +725,6 @@ impl Scene {
     }
     pub fn pool_bytes(&self) -> u64 {self.pool.iter().map(|page|page.charge.bytes()).sum()}
     #[cfg(test)]
-    pub(crate) fn pool_views(&self) -> Vec<wgpu::TextureView> {self.pool.iter().map(|page|page.view.clone()).collect()}
-    #[cfg(test)]
     pub(crate) fn any_scratch_occupied(&self) -> bool {self.used.iter().any(scratch::Usage::occupied)}
     #[cfg(test)]
     pub(crate) fn walked_usage(&self)->Usage {
@@ -1010,22 +1015,6 @@ impl Scene {
     }
     fn reserve(&mut self, r: &WgpuRasterizer) -> Result<usize, GpuRasterError> {
         self.reserve_format(r, false)
-    }
-    fn try_reserve_extra(&mut self, r: &WgpuRasterizer) -> Option<usize> {
-        if self.declaring { return None; }
-        let format = r.device.working_format();
-        let id = self.used.iter().enumerate()
-            .position(|(i, v)| !v.occupied() && self.pool[i].texture.format() == format)
-            .unwrap_or(self.pool.len());
-        if id == self.pool.len() {
-            let charge = r.admit_within_grant(&self.tiers.gpu, scratch_page_bytes(format))?.charge();
-            let mut page = r.create_page_surface(&self.tiers.gpu, "scene reusable tile");
-            page.charge = Arc::new(charge);
-            self.pool.push(page);
-            self.used.push(Default::default());
-        }
-        self.used[id].reserve();
-        Some(id)
     }
     fn reserve_format(&mut self, r: &WgpuRasterizer, scalar: bool) -> Result<usize, GpuRasterError> {
         self.reserve_allocation(r,scalar,None)
@@ -3184,7 +3173,7 @@ impl Scene {
                 let mut resamples = resamples.iter();
                 let mut stamp_resolves = stamp_resolves.iter();
                 #[cfg(test)]
-                if jobs[i..end].iter().any(|job|matches!(job,Job::Placement(_) | Job::Reduce {..} | Job::Watercolor {..})) {
+                if jobs[i..end].iter().any(|job|matches!(job,Job::Placement(_) | Job::Reduce {..} | Job::Watercolor {..} | Job::StampResolve(_))) {
                     crate::test_support::PassCounts {material_batches:1,..Default::default()}.record();
                 }
                 if let Some((watched, hit)) = watch.as_mut()
@@ -3198,7 +3187,7 @@ impl Scene {
                 });
                 let mut disjoint_reduce = DisjointReduceRun::default();
                 for (j, job) in jobs.iter().enumerate().take(end).skip(i) {
-                    if !matches!(job, Job::Reduce { .. }) {
+                    if !matches!(job, Job::Reduce { .. } | Job::StampResolve(_)) {
                         disjoint_reduce.reset();
                     }
                     match job {
@@ -3223,8 +3212,8 @@ impl Scene {
                             pass.set_bind_group(3, output, &[]);
                             pass.dispatch_workgroups(PAGE_SIZE.div_ceil(8), PAGE_SIZE.div_ceil(8), 1);
                         }
-                        Job::StampResolve(job) => {
-                            job.encode(&mut pass, &r.pipelines.stamp, stamp_resolves.next().unwrap());
+                        Job::StampResolve(resolve) => {
+                            resolve.encode(&mut pass, &r.pipelines.stamp, stamp_resolves.next().unwrap(), disjoint_reduce.can_skip_barrier(job));
                         }
                         Job::Reduce { output, sources, size, kernel, format,.. } => {
                             let binding=self.region_bindings.get(&(sources.clone(),output.clone()),||scale::RegionRecords::inputs(r,sources.each_ref(),output));
@@ -3835,10 +3824,6 @@ impl<K: std::hash::Hash + Eq + Clone> RecentBindings<K> {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-    #[cfg(test)]
-    pub(crate) fn any_key(&self, matches: impl Fn(&K) -> bool) -> bool {
-        self.entries.keys().any(matches)
     }
     pub(crate) fn forget(&mut self, matches: impl Fn(&K) -> bool) {
         self.entries.retain(|key, _| !matches(key));

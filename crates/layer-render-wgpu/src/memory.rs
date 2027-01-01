@@ -102,7 +102,6 @@ pub(super) struct Memory {
     budget_changes: std::cell::Cell<u64>,
     preparation: std::cell::Cell<u64>,
     target: std::cell::Cell<u64>,
-    published_working: std::cell::Cell<u64>,
     refused: std::cell::Cell<u64>,
     lane: std::cell::RefCell<Lane>,
     trimmed: std::cell::Cell<Option<[u64; 3]>>,
@@ -166,7 +165,7 @@ impl Memory {
             samples: samples.report_to(|| factory.memory_owner(Kind::DecodedSamples)),
             raster: Owner::new(factory, Kind::RasterPool, MemoryReport { pinned_gpu_bytes: working, pinned_ram_bytes: working, demand_gpu_bytes: working, demand_ram_bytes: working, ..Default::default() }, None),
             staged: crate::residency::Tier::limited_by(staging.handle.clone()), staging,
-            demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), budget_changes, preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), published_working: std::cell::Cell::new(0), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
+            demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), budget_changes, preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
             unified: factory.unified_memory(), idle: std::sync::atomic::AtomicBool::new(true), parked, pass_evictable: Default::default(), admission_dependencies: Vec::new(),
         };
         samples.set_demand(SOURCE_WORKING_BYTES, DECODED_SAMPLE_BYTES);
@@ -185,7 +184,6 @@ impl Memory {
     pub(crate) fn park(&self, parked: bool) { self.parked.store(parked, std::sync::atomic::Ordering::Release); }
     pub(super) fn swap_adopted_owners(&mut self, previous:&mut Self) {
         std::mem::swap(&mut self.display,&mut previous.display);
-        std::mem::swap(&mut self.published_working,&mut previous.published_working);
         std::mem::swap(&mut self.samples,&mut previous.samples);
         std::mem::swap(&mut self.parked,&mut previous.parked);
         std::mem::swap(&mut self.overdraft,&mut previous.overdraft);
@@ -860,17 +858,6 @@ impl WgpuRasterizer {
         let display=&self.scene_tiers.display;
         self.retention_above_grant() || display.used()>self.memory.retention_limit() && self.memory.trimmed.get().is_some_and(|[.., epoch]|epoch!=display.heap().epoch())
     }
-    pub(crate) fn admit_within_grant(&self, tier: &Arc<crate::residency::Tier>, bytes: u64) -> Option<crate::residency::Reservation> {
-        if self.memory.stop().is_some() || self.memory.lent(self.raster_tiers.raster.used()) != 0 { return None; }
-        let display = &self.scene_tiers.display;
-        display.set_grant(self.memory.retention_ceiling());
-        let grant = display.grant();
-        let growth = self.scene_tiers.gpu.used().saturating_sub(self.memory.published_working.get());
-        let pinned = self.memory.display.published.get().pinned_gpu_bytes.saturating_add(growth);
-        if pinned.saturating_add(bytes) > grant { return None; }
-        let reservation = tier.admit_unevicted(crate::residency::Class::Refinement, bytes).ok()?;
-        (display.used() <= grant).then_some(reservation)
-    }
     pub(crate) fn admit_display(&self,scene:Option<&scene::Scene>,class:crate::residency::Class,bytes:u64,allowance:crate::frame_demand::Allowance)->Result<crate::residency::Reservation,crate::residency::Blocked> {
         self.admit_tier(scene,&self.scene_tiers.display,class,bytes,allowance)
     }
@@ -1033,15 +1020,10 @@ impl WgpuRasterizer {
             .saturating_add(cache.map_or_else(||scene.map_or(0,|scene|scene.retained_scale_bytes()[1]),scene::scale::Cache::pinned_page_bytes))]
     }
     fn publish_display_report(&self, report: MemoryReport) -> bool {
-        let published = self.memory.display.publish(report);
-        if published || self.memory.display.published.get() == report {
-            self.memory.published_working.set(self.scene_tiers.gpu.used());
-        }
-        published
+        self.memory.display.publish(report)
     }
     fn sync_display_report(&self, scene: Option<&scene::Scene>, composition: [u64; 2]) {
         self.memory.sync_report(Kind::Scene, self.display_memory_report(scene, composition));
-        self.memory.published_working.set(self.scene_tiers.gpu.used());
     }
     pub(super) fn publish_memory(&self) { let _ = self.publish_memory_with(self.scene.as_deref(),self.scale_display.as_ref()); }
     fn publish_memory_with(&self,scene:Option<&scene::Scene>,cache:Option<&scene::scale::Cache>) -> bool {

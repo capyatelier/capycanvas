@@ -213,10 +213,15 @@ fn quantize_native_mask(cov: f32) -> f32 {
 }
 
 fn convert_scene_out(linear_val: vec4<f32>, convert_mode: u32) -> vec4<f32> {
-    if convert_mode == 1u {
-        return working_encode(linear_val);
+    var v = linear_val;
+    let tone = params.native_quant.w >> 2u;
+    if tone != 0u {
+        v = color_tone(v, tone, WORKING_LUMA);
     }
-    return linear_val;
+    if convert_mode == 1u {
+        return working_encode(v);
+    }
+    return v;
 }
 
 fn untouched_value(base: vec4<f32>, mode_flags: u32, convert_mode: u32) -> vec4<f32> {
@@ -294,8 +299,18 @@ fn apply_burnt_edge(col: vec4<f32>, dst: vec4<f32>, edge_code: u32, burn_w: f32)
     return vec4<f32>(mix(col.rgb, e_rgb * col.a, burn_w), col.a);
 }
 
+fn read_stroke_with_preview(local_u: vec2<u32>, world: vec2<f32>, mode_flags: u32) -> vec4<f32> {
+    var raw = read_stroke_sample(vec2<i32>(local_u), world, mode_flags);
+    let packed_reduce = params.out_origin_reduce.z;
+    let preview_shift = (packed_reduce >> 4u) & 0xfu;
+    if preview_shift > 0u {
+        let raw_p = read_preview_sample(local_u, preview_shift);
+        raw = combine_preview_sample(raw, raw_p, ((packed_reduce >> 8u) & 1u) != 0u);
+    }
+    return raw;
+}
+
 fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched: ptr<function, bool>) -> vec4<f32> {
-    let coord = vec2<i32>(local_u);
     var base = vec4<f32>(0.0);
     if (mode_flags & RESOLVE_HAS_BASE) != 0u {
         base = load_base(local_u);
@@ -333,7 +348,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         return finalize_color_out(select(out_col, working_decode(out_col), perceptual), convert_mode);
     }
     if RESOLVE_ROUTE == ROUTE_ORDERED || (RESOLVE_ROUTE == ROUTE_ANY && (mode_flags & RESOLVE_ORDERED) != 0u) {
-        let raw = read_stroke_sample(coord, world, mode_flags);
+        let raw = read_stroke_with_preview(local_u, world, mode_flags);
         var s_sec = 0.0;
         var sec_normal = false;
         var sec_k = 0.0;
@@ -680,7 +695,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         }
         return finalize_color_out(out_lin, convert_mode);
     }
-    let raw = read_stroke_sample(coord, world, mode_flags);
+    let raw = read_stroke_with_preview(local_u, world, mode_flags);
     var a = raw.a;
     var pigment = vec3<f32>(0.0);
     var has_normal_pigment = false;
@@ -859,15 +874,18 @@ fn finalize_empty_base(
     return vec4<f32>(c_out * a_q, a_q);
 }
 
-fn average_base_box(start: vec2<u32>, box_size: vec2<u32>, want_perceptual: bool) -> vec4<f32> {
+fn sum_base_box(start: vec2<u32>, box_size: vec2<u32>, want_perceptual: bool) -> vec4<f32> {
     var sum = vec4<f32>(0.0);
     for (var sy = 0u; sy < box_size.y; sy += 1u) {
         for (var sx = 0u; sx < box_size.x; sx += 1u) {
-            let b = load_base(start + vec2<u32>(sx, sy));
-            sum += convert_scene_out(b, u32(want_perceptual));
+            sum += convert_scene_out(load_base(start + vec2<u32>(sx, sy)), u32(want_perceptual));
         }
     }
-    return sum / f32(box_size.x * box_size.y);
+    return sum;
+}
+
+fn average_base_box(start: vec2<u32>, box_size: vec2<u32>, want_perceptual: bool) -> vec4<f32> {
+    return sum_base_box(start, box_size, want_perceptual) / f32(box_size.x * box_size.y);
 }
 
 fn blend_fast_over_base(
@@ -956,6 +974,136 @@ fn resolve_fast_pixel_with_base(
 }
 
 var<workgroup> shared_c_const: vec3<f32>;
+var<workgroup> shared_sum: array<vec4<f32>, 64>;
+
+fn box_slot_mask(start: vec2<u32>, box_size: vec2<u32>) -> u32 {
+    let last = start + box_size - vec2<u32>(1u);
+    let x0 = start.x >> 6u;
+    let y0 = start.y >> 6u;
+    let row = ((2u << ((last.x >> 6u) - x0)) - 1u) << x0;
+    let rows = ((2u << ((last.y >> 6u) - y0)) - 1u) << y0;
+    return row * ((rows & 1u) | ((rows & 2u) << 3u) | ((rows & 4u) << 6u) | ((rows & 8u) << 9u));
+}
+
+fn own_sub_box(start: vec2<u32>, box_size: vec2<u32>, side: u32, lid: u32) -> vec4<u32> {
+    let step = side >> 3u;
+    let part = min(vec2<u32>(lid & 7u, lid >> 3u) * step, box_size);
+    return vec4<u32>(start + part, min(part + vec2<u32>(step), box_size) - part);
+}
+
+fn store_reduced_box(out_coord: vec2<i32>, box_size: vec2<u32>, lid: u32, partial: vec4<f32>) {
+    shared_sum[lid] = partial;
+    workgroupBarrier();
+    if lid == 0u {
+        var total = shared_sum[0];
+        for (var i = 1u; i < 64u; i += 1u) { total += shared_sum[i]; }
+        store_resolve_out(out_coord, total / f32(box_size.x * box_size.y));
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn reduce_box(@builtin(workgroup_id) group_id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    if any(group_id.xy >= params.dirty_origin_size.zw) { return; }
+    let packed_reduce = params.out_origin_reduce.z;
+    let reduce_shift = packed_reduce & 0xfu;
+    let start = (params.dirty_origin_size.xy + group_id.xy) << vec2<u32>(reduce_shift);
+    let valid_packed = params.out_origin_reduce.w;
+    let valid_size = vec2<u32>(valid_packed & 0xffffu, valid_packed >> 16u);
+    let side = 1u << reduce_shift;
+    let box_size = min(vec2<u32>(side), valid_size - start);
+    let slot_mask = params.flags.w & 0xffffu;
+    if slot_mask != 0xffffu && (slot_mask & box_slot_mask(start, box_size)) == 0u { return; }
+    let out_coord = vec2<i32>(params.out_origin_reduce.xy + group_id.xy);
+    let mode_flags = params.flags.y;
+    let perceptual_reduce = (mode_flags & RESOLVE_REDUCE_PERCEPTUAL) != 0u;
+    let has_base = (mode_flags & RESOLVE_HAS_BASE) != 0u;
+    let layer_end = params.page_origin_extent.zw - params.page_origin_extent.xy;
+    let inside = min(start + box_size, max(start, layer_end)) - start;
+    let own = own_sub_box(start, inside, side, lid);
+    if RESOLVE_FAST {
+        let preview_shift = (packed_reduce >> 4u) & 0xfu;
+        let preview_is_max = ((packed_reduce >> 8u) & 1u) != 0u;
+        let erase = (mode_flags & RESOLVE_ERASE) != 0u;
+        let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
+        let native_sdr = (params.native_quant.w & 2u) != 0u && params.native_quant.x > 0u;
+        let maximum = params.native_quant.x;
+        let scale = params.native_quant.y;
+        let inv_max = 1.0 / f32(max(maximum, 1u));
+        if IS_SCALAR && !erase {
+            if lid == 0u {
+                shared_c_const = finalize_pigment_color(params.constant_color.rgb, perceptual, perceptual_reduce, native_sdr, maximum, scale, inv_max);
+            }
+            workgroupBarrier();
+        }
+        let c_const = select(vec3<f32>(0.0), shared_c_const, IS_SCALAR && !erase);
+        let op = params.constant_color.a;
+        var sum = vec4<f32>(0.0);
+        if own.z > 0u && own.w > 0u && (has_base || !erase) {
+            let slot = slot_at((own.x >> 6u) + 1u, (own.y >> 6u) + 1u);
+            var pslot = -1;
+            if preview_shift > 0u { pslot = preview_slot_at(own.xy, preview_shift); }
+            if slot < 0 && pslot < 0 {
+                if has_base { sum = sum_base_box(own.xy, own.zw, perceptual_reduce); }
+            } else if !has_base && IS_SCALAR {
+                var sum_a = 0.0;
+                for (var sy = 0u; sy < own.w; sy += 1u) {
+                    for (var sx = 0u; sx < own.z; sx += 1u) {
+                        let p = own.xy + vec2<u32>(sx, sy);
+                        var ac = 0.0;
+                        if slot >= 0 { ac = read_stroke_alpha(u32(slot), p.x & 63u, p.y & 63u); }
+                        if pslot >= 0 {
+                            let du = preview_texel(p, preview_shift);
+                            let ap = read_stroke_alpha(u32(pslot) | PREVIEW_SLOT_BIT, du.x, du.y);
+                            if ap > 0.0 { ac = select(ac + (1.0 - ac) * ap, max(ac, ap), preview_is_max); }
+                        }
+                        sum_a += quant_cov(ac * op, native_sdr, maximum, inv_max);
+                    }
+                }
+                sum = select(vec4<f32>(0.0), vec4<f32>(c_const * sum_a, sum_a), sum_a > 0.0);
+            } else {
+                for (var sy = 0u; sy < own.w; sy += 1u) {
+                    for (var sx = 0u; sx < own.z; sx += 1u) {
+                        let p = own.xy + vec2<u32>(sx, sy);
+                        if pslot < 0 {
+                            if !has_base {
+                                let raw = read_stroke_texel(u32(slot), p.x & 63u, p.y & 63u);
+                                sum += finalize_empty_base(raw, op, perceptual, perceptual_reduce, native_sdr, maximum, scale, inv_max, c_const);
+                            } else {
+                                sum += resolve_fast_pixel_with_base(p, u32(slot), erase, perceptual, perceptual_reduce, native_sdr, maximum, scale, inv_max, c_const);
+                            }
+                        } else {
+                            var raw_c = vec4<f32>(0.0);
+                            if slot >= 0 { raw_c = read_stroke_texel(u32(slot), p.x & 63u, p.y & 63u); }
+                            let du = preview_texel(p, preview_shift);
+                            let raw = combine_preview_sample(raw_c, read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, du.x, du.y), preview_is_max);
+                            if !has_base {
+                                sum += finalize_empty_base(raw, op, perceptual, perceptual_reduce, native_sdr, maximum, scale, inv_max, c_const);
+                            } else {
+                                sum += blend_fast_over_base(load_base(p), raw, erase, perceptual, perceptual_reduce, native_sdr, maximum, scale, inv_max, c_const);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        store_reduced_box(out_coord, box_size, lid, sum);
+        return;
+    }
+    var sum = vec4<f32>(0.0);
+    if own.z > 0u && own.w > 0u {
+        if box_slot_empty(own.xy, own.zw) && (mode_flags & RESOLVE_MASK) == 0u {
+            if has_base { sum = sum_base_box(own.xy, own.zw, perceptual_reduce); }
+        } else {
+            var any_touched = false;
+            for (var sy = 0u; sy < own.w; sy += 1u) {
+                for (var sx = 0u; sx < own.z; sx += 1u) {
+                    sum += resolve_pixel(own.xy + vec2<u32>(sx, sy), mode_flags, u32(perceptual_reduce), &any_touched);
+                }
+            }
+        }
+    }
+    store_reduced_box(out_coord, box_size, lid, sum);
+}
 
 fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
     let packed_reduce = params.out_origin_reduce.z;
@@ -1225,6 +1373,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     let perceptual_reduce = (mode_flags & RESOLVE_REDUCE_PERCEPTUAL) != 0u;
     let dim_u = textureDimensions(base_tex);
     let linear_fast = !perceptual_reduce
+        && (params.native_quant.w >> 2u) == 0u
         && (mode_flags & RESOLVE_HAS_BASE) != 0u
         && (mode_flags & RESOLVE_MASK) == 0u
         && all(box_size == vec2<u32>(side))
@@ -1245,11 +1394,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     var any_touched = false;
     for (var sy = 0u; sy < box_size.y; sy = sy + 1u) {
         for (var sx = 0u; sx < box_size.x; sx = sx + 1u) {
-            var v = resolve_pixel(start + vec2<u32>(sx, sy), mode_flags, 0u, &any_touched);
-            if perceptual_reduce {
-                v = working_encode(v);
-            }
-            sum = sum + v;
+            sum = sum + resolve_pixel(start + vec2<u32>(sx, sy), mode_flags, u32(perceptual_reduce), &any_touched);
         }
     }
     if !any_touched && linear_fast {

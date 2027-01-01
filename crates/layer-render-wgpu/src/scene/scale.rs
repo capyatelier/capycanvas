@@ -28,8 +28,6 @@ pub(crate) use floor::Floor;
 pub(crate) use sources::Sources;
 #[cfg(test)]
 pub(crate) use pages::{composite_pages_at,layer_pages};
-#[cfg(test)]
-pub(crate) use sources::STAMP_REDUCE_SCRATCH_LIMIT;
 pub(super) use pages::Pages;
 pub(super) fn pages_within(display:&Arc<crate::residency::Tier>)->Pages {Pages::new(pages::Store::within(display))}
 pub(super) fn trim_pages_by(pages:&Pages,deficit:u64,class:Class)->Option<crate::residency::Batch> {let mut store=pages.lock().unwrap();let bytes=store.bytes();store.search(|store|store.trim(bytes.saturating_sub(deficit),class))}
@@ -2310,7 +2308,7 @@ impl Evaluator<'_> {
         let placement=placement.material_view(region.min);
         let local_plan = display_mips::Plan::window(size, self.cache.plan.level, local);
         self.scene.reduce_color_pages(self.r, packet,
-            handle, local_plan, &view, &pages, Some(&placement), [0; 2], &BTreeMap::new(), None, self.accepted, None)?;
+            handle, local_plan, &view, &pages, Some(&placement), [0; 2], &BTreeMap::new(), None, self.accepted)?;
         self.unit.updates.push((id, pages.len()));
         let material = Target { view, slot: Some(Slot::Cache(slot)), plan }.value();
         self.draw(material, value, layer_core::LayerBlend::Normal, 128, 0, None)

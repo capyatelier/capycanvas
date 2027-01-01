@@ -2697,26 +2697,12 @@ impl WgpuRasterizer {
             for edged in [false, true] {
                 if stamp_reqs.second_plain[i][usize::from(edged)] {
                     let route = if edged { stamp::pipelines::ResolveRoute::PlainEdged } else { stamp::pipelines::ResolveRoute::Plain };
-                    self.require_brush(
-                        [
-                            Some(self.pipelines.stamp.color_resolve_with_second(mode, false, route, true)),
-                            include_half.then(|| self.pipelines.stamp.color_resolve_with_second(mode, true, route, true)),
-                        ]
-                        .into_iter()
-                        .flatten(),
-                        &mut compiling.compute,
-                    );
+                    self.require_brush(self.pipelines.stamp.color_resolves(mode, include_half, route, true), &mut compiling.compute);
                 }
             }
             if stamp_reqs.second_ordered[i] {
-                let route = stamp::pipelines::ResolveRoute::OrderedSeparate;
                 self.require_brush(
-                    [
-                        Some(self.pipelines.stamp.color_resolve_with_second(mode, false, route, true)),
-                        include_half.then(|| self.pipelines.stamp.color_resolve_with_second(mode, true, route, true)),
-                    ]
-                    .into_iter()
-                    .flatten(),
+                    self.pipelines.stamp.color_resolves(mode, include_half, stamp::pipelines::ResolveRoute::OrderedSeparate, true),
                     &mut compiling.compute,
                 );
             }
@@ -2725,15 +2711,7 @@ impl WgpuRasterizer {
             for edged in [false, true] {
                 if stamp_reqs.second_wet[i][usize::from(edged)] {
                     let route = if edged { stamp::pipelines::ResolveRoute::WetEdged } else { stamp::pipelines::ResolveRoute::Wet };
-                    self.require_brush(
-                        [
-                            Some(self.pipelines.stamp.color_resolve_with_second(mode, false, route, true)),
-                            include_half.then(|| self.pipelines.stamp.color_resolve_with_second(mode, true, route, true)),
-                        ]
-                        .into_iter()
-                        .flatten(),
-                        &mut compiling.compute,
-                    );
+                    self.require_brush(self.pipelines.stamp.color_resolves(mode, include_half, route, true), &mut compiling.compute);
                 }
             }
         }
@@ -2778,12 +2756,7 @@ impl WgpuRasterizer {
             for edged in [false, true] {
                 if stamp_reqs.wet_resolve[m_idx][usize::from(edged)] {
                     let route = if edged { stamp::pipelines::ResolveRoute::WetEdged } else { stamp::pipelines::ResolveRoute::Wet };
-                    self.require_brush(
-                        [Some(self.pipelines.stamp.color_resolve(mode, false, route)), include_half.then(|| self.pipelines.stamp.color_resolve(mode, true, route))]
-                            .into_iter()
-                            .flatten(),
-                        &mut compiling.compute,
-                    );
+                    self.require_brush(self.pipelines.stamp.color_resolves(mode, include_half, route, false), &mut compiling.compute);
                 }
             }
         }

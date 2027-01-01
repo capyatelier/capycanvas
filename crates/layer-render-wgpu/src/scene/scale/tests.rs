@@ -4097,4 +4097,25 @@ fn disjoint_reduction_dispatches_preserve_overlap_order_and_skip_barriers_on_sep
     run_jobs(&mut r, &same_jobs, false);
     run_jobs(&mut r, &same_pass(&mr, &or), true);
     assert_eq!(read_bits(&r, &out_same), read_bits(&r, &out_sep), "source written inside same pass must still get its barrier");
+
+    let dummy_buf = r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+    });
+    let dummy_layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let dummy_group = r.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &dummy_layout, entries: &[] });
+    let stamp_at = |base: &wgpu::TextureView, out: &wgpu::TextureView, rect: [u32; 4]| {
+        let mut job = crate::stamp::StampResolveJob::between(base, out, &dummy_buf, &dummy_group);
+        job.crop(rect);
+        Job::StampResolve(Box::new(job))
+    };
+    let stamp_out = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba16Float);
+    let sv = stamp_out.create_view(&Default::default());
+    let mixed = vec![
+        stamp_at(&sources[0].1, &sv, [0, 0, 16, 16]),
+        stamp_at(&sources[1].1, &sv, [16, 0, 16, 16]),
+        page_job(&sv, &sources[2].1, &empty, [32, 0], [16, 16], 16, wgpu::TextureFormat::Rgba16Float),
+        stamp_at(&sources[3].1, &sv, [8, 0, 16, 16]),
+        stamp_at(&sv, &sv, [48, 0, 16, 16]),
+    ];
+    assert_eq!(classify(&mixed), vec![false, true, true, false, false]);
 }

@@ -741,6 +741,7 @@ pub(crate) struct ResolveRegion {
     pub reduce_shift: u32,
     pub reduce_perceptual: bool,
     pub slot_mask: u16,
+    pub tone: u32,
 }
 
 impl ResolveRegion {
@@ -753,6 +754,7 @@ impl ResolveRegion {
             reduce_shift: 0,
             reduce_perceptual: false,
             slot_mask: 0xffff,
+            tone: 0,
         }
     }
 }
@@ -969,7 +971,6 @@ pub(crate) struct StampResolveJob {
     pub base: wgpu::TextureView,
     pub output: wgpu::TextureView,
     pub dispatch: [u32; 2],
-    pub work_pixels: u32,
     params: ResolveParams,
     grain: wgpu::TextureView,
     pool_buffer: wgpu::Buffer,
@@ -979,7 +980,20 @@ pub(crate) struct StampResolveJob {
     seam_gather: Option<ReducedSeamGather>,
 }
 
+fn resolve_groups(size: [u32; 2], reduce_box: bool) -> [u32; 2] {
+    if reduce_box { size } else { size.map(|side| side.div_ceil(8)) }
+}
+
 impl StampResolveJob {
+    pub fn is_reduce_box(&self) -> bool {
+        !self.mask_out && (self.params.out_origin_reduce[2] & 0xf) >= 3
+    }
+
+    pub fn work(&self) -> u64 {
+        let box_shift = if self.is_reduce_box() { self.params.out_origin_reduce[2] & 0xf } else { 0 };
+        self.write_rect().area() << (2 * box_shift)
+    }
+
     pub fn write_rect(&self) -> PixelRect {
         let [x, y] = [self.params.out_origin_reduce[0], self.params.out_origin_reduce[1]];
         PixelRect::new(x, y, x + self.params.dirty_origin_size[2], y + self.params.dirty_origin_size[3])
@@ -990,8 +1004,7 @@ impl StampResolveJob {
         self.params.dirty_origin_size = [from_x + x, from_y + y, width, height];
         self.params.out_origin_reduce[0] += x;
         self.params.out_origin_reduce[1] += y;
-        self.dispatch = [width.div_ceil(8), height.div_ceil(8)];
-        self.work_pixels = width.saturating_mul(height);
+        self.dispatch = resolve_groups([width, height], self.is_reduce_box());
     }
 
     #[cfg(test)]
@@ -1007,7 +1020,6 @@ impl StampResolveJob {
             base: base.clone(),
             output: output.clone(),
             dispatch: [32; 2],
-            work_pixels: crate::PAGE_SIZE * crate::PAGE_SIZE,
             params: ResolveParams { dirty_origin_size: [0, 0, crate::PAGE_SIZE, crate::PAGE_SIZE], ..Default::default() },
             grain: base.clone(),
             pool_buffer: buffer.clone(),
@@ -1028,7 +1040,7 @@ impl StampResolveJob {
         if self.mask_out {
             pipelines.resolve_mask_pipeline(self.storage, self.edged)
         } else {
-            pipelines.color_resolve_with_second(self.storage, self.half_out, self.route, self.second)
+            pipelines.color_resolve_entry(self.storage, self.half_out, self.route, self.second, self.is_reduce_box())
         }
     }
 
@@ -1037,11 +1049,16 @@ impl StampResolveJob {
         pass: &mut wgpu::ComputePass<'a>,
         pipelines: &'a StampPipelines,
         prepared: &'a PreparedStampResolve,
+        disjoint: bool,
     ) {
         pass.set_pipeline(self.pipeline(pipelines));
         pass.set_bind_group(0, &prepared.group0, &[prepared.offset]);
         pass.set_bind_group(1, &self.group1, &[0]);
-        pass.dispatch_workgroups(self.dispatch[0], self.dispatch[1], 1);
+        if disjoint {
+            unsafe { pass.dispatch_workgroups_disjoint_storage_writes(self.dispatch[0], self.dispatch[1], 1); }
+        } else {
+            pass.dispatch_workgroups(self.dispatch[0], self.dispatch[1], 1);
+        }
     }
 }
 
@@ -2431,11 +2448,6 @@ impl StampEngine {
         self.resolve_staging.bindings.forget(|key| retired.contains(&key.5) || retired.contains(&key.6));
     }
 
-    #[cfg(test)]
-    pub(crate) fn resolve_bindings_contain(&self, view: &wgpu::TextureView) -> bool {
-        self.resolve_staging.bindings.any_key(|key| key.5 == *view || key.6 == *view)
-    }
-
     pub(crate) fn reclaim_idle_preview_pools(&mut self) {
         if self.active.is_none()
             || self.preview_tier.headroom(residency::Class::Refinement) == 0
@@ -3657,17 +3669,15 @@ impl StampEngine {
         } else {
             resolve_blend_code(&stroke.style, doc_color)
         };
-        let native_quant = native_quant_params(
+        let mut native_quant = native_quant_params(
             native_enabled,
             stroke.is_mask,
             doc_color,
             transfer.curve,
         );
-        let valid_packed = (region.valid_size[0] & 0xffff) | ((region.valid_size[1] & 0xffff) << 16);
-        let (grain_brightness, grain_contrast, grain_mode, _) =
-            grain_tone_mode(&stroke.style, post_grain_mult);
-        let half_out = !mask_out && output.texture().format() == wgpu::TextureFormat::Rgba16Float;
-        let fast = !wet_mix
+        debug_assert_eq!(region.tone >> 23, 0);
+        let fast = region.tone == 0
+            && !wet_mix
             && !direct
             && matches!(storage, StorageMode::Scalar | StorageMode::ColorSdr)
             && ((native_quant[3] & 2) == 0 || (native_quant[0] > 0 && (native_quant[3] & 1) != 0))
@@ -3679,7 +3689,12 @@ impl StampEngine {
                 Some(base.is_some()),
                 blend_code,
             );
-        let preview_shift = if fast && has_display_preview {
+        native_quant[3] |= region.tone << 2;
+        let valid_packed = (region.valid_size[0] & 0xffff) | ((region.valid_size[1] & 0xffff) << 16);
+        let (grain_brightness, grain_contrast, grain_mode, _) =
+            grain_tone_mode(&stroke.style, post_grain_mult);
+        let half_out = !mask_out && output.texture().format() == wgpu::TextureFormat::Rgba16Float;
+        let preview_shift = if has_display_preview {
             stroke.display_preview_shift
         } else {
             0
@@ -3770,8 +3785,7 @@ impl StampEngine {
             mask_out,
             half_out,
             output: output.clone(),
-            dispatch: [region.size[0].div_ceil(8), region.size[1].div_ceil(8)],
-            work_pixels: region.size[0].saturating_mul(region.size[1]),
+            dispatch: resolve_groups(region.size, !mask_out && region.reduce_shift >= 3),
             params,
             base: base.unwrap_or(empty_view).clone(),
             grain: stroke.grain_view.clone(),
@@ -6752,7 +6766,7 @@ impl WgpuRasterizer {
         #[cfg(test)]
         crate::test_support::PassCounts { stamp_resolve_passes: 1, ..Default::default() }.record();
         for (job, prepared) in jobs.iter().zip(&staged) {
-            job.encode(&mut pass, &self.pipelines.stamp, prepared);
+            job.encode(&mut pass, &self.pipelines.stamp, prepared, false);
             #[cfg(test)]
             crate::test_support::record_stamp_merge(job.page_origin(), job.write_rect(), job.dispatch);
         }

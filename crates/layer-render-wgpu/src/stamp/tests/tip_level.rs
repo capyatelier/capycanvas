@@ -18,7 +18,7 @@ fn resolve_reduced_pixel(r: &mut WgpuRasterizer, color: DocumentColor, tid: Sour
     let job = r.stamp.prepare_resolve_job(&r.empty_view, &transfer, r.native_edit.is_some(), color, tid, page, None, &view, 0, false, ResolveRegion { size: [side; 2], reduce_shift, ..ResolveRegion::full_page() }).unwrap();
     let mut enc = submission::CommandEncoder::new(&r.device, &wgpu::CommandEncoderDescriptor { label: None });
     let prepared = r.stage_stamp_resolve_jobs(&mut enc, &[&job]).unwrap();
-    { let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default()); job.encode(&mut pass, &r.pipelines.stamp, &prepared[0]); }
+    { let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default()); job.encode(&mut pass, &r.pipelines.stamp, &prepared[0], false); }
     r.uploads.finish(&enc); enc.submit(&r.queue);
     complete(r);
     crate::test_support::float_pixels(r, &tex)[(px[1] * side + px[0]) as usize]

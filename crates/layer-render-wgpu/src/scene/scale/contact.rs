@@ -677,7 +677,7 @@ impl Cache {
         let placements=scene.source_placements(packet,scene::Output::Display)?;
         scene.declare(r,placements,crate::scene::sources::Declaration::scene(frame.clone(),Some(encoder.submission())),|scene,r,accepted| {
             let output=scene.reserve(r)?;let output=scene.pool[output].view.clone();
-            for (plan,tile) in &pages {scene.reduce_color_pages(r,packet,handle,*plan,&output,&[*tile],None,[0;2],&BTreeMap::new(),None,accepted,None)?;}
+            for (plan,tile) in &pages {scene.reduce_color_pages(r,packet,handle,*plan,&output,&[*tile],None,[0;2],&BTreeMap::new(),None,accepted)?;}
             if wet {accepted.declare_watercolor_stencils(r,packet.scene,target)?;}
             Ok(())
         })
@@ -868,7 +868,7 @@ impl Cache {
                 }
             }
             for (_, page, tiles) in &grouped {
-                let rewritten=frame.document(scene.reduce_color_pages(r,packet,handle,page.plan,&page.view,tiles,None,[0;2],&parts,Some(&slot_masks),&mut inputs,None)?).in_frame(plan.extent);
+                let rewritten=frame.document(scene.reduce_color_pages(r,packet,handle,page.plan,&page.view,tiles,None,[0;2],&parts,Some(&slot_masks),&mut inputs)?).in_frame(plan.extent);
                 reads.reads.push((*page).clone());
                 for cell in pages::coordinates(rewritten,plan.level) {
                     if let Some(Baseline {stroked:Stroked::Level(area),..})=baselines.get_mut(&cell) {*area=area.union(rewritten);}
