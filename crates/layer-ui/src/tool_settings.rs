@@ -1118,13 +1118,15 @@ pub(crate) fn other_tip(id: &str, brush: &BrushSnapshot) -> Option<&'static str>
 
 const ANY_ANGLE: f32 = 1.0;
 
+pub(crate) fn numeric_for(brush: &BrushSnapshot, id: &str) -> Option<NumericControl> {
+    if let Some(entry) = dynamic(id) { return supports(brush, id).then(|| dynamic_numeric(brush, &entry)); }
+    definition(stored(id, brush)).filter(|_| supports(brush, id)).map(|d| d.numeric(brush))
+}
+
 pub(crate) fn beside(brush: &BrushSnapshot, other: &str, [first, second]: [f32; 2], value: f32) -> f32 {
     if value == first { return second; }
     let turns = matches!(other, "second_angle" | "second_grain_rotation");
-    let Some(numeric) = DEFINITIONS.iter().find(|d| d.id == base_setting(other)).map(|d| match dynamic(other) {
-        Some(entry) => dynamic_numeric(brush, &entry),
-        None => d.numeric(brush),
-    }) else { return second };
+    let Some(numeric) = numeric_for(brush, other) else { return second };
     let most = if other == "second_rotation_jitter" { ANY_ANGLE } else { numeric.max as f32 };
     let second = second.min(most);
     let scales = !turns && first > 0.0 && (numeric.min > 0.0 || numeric.mapping != crate::NumericMapping::Linear);

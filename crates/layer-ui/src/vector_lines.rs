@@ -105,7 +105,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.document().working_vector_layer().filter(|_| self.selection_masks.target().is_none())
     }
     fn draws_paths(&self, id: u32) -> bool {
-        self.tools.tool_of(id) == Some(Tool::Eraser) || self.tools.brush(id).is_ok_and(|brush| brush.draws_vector_lines())
+        self.tools.tool_of(id) == Some(Tool::Eraser)
+            || self.prepared_brush_in_for(id, layer_core::color::RgbSpace::Srgb, false).is_ok_and(|brush| brush.draws_vector_lines())
     }
     pub(super) fn vector_pen(&self) -> Option<u32> {
         self.vector_lines.pen.into_iter().chain(tools::group_presets(ToolGroup::Pen)).chain(tools::brush_ids())
@@ -117,7 +118,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn vector_figure_width(&self) -> f32 {
         self.vector_figure_pen()
-            .and_then(|id| self.tools.brush_in(id, self.engine.document().composition().color.space).ok())
+            .and_then(|id| self.prepared_brush_in_for(id, self.engine.document().composition().color.space, false).ok())
             .map_or(self.state.brush.diameter, |brush| brush.diameter)
     }
     pub(super) fn set_vector_figure_width(&mut self, value: f32) -> crate::session_gate::GateResult<bool> {
@@ -147,9 +148,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if usable { return None; }
         let l = self.localization();
         let blocker = match *action {
-            UiAction::SelectBrush { id } => self.tools.path_blocker(id).and_then(|setting| {
-                crate::tool_settings::controls(self.tools.base_id(id), &self.tools.brush(id).ok()?, l).into_iter().find(|control| control.id == setting).map(|control| control.label)
-            }),
+            UiAction::SelectBrush { id } => {
+                let prepared = self.prepared_tools_for(id);
+                prepared.path_blocker(id).and_then(|setting| {
+                    crate::tool_settings::controls(self.tools.base_id(id), &prepared.brush(id).ok()?, l).into_iter().find(|control| control.id == setting).map(|control| control.label)
+                })
+            }
             _ => None,
         };
         Some(match blocker {
@@ -195,7 +199,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut other = Vec::new();
         for item in std::mem::take(&mut view.subtools) {
             let keep_visible = item.disabled_reason.is_none()
-                || (item.selected && item.brush_preset_id().is_some_and(|id| self.tools.path_blocker(id).is_some()));
+                || (item.selected && item.brush_preset_id().is_some_and(|id| self.prepared_tools_for(id).path_blocker(id).is_some()));
             if keep_visible || !is_brush_choice(&item.action) {
                 usable.push(item);
             } else {

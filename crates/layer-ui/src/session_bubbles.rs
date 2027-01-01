@@ -3,6 +3,7 @@ use crate::bubbles::{Desk, Shape, bead_scroll_limit, bead_travel};
 use layer_core::BrushSnapshot;
 
 const EDGE_DISMISS_DISTANCE: f32 = 8.;
+const RING_ZERO_STREAM: u64 = u64::MAX - 257;
 
 #[derive(Clone, Copy, Debug)]
 struct BubbleDrag {
@@ -79,7 +80,8 @@ pub(crate) struct Bubbles {
 
 impl Bubbles {
     pub(crate) fn wheel_contact(&self) -> Option<(Option<ContactId>, bool)> { self.wheel.map(|w| (w.contact, w.part.is_some())) }
-    pub(super) fn ring_info(&self) -> Option<(u32, &'static str, u64, Option<ContactId>)> { self.ring.map(|r| (r.id, r.setting, r.gesture_id, r.contact)) }
+    pub(super) fn ring_info(&self) -> Option<(u32, &'static str, ContactId, Option<ContactId>)> { self.ring.as_ref().map(|r| (r.id, r.resolved_id, r.setting_key, r.contact)) }
+    pub(crate) fn clear_ring_key(&mut self, key: ContactId) { if self.ring.as_ref().is_some_and(|r| r.setting_key == key) { self.ring = None; } }
     pub(crate) fn has_wheel(&self) -> bool { self.wheel.is_some() }
     pub(super) fn moving(&self)->bool {self.drag.is_some()||self.pending_drag.is_some()}
     pub(super) fn chrome_in_motion(&self)->bool {self.moving()||self.desk.moving()||self.ring.is_some()||self.wheel.is_some()}
@@ -112,13 +114,15 @@ impl Bubbles {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct RingContact {
     id: u32,
     setting: &'static str,
-    before: f32,
+    resolved_id: &'static str,
+    arc: RingArc,
+    numeric: NumericControl,
     at: [f32; 2],
-    gesture_id: u64,
+    setting_key: ContactId,
     contact: Option<ContactId>,
 }
 
@@ -255,11 +259,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.bubble_state.wheel.map(|wheel| self.bubble_color(wheel.id, ContactPhase::Cancel, wheel.part, [0.; 2], None, wheel.contact)).transpose()
     }
 
-    fn finish_bubble_ring(&mut self, ring: RingContact, cancel: bool, sample: Option<f32>) -> Result<UiChange, String> {
-        let binding = self.bubble(ring.id).ok().cloned().and_then(|b| self.ring_binding(&b, ring.setting));
-        let (phase, value) = if cancel { (ContactPhase::Cancel, Some(ring.before)) } else { (ContactPhase::Up, sample) };
-        let places = self.setting_places(ring.setting);
-        let mut change = self.within_owned_edit(places, |s| s.set_ring(binding, ring.setting, phase, value, ring.gesture_id))?;
+    fn finish_bubble_ring(&mut self, ring: &RingContact, cancel: bool, sample: Option<f32>) -> GateResult<UiChange> {
+        let result = if cancel {
+            let r = self.cancel_active_setting_edit(ring.setting_key);
+            Ok(if r != 0 { self.changed(r, true) } else { UiChange::default() })
+        } else {
+            self.step_setting_edit(ring.setting_key, true, sample)
+        };
+        if !matches!(result, Err(GateError::Deferred)) {
+            self.bubble_state.clear_ring_key(ring.setting_key);
+        }
+        let mut change = result?;
         change.regions |= regions::BUBBLES;
         Ok(change)
     }
@@ -272,8 +282,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    pub(super) fn end_bubble_ring(&mut self, cancel: bool) -> Result<Option<UiChange>, String> {
-        self.bubble_state.ring.take().map(|ring| self.finish_bubble_ring(ring, cancel, None)).transpose()
+    pub(super) fn end_bubble_ring(&mut self, cancel: bool) -> GateResult<Option<UiChange>> {
+        let Some(ring) = self.bubble_state.ring.clone() else { return Ok(None); };
+        self.finish_bubble_ring(&ring, cancel, None).map(Some)
     }
 
     pub(super) fn end_bubble_wheel(&mut self, cancel: bool) -> Result<Option<UiChange>, String> {
@@ -364,7 +375,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let narrow = self.narrow();
         let pair = self.pair_beads();
         let hdr = self.hdr_color_bubbles();
-        if self.bubble_state.ring.is_some_and(|ring| !self.state.workspace.layout.bubbles.show_sliders || self.state.workspace.layout.bubbles.get(ring.id).is_none()) {
+        if self.bubble_state.ring.as_ref().is_some_and(|ring| !self.state.workspace.layout.bubbles.show_sliders || self.state.workspace.layout.bubbles.get(ring.id).is_none()) {
             self.try_retire_controls(control_offers::RetireEnd::Finish, |_, e| e.owner == control_offers::Owner::Ring);
         }
         if self.bubble_state.wheel.is_some_and(|w| self.state.workspace.layout.bubbles.get(w.id).is_none()) {
@@ -493,7 +504,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => Vec::new(),
         };
         let readout = rings.iter().find(|r| r.active).map(|r| format!("{} · {}", r.label, r.text));
-        let stamp = self.bubble_state.ring.filter(|r| state.workspace.layout.bubbles.show_sliders && r.id == bubble.id
+        let stamp = self.bubble_state.ring.as_ref().filter(|r| state.workspace.layout.bubbles.show_sliders && r.id == bubble.id
             && (tool_settings::shapes_dab(r.setting) || tool_settings::shapes_taper(r.setting))).and_then(|r| {
             let size = if tool_settings::shapes_taper(r.setting) { TAPER_STAMP } else {
                 let size = ToolbarNumericBinding::BrushSize.field(state)?.value;
@@ -573,7 +584,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             icon: tool_setting_icon(setting.id),
             fill: resolved.as_ref().map_or(0., |r| r.fill as f32),
             text: resolved.map(|r| r.text).unwrap_or_default(),
-            active: self.bubble_state.ring.is_some_and(|r| r.id == id && r.setting == setting.id),
+            active: self.bubble_state.ring.as_ref().is_some_and(|r| r.id == id && r.setting == setting.id),
             enabled: true,
         }
     }
@@ -598,7 +609,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn ring_previews_taper(&self) -> bool {
-        self.bubble_state.ring.is_some_and(|ring| tool_settings::shapes_taper(ring.setting))
+        self.bubble_state.ring.as_ref().is_some_and(|ring| tool_settings::shapes_taper(ring.setting))
     }
 
     pub(crate) fn brush_ring_settings(&self) -> Vec<ToolSetting> {
@@ -808,7 +819,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn set_halo(&mut self, id: Option<u32>) {
-        if self.bubble_state.ring.is_some_and(|r| Some(r.id) != id) {
+        if self.bubble_state.ring.as_ref().is_some_and(|r| Some(r.id) != id) {
             self.try_retire_controls(control_offers::RetireEnd::Finish, |_, e| e.owner == control_offers::Owner::Ring);
         }
         self.bubble_state.halo = id.map(|id| (id, self.state.brush.preset));
@@ -855,7 +866,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             BubbleAction::Drag { grab, phase, position, viewport, velocity, drop_under } => self.drag_bubble(grab, phase, position, viewport, velocity, drop_under),
             BubbleAction::Tap { id, position } => self.tap_bubble(id, position),
-            BubbleAction::Ring { id, phase, position, contact } => Ok(self.bubble_ring(id, phase, position, contact)?),
+            BubbleAction::Ring { id, phase, position, contact } => self.bubble_ring(id, phase, position, contact),
             BubbleAction::Wheel { id, phase, part, position, pointer, contact } => Ok(self.bubble_color(id, phase, Some(part), position, pointer, contact)?),
             BubbleAction::Intensity { id, phase, position, contact } => Ok(self.bubble_color(id, phase, None, position, None, contact)?),
             BubbleAction::AfterCancel { contact, then } => {
@@ -1213,67 +1224,51 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    fn bubble_ring(&mut self, id: u32, phase: ContactPhase, position: [f32; 2], contact: Option<ContactId>) -> Result<UiChange, String> {
+    fn bubble_ring(&mut self, id: u32, phase: ContactPhase, position: [f32; 2], contact: Option<ContactId>) -> GateResult<UiChange> {
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid ring position".into());
         }
         if phase == ContactPhase::Cancel {
-            let Some(ring) = self.bubble_state.ring.take_if(|ring| ring.id == id && ring.contact == contact) else {
+            let Some(ring) = self.bubble_state.ring.as_ref().filter(|r| r.id == id && r.contact == contact).cloned() else {
                 return Ok(if contact.is_none() && self.bubble_state.ring.is_none() { self.changed(regions::BUBBLES, false) } else { UiChange::default() });
             };
-            let mut change = self.finish_bubble_ring(ring, true, None)?;
+            let mut change = self.finish_bubble_ring(&ring, true, None)?;
+            if contact.is_some() { change.control_admitted = true; }
+            return Ok(change);
+        }
+        if phase != ContactPhase::Down {
+            let Some(ring) = self.bubble_state.ring.as_ref().filter(|r| r.id == id && r.contact == contact).cloned() else { return Ok(UiChange::default()); };
+            let cur = self.shown_setting_value(ring.resolved_id).unwrap_or(0.0) as f64;
+            let sample = ring.numeric.resolve(cur, NumericOperation::Position { position: ring.arc.fraction(position) as f64 }).ok().map(|r| r.value as f32);
+            let mut change = if phase == ContactPhase::Up {
+                self.finish_bubble_ring(&ring, false, sample)?
+            } else {
+                let c = match sample.map(|v| self.step_setting_edit(ring.setting_key, false, Some(v))) {
+                    Some(Ok(c)) => c, Some(Err(GateError::Deferred)) => return Err(GateError::Deferred), _ => UiChange::default(),
+                };
+                if let Some(r) = self.bubble_state.ring.as_mut().filter(|r| r.setting_key == ring.setting_key) { r.at = position; }
+                c
+            };
+            change.regions |= regions::BUBBLES;
             if contact.is_some() { change.control_admitted = true; }
             return Ok(change);
         }
         let bubble = self.bubble(id)?.clone();
         let view = self.bubble_view(&bubble);
-        let setting = match phase {
-            ContactPhase::Down => {
-                let rings: Vec<_> = view.rings.iter().filter(|r| r.enabled).collect();
-                let arcs: Vec<_> = rings.iter().map(|r| r.arc).collect();
-                rings[ring_at(&arcs, position).ok_or("No setting under the contact")?].setting
-            }
-            _ => match self.bubble_state.ring {
-                Some(ring) if ring.id == id && ring.contact == contact => ring.setting,
-                _ => return Ok(UiChange::default()),
-            },
-        };
-        let ring = view.rings.iter().find(|r| r.setting == setting).ok_or("This setting is not used by the selected tool")?;
-        let fraction = ring.arc.fraction(position) as f64;
-        let binding = self.ring_binding(&bubble, setting);
+        let rings: Vec<_> = view.rings.iter().filter(|r| r.enabled).collect();
+        let arcs: Vec<_> = rings.iter().map(|r| r.arc).collect();
+        let ring = rings[ring_at(&arcs, position).ok_or("No setting under the contact")?];
+        let binding = self.ring_binding(&bubble, ring.setting);
         let field = match binding {
-            Some(binding) => binding.field(&self.state).ok_or("This slider is unavailable")?,
-            None => self.halo_settings().into_iter().find(|s| s.id == setting).ok_or("This setting is not used by the selected tool")?,
+            Some(binding) => binding.field_in(&self.state.tool_settings).ok_or("This slider is unavailable")?,
+            None => self.halo_settings().into_iter().find(|s| s.id == ring.setting).ok_or("This setting is not used by the selected tool")?,
         };
-        let places = self.setting_places(setting);
-        let (before, gesture_id) = match self.bubble_state.ring {
-            Some(ring) if phase != ContactPhase::Down => (ring.before, ring.gesture_id),
-            _ => (field.value, self.edit_last_stroke.alloc_gesture_id()),
-        };
-        let value = field
-            .numeric
-            .resolve(field.value as f64, NumericOperation::Position { position: fraction })
-            .map_err(|reason| reason.message(&self.state.localization))?
-            .value as f32;
-        let next = RingContact { id, setting, before, at: position, gesture_id, contact };
-        if phase == ContactPhase::Up {
-            self.bubble_state.ring = None;
-            let mut change = self.finish_bubble_ring(next, false, Some(value))?;
-            if contact.is_some() { change.control_admitted = true; }
-            return Ok(change);
-        }
-        if phase == ContactPhase::Down && let Some(cid) = contact {
-            self.controls.record_contact(cid);
-        }
-        self.bubble_state.ring = Some(next);
-        let result = self.within_owned_edit(places, |s| s.set_ring(binding, setting, phase, Some(value), gesture_id));
-        let mut change = match result {
-            Ok(change) => change,
-            Err(err) => {
-                if phase == ContactPhase::Down { self.bubble_state.ring = None; }
-                return Err(err);
-            }
-        };
+        let value = field.numeric.resolve(field.value as f64, NumericOperation::Position { position: ring.arc.fraction(position) as f64 })
+            .map_err(|reason| reason.message(&self.state.localization))?.value as f32;
+        let setting_key = contact.unwrap_or_else(|| ContactId::new(RING_ZERO_STREAM, std::num::NonZeroU64::new(self.edit_last_stroke.alloc_gesture_id()).unwrap()));
+        let mut change = self.begin_setting_edit(ControlSurface::Toolbar, field.id.into(), setting_key, Some(value), contact.is_none(), true, crate::control_offers::BarTap::default())?;
+        if let Some(cid) = contact { self.controls.record_contact(cid); }
+        self.bubble_state.ring = Some(RingContact { id, setting: ring.setting, resolved_id: field.id, arc: ring.arc, numeric: field.numeric, at: position, setting_key, contact });
         change.regions |= regions::BUBBLES;
         if contact.is_some() { change.control_admitted = true; }
         Ok(change)
@@ -1281,34 +1276,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn ring_binding(&self, bubble: &ToolBubble, setting: &str) -> Option<ToolbarNumericBinding> {
         (bubble.source.kind() == BubbleKind::Controls)
-            .then(|| CONTROL_RINGS.into_iter().find(|b| b.field(&self.state).is_some_and(|f| f.id == setting)))
+            .then(|| CONTROL_RINGS.into_iter().find(|b| b.field_in(&self.state.tool_settings).is_some_and(|f| f.id == setting)))
             .flatten()
-    }
-
-    fn set_ring(
-        &mut self,
-        binding: Option<ToolbarNumericBinding>,
-        setting: &'static str,
-        phase: ContactPhase,
-        value: Option<f32>,
-        gesture_id: u64,
-    ) -> Result<UiChange, String> {
-        if self.edit_last_stroke.enabled {
-            let resolved_id = binding
-                .and_then(|b| b.field(&self.state).map(|f| f.id))
-                .unwrap_or(setting);
-            return self.dispatch(UiAction::ToolSettingContact {
-                id: resolved_id.into(),
-                phase,
-                value: (phase != ContactPhase::Cancel).then_some(value).flatten(),
-                gesture_id,
-            });
-        }
-        let Some(value) = value else { return Ok(UiChange::default()); };
-        self.dispatch(match binding {
-            Some(ToolbarNumericBinding::BrushStrength) => UiAction::SetBrushStrength { value },
-            _ => UiAction::SetToolSetting { id: setting.into(), value },
-        })
     }
 
     fn bead_contact(&mut self, id: u32, phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {

@@ -2871,6 +2871,82 @@ fn undoing_watercolor_strength_restores_the_released_paint_override_in_one_step(
 }
 
 #[test]
+fn watercolor_strength_drag_keeps_paint_override_on_cancel_and_commits_on_lost() {
+    use crate::BrushSettingsAction::{Open, Undo};
+    let cid = |serial| ContactId::new(1, std::num::NonZeroU64::new(serial).unwrap());
+    let contact = |phase, value| UiAction::ToolSettingContact { id: "watercolor_strength".into(), phase, value, gesture_id: 0 };
+    let mut s = session(Platform::Gtk);
+    let wash = DefaultBrushPreset::WatercolorWash as u32;
+    s.try_mutate_session(|m| m.tools.set_override(wash, "paint", 0.2, m.localization)).unwrap();
+    s.select_brush(wash).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: Open }).unwrap();
+    let controls = s.test_controls();
+    let strength_ref = controls.find_action(ControlSurface::Toolbar, &contact(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::BrushSettings, &contact(ContactPhase::Down, None)))
+        .or_else(|| controls.find_action(ControlSurface::ToolPanel, &contact(ContactPhase::Down, None)))
+        .expect("watercolor_strength offer");
+
+    let c1 = cid(1);
+    assert!(s.dispatch(ControlInput::down(strength_ref, c1, 0, contact(ContactPhase::Down, Some(0.6)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(c1, contact(ContactPhase::Move, Some(0.75)))).unwrap().control_admitted);
+    assert!((s.engine.configured_brush().wet_mix.amount_of_paint - 0.649519).abs() < 1e-6);
+    assert_eq!(s.tools.overrides[&wash].get("paint"), Some(&0.2));
+    assert!(!s.tools.overrides[&wash].contains_key("watercolor_strength"));
+
+    assert!(s.dispatch(ControlInput::cancel(c1)).unwrap().control_admitted);
+    assert_eq!(s.engine.configured_brush().wet_mix.amount_of_paint, 0.2);
+    assert_eq!(s.tools.overrides[&wash].get("paint"), Some(&0.2));
+    assert!(!s.tools.overrides[&wash].contains_key("watercolor_strength"));
+    assert!(!s.state.brush_settings.as_ref().unwrap().can_undo);
+
+    let c2 = cid(2);
+    assert!(s.dispatch(ControlInput::down(strength_ref, c2, 0, contact(ContactPhase::Down, Some(0.6)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(c2, contact(ContactPhase::Move, Some(0.75)))).unwrap().control_admitted);
+    assert!((s.engine.configured_brush().wet_mix.amount_of_paint - 0.649519).abs() < 1e-6);
+    assert!(s.dispatch(ControlInput::lost(c2)).unwrap().control_admitted);
+    assert!((s.engine.configured_brush().wet_mix.amount_of_paint - 0.649519).abs() < 1e-6);
+    assert_eq!(s.tools.overrides[&wash].get("watercolor_strength"), Some(&0.75));
+    assert!(!s.tools.overrides[&wash].contains_key("paint"));
+    assert!(s.state.brush_settings.as_ref().unwrap().can_undo);
+
+    s.dispatch(UiAction::BrushSettings { action: Undo }).unwrap();
+    assert_eq!(s.engine.configured_brush().wet_mix.amount_of_paint, 0.2);
+    assert_eq!(s.tools.overrides[&wash].get("paint"), Some(&0.2));
+    assert!(!s.tools.overrides[&wash].contains_key("watercolor_strength"));
+    assert!(!s.state.brush_settings.as_ref().unwrap().can_undo);
+}
+
+#[test]
+fn taper_start_drag_after_switching_to_proportional_saves_under_share_key() {
+    use crate::BrushSettingsAction::Open;
+    let mut s = session(Platform::Gtk);
+    let gpen = DefaultBrushPreset::GPen as u32;
+    s.select_brush(gpen).unwrap();
+    assert_ne!(s.engine.configured_brush().taper.mode, layer_core::TaperMode::Proportional);
+    s.dispatch(UiAction::Invoke { command: CommandId::TaperProportional }).unwrap();
+    assert_eq!(s.engine.configured_brush().taper.mode, layer_core::TaperMode::Proportional);
+    s.dispatch(UiAction::BrushSettings { action: Open }).unwrap();
+
+    let contact = |phase, value| UiAction::ToolSettingContact { id: "taper_start".into(), phase, value, gesture_id: 0 };
+    let controls = s.test_controls();
+    let taper_ref = controls.find_action(ControlSurface::BrushSettings, &contact(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::ToolPanel, &contact(ContactPhase::Down, None)))
+        .or_else(|| controls.find_action(ControlSurface::Toolbar, &contact(ContactPhase::Down, None)))
+        .expect("taper_start offer");
+    let cid = ContactId::new(1, std::num::NonZeroU64::new(1).unwrap());
+
+    assert!(s.dispatch(ControlInput::down(taper_ref, cid, 0, contact(ContactPhase::Down, Some(0.15)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(cid, contact(ContactPhase::Move, Some(0.25)))).unwrap().control_admitted);
+    assert!((s.engine.configured_brush().taper.proportional_shares[0] - 0.25).abs() < 1e-4);
+    assert!(!s.tools.overrides.get(&gpen).is_some_and(|m| m.contains_key("taper_start_share") || m.contains_key("taper_start_widths")));
+
+    assert!(s.dispatch(ControlInput::up(cid, contact(ContactPhase::Up, Some(0.35)))).unwrap().control_admitted);
+    assert!((s.engine.configured_brush().taper.proportional_shares[0] - 0.35).abs() < 1e-4);
+    assert_eq!(s.tools.overrides[&gpen].get("taper_start_share"), Some(&0.35));
+    assert_eq!(s.tools.overrides[&gpen].get("taper_start_widths"), None);
+}
+
+#[test]
 fn working_settings_stay_out_of_brush_history_and_update_default() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);

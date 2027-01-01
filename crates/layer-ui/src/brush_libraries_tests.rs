@@ -1108,6 +1108,96 @@ fn a_library_opened_under_a_drag_waits_for_the_step_to_be_kept_or_refused() {
 }
 
 #[test]
+fn held_brush_size_survives_managed_rename_replies_and_tools_reload() {
+    use crate::{BrushLibraryAction, LibraryKey};
+    let cid = |serial| ContactId::new(1, std::num::NonZeroU64::new(serial).unwrap());
+    let size = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let gpen = DefaultBrushPreset::GPen as u32;
+
+    for kept in [false, true] {
+        let mut s = open_brush_library(DefaultBrushPreset::GPen);
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        manage_workspace(&mut s);
+        let controls = s.test_controls();
+        let size_ref = controls.find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+            .or_else(|| controls.find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None)))
+            .expect("size offer");
+
+        brush_library(&mut s, BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() }).unwrap();
+        let id = cid(1);
+        assert!(s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+        assert!((s.state.brush.diameter - 42.0).abs() < 1e-3);
+        assert!((s.tools.brush(gpen).unwrap().diameter - 18.0).abs() < 1e-3);
+
+        let _ = s.dispatch(ControlInput::up(id, size(ContactPhase::Up, Some(64.0)))).unwrap();
+        answer_library_step(&mut s, kept);
+        assert!((s.state.brush.diameter - 64.0).abs() < 1e-3, "kept={kept}: visible size");
+        assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3, "kept={kept}: stored size");
+    }
+
+    for cancel in [false, true] {
+        let mut s = open_brush_library(DefaultBrushPreset::GPen);
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        let controls = s.test_controls();
+        let size_ref = controls.find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+            .or_else(|| controls.find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None)))
+            .expect("size offer");
+
+        let id = cid(2);
+        assert!(s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap().control_admitted);
+        let mut reloaded = s.tools.snapshot();
+        reloaded.set_override(gpen, "size", 32.0, s.localization()).unwrap();
+        s.apply_tools_reload(reloaded, s.state.tool_slots.clone()).unwrap();
+        assert!((s.state.brush.diameter - 42.0).abs() < 1e-3, "cancel={cancel}: visible stays 42 after reload");
+        assert!((s.tools.brush(gpen).unwrap().diameter - 32.0).abs() < 1e-3);
+
+        if cancel {
+            assert!(s.dispatch(ControlInput::cancel(id)).unwrap().control_admitted);
+            assert!((s.state.brush.diameter - 32.0).abs() < 1e-3);
+            assert!((s.tools.brush(gpen).unwrap().diameter - 32.0).abs() < 1e-3);
+        } else {
+            assert!(s.dispatch(ControlInput::lost(id)).unwrap().control_admitted);
+            assert!((s.state.brush.diameter - 42.0).abs() < 1e-3);
+            assert!((s.tools.brush(gpen).unwrap().diameter - 42.0).abs() < 1e-3);
+        }
+    }
+}
+
+#[test]
+fn duplicating_a_set_while_holding_spacing_finishes_source_and_copies_held_value() {
+    use crate::{BrushLibraryAction, BrushSettingsAction, SetKey};
+    let mut s = session(Platform::Gtk);
+    let pb = DefaultBrushPreset::Airbrush as u32;
+    s.select_brush(pb).unwrap();
+    let paint_set = ResolvedLibrary::of(&s.tools).set_of(pb).expect("airbrush set");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let before = s.tools.brush(pb).unwrap().spacing;
+    let moved = (before + 0.25).min(0.9);
+    let contact = |phase, value| UiAction::ToolSettingContact { id: "spacing".into(), phase, value, gesture_id: 0 };
+    let controls = s.test_controls();
+    let spacing_ref = controls.find_action(ControlSurface::BrushSettings, &contact(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::ToolPanel, &contact(ContactPhase::Down, None)))
+        .expect("spacing offer");
+    let cid = ContactId::new(1, std::num::NonZeroU64::new(1).unwrap());
+
+    assert!(s.dispatch(ControlInput::down(spacing_ref, cid, 0, contact(ContactPhase::Down, Some(before)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(cid, contact(ContactPhase::Move, Some(moved)))).unwrap().control_admitted);
+    assert!((s.engine.configured_brush().spacing - moved).abs() < 1e-4);
+    assert!((s.tools.brush(pb).unwrap().spacing - before).abs() < 1e-4, "storage stays unchanged while holding spacing");
+
+    let sets_before: Vec<SetKey> = ResolvedLibrary::of(&s.tools).all_sets().to_vec();
+    brush_library(&mut s, BrushLibraryAction::DuplicateSet { set: paint_set }).unwrap();
+    let resolved = ResolvedLibrary::of(&s.tools);
+    let copied_set = resolved.all_sets().iter().copied().find(|set| !sets_before.contains(set)).expect("duplicated set");
+    let pb_index = resolved.brushes_of(paint_set).iter().position(|&id| id == pb).expect("paintbrush in paint set");
+    let copied_pb = resolved.brushes_of(copied_set)[pb_index];
+    assert!((s.tools.brush(pb).unwrap().spacing - moved).abs() < 1e-4, "source brush finished at held spacing");
+    assert!((s.tools.brush(copied_pb).unwrap().spacing - moved).abs() < 1e-4, "copied brush received held spacing");
+}
+
+#[test]
 fn a_brush_drops_beside_brushes_and_onto_the_set_looked_at() {
     use crate::{BrushLibraryAction, SetKey};
     let mut s = open_brush_library(DefaultBrushPreset::GPen);

@@ -54,6 +54,16 @@ enum Landing { #[default] Opens, OpensDrawer, Stays, Named(LibraryRename) }
 #[derive(Default)]
 struct PublishedStep { arrived: BTreeSet<SetListKey>, landing: Landing, notice: Option<String>, undo: Option<u64> }
 
+fn copied_brush_ids(tools: &ToolMemory, op: &BrushLibraryOp, out: &mut Vec<u32>) {
+    match op {
+        BrushLibraryOp::DuplicateBrush { id, .. } => out.push(*id),
+        BrushLibraryOp::CopyBrushes { ids, .. } => out.extend_from_slice(ids),
+        BrushLibraryOp::DuplicateSet { set } => out.extend_from_slice(ResolvedLibrary::of(tools).brushes_of(*set)),
+        BrushLibraryOp::Each { ops } => for op in ops { copied_brush_ids(tools, op, out); },
+        _ => {}
+    }
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn share_preferred(&self) -> bool {
         self.state.platform.prefers_share()
@@ -125,6 +135,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn run_brush_library_op(&mut self, op: BrushLibraryOp) -> GateResult<u32> {
         self.check_session_gate()?;
         if self.finish_kept_name(&op) { return Ok(crate::regions::BRUSH); }
+        let mut copied = Vec::new();
+        copied_brush_ids(&self.tools, &op, &mut copied);
+        if !copied.is_empty() {
+            self.defer_retire_controls(control_offers::RetireEnd::Finish, |s, e| copied.iter().any(|&id| s.holds_brush_preset(e, id)))?;
+        }
         let at = self.drawing_point();
         let result = if self.managed_workspace.is_some() {
             self.request_pending_brush_op(WorkspaceCommand::BrushLibraryOp { op: Box::new(op) }).map(|()| crate::regions::HOST)
@@ -193,6 +208,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         brush_before: Option<layer_core::BrushSnapshot>,
         notify_dropped: bool,
     ) -> Result<(), String> {
+        let previews_dropped = self.revalidate_brush_previews();
         let (active_after, before) = (self.state.brush.preset, Arc::clone(&self.state.library_faces.resolved));
         let erasing = active_tool_before == Tool::Eraser;
         if !self.tools.exists(active_after) || (erasing && !self.tools.can_erase(active_after)) {
@@ -212,6 +228,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if notify_dropped {
                     self.on_live_brush_switched();
                 }
+            } else if previews_dropped || self.has_brush_preview_for(active_after, erasing) {
+                self.reconfigure_active_brush_with(false)?;
             }
         }
         let dropped = self.brush_history.revalidate(&self.tools, &self.state.localization);
@@ -236,7 +254,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let space = self.engine.document().composition().color.space;
         let brush_before = self.tools.brush_in_for(active_before, space, active_tool_before == Tool::Eraser).ok();
         if tools.as_ref().is_some_and(|t| t.brush_in_for(active_before, space, active_tool_before == Tool::Eraser).ok() != brush_before) {
-            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_brush)?;
+            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |s, e| s.holds_brush(e) && !s.holds_brush_preview(e))?;
         }
         let at = self.sync_accept_brush_op(tools, tool_slots, &receipt);
         let publish_regions = self.publish_brush_op(receipt, at).unwrap_or(0);
@@ -250,7 +268,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let space = self.engine.document().composition().color.space;
         let before_brush = self.tools.brush_in_for(active, space, active_tool == Tool::Eraser).ok();
         if tools.brush_in_for(active, space, active_tool == Tool::Eraser).ok() != before_brush {
-            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_brush)?;
+            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |s, e| s.holds_brush(e) && !s.holds_brush_preview(e))?;
         }
         self.sync_reload_tools(tools, tool_slots);
         self.finish_tools_sync(active, active_tool, before_brush, true)?;

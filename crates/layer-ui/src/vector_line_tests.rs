@@ -4785,6 +4785,42 @@ fn figure_on_vector_layer_uses_vector_pen_width_not_eraser_size() {
 }
 
 #[test]
+fn held_figure_width_keeps_vector_pen_unchanged_until_lift_without_changing_eraser() {
+    let (mut s, _) = vector_session();
+    let pen = s.state.brush.preset;
+    s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+    assert!((s.tools.brush(pen).unwrap().diameter - 18.0).abs() < 1e-3);
+
+    invoke(&mut s, CommandId::Eraser);
+    s.dispatch(UiAction::SetBrushSize { value: 180.0 }).unwrap();
+    assert!((s.state.brush.diameter - 180.0).abs() < 1e-3);
+
+    s.dispatch(UiAction::Layer {
+        action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Ellipse, paint: FigurePaint::Outline } },
+    }).unwrap();
+    let contact = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let controls = s.test_controls();
+    let width_ref = controls.find_action(ControlSurface::SettingsBar, &contact(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::ToolPanel, &contact(ContactPhase::Down, None)))
+        .or_else(|| controls.find_action(ControlSurface::Toolbar, &contact(ContactPhase::Down, None)))
+        .expect("Figure width offer");
+    let shown_width = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "size").unwrap().value;
+
+    let cid = ContactId::new(1, std::num::NonZeroU64::new(1).unwrap());
+    assert!(s.dispatch(ControlInput::down(width_ref, cid, 0, contact(ContactPhase::Down, Some(18.0)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(cid, contact(ContactPhase::Move, Some(12.0)))).unwrap().control_admitted);
+    assert!((shown_width(&s) - 12.0).abs() < 1e-2, "Figure shows preview width 12");
+    assert!((s.tools.brush(pen).unwrap().diameter - 18.0).abs() < 1e-3, "stored pen remains 18 until lift");
+    assert!((s.state.brush.diameter - 180.0).abs() < 1e-3, "Eraser stays 180");
+
+    assert!(s.dispatch(ControlInput::up(cid, contact(ContactPhase::Up, Some(12.0)))).unwrap().control_admitted);
+    assert!((shown_width(&s) - 12.0).abs() < 1e-2);
+    assert!((s.tools.brush(pen).unwrap().diameter - 12.0).abs() < 1e-3, "lift commits 12 to pen");
+    invoke(&mut s, CommandId::Eraser);
+    assert!((s.state.brush.diameter - 180.0).abs() < 1e-3, "Eraser remains 180 after lift");
+}
+
+#[test]
 fn move_label_and_outline_width_copy_match_across_surfaces() {
     let mut s = session(Platform::Gtk);
     s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();

@@ -374,11 +374,12 @@ pub enum StrokeLifecycle {
 
 type PhoneSheetSig = Option<(PhoneSheetIdentity, Option<CanvasBarContext>)>;
 
-struct TipLink {
-    preset: u32,
-    other: &'static str,
-    from: [f32; 2],
-    wrote: [f32; 2],
+#[derive(Clone, Copy)]
+pub(crate) struct TipLink {
+    pub(crate) preset: u32,
+    pub(crate) other: &'static str,
+    pub(crate) from: [f32; 2],
+    pub(crate) wrote: [f32; 2],
 }
 
 pub struct UiSession<R: CanvasRenderer> {
@@ -8818,29 +8819,27 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn reconfigure_active_brush(&mut self) -> Result<(), String> {
+        self.reconfigure_active_brush_with(true)
+    }
+
+    pub(super) fn reconfigure_active_brush_with(&mut self, refresh_faces: bool) -> Result<(), String> {
         let id = self.state.brush.preset;
         let erasing = self.is_erasing();
-        let mut brush = self.tools.brush_in_for(id, self.engine.document().composition().color.space, erasing)?;
+        let mut brush = self.prepared_brush_in_for(id, self.engine.document().composition().color.space, erasing)?;
+        if !self.has_active_live_slider() {
+            self.state.brush.diameter = brush.diameter;
+            self.state.brush.opacity = brush.opacity;
+        }
+        self.prepare_brush_tips(&mut brush, true)?;
+        brush.diameter = self.state.brush.diameter;
+        brush.opacity = self.state.brush.opacity;
         if let Some(drag) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == id) {
             let compiled = crate::tools::preview_curve_edit(&mut brush, drag.key, &drag.live_points);
             let own_curve = |key| !self.tools.follows_shared_curve(id, key);
             tool_settings::recurve(&mut brush, |tip, rules, index| drag.key.drives(tip, rules, index, own_curve).then_some(compiled));
         }
-        self.prepare_brush_tips(&mut brush, true)?;
-        brush.diameter = self.state.brush.diameter;
-        brush.opacity = self.state.brush.opacity;
-        let tool = stroke_paint(
-            self.state.brush.tool,
-            &self.state.colors,
-            self.engine.document().composition().color.space,
-            &mut brush,
-        )?;
-        let paint_color = self.state.colors.primary_for(&brush);
         self.engine.set_brush(brush).map_err(error)?;
-        self.engine.set_paint_color(paint_color);
-        self.engine.set_tool(tool);
-        self.refresh_tools();
-        Ok(())
+        self.apply_brush_inner(refresh_faces)
     }
 
     pub(super) fn select_brush_for_painting(&mut self, id: u32, erasing: bool) -> GateResult<()> {
@@ -8876,7 +8875,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.defer_retire_controls(control_offers::RetireEnd::Cancel, Self::holds_live_brush)?;
             self.defer_retire_controls(control_offers::RetireEnd::Finish, Self::holds_brush)?;
         }
-        let mut brush = self.tools.brush_in_for(id, self.engine.document().composition().color.space, effective_erasing)?;
+        let mut brush = self.prepared_brush_in_for(id, self.engine.document().composition().color.space, effective_erasing)?;
         self.prepare_brush_tips(&mut brush, true)?;
         if cancel_gesture {
             if self.liquify_preview_active() {
@@ -9147,26 +9146,30 @@ impl<R: CanvasRenderer> UiSession<R> {
             session.held_responses.insert(entry.id);
         }
         let edits = self.setting_edits(&id, value);
-        self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), record_history)?;
+        self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), record_history, false)?;
         Ok((BRUSH, self.edit_last_stroke.enabled, false))
     }
 
-    pub(super) fn setting_edits(&mut self, id: &str, value: f32) -> tool_settings::SettingEdits {
-        let brush = self.engine.configured_brush();
+    pub(super) fn plan_setting_edits(
+        &self, brush: &layer_core::BrushSnapshot, preset: u32, id: &str, value: f32, link_allowed: bool, link_origin: Option<(&'static str, [f32; 2])>,
+    ) -> (tool_settings::SettingEdits, Option<TipLink>) {
         let mut edits = tool_settings::written(id, value, brush);
         let is_choice = tool_settings::choice(id).is_some();
-        let (own, value) = if is_choice { (id.to_owned(), value) } else { edits[0].clone() };
-        let Some(other) = self.linked_tip(&own) else { return edits };
-        let Some(now) = tool_settings::value(brush, &own).zip(tool_settings::value(brush, other)).map(|(own, other)| [own, other]) else { return edits };
-        if is_choice {
-            if now[0] == now[1] { edits.extend(tool_settings::written(other, value, brush)); }
-            return edits;
-        }
-        let preset = self.state.brush.preset;
-        let from = self.tip_link.as_ref().filter(|link| (link.preset, link.other, link.wrote) == (preset, other, now)).map_or(now, |link| link.from);
-        let moved = tool_settings::beside(brush, other, from, value);
-        self.tip_link = Some(TipLink { preset, other, from, wrote: [value, moved] });
+        let (own, val) = if is_choice { (id.to_owned(), value) } else { let Some(first) = edits.first() else { return (edits, None); }; first.clone() };
+        if !link_allowed { return (edits, None); }
+        let Some(other) = tool_settings::other_tip(&own, brush) else { return (edits, None) };
+        let Some(now) = tool_settings::value(brush, &own).zip(tool_settings::value(brush, other)).map(|(a, b)| [a, b]) else { return (edits, None) };
+        if is_choice { if now[0] == now[1] { edits.extend(tool_settings::written(other, val, brush)); } return (edits, None); }
+        let from = match link_origin { Some((o, f)) if o == other => f, _ => self.tip_link.as_ref().filter(|l| (l.preset, l.other, l.wrote) == (preset, other, now)).map_or(now, |l| l.from) };
+        let moved = tool_settings::beside(brush, other, from, val);
         edits.push((other.to_owned(), moved));
+        (edits, Some(TipLink { preset, other, from, wrote: [val, moved] }))
+    }
+
+    pub(super) fn setting_edits(&mut self, id: &str, value: f32) -> tool_settings::SettingEdits {
+        let brush = self.engine.configured_brush().clone();
+        let (edits, next) = self.plan_setting_edits(&brush, self.state.brush.preset, id, value, self.controls.acting != Some(crate::ControlSurface::BrushSettings), None);
+        if let Some(link) = next { self.tip_link = Some(link); }
         edits
     }
 
@@ -9175,14 +9178,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         tool_settings::other_tip(id, self.engine.configured_brush())
     }
 
-    pub(super) fn settings_before(&mut self, id: &str, value: f32) -> tool_settings::SettingEdits {
-        let edits = self.setting_edits(id, value);
-        let brush = self.engine.configured_brush();
-        edits.into_iter().filter_map(|(id, _)| tool_settings::value(brush, &id).map(|value| (id, value))).collect()
-    }
-
     fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> GateResult<()> {
-        self.edit_brush_inner(edits, Vec::new(), true)
+        self.edit_brush_inner(edits, Vec::new(), true, true)
     }
 
     pub(super) fn edit_brush_with_curve_reset<'a>(
@@ -9190,7 +9187,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         edits: impl IntoIterator<Item = (&'a str, f32)>,
         reset_curve_keys: Vec<crate::BrushCurveKey>,
     ) -> GateResult<()> {
-        self.edit_brush_inner(edits, reset_curve_keys, true)
+        self.edit_brush_inner(edits, reset_curve_keys, true, true)
+    }
+
+    pub(super) fn finish_brush_edit_post(&mut self, preset: u32, tip_image: Option<&str>, record_history: bool, invalidate_live: bool) {
+        if record_history && self.brush_settings.is_some() { self.observe_brush_edit(preset, tip_image); }
+        if let Some(session) = self.brush_settings.as_mut() { session.undo_focus = true; }
+        if invalidate_live { self.invalidate_live_edit_for_brush_change(); }
     }
 
     fn edit_brush_inner<'a>(
@@ -9198,6 +9201,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         edits: impl IntoIterator<Item = (&'a str, f32)>,
         reset_curve_keys: Vec<crate::BrushCurveKey>,
         record_history: bool,
+        expand: bool,
     ) -> GateResult<()> {
         self.check_session_gate()?;
         let preset = self.state.brush.preset;
@@ -9206,13 +9210,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let live_enabled = self.edit_last_stroke.enabled;
         let mut applied = Vec::new();
         let mut edited_any = false;
-        let edits: Vec<_> = edits.into_iter().flat_map(|(id, value)| tool_settings::written(id, value, self.engine.configured_brush())).collect();
+        let edits: Vec<_> = if expand {
+            edits.into_iter().flat_map(|(id, value)| tool_settings::written(id, value, self.engine.configured_brush())).collect()
+        } else {
+            edits.into_iter().map(|(id, value)| (id.to_owned(), value)).collect()
+        };
         let tip_image = edits.iter().find(|(id, _)| tool_settings::tip_image_of(id).is_some()).map(|(id, _)| id.clone());
         for (id, value) in edits {
             let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
             tool_settings::edit(self.engine.configured_brush(), &id, value, &self.state.localization)?;
             self.try_mutate_session(|m| m.tools.set_override_for(preset, &id, value, erasing, m.localization))?;
-            let mut brush = self.tools.brush_in_for(preset, space, erasing)?;
+            let mut brush = self.prepared_brush_in_for(preset, space, erasing)?;
             self.prepare_brush_tips(&mut brush, true)?;
             self.state.brush.diameter = brush.diameter;
             self.state.brush.opacity = brush.opacity;
@@ -9222,12 +9230,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 applied.push((id, value));
             }
         }
-        if record_history && self.brush_settings.is_some() {
-            self.observe_brush_edit(preset, tip_image.as_deref());
-        }
-        if let Some(session) = self.brush_settings.as_mut() {
-            session.undo_focus = true;
-        }
+        self.finish_brush_edit_post(preset, tip_image.as_deref(), record_history, false);
         self.apply_brush_inner(false)?;
         if live_enabled {
             let second_tip_fallback = applied

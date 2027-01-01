@@ -1936,7 +1936,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let item = |id: &'static str, label, value: u8, selected| crate::ToolSetItem { enabled: true, disabled_reason: None, tooltip: None, label: localization.text(label), icon: "",
             action: UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }, tap_action: None, selected, preview: None, changed: false };
         let stroke = self.stroke_use(self.state.brush.tool, &self.state.colors);
-        let authored_mode = self.tools.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
+        let prepared = self.prepared_tools_for(preset);
+        let authored_mode = prepared.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
             .unwrap_or_else(|| f32::from(tool_settings::second_mode_code(&defaults)));
         let choices_for = |brush: &layer_core::BrushSnapshot, offers: &tool_settings::Offers| tool_settings::CHOICES.iter().filter(|choice| {
             !matches!(choice.id, "second_follow" | tool_settings::TAPER)
@@ -1981,8 +1982,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.tools.curves.get(&preset).unwrap_or(&empty_curves)
         };
         let default_curves = self.tools.saved_curves(preset).unwrap_or(&empty_curves);
-        let tip_override = self.tools.tips.get(&preset);
-        let second_tip_override = self.tools.second_tips.get(&preset);
+        let tip_override = prepared.tips.get(&preset);
+        let second_tip_override = prepared.second_tips.get(&preset);
         let images = self.tools.images(preset);
         let tip_library = self.papers.tip_entries.as_deref().unwrap_or(&[]);
         let paper_library = self.papers.entries.as_deref().unwrap_or(&[]);
@@ -2074,9 +2075,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             space,
             paints_color: !self.is_erasing(),
             stroke: self.stroke_use(self.state.brush.tool, &self.state.colors),
-            overrides: self.tools.overrides.get(&preset),
+            overrides: prepared.overrides.get(&preset),
             has_color_override: self.tools.colors.get(&preset).is_some_and(|colors| !colors.is_empty()),
-            has_changes: self.tools.has_changes(preset),
+            has_changes: prepared.has_changes(preset),
             brush,
             defaults: &defaults,
             controls: &self.state.tool_settings,

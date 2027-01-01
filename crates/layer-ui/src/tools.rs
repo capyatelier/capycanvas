@@ -1406,6 +1406,19 @@ impl ToolMemory {
             own.generation = own.generation.wrapping_add(1);
         }
     }
+    pub(crate) fn copy_preset(&self, id: u32) -> Self {
+        let mut out = Self::default();
+        macro_rules! cp { ($($f:ident),+) => { $(if let Some(v) = self.$f.get(&id) { out.$f.insert(id, v.clone()); })+ }; }
+        cp!(brushes, overrides, eraser_values, colors, curves, brush_types, tips, second_tips, textures, second_textures);
+        if let Some(v) = self.compiled_curves.0.get(&id) { out.compiled_curves.0.insert(id, v.clone()); }
+        out
+    }
+    pub(crate) fn install_preset_edits(&mut self, id: u32, from: &Self) {
+        macro_rules! sync { ($($f:ident),+) => { $(match from.$f.get(&id) { Some(v) => { self.$f.insert(id, v.clone()); } None => { self.$f.remove(&id); } })+ }; }
+        sync!(overrides, eraser_values, tips, second_tips, brush_types);
+        match from.compiled_curves.0.get(&id) { Some(v) => { self.compiled_curves.0.insert(id, v.clone()); } None => { self.compiled_curves.0.remove(&id); } }
+        if let (Some(dst), Some(src)) = (self.brushes.get_mut(&id), from.brushes.get(&id)) { dst.generation = src.generation; }
+    }
     pub fn set_override(&mut self, id: u32, setting: &str, value: f32, localizer: &Localizer) -> Result<(), String> {
         self.set_override_for(id, setting, value, false, localizer)
     }

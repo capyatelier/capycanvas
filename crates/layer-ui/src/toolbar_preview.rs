@@ -756,7 +756,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn active_pad_gesture(&self) -> Option<ContactId> {
-        self.controls.active_settings.iter().find(|e| matches!(e.kind, control_offers::SettingEditKind::LiveBrush { .. } | control_offers::SettingEditKind::Setting { brush_preset: Some(_), .. })).map(|e| e.id)
+        self.controls.active_settings.iter().find(|e| matches!(e.kind, control_offers::SettingEditKind::LiveBrush { .. } | control_offers::SettingEditKind::Brush(_))).map(|e| e.id)
             .or_else(|| self.controls.active_brush_curve.as_ref().map(|e| e.id))
     }
 

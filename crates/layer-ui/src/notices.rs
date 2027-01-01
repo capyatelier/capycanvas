@@ -526,7 +526,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn vector_brush_refusal(&self) -> VectorRefusal {
         let preset = self.state.brush.preset;
-        let blocker = self.tools.path_blocker(preset)
+        let prepared = self.prepared_tools_for(preset);
+        let blocker = prepared.path_blocker(preset)
             .and_then(|id| self.state.tool_settings.iter().find(|setting| setting.id == id));
         match blocker {
             Some(setting) => VectorRefusal::Setting { id: setting.id, label: setting.label_id, pen: preset },

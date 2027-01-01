@@ -1543,6 +1543,80 @@ fn the_color_picker_comes_out_with_size_and_strength_always_open() {
 }
 
 #[test]
+fn strength_ring_drag_during_rename_keeps_storage_unchanged_and_settles_on_reply() {
+    use crate::{BrushLibraryAction, LibraryKey};
+    let cid = |serial| ContactId::new(1, std::num::NonZeroU64::new(serial).unwrap());
+    let answer_rename = |s: &mut UiSession<Recorder>, kept: bool| {
+        let op = s.state.requests.iter().rev().find_map(|request| match &request.kind {
+            HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+            _ => None,
+        }).unwrap();
+        if kept {
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        } else {
+            s.finish_rejected_brush_op(op.history_step_id());
+        }
+    };
+
+    for end in ["up", "lost", "cancel"] {
+        for kept in [false, true] {
+            let mut s = desk();
+            let id = take_control(&mut s, ToolbarControl::ColorPicker, FAR);
+            let strength = view(&s, id).rings[0].clone();
+            assert_eq!(strength.setting, "flow");
+            let preset = s.state.brush.preset;
+            let original = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+            let stored_before = s.tools.brush(preset).unwrap().flow;
+
+            s.configure_workspace_manager(ManagedWorkspace {
+                id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+                switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+            }).unwrap();
+            s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+
+            let c = cid(1);
+            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: strength.arc.point(0.25), contact: Some(c) }).unwrap();
+            act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Move, position: strength.arc.point(0.50), contact: Some(c) }).unwrap();
+            let mid = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+            assert!((mid - 0.50).abs() < 0.011, "{end} kept={kept}: mid={mid}");
+            assert!((s.tools.brush(preset).unwrap().flow - stored_before).abs() < 1e-6, "{end} kept={kept}: storage unchanged mid-drag");
+
+            match end {
+                "up" => {
+                    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: strength.arc.point(0.75), contact: Some(c) }).unwrap();
+                    assert!((s.tools.brush(preset).unwrap().flow - stored_before).abs() < 1e-6, "up waits for rename reply");
+                    answer_rename(&mut s, kept);
+                    let got = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+                    assert!((got - 0.75).abs() < 0.011, "up kept={kept}: visible={got}");
+                    assert!((s.tools.brush(preset).unwrap().flow - 0.75).abs() < 0.011, "up kept={kept}: stored");
+                }
+                "lost" => {
+                    s.dispatch(ControlInput::lost(c)).unwrap();
+                    assert!((s.tools.brush(preset).unwrap().flow - stored_before).abs() < 1e-6, "lost waits for rename reply");
+                    answer_rename(&mut s, kept);
+                    let got = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+                    assert!((got - 0.50).abs() < 0.011, "lost kept={kept}: visible={got}");
+                    assert!((s.tools.brush(preset).unwrap().flow - 0.50).abs() < 0.011, "lost kept={kept}: stored");
+                }
+                "cancel" => {
+                    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: strength.arc.point(0.50), contact: Some(c) }).unwrap();
+                    let got = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+                    assert!((got - original).abs() < 0.011, "cancel kept={kept}: immediate restore {got}");
+                    assert!((s.tools.brush(preset).unwrap().flow - stored_before).abs() < 1e-6);
+                    answer_rename(&mut s, kept);
+                    let after = ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap().value;
+                    assert!((after - original).abs() < 0.011, "cancel kept={kept}: stays restored {after}");
+                    assert!((s.tools.brush(preset).unwrap().flow - stored_before).abs() < 1e-6);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
 fn only_the_drawn_parts_of_a_bubble_take_input() {
     let mut s = desk();
     let around = |radius: f32| (0..360).map(move |a| (a as f32).to_radians()).map(move |a| [radius * a.cos(), radius * a.sin()]);
