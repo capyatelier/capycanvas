@@ -1335,6 +1335,33 @@ mod enclose_fill_checks {
             invoke(&mut s,CommandId::Undo);s.frame(120,120).unwrap();
             assert_eq!(s.engine.document().target_raster(target).unwrap().identity(),original);assert!(!s.engine.can_undo());
         }
+
+        #[test]
+        fn paint_unfilled_live_size_changes_footprint_grazing_and_cancel_affects_later_samples() {
+            let mut s = session(Platform::Gtk);
+            invoke(&mut s, CommandId::PaintUnfilled);
+            invoke(&mut s, CommandId::SelectionEditing);
+            s.dispatch(UiAction::SetToolSetting { id: "unfilled_size".into(), value: 20. }).unwrap();
+
+            pen_at(&mut s, 1, PenPhase::Down, [80., 200.]);
+            pen_at(&mut s, 2, PenPhase::Move, [140., 200.]);
+            s.dispatch(UiAction::ToolSettingContact { id: "unfilled_size".into(), phase: ContactPhase::Down, value: Some(60.), gesture_id: 5 }).unwrap();
+            pen_at(&mut s, 3, PenPhase::Move, [220., 200.]);
+            pen_at(&mut s, 4, PenPhase::Move, [300., 200.]);
+            s.dispatch(UiAction::ToolSettingContact { id: "unfilled_size".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 5 }).unwrap();
+            pen_at(&mut s, 5, PenPhase::Move, [380., 200.]);
+            pen_at(&mut s, 6, PenPhase::Up, [440., 200.]);
+            s.frame(10, 10).unwrap();
+
+            let dabs = &s.renderer_mut().selection_updates.last().unwrap().dabs;
+            let early: Vec<f32> = dabs.iter().filter(|d| d.center.x <= 135.).map(|d| d.radii[0]).collect();
+            let wide: Vec<f32> = dabs.iter().filter(|d| d.center.x >= 230. && d.center.x <= 295.).map(|d| d.radii[0]).collect();
+            let late: Vec<f32> = dabs.iter().filter(|d| d.center.x >= 390.).map(|d| d.radii[0]).collect();
+            assert!(!early.is_empty() && early.iter().all(|&r| (r - 10.).abs() < 1e-3), "early {early:?}");
+            assert!(!wide.is_empty() && wide.iter().all(|&r| (r - 30.).abs() < 1e-3), "wide {wide:?}");
+            assert!(!late.is_empty() && late.iter().all(|&r| (r - 10.).abs() < 1e-3), "late {late:?}");
+            assert!((s.region_tools.unfilled_size - 20.).abs() < 1e-3);
+        }
     }
 
 }

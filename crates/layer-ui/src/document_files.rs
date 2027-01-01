@@ -1733,6 +1733,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.painted_selections.clear_marks();
         if self.painted_selections.busy() {
             self.painted_selections.renderer_replaced();
+            self.clear_selection_live_stroke();
             self.engine.backend_mut().cancel_selection_paint();
         }
         self.end_color_contact();

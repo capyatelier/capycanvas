@@ -1459,12 +1459,14 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn setting_places_for(&self, id: &str, surface: Option<ControlSurface>) -> EditPlaces {
         use crate::session::SettingRoute::*;
-        match self.setting_route(id) {
-            Simplify | TextBend | OutlineWidth | TextSize | BalloonMargin | Liquify | Tonal | Transform | Crop | RefineEdge | GuideLook | Ruler => EditPlaces::DRAWING,
-            FigurePen(_) | CorrectLine | DryingTime | Region | SelectionBrush | Selection | Figure => {
+        match (self.setting_route(id), id) {
+            (SelectionBrush, "selection_brush_size") | (Region, "unfilled_size") if !self.refining_edge() => EditPlaces::SIZE,
+            (RefineEdge, crate::session::refine_edge::EDGE_SIZE) => EditPlaces::SIZE,
+            (Simplify | TextBend | OutlineWidth | TextSize | BalloonMargin | Liquify | Tonal | Transform | Crop | RefineEdge | GuideLook | Ruler, _) => EditPlaces::DRAWING,
+            (FigurePen(_) | CorrectLine | DryingTime | Region | SelectionBrush | Selection | Figure, _) => {
                 if self.refining_edge() { EditPlaces::DRAWING } else { EditPlaces::BRUSH }
             }
-            Brush => {
+            (Brush, _) => {
                 if self.refining_edge() { return EditPlaces::DRAWING; }
                 let preset = self.state.brush.preset;
                 let narrow = self.working_setting_narrow_place(id, surface);
@@ -1734,7 +1736,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 | C::SelectionEditing | C::SelectionReference | C::UseReferenceBelow => EditAction::start_only(S::SOURCE),
                 C::ColorMixOklab | C::ColorMixLinear | C::ColorMixClassic | C::ColorMixPaint
                 | C::TaperAuto | C::TaperOff | C::TaperFixed | C::TaperProportional
-                | C::BlendPerceptual | C::BlendLinear | C::EditLastStroke => EditAction::start_only(S::BRUSH),
+                | C::BlendPerceptual | C::BlendLinear | C::EditLastStroke
+                | C::SelectionBrushPressure | C::SelectionSnap => EditAction::start_only(S::BRUSH),
                 C::SelectionBrush | C::TonalSelect | C::DrawingBrush | C::Sculpt | C::Pen | C::Pencil | C::Brush | C::Eraser
                 | C::Airbrush | C::Blend | C::Liquify | C::Clone | C::Heal | C::SpotHeal | C::Lasso | C::LassoFill | C::EncloseFill
                 | C::PaintUnfilled | C::Select | C::RectangleSelect | C::EllipseSelect | C::PolygonSelect | C::ColorSelect | C::Move
@@ -1751,7 +1754,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 | C::GamutWarning | C::Histogram | C::Waveform | C::ImportImage | C::PasteImage | C::DocumentProperties | C::ImportReport
                 | C::NewDocument | C::OpenDocument | C::SaveDocument | C::SaveDocumentAs | C::ExportDocument | C::ExportAgain | C::CloseDocument
                 | C::SaveSelectionLayer | C::Reselect | C::SelectionOutline | C::MaskOverlay | C::MaskOverlayProtected | C::FillSelectionMask
-                | C::ClearSelectionMask | C::SelectionBrushPressure | C::SelectionSnap | C::SelectionNew | C::SelectionAdd | C::SelectionSubtract
+                | C::ClearSelectionMask | C::SelectionNew | C::SelectionAdd | C::SelectionSubtract
                 | C::SelectionIntersect | C::SelectionAntialias | C::SelectionConstrainAngles | C::SelectionFixedRatio | C::SelectionFixedSize
                 | C::SelectionFromCenter | C::FigureSquare | C::CompleteSelection | C::CancelSelection | C::SelectionVisible | C::TransformAgain
                 | C::TransformSnapping | C::PlacementOriginalSize | C::CenterZoomClicks | C::ClearLayer | C::FillSelection | C::FlatAllAreas

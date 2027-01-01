@@ -134,6 +134,7 @@ struct Gesture {
     unfilled:Option<region_tools::EnclosurePaint>,
     edge:Option<refine_edge::EdgeStroke>,
     snap: Option<SnapGesture>,
+    key: Option<(u64, u64)>,
     id: u64,
     owner: u64,
     target: SelectionTarget,
@@ -235,6 +236,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.selection_tools.options.brush.brush()
         }
     }
+    pub(super) fn selection_size_value(&self, field: &str) -> f32 {
+        match field {
+            "selection_brush_size" => self.selection_tools.options.brush.size,
+            "unfilled_size" => self.region_tools.unfilled_size,
+            refine_edge::EDGE_SIZE => self.region_tools.edge_size,
+            _ => 0.0,
+        }
+    }
+    pub(super) fn selection_stroke_brush(&self, field: &'static str, snap: bool, size: Option<f32>) -> BrushSnapshot {
+        match field {
+            "selection_brush_size" => {
+                let mut opts = self.selection_tools.options.brush.clone();
+                if let Some(size) = size { opts.size = size; }
+                if snap { opts.brush_for_snap() } else { opts.brush() }
+            }
+            "unfilled_size" => SelectionBrushOptions { size: size.unwrap_or(self.region_tools.unfilled_size), ..Default::default() }.brush(),
+            refine_edge::EDGE_SIZE => SelectionBrushOptions { size: size.unwrap_or(self.region_tools.edge_size), ..Default::default() }.brush(),
+            _ => self.selection_paint_brush(),
+        }
+    }
     pub(super) fn queue_mask_fill(
         &mut self,
         target: SelectionTarget,
@@ -254,6 +275,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             unfilled:None,
             edge:None,
             snap: None,
+            key: None,
             id,
             owner:self.engine.document().owner,
             target,
@@ -460,6 +482,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.painted_selections.gestures.front().is_some_and(|g| g.snap.is_some()) {
             self.engine.backend_mut().cancel_selection_paint();
         }
+        if self.live_stroke.is_some_and(|s| s.meta.snap) { self.clear_selection_live_stroke(); }
         let before = self.painted_selections.gestures.len();
         self.painted_selections.gestures.retain(|g| g.snap.is_none());
         let removed = before - self.painted_selections.gestures.len();
@@ -470,6 +493,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn abandon_front_snap_stroke(&mut self, notice: Option<MessageId>) {
         if let Some(dropped) = self.painted_selections.gestures.pop_front() {
+            if let Some(key) = dropped.key { self.end_live_stroke_key(key); }
             self.engine.backend_mut().cancel_selection_paint();
             if dropped.before.is_some() { self.clear_look(); }
             self.selection_stroke_left_nothing();
@@ -479,6 +503,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn drop_last_selection_stroke(&mut self) {
         let was_only = self.painted_selections.gestures.len() == 1;
         let dropped = self.painted_selections.gestures.pop_back();
+        if let Some(key) = dropped.as_ref().and_then(|g| g.key) { self.end_live_stroke_key(key); }
         if was_only {
             self.engine.backend_mut().cancel_selection_paint();
             if dropped.is_some_and(|g| g.snap.is_some()) { self.clear_look(); }
@@ -488,6 +513,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.painted_selections.busy() || self.region_tools.lines.waiting() || self.edge_strokes_waiting() > 0
     }
     pub(super) fn selection_brush_pen(&mut self, event: PenEvent) -> Result<(), String> {
+        self.selection_brush_pen_with(event, None, None)
+    }
+    pub(super) fn selection_brush_pen_with(
+        &mut self,
+        event: PenEvent,
+        start: Option<&deferred_edits::CapturedBrushStart>,
+        ink: Option<layer_core::StrokeInk>,
+    ) -> Result<(), String> {
         if event.flags.contains(SampleFlags::PREDICTED)
             || event.flags.contains(SampleFlags::CORRECTION)
         {
@@ -530,7 +563,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.painted_selections.next_id = self.painted_selections.next_id.wrapping_add(1);
             let id = self.painted_selections.next_id;
-            let brush = if snap {
+            let field = deferred_edits::selection_ink_field(self.layer_interaction.tool, mask);
+            let matched_start = start.filter(|bs| bs.selection_meta.is_some_and(|m| m.selection_field == field && m.snap == snap));
+            let raw_size = matched_start.and_then(|bs| bs.selection_size).or_else(|| field.map(|f| self.selection_size_value(f)));
+            let brush = if let Some(bs) = matched_start {
+                bs.brush.clone()
+            } else if snap {
                 self.selection_tools.options.brush.brush_for_snap()
             } else {
                 self.selection_paint_brush()
@@ -550,7 +588,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let paint=unfilled.then(||self.capture_enclosure_paint());
             let snap_gesture = snap.then(|| SnapGesture {
                 adding: !subtract, antialias: self.selection_tools.options.antialias,
-                initial_radius: self.selection_tools.options.brush.size * 0.5,
+                initial_radius: raw_size.unwrap_or(self.selection_tools.options.brush.size) * 0.5,
                 source_mode: self.region_tools.source[0], source: None, source_doc_revision: 0,
                 before_version: None, looks: None, pending_path: Vec::new(), pending_discs: Vec::new(),
                 asking_id: None, last_area: None, last_area_revision: 0,
@@ -559,6 +597,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 unfilled:paint,
                 edge,
                 snap: snap_gesture,
+                key: field.map(|_| (event.device_id, event.sequence)),
                 id,
                 owner:self.engine.document().owner,
                 target,
@@ -585,9 +624,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 restart: false,
                 update: None,
             });
+            if let (Some(field), Some(raw_size)) = (field, raw_size) {
+                self.confirm_selection_paint(&event, deferred_edits::StrokeInkMeta::for_selection(field, snap), raw_size);
+            }
         }
         let transform = self.state.camera.input_transform();
         let doc_pos = transform.map(event.surface_position);
+        let matched_live = self.painted_selections.gestures.back().filter(|g| !g.ended)
+            .is_some_and(|g| g.key.is_some_and(|k| self.live_stroke.is_some_and(|s| s.key == k && s.meta.selection_field.is_some())));
         let Some(gesture) = self
             .painted_selections
             .gestures
@@ -606,7 +650,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (dabs, _) = gesture.chunks.back_mut().unwrap();
         let before_dabs = dabs.len();
         gesture.stroke.set_transform(transform);
-        let areas = gesture.stroke.push(event, dabs);
+        let sample_ink = (matches!(event.phase, PenPhase::Move | PenPhase::Up) && matched_live)
+            .then_some(ink).flatten()
+            .map(|mut v| {
+                if gesture.snap.is_some() { v.diameter = (v.diameter * painted_looks::PAINTED_SHARE).max(1.2); }
+                v
+            });
+        let areas = gesture.stroke.push_with_ink(event, dabs, sample_ink);
         if let Some(snap) = &mut gesture.snap
             && matches!(event.phase, PenPhase::Down | PenPhase::Move | PenPhase::Up)
             && doc_pos.x.is_finite() && doc_pos.y.is_finite()
@@ -663,6 +713,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.painted_selections.gestures.front().is_some_and(|g| g.owner != self.engine.document().owner) {
             self.clear_look();
             self.painted_selections.renderer_replaced();
+            self.clear_selection_live_stroke();
             self.engine.backend_mut().cancel_selection_paint();
             return Ok(0);
         }
@@ -911,7 +962,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(changed)
     }
     fn retire_selection_error(&mut self, cause: R::Error) -> u32 {
-        let _ = self.painted_selections.gestures.pop_front();
+        if let Some(key) = self.painted_selections.gestures.pop_front().and_then(|g| g.key) { self.end_live_stroke_key(key); }
         self.engine.backend_mut().cancel_selection_paint();
         self.clear_look();
         self.selection_stroke_left_nothing();

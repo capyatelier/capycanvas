@@ -6828,8 +6828,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.eyedropper.picking.previous.is_none())
         .then(|| self.state.camera.input_transform().map(event.surface_position))
         .filter(|point| point.x.is_finite() && point.y.is_finite());
-        let down = start.as_deref().and_then(|s| s.resolved.as_ref());
-        let result = self.pen_inner(event, down, effective_ink);
+        let result = self.pen_inner(event, start.as_deref(), effective_ink);
         if result.is_ok()
             && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
@@ -6837,10 +6836,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             match event.phase {
                 PenPhase::Down => {
                     if self.live_pen_contact() { self.live_pen_device = Some(event.device_id); }
-                    if self.live_stroke.is_some_and(|s| s.key == (event.device_id, event.sequence)) {
-                        let b = down.map_or_else(|| self.engine.configured_brush(), |d| d.brush());
-                        let (meta, ink) = (deferred_edits::StrokeInkMeta::for_brush(down_tool, b), layer_core::StrokeInk::from_brush(b));
-                        self.finish_confirmed_stroke(stroke_target, meta, ink, immediate);
+                    if let Some(stroke) = self.live_stroke.filter(|s| s.key == (event.device_id, event.sequence)) {
+                        if stroke.meta.selection_field.is_some() {
+                            self.finish_confirmed_stroke(None, stroke.meta, stroke.effective, immediate);
+                        } else {
+                            let down = start.as_deref().and_then(|s| s.resolved.as_ref());
+                            let b = down.map_or_else(|| self.engine.configured_brush(), |d| d.brush());
+                            let (meta, ink) = (deferred_edits::StrokeInkMeta::for_brush(down_tool, b), layer_core::StrokeInk::from_brush(b));
+                            self.finish_confirmed_stroke(Some(stroke_target), meta, ink, immediate);
+                        }
                     } else { self.clear_press_binding((event.device_id, event.sequence)); }
                 }
                 PenPhase::Move => {
@@ -7010,7 +7014,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             )
     }
 
-    fn pen_inner(&mut self, event: PenEvent, down: Option<&layer_engine::ContactSettings>, ink: Option<layer_core::StrokeInk>) -> Result<(), PenEvent> {
+    fn pen_inner(&mut self, event: PenEvent, start: Option<&deferred_edits::CapturedPenStart>, ink: Option<layer_core::StrokeInk>) -> Result<(), PenEvent> {
+        let down = start.and_then(|s| s.resolved.as_ref());
         let route = self.pen_route(&event, down);
         if matches!(route, PenRoute::DropPredicted) {
             return Ok(());
@@ -7031,7 +7036,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenRoute::DropPredicted | PenRoute::Blocked => Ok(()),
             PenRoute::SelectionBrush => {
                 self.retire_paint_contact_if_held(&event);
-                if let Err(error) = self.selection_brush_pen(event) { self.notify(error); }
+                if let Err(error) = self.selection_brush_pen_with(event, start.and_then(|s| s.brush.as_ref()), ink) { self.notify(error); }
                 Ok(())
             }
             PenRoute::SelectionMaskToolNotice => {
@@ -9431,8 +9436,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_tools();
                 Ok((BRUSH | COMMANDS, true, false))
             }
-            Region => { self.edit_region_setting(&id, value)?; self.refresh_tools(); Ok((BRUSH, false, false)) }
-            SelectionBrush => { self.selection_tools.options.brush.edit(&id, value, &self.state.localization)?; self.refresh_tools(); Ok((BRUSH, true, false)) }
+            Region => { self.edit_region_setting(&id, value)?; self.refresh_tools(); if id == "unfilled_size" { self.record_composed_ink(); } Ok((BRUSH, false, false)) }
+            SelectionBrush => { self.selection_tools.options.brush.edit(&id, value, &self.state.localization)?; self.refresh_tools(); if id == "selection_brush_size" { self.record_composed_ink(); } Ok((BRUSH, true, false)) }
             Selection => {
                 self.selection_tools.options.edit(&id, value, &self.state.localization)?;
                 self.abandon_region();
@@ -9443,7 +9448,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Transform => { self.set_transform_control(&id, value)?; Ok((BRUSH, true, false)) }
             Figure => { self.figure_options.edit(&id, value, &self.state.localization)?; self.refresh_tools(); Ok((BRUSH, false, false)) }
             Crop => { self.set_crop_control(&id, value)?; Ok((BRUSH | DOCUMENT, true, false)) }
-            RefineEdge => { self.set_edge_control(&id, value)?; Ok((BRUSH | DOCUMENT, true, false)) }
+            RefineEdge => { self.set_edge_control(&id, value)?; if id == refine_edge::EDGE_SIZE { self.record_composed_ink(); } Ok((BRUSH | DOCUMENT, true, false)) }
             GuideLook => Ok((BRUSH | DOCUMENT | SETTINGS, true, self.set_guide_look(&id, value)?)),
             Ruler => { self.set_ruler_control(&id, value, record_history)?; Ok((BRUSH | DOCUMENT, true, false)) }
             Brush => {

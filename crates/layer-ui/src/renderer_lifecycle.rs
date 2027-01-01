@@ -282,6 +282,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_tonal();
         self.region_tools.renderer_replaced();
         self.painted_selections.renderer_replaced();
+        self.clear_selection_live_stroke();
         self.discard_mode_actions();
         self.reset_filter_previews();
         self.edit_last_stroke.outline = None;

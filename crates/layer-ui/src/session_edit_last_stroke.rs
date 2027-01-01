@@ -801,7 +801,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             (R::Region, "tolerance") => S::RegionValue("tolerance", self.settled_fill_options().0),
             (R::Region, "grain_depth") => S::RegionValue("grain_depth", reg.texture_strength),
-            (R::Region, refine_edge::EDGE_SIZE) => S::RegionValue(refine_edge::EDGE_SIZE, reg.edge_size),
+            (R::Region | R::RefineEdge, refine_edge::EDGE_SIZE) => S::RegionValue(refine_edge::EDGE_SIZE, reg.edge_size),
             (R::Region, "unfilled_size") => S::RegionValue("unfilled_size", reg.unfilled_size),
             (R::Region, "edge_offset") => S::RegionEdges(reg.refinement.edges),
             _ => return None,

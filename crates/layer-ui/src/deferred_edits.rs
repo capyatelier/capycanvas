@@ -22,6 +22,7 @@ pub(super) type SourceStart = (Option<layer_core::RetouchSource>, layer_core::Cl
 pub(super) struct CapturedBrushStart {
     pub(super) canvas_tool: LayerCanvasTool, pub(super) selection_mask: bool, pub(super) preset: u32,
     pub(super) brush_tool: Tool, pub(super) brush: layer_core::BrushSnapshot,
+    pub(super) selection_meta: Option<StrokeInkMeta>, pub(super) selection_size: Option<f32>,
     pub(super) contact_generation: u64, pub(super) base_settings: layer_engine::ContactSettings,
 }
 const START_BRUSH: control_offers::StartDeps = control_offers::StartDeps::DESTINATION.union(control_offers::StartDeps::BRUSH);
@@ -77,20 +78,41 @@ impl InkPatch {
 pub(crate) enum ContactKey {
     Tagged(ContactId), Setting(String), Ring(u32), Wheel(u32), Intensity(u32), Curve(CurveEditorTarget), Effect, Color,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InkEligibility { Unresolved, Excluded, Eligible }
+pub(super) fn selection_ink_field(canvas_tool: LayerCanvasTool, selection_mask: bool) -> Option<&'static str> {
+    match canvas_tool {
+        LayerCanvasTool::RefineEdge => Some(refine_edge::EDGE_SIZE),
+        LayerCanvasTool::PaintUnfilled { .. } if !selection_mask => Some("unfilled_size"),
+        tool if tool.selection_tool() == Some(SelectionTool::Brush) && !selection_mask => Some("selection_brush_size"),
+        _ => None,
+    }
+}
+fn selection_seed_ink(size: f32) -> layer_core::StrokeInk {
+    layer_core::StrokeInk { diameter: size, flow: 1.0, color: [1.; 4], secondary: [1.; 4] }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StrokeInkMeta { pub(crate) retouching: bool, pub(crate) panel_secondary: bool, pub(crate) timed: bool }
+pub(crate) struct StrokeInkMeta {
+    pub(crate) retouching: bool, pub(crate) panel_secondary: bool, pub(crate) timed: bool,
+    pub(crate) selection_field: Option<&'static str>, pub(crate) snap: bool,
+}
 impl StrokeInkMeta {
     pub(crate) fn for_brush(tool: Tool, brush: &layer_core::BrushSnapshot) -> Self {
         Self {
             retouching: tools::is_retouching(tool),
             panel_secondary: brush.color_dynamics.secondary_color_source == layer_core::SecondColorSource::ColorPanel && brush.uses_second_color(),
             timed: brush.path.continuous_rate_hz > 0.0 || brush.active_second_brush().is_some_and(|s| s.brush.path.continuous_rate_hz > 0.0),
+            selection_field: None,
+            snap: false,
         }
+    }
+    pub(crate) fn for_selection(field: &'static str, snap: bool) -> Self {
+        Self { selection_field: Some(field), snap, ..Self::default() }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StrokeBinding {
-    pub(crate) key: (u64, u64), pub(crate) target: Option<(u32, bool)>, pub(crate) raster_paint: Option<bool>,
+    pub(crate) key: (u64, u64), pub(crate) target: Option<(u32, bool)>, pub(crate) eligibility: InkEligibility,
     pub(crate) meta: StrokeInkMeta, pub(crate) observed: Option<layer_core::StrokeInk>, pub(crate) pending: InkPatch,
     pub(crate) physical: InkPatch, pub(crate) held_dirty: bool,
 }
@@ -684,20 +706,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self, event: &PenEvent, pressure: &layer_engine::PressureCurve, tilt: &layer_engine::TiltCurve,
         overlay: Option<(u32, bool, &'static str, f32)>,
     ) -> CapturedBrushStart {
-        let brush = if self.has_active_live_slider() {
-            self.engine.configured_brush().clone()
+        let (canvas_tool, selection_mask) = (self.layer_interaction.tool, self.selection_masks.target().is_some());
+        let (brush, selection_meta, selection_size) = if let Some(field) = selection_ink_field(canvas_tool, selection_mask) {
+            let snap = field == "selection_brush_size" && self.snap_selection_active();
+            let raw_size = overlay.filter(|o| o.2 == field).map_or_else(|| self.selection_size_value(field), |o| o.3);
+            (self.selection_stroke_brush(field, snap, Some(raw_size)), Some(StrokeInkMeta::for_selection(field, snap)), Some(raw_size))
         } else {
-            let mut b = self.build_configured_brush_with(overlay).unwrap_or_else(|_| self.engine.configured_brush().clone());
-            b.diameter = b.resolved_diameter();
-            b
+            let brush = if self.has_active_live_slider() {
+                self.engine.configured_brush().clone()
+            } else {
+                let mut b = self.build_configured_brush_with(overlay).unwrap_or_else(|_| self.engine.configured_brush().clone());
+                b.diameter = b.resolved_diameter();
+                b
+            };
+            (brush, None, None)
         };
         let mut base_settings = self.engine.contact_settings();
         let feedback = self.state.settings.feedback_config_for_input(self.state.platform, self.platform_prediction_available(), *event);
         base_settings.set_input_config(pressure.clone(), tilt.clone(), feedback).expect("stored feedback settings are valid");
         CapturedBrushStart {
-            canvas_tool: self.layer_interaction.tool, selection_mask: self.selection_masks.target().is_some(),
-            preset: self.state.brush.preset, brush_tool: self.state.brush.tool, brush,
-            contact_generation: self.edit_last_stroke.contact_generation, base_settings,
+            canvas_tool, selection_mask, preset: self.state.brush.preset, brush_tool: self.state.brush.tool, brush,
+            selection_meta, selection_size, contact_generation: self.edit_last_stroke.contact_generation, base_settings,
         }
     }
     pub(super) fn build_contact_settings(
@@ -734,6 +763,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             let bs = self.capture_brush_start(event, pressure, tilt, captured.frozen_field);
             if bs.canvas_tool == LayerCanvasTool::Paint && !bs.selection_mask { self.request_brush_assets(&bs.brush); }
             captured.brush = Some(bs);
+        } else if captured.brush.is_none() && captured.frozen_field.is_none()
+            && !deps.overlaps(S::DESTINATION) && !deps.overlaps(S::SIZE)
+            && let Some(field) = selection_ink_field(self.layer_interaction.tool, self.selection_masks.target().is_some())
+        {
+            captured.frozen_field = Some((0, false, field, self.selection_size_value(field)));
         } else if captured.brush.is_none() && captured.frozen_field.is_none()
             && self.layer_interaction.tool == LayerCanvasTool::Paint && self.selection_masks.target().is_none()
             && !self.has_active_live_slider() && !deps.overlaps(S::DESTINATION)
@@ -869,9 +903,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(stroke) = self.live_stroke.take_if(|s| device_id.is_none_or(|id| s.key.0 == id)) else { return; };
         self.clear_press_binding(stroke.key);
     }
+    pub(crate) fn end_live_stroke_key(&mut self, key: (u64, u64)) {
+        if self.live_stroke.is_some_and(|s| s.key == key) { self.live_stroke = None; }
+        self.clear_press_binding(key);
+    }
+    pub(crate) fn clear_selection_live_stroke(&mut self) {
+        if let Some(stroke) = self.live_stroke.take_if(|s| s.meta.selection_field.is_some()) {
+            self.clear_press_binding(stroke.key);
+        }
+    }
     pub(crate) fn detach_stroke_controls(&mut self) {
         self.live_stroke = None;
-        for (_, _, press) in &mut self.contact_samples { if press.is_some_and(|p| p.raster_paint == Some(true)) { *press = None; } }
+        for (_, _, press) in &mut self.contact_samples { if press.is_some_and(|p| p.eligibility == InkEligibility::Eligible) { *press = None; } }
     }
     fn mark_participating_previews(&mut self, preset: u32, erasing: bool) {
         use control_offers::EditPlaces as P;
@@ -889,6 +932,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !self.vector_lines.active() && self.vector_drawing_layer_for(down).is_none()
             && down.map_or_else(|| self.engine.stroke_refusal(event), |d| self.engine.stroke_refusal_for(event, d)).is_none()
     }
+    fn may_selection_paint(&self, event: &PenEvent, canvas_tool: LayerCanvasTool, selection_mask: bool) -> bool {
+        selection_ink_field(canvas_tool, selection_mask).is_some()
+            && !(event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open())
+            && self.eyedropper.picking.previous.is_none() && !self.eyedropper.picking.consumed.contains(&(PointerKind::from(event.tool), event.device_id))
+            && match canvas_tool {
+                LayerCanvasTool::RefineEdge => self.refining_edge(),
+                LayerCanvasTool::PaintUnfilled { .. } => self.engine.document().drawing_content().is_some() || self.vector_tool_accepts(),
+                _ => self.mask_brush_reason().is_none(),
+            }
+    }
     fn eraser_end_changes_tool(&self, event: &PenEvent) -> bool {
         (event.tool == layer_engine::ToolKind::Eraser && self.state.settings.eraser_end.tool.is_some()) != self.interaction.eraser_end
     }
@@ -900,27 +953,43 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn bind_press_at_down(&mut self, event: &PenEvent, start: Option<&CapturedPenStart>, existing_only: bool) {
         if event.tool == layer_engine::ToolKind::Finger && (self.finger_tool_borrowing() || (!existing_only && !self.deferred_edits.is_empty() && self.finger_tool_wanted(event).is_some())) { return; }
         let key = contact_key(event);
-        let (target, raster_paint, meta, seed) = if self.eraser_end_changes_tool(event) {
+        let (target, eligibility, meta, seed) = if self.eraser_end_changes_tool(event) {
             if existing_only { return; }
-            (None, None, StrokeInkMeta::default(), self.seed_contact_ink(start, self.engine.configured_brush(), StrokeInkMeta::default()))
+            (None, InkEligibility::Unresolved, StrokeInkMeta::default(), self.seed_contact_ink(start, self.engine.configured_brush(), StrokeInkMeta::default()))
         } else if let Some(bs) = start.and_then(|s| s.brush.as_ref()) {
-            let ok = self.may_raster_paint(event, bs.canvas_tool, bs.selection_mask, start.and_then(|s| s.resolved.as_ref()));
-            let meta = StrokeInkMeta::for_brush(bs.brush_tool, &bs.brush);
-            (Some((bs.preset, bs.brush_tool == Tool::Eraser)), (!ok).then_some(false), meta, self.seed_contact_ink(start, &bs.brush, meta))
+            if let Some(meta) = bs.selection_meta {
+                let ok = self.may_selection_paint(event, bs.canvas_tool, bs.selection_mask);
+                let size = bs.selection_size.unwrap_or_else(|| self.selection_size_value(meta.selection_field.unwrap()));
+                (None, if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, meta, selection_seed_ink(size))
+            } else {
+                let ok = self.may_raster_paint(event, bs.canvas_tool, bs.selection_mask, start.and_then(|s| s.resolved.as_ref()));
+                let meta = StrokeInkMeta::for_brush(bs.brush_tool, &bs.brush);
+                (Some((bs.preset, bs.brush_tool == Tool::Eraser)), if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, meta, self.seed_contact_ink(start, &bs.brush, meta))
+            }
+        } else if let Some((_, _, field, raw_size)) = start.and_then(|s| s.frozen_field)
+            .filter(|o| selection_ink_field(self.layer_interaction.tool, self.selection_masks.target().is_some()) == Some(o.2))
+        {
+            let ok = self.may_selection_paint(event, self.layer_interaction.tool, self.selection_masks.target().is_some());
+            let snap = field == "selection_brush_size" && self.snap_selection_active();
+            (None, if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, StrokeInkMeta::for_selection(field, snap), selection_seed_ink(raw_size))
         } else if start.is_some() && (existing_only || self.queued_start_deps(Some(event)).overlaps(control_offers::StartDeps::DESTINATION)) {
-            (None, None, StrokeInkMeta::default(), self.seed_contact_ink(start, self.engine.configured_brush(), StrokeInkMeta::default()))
+            (None, InkEligibility::Unresolved, StrokeInkMeta::default(), self.seed_contact_ink(start, self.engine.configured_brush(), StrokeInkMeta::default()))
+        } else if let Some(field) = selection_ink_field(self.layer_interaction.tool, self.selection_masks.target().is_some()) {
+            let ok = self.may_selection_paint(event, self.layer_interaction.tool, self.selection_masks.target().is_some());
+            let snap = field == "selection_brush_size" && self.snap_selection_active();
+            (None, if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, StrokeInkMeta::for_selection(field, snap), selection_seed_ink(self.selection_size_value(field)))
         } else {
             let ok = self.may_raster_paint(event, self.layer_interaction.tool, self.selection_masks.target().is_some(), None);
             let b = self.engine.configured_brush();
             let meta = StrokeInkMeta::for_brush(self.state.brush.tool, b);
-            (Some((self.state.brush.preset, self.is_erasing())), (!ok).then_some(false), meta, self.seed_contact_ink(start, b, meta))
+            (Some((self.state.brush.preset, self.is_erasing())), if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, meta, self.seed_contact_ink(start, b, meta))
         };
         let Some((_, _, press)) = self.contact_samples.iter_mut().find(|(c, _, p)| *c == event.device_id && (!existing_only || p.is_some_and(|p| p.key == key))) else { return; };
         let (pending, physical, held_dirty, observed) = if existing_only && let Some(prev) = *press {
             (prev.pending, prev.physical, prev.held_dirty, Some(prev.physical.apply_to(seed)))
         } else { (InkPatch::default(), InkPatch::default(), false, Some(seed)) };
-        *press = Some(StrokeBinding { key, target, raster_paint, meta, observed, pending, physical, held_dirty });
-        if raster_paint != Some(false) && let Some((preset, erasing)) = target { self.mark_participating_previews(preset, erasing); }
+        *press = Some(StrokeBinding { key, target, eligibility, meta, observed, pending, physical, held_dirty });
+        if eligibility != InkEligibility::Excluded && let Some((preset, erasing)) = target { self.mark_participating_previews(preset, erasing); }
     }
     pub(crate) fn confirm_raster_paint(&mut self, event: &PenEvent, delivered_key: Option<(u64, u64)>) {
         if !(event.tool == layer_engine::ToolKind::Finger && self.finger_tool_borrowing()) {
@@ -931,19 +1000,31 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
     }
-    pub(crate) fn finish_confirmed_stroke(&mut self, target: (u32, bool), meta: StrokeInkMeta, down_ink: layer_core::StrokeInk, immediate: bool) {
+    pub(crate) fn confirm_selection_paint(&mut self, event: &PenEvent, meta: StrokeInkMeta, raw_size: f32) {
+        if !(event.tool == layer_engine::ToolKind::Finger && self.finger_tool_borrowing()) {
+            let ink = selection_seed_ink(raw_size);
+            self.live_stroke = Some(LiveStroke {
+                key: contact_key(event), delivered_key: None, target: None, meta,
+                effective: ink, delivered: ink, ordered_patch: InkPatch::default(), held_pending: false, observed: ink,
+            });
+        }
+    }
+    pub(crate) fn finish_confirmed_stroke(&mut self, target: Option<(u32, bool)>, meta: StrokeInkMeta, down_ink: layer_core::StrokeInk, immediate: bool) {
         let Some(stroke) = self.live_stroke.as_mut() else { return; };
-        (stroke.target, stroke.meta, stroke.effective, stroke.delivered, stroke.observed, stroke.ordered_patch) = (Some(target), meta, down_ink, down_ink, down_ink, InkPatch::default());
+        (stroke.target, stroke.meta, stroke.effective, stroke.delivered, stroke.observed, stroke.ordered_patch) = (target, meta, down_ink, down_ink, down_ink, InkPatch::default());
         let key = stroke.key;
         if let Some((_, _, Some(press))) = self.contact_samples.iter_mut().find(|(c, _, p)| *c == key.0 && p.is_some_and(|p| p.key == key)) {
-            let reset_pending = immediate || press.target.is_none();
-            (press.target, press.raster_paint, press.meta) = (Some(target), Some(true), meta);
+            let reset_pending = immediate || (press.target.is_none() && press.meta.selection_field.is_none());
+            (press.target, press.eligibility, press.meta) = (target, InkEligibility::Eligible, meta);
             if reset_pending { (press.observed, press.pending, press.physical, press.held_dirty) = (Some(down_ink), InkPatch::default(), InkPatch::default(), false); }
             else { press.observed = Some(press.physical.apply_to(down_ink)); }
         }
-        self.mark_participating_previews(target.0, target.1);
+        if let Some((preset, erasing)) = target { self.mark_participating_previews(preset, erasing); }
     }
     fn composed_ink(&self, target: Option<(u32, bool)>, meta: StrokeInkMeta, colors: &ColorState, base: layer_core::StrokeInk) -> layer_core::StrokeInk {
+        if let Some(field) = meta.selection_field {
+            return layer_core::StrokeInk { diameter: self.selection_size_value(field), ..base };
+        }
         let space = self.engine.document().composition().color.space;
         let (color, secondary) = if meta.retouching { ([0., 0., 0., 1.], base.secondary) }
             else if meta.panel_secondary {
@@ -1019,7 +1100,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn record_composed_ink(&mut self) {
         if self.replaying_deferred_stroke.is_some() || self.finger_tool_borrowing() || self.finger_tool_swapped() || self.interaction.applying_hold || self.has_active_live_slider() { return; }
-        let Some(idx) = self.contact_samples.iter().rposition(|(_, _, p)| p.is_some_and(|p| p.raster_paint != Some(false))) else { return; };
+        let Some(idx) = self.contact_samples.iter().rposition(|(_, _, p)| p.is_some_and(|p| p.eligibility != InkEligibility::Excluded)) else { return; };
         let press = self.contact_samples[idx].2.unwrap();
         let Some(mut obs) = press.observed else { return; };
         let patch = self.diff_composed_ink(press.target, press.meta, &mut obs);
@@ -1047,7 +1128,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(merged.apply_to(s.effective))
     }
     fn open_press_key(&self) -> Option<(u64, u64)> {
-        (!self.finger_tool_swapped()).then(|| self.contact_samples.iter().rev().find_map(|(_, _, p)| p.filter(|p| p.raster_paint != Some(false)).map(|p| p.key))).flatten()
+        (!self.finger_tool_swapped()).then(|| self.contact_samples.iter().rev().find_map(|(_, _, p)| p.filter(|p| p.eligibility != InkEligibility::Excluded).map(|p| p.key))).flatten()
     }
     pub(crate) fn working_write(&self, id: Option<&str>, preset: u32, erasing: bool, surface: Option<ControlSurface>) -> WorkingWrite {
         if id.is_some_and(|id| self.working_setting_narrow_place(id, surface).is_none()) || self.finger_tool_swapped() {
@@ -1060,7 +1141,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Some(_) => WorkingWrite::SettingsOnly,
             };
         }
-        if self.contact_samples.iter().any(|(_, _, p)| p.is_some_and(|p| p.raster_paint != Some(false) && p.target == Some((preset, erasing)))) {
+        if self.contact_samples.iter().any(|(_, _, p)| p.is_some_and(|p| p.eligibility != InkEligibility::Excluded && p.target == Some((preset, erasing)))) {
             WorkingWrite::Feeds
         } else {
             WorkingWrite::Ordinary
@@ -1310,6 +1391,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_asset_status(&bs.brush, second)
     }
     fn brush_for_check<'a>(&'a self, start: Option<&'a CapturedPenStart>) -> &'a layer_core::BrushSnapshot {
+        if start.is_some_and(|s| s.brush.as_ref().is_some_and(|b| b.selection_meta.is_some())) {
+            return self.engine.brush();
+        }
         start.and_then(|s| s.resolved.as_ref().map(|d| d.brush()).or_else(|| s.brush.as_ref().map(|b| &b.brush)))
             .unwrap_or_else(|| self.engine.brush())
     }
@@ -1792,7 +1876,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn deferred_stroke_tag(&self, original: &UiAction, preview: Option<&UiAction>, places: control_offers::EditPlaces) -> Option<(u64, u64)> {
         let key = self.open_press_key()?;
-        if self.typing.open() || self.selection_masks.target().is_some() || self.restyling_vector_paths().is_some() { return None; }
+        if self.typing.open() || (!self.refining_edge() && self.selection_masks.target().is_some()) || self.restyling_vector_paths().is_some() { return None; }
         let ok_place = |p: control_offers::EditPlaces| matches!(p, control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH | control_offers::EditPlaces::COLOR);
         if let Some((ck, phase)) = Self::action_contact_key(original) && phase != control_offers::EditContactPhase::Down {
             if let UiAction::Bubble { action: BubbleAction::AfterCancel { then, .. } } = original.unscoped()
@@ -2019,9 +2103,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && captured.resolved.is_none()
             {
                 let (event, pressure, tilt) = (*event, pressure.clone(), tilt.clone());
-                let had = (captured.brush.is_some(), captured.color.is_some(), captured.resolved.is_some());
+                let had = (captured.brush.is_some(), captured.color.is_some(), captured.frozen_field.is_some(), captured.resolved.is_some());
                 self.fill_pen_start(captured, &event, &pressure, &tilt, false);
-                if had != (captured.brush.is_some(), captured.color.is_some(), captured.resolved.is_some()) { self.bind_press_at_down(&event, Some(captured), true); }
+                if had != (captured.brush.is_some(), captured.color.is_some(), captured.frozen_field.is_some(), captured.resolved.is_some()) { self.bind_press_at_down(&event, Some(captured), true); }
                 if !had.0 && captured.brush.is_some() && self.contact_assets_status(&event, Some(captured)).0
                     && self.papers.held_asset_wait.is_none_or(|(key, _)| key != contact_key(&event))
                 {

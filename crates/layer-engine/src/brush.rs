@@ -582,7 +582,11 @@ impl DabGenerator {
     /// spacing, random state or committed input, with every draw per stamp at the
     /// middle of its range. Hover updates sensors only.
     pub fn cursor_contacts(&mut self, point: StrokePoint, brush: &BrushSnapshot) -> Vec<Dab> {
-        self.cursor_contacts_with_heading(point, brush, None)
+        self.cursor_contacts_with_heading(point, brush, None, None)
+    }
+
+    pub(crate) fn cursor_contacts_with_ink(&mut self, point: StrokePoint, brush: &BrushSnapshot, ink: Option<StrokeInk>) -> Vec<Dab> {
+        self.cursor_contacts_with_heading(point, brush, None, ink)
     }
 
     pub(crate) fn sync_hover_epoch(&mut self, epoch: u64) {
@@ -605,7 +609,7 @@ impl DabGenerator {
             let dy = b.mul_add(hx, d * hy);
             (dx.hypot(dy) > f32::EPSILON).then_some([dx, dy])
         });
-        self.cursor_contacts_with_heading(point, brush, Some(doc_heading))
+        self.cursor_contacts_with_heading(point, brush, Some(doc_heading), None)
     }
 
     fn cursor_contacts_with_heading(
@@ -613,13 +617,14 @@ impl DabGenerator {
         point: StrokePoint,
         brush: &BrushSnapshot,
         hover_heading: Option<Option<[f32; 2]>>,
+        ink: Option<StrokeInk>,
     ) -> Vec<Dab> {
         self.init_contact_caches(brush);
         let lanes = if brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable {
             ordered_filter::eval_response_lanes(brush.natural_curves.as_deref(), point.pressure)
         } else { [point.pressure; 5] };
         let prev_initial = self.initial_direction;
-        let mut current = self.characterize_lanes(point, lanes, None, brush);
+        let mut current = self.characterize_lanes(point, lanes, ink, brush);
         if let Some(heading) = hover_heading {
             self.initial_direction = prev_initial;
             let (turns, unwrapped) = if let Some([hdx, hdy]) = heading {

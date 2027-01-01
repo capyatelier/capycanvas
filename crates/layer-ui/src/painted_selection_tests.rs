@@ -2948,4 +2948,438 @@ mod painted_selection_checks {
         assert_eq!(s.current_tool_choice(), base, "releasing E must restore Paint selection after the queued eraser stroke");
         assert!(s.snap_selection_active());
     }
+
+    #[test]
+    fn selection_brush_and_snap_live_size_hold_vary_search_and_ack_order() {
+        let size_contact = |phase: ContactPhase, value: Option<f32>, gid: u64| UiAction::ToolSettingContact {
+            id: "selection_brush_size".into(),
+            phase,
+            value,
+            gesture_id: gid,
+        };
+        for snap in [false, true] {
+            let mut s = if snap { snapping_session() } else {
+                let mut s = session(Platform::Gtk);
+                invoke(&mut s, CommandId::SelectionBrush);
+                s
+            };
+            s.selection_tools.options.brush.pressure_size = false;
+            s.dispatch(size_contact(ContactPhase::Down, Some(20.), 7)).unwrap();
+            assert!((s.selection_tools.options.brush.size - 20.).abs() < 1e-3);
+
+            let want_lo = if snap { 8.0_f32 } else { 10.0 };
+            let want_hi = if snap { 24.0_f32 } else { 30.0 };
+
+            let mut tick = 2u64;
+            pen_at(&mut s, 1, PenPhase::Down, [100., 300.]);
+            pen_at(&mut s, 2, PenPhase::Move, [160., 300.]);
+            let c1 = s.selection_brush_cursor(PenEvent {
+                surface_position: surface_at(&s, [170., 300.]),
+                ..crate::session::test_support::event(&s, 90, PenPhase::Move, 0.7)
+            });
+            assert!((c1[0].radii[0] - want_lo).abs() < 1e-3, "snap={snap} initial cursor {:?}", c1[0].radii);
+
+            s.dispatch(size_contact(ContactPhase::Move, Some(60.), 7)).unwrap();
+            pen_at(&mut s, 3, PenPhase::Move, [240., 300.]);
+            pen_at(&mut s, 4, PenPhase::Move, [320., 300.]);
+            let c2 = s.selection_brush_cursor(PenEvent {
+                surface_position: surface_at(&s, [330., 300.]),
+                ..crate::session::test_support::event(&s, 91, PenPhase::Move, 0.7)
+            });
+            assert!((c2[0].radii[0] - want_hi).abs() < 1e-3, "snap={snap} wide cursor {:?}", c2[0].radii);
+
+            s.dispatch(size_contact(ContactPhase::Move, Some(20.), 7)).unwrap();
+            pen_at(&mut s, 5, PenPhase::Move, [400., 300.]);
+            pen_at(&mut s, 6, PenPhase::Move, [480., 300.]);
+            let c3 = s.selection_brush_cursor(PenEvent {
+                surface_position: surface_at(&s, [490., 300.]),
+                ..crate::session::test_support::event(&s, 92, PenPhase::Move, 0.7)
+            });
+            assert!((c3[0].radii[0] - want_lo).abs() < 1e-3, "snap={snap} narrowed cursor {:?}", c3[0].radii);
+
+            pen_at(&mut s, 7, PenPhase::Up, [520., 300.]);
+            s.dispatch(size_contact(ContactPhase::Up, None, 7)).unwrap();
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+
+            let dabs: Vec<layer_render::Dab> = s.engine.backend().selection_updates.iter().flat_map(|u| u.dabs.iter().copied()).collect();
+            let lo_start = dabs.iter().filter(|d| d.center.x <= 155.).map(|d| d.radii[0]).collect::<Vec<_>>();
+            let hi_mid = dabs.iter().filter(|d| d.center.x >= 250. && d.center.x <= 315.).map(|d| d.radii[0]).collect::<Vec<_>>();
+            let lo_end = dabs.iter().filter(|d| d.center.x >= 410. && d.center.x <= 475.).map(|d| d.radii[0]).collect::<Vec<_>>();
+            assert!(!lo_start.is_empty() && lo_start.iter().all(|&r| (r - want_lo).abs() < 1e-3), "snap={snap} start {lo_start:?}");
+            assert!(!hi_mid.is_empty() && hi_mid.iter().all(|&r| (r - want_hi).abs() < 1e-3), "snap={snap} mid {hi_mid:?}");
+            assert!(!lo_end.is_empty() && lo_end.iter().all(|&r| (r - want_lo).abs() < 1e-3), "snap={snap} end {lo_end:?}");
+
+            if snap {
+                assert!(lo_start.iter().all(|&r| (r / super::painted_looks::PAINTED_SHARE - 10.).abs() < 1e-3));
+                assert!(hi_mid.iter().all(|&r| (r / super::painted_looks::PAINTED_SHARE - 30.).abs() < 1e-3));
+                assert!(lo_end.iter().all(|&r| (r / super::painted_looks::PAINTED_SHARE - 10.).abs() < 1e-3));
+                let mut looks_lo = super::painted_looks::PaintedLooks::begin([512, 512], Vec::new(), true, [256., 200., want_lo]);
+                let mut looks_hi = super::painted_looks::PaintedLooks::begin([512, 512], Vec::new(), true, [256., 200., want_lo]);
+                looks_lo.paint(&[[256., 330.], [256., 175.], [256., 250.]], &[[256., 330., want_lo], [256., 175., want_lo], [256., 250., want_lo]]);
+                looks_hi.paint(&[[256., 330.], [256., 175.], [256., 250.]], &[[256., 330., want_hi], [256., 175., want_hi], [256., 250., want_lo]]);
+                let q_lo = looks_lo.next_question().unwrap();
+                let q_hi = looks_hi.next_question().unwrap();
+                let empty_source = s.snap_reading_source().unwrap();
+                let r_lo = q_lo.into_request(1, 1, empty_source.clone(), None);
+                let r_hi = q_hi.into_request(2, 2, empty_source, None);
+                looks_lo.answer(super::painted_looks::Answer::from_look(&look_for(&r_lo, disc_at(256., 250., 60.))).unwrap());
+                looks_hi.answer(super::painted_looks::Answer::from_look(&look_for(&r_hi, disc_at(256., 250., 60.))).unwrap());
+                let next_lo = looks_lo.next_question();
+                let next_hi = looks_hi.next_question();
+                assert!(next_lo.is_some_and(|q| q.square.region[2] < 512), "10px search zooms to narrower square");
+                assert!(next_hi.is_none_or(|q| q.square.region[2] == 512), "30px cover keeps full search area even after narrowing");
+
+                let req_before = s.engine.backend().look_wish.clone().expect("first snap look pending");
+                assert!(req_before.stroke > 0);
+                pen_at(&mut s, 10, PenPhase::Down, [600., 300.]);
+                pen_at(&mut s, 11, PenPhase::Up, [640., 300.]);
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+
+                let undo_before = s.engine.undo_len();
+                let subject = disc_at(300., 300., 80.);
+                settle_snap_stroke(&mut s, &subject, 255, &mut tick);
+                assert_eq!(s.engine.undo_len(), undo_before + 1);
+                let after_first = s.engine.document().working.selection.clone().unwrap();
+                invoke(&mut s, CommandId::Undo);
+                settle_snap_stroke(&mut s, disc_at(620., 300., 40.), 200, &mut tick);
+                assert_eq!(s.engine.document().working.selection.as_ref(), Some(&after_first));
+                assert_eq!(s.engine.undo_len(), undo_before + 1);
+
+                let late = look_for(&req_before, &subject);
+                s.engine.backend_mut().look_replies.push_back(late);
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+                assert_eq!(s.engine.document().working.selection.as_ref(), Some(&after_first));
+                assert_eq!(s.engine.undo_len(), undo_before + 1);
+            } else {
+                let first_id = s.engine.backend().selection_updates.last().unwrap().id;
+                let undo_before = s.engine.undo_len();
+                pen_at(&mut s, 10, PenPhase::Down, [200., 420.]);
+                pen_at(&mut s, 11, PenPhase::Up, [240., 420.]);
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+                invoke(&mut s, CommandId::Undo);
+
+                reply(&mut s, 0x0000_00ff);
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+                assert_eq!(s.engine.undo_len(), undo_before + 1);
+
+                let second_id = s.engine.backend().selection_updates.last().unwrap().id;
+                assert_ne!(second_id, first_id);
+                reply(&mut s, 0x0000_ff00);
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+                assert_eq!(s.engine.undo_len(), undo_before + 1, "deferred Undo removes second gesture cleanly");
+            }
+        }
+
+        let mut cross = snapping_session();
+        cross.selection_tools.options.brush.pressure_size = false;
+        cross.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+        pen_at(&mut cross, 1, PenPhase::Down, [-40., 300.]);
+        cross.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 60. }).unwrap();
+        pen_at(&mut cross, 2, PenPhase::Move, [30., 300.]);
+        cross.frame(2, 2).unwrap();
+        let req1 = cross.engine.backend().look_wish.clone().expect("crossing page asks look");
+        cross.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+        pen_at(&mut cross, 3, PenPhase::Move, [90., 300.]);
+        pen_at(&mut cross, 4, PenPhase::Up, [120., 300.]);
+        cross.frame(3, 3).unwrap();
+        let mut tick = 4;
+        settle_snap_stroke(&mut cross, disc_at(60., 300., 50.), 255, &mut tick);
+        assert!(req1.region[2] > 0 && cross.engine.document().working.selection.is_some());
+    }
+
+    #[test]
+    fn deferred_selection_size_behind_rename_and_tool_choice_matches_immediate() {
+        use crate::{BrushLibraryAction, LibraryKey};
+        let answer_rename = |s: &mut UiSession<Recorder>| {
+            let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+                HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+                _ => None,
+            }).unwrap();
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        };
+        let run = |deferred: bool, use_cancel: bool| -> Vec<(u32, u32, u32)> {
+            let mut s = session(Platform::Gtk);
+            s.selection_tools.options.brush.pressure_size = false;
+            s.selection_tools.options.brush.size = 20.;
+            if deferred {
+                s.configure_workspace_manager(ManagedWorkspace {
+                    id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+                    switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+                }).unwrap();
+                invoke(&mut s, CommandId::SelectionBrush);
+                pen_at(&mut s, 1, PenPhase::Down, [40., 40.]);
+                pen_at(&mut s, 2, PenPhase::Up, [50., 40.]);
+                s.frame(1, 1).unwrap();
+                let old_id = s.engine.backend().selection_updates.last().unwrap().id;
+                invoke(&mut s, CommandId::Brush);
+                s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+                invoke(&mut s, CommandId::SelectionBrush);
+
+                pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
+                if use_cancel {
+                    s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Down, value: Some(60.), gesture_id: 9 }).unwrap();
+                } else {
+                    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 60. }).unwrap();
+                }
+                pen_at(&mut s, 11, PenPhase::Move, [200., 220.]);
+                if use_cancel {
+                    s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 9 }).unwrap();
+                } else {
+                    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+                }
+                pen_at(&mut s, 12, PenPhase::Move, [280., 220.]);
+                pen_at(&mut s, 13, PenPhase::Up, [320., 220.]);
+
+                pen_at(&mut s, 20, PenPhase::Down, [120., 360.]);
+                pen_at(&mut s, 21, PenPhase::Up, [160., 360.]);
+
+                reply(&mut s, 0x0000_00ff);
+                s.frame(2, 2).unwrap();
+                answer_rename(&mut s);
+                let mut t = 3u64;
+                for _ in 0..8 {
+                    t += 1;
+                    s.frame(t, t).unwrap();
+                    if s.engine.backend().selection_updates.last().is_some_and(|u| u.finish && u.id != old_id) {
+                        reply(&mut s, 0x0000_00ff);
+                    }
+                }
+                let mut by_id: std::collections::BTreeMap<u64, Vec<layer_render::Dab>> = Default::default();
+                for u in &s.engine.backend().selection_updates {
+                    if u.id != old_id { by_id.entry(u.id).or_default().extend_from_slice(&u.dabs); }
+                }
+                assert_eq!(by_id.len(), 2, "reused device starts clean second gesture");
+                let second_dabs = by_id.values().nth(1).unwrap();
+                assert!(second_dabs.iter().all(|d| (d.radii[0] - 10.).abs() < 1e-3), "second gesture keeps 20px size");
+                by_id.into_values().next().unwrap().into_iter().map(|d| (d.center.x.to_bits(), d.center.y.to_bits(), d.radii[0].to_bits())).collect()
+            } else {
+                invoke(&mut s, CommandId::SelectionBrush);
+                pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
+                if use_cancel {
+                    s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Down, value: Some(60.), gesture_id: 9 }).unwrap();
+                } else {
+                    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 60. }).unwrap();
+                }
+                pen_at(&mut s, 11, PenPhase::Move, [200., 220.]);
+                if use_cancel {
+                    s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 9 }).unwrap();
+                } else {
+                    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+                }
+                pen_at(&mut s, 12, PenPhase::Move, [280., 220.]);
+                pen_at(&mut s, 13, PenPhase::Up, [320., 220.]);
+                s.frame(2, 2).unwrap();
+                s.engine.backend().selection_updates.iter().flat_map(|u| u.dabs.iter())
+                    .map(|d| (d.center.x.to_bits(), d.center.y.to_bits(), d.radii[0].to_bits())).collect()
+            }
+        };
+        for use_cancel in [false, true] {
+            let imm = run(false, use_cancel);
+            let def = run(true, use_cancel);
+            assert!(!imm.is_empty());
+            assert_eq!(def, imm, "use_cancel={use_cancel}: deferred matches immediate geometry");
+        }
+
+        let mut s = session(Platform::Gtk);
+        s.selection_tools.options.brush.pressure_size = false;
+        invoke(&mut s, CommandId::SelectionBrush);
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+        let eraser_down = PenEvent { tool: ToolKind::Eraser, ..crate::session::test_support::event(&s, 1, PenPhase::Down, 1.) };
+        s.pen(eraser_down);
+        assert!(s.live_stroke.is_none(), "refused empty subtraction does not confirm live_stroke");
+        s.pen(PenEvent { phase: PenPhase::Up, sequence: 2, ..eraser_down });
+
+        pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
+        assert!(s.live_stroke.is_some());
+        assert!(s.dispatch(UiAction::SetToolSetting { id: "unfilled_size".into(), value: 80. }).is_err());
+        assert!(s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 80. }).is_err());
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 0.4 }).unwrap();
+        pen_at(&mut s, 11, PenPhase::Move, [180., 220.]);
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.live_stroke.is_none(), "Lost/Blur clears selection live_stroke");
+
+        pen_at(&mut s, 20, PenPhase::Down, [200., 300.]);
+        pen_at(&mut s, 21, PenPhase::Move, [260., 300.]);
+        pen_at(&mut s, 22, PenPhase::Up, [280., 300.]);
+        s.frame(5, 5).unwrap();
+        let next_dabs = &s.engine.backend().selection_updates.last().unwrap().dabs;
+        assert!(next_dabs.iter().all(|d| (d.radii[0] - 10.).abs() < 1e-3), "no stale marker on next contact");
+    }
+
+    #[test]
+    fn selection_brush_held_size_with_wet_engine_brush_finishes_without_blocking_pen() {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        let loaded = s.engine.brush().clone();
+        s.engine.backend_mut().ready_brush = Some(loaded);
+        invoke(&mut s, CommandId::SelectionBrush);
+        s.dispatch(UiAction::ToolSettingContact {
+            id: "selection_brush_size".into(),
+            phase: ContactPhase::Down,
+            value: Some(30.),
+            gesture_id: 7,
+        }).unwrap();
+        pen_at(&mut s, 1, PenPhase::Down, [120., 220.]);
+        pen_at(&mut s, 2, PenPhase::Move, [200., 220.]);
+        pen_at(&mut s, 3, PenPhase::Up, [240., 220.]);
+        s.dispatch(UiAction::ToolSettingContact {
+            id: "selection_brush_size".into(),
+            phase: ContactPhase::Up,
+            value: None,
+            gesture_id: 7,
+        }).unwrap();
+        s.frame(2, 2).unwrap();
+        assert!(s.deferred_edits.is_empty(), "held slider must not leave pen blocked in queue");
+        assert!(s.engine.backend().selection_updates.iter().any(|u| u.finish), "selection stroke must finish");
+        reply(&mut s, 0x0000_00ff);
+        s.frame(3, 3).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+    }
+
+    #[test]
+    fn queued_pressure_and_snap_switches_before_selection_stroke_apply_when_answer_arrives() {
+        let light_stroke = |s: &mut UiSession<Recorder>, seq: u64, pressure: f32| {
+            for (i, (phase, x)) in [(PenPhase::Down, 120.), (PenPhase::Move, 200.), (PenPhase::Up, 240.)].into_iter().enumerate() {
+                let mut e = event(s, seq + i as u64, phase, pressure);
+                e.surface_position = surface_at(s, [x, 220.]);
+                s.pen(e);
+            }
+        };
+
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        s.selection_tools.options.brush.pressure_size = false;
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 40. }).unwrap();
+        pen_at(&mut s, 1, PenPhase::Down, [40., 40.]);
+        pen_at(&mut s, 2, PenPhase::Up, [50., 40.]);
+        s.frame(1, 1).unwrap();
+        let first_id = s.engine.backend().selection_updates.last().unwrap().id;
+
+        invoke(&mut s, CommandId::Undo);
+        invoke(&mut s, CommandId::SelectionBrushPressure);
+        light_stroke(&mut s, 10, 0.25);
+
+        reply(&mut s, 0x0000_00ff);
+        s.frame(2, 2).unwrap();
+        s.frame(3, 3).unwrap();
+        let light_dabs: Vec<layer_render::Dab> = s.engine.backend().selection_updates.iter()
+            .filter(|u| u.id != first_id)
+            .flat_map(|u| u.dabs.iter().copied())
+            .collect();
+        assert!(!light_dabs.is_empty());
+        assert!(light_dabs.iter().all(|d| d.radii[0] < 18.0), "light stroke must be narrower than 20px full pressure: {:?}", light_dabs.iter().map(|d| d.radii[0]).collect::<Vec<_>>());
+
+        let mut snap = session(Platform::Gtk);
+        invoke(&mut snap, CommandId::SelectionBrush);
+        snap.selection_tools.options.brush.pressure_size = false;
+        snap.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 40. }).unwrap();
+        pen_at(&mut snap, 1, PenPhase::Down, [40., 40.]);
+        pen_at(&mut snap, 2, PenPhase::Up, [50., 40.]);
+        snap.frame(1, 1).unwrap();
+        let first_snap_id = snap.engine.backend().selection_updates.last().unwrap().id;
+
+        invoke(&mut snap, CommandId::Undo);
+        invoke(&mut snap, CommandId::SelectionSnap);
+        light_stroke(&mut snap, 10, 1.0);
+
+        reply(&mut snap, 0x0000_00ff);
+        snap.frame(2, 2).unwrap();
+        snap.frame(3, 3).unwrap();
+        let snap_dabs: Vec<layer_render::Dab> = snap.engine.backend().selection_updates.iter()
+            .filter(|u| u.id != first_snap_id)
+            .flat_map(|u| u.dabs.iter().copied())
+            .collect();
+        assert!(!snap_dabs.is_empty() && snap.painted_selections.has_snap());
+        assert!(snap_dabs.iter().all(|d| (d.radii[0] - 16.0).abs() < 0.25), "queued Snap switch must apply Snap factor: {:?}", snap_dabs.iter().map(|d| d.radii[0]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn full_selection_queue_tracks_live_size_behind_undo_and_limit_refusal_clears_binding() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::SelectionBrush);
+        s.selection_tools.options.brush.pressure_size = false;
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+        for i in 0..32u64 {
+            let y = 40. + (i as f32) * 4.;
+            pen_at(&mut s, i * 2 + 1, PenPhase::Down, [40., y]);
+            pen_at(&mut s, i * 2 + 2, PenPhase::Up, [50., y]);
+        }
+        s.frame(1, 1).unwrap();
+        assert!(s.painted_selections.busy());
+
+        invoke(&mut s, CommandId::Undo);
+        pen_at(&mut s, 200, PenPhase::Down, [120., 300.]);
+        pen_at(&mut s, 201, PenPhase::Move, [160., 300.]);
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 60. }).unwrap();
+        pen_at(&mut s, 202, PenPhase::Move, [260., 300.]);
+        pen_at(&mut s, 203, PenPhase::Up, [320., 300.]);
+
+        let mut tick = 2u64;
+        for _ in 0..64 {
+            if s.engine.backend().selection_updates.last().is_some_and(|u| u.finish) {
+                reply(&mut s, 0x0000_00ff);
+            }
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+            if s.deferred_edits.is_empty() && !s.painted_selections.busy() { break; }
+        }
+        assert!(s.deferred_edits.is_empty() && !s.painted_selections.busy());
+        let last_id = s.engine.backend().selection_updates.last().unwrap().id;
+        let last_dabs: Vec<layer_render::Dab> = s.engine.backend().selection_updates.iter()
+            .filter(|u| u.id == last_id)
+            .flat_map(|u| u.dabs.iter().copied())
+            .collect();
+        let end_dabs: Vec<f32> = last_dabs.iter().filter(|d| d.center.x >= 260.).map(|d| d.radii[0]).collect();
+        assert!(!end_dabs.is_empty() && end_dabs.iter().all(|&r| (r - 30.).abs() < 1e-3), "last samples must be 60 wide: {end_dabs:?}");
+
+        let mut lim = session(Platform::Gtk);
+        invoke(&mut lim, CommandId::SelectionBrush);
+        lim.selection_tools.options.brush.pressure_size = false;
+        lim.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+        for i in 0..32u64 {
+            let y = 40. + (i as f32) * 4.;
+            pen_at(&mut lim, i * 2 + 1, PenPhase::Down, [40., y]);
+            pen_at(&mut lim, i * 2 + 2, PenPhase::Up, [50., y]);
+        }
+        lim.frame(1, 1).unwrap();
+
+        pen_at(&mut lim, 200, PenPhase::Down, [120., 300.]);
+        assert!(lim.live_stroke.is_none(), "refused Down at real limit leaves no live binding");
+        lim.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 60. }).unwrap();
+        pen_at(&mut lim, 201, PenPhase::Up, [140., 300.]);
+        assert!(lim.live_stroke.is_none());
+
+        reply(&mut lim, 0x0000_00ff);
+        lim.frame(2, 2).unwrap();
+        lim.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+        pen_at(&mut lim, 210, PenPhase::Down, [120., 360.]);
+        pen_at(&mut lim, 211, PenPhase::Move, [180., 360.]);
+        lim.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 50. }).unwrap();
+        pen_at(&mut lim, 212, PenPhase::Move, [260., 360.]);
+        pen_at(&mut lim, 213, PenPhase::Up, [300., 360.]);
+        let mut t = 3u64;
+        for _ in 0..64 {
+            if lim.engine.backend().selection_updates.last().is_some_and(|u| u.finish) {
+                reply(&mut lim, 0x0000_00ff);
+            }
+            t += 1;
+            lim.frame(t, t).unwrap();
+            if !lim.painted_selections.busy() { break; }
+        }
+        let next_id = lim.engine.backend().selection_updates.last().unwrap().id;
+        let next_dabs: Vec<layer_render::Dab> = lim.engine.backend().selection_updates.iter()
+            .filter(|u| u.id == next_id)
+            .flat_map(|u| u.dabs.iter().copied())
+            .collect();
+        assert!(next_dabs.iter().any(|d| d.center.x <= 170. && (d.radii[0] - 10.).abs() < 1e-3));
+        assert!(next_dabs.iter().any(|d| d.center.x >= 260. && (d.radii[0] - 25.).abs() < 1e-3));
+    }
 }

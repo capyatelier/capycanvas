@@ -7240,24 +7240,27 @@ pub(crate) fn prepare_stroke_style(
     style
 }
 
-pub(crate) fn append_ink_change(
-    changes: &mut Vec<(u32, StrokeInk)>,
-    builder: &StrokeBuilder,
-    prev: usize,
-    len: usize,
-    brush: &BrushSnapshot,
-    next: StrokeInk,
-    space: layer_core::color::RgbSpace,
+pub(crate) fn append_ink_change_with(
+    changes: &mut Vec<(u32, StrokeInk)>, prev: usize, len: usize,
+    brush: &BrushSnapshot, next: StrokeInk, space: layer_core::color::RgbSpace,
+    mut fill_fraction: impl FnMut(usize) -> f32,
 ) -> bool {
     let current = changes.last().map_or_else(|| StrokeInk::from_brush(brush), |&(_, v)| v);
     if next == current { return false; }
     let start = (prev - 1) as u32;
     if changes.last().is_none_or(|&(last, _)| last < start) { changes.push((start, current)); }
     for index in prev..len - 1 {
-        changes.push((index as u32, current.lerp(next, builder.filled_fraction(index).unwrap_or(0.0), space)));
+        changes.push((index as u32, current.lerp(next, fill_fraction(index), space)));
     }
     changes.push(((len - 1) as u32, next));
     true
+}
+
+pub(crate) fn append_ink_change(
+    changes: &mut Vec<(u32, StrokeInk)>, builder: &StrokeBuilder, prev: usize, len: usize,
+    brush: &BrushSnapshot, next: StrokeInk, space: layer_core::color::RgbSpace,
+) -> bool {
+    append_ink_change_with(changes, prev, len, brush, next, space, |index| builder.filled_fraction(index).unwrap_or(0.0))
 }
 
 fn wet_down(brush: &BrushSnapshot) -> (f32, [[f32; 4]; 2]) {

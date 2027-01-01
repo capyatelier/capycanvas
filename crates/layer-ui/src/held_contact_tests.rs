@@ -3380,7 +3380,7 @@ fn older_eraser_end_delivery_keeps_later_press_binding() {
     s.frame(60_000_000, 60_000_000).unwrap();
 
     assert_eq!(s.live_stroke.map(|l| (l.key, l.target)), Some(((1, 10), Some((gpen, false)))));
-    assert!(s.contact_samples.iter().any(|(d, _, p)| *d == 1 && p.map(|p| (p.key, p.target, p.raster_paint)) == Some(((1, 10), Some((gpen, false)), Some(true)))));
+    assert!(s.contact_samples.iter().any(|(d, _, p)| *d == 1 && p.map(|p| (p.key, p.target, p.eligibility)) == Some(((1, 10), Some((gpen, false)), InkEligibility::Eligible))));
     assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds);
 
     s.pen(fixed_event(&s, 11, PenPhase::Up));

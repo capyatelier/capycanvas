@@ -1055,4 +1055,36 @@ mod refine_edge_checks {
             }
         }
     }
+
+    #[test]
+    fn refine_edge_live_size_keep_remove_cancel_and_width_unchanged() {
+        for brush in [CommandId::EdgeKeep, CommandId::EdgeRemove] {
+            let mut mode = Mode::open();
+            mode.settle();
+            invoke(&mut mode.s, brush);
+            mode.s.dispatch(UiAction::SetToolSetting { id: EDGE_SIZE.into(), value: 20. }).unwrap();
+            let width_before = mode.s.state.tool_settings.iter().find(|s| s.id == EDGE_WIDTH).unwrap().value;
+
+            pen_at(&mut mode.s, 1, PenPhase::Down, [40., 40.]);
+            pen_at(&mut mode.s, 2, PenPhase::Move, [100., 40.]);
+            mode.s.dispatch(UiAction::ToolSettingContact { id: EDGE_SIZE.into(), phase: ContactPhase::Down, value: Some(60.), gesture_id: 3 }).unwrap();
+            pen_at(&mut mode.s, 3, PenPhase::Move, [180., 40.]);
+            pen_at(&mut mode.s, 4, PenPhase::Move, [260., 40.]);
+            mode.s.dispatch(UiAction::ToolSettingContact { id: EDGE_SIZE.into(), phase: ContactPhase::Cancel, value: None, gesture_id: 3 }).unwrap();
+            pen_at(&mut mode.s, 5, PenPhase::Move, [340., 40.]);
+            pen_at(&mut mode.s, 6, PenPhase::Up, [400., 40.]);
+            mode.frame();
+
+            let dabs = &mode.s.engine.backend().selection_updates.last().unwrap().dabs;
+            let early: Vec<f32> = dabs.iter().filter(|d| d.center.x <= 95.).map(|d| d.radii[0]).collect();
+            let wide: Vec<f32> = dabs.iter().filter(|d| d.center.x >= 190. && d.center.x <= 255.).map(|d| d.radii[0]).collect();
+            let late: Vec<f32> = dabs.iter().filter(|d| d.center.x >= 350.).map(|d| d.radii[0]).collect();
+            assert!(!early.is_empty() && early.iter().all(|&r| (r - 10.).abs() < 1e-3), "{brush:?} early {early:?}");
+            assert!(!wide.is_empty() && wide.iter().all(|&r| (r - 30.).abs() < 1e-3), "{brush:?} wide {wide:?}");
+            assert!(!late.is_empty() && late.iter().all(|&r| (r - 10.).abs() < 1e-3), "{brush:?} late {late:?}");
+            assert!((mode.s.region_tools.edge_size - 20.).abs() < 1e-3);
+            let width_after = mode.s.state.tool_settings.iter().find(|s| s.id == EDGE_WIDTH).unwrap().value;
+            assert_eq!(width_after, width_before, "{brush:?}: EDGE_WIDTH must stay unchanged");
+        }
+    }
 }

@@ -296,6 +296,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.region_tools.requesting() { self.abandon_region(); }
         if self.painted_selections.busy() {
             self.painted_selections.renderer_replaced();
+            self.clear_selection_live_stroke();
             self.engine.backend_mut().cancel_selection_paint();
         }
         self.hide_edge_view();
