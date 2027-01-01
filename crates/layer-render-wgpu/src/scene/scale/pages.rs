@@ -507,11 +507,14 @@ impl Recorded {
     }
     fn matches(&self,frame:&SignatureFrame,required_input_level:u32)->bool {self.matches_as(frame,&self.key.expression,required_input_level)}
     fn matches_as(&self,frame:&SignatureFrame,expression:&graph::Node,required_input_level:u32)->bool {
-        if self.input_level>required_input_level {return false;}
+        self.shows_as(frame,expression,required_input_level)==Some(Accuracy::Exact)
+    }
+    fn shows_as(&self,frame:&SignatureFrame,expression:&graph::Node,required_input_level:u32)->Option<Accuracy> {
+        if self.input_level>required_input_level {return None;}
         let owned;
         let key=if *expression==self.key.expression {&self.key}else {owned=Key {expression:expression.clone(),..self.key.clone()};&owned};
-        frame.expected_key(key,self.region,self.input_level)
-            .is_ok_and(|expected|self.version.authored()==expected.authored() && self.version.matches(&expected)==Some(true))
+        let expected=frame.expected_key(key,self.region,self.input_level).ok().filter(|expected|self.version.authored()==expected.authored())?;
+        Some(if self.version.matches(&expected)==Some(true) {Accuracy::Exact}else {Accuracy::Display})
     }
 }
 fn recorded_matches(records:&[Recorded],frame:&SignatureFrame,area:PixelRect,required_input_level:u32)->bool {
@@ -2177,8 +2180,11 @@ impl Cache {
                 },
                 Err(error)=>return Err(error),
             }
-            let current=cell.shown.as_ref().filter(|shown|shown.recorded.as_ref().is_some_and(|recorded|Key {expression:key.expression.clone(),format:key.format,..recorded.key.clone()}==key
-                && recorded.matches_as(&frame,&key.expression,input_level))).map(|shown|shown.exact);
+            let current=cell.shown.as_mut().and_then(|shown| {
+                let recorded=shown.recorded.as_ref().filter(|recorded|Key {expression:key.expression.clone(),format:key.format,..recorded.key.clone()}==key)?;
+                shown.exact&=recorded.shows_as(&frame,&key.expression,input_level)?==Accuracy::Exact;
+                Some(shown.exact)
+            });
             let exact_key=if store.pages.get(&key).is_some_and(|page|page.coverage.exact.covers(region)) {key.clone()}
                 else {Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()}};
             let exact=(current!=Some(true)).then(||store.get(&exact_key,region,Accuracy::Exact,input_level,class(region)).map(|image|(exact_key.clone(),image,true))).flatten();
@@ -2418,7 +2424,7 @@ impl Cache {
         self.cells().is_some_and(|(_store,cells,_)|cells.cells.iter().any(|cell|cell.pending()
             && cell.wait.as_ref().is_some_and(|wait|matches!(wait,Reclaim(..)) && matches!(wait.observe(r),Turn::Sleep(_)))))
     }
-    pub(super) fn queued_demand_in(&self,r:&WgpuRasterizer,area:PixelRect)->Option<crate::frame_demand::Outstanding> {self.demand_in(r,area,|cell|cell.due(false))}
+    pub(super) fn stale_demand_in(&self,r:&WgpuRasterizer,area:PixelRect)->Option<crate::frame_demand::Outstanding> {self.demand_in(r,area,Cell::outdated)}
     fn demand_where(&self,r:&WgpuRasterizer,owed:impl Fn(&Cell)->bool)->Option<crate::frame_demand::Outstanding> {self.demand_in(r,self.plan.bounds,owed)}
     fn demand_in(&self,r:&WgpuRasterizer,area:PixelRect,owed:impl Fn(&Cell)->bool)->Option<crate::frame_demand::Outstanding> {
         use crate::frame_demand::Outstanding::{Blocked,Runnable};
@@ -5155,7 +5161,7 @@ mod required_window_publication_tests {
 #[cfg(test)]
 mod freshness_tests {
     use super::*;
-    use layer_core::{Document, authored::{Artwork,SourceTarget}, raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileKey}};
+    use layer_core::{Document, authored::{Artwork,SourceTarget}, raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileBlob,TileKey}};
 
     fn fixture()->(Document,SourceTarget) {
         let mut artwork=Artwork::new([1024,512]).unwrap();
@@ -5284,6 +5290,30 @@ mod freshness_tests {
         install(&mut document,target,canonical);let packing=frame(&document);comparison.resolve(true).unwrap();
         assert!(!written.matches(&packing,0));assert!(!coverage(&written,&packing).ready(key.plan().bounds,Accuracy::Display));
         assert_eq!(written.version.authored(),packing.expected_key(&key,key.plan().bounds,0).unwrap().authored());
+    }
+    #[test]
+    fn paint_shown_before_its_packing_stays_until_the_picture_sharpens() {
+        use crate::frame_demand::Outstanding::Runnable;
+        let (mut document,target)=fixture();let descriptor=RasterPlane::Color.descriptor(Default::default());
+        let tile=RasterTile::backed(TileBlob::encode(descriptor,&vec![127;descriptor.byte_len([layer_core::raster::TILE_SIZE;2]).unwrap()]).unwrap());
+        install(&mut document,target,tile.clone());
+        let (r,_)=query_tests::settled_view(&document);let cache=r.scale_display.as_ref().unwrap();
+        let selected=|presented:Accuracy|cache.select_cells(&r,cache.plan.bounds,presented,presented==Accuracy::Exact,&|_|Class::Visible).unwrap().composes;
+        let show=|document:&Document|cache.pages.lock().unwrap().set_expected(frame(document));
+        let touched=vec![key(target).plan().bounds];
+        let (canonical,comparison)=RasterTile::pending_from_live(descriptor,tile.content_version());
+        install(&mut document,target,canonical);
+        let mut comparison=Some(comparison);
+        for resolved in [false,true] {
+            if resolved {comparison.take().unwrap().resolve(true).unwrap();}
+            show(&document);
+            assert!(selected(Accuracy::Display).is_empty(),"the same paint stays while the picture is drawn coarsely, packed={resolved}");
+            assert_eq!((cache.stale_demand(&r),cache.cells_demand(&r,true)),(None,Some(Runnable)),"only sharpening is left, packed={resolved}");
+        }
+        assert_eq!(selected(Accuracy::Exact),touched,"the stored pixels are drawn when the picture sharpens");
+        install(&mut document,target,RasterTile::pending(descriptor));show(&document);
+        assert_eq!(selected(Accuracy::Display),touched,"other paint is drawn at once");
+        assert_eq!(cache.stale_demand(&r),Some(Runnable));
     }
     #[test]
     fn a_coarser_reader_publishes_a_derived_finer_window_and_a_target_level_producer() {

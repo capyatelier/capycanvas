@@ -75,14 +75,14 @@ impl Cache {
     pub(crate) fn queued_page_steps(&self) -> std::collections::BTreeMap<(i32, [u32; 2]), usize> {
         self.pages.lock().unwrap().queued_steps()
     }
-    pub(crate) fn queued_cells_demand(&self, r: &WgpuRasterizer) -> Option<crate::frame_demand::Outstanding> {
+    pub(crate) fn stale_cells_demand(&self, r: &WgpuRasterizer) -> Option<crate::frame_demand::Outstanding> {
         if self.contact_owes_frame() {
             return Some(crate::frame_demand::Outstanding::Runnable);
         }
-        self.cells_demand(r, false)
+        self.stale_demand(r)
     }
-    pub(crate) fn queued_view_demand(&self, r: &WgpuRasterizer, view: layer_render::ViewState) -> Option<crate::frame_demand::Outstanding> {
-        self.queued_demand_in(r, display_mips::view_bounds(view, self.plan.extent, 0).ok()?)
+    pub(crate) fn stale_view_demand(&self, r: &WgpuRasterizer, view: layer_render::ViewState) -> Option<crate::frame_demand::Outstanding> {
+        self.stale_demand_in(r, display_mips::view_bounds(view, self.plan.extent, 0).ok()?)
     }
     fn stroke_outstanding(&self, r: &WgpuRasterizer) -> Option<crate::frame_demand::Outstanding> {
         self.with_overview(r,self.stroke_demand(r),|overview,r|

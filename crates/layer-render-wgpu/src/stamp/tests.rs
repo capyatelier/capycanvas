@@ -21416,6 +21416,10 @@ fn setup_two_layer_crossing_stroke() -> (
     (engine, input, tid2, ts, red_tiles, misses_before_blue)
 }
 
+fn stale_cells(r: &WgpuRasterizer) -> Option<crate::frame_demand::Outstanding> {
+    r.scale_display.as_ref().and_then(|cache| cache.stale_cells_demand(r))
+}
+
 #[test]
 fn crossing_stamp_stroke_over_second_layer_does_not_starve_finish() {
     use layer_render::CanvasRenderer;
@@ -21433,7 +21437,7 @@ fn crossing_stamp_stroke_over_second_layer_does_not_starve_finish() {
         assert!(Instant::now() < deadline, "two-layer crossing stroke did not settle");
         let r = engine.backend();
         let next_before = r.stamp.merging.as_ref().map(|m| m.next_page);
-        let ready_before = r.settling_ready();
+        let ready_before = r.settling_ready() && stale_cells(r).is_none();
         let subs_before = r.metrics.submissions;
         engine.render_frame_at(ts).unwrap();
         let _ = engine.poll_stamp_publication().unwrap();
@@ -21497,7 +21501,7 @@ fn crossing_stamp_stroke_over_second_layer_does_not_starve_finish() {
 }
 
 #[test]
-fn crossing_stamp_stroke_finishes_display_before_merging() {
+fn crossing_stamp_stroke_draws_stale_content_before_merging() {
     use crate::frame_demand::{
         Input,
         Outstanding::{Blocked, Runnable},
@@ -21534,11 +21538,9 @@ fn crossing_stamp_stroke_finishes_display_before_merging() {
                 && !r.stamp.merge_pending();
             if settled && saw_merge {
                 let shown = r.scale_display.as_ref().unwrap().shown_cells();
-                assert!(
-                    !shown.is_empty() && shown.iter().all(|(_, s)| s.is_some()),
-                    "all display cells must be current after finish settles"
-                );
-                break;
+                if !shown.is_empty() && shown.iter().all(|(_, s)| s.is_some()) {
+                    break;
+                }
             }
             wake_rx
                 .recv_timeout(Duration::from_secs(15))
@@ -21560,13 +21562,8 @@ fn crossing_stamp_stroke_finishes_display_before_merging() {
         }
         let r = engine.backend();
         let next_before = r.stamp.merging.as_ref().map(|m| m.next_page);
-        let display_owed_before = next_before.is_some()
-            && r.scale_display
-                .as_ref()
-                .and_then(|cache| cache.queued_cells_demand(r))
-                .is_some_and(|demand| {
-                    matches!(demand, Runnable | Blocked(Input::Gpu | Input::Decode | Input::Compile))
-                });
+        let stale = next_before.and_then(|_| stale_cells(r));
+        let drawable = matches!(stale, Some(Runnable | Blocked(Input::Gpu)));
         let subs_before = r.metrics.submissions;
         engine.render_frame_at(ts).unwrap();
         let _ = engine.poll_stamp_publication().unwrap();
@@ -21587,20 +21584,20 @@ fn crossing_stamp_stroke_finishes_display_before_merging() {
                 if merged {
                     merge_steps += 1;
                     merge_started = true;
-                    if display_owed_before {
+                    if drawable {
                         merge_while_display_owed += 1;
                     }
                     if displayed {
                         interleaved_turns += 1;
                     }
-                } else if merge_started && displayed {
+                } else if merge_started && displayed && stale.is_none() {
                     display_subs_during_merge_phase += 1;
                 }
             }
         } else if next_before.is_some() {
             merge_steps += 1;
             merge_started = true;
-            if display_owed_before {
+            if drawable {
                 merge_while_display_owed += 1;
             }
             if r.has_pending_submission() && subs_after > subs_before {
@@ -21627,18 +21624,20 @@ fn crossing_stamp_stroke_finishes_display_before_merging() {
     );
     assert_eq!(
         display_subs_during_merge_phase, 0,
-        "no display redraw may run after merging begins (display_subs={display_subs_during_merge_phase}, merge_steps={merge_steps})"
-    );
-    assert!(
-        display_misses <= red_tiles,
-        "red layer tiles must be read at most once for the display (misses={display_misses}, red_tiles={red_tiles})"
+        "only content that is out of date may be drawn between merge steps (display_subs={display_subs_during_merge_phase}, merge_steps={merge_steps})"
     );
     let rev2 = engine.document().target_raster(tid2).unwrap().clone();
-    assert!(!rev2.wait_data().unwrap().tiles.is_empty());
+    let blue_tiles = rev2.wait_data().unwrap().tiles.len() as u64;
+    assert!(blue_tiles > 0);
+    assert!(
+        display_misses <= red_tiles + blue_tiles,
+        "each tile must be read at most once for the display (misses={display_misses}, red={red_tiles}, blue={blue_tiles})"
+    );
 }
 
 #[test]
 fn crossing_stamp_stroke_draws_moving_view_before_merging_and_merges_when_current() {
+    use crate::frame_demand::{Input, Outstanding};
     use layer_engine::{CanvasEngine, ViewTransform};
     use layer_render::CanvasRenderer;
     use std::sync::mpsc;
@@ -21738,7 +21737,7 @@ fn crossing_stamp_stroke_draws_moving_view_before_merging_and_merges_when_curren
         "finish must still have remaining merge pages when view rests"
     );
 
-    let mut merge_before_rest_sharp = 0usize;
+    let mut merge_before_rest_drawn = 0usize;
     let mut rest_total_cells = 0usize;
     let mut first_rest = true;
     loop {
@@ -21747,7 +21746,10 @@ fn crossing_stamp_stroke_draws_moving_view_before_merging_and_merges_when_curren
             wait_for_demand(&engine, &wake_rx);
         }
         first_rest = false;
-        let next_before = engine.backend().stamp.merging.as_ref().map(|m| m.next_page);
+        let r = engine.backend();
+        let owed = r.artwork_frame.as_ref().is_none_or(|f| f.view != rest_view)
+            || matches!(stale_cells(r), Some(Outstanding::Runnable | Outstanding::Blocked(Input::Gpu)));
+        let next_before = r.stamp.merging.as_ref().map(|m| m.next_page);
         engine.render_frame_at(ts).unwrap();
         let _ = engine.poll_stamp_publication().unwrap();
         ts += 16_000_000;
@@ -21758,8 +21760,8 @@ fn crossing_stamp_stroke_draws_moving_view_before_merging_and_merges_when_curren
             (Some(_), None) => true,
             _ => false,
         };
-        if merged {
-            merge_before_rest_sharp += 1;
+        if merged && owed {
+            merge_before_rest_drawn += 1;
         }
         let rest_sharp = r.artwork_frame.as_ref().is_some_and(|f| f.view == rest_view)
             && r.scale_display.as_ref().is_some_and(|cache| {
@@ -21776,8 +21778,8 @@ fn crossing_stamp_stroke_draws_moving_view_before_merging_and_merges_when_curren
 
     assert!(rest_total_cells > 0, "rested view must compose display cells");
     assert_eq!(
-        merge_before_rest_sharp, 0,
-        "no merge step may run before every visible cell of the rested view is current (merge_before_rest_sharp={merge_before_rest_sharp})"
+        merge_before_rest_drawn, 0,
+        "no merge step may run while cells of the rested view can be drawn (merge_before_rest_drawn={merge_before_rest_drawn})"
     );
     assert!(
         engine.backend().stamp.merge_pending(),
@@ -21849,6 +21851,139 @@ fn crossing_stamp_stroke_draws_moving_view_before_merging_and_merges_when_curren
     assert!(engine.take_stamp_failures().is_empty());
     let rev2 = engine.document().target_raster(tid2).unwrap().clone();
     assert!(!rev2.wait_data().unwrap().tiles.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stroke_is_finished_before_the_picture_sharpens() {
+    use crate::frame_demand::Outstanding;
+    use layer_render::CanvasRenderer;
+
+    let extent = [3584u32, 2304];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let (_layer1, tid1) = crate::test_support::add_paint(&mut artwork, "paint 1", extent);
+    let (_layer2, tid2) = crate::test_support::add_paint(&mut artwork, "paint 2", extent);
+    let mut doc = layer_core::Document::from_artwork(artwork).unwrap();
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 320.0;
+    brush.color_rgba_linear = [0.75, 0.15, 0.1, 1.0];
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut dabs_1 = Vec::new();
+    let mut dabs_2 = Vec::new();
+    for row in 0..4usize {
+        let y = 256.0 + row as f32 * 560.0;
+        for step in 0..24usize {
+            let x = 220.0 + step as f32 * 135.0;
+            dabs_1.push(make_dab([x, y], 160.0, [0.15, 0.65, 0.25, 1.0], 1.0, 1.0));
+            dabs_2.push(make_dab([x, y], 160.0, [0.75, 0.15, 0.1, 1.0], 1.0, 1.0));
+        }
+    }
+    let mut base_view = crate::test_support::view([1024, 768]);
+    base_view.document_to_surface = [0.25, 0.0, 0.0, 0.25, 0.0, 0.0];
+    let mut panned_view = base_view;
+    panned_view.document_to_surface = [0.5, 0.0, 0.0, 0.5, -200.0, -100.0];
+    let interval_ms = 1000. / 60.;
+    let cost_ms = 2.0;
+
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let rev1 = layer_core::raster::RasterRevision::pending();
+    let mut base = packet(doc.scene(), extent);
+    base.view = base_view;
+    submit_settled(&mut r, FramePacket {
+        reset_layers: true,
+        dabs: &dabs_1,
+        dab_batches: &[make_batch(tid1, 1, DabBatchKind::Persistent, true, true, 0, dabs_1.len() as u32, style.clone(), extent)],
+        stamp_publication: Some((tid1, &rev1)),
+        ..base
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !rev1.host_backed() {
+        assert!(Instant::now() < deadline, "layer 1 stroke did not back");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let SourceTarget::Paint(paint1) = tid1 else { panic!("paint 1") };
+    doc.artwork.paint.get_mut(paint1).unwrap().raster = rev1.clone();
+    let mut base2 = packet(doc.scene(), extent);
+    base2.view = base_view;
+    submit_settled(&mut r, base2);
+
+    r.source_tiles.borrow_mut().invalidate();
+    r.source_results.clear();
+    r.moving_decode = None;
+    r.device.source_samples.trim_to(0);
+    if let Some(layer) = r.paint_layers.iter_mut().find(|l| l.id == tid1) {
+        layer.pages.clear();
+    }
+    {
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.evict_raster(u64::MAX, &[], &[], &mut enc);
+    }
+    r.scene = None;
+
+    let store = crate::test_support::GatedStore::new(&layer_core::Editor::new(doc.clone()).retained_tiles(), false);
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    r.frame_pace.pin(interval_ms, [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS]);
+    r.frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::StampMerge, cost_ms);
+
+    submit_ready(&mut r, FramePacket {
+        dabs: &dabs_2,
+        dab_batches: &[make_batch(tid2, 2, DabBatchKind::Persistent, true, false, 0, dabs_2.len() as u32, style.clone(), extent)],
+        ..base2
+    }).unwrap();
+    complete(&r);
+
+    submit_ready(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid2, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+        stamp_publication: Some((tid2, &pub_rev)),
+        ..base2
+    }).unwrap();
+    complete(&r);
+
+    r.frame_pace.pin(interval_ms, [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS]);
+    r.frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::StampMerge, cost_ms);
+
+    assert!(r.stamp.merge_pending());
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, 0);
+    assert_eq!(r.artwork_frame.as_ref().map(|f| f.view), Some(base_view));
+    assert!(
+        r.scale_display
+            .as_ref()
+            .and_then(|cache| cache.presented_page(r.visible_bounds(Some(base_view))))
+            .is_some_and(|page| page.is_whole()),
+        "complete picture must already cover the view"
+    );
+    let sharp = |r: &WgpuRasterizer| r.scale_display.as_ref().unwrap().shown_cells().iter().filter(|(_, exact)| *exact == Some(true)).count();
+    let cells = r.scale_display.as_ref().unwrap().shown_cells().len();
+    assert!(sharp(&r) < cells, "the picture still has cells to sharpen");
+    assert!(!matches!(r.stamp_display_turn_demand(), Some(Outstanding::Runnable)));
+
+    r.poll_pending(base_view).unwrap();
+    complete(&r);
+    let merged = r.stamp.merging.as_ref().unwrap().next_page;
+    assert!(merged > 0, "a picture that waits for tiles must not hold the merge");
+
+    while r.artwork_frame.as_ref().map(|f| f.view) != Some(panned_view) {
+        assert!(Instant::now() < deadline, "a new view did not draw during the merge");
+        r.poll_pending(panned_view).unwrap();
+        complete(&r);
+        assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, merged, "a new view draws before the merge goes on");
+    }
+
+    while r.has_pending_submission() {
+        assert!(Instant::now() < deadline, "the stroke did not finish while the tiles below were held");
+        r.poll_pending(panned_view).unwrap();
+        complete(&r);
+    }
+    assert!(pub_rev.try_data().is_some());
+    assert!(r.can_submit(), "the next stroke can start");
+    assert!(sharp(&r) < r.scale_display.as_ref().unwrap().shown_cells().len(), "sharpening is left for later");
+
+    store.gate.release();
+    base2.view = panned_view;
+    submit_settled(&mut r, base2);
+    assert_eq!(sharp(&r), r.scale_display.as_ref().unwrap().shown_cells().len());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

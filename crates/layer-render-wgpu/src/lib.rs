@@ -5001,7 +5001,7 @@ impl WgpuRasterizer {
         let demand = if self.artwork_frame.as_ref().is_none_or(|frame| frame.view != pending.view) {
             Runnable
         } else {
-            self.scale_display.as_ref().and_then(|cache| cache.queued_view_demand(self, pending.view))?
+            self.scale_display.as_ref().and_then(|cache| cache.stale_view_demand(self, pending.view))?
         };
         if demand == Runnable && !self.frame_pace.idle_budget_ready() {
             if let Some(wake) = &self.preparation_wake {
@@ -5018,8 +5018,11 @@ impl WgpuRasterizer {
             Outstanding::{Blocked, Runnable},
         };
         self.settling.as_ref()?;
-        self.stamp_display_demand()
-            .filter(|demand| matches!(demand, Runnable | Blocked(Input::Gpu | Input::Decode | Input::Compile)))
+        self.stamp_display_demand().filter(|demand| match demand {
+            Runnable | Blocked(Input::Gpu) => true,
+            Blocked(Input::Decode | Input::Compile) => !self.stamp.merge_pending(),
+            Blocked(_) => false,
+        })
     }
 
     fn stamp_display_owns_turn(&self) -> bool {
@@ -5048,7 +5051,7 @@ impl WgpuRasterizer {
                     && self.artwork_frame.as_ref().is_some_and(|f| f.view == v)
                     && self.transform_damage.is_empty()
                     && self.document_damage.is_empty()
-                    && !self.scale_display.as_ref().is_some_and(|cache| cache.queued_cells_demand(self).is_some())
+                    && !self.scale_display.as_ref().is_some_and(|cache| cache.stale_cells_demand(self).is_some())
             })
     }
     fn reject_stamp_merge(
