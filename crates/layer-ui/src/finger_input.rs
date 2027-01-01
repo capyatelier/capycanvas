@@ -8,6 +8,7 @@ struct Draft {
     paths: vector_paths::VectorPaths,
     points: vector_points::VectorPoints,
     selection: selection_tools::SelectionTools,
+    warp_nodes: Option<(BTreeSet<u32>, Option<u32>)>,
 }
 struct Contact {
     id: u64,
@@ -247,7 +248,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if event.tool != layer_engine::ToolKind::Finger || event.phase != PenPhase::Down
             || self.finger.contact.as_ref().is_none_or(|contact| contact.draft.is_some() || contact.time_ns != event.timestamp_ns) { return; }
         let draft = Draft { working: self.engine.document().working.clone(), tool: self.layer_interaction.tool, path: self.layer_interaction.path.clone(),
-            paths: self.vector_paths.clone(), points: self.vector_points.clone(), selection: self.selection_tools.clone() };
+            paths: self.vector_paths.clone(), points: self.vector_points.clone(), selection: self.selection_tools.clone(),
+            warp_nodes: self.operation.warp_selection() };
         self.finger.contact.as_mut().unwrap().draft = Some(draft);
     }
     fn release_finger_cursor(&mut self) {
@@ -287,6 +289,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.vector_paths.restore_contact(draft.paths);
                 self.vector_points = draft.points;
                 self.selection_tools.restore_contact(draft.selection);
+                self.operation.restore_warp_selection(draft.warp_nodes);
                 self.resume_snapped_line(line);
                 self.show_vector_path_preview()?;
             }

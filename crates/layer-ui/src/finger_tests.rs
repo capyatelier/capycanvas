@@ -3988,3 +3988,279 @@ fn object_pick_and_hover_with_100k_paths_on_other_layer_reuses_spatial_index() {
     send_pick(&mut s, PickDev::Mouse, [250. + 50. * 1.4 + 0.5, 100. + 50. * 3.5], None, 5000);
     assert_eq!(s.engine.document().working.occurrence, Some(huge), "clicking 100k layer picks it");
 }
+
+fn two_finger_canvas_drag(s: &mut UiSession<Recorder>, base_id: u64, first: [f32; 2], second: [f32; 2], delay_ms: u64, nudge_first: bool, start_ms: u64) -> InputReply {
+    let mut a = first;
+    finger_sample(s, base_id, ContactPhase::Down, a, start_ms);
+    if nudge_first {
+        a = [first[0] + 18., first[1] + 12.];
+        finger_sample(s, base_id, ContactPhase::Move, a, start_ms + delay_ms / 2);
+    }
+    let join_ms = start_ms + delay_ms;
+    let join = finger_sample(s, base_id + 1, ContactPhase::Down, second, join_ms);
+    let (ma, mb) = ([a[0] + 70., a[1] + 45.], [second[0] + 110., second[1] + 45.]);
+    finger_sample(s, base_id, ContactPhase::Move, ma, join_ms + 25);
+    finger_sample(s, base_id + 1, ContactPhase::Move, mb, join_ms + 40);
+    finger_sample(s, base_id, ContactPhase::Up, ma, join_ms + 65);
+    finger_sample(s, base_id + 1, ContactPhase::Up, mb, join_ms + 80);
+    finger_frames(s, join_ms + 85);
+    join
+}
+
+fn two_finger_tap_at(s: &mut UiSession<Recorder>, base_id: u64, first: [f32; 2], second: [f32; 2], delay_ms: u64, start_ms: u64) -> InputReply {
+    finger_sample(s, base_id, ContactPhase::Down, first, start_ms);
+    let join_ms = start_ms + delay_ms;
+    let join = finger_sample(s, base_id + 1, ContactPhase::Down, second, join_ms);
+    finger_sample(s, base_id, ContactPhase::Up, first, join_ms + 25);
+    finger_sample(s, base_id + 1, ContactPhase::Up, second, join_ms + 40);
+    finger_frames(s, join_ms + 45);
+    join
+}
+
+fn box_surface_pair(s: &UiSession<Recorder>, b: [f32; 4], order: usize) -> ([f32; 2], [f32; 2]) {
+    let pt = |x: f32, y: f32| { let p = surface_at(s, [f64::from(x), f64::from(y)]); [p.x, p.y] };
+    let (in_a, in_b, out) = (pt(b[0] + (b[2] - b[0]) * 0.3, (b[1] + b[3]) * 0.5), pt(b[0] + (b[2] - b[0]) * 0.7, (b[1] + b[3]) * 0.5), pt(b[2] + 220., b[3] + 180.));
+    match order { 0 => (in_a, in_b), 1 => (in_b, in_a), 2 => (in_a, out), _ => (out, in_a) }
+}
+
+fn selected_vector_box_session(mode: FingerDrawing) -> (UiSession<Recorder>, OccurrenceHandle, layer_core::authored::vector::ItemId) {
+    use layer_core::authored::vector::{Anchor, Fill, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Style, Subpath};
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    invoke(&mut s, CommandId::FitCanvas);
+    s.state.settings.finger_drawing = mode;
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let layer = s.engine.document().working.occurrence.unwrap();
+    let anchors = [[120., 120.], [340., 120.], [340., 320.], [120., 320.]].map(Anchor::corner);
+    let fill = Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None };
+    let path = PathItem::new(ItemId(7), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, true)]).unwrap()), Arc::new(Style::new(vec![PaintEntry::Fill(fill)])));
+    put_paths(&mut s, layer, vec![path]);
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(layer, [ItemId(7)].into()).unwrap();
+    (s, layer, ItemId(7))
+}
+
+fn selected_image_box_session(mode: FingerDrawing) -> (UiSession<Recorder>, layer_core::authored::ImageObjectHandle) {
+    let mut s = session(Platform::Gtk);
+    s.renderer_mut().tiled_sources = true;
+    s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    invoke(&mut s, CommandId::FitCanvas);
+    s.state.settings.finger_drawing = mode;
+    s.place_layer_source("Photo", Arc::unwrap_or_clone(rgba8_source([220, 200], |_, _| [255; 4])), Some(Point { x: 240., y: 220. })).unwrap();
+    invoke(&mut s, CommandId::ApplyTransform);
+    invoke(&mut s, CommandId::Move);
+    let obj = *s.selected_objects().iter().next().unwrap();
+    (s, obj)
+}
+
+#[test]
+fn second_finger_on_transform_scale_moves_canvas_without_grabbing_box() {
+    for (mode, delay_ms, nudge_first, order) in [
+        (FingerDrawing::Object, 20, false, 0), (FingerDrawing::Object, 200, true, 1), (FingerDrawing::Object, 499, false, 2),
+        (FingerDrawing::On, 20, true, 3), (FingerDrawing::On, 200, false, 0), (FingerDrawing::On, 499, true, 1),
+    ] {
+        let mut s = filled_selection_session();
+        s.state.settings.finger_drawing = mode;
+        invoke(&mut s, CommandId::ScaleRotate);
+        let (first, second) = box_surface_pair(&s, s.transform_document_bounds().unwrap(), order);
+        let (quad_before, pivot_before, cam_before) = (s.operation.quad(), s.operation.pivot(), s.state.camera.view());
+        let label = format!("{mode:?}/delay={delay_ms}/nudge={nudge_first}/order={order}");
+        assert!(!two_finger_canvas_drag(&mut s, 10, first, second, delay_ms, nudge_first, 100).paint, "{label}");
+        assert_eq!((s.operation.quad(), s.operation.pivot()), (quad_before, pivot_before), "{label}: box unchanged");
+        assert_ne!(s.state.camera.view(), cam_before, "{label}: canvas moves");
+        assert!(!s.command(CommandId::Undo).enabled, "{label}: no local transform step");
+    }
+
+    let mut s = filled_selection_session();
+    s.state.settings.finger_drawing = FingerDrawing::Object;
+    invoke(&mut s, CommandId::ScaleRotate);
+    let (in_a, in_b) = box_surface_pair(&s, s.transform_document_bounds().unwrap(), 0);
+    let quad_before = s.operation.quad();
+    finger_sample(&mut s, 1, ContactPhase::Down, in_a, 100);
+    assert!(!finger_sample(&mut s, 2, ContactPhase::Down, in_b, 140).paint);
+    finger_sample(&mut s, 1, ContactPhase::Up, in_a, 180);
+    assert!(!finger_sample(&mut s, 3, ContactPhase::Down, in_a, 200).paint, "returning finger while survivor stays down must not grab box");
+    finger_sample(&mut s, 3, ContactPhase::Move, [in_a[0] + 60., in_a[1] + 40.], 230);
+    finger_sample(&mut s, 2, ContactPhase::Up, in_b, 260);
+    finger_sample(&mut s, 3, ContactPhase::Up, [in_a[0] + 60., in_a[1] + 40.], 270);
+    finger_frames(&mut s, 275);
+    assert_eq!(s.operation.quad(), quad_before);
+    let (after_a, _) = box_surface_pair(&s, s.transform_document_bounds().unwrap(), 0);
+    finger_drag(&mut s, 4, after_a, [after_a[0] + 40., after_a[1] + 20.], 1200);
+    assert_ne!(s.operation.quad(), quad_before, "one-finger drag works again after all fingers lift");
+}
+
+#[test]
+fn second_finger_on_warp_moves_canvas_leaving_nodes_tangents_and_split_unchanged() {
+    let sp = |s: &UiSession<Recorder>, p: Point| { let q = surface_at(s, [f64::from(p.x), f64::from(p.y)]); [q.x, q.y] };
+    let shows_tangents = |s: &UiSession<Recorder>, node: u32| {
+        let p = sp(s, s.operation.mesh().unwrap().tangent(node, 0).unwrap());
+        s.transform_handle_points().into_iter().any(|h| (h[0] - p[0]).hypot(h[1] - p[1]) < 1.)
+    };
+    let warp_session = |mode: FingerDrawing| {
+        let mut s = filled_selection_session();
+        s.state.settings.finger_drawing = mode;
+        invoke(&mut s, CommandId::ScaleRotate);
+        invoke(&mut s, CommandId::TransformWarp);
+        let n5 = s.operation.mesh().unwrap().node(5).unwrap();
+        pen_at(&mut s, 1, PenPhase::Down, [n5.x, n5.y]);
+        pen_at(&mut s, 2, PenPhase::Up, [n5.x, n5.y]);
+        assert!(shows_tangents(&s, 5) && !shows_tangents(&s, 6));
+        s
+    };
+
+    for (mode, delay_ms, reverse) in [(FingerDrawing::Object, 20, false), (FingerDrawing::Object, 200, true), (FingerDrawing::On, 499, false), (FingerDrawing::On, 20, true)] {
+        let mut s = warp_session(mode);
+        let (mesh_before, quad_before, cam_before) = (s.operation.mesh().unwrap(), s.operation.quad(), s.state.camera.view());
+        let (n6, n9) = (sp(&s, mesh_before.node(6).unwrap()), sp(&s, mesh_before.node(9).unwrap()));
+        let (first, second) = if reverse { (n9, n6) } else { (n6, n9) };
+        let label = format!("{mode:?}/delay={delay_ms}/reverse={reverse}");
+        assert!(!two_finger_canvas_drag(&mut s, 20, first, second, delay_ms, true, 100).paint, "{label}");
+        assert_eq!((s.operation.mesh().unwrap(), s.operation.quad()), (mesh_before, quad_before), "{label}: warp unchanged");
+        assert_eq!(s.operation.selected_nodes(), &std::collections::BTreeSet::from([5]), "{label}: node selection unchanged");
+        assert!(shows_tangents(&s, 5) && !shows_tangents(&s, 6), "{label}: active node tangents unchanged");
+        assert_ne!(s.state.camera.view(), cam_before, "{label}: canvas moves");
+    }
+
+    let mut s = warp_session(FingerDrawing::Object);
+    invoke(&mut s, CommandId::WarpSelectPoints);
+    let (mesh_before, cam_before) = (s.operation.mesh().unwrap(), s.state.camera.view());
+    let (n5, n6) = (sp(&s, mesh_before.node(5).unwrap()), sp(&s, mesh_before.node(6).unwrap()));
+    assert!(!two_finger_canvas_drag(&mut s, 30, n5, n6, 20, false, 100).paint);
+    assert_eq!(s.operation.selected_nodes(), &std::collections::BTreeSet::from([5]), "select-points toggle rolled back");
+    assert!(shows_tangents(&s, 5));
+    assert_ne!(s.state.camera.view(), cam_before);
+
+    let mut s = warp_session(FingerDrawing::Object);
+    let (mesh_before, cam_before) = (s.operation.mesh().unwrap(), s.state.camera.view());
+    let (tang, n9) = (sp(&s, mesh_before.tangent(5, 0).unwrap()), sp(&s, mesh_before.node(9).unwrap()));
+    assert!(!two_finger_canvas_drag(&mut s, 40, tang, n9, 200, true, 100).paint);
+    assert_eq!(s.operation.mesh().unwrap(), mesh_before, "warp tangent unchanged");
+    assert_ne!(s.state.camera.view(), cam_before);
+
+    let mut s = warp_session(FingerDrawing::Object);
+    invoke(&mut s, CommandId::WarpSplitVertical);
+    let (mesh_before, cam_before) = (s.operation.mesh().unwrap(), s.state.camera.view());
+    let (a, b) = (sp(&s, Point { x: 170., y: 180. }), sp(&s, Point { x: 230., y: 220. }));
+    assert!(!two_finger_canvas_drag(&mut s, 50, a, b, 200, false, 100).paint);
+    assert!(s.command(CommandId::WarpSplitVertical).selected, "armed warp split stays armed");
+    assert_eq!(s.operation.mesh().unwrap(), mesh_before);
+    assert_ne!(s.state.camera.view(), cam_before);
+    key(&mut s, "Escape", true, false, false);
+    assert!(!s.command(CommandId::WarpSplitVertical).selected, "escape still disarms split");
+    invoke(&mut s, CommandId::WarpSplitVertical);
+    invoke(&mut s, CommandId::TransformFree);
+    assert!(!s.command(CommandId::WarpSplitVertical).selected, "mode switch still disarms split");
+}
+
+#[test]
+fn second_finger_on_selected_vector_or_image_moves_canvas_without_grabbing() {
+    for (mode, delay_ms, nudge_first, order) in [
+        (FingerDrawing::Object, 20, false, 0), (FingerDrawing::Object, 200, true, 1), (FingerDrawing::Object, 499, false, 3),
+        (FingerDrawing::On, 20, true, 0), (FingerDrawing::On, 200, false, 1), (FingerDrawing::On, 499, true, 3),
+    ] {
+        let (mut s, layer, item) = selected_vector_box_session(mode);
+        let bounds_before = s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(item).unwrap();
+        let (first, second) = box_surface_pair(&s, bounds_before.map(|v| v as f32), order);
+        let (cp_before, cam_before) = (s.engine.checkpoint(), s.state.camera.view());
+        let label = format!("vector/{mode:?}/delay={delay_ms}/nudge={nudge_first}/order={order}");
+        assert!(!two_finger_canvas_drag(&mut s, 10, first, second, delay_ms, nudge_first, 100).paint, "{label}");
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(item).unwrap(), bounds_before, "{label}: vector unchanged");
+        assert_eq!(s.selected_vector_items().map(|sel| (*sel.items).clone()), Some([item].into()), "{label}: vector selection unchanged");
+        assert_eq!(s.engine.checkpoint(), cp_before, "{label}: checkpoint unchanged");
+        assert_ne!(s.state.camera.view(), cam_before, "{label}: canvas moves");
+
+        let (mut s, obj) = selected_image_box_session(mode);
+        let (first, second) = box_surface_pair(&s, s.object_frame_bounds().unwrap(), order);
+        let (affine_before, cp_before, cam_before) = (s.engine.document().scene().object(obj).unwrap().affine, s.engine.checkpoint(), s.state.camera.view());
+        let label = format!("image/{mode:?}/delay={delay_ms}/nudge={nudge_first}/order={order}");
+        assert!(!two_finger_canvas_drag(&mut s, 20, first, second, delay_ms, nudge_first, 100).paint, "{label}");
+        assert_eq!(s.engine.document().scene().object(obj).unwrap().affine, affine_before, "{label}: image unchanged");
+        assert_eq!(s.selected_objects(), [obj].into(), "{label}: image selection unchanged");
+        assert_eq!(s.engine.checkpoint(), cp_before, "{label}: checkpoint unchanged");
+        assert_ne!(s.state.camera.view(), cam_before, "{label}: canvas moves");
+    }
+}
+
+#[test]
+fn two_finger_tap_on_active_box_undoes_previous_move() {
+    for (mode, delay_ms) in [(FingerDrawing::Object, 20), (FingerDrawing::On, 200)] {
+        let mut s = filled_selection_session();
+        s.state.settings.finger_drawing = mode;
+        invoke(&mut s, CommandId::ScaleRotate);
+        let start_quad = s.operation.quad();
+        let (grab, _) = box_surface_pair(&s, s.transform_document_bounds().unwrap(), 0);
+        finger_drag(&mut s, 1, grab, [grab[0] + 60., grab[1] + 35.], 100);
+        assert_ne!(s.operation.quad(), start_quad);
+        let (in_a, in_b) = box_surface_pair(&s, s.transform_document_bounds().unwrap(), 0);
+        let cam_before = s.state.camera.view();
+        assert!(!two_finger_tap_at(&mut s, 10, in_a, in_b, delay_ms, 1200).paint, "scale/{mode:?}/delay={delay_ms}");
+        assert_eq!((s.operation.quad(), s.state.camera.view()), (start_quad, cam_before), "scale/{mode:?}/delay={delay_ms}: undoes move");
+    }
+
+    let mut s = filled_selection_session();
+    s.state.settings.finger_drawing = FingerDrawing::Object;
+    invoke(&mut s, CommandId::ScaleRotate);
+    invoke(&mut s, CommandId::TransformWarp);
+    let start_mesh = s.operation.mesh().unwrap();
+    let sp = |s: &UiSession<Recorder>, p: Point| { let q = surface_at(s, [f64::from(p.x), f64::from(p.y)]); [q.x, q.y] };
+    let n5 = sp(&s, start_mesh.node(5).unwrap());
+    finger_drag(&mut s, 1, n5, [n5[0] + 40., n5[1] + 25.], 100);
+    assert_ne!(s.operation.mesh().unwrap(), start_mesh);
+    let moved_mesh = s.operation.mesh().unwrap();
+    let (n6, n9) = (sp(&s, moved_mesh.node(6).unwrap()), sp(&s, moved_mesh.node(9).unwrap()));
+    assert!(!two_finger_tap_at(&mut s, 20, n6, n9, 20, 1200).paint);
+    assert_eq!(s.operation.mesh().unwrap(), start_mesh, "warp: two-finger tap undoes node drag");
+
+    let (mut s, layer, item) = selected_vector_box_session(FingerDrawing::Object);
+    let start_bounds = s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(item).unwrap();
+    let (grab, _) = box_surface_pair(&s, start_bounds.map(|v| v as f32), 0);
+    finger_drag(&mut s, 1, grab, [grab[0] + 60., grab[1] + 35.], 100);
+    let moved = s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(item).unwrap();
+    assert_ne!(moved, start_bounds);
+    let (a, b) = box_surface_pair(&s, moved.map(|v| v as f32), 0);
+    assert!(!two_finger_tap_at(&mut s, 30, a, b, 20, 1200).paint);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(item).unwrap(), start_bounds, "vector: two-finger tap undoes move");
+
+    let (mut s, obj) = selected_image_box_session(FingerDrawing::Object);
+    let start_affine = s.engine.document().scene().object(obj).unwrap().affine;
+    let (grab, _) = box_surface_pair(&s, s.object_frame_bounds().unwrap(), 0);
+    finger_drag(&mut s, 1, grab, [grab[0] + 60., grab[1] + 35.], 100);
+    assert_ne!(s.engine.document().scene().object(obj).unwrap().affine, start_affine);
+    let (a, b) = box_surface_pair(&s, s.object_frame_bounds().unwrap(), 0);
+    assert!(!two_finger_tap_at(&mut s, 40, a, b, 20, 1200).paint);
+    assert_eq!(s.engine.document().scene().object(obj).unwrap().affine, start_affine, "image: two-finger tap undoes move");
+}
+
+#[test]
+fn warp_node_drag_after_refused_sample_keeps_pressed_node() {
+    let mut s = filled_selection_session();
+    invoke(&mut s, CommandId::Deselect);
+    s.state.settings.finger_drawing = FingerDrawing::Object;
+    invoke(&mut s, CommandId::ScaleRotate);
+    invoke(&mut s, CommandId::TransformDistort);
+    let quad = s.operation.quad();
+    let (w, h) = (quad[1].x - quad[0].x, quad[3].y - quad[0].y);
+    drag_to(&mut s, quad[1], Point { x: quad[1].x - w * 0.4, y: quad[1].y + h * 0.2 });
+    invoke(&mut s, CommandId::TransformWarp);
+    let outer = s.engine.transform_preview().unwrap().targets[0].transform.placement.outer;
+    let sp = |s: &UiSession<Recorder>, p: Point| { let p = outer.map(p).unwrap(); let q = surface_at(s, [f64::from(p.x), f64::from(p.y)]); [q.x, q.y] };
+    let mesh0 = s.operation.mesh().unwrap();
+    let n5 = mesh0.node(5).unwrap();
+    let n5_doc = outer.map(n5).unwrap();
+    pen_at(&mut s, 1, PenPhase::Down, [n5_doc.x, n5_doc.y]);
+    pen_at(&mut s, 2, PenPhase::Up, [n5_doc.x, n5_doc.y]);
+    let (n0, n3) = (mesh0.node(0).unwrap(), mesh0.node(3).unwrap());
+    let start = sp(&s, n0);
+    let refused = sp(&s, Point { x: n0.x - 3. * (n3.x - n0.x), y: n0.y });
+    finger_sample(&mut s, 1, ContactPhase::Down, start, 100);
+    finger_sample(&mut s, 1, ContactPhase::Move, refused, 120);
+    assert!(s.notice_id().is_some(), "first sample must be refused");
+    let end = [start[0] - 25., start[1] - 15.];
+    finger_sample(&mut s, 1, ContactPhase::Move, end, 140);
+    finger_sample(&mut s, 1, ContactPhase::Up, end, 160);
+    finger_frames(&mut s, 165);
+    let mesh1 = s.operation.mesh().unwrap();
+    assert_eq!(mesh1.node(5).unwrap(), n5, "previously selected node stays put");
+    assert_ne!(mesh1.node(0).unwrap(), n0, "pressed node moves after refused sample");
+}

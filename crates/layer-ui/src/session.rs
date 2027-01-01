@@ -2133,15 +2133,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     spring.used = true;
                 }
                 let finger_pan = kind == PointerKind::Touch && self.finger_mode() == FingerDrawing::MoveCanvas;
+                let single_touch = self.single_touch_down(id);
                 let navigation_contact = !silent_touch && kind == PointerKind::Touch && !finger_pan
                     && phase == ContactPhase::Down && self.interaction.pointer.is_none()
-                    && !self.touch.is_active() && (!self.touch.contacts.active() || self.touch.contacts.only(id))
+                    && !self.touch.is_active() && single_touch
                     && (matches!(self.navigation_mode(), Some(NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate | NavigationMode::PickLayer))
                         || (self.finger_drawing() && self.navigation_mode().is_some()));
                 let transform_contact = !silent_touch && kind == PointerKind::Touch
                     && (self.interaction.pointer.is_some_and(|contact| contact.id == id && contact.kind == kind)
                         || (phase == ContactPhase::Down && self.interaction.pointer.is_none()
-                            && !self.touch.is_active() && !finger_pan && self.object_touch_hit(position)));
+                            && !self.touch.is_active() && single_touch && !finger_pan && self.object_touch_hit(position)));
                 let finger_contact = !silent_touch && kind == PointerKind::Touch && self.finger.owns(id);
                 if kind == PointerKind::Touch && !transform_contact && !navigation_contact && !finger_contact {
                     if self.touch.contacts.decided() == Some(contact_gestures::Intent::Scrub) {
@@ -9813,6 +9814,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn object_touch_hit(&self, position: [f32; 2]) -> bool {
         self.canvas_object_hit_snapshot()
             .is_some_and(|hit| hit.hit_surface(position))
+    }
+    fn single_touch_down(&self, id: u64) -> bool {
+        !self.finger.withdrawn
+            && (!self.touch.contacts.active()
+                || (self.touch.contacts.only(id) && self.touch.contacts.peak() <= 1))
     }
     fn stroke_contact_held(&self) -> bool {
         self.painted_selections.has_contact() || (self.layer_interaction.tool==LayerCanvasTool::Paint

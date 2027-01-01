@@ -284,6 +284,17 @@ impl Operation {
     pub(super) fn selected_nodes(&self) -> &BTreeSet<u32> {
         &self.current.as_ref().unwrap().geometry.nodes
     }
+    pub(super) fn warp_selection(&self) -> Option<(BTreeSet<u32>, Option<u32>)> {
+        self.current.as_ref().filter(|t| t.mode == TransformMode::Warp)
+            .map(|t| (t.geometry.nodes.clone(), t.node))
+    }
+    pub(super) fn restore_warp_selection(&mut self, saved: Option<(BTreeSet<u32>, Option<u32>)>) {
+        if let (Some(t), Some((nodes, node))) = (self.current.as_mut().filter(|t| t.mode == TransformMode::Warp), saved) {
+            t.geometry.nodes = nodes;
+            t.node = node;
+            self.changed = true;
+        }
+    }
     pub fn dragging(&self) -> bool {
         self.current.as_ref().is_some_and(|t| t.drag.is_some())
             || self.crop.as_ref().is_some_and(super::crop::CropSession::dragging)
@@ -1213,9 +1224,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let layer_move = t.layer_move;
         let p = t.basis.inverse().ok_or("Invalid layer placement")?.map(p);
         if t.split.is_some() {
-            t.split_hover(Some(p));
-            if event.phase == PenPhase::Up { t.insert_split(); self.update_transform()?; self.refresh_tools(); }
-            else if event.phase == PenPhase::Cancel { t.split = None; }
+            if event.phase == PenPhase::Cancel {
+                if let Some(split) = &mut t.split { split.hover = None; }
+            } else {
+                t.split_hover(Some(p));
+                if event.phase == PenPhase::Up { t.insert_split(); self.update_transform()?; self.refresh_tools(); }
+            }
             self.operation.changed = true;
             return Ok(());
         }
@@ -1328,7 +1342,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(drag) = t.drag.take() else {
             return Ok(false);
         };
-        t.geometry = drag.start;
+        t.geometry = Geometry { nodes: std::mem::take(&mut t.geometry.nodes), ..drag.start };
         self.layer_interaction.path.clear();
         self.update_transform()?;
         Ok(true)
