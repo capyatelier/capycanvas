@@ -1774,6 +1774,23 @@ fn prepare_wet_microbatch(
     Some((pickups, plots, jobs))
 }
 
+#[derive(Clone)]
+struct SavedReduced {
+    mode: StorageMode,
+    meta: ReducedPromoteMeta,
+    grain_mode: u32,
+    sharp_grain: bool,
+    seams: IdMap<[u32; 2], SlotRef>,
+}
+
+fn reduced_slot_needed_as_seam(coord: [u32; 2], is_surviving: impl Fn([u32; 2]) -> bool) -> bool {
+    let [px, py] = slot_page(coord);
+    let nx = match coord[0] & 3 { 0 => px.checked_sub(1), 3 => Some(px + 1), _ => None };
+    let ny = match coord[1] & 3 { 0 => py.checked_sub(1), 3 => Some(py + 1), _ => None };
+    nx.is_some_and(|x| is_surviving([x, py])) || ny.is_some_and(|y| is_surviving([px, y]))
+        || nx.zip(ny).is_some_and(|(x, y)| is_surviving([x, y]))
+}
+
 struct StrokeResources {
     target: SourceTarget,
     stroke_id: StrokeId,
@@ -1785,6 +1802,7 @@ struct StrokeResources {
     storage: StorageMode,
     mixed_primaries: bool,
     reduced: Option<ReducedCert>,
+    saved_reduced: Option<SavedReduced>,
     constant_rgb: [f32; 3],
     grain_tile: [f32; 4],
     grain_axes: [f32; 4],
@@ -1824,6 +1842,8 @@ struct ActiveSnapshot {
     storage: StorageMode,
     mixed_primaries: bool,
     reduced: Option<ReducedCert>,
+    saved_reduced: Option<SavedReduced>,
+    reduced_live: Option<(DabStyle, [u32; 2], wgpu::TextureView, Option<PaperToothSource>)>,
     constant_rgb: [f32; 3],
     committed_slots: IdMap<[u32; 2], SlotRef>,
     wet_initialized: bool,
@@ -2158,6 +2178,53 @@ impl StrokeResources {
         self.mixed_primaries && (self.page_blocks[StorageMode::Scalar.index()].keys().any(|&p| !self.page_has_committed_primary(p))
             || !self.preview_fields[SECOND_HITS].is_empty() || !self.preview_fields[SECOND_FINISHED].is_empty())
     }
+    fn reduced_promote_meta(&self) -> Option<(ReducedPromoteMeta, u32)> {
+        let cert = self.reduced.as_ref()?;
+        let (gb, gc, gm, invert_grain) = grain_tone_mode(&self.style, cert.plan.post_grain_mult && self.grain_depth > 0.0);
+        Some((ReducedPromoteMeta {
+            pitch: cert.pitch, post_grain_mult: cert.plan.post_grain_mult,
+            grain_view: self.grain_view.clone(), grain_tile: self.grain_tile, grain_axes: self.grain_axes,
+            grain_params: [self.grain_depth, self.grain_lod, gb, gc], invert_grain,
+        }, gm))
+    }
+    fn save_reduced_if_needed(&mut self) {
+        if self.saved_reduced.is_none() && self.storage.is_reduced()
+            && let Some((meta, grain_mode)) = self.reduced_promote_meta()
+        {
+            self.reduced = None;
+            self.saved_reduced = Some(SavedReduced {
+                mode: self.storage, meta, grain_mode,
+                sharp_grain: self.style.grain_eligibility().sharp, seams: IdMap::default(),
+            });
+        }
+    }
+    fn reduced_slot_at(&self, coord: [u32; 2]) -> Option<SlotRef> {
+        if !self.mixed_primaries { return self.committed_slots.get(&coord).copied(); }
+        let saved = self.saved_reduced.as_ref()?;
+        if self.page_primary_mode(slot_page(coord)) == Some(saved.mode) {
+            self.committed_slots.get(&coord).copied()
+        } else {
+            saved.seams.get(&coord).copied()
+        }
+    }
+    fn preview_requires_promotion(&self, page: [u32; 2], target_storage: StorageMode) -> bool {
+        self.mixed_primaries && self.page_primary_mode(page).is_some_and(|m| m.rank() < target_storage.rank())
+    }
+    fn preview_dabs_require_promotion(&self, style: &DabStyle, dabs: &[Dab], extent: [u32; 2], target_storage: StorageMode) -> bool {
+        if !self.mixed_primaries { return false; }
+        let (rule, pad) = (style.rendering.accumulation, if target_storage.is_reduced() { layer_render::stamp_conservative_reduced_pad(style, self.is_mask) } else { 0 });
+        let second = second_field(style, self.is_mask).map(|s| second_accum_style(style, s));
+        let mut pages = PageBits::new(extent);
+        for &dab in dabs {
+            if !dab.is_second_tip() {
+                if dab_is_fed(rule, &dab) { pages.mark_dab(dab, style, extent, pad); }
+            } else if let Some(ss) = second.as_ref() {
+                let hit = second_hit_dab(&dab);
+                if dab_is_fed(ss.rendering.accumulation, &hit) { pages.mark_dab(hit, ss, extent, 0); }
+            }
+        }
+        pages.any_page(|p| self.preview_requires_promotion(p, target_storage))
+    }
 
     fn field_grid(&self, field: usize, page: [u32; 2], use_preview: bool, storage: StorageMode) -> [[i32; 4]; 9] {
         let (committed, preview) = (&self.fields[field], &self.preview_fields[field]);
@@ -2210,7 +2277,7 @@ fn page_slot_grid(page: [u32; 2], lookup: impl Fn([u32; 2]) -> i32) -> [[i32; 4]
 
 fn reduced_slot_grid(
     page: [u32; 2],
-    committed: &IdMap<[u32; 2], SlotRef>,
+    committed_at: impl Fn([u32; 2]) -> Option<SlotRef>,
     preview: Option<&IdMap<[u32; 2], u32>>,
     pool: Option<&BlockPool>,
 ) -> ([[i32; 4]; 9], Option<wgpu::Buffer>, Option<ReducedSeamGather>) {
@@ -2224,7 +2291,7 @@ fn reduced_slot_grid(
         };
         if let Some(&pslot) = preview.and_then(|p| p.get(&[sx, sy])) {
             flat[idx] = (pslot | PREVIEW_SLOT_BIT) as i32;
-        } else if let Some(&sr) = committed.get(&[sx, sy]) {
+        } else if let Some(sr) = committed_at([sx, sy]) {
             raw[idx] = Some(sr);
             flat[idx] = sr.slot as i32;
             multi_block |= single_block.is_some_and(|b| b != sr.block);
@@ -2638,6 +2705,11 @@ impl StampEngine {
         active.storage = snap.storage;
         active.mixed_primaries = snap.mixed_primaries;
         active.reduced = snap.reduced;
+        active.saved_reduced = snap.saved_reduced;
+        if let Some((style, grain_extent, grain_view, paper_tooth)) = snap.reduced_live {
+            (active.style, active.grain_extent, active.grain_view, active.paper_tooth) =
+                (style, grain_extent, grain_view, paper_tooth);
+        }
         active.constant_rgb = snap.constant_rgb;
         active.committed_slots = snap.committed_slots;
         if let Some(wet) = active.wet_mix.as_mut() {
@@ -2700,6 +2772,8 @@ impl StampEngine {
                 storage: active.storage,
                 mixed_primaries: active.mixed_primaries,
                 reduced: active.reduced.clone(),
+                saved_reduced: active.saved_reduced.clone(),
+                reduced_live: active.reduced.is_some().then(|| (active.style.clone(), active.grain_extent, active.grain_view.clone(), active.paper_tooth.clone())),
                 constant_rgb: active.constant_rgb,
                 committed_slots: active.committed_slots.clone(),
                 wet_initialized: active.wet_mix.as_ref().is_some_and(|w| w.initialized),
@@ -3263,13 +3337,14 @@ impl StampEngine {
                 let continues = sim.as_ref().is_some_and(|s| s.0 == batch.target && s.1 == batch.stroke_id);
                 let empty_stroke = continues && !sim.as_ref().unwrap().4;
                 let prev_storage = sim.as_ref().filter(|_| continues).map(|s| s.2);
-                let mixed = sim.as_ref().filter(|_| continues).is_some_and(|s| s.5);
                 let resident_modes = sim.as_ref().filter(|_| continues).map_or([false; StorageMode::COUNT], |s| s.6);
                 let existing = sim.as_ref().filter(|s| continues && s.4).map(|s| (s.2, s.3));
                 let decision = classify_batch_dabs(&batch.style, classify_dabs, extent, is_mask, space, depth, existing);
                 let (wet_mix, edged, second) = (!is_mask && batch.style.stamp_wet_mix(), wet_edge(&batch.style, is_mask), second_field(&batch.style, is_mask));
                 let has_primary = decision.first_rgb.is_some();
                 let promote = continues && !empty_stroke && has_primary && decision.storage.rank() > prev_storage.unwrap().rank();
+                let partial_rise = promote && dry_color_growth(&batch.style, is_mask) && decision.storage.rank() > StorageMode::Scalar.rank();
+                let mixed = sim.as_ref().filter(|_| continues).is_some_and(|s| s.5) || partial_rise;
                 let storage = if has_primary { decision.storage } else { prev_storage.unwrap_or(decision.storage) };
                 let reduced = (!wet_mix).then(|| qualify::static_reduced_mode_for_style(&batch.style, is_mask)).flatten();
                 visit(&BatchClass { batch, is_mask, dabs: range, extent, continues, empty_stroke, prev_storage, storage, mixed, resident_modes, has_primary, promote, wet_mix, edged, second, reduced });
@@ -3287,6 +3362,7 @@ impl StampEngine {
                             s.6[decision.storage.index()] = true;
                         } else if promote {
                             s.2 = decision.storage;
+                            if partial_rise { s.5 = true; } else { s.5 = false; s.6 = [false; StorageMode::COUNT]; }
                             s.6[decision.storage.index()] = true;
                         }
                         s.4 = true;
@@ -3448,6 +3524,9 @@ impl StampEngine {
             stroke.committed_slots.clear();
         } else {
             slots_by_mode[stroke.storage.index()].extend(stroke.committed_slots.drain().map(|(_, s)| s));
+        }
+        if let Some(mut saved) = stroke.saved_reduced.take() {
+            slots_by_mode[saved.mode.index()].extend(saved.seams.drain().map(|(_, s)| s));
         }
         slots_by_mode[StorageMode::Scalar.index()].extend(drain_field_slots(&mut stroke.fields));
         let mut released = false;
@@ -3695,17 +3774,18 @@ impl StampEngine {
         let second = second_field(&stroke.style, stroke.is_mask).filter(|_| !storage.is_reduced());
         let edged = wet_edge(&stroke.style, stroke.is_mask);
         let apart = storage != StorageMode::Scalar && (wet_mix || second.is_some() || edged);
-        let (slots, real_buf, seam_gather) = if apart && use_preview {
+        let preview_primary = use_preview && storage == stroke.storage && stroke.page_has_preview_primary(page);
+        let (slots, real_buf, seam_gather) = if apart && preview_primary {
             (page_slot_grid(page, |c| stroke.preview_slots.get(&c).map_or(-1, |&s| s as i32)), None, None)
         } else if storage.is_reduced() {
             reduced_slot_grid(
                 page,
-                &stroke.committed_slots,
-                (use_preview && !has_display_preview).then_some(&stroke.preview_slots),
+                |c| stroke.reduced_slot_at(c),
+                (use_preview && !has_display_preview && storage == stroke.storage).then_some(&stroke.preview_slots),
                 real_pool,
             )
         } else {
-            let slots = stroke.full_slot_grid(page, use_preview && !has_display_preview);
+            let slots = stroke.full_slot_grid(page, use_preview && !has_display_preview && storage == stroke.storage);
             let primary_block = stroke.page_blocks[storage.index()].get(&page).map(|&(b, _)| b);
             let buf = real_pool.and_then(|p| {
                 primary_block
@@ -3727,7 +3807,7 @@ impl StampEngine {
         } else {
             real_scalar_buf.or(preview_scalar_buf)
         };
-        let pool_buffer = if apart && use_preview {
+        let pool_buffer = if apart && preview_primary {
             preview_buf_primary.clone().or_else(|| real_buf.clone()).or_else(|| field_buf.clone())
         } else {
             real_buf.clone().or_else(|| preview_buf_primary.clone()).or_else(|| field_buf.clone())
@@ -3737,16 +3817,28 @@ impl StampEngine {
         } else {
             preview_buf_primary.or(real_buf)
         }?;
-        let reduced_cert = storage.is_reduced().then_some(stroke.reduced.as_ref()).flatten();
-        let post_grain_mult =
-            reduced_cert.is_some_and(|c| c.plan.post_grain_mult && stroke.grain_depth > 0.0);
-        let per_stroke_grain = post_grain_mult
-            || (stroke.style.grain_eligibility().per_stroke() && stroke.grain_depth > 0.0);
+        let saved_red = storage.is_reduced().then_some(stroke.saved_reduced.as_ref()).flatten();
+        let reduced_pitch = storage.is_reduced().then(|| stroke.reduced.as_ref().map(|c| c.pitch).or_else(|| saved_red.map(|s| s.meta.pitch))).flatten();
+        let (r_grain_view, r_grain_tile, r_grain_axes, r_grain_depth, r_grain_lod, r_invert_grain, r_sharp_grain) =
+            saved_red.map_or_else(
+                || (&stroke.grain_view, stroke.grain_tile, stroke.grain_axes, stroke.grain_depth, stroke.grain_lod,
+                    stroke.style.grain.as_ref().is_some_and(|g| g.invert), stroke.style.grain_eligibility().sharp),
+                |sr| (&sr.meta.grain_view, sr.meta.grain_tile, sr.meta.grain_axes, sr.meta.grain_params[0], sr.meta.grain_params[1],
+                    sr.meta.invert_grain, sr.sharp_grain),
+            );
+        let post_grain_mult = storage.is_reduced() && r_grain_depth > 0.0
+            && stroke.reduced.as_ref().map_or_else(|| saved_red.is_some_and(|s| s.meta.post_grain_mult), |c| c.plan.post_grain_mult);
+        let per_stroke_grain = post_grain_mult || (stroke.style.grain_eligibility().per_stroke() && r_grain_depth > 0.0);
         let direct = stroke.style.stamp_direct_feedback(stroke.is_mask);
-        let mode_flags = resolve_mode_flags(
+        let mut mode_flags = resolve_mode_flags(
             &stroke.style, stroke.is_mask, wet_mix, direct, per_stroke_grain,
-            base.is_some(), region.reduce_perceptual, reduced_cert.is_some_and(|c| c.pitch == 4),
+            base.is_some(), region.reduce_perceptual, reduced_pitch == Some(4),
         );
+        if saved_red.is_some() {
+            mode_flags = (mode_flags & !(RESOLVE_INVERT_GRAIN | RESOLVE_SHARP_GRAIN))
+                | if r_invert_grain { RESOLVE_INVERT_GRAIN } else { 0 }
+                | if r_sharp_grain { RESOLVE_SHARP_GRAIN } else { 0 };
+        }
         let native_base_max = if base.is_some_and(|view| view.texture().format() == wgpu::TextureFormat::Rgba8Unorm) { 255. } else { 0. };
 
         let rendering = stroke.style.rendering;
@@ -3791,8 +3883,12 @@ impl StampEngine {
             );
         native_quant[3] |= region.tone << 2;
         let valid_packed = (region.valid_size[0] & 0xffff) | ((region.valid_size[1] & 0xffff) << 16);
-        let (grain_brightness, grain_contrast, grain_mode, _) =
-            grain_tone_mode(&stroke.style, post_grain_mult);
+        let (grain_brightness, grain_contrast, grain_mode) = if let Some(sr) = saved_red {
+            (sr.meta.grain_params[2], sr.meta.grain_params[3], sr.grain_mode)
+        } else {
+            let (b, c, m, _) = grain_tone_mode(&stroke.style, post_grain_mult);
+            (b, c, m)
+        };
         let half_out = !mask_out && output.texture().format() == wgpu::TextureFormat::Rgba16Float;
         let preview_shift = if has_display_preview {
             stroke.display_preview_shift
@@ -3841,16 +3937,16 @@ impl StampEngine {
         let (second_color, second_params) = second_resolve_uniforms(
             &stroke.style, stroke.constant_rgb, doc_color.space, second,
         );
-        let (grain_sharp, grain_lod) = sharp_grain_host(&stroke.grain_view, stroke.style.grain_eligibility().sharp, stroke.grain_lod);
+        let (grain_sharp, grain_lod) = sharp_grain_host(r_grain_view, r_sharp_grain, r_grain_lod);
         let edge_code = brush_blend_code(stroke.style.burnt_edge_blend, &stroke.style, doc_color);
         let conv = if stroke.is_mask { 0 } else { convert_mode };
         let params = ResolveParams {
             page_origin_extent: [page[0] * PAGE_SIZE, page[1] * PAGE_SIZE, stroke.extent[0], stroke.extent[1]],
             constant_color,
-            grain_tile: stroke.grain_tile,
-            grain_axes: stroke.grain_axes,
+            grain_tile: r_grain_tile,
+            grain_axes: r_grain_axes,
             grain_edge: [
-                stroke.grain_depth, rendering.wet_edge.clamp(0.0, 1.0),
+                r_grain_depth, rendering.wet_edge.clamp(0.0, 1.0),
                 rendering.burnt_edge.clamp(0.0, 1.0), 0.0,
             ],
             grain_tone: [grain_brightness, grain_contrast, grain_sharp[0] as f32, grain_sharp[1] as f32],
@@ -3888,7 +3984,7 @@ impl StampEngine {
             dispatch: resolve_groups(region.size, box_shift(mask_out, region.reduce_shift), route),
             params,
             base: base.unwrap_or(empty_view).clone(),
-            grain: stroke.grain_view.clone(),
+            grain: r_grain_view.clone(),
             pool_buffer,
             preview_buffer,
             transfer_buffer: transfer.table.clone(),
@@ -3949,6 +4045,19 @@ impl PageBits {
     }
 
     fn count(&self) -> u32 { self.words.iter().map(|w| w.count_ones()).sum() }
+
+    fn any_page(&self, mut f: impl FnMut([u32; 2]) -> bool) -> bool {
+        for py in 0..self.ph {
+            for w in 0..self.stride {
+                let mut bits = self.words[py as usize * self.stride + w];
+                while bits != 0 {
+                    if f([w as u32 * 64 + bits.trailing_zeros(), py]) { return true; }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        false
+    }
 }
 
 fn grain_paper_identity(id: &layer_core::AssetId) -> u64 {
@@ -4096,6 +4205,7 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
     }
 }
 
+#[derive(Clone)]
 struct ReducedPromoteMeta {
     pitch: u32,
     post_grain_mult: bool,
@@ -4444,17 +4554,7 @@ impl WgpuRasterizer {
         let constant_rgb = active.constant_rgb;
         let style = active.style.clone();
         let is_mask = active.is_mask;
-        let (grain_brightness, grain_contrast, _, invert_grain) =
-            grain_tone_mode(&active.style, false);
-        let reduced_meta = active.reduced.as_ref().map(|c| ReducedPromoteMeta {
-            pitch: c.pitch,
-            post_grain_mult: c.plan.post_grain_mult,
-            grain_view: active.grain_view.clone(),
-            grain_tile: active.grain_tile,
-            grain_axes: active.grain_axes,
-            grain_params: [active.grain_depth, active.grain_lod, grain_brightness, grain_contrast],
-            invert_grain,
-        });
+        let reduced_meta = active.reduced_promote_meta().map(|(m, _)| m);
         let src_entries: Vec<_> = active.committed_slots.iter().map(|(&c, &s)| (c, s)).collect();
         let src_map = committed_mode.is_reduced().then(|| active.committed_slots.clone());
         let dst_reserve = mode_page_reserve(&style, is_mask, dst_mode, dst_mode);
@@ -4500,13 +4600,108 @@ impl WgpuRasterizer {
         let active = self.stamp.active.as_mut().unwrap();
         active.committed_slots = moved.into_iter().collect();
         active.storage = dst_mode;
+        active.mixed_primaries = false;
         active.reduced = None;
+        active.saved_reduced = None;
         let (target, pages, bounds) = (active.target, active.committed_pages.clone(), active.committed_bounds);
         let rects = pages.iter().map(|&page| (page, page_rect(page))).collect();
         let slots = pages.iter().map(|&page| (page, 0xffff)).collect();
         active.record_batch_pages(false, &pages, &rects, &slots, bounds, generation, receipt);
         self.stamp.note_frame_page_damage(target, &rects);
         self.stamp.note_frame_page_slots(target, &slots);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn convert_touched_dry_pages(
+        &mut self, encoder: &mut submission::CommandEncoder, touched_slots: &[[u32; 2]], extent: [u32; 2],
+        batch_pages: &mut BTreeSet<[u32; 2]>, batch_page_rects: &mut IdMap<[u32; 2], PixelRect>,
+        batch_page_slots: &mut IdMap<[u32; 2], u16>, damage: &mut PixelRect,
+    ) -> Result<(), GpuRasterError> {
+        let (dst_mode, constant_rgb, dst_reserve, by_mode) = {
+            let active = self.stamp.active.as_ref().unwrap();
+            let (dst_mode, mut seen) = (active.storage, BTreeSet::new());
+            let mut by_mode: [Vec<[u32; 2]>; StorageMode::COUNT] = std::array::from_fn(|_| Vec::new());
+            for &coord in touched_slots {
+                let page = slot_page(coord);
+                if seen.insert(page) && let Some(m) = active.page_primary_mode(page) && m.rank() < dst_mode.rank() {
+                    by_mode[m.index()].push(page);
+                }
+            }
+            if by_mode.iter().all(Vec::is_empty) { return Ok(()); }
+            (dst_mode, active.constant_rgb, mode_page_reserve(&active.style, active.is_mask, dst_mode, dst_mode), by_mode)
+        };
+        for src_mode in StorageMode::ALL {
+            let pages = &by_mode[src_mode.index()];
+            if pages.is_empty() { continue; }
+            let (entries, src_map, reduced_meta, src_pitch) = {
+                let active = self.stamp.active.as_ref().unwrap();
+                let mut entries = Vec::new();
+                for &p in pages {
+                    for i in 0..16u32 {
+                        let c = [p[0] * 4 + (i & 3), p[1] * 4 + (i >> 2)];
+                        if let Some(&slot) = active.committed_slots.get(&c) { entries.push((c, slot)); }
+                    }
+                }
+                if src_mode.is_reduced() {
+                    let saved = active.saved_reduced.as_ref().expect("saved reduced metadata");
+                    let mut map = IdMap::default();
+                    for &(c, _) in &entries {
+                        for dy in -1..=1i32 {
+                            for dx in -1..=1i32 {
+                                if let (Ok(nx), Ok(ny)) = (u32::try_from(c[0] as i32 + dx), u32::try_from(c[1] as i32 + dy))
+                                    && let Some(sr) = active.reduced_slot_at([nx, ny]) { map.insert([nx, ny], sr); }
+                            }
+                        }
+                    }
+                    (entries, Some(map), Some(saved.meta.clone()), saved.meta.pitch)
+                } else { (entries, None, None, 0) }
+            };
+            let moved = self.promote_slot_entries(encoder, src_mode, dst_mode, constant_rgb, dst_reserve, &entries, src_map.as_ref().zip(reduced_meta.as_ref()), None)?;
+            let (old_slots, old_reserves) = {
+                let active = self.stamp.active.as_mut().unwrap();
+                for &(c, dst_slot) in &moved {
+                    active.committed_slots.insert(c, dst_slot);
+                    let page = slot_page(c);
+                    let sr = PixelRect::new(c[0] * SLOT_SIDE, c[1] * SLOT_SIDE, ((c[0] + 1) * SLOT_SIDE).min(extent[0]), ((c[1] + 1) * SLOT_SIDE).min(extent[1]));
+                    let sr = if src_pitch > 0 { sr.expand(src_pitch, extent).intersect(page_rect(page)) } else { sr };
+                    batch_pages.insert(page);
+                    union_page_rect(batch_page_rects, page, sr);
+                    *batch_page_slots.entry(page).or_insert(0) |= rect_slot_mask(page, sr);
+                    *damage = damage.union(sr);
+                }
+                let (mut old_slots, mut old_reserves) = (Vec::new(), Vec::new());
+                if src_mode.is_reduced() {
+                    let surviving: BTreeSet<[u32; 2]> = active.page_blocks[src_mode.index()].keys().copied().filter(|&p| active.page_primary_mode(p) == Some(src_mode)).collect();
+                    let mut seam_pages = BTreeSet::new();
+                    if let Some(saved) = active.saved_reduced.as_mut() {
+                        if surviving.is_empty() {
+                            old_slots.extend(entries.iter().map(|&(_, s)| s).chain(saved.seams.drain().map(|(_, s)| s)));
+                            active.saved_reduced = None;
+                        } else {
+                            let need = |c| reduced_slot_needed_as_seam(c, |p| surviving.contains(&p));
+                            saved.seams.retain(|&c, &mut s| if need(c) { seam_pages.insert(slot_page(c)); true } else { old_slots.push(s); false });
+                            for &(c, s) in &entries { if need(c) { saved.seams.insert(c, s); seam_pages.insert(slot_page(c)); } else { old_slots.push(s); } }
+                        }
+                    }
+                    active.page_blocks[src_mode.index()].retain(|&p, &mut br| if surviving.contains(&p) || seam_pages.contains(&p) { true } else { old_reserves.push(br); false });
+                } else {
+                    old_slots.extend(entries.iter().map(|&(_, s)| s));
+                    for &page in pages {
+                        if let Some((block, res)) = active.page_blocks[src_mode.index()].get_mut(&page) {
+                            let drop_res = (*res).min(16);
+                            *res -= drop_res;
+                            if drop_res > 0 { old_reserves.push((*block, drop_res)); }
+                            if *res == 0 { active.page_blocks[src_mode.index()].remove(&page); }
+                        }
+                    }
+                }
+                (old_slots, old_reserves)
+            };
+            if (!old_slots.is_empty() || !old_reserves.is_empty()) && let Some(pool) = self.stamp.pools[src_mode.index()].as_mut() {
+                pool.retire_on_submit(encoder.submission(), &old_slots, &old_reserves);
+            }
+        }
         Ok(())
     }
 
@@ -4941,13 +5136,28 @@ impl WgpuRasterizer {
             return StampPreviewPreflight::Deferred;
         }
         if !batch.stroke_start {
-            return if self.stamp.active.as_ref().is_some_and(|a| {
-                a.target == batch.target && a.stroke_id == batch.stroke_id
-            }) {
-                StampPreviewPreflight::Ready
-            } else {
-                StampPreviewPreflight::Deferred
+            let Some(active) = self.stamp.active.as_ref().filter(|a| a.target == batch.target && a.stroke_id == batch.stroke_id) else {
+                return StampPreviewPreflight::Deferred;
             };
+            let (extent, is_mask) = (self.target_extent(batch.target), matches!(batch.target, SourceTarget::Coverage(_)));
+            let raw_slice = if self.live_edit_frame.is_some() { dabs } else {
+                let start = batch.first_dab as usize;
+                let Some(slice) = dabs.get(start..start.saturating_add(batch.dab_count as usize)) else { return StampPreviewPreflight::Refused; };
+                slice
+            };
+            let (target_storage, promote) = if active.committed_slots.is_empty() { (active.storage, false) } else {
+                let active_dabs = binning::filter_active_dabs(&batch.style, raw_slice, extent);
+                if active_dabs.is_empty() { (active.storage, false) } else {
+                    let (mode, prom) = self.stamp.required_storage(batch.target, batch.stroke_id, &batch.style, &active_dabs, is_mask, self.device.working_space(), self.document_color.depth);
+                    if active.storage.is_reduced() && mode == StorageMode::Scalar { (active.storage, false) } else { (mode, prom) }
+                }
+            };
+            let aux_blocked = !batch.style.stamp_wet_mix() && !batch.stroke_id.is_transient()
+                && target_storage != StorageMode::Scalar
+                && (wet_edge(&batch.style, is_mask) || second_field(&batch.style, is_mask).is_some());
+            return if promote || aux_blocked || active.preview_dabs_require_promotion(&batch.style, raw_slice, extent, target_storage) {
+                StampPreviewPreflight::Refused
+            } else { StampPreviewPreflight::Ready };
         }
         if !self.frame_pace.allow_stamp_preview() {
             return StampPreviewPreflight::Deferred;
@@ -5276,16 +5486,20 @@ impl WgpuRasterizer {
             });
             let (pm, s_idx) = (c.storage, StorageMode::Scalar.index());
             let (p_res, s_res) = (mode_page_reserve(&c.batch.style, c.is_mask, pm, pm), scalar_page_reserve(&c.batch.style, c.is_mask, pm));
+            let partial_dry = dry_color_growth(&c.batch.style, c.is_mask)
+                && pm.rank() > StorageMode::Scalar.rank();
             if c.has_primary {
                 if let Some(rm) = st.reduced {
                     ensure(st, rm, 16);
                     ensure(st, pm, p_res);
-                    let src = st.modes[rm.index()].take().unwrap();
-                    st.modes[pm.index()].as_mut().unwrap().0.or_from(&src.0);
-                    st.modes[rm.index()] = Some(src);
+                    if !partial_dry {
+                        let src = st.modes[rm.index()].take().unwrap();
+                        st.modes[pm.index()].as_mut().unwrap().0.or_from(&src.0);
+                        st.modes[rm.index()] = Some(src);
+                    }
                     if pm.rank() > StorageMode::Scalar.rank() { st.reduced = None; }
                 }
-                if c.promote {
+                if c.promote && !partial_dry {
                     for prev in StorageMode::ALL {
                         if !c.resident_modes[prev.index()] || prev == pm || prev.is_reduced() {
                             continue;
@@ -5342,6 +5556,11 @@ impl WgpuRasterizer {
         allow_display_preview: bool,
     ) -> Result<PixelRect, GpuRasterError> {
         let range = &dabs[batch.first_dab as usize..][..batch.dab_count as usize];
+        if preview && let Some(active) = self.stamp.active.as_ref().filter(|a| a.target == batch.target && a.stroke_id == batch.stroke_id)
+            && active.preview_dabs_require_promotion(&batch.style, range, active.extent, active.storage)
+        {
+            return Ok(PixelRect::EMPTY);
+        }
         let is_mask = batch.target.is_coverage();
         let split = range.iter().any(|dab| dab.is_second_tip())
             .then(|| range.iter().partition::<Vec<Dab>, _>(|dab| dab.is_second_tip()));
@@ -5605,6 +5824,7 @@ impl WgpuRasterizer {
                 storage: planned_storage,
                 mixed_primaries: false,
                 reduced: next_reduced.take(),
+                saved_reduced: None,
                 constant_rgb,
                 grain_tile,
                 grain_axes,
@@ -5651,6 +5871,8 @@ impl WgpuRasterizer {
                 let active = self.stamp.active.as_mut().unwrap();
                 if active_empty {
                     active.storage = planned_storage;
+                    active.mixed_primaries = false;
+                    active.saved_reduced = None;
                 }
                 if !preview {
                     active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, paper_tooth, style.into_owned());
@@ -5735,12 +5957,22 @@ impl WgpuRasterizer {
                         self.stamp.clear_preview_for(Some(encoder.submission()));
                         let active = self.stamp.active.as_mut().unwrap();
                         active.storage = planned_storage;
+                        active.mixed_primaries = false;
                         active.reduced = next_reduced.take();
+                        active.saved_reduced = None;
                         if let Some(rgb) = first_fed_rgb(&style, slice, space) {
                             active.constant_rgb = rgb;
                         }
                     } else if promote_needed {
-                        self.promote_stamp_storage(encoder, planned_storage)?;
+                        if dry_color_growth(&style, is_mask) && planned_storage.rank() > StorageMode::Scalar.rank() {
+                            self.stamp.clear_preview_for(Some(encoder.submission()));
+                            let active = self.stamp.active.as_mut().unwrap();
+                            active.save_reduced_if_needed();
+                            active.storage = planned_storage;
+                            active.mixed_primaries = true;
+                        } else {
+                            self.promote_stamp_storage(encoder, planned_storage)?;
+                        }
                     } else {
                         self.stamp.active.as_mut().unwrap().reduced = next_reduced.take();
                     }
@@ -5751,6 +5983,9 @@ impl WgpuRasterizer {
                         );
                     }
                 }
+            }
+            if !preview && self.stamp.active.as_ref().is_some_and(|a| a.mixed_primaries) && dry_color_growth(&style, is_mask) {
+                self.convert_touched_dry_pages(encoder, &binned.touched_slots, extent, &mut batch_pages, &mut batch_page_rects, &mut batch_page_slots, &mut damage)?;
             }
 
             let storage = self.stamp.active.as_ref().unwrap().storage;

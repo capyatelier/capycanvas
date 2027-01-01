@@ -748,3 +748,216 @@ fn reduce_box_partial_dirty_mask_preserves_untouched_output_pixels() {
         }
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+fn assert_levels_1_to_8_match_cpu(
+    label: &str,
+    r: &mut WgpuRasterizer,
+    color: DocumentColor,
+    tid: SourceTarget,
+    page: [u32; 2],
+    base: Option<&wgpu::TextureView>,
+    valid_size: [u32; 2],
+    perceptual: bool,
+) {
+    assert_levels_match_cpu(label, r, color, tid, page, base, valid_size, perceptual, 0);
+    let full = dispatch_resolve(
+        r,
+        color,
+        tid,
+        page,
+        base,
+        ResolveRegion { size: valid_size, valid_size, ..ResolveRegion::full_page() },
+        None,
+    );
+    for level in 1..=2u32 {
+        let side = 1u32 << level;
+        let out_size = [valid_size[0].div_ceil(side), valid_size[1].div_ceil(side)];
+        let got = dispatch_resolve(
+            r,
+            color,
+            tid,
+            page,
+            base,
+            ResolveRegion {
+                size: out_size,
+                valid_size,
+                reduce_shift: level,
+                reduce_perceptual: perceptual,
+                ..ResolveRegion::full_page()
+            },
+            None,
+        );
+        let expected = cpu_reduce(&full, valid_size, level, perceptual, 0, color.space);
+        assert_pixels_close(&format!("{label} L{level} perc={perceptual}"), &got, &expected, 2e-4);
+    }
+}
+
+#[test]
+fn reduce_box_mixed_pages_seams_child_only_edge_and_partial_rebuild() {
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let base_pixels = pattern_base_f32();
+
+    for perceptual in [false, true] {
+        let blend = if perceptual { BlendSpace::Perceptual } else { BlendSpace::Linear };
+        let extent = [1025u32, 1024];
+        let view = crate::test_support::view(extent);
+        let mut style = stamp_style(BrushAccumulation::Flow, 0.85, blend, BrushBlendMode::Normal);
+        style.diameter = 512.0;
+        let (doc, mut r) = (doc_with_color(extent, color), WgpuRasterizer::new_native_headless(color).unwrap());
+        let tid = target(&doc);
+        let (_bt, bv) = make_rgba32f_base(&r, &base_pixels);
+        r.stamp.pools[StorageMode::Scalar.index()] = Some(BlockPool::with_max_slots(&r.device, &r.raster_tiers.paint, StorageMode::Scalar, 16));
+        r.stamp.pools[StorageMode::ColorSdr.index()] = Some(BlockPool::with_max_slots(&r.device, &r.raster_tiers.paint, StorageMode::ColorSdr, 16));
+        let red_init = [
+            make_dab([224.0, 224.0], 24.0, [0.9, 0.15, 0.1, 1.0], 0.8, 0.7),
+            make_dab([320.0, 128.0], 64.0, [0.9, 0.15, 0.1, 1.0], 0.8, 0.7),
+            make_dab([1024.0, 300.0], 96.0, [0.9, 0.15, 0.1, 1.0], 0.8, 0.7),
+        ];
+        submit_ready(&mut r, FramePacket { view, blend_space: blend, dabs: &red_init, dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 3, style.clone(), extent)], ..packet(doc.scene(), extent) }).unwrap();
+        let blue_p1 = [make_dab([400.0, 128.0], 64.0, [0.1, 0.25, 0.9, 1.0], 0.8, 0.7)];
+        submit_ready(&mut r, FramePacket { view, blend_space: blend, dabs: &blue_p1, dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent)], ..packet(doc.scene(), extent) }).unwrap();
+        assert_eq!(r.stamp.active.as_ref().unwrap().page_primary_mode([0, 0]), Some(StorageMode::Scalar));
+        assert_eq!(r.stamp.active.as_ref().unwrap().page_primary_mode([1, 0]), Some(StorageMode::ColorSdr));
+        submit_tip(&mut r, tid, &style, &[make_dab([384.0, 192.0], 120.0, [0.1, 0.8, 0.2, 1.0], 0.75, 0.4)], 3, extent);
+        for (tag, page) in [("mixed_far_corner_scalar", [0u32, 0]), ("mixed_color_preview", [1, 0])] {
+            assert_levels_1_to_8_match_cpu(tag, &mut r, color, tid, page, None, [PAGE_SIZE; 2], perceptual);
+            assert_levels_1_to_8_match_cpu(&format!("{tag}_base"), &mut r, color, tid, page, Some(&bv), [PAGE_SIZE; 2], perceptual);
+        }
+        assert_levels_1_to_8_match_cpu("mixed_moved_edge_scalar", &mut r, color, tid, [4, 1], None, [PAGE_SIZE; 2], perceptual);
+        assert_levels_1_to_8_match_cpu("mixed_moved_edge_scalar_base", &mut r, color, tid, [4, 1], Some(&bv), [1, PAGE_SIZE], perceptual);
+
+        let extent_r = [512u32, 256];
+        let view_r = crate::test_support::view(extent_r);
+        let (doc_r, mut rr) = (doc_with_color(extent_r, color), WgpuRasterizer::new_native_headless(color).unwrap());
+        let tid_r = target(&doc_r);
+        let (_btr, bvr) = make_rgba32f_base(&rr, &base_pixels);
+        let tip_r = second_tip_image(&mut rr, "test:rb-mixed-reduced-tip", |d| {
+            let t = (1.0 - d * d).clamp(0.0, 1.0);
+            ((t * t * t) * 255.0).round() as u8
+        });
+        let mut red_style = stamp_style(BrushAccumulation::Flow, 1.0, blend, BrushBlendMode::Normal);
+        red_style.tip = tip_r;
+        rr.stamp.pools[StorageMode::ReducedSingle.index()] = Some(BlockPool::with_max_slots(&rr.device, &rr.raster_tiers.paint, StorageMode::ReducedSingle, 16));
+        rr.stamp.pools[StorageMode::ColorSdr.index()] = Some(BlockPool::with_max_slots(&rr.device, &rr.raster_tiers.paint, StorageMode::ColorSdr, 16));
+        let red_dabs = [
+            make_dab([180.0, 128.0], 112.0, [0.85, 0.2, 0.15, 1.0], 0.025, 0.5),
+            make_dab([332.0, 128.0], 112.0, [0.85, 0.2, 0.15, 1.0], 0.025, 0.5),
+        ];
+        submit_ready(&mut rr, FramePacket { view: view_r, blend_space: blend, dabs: &red_dabs, dab_batches: &[make_batch(tid_r, 1, DabBatchKind::Persistent, true, false, 0, 2, red_style.clone(), extent_r)], ..packet(doc_r.scene(), extent_r) }).unwrap();
+        assert_eq!(rr.stamp.active.as_ref().unwrap().storage, StorageMode::ReducedSingle);
+        let blue_r = [make_dab([352.0, 128.0], 48.0, [0.1, 0.25, 0.9, 1.0], 0.5, 0.5)];
+        submit_ready(&mut rr, FramePacket { view: view_r, blend_space: blend, dabs: &blue_r, dab_batches: &[make_batch(tid_r, 1, DabBatchKind::Persistent, false, false, 0, 1, red_style, extent_r)], ..packet(doc_r.scene(), extent_r) }).unwrap();
+        assert_eq!(rr.stamp.active.as_ref().unwrap().page_primary_mode([0, 0]), Some(StorageMode::ReducedSingle));
+        assert_eq!(rr.stamp.active.as_ref().unwrap().page_primary_mode([1, 0]), Some(StorageMode::ColorSdr));
+        for (tag, page) in [("mixed_reduced_seam_p0", [0u32, 0]), ("mixed_reduced_seam_p1", [1, 0])] {
+            assert_levels_1_to_8_match_cpu(tag, &mut rr, color, tid_r, page, Some(&bvr), [PAGE_SIZE; 2], perceptual);
+        }
+
+        let extent2 = [768u32, 256];
+        let view2 = crate::test_support::view(extent2);
+        let (doc2, mut r2) = (doc_with_color(extent2, color), WgpuRasterizer::new_native_headless(color).unwrap());
+        let tid2 = target(&doc2);
+        let (_bt2, bv2) = make_rgba32f_base(&r2, &base_pixels);
+        let tip = second_tip_image(&mut r2, "test:rb-mixed-second", |d| ((1.0 - d).clamp(0.0, 1.0) * 255.0) as u8);
+        let mut sec_style = second_tip_style(SecondBrushJoin::Normal, 0.85, tip);
+        sec_style.blend_space = blend;
+        let sec_dabs = [
+            make_dab([32.0, 32.0], 36.0, [0.9, 0.15, 0.1, 1.0], 0.8, 0.7),
+            make_dab([288.0, 32.0], 36.0, [0.9, 0.15, 0.1, 1.0], 0.8, 0.7),
+            second_hit(544.0, 32.0, 36.0),
+        ];
+        submit_ready(&mut r2, FramePacket { view: view2, blend_space: blend, dabs: &sec_dabs, dab_batches: &[make_batch(tid2, 1, DabBatchKind::Persistent, true, false, 0, 3, sec_style.clone(), extent2)], ..packet(doc2.scene(), extent2) }).unwrap();
+        let sec_blue = [make_dab([352.0, 96.0], 36.0, [0.1, 0.25, 0.9, 1.0], 0.8, 0.7)];
+        submit_ready(&mut r2, FramePacket { view: view2, blend_space: blend, dabs: &sec_blue, dab_batches: &[make_batch(tid2, 1, DabBatchKind::Persistent, false, false, 0, 1, sec_style, extent2)], ..packet(doc2.scene(), extent2) }).unwrap();
+        for (tag, page) in [("mixed_sec_scalar", [0u32, 0]), ("mixed_sec_color", [1, 0]), ("mixed_sec_child_only", [2, 0])] {
+            assert_levels_1_to_8_match_cpu(tag, &mut r2, color, tid2, page, Some(&bv2), [PAGE_SIZE; 2], perceptual);
+        }
+
+        let edge_ext = [257u32, 259];
+        let edge_view = crate::test_support::view(edge_ext);
+        let (doc3, mut r3) = (doc_with_color(edge_ext, color), WgpuRasterizer::new_native_headless(color).unwrap());
+        let tid3 = target(&doc3);
+        let (_bt3, bv3) = make_rgba32f_base(&r3, &base_pixels);
+        let edge_style = stamp_style(BrushAccumulation::Flow, 0.85, blend, BrushBlendMode::Normal);
+        let edge_red = [
+            make_dab([64.0, 64.0], 36.0, [0.9, 0.2, 0.1, 1.0], 0.8, 0.6),
+            make_dab([250.0, 252.0], 48.0, [0.9, 0.2, 0.1, 1.0], 0.8, 0.6),
+        ];
+        submit_ready(&mut r3, FramePacket { view: edge_view, blend_space: blend, dabs: &edge_red, dab_batches: &[make_batch(tid3, 1, DabBatchKind::Persistent, true, false, 0, 2, edge_style.clone(), edge_ext)], ..packet(doc3.scene(), edge_ext) }).unwrap();
+        let edge_blue = [make_dab([256.0, 257.0], 18.0, [0.1, 0.7, 0.9, 1.0], 0.8, 0.6)];
+        submit_ready(&mut r3, FramePacket { view: edge_view, blend_space: blend, dabs: &edge_blue, dab_batches: &[make_batch(tid3, 1, DabBatchKind::Persistent, false, false, 0, 1, edge_style, edge_ext)], ..packet(doc3.scene(), edge_ext) }).unwrap();
+        for (page, valid_size) in [([0u32, 0], [256u32, 256]), ([1, 0], [1, 256]), ([0, 1], [256, 3]), ([1, 1], [1, 3])] {
+            assert_levels_1_to_8_match_cpu(&format!("mixed_257x259_{page:?}"), &mut r3, color, tid3, page, Some(&bv3), valid_size, perceptual);
+        }
+    }
+
+    let extent = [512u32, 256];
+    let view = crate::test_support::view(extent);
+    let (doc, mut r) = (doc_with_color(extent, color), WgpuRasterizer::new_native_headless(color).unwrap());
+    let tid = target(&doc);
+    let (_bt, bv) = make_rgba32f_base(&r, &base_pixels);
+    let style = stamp_style(BrushAccumulation::Flow, 0.85, BlendSpace::Perceptual, BrushBlendMode::Normal);
+    let step1 = [
+        make_dab([224.0, 224.0], 24.0, [0.9, 0.15, 0.1, 1.0], 0.9, 0.8),
+        make_dab([288.0, 32.0], 24.0, [0.9, 0.15, 0.1, 1.0], 0.9, 0.8),
+    ];
+    submit_ready(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &step1, dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)], ..packet(doc.scene(), extent) }).unwrap();
+    let p0_before_l4 = dispatch_resolve(&mut r, color, tid, [0, 0], Some(&bv), ResolveRegion { size: [16, 16], valid_size: [PAGE_SIZE; 2], reduce_shift: 4, reduce_perceptual: true, ..ResolveRegion::full_page() }, None);
+    let step2 = [make_dab([32.0, 32.0], 24.0, [0.1, 0.25, 0.9, 1.0], 0.9, 0.8)];
+    let b2 = make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent);
+    let p2 = FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &step2, dab_batches: std::slice::from_ref(&b2), ..packet(doc.scene(), extent) };
+    while matches!(r.submission_turn(p2, None), layer_render::SubmissionTurn::Held) {
+        r.poll_pending(view).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    r.stamp.begin_frame(p2.dab_batches);
+    {
+        let mut enc = submission::CommandEncoder::new(&r.device, &wgpu::CommandEncoderDescriptor { label: Some("partial-dirty-step2") });
+        r.encode_stamp_batch(&mut enc, &b2, &step2, false, view, false).unwrap();
+        r.uploads.finish(&enc);
+        enc.submit(&r.queue);
+        complete(&r);
+    }
+    let mask0 = r.stamp_frame_slot_mask(tid, [0, 0]).unwrap();
+    assert_eq!(mask0 & ((1 << 0) | (1 << 15)), (1 << 0) | (1 << 15), "converted page marks both hit and old slot dirty");
+    assert!(r.stamp_frame_slot_mask(tid, [1, 0]).is_none(), "untouched scalar page has no dirty slot mask");
+    let rebuilt_l4 = dispatch_resolve(&mut r, color, tid, [0, 0], Some(&bv), ResolveRegion { size: [16, 16], valid_size: [PAGE_SIZE; 2], reduce_shift: 4, reduce_perceptual: true, slot_mask: 0xffff, ..ResolveRegion::full_page() }, None);
+    let mut partial_tex = p0_before_l4;
+    let partial_updated = dispatch_resolve(&mut r, color, tid, [0, 0], Some(&bv), ResolveRegion { size: [16, 16], valid_size: [PAGE_SIZE; 2], reduce_shift: 4, reduce_perceptual: true, slot_mask: mask0, ..ResolveRegion::full_page() }, Some([0.0; 4]));
+    for oy in 0..16u32 {
+        for ox in 0..16u32 {
+            let bit = 1u16 << ((oy / 4) * 4 + (ox / 4));
+            if (mask0 & bit) != 0 {
+                partial_tex[(oy * 16 + ox) as usize] = partial_updated[(oy * 16 + ox) as usize];
+            }
+        }
+    }
+    assert_pixels_close("partial_dirty_matches_forced_rebuild_L4", &partial_tex, &rebuilt_l4, 2e-4);
+
+    let step3 = [make_dab([96.0, 32.0], 18.0, [0.1, 0.85, 0.2, 1.0], 0.9, 0.8)];
+    let b3 = make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style, extent);
+    r.stamp.begin_frame(std::slice::from_ref(&b3));
+    {
+        let mut enc = submission::CommandEncoder::new(&r.device, &wgpu::CommandEncoderDescriptor { label: Some("partial-dirty-step3") });
+        r.encode_stamp_batch(&mut enc, &b3, &step3, false, view, false).unwrap();
+        r.uploads.finish(&enc);
+        enc.submit(&r.queue);
+        complete(&r);
+    }
+    let mask3 = r.stamp_frame_slot_mask(tid, [0, 0]).unwrap();
+    assert_eq!(mask3, 1 << 1, "post-conversion step marks only the newly hit slot dirty");
+    let rebuilt3_l4 = dispatch_resolve(&mut r, color, tid, [0, 0], Some(&bv), ResolveRegion { size: [16, 16], valid_size: [PAGE_SIZE; 2], reduce_shift: 4, reduce_perceptual: true, slot_mask: 0xffff, ..ResolveRegion::full_page() }, None);
+    let partial3 = dispatch_resolve(&mut r, color, tid, [0, 0], Some(&bv), ResolveRegion { size: [16, 16], valid_size: [PAGE_SIZE; 2], reduce_shift: 4, reduce_perceptual: true, slot_mask: mask3, ..ResolveRegion::full_page() }, Some([0.0; 4]));
+    for oy in 0..16u32 {
+        for ox in 0..16u32 {
+            let bit = 1u16 << ((oy / 4) * 4 + (ox / 4));
+            if (mask3 & bit) != 0 {
+                partial_tex[(oy * 16 + ox) as usize] = partial3[(oy * 16 + ox) as usize];
+            }
+        }
+    }
+    assert_pixels_close("two_step_partial_dirty_matches_forced_rebuild_L4", &partial_tex, &rebuilt3_l4, 2e-4);
+    assert_levels_1_to_8_match_cpu("mixed_after_partial_p0", &mut r, color, tid, [0, 0], Some(&bv), [PAGE_SIZE; 2], true);
+    assert_levels_1_to_8_match_cpu("mixed_after_partial_p1", &mut r, color, tid, [1, 0], Some(&bv), [PAGE_SIZE; 2], true);
+}
