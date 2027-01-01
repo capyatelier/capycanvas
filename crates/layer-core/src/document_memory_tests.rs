@@ -655,3 +655,30 @@ fn a_full_tile_table_reads_aliased_history_tiles_again_with_exact_rows() {
         "the table holds exactly its capacity: later history tiles and every authored tile are read again");
     assert_eq!(document_rows(&memory),expected,"aliased tiles charge their shared blob once, authored when any authored revision holds it");
 }
+
+#[test]
+fn a_stroke_in_a_large_drawing_checks_only_the_tiles_it_changed() {
+    use crate::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileKey};
+    use crate::package::resources::DESCRIBED_TILES;
+    let document=Document::new(crate::PortableId::random(),8*TILE_SIZE,8*TILE_SIZE,DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+    let target=document.working.target.unwrap();let occupied=document.artwork.occurrences.id(document.scene().order()[0]).unwrap();
+    let descriptor=RasterPlane::Color.descriptor(Default::default());
+    let blob=|value:u8|TileBlob::encode(descriptor,&vec![value;(TILE_SIZE*TILE_SIZE*4) as usize]).unwrap();
+    let key=|index:u32|TileKey {plane:RasterPlane::Color,coordinate:[index%8,index/8]};
+    let painted=(0..64).map(|index|(key(index),RasterTile::backed(blob(index as u8)))).collect::<Vec<_>>();
+    let with=|tile:RasterTile|RasterRevision::backed(RasterData {tiles:painted.iter().map(|(at,held)|(*at,if *at==key(9) {tile.clone()} else {held.clone()})).collect(),..Default::default()});
+    let mut editor=Editor::new(document);
+    editor.perform(Edit::SetRaster {target,revision:with(painted[9].1.clone())}).unwrap();
+    let described=|editor:&mut Editor,step:&mut dyn FnMut(&mut Editor)| {DESCRIBED_TILES.with(|tiles|tiles.set(0));step(editor);DESCRIBED_TILES.with(std::cell::Cell::get)};
+    for tile in [RasterTile::pending(descriptor),RasterTile::backed(blob(200))] {
+        assert!(described(&mut editor,&mut |editor|editor.perform(Edit::SetRaster {target,revision:with(tile.clone())}).unwrap())<8,"the stroke describes the tile it replaced, not the whole drawing");
+        assert!(described(&mut editor,&mut |editor|assert!(editor.undo().unwrap()))<8 && described(&mut editor,&mut |editor|assert!(editor.redo().unwrap()))<8);
+    }
+    let held=painted[3].1.wait_backing().unwrap().resource_id();
+    for taken in [held,occupied] {
+        let checkpoint=editor.checkpoint();
+        assert!(editor.document().clone().apply(Edit::SetRaster {target,revision:with(RasterTile::backed(blob(201).alias(taken)))}).is_err(),"a new tile cannot take an identity the drawing uses");
+        assert!(editor.perform(Edit::SetRaster {target,revision:with(RasterTile::backed(blob(201).alias(taken)))}).is_err());
+        assert_eq!(editor.checkpoint(),checkpoint);
+    }
+}

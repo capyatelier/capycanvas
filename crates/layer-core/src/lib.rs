@@ -3171,6 +3171,12 @@ impl Document {
             SourceTarget::Selection(_) => None,
         }
     }
+    fn added_tiles(&self, target: SourceTarget, data: &raster::RasterData) -> std::collections::HashSet<PortableId, authored::vector::IdBuild> {
+        let current = self.target_raster(target).and_then(raster::RasterRevision::try_data).and_then(Result::ok);
+        data.tiles.iter()
+            .filter(|(key, tile)| current.as_ref().and_then(|current| current.tiles.get(key)).is_none_or(|current| !current.same_capture(tile)))
+            .filter_map(|(_, tile)| tile.resource_id_if_backed()).collect()
+    }
     pub(crate) fn swap_raster(&mut self, target: SourceTarget, revision: raster::RasterRevision) -> Result<Edit, DocumentError> {
         let next_revision = self.revision.checked_add(1).ok_or(DocumentError::InvalidLayerOperation("Document revision exhausted"))?;
         let raster = self.target_raster_mut(target).ok_or(DocumentError::MissingTarget(target))?;
@@ -3195,11 +3201,11 @@ impl Document {
                     self.composition().color,
                 )
                 .map_err(DocumentError::InvalidArtwork)?;
-                if data.tiles.values().any(|tile|tile.try_backing().is_some_and(|tile|tile.is_ok_and(|tile|self.scene_index.has_authored_id(tile.resource_id())))) {
-                    return Err(DocumentError::InvalidArtwork("Object and resource identities overlap".into()));
+                let added=self.added_tiles(*target,&data);
+                if !added.is_empty() {
+                    let mut roots=RootInventory::default();roots.document(self);roots.rasters.push(revision);
+                    roots.validate_added(&added).map_err(DocumentError::InvalidArtwork)?;
                 }
-                let mut roots=RootInventory::default();roots.document(self);roots.rasters.push(revision);
-                roots.validate_resources().map_err(DocumentError::InvalidArtwork)?;
             }
             return self.swap_raster(*target, revision.clone());
         }
@@ -4478,7 +4484,10 @@ impl Editor {
         protect: bool,
     ) -> Result<(Document, HistoryEntry), DocumentError> {
         let mut incoming=RootInventory::default();edit.roots(&mut incoming);
-        let resources=incoming.resource_ids();
+        let resources=match &edit {
+            Edit::SetRaster {target,revision}=>revision.try_data().and_then(Result::ok).map(|data|self.document.added_tiles(*target,&data)).unwrap_or_default(),
+            _=>incoming.resource_ids(),
+        };
         let mut retained=RootInventory::default();
         if !resources.is_empty() || !incoming.images.is_empty() || incoming.record_ids.iter().any(|id|!self.document.scene_index.has_authored_id(*id)) {
             for entry in self.undo.iter().chain(&self.redo) {entry.edit.roots(&mut retained);}
@@ -4499,7 +4508,7 @@ impl Editor {
         retained.document(&self.document);
         let added_assets=!incoming.retained_assets(&retained);
         edit.roots(&mut retained);
-        retained.validate_added(&resources).map_err(DocumentError::InvalidArtwork)?;
+        if !resources.is_empty() || !matches!(edit,Edit::SetRaster {..}) {retained.validate_added(&resources).map_err(DocumentError::InvalidArtwork)?;}
         let already_stored = matches!(&edit, Edit::SetRaster { revision, .. } if revision.host_backed());
         let mut candidate = self.document.clone();
         let inverse = HistoryEntry::new(candidate.apply_inner(edit, protect)?, self.checkpoint);

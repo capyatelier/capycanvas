@@ -76,6 +76,8 @@ fn compress(bytes: &[u8], raw: impl FnOnce() -> Arc<[u8]>) -> EncodedBytes {
     else { EncodedBytes { encoding: ResourceEncoding::Raw, bytes: raw() } }
 }
 
+#[cfg(test)]
+std::thread_local! {pub(crate) static DESCRIBED_TILES: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};}
 #[derive(Clone, Debug)]
 pub enum Payload { Tile(Arc<TileBlob>), Bytes(Resource<[u8]>), Code(Resource<str>), Encoded(Resource<[u8]>), Opaque(Arc<crate::authored::OpaqueResource>) }
 impl Payload {
@@ -401,6 +403,7 @@ impl ResourceInventory {
     pub fn tile(&mut self, tile: Arc<TileBlob>) -> Result<Value, String> {
         let id = tile.resource_id();
         if self.entries.get(&id).is_some_and(|entry| matches!(&entry.payload, Payload::Tile(inserted) if Arc::ptr_eq(inserted, &tile))) {return Ok(reference(id));}
+        #[cfg(test)] DESCRIBED_TILES.with(|tiles|tiles.set(tiles.get()+1));
         let data = encode_descriptor(tile.descriptor)?;
         self.insert(ResourceEntry { kind:"capy.raster-tile/1", data, raw_encoding:"capy.lz4-tile/1", payload:Payload::Tile(tile) })
     }
