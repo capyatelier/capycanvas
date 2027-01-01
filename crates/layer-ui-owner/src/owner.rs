@@ -22211,26 +22211,26 @@ mod tests {
         };
 
         let (mut h, center) = setup_vignette();
-        let diag = [center[0] + 10.0, center[1] + 10.0];
+        let diag = [center[0] + 16.0, center[1] + 16.0];
         assert!(
             h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(diag),
-            "14.1pt diagonal point outside 12pt radius must be admitted to edge strip: center={center:?} diag={diag:?}",
+            "22.6pt diagonal point outside the 22pt finger radius must be admitted to edge strip: center={center:?} diag={diag:?}",
         );
         h.content_touches = 0;
         h.send_touch(&[(0, ctk::PointerPhase::Down, diag)]);
         h.send_touch(&[(0, ctk::PointerPhase::Move, [diag[0], diag[1] + 35.0])]);
         h.send_touch(&[(0, ctk::PointerPhase::Up, [diag[0], diag[1] + 35.0])]);
-        assert_eq!(h.content_touches, 0, "14.1pt diagonal drag above Filters sheet must claim edge with zero content phases");
+        assert_eq!(h.content_touches, 0, "22.6pt diagonal drag above Filters sheet must claim edge with zero content phases");
 
         let (mut h2, center2) = setup_vignette();
-        let inside = [center2[0] + 10.0, center2[1]];
+        let inside = [center2[0] + 20.0, center2[1]];
         assert!(
             !h2.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(inside),
-            "10pt point inside 12pt handle radius must be excluded from edge claim",
+            "20pt point inside the 22pt finger radius must be excluded from edge claim",
         );
         h2.content_touches = 0;
         let emitted = h2.send_touch(&[(0, ctk::PointerPhase::Down, inside)]);
-        assert_eq!(emitted.len(), 1, "10pt point inside handle radius routes directly to canvas handle");
+        assert_eq!(emitted.len(), 1, "20pt point inside handle radius routes directly to canvas handle");
         let _ = h2.send_touch(&[(0, ctk::PointerPhase::Move, [inside[0], inside[1] - 30.0])]);
         let _ = h2.send_touch(&[(0, ctk::PointerPhase::Up, [inside[0], inside[1] - 30.0])]);
         h2.settle();
