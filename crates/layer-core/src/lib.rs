@@ -3193,6 +3193,27 @@ impl Document {
         self.revision = next_revision;
         Ok(inverse)
     }
+    fn apply_set_raster(&mut self, target: SourceTarget, revision: raster::RasterRevision, validate_added: bool) -> Result<Edit, DocumentError> {
+        let _ = self.revision.checked_add(1).ok_or(DocumentError::InvalidLayerOperation("Document revision exhausted"))?;
+        if let Some(Ok(data)) = revision.try_data() {
+            data.validate_index(
+                self.scene().target_extent(target),
+                matches!(target, SourceTarget::Coverage(_)),
+                self.composition().color,
+            )
+            .map_err(DocumentError::InvalidArtwork)?;
+            if validate_added {
+                let added = self.added_tiles(target, &data);
+                if !added.is_empty() {
+                    let mut roots = RootInventory::default();
+                    roots.document(self);
+                    roots.rasters.push(&revision);
+                    roots.validate_added(&added).map_err(DocumentError::InvalidArtwork)?;
+                }
+            }
+        }
+        self.swap_raster(target, revision)
+    }
     pub fn apply(&mut self, edit: Edit) -> Result<Edit, DocumentError> { self.apply_inner(edit, true) }
     pub(crate) fn apply_history(&mut self, edit: Edit) -> Result<Edit, DocumentError> { self.apply_inner(edit, false) }
     fn apply_inner(&mut self, edit: Edit, protect: bool) -> Result<Edit, DocumentError> {
@@ -3202,21 +3223,8 @@ impl Document {
                 .ok_or(DocumentError::InvalidLayerOperation(
                     "Document revision exhausted",
                 ))?;
-        if let Edit::SetRaster { target, revision } = &edit {
-            if let Some(Ok(data)) = revision.try_data() {
-                data.validate_index(
-                    self.scene().target_extent(*target),
-                    matches!(target, SourceTarget::Coverage(_)),
-                    self.composition().color,
-                )
-                .map_err(DocumentError::InvalidArtwork)?;
-                let added=self.added_tiles(*target,&data);
-                if !added.is_empty() {
-                    let mut roots=RootInventory::default();roots.document(self);roots.rasters.push(revision);
-                    roots.validate_added(&added).map_err(DocumentError::InvalidArtwork)?;
-                }
-            }
-            return self.swap_raster(*target, revision.clone());
+        if let Edit::SetRaster { target, revision } = edit {
+            return self.apply_set_raster(target, revision, true);
         }
         if edit.keeps_layout_and_attachments(self) {
             edit.validate_occurrence_values(self)?;
@@ -3947,25 +3955,26 @@ impl<'a> RootInventory<'a> {
         ids
     }
     pub(crate) fn validate_resources(&self)->Result<(),String> {
-        self.collect_resources_matching(None).map(|_| ())
+        self.collect_resources_matching(None,true).map(|_| ())
     }
     fn validate_added(&self,added:&std::collections::HashSet<PortableId, authored::vector::IdBuild>)->Result<(),String> {
-        self.collect_resources_matching(Some(added))?;
+        self.collect_resources_matching(Some(added),false)?;
         if added.iter().any(|id|self.has_authored_id(*id)) {return Err("Object and resource identities overlap".into());}
         Ok(())
     }
     pub(crate) fn collect_resources(&self)->Result<CollectedResources<'a>,String> {
-        self.collect_resources_matching(None)
+        self.collect_resources_matching(None,true)
     }
-    pub(crate) fn collect_resources_matching(&self, filter: Option<&std::collections::HashSet<PortableId, authored::vector::IdBuild>>)->Result<CollectedResources<'a>,String> {
+    pub(crate) fn collect_resources_matching(&self, filter: Option<&std::collections::HashSet<PortableId, authored::vector::IdBuild>>, describe_tiles: bool)->Result<CollectedResources<'a>,String> {
         use package::{effect_records::ResourceWriter, resources::ResourceEntry};
         let keep = |id: PortableId| filter.is_none_or(|w| w.contains(&id));
         let mut resources=package::resources::ResourceInventory::default();
+        let mut tiles=Vec::new();
         let mut sources=BTreeSet::new();let mut rasters=BTreeSet::new();let mut programs=BTreeSet::new();
         let mut seen_tiles=std::collections::HashSet::<u64, authored::vector::IdBuild>::default();
         for source in &self.sources {
             if !sources.insert(Arc::as_ptr(source) as usize) {continue;}
-            for tile in source.tiles.values() {if keep(tile.resource_id()) {resources.tile(tile.clone())?;}}
+            for tile in source.tiles.values() {if keep(tile.resource_id()) {tiles.push(tile.clone());}}
             if let color::ColorProfile::Icc(p) = &source.interpretation.profile && keep(p.id()) {resources.profile(&source.interpretation.profile)?;}
         }
         for raster in &self.rasters {
@@ -3973,7 +3982,7 @@ impl<'a> RootInventory<'a> {
             if let Some(Ok(data))=raster.try_data() {
                 for tile in data.tiles.values() {
                     if !seen_tiles.insert(tile.identity()) {continue;}
-                    if let Some(Ok(blob))=tile.try_backing_if(keep) {resources.tile(blob)?;}
+                    if let Some(Ok(blob))=tile.try_backing_if(keep) {tiles.push(blob);}
                 }
             }
         }
@@ -4029,6 +4038,21 @@ impl<'a> RootInventory<'a> {
                 _ => {}
             }
         }
+        let preserved=self.extensions.iter().flat_map(|e| e.resources.values())
+            .chain(self.vectors.iter().flat_map(|v| v.slots().iter()).filter_map(|s| match s { authored::vector::Slot::Resource(r) => Some(r), _ => None }))
+            .chain(self.preserved_vectors.iter().flat_map(|p| p.1.iter()).filter_map(|s| match s { authored::vector::Slot::Resource(r) => Some(r), _ => None }))
+            .filter(|resource| keep(resource.id)).collect::<Vec<_>>();
+        let mut shared=chunks.keys().copied().chain(preserved.iter().map(|resource| resource.id)).collect::<std::collections::HashSet<_, authored::vector::IdBuild>>();
+        let mut owners=std::collections::HashMap::<PortableId, &Arc<raster::TileBlob>, authored::vector::IdBuild>::default();
+        for tile in tiles.iter().filter(|_| !describe_tiles) {
+            let id=tile.resource_id();
+            if owners.insert(id,tile).is_some_and(|previous| !Arc::ptr_eq(previous,tile)) {shared.insert(id);}
+        }
+        for tile in &tiles {
+            let id=tile.resource_id();
+            if describe_tiles || shared.contains(&id) || resources.entries.contains_key(&id) || resources.selection_chunks.contains_key(&id) {resources.tile(tile.clone())?;}
+            else {package::resources::descriptor_fields(tile.descriptor)?;}
+        }
         for (id, chunk) in &chunks {
             if resources.selection_chunks.contains_key(id) {
                 return Err("Conflicting immutable vector chunk identity".into());
@@ -4038,11 +4062,7 @@ impl<'a> RootInventory<'a> {
             }
         }
         let mut opaque=BTreeMap::new();
-        for resource in self.extensions.iter().flat_map(|e| e.resources.values())
-            .chain(self.vectors.iter().flat_map(|v| v.slots().iter()).filter_map(|s| match s { authored::vector::Slot::Resource(r) => Some(r), _ => None }))
-            .chain(self.preserved_vectors.iter().flat_map(|p| p.1.iter()).filter_map(|s| match s { authored::vector::Slot::Resource(r) => Some(r), _ => None }))
-        {
-            if !keep(resource.id) { continue; }
+        for resource in preserved {
             if let Some(chunk) = chunks.get(&resource.id) {
                 resources.vector_bytes(&chunk.wire_bytes(resource.id), serde_json::json!({"records": chunk.records().len()}))?;
             }
@@ -4080,11 +4100,13 @@ impl<'a> RootInventory<'a> {
             .chain(self.profiles.iter().filter_map(|p|if let color::ColorProfile::Icc(s)=p{Some((5,s.as_ptr() as usize as u64))}else{None})).collect()
     }
     fn retained_assets(&self, retained:&Self)->bool {
+        let incoming=self.asset_ownership();
+        if incoming.is_empty() {return true;}
         let mut owned=retained.asset_ownership();
         for program in &self.programs {
             if retained.programs.iter().any(|previous|Self::same_program_ownership(previous,program)) {owned.insert((4,Arc::as_ptr(program) as usize as u64));}
         }
-        self.asset_ownership().is_subset(&owned)
+        incoming.is_subset(&owned)
     }
     fn same_program_ownership(a:&Arc<EffectProgram>,b:&Arc<EffectProgram>)->bool {
         Arc::ptr_eq(a,b) || a==b && std::iter::once(&a.wgsl).chain(a.lookups.iter().map(|lookup|&lookup.wgsl))
@@ -4501,8 +4523,10 @@ impl Editor {
         if !resources.is_empty() || !incoming.images.is_empty() || incoming.record_ids.iter().any(|id|!self.document.scene_index.has_authored_id(*id)) {
             for entry in self.undo.iter().chain(&self.redo) {entry.edit.roots(&mut retained);}
             if resources.iter().any(|id|self.document.scene_index.has_authored_id(*id) || retained.has_authored_id(*id)) {return Err(DocumentError::InvalidArtwork("Object and resource identities overlap with retained history".into()));}
-            let resources=retained.resource_ids();
-            if incoming.record_ids.iter().any(|id|resources.contains(id)) || incoming.images.iter().any(|image|resources.contains(&image.id())) {return Err(DocumentError::InvalidArtwork("Object and resource identities overlap with retained history".into()));}
+            if !incoming.record_ids.is_empty() || !incoming.images.is_empty() {
+                let resources=retained.resource_ids();
+                if incoming.record_ids.iter().any(|id|resources.contains(id)) || incoming.images.iter().any(|image|resources.contains(&image.id())) {return Err(DocumentError::InvalidArtwork("Object and resource identities overlap with retained history".into()));}
+            }
         }
         if !incoming.images.is_empty() {
             let mut images=BTreeMap::new();
@@ -4519,11 +4543,22 @@ impl Editor {
         edit.roots(&mut retained);
         if !resources.is_empty() || !matches!(edit,Edit::SetRaster {..}) {retained.validate_added(&resources).map_err(DocumentError::InvalidArtwork)?;}
         let already_stored = matches!(&edit, Edit::SetRaster { revision, .. } if revision.host_backed());
-        let mut candidate = self.document.clone();
-        let inverse = HistoryEntry::new(candidate.apply_inner(edit, protect)?, self.checkpoint);
-        candidate.admit_saved_tiles(self.document.saved_tiles())?;
-        let mut restored = candidate.clone();
-        let forward = HistoryEntry::new(restored.apply_history(inverse.edit.clone())?, self.checkpoint);
+        let (mut candidate, inverse, forward) = if let Edit::SetRaster { target, revision } = edit {
+            let mut candidate = self.document.clone();
+            let inverse_edit = candidate.apply_set_raster(target, revision.clone(), false)?;
+            candidate.admit_saved_tiles(self.document.saved_tiles())?;
+            candidate.revision.checked_add(1).ok_or(DocumentError::InvalidLayerOperation("Document revision exhausted"))?;
+            let inverse = HistoryEntry::new(inverse_edit, self.checkpoint);
+            let forward = (!already_stored).then(|| HistoryEntry::new(Edit::SetRaster { target, revision }, self.checkpoint));
+            (candidate, inverse, forward)
+        } else {
+            let mut candidate = self.document.clone();
+            let inverse = HistoryEntry::new(candidate.apply_inner(edit, protect)?, self.checkpoint);
+            candidate.admit_saved_tiles(self.document.saved_tiles())?;
+            let mut restored = candidate.clone();
+            let forward = HistoryEntry::new(restored.apply_history(inverse.edit.clone())?, self.checkpoint);
+            (candidate, inverse, Some(forward))
+        };
         let inventory=if added_assets && admission {
             let current = self.retained_tiles();
             let prospective = self.retained_tiles_for(&candidate, true);
@@ -4533,7 +4568,7 @@ impl Editor {
             }
             Some(prospective)
         }else{None};
-        if !already_stored && (self.admission_charge(&self.document, &forward) > budget || self.admission_charge(&candidate, &inverse) > budget) {
+        if let Some(forward) = forward && (self.admission_charge(&self.document, &forward) > budget || self.admission_charge(&candidate, &inverse) > budget) {
             return Err(DocumentError::MemoryBudgetExceeded);
         }
         if let Some(inventory)=inventory {candidate.memory.cache_preview(inventory);}

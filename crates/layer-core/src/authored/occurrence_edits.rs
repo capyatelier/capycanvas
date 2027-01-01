@@ -63,7 +63,7 @@ fn remap_imported_resources(document: &Document, history: &[&Edit], edits: &mut 
             .copied()
             .collect();
         if wanted.is_empty() { return Ok(()); }
-        let dest = dest_roots.collect_resources_matching(Some(&wanted)).map_err(DocumentError::InvalidArtwork)?;
+        let dest = dest_roots.collect_resources_matching(Some(&wanted),true).map_err(DocumentError::InvalidArtwork)?;
         let dest_record_ids: std::collections::HashSet<PortableId, vector::IdBuild> = dest_roots.record_ids.iter().copied().collect();
         let batch_record_ids: std::collections::HashSet<PortableId, vector::IdBuild> = batch_roots.record_ids.iter().copied().collect();
         let mut remap = BTreeMap::<PortableId, PortableId>::new();

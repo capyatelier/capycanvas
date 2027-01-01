@@ -682,3 +682,133 @@ fn a_stroke_in_a_large_drawing_checks_only_the_tiles_it_changed() {
         assert_eq!(editor.checkpoint(),checkpoint);
     }
 }
+
+#[test]
+fn raster_swap_describes_zero_tiles_when_ids_are_unique() {
+    use crate::package::resources::DESCRIBED_TILES;
+    use crate::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, RasterTiles, TileKey};
+    let document = Document::new(
+        crate::PortableId::random(),
+        16 * TILE_SIZE,
+        16 * TILE_SIZE,
+        DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let target = document.working.target.unwrap();
+    let descriptor = RasterPlane::Color.descriptor(Default::default());
+    let base = TileBlob::encode(descriptor, &vec![42u8; (TILE_SIZE * TILE_SIZE * 4) as usize]).unwrap();
+    let mut tiles = RasterTiles::default();
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [x, y] }, RasterTile::backed(base.alias(crate::PortableId::random())));
+        }
+    }
+    let mut editor = Editor::new(document);
+    editor.perform(Edit::SetRaster { target, revision: RasterRevision::backed(RasterData { tiles: tiles.clone(), watercolor: None }) }).unwrap();
+    let step = |editor: &Editor, seed: u8, col: u32| {
+        let blob = TileBlob::encode(descriptor, &vec![seed; (TILE_SIZE * TILE_SIZE * 4) as usize]).unwrap();
+        let mut next = (*editor.document().target_raster(target).unwrap().try_data().unwrap().unwrap()).clone();
+        for y in 0..16u32 {
+            next.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [col, y] }, RasterTile::backed(blob.alias(crate::PortableId::random())));
+        }
+        RasterRevision::backed(next)
+    };
+    let r1 = step(&editor, 10, 0);
+    editor.perform(Edit::SetRaster { target, revision: r1 }).unwrap();
+    let r2 = step(&editor, 20, 1);
+    editor.perform(Edit::SetRaster { target, revision: r2 }).unwrap();
+    let r3 = step(&editor, 30, 2);
+
+    DESCRIBED_TILES.with(|n| n.set(0));
+    editor.perform(Edit::SetRaster { target, revision: r3.clone() }).unwrap();
+    assert_eq!(DESCRIBED_TILES.with(std::cell::Cell::get), 0, "unique-ID perform must not build JSON tile descriptors");
+
+    DESCRIBED_TILES.with(|n| n.set(0));
+    assert!(editor.undo().unwrap());
+    assert_eq!(DESCRIBED_TILES.with(std::cell::Cell::get), 0, "unique-ID undo must not build JSON tile descriptors");
+
+    DESCRIBED_TILES.with(|n| n.set(0));
+    assert!(editor.redo().unwrap());
+    assert_eq!(DESCRIBED_TILES.with(std::cell::Cell::get), 0, "unique-ID redo must not build JSON tile descriptors");
+
+    let mut standalone = editor.document().clone();
+    let r4 = step(&editor, 40, 3);
+    DESCRIBED_TILES.with(|n| n.set(0));
+    standalone.apply(Edit::SetRaster { target, revision: r4 }).unwrap();
+    assert_eq!(DESCRIBED_TILES.with(std::cell::Cell::get), 0, "unique-ID Document::apply must not build JSON tile descriptors");
+}
+
+#[test]
+fn raster_swap_rejects_conflicting_tile_ids_in_candidate_and_undo() {
+    use crate::DocumentError;
+    use crate::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, RasterTiles, TileKey};
+    let document = Document::new(
+        crate::PortableId::random(),
+        8 * TILE_SIZE,
+        8 * TILE_SIZE,
+        DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let target = document.working.target.unwrap();
+    let descriptor = RasterPlane::Color.descriptor(Default::default());
+    let blob = |v: u8| TileBlob::encode(descriptor, &vec![v; (TILE_SIZE * TILE_SIZE * 4) as usize]).unwrap();
+    let key = |x, y| TileKey { plane: RasterPlane::Color, coordinate: [x, y] };
+    let mut initial = RasterTiles::default();
+    let unchanged = blob(11);
+    let unchanged_id = unchanged.resource_id();
+    initial.insert(key(0, 0), RasterTile::backed(unchanged));
+    let mut editor = Editor::new(document);
+    editor.perform(Edit::SetRaster { target, revision: RasterRevision::backed(RasterData { tiles: initial, watercolor: None }) }).unwrap();
+
+    let overwritten = blob(22);
+    let overwritten_id = overwritten.resource_id();
+    let mut s1 = (*editor.document().target_raster(target).unwrap().try_data().unwrap().unwrap()).clone();
+    s1.tiles.insert(key(1, 0), RasterTile::backed(overwritten));
+    editor.perform(Edit::SetRaster { target, revision: RasterRevision::backed(s1) }).unwrap();
+
+    let mut s2 = (*editor.document().target_raster(target).unwrap().try_data().unwrap().unwrap()).clone();
+    s2.tiles.insert(key(1, 0), RasterTile::backed(blob(33)));
+    editor.perform(Edit::SetRaster { target, revision: RasterRevision::backed(s2) }).unwrap();
+
+    let before_doc = editor.document().clone();
+    let before_cp = editor.checkpoint();
+
+    let mut cand_dup = (*editor.document().target_raster(target).unwrap().try_data().unwrap().unwrap()).clone();
+    let dup_id = crate::PortableId::random();
+    cand_dup.tiles.insert(key(2, 0), RasterTile::backed(blob(44).alias(dup_id)));
+    cand_dup.tiles.insert(key(2, 1), RasterTile::backed(blob(55).alias(dup_id)));
+    let cand_dup_rev = RasterRevision::backed(cand_dup);
+    let err_perform = editor.perform(Edit::SetRaster { target, revision: cand_dup_rev.clone() }).unwrap_err();
+    let err_apply = before_doc.clone().apply(Edit::SetRaster { target, revision: cand_dup_rev }).unwrap_err();
+    assert_eq!(err_perform, err_apply);
+    assert!(matches!(&err_perform, DocumentError::InvalidArtwork(msg) if msg.contains("Conflicting immutable resource identity")), "{err_perform:?}");
+    assert_eq!(editor.document(), &before_doc);
+    assert_eq!(editor.checkpoint(), before_cp);
+
+    let mut undo_dup = (*editor.document().target_raster(target).unwrap().try_data().unwrap().unwrap()).clone();
+    undo_dup.tiles.insert(key(3, 0), RasterTile::backed(blob(66).alias(overwritten_id)));
+    let err_undo = editor.perform(Edit::SetRaster { target, revision: RasterRevision::backed(undo_dup) }).unwrap_err();
+    assert!(matches!(&err_undo, DocumentError::InvalidArtwork(msg) if msg.contains("Conflicting immutable resource identity")), "{err_undo:?}");
+    assert_eq!(editor.document(), &before_doc);
+    assert_eq!(editor.checkpoint(), before_cp);
+
+    let mut doc_dup = (*editor.document().target_raster(target).unwrap().try_data().unwrap().unwrap()).clone();
+    doc_dup.tiles.insert(key(3, 1), RasterTile::backed(blob(77).alias(unchanged_id)));
+    let doc_dup_rev = RasterRevision::backed(doc_dup);
+    let err_doc = editor.perform(Edit::SetRaster { target, revision: doc_dup_rev.clone() }).unwrap_err();
+    let err_doc_apply = before_doc.clone().apply(Edit::SetRaster { target, revision: doc_dup_rev }).unwrap_err();
+    assert_eq!(err_doc, err_doc_apply);
+    assert!(matches!(&err_doc, DocumentError::InvalidArtwork(msg) if msg.contains("Conflicting immutable resource identity")), "{err_doc:?}");
+
+    let mut same_bytes = (*editor.document().target_raster(target).unwrap().try_data().unwrap().unwrap()).clone();
+    same_bytes.tiles.insert(key(4, 0), RasterTile::backed(blob(11).alias(unchanged_id)));
+    editor.perform(Edit::SetRaster { target, revision: RasterRevision::backed(same_bytes) }).unwrap();
+
+    let mut mixed = (*editor.document().target_raster(target).unwrap().try_data().unwrap().unwrap()).clone();
+    mixed.tiles.insert(key(5, 0), RasterTile::pending(descriptor));
+    let mixed_rev = RasterRevision::backed(mixed);
+    let before_mixed = editor.document().clone();
+    assert_eq!(
+        editor.perform_with_history_budget(Edit::SetRaster { target, revision: mixed_rev }, 1),
+        Err(DocumentError::MemoryBudgetExceeded)
+    );
+    assert_eq!(editor.document(), &before_mixed);
+}
