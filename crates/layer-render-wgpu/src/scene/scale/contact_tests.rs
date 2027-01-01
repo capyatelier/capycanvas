@@ -4218,3 +4218,264 @@ fn impossible_stroke_minimum_still_terminates_after_surrender() {
     assert!(r.has_presentable_frame(), "last valid picture must remain presentable after refusal");
     assert_eq!(display_pixels(&r), shown_before, "screen must still show the last valid picture");
 }
+
+#[test]
+fn two_disjoint_slots_across_a_skipped_contact_picture_match_a_fresh_renderer() {
+    let extent = [1024, 512];
+    let doc = document_at(extent);
+    let target = primary_target(&doc);
+    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let dab_at = |x, y| layer_render::Dab { radii: [14.; 2], ..material_dab(x, y, &style) };
+    let d0 = dab_at(32., 32.);
+    let d1 = dab_at(224., 224.);
+    let d2 = dab_at(32., 96.);
+    let batch_for = |dab: &layer_render::Dab, start: bool| layer_render::DabBatch {
+        stroke_id: layer_core::StrokeId(1),
+        stroke_start: start,
+        stroke_end: false,
+        ..dab_batch(target, style.clone(), dab.bounds())
+    };
+    for divisor in [1, 4, 8] {
+        let mut frame = packet(doc.scene(), extent);
+        frame.composite_all = false;
+        frame.view = view_at(extent, divisor);
+        let [mut r, mut twin] = [renderer(&doc), renderer(&doc)];
+        crate::test_support::submit_settled(&mut r, frame);
+        crate::test_support::submit_settled(&mut twin, frame);
+
+        let b0 = batch_for(&d0, true);
+        let p0 = FramePacket { dabs: std::slice::from_ref(&d0), dab_batches: std::slice::from_ref(&b0), time_seconds: 0.01, ..frame };
+        crate::test_support::submit_ready(&mut r, p0).unwrap();
+        crate::test_support::submit_ready(&mut twin, FramePacket { composite_all: true, ..p0 }).unwrap();
+        let held = r.scale_display.as_ref().unwrap().contact_id();
+        assert!(held.is_some(), "at 1/{divisor} frame 0 enters contact");
+
+        let b1 = batch_for(&d1, false);
+        let p1 = FramePacket { dabs: std::slice::from_ref(&d1), dab_batches: std::slice::from_ref(&b1), commit_rasters: false, time_seconds: 0.02, ..frame };
+        crate::test_support::submit_ready(&mut r, p1).unwrap();
+        crate::test_support::submit_ready(&mut twin, FramePacket { commit_rasters: true, composite_all: true, ..p1 }).unwrap();
+
+        let b2 = batch_for(&d2, false);
+        let p2 = FramePacket { dabs: std::slice::from_ref(&d2), dab_batches: std::slice::from_ref(&b2), time_seconds: 0.03, ..frame };
+        crate::test_support::submit_ready(&mut r, p2).unwrap();
+        crate::test_support::submit_ready(&mut twin, FramePacket { composite_all: true, ..p2 }).unwrap();
+        crate::test_support::complete(&r);
+        crate::test_support::complete(&twin);
+
+        assert_eq!(r.scale_display.as_ref().unwrap().contact_id(), held, "at 1/{divisor} the contact stays held");
+        let err = max_error(&display_pixels(&r), &display_pixels(&twin));
+        assert!(err < 1e-4, "at 1/{divisor} skipped picture slot differs from fresh twin by {err}");
+        let d3 = dab_at(32., 160.);
+        let b3 = layer_render::DabBatch { stroke_end: true, ..batch_for(&d3, false) };
+        let p3 = FramePacket { dabs: std::slice::from_ref(&d3), dab_batches: std::slice::from_ref(&b3), time_seconds: 0.04, ..frame };
+        crate::test_support::submit_ready(&mut r, p3).unwrap();
+        crate::test_support::submit_ready(&mut twin, FramePacket { composite_all: true, ..p3 }).unwrap();
+        crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.05, ..frame });
+        crate::test_support::submit_settled(&mut twin, FramePacket { time_seconds: 0.05, ..frame });
+        let exit_err = max_error(&display_pixels(&r), &display_pixels(&twin));
+        assert!(exit_err < 1e-4, "at 1/{divisor} post-exit render differs from fresh twin by {exit_err}");
+    }
+}
+
+#[test]
+fn stamp_contact_trees_cover_double_block_tip_withdrawal_discard_eviction_and_resume() {
+    let (canvas, divisor) = (StoredPhoto::new(), 4);
+    let frame = canvas.frame(divisor);
+    let target = canvas.target;
+    let style = canvas.style.clone();
+    let run = |cold: bool| {
+        let mut r = canvas.settled(divisor);
+        let gates = cold.then(|| {
+            let g1 = canvas.store([2, 0]);
+            let g2 = canvas.store([4, 0]);
+            crate::test_support::evict_decoded_sources(&mut r);
+            (g1, g2)
+        });
+        let send = |r: &mut WgpuRasterizer, step: usize, xs: &[f32], tip: Option<f32>, lift: bool| {
+            let mut dabs: Vec<_> = xs.iter().map(|&x| material_dab(x, 128., &style)).collect();
+            let mut batches = Vec::new();
+            if !dabs.is_empty() {
+                let bounds = dabs[1..].iter().fold(dabs[0].bounds(), |a, d| a.union(d.bounds()));
+                batches.push(layer_render::DabBatch {
+                    dab_count: dabs.len() as u32,
+                    stroke_id: layer_core::StrokeId(1),
+                    stroke_start: step == 0,
+                    stroke_end: lift,
+                    ..dab_batch(target, style.clone(), bounds)
+                });
+            }
+            if let Some(tx) = tip {
+                let first = dabs.len() as u32;
+                let td = material_dab(tx, 128., &style);
+                let bounds = td.bounds();
+                dabs.push(td);
+                batches.push(layer_render::DabBatch {
+                    kind: layer_render::DabBatchKind::Preview,
+                    first_dab: first,
+                    dab_count: 1,
+                    stroke_id: layer_core::StrokeId(1),
+                    stroke_start: false,
+                    stroke_end: false,
+                    ..dab_batch(target, style.clone(), bounds)
+                });
+            }
+            let finished = layer_core::raster::RasterRevision::pending();
+            crate::test_support::submit_ready(r, FramePacket {
+                dabs: &dabs,
+                dab_batches: &batches,
+                time_seconds: 0.01 * (step + 1) as f32,
+                stamp_publication: lift.then_some((target, &finished)),
+                ..frame
+            }).unwrap();
+            crate::test_support::complete(r);
+        };
+        send(&mut r, 0, &[120.], Some(140.), false);
+        let held = r.scale_display.as_ref().unwrap().contact_id();
+        assert!(held.is_some(), "stamp stroke enters contact");
+        send(&mut r, 1, &[124., 640.], Some(144.), false);
+        if let Some((g1, _)) = &gates { g1.gate.release(); }
+        send(&mut r, 2, &[], Some(148.), false);
+        send(&mut r, 3, &[128., 1152.], Some(640.), false);
+        send(&mut r, 4, &[132.], Some(644.), false);
+        send(&mut r, 5, &[136.], Some(140.), false);
+        send(&mut r, 6, &[140.], None, false);
+        if let Some((_, g2)) = &gates { g2.gate.release(); }
+        send(&mut r, 7, &[], None, false);
+        crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.08, ..frame });
+        assert!(r.stamp.has_active(), "stroke must remain active before discard");
+        let mut live_px = display_pixels(&r);
+        if cold {
+            let before_discard = r.stamp_overlay_signature(target).unwrap();
+            let passes_before = r.metrics.command_passes;
+            r.test.discard_frame = true;
+            send(&mut r, 8, &[380.], Some(896.), false);
+            assert!(!r.test.discard_frame);
+            assert!(r.metrics.command_passes > passes_before, "discarded turn must encode passes before drop");
+            let after_discard = r.stamp_overlay_signature(target).unwrap();
+            assert_eq!(after_discard.committed.root(), before_discard.committed.root(), "discarded committed tree change must roll back");
+            assert_eq!(after_discard.tip.root(), before_discard.tip.root(), "discarded tip tree change must roll back");
+            assert!(!r.stamp.committed_pages(target, layer_core::StrokeId(1)).unwrap().contains(&[1, 0]));
+            crate::test_support::evict_decoded_sources(&mut r);
+            send(&mut r, 9, &[], None, false);
+            crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.1, ..frame });
+            assert!(r.stamp.has_active(), "stroke must remain active after discard and eviction");
+            let after_resume = r.stamp_overlay_signature(target).unwrap();
+            assert_eq!(after_resume.committed.root(), before_discard.committed.root());
+            assert_eq!(after_resume.tip.root(), before_discard.tip.root());
+            let resumed_px = display_pixels(&r);
+            let live_diff = max_error(&resumed_px, &live_px);
+            assert!(live_diff <= 2f32.powi(-12), "live display after discard and eviction differs from pre-discard picture by {live_diff}");
+            live_px = resumed_px;
+        }
+        send(&mut r, 10, &[144.], None, true);
+        crate::test_support::finish_pending(&mut r, frame.view).unwrap();
+        crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.2, ..frame });
+        let final_px = display_pixels(&r);
+        crate::test_support::submit_settled(&mut r, FramePacket { view: view_at(StoredPhoto::EXTENT, 2), time_seconds: 0.25, ..frame });
+        crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.3, ..frame });
+        let rekeyed_px = display_pixels(&r);
+        assert!(max_error(&final_px, &rekeyed_px) <= 2f32.powi(-12), "re-presented pixels must match exited contact");
+        (live_px, final_px)
+    };
+    let ((warm_live, warm_final), (cold_live, cold_final)) = (run(false), run(true));
+    let live_err = max_error(&cold_live, &warm_live);
+    assert!(live_err <= 2f32.powi(-12), "live cold stamp display after discard differs from warm twin by {live_err}");
+    let err = max_error(&cold_final, &warm_final);
+    assert!(err <= 2f32.powi(-12), "double-blocked cold stamp contact differs from warm twin by {err}");
+}
+
+#[test]
+fn stamp_contact_trees_match_fresh_with_opposite_phase_filter_late_exact_second_view_and_navigator() {
+    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let extent = [2048, 512];
+    for offset in [[3, 5], [253, 251]] {
+        let mut doc = document_at(extent);
+        let working = doc.working.occurrence.unwrap();
+        doc.artwork.occurrences.get_mut(working).unwrap().offset = offset;
+        let target = doc.active_target().unwrap();
+        let mut frame = packet(doc.scene(), extent);
+        frame.composite_all = false;
+        frame.view = view_at(extent, 4);
+        let [mut r, mut twin] = [renderer(&doc), renderer(&doc)];
+        crate::test_support::submit_settled(&mut r, frame);
+        crate::test_support::submit_settled(&mut twin, frame);
+        for (step, (px, tx)) in [(240., Some(640.)), (260., Some(644.)), (280., Some(280.)), (300., None)].into_iter().enumerate() {
+            let mut dabs = vec![material_dab(px, 240., &style)];
+            let mut batches = vec![layer_render::DabBatch {
+                stroke_id: layer_core::StrokeId(1),
+                stroke_start: step == 0,
+                stroke_end: step == 3,
+                ..dab_batch(target, style.clone(), dabs[0].bounds())
+            }];
+            if let Some(tx) = tx {
+                let td = material_dab(tx, 240., &style);
+                let bounds = td.bounds();
+                dabs.push(td);
+                batches.push(layer_render::DabBatch {
+                    kind: layer_render::DabBatchKind::Preview,
+                    first_dab: 1,
+                    stroke_id: layer_core::StrokeId(1),
+                    stroke_start: false,
+                    stroke_end: false,
+                    ..dab_batch(target, style.clone(), bounds)
+                });
+            }
+            let p = FramePacket { dabs: &dabs, dab_batches: &batches, time_seconds: 0.01 * (step + 1) as f32, ..frame };
+            crate::test_support::submit_ready(&mut r, p).unwrap();
+            crate::test_support::submit_ready(&mut twin, FramePacket { composite_all: true, ..p }).unwrap();
+        }
+        crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.1, ..frame });
+        crate::test_support::submit_settled(&mut twin, FramePacket { time_seconds: 0.1, ..frame });
+        let err = max_error(&display_pixels(&r), &display_pixels(&twin));
+        assert!(err < 1e-4, "offset {offset:?}: stamp contact differs from fresh twin by {err}");
+    }
+
+    let mut doc = document_at(extent);
+    let blur = effect_occurrence(&mut doc, layer_core::EffectInstance::new(crate::tests::fixture("gaussian_blur").program()), "Blur");
+    insert_occurrence(&mut doc, blur, 1);
+    let target = doc.active_target().unwrap();
+    let view_q = view_at(extent, 4);
+    let view_h = view_at(extent, 2);
+    let mut frame = packet(doc.scene(), extent);
+    frame.composite_all = false;
+    frame.view = view_q;
+    let [mut r, mut twin] = [renderer(&doc), renderer(&doc)];
+    crate::test_support::submit_settled(&mut r, frame);
+    crate::test_support::submit_settled(&mut twin, frame);
+    for (step, (px, tx)) in [(200., Some(700.)), (220., Some(720.)), (240., Some(260.)), (260., None)].into_iter().enumerate() {
+        let dabs = [material_dab(px, 240., &style), material_dab(tx.unwrap_or(px), 240., &style)];
+        let count = if tx.is_some() { 2 } else { 1 };
+        let mut batches = vec![layer_render::DabBatch {
+            stroke_id: layer_core::StrokeId(1),
+            stroke_start: step == 0,
+            stroke_end: step == 3,
+            ..dab_batch(target, style.clone(), dabs[0].bounds())
+        }];
+        if tx.is_some() {
+            batches.push(layer_render::DabBatch {
+                kind: layer_render::DabBatchKind::Preview,
+                first_dab: 1,
+                stroke_id: layer_core::StrokeId(1),
+                stroke_start: false,
+                stroke_end: false,
+                ..dab_batch(target, style.clone(), dabs[1].bounds())
+            });
+        }
+        let p = FramePacket { dabs: &dabs[..count], dab_batches: &batches, time_seconds: 0.06 * (step + 1) as f32, ..frame };
+        crate::test_support::submit_ready(&mut r, p).unwrap();
+        crate::test_support::submit_ready(&mut twin, FramePacket { composite_all: true, ..p }).unwrap();
+    }
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.4, ..frame });
+    crate::test_support::submit_settled(&mut twin, FramePacket { time_seconds: 0.4, ..frame });
+    let err = max_error(&display_pixels(&r), &display_pixels(&twin));
+    assert!(err < 1e-4, "filtered stamp contact differs from fresh twin by {err}");
+    let nav_err = max_error(
+        &crate::test_support::float_pixels(&r, r.navigator.cache().unwrap().texture()),
+        &crate::test_support::float_pixels(&twin, twin.navigator.cache().unwrap().texture()),
+    );
+    assert!(nav_err < 1e-4, "filtered stamp navigator differs from fresh twin by {nav_err}");
+    crate::test_support::submit_settled(&mut r, FramePacket { view: view_h, time_seconds: 0.5, ..frame });
+    crate::test_support::submit_settled(&mut twin, FramePacket { view: view_h, time_seconds: 0.5, ..frame });
+    let view2_err = max_error(&display_pixels(&r), &display_pixels(&twin));
+    assert!(view2_err < 1e-4, "second view after stamp contact exit differs from fresh twin by {view2_err}");
+}

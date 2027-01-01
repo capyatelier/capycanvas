@@ -3894,7 +3894,7 @@ fn per_frame_stamp_display_work_is_bounded_by_frame_damage() {
             if let Some(id) = engine.backend().scale_display.as_ref().and_then(|c| c.contact_id()) {
                 contact_ids.insert(id);
             }
-            let stroke_pages = engine.backend().stamp.committed_page_generations(tid).map_or(0, |m| m.len());
+            let stroke_pages = engine.backend().stamp.active.as_ref().filter(|s| s.target == tid).map_or(0, |s| s.committed_pages.len());
             max_stroke_pages = max_stroke_pages.max(stroke_pages);
             if step > 5 && step < steps {
                 max_reads = max_reads.max(reads);

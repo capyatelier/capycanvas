@@ -15,12 +15,9 @@ pub(super) struct Contact {
     predicted:BTreeSet<[u32;2]>,
     previewed:BTreeSet<[u32;2]>,
     stamp_stroke:Option<layer_core::StrokeId>,
-    stamp_committed:IdMap<[u32;2],u64>,
-    stamp_preview:BTreeSet<[u32;2]>,
+    stamp:Option<crate::raster::contents::StampView>,
+    stamp_next:Option<crate::raster::contents::StampView>,
     stamp_reached:BTreeSet<[u32;2]>,
-    stamp_signature:Option<crate::stamp::StampOverlaySignature>,
-    #[allow(clippy::type_complexity)]
-    stamp_next:Option<(IdMap<[u32;2],u64>,BTreeSet<[u32;2]>,Option<crate::stamp::StampOverlaySignature>)>,
     ahead:BTreeSet<[u32;2]>,
     #[allow(clippy::type_complexity)]
     next:Option<(crate::raster::contents::Versions,BTreeSet<[u32;2]>,BTreeSet<[u32;2]>,BTreeSet<[u32;2]>)>,
@@ -50,7 +47,7 @@ pub(super) struct Contact {
     refill:BTreeSet<[u32;2]>,
 }
 #[derive(Clone)]
-pub(super) struct Witness {contact:u64,reads:Arc<[PixelRect]>,versions:crate::raster::contents::Versions,stamp:IdMap<[u32;2],u64>,predicted:bool,tip:Option<PixelRect>}
+pub(super) struct Witness {contact:u64,reads:Arc<[PixelRect]>,versions:crate::raster::contents::Versions,stamp:Option<Box<[layer_core::raster::ContentVersion]>>,predicted:bool,tip:Option<PixelRect>}
 
 type Description=(crate::resident::Input,PixelRect);
 enum Stroked {Tile(Vec<Description>),Over(crate::scene::sources::Ground),Level(PixelRect)}
@@ -238,7 +235,12 @@ impl Contact {
         let witness=witness.filter(|witness|witness.contact==self.id).ok_or(None)?;
         let planes:&[layer_core::raster::RasterPlane]=if self.frame.watercolor(self.target) {&[Color,WatercolorWetness]}else {&[Color]};
         let rasters_unchanged=witness.reads.iter().all(|read|planes.iter().all(|plane|witness.versions.region(*plane,*read).matches(&self.composed.region(*plane,*read))==Some(true)));
-        let stamp_unchanged=self.stamp_stroke.is_none() || witness.reads.iter().all(|read|page_coordinates(*read).all(|tile|witness.stamp.get(&tile)==self.stamp_committed.get(&tile)));
+        let stamp_unchanged=match (&self.stamp,&witness.stamp) {
+            (None,None)=>true,
+            (Some(view),Some(regions))=>regions.len()==witness.reads.len() && witness.reads.iter().zip(regions.iter())
+                .all(|(read,version)|version.matches(&view.roots().committed.region_version(crate::raster::contents::page_bounds(*read)))==Some(true)),
+            _=>false,
+        };
         let unchanged=rasters_unchanged && stamp_unchanged;
         if unchanged && !witness.predicted {Ok(())}else {Err(witness.tip.filter(|_|unchanged))}
     }
@@ -328,13 +330,15 @@ impl Cache {
     pub(super) fn end_held_frame(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->Result<(),GpuRasterError> {
         if self.gesture.as_ref().is_none_or(|contact|contact.exit.get().is_some()) {return Ok(());}
         self.exit_contact();
-        self.pages.lock().unwrap().set_expected(SignatureFrame::prepare(r,packet)?);
+        let previous=self.pages.lock().unwrap().expected().cloned();
+        self.pages.lock().unwrap().set_expected(SignatureFrame::prepare_from(r,packet,previous.as_deref())?);
         Ok(())
     }
     pub(in crate::scene) fn exit_contact(&self) {
         let Some(contact)=self.gesture.as_ref().filter(|contact|contact.exit.get().is_none()) else {return;};
         let kept=!contact.submissions.iter().chain(contact.written.values().map(|(_,_,submission)|submission)).any(submission::Submission::discarded);
-        let frame=kept.then(||Arc::new(contact.frame.composed(contact.target,contact.composed.clone(),contact.stamp_signature.clone())));
+        let stamp=contact.stamp.as_ref().map(crate::raster::contents::StampView::without_tip).filter(|view|!view.roots().is_empty());
+        let frame=kept.then(||Arc::new(contact.frame.composed(contact.target,contact.composed.clone(),stamp)));
         if let Some(frame)=&frame {
             self.pages.lock().unwrap().set_expected(frame.clone());
             self.key_contact_cells(frame,&|witness|contact.proves(witness));
@@ -437,9 +441,11 @@ impl Cache {
         let (Some(guard),Some(composed),Some(generation))=(Guard::capture(r,packet,target,&preview_level),frame.target_versions(target),r.raster_generation(target)) else {return Ok(());};
         let stamp_stroke=r.stamp_active_stroke(target).filter(|&id|id==stroke);
         if packet.dab_batches.iter().any(|batch|batch.style.is_stamp()) && stamp_stroke.is_none() {return Ok(());}
-        let stamp_committed=stamp_stroke.and_then(|_|r.stamp_committed_page_generations(target).cloned()).unwrap_or_default();
-        let stamp_preview=if stamp_stroke.is_some() {r.stamp_preview_pages(target)}else {BTreeSet::new()};
-        let stamp_signature=stamp_stroke.and_then(|_|r.stamp_committed_overlay_signature(target));
+        let stamp=stamp_stroke.map(|_| {
+            let roots=r.stamp_overlay_signature(target).unwrap_or_default();
+            let prior=frame.stamp_view(target);
+            crate::raster::contents::StampView::update(&composed,layer_core::raster::RasterPlane::Color,roots,prior.as_ref())
+        });
         let tiled=self.tiled(r,packet,scene,&root);
         let plan=self.plan;
         let mut tainted=crate::IdSet::default();reads(&root,target,&mut tainted);
@@ -451,16 +457,18 @@ impl Cache {
         let source=source_frame(Some(&scene.scale_sources),packet.scene,target);
         let previewed=r.preview_input_tiles(target);
         let mut stale=previewed.iter().flat_map(|tile|phased_tiles(*tile,source.phase)).map(|tile|(tile,page_rect(tile))).collect::<BTreeMap<_,_>>();
-        if stamp_stroke.is_some() {
+        let mut stamp_reached=BTreeSet::new();
+        if let Some(view)=&stamp {
             for region in scene.scale_sources.entries.get(&target).into_iter().flat_map(|source|&source.damage.regions) {
                 for tile in page_coordinates(*region) {
                     let rect=stale.entry(tile).or_insert(PixelRect::EMPTY);
                     *rect=rect.union(region.intersect(page_rect(tile)));
                 }
             }
-            for tile in stamp_preview.iter().flat_map(|tile|phased_tiles(*tile,source.phase)) {
-                stale.entry(tile).or_insert_with(||page_rect(tile));
-            }
+            crate::raster::contents::empty_tree().changes(&view.roots().tip,|tile| {
+                stamp_reached.insert(tile);
+                for phased in phased_tiles(tile,source.phase) {stale.entry(phased).or_insert_with(||page_rect(phased));}
+            });
         }
         let stamp_stale_slots=stale.keys().map(|&tile|(tile,0xffffu16)).collect::<BTreeMap<_,_>>();
         let mut reduced=members(frame.watercolor(target),local_reach(r,packet,target,source.phase).into_iter().flat_map(page_coordinates).chain(stale.keys().copied()));
@@ -475,7 +483,7 @@ impl Cache {
         self.hold_current(&frame);
         let tip=pointwise_reach(packet,plan,&frame,target,drawn_directly,&[DabBatchKind::Preview]);
         self.gesture=Some(Contact {id:NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed),stroke,target,plan:self.plan,source,window,root,tiled,frame,composed,predicted,
-            previewed,stamp_stroke,stamp_committed,stamp_reached:stamp_preview.clone(),stamp_preview,stamp_signature,stamp_next:None,next:None,
+            previewed,stamp_stroke,stamp,stamp_next:None,stamp_reached,next:None,
             ahead,
             footprints,tainted,guard,generation:std::sync::Mutex::new(generation),exit:std::sync::OnceLock::new(),preview_level,cells,inputs,pages,level,
             stale,stamp_stale_slots,written:IdMap::default(),submissions:Vec::new(),stamps:Arc::default(),reduced:if level.is_some() {reduced}else {BTreeSet::new()},
@@ -500,7 +508,8 @@ impl Cache {
             contact.inputs.adopt(exact,encoder)?;
         }
         let contact=self.gesture.as_ref().expect("live contact");
-        let frame=Arc::new(contact.frame.advanced(target,current,r.preview_declaration(target).cloned(),r.stamp_overlay_signature(target)));
+        let stamp=contact.stamp_next.clone().or_else(||contact.stamp.clone()).filter(|view|!view.roots().is_empty());
+        let frame=Arc::new(contact.frame.advanced(target,current,r.preview_declaration(target).cloned(),stamp));
         let known=contact.cells.iter().map(|(cell,..)|*cell).collect::<Vec<_>>();
         let mut owed=contact.owed.clone();
         for cell in reached.iter().copied().chain(self.dab_cells(r,packet)) {if !known.contains(&cell) && !owed.contains(&cell) {owed.push(cell);}}
@@ -556,7 +565,6 @@ impl Cache {
         frame:&Arc<SignatureFrame>,root:&graph::Node,target:SourceTarget,tiled:bool,level:Option<u32>,cells:Vec<PixelRect>,prepare:&dyn Fn(PixelRect)->Option<Class>,tiles:&BTreeSet<[u32;2]>,
     )->Result<Option<Declared>,GpuRasterError> {
         let wet=frame.watercolor(target);
-        let mut held:std::collections::HashSet<pages::Key>=self.gesture.iter().flat_map(|contact|contact.pages.keys().cloned()).collect();
         let (mut ready,mut requests,mut waits,mut claimed)=(Vec::new(),Vec::<(SourceTarget,SourceRequest)>::new(),Vec::new(),Vec::new());
         let (mut pages,mut refill)=(IdMap::default(),BTreeSet::new());
         for cell in cells {
@@ -566,7 +574,8 @@ impl Cache {
                 let (source,level)=(&scene.scale_sources.entries[&target],request.plan.level as u32);
                 for coordinate in request.required.regions.iter().flat_map(|area|pages::coordinates(*area,request.plan.level)) {
                     let key=source.key(r,target,level,coordinate);let valid=key.plan().bounds.intersect(PixelRect::full(key.extent));
-                    if held.contains(&key) || claims.iter().any(|(claim,..)|*claim==key) || self.pages.lock().unwrap().has(&key,valid,pages::Accuracy::Display,level) {continue;}
+                    if self.gesture.as_ref().is_some_and(|contact|contact.pages.contains_key(&key)) || pages.contains_key(&key)
+                        || claims.iter().any(|(claim,..)|*claim==key) || self.pages.lock().unwrap().has(&key,valid,pages::Accuracy::Display,level) {continue;}
                     claims.push((key,valid,level));
                 }
             }
@@ -576,7 +585,8 @@ impl Cache {
                 let mut unheld=Vec::new();
                 for area in &request.required.regions {for coordinate in pages::coordinates(*area,request.plan.level) {
                     let key=source.key(r,*id,level,coordinate);
-                    if !held.contains(&key) && !claims.iter().any(|(claim,..)|*claim==key) {unheld.push(key.plan().bounds.intersect(*area));}
+                    if !self.gesture.as_ref().is_some_and(|contact|contact.pages.contains_key(&key)) && !pages.contains_key(&key)
+                        && !claims.iter().any(|(claim,..)|*claim==key) {unheld.push(key.plan().bounds.intersect(*area));}
                 }}
                 request.required=Damage::from_regions(unheld);
             }
@@ -595,7 +605,7 @@ impl Cache {
             if let Some(class)=class.filter(|_|!claims.is_empty()) {
                 let Claimed {pages:acquired,refill:missing,inputs}=match self.claim(scene,r,packet,encoder,frame,target,class,claims,tiles)? {Ok(claim)=>claim,Err(refusal)=>{waits.push((cell,refusal));continue;}};
                 refill.extend(missing);
-                for (key,page) in acquired {held.insert(key.clone());pages.insert(key,page);}
+                for (key,page) in acquired {pages.insert(key,page);}
                 claimed.push(inputs);
             }
             ready.push(cell);requests.extend(wanted);
@@ -705,25 +715,21 @@ impl Cache {
         let refreshed:BTreeSet<_>=changed.iter().chain(&contact.predicted).chain(&predicted).chain(&contact.previewed).chain(&previewed).copied().collect();
         let mut stamp_preview_dirty=BTreeSet::new();
         let mut stamp_committed_dirty=BTreeSet::new();
-        let stamp_next=if contact.stamp_stroke.is_some() {
-            let now_committed=r.stamp_committed_page_generations(target).cloned().unwrap_or_default();
-            let now_preview=r.stamp_preview_pages(target);
-            for (&tile,&page_gen) in &now_committed {
-                if contact.stamp_committed.get(&tile)!=Some(&page_gen) {stamp_committed_dirty.insert(tile);}
-            }
-            for &tile in contact.stamp_committed.keys() {
-                if !now_committed.contains_key(&tile) {stamp_committed_dirty.insert(tile);}
-            }
-            stamp_preview_dirty.extend(contact.stamp_preview.iter().chain(&now_preview).copied());
+        let stamp_next=if let Some(accepted)=contact.stamp.as_ref() {
+            let roots=r.stamp_overlay_signature(target).unwrap_or_default();
+            let proposed=crate::raster::contents::StampView::update(&current,layer_core::raster::RasterPlane::Color,roots,Some(accepted));
+            accepted.roots().committed.changes(&proposed.roots().committed,|tile| {stamp_committed_dirty.insert(tile);});
+            accepted.roots().tip.changes(&proposed.roots().tip,|tile| {stamp_preview_dirty.insert(tile);});
             changed.extend(stamp_committed_dirty.iter().copied());
             changed.extend(stamp_preview_dirty.iter().copied());
             contact.stamp_reached.extend(stamp_committed_dirty.iter().chain(&stamp_preview_dirty).copied());
-            let sig=r.stamp_committed_overlay_signature(target);
-            Some((now_committed,now_preview,sig))
+            Some(proposed)
         }else {None};
         contact.diverged|=!changed.is_empty();
-        let stale=contact.footprints.iter().filter(|(local,_)|touches_any(*local,&changed))
-            .flat_map(|(_,cells)|cells.iter().copied()).collect::<Vec<_>>();
+        let stale=if changed.is_empty() {Vec::new()}else {
+            contact.footprints.iter().filter(|(local,_)|touches_any(*local,&changed))
+                .flat_map(|(_,cells)|cells.iter().copied()).collect::<Vec<_>>()
+        };
         let (level,extent)=(contact.plan.level,contact.plan.extent);
         let all=pages::coordinates(contact.plan.bounds,level).collect::<Vec<_>>();
         let reached=stale.iter().map(|index|pages::bounds(all[*index],level,extent)).collect();
@@ -811,20 +817,22 @@ impl Cache {
         let tip=pointwise_reach(packet,plan,&contact.frame,target,contact.drawn_directly,&[DabBatchKind::Preview]);
         let (versions,predicted)=contact.next.as_ref().map_or_else(||(contact.composed.clone(),contact.predicted.iter().chain(&contact.previewed).copied().collect::<Vec<_>>()),
             |(versions,_,predicted,previewed)|(versions.clone(),predicted.iter().chain(previewed).copied().collect()));
-        let (stamp_committed_now,stamp_preview_now)=contact.stamp_next.as_ref().map_or_else(
-            ||(contact.stamp_committed.clone(),contact.stamp_preview.clone()),
-            |(committed,preview,_)|(committed.clone(),preview.clone()),
-        );
+        let stamp_roots=contact.stamp_next.as_ref().or(contact.stamp.as_ref()).map(|view|view.roots().clone());
+        let empty=crate::raster::contents::empty_tree();
         let id=contact.id;
         let witness=|cell:[u32;2]|cell_reads.get(&cell).map(|reads| {
-            let mut stamp=IdMap::default();
-            for read in reads.iter() {
-                for tile in page_coordinates(*read) {
-                    if let Some(&page_gen)=stamp_committed_now.get(&tile) {stamp.insert(tile,page_gen);}
-                }
-            }
+            let stamp=stamp_roots.as_ref().map(|roots| {
+                reads.iter().map(|read|roots.committed.region_version(crate::raster::contents::page_bounds(*read))).collect::<Box<[_]>>()
+            });
+            let tip_touches=stamp_roots.as_ref().is_some_and(|roots| {
+                let tip=&roots.tip;
+                tip.root()!=empty.root() && reads.iter().any(|read| {
+                    let bounds=crate::raster::contents::page_bounds(*read);
+                    tip.region_version(bounds).matches(&empty.region_version(bounds))!=Some(true)
+                })
+            });
             Witness {contact:id,reads:reads.clone(),versions:versions.clone(),stamp,
-                predicted:reads.iter().any(|read|predicted.iter().chain(stamp_preview_now.iter()).any(|tile|!page_rect(*tile).intersect(*read).is_empty())),tip}
+                predicted:tip_touches || reads.iter().any(|read|predicted.iter().any(|tile|!page_rect(*tile).intersect(*read).is_empty())),tip}
         });
         let mut reductions=contact.level.into_iter().flat_map(|level|reductions(&scene.scale_sources.entries[&target],r,target,level,&reduced))
             .filter_map(|(key,region,tile)|contact.pages.get(&key).map(|page|(key,region,tile,page.clone()))).collect::<Vec<_>>();
@@ -943,9 +951,9 @@ impl Cache {
         }
         for (tile,now) in witnessed {match now {Some(now)=>{contact.reduced_from.insert(tile,now);},None=>{contact.reduced_from.remove(&tile);}}}
         if let Some((versions,_,predicted,previewed))=contact.next.take() {contact.composed=versions;contact.predicted=predicted;contact.previewed=previewed;}
-        if let Some((committed,preview,sig))=contact.stamp_next.take() {
-            contact.stamp_reached.retain(|tile|!committed.contains_key(tile));
-            contact.stamp_committed=committed;contact.stamp_preview=preview;contact.stamp_signature=sig;
+        if let Some(view)=contact.stamp_next.take() {
+            contact.stamp_reached.retain(|tile|view.roots().committed.tile_version(*tile).is_none());
+            contact.stamp=Some(view);
         }
         contact.tip=tip;
         {
@@ -961,7 +969,11 @@ impl Cache {
     pub(super) fn end_contact(&mut self,encoder:&mut submission::CommandEncoder) {
         let Some(contact)=self.gesture.take() else {return;};
         if let Some(Some(frame))=contact.exit.get() && !contact.written.values().any(|(_,_,submission)|submission.discarded()) {
-            let tipped:BTreeSet<_>=contact.phased(&contact.predicted).chain(contact.phased(&contact.stamp_preview)).collect();
+            let mut tip_pages=BTreeSet::new();
+            if let Some(view)=&contact.stamp {
+                crate::raster::contents::empty_tree().changes(&view.roots().tip,|tile| {tip_pages.insert(tile);});
+            }
+            let tipped:BTreeSet<_>=contact.phased(&contact.predicted).chain(contact.phased(&tip_pages)).collect();
             let mut store=self.pages.lock().unwrap();
             for (_,(key,region,submission)) in contact.written.iter().filter(|(tile,_)|!tipped.contains(*tile)) {store.materialize_source(key,*region,key.level as u32,frame,submission);}
         }

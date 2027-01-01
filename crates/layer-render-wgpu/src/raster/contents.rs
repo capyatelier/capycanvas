@@ -30,16 +30,28 @@ pub(crate) struct Versions {
     defaults: [ContentVersion; 3],
 }
 
+pub(crate) fn empty_tree() -> &'static ContentTree {
+    static EMPTY: std::sync::OnceLock<ContentTree> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(ContentTree::default)
+}
+
+pub(crate) fn page_bounds(region: PixelRect) -> [u32; 4] {
+    [
+        region.min_x() / PAGE_SIZE,
+        region.min_y() / PAGE_SIZE,
+        region.max_x().div_ceil(PAGE_SIZE),
+        region.max_y().div_ceil(PAGE_SIZE),
+    ]
+}
+
 impl Versions {
     pub fn authored(&self,plane:RasterPlane,coordinate:[u32;2])->bool {self.pages[index(plane)].tile_version(coordinate).is_some()}
     pub fn tile(&self,plane:RasterPlane,coordinate:[u32;2])->ContentVersion {
         self.pages[index(plane)].tile_version(coordinate).unwrap_or_else(||fallback(&self.defaults[index(plane)],coordinate))
     }
     pub fn region(&self, plane: RasterPlane, region: PixelRect) -> ContentVersion {
-        let bounds = [region.min_x() / PAGE_SIZE, region.min_y() / PAGE_SIZE,
-            region.max_x().div_ceil(PAGE_SIZE), region.max_y().div_ceil(PAGE_SIZE)];
         ContentVersion::derive(index(plane) as u128,
-            &[self.defaults[index(plane)].clone(), self.pages[index(plane)].region_version(bounds)])
+            &[self.defaults[index(plane)].clone(), self.pages[index(plane)].region_version(page_bounds(region))])
     }
 
     pub fn root(&self, plane: RasterPlane) -> ContentVersion {
@@ -53,21 +65,68 @@ impl Versions {
         true
     }
 
-    pub fn with_stamp_pages(&self, plane: RasterPlane, pages: &[([u32; 2], ContentVersion)]) -> Self {
-        let mut out = self.clone();
-        let tree = &mut out.pages[index(plane)];
-        for (coordinate, version) in pages {
-            tree.set_version(*coordinate, version.clone());
-        }
-        out
-    }
-
     #[cfg(test)]
     pub fn authored_changes(&self, after: &Self, plane: RasterPlane, changed: impl FnMut([u32; 2])) -> bool {
         let plane = index(plane);
         if self.defaults[plane].authored() != after.defaults[plane].authored() { return false; }
         self.pages[plane].authored_changes(&after.pages[plane], changed);
         true
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct StampView {
+    base: Versions,
+    plane: RasterPlane,
+    roots: crate::stamp::StampOverlaySignature,
+    visible: Versions,
+}
+
+impl StampView {
+    pub fn update(
+        base: &Versions,
+        plane: RasterPlane,
+        roots: crate::stamp::StampOverlaySignature,
+        prior: Option<&Self>,
+    ) -> Self {
+        let i = index(plane);
+        let mut visible = base.clone();
+        let prior = prior.filter(|p| {
+            p.plane == plane && p.base.defaults[i].identity() == base.defaults[i].identity()
+        });
+        let mut changed = BTreeSet::new();
+        if let Some(p) = prior {
+            visible.pages[i] = p.visible.pages[i].clone();
+            if p.base.pages[i].root() == base.pages[i].root()
+                && p.roots.committed.root() == roots.committed.root()
+                && p.roots.tip.root() == roots.tip.root()
+            {
+                return Self { base: base.clone(), plane, roots, visible };
+            }
+            p.base.pages[i].changes(&base.pages[i], |c| { changed.insert(c); });
+            p.roots.changes(&roots, |c| { changed.insert(c); });
+        } else if !roots.is_empty() {
+            empty_tree().changes(&roots.committed, |c| { changed.insert(c); });
+            empty_tree().changes(&roots.tip, |c| { changed.insert(c); });
+        }
+        for c in changed {
+            match roots.tip.tile_version(c)
+                .or_else(|| roots.committed.tile_version(c))
+                .or_else(|| base.pages[i].tile_version(c))
+            {
+                Some(v) => visible.pages[i].set_version(c, v),
+                None => visible.pages[i].set(c, None),
+            }
+        }
+        Self { base: base.clone(), plane, roots, visible }
+    }
+
+    pub fn visible(&self) -> &Versions { &self.visible }
+
+    pub fn roots(&self) -> &crate::stamp::StampOverlaySignature { &self.roots }
+
+    pub fn without_tip(&self) -> Self {
+        Self::update(&self.base, self.plane, self.roots.committed_only(), Some(self))
     }
 }
 
@@ -479,5 +538,216 @@ impl Contents {
         self.edits.insert(coordinate, edit);
         self.generation = self.generation.map(|count| count + 1);
         true
+    }
+}
+
+#[cfg(test)]
+mod stamp_view_tests {
+    use super::*;
+    use crate::stamp::StampOverlaySignature;
+    use layer_core::raster::{CanonicalWriter, ContentName};
+
+    fn versions_with(
+        defaults: [ContentVersion; 3],
+        color: &[( [u32; 2], ContentVersion )],
+        mask: &[( [u32; 2], ContentVersion )],
+        wet: &[( [u32; 2], ContentVersion )],
+    ) -> Versions {
+        let mut pages: [ContentTree; 3] = Default::default();
+        for (idx, entries) in [(0, color), (1, mask), (2, wet)] {
+            for (c, v) in entries {
+                pages[idx].set_version(*c, v.clone());
+            }
+        }
+        Versions { pages, defaults }
+    }
+
+    fn assert_matches_fresh(
+        label: &str,
+        view: &StampView,
+        base: &Versions,
+        plane: RasterPlane,
+        roots: &StampOverlaySignature,
+        probes: &[[u32; 2]],
+        regions: &[PixelRect],
+    ) {
+        let fresh = StampView::update(base, plane, roots.clone(), None);
+        for p in planes() {
+            let (a, b) = (view.visible().root(p), fresh.visible().root(p));
+            assert_eq!(a.identity(), b.identity(), "{label}: root identity mismatch on {p:?}");
+            assert_eq!(a.authored(), b.authored(), "{label}: root authored mismatch on {p:?}");
+            assert_eq!(a.resolved(), b.resolved(), "{label}: root resolved mismatch on {p:?}");
+            for &coord in probes {
+                assert_eq!(view.visible().authored(p, coord), fresh.visible().authored(p, coord), "{label}: authored mismatch at {p:?} {coord:?}");
+                let (ta, tb) = (view.visible().tile(p, coord), fresh.visible().tile(p, coord));
+                assert_eq!(ta.identity(), tb.identity(), "{label}: tile identity mismatch at {p:?} {coord:?}");
+                assert_eq!(ta.authored(), tb.authored(), "{label}: tile authored mismatch at {p:?} {coord:?}");
+                assert_eq!(ta.resolved(), tb.resolved(), "{label}: tile resolved mismatch at {p:?} {coord:?}");
+            }
+            for &region in regions {
+                let (ra, rb) = (view.visible().region(p, region), fresh.visible().region(p, region));
+                assert_eq!(ra.identity(), rb.identity(), "{label}: region identity mismatch at {p:?} {region:?}");
+                assert_eq!(ra.authored(), rb.authored(), "{label}: region authored mismatch at {p:?} {region:?}");
+                assert_eq!(ra.resolved(), rb.resolved(), "{label}: region resolved mismatch at {p:?} {region:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_view_incremental_matches_fresh_across_overlays_pending_defaults_masks_and_two_readers() {
+        let probes = [[0, 0], [1, 0], [2, 0], [1, 1], [2, 1], [3, 1], [4, 2]];
+        let regions = [
+            PixelRect::new(0, 0, 1, 1),
+            PixelRect::new(13, 17, 773, 529),
+            PixelRect::new(255, 255, 257, 257),
+            PixelRect::new(250, 0, 1030, 520),
+        ];
+        let defaults_a = defaults_for([2048, 1024], None, Some(0.0));
+        let defaults_b = defaults_for([2048, 1024], None, Some(1.0));
+
+        let empty_base = versions_with(defaults_a.clone(), &[], &[], &[]);
+        let empty_roots = StampOverlaySignature::default();
+        let v_empty_cold = StampView::update(&empty_base, RasterPlane::Color, empty_roots.clone(), None);
+        assert_matches_fresh("empty cold", &v_empty_cold, &empty_base, RasterPlane::Color, &empty_roots, &probes, &regions);
+        let v_empty_inc = StampView::update(&empty_base, RasterPlane::Color, empty_roots.clone(), Some(&v_empty_cold));
+        assert_matches_fresh("empty inc", &v_empty_inc, &empty_base, RasterPlane::Color, &empty_roots, &probes, &regions);
+
+        let before_pending = ContentVersion::from(ContentName::fresh());
+        let writer_unchanged = CanonicalWriter::new(before_pending.clone());
+        let writer_changed = CanonicalWriter::new(ContentVersion::from(ContentName::fresh()));
+        let base_0 = versions_with(
+            defaults_a.clone(),
+            &[
+                ([0, 0], ContentVersion::from(ContentName::fresh())),
+                ([1, 0], writer_unchanged.version()),
+                ([2, 0], writer_changed.version()),
+                ([2, 1], ContentVersion::from(ContentName::fresh())),
+            ],
+            &[([0, 0], ContentVersion::from(ContentName::fresh()))],
+            &[([1, 1], ContentVersion::from(ContentName::fresh()))],
+        );
+
+        let mut roots = StampOverlaySignature::default();
+        roots.tip.set([1, 0], Some(ContentName::fresh()));
+        roots.tip.set([3, 1], Some(ContentName::fresh()));
+        let v1 = StampView::update(&base_0, RasterPlane::Color, roots.clone(), Some(&v_empty_inc));
+        assert_matches_fresh("cover pending and default", &v1, &base_0, RasterPlane::Color, &roots, &probes, &regions);
+        assert!(v1.visible().authored(RasterPlane::Color, [3, 1]));
+
+        roots.tip.set([1, 0], None);
+        roots.tip.set([3, 1], None);
+        let v2 = StampView::update(&base_0, RasterPlane::Color, roots.clone(), Some(&v1));
+        assert_matches_fresh("uncover pending and default", &v2, &base_0, RasterPlane::Color, &roots, &probes, &regions);
+        assert!(!v2.visible().authored(RasterPlane::Color, [3, 1]));
+        assert_eq!(v2.visible().tile(RasterPlane::Color, [1, 0]).matches(&before_pending), None);
+        writer_unchanged.resolve(false).unwrap();
+        writer_changed.resolve(true).unwrap();
+        assert_eq!(v2.visible().tile(RasterPlane::Color, [1, 0]).matches(&before_pending), Some(true));
+        assert_matches_fresh("after pending resolves", &v2, &base_0, RasterPlane::Color, &roots, &probes, &regions);
+
+        let mut hidden = StampOverlaySignature::default();
+        hidden.tip.set([0, 0], Some(ContentName::fresh()));
+        hidden.committed.set([0, 0], Some(ContentName::fresh()));
+        let v_h1 = StampView::update(&base_0, RasterPlane::Color, hidden.clone(), Some(&v2));
+        assert_matches_fresh("hidden commit 1", &v_h1, &base_0, RasterPlane::Color, &hidden, &probes, &regions);
+        let c2 = ContentName::fresh();
+        hidden.committed.set([0, 0], Some(c2));
+        let v_h2 = StampView::update(&base_0, RasterPlane::Color, hidden.clone(), Some(&v_h1));
+        assert_matches_fresh("hidden commit 2", &v_h2, &base_0, RasterPlane::Color, &hidden, &probes, &regions);
+        let v_no_tip = v_h2.without_tip();
+        assert_matches_fresh("without_tip reveals c2", &v_no_tip, &base_0, RasterPlane::Color, &hidden.committed_only(), &probes, &regions);
+        assert_eq!(v_no_tip.visible().tile(RasterPlane::Color, [0, 0]).identity(), ContentVersion::from(c2).identity());
+
+        let mut tip_seq = hidden.clone();
+        tip_seq.tip.set([0, 0], Some(ContentName::fresh()));
+        let v_a2 = StampView::update(&base_0, RasterPlane::Color, tip_seq.clone(), Some(&v_h2));
+        assert_matches_fresh("tip A -> A2", &v_a2, &base_0, RasterPlane::Color, &tip_seq, &probes, &regions);
+        tip_seq.tip.set([0, 0], None);
+        tip_seq.tip.set([1, 1], Some(ContentName::fresh()));
+        let v_b = StampView::update(&base_0, RasterPlane::Color, tip_seq.clone(), Some(&v_a2));
+        assert_matches_fresh("tip A2 -> B", &v_b, &base_0, RasterPlane::Color, &tip_seq, &probes, &regions);
+        tip_seq.tip.set([1, 1], None);
+        let v_none = StampView::update(&base_0, RasterPlane::Color, tip_seq.clone(), Some(&v_b));
+        assert_matches_fresh("tip B -> none", &v_none, &base_0, RasterPlane::Color, &tip_seq, &probes, &regions);
+
+        let base_1 = versions_with(
+            defaults_a.clone(),
+            &[
+                ([0, 0], ContentVersion::from(ContentName::fresh())),
+                ([2, 1], ContentVersion::from(ContentName::fresh())),
+                ([4, 2], ContentVersion::from(ContentName::fresh())),
+            ],
+            &[([0, 0], ContentVersion::from(ContentName::fresh()))],
+            &[([1, 1], ContentVersion::from(ContentName::fresh()))],
+        );
+        let mut final_roots = tip_seq.clone();
+        final_roots.committed.set([2, 0], Some(ContentName::fresh()));
+        final_roots.tip.set([3, 1], Some(ContentName::fresh()));
+
+        let reader_a = StampView::update(&base_1, RasterPlane::Color, final_roots.clone(), Some(&v1));
+        let reader_b = StampView::update(&base_1, RasterPlane::Color, final_roots.clone(), Some(&v_none));
+        assert_matches_fresh("reader A skipped turns", &reader_a, &base_1, RasterPlane::Color, &final_roots, &probes, &regions);
+        assert_matches_fresh("reader B sequential", &reader_b, &base_1, RasterPlane::Color, &final_roots, &probes, &regions);
+
+        let restored = StampView::update(&base_0, RasterPlane::Color, final_roots.clone(), Some(&reader_b));
+        assert_matches_fresh("base restore", &restored, &base_0, RasterPlane::Color, &final_roots, &probes, &regions);
+
+        let mask_view = StampView::update(&base_0, RasterPlane::Mask, final_roots.clone(), Some(&restored));
+        assert_matches_fresh("plane switch to mask", &mask_view, &base_0, RasterPlane::Mask, &final_roots, &probes, &regions);
+        let base_default_changed = versions_with(defaults_b, &[], &[], &[]);
+        let mask_default_view = StampView::update(&base_default_changed, RasterPlane::Mask, final_roots.clone(), Some(&mask_view));
+        assert_matches_fresh("mask default change", &mask_default_view, &base_default_changed, RasterPlane::Mask, &final_roots, &probes, &regions);
+    }
+
+    #[test]
+    fn stamp_view_diff_callbacks_stay_local_at_500_and_5000_pages() {
+        let defaults = defaults_for([32_768, 32_768], None, None);
+        for count in [500usize, 5_000] {
+            let mut base_color = ContentTree::default();
+            let mut roots = StampOverlaySignature::default();
+            for i in 0..count {
+                let c = [(i % 100) as u32, (i / 100) as u32];
+                base_color.set(c, Some(ContentName::fresh()));
+                roots.committed.set(c, Some(ContentName::fresh()));
+            }
+            let base = Versions { pages: [base_color, ContentTree::default(), ContentTree::default()], defaults: defaults.clone() };
+            let view_0 = StampView::update(&base, RasterPlane::Color, roots.clone(), None);
+
+            let mut unchanged_calls = 0usize;
+            roots.changes(&roots, |_| unchanged_calls += 1);
+            assert_eq!(unchanged_calls, 0, "count {count}: unchanged roots emit zero callbacks");
+            let view_same = StampView::update(&base, RasterPlane::Color, roots.clone(), Some(&view_0));
+            let mut vis_unchanged = 0usize;
+            assert!(view_0.visible().changes(view_same.visible(), |_| vis_unchanged += 1));
+            assert_eq!(vis_unchanged, 0, "count {count}: unchanged StampView emits zero callbacks");
+
+            let target_coord = [37, 2];
+            let mut roots_1 = roots.clone();
+            roots_1.committed.set(target_coord, Some(ContentName::fresh()));
+            let mut root_calls = 0usize;
+            roots.changes(&roots_1, |c| {
+                assert_eq!(c, target_coord);
+                root_calls += 1;
+            });
+            assert_eq!(root_calls, 1, "count {count}: single changed leaf emits one root callback");
+
+            let view_1 = StampView::update(&base, RasterPlane::Color, roots_1.clone(), Some(&view_0));
+            let mut vis_calls = 0usize;
+            assert!(view_0.visible().changes(view_1.visible(), |c| {
+                assert_eq!(c, target_coord);
+                vis_calls += 1;
+            }));
+            assert_eq!(vis_calls, 1, "count {count}: single changed leaf emits one visible callback");
+
+            assert_matches_fresh(
+                &format!("count {count}"),
+                &view_1,
+                &base,
+                RasterPlane::Color,
+                &roots_1,
+                &[[0, 0], target_coord, [99, (count / 100 - 1) as u32]],
+                &[PixelRect::new(100, 100, 10_000, 1_500)],
+            );
+        }
     }
 }

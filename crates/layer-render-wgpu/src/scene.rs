@@ -1132,7 +1132,8 @@ impl Scene {
         self.accept_traversal(r,placements,declaration.clone(),traverse)
     }
     pub(super) fn capture_declaration(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->Result<sources::Declaration,GpuRasterError> {
-        let frame=Arc::new(SignatureFrame::capture(r,packet,if self.authored {Declared::default()} else {Declared::live(r)})?);
+        let previous=(!self.authored).then(||self.scale_pages.lock().unwrap().expected().cloned()).flatten();
+        let frame=Arc::new(SignatureFrame::capture_from(r,packet,if self.authored {Declared::default()} else {Declared::live(r)},previous.as_deref())?);
         Ok(if self.authored {sources::Declaration::authored(frame,self.submission.clone())} else {sources::Declaration::scene(frame,self.submission.clone())})
     }
     /// Consume a bounded group before gathering the next one: these textures
@@ -2797,7 +2798,8 @@ impl Scene {
             if display.holds_contact_frame(r,packet) {self.scale_pages.lock().unwrap().advance_epoch();return Ok(());}
             display.exit_contact();
         }
-        let frame=SignatureFrame::prepare(r,packet)?;
+        let previous=self.scale_pages.lock().unwrap().expected().cloned();
+        let frame=SignatureFrame::prepare_from(r,packet,previous.as_deref())?;
         let mut store=self.scale_pages.lock().unwrap();
         let bound=r.scale_display.as_ref().zip(store.expected()).and_then(|(display,previous)|display.stroke_bound(r,packet,&frame,previous));
         store.set_expected_within(frame,bound);

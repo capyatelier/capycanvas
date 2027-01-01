@@ -140,7 +140,7 @@ pub(crate) struct Snapshot {
     effects: IdMap<OccurrenceHandle,Definition>,
     moving: Option<OccurrenceHandle>,
     watercolor: IdMap<SourceTarget, WatercolorLayerStyle>,
-    stamp_versions: IdMap<SourceTarget, raster::contents::Versions>,
+    stamp_versions: IdMap<SourceTarget, raster::contents::StampView>,
     context: ContentStamp,
 }
 fn same_artwork_roots(a:&layer_core::authored::Artwork,b:&layer_core::authored::Artwork)->bool {
@@ -150,7 +150,7 @@ fn same_artwork_roots(a:&layer_core::authored::Artwork,b:&layer_core::authored::
         && a.coverage.same_root(&b.coverage) && a.effects.same_root(&b.effects)
 }
 impl Snapshot {
-    fn effective_versions(&self,id:SourceTarget)->Option<&raster::contents::Versions> {self.stamp_versions.get(&id).or_else(||self.rasters.get(&id))}
+    fn effective_versions(&self,id:SourceTarget)->Option<&raster::contents::Versions> {self.stamp_versions.get(&id).map(raster::contents::StampView::visible).or_else(||self.rasters.get(&id))}
     fn preview_level(&self,id:SourceTarget)->u32 {self.previews.get(&id).map_or(0,|preview|preview.quality.level)}
     fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:Option<DocRect>,input_level:i32,moving:bool)->u32 {
         let level=source_level(input_level,frame,moving,0);
@@ -159,9 +159,14 @@ impl Snapshot {
         self.previews.get(&id).filter(|preview|preview.quality.level>level && preview.affects(footprint)).map_or(level,|preview|preview.quality.level)
     }
     fn changed_targets(&self,before:&Self)->std::collections::BTreeSet<SourceTarget> {
-        let mut changed=before.rasters.keys().chain(self.rasters.keys()).filter(|id|match (before.effective_versions(**id),self.effective_versions(**id)) {
-            (Some(before),Some(after))=>[source_plane(**id),RasterPlane::WatercolorWetness].into_iter().any(|plane|before.root(plane).identity()!=after.root(plane).identity()),
-            _=>true,
+        let unchanged=|id,a:Option<&raster::contents::Versions>,b:Option<&raster::contents::Versions>|match (a,b) {
+            (Some(before),Some(after))=>[source_plane(id),RasterPlane::WatercolorWetness].into_iter().all(|plane|before.root(plane).identity()==after.root(plane).identity()),
+            _=>false,
+        };
+        let mut changed=before.rasters.keys().chain(self.rasters.keys()).filter(|&&id| {
+            !unchanged(id,before.effective_versions(id),self.effective_versions(id))
+                || (before.stamp_versions.contains_key(&id) || self.stamp_versions.contains_key(&id))
+                    && !unchanged(id,before.rasters.get(&id),self.rasters.get(&id))
         }).copied().collect::<std::collections::BTreeSet<_>>();
         for &id in self.previews.keys().chain(before.previews.keys()) {
             if !Option::zip(self.previews.get(&id),before.previews.get(&id)).is_some_and(|(after,before)|Arc::ptr_eq(after,before)) {
@@ -251,7 +256,11 @@ fn read_together(reads:&mut Arc<[SourceTarget]>,child:&Arc<[SourceTarget]>) {
     }
 }
 impl Prepared {
-    pub fn capture(r:&WgpuRasterizer,packet:FramePacket<'_>,mut declared:Declared)->Result<Self,GpuRasterError> {
+    #[cfg(test)]
+    pub fn capture(r:&WgpuRasterizer,packet:FramePacket<'_>,declared:Declared)->Result<Self,GpuRasterError> {
+        Self::capture_from(r,packet,declared,None)
+    }
+    pub fn capture_from(r:&WgpuRasterizer,packet:FramePacket<'_>,mut declared:Declared,previous:Option<&Self>)->Result<Self,GpuRasterError> {
         declared.declarations=r.raster_declarations();
         let reads=Reads::of(packet)?;
         for target in &reads.targets {
@@ -309,7 +318,8 @@ impl Prepared {
             if let Some(sig)=r.stamp_overlay_signature(target)
                 && let Some(base)=snapshot.rasters.get(&target)
             {
-                snapshot.stamp_versions.insert(target,base.with_stamp_pages(source_plane(target),&sig.pages));
+                let prior=previous.and_then(|frame|frame.snapshot.stamp_versions.get(&target));
+                snapshot.stamp_versions.insert(target,raster::contents::StampView::update(base,source_plane(target),sig,prior));
             }
         }
         Ok(prepared)
@@ -373,9 +383,11 @@ impl Prepared {
         *self.authored.lock().unwrap()=authored;
         let mut regions=Vec::new();
         for id in before.rasters.keys() {
-            let versions=before.effective_versions(*id).unwrap();
             let mut changed=Vec::new();
-            if s.effective_versions(*id).is_some_and(|after|versions.changes(after,|coordinate|changed.push(page_rect(coordinate)))) {
+            let same=s.effective_versions(*id).is_some_and(|after|before.effective_versions(*id).unwrap().changes(after,|coordinate|changed.push(page_rect(coordinate))))
+                && (!(before.stamp_versions.contains_key(id) || s.stamp_versions.contains_key(id))
+                    || s.rasters.get(id).is_some_and(|after|before.rasters.get(id).unwrap().changes(after,|coordinate|changed.push(page_rect(coordinate)))));
+            if same {
                 let bounds=changed.iter().fold(PixelRect::EMPTY,|bounds,tile|bounds.union(*tile));
                 keys.invalidate(*id,|local|!local.intersect(bounds).is_empty() && changed.iter().any(|tile|!local.intersect(*tile).is_empty()),&mut regions);
             }else {keys.invalidate(*id,|_|true,&mut regions);}
@@ -398,12 +410,17 @@ impl Prepared {
         let unchanged=|plane,before:&raster::contents::Versions,after:&raster::contents::Versions|before.root(plane).identity()==after.root(plane).identity();
         let mut changed=std::collections::BTreeSet::new();
         for id in before.rasters.keys() {
-            let versions=before.effective_versions(*id)?;
-            let after=s.effective_versions(*id)?;
-            if !unchanged(RasterPlane::Mask,versions,after) {return None;}
-            if *id!=target {
-                if !unchanged(RasterPlane::Color,versions,after) || !unchanged(RasterPlane::WatercolorWetness,versions,after) {return None;}
-            }else if !versions.changes(after,|coordinate|{changed.insert(coordinate);}) {return None;}
+            let stamped=before.stamp_versions.contains_key(id) || s.stamp_versions.contains_key(id);
+            let pairs=[
+                Some((before.rasters.get(id)?,s.rasters.get(id)?)),
+                if stamped {Some((before.effective_versions(*id)?,s.effective_versions(*id)?))} else {None},
+            ];
+            for (versions,after) in pairs.into_iter().flatten() {
+                if !unchanged(RasterPlane::Mask,versions,after) {return None;}
+                if *id!=target {
+                    if !unchanged(RasterPlane::Color,versions,after) || !unchanged(RasterPlane::WatercolorWetness,versions,after) {return None;}
+                }else if !versions.changes(after,|coordinate|{changed.insert(coordinate);}) {return None;}
+            }
         }
         if s.previews.len()>1 || before.previews.len()>1 {return None;}
         if !Option::zip(s.previews.get(&target),before.previews.get(&target)).is_some_and(|(after,before)|Arc::ptr_eq(after,before))
@@ -416,8 +433,8 @@ impl Prepared {
         Some(changed)
     }
     pub(super) fn watercolor(&self,target:SourceTarget)->bool {self.snapshot.watercolor.contains_key(&target)}
-    pub(crate) fn prepare(r:&WgpuRasterizer,packet:FramePacket<'_>)->Result<Arc<Self>,GpuRasterError> {
-        Self::capture(r,packet,Declared::live(r)).map(Arc::new)
+    pub(crate) fn prepare_from(r:&WgpuRasterizer,packet:FramePacket<'_>,previous:Option<&Self>)->Result<Arc<Self>,GpuRasterError> {
+        Self::capture_from(r,packet,Declared::live(r),previous).map(Arc::new)
     }
     pub(super) fn holds_scene(&self,scene:SceneView<'_>)->bool {
         let held=&self.snapshot.scene;
@@ -463,16 +480,13 @@ impl Prepared {
         }
         reads.into_iter().map(|(cell,mut reads)|{reads.sort_unstable_by_key(|read|[read.min_x(),read.min_y(),read.max_x(),read.max_y()]);reads.dedup();(cell,reads.into())}).collect()
     }
-    pub(super) fn composed(&self,target:SourceTarget,versions:raster::contents::Versions,stamp:Option<crate::stamp::StampOverlaySignature>)->Self {self.advanced(target,versions,None,stamp)}
-    pub(super) fn advanced(&self,target:SourceTarget,versions:raster::contents::Versions,preview:Option<Arc<PreviewDeclaration>>,stamp:Option<crate::stamp::StampOverlaySignature>)->Self {
+    pub(super) fn stamp_view(&self,target:SourceTarget)->Option<raster::contents::StampView> {self.snapshot.stamp_versions.get(&target).cloned()}
+    pub(super) fn composed(&self,target:SourceTarget,versions:raster::contents::Versions,stamp:Option<raster::contents::StampView>)->Self {self.advanced(target,versions,None,stamp)}
+    pub(super) fn advanced(&self,target:SourceTarget,versions:raster::contents::Versions,preview:Option<Arc<PreviewDeclaration>>,stamp:Option<raster::contents::StampView>)->Self {
         let mut snapshot=(*self.snapshot).clone();
         match stamp {
-            Some(sig) => {
-                snapshot.stamp_versions.insert(target,versions.with_stamp_pages(source_plane(target),&sig.pages));
-            }
-            None => {
-                snapshot.stamp_versions.remove(&target);
-            }
+            Some(view) => { snapshot.stamp_versions.insert(target,view); }
+            None => { snapshot.stamp_versions.remove(&target); }
         }
         snapshot.rasters.insert(target,versions);
         snapshot.previews.clear();
@@ -2171,6 +2185,29 @@ pub(super) mod tests {
         assert_eq!(first.content(dest_cell,false,false).unwrap().matches(&shifted.content(dest_cell,false,false).unwrap()),Some(false));
         assert_eq!(shifted.content(cut_cell,false,false).unwrap().matches(&kept.content(cut_cell,false,false).unwrap()),Some(false));
         assert_eq!(first.content(cut_cell,false,false).unwrap().matches(&returned.content(cut_cell,false,false).unwrap()),Some(false));
+    }
+
+    #[test]
+    fn contact_continues_detects_raw_page_change_under_equal_stamp_overlay() {
+        let (mut doc,target)=document();
+        let key=TileKey {plane:RasterPlane::Color,coordinate:[0,0]};
+        let mut data=RasterData::default();
+        data.tiles.insert(key,tile());
+        install(&mut doc,target,data.clone());
+        let base_a=prepared(&doc);
+        let raw_a=base_a.versions(target).unwrap().clone();
+        let mut roots=crate::stamp::StampOverlaySignature::default();
+        roots.committed.set([0,0],Some(layer_core::raster::ContentName::fresh()));
+        let stamped_a=base_a.advanced(target,raw_a.clone(),None,Some(raster::contents::StampView::update(&raw_a,RasterPlane::Color,roots.clone(),None)));
+        data.tiles.insert(key,tile());
+        install(&mut doc,target,data);
+        let raw_b=prepared(&doc).versions(target).unwrap().clone();
+        let stamped_b=stamped_a.advanced(target,raw_b.clone(),None,Some(raster::contents::StampView::update(&raw_b,RasterPlane::Color,roots,stamped_a.stamp_view(target).as_ref())));
+        let changed=stamped_b.contact_continues(&stamped_a,target).unwrap();
+        assert!(changed.contains(&[0,0]),"underlying raw page change under equal stamp overlay must be reported: {changed:?}");
+        let mut carried=stamped_b.carry(&stamped_a).unwrap();
+        carried.sort_by_key(|(l,_)|*l);
+        assert!(!stamped_b.snapshot.changed_targets(&stamped_a.snapshot).is_empty());
     }
 
 }

@@ -893,9 +893,29 @@ fn insert_slot_pages(pages: &mut BTreeSet<[u32; 2]>, slot: [u32; 2], halo: u32, 
     pages.extend(page_coordinates(expanded));
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct StampOverlaySignature {
-    pub pages: Arc<[([u32; 2], ContentVersion)]>,
+    pub committed: layer_core::raster::ContentTree,
+    pub tip: layer_core::raster::ContentTree,
+}
+
+impl StampOverlaySignature {
+    pub fn is_empty(&self) -> bool {
+        let empty = crate::raster::contents::empty_tree().root();
+        self.committed.root() == empty && self.tip.root() == empty
+    }
+
+    pub fn committed_only(&self) -> Self {
+        Self {
+            committed: self.committed.clone(),
+            tip: crate::raster::contents::empty_tree().clone(),
+        }
+    }
+
+    pub fn changes(&self, now: &Self, mut visit: impl FnMut([u32; 2])) {
+        self.committed.changes(&now.committed, &mut visit);
+        self.tip.changes(&now.tip, &mut visit);
+    }
 }
 
 pub(crate) struct PreparedStampResolve {
@@ -1757,13 +1777,12 @@ struct StrokeResources {
     display_preview_shift: u32,
     display_preview_slots: IdMap<[u32; 2], u32>,
     committed_pages: BTreeSet<[u32; 2]>,
-    committed_page_generations: IdMap<[u32; 2], u64>,
+    committed_tree: layer_core::raster::ContentTree,
     committed_page_names: IdMap<[u32; 2], ContentName>,
     preview_pages: BTreeSet<[u32; 2]>,
-    preview_page_names: IdMap<[u32; 2], ContentName>,
+    tip_tree: layer_core::raster::ContentTree,
     preview_page_damage: IdMap<[u32; 2], PixelRect>,
     preview_page_slots: IdMap<[u32; 2], u16>,
-    preview_generation: u64,
     committed_bounds: PixelRect,
     preview_bounds: PixelRect,
     live_preview_done: Option<bool>,
@@ -1791,13 +1810,12 @@ struct ActiveSnapshot {
     display_preview_shift: u32,
     display_preview_slots: IdMap<[u32; 2], u32>,
     committed_pages: BTreeSet<[u32; 2]>,
-    committed_page_generations: IdMap<[u32; 2], u64>,
+    committed_tree: layer_core::raster::ContentTree,
     committed_page_names: IdMap<[u32; 2], ContentName>,
     preview_pages: BTreeSet<[u32; 2]>,
-    preview_page_names: IdMap<[u32; 2], ContentName>,
+    tip_tree: layer_core::raster::ContentTree,
     preview_page_damage: IdMap<[u32; 2], PixelRect>,
     preview_page_slots: IdMap<[u32; 2], u16>,
-    preview_generation: u64,
     committed_bounds: PixelRect,
     preview_bounds: PixelRect,
     generation: u64,
@@ -2002,41 +2020,13 @@ impl StrokeResources {
         if !self.has_any_pages(include_preview) {
             return None;
         }
-        let pages: Vec<([u32; 2], ContentVersion)> = if !include_preview || self.preview_pages.is_empty() {
-            self.committed_pages
-                .iter()
-                .filter_map(|&p| {
-                    self.committed_page_names
-                        .get(&p)
-                        .copied()
-                        .map(|n| (p, ContentVersion::from(n)))
-                })
-                .collect()
-        } else if self.committed_pages.is_empty() {
-            self.preview_pages
-                .iter()
-                .filter_map(|&p| {
-                    self.preview_page_names
-                        .get(&p)
-                        .copied()
-                        .map(|n| (p, ContentVersion::from(n)))
-                })
-                .collect()
-        } else {
-            self.committed_pages
-                .union(&self.preview_pages)
-                .filter_map(|&p| {
-                    let name = if self.preview_pages.contains(&p) {
-                        self.preview_page_names.get(&p).copied()
-                    } else {
-                        self.committed_page_names.get(&p).copied()
-                    };
-                    name.map(|n| (p, ContentVersion::from(n)))
-                })
-                .collect()
-        };
-        (!pages.is_empty()).then(|| StampOverlaySignature {
-            pages: pages.into(),
+        Some(StampOverlaySignature {
+            committed: self.committed_tree.clone(),
+            tip: if include_preview {
+                self.tip_tree.clone()
+            } else {
+                crate::raster::contents::empty_tree().clone()
+            },
         })
     }
 
@@ -2063,17 +2053,17 @@ impl StrokeResources {
                 }
             }
             self.preview_bounds = self.preview_bounds.union(damage);
-            self.preview_generation = generation;
             for &page in batch_pages {
-                self.preview_page_names.insert(page, ContentName::fresh());
+                self.tip_tree.set(page, Some(ContentName::fresh()));
             }
             self.last_preview_submission = Some(receipt);
         } else {
             self.committed_pages.extend(batch_pages.iter().copied());
             self.committed_bounds = self.committed_bounds.union(damage);
             for &page in batch_pages {
-                self.committed_page_generations.insert(page, generation);
-                self.committed_page_names.insert(page, ContentName::fresh());
+                let name = ContentName::fresh();
+                self.committed_tree.set(page, Some(name));
+                self.committed_page_names.insert(page, name);
             }
             self.last_submission = Some(receipt);
         }
@@ -2596,13 +2586,12 @@ impl StampEngine {
         active.display_preview_shift = snap.display_preview_shift;
         active.display_preview_slots = snap.display_preview_slots;
         active.committed_pages = snap.committed_pages;
-        active.committed_page_generations = snap.committed_page_generations;
+        active.committed_tree = snap.committed_tree;
         active.committed_page_names = snap.committed_page_names;
         active.preview_pages = snap.preview_pages;
-        active.preview_page_names = snap.preview_page_names;
+        active.tip_tree = snap.tip_tree;
         active.preview_page_damage = snap.preview_page_damage;
         active.preview_page_slots = snap.preview_page_slots;
-        active.preview_generation = snap.preview_generation;
         active.committed_bounds = snap.committed_bounds;
         active.preview_bounds = snap.preview_bounds;
         active.generation = snap.generation;
@@ -2656,13 +2645,12 @@ impl StampEngine {
                 display_preview_shift: active.display_preview_shift,
                 display_preview_slots: active.display_preview_slots.clone(),
                 committed_pages: active.committed_pages.clone(),
-                committed_page_generations: active.committed_page_generations.clone(),
+                committed_tree: active.committed_tree.clone(),
                 committed_page_names: active.committed_page_names.clone(),
                 preview_pages: active.preview_pages.clone(),
-                preview_page_names: active.preview_page_names.clone(),
+                tip_tree: active.tip_tree.clone(),
                 preview_page_damage: active.preview_page_damage.clone(),
                 preview_page_slots: active.preview_page_slots.clone(),
-                preview_generation: active.preview_generation,
                 committed_bounds: active.committed_bounds,
                 preview_bounds: active.preview_bounds,
                 generation: active.generation,
@@ -3295,11 +3283,6 @@ impl StampEngine {
             .and_then(|(s, is_live)| s.signature(is_live))
     }
 
-    pub fn committed_overlay_signature(&self, target: SourceTarget) -> Option<StampOverlaySignature> {
-        self.stroke_for_target(target)
-            .and_then(|(s, _)| s.signature(false))
-    }
-
     pub fn active_stroke(&self, target: SourceTarget) -> Option<StrokeId> {
         self.active
             .as_ref()
@@ -3312,21 +3295,6 @@ impl StampEngine {
     #[cfg(test)]
     pub(crate) fn committed_pages(&self, target: SourceTarget, stroke: StrokeId) -> Option<&BTreeSet<[u32; 2]>> {
         self.active.as_ref().filter(|s| s.target == target && s.stroke_id == stroke).map(|s| &s.committed_pages)
-    }
-
-    pub fn committed_page_generations(&self, target: SourceTarget) -> Option<&IdMap<[u32; 2], u64>> {
-        self.active
-            .as_ref()
-            .filter(|s| s.target == target)
-            .map(|s| &s.committed_page_generations)
-    }
-
-    pub fn preview_pages(&self, target: SourceTarget) -> BTreeSet<[u32; 2]> {
-        self.active
-            .as_ref()
-            .filter(|s| s.target == target)
-            .map(|s| s.preview_pages.clone())
-            .unwrap_or_default()
     }
 
     pub fn overlay_touches(&self, target: SourceTarget, page: [u32; 2]) -> bool {
@@ -3444,11 +3412,10 @@ impl StampEngine {
             }
         }
         active.preview_pages.clear();
-        active.preview_page_names.clear();
+        active.tip_tree = layer_core::raster::ContentTree::default();
         active.preview_page_damage.clear();
         active.preview_page_slots.clear();
         active.preview_bounds = PixelRect::EMPTY;
-        active.preview_generation = 0;
         active.generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         if committed_empty {
@@ -4040,26 +4007,8 @@ impl WgpuRasterizer {
         self.stamp.overlay_signature(target)
     }
 
-    pub(crate) fn stamp_committed_overlay_signature(
-        &self,
-        target: SourceTarget,
-    ) -> Option<StampOverlaySignature> {
-        self.stamp.committed_overlay_signature(target)
-    }
-
     pub(crate) fn stamp_active_stroke(&self, target: SourceTarget) -> Option<StrokeId> {
         self.stamp.active_stroke(target)
-    }
-
-    pub(crate) fn stamp_committed_page_generations(
-        &self,
-        target: SourceTarget,
-    ) -> Option<&IdMap<[u32; 2], u64>> {
-        self.stamp.committed_page_generations(target)
-    }
-
-    pub(crate) fn stamp_preview_pages(&self, target: SourceTarget) -> BTreeSet<[u32; 2]> {
-        self.stamp.preview_pages(target)
     }
 
     pub(crate) fn stamp_frame_damage_regions(
@@ -4376,6 +4325,7 @@ impl WgpuRasterizer {
         let src_map = committed_mode.is_reduced().then(|| active.committed_slots.clone());
         let dst_reserve = mode_page_reserve(&style, is_mask, dst_mode, dst_mode);
 
+        let _ = self.stamp.note_preview_clear_damage();
         self.stamp.clear_preview_for(Some(encoder.submission()));
         let old_slots: Vec<SlotRef> = src_entries.iter().map(|&(_, s)| s).collect();
         let keep_scalar_aux = committed_mode == StorageMode::Scalar
@@ -4840,22 +4790,7 @@ impl WgpuRasterizer {
         let generation = self.stamp.bump_generation();
         let receipt = encoder.submission();
         if let Some(active) = self.stamp.active.as_mut() {
-            active.generation = generation;
-            active.preview_bounds = active.preview_bounds.union(damage);
-            active.preview_pages.extend(batch_pages.iter().copied());
-            for (&page, &rect) in &batch_page_rects {
-                union_page_rect(&mut active.preview_page_damage, page, rect);
-            }
-            for (&page, &mask) in &batch_page_slots {
-                if mask != 0 {
-                    *active.preview_page_slots.entry(page).or_insert(0) |= mask;
-                }
-            }
-            active.preview_generation = generation;
-            for &page in &batch_pages {
-                active.preview_page_names.insert(page, ContentName::fresh());
-            }
-            active.last_preview_submission = Some(receipt);
+            active.record_batch_pages(true, &batch_pages, &batch_page_rects, &batch_page_slots, damage, generation, receipt);
         }
         self.stamp.note_frame_page_damage(batch.target, &batch_page_rects);
         self.stamp.note_frame_page_slots(batch.target, &batch_page_slots);
@@ -5538,13 +5473,12 @@ impl WgpuRasterizer {
                 display_preview_shift: 0,
                 display_preview_slots: IdMap::default(),
                 committed_pages: BTreeSet::new(),
-                committed_page_generations: IdMap::default(),
+                committed_tree: layer_core::raster::ContentTree::default(),
                 committed_page_names: IdMap::default(),
                 preview_pages: BTreeSet::new(),
-                preview_page_names: IdMap::default(),
+                tip_tree: layer_core::raster::ContentTree::default(),
                 preview_page_damage: IdMap::default(),
                 preview_page_slots: IdMap::default(),
-                preview_generation: 0,
                 committed_bounds: PixelRect::EMPTY,
                 preview_bounds: PixelRect::EMPTY,
                 live_preview_done: transient_preview.then_some(false),
@@ -5651,6 +5585,7 @@ impl WgpuRasterizer {
                 updated_active = true;
                 if !need_new && !preview {
                     if active_empty {
+                        let _ = self.stamp.note_preview_clear_damage();
                         self.stamp.clear_preview_for(Some(encoder.submission()));
                         let active = self.stamp.active.as_mut().unwrap();
                         active.storage = planned_storage;
