@@ -7845,6 +7845,49 @@ fn command_bar_rows_show_the_pointer_run_on_click_and_explain_themselves_when_di
 }
 
 #[test]
+fn a_tapped_search_result_still_runs_when_ctrl_z_follows_the_lift() {
+    const MS: u64 = 1_000_000;
+    let ctrl = KeyModifiers { ctrl: true, ..KeyModifiers::default() };
+    let run = UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Execute { id: "command.zoom".into(), value: None } };
+    for publishes_between in [false, true] {
+        let mut h = A11yHarness::on(Platform::Android);
+        let screen = (h.viewport, 1.0);
+        let mut router = TestRouter::new();
+        router.set_layout(h.viewport, 1.0);
+        let present = |h: &mut A11yHarness, router: &TestRouter, time_ns: u64| {
+            h.time_ns = time_ns;
+            router.sync(h.host.build_scene(h.viewport, 1.0, Some(true), time_ns).scene.hit_regions);
+        };
+        h.sync([UiAction::Invoke { command: CommandId::SearchCommands }]);
+        present(&mut h, &router, 400 * MS);
+        let field = rect_center(non_empty_bounds(h.tree().req("command-search").1));
+        for (phase, time_ms) in [(ctk::PointerPhase::Down, 410), (ctk::PointerPhase::Up, 450)] {
+            let tapped = router.touch(&mut h.host, 0, phase, field, screen, time_ms * MS);
+            h.sync(tapped.into_ui_actions());
+        }
+        for c in "zoom".chars() {
+            let typed = h.key(u32::from(c), &c.to_string(), KeyModifiers::default());
+            h.sync(typed.into_ui_actions());
+        }
+        present(&mut h, &router, 900 * MS);
+
+        let result = [780.0, 264.0];
+        let down = router.touch(&mut h.host, 0, ctk::PointerPhase::Down, result, screen, 1_000 * MS);
+        assert!(down.ui_actions().next().is_none());
+        if publishes_between { present(&mut h, &router, 1_050 * MS); }
+        assert!(h.host.ime_state().enabled, "the field keeps its keyboard until the lift");
+        let up = router.touch(&mut h.host, 0, ctk::PointerPhase::Up, result, screen, 1_090 * MS);
+        assert!(up.ui_actions().eq([&run]), "{:?}", up.ops);
+        let mut lifted: Vec<UiAction> = up.into_ui_actions().collect();
+        if publishes_between { h.sync(std::mem::take(&mut lifted)); }
+        h.time_ns = 1_094 * MS;
+        let undo = h.key(u32::from('z'), "", ctrl);
+        h.sync(lifted.into_iter().chain(undo.into_ui_actions()));
+        assert!(h.snap.command_search.is_none(), "publishes between: {publishes_between}");
+    }
+}
+
+#[test]
 fn text_edit_menu_actions_run_with_the_primary_modifier_of_the_keyboard() {
     use layer_ui::TextEditAction as T;
     for (platform, primary_modifier) in keyboards() {

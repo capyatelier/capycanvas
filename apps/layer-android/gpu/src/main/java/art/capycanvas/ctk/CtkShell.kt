@@ -408,6 +408,11 @@ object CtkShell {
         }
         private var predictor: MotionPredictor? = null
         private var predictorDevice: Int? = null
+        private val motionJoin = MotionJoin(
+            postAtFront = { mainHandler.postAtFrontOfQueue(it) },
+            cancelPost = { mainHandler.removeCallbacks(it) },
+            flush = { discard -> nativeFlushMotion(presence, discard) },
+        )
         private var accent = 0
         private val accessibilityManager = context.getSystemService(AccessibilityManager::class.java)
         private val accessibilityNodes = object : AccessibilityNodeProvider() {
@@ -455,6 +460,7 @@ object CtkShell {
             if (viewTreeObserver.isAlive) {
                 viewTreeObserver.removeOnPreDrawListener(preDrawListener)
             }
+            motionJoin.detach()
             nativeRevoke(presence, false)
             adjustmentBounds.clear(presence)
             super.onDetachedFromWindow()
@@ -673,23 +679,30 @@ object CtkShell {
             return nativeKey(event.keyCode, unicode, event.metaState, down, event.repeatCount)
         }
 
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(event)
-            val rotation = display?.rotation ?: -1
-            val predictor = predictorFor(event)
-            nativeMotion(event, event.classification, false, predictor != null, rotation)
-            if (predictor != null) predict(predictor, event, rotation)
-            return true
-        }
+        override fun onTouchEvent(event: MotionEvent): Boolean = deliverMotion(this, event, true, 0f, 0f)
 
         override fun onHoverEvent(event: MotionEvent): Boolean {
             if (accessibilityManager.isTouchExplorationEnabled && nativeAccessibilityHover(this, event.action, event.x, event.y)) return true
-            nativeMotion(event, event.classification, false, false, display?.rotation ?: -1)
-            return true
+            return deliverMotion(this, event, false, 0f, 0f)
         }
 
-        override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-            nativeMotion(event, event.classification, false, false, display?.rotation ?: -1)
+        override fun onGenericMotionEvent(event: MotionEvent): Boolean = deliverMotion(this, event, false, 0f, 0f)
+
+        fun deliverMotion(receiver: View, event: MotionEvent, touch: Boolean, offsetX: Float, offsetY: Float): Boolean {
+            if (touch && event.actionMasked == MotionEvent.ACTION_DOWN) receiver.requestUnbufferedDispatch(event)
+            val joinedPresence = if (motionJoin.attached) presence else 0
+            val fromPanel = receiver !== this
+            val translated = if (fromPanel) MotionEvent.obtain(event).apply { offsetLocation(offsetX, offsetY) } else null
+            try {
+                val delivered = translated ?: event
+                val rotation = display?.rotation ?: -1
+                val predictor = if (touch) predictorFor(delivered) else null
+                nativeMotion(joinedPresence, fromPanel, delivered, delivered.classification, false, predictor != null, rotation)
+                if (joinedPresence != 0) motionJoin.motionJoined()
+                if (predictor != null) predict(predictor, joinedPresence, fromPanel, delivered, rotation)
+            } finally {
+                translated?.recycle()
+            }
             return true
         }
 
@@ -708,7 +721,7 @@ object CtkShell {
         }
 
         private fun predictorFor(event: MotionEvent): MotionPredictor? {
-            if (Build.VERSION.SDK_INT < 34 || !event.isFromSource(InputDevice.SOURCE_STYLUS)) return null
+            if (Build.VERSION.SDK_INT < 34 || !event.isFromSource(InputDevice.SOURCE_STYLUS) || !hasOnlyPens(event)) return null
             if (event.actionMasked == MotionEvent.ACTION_DOWN && predictorDevice != event.deviceId) {
                 predictor = MotionPredictor(context).takeIf { it.isPredictionAvailable(event.deviceId, event.source) }
                 predictorDevice = event.deviceId
@@ -716,13 +729,17 @@ object CtkShell {
             return predictor
         }
 
-        private fun predict(predictor: MotionPredictor, event: MotionEvent, rotation: Int) {
+        private fun hasOnlyPens(event: MotionEvent): Boolean = (0 until event.pointerCount).all {
+            event.getToolType(it) == MotionEvent.TOOL_TYPE_STYLUS || event.getToolType(it) == MotionEvent.TOOL_TYPE_ERASER
+        }
+
+        private fun predict(predictor: MotionPredictor, joinedPresence: Int, fromPanel: Boolean, event: MotionEvent, rotation: Int) {
             try {
                 predictor.record(event)
                 if (event.actionMasked != MotionEvent.ACTION_MOVE) return
                 val target = System.nanoTime() + (1_000_000_000 / (display?.refreshRate ?: 60f)).toLong()
                 predictor.predict(target)?.let { predicted ->
-                    try { nativeMotion(predicted, predicted.classification, true, true, rotation) } finally { predicted.recycle() }
+                    try { nativeMotion(joinedPresence, fromPanel, predicted, predicted.classification, true, true, rotation) } finally { predicted.recycle() }
                 }
             } catch (_: IllegalArgumentException) {
                 this.predictor = null
@@ -1070,7 +1087,11 @@ object CtkShell {
     @JvmStatic private external fun nativeRevoke(presence: Int, detached: Boolean): Boolean
     @JvmStatic private external fun nativeSample(presence: Int, ints: IntArray, floats: FloatArray, barsVisible: Boolean): LongArray?
     @JvmStatic private external fun nativeCommitPlacement(presence: Int, generation: Long, applied: Boolean): Boolean
-    @JvmStatic private external fun nativeMotion(event: MotionEvent, classification: Int, predicted: Boolean, predictionAvailable: Boolean, displayRotation: Int)
+    @JvmStatic private external fun nativeMotion(
+        joinedPresence: Int, fromPanel: Boolean, event: MotionEvent, classification: Int,
+        predicted: Boolean, predictionAvailable: Boolean, displayRotation: Int,
+    )
+    @JvmStatic private external fun nativeFlushMotion(presence: Int, discard: Boolean): Boolean
     @JvmStatic private external fun nativeDrag(action: Int, x: Float, y: Float, mimeTypes: Array<String>): Boolean
     @JvmStatic private external fun nativeAccessibilityNode(view: View, virtualViewId: Int): AccessibilityNodeInfo?
     @JvmStatic private external fun nativeAccessibilityFocus(view: View, focus: Int): AccessibilityNodeInfo?
@@ -1180,5 +1201,39 @@ internal class MainAdjustmentBoundsStore(private val onApplied: (AdjustmentBound
             offered
         }
         onApplied(next)
+    }
+}
+
+internal class MotionJoin(
+    private val postAtFront: (Runnable) -> Unit,
+    private val cancelPost: (Runnable) -> Unit,
+    private val flush: (discard: Boolean) -> Boolean,
+) {
+    var attached = false
+        private set
+    private var posted = false
+    private val release = object : Runnable {
+        override fun run() {
+            posted = flush(false)
+            if (posted) postAtFront(this)
+        }
+    }
+
+    fun attach() {
+        attached = true
+    }
+
+    fun motionJoined() {
+        if (posted) return
+        posted = true
+        postAtFront(release)
+    }
+
+    fun detach() {
+        if (!attached) return
+        attached = false
+        posted = false
+        cancelPost(release)
+        flush(true)
     }
 }

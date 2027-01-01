@@ -3,7 +3,7 @@ use crate::drag;
 use crate::ime::EditorState;
 use crate::insets::RawInsets;
 use crate::lifecycle::{AndroidSample, Attachment, CurrentActivity, DrawableTarget, PlacementGeometry, PublishedView, SampleAction, SampleTracker, ViewEvent, encode_sample_action};
-use crate::motion::{EventQueue, MotionEvent};
+use crate::motion::{EventQueue, JoinedView, MotionEvent};
 use crate::services::{ChooserIntent, ClipContents};
 use ctk::ModifierReports;
 use ctk_runtime::ime::KeyboardRequest;
@@ -399,7 +399,7 @@ impl Host {
     }
 
     fn post_motion(&self, event: MotionEvent) {
-        let press_down = !crate::motion::is_trackpad_gesture(event.classification) && event.has_press_down();
+        let press_down = event.has_press_down();
         let mut inbox = self.inbox.lock().unwrap();
         if let Some(wake) = inbox.wake.clone()
             && inbox.queue.push_motion(press_down, |pinned| ShellEvent::Motion(event, pinned))
@@ -407,6 +407,40 @@ impl Host {
             drop(inbox);
             wake.wake();
         }
+    }
+
+    fn join_motion(&self, view: JoinedView, event: MotionEvent) {
+        let (press_down, order) = (event.has_press_down(), event.order());
+        let mut inbox = self.inbox.lock().unwrap();
+        if let Some(wake) = inbox.wake.clone()
+            && inbox.queue.join_motion(view, order, press_down, |pinned| ShellEvent::Motion(event, pinned))
+        {
+            drop(inbox);
+            wake.wake();
+        }
+    }
+
+    fn join_prediction(&self, event: MotionEvent) {
+        let refused = self.inbox.lock().unwrap().queue.join_prediction(ShellEvent::Motion(event, None));
+        drop(refused);
+    }
+
+    fn flush_motion(&self, presence: i32) -> bool {
+        let mut inbox = self.inbox.lock().unwrap();
+        let flushed = inbox.queue.flush(presence);
+        let wake = inbox.wake.clone().filter(|_| flushed.ready);
+        drop(inbox);
+        if let Some(wake) = wake { wake.wake(); }
+        flushed.waiting
+    }
+
+    fn discard_motion(&self, presence: i32) {
+        let mut inbox = self.inbox.lock().unwrap();
+        let (discarded, ready) = inbox.queue.discard(presence);
+        let wake = inbox.wake.clone().filter(|_| ready);
+        drop(inbox);
+        drop(discarded);
+        if let Some(wake) = wake { wake.wake(); }
     }
 
     fn drag(&self, action: i32, physical: [f32; 2], mime_types: Vec<String>) -> bool {
@@ -852,10 +886,13 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeCommitPlacement(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
     env: JNIEnv<'local>,
     _: JClass<'local>,
+    joined_presence: jint,
+    from_panel: jboolean,
     event: JObject<'local>,
     classification: jint,
     predicted: jboolean,
@@ -865,7 +902,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
     crate::jni_entry((), || {
         let Some(host) = HOST.get() else { return };
         let receipt_ns = ctk_runtime::linux::monotonic_ns();
-        if let Some(event) = MotionEvent::from_java(
+        let event = MotionEvent::from_java(
             &env,
             &event,
             classification,
@@ -873,9 +910,30 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
             predicted != 0,
             prediction_available != 0,
             display_rotation,
-        ) {
-            host.post_motion(event);
+        );
+        match event {
+            None => host.inbox.lock().unwrap().queue.refuse_prediction(),
+            Some(event) if joined_presence == 0 => host.post_motion(event),
+            Some(event) if event.predicted => host.join_prediction(event),
+            Some(event) => host.join_motion(JoinedView { presence: joined_presence, from_panel: from_panel != JNI_FALSE }, event),
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeFlushMotion(
+    _: JNIEnv,
+    _: JClass,
+    presence: jint,
+    discard: jboolean,
+) -> jboolean {
+    crate::jni_entry(JNI_FALSE, || {
+        let Some(host) = HOST.get() else { return JNI_FALSE };
+        if discard != JNI_FALSE {
+            host.discard_motion(presence);
+            return JNI_FALSE;
+        }
+        host.flush_motion(presence).into()
     })
 }
 
