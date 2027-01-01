@@ -4804,19 +4804,21 @@ fn wet_stamp_live_size_strength_pigment_pickup_smear_secondary_frame_cut_mirror_
     sec_brush.diameter = 48.0;
     sec_brush.flow = 0.8;
     sec_brush.color_rgba_linear = red;
-    sec_brush.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+    sec_brush.color_dynamics.secondary_color_source = layer_core::SecondColorSource::Brush;
     sec_brush.color_dynamics.secondary_color_rgba_linear = green;
     sec_brush.color_dynamics.stamp_secondary_jitter = 0.5;
     sec_brush.stabilization.strength = 0.0;
-    let sec_down = layer_core::StrokeInk::from_brush(&sec_brush);
-    let run_sec = |chg_sec: [f32; 4]| {
+    let run_sec = |source: layer_core::SecondColorSource, chg_sec: [f32; 4]| {
+        let mut b = sec_brush.clone();
+        b.color_dynamics.secondary_color_source = source;
+        let down = layer_core::StrokeInk::from_brush(&b);
         let (mut sp, mut se) = make_engine(empty_document(SampleDepth::U8));
         let tid = se.document().working.target.unwrap();
         let sn = drive_until_settled(&mut se, 50_000_000);
-        set_brush_with_contact(&mut se, sec_brush.clone(), 14);
+        set_brush_with_contact(&mut se, b, 14);
         for (i, (ph, x, ink)) in [
             (PenPhase::Down, 120.0, None),
-            (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { color: blue, secondary: chg_sec, ..sec_down })),
+            (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { color: blue, secondary: chg_sec, ..down })),
             (PenPhase::Up, 420.0, None),
         ].into_iter().enumerate() {
             let ev = ev_at(500 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
@@ -4827,7 +4829,56 @@ fn wet_stamp_live_size_strength_pigment_pickup_smear_secondary_frame_cut_mirror_
         let _ = drive_until_settled(&mut se, sn + 200_000_000);
         settled_tiles(&se, tid)
     };
-    assert_tiles_eq(&run_sec(yellow), &run_sec(green), "panel secondary stays frozen at Down on wet stamp");
+    assert_tiles_eq(
+        &run_sec(layer_core::SecondColorSource::Brush, yellow),
+        &run_sec(layer_core::SecondColorSource::Brush, green),
+        "brush-defined secondary stays frozen at Down on wet stamp",
+    );
+    assert_ne!(
+        run_sec(layer_core::SecondColorSource::ColorPanel, yellow),
+        run_sec(layer_core::SecondColorSource::ColorPanel, green),
+        "panel secondary updates on wet stamp with jitter",
+    );
+
+    let mut mask_sec = default_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat);
+    mask_sec.diameter = 56.0;
+    mask_sec.flow = 0.9;
+    mask_sec.color_rgba_linear = red;
+    mask_sec.color_dynamics.stamp_secondary_jitter = 0.0;
+    mask_sec.color_dynamics.stroke_secondary_jitter = 0.0;
+    mask_sec.color_dynamics.secondary_color_rgba_linear = green;
+    mask_sec.stabilization.strength = 0.0;
+    let run_mask_sec = |source: layer_core::SecondColorSource, chg_sec: [f32; 4]| {
+        let mut b = mask_sec.clone();
+        b.color_dynamics.secondary_color_source = source;
+        let down = layer_core::StrokeInk::from_brush(&b);
+        let (mut sp, mut se) = make_engine(empty_document(SampleDepth::U8));
+        let tid = se.document().working.target.unwrap();
+        let sn = drive_until_settled(&mut se, 50_000_000);
+        set_brush_with_contact(&mut se, b, 15);
+        for (i, (ph, x, ink)) in [
+            (PenPhase::Down, 120.0, None),
+            (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { secondary: chg_sec, ..down })),
+            (PenPhase::Up, 420.0, None),
+        ].into_iter().enumerate() {
+            let ev = ev_at(550 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+            sp.push(ev).unwrap();
+            se.capture_queued_contact(ev);
+            if let Some(ink) = ink { se.queue_ink_change(ev, ink); }
+        }
+        let _ = drive_until_settled(&mut se, sn + 200_000_000);
+        settled_tiles(&se, tid)
+    };
+    assert_tiles_eq(
+        &run_mask_sec(layer_core::SecondColorSource::Brush, yellow),
+        &run_mask_sec(layer_core::SecondColorSource::Brush, green),
+        "brush-defined masked secondary stays frozen at Down with jitter off",
+    );
+    assert_ne!(
+        run_mask_sec(layer_core::SecondColorSource::ColorPanel, yellow),
+        run_mask_sec(layer_core::SecondColorSource::ColorPanel, green),
+        "panel masked secondary updates with jitter off",
+    );
 
     let mut hog = default_brush(DefaultBrushPreset::HogFlat);
     hog.grain = None;
@@ -4936,4 +4987,259 @@ fn wet_stamp_live_size_strength_pigment_pickup_smear_secondary_frame_cut_mirror_
     let re_target = SourceTarget::Paint(reopened.artwork.paint.iter().next().unwrap().0);
     let (_, re_eng) = make_engine(reopened);
     assert_tiles_eq(&settled_tiles(&re_eng, re_target), &after_settle, "Reopen preserves wet stroke pixels");
+}
+
+#[test]
+fn wet_second_live_split_tail_rebuild_worker_amendment_identity_cancel_undo_redo_and_reopen() {
+    let extent = [768u32, 512u32];
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let green = [0.1, 0.85, 0.2, 1.0];
+    let blue = [0.1, 0.2, 0.9, 1.0];
+    let yellow = [0.95, 0.85, 0.05, 1.0];
+    let cyan = [0.05, 0.85, 0.9, 1.0];
+    let ev_at = |seq: u64, phase: PenPhase, x: f32, y: f32, ts_ms: u64| PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+        surface_position: Point { x, y }, pressure: 0.9,
+        tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+        tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+    };
+
+    let mut base_doc = Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        DocumentNames { paint: "wet-sec-e2e".into(), paper: "Paper".into() },
+    );
+    base_doc.artwork.compositions.get_mut(base_doc.artwork.root).unwrap().color =
+        DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let target = base_doc.working.target.unwrap();
+    let (mut bp, mut be) = make_engine(base_doc);
+    let mut fill = dry_brush(200.0, 1.0, 1.0);
+    fill.color_rgba_linear = [0.8, 0.55, 0.15, 1.0];
+    fill.spacing = 0.25;
+    fill.stabilization.strength = 0.0;
+    set_brush_with_contact(&mut be, fill, 1);
+    push_captured_stroke(&mut bp, &mut be, 1, &[[420.0, 256.0], [680.0, 256.0]]);
+    drive_until_settled(&mut be, 100_000_000);
+    let painted_doc = be.document().clone();
+
+    for preset in [DefaultBrushPreset::BristlePaintbrush, DefaultBrushPreset::DoubleLoadedAcrylicFlat] {
+        let mut brush = default_brush(preset);
+        brush.diameter = 56.0;
+        brush.spacing = 0.2;
+        brush.flow = 0.9;
+        brush.color_rgba_linear = red;
+        brush.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        brush.color_dynamics.secondary_color_rgba_linear = green;
+        brush.stabilization.strength = 0.0;
+        brush.mappings = Arc::from([]);
+        let down = layer_core::StrokeInk::from_brush(&brush);
+        let pts: Vec<(PenPhase, f32, Option<layer_core::StrokeInk>)> = vec![
+            (PenPhase::Down, 120.0, None),
+            (PenPhase::Move, 200.0, None),
+            (PenPhase::Move, 280.0, Some(layer_core::StrokeInk { secondary: blue, ..down })),
+            (PenPhase::Move, 360.0, Some(layer_core::StrokeInk { secondary: yellow, ..down })),
+            (PenPhase::Move, 440.0, Some(down)),
+            (PenPhase::Move, 520.0, Some(layer_core::StrokeInk { secondary: blue, ..down })),
+            (PenPhase::Up, 600.0, Some(layer_core::StrokeInk { secondary: blue, ..down })),
+        ];
+
+        let run_stroke = |split_frames: bool, mid_rebuild: bool| {
+            let (mut p, mut e) = make_engine(painted_doc.clone());
+            let mut now = drive_until_settled(&mut e, 50_000_000);
+            set_brush_with_contact(&mut e, brush.clone(), 20);
+            for (i, &(ph, x, ink)) in pts.iter().enumerate() {
+                let ev = ev_at(100 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+                p.push(ev).unwrap();
+                e.capture_queued_contact(ev);
+                if let Some(ink) = ink { e.queue_ink_change(ev, ink); }
+                if split_frames && matches!(i, 1..=4) {
+                    e.render_frame_at(now).unwrap();
+                    now += 16_000_000;
+                    if mid_rebuild && i == 3 {
+                        let fresh = WgpuRasterizer::new_native_headless(painted_doc.composition().color).unwrap();
+                        e.replace_backend(fresh);
+                        e.render_frame_at(now).unwrap();
+                        now += 16_000_000;
+                    }
+                }
+            }
+            now = drive_until_settled(&mut e, now + 200_000_000);
+            (e, now)
+        };
+        let drive_worker_settled = |e: &mut CanvasEngine<WgpuRasterizer>, start_ns: u64| -> u64 {
+            let mut t = start_ns;
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while std::time::Instant::now() < deadline {
+                while let Some(job) = e.take_live_edit_dab_job() {
+                    let id = job.id;
+                    let wire = layer_engine::LiveEditDabJob::decode_reply(
+                        layer_engine::live_edit_dabs_worker_job(job.encode_request().unwrap()),
+                    );
+                    e.complete_live_edit_dab_job(id, wire);
+                }
+                e.render_frame_at(t).unwrap();
+                let _ = e.poll_stamp_publication().unwrap();
+                t += 16_000_000;
+                if !e.has_active_stroke()
+                    && !e.has_pending_input()
+                    && !e.has_pending_document_edits()
+                    && !e.raster_backing_pending()
+                    && !e.live_edit_settle_pending()
+                    && !e.backend().has_pending_submission()
+                    && layer_render::CanvasRenderer::next_frame(e.backend()) != layer_render::FrameDemand::Work
+                    && !matches!(e.live_edit_status(), LiveEditStatus::PendingPublication)
+                {
+                    return t;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("worker live edit did not settle");
+        };
+
+        let (mut eng_split, mut now) = run_stroke(true, false);
+        let (eng_whole, _) = run_stroke(false, false);
+        let (eng_rebuild, _) = run_stroke(true, true);
+        let live_split = settled_tiles(&eng_split, target);
+        let live_whole = settled_tiles(&eng_whole, target);
+        assert_tiles_eq(&live_split, &live_whole, &format!("{preset:?}: split before/after edit and held partial tail match single drain"));
+        assert_tiles_eq(&settled_tiles(&eng_rebuild, target), &live_whole, &format!("{preset:?}: mid-stroke rebuild matches live"));
+
+        assert_eq!(eng_split.preview_last_stroke(1, LiveBrushEdit::ink_color(true, [cyan[0], cyan[1], cyan[2]])), LiveEditSubmitResult::Accepted);
+        now = drive_worker_settled(&mut eng_split, now + 100_000_000);
+        eng_split.cancel_live_edit_preview(None);
+        now = drive_worker_settled(&mut eng_split, now + 100_000_000);
+        assert_tiles_eq(&settled_tiles(&eng_split, target), &live_whole, &format!("{preset:?}: Cancel restores original"));
+
+        assert_eq!(eng_split.settle_last_stroke(LiveBrushEdit::ink_color(true, [blue[0], blue[1], blue[2]])), LiveEditSubmitResult::Accepted);
+        now = drive_worker_settled(&mut eng_split, now + 100_000_000);
+        assert_tiles_eq(&settled_tiles(&eng_split, target), &live_whole, &format!("{preset:?}: identity secondary worker settle matches bitwise"));
+
+        assert_eq!(eng_split.settle_last_stroke(LiveBrushEdit::ink_color(true, [green[0], green[1], green[2]])), LiveEditSubmitResult::Accepted);
+        now = drive_worker_settled(&mut eng_split, now + 100_000_000);
+        let shifted_onto_down = settled_tiles(&eng_split, target);
+        assert_ne!(shifted_onto_down, live_whole, "{preset:?}: fresh secondary amendment onto unshifted Down changes pixels");
+
+        assert_eq!(eng_split.settle_last_stroke(LiveBrushEdit::ink_color(true, [cyan[0], cyan[1], cyan[2]])), LiveEditSubmitResult::Accepted);
+        now = drive_worker_settled(&mut eng_split, now + 100_000_000);
+        let amended = settled_tiles(&eng_split, target);
+        assert_ne!(amended, shifted_onto_down);
+
+        assert!(eng_split.undo().unwrap());
+        now = drive_until_settled(&mut eng_split, now + 100_000_000);
+        assert_tiles_eq(&settled_tiles(&eng_split, target), &settled_tiles(&be, target), &format!("{preset:?}: Undo restores painted half"));
+        assert!(eng_split.redo().unwrap());
+        let _ = drive_until_settled(&mut eng_split, now + 100_000_000);
+        assert_tiles_eq(&settled_tiles(&eng_split, target), &amended, &format!("{preset:?}: Redo restores amended secondary stroke"));
+
+        let cap = eng_split.capture_session(1).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut pkg_bytes = Vec::new();
+        layer_core::package::codec::PreparedPackage::prepare(cap.artwork(), None, &cancel)
+            .unwrap()
+            .write(&mut pkg_bytes, &cancel)
+            .unwrap();
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(pkg_bytes))).unwrap();
+        let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } =
+            layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap()
+        else { panic!("expected candidate package") };
+        let reopened = Document::from_artwork(artwork).unwrap();
+        let re_target = SourceTarget::Paint(reopened.artwork.paint.iter().next().unwrap().0);
+        let (_, re_eng) = make_engine(reopened);
+        assert_tiles_eq(&settled_tiles(&re_eng, re_target), &amended, &format!("{preset:?}: reopen preserves amended secondary stroke"));
+    }
+
+    let mut gy_brush = default_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat);
+    gy_brush.diameter = 56.0;
+    gy_brush.spacing = 0.25;
+    gy_brush.flow = 1.0;
+    gy_brush.grain = None;
+    gy_brush.color_rgba_linear = red;
+    gy_brush.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+    gy_brush.color_dynamics.secondary_color_rgba_linear = green;
+    gy_brush.stabilization.strength = 0.0;
+    gy_brush.mappings = Arc::from([]);
+    let gy_down = layer_core::StrokeInk::from_brush(&gy_brush);
+    let (mut gp, mut ge) = make_engine(empty_document(SampleDepth::U8));
+    let gtid = ge.document().working.target.unwrap();
+    let mut gnow = drive_until_settled(&mut ge, 50_000_000);
+    set_brush_with_contact(&mut ge, gy_brush.clone(), 40);
+    for (i, (ph, x, ink)) in [
+        (PenPhase::Down, 120.0, None),
+        (PenPhase::Move, 220.0, None),
+        (PenPhase::Move, 360.0, Some(layer_core::StrokeInk { secondary: yellow, ..gy_down })),
+        (PenPhase::Up, 500.0, Some(layer_core::StrokeInk { secondary: yellow, ..gy_down })),
+    ].into_iter().enumerate() {
+        let ev = ev_at(800 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+        gp.push(ev).unwrap();
+        ge.capture_queued_contact(ev);
+        if let Some(ink) = ink { ge.queue_ink_change(ev, ink); }
+    }
+    gnow = drive_until_settled(&mut ge, gnow + 200_000_000);
+    let before_gy = settled_tiles(&ge, gtid);
+    assert_eq!(ge.settle_last_stroke(LiveBrushEdit::ink_color(true, [green[0], green[1], green[2]])), LiveEditSubmitResult::Accepted);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        while let Some(job) = ge.take_live_edit_dab_job() {
+            let id = job.id;
+            let wire = layer_engine::LiveEditDabJob::decode_reply(
+                layer_engine::live_edit_dabs_worker_job(job.encode_request().unwrap()),
+            );
+            ge.complete_live_edit_dab_job(id, wire);
+        }
+        ge.render_frame_at(gnow).unwrap();
+        let _ = ge.poll_stamp_publication().unwrap();
+        gnow += 16_000_000;
+        if !ge.live_edit_settle_pending() && !ge.raster_backing_pending() && !ge.backend().has_pending_submission() { break; }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let after_gy = settled_tiles(&ge, gtid);
+    let tile_px = |tiles: &BTreeMap<TileKey, Vec<u8>>, x: u32| -> [u8; 4] {
+        let key = TileKey { plane: RasterPlane::Color, coordinate: [x / 256, 1] };
+        let Some(bytes) = tiles.get(&key) else { return [0; 4]; };
+        let off = ((x % 256) * 4) as usize;
+        [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]
+    };
+    let start_diff: u32 = (120..220).map(|x| {
+        let (a, b) = (tile_px(&before_gy, x), tile_px(&after_gy, x));
+        (0..3).map(|c| a[c].abs_diff(b[c]) as u32).sum::<u32>()
+    }).sum();
+    let end_diff: u32 = (400..500).map(|x| {
+        let (a, b) = (tile_px(&before_gy, x), tile_px(&after_gy, x));
+        (0..3).map(|c| a[c].abs_diff(b[c]) as u32).sum::<u32>()
+    }).sum();
+    assert!(start_diff > 500 && end_diff > 500, "amending green->yellow last secondary to green shifts start ({start_diff}) and updates end ({end_diff})");
+    let mut ctrl_g = gy_brush.clone();
+    ctrl_g.color_dynamics.secondary_color_rgba_linear = green;
+    let (mut cp, mut ce) = make_engine(empty_document(SampleDepth::U8));
+    let ctid = ce.document().working.target.unwrap();
+    let cnow = drive_until_settled(&mut ce, 50_000_000);
+    set_brush_with_contact(&mut ce, ctrl_g, 41);
+    for (i, (ph, x)) in [(PenPhase::Down, 120.0), (PenPhase::Move, 220.0), (PenPhase::Move, 360.0), (PenPhase::Up, 500.0)].into_iter().enumerate() {
+        let ev = ev_at(850 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+        cp.push(ev).unwrap();
+        ce.capture_queued_contact(ev);
+    }
+    let _ = drive_until_settled(&mut ce, cnow + 200_000_000);
+    let ctrl_tiles = settled_tiles(&ce, ctid);
+    let end_err_vs_green: u32 = (440..490).map(|x| {
+        let (a, b) = (tile_px(&after_gy, x), tile_px(&ctrl_tiles, x));
+        (0..3).map(|c| a[c].abs_diff(b[c]) as u32).max().unwrap()
+    }).max().unwrap();
+    let start_err_vs_green: u32 = (140..190).map(|x| {
+        let (a, b) = (tile_px(&after_gy, x), tile_px(&ctrl_tiles, x));
+        (0..3).map(|c| a[c].abs_diff(b[c]) as u32).max().unwrap()
+    }).max().unwrap();
+    assert!(end_err_vs_green <= 8 && start_err_vs_green > 20, "end matches green ({end_err_vs_green}) while start is shifted ({start_err_vs_green})");
+
+    let cap = ge.capture_session(1).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut pkg_bytes = Vec::new();
+    layer_core::package::codec::PreparedPackage::prepare(cap.artwork(), None, &cancel).unwrap().write(&mut pkg_bytes, &cancel).unwrap();
+    let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(pkg_bytes))).unwrap();
+    let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } = layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap() else { panic!("expected candidate") };
+    let reopened = Document::from_artwork(artwork).unwrap();
+    let re_target = SourceTarget::Paint(reopened.artwork.paint.iter().next().unwrap().0);
+    let (_, re_eng) = make_engine(reopened);
+    assert_tiles_eq(&settled_tiles(&re_eng, re_target), &after_gy, "reopen preserves shifted-onto-Down amendment");
 }

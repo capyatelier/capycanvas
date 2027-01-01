@@ -1068,6 +1068,15 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
                     if prev.live.size_scale != dab.live.size_scale {
                         interp.live.size_scale = if step == n { dab.live.size_scale } else { lerp(prev.live.size_scale, dab.live.size_scale) };
                     }
+                    if step < n && style.second_color_tip.is_some() && (prev.live.has_colors || dab.live.has_colors) {
+                        let sec_of = |d: Dab| d.live.base_colors().map_or(style.second_color, |c| [c[1][0], c[1][1], c[1][2]]);
+                        let (a_sec, b_sec) = (sec_of(prev), sec_of(dab));
+                        if a_sec != b_sec {
+                            let mut pair = dab.live.base_colors().or_else(|| prev.live.base_colors()).unwrap();
+                            for i in 0..3 { pair[1][i] = lerp(a_sec[i], b_sec[i]); }
+                            interp.live = interp.live.with_base_colors(Some(pair));
+                        }
+                    }
                     if interp_grain_frame {
                         interp.previous[1] = lerp(prev.previous[1], dab.previous[1]);
                         interp.previous[2] = lerp(prev.previous[2], dab.previous[2]);
@@ -3749,6 +3758,48 @@ mod tests {
             }
             let same = stamp_expand_wet_dabs(&style, &[mk(100.0, 1.0), mk(108.0, 1.0)], &mut None);
             assert!(same.iter().all(|d| d.live.size_scale.to_bits() == 1.0_f32.to_bits()));
+
+            let sec_down = [0.1, 0.7, 0.2, 1.0];
+            let sec_y = [0.95, 0.85, 0.05, 1.0];
+            let prim_0 = [0.8, 0.2, 0.1, 1.0];
+            let prim_b = [0.1, 0.2, 0.9, 1.0];
+            let mut masked = style.clone();
+            masked.second_color = [sec_down[0], sec_down[1], sec_down[2]];
+            masked.second_color_tip = Some(layer_core::TipSecondColor {
+                strength: 0.8,
+                tip: BrushTip::Mask(layer_core::AssetId::from("test:sec-interp")),
+            });
+            let mut b_sec = mk(108.0, 1.0);
+            b_sec.live = b_sec.live.with_base_colors(Some([prim_0, sec_y]));
+            let c_ret = mk(116.0, 1.0);
+            let whole = stamp_expand_wet_dabs(&masked, &[a, b_sec, c_ret], &mut None);
+            assert_eq!(whole.len(), 9);
+            assert_eq!(whole[0].live.base_colors(), None);
+            assert_eq!(whole[4].live.base_colors(), Some([prim_0, sec_y]));
+            assert_eq!(whole[8].live.base_colors(), None);
+            for step in 1..4 {
+                let t = step as f32 / 4.0;
+                let got = whole[step].live.base_colors().unwrap();
+                for ch in 0..3 {
+                    assert!((got[1][ch] - (sec_down[ch] + (sec_y[ch] - sec_down[ch]) * t)).abs() < 1e-6);
+                }
+                let ret = whole[4 + step].live.base_colors().unwrap();
+                for ch in 0..3 {
+                    assert!((ret[1][ch] - (sec_y[ch] + (sec_down[ch] - sec_y[ch]) * t)).abs() < 1e-6);
+                }
+            }
+            let mut last = None;
+            let mut split = stamp_expand_wet_dabs(&masked, &[a, b_sec], &mut last);
+            split.extend(stamp_expand_wet_dabs(&masked, &[c_ret], &mut last));
+            assert_eq!(split, whole);
+
+            let mut fg_only = mk(108.0, 1.0);
+            fg_only.live = fg_only.live.with_base_colors(Some([prim_b, sec_down]));
+            let fg_out = stamp_expand_wet_dabs(&masked, &[a, fg_only], &mut None);
+            assert!(fg_out[1..].iter().all(|d| d.live.base_colors() == Some([prim_b, sec_down])));
+
+            let unmasked = stamp_expand_wet_dabs(&style, &[a, b_sec], &mut None);
+            assert!(unmasked[1..].iter().all(|d| d.live.base_colors() == Some([prim_0, sec_y])));
         }
 
         #[test]
@@ -3810,8 +3861,11 @@ mod tests {
 
             let diff_col_same_rgb = mk(204.0, 512.0, 0.6, red, DabLive::default().with_base_colors(Some([blue, sec])));
             assert_eq!(pair_split(d0, d1, diff_col_same_rgb).len(), 3);
+            let diff_sec_same_rgb = mk(204.0, 512.0, 0.6, red, DabLive::default().with_base_colors(Some([red, blue])));
+            assert_eq!(pair_split(d0, d1, diff_sec_same_rgb).len(), 3);
             let ret_col = mk(204.0, 512.0, 0.6, red, Default::default());
             assert_eq!(pair_split(d0, mk(202.0, 512.0, 0.6, blue, DabLive::default().with_base_colors(Some([blue, sec]))), ret_col).len(), 3);
+            assert_eq!(pair_split(d0, mk(202.0, 512.0, 0.6, red, DabLive::default().with_base_colors(Some([red, blue]))), ret_col).len(), 3);
 
             let pressure_and_jitter = mk(204.0, 510.0, 0.35, blue, Default::default());
             let folded = pair_split(d0, d1, pressure_and_jitter);

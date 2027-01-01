@@ -11292,7 +11292,7 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
     dab.material = [0.0, 0.5, 1.0, 0.0];
     let expanded = layer_render::stamp_expand_wet_dabs(&style, &[dab], &mut None);
     let binned = bin_wet_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, None);
-    let (pickup, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [64, 64], &mut WetCursor::default(), &binned, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
+    let (pickup, _, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [64, 64], &mut WetCursor::default(), &binned, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
     let [_, _, rx, ry] = pickup[0].dabs[0].center_radii;
     let [_, _, ax, _] = binned.encoded[0].c_ax;
     let ay = f32::from_bits(binned.encoded[0].ay_packed[1]);
@@ -11659,7 +11659,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     let last_exchange = |dabs: &[Dab]| {
         let expanded = layer_render::stamp_expand_wet_dabs(&style, dabs, &mut None);
         let binned = bin_wet_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, None);
-        let (pickup, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [128, 64], &mut WetCursor::default(), &binned, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
+        let (pickup, _, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [128, 64], &mut WetCursor::default(), &binned, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
         pickup[0].dabs.last().unwrap().rot_fresh_kept
     };
     let skipped = last_exchange(&[at(0.0, 1.0), at(0.4, 0.0), at(0.8, 1.0)]);
@@ -12662,12 +12662,425 @@ fn wet_stamp_frame_split_matches_single_batch() {
         &mut r_split,
         FramePacket {
             dabs: &[],
-            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
             ..packet(doc.scene(), extent)
         },
     );
     let split5 = canonical_pixels(&mut r_split);
     assert_eq!(single5, split5, "5-dab wet stroke split across frames must match single batch");
+
+    let mask_id = AssetId::from("test:wet-split-second");
+    let mask_bytes: Vec<u8> = (0..32 * 32).map(|i| if i % 32 < 16 { 255 } else { 0 }).collect();
+    for r in [&mut r_single, &mut r_split] {
+        r.prepare_asset(&mask_id, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &mask_bytes }).unwrap();
+    }
+    let mut two_brush = brush.clone();
+    two_brush.second_color = Some(layer_core::TipSecondColor { strength: 1.0, tip: BrushTip::Mask(mask_id) });
+    two_brush.color_dynamics.secondary_color_rgba_linear = [0.0, 1.0, 0.0, 1.0];
+    let two_style = DabStyle::for_brush(&two_brush, StrokeTool::Brush);
+    let fg = [1.0, 1.0, 0.0, 1.0];
+    let secs = [None, Some([0.0, 0.0, 1.0, 1.0]), Some([1.0, 0.0, 1.0, 1.0]), None, Some([0.0, 0.8, 0.9, 1.0])];
+    let two_dabs: Vec<Dab> = (0..5).map(|i| {
+        let mut d = make_pt(i);
+        if let Some(sec) = secs[i] { d.live = d.live.with_base_colors(Some([fg, sec])); }
+        d
+    }).collect();
+    submit_settled(&mut r_single, FramePacket {
+        reset_layers: true,
+        dabs: &two_dabs,
+        dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, true, 0, 5, two_style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let two_single = canonical_pixels(&mut r_single);
+    for (idx, &(a, b)) in splits.iter().enumerate() {
+        submit_ready(&mut r_split, FramePacket {
+            reset_layers: idx == 0,
+            dabs: &two_dabs[a..b],
+            dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, idx == 0, false, 0, (b - a) as u32, two_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        }).unwrap();
+    }
+    submit_settled(&mut r_split, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, false, true, 0, 0, two_style, extent)],
+        ..packet(doc.scene(), extent)
+    });
+    assert_eq!(two_single, canonical_pixels(&mut r_split), "varying second color across frame splits matches single batch");
+}
+
+#[test]
+fn wet_second_microbatch_upload_bytes_and_order_cover_const_fg_filtered_and_shared_buckets() {
+    use layer_core::{BrushWetMix, ColorMixSpace, Symmetry, SymmetryMode, TipSecondColor};
+    assert_eq!(std::mem::size_of::<WetPickupUniform>(), 448);
+    assert_eq!(std::mem::size_of::<WetDepositUniform>(), 4640);
+
+    let extent = [256u32, 128u32];
+    let down_sec = [0.0, 0.9, 0.1, 1.0];
+    let sec1 = [0.1, 0.2, 0.95, 1.0];
+    let sec2 = [0.95, 0.1, 0.85, 1.0];
+    let fg0 = [0.95, 0.1, 0.1, 1.0];
+    let fg1 = [0.95, 0.85, 0.05, 1.0];
+    let mut brush = wet_test_brush(BrushWetMix { pull: 0.6, charge: 0.8, dilution: 0.1, attack: 1.0, mix_space: ColorMixSpace::Paint, ..Default::default() }, BrushAccumulation::Flow);
+    brush.second_color = Some(TipSecondColor { strength: 0.8, tip: BrushTip::Mask(AssetId::from("test:sec-order")) });
+    brush.color_dynamics.secondary_color_rgba_linear = down_sec;
+    let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let tip_m = binning::TipMetrics { side: 64, coverage: &[1.0], ..Default::default() };
+    let mk = |x: f32, y: f32, fg: [f32; 4], sec: Option<[f32; 4]>, dist: f32| {
+        let mut d = make_dab([x, y], 24.0, fg, 0.9, 1.0);
+        d.contact = [1.0, 0.0, dist, 1.0];
+        d.material = [0.0, 0.6, 0.8, 0.0];
+        if let Some(s) = sec { d.live = d.live.with_base_colors(Some([fg, s])); }
+        d
+    };
+
+    let const_dabs = [mk(80.0, 64.0, fg0, None, 0.0), mk(100.0, 64.0, fg0, None, 0.2), mk(120.0, 64.0, fg0, None, 0.4)];
+    let b_const = bin_wet_dabs(&style, &const_dabs, extent, tip_m, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, None);
+    let (p_const, plots_const, v_const, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &const_dabs, extent, &mut WetCursor::default(), &b_const, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
+    assert!(!v_const && p_const[0].seconds.is_none());
+    for (plot, raw_extra) in plots_const.iter().zip(&b_const.extras) {
+        assert_eq!(plot.extra.color, raw_extra.color);
+    }
+
+    let fg_only_dabs = [mk(80.0, 64.0, fg0, None, 0.0), mk(100.0, 64.0, fg1, Some(down_sec), 0.2), mk(120.0, 64.0, fg1, Some(down_sec), 0.4)];
+    let b_fg = bin_wet_dabs(&style, &fg_only_dabs, extent, tip_m, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, None);
+    let (p_fg, plots_fg, v_fg, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &fg_only_dabs, extent, &mut WetCursor::default(), &b_fg, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
+    assert!(!v_fg && p_fg[0].seconds.is_none());
+    for (plot, raw_extra) in plots_fg.iter().zip(&b_fg.extras) {
+        assert_eq!(plot.extra.color, raw_extra.color);
+    }
+
+    style.symmetry = Some(layer_render::DabSymmetry {
+        guide: Symmetry { center: Point { x: 128.0, y: 64.0 }, axis: Point { x: 0.0, y: 1.0 }, mode: SymmetryMode::Mirror, sections: 2 },
+        placed: true,
+    });
+    let mirrored_raw = [
+        mk(64.0, 64.0, fg0, None, 0.0),
+        mk(192.0, 64.0, fg0, None, 0.0),
+        mk(-64.0, 64.0, fg0, Some(sec1), 0.2),
+        mk(180.0, 64.0, fg0, Some(sec1), 0.2),
+        mk(84.0, 64.0, fg0, Some(sec2), 0.4),
+        mk(172.0, 64.0, fg0, Some(sec2), 0.4),
+    ];
+    let b_mir = bin_wet_dabs(&style, &mirrored_raw, extent, tip_m, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, None);
+    assert_eq!(b_mir.sources, vec![0, 1, 3, 4, 5]);
+    let (p_mir, plots_mir, v_mir, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &mirrored_raw, extent, &mut WetCursor::default(), &b_mir, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
+    let d3 = [down_sec[0], down_sec[1], down_sec[2]];
+    let s1 = [sec1[0], sec1[1], sec1[2]];
+    let s2 = [sec2[0], sec2[1], sec2[2]];
+    assert!(v_mir);
+    let plot_rgbs: Vec<[f32; 3]> = plots_mir.iter().map(|p| [p.extra.color[0], p.extra.color[1], p.extra.color[2]]).collect();
+    assert_eq!(plot_rgbs, vec![d3, d3, s1, s2, s2]);
+    for (plot, raw_extra) in plots_mir.iter().zip(&b_mir.extras) {
+        assert_eq!(plot.extra.color[3], raw_extra.color[3]);
+    }
+    assert_eq!(p_mir[0].seconds, Some(vec![d3, s2]));
+    assert_eq!(p_mir[1].seconds, Some(vec![d3, s1, s2]));
+
+    let (p_shared, _, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &mirrored_raw, extent, &mut WetCursor::default(), &b_mir, 1, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
+    assert_eq!(p_shared[0].seconds, None);
+    assert_eq!(p_shared[1].seconds, Some(vec![s1]));
+}
+
+#[test]
+fn wet_second_live_controls_bucket_readers_walk_and_tile_job_split() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{ColorMixSpace, SecondColorSource, Symmetry, SymmetryMode, TipSecondColor};
+
+    let extent = [512u32, 256u32];
+    let fg = [0.95, 0.08, 0.08, 1.0];
+    let sec0 = [0.05, 0.9, 0.1, 1.0];
+    let sec1 = [0.08, 0.15, 0.95, 1.0];
+    let sec2 = [0.95, 0.85, 0.05, 1.0];
+    let mask_id = AssetId::from("test:wet-live-second-halves");
+    let mask_bytes: Vec<u8> = (0..32 * 32).map(|i| if i % 32 < 16 { 255 } else { 0 }).collect();
+    let prep_mask = |r: &mut WgpuRasterizer| {
+        r.prepare_asset(&mask_id, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &mask_bytes }).unwrap();
+    };
+    let make_doc = |name: &str| {
+        let mut doc = paint_document(extent, name);
+        let half_painted = rgba8_source(extent, |x, _| if x >= 256 { [180, 120, 40, 255] } else { [0, 0, 0, 0] });
+        paint_mut(&mut doc).base = Some(PaintBase::new(half_painted.into()));
+        doc
+    };
+    let make_two_style = |preset: DefaultBrushPreset, sec: [f32; 4], mix_as_one: bool| {
+        let mut b = default_brush(preset);
+        b.diameter = 48.0;
+        b.spacing = 0.25;
+        b.flow = 1.0;
+        b.hardness = 1.0;
+        b.grain = None;
+        b.color_rgba_linear = fg;
+        b.color_dynamics.secondary_color_source = SecondColorSource::ColorPanel;
+        b.color_dynamics.secondary_color_rgba_linear = sec;
+        b.wet_mix = layer_core::BrushWetMix {
+            pull: 0.7, charge: 0.85, dilution: 0.05, attack: 1.0,
+            mix_space: ColorMixSpace::LinearRgb, mix_as_one, ..Default::default()
+        };
+        b.second_color = Some(TipSecondColor { strength: 1.0, tip: BrushTip::Mask(mask_id.clone()) });
+        DabStyle::for_brush(&b, StrokeTool::Brush)
+    };
+    let mk_dab = |x: f32, y: f32, rot: [f32; 2], dist: f32, fg_c: [f32; 4], sec_opt: Option<[f32; 4]>| {
+        let mut d = make_dab([x, y], 24.0, fg_c, 1.0, 1.0);
+        (d.rotation, d.motion) = (rot, rot);
+        d.contact = [1.0, 0.0, dist, 1.0];
+        d.material = [0.0, 0.7, 0.85, 0.0];
+        d.dilution = 0.05;
+        if let Some(s) = sec_opt { d.live = d.live.with_base_colors(Some([fg_c, s])); }
+        d
+    };
+
+    let mut r_shared = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    prep_mask(&mut r_shared);
+    let mut sid_gen = 10u64;
+    for preset in [DefaultBrushPreset::BristlePaintbrush, DefaultBrushPreset::DoubleLoadedAcrylicFlat] {
+        let doc = make_doc("wet-two-bg-return");
+        let tid = target(&doc);
+        let st_live = make_two_style(preset, sec0, false);
+        assert!(st_live.wet_microbatch_k() >= 3);
+        for (half_x, label) in [(40.0f32, "clean"), (288.0f32, "painted")] {
+            let live_dabs = [
+                mk_dab(half_x, 32.0, [1.0, 0.0], 0.0, fg, None),
+                mk_dab(half_x, 32.0, [1.0, 0.0], 0.2, fg, None),
+                mk_dab(half_x, 32.0, [1.0, 0.0], 0.4, fg, None),
+                mk_dab(half_x + 24.0, 104.0, [1.0, 0.0], 2.4, fg, Some(sec1)),
+                mk_dab(half_x + 80.0, 104.0, [-1.0, 0.0], 4.4, fg, Some(sec2)),
+                mk_dab(half_x + 136.0, 104.0, [1.0, 0.0], 6.4, fg, None),
+            ];
+            assert_eq!(layer_render::stamp_wet_groups(&st_live, &live_dabs, extent, 0).last().unwrap().len(), 3);
+            sid_gen += 1;
+            submit_settled(&mut r_shared, FramePacket {
+                reset_layers: true,
+                dabs: &live_dabs,
+                dab_batches: &[make_batch(tid, sid_gen, DabBatchKind::Persistent, true, true, 0, live_dabs.len() as u32, st_live.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            });
+            let px_live = canonical_pixels(&mut r_shared);
+            let left_s1 = pixel_at(&px_live, extent[0], (half_x + 12.0) as u32, 104);
+            let right_s1 = pixel_at(&px_live, extent[0], (half_x + 36.0) as u32, 104);
+            let left_s2_turned = pixel_at(&px_live, extent[0], (half_x + 68.0) as u32, 104);
+            let right_s2_turned = pixel_at(&px_live, extent[0], (half_x + 92.0) as u32, 104);
+            let left_ret = pixel_at(&px_live, extent[0], (half_x + 124.0) as u32, 104);
+            let right_ret = pixel_at(&px_live, extent[0], (half_x + 148.0) as u32, 104);
+            assert!(left_s1[2] > right_s1[2] + 0.15 && right_s1[0] > left_s1[0] + 0.15, "{preset:?} {label}: sec1 stripe {left_s1:?} vs fg {right_s1:?}");
+            assert!(right_s2_turned[1] > left_s2_turned[1] + 0.12 && right_s2_turned[0] > 0.4, "{preset:?} {label}: turned tip puts sec2 on right {right_s2_turned:?} vs left {left_s2_turned:?}");
+            assert!(left_ret[1] > right_ret[1] + 0.12 && left_ret[2] + 0.12 < left_s1[2], "{preset:?} {label}: return to Down sec0 restores green stripe {left_ret:?} vs fg {right_ret:?} and sec1 {left_s1:?}");
+
+            let ctrl_dabs: Vec<Dab> = live_dabs.iter().map(|&d| {
+                let mut c = d;
+                c.live = c.live.with_base_colors(None);
+                c
+            }).collect();
+            let mut run_ctrl = |sec_c: [f32; 4]| {
+                sid_gen += 1;
+                submit_settled(&mut r_shared, FramePacket {
+                    reset_layers: true,
+                    dabs: &ctrl_dabs,
+                    dab_batches: &[make_batch(tid, sid_gen, DabBatchKind::Persistent, true, true, 0, ctrl_dabs.len() as u32, make_two_style(preset, sec_c, false), extent)],
+                    ..packet(doc.scene(), extent)
+                });
+                canonical_pixels(&mut r_shared)
+            };
+            let px_c1 = run_ctrl(sec1);
+            let px_c2 = run_ctrl(sec2);
+            let px_c0 = run_ctrl(sec0);
+            let ctrl_s1 = pixel_at(&px_c1, extent[0], (half_x + 12.0) as u32, 104);
+            let ctrl_s2 = pixel_at(&px_c2, extent[0], (half_x + 92.0) as u32, 104);
+            let ctrl_s0 = pixel_at(&px_c0, extent[0], (half_x + 124.0) as u32, 104);
+            for ch in 0..3 {
+                assert!((left_s1[ch] - ctrl_s1[ch]).abs() < 0.05, "{preset:?} {label}: sec1 stripe {left_s1:?} vs fixed control {ctrl_s1:?}");
+                assert!((right_s2_turned[ch] - ctrl_s2[ch]).abs() < 0.05, "{preset:?} {label}: sec2 stripe {right_s2_turned:?} vs fixed control {ctrl_s2:?}");
+                assert!((left_ret[ch] - ctrl_s0[ch]).abs() < 0.05, "{preset:?} {label}: return stripe {left_ret:?} vs fixed control {ctrl_s0:?}");
+            }
+
+            let carry_dabs = [
+                mk_dab(half_x, 32.0, [1.0, 0.0], 0.0, fg, None),
+                mk_dab(half_x, 32.0, [1.0, 0.0], 0.2, fg, None),
+                mk_dab(half_x, 32.0, [1.0, 0.0], 0.4, fg, None),
+                mk_dab(half_x, 184.0, [1.0, 0.0], 0.6, fg, None),
+                mk_dab(half_x, 184.0, [1.0, 0.0], 0.8, fg, None),
+                mk_dab(half_x, 184.0, [1.0, 0.0], 2.8, fg, Some(sec1)),
+                {
+                    let mut next = mk_dab(half_x + 56.0, 184.0, [1.0, 0.0], 3.4, fg, None);
+                    next.material = [0.0, 0.9, 0.05, 0.0];
+                    next
+                },
+            ];
+            sid_gen += 1;
+            submit_settled(&mut r_shared, FramePacket {
+                reset_layers: true,
+                dabs: &carry_dabs,
+                dab_batches: &[make_batch(tid, sid_gen, DabBatchKind::Persistent, true, true, 0, carry_dabs.len() as u32, st_live.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            });
+            let px_carry = canonical_pixels(&mut r_shared);
+            let carry_ctrl_dabs: Vec<Dab> = carry_dabs.iter().map(|&d| {
+                let mut c = d;
+                c.live = c.live.with_base_colors(None);
+                c
+            }).collect();
+            sid_gen += 1;
+            submit_settled(&mut r_shared, FramePacket {
+                reset_layers: true,
+                dabs: &carry_ctrl_dabs,
+                dab_batches: &[make_batch(tid, sid_gen, DabBatchKind::Persistent, true, true, 0, carry_ctrl_dabs.len() as u32, make_two_style(preset, sec1, false), extent)],
+                ..packet(doc.scene(), extent)
+            });
+            let px_carry_ctrl = canonical_pixels(&mut r_shared);
+            let next_live = pixel_at(&px_carry, extent[0], (half_x + 44.0) as u32, 184);
+            let next_right = pixel_at(&px_carry, extent[0], (half_x + 68.0) as u32, 184);
+            let next_ctrl = pixel_at(&px_carry_ctrl, extent[0], (half_x + 44.0) as u32, 184);
+            assert!(next_live[2] > next_right[2] + 0.08, "{preset:?} {label}: next pickup carries sec1 blue {next_live:?} vs fg {next_right:?}");
+            for ch in 0..3 {
+                assert!((next_live[ch] - next_ctrl[ch]).abs() < 0.08, "{preset:?} {label}: next pickup {next_live:?} vs fixed control {next_ctrl:?}");
+            }
+        }
+    }
+
+    let doc_g = make_doc("wet-gathered-mirror-filter");
+    let tid_g = target(&doc_g);
+    let mut st_mir = make_two_style(DefaultBrushPreset::DoubleLoadedAcrylicFlat, sec0, false);
+    st_mir.symmetry = Some(layer_render::DabSymmetry {
+        guide: Symmetry { center: Point { x: 256.0, y: 128.0 }, axis: Point { x: 0.0, y: 1.0 }, mode: SymmetryMode::Mirror, sections: 2 },
+        placed: true,
+    });
+    let mir_dabs = [
+        mk_dab(64.0, 48.0, [1.0, 0.0], 0.0, fg, None),
+        mk_dab(448.0, 48.0, [-1.0, 0.0], 0.0, fg, None),
+        mk_dab(64.0, 48.0, [1.0, 0.0], 0.2, fg, None),
+        mk_dab(448.0, 48.0, [-1.0, 0.0], 0.2, fg, None),
+        mk_dab(64.0, 48.0, [1.0, 0.0], 0.4, fg, None),
+        mk_dab(448.0, 48.0, [-1.0, 0.0], 0.4, fg, None),
+        mk_dab(128.0, 128.0, [1.0, 0.0], 0.8, fg, Some(sec1)),
+        mk_dab(384.0, 128.0, [-1.0, 0.0], 0.8, fg, Some(sec1)),
+        mk_dab(-120.0, 192.0, [1.0, 0.0], 1.2, fg, Some(sec2)),
+        mk_dab(320.0, 192.0, [-1.0, 0.0], 1.2, fg, Some(sec2)),
+        mk_dab(192.0, 192.0, [1.0, 0.0], 1.6, fg, None),
+        mk_dab(448.0, 192.0, [-1.0, 0.0], 1.6, fg, None),
+    ];
+    assert_eq!(layer_render::stamp_wet_groups(&st_mir, &mir_dabs, extent, 0).last().unwrap().len(), 6);
+    sid_gen += 1;
+    submit_settled(&mut r_shared, FramePacket {
+        reset_layers: true,
+        dabs: &mir_dabs,
+        dab_batches: &[make_batch(tid_g, sid_gen, DabBatchKind::Persistent, true, true, 0, mir_dabs.len() as u32, st_mir.clone(), extent)],
+        ..packet(doc_g.scene(), extent)
+    });
+    let px_direct = canonical_pixels(&mut r_shared);
+
+    let mut r_gather = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    prep_mask(&mut r_gather);
+    r_gather.stamp.pools[StorageMode::ColorHdr16.index()] = Some(BlockPool::with_max_slots(
+        &r_gather.device,
+        &r_gather.raster_tiers.paint,
+        StorageMode::ColorHdr16,
+        16,
+    ));
+    submit_ready(&mut r_gather, FramePacket {
+        reset_layers: true,
+        dabs: &mir_dabs,
+        dab_batches: &[make_batch(tid_g, 20, DabBatchKind::Persistent, true, false, 0, mir_dabs.len() as u32, st_mir.clone(), extent)],
+        ..packet(doc_g.scene(), extent)
+    }).unwrap();
+    assert!(r_gather.stamp.pools[StorageMode::ColorHdr16.index()].as_ref().unwrap().block_count() >= 2);
+    submit_settled(&mut r_gather, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid_g, 20, DabBatchKind::Persistent, false, true, 0, 0, st_mir, extent)],
+        ..packet(doc_g.scene(), extent)
+    });
+    assert!(r_gather.pipelines.stamp.wet_pickup_gathered[wet_base_variant(false, &make_two_style(DefaultBrushPreset::DoubleLoadedAcrylicFlat, sec0, false)) >> 1].ready());
+    assert_eq!(px_direct, canonical_pixels(&mut r_gather), "direct and gathered varying pickup match bitwise");
+
+    let doc_t = make_doc("wet-tile-job-split");
+    let tid_t = target(&doc_t);
+    let st_tile = make_two_style(DefaultBrushPreset::DoubleLoadedAcrylicFlat, sec0, false);
+    let tile_open = [
+        mk_dab(48.0, 48.0, [1.0, 0.0], 0.0, fg, None),
+        mk_dab(48.0, 48.0, [1.0, 0.0], 0.2, fg, None),
+        mk_dab(48.0, 48.0, [1.0, 0.0], 0.4, fg, None),
+    ];
+    let tile_dabs = [
+        mk_dab(96.0, 128.0, [1.0, 0.0], 0.8, fg, None),
+        mk_dab(240.0, 128.0, [1.0, 0.0], 1.2, fg, Some(sec1)),
+        mk_dab(384.0, 128.0, [1.0, 0.0], 1.6, fg, Some(sec2)),
+    ];
+    let mut r_unsplit = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    prep_mask(&mut r_unsplit);
+    submit_ready(&mut r_unsplit, FramePacket {
+        reset_layers: true,
+        dabs: &tile_open,
+        dab_batches: &[make_batch(tid_t, 25, DabBatchKind::Persistent, true, false, 0, 3, st_tile.clone(), extent)],
+        ..packet(doc_t.scene(), extent)
+    }).unwrap();
+    submit_settled(&mut r_unsplit, FramePacket {
+        dabs: &tile_dabs,
+        dab_batches: &[make_batch(tid_t, 25, DabBatchKind::Persistent, false, true, 0, 3, st_tile.clone(), extent)],
+        ..packet(doc_t.scene(), extent)
+    });
+    let px_unsplit = canonical_pixels(&mut r_unsplit);
+
+    let mut r_split_jobs = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    prep_mask(&mut r_split_jobs);
+    submit_ready(&mut r_split_jobs, FramePacket {
+        reset_layers: true,
+        dabs: &tile_open,
+        dab_batches: &[make_batch(tid_t, 25, DabBatchKind::Persistent, true, false, 0, 3, st_tile.clone(), extent)],
+        ..packet(doc_t.scene(), extent)
+    }).unwrap();
+    r_split_jobs.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+        sub_range: Some(layer_render::StampSubRange { tile_clip: [0, 0, 256, 256], is_first: true, is_last: false }),
+        tile_size: Some(64),
+        ..layer_render::LiveEditFrame::new(StrokeId(25), 1, tid_t, layer_render::LiveEditFrameMode::Settle)
+    }));
+    submit_ready(&mut r_split_jobs, FramePacket {
+        dabs: &tile_dabs,
+        dab_batches: &[make_batch(tid_t, 25, DabBatchKind::Persistent, false, false, 0, 3, st_tile.clone(), extent)],
+        ..packet(doc_t.scene(), extent)
+    }).unwrap();
+    let wet_state = r_split_jobs.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap();
+    assert!(wet_state.pending_group.as_ref().unwrap().varying_plots, "WetGroupCarry preserves varying_plots across tile jobs");
+    let exchanged_after_first = wet_state.cursor.exchanged;
+    assert_eq!(exchanged_after_first, 6);
+    r_split_jobs.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+        sub_range: Some(layer_render::StampSubRange { tile_clip: [256, 0, 512, 256], is_first: false, is_last: true }),
+        tile_size: Some(64),
+        ..layer_render::LiveEditFrame::new(StrokeId(25), 1, tid_t, layer_render::LiveEditFrameMode::Settle)
+    }));
+    submit_ready(&mut r_split_jobs, FramePacket {
+        dabs: &tile_dabs,
+        dab_batches: &[make_batch(tid_t, 25, DabBatchKind::Persistent, false, false, 0, 3, st_tile.clone(), extent)],
+        ..packet(doc_t.scene(), extent)
+    }).unwrap();
+    let wet_after = r_split_jobs.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap();
+    assert_eq!(wet_after.cursor.exchanged, exchanged_after_first, "continuation tiles must not repeat pickup");
+    assert!(wet_after.pending_group.is_none(), "last tile job clears WetGroupCarry");
+    r_split_jobs.set_live_edit_frame(None);
+    submit_settled(&mut r_split_jobs, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid_t, 25, DabBatchKind::Persistent, false, true, 0, 0, st_tile, extent)],
+        ..packet(doc_t.scene(), extent)
+    });
+    let px_split_jobs = canonical_pixels(&mut r_split_jobs);
+    assert_eq!(px_unsplit, px_split_jobs, "tile-job split varying group matches unsplit group bitwise");
+
+    let doc_w = make_doc("wet-mix-as-one-second");
+    let tid_w = target(&doc_w);
+    let st_walk = make_two_style(DefaultBrushPreset::DoubleLoadedAcrylicFlat, sec0, true);
+    let mut r_walk = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    prep_mask(&mut r_walk);
+    let walk_dabs = [
+        mk_dab(96.0, 128.0, [1.0, 0.0], 0.0, fg, None),
+        mk_dab(144.0, 128.0, [1.0, 0.0], 0.5, sec1, Some(sec2)),
+    ];
+    submit_settled(&mut r_walk, FramePacket {
+        reset_layers: true,
+        dabs: &walk_dabs,
+        dab_batches: &[make_batch(tid_w, 30, DabBatchKind::Persistent, true, true, 0, 2, st_walk, extent)],
+        ..packet(doc_w.scene(), extent)
+    });
+    let px_walk = canonical_pixels(&mut r_walk);
+    let p_walk = pixel_at(&px_walk, extent[0], 144, 128);
+    assert!(p_walk[2] > p_walk[0] && p_walk[3] > 0.5, "separate mix_as_one walk follows live foreground: {p_walk:?}");
 }
 
 #[test]

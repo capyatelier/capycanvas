@@ -219,7 +219,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             }
             var fresh = wet_dabs.plots[plot_idx].fresh;
             if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
-            fresh = wet_mix_second(fresh, held.paint.a, laid.loc, mix_space);
+            fresh = wet_mix_second(fresh, held.paint.a, laid.loc, mix_space, plot_idx);
             let src = wet_source(held.paint, fresh);
             if src.a < WET_EMPTY_ALPHA && transparency != WET_SMEAR && transparency != WET_MIX_AS_ONE { continue; }
             if !dirty {

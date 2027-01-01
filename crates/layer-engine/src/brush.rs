@@ -3031,7 +3031,8 @@ impl DabGenerator {
             else { [contact_tilt, bleed.map_or((self.stroke_seed & 65535) as f32, |b| b.1)] };
         let colors = self.pose_colors(point, brush);
         let down_colors = [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear];
-        let mut live = if self.child_ink.is_none() && colors != down_colors {
+        let keep_shifted = self.color_shift.is_some_and(|s| s[1].is_some()) && brush.active_second_color().is_some();
+        let mut live = if self.child_ink.is_none() && (keep_shifted || colors != down_colors) {
             layer_render::DabLive::default().with_base_colors(Some(colors))
         } else {
             Default::default()

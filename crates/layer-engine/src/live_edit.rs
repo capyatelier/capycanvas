@@ -805,7 +805,7 @@ fn ink_color_eligible(editable: &EditableStroke, brush: &BrushSnapshot, secondar
     let (retouch, alpha) = (editable.stroke.retouch.is_some(), editable.contact.primary_color_linear[3]);
     accepts_live_pigment(&editable.stroke.brush, editable.stroke.tool, editable.target, retouch, alpha)
         && accepts_live_pigment(brush, editable.stroke.tool, editable.target, retouch, alpha)
-        && (!secondary || (!editable.stroke.brush.mixes_stamp_paint() && !brush.mixes_stamp_paint() && brush.follows_live_secondary()))
+        && (!secondary || (editable.stroke.brush.follows_live_secondary() && brush.follows_live_secondary()))
 }
 
 #[allow(clippy::type_complexity)]

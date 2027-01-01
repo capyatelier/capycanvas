@@ -237,7 +237,7 @@ impl ActiveStroke {
                 raw_ink.flow.clamp(0.0, 1.0)
             } else { self.brush.flow.clamp(0.0, 1.0) },
             color: if pigment { sanitize(raw_ink.color, self.brush.color_rgba_linear) } else { self.brush.color_rgba_linear },
-            secondary: if pigment && !self.style.stamp_wet_mix() && self.brush.follows_live_secondary() {
+            secondary: if pigment && self.brush.follows_live_secondary() {
                 sanitize(raw_ink.secondary, self.brush.color_dynamics.secondary_color_rgba_linear)
             } else { self.brush.color_dynamics.secondary_color_rgba_linear },
         })
@@ -23397,7 +23397,7 @@ mod tests {
         assert_eq!(sc_d.last().unwrap().live.base_strength(), Some(0.9));
         assert_eq!(
             sc_d.last().unwrap().live.base_colors(),
-            Some([[0.1, 0.8, 0.2, 1.0], second_color.color_dynamics.secondary_color_rgba_linear]),
+            Some([[0.1, 0.8, 0.2, 1.0], [0.2, 0.1, 0.9, 1.0]]),
         );
         let (sc_erase_s, sc_erase_d) = run_case(second_color, StrokeTool::Eraser, false, None);
         assert!(sc_erase_s.ink_changes.is_some());
@@ -26054,49 +26054,114 @@ mod tests {
         smear_big.diameter = 72.0;
         assert_eq!(seng.settle_last_stroke(crate::LiveBrushEdit::replace(smear_big)), crate::LiveEditSubmitResult::Accepted);
 
-        let mut panel_sec = default_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat);
-        panel_sec.diameter = 24.0;
-        panel_sec.flow = 0.5;
-        panel_sec.color_rgba_linear = red;
+        let cyan = [0.05, 0.85, 0.9, 1.0];
+        let mut brush_sec = default_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat);
+        brush_sec.diameter = 24.0;
+        brush_sec.flow = 0.5;
+        brush_sec.color_rgba_linear = red;
+        brush_sec.color_dynamics.secondary_color_source = layer_core::SecondColorSource::Brush;
+        brush_sec.color_dynamics.secondary_color_rgba_linear = green;
+        brush_sec.stabilization.strength = 0.0;
+        assert!(brush_sec.uses_second_color() && !brush_sec.follows_live_secondary());
+        let (mut bin, mut beng) = engine("wet-frozen-brush-secondary", 512, 256);
+        beng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        beng.set_paint_color(red_c);
+        beng.set_brush(brush_sec.clone()).unwrap();
+        for (seq, phase, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 100.0, Some(StrokeInk { secondary: yellow, ..StrokeInk::from_brush(&brush_sec) })),
+            (3, PenPhase::Up, 160.0, None),
+        ] {
+            let ev = mk(seq, phase, x, 80.0, seq * 10);
+            bin.push(ev).unwrap();
+            beng.capture_queued_contact(ev);
+            if let Some(i) = ink { beng.queue_ink_change(ev, i); }
+        }
+        beng.render_frame_at(60_000_000).unwrap();
+        assert!(beng.completed_stroke.as_ref().unwrap().ink_changes.is_none(), "Brush secondary stays frozen");
+        assert_eq!(beng.take_used_colors().collect::<Vec<_>>(), vec![red_c]);
+        assert!(matches!(beng.preview_last_stroke(1, crate::LiveBrushEdit::ink_color(true, [yellow[0], yellow[1], yellow[2]])), crate::LiveEditSubmitResult::Declined(_)));
+        assert_eq!(beng.preview_last_stroke(2, crate::LiveBrushEdit::ink_color(false, [blue[0], blue[1], blue[2]])), crate::LiveEditSubmitResult::Accepted);
+        beng.cancel_live_edit_preview(None);
+        beng.backend.persistent.clear();
+        for (seq, phase, x, ink) in [
+            (4, PenPhase::Down, 40.0, None),
+            (5, PenPhase::Move, 100.0, Some(StrokeInk { color: blue, secondary: yellow, ..StrokeInk::from_brush(&brush_sec) })),
+            (6, PenPhase::Up, 160.0, None),
+        ] {
+            let ev = mk(seq, phase, x, 140.0, 100 + seq * 10);
+            bin.push(ev).unwrap();
+            beng.capture_queued_contact(ev);
+            if let Some(i) = ink { beng.queue_ink_change(ev, i); }
+        }
+        beng.render_frame_at(200_000_000).unwrap();
+        assert_eq!(beng.take_used_colors().collect::<Vec<_>>(), vec![blue_c]);
+        assert_eq!(beng.backend.persistent.last().unwrap().live.base_colors().unwrap(), [blue, green]);
+
+        let mut panel_sec = brush_sec.clone();
         panel_sec.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
-        panel_sec.color_dynamics.secondary_color_rgba_linear = green;
-        panel_sec.stabilization.strength = 0.0;
+        panel_sec.color_dynamics.secondary_color_rgba_linear = [green[0], green[1], green[2], 0.75];
         assert!(panel_sec.follows_live_secondary());
-        let (mut pin, mut peng) = engine("wet-frozen-panel-secondary", 512, 256);
+        let (mut pin, mut peng) = engine("wet-live-panel-secondary", 512, 256);
         peng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
         peng.set_paint_color(red_c);
         peng.set_brush(panel_sec.clone()).unwrap();
+        let p_down = StrokeInk::from_brush(&panel_sec);
+        let y_sec = [yellow[0], yellow[1], yellow[2], 0.75];
         for (seq, phase, x, ink) in [
             (1, PenPhase::Down, 40.0, None),
-            (2, PenPhase::Move, 100.0, Some(StrokeInk { secondary: yellow, ..StrokeInk::from_brush(&panel_sec) })),
-            (3, PenPhase::Up, 160.0, None),
+            (2, PenPhase::Move, 100.0, Some(StrokeInk { secondary: y_sec, ..p_down })),
+            (3, PenPhase::Move, 140.0, Some(StrokeInk { secondary: y_sec, ..p_down })),
+            (4, PenPhase::Move, 180.0, Some(p_down)),
+            (5, PenPhase::Up, 220.0, None),
         ] {
             let ev = mk(seq, phase, x, 80.0, seq * 10);
             pin.push(ev).unwrap();
             peng.capture_queued_contact(ev);
             if let Some(i) = ink { peng.queue_ink_change(ev, i); }
         }
-        peng.render_frame_at(60_000_000).unwrap();
-        assert!(peng.completed_stroke.as_ref().unwrap().ink_changes.is_none(), "secondary-only change on wet brush is normalized to Down");
+        peng.render_frame_at(100_000_000).unwrap();
+        assert!(peng.completed_stroke.as_ref().unwrap().ink_changes.is_some());
         assert_eq!(peng.take_used_colors().collect::<Vec<_>>(), vec![red_c]);
+        assert!(peng.backend.persistent.iter().any(|d| d.live.base_colors() == Some([red, y_sec])));
+        assert_eq!(peng.backend.persistent.last().unwrap().live.base_colors(), None, "return to Down clears live pair");
+        assert_eq!(peng.live_edit_accepted_brush().unwrap().color_dynamics.secondary_color_rgba_linear, p_down.secondary);
 
         peng.backend.persistent.clear();
         for (seq, phase, x, ink) in [
-            (4, PenPhase::Down, 40.0, None),
-            (5, PenPhase::Move, 100.0, Some(StrokeInk { color: blue, secondary: yellow, ..StrokeInk::from_brush(&panel_sec) })),
-            (6, PenPhase::Up, 160.0, None),
+            (6, PenPhase::Down, 40.0, None),
+            (7, PenPhase::Move, 100.0, Some(StrokeInk { color: blue, secondary: y_sec, ..p_down })),
+            (8, PenPhase::Up, 160.0, None),
         ] {
             let ev = mk(seq, phase, x, 140.0, 100 + seq * 10);
             pin.push(ev).unwrap();
             peng.capture_queued_contact(ev);
             if let Some(i) = ink { peng.queue_ink_change(ev, i); }
         }
-        peng.render_frame_at(200_000_000).unwrap();
+        peng.render_frame_at(220_000_000).unwrap();
         assert_eq!(peng.take_used_colors().collect::<Vec<_>>(), vec![blue_c]);
-        let last_bc = peng.backend.persistent.last().unwrap().live.base_colors().unwrap();
-        assert_eq!(last_bc, [blue, green], "foreground changes while panel secondary stays frozen at Down");
-        assert!(matches!(peng.preview_last_stroke(1, crate::LiveBrushEdit::ink_color(true, [yellow[0], yellow[1], yellow[2]])), crate::LiveEditSubmitResult::Declined(_)));
-        assert_eq!(peng.preview_last_stroke(2, crate::LiveBrushEdit::ink_color(false, [green[0], green[1], green[2]])), crate::LiveEditSubmitResult::Accepted);
+        assert_eq!(peng.backend.persistent.last().unwrap().live.base_colors().unwrap(), [blue, y_sec]);
+        assert_eq!(peng.live_edit_accepted_brush().unwrap().color_dynamics.secondary_color_rgba_linear, y_sec);
+        assert_eq!(peng.preview_last_stroke(1, crate::LiveBrushEdit::ink_color(true, [cyan[0], cyan[1], cyan[2]])), crate::LiveEditSubmitResult::Accepted);
+        peng.render_frame_at(240_000_000).unwrap();
+        let shift_job = peng.take_live_edit_dab_job().expect("secondary shift job");
+        let shift_dabs = shift_job.run().0.unwrap().0;
+        assert_eq!(&shift_dabs.last().unwrap().live.base_colors().unwrap()[1][..3], &cyan[..3]);
+        assert_eq!(shift_dabs.last().unwrap().live.base_colors().unwrap()[1][3], 0.75);
+        peng.cancel_live_edit_preview(None);
+        assert_eq!(peng.preview_last_stroke(2, crate::LiveBrushEdit::ink_color(true, [green[0], green[1], green[2]])), crate::LiveEditSubmitResult::Accepted);
+        peng.render_frame_at(260_000_000).unwrap();
+        let hit_down_job = peng.take_live_edit_dab_job().expect("shift onto unshifted Down job");
+        let hit_down_dabs = hit_down_job.run().0.unwrap().0;
+        assert_eq!(&hit_down_dabs.last().unwrap().live.base_colors().unwrap()[1][..3], &green[..3], "shifted secondary landing on unshifted Down stays explicit");
+        assert_ne!(&hit_down_dabs.first().unwrap().live.base_colors().unwrap()[1][..3], &green[..3], "start receives the shift");
+        peng.cancel_live_edit_preview(None);
+        let mut to_brush = peng.live_edit_accepted_brush().unwrap().clone();
+        to_brush.color_dynamics.secondary_color_source = layer_core::SecondColorSource::Brush;
+        assert!(crate::live_edit::resolve_live_brush_and_style(
+            peng.backend(), peng.document(), peng.live_edit.editable.as_ref().unwrap(), &to_brush, Some(true),
+        ).is_none(), "candidate switching to Brush secondary is rejected for panel secondary edit");
+        assert_eq!(peng.preview_last_stroke(3, crate::LiveBrushEdit::ink_color(false, [green[0], green[1], green[2]])), crate::LiveEditSubmitResult::Accepted);
         peng.cancel_live_edit_preview(None);
 
         let mut wet = default_brush(DefaultBrushPreset::HogFlat);
@@ -26382,6 +26447,96 @@ mod tests {
             assert_ne!(eng.checkpoint(), cp_before_rise);
             assert!(eng.undo().unwrap());
             assert_eq!(eng.document().target_raster(target).unwrap().identity(), root_before_rise, "{kind:?}: one Undo step");
+        }
+    }
+
+    #[test]
+    fn wet_mix_as_one_edit_back_to_down_color_keeps_identical_pair_folding() {
+        let mk = |seq: u64, phase: PenPhase, x: f32| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: seq * 10_000_000, view_revision: 0,
+            surface_position: Point { x, y: 256.0 }, pressure: 1.0,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        let gray50 = [0.5, 0.5, 0.5, 1.0];
+        let gray25 = [0.25, 0.25, 0.25, 1.0];
+        let exact = [0.5, 0.5, 0.5];
+        let ulp_up = [0.5_f32.next_up(), 0.5, 0.5];
+
+        for secondary in [false, true] {
+            let mut b = default_brush(DefaultBrushPreset::HogFlat);
+            b.diameter = 512.0;
+            b.spacing = 0.005;
+            b.flow = 0.85;
+            b.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+            b.rendering.blend_mode = layer_core::BrushBlendMode::Normal;
+            b.shape = Default::default();
+            b.shape.follow_direction = 1.0;
+            b.path = Default::default();
+            b.options = None;
+            b.grain = None;
+            b.second_brush = None;
+            b.mappings = Arc::default();
+            b.stabilization.strength = 0.0;
+            b.wet_mix = layer_core::BrushWetMix {
+                charge: 0.09, dilution: 0.67, pull: 0.8333,
+                mix_space: layer_core::ColorMixSpace::Classic, mix_as_one: true,
+                ..Default::default()
+            };
+            b.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+            if secondary {
+                b.color_dynamics.stamp_secondary_jitter = 1.0;
+                b.color_rgba_linear = [0.9, 0.1, 0.1, 1.0];
+                b.color_dynamics.secondary_color_rgba_linear = gray50;
+            } else {
+                b.color_dynamics.stamp_secondary_jitter = 0.0;
+                b.color_rgba_linear = gray50;
+            }
+            let (mut inp, mut eng) = engine("wet-one-color-down-pair", 768, 512);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            let down = StrokeInk::from_brush(&b);
+            let changed = if secondary {
+                StrokeInk { secondary: gray25, ..down }
+            } else {
+                StrokeInk { color: gray25, ..down }
+            };
+            for (seq, phase, x, ink) in [
+                (1, PenPhase::Down, 300.0, None),
+                (2, PenPhase::Move, 304.0, None),
+                (3, PenPhase::Move, 304.25, Some(changed)),
+                (4, PenPhase::Up, 316.0, None),
+            ] {
+                let ev = mk(seq, phase, x);
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+            }
+            eng.render_frame_at(50_000_000).unwrap();
+
+            let mut expand_for = |rgb: [f32; 3], rev: u64| -> Vec<Point> {
+                assert_eq!(eng.preview_last_stroke(rev, crate::LiveBrushEdit::ink_color(secondary, rgb)), crate::LiveEditSubmitResult::Accepted);
+                eng.render_frame_at((50 + rev * 20) * 1_000_000).unwrap();
+                let job = eng.take_live_edit_dab_job().expect("worker job");
+                let raw = job.run().0.unwrap().0;
+                let editable = eng.live_edit.editable.as_ref().unwrap();
+                let mut cand = editable.accepted_brush().clone();
+                if secondary { cand.color_dynamics.secondary_color_rgba_linear = [rgb[0], rgb[1], rgb[2], cand.color_dynamics.secondary_color_rgba_linear[3]]; }
+                else { cand.color_rgba_linear = [rgb[0], rgb[1], rgb[2], cand.color_rgba_linear[3]]; }
+                let (_, mut style, down_ink) = crate::live_edit::resolve_live_brush_and_style(
+                    eng.backend(), eng.document(), editable, &cand, Some(secondary),
+                ).unwrap();
+                let (expanded, _) = eng.expand_live_edit_dabs(
+                    editable.target, &mut style, down_ink, raw, Rect::EMPTY, crate::live_edit::MAX_LIVE_EDIT_DABS,
+                ).unwrap();
+                eng.cancel_live_edit_preview(None);
+                expanded.into_iter().map(|d| d.center).collect()
+            };
+
+            let at_exact = expand_for(exact, 1);
+            let at_ulp = expand_for(ulp_up, 2);
+            assert_eq!(at_exact, at_ulp, "secondary={secondary}: exact Down color must fold identically to 1-ULP shift");
+            assert_eq!(at_exact.len(), 5, "secondary={secondary}: expected 5 folded prints");
         }
     }
 }

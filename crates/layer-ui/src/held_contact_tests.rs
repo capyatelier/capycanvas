@@ -4030,3 +4030,70 @@ fn queued_action_carries_pending_press_patch_in_input_order() {
     let (_, after_inks) = recorded_contact_and_inks(&after_m3);
     assert_eq!(after_inks.iter().map(|(o, i)| (*o, i.diameter)).collect::<Vec<_>>(), vec![(2, 18.0), (3, 43.0)], "setter after Move 3 gives 18 at ordinal 2 and 43 at ordinal 3");
 }
+
+#[test]
+fn held_size_drag_with_panel_background_switch_and_cancel_keeps_new_secondary_without_retroactive_change() {
+    let setup = || {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.1, 0.1, 1.0] }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.85, 0.15, 1.0] }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+        settle(&mut s);
+        s.renderer_mut().recorded_dabs.clear();
+        s
+    };
+
+    let mut s = setup();
+    let size_cid = UiSession::<Recorder>::setting_contact_id(7).unwrap();
+    pen_at(&mut s, 1, PenPhase::Down, [100., 200.]);
+    pen_at(&mut s, 2, PenPhase::Move, [160., 200.]);
+    s.frame(1, 1).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(64.0), gesture_id: 7 }).unwrap();
+    pen_at(&mut s, 3, PenPhase::Move, [240., 200.]);
+    s.frame(2, 1).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    s.dispatch(UiAction::SetColor { rgba: [0.1, 0.2, 0.95, 1.0] }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    pen_at(&mut s, 4, PenPhase::Move, [320., 200.]);
+    s.frame(3, 1).unwrap();
+    s.dispatch(ControlInput::cancel(size_cid)).unwrap();
+    assert!((s.state.brush.diameter - 24.0).abs() < 0.5);
+    pen_at(&mut s, 5, PenPhase::Move, [420., 200.]);
+    pen_at(&mut s, 6, PenPhase::Up, [460., 200.]);
+    settle(&mut s);
+    let dabs = &s.renderer_mut().recorded_dabs;
+    let early = dabs.iter().find(|d| d.center.x < 150.).unwrap();
+    let wide = dabs.iter().filter(|d| (200.0..300.0).contains(&d.center.x)).map(|d| d.radii[0]).fold(0.0f32, f32::max);
+    let after_cancel = dabs.iter().rev().find(|d| d.center.x > 400.).unwrap();
+    assert!(early.live.base_colors().is_none(), "opening prints stay at Down secondary");
+    assert!(wide > after_cancel.radii[0] * 1.6, "held Size grew then Cancel restored width: wide={wide} tail={}", after_cancel.radii[0]);
+    let tail_sec = after_cancel.live.base_colors().expect("tail keeps new blue secondary after Size Cancel")[1];
+    assert!(tail_sec[2] > 0.8 && tail_sec[1] < 0.3, "new secondary stays blue: {tail_sec:?}");
+
+    let mut s2 = setup();
+    let size_cid2 = UiSession::<Recorder>::setting_contact_id(8).unwrap();
+    pen_at(&mut s2, 1, PenPhase::Down, [100., 200.]);
+    pen_at(&mut s2, 2, PenPhase::Move, [160., 200.]);
+    s2.frame(1, 1).unwrap();
+    s2.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(64.0), gesture_id: 8 }).unwrap();
+    s2.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    s2.dispatch(UiAction::SetColor { rgba: [0.1, 0.2, 0.95, 1.0] }).unwrap();
+    s2.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    pen_at(&mut s2, 3, PenPhase::Move, [280., 200.]);
+    pen_at(&mut s2, 4, PenPhase::Up, [320., 200.]);
+    s2.frame(2, 1).unwrap();
+    s2.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    s2.dispatch(UiAction::SetColor { rgba: [0.95, 0.9, 0.05, 1.0] }).unwrap();
+    s2.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    s2.dispatch(ControlInput::cancel(size_cid2)).unwrap();
+    settle(&mut s2);
+    let dabs2 = &s2.renderer_mut().recorded_dabs;
+    let first2 = dabs2.iter().find(|d| d.center.x < 150.).unwrap();
+    let last2 = dabs2.last().unwrap();
+    assert!(first2.live.base_colors().is_none(), "opening prints are not retroactively recolored");
+    let end_sec = last2.live.base_colors().expect("tail keeps blue secondary")[1];
+    assert!(end_sec[2] > 0.8 && end_sec[0] < 0.2, "lifting pen before later background switch prevents retroactive yellow: {end_sec:?}");
+}

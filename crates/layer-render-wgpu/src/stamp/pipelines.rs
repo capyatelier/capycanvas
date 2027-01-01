@@ -1228,10 +1228,11 @@ fn wet_step(h: f32, w: f32, cap: f32, top: f32, flags: u32) -> vec2<f32> {
     return step_wet_cap(rule, h, w, cap);
 }
 
-fn wet_mix_second(fresh: vec4<f32>, held_a: f32, loc: vec2<f32>, mix_space: u32) -> vec4<f32> {
+fn wet_mix_second(fresh: vec4<f32>, held_a: f32, loc: vec2<f32>, mix_space: u32, plot_idx: u32) -> vec4<f32> {
     if TWO_COLOR && fresh.a > held_a {
+        let sec = select(wet_dabs.second.rgb, wet_dabs.plots[plot_idx].extra.color.rgb, wet_dabs.second_lod.y != 0.0);
         let weight = textureSampleLevel(second_tex, tip_sampler, loc * 0.5 + vec2<f32>(0.5), 0u, wet_dabs.second_lod.x).r;
-        return vec4<f32>(stamp_mix_color(fresh.rgb, wet_dabs.second.rgb, clamp(wet_dabs.second.a * weight, 0.0, 1.0), mix_space), fresh.a);
+        return vec4<f32>(stamp_mix_color(fresh.rgb, sec, clamp(wet_dabs.second.a * weight, 0.0, 1.0), mix_space), fresh.a);
     }
     return fresh;
 }
@@ -1249,7 +1250,7 @@ fn wet_step(h: f32, w: f32, cap: f32, top: f32, flags: u32) -> vec2<f32> {
     return step_wet_cap(frame.extent_rule_flags.z, h, w, cap);
 }
 
-fn wet_mix_second(fresh: vec4<f32>, held_a: f32, loc: vec2<f32>, mix_space: u32) -> vec4<f32> {
+fn wet_mix_second(fresh: vec4<f32>, held_a: f32, loc: vec2<f32>, mix_space: u32, plot_idx: u32) -> vec4<f32> {
     return fresh;
 }
 "#;

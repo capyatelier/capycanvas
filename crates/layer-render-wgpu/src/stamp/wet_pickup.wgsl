@@ -103,9 +103,14 @@ fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool, tap_base:
     return Donor(select(vec4<f32>(0.0), sum / weight, weight > 1e-6), weight > 1e-6);
 }
 
-fn two_color_load(fg: vec3<f32>, u: vec2<f32>, mix_space: u32) -> vec3<f32> {
+fn two_color_load(fg: vec3<f32>, u: vec2<f32>, mix_space: u32, d: u32) -> vec3<f32> {
+    var sec = pickup.second.rgb;
+    if pickup.wet_params.z > 0.0 {
+        let base = u32(pickup.wet_params.z) - 1u + d * 3u;
+        sec = vec3<f32>(bitcast<f32>(slot_grid[base]), bitcast<f32>(slot_grid[base + 1u]), bitcast<f32>(slot_grid[base + 2u]));
+    }
     let weight = textureSampleLevel(second_tex, tip_sampler, u * 0.5 + vec2<f32>(0.5), 0u, pickup.wet_params.y).r;
-    return stamp_mix_color(fg, pickup.second.rgb, clamp(pickup.second.a * weight, 0.0, 1.0), mix_space);
+    return stamp_mix_color(fg, sec, clamp(pickup.second.a * weight, 0.0, 1.0), mix_space);
 }
 
 @compute @workgroup_size(8, 8)
@@ -136,7 +141,7 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let feeding = dab.rot_fresh_kept.z > 0.0;
         var fg = dab.fg_hold.rgb;
         if TWO_COLOR && feeding {
-            fg = two_color_load(fg, tip_local(dab, offset), mix_space);
+            fg = two_color_load(fg, tip_local(dab, offset), mix_space, d);
         }
         let under = donor.paint;
         let supply = dab.rot_fresh_kept.z;
