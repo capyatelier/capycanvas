@@ -1204,34 +1204,77 @@ fn selection_context_menu_counts_folders_disables_drawing_only_items_and_uses_de
         ..Default::default()
     };
 
+    fn labels(m: &ContextMenu) -> Vec<(&str, bool)> { m.sections.iter().flatten().map(|i| (i.label.as_str(), i.enabled)).collect() }
+    assert!(state.view(caps, false, &en).selection_context_menu(Platform::Gtk, &en).is_none());
     state.selected_folders.insert("Work".into());
     let one_folder = state.view(caps, false, &en);
-    assert_eq!(one_folder.selected_count, 1);
-    assert_eq!(one_folder.selected.len(), 2);
-    assert!(one_folder.selection_context_menu(Platform::Gtk, &en).is_none());
+    assert_eq!((one_folder.selected_count, one_folder.selected.len()), (1, 2));
     let work_idx = one_folder.items.iter().position(|item| item.name() == "Work").unwrap();
     let folder_menu = one_folder.item_context_menu(work_idx, Platform::Gtk, &en).unwrap();
-    assert!(folder_menu.sections.iter().flatten().any(|item| item.label == "Rename"));
-
+    assert_eq!(labels(&folder_menu), vec![("Open", true), ("Rename", true), ("Show in Files", true), ("Move to folder…", true), ("Duplicate", true), ("Export…", false), ("Delete", true)]);
+    state.select_mode = false;
+    let plain_menu = state.view(caps, false, &en).item_context_menu(work_idx, Platform::Gtk, &en).unwrap();
+    assert_eq!(labels(&plain_menu), vec![("Open", true), ("Rename", true), ("Show in Files", true), ("Delete", true)]);
+    state.select_mode = true;
     state.clear_selection();
     state.selected_folders.insert("EmptyA".into());
     state.selected_folders.insert("EmptyB".into());
     let empty_folders = state.view(caps, false, &en);
-    assert_eq!(empty_folders.selected_count, 2);
-    assert!(empty_folders.selected.is_empty());
+    assert_eq!((empty_folders.selected_count, empty_folders.selected.is_empty()), (2, true));
     let empty_menu = empty_folders.item_context_menu(0, Platform::Gtk, &en).unwrap();
-    let items: Vec<(&str, bool)> = empty_menu.sections.iter().flatten().map(|i| (i.label.as_str(), i.enabled)).collect();
-    assert_eq!(items, vec![("Move to folder…", false), ("Duplicate", false), ("Export…", false), ("Delete", true)]);
-    assert_eq!(empty_menu.sections[1][0].action, Some(UiAction::Gallery { action: GalleryAction::DeleteSelected }));
-
+    assert_eq!(labels(&empty_menu), vec![("Move to folder…", true), ("Duplicate", true), ("Export…", false), ("Delete", true)]);
+    assert_eq!((&empty_menu.sections[0][1].action, &empty_menu.sections[0][2].action, &empty_menu.sections[1][0].action), (&Some(UiAction::Gallery { action: GalleryAction::DuplicateSelected }), &Some(UiAction::Gallery { action: GalleryAction::ShareSelected }), &Some(UiAction::Gallery { action: GalleryAction::DeleteSelected })));
+    assert_eq!(empty_menu.sections[0][0].sections[0].iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["Work"]);
     state.clear_selection();
     state.selected_folders.insert("EmptyA".into());
     state.selected.insert(state.drawings[0].id.clone());
-    let mixed = state.view(caps, false, &en);
-    let mixed_menu = mixed.item_context_menu(0, Platform::Gtk, &en).unwrap();
-    let mixed_items: Vec<(&str, bool)> = mixed_menu.sections.iter().flatten().map(|i| (i.label.as_str(), i.enabled)).collect();
-    assert_eq!(mixed_items, vec![("Move to folder…", true), ("Duplicate", true), ("Export…", true), ("Delete", true)]);
-    assert_eq!(mixed_menu.sections[1][0].action, Some(UiAction::Gallery { action: GalleryAction::DeleteSelected }));
+    assert_eq!(labels(&state.view(caps, false, &en).item_context_menu(0, Platform::Gtk, &en).unwrap()), vec![("Move to folder…", true), ("Duplicate", true), ("Export…", true), ("Delete", true)]);
+    state.selected_folders.insert("Work".into());
+    let share_caps = GalleryCapabilities { share_files: true, ..caps };
+    assert!(!state.view(caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[0][2].enabled);
+    assert!(state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[0][2].enabled);
+    let pending_id = GalleryRef::pending(primary.clone(), DrawingKey::new(7).unwrap());
+    state.clear_selection();
+    state.pending_drawings.push(GalleryDrawing { id: pending_id.clone(), on_this_device: true, ..drawing(primary.clone(), ".pending-7", "Draft", None, 500) });
+    state.selected.insert(pending_id);
+    let pending_actions = state.selection_actions(share_caps, &en);
+    assert!(pending_actions.iter().any(|a| a.kind == GalleryBulkActionKind::Share && !a.enabled));
+    assert!(pending_actions.iter().any(|a| a.kind == GalleryBulkActionKind::Duplicate && !a.enabled));
+    assert!(!pending_actions.iter().any(|a| a.kind == GalleryBulkActionKind::MoveToPrimary));
+    state.selected.insert(state.drawings[0].id.clone());
+    assert!(state.selection_actions(caps, &en).iter().any(|a| a.kind == GalleryBulkActionKind::Share && !a.enabled));
+    state.clear_selection();
+    state.subdirectories.extend([
+        "Tall", "Tall/Mid", "Tall/Mid/Leaf", "D1/D2/D3/D4/D5", "D1/D2/D3/D4/D5/D6",
+        "D1/D2/D3/D4/D5/Tall", "D1/D2/D3/D4/D5/Tall/Mid", "D1/D2/D3/D4/D5/Tall/Mid/Leaf",
+    ].into_iter().map(|s| (primary.clone(), s.into())));
+    state.selected_folders.insert("Tall".into());
+    state.selected.insert(state.drawings[0].id.clone());
+    let sub = state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[0][0].sections.clone();
+    assert!(sub.len() == 2 && sub[0].iter().any(|i| i.label == "D1 / D2 / D3 / D4 / D5") && !sub[0].iter().any(|i| i.label.contains("D6") || i.label.starts_with("Tall")));
+    state.route = GalleryRoute::Stack { name: "D1/D2/D3/D4/D5".into() };
+    state.clear_selection();
+    state.selected_folders.insert("D1/D2/D3/D4/D5/Tall".into());
+    state.selected.insert(state.drawings[0].id.clone());
+    assert_eq!(state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[0][0].sections.len(), 1);
+    state.route = GalleryRoute::Root;
+    state.clear_selection();
+    state.subdirectories.push((primary.clone(), "Max/2/3/4/5/6/7/8".into()));
+    state.selected_folders.insert("Max".into());
+    state.selected.insert(state.drawings[0].id.clone());
+    assert!(state.selection_actions(share_caps, &en).iter().any(|a| a.kind == GalleryBulkActionKind::Stack && !a.enabled));
+    state.select_mode = false;
+    state.clear_selection();
+    state.route = GalleryRoute::Stack { name: "Max/2/3/4/5/6/7/8".into() };
+    state.drawings.push(drawing(primary.clone(), "Max/2/3/4/5/6/7/8/Deep.capy", "Deep", Some("Max/2/3/4/5/6/7/8"), 600));
+    assert_eq!(state.view(share_caps, false, &en).item_context_menu(0, Platform::Gtk, &en).unwrap().sections[0][3].sections.len(), 1);
+    state.route = GalleryRoute::Root;
+    let moved_from = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Work/One.capy").unwrap() };
+    let moved_to = GalleryRef { folder: primary, entry: GalleryEntryId::new("EmptyA/Work/One.capy").unwrap() };
+    state.order.insert("/".into(), vec!["/Work".into(), "/EmptyA".into()]);
+    state.order.insert("/Work".into(), vec![GalleryItemKey::Drawing { target: moved_from.clone() }.order_key()]);
+    assert!(state.remap_order(&[(moved_from, moved_to.clone())], None, &[("Work".into(), "EmptyA/Work".into())]));
+    assert_eq!((state.order.get("/"), state.order.get("/Work"), state.order.get("/EmptyA/Work")), (Some(&vec!["/EmptyA".into()]), None, Some(&vec![GalleryItemKey::Drawing { target: moved_to }.order_key()])));
 }
 
 #[test]

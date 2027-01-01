@@ -289,6 +289,8 @@ pub struct GalleryScreenContent<'a> {
     pub move_to_primary_label: Option<&'a str>,
     pub ungroup_label: Option<&'a str>,
     pub delete_label: &'a str,
+    pub can_share_selection: bool,
+    pub can_duplicate_selection: bool,
     pub can_stack_selection: bool,
     pub can_move_selection: bool,
     pub can_import: bool,

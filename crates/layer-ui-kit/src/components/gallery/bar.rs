@@ -190,7 +190,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
                 a11y_label: share_label,
                 icon: None,
                 class: CapyButton::Secondary,
-                enabled: content.has_selection,
+                enabled: content.can_share_selection,
                 menu: false,
             });
         }
@@ -201,7 +201,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             a11y_label: content.duplicate_label,
             icon: None,
             class: CapyButton::Secondary,
-            enabled: content.has_selection,
+            enabled: content.can_duplicate_selection,
             menu: false,
         });
         if content.can_stack_selection {
@@ -394,7 +394,7 @@ fn compact_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<
             a11y_label: share_label,
             icon: Some("layer-share-symbolic"),
             class: CapyButton::Ghost,
-            enabled: content.has_selection,
+            enabled: content.can_share_selection,
             menu: false,
         });
     }

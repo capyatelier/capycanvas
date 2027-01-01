@@ -813,7 +813,10 @@ pub trait GalleryBackend: GalleryThread {
     fn rename_drawing<'a>(&'a self, id: &'a GalleryRef, new_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_name: &'a str, new_name: &'a str) -> GalleryFuture<'a, GalleryMoves>;
     fn duplicate_drawing<'a>(&'a self, id: &'a GalleryRef, dest_folder: &'a FolderId) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
-    fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], stack_name: &'a str) -> GalleryFuture<'a, GalleryMoves>;
+    fn duplicate_folder<'a>(&'a self, _sources: &'a [(FolderId, String)], _dest_folder: &'a FolderId, _dest_path: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        ready(Err(GalleryBackendError::Invalid("Folder duplication is unavailable".into())))
+    }
+    fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], folders: &'a [(FolderId, String, String)], stack_name: &'a str) -> GalleryFuture<'a, GalleryMoves>;
     fn unstack<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves>;
     fn move_to_trash<'a>(&'a self, ids: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryMoves>;
     fn restore_from_trash<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves>;

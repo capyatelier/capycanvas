@@ -834,7 +834,9 @@ pub enum GalleryAction {
         id: u64,
     },
     Duplicate { targets: Vec<GalleryRef> },
+    DuplicateSelected,
     Stack { targets: Vec<GalleryRef>, into_stack: Option<String> },
+    MoveSelected { into_stack: Option<String> },
     Unstack { targets: Vec<GalleryRef> },
     Delete { targets: Vec<GalleryRef> },
     DeleteSelected,
@@ -847,12 +849,14 @@ pub enum GalleryAction {
     DeletePermanently { targets: Vec<GalleryRef> },
     EmptyTrash,
     MoveToPrimary { targets: Vec<GalleryRef> },
+    MoveSelectedToPrimary,
     MoveStackToPrimary {
         name: String,
         #[serde(default)]
         location: Option<FolderId>,
     },
     Share { targets: Vec<GalleryRef> },
+    ShareSelected,
     RevealInFiles { target: GalleryRef },
     ToggleSelectMode,
     ShowFiles { files: GalleryFiles },
@@ -1031,11 +1035,10 @@ impl GalleryView {
     }
 
     pub fn bulk_overflow_menu(&self, localization: &Localizer) -> ContextMenu {
-        let targets = || self.selected.iter().cloned().collect();
         let primary = self.bulk_actions.iter().filter_map(|bulk| {
             let action = match bulk.kind {
-                GalleryBulkActionKind::Duplicate => GalleryAction::Duplicate { targets: targets() },
-                GalleryBulkActionKind::MoveToPrimary => GalleryAction::MoveToPrimary { targets: targets() },
+                GalleryBulkActionKind::Duplicate => GalleryAction::DuplicateSelected,
+                GalleryBulkActionKind::MoveToPrimary => GalleryAction::MoveSelectedToPrimary,
                 GalleryBulkActionKind::Ungroup => GalleryAction::Ungroup {
                     names: self.selected_folders.iter().cloned().collect(),
                     location: self.active_location.clone(),
@@ -1215,52 +1218,44 @@ impl GalleryView {
         ContextMenu { title, sections }
     }
 
+    pub fn bulk_enabled(&self, kind: GalleryBulkActionKind) -> bool {
+        self.bulk_actions.iter().any(|a| a.kind == kind && a.enabled)
+    }
+
     pub fn selection_context_menu(&self, platform: Platform, localization: &Localizer) -> Option<ContextMenu> {
-        if self.selected_count < 2 {
+        if self.selected_count == 0 {
             return None;
         }
-        let targets: Vec<GalleryRef> = self.selected.iter().cloned().collect();
-        let has_drawings = !targets.is_empty();
+        let _ = platform;
         let cmd = |label: String, action: GalleryAction, enabled: bool| {
             ContextMenuItem { enabled, ..ContextMenuItem::command(label, UiAction::Gallery { action }) }
         };
-        let _ = platform;
+        let trash = matches!(self.route, GalleryRoute::Trash);
         let existing_folders = self.available_folder_names();
-        let move_item = ContextMenuItem {
-            enabled: has_drawings,
-            ..move_to_folder_menu_item(&targets, &existing_folders, localization)
-        };
-        let share_label = localization.text(if self.capabilities.share_files {
-            MessageId::GALLERY_ACTION_SHARE
-        } else {
-            MessageId::GALLERY_ACTION_EXPORT
-        });
-        let delete_label = localization.text(if matches!(self.route, GalleryRoute::Trash) {
-            MessageId::GALLERY_ACTION_DELETE_PERMANENTLY
-        } else {
-            MessageId::GALLERY_ACTION_DELETE
-        });
+        let max_h = max_folder_height(existing_folders.iter().map(String::as_str), &self.selected_folders);
+        let shown_depth = match &self.route { GalleryRoute::Stack { name } => name.split('/').count(), _ => 0 };
+        let valid_folders: Vec<String> = existing_folders
+            .into_iter()
+            .filter(|dest| dest.split('/').count() + max_h <= MAX_FOLDER_DEPTH && !self.selected_folders.iter().any(|sel| stack_within(dest, sel)))
+            .collect();
+        let move_item = move_to_folder_menu_item(
+            if trash { &[] } else { &valid_folders },
+            !trash && shown_depth + 1 + max_h <= MAX_FOLDER_DEPTH,
+            localization,
+            |into_stack| GalleryAction::MoveSelected { into_stack },
+        );
+        let share_label = localization.text(if self.capabilities.share_files { MessageId::GALLERY_ACTION_SHARE } else { MessageId::GALLERY_ACTION_EXPORT });
+        let delete_label = localization.text(if trash { MessageId::GALLERY_ACTION_DELETE_PERMANENTLY } else { MessageId::GALLERY_ACTION_DELETE });
+        let delete_kind = if trash { GalleryBulkActionKind::DeletePermanently } else { GalleryBulkActionKind::Delete };
         Some(ContextMenu {
             title: self.title().to_owned(),
             sections: vec![
                 vec![
                     move_item,
-                    cmd(
-                        localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
-                        GalleryAction::Duplicate { targets: targets.clone() },
-                        has_drawings,
-                    ),
-                    cmd(
-                        share_label.to_string(),
-                        GalleryAction::Share { targets },
-                        has_drawings,
-                    ),
+                    cmd(localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(), GalleryAction::DuplicateSelected, self.bulk_enabled(GalleryBulkActionKind::Duplicate)),
+                    cmd(share_label.to_string(), GalleryAction::ShareSelected, self.bulk_enabled(GalleryBulkActionKind::Share)),
                 ],
-                vec![cmd(
-                    delete_label.to_string(),
-                    GalleryAction::DeleteSelected,
-                    true,
-                )],
+                vec![cmd(delete_label.to_string(), GalleryAction::DeleteSelected, self.bulk_enabled(delete_kind))],
             ],
         })
     }
@@ -1304,7 +1299,7 @@ impl GalleryView {
             return None;
         }
         let folders = self.available_folder_names();
-        Some(build_item_context_menu(
+        let mut menu = build_item_context_menu(
             item,
             platform,
             self.capabilities,
@@ -1312,7 +1307,16 @@ impl GalleryView {
             &folders,
             self.active_location.as_ref(),
             localization,
-        ))
+        );
+        if self.select_mode
+            && let GalleryItem::Stack(stack) = item
+            && self.selected_folders.contains(&stack.path)
+            && let Some(selection) = self.selection_context_menu(platform, localization)
+            && let Some(bulk) = selection.sections.into_iter().next()
+        {
+            menu.sections.insert(1, bulk);
+        }
+        Some(menu)
     }
 }
 
@@ -1860,17 +1864,19 @@ impl GalleryState {
         let before = self.order.clone();
         let loc = location.map_or("", |folder| folder.0.as_str());
         let folder_scopes: Vec<_> = renamed_folders.iter().map(|(old, new)| {
-            let parent = format!("{loc}/{}", stack_parent(old).unwrap_or(""));
-            (parent, format!("/{}", stack_leaf(old)), format!("/{}", stack_leaf(new)), format!("{loc}/{old}"), format!("{loc}/{new}"))
+            let old_parent = stack_parent(old).unwrap_or("");
+            let renamed_key = (old_parent == stack_parent(new).unwrap_or("")).then(|| format!("/{}", stack_leaf(new)));
+            (format!("{loc}/{old_parent}"), format!("/{}", stack_leaf(old)), renamed_key, format!("{loc}/{old}"), format!("{loc}/{new}"))
         }).collect();
         for (scope, keys) in self.order.iter_mut() {
-            for key in keys.iter_mut() {
+            keys.retain_mut(|key| {
                 if let Some((_, new)) = renamed.iter().find(|(old, _)| old == key) {
                     *key = new.clone();
                 } else if let Some((_, _, new, _, _)) = folder_scopes.iter().find(|(parent, old, ..)| scope == parent && key == old) {
-                    *key = new.clone();
+                    match new { Some(new) => *key = new.clone(), None => return false }
                 }
-            }
+                true
+            });
         }
         if !folder_scopes.is_empty() {
             self.order = std::mem::take(&mut self.order)
@@ -2184,6 +2190,10 @@ impl GalleryState {
                 },
             ];
         }
+        let selected = self.selected_refs();
+        let saved_count = selected.iter().filter(|id| !id.is_pending()).count();
+        let can_share = if capabilities.share_files { saved_count > 0 } else { selected.len() == 1 && saved_count == 1 };
+        let can_duplicate = saved_count > 0 || !self.selected_folders.is_empty();
         let mut actions = vec![
             GalleryBulkAction {
                 kind: GalleryBulkActionKind::Share,
@@ -2194,26 +2204,28 @@ impl GalleryState {
                         MessageId::GALLERY_ACTION_EXPORT
                     })
                     .to_string(),
-                enabled: any,
+                enabled: can_share,
                 destructive: false,
             },
             GalleryBulkAction {
                 kind: GalleryBulkActionKind::Duplicate,
                 label: localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
-                enabled: any,
+                enabled: can_duplicate,
                 destructive: false,
             },
         ];
         if matches!(self.route, GalleryRoute::Root) {
+            let max_h = if self.selected_folders.is_empty() { 0 } else {
+                max_folder_height(self.existing_stack_names().iter().map(String::as_str), &self.selected_folders)
+            };
             actions.push(GalleryBulkAction {
                 kind: GalleryBulkActionKind::Stack,
                 label: localization.text(MessageId::GALLERY_ACTION_STACK).to_string(),
-                enabled: count >= 2,
+                enabled: count >= 2 && max_h < MAX_FOLDER_DEPTH,
                 destructive: false,
             });
         }
-        let selected = self.selected_refs();
-        let any_on_device = self.effective_drawings().any(|d| selected.contains(&d.id) && d.on_this_device);
+        let any_on_device = self.effective_drawings().any(|d| !d.id.is_pending() && selected.contains(&d.id) && d.on_this_device);
         if any_on_device && let Some(label) = self.move_to_primary_label(localization) {
             actions.push(GalleryBulkAction {
                 kind: GalleryBulkActionKind::MoveToPrimary,
@@ -2382,47 +2394,41 @@ impl GalleryState {
     }
 }
 
+fn max_folder_height<'a>(all_folders: impl IntoIterator<Item = &'a str>, selected: &BTreeSet<String>) -> usize {
+    if selected.is_empty() { return 0; }
+    all_folders.into_iter()
+        .flat_map(|path| std::iter::successors(Some(path), |p| stack_parent(p)).enumerate())
+        .filter(|(_, p)| selected.contains(*p))
+        .map(|(i, _)| i + 1)
+        .max()
+        .unwrap_or(1)
+}
+
 fn move_to_folder_menu_item(
-    targets: &[GalleryRef],
     existing_folders: &[String],
+    allow_new: bool,
     localization: &Localizer,
+    mut action: impl FnMut(Option<String>) -> GalleryAction,
 ) -> ContextMenuItem {
     let label = localization.text(MessageId::GALLERY_ACTION_STACK).to_string();
     if existing_folders.is_empty() {
-        return ContextMenuItem::command(
-            label,
-            UiAction::Gallery {
-                action: GalleryAction::Stack {
-                    targets: targets.to_vec(),
-                    into_stack: None,
-                },
-            },
-        );
+        return ContextMenuItem {
+            enabled: allow_new,
+            ..ContextMenuItem::command(label, UiAction::Gallery { action: action(None) })
+        };
     }
     let existing: Vec<ContextMenuItem> = existing_folders
         .iter()
-        .map(|name| {
-            ContextMenuItem::command(
-                name.replace('/', " / "),
-                UiAction::Gallery {
-                    action: GalleryAction::Stack {
-                        targets: targets.to_vec(),
-                        into_stack: Some(name.clone()),
-                    },
-                },
-            )
-        })
+        .map(|name| ContextMenuItem::command(name.replace('/', " / "), UiAction::Gallery { action: action(Some(name.clone())) }))
         .collect();
-    let create_new = vec![ContextMenuItem::command(
-        localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER_PROMPT).to_string(),
-        UiAction::Gallery {
-            action: GalleryAction::Stack {
-                targets: targets.to_vec(),
-                into_stack: None,
-            },
-        },
-    )];
-    ContextMenuItem::submenu(&label, vec![existing, create_new])
+    let mut sections = vec![existing];
+    if allow_new {
+        sections.push(vec![ContextMenuItem::command(
+            localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER_PROMPT).to_string(),
+            UiAction::Gallery { action: action(None) },
+        )]);
+    }
+    ContextMenuItem::submenu(&label, sections)
 }
 
 fn build_item_context_menu(
@@ -2473,7 +2479,12 @@ fn build_item_context_menu(
                     localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
                     GalleryAction::Duplicate { targets: vec![drawing.id.clone()] },
                 ),
-                move_to_folder_menu_item(std::slice::from_ref(&drawing.id), existing_folders, localization),
+                move_to_folder_menu_item(
+                    existing_folders,
+                    drawing.stack.as_deref().is_none_or(|name| name.split('/').count() < MAX_FOLDER_DEPTH),
+                    localization,
+                    |into_stack| GalleryAction::Stack { targets: vec![drawing.id.clone()], into_stack },
+                ),
             ];
             if drawing.stack.is_some() {
                 primary.push(cmd(

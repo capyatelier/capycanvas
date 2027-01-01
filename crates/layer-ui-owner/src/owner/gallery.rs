@@ -31,7 +31,7 @@ use layer_ui::gallery::{
     GalleryWriteOutcome, MAX_SEEN_IMPORT_REPORTS_BYTES,
     OpenConflictAction, RenameTarget, ScreenMode, SeenImportReports, classify_import_file_kind,
     default_stack_name, is_system_import_file, next_untitled_number,
-    resolve_open_conflict, stack_join, stack_parent, stack_rebase, stack_within, unique_name,
+    resolve_open_conflict, stack_join, stack_leaf, stack_parent, stack_rebase, stack_within, unique_name,
 };
 use layer_ui::{
     CommandId, DestinationFingerprint, DocumentLocation, FingerprintWriter, FluentArgs,
@@ -294,7 +294,7 @@ pub(crate) enum GalleryDone {
         source: CopySource,
         result: Result<FileChoice, ServiceError>,
     },
-    SharePrepared(Vec<FileHandle>),
+    SharePrepared(Vec<FileHandle>, Option<String>),
     AddFolderChosen {
         reconnect: Option<FolderId>,
         result: Result<FileChoice, ServiceError>,
@@ -318,8 +318,8 @@ pub(crate) enum GalleryDone {
 enum GalleryMutation {
     RenameDrawing { id: GalleryRef, new_name: String },
     RenameStack { location: Option<FolderId>, old_name: String, new_name: String },
-    Duplicate { targets: Vec<GalleryRef>, dest_folder: FolderId },
-    MoveToStack { targets: Vec<GalleryRef>, stack_name: String },
+    Duplicate { targets: Vec<GalleryRef>, folders: Vec<(Vec<(FolderId, String)>, String)>, dest_folder: FolderId },
+    MoveToStack { targets: Vec<GalleryRef>, folders: Vec<(FolderId, String, String)>, stack_name: String },
     Unstack { targets: Vec<GalleryRef> },
     Ungroup { folders: Vec<(FolderId, String)> },
     RestoreFromTrash { targets: Vec<GalleryRef> },
@@ -2413,9 +2413,21 @@ impl OwnerRuntime {
             }
             GalleryAction::CommitRename { id } => self.commit_gallery_rename(id, false),
             GalleryAction::CommitRenameOnBlur { id } => self.commit_gallery_rename(id, true),
-            GalleryAction::Duplicate { targets } => self.duplicate_gallery_targets(targets),
+            GalleryAction::Duplicate { targets } => {
+                self.duplicate_gallery_into(targets, Vec::new(), self.gallery.state.save_folder_id());
+            }
+            GalleryAction::DuplicateSelected => {
+                let targets = self.gallery.state.selected.iter().cloned().collect();
+                let folders = self.gallery.state.selected_folders.iter().cloned().collect();
+                self.duplicate_gallery_into(targets, folders, self.gallery.state.save_folder_id());
+            }
             GalleryAction::Stack { targets, into_stack } => {
-                self.stack_gallery_targets(targets, into_stack);
+                self.move_gallery_items(targets, Vec::new(), into_stack);
+            }
+            GalleryAction::MoveSelected { into_stack } => {
+                let targets = self.gallery.state.selected.iter().cloned().collect();
+                let folders = self.gallery.state.selected_folders.iter().cloned().collect();
+                self.move_gallery_items(targets, folders, into_stack);
             }
             GalleryAction::Unstack { targets } => self.unstack_gallery_targets(targets),
             GalleryAction::Delete { targets } => self.delete_gallery_items(targets, &[]),
@@ -2449,6 +2461,16 @@ impl OwnerRuntime {
             }
             GalleryAction::EmptyTrash => self.empty_gallery_trash(),
             GalleryAction::MoveToPrimary { targets } => self.move_gallery_targets_to_primary(targets),
+            GalleryAction::MoveSelectedToPrimary => {
+                let selected = self.gallery.state.selected_refs();
+                let targets: Vec<GalleryRef> = self.gallery.state.drawings.iter()
+                    .chain(&self.gallery.state.pending_drawings)
+                    .filter(|d| selected.contains(&d.id) && d.on_this_device)
+                    .map(|d| d.id.clone()).collect();
+                if !targets.is_empty() {
+                    self.move_gallery_targets_to_primary(targets);
+                }
+            }
             GalleryAction::MoveStackToPrimary { name, location } => {
                 if self.gallery.state.active_location != location {
                     return;
@@ -2466,6 +2488,9 @@ impl OwnerRuntime {
                 }
             }
             GalleryAction::Share { targets } => self.share_gallery_targets(targets),
+            GalleryAction::ShareSelected => {
+                self.share_gallery_targets(self.gallery.state.selected_refs().into_iter().collect());
+            }
             GalleryAction::RevealInFiles { target } => self.reveal_gallery_target(target),
             GalleryAction::ToggleSelectMode => {
                 self.gallery.state.toggle_select_mode();
@@ -4372,16 +4397,19 @@ impl OwnerRuntime {
                     GalleryMutation::RenameStack { location, old_name, new_name } => {
                         backend.rename_stack(location.as_ref(), &old_name, &new_name).await
                     }
-                    GalleryMutation::Duplicate { targets, dest_folder } => async {
+                    GalleryMutation::Duplicate { targets, folders, dest_folder } => async {
                         for target in &targets {
                             backend.duplicate_drawing(target, &dest_folder).await?;
+                        }
+                        for (sources, dest_path) in &folders {
+                            backend.duplicate_folder(sources, &dest_folder, dest_path).await?;
                         }
                         Ok(())
                     }
                     .await
                     .into(),
-                    GalleryMutation::MoveToStack { targets, stack_name } => {
-                        backend.move_to_stack(&targets, &stack_name).await
+                    GalleryMutation::MoveToStack { targets, folders, stack_name } => {
+                        backend.move_to_stack(&targets, &folders, &stack_name).await
                     }
                     GalleryMutation::Unstack { targets } => backend.unstack(&targets).await,
                     GalleryMutation::Ungroup { folders } => {
@@ -4491,17 +4519,25 @@ impl OwnerRuntime {
         }
     }
 
-    fn duplicate_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
-        let dest_folder = self.gallery.state.save_folder_id();
-        self.duplicate_gallery_into(targets, dest_folder);
+    fn duplicate_gallery_into(&mut self, targets: Vec<GalleryRef>, folders: Vec<String>, dest_folder: FolderId) {
+        let mut folder_copies = Vec::new();
+        let mut taken_by_parent: HashMap<Option<String>, Vec<String>> = HashMap::new();
+        for path in folders {
+            let sources = self.gallery.state.folder_roots(&path).into_iter().map(|f| (f, path.clone())).collect();
+            let parent = stack_parent(&path).map(str::to_owned);
+            let taken = taken_by_parent.entry(parent.clone()).or_insert_with(|| self.gallery.state.child_stack_names(parent.as_deref()));
+            let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let copy_leaf = unique_name(stack_leaf(&path), &refs);
+            taken.push(copy_leaf.clone());
+            folder_copies.push((sources, stack_join(parent.as_deref(), &copy_leaf)));
+        }
+        if !targets.is_empty() || !folder_copies.is_empty() {
+            self.run_gallery_mutation(true, GalleryMutation::Duplicate { targets, folders: folder_copies, dest_folder });
+        }
     }
 
-    fn duplicate_gallery_into(&mut self, targets: Vec<GalleryRef>, dest_folder: FolderId) {
-        self.run_gallery_mutation(true, GalleryMutation::Duplicate { targets, dest_folder });
-    }
-
-    fn stack_gallery_targets(&mut self, targets: Vec<GalleryRef>, into_stack: Option<String>) {
-        if targets.is_empty() {
+    fn move_gallery_items(&mut self, targets: Vec<GalleryRef>, folders: Vec<String>, into_stack: Option<String>) {
+        if targets.is_empty() && folders.is_empty() {
             return;
         }
         let stack_name = into_stack.unwrap_or_else(|| {
@@ -4510,7 +4546,22 @@ impl OwnerRuntime {
             let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
             stack_join(shown, &default_stack_name(&refs, &self.localization))
         });
-        self.run_gallery_mutation(true, GalleryMutation::MoveToStack { targets, stack_name });
+        let dest = (!stack_name.is_empty()).then_some(stack_name.as_str());
+        let mut taken = self.gallery.state.child_stack_names(dest);
+        let mut folder_moves = Vec::new();
+        for path in folders {
+            if stack_parent(&path) == dest || dest.is_some_and(|d| stack_within(d, &path)) {
+                continue;
+            }
+            let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let chosen = unique_name(stack_leaf(&path), &refs);
+            taken.push(chosen.clone());
+            let to = stack_join(dest, &chosen);
+            folder_moves.extend(self.gallery.state.folder_roots(&path).into_iter().map(|folder| (folder, path.clone(), to.clone())));
+        }
+        if !targets.is_empty() || !folder_moves.is_empty() {
+            self.run_gallery_mutation(true, GalleryMutation::MoveToStack { targets, folders: folder_moves, stack_name });
+        }
     }
 
     fn ungroup_gallery_folders(&mut self, names: Vec<String>) {
@@ -4587,22 +4638,28 @@ impl OwnerRuntime {
                 || false,
                 move || async move {
                     let mut handles = Vec::with_capacity(targets.len());
+                    let mut first_error = None;
                     for target in targets {
-                        if let Ok(opened) = backend.open_file(&target).await
-                            && let Some(handle) = opened_gallery_handle(opened)
-                        {
-                            handles.push(handle);
+                        match backend.open_file(&target).await {
+                            Ok(opened) => {
+                                if let Some(handle) = opened_gallery_handle(opened) {
+                                    handles.push(handle);
+                                }
+                            }
+                            Err(err) if first_error.is_none() => first_error = Some(err.to_string()),
+                            Err(_) => {}
                         }
                     }
-                    handles
+                    (handles, first_error)
                 },
                 move |outcome| {
-                    if let Outcome::Done(handles) = outcome
-                        && !handles.is_empty()
-                    {
-                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::SharePrepared(
-                            handles,
-                        ))));
+                    let (handles, error) = match outcome {
+                        Outcome::Done(result) => result,
+                        Outcome::Cancelled => return,
+                        Outcome::Failed(error) => (Vec::new(), Some(error)),
+                    };
+                    if !handles.is_empty() || error.is_some() {
+                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::SharePrepared(handles, error))));
                     }
                 },
             );
@@ -5387,6 +5444,13 @@ impl OwnerRuntime {
                                 *stack = rebased;
                             }
                         }
+                        for pending in &mut self.gallery.state.pending_drawings {
+                            if let Some(stack) = pending.stack.as_mut()
+                                && let Some(rebased) = stack_rebase(stack, old_name, new_name)
+                            {
+                                *stack = rebased;
+                            }
+                        }
                     }
                 }
                 let mut access_error = false;
@@ -5695,16 +5759,22 @@ impl OwnerRuntime {
                     },
                 );
             }
-            GalleryDone::SharePrepared(handles) => {
-                let owner = self.gallery.owner.clone();
-                self.gallery.platform.share_files(
-                    handles,
-                    Box::new(move |result| {
-                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::PlatformOp(
-                            result.map_err(String::from),
-                        ))));
-                    }),
-                );
+            GalleryDone::SharePrepared(handles, error) => {
+                if let Some(error) = error {
+                    self.session.notify_window(error);
+                    self.publish_gallery_snapshot();
+                }
+                if !handles.is_empty() {
+                    let owner = self.gallery.owner.clone();
+                    self.gallery.platform.share_files(
+                        handles,
+                        Box::new(move |result| {
+                            owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::PlatformOp(
+                                result.map_err(String::from),
+                            ))));
+                        }),
+                    );
+                }
             }
             GalleryDone::AddedFolderTokenReconnected { folder, granted } => {
                 if granted {
@@ -10519,12 +10589,22 @@ mod tests {
             self.inner.duplicate_drawing(id, dest_folder)
         }
 
+        fn duplicate_folder<'a>(
+            &'a self,
+            sources: &'a [(FolderId, String)],
+            dest_folder: &'a FolderId,
+            dest_path: &'a str,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<(), GalleryBackendError>> {
+            self.inner.duplicate_folder(sources, dest_folder, dest_path)
+        }
+
         fn move_to_stack<'a>(
             &'a self,
             ids: &'a [GalleryRef],
+            folders: &'a [(FolderId, String, String)],
             stack_name: &'a str,
         ) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> {
-            self.inner.move_to_stack(ids, stack_name)
+            self.inner.move_to_stack(ids, folders, stack_name)
         }
 
         fn unstack<'a>(
@@ -18602,7 +18682,7 @@ mod tests {
         fn rename_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn rename_stack<'a>(&'a self, _: Option<&'a FolderId>, _: &'a str, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
         fn duplicate_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a FolderId) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
-        fn move_to_stack<'a>(&'a self, _: &'a [GalleryRef], _: &'a str) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
+        fn move_to_stack<'a>(&'a self, _: &'a [GalleryRef], _: &'a [(FolderId, String, String)], _: &'a str) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
         fn unstack<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
         fn move_to_trash<'a>(&'a self, _: &'a [GalleryRef], _: u64) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
         fn restore_from_trash<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, GalleryMoves> { Box::pin(std::future::ready(GalleryMoves::err(GalleryBackendError::Invalid("unused".into())))) }
@@ -20026,6 +20106,119 @@ mod tests {
         send(&mut owner, GalleryAction::DeleteSelected);
         assert!(settle_until(&mut owner, |o| gallery_idle(o) && !o.runtime().gallery.state.drawings.iter().any(|d| d.id == keep_ref)));
         assert!(owner.runtime().gallery.state.trash_count() == 2 && owner.notice().is_none());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_actions_handle_folders_multi_root_open_drawings_and_in_flight_writes() {
+        struct TestServices { inner: ctk_headless::HeadlessServices, shared: Mutex<Vec<String>> }
+        impl PlatformServices for TestServices {
+            fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities { ctk_runtime::services::ServiceCapabilities { share_files: true, ..self.inner.capabilities() } }
+            fn choose_files(&self, r: FileChooserRequest, d: ctk_runtime::services::Completion<FileChoice>) -> ctk_runtime::services::Pending { self.inner.choose_files(r, d) }
+            fn share_files(&self, files: Vec<FileHandle>, done: ctk_runtime::services::Completion<()>) {
+                self.shared.lock().unwrap().extend(files.into_iter().map(|f| f.name().to_owned()));
+                done(Ok(()));
+            }
+            fn clipboard_kinds(&self, s: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds { self.inner.clipboard_kinds(s) }
+            fn read_clipboard(&self, s: ctk_runtime::services::ClipboardSource, a: ctk_runtime::services::DataKinds, d: ctk_runtime::services::Completion<Option<ctk_runtime::services::DataPayload>>) -> ctk_runtime::services::Pending { self.inner.read_clipboard(s, a, d) }
+            fn write_clipboard(&self, s: ctk_runtime::services::ClipboardSource, p: ctk_runtime::services::DataPayload, d: ctk_runtime::services::Completion<()>) { self.inner.write_clipboard(s, p, d) }
+            fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource { self.inner.system_settings() }
+        }
+        let (dir, roots) = temp_roots("owner-selection-folders");
+        let (primary, fallback, added_dir, added_id) = (dir.join("primary"), roots.fallback_gallery(), dir.join("added"), FolderId("added-1".into()));
+        for p in [primary.join("Studies/Sub"), primary.join("Studies/Empty"), primary.join("Archive/Studies"), fallback.join("Studies"), fallback.join("DeviceOnly"), added_dir.join("Studies")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        for p in [primary.join("Studies/Sub/Deep.capy"), primary.join("Studies/Vanished.capy"), primary.join("Archive/Studies/Existing.capy"), primary.join("Loose.capy"), fallback.join("Studies/Local.capy"), fallback.join("LocalLoose.capy"), fallback.join("DeviceOnly/Old.capy"), added_dir.join("Studies/Other.capy")] {
+            write_blank_capy(&p);
+        }
+        std::fs::write(primary.join("Studies/notes.txt"), b"keep").unwrap();
+        let spec = |id, role, kind, path| layer_host::gallery::GalleryFolderRoot { id, role, kind, path, access_override: None };
+        let backend = ControlledGalleryBackend::new(Arc::new(layer_host::gallery::NativeGalleryBackend::new(
+            vec![
+                spec(FolderId::primary(), layer_ui::gallery::FolderRole::Primary, layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None }, primary.clone()),
+                spec(FolderId::fallback(), layer_ui::gallery::FolderRole::Fallback, layer_ui::gallery::GalleryFolderKind::OnDevice, fallback.clone()),
+                spec(added_id.clone(), layer_ui::gallery::FolderRole::Custom, layer_ui::gallery::GalleryFolderKind::Added { label: "Added".into(), place: None }, added_dir.clone()),
+            ],
+            layer_host::gallery::ThumbnailCache::new(roots.thumbnails()),
+        )));
+        let services = Arc::new(TestServices { inner: ctk_headless::HeadlessServices::default(), shared: Mutex::default() });
+        let mut owner = OwnerFixture::with_gallery_and_platform([1200, 800], roots, backend.clone(), services.clone());
+        let send = |o: &mut OwnerFixture, action| o.dispatch(UiAction::Gallery { action });
+        let pick_and = |o: &mut OwnerFixture, folder: Option<&str>, target: Option<GalleryRef>, action: GalleryAction| {
+            if !o.runtime().gallery.state.select_mode { send(o, GalleryAction::ToggleSelectMode); }
+            send(o, GalleryAction::ClearSelection);
+            if let Some(name) = folder { send(o, GalleryAction::ToggleSelectFolder { name: name.into() }); }
+            if let Some(target) = target { send(o, GalleryAction::ToggleSelect { target }); }
+            send(o, action);
+        };
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided) && o.runtime().gallery.state.drawings.len() == 8));
+        owner.report_launch_presented();
+        assert!(settle_until(&mut owner, |o| o.runtime().session.launch_state(o.runtime().launch_readiness()).finished));
+        let vanished = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Studies/Vanished.capy").unwrap() };
+        std::fs::remove_file(primary.join("Studies/Vanished.capy")).unwrap();
+        pick_and(&mut owner, Some("Studies"), None, GalleryAction::ShareSelected);
+        assert!(settle_until(&mut owner, |o| services.shared.lock().unwrap().len() == 2 && o.notice().is_some()));
+        assert_eq!(std::collections::BTreeSet::from_iter(std::mem::take(&mut *services.shared.lock().unwrap())), std::collections::BTreeSet::from(["Deep.capy".into(), "Local.capy".into()]));
+        let before_notice = owner.session().last_notice_id();
+        pick_and(&mut owner, None, Some(vanished), GalleryAction::ShareSelected);
+        assert!(settle_until(&mut owner, |o| o.session().last_notice_id() > before_notice) && services.shared.lock().unwrap().is_empty());
+        owner.app_mut().rt.gallery.capabilities.share_files = false;
+        pick_and(&mut owner, Some("Studies"), None, GalleryAction::ShareSelected);
+        owner.settle(16);
+        assert!(services.inner.chooser_requests().is_empty());
+        pick_and(&mut owner, Some("Archive"), None, GalleryAction::ShareSelected);
+        assert!(settle_until(&mut owner, |_| services.inner.chooser_requests().iter().any(|r| matches!(&r.mode, FileChooserMode::Save { name } if name == "Existing.capy"))));
+        let open_ref = create_saved_drawing(&mut owner, "Open");
+        let in_studies = GalleryRef { folder: open_ref.folder.clone(), entry: GalleryEntryId::new("Studies/Open.capy").unwrap() };
+        send(&mut owner, GalleryAction::Stack { targets: vec![open_ref], into_stack: Some("Studies".into()) });
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && o.runtime().gallery.tab_for_ref(&in_studies).is_some()));
+        let loose = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "Loose").unwrap().id.clone();
+        hold_gallery_save(&mut owner, &backend);
+        pick_and(&mut owner, Some("Studies"), Some(loose.clone()), GalleryAction::DuplicateSelected);
+        owner.settle(16);
+        assert!(owner.runtime().gallery.mutations_in_flight == 0 && !primary.join("Studies 2").exists());
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && primary.join("Studies 2/Open.capy").is_file()));
+        assert!(primary.join("Studies 2/Sub/Deep.capy").is_file() && primary.join("Studies 2/Local.capy").is_file() && primary.join("Studies 2/Empty").is_dir() && !primary.join("Studies 2/notes.txt").exists() && primary.join("Loose 2.capy").is_file() && capy_layer_count(&primary.join("Studies 2/Open.capy")) == 3);
+        hold_gallery_save(&mut owner, &backend);
+        pick_and(&mut owner, Some("Studies"), Some(loose), GalleryAction::MoveSelected { into_stack: Some("Archive".into()) });
+        send(&mut owner, GalleryAction::SelectLocation { folder: Some(added_id.clone()) });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.active_location.as_ref() == Some(&added_id)) && owner.runtime().gallery.mutations_in_flight == 0);
+        backend.set_hold_writes(false);
+        let moved_open = GalleryRef { folder: in_studies.folder.clone(), entry: GalleryEntryId::new("Archive/Studies 2/Open.capy").unwrap() };
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && o.runtime().gallery.tab_for_ref(&moved_open).is_some()));
+        assert!(added_dir.join("Studies/Other.capy").is_file() && !added_dir.join("Archive").exists());
+        assert!(primary.join("Archive/Studies/Existing.capy").is_file() && primary.join("Archive/Studies 2/Sub/Deep.capy").is_file() && primary.join("Archive/Studies 2/Empty").is_dir() && std::fs::read(primary.join("Archive/Studies 2/notes.txt")).unwrap() == b"keep" && fallback.join("Archive/Studies 2/Local.capy").is_file() && primary.join("Archive/Loose.capy").is_file() && !primary.join("Studies").exists());
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty() && !o.session().state().document_file.modified) && !primary.join("Studies").exists() && primary.join("Archive/Studies 2/Open.capy").is_file());
+        send(&mut owner, GalleryAction::OpenScreen);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        send(&mut owner, GalleryAction::SelectLocation { folder: None });
+        send(&mut owner, GalleryAction::EnterStack { name: "DeviceOnly".into() });
+        send(&mut owner, GalleryAction::CreateQuick { preset: None });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && !o.runtime().gallery.state.pending_drawings.is_empty()));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        let first_save = backend.writes_started();
+        backend.set_hold_writes(true);
+        send(&mut owner, GalleryAction::OpenScreen);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery && backend.writes_started() == first_save + 1));
+        send(&mut owner, GalleryAction::LeaveStack);
+        pick_and(&mut owner, Some("DeviceOnly"), None, GalleryAction::MoveSelected { into_stack: Some("Archive".into()) });
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && fallback.join("Archive/DeviceOnly/Old.capy").is_file()));
+        assert!(!primary.join("DeviceOnly").exists() && !fallback.join("DeviceOnly").exists() && capy_files_in(&primary.join("Archive/DeviceOnly")).len() == 1);
+        send(&mut owner, GalleryAction::EnterStack { name: "Archive".into() });
+        pick_and(&mut owner, Some("Archive/Studies 2"), None, GalleryAction::MoveSelected { into_stack: Some("Archive".into()) });
+        owner.settle(16);
+        assert!(primary.join("Archive/Studies 2").is_dir());
+        let local_loose = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "LocalLoose").unwrap().id.clone();
+        send(&mut owner, GalleryAction::LeaveStack);
+        pick_and(&mut owner, Some("Archive"), Some(local_loose), GalleryAction::MoveSelectedToPrimary);
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && primary.join("Archive/Studies 2/Local.capy").is_file() && primary.join("LocalLoose.capy").is_file()));
+        assert!(!fallback.join("Archive/Studies 2/Local.capy").exists() && !fallback.join("LocalLoose.capy").exists());
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -233,6 +233,8 @@ impl GalleryStore for MemoryStore {
             fd.dirs.remove(&src_dir);
             fd.dirs.insert(to.to_owned());
             let prefix = format!("{src_dir}/");
+            let moving_dirs: Vec<_> = fd.dirs.iter().filter(|d| d.starts_with(&prefix)).cloned().collect();
+            for d in moving_dirs { fd.dirs.remove(&d); fd.dirs.insert(format!("{to}/{}", &d[prefix.len()..])); }
             let moving: Vec<_> = fd.files.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect();
             for (k, v) in moving { fd.files.remove(&k); fd.files.insert(format!("{to}/{}", &k[prefix.len()..]), v); }
             return ready(Ok(()));
@@ -288,7 +290,7 @@ fn policy_crud_stacks_trash_restore_and_move_to_primary() {
     let renamed = block(b.rename_drawing(&dup, "Harbour Dawn")).unwrap();
     assert_eq!(renamed.entry.0, "Harbour Dawn.capy");
 
-    let stacked = block(b.move_to_stack(&[saved_a.id.clone(), renamed], "Seascapes")).into_result().unwrap();
+    let stacked = block(b.move_to_stack(&[saved_a.id.clone(), renamed], &[], "Seascapes")).into_result().unwrap();
     assert_eq!((stacked[0].1.entry.0.as_str(), stacked[1].1.entry.0.as_str()), ("Seascapes/Harbour.capy", "Seascapes/Harbour Dawn.capy"));
     assert_eq!(block(b.rename_stack(None, "Seascapes", "Ocean")).into_result().unwrap().len(), 2);
     assert!(b.store().has_dir(&FolderId::primary(), "Ocean") && !b.store().has_dir(&FolderId::primary(), "Seascapes"));
@@ -326,13 +328,13 @@ fn a_folder_stays_listed_after_its_last_drawing_leaves_and_restore_recreates_a_d
     let pkg = sample_package_bytes([320, 240], [200, 40, 20, 255]);
     let target = block(b.create_unique_entry(&primary, None, "Study")).unwrap();
     let saved = write_pkg(&b, &target, None, "Desktop", pkg).unwrap();
-    let stacked = block(b.move_to_stack(&[saved.id], "Studies")).into_result().unwrap();
+    let stacked = block(b.move_to_stack(&[saved.id], &[], "Studies")).into_result().unwrap();
 
     let unstacked = block(b.unstack(std::slice::from_ref(&stacked[0].1))).into_result().unwrap();
     assert!(b.store().has_dir(&primary, "Studies"));
     assert_eq!(block(b.list(1_000)).unwrap().subfolders, vec![(primary.clone(), "Studies".to_owned())]);
 
-    let restacked = block(b.move_to_stack(&unstacked.iter().map(|(_, to)| to.clone()).collect::<Vec<_>>(), "Studies")).into_result().unwrap();
+    let restacked = block(b.move_to_stack(&unstacked.iter().map(|(_, to)| to.clone()).collect::<Vec<_>>(), &[], "Studies")).into_result().unwrap();
     let trashed = block(b.move_to_trash(std::slice::from_ref(&restacked[0].1), 5_000)).into_result().unwrap();
     assert_eq!(block(b.list(2_000)).unwrap().subfolders, vec![(primary.clone(), "Studies".to_owned())]);
 
@@ -418,7 +420,7 @@ fn partial_gallery_batches_return_both_moved_files_and_the_later_error() {
     b.store().put_file(&primary, "A.capy", pkg.clone(), 1_000);
     let a = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("A.capy").unwrap() };
     let missing = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Missing.capy").unwrap() };
-    let moved = block(b.move_to_stack(&[a.clone(), missing], "Dest"));
+    let moved = block(b.move_to_stack(&[a.clone(), missing], &[], "Dest"));
     assert_eq!((moved.files.len(), &moved.files[0].0, moved.files[0].1.entry.0.as_str()), (1, &a, "Dest/A.capy"));
     assert!(matches!(moved.error, Some(GalleryBackendError::NotFound(_))));
 
@@ -689,7 +691,7 @@ fn policy_concurrent_destination_never_gets_overwritten_on_move_duplicate_restor
     b.store().put_dir(&FolderId::primary(), "Studies");
     b.store().put_file(&FolderId::primary(), "Harbour.capy", moving.clone(), 1_000);
     race(b.store(), "Studies/Harbour.capy", keep.clone());
-    let moved = block(b.move_to_stack(&[GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Harbour.capy").unwrap() }], "Studies")).into_result().unwrap();
+    let moved = block(b.move_to_stack(&[GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Harbour.capy").unwrap() }], &[], "Studies")).into_result().unwrap();
     assert_eq!(moved[0].1.entry.0, "Studies/Harbour 2.capy");
     assert_eq!(b.store().read_bytes(&FolderId::primary(), "Studies/Harbour.capy"), Some(keep.clone()));
 
@@ -1381,7 +1383,7 @@ fn policy_unicode_case_collisions_never_overwrite_across_save_duplicate_import_m
         b.store().put_file(&FolderId::primary(), "portraits/Two.capy", bytes_b.clone(), 1_000);
         assert!(matches!(block(b.rename_stack(None, "portraits", "Studies")).into_result(), Err(GalleryBackendError::AlreadyExists(_))));
         let one_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("studies/One.capy").unwrap() };
-        let same_dir = block(b.move_to_stack(std::slice::from_ref(&one_ref), "Studies")).into_result().unwrap();
+        let same_dir = block(b.move_to_stack(std::slice::from_ref(&one_ref), &[], "Studies")).into_result().unwrap();
         if case_insensitive {
             assert_eq!(same_dir, vec![(one_ref.clone(), one_ref)]);
         } else {
@@ -1485,7 +1487,7 @@ fn moved_and_duplicated_drawings_keep_their_cached_picture_and_size() {
     let carried = Some((Some([64, 48]), Some([4, 4])));
 
     let renamed = block(b.rename_drawing(&id, "Dawn")).unwrap();
-    let stacked = block(b.move_to_stack(std::slice::from_ref(&renamed), "Sea")).into_result().unwrap().remove(0).1;
+    let stacked = block(b.move_to_stack(std::slice::from_ref(&renamed), &[], "Sea")).into_result().unwrap().remove(0).1;
     let trashed = block(b.move_to_trash(std::slice::from_ref(&stacked), 5_000)).into_result().unwrap().remove(0).1;
     assert_eq!((cached(&id), cached(&renamed), cached(&stacked), cached(&trashed)), (None, None, None, carried));
     let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed))).into_result().unwrap().remove(0).1;
@@ -1776,7 +1778,7 @@ fn is_cross_device_rejects_eexist_and_rename_collision_picks_next_name_without_c
 
     fs::create_dir_all(primary.join("Comics")).unwrap();
     fs::write(primary.join("Comics/Src.capy"), &bytes_b).unwrap();
-    let moved = block(backend.move_to_stack(std::slice::from_ref(&src_ref), "Comics")).into_result().unwrap();
+    let moved = block(backend.move_to_stack(std::slice::from_ref(&src_ref), &[], "Comics")).into_result().unwrap();
     assert_eq!(moved[0].1.entry.0, "Comics/Src 2.capy");
     assert_eq!(fs::read(primary.join("Comics/Src.capy")).unwrap(), bytes_b);
     assert_eq!(fs::read(primary.join("Comics/Src 2.capy")).unwrap(), bytes_a);
@@ -2308,7 +2310,7 @@ fn recently_deleted_shows_only_through_its_sidebar_entry_and_the_old_home_folder
 #[test]
 fn a_folder_inside_that_gives_no_list_stops_delete_ungroup_and_rename_before_anything_moves() {
     type Change = fn(&FolderGallery<MemoryStore>) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>;
-    let changes: [(&str, Change); 3] = [
+    let changes: [(&str, Change); 5] = [
         ("delete", |gallery| {
             let listed = block(gallery.list(1_000)).unwrap();
             let drawings: Vec<_> = listed.entries.into_iter().map(|entry| entry.drawing.id).collect();
@@ -2318,10 +2320,13 @@ fn a_folder_inside_that_gives_no_list_stops_delete_ungroup_and_rename_before_any
         }),
         ("ungroup", |gallery| block(gallery.ungroup_folder(&FolderId::primary(), "Studies")).into_result()),
         ("rename", |gallery| block(gallery.rename_stack(None, "Studies", "Seaside")).into_result()),
+        ("duplicate", |gallery| block(gallery.duplicate_folder(&[(FolderId::primary(), "Studies".into())], &FolderId::primary(), "Studies 2")).map(|()| Vec::new())),
+        ("move", |gallery| block(gallery.move_to_stack(&[], &[(FolderId::primary(), "Studies".into(), "Archive/Studies".into())], "Archive")).into_result()),
     ];
+    let pkg = sample_package_bytes([32, 32], [1, 2, 3, 255]);
     for (name, change) in changes {
         let gallery = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
-        for rel in ["Studies/Page.capy", "Studies/Faces/Old.capy"] { gallery.store().put_file(&FolderId::primary(), rel, b"drawing".to_vec(), 500); }
+        for rel in ["Studies/Page.capy", "Studies/Faces/Old.capy"] { gallery.store().put_file(&FolderId::primary(), rel, pkg.clone(), 500); }
         *gallery.store().unreachable_dir.lock().unwrap() = Some("Studies/Faces");
         let listed = block(gallery.list(1_000)).unwrap();
         assert_eq!(listed.entries.iter().map(|entry| entry.drawing.name.as_str()).collect::<Vec<_>>(), ["Page"], "{name}: the Gallery shows the rest");
@@ -2558,4 +2563,41 @@ fn save_target_gallery_conflict_encodes_once_and_save_twice_updates_same_file() 
     assert_eq!(fs::read(primary.join("Sketch.capy")).unwrap(), rival);
     assert_eq!(fs::read(primary.join("Sketch (Linux).capy")).unwrap(), v3);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_folder_and_move_to_stack_handle_subfolders_limits_and_multi_root() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(true, false));
+    let (primary, fallback) = (FolderId::primary(), FolderId::fallback());
+    let pkg = sample_package_bytes([64, 64], [10, 80, 160, 255]);
+    b.store().put_file(&primary, "Studies/Sub/Deep.capy", pkg.clone(), 1_000);
+    b.store().put_dir(&primary, "Studies/Empty");
+    b.store().put_file(&primary, "Studies/notes.txt", b"keep".to_vec(), 1_000);
+    b.store().put_file(&fallback, "Studies/Local.capy", pkg.clone(), 1_000);
+    b.store().put_file(&primary, "Loose.capy", pkg.clone(), 1_000);
+
+    let sources = vec![(primary.clone(), "Studies".into()), (fallback.clone(), "Studies".into())];
+    block(b.duplicate_folder(&sources, &primary, "Studies 2")).unwrap();
+    assert!(b.store().has_dir(&primary, "Studies 2/Empty") && b.store().read_bytes(&primary, "Studies 2/notes.txt").is_none() && b.store().read_bytes(&primary, "Studies 2/Local.capy").is_some());
+    let orig = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Studies/Sub/Deep.capy").unwrap() };
+    let copy = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Studies 2/Sub/Deep.capy").unwrap() };
+    assert_ne!(block(b.read_summary(&orig)).unwrap().document_id, block(b.read_summary(&copy)).unwrap().document_id);
+    assert!(matches!(block(b.duplicate_folder(&sources, &primary, "Studies 2")), Err(GalleryBackendError::AlreadyExists(_))));
+    let loose = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Loose.capy").unwrap() };
+    let into_self = block(b.move_to_stack(std::slice::from_ref(&loose), &[(primary.clone(), "Studies".into(), "Studies/Sub/Studies".into())], "Studies/Sub"));
+    assert!(into_self.files.is_empty() && into_self.folders.is_empty() && matches!(into_self.error, Some(GalleryBackendError::Invalid(_))) && b.store().read_bytes(&primary, "Loose.capy").is_some());
+    b.store().put_dir(&primary, "Deep/2/3/4/5/6/7/8/9");
+    let too_deep = block(b.move_to_stack(std::slice::from_ref(&loose), &[(primary.clone(), "Deep".into(), "Archive/Deep".into())], "Archive"));
+    assert!(too_deep.files.is_empty() && too_deep.folders.is_empty() && matches!(too_deep.error, Some(GalleryBackendError::Invalid(_))) && b.store().read_bytes(&primary, "Loose.capy").is_some());
+    let moved = block(b.move_to_stack(std::slice::from_ref(&loose), &[(primary.clone(), "Studies".into(), "Archive/Studies".into())], "Archive"));
+    assert_eq!((moved.error, moved.folders, moved.files.len()), (None, vec![("Studies".into(), "Archive/Studies".into())], 2));
+    assert!(b.store().has_dir(&primary, "Archive/Studies/Empty") && b.store().read_bytes(&primary, "Archive/Studies/notes.txt") == Some(b"keep".to_vec()) && b.store().read_bytes(&primary, "Archive/Loose.capy").is_some());
+    b.store().put_file(&primary, "Cloud/.Ghost.capy.icloud", b"stub".to_vec(), 1_000);
+    assert!(matches!(block(b.duplicate_folder(&[(primary.clone(), "Cloud".into())], &primary, "Cloud 2")), Err(GalleryBackendError::Unreachable(_))) && !b.store().has_dir(&primary, "Cloud 2"));
+    assert!(matches!(block(b.duplicate_folder(&[(primary.clone(), "Nope".into())], &primary, "Nope 2")), Err(GalleryBackendError::NotFound(_))));
+    assert!(matches!(block(b.move_to_stack(&[], &[(primary.clone(), "Nope".into(), "Archive/Nope".into())], "Archive")).error, Some(GalleryBackendError::NotFound(_))));
+    assert!(block(b.move_to_stack(&[], &[(primary.clone(), "MissingInPrimary".into(), "Archive/MissingInPrimary".into()), (fallback.clone(), "Studies".into(), "Archive/Studies".into())], "Archive")).error.is_some());
+    b.store().put_file(&fallback, "OnlyFb/One.capy", pkg, 1_000);
+    let skipped = block(b.move_to_stack(&[], &[(fallback, "OnlyFb".into(), "Archive/OnlyFb".into()), (primary, "OnlyFb".into(), "Archive/OnlyFb".into())], "Archive"));
+    assert_eq!((skipped.error, skipped.folders), (None, vec![("OnlyFb".into(), "Archive/OnlyFb".into())]));
 }

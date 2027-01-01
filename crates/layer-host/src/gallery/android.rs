@@ -1463,7 +1463,7 @@ pub(super) mod tests {
         assert_eq!(moved[0].1.entry.0, "Page.capy");
         assert_eq!(fs::read(&ref_jpg).unwrap(), b"precious-user-reference-image");
 
-        let restacked = pollster::block_on(backend.move_to_stack(&[moved[0].1.clone()], "Chapter 1")).into_result().unwrap();
+        let restacked = pollster::block_on(backend.move_to_stack(&[moved[0].1.clone()], &[], "Chapter 1")).into_result().unwrap();
         let _ = pollster::block_on(backend.move_to_trash(&[restacked[0].1.clone()], 5_000)).into_result().unwrap();
         assert_eq!(fs::read(&ref_jpg).unwrap(), b"precious-user-reference-image");
 

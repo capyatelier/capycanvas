@@ -463,10 +463,6 @@ fn find_drawing_ref(gallery: &GalleryView, index: usize) -> Option<&GalleryRef> 
     }
 }
 
-fn selected_targets(gallery: &GalleryView) -> Vec<GalleryRef> {
-    gallery.selected.iter().cloned().collect()
-}
-
 fn aspect_of([width, height]: [u32; 2]) -> Option<f32> {
     if width > 0 && height > 0 { Some(width as f32 / height as f32) } else { None }
 }
@@ -681,29 +677,15 @@ impl GalleryScreenComponent {
             args.set("count", gallery.selected_count);
             loc.format(MessageId::GALLERY_SELECTED_COUNT, &args)
         });
-        let share_label = gallery
-            .bulk_actions
-            .iter()
-            .any(|a| a.kind == GalleryBulkActionKind::Share)
+        let bulk_label = |kind| gallery.bulk_actions.iter().find(|a| a.kind == kind).map(|a| a.label.as_str());
+        let share_label = gallery.bulk_actions.iter().any(|a| a.kind == GalleryBulkActionKind::Share)
             .then(|| loc.text(if gallery.capabilities.share_files { MessageId::GALLERY_BULK_SHARE } else { MessageId::GALLERY_BULK_EXPORT }));
-        let can_stack_selection = gallery
-            .bulk_actions
-            .iter()
-            .any(|a| a.kind == GalleryBulkActionKind::Stack && a.enabled);
-        let can_move_selection = gallery
-            .bulk_actions
-            .iter()
-            .any(|a| a.kind == GalleryBulkActionKind::MoveToPrimary && a.enabled);
-        let move_to_primary_label = gallery
-            .bulk_actions
-            .iter()
-            .find(|a| a.kind == GalleryBulkActionKind::MoveToPrimary)
-            .map(|a| a.label.as_str());
-        let ungroup_label = gallery
-            .bulk_actions
-            .iter()
-            .find(|a| a.kind == GalleryBulkActionKind::Ungroup)
-            .map(|a| a.label.as_str());
+        let (can_share_selection, can_duplicate_selection, can_stack_selection, can_move_selection) = (
+            gallery.bulk_enabled(GalleryBulkActionKind::Share), gallery.bulk_enabled(GalleryBulkActionKind::Duplicate),
+            gallery.bulk_enabled(GalleryBulkActionKind::Stack), gallery.bulk_enabled(GalleryBulkActionKind::MoveToPrimary),
+        );
+        let move_to_primary_label = bulk_label(GalleryBulkActionKind::MoveToPrimary);
+        let ungroup_label = bulk_label(GalleryBulkActionKind::Ungroup);
 
         let banner = gallery.banner.as_ref().map(|b| {
             let dismissible = b.actions.iter().any(|a| a.kind == GalleryBannerActionKind::Dismiss);
@@ -824,6 +806,8 @@ impl GalleryScreenComponent {
             move_to_primary_label,
             ungroup_label,
             delete_label: delete_label.as_ref(),
+            can_share_selection,
+            can_duplicate_selection,
             can_stack_selection,
             can_move_selection,
             can_import: !is_trash,
@@ -1193,13 +1177,11 @@ impl GalleryScreenComponent {
             GalleryPart::Import => action_update(GalleryAction::Import),
             GalleryPart::SelectToggle => action_update(GalleryAction::ToggleSelectMode),
             GalleryPart::SelectAll => action_update(GalleryAction::SelectAll),
-            GalleryPart::BulkShare => action_update(GalleryAction::Share { targets: selected_targets(gallery) }),
-            GalleryPart::BulkDuplicate => action_update(GalleryAction::Duplicate { targets: selected_targets(gallery) }),
-            GalleryPart::BulkStack => action_update(GalleryAction::Stack {
-                targets: selected_targets(gallery),
-                into_stack: None,
-            }),
-            GalleryPart::BulkMoveToPrimary => action_update(GalleryAction::MoveToPrimary { targets: selected_targets(gallery) }),
+            GalleryPart::BulkShare if gallery.bulk_enabled(GalleryBulkActionKind::Share) => action_update(GalleryAction::ShareSelected),
+            GalleryPart::BulkDuplicate if gallery.bulk_enabled(GalleryBulkActionKind::Duplicate) => action_update(GalleryAction::DuplicateSelected),
+            GalleryPart::BulkShare | GalleryPart::BulkDuplicate => Update::consumed(),
+            GalleryPart::BulkStack => action_update(GalleryAction::MoveSelected { into_stack: None }),
+            GalleryPart::BulkMoveToPrimary => action_update(GalleryAction::MoveSelectedToPrimary),
             GalleryPart::BulkUngroup => action_update(GalleryAction::Ungroup {
                 names: gallery.selected_folders.iter().cloned().collect(),
                 location: gallery.active_location.clone(),
@@ -5363,6 +5345,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bar_more_menu_and_selection_menu_send_selection_actions_for_mouse_touch_and_pen() {
+        let local = GalleryItemKey::Drawing { target: GalleryRef { folder: FolderId::fallback(), entry: GalleryEntryId("Local.capy".into()) } };
+        let work = GalleryItemKey::Folder { name: "Work".into() };
+        let mut mixed = bar_view(Some(&[work.clone(), local.clone()]));
+        mixed.capabilities.share_files = true;
+        mixed.bulk_actions.iter_mut().filter(|a| a.kind == layer_ui::gallery::GalleryBulkActionKind::Share).for_each(|a| a.enabled = true);
+        let menu_actions = |host: &WorkspaceHost| -> Vec<GalleryAction> {
+            host.active_menu_popup().unwrap().items.iter()
+                .filter_map(|i| match &i.action { Some(UiAction::Gallery { action }) => Some(action.clone()), _ => None }).collect()
+        };
+        for source in [ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Touch { id: 1 }, ctk::PointerSource::Pen { tool_id: 0 }] {
+            let mut host = gallery_host(WIDE_BAR, mixed.clone());
+            let tap = |host: &mut WorkspaceHost, vp, part| {
+                let pt = rect_center(gallery_part_rect(host, part));
+                let mut c = Contact::new(source, vp);
+                c.send(host, ctk::PointerPhase::Down, pt);
+                c.send(host, ctk::PointerPhase::Up, pt);
+                c.actions
+            };
+            for (part, expected) in [(GalleryPart::BulkShare, GalleryAction::ShareSelected), (GalleryPart::BulkDuplicate, GalleryAction::DuplicateSelected), (GalleryPart::BulkStack, GalleryAction::MoveSelected { into_stack: None }), (GalleryPart::BulkMoveToPrimary, GalleryAction::MoveSelectedToPrimary)] {
+                assert_eq!(tap(&mut host, WIDE_BAR, part), vec![expected], "{source:?} {part:?}");
+            }
+            let mut phone = gallery_host(COMPACT_BAR, mixed.clone());
+            let _ = tap(&mut phone, COMPACT_BAR, GalleryPart::BulkMore);
+            let more = menu_actions(&phone);
+            assert!(more.contains(&GalleryAction::DuplicateSelected) && more.contains(&GalleryAction::MoveSelectedToPrimary), "{source:?}: {more:?}");
+            let card = rect_center(gallery_part_rect(&host, item_part(&host, 0)));
+            if matches!(source, ctk::PointerSource::Mouse { .. }) {
+                let _ = host.secondary_click_for_scene(ctk::SecondaryClickEvent { source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary }, pos: card, modifiers: Default::default(), now_ns: 2_000_000_000 }, 0, None);
+            } else {
+                let _ = hold(&mut host, source, card, WIDE_BAR, 2_000_000_000);
+            }
+            let sel = menu_actions(&host);
+            assert!(sel.contains(&GalleryAction::DuplicateSelected) && sel.contains(&GalleryAction::ShareSelected) && sel.contains(&GalleryAction::DeleteSelected), "{source:?}: {sel:?}");
+        }
+        let (mut export_two, export_one) = (bar_view(Some(&[work, local.clone()])), bar_view(Some(&[local])));
+        export_two.bulk_actions.iter_mut().filter(|a| a.kind == layer_ui::gallery::GalleryBulkActionKind::Duplicate).for_each(|a| a.enabled = false);
+        let btn_disabled = |vp, v: &GalleryView, id| bar_buttons(&mut gallery_host(vp, v.clone()), vp).into_iter().find(|(_, n)| n.author_id() == Some(id)).unwrap().1.is_disabled();
+        for vp in [WIDE_BAR, COMPACT_BAR] {
+            assert!(btn_disabled(vp, &export_two, "gallery-bulk-share") && !btn_disabled(vp, &export_one, "gallery-bulk-share"), "{vp:?}");
+        }
+        assert!(btn_disabled(WIDE_BAR, &export_two, "gallery-bulk-duplicate") && !btn_disabled(WIDE_BAR, &export_one, "gallery-bulk-duplicate"));
+    }
+
     fn stack_tex(index: usize) -> u64 {
         crate::textures::TextureNamespace::GalleryThumb.texture(500 + index as u64)
     }
@@ -6022,7 +6049,7 @@ mod tests {
                     let bounds = node.bounds().unwrap();
                     let at = [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32];
                     let pressed_actions: Vec<UiAction> = pressed.pointer_click(at, viewport, 2_000_000_000).into_ui_actions().collect();
-                    assert!(!pressed_actions.is_empty() || menu(&pressed).is_some(), "{name} at {viewport:?} does something");
+                    assert!(node.is_disabled() || !pressed_actions.is_empty() || menu(&pressed).is_some(), "{name} at {viewport:?} does something");
                     assert_eq!((spoken_actions, menu(&spoken)), (pressed_actions, menu(&pressed)), "{name} at {viewport:?}");
                     clicked.insert(name);
                 }
