@@ -5383,8 +5383,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 kept += 1;
             }
         }
-        if let Some(mask) = refused_mask { self.dab_generator.filter_admitted_records(&mask); }
-        for offset in start_offsets { self.dab_generator.mark_record_start_for_dab(offset); }
+        if refused_mask.is_some() || !start_offsets.is_empty() {
+            self.dab_generator.apply_admitted_records(refused_mask.as_deref(), &start_offsets);
+        }
         if track_ink {
             self.dab_generator.clear_emitted_ink();
         }

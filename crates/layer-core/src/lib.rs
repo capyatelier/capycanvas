@@ -821,9 +821,13 @@ impl BrushSecond {
         Self::diameter_for(main, self.size_ratio, self.size_offset)
     }
 
+    pub fn follows_main_flow(join: SecondBrushJoin, main_flow: Option<f32>) -> bool {
+        join.paints_outside_main() && main_flow.is_some_and(|b| b.is_finite() && b > 0.0)
+    }
+
     pub fn flow_for(join: SecondBrushJoin, own: f32, main_flow: Option<f32>, current_main: f32) -> f32 {
-        if !join.paints_outside_main() { return own; }
-        let Some(base) = main_flow.filter(|b| b.is_finite() && *b > 0.0) else { return own; };
+        if !Self::follows_main_flow(join, main_flow) { return own; }
+        let base = main_flow.unwrap();
         if current_main == base { own } else { (own * (current_main / base)).clamp(0.0, 1.0) }
     }
 
