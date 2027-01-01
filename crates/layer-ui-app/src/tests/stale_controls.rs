@@ -13340,19 +13340,34 @@ fn pen_on_paper_with_finger_controls_both_orders_and_waiting_slop() {
 
     let check_finger_first_orders = || {
         for jitter in [0.0f32, 3.0] {
-            let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
-            let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
-            let p_sz40 = slider_point_for(tr_sz, &num_sz, 40.0);
-            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, p_sz40, (vp, 1.0), 10 * MS);
-            if jitter > 0.0 {
-                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, [p_sz40[0] + jitter, p_sz40[1]], (vp, 1.0), 15 * MS);
+            for pen_lifts_first in [true, false] {
+                let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
+                let (_, tr_sz, num_sz) = find_tool_panel_slider(&h, "size");
+                let p_sz40 = slider_point_for(tr_sz, &num_sz, 40.0);
+                let start = slider_drag_start(tr_sz, p_sz40);
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, start, (vp, 1.0), 10 * MS);
+                if jitter > 0.0 {
+                    let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, [start[0] + jitter, start[1]], (vp, 1.0), 15 * MS);
+                }
+                let before_pen = h.session.state().brush.diameter;
+                let (pen_acts, land_out) = r.pen(&mut h.host, PenPhase::Down, pen_outside, right_tilt, (vp, 1.0), 20 * MS);
+                assert!(pen_acts.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+                assert!(land_out.ops.is_empty(), "jitter={jitter} pen_lifts_first={pen_lifts_first}: resting finger must not cancel on pen landing: {:?}", land_out.ops);
+                assert!((h.session.state().brush.diameter - before_pen).abs() < 1e-2, "jitter={jitter}: value unchanged across pen landing");
+                let mv = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, p_sz40, (vp, 1.0), 25 * MS);
+                assert!(!mv.is_empty(), "jitter={jitter}: continuing Move updates slider");
+                assert!((h.session.state().brush.diameter - 40.0).abs() < 2.0, "jitter={jitter}: Size reached 40, got {}", h.session.state().brush.diameter);
+                if pen_lifts_first {
+                    let _ = r.pen(&mut h.host, PenPhase::Up, pen_outside, right_tilt, (vp, 1.0), 30 * MS);
+                    let up = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, p_sz40, (vp, 1.0), 35 * MS);
+                    assert!(up.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { .. } })));
+                } else {
+                    let up = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, p_sz40, (vp, 1.0), 30 * MS);
+                    assert!(up.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { .. } })));
+                    let _ = r.pen(&mut h.host, PenPhase::Up, pen_outside, right_tilt, (vp, 1.0), 35 * MS);
+                }
+                assert!((h.session.state().brush.diameter - 40.0).abs() < 2.0, "jitter={jitter} pen_lifts_first={pen_lifts_first}: final Size preserved");
             }
-            let (_, land_out) = r.pen(&mut h.host, PenPhase::Down, pen_outside, right_tilt, (vp, 1.0), 20 * MS);
-            let _ = apply_routed(&mut h, land_out);
-            assert!((h.session.state().brush.diameter - 8.0).abs() < 1e-2, "jitter={jitter}: still finger rolled back on pen landing");
-            assert!(r.touch(&mut h.host, 1, PointerPhase::Move, [p_sz40[0] + 24.0, p_sz40[1]], (vp, 1.0), 25 * MS).ops.is_empty());
-            assert!(r.touch(&mut h.host, 1, PointerPhase::Up, [p_sz40[0] + 24.0, p_sz40[1]], (vp, 1.0), 30 * MS).ops.is_empty());
-            let _ = r.pen(&mut h.host, PenPhase::Up, pen_outside, right_tilt, (vp, 1.0), 35 * MS);
         }
 
         let (mut h, mut r) = router_gpen_harness(ctk::DrawingHand::Right, vp, 1.0, 8.0, 1.0);
@@ -15441,4 +15456,88 @@ fn auto_hand_keeps_side_across_unclear_pen_move_for_rail_and_eraser_in_scene() {
     assert!(rt.touch(&mut ht.host, 1, PointerPhase::Move, rail_target, (vp, 1.0), 40 * MS).ops.is_empty());
     assert!(rt.touch(&mut ht.host, 1, PointerPhase::Up, rail_target, (vp, 1.0), 50 * MS).ops.is_empty());
     assert!((strength_val(&ht) - 1.0).abs() < 1e-3, "tiltless pen stays unknown and suppresses 225 deg rail");
+}
+
+#[test]
+fn a_resting_finger_keeps_its_brush_rail_when_the_pen_lands_on_paper() {
+    use ctk_runtime::router::{PenPhase, RouterAction};
+
+    let vp = [960.0, 600.0];
+    let scale = 2.0;
+    let pen_far_phys = [1100.0, 757.0];
+    let pen_move_phys = [1140.0, 765.0];
+    let right_tilt = [0.35, 0.40];
+
+    for is_size in [true, false] {
+        for rest_ms in [60u64, 247] {
+            for pen_lifts_first in [true, false] {
+                let case = format!("size={is_size} rest_ms={rest_ms} pen_lifts_first={pen_lifts_first}");
+                let session = test_session_with_preset(Platform::Android, [1920, 1200], WorkspacePreset::Painter);
+                let mut h = ReproHarness::from_session(session, Platform::Android, vp, WorkspacePreset::Painter);
+                h.scale = scale;
+                h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+                h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+                h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+                let scene = h.build();
+                let mut r = crate::tests::TestRouter::new();
+                r.set_layout(vp, scale);
+                r.set_palm(ctk::DrawingHand::Right, false);
+                r.sync(scene.scene.hit_regions);
+
+                let (tr, num) = {
+                    let layout = h.host.latest_layout();
+                    layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+                        Some((_, PanelPart::Slider { id, track_offset, numeric, .. }))
+                            if (is_size && matches!(id, crate::SliderId::ToolbarSize(_)))
+                                || (!is_size && matches!(id, crate::SliderId::ToolbarStrength(_))) =>
+                            Some((track_offset.translate(rect.x, rect.y), numeric.clone())),
+                        _ => None,
+                    }).expect("toolbar rail")
+                };
+                let initial_val = if is_size { 8.0 } else { 1.0 };
+                let fill = crate::panel_ctx::resolve_slider_fill_and_text(&num, initial_val).0;
+                let knob = [tr.x + tr.width * 0.5, tr.max_y() - tr.height * fill];
+                let dragged = if is_size { [knob[0], knob[1] - 25.0] } else { [knob[0], knob[1] + 73.0] };
+                let current_val = |h: &ReproHarness| {
+                    if is_size { h.session.state().brush.diameter }
+                    else { h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value }
+                };
+
+                let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, knob, (vp, scale), 10 * MS);
+                r.sync(h.build().scene.hit_regions);
+                assert!((current_val(&h) - initial_val).abs() < 1e-2, "{case}: rest changes nothing");
+
+                let t_pen = (10 + rest_ms) * MS;
+                let (pen_down, land_out) = r.pen(&mut h.host, PenPhase::Down, pen_far_phys, right_tilt, (vp, scale), t_pen);
+                assert!(pen_down.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })), "{case}: pen hits paper");
+                assert!(land_out.ops.is_empty(), "{case}: resting finger receives no Cancel: {:?}", land_out.ops);
+                assert!((current_val(&h) - initial_val).abs() < 1e-2, "{case}: value unchanged on pen Down");
+
+                let (pen_mv, _) = r.pen(&mut h.host, PenPhase::Move, pen_move_phys, right_tilt, (vp, scale), t_pen + 16 * MS);
+                assert!(pen_mv.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+
+                let mv_acts = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, dragged, (vp, scale), t_pen + 32 * MS);
+                assert!(!mv_acts.is_empty(), "{case}: finger Move during ink edits slider");
+                let edited = current_val(&h);
+                if is_size {
+                    assert!(edited > 15.0, "{case}: Size dragged up from 8, got {edited}");
+                } else {
+                    assert!(edited < 0.65, "{case}: Strength dragged down from 1.0, got {edited}");
+                }
+
+                if pen_lifts_first {
+                    let (pen_up, _) = r.pen(&mut h.host, PenPhase::Up, pen_move_phys, right_tilt, (vp, scale), t_pen + 48 * MS);
+                    assert!(pen_up.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+                    let up_acts = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, dragged, (vp, scale), t_pen + 64 * MS);
+                    assert!(up_acts.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { .. } })), "{case}: Up commits");
+                } else {
+                    let up_acts = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, dragged, (vp, scale), t_pen + 48 * MS);
+                    assert!(up_acts.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { .. } })), "{case}: Up commits");
+                    let (pen_up, _) = r.pen(&mut h.host, PenPhase::Up, pen_move_phys, right_tilt, (vp, scale), t_pen + 64 * MS);
+                    assert!(pen_up.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+                }
+                assert!((current_val(&h) - edited).abs() < 1e-2, "{case}: final value held");
+            }
+        }
+    }
 }

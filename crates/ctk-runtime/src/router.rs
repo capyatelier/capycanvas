@@ -3125,7 +3125,7 @@ impl InputRouter {
         let active = self.active_touch_positions();
         let spared: Vec<u64> = if content_landing || ui_adjustment {
             self.touch_contacts.values()
-                .filter(|(_, c)| c.target == CaptureTarget::Ui && c.adjustment && (ui_adjustment || c.moved))
+                .filter(|(_, c)| c.target == CaptureTarget::Ui && c.adjustment)
                 .map(|&(id, _)| id)
                 .collect()
         } else {
@@ -11090,19 +11090,35 @@ mod tests {
         assert!(f_blk.shared.ui.input_pins.lock().unwrap().is_empty());
 
         for jitter in [0.0f32, 3.0] {
-            let mut f = make_fixture(Vec::new(), false);
-            let _ = send_touch(&mut f, 1, PointerPhase::Down, size_pos, 10);
-            if jitter > 0.0 {
-                let _ = send_touch(&mut f, 1, PointerPhase::Move, [size_pos[0] + jitter, size_pos[1]], 15);
+            for pen_lifts_first in [true, false] {
+                let mut f = make_fixture(Vec::new(), false);
+                let _ = send_touch(&mut f, 1, PointerPhase::Down, size_pos, 10);
+                if jitter > 0.0 {
+                    let _ = send_touch(&mut f, 1, PointerPhase::Move, [size_pos[0] + jitter, size_pos[1]], 15);
+                }
+                let _ = drain_ui(&mut f);
+                assert!(send_pen(&mut f, PenPhase::Down, pen_pos, 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+                let land_msgs = drain_ui(&mut f);
+                assert!(!land_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, .. })),
+                    "jitter={jitter} pen_lifts_first={pen_lifts_first}: resting outside adjustment must survive pen landing without Cancel");
+                let _ = send_touch(&mut f, 1, PointerPhase::Move, [size_pos[0] + 24.0, size_pos[1]], 25);
+                let move_msgs = drain_ui(&mut f);
+                assert_eq!(move_msgs.iter().filter(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Move, .. })).count(), 1,
+                    "jitter={jitter} pen_lifts_first={pen_lifts_first}: resting finger must deliver continuing Move");
+                if pen_lifts_first {
+                    let _ = send_pen(&mut f, PenPhase::Up, pen_pos, 30);
+                    let _ = send_touch(&mut f, 1, PointerPhase::Up, [size_pos[0] + 24.0, size_pos[1]], 35);
+                    let up_msgs = drain_ui(&mut f);
+                    assert_eq!(up_msgs.iter().filter(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Up, .. })).count(), 1,
+                        "jitter={jitter} pen_lifts_first={pen_lifts_first}: continuing Up reaches UI");
+                } else {
+                    let _ = send_touch(&mut f, 1, PointerPhase::Up, [size_pos[0] + 24.0, size_pos[1]], 30);
+                    let up_msgs = drain_ui(&mut f);
+                    assert_eq!(up_msgs.iter().filter(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Up, .. })).count(), 1,
+                        "jitter={jitter} pen_lifts_first={pen_lifts_first}: continuing Up reaches UI");
+                    let _ = send_pen(&mut f, PenPhase::Up, pen_pos, 35);
+                }
             }
-            let _ = drain_ui(&mut f);
-            assert!(send_pen(&mut f, PenPhase::Down, pen_pos, 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
-            let msgs = drain_ui(&mut f);
-            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, palm, .. } if *palm == PalmTouch::ROLLBACK)), "jitter={jitter}: still finger must roll back on pen landing");
-            let _ = send_touch(&mut f, 1, PointerPhase::Move, [size_pos[0] + 24.0, size_pos[1]], 25);
-            let _ = send_touch(&mut f, 1, PointerPhase::Up, [size_pos[0] + 24.0, size_pos[1]], 30);
-            assert!(drain_ui(&mut f).is_empty(), "jitter={jitter}: cancelled still finger must stay suppressed through lift");
-            let _ = send_pen(&mut f, PenPhase::Up, pen_pos, 35);
         }
 
         for pen_lifts_first in [true, false] {
