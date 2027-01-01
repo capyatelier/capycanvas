@@ -1482,15 +1482,22 @@ impl GalleryState {
         })
     }
 
-    pub fn active_folder(&self) -> Option<&GalleryFolder> {
-        self.active_location
-            .as_ref()
+    fn folder_in(&self, location: Option<&FolderId>) -> Option<&GalleryFolder> {
+        location
             .and_then(|id| self.folders.iter().find(|folder| &folder.id == id))
             .or_else(|| self.save_folder())
     }
 
+    pub fn active_folder(&self) -> Option<&GalleryFolder> {
+        self.folder_in(self.active_location.as_ref())
+    }
+
+    pub fn save_folder_in(&self, location: Option<&FolderId>) -> FolderId {
+        self.folder_in(location).map_or_else(FolderId::primary, |folder| folder.id.clone())
+    }
+
     pub fn save_folder_id(&self) -> FolderId {
-        self.active_folder().map_or_else(FolderId::primary, |folder| folder.id.clone())
+        self.save_folder_in(self.active_location.as_ref())
     }
 
     fn save_folder(&self) -> Option<&GalleryFolder> {
@@ -1532,7 +1539,7 @@ impl GalleryState {
         path
     }
 
-    fn folder_in_location(&self, folder_id: &FolderId, location: Option<&FolderId>) -> bool {
+    pub fn folder_in_location(&self, folder_id: &FolderId, location: Option<&FolderId>) -> bool {
         match location {
             None => !self
                 .folders
@@ -1775,11 +1782,11 @@ impl GalleryState {
         })
     }
 
-    pub fn existing_names_in_scope(&self, stack: Option<&str>) -> Vec<&str> {
+    pub fn existing_names_in_scope(&self, location: Option<&FolderId>, stack: Option<&str>) -> Vec<&str> {
         self.effective_drawings()
             .filter(|d| {
                 d.deleted_ms.is_none()
-                    && self.drawing_in_location(d, self.active_location.as_ref())
+                    && self.drawing_in_location(d, location)
                     && d.stack.as_deref() == stack
             })
             .map(|d| d.name.as_str())
@@ -1980,7 +1987,7 @@ impl GalleryState {
                 let current = self.effective_drawings().find(|d| &d.id == id);
                 let stack = current.and_then(|d| d.stack.as_deref());
                 let current_name = current.map(|d| d.name.as_str());
-                let existing = self.existing_names_in_scope(stack);
+                let existing = self.existing_names_in_scope(self.active_location.as_ref(), stack);
                 validate_drawing_name(text, &existing, current_name).map_err(|error| error.message(localization))
             }
             RenameTarget::Stack { name, .. } => {

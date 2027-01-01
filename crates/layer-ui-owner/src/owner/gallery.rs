@@ -539,9 +539,26 @@ fn held_read_targets_mut(read: &mut HeldRead) -> &mut [GalleryRef] {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct FirstSave {
+    pub(super) location: Option<FolderId>,
+    pub(super) stack: Option<String>,
+}
+
+impl FirstSave {
+    fn shown(state: &GalleryState, stack: Option<String>) -> Self {
+        Self { location: state.active_location.clone(), stack }
+    }
+
+    fn folder(&self, state: &GalleryState) -> FolderId {
+        state.save_folder_in(self.location.as_ref())
+    }
+}
+
 struct InFlightWrite {
     key: DrawingKey,
     identity: DocumentIdentity,
+    folder: FolderId,
     target: Option<GalleryRef>,
     original_name: String,
     checkpoint: u64,
@@ -554,9 +571,7 @@ struct InFlightWrite {
 }
 
 enum GalleryTabTarget {
-    Pending {
-        stack: Option<String>,
-    },
+    Pending(FirstSave),
     Saved {
         id: GalleryRef,
         saved_meta: Option<(u64, u64)>,
@@ -580,14 +595,14 @@ impl GalleryTab {
         key: DrawingKey,
         identity: DocumentIdentity,
         last_revision: u64,
-        stack: Option<String>,
+        first_save: FirstSave,
         schedule: GallerySaveSchedule,
     ) -> Self {
         Self {
             key,
             identity,
             last_revision,
-            target: GalleryTabTarget::Pending { stack },
+            target: GalleryTabTarget::Pending(first_save),
             schedule,
             live_texture: None,
             psd_first_save_source: None,
@@ -635,9 +650,9 @@ impl GalleryTab {
         }
     }
 
-    fn pending_stack(&self) -> Option<&str> {
+    fn first_save(&self) -> Option<&FirstSave> {
         match &self.target {
-            GalleryTabTarget::Pending { stack } => stack.as_deref(),
+            GalleryTabTarget::Pending(first_save) => Some(first_save),
             GalleryTabTarget::Saved { .. } => None,
         }
     }
@@ -645,23 +660,30 @@ impl GalleryTab {
     fn saved_meta(&self) -> Option<(u64, u64)> {
         match &self.target {
             GalleryTabTarget::Saved { saved_meta, .. } => *saved_meta,
-            GalleryTabTarget::Pending { .. } => None,
+            GalleryTabTarget::Pending(_) => None,
         }
     }
 
     fn stack_scope(&self) -> Option<&str> {
         match &self.target {
-            GalleryTabTarget::Pending { stack } => stack.as_deref(),
+            GalleryTabTarget::Pending(first_save) => first_save.stack.as_deref(),
             GalleryTabTarget::Saved { id, .. } => {
                 id.entry.0.split_once('/').map(|(dir, _)| dir)
             }
         }
     }
 
-    fn tile_ref(&self, save_folder: &FolderId) -> GalleryRef {
+    fn folder(&self, state: &GalleryState) -> FolderId {
+        match &self.target {
+            GalleryTabTarget::Saved { id, .. } => id.folder.clone(),
+            GalleryTabTarget::Pending(first_save) => first_save.folder(state),
+        }
+    }
+
+    fn tile_ref(&self, state: &GalleryState) -> GalleryRef {
         match &self.target {
             GalleryTabTarget::Saved { id, .. } => id.clone(),
-            GalleryTabTarget::Pending { .. } => GalleryRef::pending(save_folder.clone(), self.key),
+            GalleryTabTarget::Pending(_) => GalleryRef::pending(self.folder(state), self.key),
         }
     }
 }
@@ -751,7 +773,7 @@ pub(super) struct OwnerGallery {
     next_key: u64,
     ref_keys: Arc<BTreeMap<GalleryRef, DrawingKey>>,
     paper_colors: BTreeMap<DrawingKey, [f32; 4]>,
-    pub(super) pending_new: Option<(Option<String>, DrawingKey)>,
+    pub(super) pending_new: Option<(FirstSave, DrawingKey)>,
     slots: GallerySlotPool,
     next_flight_serial: u64,
     pub(super) flight: Option<GalleryFlight>,
@@ -1042,7 +1064,6 @@ impl OwnerGallery {
         if let Some(c) = color { self.paper_colors.insert(key, c); } else { self.paper_colors.remove(&key); }
     }
     fn sync_ref_keys(&mut self) {
-        let folder = self.state.save_folder_id();
         let listed: Vec<GalleryRef> = self.state.drawings.iter().map(|d| d.id.clone())
             .chain(self.state.pending_drawings.iter().map(|d| d.id.clone()))
             .chain(self.state.importables.iter().map(|f| f.id.clone())).collect();
@@ -1050,10 +1071,10 @@ impl OwnerGallery {
             if !self.ref_keys.contains_key(reference) { let k = self.alloc_drawing_key(); Arc::make_mut(&mut self.ref_keys).insert(reference.clone(), k); }
         }
         let live: HashSet<GalleryRef> = listed.into_iter()
-            .chain(self.tabs.values().map(|t| t.tile_ref(&folder)))
-            .chain(self.pending_new.as_ref().map(|(_, k)| GalleryRef::pending(folder.clone(), *k)))
+            .chain(self.tabs.values().map(|t| t.tile_ref(&self.state)))
+            .chain(self.pending_new.as_ref().map(|(fs, k)| GalleryRef::pending(fs.folder(&self.state), *k)))
             .chain(self.in_flight_writes.values().flat_map(|w| {
-                w.target.clone().into_iter().chain(std::iter::once(GalleryRef::pending(folder.clone(), w.key)))
+                w.target.clone().into_iter().chain(std::iter::once(GalleryRef::pending(w.folder.clone(), w.key)))
                     .chain(w.pending_closing.as_ref().and_then(|c| c.existing_ref.clone()))
             }))
             .chain(self.opening_target.clone())
@@ -1190,14 +1211,14 @@ impl OwnerGallery {
     ) -> &mut GalleryTab {
         if !self.tabs.contains_key(&tab_id) {
             let key = self.alloc_drawing_key();
-            let save_folder = self.state.save_folder_id();
-            self.bind_ref(GalleryRef::pending(save_folder, key), key);
+            let first_save = FirstSave::shown(&self.state, None);
+            self.bind_ref(GalleryRef::pending(first_save.folder(&self.state), key), key);
             let schedule = if modified {
                 GallerySaveSchedule::for_new_created(checkpoint, now_ms)
             } else {
                 GallerySaveSchedule::for_staged_blank(checkpoint)
             };
-            self.tabs.insert(tab_id, GalleryTab::pending(key, identity, revision, None, schedule));
+            self.tabs.insert(tab_id, GalleryTab::pending(key, identity, revision, first_save, schedule));
         }
         self.tabs.get_mut(&tab_id).unwrap()
     }
@@ -1404,8 +1425,7 @@ impl OwnerGallery {
         view.flight = self.flight.clone();
         view.texture_gen = self.slots.generation;
         if can_return {
-            let folder = self.state.save_folder_id();
-            view.active_drawing = self.tabs.get(&active_tab).map(|tab| tab.tile_ref(&folder));
+            view.active_drawing = self.tabs.get(&active_tab).map(|tab| tab.tile_ref(&self.state));
             view.active_canvas_size = Some(active_canvas_size);
             view.active_paper_color = active_paper_color;
         }
@@ -1580,15 +1600,15 @@ impl OwnerRuntime {
         let startup_rev = self.session.engine().document().revision;
         let startup_cp = self.session.document_checkpoint();
         let startup_key = self.gallery.alloc_drawing_key();
-        let save_folder = self.gallery.state.save_folder_id();
-        self.gallery.bind_ref(GalleryRef::pending(save_folder, startup_key), startup_key);
+        let first_save = FirstSave::shown(&self.gallery.state, None);
+        self.gallery.bind_ref(GalleryRef::pending(first_save.folder(&self.gallery.state), startup_key), startup_key);
         self.set_gallery_tab(
             startup_tab,
             GalleryTab::pending(
                 startup_key,
                 startup_identity,
                 startup_rev,
-                None,
+                first_save,
                 GallerySaveSchedule::for_staged_blank(startup_cp),
             ),
         );
@@ -1645,11 +1665,11 @@ impl OwnerRuntime {
         }
     }
 
-    pub(super) fn gallery_untitled_number(&self, stack: Option<&str>, skip_tab: Option<u64>) -> u64 {
+    pub(super) fn gallery_untitled_number(&self, location: Option<&FolderId>, stack: Option<&str>, skip_tab: Option<u64>) -> u64 {
         let mut taken: Vec<String> = self
             .gallery
             .state
-            .existing_names_in_scope(stack)
+            .existing_names_in_scope(location, stack)
             .into_iter()
             .map(str::to_owned)
             .collect();
@@ -1660,13 +1680,12 @@ impl OwnerRuntime {
             if self.gallery.canvas_idle && tab_id == self.drawing_tabs.selected() {
                 continue;
             }
-            if let Some(tab) = self.gallery.tabs.get(&tab_id) {
-                if tab.schedule.is_staged_untouched() {
-                    continue;
-                }
-                if tab.stack_scope() != stack {
-                    continue;
-                }
+            if let Some(tab) = self.gallery.tabs.get(&tab_id)
+                && (tab.schedule.is_staged_untouched()
+                    || tab.stack_scope() != stack
+                    || !self.gallery.state.folder_in_location(&tab.folder(&self.gallery.state), location))
+            {
+                continue;
             }
             if let Some(session) = self.drawing_tabs.session_for(&self.session, tab_id) {
                 if let Some(name) = &session.state().document_file.unsaved_name {
@@ -1687,8 +1706,8 @@ impl OwnerRuntime {
         next_untitled_number(&refs, &self.localization)
     }
 
-    fn gallery_next_untitled_name(&self, stack: Option<&str>, skip_tab: Option<u64>) -> String {
-        let number = self.gallery_untitled_number(stack, skip_tab);
+    fn gallery_next_untitled_name(&self, location: Option<&FolderId>, stack: Option<&str>, skip_tab: Option<u64>) -> String {
+        let number = self.gallery_untitled_number(location, stack, skip_tab);
         let mut args = FluentArgs::new();
         args.set("number", number);
         self.localization
@@ -1744,9 +1763,9 @@ impl OwnerRuntime {
                     GallerySaveSchedule::for_staged_blank(cp)
                 };
                 let key = self.gallery.alloc_drawing_key();
-                let save_folder = self.gallery.state.save_folder_id();
-                self.gallery.bind_ref(GalleryRef::pending(save_folder, key), key);
-                let mut tab = GalleryTab::pending(key, identity, rev, None, schedule);
+                let first_save = FirstSave::shown(&self.gallery.state, None);
+                self.gallery.bind_ref(GalleryRef::pending(first_save.folder(&self.gallery.state), key), key);
+                let mut tab = GalleryTab::pending(key, identity, rev, first_save, schedule);
                 tab.psd_first_save_source = pending_import_source;
                 tab.pending_psd_mark_seen = pending_import_mark_seen;
                 self.set_gallery_tab(tab_id, tab);
@@ -1771,7 +1790,7 @@ impl OwnerRuntime {
         {
             return;
         }
-        let Some((stack, key)) = self.gallery.pending_new.clone() else { return };
+        let Some((first_save, key)) = self.gallery.pending_new.clone() else { return };
         self.gallery
             .state
             .pending_drawings
@@ -1779,16 +1798,16 @@ impl OwnerRuntime {
         let name = order
             .map(|o| o.name.clone())
             .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| self.gallery_next_untitled_name(stack.as_deref(), None));
+            .unwrap_or_else(|| self.gallery_next_untitled_name(first_save.location.as_ref(), first_save.stack.as_deref(), None));
         let canvas_size = order.map(|o| o.setup.extent());
-        let save_folder = self.gallery.state.save_folder_id();
+        let save_folder = first_save.folder(&self.gallery.state);
         let pending_ref = GalleryRef::pending(save_folder.clone(), key);
         self.gallery.bind_ref(pending_ref.clone(), key);
         let modified_ms = self.next_leaving_modified_ms(wall_now_ms());
         let drawing = GalleryDrawing {
             id: pending_ref,
             name,
-            stack,
+            stack: first_save.stack,
             canvas_size,
             modified_ms,
             bytes: 0,
@@ -1817,9 +1836,10 @@ impl OwnerRuntime {
             .state
             .pending_drawings
             .retain(|d| d.open_tab.is_some() || d.importing);
-        let (stack, key) = self.gallery.pending_new.take().unwrap_or_else(|| (None, self.gallery.alloc_drawing_key()));
+        let (first_save, key) = self.gallery.pending_new.take()
+            .unwrap_or_else(|| (FirstSave::shown(&self.gallery.state, None), self.gallery.alloc_drawing_key()));
         if self.session.state().document_file.unsaved_name.is_none() {
-            let name = self.gallery_next_untitled_name(stack.as_deref(), Some(tab_id));
+            let name = self.gallery_next_untitled_name(first_save.location.as_ref(), first_save.stack.as_deref(), Some(tab_id));
             self.session.name_new_drawing(&name);
         }
         let identity = DocumentIdentity::of_session(&self.session);
@@ -1827,7 +1847,7 @@ impl OwnerRuntime {
         let cp = self.session.document_checkpoint();
         let leaving_ms = self.next_leaving_modified_ms(wall_now_ms());
         let idle_now_ms = self.monotonic_ms();
-        let save_folder = self.gallery.state.save_folder_id();
+        let save_folder = first_save.folder(&self.gallery.state);
         self.gallery.bind_ref(GalleryRef::pending(save_folder, key), key);
         self.set_gallery_tab(
             tab_id,
@@ -1835,7 +1855,7 @@ impl OwnerRuntime {
                 key,
                 identity,
                 rev,
-                stack,
+                first_save,
                 GallerySaveSchedule::for_new_created(cp, idle_now_ms),
             ),
         );
@@ -1911,13 +1931,13 @@ impl OwnerRuntime {
         self.session
             .set_pending_import_metadata(psd_source_name.clone(), has_report);
         let key = self.gallery.alloc_drawing_key();
-        let save_folder = self.gallery.state.save_folder_id();
-        self.gallery.bind_ref(GalleryRef::pending(save_folder, key), key);
+        let first_save = FirstSave::shown(&self.gallery.state, None);
+        self.gallery.bind_ref(GalleryRef::pending(first_save.folder(&self.gallery.state), key), key);
         let mut tab = GalleryTab::pending(
             key,
             identity,
             rev,
-            None,
+            first_save,
             GallerySaveSchedule::for_pending_import(cp),
         );
         tab.psd_first_save_source = psd_source_name;
@@ -1930,12 +1950,13 @@ impl OwnerRuntime {
     fn reserve_pending_new(&mut self, stack: Option<String>) {
         self.drop_pending_new_reservation();
         let key = self.gallery.alloc_drawing_key();
-        self.gallery.pending_new = Some((stack, key));
+        let first_save = FirstSave::shown(&self.gallery.state, stack);
+        self.gallery.pending_new = Some((first_save, key));
     }
 
     fn drop_pending_new_reservation(&mut self) {
-        if let Some((_, key)) = self.gallery.pending_new.take() {
-            let pending = GalleryRef::pending(self.gallery.state.save_folder_id(), key);
+        if let Some((first_save, key)) = self.gallery.pending_new.take() {
+            let pending = GalleryRef::pending(first_save.folder(&self.gallery.state), key);
             if self.gallery.ref_keys.contains_key(&pending) { Arc::make_mut(&mut self.gallery.ref_keys).remove(&pending); }
         }
     }
@@ -2331,7 +2352,7 @@ impl OwnerRuntime {
                     GalleryRoute::Stack { name } => Some(name.clone()),
                     _ => None,
                 };
-                let name = self.gallery_next_untitled_name(stack.as_deref(), None);
+                let name = self.gallery_next_untitled_name(self.gallery.state.active_location.as_ref(), stack.as_deref(), None);
                 self.reserve_pending_new(stack);
                 self.gallery.state.rename = None;
                 self.gallery.state.select_mode = false;
@@ -2578,7 +2599,7 @@ impl OwnerRuntime {
         let (folder, stack, name) = self.gallery.state.pending_drawings.iter()
             .find(|d| d.open_tab == Some(tab_id))
             .map(|d| (d.id.folder.clone(), d.stack.clone(), d.name.clone()))
-            .unwrap_or_else(|| (self.gallery.state.save_folder_id(), None, String::new()));
+            .unwrap_or_else(|| (self.gallery.tabs.get(&tab_id).map_or_else(|| self.gallery.state.save_folder_id(), |t| t.folder(&self.gallery.state)), None, String::new()));
         Some(LeavingTile { modified_ms: leaving_ms, folder, stack, name, paper_color })
     }
 
@@ -2707,12 +2728,11 @@ impl OwnerRuntime {
     }
 
     fn ensure_pending_gallery_tile(&mut self, tab_id: u64, now_ms: u64) {
-        let Some((key, stack)) = self
+        let Some((key, first_save)) = self
             .gallery
             .tabs
             .get(&tab_id)
-            .filter(|tab| tab.saved_ref().is_none())
-            .map(|tab| (tab.key, tab.pending_stack().map(str::to_owned)))
+            .and_then(|tab| tab.first_save().cloned().map(|first_save| (tab.key, first_save)))
         else {
             return;
         };
@@ -2723,7 +2743,7 @@ impl OwnerRuntime {
         {
             existing
         } else {
-            let generated = self.gallery_next_untitled_name(stack.as_deref(), Some(tab_id));
+            let generated = self.gallery_next_untitled_name(first_save.location.as_ref(), first_save.stack.as_deref(), Some(tab_id));
             if tab_id == self.drawing_tabs.selected() {
                 self.session.name_new_drawing(&generated);
             }
@@ -2742,13 +2762,13 @@ impl OwnerRuntime {
                 )
             });
         self.gallery.set_paper_color(key, paper_color);
-        let save_folder = self.gallery.state.save_folder_id();
+        let save_folder = first_save.folder(&self.gallery.state);
         let pending_ref = GalleryRef::pending(save_folder.clone(), key);
         self.gallery.bind_ref(pending_ref.clone(), key);
         let drawing = GalleryDrawing {
             id: pending_ref,
             name,
-            stack,
+            stack: first_save.stack,
             canvas_size,
             modified_ms: now_ms,
             bytes: 0,
@@ -2947,38 +2967,26 @@ impl OwnerRuntime {
             .transpose()?;
         let gpu = self.session.engine().backend().snapshot_gpu().ok().or_else(|| self.gallery.snapshot_gpu.clone());
         let known_fps = session.known_destination_fingerprints();
-        let existing_ref = self
-            .gallery
-            .tabs
-            .get(&tab_id)
-            .filter(|tab| tab.identity == identity)
+        let tab = self.gallery.tabs.get(&tab_id).filter(|tab| tab.identity == identity);
+        let existing_ref = tab
             .and_then(GalleryTab::saved_ref)
             .cloned()
             .or_else(|| session.state().document_file.origin.gallery_ref());
-        let stack = self
-            .gallery
-            .tabs
-            .get(&tab_id)
-            .filter(|tab| tab.identity == identity)
-            .and_then(GalleryTab::pending_stack)
-            .map(str::to_owned);
-        let mark_seen_doc = self
-            .gallery
-            .tabs
-            .get(&tab_id)
-            .filter(|tab| tab.identity == identity)
-            .and_then(|tab| tab.pending_psd_mark_seen.then_some(tab.document_id()));
+        let first_save = tab.and_then(GalleryTab::first_save);
+        let location = first_save.and_then(|fs| fs.location.as_ref());
+        let stack = first_save.and_then(|fs| fs.stack.clone());
+        let save_folder = existing_ref.as_ref().map_or_else(
+            || self.gallery.state.save_folder_in(location),
+            |r| r.folder.clone(),
+        );
+        let mark_seen_doc = tab.and_then(|tab| tab.pending_psd_mark_seen.then_some(tab.document_id()));
         let desired_name = session
             .state()
             .document_file
             .unsaved_name
             .clone()
-            .unwrap_or_else(|| self.gallery_next_untitled_name(stack.as_deref(), Some(tab_id)));
-        let key = self
-            .gallery
-            .tabs
-            .get(&tab_id)
-            .filter(|tab| tab.identity == identity)
+            .unwrap_or_else(|| self.gallery_next_untitled_name(location, stack.as_deref(), Some(tab_id)));
+        let key = tab
             .map(|tab| tab.key)
             .or_else(|| existing_ref.as_ref().and_then(|id| self.gallery.ref_keys.get(id).copied()))
             .ok_or_else(|| self.localization.text(MessageId::COMMON_ACTION_FAILED).to_string())?;
@@ -2999,7 +3007,7 @@ impl OwnerRuntime {
             known_fps,
             stack,
             desired_name,
-            save_folder: self.gallery.state.save_folder_id(),
+            save_folder,
             device_name: self.gallery.device_name.clone(),
         })
     }
@@ -3056,6 +3064,7 @@ impl OwnerRuntime {
             InFlightWrite {
                 key,
                 identity,
+                folder: save_folder.clone(),
                 target: existing_ref.clone(),
                 original_name,
                 checkpoint: cp,
@@ -3197,11 +3206,14 @@ impl OwnerRuntime {
         if let Some(tile) = self.saved_leaving_gallery_tile(tab_id, leaving_ms, paper_color) {
             return Some(tile);
         }
-        let (key, stack) = self.gallery.tabs.get(&tab_id).map_or((None, None), |t| (Some(t.key), t.pending_stack().map(str::to_owned)));
-        let folder = self.gallery.state.save_folder_id();
+        let tab = self.gallery.tabs.get(&tab_id);
+        let key = tab.map(|t| t.key);
+        let first_save = tab.and_then(GalleryTab::first_save).cloned().unwrap_or_else(|| FirstSave::shown(&self.gallery.state, None));
+        let folder = first_save.folder(&self.gallery.state);
         if let Some(key) = key { self.gallery.bind_ref(GalleryRef::pending(folder.clone(), key), key); }
-        let name = desired_name.or(unsaved_name).map(str::to_owned).unwrap_or_else(|| self.gallery_next_untitled_name(stack.as_deref(), Some(tab_id)));
-        Some(LeavingTile { modified_ms: leaving_ms, folder, stack, name, paper_color })
+        let name = desired_name.or(unsaved_name).map(str::to_owned)
+            .unwrap_or_else(|| self.gallery_next_untitled_name(first_save.location.as_ref(), first_save.stack.as_deref(), Some(tab_id)));
+        Some(LeavingTile { modified_ms: leaving_ms, folder, stack: first_save.stack, name, paper_color })
     }
 
     pub(super) fn commit_closing_gallery_tab(&mut self, prepared: PreparedClosingGalleryTab) -> bool {
@@ -4259,10 +4271,8 @@ impl OwnerRuntime {
     fn open_gallery_drawing_with_flight(&mut self, target: GalleryRef, open_report: bool, flight: Option<OpenTicket>, dispatch_seq: Option<u64>) {
         if let Some(ticket) = flight && !self.gallery.matches_opening(ticket) { return; }
         if flight.is_none() && target.is_pending() {
-            let save_folder = self.gallery.state.save_folder_id();
             let found = self.gallery.tabs.iter().find_map(|(&id, tab)| {
-                let folder = tab.saved_ref().map_or(&save_folder, |r| &r.folder);
-                (GalleryRef::pending(folder.clone(), tab.key) == target).then_some((id, tab.key, tab.identity))
+                (GalleryRef::pending(target.folder.clone(), tab.key) == target).then_some((id, tab.key, tab.identity))
             });
             if let Some((tab_id, key, identity)) = found {
                 if !self.activate_gallery_tab(None, dispatch_seq, tab_id, key, identity, open_report) {
@@ -5429,27 +5439,30 @@ impl OwnerRuntime {
                 if self.gallery.state.remap_order(&moves.files, location.as_ref(), &moves.folders) {
                     self.save_gallery_order();
                 }
-                if same_location {
-                    for (old_name, new_name) in &moves.folders {
-                        if let GalleryRoute::Stack { name } = &self.gallery.state.route
-                            && let Some(name) = stack_rebase(name, old_name, new_name)
+                for (old_name, new_name) in &moves.folders {
+                    if same_location
+                        && let GalleryRoute::Stack { name } = &self.gallery.state.route
+                        && let Some(name) = stack_rebase(name, old_name, new_name)
+                    {
+                        self.gallery.state.route = GalleryRoute::Stack { name };
+                        self.remember_last_view();
+                    }
+                    let (tabs, state) = (&mut self.gallery.tabs, &mut self.gallery.state);
+                    for tab in tabs.values_mut() {
+                        if let GalleryTabTarget::Pending(first_save) = &mut tab.target
+                            && state.folder_in_location(&first_save.folder(state), location.as_ref())
+                            && let Some(stack) = first_save.stack.as_mut()
+                            && let Some(rebased) = stack_rebase(stack, old_name, new_name)
                         {
-                            self.gallery.state.route = GalleryRoute::Stack { name };
-                            self.remember_last_view();
+                            *stack = rebased;
                         }
-                        for tab in self.gallery.tabs.values_mut() {
-                            if let GalleryTabTarget::Pending { stack: Some(stack) } = &mut tab.target
-                                && let Some(rebased) = stack_rebase(stack, old_name, new_name)
-                            {
-                                *stack = rebased;
-                            }
-                        }
-                        for pending in &mut self.gallery.state.pending_drawings {
-                            if let Some(stack) = pending.stack.as_mut()
-                                && let Some(rebased) = stack_rebase(stack, old_name, new_name)
-                            {
-                                *stack = rebased;
-                            }
+                    }
+                    for i in 0..state.pending_drawings.len() {
+                        if state.folder_in_location(&state.pending_drawings[i].id.folder, location.as_ref())
+                            && let Some(stack) = state.pending_drawings[i].stack.as_mut()
+                            && let Some(rebased) = stack_rebase(stack, old_name, new_name)
+                        {
+                            *stack = rebased;
                         }
                     }
                 }
@@ -10489,6 +10502,10 @@ mod tests {
 
         fn thumbnail_cache_bytes(&self) -> Option<(u64, u64)> {
             self.inner.thumbnail_cache_bytes()
+        }
+
+        fn set_added_folders(&self, folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> {
+            self.inner.set_added_folders(folders)
         }
 
         fn open_path(&self, id: &GalleryRef) -> Option<PathBuf> {
@@ -20219,6 +20236,177 @@ mod tests {
         pick_and(&mut owner, Some("Archive"), Some(local_loose), GalleryAction::MoveSelectedToPrimary);
         assert!(settle_until(&mut owner, |o| gallery_idle(o) && primary.join("Archive/Studies 2/Local.capy").is_file() && primary.join("LocalLoose.capy").is_file()));
         assert!(!fallback.join("Archive/Studies 2/Local.capy").exists() && !fallback.join("LocalLoose.capy").exists());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_save_keeps_location_for_saves_cards_untitled_and_renames() {
+        let (dir, roots) = temp_roots("first-save-locations");
+        let (primary, fallback, dir_a, dir_b) = (dir.join("primary"), roots.fallback_gallery(), dir.join("loc-a"), dir.join("loc-b"));
+        for p in [&primary, &fallback, &dir_a.join("Studies"), &dir_b.join("Studies")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let (id_a, id_b) = (FolderId("added-a".into()), FolderId("added-b".into()));
+        let spec = |id, role, kind, path| layer_host::gallery::GalleryFolderRoot { id, role, kind, path, access_override: None };
+        let backend = ControlledGalleryBackend::new(Arc::new(layer_host::gallery::NativeGalleryBackend::new(
+            vec![
+                spec(FolderId::primary(), layer_ui::gallery::FolderRole::Primary, layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None }, primary),
+                spec(FolderId::fallback(), layer_ui::gallery::FolderRole::Fallback, layer_ui::gallery::GalleryFolderKind::OnDevice, fallback),
+                spec(id_a.clone(), layer_ui::gallery::FolderRole::Custom, layer_ui::gallery::GalleryFolderKind::Added { label: "Loc A".into(), place: None }, dir_a.clone()),
+                spec(id_b.clone(), layer_ui::gallery::FolderRole::Custom, layer_ui::gallery::GalleryFolderKind::Added { label: "Loc B".into(), place: None }, dir_b.clone()),
+            ],
+            layer_host::gallery::ThumbnailCache::new(roots.thumbnails()),
+        )));
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided) && o.runtime().gallery.state.listed));
+        owner.report_launch_presented();
+        assert!(settle_until(&mut owner, |o| o.runtime().session.launch_state(o.runtime().launch_readiness()).finished));
+        let send = |o: &mut OwnerFixture, action| o.dispatch(UiAction::Gallery { action });
+        let select = |o: &mut OwnerFixture, loc: &FolderId| {
+            send(o, GalleryAction::SelectLocation { folder: Some(loc.clone()) });
+            assert!(settle_until(o, |o| o.runtime().gallery.state.active_location.as_ref() == Some(loc)));
+        };
+        let add_layer = |o: &mut OwnerFixture| {
+            o.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(o, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        };
+
+        select(&mut owner, &id_a);
+        send(&mut owner, GalleryAction::EnterStack { name: "Studies".into() });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.shown_stack() == Some("Studies")));
+        create_named_drawing(&mut owner, "Sketch", None);
+        add_layer(&mut owner);
+        backend.fail_write_number(1, "disk error");
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 1 && gallery_idle(o)));
+        select(&mut owner, &id_b);
+        backend.fail_write_number(2, "disk error");
+        send(&mut owner, GalleryAction::OpenScreen);
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 2 && gallery_idle(o) && o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        let pending_ref = owner.runtime().gallery.state.pending_drawings.iter().find(|d| d.name == "Sketch").unwrap().id.clone();
+        assert_eq!(pending_ref.folder, id_a);
+        assert!(owner.runtime().gallery.ref_keys.contains_key(&pending_ref));
+        select(&mut owner, &id_a);
+        send(&mut owner, GalleryAction::EnterStack { name: "Studies".into() });
+        send(&mut owner, GalleryAction::OpenDrawing { target: pending_ref });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        select(&mut owner, &id_b);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 3 && gallery_idle(o) && !o.session().state().document_file.modified));
+        assert!(dir_a.join("Studies/Sketch.capy").is_file() && capy_files_in(&dir_b).is_empty());
+        send(&mut owner, GalleryAction::OpenScreen);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+
+        let create_untitled = |o: &mut OwnerFixture, loc: &FolderId, fail_num: usize| -> String {
+            select(o, loc);
+            send(o, GalleryAction::CreateQuick { preset: None });
+            assert!(settle_until(o, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && o.session().state().document_file.unsaved_name.is_some()));
+            let name = o.session().state().document_file.unsaved_name.clone().unwrap();
+            add_layer(o);
+            backend.fail_write_number(fail_num, "disk error");
+            send(o, GalleryAction::OpenScreen);
+            assert!(settle_until(o, |o| backend.writes_finished() == fail_num && gallery_idle(o) && o.runtime().gallery.state.screen == ScreenMode::Gallery));
+            name
+        };
+        assert_eq!(create_untitled(&mut owner, &id_a, 4), "Untitled 1");
+        assert_eq!(create_untitled(&mut owner, &id_b, 5), "Untitled 1");
+        assert_eq!(create_untitled(&mut owner, &id_b, 6), "Untitled 2");
+        assert_eq!(create_untitled(&mut owner, &id_a, 7), "Untitled 2");
+
+        let rename_studies = |o: &mut OwnerFixture, loc: FolderId, next: &str| {
+            send(o, GalleryAction::BeginRename { target: RenameTarget::Stack { name: "Studies".into(), location: Some(loc) } });
+            assert!(settle_until(o, |o| o.runtime().gallery.state.rename.is_some()));
+            let rid = o.runtime().gallery.state.rename.as_ref().unwrap().id;
+            send(o, GalleryAction::EditRename { id: rid, text: next.into() });
+            send(o, GalleryAction::CommitRename { id: rid });
+        };
+        select(&mut owner, &id_a);
+        send(&mut owner, GalleryAction::EnterStack { name: "Studies".into() });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.shown_stack() == Some("Studies")));
+        create_named_drawing(&mut owner, "Note", None);
+        add_layer(&mut owner);
+        backend.fail_write_number(8, "disk error");
+        send(&mut owner, GalleryAction::OpenScreen);
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 8 && gallery_idle(o) && o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        select(&mut owner, &id_b);
+        rename_studies(&mut owner, id_b.clone(), "BStudies");
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && dir_b.join("BStudies").is_dir()));
+        let note_stack = |o: &OwnerFixture| o.runtime().gallery.state.pending_drawings.iter().find(|d| d.name == "Note").and_then(|d| d.stack.clone());
+        assert_eq!(note_stack(&owner).as_deref(), Some("Studies"));
+        select(&mut owner, &id_a);
+        backend.set_hold_writes(true);
+        backend.fail_write_number(9, "disk error");
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |_| backend.writes_started() == 9));
+        rename_studies(&mut owner, id_a.clone(), "AStudies");
+        select(&mut owner, &id_b);
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 9 && gallery_idle(o) && dir_a.join("AStudies").is_dir()));
+        assert_eq!(note_stack(&owner).as_deref(), Some("AStudies"));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 10 && gallery_idle(o) && !o.session().state().document_file.modified));
+        assert!(dir_a.join("AStudies/Note.capy").is_file() && !dir_b.join("AStudies/Note.capy").exists());
+
+        select(&mut owner, &id_a);
+        owner.dispatch(UiAction::Invoke { command: CommandId::NewDocument });
+        assert!(settle_until(&mut owner, |o| o.session().new_drawing_view().is_some()));
+        let nid = owner.session().new_drawing_view().unwrap().id;
+        owner.dispatch(UiAction::NewDrawing { id: nid, action: layer_ui::NewDrawingAction::Name { text: "FromCanvas".into() } });
+        owner.dispatch(UiAction::NewDrawing { id: nid, action: layer_ui::NewDrawingAction::Create });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.unsaved_name.as_deref() == Some("FromCanvas")));
+        add_layer(&mut owner);
+        select(&mut owner, &id_b);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 11 && gallery_idle(o) && !o.session().state().document_file.modified));
+        assert!(dir_a.join("FromCanvas.capy").is_file() && !dir_b.join("FromCanvas.capy").exists());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_view_saves_to_writable_on_device_folder_and_removed_location_falls_back_to_home() {
+        let (dir, roots) = temp_roots("first-save-home-and-removed");
+        let (primary, fallback, added_dir) = (dir.join("primary"), roots.fallback_gallery(), dir.join("added"));
+        for p in [&primary, &fallback, &added_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let added_id = FolderId("added-removed".into());
+        let saved_entry = layer_ui::SavedAddedFolder::new(added_id.clone(), "Removed".into(), None, added_dir.to_string_lossy().into_owned()).unwrap();
+        let settings = layer_ui::Settings { gallery_added_folders: vec![saved_entry], ..Default::default() };
+        std::fs::create_dir_all(roots.settings().parent().unwrap()).unwrap();
+        std::fs::write(roots.settings(), serde_json::to_string(&settings).unwrap()).unwrap();
+        let backend = ControlledGalleryBackend::new(Arc::new(layer_host::gallery::NativeGalleryBackend::new(
+            vec![
+                layer_host::gallery::GalleryFolderRoot { id: FolderId::primary(), role: layer_ui::gallery::FolderRole::Primary, kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None }, path: primary.clone(), access_override: Some(layer_ui::gallery::GalleryAccessState::ReadOnly) },
+                layer_host::gallery::GalleryFolderRoot { id: FolderId::fallback(), role: layer_ui::gallery::FolderRole::Fallback, kind: layer_ui::gallery::GalleryFolderKind::OnDevice, path: fallback.clone(), access_override: None },
+            ],
+            layer_host::gallery::ThumbnailCache::new(roots.thumbnails()),
+        )));
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided) && o.runtime().gallery.state.folders.iter().any(|f| f.id == added_id)));
+        create_named_drawing(&mut owner, "OnDevice", None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 1 && gallery_idle(o) && !o.session().state().document_file.modified));
+        assert!(fallback.join("OnDevice.capy").is_file() && !primary.join("OnDevice.capy").exists());
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::SelectLocation { folder: Some(added_id.clone()) } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.active_location.as_ref() == Some(&added_id)));
+        create_named_drawing(&mut owner, "Orphan", None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        backend.fail_write_number(2, "disk error");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 2 && gallery_idle(o) && o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::RemoveAddedFolder { folder: added_id.clone() } });
+        assert!(settle_until(&mut owner, |o| gallery_idle(o) && !o.runtime().gallery.state.folders.iter().any(|f| f.id == added_id)));
+        let orphan_ref = owner.runtime().gallery.state.pending_drawings.iter().find(|d| d.name == "Orphan").unwrap().id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: orphan_ref } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == 3 && gallery_idle(o) && !o.session().state().document_file.modified));
+        assert!(fallback.join("Orphan.capy").is_file() && !added_dir.join("Orphan.capy").exists());
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

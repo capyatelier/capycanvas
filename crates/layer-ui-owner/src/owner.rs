@@ -2037,8 +2037,11 @@ impl OwnerRuntime {
     fn dispatch_host_requests(&mut self, change: &mut UiChange) {
         if change.regions & layer_ui::regions::HOST == 0 { return; }
         let untitled = self.gallery.is_enabled().then(|| {
-            let stack = self.gallery.pending_new.as_ref().and_then(|(s, _)| s.as_deref());
-            self.gallery_untitled_number(stack, None)
+            let (location, stack) = self.gallery.pending_new.as_ref().map_or(
+                (self.gallery.state.active_location.as_ref(), None),
+                |(fs, _)| (fs.location.as_ref(), fs.stack.as_deref()),
+            );
+            self.gallery_untitled_number(location, stack, None)
         });
         let creating_order = self
             .gallery

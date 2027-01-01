@@ -489,6 +489,10 @@ fn save_folder_policy_and_localized_folder_labels() {
 
     state.folders[0].access = GalleryAccessState::Ready;
     assert_eq!(state.save_folder_id(), FolderId::primary());
+    assert_eq!(state.save_folder_in(Some(&FolderId("removed".into()))), FolderId::primary());
+    let added_ro = FolderId("added-ro".into());
+    state.folders.push(GalleryFolder { id: added_ro.clone(), role: FolderRole::Custom, kind: GalleryFolderKind::Added { label: "RO".into(), place: None }, access: GalleryAccessState::ReadOnly });
+    assert_eq!(state.save_folder_in(Some(&added_ro)), added_ro);
     assert_eq!(state.move_to_primary_label(&en).as_deref(), Some("Move to Dokumente"));
     assert!(state.banner_view(&en).is_none());
 
@@ -539,7 +543,8 @@ fn pending_tiles_list_until_their_saved_drawing_supersedes_them() {
     let view = state.view(caps, true, &en);
     assert_eq!(view.items.len(), 1);
     assert_eq!(view.items[0].name(), "Untitled 1");
-    assert_eq!(state.existing_names_in_scope(None), vec!["Untitled 1"]);
+    assert_eq!(state.existing_names_in_scope(None, None), vec!["Untitled 1"]);
+    assert!(state.existing_names_in_scope(Some(&FolderId("other".into())), None).is_empty());
 
     let mut saved = drawing(FolderId::primary(), "Untitled 1.capy", "Untitled 1", None, 600);
     saved.open_tab = Some(7);
