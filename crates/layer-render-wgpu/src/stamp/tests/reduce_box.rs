@@ -159,7 +159,9 @@ fn dispatch_resolve(
     ).expect("resolve job");
     assert_eq!(job.is_reduce_box(), region.reduce_shift >= 3);
     if region.reduce_shift >= 3 {
-        assert_eq!(job.dispatch, region.size);
+        let (sides, least) = if job.route == pipelines::ResolveRoute::Fast { ([8, 4, 2, 1, 1, 1], 64) } else { ([4, 2, 1, 1, 1, 1], 16) };
+        let side = sides[region.reduce_shift as usize - 3];
+        assert_eq!(job.dispatch, region.size.map(|length| length.div_ceil(side)), "every invocation adds up at least {least} pixels");
         assert_eq!(job.work(), u64::from(w * h) * 4u64.pow(region.reduce_shift), "the work estimate counts the pixels read");
     }
     pollster::block_on(r.compilation.prepare_all([job.pipeline(&r.pipelines.stamp)])).unwrap();

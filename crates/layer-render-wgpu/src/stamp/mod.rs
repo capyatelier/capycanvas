@@ -1018,18 +1018,26 @@ pub(crate) struct StampResolveJob {
     seam_gather: Option<ReducedSeamGather>,
 }
 
-fn resolve_groups(size: [u32; 2], reduce_box: bool) -> [u32; 2] {
-    if reduce_box { size } else { size.map(|side| side.div_ceil(8)) }
+fn box_shift(mask_out: bool, reduce_shift: u32) -> u32 {
+    if mask_out || reduce_shift < 3 { 0 } else { reduce_shift }
+}
+
+fn resolve_groups(size: [u32; 2], box_shift: u32, route: pipelines::ResolveRoute) -> [u32; 2] {
+    let share_shift = box_shift.saturating_sub(pipelines::least_share_shift(route)).min(3);
+    size.map(|side| side.div_ceil(8 >> share_shift))
 }
 
 impl StampResolveJob {
     pub fn is_reduce_box(&self) -> bool {
-        !self.mask_out && (self.params.out_origin_reduce[2] & 0xf) >= 3
+        self.box_shift() > 0
+    }
+
+    fn box_shift(&self) -> u32 {
+        box_shift(self.mask_out, self.params.out_origin_reduce[2] & 0xf)
     }
 
     pub fn work(&self) -> u64 {
-        let box_shift = if self.is_reduce_box() { self.params.out_origin_reduce[2] & 0xf } else { 0 };
-        self.write_rect().area() << (2 * box_shift)
+        self.write_rect().area() << (2 * self.box_shift())
     }
 
     pub fn write_rect(&self) -> PixelRect {
@@ -1042,7 +1050,7 @@ impl StampResolveJob {
         self.params.dirty_origin_size = [from_x + x, from_y + y, width, height];
         self.params.out_origin_reduce[0] += x;
         self.params.out_origin_reduce[1] += y;
-        self.dispatch = resolve_groups([width, height], self.is_reduce_box());
+        self.dispatch = resolve_groups([width, height], self.box_shift(), self.route);
     }
 
     #[cfg(test)]
@@ -3877,7 +3885,7 @@ impl StampEngine {
             mask_out,
             half_out,
             output: output.clone(),
-            dispatch: resolve_groups(region.size, !mask_out && region.reduce_shift >= 3),
+            dispatch: resolve_groups(region.size, box_shift(mask_out, region.reduce_shift), route),
             params,
             base: base.unwrap_or(empty_view).clone(),
             grain: stroke.grain_view.clone(),

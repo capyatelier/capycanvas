@@ -632,6 +632,10 @@ pub(crate) enum ResolveRoute {
     Fast,
 }
 
+pub(crate) fn least_share_shift(route: ResolveRoute) -> u32 {
+    if route == ResolveRoute::Fast { 3 } else { 2 }
+}
+
 pub(crate) const ACCUM_ORDERED: usize = 1;
 pub(crate) const ACCUM_SHARP: usize = 2;
 pub(crate) const ACCUM_DIRECT: usize = 4;

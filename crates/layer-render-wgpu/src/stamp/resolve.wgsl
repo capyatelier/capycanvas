@@ -985,41 +985,55 @@ fn box_slot_mask(start: vec2<u32>, box_size: vec2<u32>) -> u32 {
     return row * ((rows & 1u) | ((rows & 2u) << 3u) | ((rows & 4u) << 6u) | ((rows & 8u) << 9u));
 }
 
-fn own_sub_box(start: vec2<u32>, box_size: vec2<u32>, side: u32, lid: u32) -> vec4<u32> {
-    let step = side >> 3u;
-    let part = min(vec2<u32>(lid & 7u, lid >> 3u) * step, box_size);
+fn own_sub_box(start: vec2<u32>, box_size: vec2<u32>, offset: vec2<u32>, step: u32) -> vec4<u32> {
+    let part = min(offset, box_size);
     return vec4<u32>(start + part, min(part + vec2<u32>(step), box_size) - part);
 }
 
-fn store_reduced_box(out_coord: vec2<i32>, box_size: vec2<u32>, lid: u32, partial: vec4<f32>) {
-    shared_sum[lid] = partial;
-    workgroupBarrier();
-    if lid == 0u {
-        var total = shared_sum[0];
-        for (var i = 1u; i < 64u; i += 1u) { total += shared_sum[i]; }
-        store_resolve_out(out_coord, total / f32(box_size.x * box_size.y));
+@compute @workgroup_size(8, 8)
+fn reduce_box(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let reduce_shift = params.out_origin_reduce.z & 0xfu;
+    let share_shift = min(reduce_shift - select(2u, 3u, RESOLVE_FAST), 3u);
+    let shares = 1u << share_shift;
+    let share = local_id.xy & vec2<u32>(shares - 1u);
+    let cell = group_id.xy * (8u >> share_shift) + (local_id.xy >> vec2<u32>(share_shift));
+    let start = (params.dirty_origin_size.xy + cell) << vec2<u32>(reduce_shift);
+    let valid_packed = params.out_origin_reduce.w;
+    let valid_size = vec2<u32>(valid_packed & 0xffffu, valid_packed >> 16u);
+    var box_size = vec2<u32>(0u);
+    if all(cell < params.dirty_origin_size.zw) {
+        box_size = min(vec2<u32>(1u << reduce_shift), valid_size - start);
+        let slot_mask = params.flags.w & 0xffffu;
+        if slot_mask != 0xffffu && (slot_mask & box_slot_mask(start, box_size)) == 0u { box_size = vec2<u32>(0u); }
+    }
+    let written = box_size.x > 0u;
+    var total = vec4<f32>(0.0);
+    if written { total = sum_box_share(start, box_size, share, reduce_shift - share_shift); }
+    if share_shift > 0u {
+        shared_sum[lid] = total;
+        workgroupBarrier();
+        if !written || any(share != vec2<u32>(0u)) { return; }
+        for (var i = 1u; i < shares * shares; i += 1u) {
+            total += shared_sum[lid + (i >> share_shift) * 8u + (i & (shares - 1u))];
+        }
+    }
+    if written {
+        store_resolve_out(vec2<i32>(params.out_origin_reduce.xy + cell), total / f32(box_size.x * box_size.y));
     }
 }
 
-@compute @workgroup_size(8, 8)
-fn reduce_box(@builtin(workgroup_id) group_id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    if any(group_id.xy >= params.dirty_origin_size.zw) { return; }
+fn sum_box_share(start: vec2<u32>, box_size: vec2<u32>, share: vec2<u32>, step_shift: u32) -> vec4<f32> {
     let packed_reduce = params.out_origin_reduce.z;
-    let reduce_shift = packed_reduce & 0xfu;
-    let start = (params.dirty_origin_size.xy + group_id.xy) << vec2<u32>(reduce_shift);
-    let valid_packed = params.out_origin_reduce.w;
-    let valid_size = vec2<u32>(valid_packed & 0xffffu, valid_packed >> 16u);
-    let side = 1u << reduce_shift;
-    let box_size = min(vec2<u32>(side), valid_size - start);
-    let slot_mask = params.flags.w & 0xffffu;
-    if slot_mask != 0xffffu && (slot_mask & box_slot_mask(start, box_size)) == 0u { return; }
-    let out_coord = vec2<i32>(params.out_origin_reduce.xy + group_id.xy);
     let mode_flags = params.flags.y;
     let perceptual_reduce = (mode_flags & RESOLVE_REDUCE_PERCEPTUAL) != 0u;
     let has_base = (mode_flags & RESOLVE_HAS_BASE) != 0u;
     let layer_end = params.page_origin_extent.zw - params.page_origin_extent.xy;
     let inside = min(start + box_size, max(start, layer_end)) - start;
-    let own = own_sub_box(start, inside, side, lid);
+    let own = own_sub_box(start, inside, share << vec2<u32>(step_shift), 1u << step_shift);
     if RESOLVE_FAST {
         let preview_shift = (packed_reduce >> 4u) & 0xfu;
         let preview_is_max = ((packed_reduce >> 8u) & 1u) != 0u;
@@ -1029,13 +1043,10 @@ fn reduce_box(@builtin(workgroup_id) group_id: vec3<u32>, @builtin(local_invocat
         let maximum = params.native_quant.x;
         let scale = params.native_quant.y;
         let inv_max = 1.0 / f32(max(maximum, 1u));
+        var c_const = vec3<f32>(0.0);
         if IS_SCALAR && !erase {
-            if lid == 0u {
-                shared_c_const = finalize_pigment_color(params.constant_color.rgb, perceptual, perceptual_reduce, native_sdr, maximum, scale, inv_max);
-            }
-            workgroupBarrier();
+            c_const = finalize_pigment_color(params.constant_color.rgb, perceptual, perceptual_reduce, native_sdr, maximum, scale, inv_max);
         }
-        let c_const = select(vec3<f32>(0.0), shared_c_const, IS_SCALAR && !erase);
         let op = params.constant_color.a;
         var sum = vec4<f32>(0.0);
         if own.z > 0u && own.w > 0u && (has_base || !erase) {
@@ -1086,8 +1097,7 @@ fn reduce_box(@builtin(workgroup_id) group_id: vec3<u32>, @builtin(local_invocat
                 }
             }
         }
-        store_reduced_box(out_coord, box_size, lid, sum);
-        return;
+        return sum;
     }
     var sum = vec4<f32>(0.0);
     if own.z > 0u && own.w > 0u {
@@ -1102,7 +1112,7 @@ fn reduce_box(@builtin(workgroup_id) group_id: vec3<u32>, @builtin(local_invocat
             }
         }
     }
-    store_reduced_box(out_coord, box_size, lid, sum);
+    return sum;
 }
 
 fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
