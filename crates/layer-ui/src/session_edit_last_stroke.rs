@@ -59,6 +59,7 @@ pub(crate) struct ActiveSettingEdit {
     pub ring_owned: bool,
     pub surface: ControlSurface,
     pub setting_id: String,
+    pub places: crate::control_offers::EditPlaces,
     pub tap: crate::control_offers::BarTap,
     pub kind: SettingEditKind,
     pub open_text_before: Option<(OccurrenceHandle, layer_core::authored::vector::VectorObject)>,
@@ -822,8 +823,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         mem
     }
     pub(crate) fn prepared_tools_for(&self, preset: u32) -> tools::ToolMemory { self.prepared_tools_excluding(preset, None) }
+    pub(crate) fn prepared_brush_with(
+        &self, preset: u32, space: layer_core::color::RgbSpace, erasing: bool,
+        overlay: Option<(u32, bool, &'static str, f32)>,
+    ) -> Result<BrushSnapshot, String> {
+        let mut mem = self.prepared_tools_for(preset);
+        if let Some((op, oe, id, value)) = overlay && op == preset && oe == erasing {
+            let _ = mem.set_override_for(preset, id, value, erasing, &self.state.localization);
+        }
+        mem.brush_in_for(preset, space, erasing)
+    }
     pub(crate) fn prepared_brush_in_for(&self, preset: u32, space: layer_core::color::RgbSpace, erasing: bool) -> Result<BrushSnapshot, String> {
-        self.prepared_tools_for(preset).brush_in_for(preset, space, erasing)
+        self.prepared_brush_with(preset, space, erasing, None)
+    }
+    pub(crate) fn brush_tip_link_origin(&self, brush: &BrushSnapshot, preset: u32, id: &str, surface: Option<ControlSurface>) -> Option<(&'static str, [f32; 2])> {
+        if surface == Some(ControlSurface::BrushSettings) { return None; }
+        let own = if tool_settings::choice(id).is_some() { id }
+            else if id == tool_settings::THINNEST_LINE { tool_settings::SIZE_BY_PRESSURE }
+            else { tool_settings::stored(id, brush) };
+        let other = tool_settings::other_tip(own, brush)?;
+        let now = tool_settings::value(brush, own).zip(tool_settings::value(brush, other)).map(|(a, b)| [a, b])?;
+        Some((other, self.tip_link.as_ref().filter(|l| (l.preset, l.other, l.wrote) == (preset, other, now)).map_or(now, |l| l.from)))
+    }
+    pub(crate) fn brush_setting_amends_last_stroke(&self, id: &str) -> bool {
+        self.edit_last_stroke.enabled
+            && (!tool_settings::is_working_setting(id) || self.engine.live_edit_preset_id() == Some(self.state.brush.preset))
     }
     pub(crate) fn has_brush_preview_for(&self, preset: u32, erasing: bool) -> bool {
         self.controls.active_settings.iter().any(|e| matches!(&e.kind, SettingEditKind::Brush(b) if b.preset == preset && b.erasing == erasing))
@@ -912,7 +936,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         !self.engine.live_edit_settle_pending()
     }
 
-    pub(crate) fn dispatch_tool_setting_contact(&mut self, id: String, phase: ContactPhase, value: Option<f32>, gesture_id: u64) -> GateResult<UiChange> {
+    pub(crate) fn dispatch_tool_setting_contact(&mut self, id: String, phase: ContactPhase, value: Option<f32>, gesture_id: u64, admitted_places: crate::control_offers::EditPlaces) -> GateResult<UiChange> {
         let tagged = Self::setting_contact_id(gesture_id);
         let active_key = self.controls.active_settings.iter()
             .find(|e| !e.ring_owned && e.setting_id == id && tagged.map_or(e.legacy_zero, |cid| !e.legacy_zero && e.id == cid))
@@ -921,7 +945,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             ContactPhase::Down => {
                 if id != "liquify_amount" && !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() { return Err("This setting is not used by the selected tool".into()); }
                 let key = tagged.unwrap_or_else(|| ContactId::new(ZERO_SETTING_STREAM, std::num::NonZeroU64::new(self.edit_last_stroke.alloc_gesture_id()).unwrap()));
-                let result = self.begin_setting_edit(ControlSurface::Toolbar, id, key, value, tagged.is_none(), false, crate::control_offers::BarTap::default());
+                let places = (!admitted_places.is_empty()).then_some(admitted_places);
+                let result = self.begin_setting_edit(ControlSurface::Toolbar, id, key, value, tagged.is_none(), false, crate::control_offers::BarTap::default(), places);
                 if let Some(cid) = tagged && !matches!(result, Err(GateError::Deferred)) { self.controls.record_contact(cid); }
                 result
             }
@@ -932,7 +957,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, ring_owned: bool, tap: crate::control_offers::BarTap) -> GateResult<UiChange> {
+    pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, ring_owned: bool, tap: crate::control_offers::BarTap, places: Option<crate::control_offers::EditPlaces>) -> GateResult<UiChange> {
+        let places = places.unwrap_or_else(|| self.setting_places_for(&setting_id, Some(surface)));
         let shown = self.shown_setting_value(&setting_id);
         let open_text_before = self.open_text_layer();
         let mut brush_sync = None;
@@ -954,7 +980,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (SettingEditKind::Liquify, self.changed(regions::BRUSH | regions::COMMANDS, true))
         } else if let Some((preset, erasing, figure_outline)) = brush_target {
             if route == Brush { self.require_setting_offered(route, &setting_id)?; }
-            if !figure_outline && self.edit_last_stroke.enabled {
+            if !figure_outline && self.brush_setting_amends_last_stroke(&setting_id) {
                 let before_value = tool_settings::value(self.engine.configured_brush(), &setting_id).ok_or("This setting is not used by the selected tool")?;
                 let gid = self.edit_last_stroke.alloc_gesture_id();
                 let before_values = Box::new(self.tools.values(preset));
@@ -964,14 +990,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let space = self.engine.document().composition().color.space;
                 let base_brush = self.prepared_brush_in_for(preset, space, erasing)?;
                 let range = if figure_outline { Some(NumericControl::outline_width()) } else { tool_settings::numeric_for(&base_brush, &setting_id) };
-                let link_origin = (!figure_outline && surface != ControlSurface::BrushSettings).then(|| {
-                    let own = if tool_settings::choice(&setting_id).is_some() { setting_id.as_str() }
-                        else if setting_id == tool_settings::THINNEST_LINE { tool_settings::SIZE_BY_PRESSURE }
-                        else { tool_settings::stored(&setting_id, &base_brush) };
-                    let other = tool_settings::other_tip(own, &base_brush)?;
-                    let now = tool_settings::value(&base_brush, own).zip(tool_settings::value(&base_brush, other)).map(|(a, b)| [a, b])?;
-                    Some((other, self.tip_link.as_ref().filter(|l| (l.preset, l.other, l.wrote) == (preset, other, now)).map_or(now, |l| l.from)))
-                }).flatten();
+                let link_origin = (!figure_outline).then(|| self.brush_tip_link_origin(&base_brush, preset, &setting_id, Some(surface))).flatten();
                 let (writes, tip_link) = match initial_value {
                     Some(v) => self.plan_brush_preview(None, preset, erasing, figure_outline, &setting_id, surface, link_origin, v)?,
                     None => (Vec::new(), None),
@@ -994,7 +1013,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if change.regions == 0 { change = self.changed(regions::BRUSH, false); }
         }
         let refresh_brush = matches!(kind, SettingEditKind::Brush(_) | SettingEditKind::LiveBrush { .. });
-        self.controls.active_settings.push(ActiveSettingEdit { id, legacy_zero, ring_owned, surface, setting_id, tap, kind, open_text_before });
+        self.controls.active_settings.push(ActiveSettingEdit { id, legacy_zero, ring_owned, surface, setting_id, places, tap, kind, open_text_before });
         if let Some((preset, erasing)) = brush_sync {
             if let Err(err) = self.sync_brush_preview_display(preset, erasing) {
                 if let Some(edit) = self.controls.take_setting(id) { self.clear_phone_slider_for(edit.surface, &edit.setting_id); }

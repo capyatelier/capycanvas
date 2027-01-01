@@ -1419,6 +1419,70 @@ fn brush_slider_waits_once_projects_up_seals_tails_and_orders_choice_across_rena
             answer_library_step(&mut s, kept);
             assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
         }
+
+        for size_first in [true, false] {
+            let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
+            let pb = DefaultBrushPreset::Paintbrush as u32;
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+            manage_workspace(&mut s);
+            let controls = s.test_controls();
+            let size_ref = controls.find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+                .or_else(|| controls.find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None))).unwrap();
+            let st_binding = controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().clone();
+            let st_id = st_binding.field.id;
+            let st_ref = st_binding.edit;
+            let st = |phase, value| UiAction::ToolSettingContact { id: st_id.into(), phase, value, gesture_id: 0 };
+            rename_main(&mut s, "Desk");
+            let (id_sz, id_st, id_dup) = (cid(20), cid(21), cid(22));
+            let snap0 = crate::UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+            let c1 = s.dispatch(ControlInput::down(size_ref, id_sz, 0, size(ContactPhase::Down, Some(42.0)))).unwrap();
+            let c2 = s.dispatch(ControlInput::down(st_ref, id_st, 0, st(ContactPhase::Down, Some(0.45)))).unwrap();
+            assert!(c1.control_admitted && c2.control_admitted, "kept={kept} size_first={size_first}: Size and Strength run together during rename");
+            let snap_both = snap0.publish_session(&mut s, c1.merged(c2), 1);
+            assert!(snap_both.controls.active_contacts.contains(&id_sz) && snap_both.controls.active_contacts.contains(&id_st));
+            if size_first {
+                let cu = s.dispatch(ControlInput::up(id_sz, size(ContactPhase::Up, Some(64.0)))).unwrap();
+                let snap_mid = snap_both.publish_session(&mut s, cu, 2);
+                assert_eq!(snap_mid.controls.active_contacts.as_ref(), &[id_st], "sealed Size disappears while Strength stays live");
+                assert!(!s.dispatch(ControlInput::down(size_ref, id_dup, 0, size(ContactPhase::Down, Some(30.0)))).unwrap().control_admitted, "sealed Size still occupies SIZE");
+                assert!(s.dispatch(ControlInput::up(id_st, st(ContactPhase::Up, Some(0.35)))).unwrap().control_admitted);
+            } else {
+                let cu = s.dispatch(ControlInput::up(id_st, st(ContactPhase::Up, Some(0.35)))).unwrap();
+                let snap_mid = snap_both.publish_session(&mut s, cu, 2);
+                assert_eq!(snap_mid.controls.active_contacts.as_ref(), &[id_sz], "sealed Strength disappears while Size stays live");
+                assert!(!s.dispatch(ControlInput::down(st_ref, id_dup, 0, st(ContactPhase::Down, Some(0.8)))).unwrap().control_admitted, "sealed Strength still occupies STRENGTH");
+                assert!(s.dispatch(ControlInput::up(id_sz, size(ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+            }
+            answer_library_step(&mut s, kept);
+            let stored = s.tools.brush(pb).unwrap();
+            assert!((stored.diameter - 64.0).abs() < 1e-3, "kept={kept} size_first={size_first}: Size saved 64");
+            assert!((tool_settings::value(&stored, st_id).unwrap() - 0.35).abs() < 1e-3, "kept={kept} size_first={size_first}: Strength saved 0.35");
+        }
+
+        {
+            let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
+            let pb = DefaultBrushPreset::Paintbrush as u32;
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+            manage_workspace(&mut s);
+            let controls = s.test_controls();
+            let size_ref = controls.find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+                .or_else(|| controls.find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None))).unwrap();
+            let st_binding = controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().clone();
+            let st_id = st_binding.field.id;
+            let st = |phase, value| UiAction::ToolSettingContact { id: st_id.into(), phase, value, gesture_id: 0 };
+            rename_main(&mut s, "Desk");
+            let (id_sz, id_st) = (cid(30), cid(31));
+            assert!(s.dispatch(ControlInput::down(size_ref, id_sz, 0, size(ContactPhase::Down, Some(58.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::down(st_binding.edit, id_st, 0, st(ContactPhase::Down, Some(0.35)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::cancel(id_st)).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::up(id_sz, size(ContactPhase::Up, Some(58.0)))).unwrap().control_admitted);
+            answer_library_step(&mut s, kept);
+            let stored = s.tools.brush(pb).unwrap();
+            assert!((stored.diameter - 58.0).abs() < 1e-3, "kept={kept}: sealed Size kept 58 after sibling Cancel");
+            assert!((tool_settings::value(&stored, st_id).unwrap() - 1.0).abs() < 1e-3, "kept={kept}: cancelled Strength stayed 1.0");
+        }
     }
 }
 

@@ -3848,4 +3848,186 @@ fn bubble_wheel_shares_scoped_owner_and_projects_committed_editing_and_settings(
         assert_eq!(after.readout, expected_readout, "mask={mask}: Cancel keeps ToggleReadout");
         assert_eq!(crate::ColorEditor::for_slot(after, ColorSlot::Foreground).unwrap().memory(), &memory, "mask={mask}: Cancel keeps EditorMemory search");
     }
+
+    {
+        let mut s = desk();
+        let pb = DefaultBrushPreset::Paintbrush as u32;
+        s.select_brush(pb).unwrap();
+        act(&mut s, BubbleAction::ToggleRingSetting { brush: pb, setting: "size".into() }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        let b1 = take_control(&mut s, ToolbarControl::Command { command: CommandId::DrawingBrush }, [FAR[0] - 200., FAR[1]]);
+        let b2 = take_control(&mut s, ToolbarControl::ColorPicker, [FAR[0] - 40., FAR[1]]);
+        let r1_size = view(&s, b1).rings.iter().find(|r| r.setting == "size").unwrap().arc.point(0.6);
+        let r2_pos = view(&s, b2).rings.iter().find(|r| r.setting == "flow" && r.enabled).unwrap().arc.point(0.6);
+        let st_binding = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().clone();
+        let (r1_id, r2_id, st_id) = (cid(81, 1), cid(81, 2), cid(81, 3));
+        assert!(act(&mut s, BubbleAction::Ring { id: b1, phase: ContactPhase::Down, position: r1_size, contact: Some(r1_id) }).unwrap().control_admitted);
+        assert!(!act(&mut s, BubbleAction::Ring { id: b2, phase: ContactPhase::Down, position: r2_pos, contact: Some(r2_id) }).unwrap().control_admitted, "second ring refused until 3d");
+        let st_down = s.dispatch(ControlInput::down(st_binding.edit, st_id, 0, UiAction::ToolSettingContact {
+            id: st_binding.field.id.into(), phase: ContactPhase::Down, value: Some(0.3), gesture_id: 0,
+        })).unwrap();
+        assert!(st_down.control_admitted, "panel Strength runs beside held Size ring");
+        assert!(s.dispatch(ControlInput::up(st_id, UiAction::ToolSettingContact {
+            id: st_binding.field.id.into(), phase: ContactPhase::Up, value: Some(0.3), gesture_id: 0,
+        })).unwrap().control_admitted);
+        assert!(act(&mut s, BubbleAction::Ring { id: b1, phase: ContactPhase::Up, position: r1_size, contact: Some(r1_id) }).unwrap().control_admitted);
+        assert!((s.state.tool_settings.iter().find(|f| f.id == st_binding.field.id).unwrap().value - 0.3).abs() < 1e-3);
+
+        let before_q = s.state.brush.diameter;
+        s.renderer_mut().painting_unready = true;
+        let p_down = crate::session::test_support::event(&s, 1, PenPhase::Down, 1.0);
+        s.pen(p_down);
+        s.pen(PenEvent { phase: PenPhase::Up, sequence: 2, ..p_down });
+        let (q1_id, q2_id) = (cid(81, 4), cid(81, 5));
+        let r1_hi = view(&s, b1).rings.iter().find(|r| r.setting == "size").unwrap().arc.point(0.85);
+        assert!(act(&mut s, BubbleAction::Ring { id: b1, phase: ContactPhase::Down, position: r1_hi, contact: Some(q1_id) }).unwrap().control_admitted);
+        assert!(!act(&mut s, BubbleAction::Ring { id: b2, phase: ContactPhase::Down, position: r2_pos, contact: Some(q2_id) }).unwrap().control_admitted, "second ring refused while first ring Down is queued");
+        assert!(act(&mut s, BubbleAction::Ring { id: b1, phase: ContactPhase::Up, position: r1_hi, contact: Some(q1_id) }).unwrap().control_admitted);
+        s.renderer_mut().painting_unready = false;
+        for f in 1..20 { s.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+        assert!((s.state.brush.diameter - before_q).abs() > 10.0, "replaying queued ring Down excludes itself and commits: {before_q} -> {}", s.state.brush.diameter);
+    }
+
+    {
+        let mut s = desk();
+        let pb = DefaultBrushPreset::Paintbrush as u32;
+        s.select_brush(pb).unwrap();
+        act(&mut s, BubbleAction::ToggleRingSetting { brush: pb, setting: "size".into() }).unwrap();
+        let default_size = s.tool_numeric_default("size").unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 40.0 }).unwrap();
+        let b = take_control(&mut s, ToolbarControl::Command { command: CommandId::DrawingBrush }, [FAR[0] - 200., FAR[1]]);
+        let size_arc = view(&s, b).rings.iter().find(|r| r.setting == "size").unwrap().arc;
+        let high_pos = size_arc.point(0.9);
+        let reset_pos = size_arc.point(0.5);
+        s.frame(10_000_000, 10_000_000).unwrap();
+        let (ws_id, lib_key) = ("test", crate::LibraryKey::Main);
+        s.configure_workspace_manager(ManagedWorkspace {
+            id: ws_id.into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+        }).unwrap();
+        let r_cid = cid(82, 1);
+        assert!(act(&mut s, BubbleAction::Ring { id: b, phase: ContactPhase::Down, position: high_pos, contact: Some(r_cid) }).unwrap().control_admitted);
+        assert!((s.state.brush.diameter - default_size).abs() > 10.0);
+        s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::RenameLibrary { library: lib_key, name: "Desk".into() } }).unwrap();
+        assert!(s.has_pending_brush_op());
+        let after = act(&mut s, BubbleAction::AfterCancel {
+            contact: r_cid,
+            then: Box::new(BubbleAction::ResetRing { id: b, position: reset_pos }),
+        }).unwrap();
+        assert!(after.control_admitted);
+        assert!(s.has_queued_brush_input());
+
+        s.engine.backend_mut().recorded_dabs.clear();
+        let down = crate::session::test_support::event(&s, 1, PenPhase::Down, 1.0);
+        s.pen(down);
+        s.pen(PenEvent { phase: PenPhase::Up, sequence: 2, ..down });
+        assert!(s.holding_input(), "pen Down must wait behind queued ring reset AfterCancel");
+
+        let op = s.state.requests.iter().rev().find_map(|request| match &request.kind {
+            HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+            _ => None,
+        }).unwrap();
+        let loc = s.localization().clone();
+        let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+        s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        for f in 2..30 { s.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+        assert!((s.state.brush.diameter - default_size).abs() < 0.5, "ring reset applied default size {default_size}: got {}", s.state.brush.diameter);
+        let max_r = s.engine.backend().recorded_dabs.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
+        assert!((max_r - default_size * 0.5).abs() < 6.0, "pen stroke after waiting ring reset must draw with reset size {default_size}, not held high size or pre-ring size: r={max_r}");
+    }
+}
+
+#[test]
+fn queued_ring_tails_never_rebind_across_arcs_or_unfreeze_held_opposite_field() {
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let tap_at = |s: &mut UiSession<Recorder>, seq: u64, pos: [f32; 2]| {
+        let mut ev = crate::session::test_support::event(s, seq, PenPhase::Down, 1.0);
+        ev.surface_position = layer_core::Point { x: pos[0], y: pos[1] };
+        s.pen(ev);
+        s.pen(PenEvent { phase: PenPhase::Up, sequence: seq + 1, ..ev });
+    };
+    let second_tap = |s: &UiSession<Recorder>| -> (f32, f32) {
+        let dabs: Vec<_> = s.engine.backend().recorded_dabs.iter().filter(|d| d.center.y > 200.).copied().collect();
+        assert!(!dabs.is_empty(), "expected second tap dabs");
+        (
+            dabs.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max),
+            dabs.iter().map(|d| d.flow).fold(0.0f32, f32::max),
+        )
+    };
+
+    for (label, move_on_other, up_on_other) in [
+        ("size_stay", false, false),
+        ("size_cross_and_back", true, false),
+        ("size_release_over_strength", true, true),
+    ] {
+        let mut s = desk();
+        s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        let b = take_control(&mut s, ToolbarControl::ColorPicker, [FAR[0] - 80., FAR[1]]);
+        let v = view(&s, b);
+        let size_arc = v.rings.iter().find(|r| r.setting == "size" && r.enabled).unwrap().arc;
+        let flow_arc = v.rings.iter().find(|r| r.setting == "flow" && r.enabled).unwrap().arc;
+        let st_bind = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().clone();
+        let (st_cid, ring_cid) = (cid(90, 1), cid(90, 2));
+        assert!(s.dispatch(ControlInput::down(st_bind.edit, st_cid, 0, UiAction::ToolSettingContact {
+            id: st_bind.field.id.into(), phase: ContactPhase::Down, value: Some(0.25), gesture_id: 0,
+        })).unwrap().control_admitted);
+        s.engine.backend_mut().recorded_dabs.clear();
+        s.renderer_mut().painting_unready = true;
+        tap_at(&mut s, 1, [100., 100.]);
+        let p_down = size_arc.point(0.7);
+        let p_move = if move_on_other { flow_arc.point(0.5) } else { size_arc.point(0.7) };
+        let p_up = if up_on_other { flow_arc.point(0.5) } else { size_arc.point(0.7) };
+        assert!(act(&mut s, BubbleAction::Ring { id: b, phase: ContactPhase::Down, position: p_down, contact: Some(ring_cid) }).unwrap().control_admitted);
+        assert!(act(&mut s, BubbleAction::Ring { id: b, phase: ContactPhase::Move, position: p_move, contact: Some(ring_cid) }).unwrap().control_admitted);
+        assert!(act(&mut s, BubbleAction::Ring { id: b, phase: ContactPhase::Up, position: p_up, contact: Some(ring_cid) }).unwrap().control_admitted);
+        tap_at(&mut s, 3, [300., 300.]);
+        assert!(s.dispatch(ControlInput::cancel(st_cid)).unwrap().control_admitted);
+        s.renderer_mut().painting_unready = false;
+        for f in 1..40 { s.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+        let (r2, f2) = second_tap(&s);
+        assert!((f2 - 0.25).abs() < 0.05, "{label}: second tap must keep held Strength 0.25: r={r2} f={f2}");
+        if !up_on_other {
+            assert!(r2 > 80., "{label}: second tap uses queued Size arc 0.7: r={r2}");
+        }
+        let stored_flow = s.state.tool_settings.iter().find(|f| f.id == st_bind.field.id).unwrap().value;
+        assert!((stored_flow - 1.0).abs() < 1e-3, "{label}: Strength restored to 1.0: {stored_flow}");
+    }
+
+    for (label, up_on_other) in [("strength_cross_and_back", false), ("strength_release_over_size", true)] {
+        let mut s = desk();
+        s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        let b = take_control(&mut s, ToolbarControl::ColorPicker, [FAR[0] - 80., FAR[1]]);
+        let v = view(&s, b);
+        let size_arc = v.rings.iter().find(|r| r.setting == "size" && r.enabled).unwrap().arc;
+        let flow_arc = v.rings.iter().find(|r| r.setting == "flow" && r.enabled).unwrap().arc;
+        let sz_bind = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().clone();
+        let (sz_cid, ring_cid) = (cid(91, 1), cid(91, 2));
+        assert!(s.dispatch(ControlInput::down(sz_bind.edit, sz_cid, 0, UiAction::ToolSettingContact {
+            id: sz_bind.field.id.into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 0,
+        })).unwrap().control_admitted);
+        s.engine.backend_mut().recorded_dabs.clear();
+        s.renderer_mut().painting_unready = true;
+        tap_at(&mut s, 1, [100., 100.]);
+        let p_down = flow_arc.point(0.25);
+        let p_other = size_arc.point(0.7);
+        let p_up = if up_on_other { p_other } else { p_down };
+        assert!(act(&mut s, BubbleAction::Ring { id: b, phase: ContactPhase::Down, position: p_down, contact: Some(ring_cid) }).unwrap().control_admitted);
+        assert!(act(&mut s, BubbleAction::Ring { id: b, phase: ContactPhase::Move, position: p_other, contact: Some(ring_cid) }).unwrap().control_admitted);
+        assert!(act(&mut s, BubbleAction::Ring { id: b, phase: ContactPhase::Up, position: p_up, contact: Some(ring_cid) }).unwrap().control_admitted);
+        tap_at(&mut s, 3, [300., 300.]);
+        assert!(s.dispatch(ControlInput::cancel(sz_cid)).unwrap().control_admitted);
+        s.renderer_mut().painting_unready = false;
+        for f in 1..40 { s.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+        let (r2, f2) = second_tap(&s);
+        assert!(r2 > 18., "{label}: second tap must keep held Size 42: r={r2} f={f2}");
+        if !up_on_other {
+            assert!((f2 - 0.25).abs() < 0.05, "{label}: second tap uses queued Strength arc 0.25: f={f2}");
+        }
+        assert!((s.state.brush.diameter - 18.).abs() < 0.5, "{label}: Size restored to 18: {}", s.state.brush.diameter);
+    }
 }

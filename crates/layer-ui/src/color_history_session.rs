@@ -18,7 +18,6 @@ impl ColorHistories {
     pub(crate) fn contact_matches(&self, scope: ColorContactScope) -> bool { self.contact.as_ref().is_some_and(|c| c.scope == Some(scope)) }
     pub(crate) fn has_unscoped_contact(&self) -> bool { self.contact.as_ref().is_some_and(|c| c.scope.is_none()) }
     pub(crate) fn contact_mask(&self) -> Option<bool> { self.contact.as_ref().map(|c| c.mask) }
-    pub(crate) fn contact_started_transparent(&self) -> Option<bool> { self.contact.as_ref().map(|c| c.start.transparent()) }
     pub(crate) fn committed_colors(&self, mask: bool, live: &ColorState, context: ColorEditContext) -> Option<&ColorState> {
         let c = self.contact.as_ref()?;
         (c.mask == mask && c.start.rgb_space() == live.rgb_space() && c.start.hdr_depth() == live.hdr_depth()
@@ -220,7 +219,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (phase @ (ContactPhase::Down | ContactPhase::Move), Some(action))
                 if scope.accepts(&action) && active == (phase == ContactPhase::Move) =>
             {
-                let places = self.color_places(Some(&action));
+                let places = self.color_places();
                 if phase == ContactPhase::Down {
                     self.color_contact_owned(phase, Some(scope))?;
                 }

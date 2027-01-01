@@ -4426,14 +4426,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.finish_for_validated_choice(&action)?;
             if self.applies_open_mode(&action) { self.prepare_document_action()?; }
         }
-        if self.defer_document_action(&action) { return Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)); }
-        self.dispatch_admitted_action(action, transforming, cropping, revision)
+        if self.defer_document_action_with(&action, edit.places) {
+            let mut change = self.changed(regions::BRUSH | regions::COMMANDS, true);
+            if Self::action_contact(&action).is_some_and(|(id, _)| id.is_some()) { change.control_admitted = true; }
+            return Ok(change);
+        }
+        self.dispatch_admitted_action(action, transforming, cropping, revision, edit.places)
     }
     fn try_color_contact(&mut self, action: UiAction, down: bool, transforming: bool, cropping: bool, revision: u64) -> std::ops::ControlFlow<GateResult<UiChange>, UiAction> {
         let ok = |phase: ContactPhase| (phase == ContactPhase::Down) == down;
         match action {
             UiAction::ScopedColorContact { scope, phase, action } if ok(phase) =>
-                std::ops::ControlFlow::Break(self.scoped_color_contact(scope, phase, action, |s, a| s.dispatch_admitted_action(UiAction::Color { action: a }, transforming, cropping, revision))),
+                std::ops::ControlFlow::Break(self.scoped_color_contact(scope, phase, action, |s, a| s.dispatch_admitted_action(UiAction::Color { action: a }, transforming, cropping, revision, control_offers::EditPlaces::NONE))),
             UiAction::Bubble { action: BubbleAction::Wheel { id, phase, part, position, pointer, contact } } if ok(phase) =>
                 std::ops::ControlFlow::Break(self.bubble_color_admitted(id, phase, Some(part), position, pointer, contact, transforming, cropping, revision)),
             UiAction::Bubble { action: BubbleAction::Intensity { id, phase, position, contact } } if ok(phase) =>
@@ -4441,7 +4445,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             other => std::ops::ControlFlow::Continue(other),
         }
     }
-    fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> GateResult<UiChange> {
+    fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64, admitted_places: control_offers::EditPlaces) -> GateResult<UiChange> {
         let action = match action {
             UiAction::LayerEdit { target, action } => {
                 if !self.layer_target_is_live(target) {
@@ -5744,7 +5748,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.choose_guide(kind)?;
                 return Ok(change.merged(self.changed(DOCUMENT | BRUSH | COMMANDS, true)));
             }
-            UiAction::Bubble { action } => return self.bubble_action(action),
+            UiAction::Bubble { action } => return self.bubble_action_with(action, admitted_places),
             UiAction::DoubleClickTool { control } => {
                 let control = self.state.resolve_group(control, self.state.workspace.layout.fixed_settings()).map_or(control, |(_, _, _, resolved)| resolved);
                 let Some(command) = control.double_click_command() else { return Ok(UiChange::default()); };
@@ -6087,7 +6091,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(self.dispatch(UiAction::SetToolSetting { id: setting.id.into(), value })?);
             }
             UiAction::ToolSettingContact { id, phase, value, gesture_id } => {
-                return self.dispatch_tool_setting_contact(id, phase, value, gesture_id);
+                return self.dispatch_tool_setting_contact(id, phase, value, gesture_id, admitted_places);
             }
             UiAction::SetToolSetting { id, value } => {
                 let (regions, wake, save) = self.apply_tool_setting(id, value, true)?;
@@ -6747,7 +6751,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if after_hold != before_hold {
                 if after_hold.0 != before_hold.0 || after_hold.1 != before_hold.1 || after_hold.2 != before_hold.2 {
                     let (pressure, tilt) = (self.engine.configured_pressure_curve().clone(), self.engine.configured_tilt_curve().clone());
-                    captured.brush = Some(self.capture_brush_start(&event, &pressure, &tilt));
+                    captured.brush = Some(self.capture_brush_start(&event, &pressure, &tilt, None));
                     captured.source = Some(self.engine.contact_settings_ref().source());
                 }
                 if after_hold.3 != before_hold.3 { captured.color = Some(self.state.colors.clone()); }
@@ -8976,9 +8980,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.reconfigure_active_brush_with(true)
     }
 
-    pub(super) fn build_configured_brush(&self) -> Result<layer_core::BrushSnapshot, String> {
+    pub(super) fn build_configured_brush_with(&self, overlay: Option<(u32, bool, &'static str, f32)>) -> Result<layer_core::BrushSnapshot, String> {
         let (id, space) = (self.state.brush.preset, self.engine.document().composition().color.space);
-        let mut brush = self.prepared_brush_in_for(id, space, self.is_erasing())?;
+        let mut brush = self.prepared_brush_with(id, space, self.is_erasing(), overlay)?;
         crate::tool_settings::borrow_second_tip_image(&mut brush);
         if let Some(drag) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == id) {
             let compiled = crate::tools::preview_curve_edit(&mut brush, drag.key, &drag.live_points);
@@ -8988,7 +8992,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(brush)
     }
     pub(super) fn reconfigure_active_brush_with(&mut self, refresh_faces: bool) -> Result<(), String> {
-        let mut brush = self.build_configured_brush()?;
+        let mut brush = self.build_configured_brush_with(None)?;
         if !self.has_active_live_slider() { (self.state.brush.diameter, self.state.brush.opacity) = (brush.diameter, brush.opacity); }
         self.prepare_brush_tips(&mut brush, true)?;
         (brush.diameter, brush.opacity) = (self.state.brush.diameter, self.state.brush.opacity);

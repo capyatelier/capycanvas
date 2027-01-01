@@ -6099,19 +6099,88 @@ fn mouse_toolbar_size_and_finger_panel_strength_follow_session_rule() {
     assert!((mid_size - initial_size).abs() > 1.0, "mouse drag must move Size before finger presses panel Strength: {initial_size} -> {mid_size}");
     assert!(size_at_s2 > mid_size + 0.5, "mouse Size drag must continue to s2: {mid_size} -> {size_at_s2}");
     assert!((final_size - size_at_s2).abs() < 1e-4, "mouse Size drag must keep its s2 value: {size_at_s2} -> {final_size}");
-    assert!((final_strength - initial_strength).abs() < 1e-4, "refused finger Strength press must leave Strength unchanged: {initial_strength} -> {final_strength}");
+    assert!((final_strength - initial_strength).abs() > 0.05, "finger Strength press must run beside Size: {initial_strength} -> {final_strength}");
 
-    let d_t2 = h.touch(2, PointerPhase::Down, st0, 10);
+    let st2 = [strength_r.x + strength_r.width * 0.85, st0[1]];
+    let d_t2 = h.touch(2, PointerPhase::Down, st1, 10);
     apply(&mut h, d_t2);
-    let m_t2 = h.touch(2, PointerPhase::Move, st1, 10);
+    let m_t2 = h.touch(2, PointerPhase::Move, st2, 10);
     apply(&mut h, m_t2);
-    let u_t2 = h.touch(2, PointerPhase::Up, st1, 10);
+    let u_t2 = h.touch(2, PointerPhase::Up, st2, 10);
     apply(&mut h, u_t2);
     h.publish();
     let after_size = h.snap.brush.brush.diameter;
     let after_strength = h.snap.tool_setting(strength_id).expect("strength setting").value;
-    assert!((after_strength - initial_strength).abs() > 0.05, "fresh Strength press after both lift must commit: {initial_strength} -> {after_strength}");
+    assert!((after_strength - final_strength).abs() > 0.05, "fresh Strength press after both lift must move to a new value: {final_strength} -> {after_strength}");
     assert!((after_size - final_size).abs() < 1e-4, "fresh Strength press must leave Size alone: {final_size} -> {after_size}");
+}
+
+#[test]
+fn second_ring_press_refuses_and_republish_retires_only_refused_press() {
+    use layer_ui::{BubbleAction, BubbleGrab, HeaderAction, HeaderItem, HeaderZone, ToolbarControl};
+    let vp = [1600.0, 1000.0];
+    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    h.session.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    h.session.dispatch(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { brush: pb, setting: "size".into() } }).unwrap();
+    h.session.dispatch(HeaderAction::Add {
+        zone: HeaderZone::Left, before: None, item: HeaderItem::Tool { control: ToolbarControl::ColorPicker },
+    }.action()).unwrap();
+    let hid = h.session.state().workspace.layout.header.zones[HeaderZone::Left.index()].last().unwrap().id;
+    for (phase, pos) in [(ContactPhase::Down, [60.0, 20.0]), (ContactPhase::Move, [900.0, 460.0]), (ContactPhase::Up, [900.0, 460.0])] {
+        let _ = h.session.dispatch(UiAction::Bubble {
+            action: BubbleAction::Drag { grab: BubbleGrab::Header { id: hid }, phase, position: pos, viewport: h.viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas },
+        });
+    }
+    for (phase, pos) in [(ContactPhase::Down, [120.0, 200.0]), (ContactPhase::Move, [560.0, 460.0]), (ContactPhase::Up, [560.0, 460.0])] {
+        let _ = h.session.dispatch(UiAction::Bubble {
+            action: BubbleAction::Drag { grab: BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: pb } }, phase, position: pos, viewport: h.viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas },
+        });
+    }
+    sync_repro_host(&mut h);
+    let b1 = h.snap.bubbles.iter().find(|b| b.view.kind == layer_ui::BubbleKind::Brush).unwrap().view.id;
+    let b2 = h.snap.bubbles.iter().find(|b| b.view.kind == layer_ui::BubbleKind::Controls).unwrap().view.id;
+    if h.snap.bubbles.iter().find(|b| b.view.id == b1).unwrap().view.rings.is_empty() {
+        h.session.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: b1, position: [0.0, 0.0] } }).unwrap();
+    }
+    h.session.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+    sync_repro_host(&mut h);
+    let ring_pt = |h: &ReproHarness, bid: u32, setting: &str, frac: f32| {
+        let pres = h.snap.bubbles.iter().find(|b| b.view.id == bid).unwrap();
+        let center = h.snap.bubble_placements.iter().find(|p| p.id == bid).unwrap().center;
+        let arc = pres.view.rings.iter().find(|r| r.setting == setting && r.enabled).unwrap().arc;
+        let pt = arc.point(frac);
+        [center[0] + pt[0], center[1] + pt[1]]
+    };
+    let apply = |h: &mut ReproHarness, out: crate::UiEventOutcome| {
+        for a in out.into_ui_actions() { h.dispatch_user(a); }
+    };
+    let p1_down = ring_pt(&h, b1, "size", 0.35);
+    let p1_move = ring_pt(&h, b1, "size", 0.8);
+    let p2_down = ring_pt(&h, b2, "flow", 0.2);
+    let p2_move = ring_pt(&h, b2, "flow", 0.8);
+    let before_flow = h.snap.tool_setting("flow").expect("flow").value;
+
+    let d1 = h.touch(1, PointerPhase::Down, p1_down, 10);
+    apply(&mut h, d1);
+    h.publish();
+    let d2 = h.touch(2, PointerPhase::Down, p2_down, 10);
+    apply(&mut h, d2);
+    h.publish();
+    let m2 = h.touch(2, PointerPhase::Move, p2_move, 10);
+    apply(&mut h, m2);
+    let u2 = h.touch(2, PointerPhase::Up, p2_move, 10);
+    apply(&mut h, u2);
+    assert!((h.session.state().tool_settings.iter().find(|f| f.id == "flow").unwrap().value - before_flow).abs() < 1e-4, "refused second ring press retired on republish");
+    let m1 = h.touch(1, PointerPhase::Move, p1_move, 10);
+    apply(&mut h, m1);
+    let mid_size = h.session.state().brush.diameter;
+    let u1 = h.touch(1, PointerPhase::Up, p1_move, 10);
+    apply(&mut h, u1);
+    h.publish();
+    assert!((mid_size - 24.0).abs() > 10.0, "first ring stayed alive across second ring refusal and republish: {mid_size}");
+    assert!((h.snap.brush.brush.diameter - mid_size).abs() < 1e-3, "first ring committed after lift");
+    assert!(!h.host.has_pointer_capture(), "no lingering capture after both lift");
 }
 
 #[test]

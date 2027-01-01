@@ -34,6 +34,7 @@ pub(super) struct CapturedPenStart {
     pub(super) color: Option<ColorState>,
     pub(super) guide: Option<GuideStart>,
     pub(super) source: Option<SourceStart>,
+    pub(super) frozen_field: Option<(u32, bool, &'static str, f32)>,
     pub(super) resolved: Option<layer_engine::ContactSettings>,
 }
 impl CapturedPenStart {
@@ -61,6 +62,7 @@ pub(super) struct DeferredEdit {
     pub(super) input: EditInput,
     capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>,
     pub(super) action_seq: Option<u64>,
+    pub(super) places: control_offers::EditPlaces,
 }
 
 #[derive(Default)]
@@ -511,9 +513,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn defer_edit(&mut self, input: EditInput) {
-        self.defer_captured(input, None);
+        self.defer_captured(input, None, control_offers::EditPlaces::NONE);
     }
-    fn defer_captured(&mut self, input: EditInput, capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>) {
+    fn defer_captured(&mut self, input: EditInput, capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>, places: control_offers::EditPlaces) {
         let is_action = matches!(input, EditInput::Action(_));
         let action_seq = is_action.then(|| self.active_dispatch_seq.take()).flatten();
         if matches!(input, EditInput::Pen { .. }) { self.deferred_pen_count += 1; }
@@ -523,15 +525,39 @@ impl<R: CanvasRenderer> UiSession<R> {
             input,
             capture,
             action_seq,
+            places,
         });
     }
     fn pen_edit_with(&self, event: PenEvent, start: Option<Box<CapturedPenStart>>) -> EditInput {
         let outline_map = starts_contact(&event).then(|| self.lasso_snap_distance().and_then(|d| self.lasso_outline_map(d)));
         EditInput::Pen { event, camera: self.state.camera.clone(), pressure: self.engine.configured_pressure_curve().clone(), tilt: self.engine.configured_tilt_curve().clone(), modifiers: self.interaction.modifiers, outline_map, start }
     }
-    fn queued_action_start_deps(&self, action: &UiAction, from_brush_queue: bool, deps: &mut control_offers::StartDeps) {
+    fn held_edit_start_deps(&self, held: &control_offers::HeldEdit) -> control_offers::StartDeps {
+        self.setting_of(held)
+            .map_or_else(|| control_offers::StartDeps::from_places(held.places), |s| self.setting_start_deps(&s.setting_id, held.places))
+    }
+    fn stored_setting_start_deps(&self, unscoped: &UiAction, places: control_offers::EditPlaces) -> Option<control_offers::StartDeps> {
+        let setting = match unscoped {
+            UiAction::ToolSettingContact { id, phase: ContactPhase::Down, .. }
+            | UiAction::SetToolSetting { id, .. }
+            | UiAction::ResetToolSetting { id } => id.as_str(),
+            UiAction::StepToolSetting { id, .. } => self.step_tool_setting_target(id)
+                .or_else(|| (id != "strength").then(|| self.bound_setting(id)).flatten())
+                .map_or(id.as_str(), |f| f.id),
+            UiAction::SetBrushSize { .. } => self.size_setting(),
+            UiAction::SetBrushOpacity { .. } => if self.selection_brush_active() { "selection_brush_opacity" } else { "opacity" },
+            UiAction::SetBrushStrength { .. } => ToolbarNumericBinding::BrushStrength.field(&self.state).map_or("strength", |f| f.id),
+            UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position, .. } } => {
+                return Some(self.bubble_ring_setting(*id, *position)
+                    .map_or_else(|| control_offers::StartDeps::from_places(places), |k| self.setting_start_deps(k, places)));
+            }
+            _ => return None,
+        };
+        Some(self.setting_start_deps(setting, places))
+    }
+    fn queued_action_start_deps(&self, action: &UiAction, stored_places: control_offers::EditPlaces, from_brush_queue: bool, deps: &mut control_offers::StartDeps) {
         use control_offers::StartDeps as S;
-        let classify = |preview: &UiAction, deps: &mut S| {
+        let classify = |preview: &UiAction, places: control_offers::EditPlaces, deps: &mut S| {
             let unscoped = preview.unscoped();
             if from_brush_queue && matches!(unscoped,
                 UiAction::Invoke { command: CommandId::Undo | CommandId::Redo }
@@ -547,33 +573,38 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && context != &if matches!(action, ColorAction::PickWheel { .. }) { self.color_wheel_context() } else { self.color_edit_context() } => return,
                 _ => {}
             }
+            if !places.is_empty() && let Some(start) = self.stored_setting_start_deps(unscoped, places) {
+                *deps = deps.union(start);
+                return;
+            }
             *deps = deps.union(self.edit_action(preview).start);
         };
-        let UiAction::Control { input } = action else { classify(action, deps); return; };
+        let UiAction::Control { input } = action else { classify(action, stored_places, deps); return; };
         match input {
             ControlInput::Cancel { id } | ControlInput::Lost { id } => {
                 if !from_brush_queue && let Some(held) = self.held_edits().into_iter().find(|e| e.id == Some(*id)) {
-                    *deps = deps.union(S::from_places(held.places));
+                    *deps = deps.union(self.held_edit_start_deps(&held));
                 }
             }
             ControlInput::Move { id, .. } | ControlInput::Up { id, .. } => {
                 if from_brush_queue && matches!(input, ControlInput::Up { .. }) { return; }
                 if let Some(held) = self.held_edits().into_iter().find(|e| e.id == Some(*id)) {
-                    *deps = deps.union(S::from_places(held.places));
+                    *deps = deps.union(self.held_edit_start_deps(&held));
+                    return;
                 }
-                if let Some(p) = self.preview_deferred_control_action(input) { classify(p, deps); }
+                if let Some(p) = self.preview_deferred_control_action(input) { classify(p, stored_places, deps); }
             }
             ControlInput::DoubleTap { action, fallback, .. } => {
-                if !action.is_contact_action() { classify(action, deps); }
-                if let Some(fb) = fallback { self.queued_action_start_deps(&UiAction::Control { input: (**fb).clone() }, from_brush_queue, deps); }
+                if !action.is_contact_action() { classify(action, stored_places, deps); }
+                if let Some(fb) = fallback { self.queued_action_start_deps(&UiAction::Control { input: (**fb).clone() }, control_offers::EditPlaces::NONE, from_brush_queue, deps); }
             }
             ControlInput::DoubleTapReset { source, fallback } => {
-                if let Some(p) = self.reset_preview_action(*source) { classify(p, deps); }
-                if let Some(fb) = fallback { self.queued_action_start_deps(&UiAction::Control { input: (**fb).clone() }, from_brush_queue, deps); }
+                if let Some(p) = self.reset_preview_action(*source) { classify(p, stored_places, deps); }
+                if let Some(fb) = fallback { self.queued_action_start_deps(&UiAction::Control { input: (**fb).clone() }, control_offers::EditPlaces::NONE, from_brush_queue, deps); }
             }
-            ControlInput::Down { action, .. } if from_brush_queue => classify(action, deps),
+            ControlInput::Down { action, .. } if from_brush_queue => classify(action, stored_places, deps),
             ControlInput::Activate { .. } | ControlInput::Down { .. } | ControlInput::Tap { .. } | ControlInput::OpenEditor { .. } => {
-                if let Some(p) = self.preview_deferred_control_action(input) { classify(p, deps); }
+                if let Some(p) = self.preview_deferred_control_action(input) { classify(p, stored_places, deps); }
             }
         }
     }
@@ -584,23 +615,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(event) = event {
             if self.finger_tool_pending(event) { deps = deps.union(S::DESTINATION).union(S::BRUSH).union(S::SOURCE); }
             for edit in self.deferred_edits.iter().filter(|e| !self.deferred_edit_retired(e)) {
-                if let EditInput::Action(action) = &edit.input { self.queued_action_start_deps(action, false, &mut deps); }
+                if let EditInput::Action(action) = &edit.input { self.queued_action_start_deps(action, edit.places, false, &mut deps); }
             }
         }
-        for input in self.queued_brush_inputs() {
+        for (input, places) in self.queued_brush_entries() {
             match input {
-                Q::Action(action) => self.queued_action_start_deps(action, true, &mut deps),
+                Q::Action(action) => self.queued_action_start_deps(action, places, true, &mut deps),
                 Q::TipImported { .. } | Q::TextureImported { .. } | Q::ResetBrushes => deps = deps.union(S::BRUSH),
                 Q::CommitSpring | Q::RememberToolSlots | Q::CancelWorkspaceGesture => {}
             }
         }
         deps
     }
-    pub(super) fn capture_brush_start(&mut self, event: &PenEvent, pressure: &layer_engine::PressureCurve, tilt: &layer_engine::TiltCurve) -> CapturedBrushStart {
+    pub(super) fn capture_brush_start(
+        &mut self, event: &PenEvent, pressure: &layer_engine::PressureCurve, tilt: &layer_engine::TiltCurve,
+        overlay: Option<(u32, bool, &'static str, f32)>,
+    ) -> CapturedBrushStart {
         let brush = if self.has_active_live_slider() {
             self.engine.configured_brush().clone()
         } else {
-            let mut b = self.build_configured_brush().unwrap_or_else(|_| self.engine.configured_brush().clone());
+            let mut b = self.build_configured_brush_with(overlay).unwrap_or_else(|_| self.engine.configured_brush().clone());
             b.diameter = b.resolved_diameter();
             b
         };
@@ -639,15 +673,36 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self, captured: &mut CapturedPenStart, event: &PenEvent,
         pressure: &layer_engine::PressureCurve, tilt: &layer_engine::TiltCurve, include_deferred: bool,
     ) {
+        use control_offers::StartDeps as S;
         if captured.resolved.is_some() { return; }
         let mut deps = self.queued_start_deps(include_deferred.then_some(event));
-        if !include_deferred && self.finger_tool_pending(event) { deps = deps.union(control_offers::StartDeps::DESTINATION); }
+        if !include_deferred && self.finger_tool_pending(event) { deps = deps.union(S::DESTINATION); }
         if captured.brush.is_none() && !deps.overlaps(START_BRUSH) {
-            let bs = self.capture_brush_start(event, pressure, tilt);
+            let bs = self.capture_brush_start(event, pressure, tilt, captured.frozen_field);
             if bs.canvas_tool == LayerCanvasTool::Paint && !bs.selection_mask { self.request_brush_assets(&bs.brush); }
             captured.brush = Some(bs);
+        } else if captured.brush.is_none() && captured.frozen_field.is_none()
+            && self.layer_interaction.tool == LayerCanvasTool::Paint && self.selection_masks.target().is_none()
+            && !self.has_active_live_slider() && !deps.overlaps(S::DESTINATION)
+        {
+            let opposite_narrow = |id: &str, expected: control_offers::EditPlaces| {
+                self.controls.active_settings.iter().find(|e| e.setting_id == id
+                    && matches!(&e.kind, control_offers::SettingEditKind::Brush(b) if b.preset == self.state.brush.preset && b.erasing == self.is_erasing()))
+                    .map_or_else(|| self.setting_places_for(id, None) == expected, |e| e.places == expected)
+            };
+            if deps.overlaps(S::STRENGTH) && !deps.overlaps(S::SIZE)
+                && opposite_narrow("size", control_offers::EditPlaces::SIZE)
+                && let Some(v) = self.shown_setting_value("size")
+            {
+                captured.frozen_field = Some((self.state.brush.preset, self.is_erasing(), "size", v));
+            } else if deps.overlaps(S::SIZE) && !deps.overlaps(S::STRENGTH)
+                && let Some(f) = ToolbarNumericBinding::BrushStrength.field(&self.state)
+                && opposite_narrow(f.id, control_offers::EditPlaces::STRENGTH)
+            {
+                captured.frozen_field = Some((self.state.brush.preset, self.is_erasing(), f.id, f.value));
+            }
         }
-        if captured.color.is_none() && !deps.overlaps(control_offers::StartDeps::COLOR) { captured.color = Some(self.state.colors.clone()); }
+        if captured.color.is_none() && !deps.overlaps(S::COLOR) { captured.color = Some(self.state.colors.clone()); }
         if captured.guide.is_none() && !deps.overlaps(START_GUIDE) { captured.guide = Some(self.engine.contact_settings_ref().guide()); }
         if captured.source.is_none() && !deps.overlaps(START_SOURCE) { captured.source = Some(self.engine.contact_settings_ref().source()); }
         if !self.contact_assets_status(event, Some(captured)).0
@@ -881,7 +936,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             match self.region_tap_capture(&event) {
                 Ok(Some(capture)) => {
                     let start = start.or_else(|| starts.then(|| Box::new(self.capture_pen_start(&event))));
-                    self.defer_captured(self.pen_edit_with(event, start), Some((capture, Some(self.layer_interaction.tool))));
+                    self.defer_captured(self.pen_edit_with(event, start), Some((capture, Some(self.layer_interaction.tool))), control_offers::EditPlaces::NONE);
                     if starts { self.sync_stroke_pinned_masks(); }
                     self.refresh_commands();
                     return;
@@ -1282,7 +1337,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_stamp_display(display);
     }
 
-    fn edits_pending(&self, action: &UiAction) -> bool { !self.deferred_edits.is_empty() || self.live_edits_pending(action) }
+    fn edits_pending(&self, action: &UiAction) -> bool {
+        let brush_replay = self.replaying_brush_input()
+            && (configures_brush(action.unscoped()) || held_actions::selects_tool(action.unscoped()));
+        (!brush_replay && !self.deferred_edits.is_empty()) || self.live_edits_pending(action)
+    }
     fn live_edits_pending(&self, action: &UiAction) -> bool {
         let action = action.unscoped();
         let history = matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo });
@@ -1309,11 +1368,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.deferrable(action) && self.edits_pending(action)
     }
-    pub(crate) fn live_queued_actions(&self) -> impl Iterator<Item = &UiAction> {
+    pub(crate) fn live_queued_actions_with_places(&self) -> impl Iterator<Item = (&UiAction, control_offers::EditPlaces)> {
         self.deferred_edits.iter()
             .filter(|edit| !self.deferred_edit_retired(edit))
-            .filter_map(|edit| match &edit.input { EditInput::Action(action) => Some(action), EditInput::Pen { .. } => None })
-            .chain(self.queued_brush_actions())
+            .filter_map(|edit| match &edit.input { EditInput::Action(action) => Some((action, edit.places)), EditInput::Pen { .. } => None })
+            .chain(self.queued_brush_actions_with_places())
+    }
+    pub(crate) fn live_queued_actions(&self) -> impl Iterator<Item = &UiAction> {
+        self.live_queued_actions_with_places().map(|(action, _)| action)
     }
     pub(crate) fn has_deferred_contact(&self, id: ContactId) -> bool {
         self.deferred_edits.iter().any(|edit| !self.deferred_edit_retired(edit)
@@ -1347,30 +1409,29 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn deferred_contact_ended(&self, id: ContactId) -> bool {
         self.contact_key_ended(&ContactKey::Tagged(id))
     }
-    pub(crate) fn open_queued_downs(&self) -> Vec<(&UiAction, control_offers::EditAction)> {
+    pub(crate) fn open_queued_downs(&self) -> Vec<(&UiAction, Option<ContactId>, control_offers::EditPlaces)> {
         let mut open = Vec::new();
-        for action in self.live_queued_actions() {
-            let edit = self.edit_action(action);
+        for (action, places) in self.live_queued_actions_with_places() {
             let Some((k, phase)) = Self::action_contact_key(action) else { continue; };
             match phase {
-                control_offers::EditContactPhase::Down => open.push((k, action, edit)),
-                control_offers::EditContactPhase::End => open.retain(|(ek, _, _)| *ek != k),
+                control_offers::EditContactPhase::Down => open.push((k, action, Self::action_contact(action).and_then(|(id, _)| id), places)),
+                control_offers::EditContactPhase::End => open.retain(|(ek, _, _, _)| *ek != k),
                 control_offers::EditContactPhase::Move => {}
             }
         }
-        open.into_iter().map(|(_, action, edit)| (action, edit)).collect()
+        open.into_iter().map(|(_, action, id, places)| (action, id, places)).collect()
     }
     pub(crate) fn queued_edit_places(&self, ignore_id: Option<ContactId>) -> control_offers::EditPlaces {
         self.open_queued_downs().into_iter()
-            .filter(|(_, e)| !(ignore_id.is_some() && e.contact_id() == ignore_id))
-            .fold(control_offers::EditPlaces::NONE, |acc, (_, e)| acc.union(e.places))
+            .filter(|(_, id, _)| !(ignore_id.is_some() && *id == ignore_id))
+            .fold(control_offers::EditPlaces::NONE, |acc, (_, _, places)| acc.union(places))
     }
     pub(crate) fn defer_control_tail(&mut self, original: UiAction) {
-        self.defer_captured(EditInput::Action(original), None);
+        self.defer_captured(EditInput::Action(original), None, control_offers::EditPlaces::NONE);
         self.sync_stamp_display();
         self.refresh_commands();
     }
-    pub(crate) fn defer_control_action(&mut self, original: &UiAction, preview: &UiAction) -> bool {
+    pub(crate) fn defer_control_action(&mut self, original: &UiAction, preview: &UiAction, places: control_offers::EditPlaces) -> bool {
         if held_actions::selects_tool(preview) { self.cancel_held_taps(); }
         if !self.deferrable(preview) { return false; }
         if !configures_brush(preview) { self.cancel_selection_contact(); }
@@ -1390,13 +1451,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((Some(id), control_offers::EditContactPhase::Down)) = Self::action_contact(original) {
             self.controls.record_contact(id);
         }
-        self.defer_captured(EditInput::Action(original.clone()), capture.map(|capture| (capture, None)));
+        let stored = match Self::action_contact(original) {
+            Some((_, control_offers::EditContactPhase::Move | control_offers::EditContactPhase::End)) => control_offers::EditPlaces::NONE,
+            _ => places,
+        };
+        self.defer_captured(EditInput::Action(original.clone()), capture.map(|capture| (capture, None)), stored);
         self.sync_stamp_display();
         self.refresh_commands();
         true
     }
     pub(super) fn defer_document_action(&mut self, action: &UiAction) -> bool {
-        self.defer_control_action(action, action)
+        self.defer_control_action(action, action, control_offers::EditPlaces::NONE)
+    }
+    pub(super) fn defer_document_action_with(&mut self, action: &UiAction, places: control_offers::EditPlaces) -> bool {
+        self.defer_control_action(action, action, places)
     }
     fn action_capture(&mut self, action: &UiAction) -> Result<Option<layer_engine::WetCapture>, String> {
         if let Some(command @ (CommandId::Undo | CommandId::Redo)) = mode_command(action) {

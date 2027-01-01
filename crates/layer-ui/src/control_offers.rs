@@ -543,12 +543,15 @@ pub(crate) struct EditPlaces(u8);
 
 impl EditPlaces {
     pub const NONE: Self = Self(0);
-    pub const BRUSH: Self = Self(1 << 0);
+    pub const SIZE: Self = Self(1 << 0);
     pub const COLOR: Self = Self(1 << 1);
     pub const DRAWING: Self = Self(1 << 2);
     pub const PRESSURE: Self = Self(1 << 3);
     pub const TILT: Self = Self(1 << 4);
     pub const BRUSH_CURVE: Self = Self(1 << 5);
+    pub const STRENGTH: Self = Self(1 << 6);
+    pub const RING: Self = Self(1 << 7);
+    pub const BRUSH: Self = Self(Self::SIZE.0 | Self::STRENGTH.0);
     pub const fn is_empty(self) -> bool { self.0 == 0 }
     pub const fn overlaps(self, other: Self) -> bool { (self.0 & other.0) != 0 }
     pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
@@ -570,21 +573,21 @@ pub(crate) struct StartDeps(u8);
 impl StartDeps {
     pub const NONE: Self = Self(0);
     pub const DESTINATION: Self = Self(1 << 0);
-    pub const BRUSH: Self = Self(1 << 1);
+    pub const SIZE: Self = Self(1 << 1);
     pub const COLOR: Self = Self(1 << 2);
     pub const GUIDE: Self = Self(1 << 3);
     pub const SOURCE: Self = Self(1 << 4);
-    pub const ALL: Self = Self(0b1_1111);
+    pub const STRENGTH: Self = Self(1 << 5);
+    pub const BRUSH: Self = Self(Self::SIZE.0 | Self::STRENGTH.0);
+    pub const ALL: Self = Self(0b11_1111);
     pub const fn overlaps(self, other: Self) -> bool { (self.0 & other.0) != 0 }
     pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
     pub const fn from_places(places: EditPlaces) -> Self {
         let mut s = 0u8;
-        if places.overlaps(EditPlaces::BRUSH.union(EditPlaces::BRUSH_CURVE).union(EditPlaces::PRESSURE).union(EditPlaces::TILT)) {
-            s |= Self::BRUSH.0;
-        }
-        if places.overlaps(EditPlaces::COLOR) {
-            s |= Self::COLOR.0;
-        }
+        if places.overlaps(EditPlaces::SIZE) { s |= Self::SIZE.0; }
+        if places.overlaps(EditPlaces::STRENGTH) { s |= Self::STRENGTH.0; }
+        if places.overlaps(EditPlaces::BRUSH_CURVE.union(EditPlaces::PRESSURE).union(EditPlaces::TILT)) { s |= Self::BRUSH.0; }
+        if places.overlaps(EditPlaces::COLOR) { s |= Self::COLOR.0; }
         Self(s)
     }
 }
@@ -600,7 +603,6 @@ impl EditAction {
     pub const fn contact(id: Option<ContactId>, phase: EditContactPhase, places: EditPlaces) -> Self {
         Self { contact: Some((id, phase)), places, start: StartDeps::from_places(places) }
     }
-    pub const fn contact_id(self) -> Option<ContactId> { match self.contact { Some((id, _)) => id, None => None } }
     pub const fn down_id(self) -> Option<ContactId> { match self.contact { Some((id, EditContactPhase::Down)) => id, Some((_, EditContactPhase::Move | EditContactPhase::End)) | None => None } }
 }
 
@@ -1216,7 +1218,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     fn published_active_contacts(&self) -> Box<[ContactId]> {
         let mut ids = Vec::new();
         for id in self.held_edits().into_iter().filter_map(|e| e.id)
-            .chain(self.open_queued_downs().into_iter().filter_map(|(_, edit)| edit.contact_id()))
+            .chain(self.open_queued_downs().into_iter().filter_map(|(_, id, _)| id))
         {
             if !self.deferred_contact_ended(id) && !ids.contains(&id) {
                 ids.push(id);
@@ -1411,12 +1413,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn held_edits(&self) -> Vec<HeldEdit> {
         let mut held = Vec::new();
-        let ring = self.bubble_state.ring_info();
-        if let Some((_, setting, _, id)) = ring {
-            held.push(HeldEdit { owner: Owner::Ring, id, places: self.setting_places(setting), surface: None });
+        if let Some((_, setting, key, id)) = self.bubble_state.ring_info() {
+            let places = self.controls.setting(key).map_or_else(|| self.setting_places(setting), |e| e.places).union(EditPlaces::RING);
+            held.push(HeldEdit { owner: Owner::Ring, id, places, surface: None });
         }
         held.extend(self.controls.active_settings.iter().filter(|e| !e.ring_owned)
-            .map(|e| HeldEdit { owner: Owner::Setting(e.id), id: (!e.legacy_zero).then_some(e.id), places: self.setting_places(&e.setting_id), surface: Some(e.surface) }));
+            .map(|e| HeldEdit { owner: Owner::Setting(e.id), id: (!e.legacy_zero).then_some(e.id), places: e.places, surface: Some(e.surface) }));
         if let Some(e) = &self.controls.active_effect {
             held.push(HeldEdit { owner: Owner::Effect, id: Some(e.id), places: EditPlaces::DRAWING, surface: Some(e.surface) });
         } else if self.effect_gesture.is_some() || self.layer_interaction.gradient_before.is_some() || self.selection_masks.quick_property_gesture.is_some() {
@@ -1450,91 +1452,69 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn setting_places(&self, id: &str) -> EditPlaces {
+        self.setting_places_for(id, self.controls.acting)
+    }
+
+    pub(crate) fn setting_places_for(&self, id: &str, surface: Option<ControlSurface>) -> EditPlaces {
         use crate::session::SettingRoute::*;
         match self.setting_route(id) {
             Simplify | TextBend | OutlineWidth | TextSize | BalloonMargin | Liquify | Tonal | Transform | Crop | RefineEdge | GuideLook | Ruler => EditPlaces::DRAWING,
-            FigurePen(_) | CorrectLine | DryingTime | Region | SelectionBrush | Selection | Figure | Brush => {
+            FigurePen(_) | CorrectLine | DryingTime | Region | SelectionBrush | Selection | Figure => {
                 if self.refining_edge() { EditPlaces::DRAWING } else { EditPlaces::BRUSH }
             }
-        }
-    }
-
-    pub(crate) fn setting_start(&self, id: &str) -> StartDeps {
-        if matches!(self.setting_route(id), crate::session::SettingRoute::Ruler) {
-            StartDeps::GUIDE
-        } else {
-            StartDeps::from_places(self.setting_places(id))
-        }
-    }
-
-    fn vector_paint_mode(&self) -> bool {
-        self.selection_masks.target().is_none()
-            && self.painter_vector_layer().is_some()
-            && self.layer_interaction.tool == LayerCanvasTool::Paint
-    }
-
-    pub(crate) fn color_contact_places(&self) -> EditPlaces {
-        let mut places = EditPlaces::COLOR;
-        if self.color_history.contact_mask() == Some(false) {
-            if self.restyling_vector_paths().is_some() || self.typing.open() {
-                places = places.union(EditPlaces::DRAWING);
-            }
-            if self.vector_paint_mode()
-                && self.color_history.contact_started_transparent().is_some_and(|t| t != self.state.colors.transparent())
-            {
-                places = places.union(EditPlaces::BRUSH);
+            Brush => {
+                if self.refining_edge() { return EditPlaces::DRAWING; }
+                let preset = self.state.brush.preset;
+                if self.edit_last_stroke.enabled && self.engine.live_edit_preset_id() == Some(preset) {
+                    return EditPlaces::BRUSH.union(EditPlaces::DRAWING);
+                }
+                if !tool_settings::is_working_setting(id) { return EditPlaces::BRUSH; }
+                let linked = self.prepared_brush_in_for(preset, self.engine.document().composition().color.space, self.is_erasing())
+                    .ok().is_some_and(|b| {
+                        self.brush_tip_link_origin(&b, preset, id, surface).is_some()
+                            || tool_settings::written(id, tool_settings::value(&b, id).unwrap_or(0.0), &b).len() != 1
+                    });
+                if linked { EditPlaces::BRUSH } else if id == "size" { EditPlaces::SIZE } else { EditPlaces::STRENGTH }
             }
         }
-        places
     }
 
-    pub(crate) fn bubble_color_places(&self, is_wheel: bool) -> EditPlaces {
-        let mut places = EditPlaces::COLOR;
-        if self.selection_masks.target().is_none() {
-            if self.restyling_vector_paths().is_some() || self.typing.open() {
-                places = places.union(EditPlaces::DRAWING);
-            }
-            if is_wheel && self.vector_paint_mode() && self.state.colors.transparent() {
-                places = places.union(EditPlaces::BRUSH);
-            }
-        }
-        places
+    pub(crate) fn setting_start_deps(&self, id: &str, places: EditPlaces) -> StartDeps {
+        if matches!(self.setting_route(id), crate::session::SettingRoute::Ruler) { StartDeps::GUIDE } else { StartDeps::from_places(places) }
     }
-
-    pub(crate) fn color_places(&self, action: Option<&ColorAction>) -> EditPlaces {
-        let mut places = EditPlaces::COLOR;
-        if self.selection_masks.target().is_none() {
-            if self.restyling_vector_paths().is_some() || self.typing.open() {
-                places = places.union(EditPlaces::DRAWING);
-            }
-            if self.vector_paint_mode() {
-                let transparent = self.state.colors.transparent();
-                let flips = match action {
-                    None => transparent,
-                    Some(ColorAction::ToggleTransparent) => true,
-                    Some(ColorAction::Select { slot }) => (*slot == ColorSlot::Transparent) != transparent,
-                    Some(ColorAction::QuickColor { .. }
-                        | ColorAction::SetSlot { .. }
-                        | ColorAction::SetSlotIntensity { .. }
-                        | ColorAction::Definition { .. }
-                        | ColorAction::PickWheel { .. }
-                        | ColorAction::Reset
-                        | ColorAction::Library { action: ColorLibraryAction::Use { .. } }) => transparent,
-                    Some(_) => false,
-                };
-                if flips { places = places.union(EditPlaces::BRUSH); }
-            }
-        }
-        places
+    fn setting_edit_places_and_start(&self, id: &str, surface: Option<ControlSurface>) -> (EditPlaces, StartDeps) {
+        let p = self.setting_places_for(id, surface);
+        (p, self.setting_start_deps(id, p))
     }
+    fn reset_setting_places_and_start(&self, id: &str, surface: Option<ControlSurface>) -> (EditPlaces, StartDeps) {
+        if id == "liquify_amount" || id == text_balloon::BALLOON_MARGIN { return self.setting_edit_places_and_start(id, surface); }
+        let wide = EditPlaces::BRUSH.union(EditPlaces::BRUSH_CURVE);
+        if crate::brush_settings::TipTarget::for_setting(id).is_some_and(|(_, order)| order)
+            || crate::brush_settings::PictureColorTarget::for_setting(id).is_some()
+        { return (wide, StartDeps::BRUSH); }
+        let stored = tool_settings::stored(id, self.engine.configured_brush());
+        if tool_settings::is_second_tip_setting(stored) { return (EditPlaces::BRUSH, StartDeps::BRUSH); }
+        if stored == tool_settings::THINNEST_LINE
+            || (surface != Some(ControlSurface::BrushSettings) && tool_settings::other_tip(stored, self.engine.configured_brush()).is_some())
+        { return (wide, StartDeps::BRUSH); }
+        self.setting_edit_places_and_start(stored, surface)
+    }
+    fn color_places_for(&self, mask: bool) -> EditPlaces {
+        if !mask && (self.restyling_vector_paths().is_some() || self.typing.open()) { EditPlaces::COLOR.union(EditPlaces::DRAWING) } else { EditPlaces::COLOR }
+    }
+    pub(crate) fn color_contact_places(&self) -> EditPlaces { self.color_places_for(self.color_history.contact_mask() != Some(false)) }
+    pub(crate) fn color_places(&self) -> EditPlaces { self.color_places_for(self.selection_masks.target().is_some()) }
 
-    pub(crate) fn edit_action(&self, action: &UiAction) -> EditAction { Self::classify_edit_action(Some(self), action) }
-    pub(crate) fn action_contact(action: &UiAction) -> Option<(Option<ContactId>, EditContactPhase)> { Self::classify_edit_action(None, action).contact }
+    pub(crate) fn edit_action_on(&self, action: &UiAction, surface: Option<ControlSurface>) -> EditAction {
+        Self::classify_edit_action(Some(self), action, surface.or(self.controls.acting))
+    }
+    pub(crate) fn edit_action(&self, action: &UiAction) -> EditAction { self.edit_action_on(action, None) }
+    pub(crate) fn action_contact(action: &UiAction) -> Option<(Option<ContactId>, EditContactPhase)> { Self::classify_edit_action(None, action, None).contact }
     pub fn action_changes_active_contacts(&self, action: &UiAction) -> bool {
         matches!(Self::action_contact(action), Some((Some(_), EditContactPhase::Down | EditContactPhase::End)))
     }
 
-    fn classify_edit_action(session: Option<&Self>, action: &UiAction) -> EditAction {
+    fn classify_edit_action(session: Option<&Self>, action: &UiAction, surface: Option<ControlSurface>) -> EditAction {
         use {
             BrushLibraryAction as Bl, BrushSettingsAction as B, BubbleAction as Bu, ColorAction as Co, ColorLibraryAction as Cl, CommandId as C,
             ControlInput as Ci, CurveEditorAction as Ca, CurveEditorTarget as Ct, EditContactPhase as Ep, EditPlaces as P, EffectAction as E,
@@ -1543,28 +1523,29 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         };
         let on_down = |p: Ep, f: &dyn Fn(&Self) -> P| if p == Ep::Down { session.map_or(P::NONE, f) } else { P::NONE };
         let tool_start = S::DESTINATION.union(S::BRUSH).union(S::SOURCE);
+        let write_ps = |(p, s)| EditAction::write(p).with_start(s);
         match action {
             A::Control { input } => match input {
-                Ci::Down { id, action, .. } => {
-                    let inner = session.map_or(EditAction::NONE, |s| s.edit_action(action));
+                Ci::Down { source, id, action, .. } => {
+                    let inner = Self::classify_edit_action(session, action, ControlSurface::from_u32(source.surface).or(surface));
                     EditAction::contact(Some(*id), Ep::Down, inner.places).with_start(inner.start)
                 }
-                Ci::Move { id, action } => EditAction::contact(Some(*id), Ep::Move, P::NONE).with_start(session.map_or(S::NONE, |s| s.edit_action(action).start)),
-                Ci::Up { id, action } => EditAction::contact(Some(*id), Ep::End, P::NONE).with_start(session.map_or(S::NONE, |s| s.edit_action(action).start)),
+                Ci::Move { id, action } => EditAction::contact(Some(*id), Ep::Move, P::NONE).with_start(Self::classify_edit_action(session, action, surface).start),
+                Ci::Up { id, action } => EditAction::contact(Some(*id), Ep::End, P::NONE).with_start(Self::classify_edit_action(session, action, surface).start),
                 Ci::Cancel { id } | Ci::Lost { id } => EditAction::contact(Some(*id), Ep::End, P::NONE),
                 Ci::DoubleTap { fallback, .. } | Ci::DoubleTapReset { fallback, .. } => {
                     fallback.as_deref().map_or(EditAction::NONE, |fb| EditAction::contact(fb.contact_id(), Ep::End, P::NONE))
                 }
-                Ci::Activate { action, .. } => EditAction::start_only(session.map_or(S::NONE, |s| s.edit_action(action).start)),
+                Ci::Activate { source, action } => EditAction::start_only(Self::classify_edit_action(session, action, ControlSurface::from_u32(source.surface).or(surface)).start),
                 Ci::Tap { .. } | Ci::OpenEditor { .. } => EditAction::NONE,
             },
             A::LayerEdit { action, .. } => {
-                let inner = session.map_or(EditAction::NONE, |s| s.edit_action(action));
+                let inner = Self::classify_edit_action(session, action, surface);
                 EditAction::write(inner.places).with_start(inner.start)
             }
             A::Phone { action } => match action {
                 Ph::MenuActivate { action, .. } => {
-                    let inner = session.map_or(EditAction::NONE, |s| s.edit_action(action));
+                    let inner = Self::classify_edit_action(session, action, surface);
                     EditAction::write(inner.places).with_start(inner.start)
                 }
                 Ph::Tool { .. } | Ph::ActivateTile { .. } => EditAction::start_only(tool_start),
@@ -1574,22 +1555,29 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             },
             A::ToolSettingContact { id, phase, gesture_id, .. } => {
                 let p = Ep::from_contact(*phase);
-                let places = on_down(p, &|s| if id == "liquify_amount" || s.tool_setting_offered(id) || s.bound_setting(id).is_some() { s.setting_places(id) } else { P::NONE });
-                EditAction::contact(Self::setting_contact_id(*gesture_id), p, places).with_start(session.map_or(S::NONE, |s| s.setting_start(id)))
-            }
-            A::SetToolSetting { id, .. } | A::ResetToolSetting { id } => {
-                EditAction::write(session.map_or(P::NONE, |s| s.setting_places(id))).with_start(session.map_or(S::NONE, |s| s.setting_start(id)))
-            }
-            A::StepToolSetting { id, .. } => {
+                let cid = Self::setting_contact_id(*gesture_id);
                 let (places, start) = session.map_or((P::NONE, S::NONE), |s| {
-                    let r = s.step_tool_setting_target(id).or_else(|| (id != "strength").then(|| s.bound_setting(id)).flatten()).map_or(id.as_str(), |f| f.id);
-                    (s.setting_places(r), s.setting_start(r))
+                    if p == Ep::Down {
+                        let (pl, st) = s.setting_edit_places_and_start(id, surface);
+                        let down_places = if id == "liquify_amount" || s.tool_setting_offered(id) || s.bound_setting(id).is_some() { pl } else { P::NONE };
+                        (down_places, st)
+                    } else if let Some(edit) = s.controls.active_settings.iter().find(|e| !e.ring_owned && e.setting_id == *id && cid.map_or(e.legacy_zero, |c| !e.legacy_zero && e.id == c)) {
+                        (P::NONE, s.setting_start_deps(id, edit.places))
+                    } else {
+                        (P::NONE, S::NONE)
+                    }
                 });
-                EditAction::write(places).with_start(start)
+                EditAction::contact(cid, p, places).with_start(start)
             }
-            A::SetBrushSize { .. } => EditAction::write(session.map_or(P::NONE, |s| s.setting_places(s.size_setting()))),
-            A::SetBrushOpacity { .. } => EditAction::write(P::BRUSH),
-            A::SetBrushStrength { .. } => EditAction::write(session.map_or(P::NONE, |s| ToolbarNumericBinding::BrushStrength.field(&s.state).map_or(P::BRUSH, |f| s.setting_places(f.id)))),
+            A::SetToolSetting { id, .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| s.setting_edit_places_and_start(id, surface))),
+            A::ResetToolSetting { id } => write_ps(session.map_or((P::NONE, S::NONE), |s| s.reset_setting_places_and_start(id, surface))),
+            A::StepToolSetting { id, .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| {
+                let r = s.step_tool_setting_target(id).or_else(|| (id != "strength").then(|| s.bound_setting(id)).flatten()).map_or(id.as_str(), |f| f.id);
+                s.setting_edit_places_and_start(r, surface)
+            })),
+            A::SetBrushSize { .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| s.setting_edit_places_and_start(s.size_setting(), None))),
+            A::SetBrushOpacity { .. } => write_ps(session.map_or((P::BRUSH, S::BRUSH), |s| s.setting_edit_places_and_start(if s.selection_brush_active() { "selection_brush_opacity" } else { "opacity" }, None))),
+            A::SetBrushStrength { .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| ToolbarNumericBinding::BrushStrength.field(&s.state).map_or((P::BRUSH, S::BRUSH), |f| s.setting_edit_places_and_start(f.id, None)))),
             A::BrushSettings { action } => match action {
                 B::ResetSetting { .. } | B::ResetAll | B::SetPenCurve { .. } | B::ChooseCurve { .. } | B::UseSharedCurve { .. } | B::AddPenBinding { .. }
                 | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetType { .. } | B::UpdateDefault => EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)),
@@ -1661,31 +1649,50 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             A::Ruler { .. } => EditAction::write(P::DRAWING).with_start(S::GUIDE),
             A::SetLayerOpacity { .. } | A::PropertyColorMenu { .. } | A::PropertyColorValue { .. } | A::GradientColorMenu { .. } | A::GradientColorValue { .. }
             | A::Tonal { .. } | A::TransformReference { .. } => EditAction::write(P::DRAWING),
-            A::SetColor { .. } => EditAction::write(session.map_or(P::NONE, |s| s.color_places(None))),
-            A::ColorContact { phase } => { let p = Ep::from_contact(*phase); EditAction::contact(None, p, on_down(p, &|s| s.color_places(None))).with_start(S::COLOR) }
-            A::ScopedColorContact { scope, phase, action } => { let p = Ep::from_contact(*phase); EditAction::contact(scope.contact(), p, on_down(p, &|s| s.color_places(action.as_ref()))).with_start(S::COLOR) }
+            A::SetColor { .. } => EditAction::write(session.map_or(P::NONE, Self::color_places)),
+            A::ColorContact { phase } => { let p = Ep::from_contact(*phase); EditAction::contact(None, p, on_down(p, &Self::color_places)).with_start(S::COLOR) }
+            A::ScopedColorContact { scope, phase, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(scope.contact(), p, on_down(p, &Self::color_places)).with_start(S::COLOR) }
             A::Color { action } | A::ColorEdit { action, .. } => match action {
                 Co::ToggleReadout | Co::EditorMemory { .. } => EditAction::NONE,
                 Co::Undo | Co::Redo => EditAction::write(P::COLOR),
                 Co::Library { action: Cl::Use { .. } } | Co::QuickColor { .. } | Co::HdrIntensity { .. } | Co::StepHdrIntensity { .. } | Co::SetSlot { .. }
                 | Co::SetSlotIntensity { .. } | Co::Definition { .. } | Co::Select { .. } | Co::ToggleTransparent | Co::Swap | Co::Reset | Co::Shape { .. }
-                | Co::PickWheel { .. } => EditAction::write(session.map_or(P::NONE, |s| s.color_places(Some(action)))),
+                | Co::PickWheel { .. } => EditAction::write(session.map_or(P::NONE, Self::color_places)),
                 Co::Library { action: Cl::NameCurrent { .. } | Cl::SelectPalette { .. } | Cl::Import { .. } | Cl::CreatePalette { .. } | Cl::RenamePalette { .. }
                     | Cl::RemovePalette { .. } | Cl::Store { .. } | Cl::Rename { .. } | Cl::Remove { .. } | Cl::Reorder { .. } | Cl::UndoReorder { .. } | Cl::RedoReorder { .. } } => EditAction::NONE,
             },
             A::Bubble { action } => match action {
                 Bu::Ring { id, phase, position, contact } => {
                     let p = Ep::from_contact(*phase);
-                    let start = session.and_then(|s| s.bubble_ring_setting(*id, *position).map(|k| s.setting_start(k))).unwrap_or(S::BRUSH);
-                    EditAction::contact(*contact, p, on_down(p, &|s| s.bubble_ring_setting(*id, *position).map_or(P::NONE, |k| s.setting_places(k)))).with_start(start)
+                    let (places, start) = session.map_or((P::NONE, S::NONE), |s| {
+                        if p == Ep::Down {
+                            match s.bubble_ring_setting(*id, *position) {
+                                Some(k) => { let (pl, st) = s.setting_edit_places_and_start(k, None); (pl.union(P::RING), st) }
+                                None => (P::NONE, S::BRUSH),
+                            }
+                        } else if let Some((_, setting, key, _)) = s.bubble_state.ring_info().filter(|(rid, _, _, cid)| *rid == *id && *cid == *contact) {
+                            (P::NONE, s.setting_start_deps(setting, s.controls.setting(key).map_or_else(|| s.setting_places(setting), |e| e.places)))
+                        } else {
+                            (P::NONE, S::NONE)
+                        }
+                    });
+                    EditAction::contact(*contact, p, places).with_start(start)
                 }
                 Bu::ResetRing { id, position } => EditAction::start_only(
-                    session.and_then(|s| s.bubble_ring_setting(*id, *position).map(|k| s.setting_start(k))).unwrap_or(S::BRUSH)
+                    session.and_then(|s| s.bubble_ring_setting(*id, *position).map(|k| s.reset_setting_places_and_start(k, None).1)).unwrap_or(S::BRUSH)
                 ),
-                Bu::Wheel { id, phase, position, contact, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, true, *position) { s.bubble_color_places(true) } else { P::NONE })).with_start(S::COLOR) }
-                Bu::Intensity { id, phase, position, contact } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, false, *position) { s.bubble_color_places(false) } else { P::NONE })).with_start(S::COLOR) }
-                Bu::AfterCancel { contact, .. } => EditAction::contact(Some(*contact), Ep::End, P::NONE).with_start(S::COLOR),
-                Bu::SetIntensity { .. } => EditAction::write(session.map_or(P::NONE, |s| s.color_places(None))),
+                Bu::Wheel { id, phase, position, contact, .. } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, true, *position) { s.color_places() } else { P::NONE })).with_start(S::COLOR) }
+                Bu::Intensity { id, phase, position, contact } => { let p = Ep::from_contact(*phase); EditAction::contact(*contact, p, on_down(p, &|s| if s.bubble_color_down_valid(*id, false, *position) { s.color_places() } else { P::NONE })).with_start(S::COLOR) }
+                Bu::AfterCancel { contact, then } => {
+                    let start = session.map_or(S::NONE, |s| {
+                        let owner = if let Some((_, setting, key, _)) = s.bubble_state.ring_info().filter(|(_, _, _, cid)| *cid == Some(*contact)) {
+                            s.setting_start_deps(setting, s.controls.setting(key).map_or_else(|| s.setting_places(setting), |e| e.places))
+                        } else if s.bubble_state.wheel_contact_id() == Some(*contact) { S::COLOR } else { S::NONE };
+                        owner.union(s.edit_action(&UiAction::Bubble { action: (**then).clone() }).start)
+                    });
+                    EditAction::contact(Some(*contact), Ep::End, P::NONE).with_start(start)
+                }
+                Bu::SetIntensity { .. } => EditAction::write(session.map_or(P::NONE, Self::color_places)),
                 Bu::Tap { .. } | Bu::Choose { .. } => EditAction::start_only(tool_start),
                 Bu::Drag { .. } | Bu::Beads { .. } | Bu::PutBack { .. } | Bu::PutBackAll | Bu::SetOptions { .. }
                 | Bu::ToggleSliders { .. } | Bu::Option { .. } | Bu::ToggleRingSetting { .. } | Bu::Palette { .. } | Bu::Resize { .. } | Bu::Properties { .. } | Bu::Close { .. } | Bu::MeasureCard { .. } => EditAction::NONE,
@@ -1825,10 +1832,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
 
     fn resolve_down(&self, source: ControlRef, id: ContactId, turn: u64, action: &UiAction) -> Option<ResolvedDown> {
-        self.resolve_down_in(source, id, turn, action, false)
+        let (surface, trial_serial, tap, known) = self.validate_down_in(source, id, turn, action, false)?;
+        let places = known.unwrap_or_else(|| self.setting_places_for(setting_parts(action).unwrap().0, Some(surface)));
+        Some(ResolvedDown { surface, trial_serial, tap, places })
     }
 
-    fn resolve_down_in(&self, source: ControlRef, id: ContactId, turn: u64, action: &UiAction, from_deferred: bool) -> Option<ResolvedDown> {
+    fn validate_down_in(&self, source: ControlRef, id: ContactId, turn: u64, action: &UiAction, from_deferred: bool) -> Option<(ControlSurface, Option<u64>, BarTap, Option<EditPlaces>)> {
         let id_ok = if from_deferred {
             !self.has_active_contact(id) && !self.has_queued_brush_contact(id)
         } else {
@@ -1842,7 +1851,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let trial_serial = match target { ControlTarget::FilterBar { trial_serial, .. } => Some(*trial_serial), _ => None };
         let places = if let Some((setting_id, value)) = setting_parts(action) {
             if value.is_some_and(|v| !v.is_finite()) || (setting_id == "liquify_amount" && self.operation.liquify.is_none()) { return None; }
-            self.setting_places(setting_id)
+            None
         } else if let UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, action: CurveEditorAction::Contact { epoch, point, extent, .. } } = action {
             if point.iter().any(|v| !v.is_finite())
                 || extent.iter().any(|v| !v.is_finite() || *v <= 0.0)
@@ -1851,7 +1860,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             {
                 return None;
             }
-            EditPlaces::BRUSH_CURVE
+            Some(EditPlaces::BRUSH_CURVE)
         } else {
             let effect = effect_phase_action(ContactPhase::Down, action.clone())?;
             effect_edit_kind(&effect, trial_serial)?;
@@ -1870,13 +1879,13 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                         || matches!(edit, GradientEdit::Stop { position, .. } if !position.is_finite()) => return None,
                 _ => {}
             }
-            EditPlaces::DRAWING
+            Some(EditPlaces::DRAWING)
         };
         let tap = BarTap {
             instance: control_instance_key(surface, target, offer),
             carry: offer.group.and_then(|g| Some((g, self.bar_tap_owner(surface)?))),
         };
-        Some(ResolvedDown { surface, trial_serial, tap, places })
+        Some((surface, trial_serial, tap, places))
     }
 
     pub(crate) fn preview_control_action<'a>(&'a self, input: &'a ControlInput) -> Option<&'a UiAction> {
@@ -1906,19 +1915,19 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 if self.follows_last_tap(*source, presented) { plan.preview_action() }
                 else { fallback.as_deref().and_then(|fb| self.preview_control_action_in(fb, from_deferred)) }
             }
-            ControlInput::Down { source, id, turn, action } => self.resolve_down_in(*source, *id, *turn, action, from_deferred).map(|_| action.as_ref()),
+            ControlInput::Down { source, id, turn, action } => self.validate_down_in(*source, *id, *turn, action, from_deferred).map(|_| action.as_ref()),
             ControlInput::Move { id, action } | ControlInput::Up { id, action } => (self.controls.has_active_control_edit(*id) && is_valid_contact_payload(action)).then_some(action.as_ref()),
             ControlInput::Tap { .. } | ControlInput::OpenEditor { .. } | ControlInput::Cancel { .. } | ControlInput::Lost { .. } => None,
         }
     }
 
     fn note_admitted_control(&mut self) { self.engine.complete_liquify_momentum(); self.engine.backend_mut().shader_input(); }
-    fn prepare_or_defer_control(&mut self, original: &UiAction, action: &UiAction) -> GateResult<Option<UiChange>> {
+    fn prepare_or_defer_control(&mut self, original: &UiAction, action: &UiAction, places: EditPlaces) -> GateResult<Option<UiChange>> {
         if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition {
             self.finish_for_validated_choice(action)?;
             if self.applies_open_mode(action) { self.prepare_document_action()?; }
         }
-        Ok(self.defer_control_action(original, action).then(|| self.changed(regions::BRUSH | regions::COMMANDS, true)))
+        Ok(self.defer_control_action(original, action, places).then(|| self.changed(regions::BRUSH | regions::COMMANDS, true)))
     }
     fn mark_admitted(mut res: GateResult<UiChange>) -> GateResult<UiChange> { if let Ok(c) = &mut res { c.control_admitted = true; } res }
 
@@ -1929,11 +1938,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         result
     }
 
-    fn reset_plan_places(&self, plan: &ResetPlan) -> EditPlaces {
+    fn reset_plan_places(&self, plan: &ResetPlan, surface: Option<ControlSurface>) -> EditPlaces {
+        let one = |a: &UiAction| Self::classify_edit_action(Some(self), a, surface).places;
         match plan {
-            ResetPlan::Action(a) => self.edit_action(a).places,
-            ResetPlan::ToggleTo { invoke, .. } => self.edit_action(invoke).places,
-            ResetPlan::Compound(actions) => actions.iter().fold(EditPlaces::NONE, |acc, a| acc.union(self.edit_action(a).places)),
+            ResetPlan::Action(a) => one(a),
+            ResetPlan::ToggleTo { invoke, .. } => one(invoke),
+            ResetPlan::Compound(actions) => actions.iter().fold(EditPlaces::NONE, |acc, a| acc.union(one(a))),
         }
     }
 
@@ -2012,7 +2022,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn execute_reset_plan(&mut self, plan: ResetPlan, cancel_contact: Option<ContactId>) -> GateResult<UiChange> {
         let extra = match cancel_contact { Some(id) => self.end_contact_by_id(id, true)?.regions, None => 0 };
-        if self.conflicts(self.reset_plan_places(&plan)) {
+        if self.conflicts(self.reset_plan_places(&plan, self.controls.acting)) {
             return Ok(if extra != 0 { self.changed(extra, true) } else { UiChange::default() });
         }
         let mut change = match plan {
@@ -2054,7 +2064,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
         self.controls.last_tap = None;
         self.note_admitted_control();
-        if let Some(action) = preview && let Some(deferred) = self.prepare_or_defer_control(&original, action)? {
+        if let Some(action) = preview && let Some(deferred) = self.prepare_or_defer_control(&original, action, places)? {
             return Self::mark_admitted(Ok(deferred));
         }
         Self::mark_admitted(run(self, fallback_id))
@@ -2080,13 +2090,14 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     self.controls.last_tap = None;
                     return Ok(UiChange::default());
                 }
-                if self.conflicts(self.edit_action(&action).places) {
+                let places = Self::classify_edit_action(Some(self), &action, Some(surface)).places;
+                if self.conflicts(places) {
                     return Ok(UiChange::default());
                 }
                 let carry = offer_group.and_then(|g| Some((g, self.bar_tap_owner(surface)?)));
                 let next_last_tap = (!needs_prior).then_some(LastTap::at(tap_instance));
                 self.note_admitted_control();
-                if let Some(deferred) = self.prepare_or_defer_control(&original, &action)? {
+                if let Some(deferred) = self.prepare_or_defer_control(&original, &action, places)? {
                     self.controls.last_tap = next_last_tap;
                     return Self::mark_admitted(Ok(deferred));
                 }
@@ -2129,7 +2140,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     return self.cancel_double_tap_owner(fallback_id);
                 };
                 let writes = match &plan { ResetPlan::Action(a) => self.action_writes_brush(a), ResetPlan::ToggleTo { invoke, .. } => self.action_writes_brush(invoke), ResetPlan::Compound(v) => v.iter().any(|a| self.action_writes_brush(a)) };
-                self.dispatch_double_tap(original, (source, presented), fallback, plan.preview_action().cloned().as_ref(), (self.reset_plan_places(&plan), writes),
+                self.dispatch_double_tap(original, (source, presented), fallback, plan.preview_action().cloned().as_ref(), (self.reset_plan_places(&plan, Some(surface)), writes),
                     |s, c| s.acting_on(surface, |s| s.execute_reset_plan(plan, c)))
             }
             ControlInput::OpenEditor { .. } => Ok(UiChange::default()),
@@ -2149,7 +2160,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     return Ok(UiChange::default());
                 }
                 self.note_admitted_control();
-                if let Some(deferred) = self.prepare_or_defer_control(&original, &action)? { return Self::mark_admitted(Ok(deferred)); }
+                if let Some(deferred) = self.prepare_or_defer_control(&original, &action, down.places)? { return Self::mark_admitted(Ok(deferred)); }
                 self.end_holds_for_tool_choice(&action);
                 let result = self.begin_control_edit(down, id, *action);
                 if !matches!(result, Err(GateError::Deferred)) {
@@ -2205,7 +2216,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn begin_control_edit(&mut self, down: ResolvedDown, id: ContactId, action: UiAction) -> GateResult<UiChange> {
         if let Some((setting_id, value)) = setting_parts(&action) {
-            return self.acting_on(down.surface, |s| s.begin_setting_edit(down.surface, setting_id.to_owned(), id, value, false, false, down.tap));
+            return self.acting_on(down.surface, |s| s.begin_setting_edit(down.surface, setting_id.to_owned(), id, value, false, false, down.tap, Some(down.places)));
         }
         if let UiAction::CurveEditor { target: target @ CurveEditorTarget::BrushInput { .. }, .. } = &action {
             let target = target.clone();
@@ -2379,7 +2390,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             _ => false,
         }
     }
-    fn setting_of(&self, e: &HeldEdit) -> Option<&ActiveSettingEdit> {
+    pub(crate) fn setting_of(&self, e: &HeldEdit) -> Option<&ActiveSettingEdit> {
         match e.owner {
             Owner::Setting(k) => self.controls.setting(k),
             Owner::Ring => self.bubble_state.ring_info().and_then(|(_, _, k, _)| self.controls.setting(k)),
@@ -2434,7 +2445,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             crate::session::SettingRoute::Brush => Some(self.state.brush.preset),
             _ => None,
         };
-        for (action, _) in self.open_queued_downs() {
+        for (action, _, _) in self.open_queued_downs() {
             let inner = match action { UiAction::Control { input: ControlInput::Down { action, .. } } => action.as_ref(), other => other };
             let preset = match inner.unscoped() {
                 UiAction::ToolSettingContact { id, .. } => route_preset(id),

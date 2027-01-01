@@ -713,11 +713,9 @@ fn occupied_place_refuses_second_press_while_disjoint_places_run_together() {
 
         let strength_binding = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().clone();
         let strength_id = strength_binding.field.id;
-        let strength_ref = strength_binding.edit;
-        let initial_strength = strength_binding.field.value;
         let st = |phase, value| UiAction::ToolSettingContact { id: strength_id.into(), phase, value, gesture_id: 0 };
         let size_ref2 = s.test_controls().find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
-        let (id_a, id_b, id_c, id_d) = (cid(6, 10), cid(6, 11), cid(6, 12), cid(6, 13));
+        let (id_a, id_b, id_c, id_e, id_d) = (cid(6, 10), cid(6, 11), cid(6, 12), cid(6, 13), cid(6, 14));
         s.renderer_mut().painting_unready = true;
         s.pen(pen_ev(&s, 3, PenPhase::Down, 120.0));
         s.pen(pen_ev(&s, 4, PenPhase::Up, 130.0));
@@ -730,17 +728,20 @@ fn occupied_place_refuses_second_press_while_disjoint_places_run_together() {
         assert!((s.state().brush.diameter - 42.0).abs() < 0.5, "second queued Size drag after first Up commits 42");
 
         let size_ref3 = s.test_controls().find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        let strength_ref3 = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().edit;
         s.renderer_mut().painting_unready = true;
         s.pen(pen_ev(&s, 5, PenPhase::Down, 140.0));
         s.pen(pen_ev(&s, 6, PenPhase::Up, 150.0));
         assert!(s.dispatch(ControlInput::down(size_ref3, id_c, 0, sz(ContactPhase::Down, Some(30.0)))).unwrap().control_admitted);
-        assert!(!s.dispatch(ControlInput::down(strength_ref, id_d, 0, st(ContactPhase::Down, Some(0.25)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::down(size_ref3, id_e, 0, sz(ContactPhase::Down, Some(50.0)))).unwrap().control_admitted, "second Size refused while Size queued");
+        assert!(s.dispatch(ControlInput::down(strength_ref3, id_d, 0, st(ContactPhase::Down, Some(0.25)))).unwrap().control_admitted, "Strength admitted beside queued Size");
+        assert!(s.dispatch(ControlInput::up(id_d, st(ContactPhase::Up, Some(0.25)))).unwrap().control_admitted);
         assert!(s.dispatch(ControlInput::up(id_c, sz(ContactPhase::Up, Some(30.0)))).unwrap().control_admitted);
         s.renderer_mut().painting_unready = false;
         for f in 80..120 { s.frame(f * 10_000_000, f * 10_000_000).unwrap(); }
         assert!((s.state().brush.diameter - 30.0).abs() < 0.5);
         let after_strength = s.state().tool_settings.iter().find(|t| t.id == strength_id).unwrap().value;
-        assert!((after_strength - initial_strength).abs() < 1e-3, "open queued Size without end still refuses Strength");
+        assert!((after_strength - 0.25).abs() < 1e-3, "Strength admitted beside queued Size commits 0.25: {after_strength}");
     }
 
     {
@@ -752,12 +753,13 @@ fn occupied_place_refuses_second_press_while_disjoint_places_run_together() {
         let id_sz = cid(8, 1);
         assert!(s.dispatch(ControlInput::down(size_ref, id_sz, 0, sz(ContactPhase::Down, None))).unwrap().control_admitted);
         s.dispatch(UiAction::Color { action: ColorAction::ToggleTransparent }).unwrap();
-        assert!(!s.state().colors.transparent(), "ToggleTransparent refused on vector layer while BRUSH edit runs");
+        assert!(s.state().colors.transparent(), "ToggleTransparent changes COLOR beside held Size on vector layer");
         s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
-        assert!(!s.state().colors.transparent(), "Select(Transparent) refused on vector layer while BRUSH edit runs");
+        assert!(s.state().colors.transparent(), "Select(Transparent) stays Transparent beside held Size");
         s.dispatch(ControlInput::up(id_sz, sz(ContactPhase::Up, Some(18.0)))).unwrap();
+        assert!((s.state().brush.diameter - 18.0).abs() < 0.5);
         s.dispatch(UiAction::Color { action: ColorAction::ToggleTransparent }).unwrap();
-        assert!(s.state().colors.transparent(), "ToggleTransparent succeeds after lift");
+        assert!(!s.state().colors.transparent(), "final ToggleTransparent returns to opaque");
     }
 
     {

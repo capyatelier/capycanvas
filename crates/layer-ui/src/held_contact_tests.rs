@@ -2421,6 +2421,79 @@ fn independent_brush_and_color_freeze_while_the_other_waits() {
     let radius2 = second2.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
     assert!(radius2 > 18., "independent Size slider must freeze 44 despite Cancel: {radius2}");
     assert!(second2[0].color_rgba_linear[2] > 0.9 && second2[0].color_rgba_linear[0] < 0.1, "queued Background switch must color stroke 2 blue: {:?}", second2[0].color_rgba_linear);
+
+    let mut s3 = held_session();
+    s3.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    s3.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    s3.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+    let sz_cid = UiSession::<Recorder>::setting_contact_id(10).unwrap();
+    s3.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(42.), gesture_id: 10 }).unwrap();
+    pen_at(&mut s3, 1, PenPhase::Down, [100., 100.]);
+    pen_at(&mut s3, 2, PenPhase::Up, [100., 100.]);
+    s3.dispatch(UiAction::SetBrushStrength { value: 0.25 }).unwrap();
+    pen_at(&mut s3, 3, PenPhase::Down, [260., 260.]);
+    pen_at(&mut s3, 4, PenPhase::Up, [260., 260.]);
+    s3.dispatch(ControlInput::cancel(sz_cid)).unwrap();
+    assert_eq!(s3.state.brush.diameter, 18.);
+    s3.renderer_mut().painting_unready = false;
+    settle(&mut s3);
+    pen_at(&mut s3, 5, PenPhase::Down, [420., 420.]);
+    pen_at(&mut s3, 6, PenPhase::Up, [420., 420.]);
+    settle(&mut s3);
+    let band = |s: &UiSession<Recorder>, lo: f32, hi: f32| -> (f32, f32) {
+        let dabs: Vec<_> = s.engine.backend().recorded_dabs.iter().filter(|d| d.center.y > lo && d.center.y < hi).copied().collect();
+        assert!(!dabs.is_empty(), "expected dabs in y=({lo}..{hi})");
+        let r = dabs.iter().map(|d| d.radii[0]).fold(0.0f32, f32::max);
+        let a = dabs.iter().map(|d| d.flow).fold(0.0f32, f32::max);
+        (r, a)
+    };
+    let (r2, a2) = band(&s3, 200., 340.);
+    let (r3, a3) = band(&s3, 360., 500.);
+    assert!(r2 > 18. && a2 < 0.4, "stroke 2 must freeze held Size 42 with queued Strength 0.25: r={r2} a={a2}");
+    assert!(r3 < 12. && a3 < 0.4, "stroke 3 must use restored Size 18 with Strength 0.25: r={r3} a={a3}");
+
+    let mut s4 = held_session();
+    s4.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    s4.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    s4.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+    let st_cid = UiSession::<Recorder>::setting_contact_id(11).unwrap();
+    s4.dispatch(UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Down, value: Some(0.25), gesture_id: 11 }).unwrap();
+    pen_at(&mut s4, 1, PenPhase::Down, [100., 100.]);
+    pen_at(&mut s4, 2, PenPhase::Up, [100., 100.]);
+    s4.dispatch(UiAction::SetBrushSize { value: 42. }).unwrap();
+    pen_at(&mut s4, 3, PenPhase::Down, [260., 260.]);
+    pen_at(&mut s4, 4, PenPhase::Up, [260., 260.]);
+    s4.dispatch(ControlInput::cancel(st_cid)).unwrap();
+    s4.renderer_mut().painting_unready = false;
+    settle(&mut s4);
+    pen_at(&mut s4, 5, PenPhase::Down, [420., 420.]);
+    pen_at(&mut s4, 6, PenPhase::Up, [420., 420.]);
+    settle(&mut s4);
+    let (r2, a2) = band(&s4, 200., 340.);
+    let (r3, a3) = band(&s4, 360., 500.);
+    assert!(r2 > 18. && a2 < 0.4, "reversed stroke 2 must freeze held Strength 0.25 with queued Size 42: r={r2} a={a2}");
+    assert!(r3 > 18. && a3 > 0.7, "reversed stroke 3 must use Size 42 with restored Strength 1.0: r={r3} a={a3}");
+
+    let mut s5 = held_session();
+    s5.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    s5.dispatch(UiAction::SetBrushSize { value: 18. }).unwrap();
+    s5.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+    s5.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: None, gesture_id: 12 }).unwrap();
+    pen_at(&mut s5, 1, PenPhase::Down, [100., 100.]);
+    pen_at(&mut s5, 2, PenPhase::Up, [100., 100.]);
+    s5.dispatch(UiAction::SetBrushStrength { value: 0.25 }).unwrap();
+    pen_at(&mut s5, 3, PenPhase::Down, [260., 260.]);
+    pen_at(&mut s5, 4, PenPhase::Up, [260., 260.]);
+    s5.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(42.), gesture_id: 12 }).unwrap();
+    s5.renderer_mut().painting_unready = false;
+    settle(&mut s5);
+    pen_at(&mut s5, 5, PenPhase::Down, [420., 420.]);
+    pen_at(&mut s5, 6, PenPhase::Up, [420., 420.]);
+    settle(&mut s5);
+    let (r2, a2) = band(&s5, 200., 340.);
+    let (r3, a3) = band(&s5, 360., 500.);
+    assert!(r2 < 12. && a2 < 0.4, "valueless Size moved after Down must leave stroke 2 at 18 / 0.25: r={r2} a={a2}");
+    assert!(r3 > 18. && a3 < 0.4, "stroke 3 pressed after Move must use 42 / 0.25: r={r3} a={a3}");
 }
 
 #[test]

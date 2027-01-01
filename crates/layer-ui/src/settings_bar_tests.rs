@@ -4185,7 +4185,10 @@ fn setting_route_places_and_edit_kind_cover_every_variant() {
         ("refine_edge_drying_places", "drying_time", Box::new(refine_edge_session), SettingRoute::DryingTime, EditPlaces::DRAWING, Kind::Setting),
         ("guide_look", rulers::GUIDE_OPACITY, Box::new(|| session(Platform::Gtk)), SettingRoute::GuideLook, EditPlaces::DRAWING, Kind::Setting),
         ("ruler", "ruler_divisions", Box::new(|| session(Platform::Gtk)), SettingRoute::Ruler, EditPlaces::DRAWING, Kind::Setting),
-        ("brush", "size", Box::new(|| session(Platform::Gtk)), SettingRoute::Brush, EditPlaces::BRUSH, Kind::Brush { figure_outline: false }),
+        ("brush", "size", Box::new(|| session(Platform::Gtk)), SettingRoute::Brush, EditPlaces::SIZE, Kind::Brush { figure_outline: false }),
+        ("brush_flow", "flow", Box::new(|| session(Platform::Gtk)), SettingRoute::Brush, EditPlaces::STRENGTH, Kind::Brush { figure_outline: false }),
+        ("watercolor_strength", "watercolor_strength", Box::new(|| { let mut s = session(Platform::Gtk); s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap(); s }), SettingRoute::Brush, EditPlaces::STRENGTH, Kind::Brush { figure_outline: false }),
+        ("liquify_strength", "strength", Box::new(tool_session(CommandId::Liquify)), SettingRoute::Brush, EditPlaces::STRENGTH, Kind::Brush { figure_outline: false }),
         ("region_opacity_brush", "opacity", Box::new(tool_session(CommandId::Fill)), SettingRoute::Brush, EditPlaces::BRUSH, Kind::Brush { figure_outline: false }),
     ];
 
@@ -4197,7 +4200,7 @@ fn setting_route_places_and_edit_kind_cover_every_variant() {
         assert_eq!(route, want_route, "{name}: route");
         assert_eq!(s.setting_places(id), want_places, "{name}: places");
         seen[route_index(route)] = true;
-        s.begin_setting_edit(ControlSurface::Toolbar, id.into(), cid, None, false, false, BarTap::default()).unwrap();
+        s.begin_setting_edit(ControlSurface::Toolbar, id.into(), cid, None, false, false, BarTap::default(), None).unwrap();
         let got_kind = match &s.controls.setting(cid).expect("active setting").kind {
             SettingEditKind::VectorWidth { .. } => Kind::VectorWidth,
             SettingEditKind::Liquify => Kind::Liquify,
@@ -4209,13 +4212,34 @@ fn setting_route_places_and_edit_kind_cover_every_variant() {
     }
     assert!(seen.iter().all(|&hit| hit), "every SettingRoute variant covered: {seen:?}");
 
+    {
+        use crate::control_offers::StartDeps;
+        let mut s = session(Platform::Gtk);
+        assert_eq!(s.edit_action(&UiAction::SetBrushSize { value: 24.0 }).start, StartDeps::SIZE);
+        assert_eq!(s.edit_action(&UiAction::SetBrushStrength { value: 0.5 }).start, StartDeps::STRENGTH);
+        assert_eq!(s.edit_action(&UiAction::SetBrushOpacity { value: 0.5 }).start, StartDeps::BRUSH);
+
+        s.pen(crate::session::test_support::event(&s, 1, PenPhase::Down, 1.0));
+        s.pen(crate::session::test_support::event(&s, 2, PenPhase::Move, 1.0));
+        s.pen(crate::session::test_support::event(&s, 3, PenPhase::Up, 1.0));
+        for f in 1..20 { s.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
+        invoke(&mut s, CommandId::EditLastStroke);
+        assert!(s.edit_last_stroke.enabled);
+        assert_eq!(s.engine.live_edit_preset_id(), Some(s.state.brush.preset));
+        let broad = EditPlaces::BRUSH.union(EditPlaces::DRAWING);
+        assert_eq!(s.setting_places("size"), broad, "real amendment takes BRUSH | DRAWING");
+        assert_eq!(s.edit_action(&UiAction::SetBrushSize { value: 24.0 }).places, broad);
+        assert_eq!(s.edit_action(&UiAction::SetBrushOpacity { value: 0.5 }).places, broad);
+        assert_eq!(s.edit_action(&UiAction::SetBrushStrength { value: 0.5 }).places, broad);
+    }
+
     let mut scrub = selected_outline_session();
     scrub.begin_vector_width_scrub(77);
     scrub.layer_interaction.tool = LayerCanvasTool::Paint;
     assert!(scrub.selected_vector_outline_width().is_none());
     assert_eq!(scrub.setting_route("size"), SettingRoute::OutlineWidth);
     assert_eq!(scrub.setting_places("size"), EditPlaces::DRAWING);
-    scrub.begin_setting_edit(ControlSurface::Toolbar, "size".into(), cid, None, false, false, BarTap::default()).unwrap();
+    scrub.begin_setting_edit(ControlSurface::Toolbar, "size".into(), cid, None, false, false, BarTap::default(), None).unwrap();
     assert!(matches!(scrub.controls.setting(cid).unwrap().kind, SettingEditKind::VectorWidth { .. }));
 }
 
@@ -4240,7 +4264,7 @@ fn unoffered_brush_setting_down_refuses_before_editing_in_normal_and_live_modes(
 
         invoke(&mut s, CommandId::Move);
         if live { s.edit_last_stroke.enabled = true; }
-        let err = s.begin_setting_edit(ControlSurface::Toolbar, "size".into(), cid, Some(90.0), false, false, BarTap::default()).unwrap_err();
+        let err = s.begin_setting_edit(ControlSurface::Toolbar, "size".into(), cid, Some(90.0), false, false, BarTap::default(), None).unwrap_err();
         assert!(matches!(err, GateError::Failed(ref msg) if msg == "This setting is not used by the selected tool"), "live={live}: {err:?}");
         assert!(s.controls.active_settings.is_empty(), "live={live}: no active setting left behind");
         assert!((s.tools.brush(preset).unwrap().diameter - stored_before).abs() < 1e-3, "live={live}: stored size unchanged");

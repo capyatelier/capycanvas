@@ -865,10 +865,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn bubble_action(&mut self, action: BubbleAction) -> GateResult<UiChange> {
+        self.bubble_action_with(action, control_offers::EditPlaces::NONE)
+    }
+
+    pub(crate) fn bubble_action_with(&mut self, action: BubbleAction, admitted_places: control_offers::EditPlaces) -> GateResult<UiChange> {
         match action {
             BubbleAction::Drag { grab, phase, position, viewport, velocity, drop_under } => self.drag_bubble(grab, phase, position, viewport, velocity, drop_under),
             BubbleAction::Tap { id, position } => self.tap_bubble(id, position),
-            BubbleAction::Ring { id, phase, position, contact } => self.bubble_ring(id, phase, position, contact),
+            BubbleAction::Ring { id, phase, position, contact } => self.bubble_ring(id, phase, position, contact, admitted_places),
             BubbleAction::Wheel { id, phase, part, position, pointer, contact } => self.bubble_color_action(id, phase, Some(part), position, pointer, contact),
             BubbleAction::Intensity { id, phase, position, contact } => self.bubble_color_action(id, phase, None, position, None, contact),
             BubbleAction::AfterCancel { contact, then } => {
@@ -1238,7 +1242,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ColorAction::HdrIntensity { stops: arc.value(position, self.bubble_intensity_range(id, self.state.display_colors())) }
             };
             self.scoped_color_contact(wheel.scope, phase, Some(action), |session, action| {
-                session.dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
+                session.dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision, control_offers::EditPlaces::NONE)
             })
         })();
         let mut change = match run {
@@ -1251,7 +1255,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    fn bubble_ring(&mut self, id: u32, phase: ContactPhase, position: [f32; 2], contact: Option<ContactId>) -> GateResult<UiChange> {
+    fn bubble_ring(&mut self, id: u32, phase: ContactPhase, position: [f32; 2], contact: Option<ContactId>, admitted_places: control_offers::EditPlaces) -> GateResult<UiChange> {
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid ring position".into());
         }
@@ -1295,7 +1299,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let value = field.numeric.resolve(field.value as f64, NumericOperation::Position { position: ring.arc.fraction(position) as f64 })
             .map_err(|reason| reason.message(&self.state.localization))?.value as f32;
         let setting_key = contact.unwrap_or_else(|| ContactId::new(RING_ZERO_STREAM, std::num::NonZeroU64::new(self.edit_last_stroke.alloc_gesture_id()).unwrap()));
-        let mut change = self.begin_setting_edit(ControlSurface::Toolbar, field.id.into(), setting_key, Some(value), contact.is_none(), true, crate::control_offers::BarTap::default())?;
+        let places = { let p = admitted_places.without(control_offers::EditPlaces::RING); (!p.is_empty()).then_some(p) };
+        let mut change = self.begin_setting_edit(ControlSurface::Toolbar, field.id.into(), setting_key, Some(value), contact.is_none(), true, crate::control_offers::BarTap::default(), places)?;
         if let Some(cid) = contact { self.controls.record_contact(cid); }
         self.bubble_state.ring = Some(RingContact { id, setting: ring.setting, resolved_id: field.id, arc: ring.arc, numeric: field.numeric, at: position, setting_key, contact });
         change.regions |= regions::BUBBLES;
