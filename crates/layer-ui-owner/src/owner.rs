@@ -11099,6 +11099,7 @@ mod tests {
             in_flight: VecDeque<(u64, [u32; 2])>,
             ready: VecDeque<ReadbackImage>,
             request_count: usize,
+            last_bounds_width: f32,
         }
 
         impl RecordingStampRenderer {
@@ -11142,6 +11143,7 @@ mod tests {
                 request: &BrushStampRequest,
             ) -> Result<bool, Self::Error> {
                 self.request_count += 1;
+                self.last_bounds_width = request.bounds.max.x - request.bounds.min.x;
                 self.in_flight.push_back((id, request.size));
                 Ok(true)
             }
@@ -11354,6 +11356,53 @@ mod tests {
         }, 300);
         filters.poll(&session, 300);
         assert!(filters.deadline().is_none());
+
+        let [x, y, w, h] = session.state().camera.work_area;
+        let pen = |phase, time_ns| PenEvent {
+            device_id: 1, sequence: time_ns, timestamp_ns: time_ns, view_revision: 0,
+            surface_position: Point { x: x + w * 0.5, y: y + h * 0.5 },
+            pressure: if phase == PenPhase::Down { 1.0 } else { 0.0 },
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0,
+            phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        let req_before = session.renderer_mut().request_count;
+        session.pen(pen(PenPhase::Down, 10_000_000));
+        session.frame(11_000_000, 16_000_000).unwrap();
+        assert!(session.engine().has_active_stroke());
+
+        preview.set_token(Some(29));
+        uploads.set_preview_token(PreviewSource::Toolbar, Some(29));
+        preview.poll(&mut session, &mut uploads, 0, 0);
+        for step in 1..=10 {
+            let value = 12.0 + step as f32 * 8.0;
+            session.dispatch(UiAction::SetToolSetting { id: "size".into(), value }).unwrap();
+            preview.invalidate();
+            preview.poll(&mut session, &mut uploads, 0, 0);
+        }
+        assert_eq!(session.renderer_mut().request_count, req_before, "active stroke starts zero stamp requests");
+        assert!(rx.try_recv().is_err(), "active stroke starts zero stamp uploads");
+
+        session.pen(pen(PenPhase::Up, 30_000_000));
+        session.frame(31_000_000, 16_000_000).unwrap();
+        assert!(!session.engine().has_active_stroke());
+        preview.poll(&mut session, &mut uploads, 0, 0);
+        assert_eq!(session.renderer_mut().request_count, req_before + 1);
+        assert_eq!(session.state().brush.diameter, 92.0);
+        let lifted_req = session.renderer_mut().complete_next(0x88);
+        preview.poll(&mut session, &mut uploads, 0, 0);
+        match next_upload(&mut uploads) {
+            CompMsg::UploadTexture { key, rgba, .. } => {
+                assert_eq!(key.id, 29);
+                let extent = f32::from_bits((key.sub_id >> 32) as u32);
+                assert!((session.renderer_mut().last_bounds_width / extent - 92.0).abs() < 1e-2, "post-lift stamp uses latest size 92");
+                assert!(rgba.iter().all(|&b| b == 0x88));
+            }
+            _ => panic!("unexpected compositor msg"),
+        }
+        assert_eq!(preview.known, Some(lifted_req));
+        assert!(!preview.pending);
+        preview.poll(&mut session, &mut uploads, 0, 0);
+        assert_eq!(session.renderer_mut().request_count, req_before + 1);
     }
 
     #[test]

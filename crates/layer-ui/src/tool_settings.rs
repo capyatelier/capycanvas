@@ -209,10 +209,11 @@ impl ToolSetting {
         self.group = "".into();
         self
     }
-    pub fn preview_scale(&self, zoom: f32, surface_scale: f32) -> f32 {
+    pub fn preview_scale(&self, zoom: f32, surface_scale: f32) -> f32 { self.preview_scale_at(self.value, zoom, surface_scale) }
+    pub fn preview_scale_at(&self, value: f32, zoom: f32, surface_scale: f32) -> f32 {
         match self.id {
             "selection_snap_distance" => 2.,
-            _ if self.numeric.on_screen => ((layer_core::MAX_CHOSEN_BRUSH_DIAMETER / self.value).max(1.) * zoom).min(1.) / surface_scale,
+            _ if self.numeric.on_screen => ((layer_core::MAX_CHOSEN_BRUSH_DIAMETER / value.max(f32::EPSILON)).max(1.) * zoom).min(1.) / surface_scale,
             _ => zoom / surface_scale,
         }
     }

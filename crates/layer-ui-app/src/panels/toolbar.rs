@@ -185,6 +185,7 @@ impl PanelModule for ToolbarPanel {
         let tile_layout = owned_tile_layout.as_ref();
         let tile_style = tile_layout.tile_style;
         let mut preview_target = None;
+        let mut strength_value = ctx.snapshot.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).map(|b| b.field.value);
         let colors = super::color::color_pair(ctx.snapshot, ctx.optimistic_sdr);
 
         for (tile, tb) in config.tiles().iter().zip(tile_layout.tiles.iter()) {
@@ -205,9 +206,11 @@ impl PanelModule for ToolbarPanel {
             if let Some(binding) = tile.control.slider() {
                 if let Some((value, handle_rect, show_bookmark, bookmarked)) = paint_brush_wedge_tile(
                     ctx, tile.id, binding, axis, tile_style, tile.slider_style, r,
-                ) && self.tiles.brush_slider.painted_preview(ctx.paint.now_ns()) == Some(tile.id)
-                {
-                    preview_target = Some((tile.id, tile.control, value, handle_rect, show_bookmark, bookmarked));
+                ) {
+                    if binding == ToolbarNumericBinding::BrushStrength { strength_value = Some(value); }
+                    if self.tiles.brush_slider.painted_preview(ctx.paint.now_ns()) == Some(tile.id) {
+                        preview_target = Some((tile.id, tile.control, value, handle_rect, show_bookmark, bookmarked));
+                    }
                 }
                 continue;
             }
@@ -237,8 +240,8 @@ impl PanelModule for ToolbarPanel {
             }
         }
         if let Some((tile_id, control, value, handle_rect, show_bookmark, bookmarked)) = preview_target {
-            let generation = self.preview_generation();
-            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, handle_rect, body, generation, self.tiles.brush_slider.preview_swipe());
+            let strength_active = self.tiles.brush_slider.contacts().any(|(_, t, _)| t.binding == ToolbarNumericBinding::BrushStrength);
+            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, (strength_active, strength_value), handle_rect, body, self.preview_generation(), self.tiles.brush_slider.preview_swipe());
         }
     }
 
@@ -537,19 +540,23 @@ fn toolbar_slider_steer(mount: ctk::MountId, tile_id: u32) -> ctk_scene::SteerKe
     ctk_scene::SteerKey::hashed(0x42, &ctk::hash_key((mount, tile_id)).to_le_bytes())
 }
 
+pub(crate) fn preview_uses_sample(binding: Option<ToolbarNumericBinding>, stroke_active: bool, strength_active: bool, strength_value: Option<f32>) -> bool {
+    matches!(binding, Some(ToolbarNumericBinding::BrushStrength) if stroke_active)
+        || matches!(binding, Some(ToolbarNumericBinding::BrushSize) if strength_active || strength_value.is_some_and(|v| v <= 0.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_preview_overlay(
     ctx: &mut PanelContentContext<'_>, tile_id: u32, control: ToolbarControl,
     show_bookmark: bool, bookmarked: bool, tile_style: layer_ui::TileStyle, axis: Axis,
-    value: f32, handle_rect: Rect, strip_rect: Rect, generation: u64, swipe: &PreviewSwipe,
+    value: f32, strength: (bool, Option<f32>), handle_rect: Rect, strip_rect: Rect, generation: u64, swipe: &PreviewSwipe,
 ) {
     let bound = control.slider().and_then(|binding| ctx.snapshot.controls.resolve_toolbar_slider(binding));
     let on_screen = bound.is_some_and(|bound| bound.field.numeric.on_screen);
-    let stamp = ctx.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _, untinted)| {
-        let camera = &ctx.snapshot.camera;
-        let scale = (camera.viewport[0] as f32 / ctx.viewport[0]).max(f32::EPSILON);
-        (id, w, h, extent, bound.map_or(camera.zoom / scale, |bound| bound.field.preview_scale(camera.zoom, scale)), untinted)
-    });
+    let (camera, scale) = (&ctx.snapshot.camera, (ctx.snapshot.camera.viewport[0] as f32 / ctx.viewport[0]).max(f32::EPSILON));
+    let view_scale = bound.map_or(camera.zoom / scale, |bound| bound.field.preview_scale_at(value, camera.zoom, scale));
+    let stamp = (!preview_uses_sample(bound.map(|b| b.binding), ctx.snapshot.stroke_active, strength.0, strength.1))
+        .then(|| ctx.shared.toolbar_stamp.get()).flatten().map(|&(id, w, h, e, _, u)| (id, w, h, e, u));
     ctx.output.requested_toolbar_stamp = true;
     let bm_key = preview_bookmark_key(tile_id);
     let vp = Rect::from_size(ctx.viewport);
@@ -563,7 +570,7 @@ fn paint_preview_overlay(
         &BrushSliderPreviewMountSpec {
             preview: BrushSliderPreviewSpec {
                 control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp, free_rect: ctx.slider_preview_free_rect,
-                stamp_texture: stamp, show_bookmark, bookmarked,
+                stamp_texture: stamp, view_scale, show_bookmark, bookmarked,
                 bookmark_state: bm_state, on_screen, localizer: &ctx.snapshot.settings.localization,
             },
             generation,
@@ -955,6 +962,138 @@ mod tests {
         let escape = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 617_000_000);
         assert!(escape.consumed && escape.needs_rebuild);
         assert!(!host.build_scene([1440.0, 900.0], 1.0, Some(true), 618_000_000).panels.requested_toolbar_stamp);
+
+        let mut seq = 2u64;
+        let mut now = 700_000_000u64;
+        let mut publish = |session: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, now: u64| {
+            seq += 1;
+            let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+            let snap = UiSnapshot::from_state(session.state(), all, seq).publish_session(session, all, seq);
+            host.update_snapshot(Arc::new(snap), now);
+        };
+        let preview_media = |frame: &crate::BuiltScene| {
+            let pop = frame.scene.hit_regions.popover().expect("preview popover");
+            let card = frame.scene.hit_regions.surface_bounds(pop.id).expect("preview bounds");
+            let in_card = |clip: Option<ctk_scene::ClipId>| {
+                clip.and_then(|c| frame.scene.clips.resolved_shaped(c, &frame.scene.transforms))
+                    == Some((card, ctk_scene::Radii::ZERO, ctk_scene::ShapeKind::Superellipse))
+            };
+            let circles: Vec<_> = frame.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+                ctk_scene::DrawCmd::QuadSdf { rect, radii, shape: ctk_scene::ShapeKind::Circle, fill, border_width, clip, .. } if in_card(clip) =>
+                    Some((rect, radii, fill, border_width)),
+                _ => None,
+            }).collect();
+            let images: Vec<u64> = frame.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+                ctk_scene::DrawCmd::Image { texture_id, clip, .. } if in_card(clip) => Some(texture_id),
+                _ => None,
+            }).collect();
+            (card, circles, images)
+        };
+        let pen_stroke = |session: &mut UiSession<TestRenderer>, phase: layer_engine::PenPhase, t: u64| {
+            let [x, y, w, h] = session.state().camera.work_area;
+            session.pen(layer_engine::PenEvent {
+                device_id: 1, sequence: t, timestamp_ns: t, view_revision: 0,
+                surface_position: layer_core::Point { x: x + w * 0.5, y: y + h * 0.5 },
+                pressure: if phase == layer_engine::PenPhase::Down { 1.0 } else { 0.0 },
+                tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0,
+                phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+            });
+            let _ = session.frame(t + 1_000_000, t + 16_000_000).unwrap();
+        };
+        let str_track = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_panel(*h, |_, part| match part {
+            PanelPart::Slider { id: SliderId::ToolbarStrength(_), track_offset, .. } => Some(track_offset.translate(r.x, r.y)),
+            _ => None,
+        }).flatten()).expect("toolbar strength wedge");
+        let str_pos = [str_track.x + str_track.width * 0.5, str_track.y + str_track.height * 0.5];
+        let str_move = if vertical { [str_pos[0], str_pos[1] + str_track.height * 0.2] } else { [str_pos[0] - str_track.width * 0.2, str_pos[1]] };
+        let touch = |id, phase, p, t| PointerEvent::from_source(ctk::PointerSource::Touch { id }, phase, p, [1440.0, 900.0], t);
+
+        host.set_toolbar_stamp(None);
+        session.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 40.0 }).unwrap();
+        session.dispatch(UiAction::SetZoom { zoom: 3.0 }).unwrap();
+        pen_stroke(&mut session, layer_engine::PenPhase::Down, now);
+        assert!(session.engine().has_active_stroke());
+        publish(&mut session, &mut host, now);
+        now += 16_000_000;
+        for ev in [touch(21, PointerPhase::Down, pos, now), touch(21, PointerPhase::Move, move_pos, now + 8_000_000)] {
+            for a in host.dispatch_pointer(ev).into_ui_actions() { session.dispatch(a).unwrap(); }
+        }
+        now += 16_000_000;
+        publish(&mut session, &mut host, now);
+        let live_size = host.optimistic_slider(&slider_id).unwrap_or(session.state().brush.diameter);
+        let cold_pen = host.build_scene([1440.0, 900.0], 1.0, Some(true), now);
+        assert!(cold_pen.panels.requested_toolbar_stamp);
+        assert!(!cold_pen.scene.hit_regions.opaque_at(canvas));
+        let (_, circles, images) = preview_media(&cold_pen);
+        assert!(images.is_empty() && circles.len() == 1);
+        assert!((circles[0].0.width - live_size * 3.0).abs() < 0.5);
+        assert_eq!(circles[0].1, ctk_scene::Radii::uniform(circles[0].0.width * 0.5));
+
+        pen_stroke(&mut session, layer_engine::PenPhase::Up, now);
+        assert!(!session.engine().has_active_stroke());
+        session.dispatch(UiAction::SetZoom { zoom: 1.5 }).unwrap();
+        now += 16_000_000;
+        publish(&mut session, &mut host, now);
+        let zoomed = host.build_scene([1440.0, 900.0], 1.0, Some(true), now);
+        let (_, z_circles, z_images) = preview_media(&zoomed);
+        assert!(z_images.is_empty() && z_circles.len() == 1);
+        assert!((z_circles[0].0.width - live_size * 1.5).abs() < 0.5);
+
+        host.set_toolbar_stamp(Some((88_888, 128, 128, 1.0, 1.0, false)));
+        now += 16_000_000;
+        let handed_off = host.build_scene([1440.0, 900.0], 1.0, Some(true), now);
+        let (_, ho_circles, ho_images) = preview_media(&handed_off);
+        assert!(ho_circles.is_empty() && ho_images == vec![88_888], "TextureReady replaces sample without another drag");
+
+        pen_stroke(&mut session, layer_engine::PenPhase::Down, now);
+        now += 16_000_000;
+        publish(&mut session, &mut host, now);
+        let warm_size_during = host.build_scene([1440.0, 900.0], 1.0, Some(true), now);
+        let (_, ws_circles, ws_images) = preview_media(&warm_size_during);
+        assert!(ws_circles.is_empty() && ws_images == vec![88_888], "warm Size tip stays while only Size moves");
+
+        for ev in [touch(22, PointerPhase::Down, str_pos, now + 4_000_000), touch(22, PointerPhase::Move, str_move, now + 12_000_000)] {
+            for a in host.dispatch_pointer(ev).into_ui_actions() { session.dispatch(a).unwrap(); }
+        }
+        now += 16_000_000;
+        publish(&mut session, &mut host, now);
+        let warm_str_during = host.build_scene([1440.0, 900.0], 1.0, Some(true), now);
+        let (_, str_circles, str_images) = preview_media(&warm_str_during);
+        assert!(str_images.is_empty() && str_circles.len() == 1, "Strength uses fitted sample during stroke even when warm");
+
+        let nudge_size = if vertical { [move_pos[0], move_pos[1] - 4.0] } else { [move_pos[0] + 4.0, move_pos[1]] };
+        for a in host.dispatch_pointer(touch(21, PointerPhase::Move, nudge_size, now + 4_000_000)).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        now += 16_000_000;
+        publish(&mut session, &mut host, now);
+        let both_active = host.build_scene([1440.0, 900.0], 1.0, Some(true), now);
+        let (_, both_circles, both_images) = preview_media(&both_active);
+        assert!(both_images.is_empty() && both_circles.len() == 1, "Size stays diameter guide while Strength is held alongside it");
+
+        for a in host.dispatch_pointer(touch(22, PointerPhase::Up, str_move, now + 4_000_000)).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        for a in host.dispatch_pointer(touch(21, PointerPhase::Up, nudge_size, now + 8_000_000)).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        pen_stroke(&mut session, layer_engine::PenPhase::Up, now + 12_000_000);
+        session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }).unwrap();
+        host.set_toolbar_stamp(None);
+        now += 32_000_000;
+        publish(&mut session, &mut host, now);
+        let _ = host.build_scene([1440.0, 900.0], 1.0, Some(true), now);
+        for ev in [touch(23, PointerPhase::Down, pos, now + 4_000_000), touch(23, PointerPhase::Move, move_pos, now + 12_000_000)] {
+            for a in host.dispatch_pointer(ev).into_ui_actions() { session.dispatch(a).unwrap(); }
+        }
+        now += 16_000_000;
+        publish(&mut session, &mut host, now);
+        let reopened_cold = host.build_scene([1440.0, 900.0], 1.0, Some(true), now);
+        let (_, rc_circles, rc_images) = preview_media(&reopened_cold);
+        assert!(rc_images.is_empty() && rc_circles.len() == 1, "changing brush and reopening uses cold sample");
+        for a in host.dispatch_pointer(touch(23, PointerPhase::Up, move_pos, now + 4_000_000)).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
     }
 
     #[test]

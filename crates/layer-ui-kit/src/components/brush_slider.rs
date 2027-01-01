@@ -36,6 +36,7 @@ const MIN_READOUT_FONT_PX: f32 = 8.0;
 const REFERENCE_READOUT: &str = "00.0";
 pub const BRUSH_SLIDER_GRAB_ZONE_HALF_MM: f32 = 5.0;
 const BRUSH_SLIDER_PRECISE_DOUBLE_TAP_REACH: f32 = 24.0;
+const STRENGTH_SAMPLE_SHARE: f32 = 2.0 / 3.0;
 const PREVIEW_SWIPE_TRAVEL: f32 = 64.0;
 const PREVIEW_SWIPE_GIVE: f32 = 16.0;
 
@@ -1417,7 +1418,8 @@ pub struct BrushSliderPreviewSpec<'a> {
     pub strip_rect: Rect,
     pub viewport: Rect,
     pub free_rect: Option<Rect>,
-    pub stamp_texture: Option<(u64, u32, u32, f32, f32, bool)>,
+    pub stamp_texture: Option<(u64, u32, u32, f32, bool)>,
+    pub view_scale: f32,
     pub show_bookmark: bool,
     pub bookmarked: bool,
     pub bookmark_state: Interaction,
@@ -1514,8 +1516,8 @@ pub fn paint_brush_slider_preview<T, O>(
         spec.tile_style,
         spec.value,
         slider_len,
-        spec.stamp_texture.map_or(1.0, |(_, _, _, extent, _, _)| extent),
-        spec.stamp_texture.map_or(1.0, |(_, _, _, _, view_scale, _)| view_scale),
+        spec.stamp_texture.map_or(1.0, |(_, _, _, extent, _)| extent),
+        spec.view_scale,
         &title,
     )
     .ok()?;
@@ -1618,14 +1620,20 @@ pub fn paint_brush_slider_preview<T, O>(
     } else {
         bounds_to_rect(preview.stamp).translate(card.x + extra_w * 0.5, card.y)
     };
-    if let Some((tex, _, _, _, _, untinted)) = spec.stamp_texture {
-        let tint = if untinted { Color::WHITE } else { c.text };
-        ctx.with_shaped_clip(card, Radii::ZERO, card_shape, |ctx| {
-            ctx.declare(stamp)
-                .image(tex, [0.0, 0.0, 1.0, 1.0], tint.with_alpha(preview.opacity))
-                .finish();
-        });
-    }
+    ctx.with_shaped_clip(card, Radii::ZERO, card_shape, |ctx| match spec.stamp_texture {
+        Some((tex, _, _, _, untinted)) => {
+            let tint = if untinted { Color::WHITE } else { c.text };
+            ctx.declare(stamp).image(tex, [0.0, 0.0, 1.0, 1.0], tint.with_alpha(preview.opacity)).finish();
+        }
+        None => {
+            let (sample, fill, rim) = if fitted {
+                let a = spec.value.clamp(0.0, 1.0);
+                (stamp.scale_about_center(STRENGTH_SAMPLE_SHARE), a, (1.0 - a * 4.0).clamp(0.0, 1.0) * 0.45)
+            } else { (stamp, 0.20, 0.75) };
+            ctx.declare(sample).circle().fill(c.text.with_alpha(fill))
+                .border(Border::new(c.text.with_alpha(rim), if rim > 0.0 { 1.0 } else { 0.0 })).finish();
+        }
+    });
 
     if preview.header_fade > 0.0 {
         let fade_r = Rect::new(card.x, card.y, card.width, (dy + preview.header_fade).min(card.height));
@@ -1986,7 +1994,8 @@ mod tests {
                     strip_rect: Rect::new(4.0, 100.0, 44.0, 300.0),
                     viewport: Rect::new(0.0, 0.0, 1200.0, 800.0),
                     free_rect: None,
-                    stamp_texture: Some((777, 128, 128, 32.0, 1.0, false)),
+                    stamp_texture: Some((777, 128, 128, 32.0, false)),
+                    view_scale: 1.0,
                     show_bookmark: true,
                     bookmarked: true,
                     bookmark_state: Interaction::default(),
@@ -3264,36 +3273,98 @@ mod tests {
 
     #[test]
     fn brush_slider_preview_uses_glass_surface() {
-        let theme = CapyTheme::dark_default();
         let loc = Localizer::shared(UiLanguage::English);
-        let (preview_layout, cmds) = capture([400.0, 400.0], |ctx| {
-            paint_brush_slider_preview(
-                ctx,
-                &theme,
-                &BrushSliderPreviewSpec {
-                    control: ToolbarControl::BrushSizeSlider,
-                    tile_style: TileStyle::Medium,
-                    axis: Axis::Vertical,
-                    value: 32.0,
-                    handle_rect: Rect::new(8.0, 200.0, 28.0, 12.0),
-                    strip_rect: Rect::new(4.0, 100.0, 44.0, 200.0),
-                    viewport: Rect::new(0.0, 0.0, 400.0, 400.0),
-                    free_rect: None,
-                    stamp_texture: None,
-                    show_bookmark: true,
-                    bookmarked: false,
-                    bookmark_state: Interaction::default(),
-                    on_screen: false,
-                    localizer: &loc,
-                }, [0.0; 2],
-            )
-            .expect("preview layout")
-        });
-        assert!(cmds.iter().any(|cmd| matches!(
-            cmd,
-            DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, mode: ctk_scene::GlassMode::CanvasBlur, .. }
-                if *rect == preview_layout.outline.rect
-        )));
+        let spec_for = |control, value, view_scale, on_screen, stamp_texture| BrushSliderPreviewSpec {
+            control,
+            tile_style: TileStyle::Medium,
+            axis: Axis::Vertical,
+            value,
+            handle_rect: Rect::new(8.0, 200.0, 28.0, 12.0),
+            strip_rect: Rect::new(4.0, 100.0, 44.0, 200.0),
+            viewport: Rect::new(0.0, 0.0, 400.0, 400.0),
+            free_rect: None,
+            stamp_texture,
+            view_scale,
+            show_bookmark: true,
+            bookmarked: false,
+            bookmark_state: Interaction::default(),
+            on_screen,
+            localizer: &loc,
+        };
+        let circles = |cmds: &[DrawCmd]| {
+            cmds.iter().enumerate().filter_map(|(i, cmd)| match *cmd {
+                DrawCmd::QuadSdf { rect, radii, shape: ShapeKind::Circle, fill, border_color, border_width, clip, .. } =>
+                    Some((i, rect, radii, fill, border_color, border_width, clip)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let (preview_layout, cmds) = capture([400.0, 400.0], |ctx| {
+                paint_brush_slider_preview(ctx, &theme, &spec_for(ToolbarControl::BrushSizeSlider, 40.0, 3.0 / 2.0, false, None), [0.0; 2])
+                    .expect("preview layout")
+            });
+            assert!(cmds.iter().any(|cmd| matches!(
+                cmd,
+                DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, mode: ctk_scene::GlassMode::CanvasBlur, .. }
+                    if *rect == preview_layout.outline.rect
+            )));
+            assert!(!cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Image { .. })));
+            let c = circles(&cmds);
+            assert_eq!(c.len(), 1);
+            let (idx, rect, radii, fill, border_color, border_width, clip) = c[0];
+            assert_eq!((rect.width, rect.height, radii), (60.0, 60.0, Radii::uniform(30.0)));
+            assert!(clip.is_some() && fill[3] > 0.0 && border_width > 0.0);
+            assert_eq!([fill[0], fill[1], fill[2]], [theme.palette.text.0[0], theme.palette.text.0[1], theme.palette.text.0[2]]);
+            assert_eq!([border_color[0], border_color[1], border_color[2]], [theme.palette.text.0[0], theme.palette.text.0[1], theme.palette.text.0[2]]);
+            let fade_idx = cmds.iter().position(|cmd| matches!(cmd, DrawCmd::FillQuad(_))).expect("fade");
+            let text_idx = cmds.iter().position(|cmd| matches!(cmd, DrawCmd::TextRun(_))).expect("caption");
+            assert!(idx < fade_idx && idx < text_idx);
+
+            let (_, zoomed_cmds) = capture([400.0, 400.0], |ctx| {
+                paint_brush_slider_preview(ctx, &theme, &spec_for(ToolbarControl::BrushSizeSlider, 40.0, 1.0 / 2.0, false, None), [0.0; 2])
+                    .expect("zoomed preview")
+            });
+            let zc = circles(&zoomed_cmds);
+            assert_eq!(zc.len(), 1);
+            assert_eq!((zc[0].1.width, zc[0].1.height, zc[0].2), (20.0, 20.0, Radii::uniform(10.0)));
+
+            let (_, on_screen_cmds) = capture([400.0, 400.0], |ctx| {
+                paint_brush_slider_preview(ctx, &theme, &spec_for(ToolbarControl::BrushSizeSlider, 40.0, 1.0, true, None), [0.0; 2])
+                    .expect("on-screen preview")
+            });
+            let osc = circles(&on_screen_cmds);
+            assert_eq!(osc.len(), 1);
+            assert_eq!((osc[0].1.width, osc[0].1.height, osc[0].2), (40.0, 40.0, Radii::uniform(20.0)));
+
+            let (over_layout, over_cmds) = capture([400.0, 400.0], |ctx| {
+                paint_brush_slider_preview(ctx, &theme, &spec_for(ToolbarControl::BrushSizeSlider, 2048.0, 1.0, false, None), [0.0; 2])
+                    .expect("oversized preview")
+            });
+            let oc = circles(&over_cmds);
+            assert_eq!(oc.len(), 1);
+            assert!(oc[0].1.width > over_layout.outline.rect.width && oc[0].3[3] > 0.0 && oc[0].6.is_some());
+
+            for val in [0.0f32, 0.53, 1.0] {
+                let (s_layout, s_cmds) = capture([400.0, 400.0], |ctx| {
+                    paint_brush_slider_preview(ctx, &theme, &spec_for(ToolbarControl::BrushStrengthSlider, val, 1.5, false, None), [0.0; 2])
+                        .expect("strength sample")
+                });
+                assert!(!s_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Image { .. })));
+                let sc = circles(&s_cmds);
+                assert_eq!(sc.len(), 1);
+                let (_, sr, srad, sf, sb, sbw, sclip) = sc[0];
+                assert!(sclip.is_some() && sr.width < s_layout.outline.rect.width && (sr.width - sr.height).abs() < 1e-4);
+                assert_eq!(srad, Radii::uniform(sr.width * 0.5));
+                assert_eq!([sf[0], sf[1], sf[2]], [theme.palette.text.0[0], theme.palette.text.0[1], theme.palette.text.0[2]]);
+                assert!((sf[3] - val).abs() < 1e-6);
+                if val == 0.0 {
+                    assert!(sbw > 0.0 && sb[3] > 0.0);
+                    assert_eq!([sb[0], sb[1], sb[2]], [theme.palette.text.0[0], theme.palette.text.0[1], theme.palette.text.0[2]]);
+                } else {
+                    assert_eq!(sbw, 0.0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3364,7 +3435,8 @@ mod tests {
                             strip_rect: strip,
                             viewport: Rect::from_size(vp_size),
                             free_rect,
-                            stamp_texture: Some((77, 128, 128, 1.0, 1.0, false)),
+                            stamp_texture: Some((77, 128, 128, 1.0, false)),
+                            view_scale: 1.0,
                             show_bookmark: true,
                             bookmarked: true,
                             bookmark_state: Interaction::default(),
@@ -3517,6 +3589,45 @@ mod tests {
                     assert!(card.x >= free.x - 0.5 && card.max_x() <= free.max_x() + 0.5, "{name}: card {card:?} outside free {free:?}");
                     assert!(card.y >= free.y - 0.5 && card.max_y() <= free.max_y() + 0.5, "{name}: card {card:?} outside free {free:?}");
                 }
+                let cold_scene = ctk::SceneAssembly::standalone(vp_size, 2.0, curve, |ctx| {
+                    let _ = paint_brush_slider_preview(
+                        ctx,
+                        &theme,
+                        &BrushSliderPreviewSpec {
+                            control,
+                            tile_style,
+                            axis: Axis::Vertical,
+                            value,
+                            handle_rect: handle,
+                            strip_rect: strip,
+                            viewport: Rect::from_size(vp_size),
+                            free_rect,
+                            stamp_texture: None,
+                            view_scale: 1.0,
+                            show_bookmark: true,
+                            bookmarked: true,
+                            bookmark_state: Interaction::default(),
+                            on_screen: false,
+                            localizer: &loc,
+                        },
+                        [0.0; 2],
+                    );
+                });
+                assert!(!cold_scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Image { .. })));
+                let sample_circles: Vec<_> = cold_scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+                    DrawCmd::QuadSdf { rect, radii, shape: ShapeKind::Circle, clip, .. } => Some((rect, radii, clip)),
+                    _ => None,
+                }).collect();
+                assert_eq!(sample_circles.len(), 1, "{name}: cold card draws one circle sample");
+                let (s_rect, s_radii, s_clip) = sample_circles[0];
+                let tip_rect = if control == ToolbarControl::BrushStrengthSlider { stamp_rect.scale_about_center(STRENGTH_SAMPLE_SHARE) } else { stamp_rect };
+                assert_eq!(s_rect, tip_rect, "{name}: the circle has the size of the tip inside its picture");
+                assert_eq!(s_radii, Radii::uniform(s_rect.width * 0.5), "{name}: sample radius is half side");
+                assert_eq!(
+                    cold_scene.clips.resolved_shaped(s_clip.expect("sample clip"), &cold_scene.transforms),
+                    Some((card, Radii::ZERO, ShapeKind::Superellipse)),
+                    "{name}: cold sample clip must follow card superellipse",
+                );
             }
         }
     }
@@ -3542,6 +3653,7 @@ mod tests {
                     viewport,
                     free_rect: None,
                     stamp_texture: None,
+                    view_scale: 1.0,
                     show_bookmark: true,
                     bookmarked: false,
                     bookmark_state: Interaction::default(),
@@ -3601,6 +3713,7 @@ mod tests {
                     viewport,
                     free_rect: Some(free_rect),
                     stamp_texture: None,
+                    view_scale: 1.0,
                     show_bookmark: true,
                     bookmarked: false,
                     bookmark_state: Interaction::default(),
@@ -3646,7 +3759,8 @@ mod tests {
                     strip_rect: Rect::new(8.0, 120.0, 54.0, 258.0),
                     viewport: Rect::new(0.0, 0.0, 800.0, 600.0),
                     free_rect: None,
-                    stamp_texture: Some((77, 128, 128, 1.0, 1.0, false)),
+                    stamp_texture: Some((77, 128, 128, 1.0, false)),
+                    view_scale: 1.0,
                     show_bookmark: true,
                     bookmarked: self.bookmarked,
                     bookmark_state: state,
@@ -3906,35 +4020,44 @@ mod tests {
     fn brush_slider_preview_draws_untinted_stamps_white_in_both_themes() {
         let loc = Localizer::shared(UiLanguage::English);
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-            for (untinted, expected) in [(true, Color::WHITE.0), (false, theme.palette.text.0)] {
-                let (_, cmds) = capture([1200.0, 800.0], |ctx| {
-                    paint_brush_slider_preview(
-                        ctx,
-                        &theme,
-                        &BrushSliderPreviewSpec {
-                            control: ToolbarControl::BrushSizeSlider,
-                            tile_style: TileStyle::Small,
-                            axis: Axis::Vertical,
-                            value: 32.0,
-                            handle_rect: Rect::new(8.0, 200.0, 28.0, 12.0),
-                            strip_rect: Rect::new(4.0, 100.0, 44.0, 300.0),
-                            viewport: Rect::new(0.0, 0.0, 1200.0, 800.0),
-                            free_rect: None,
-                            stamp_texture: Some((777, 128, 128, 32.0, 1.0, untinted)),
-                            show_bookmark: true,
-                            bookmarked: false,
-                            bookmark_state: Interaction::default(),
-                            on_screen: false,
-                            localizer: &loc,
-                        }, [0.0; 2],
-            )
-                    .expect("preview layout")
-                });
-                let tint = cmds.iter().find_map(|c| match *c {
-                    DrawCmd::Image { texture_id: 777, tint, .. } => Some(tint),
-                    _ => None,
-                }).expect("slider stamp image");
-                assert_eq!(tint, expected, "dark={} untinted={untinted}", theme.palette.dark);
+            for (control, value) in [
+                (ToolbarControl::BrushSizeSlider, 32.0),
+                (ToolbarControl::BrushStrengthSlider, 0.53),
+                (ToolbarControl::BrushStrengthSlider, 0.0),
+            ] {
+                for (untinted, expected) in [(true, Color::WHITE.0), (false, theme.palette.text.0)] {
+                    let (_, cmds) = capture([1200.0, 800.0], |ctx| {
+                        paint_brush_slider_preview(
+                            ctx,
+                            &theme,
+                            &BrushSliderPreviewSpec {
+                                control,
+                                tile_style: TileStyle::Small,
+                                axis: Axis::Vertical,
+                                value,
+                                handle_rect: Rect::new(8.0, 200.0, 28.0, 12.0),
+                                strip_rect: Rect::new(4.0, 100.0, 44.0, 300.0),
+                                viewport: Rect::new(0.0, 0.0, 1200.0, 800.0),
+                                free_rect: None,
+                                stamp_texture: Some((777, 128, 128, 1.0, untinted)),
+                                view_scale: 1.0,
+                                show_bookmark: true,
+                                bookmarked: false,
+                                bookmark_state: Interaction::default(),
+                                on_screen: false,
+                                localizer: &loc,
+                            }, [0.0; 2],
+                        )
+                        .expect("preview layout")
+                    });
+                    let images: Vec<_> = cmds.iter().filter_map(|c| match *c {
+                        DrawCmd::Image { texture_id: 777, tint, .. } => Some(tint),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(images, vec![expected], "dark={} {control:?} val={value} untinted={untinted}", theme.palette.dark);
+                    assert_eq!(images[0][3], 1.0);
+                    assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { shape: ShapeKind::Circle, .. })));
+                }
             }
         }
     }

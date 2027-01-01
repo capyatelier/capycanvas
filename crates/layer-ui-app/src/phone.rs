@@ -2460,23 +2460,23 @@ impl PhoneSlidersComponent {
             }))
         });
         let Some(values) = values else { return };
-        let bound_flags = [values[0].is_some(), values[1].is_some()];
-        let bookmark_flags = [
-            values[0].as_ref().is_some_and(|v| v.5),
-            values[1].as_ref().is_some_and(|v| v.5),
-        ];
+        let rail_vals = [0, 1].map(|i| values[i].as_ref().map(|v| (v.0, f32::from_bits(v.1), v.5)));
         let preview = inputs.read(move |ctx| {
             let now_ns = ctx.frame().now_ns;
             let idx = ctx.state().phone.sliders.slider().painted_preview(now_ns)? as usize;
-            if idx >= 2 || !bound_flags[idx] { return None; }
+            let (binding, displayed, show_bookmark) = (*rail_vals.get(idx)?)?;
             if !ctx.state().phone.sliders.shows_preview(idx, visible, ctx.frame().phone_sheet_progress, now_ns) { return None; }
             let snap = ctx.frame().snapshot?;
             let generation = ctx.state().phone.slider_preview_generation();
-            let stamp = ctx.state().panels.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _, untinted)| {
-                let scale = (snap.camera.viewport[0] as f32 / ctx.frame().viewport[0]).max(f32::EPSILON);
-                (id, w, h, extent.to_bits(), snap.controls.resolve_phone_slider(idx).map_or(snap.camera.zoom / scale, |bound| bound.field.preview_scale(snap.camera.zoom, scale)).to_bits(), untinted)
-            });
-            Some((idx, generation, bookmark_flags[idx], stamp))
+            let scale = (snap.camera.viewport[0] as f32 / ctx.frame().viewport[0]).max(f32::EPSILON);
+            let bound = snap.controls.resolve_phone_slider(idx);
+            let view_scale = bound.map_or(snap.camera.zoom / scale, |b| b.field.preview_scale_at(displayed, snap.camera.zoom, scale));
+            let strength_val = rail_vals.iter().flatten().find(|(b, _, _)| *b == layer_ui::ToolbarNumericBinding::BrushStrength).map(|(_, v, _)| *v)
+                .or_else(|| snap.controls.resolve_toolbar_slider(layer_ui::ToolbarNumericBinding::BrushStrength).map(|b| b.field.value));
+            let strength_active = ctx.state().phone.sliders.slider().contacts().any(|(_, t, _)| t.binding == layer_ui::ToolbarNumericBinding::BrushStrength);
+            let stamp = (!crate::panels::toolbar::preview_uses_sample(bound.map(|b| b.binding).or(Some(binding)), snap.stroke_active, strength_active, strength_val))
+                .then(|| ctx.state().panels.shared.toolbar_stamp.get()).flatten().map(|&(id, w, h, e, _, u)| (id, w, h, e.to_bits(), u));
+            Some((idx, generation, show_bookmark, view_scale.to_bits(), stamp))
         });
         let second_tap = inputs.read(move |ctx| {
             let (index, tap) = ctx.state().phone.sliders.second_tap()?;
@@ -2520,11 +2520,12 @@ impl PhoneSlidersComponent {
                         thumb_transform,
                     })
                 });
-                let preview = preview.map(|(index, generation, show_bookmark, stamp)| PhoneSliderPreviewMount {
+                let preview = preview.map(|(index, generation, show_bookmark, view_scale_bits, stamp)| PhoneSliderPreviewMount {
                     index,
                     generation,
                     show_bookmark,
-                    stamp_texture: stamp.map(|(id, w, h, e, z, untinted)| (id, w, h, f32::from_bits(e), f32::from_bits(z), untinted)),
+                    stamp_texture: stamp.map(|(id, w, h, e, untinted)| (id, w, h, f32::from_bits(e), untinted)),
+                    view_scale: f32::from_bits(view_scale_bits),
                     on_screen: values.get(index).and_then(Option::as_ref).is_some_and(|value| value.6),
                     swipe: ctx.state().phone.sliders.slider().preview_swipe(),
                     localizer: loc.as_ref(),

@@ -11466,6 +11466,159 @@ fn steer37_phone_preview_card_hit_bookmark_and_nonmodal_outside_canvas_dismiss()
 }
 
 #[test]
+fn phone_rail_preview_sample_during_stroke_both_rails_and_texture_ready_handoff() {
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 2.0, WorkspacePreset::Painter);
+    h.apply([
+        UiAction::SetToolSetting { id: "size".into(), value: 40.0 },
+        UiAction::SetZoom { zoom: 3.0 },
+    ]);
+    let preview_media = |frame: &crate::BuiltScene| {
+        let pop = frame.scene.hit_regions.popover().expect("phone preview popover");
+        let card = frame.scene.hit_regions.surface_bounds(pop.id).expect("phone preview bounds");
+        let in_card = |clip: Option<ctk_scene::ClipId>| {
+            clip.and_then(|c| frame.scene.clips.resolved_shaped(c, &frame.scene.transforms))
+                == Some((card, ctk_scene::Radii::ZERO, ctk_scene::ShapeKind::Superellipse))
+        };
+        let circles: Vec<_> = frame.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, shape: ctk_scene::ShapeKind::Circle, fill, border_width, clip, .. } if in_card(clip) =>
+                Some((rect, radii, fill, border_width)),
+            _ => None,
+        }).collect();
+        let images: Vec<u64> = frame.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+            DrawCmd::Image { texture_id, clip, .. } if in_card(clip) => Some(texture_id),
+            _ => None,
+        }).collect();
+        (pop, card, circles, images)
+    };
+    let pen_stroke = |h: &mut PhoneHarness, phase: layer_engine::PenPhase| {
+        h.now += 16 * MS;
+        let [x, y, w, h_area] = h.session.state().camera.work_area;
+        h.session.pen(layer_engine::PenEvent {
+            device_id: 1, sequence: h.now, timestamp_ns: h.now, view_revision: 0,
+            surface_position: layer_core::Point { x: x + w * 0.5, y: y + h_area * 0.5 },
+            pressure: if phase == layer_engine::PenPhase::Down { 1.0 } else { 0.0 },
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0,
+            phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+        });
+        let _ = h.session.frame(h.now + MS, h.now + 16 * MS).unwrap();
+        h.publish();
+    };
+    let size_knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob"));
+    let str_knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(1)).expect("strength knob"));
+
+    pen_stroke(&mut h, layer_engine::PenPhase::Down);
+    assert!(h.snap.stroke_active);
+    let d1: Vec<_> = h.touch(30, PointerPhase::Down, size_knob, 2).into_ui_actions().collect();
+    let m1: Vec<_> = h.touch(30, PointerPhase::Move, [size_knob[0], size_knob[1] - 24.0], 16).into_ui_actions().collect();
+    h.apply(d1.into_iter().chain(m1));
+    let val1 = h.snap.brush.brush.diameter;
+    let cold_frame = h.frame();
+    assert!(cold_frame.panels.requested_toolbar_stamp);
+    let (_, card, circles, images) = preview_media(&cold_frame);
+    assert!(images.is_empty() && circles.len() == 1);
+    assert!((circles[0].0.width - val1 * 3.0 / 2.0).abs() < 0.5, "scale=2 zoom=3 diameter");
+    assert_eq!(circles[0].1, ctk_scene::Radii::uniform(circles[0].0.width * 0.5));
+    assert!(cold_frame.scene.hit_regions.opaque_at(PhoneHarness::center(card)));
+    let canvas_pt = [60.0, 430.0];
+    assert!(!card.contains(canvas_pt) && !cold_frame.scene.hit_regions.opaque_at(canvas_pt));
+
+    pen_stroke(&mut h, layer_engine::PenPhase::Up);
+    assert!(!h.snap.stroke_active);
+    h.apply([UiAction::SetZoom { zoom: 1.5 }]);
+    let zoomed = h.frame();
+    let (_, _, zc, zi) = preview_media(&zoomed);
+    assert!(zi.is_empty() && zc.len() == 1);
+    assert!((zc[0].0.width - val1 * 1.5 / 2.0).abs() < 0.5, "cold phone card rescales on zoom");
+
+    h.host.set_toolbar_stamp(Some((91_001, 128, 128, 1.0, 1.0, false)));
+    let handed_off = h.frame();
+    let (_, _, hoc, hoi) = preview_media(&handed_off);
+    assert!(hoc.is_empty() && hoi == vec![91_001], "TextureReady replaces sample without another drag");
+    let u1: Vec<_> = h.touch(30, PointerPhase::Up, [size_knob[0], size_knob[1] - 24.0], 16).into_ui_actions().collect();
+    h.apply(u1);
+
+    let size_knob2 = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob 2"));
+    let td: Vec<_> = h.touch(31, PointerPhase::Down, size_knob2, 2).into_ui_actions().collect();
+    let tu: Vec<_> = h.touch(31, PointerPhase::Up, size_knob2, 16).into_ui_actions().collect();
+    h.apply(td.into_iter().chain(tu));
+    let (_, _, wc, wi) = preview_media(&h.frame());
+    assert!(wc.is_empty() && wi == vec![91_001], "finger first shows warm tip");
+
+    pen_stroke(&mut h, layer_engine::PenPhase::Down);
+    let (_, _, wpc, wpi) = preview_media(&h.frame());
+    assert!(wpc.is_empty() && wpi == vec![91_001], "warm Size tip stays when pen lands");
+
+    let str_geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 1);
+    let str_bot = [str_knob[0], str_geom.travel_rect.max_y() + 80.0];
+    let sd: Vec<_> = h.touch(40, PointerPhase::Down, size_knob2, 2).into_ui_actions().collect();
+    let sm: Vec<_> = h.touch(40, PointerPhase::Move, [size_knob2[0], size_knob2[1] - 12.0], 16).into_ui_actions().collect();
+    let fd: Vec<_> = h.touch(41, PointerPhase::Down, str_knob, 2).into_ui_actions().collect();
+    let fm: Vec<_> = h.touch(41, PointerPhase::Move, str_bot, 16).into_ui_actions().collect();
+    h.apply(sd.into_iter().chain(sm).chain(fd).chain(fm));
+    let (_, _, sc, si) = preview_media(&h.frame());
+    assert!(si.is_empty() && sc.len() == 1 && sc[0].2[3] == 0.0 && sc[0].3 > 0.0, "warm Strength switches to fitted sample with zero rim during stroke: si={si:?} sc={sc:?}");
+
+    let fu: Vec<_> = h.touch(41, PointerPhase::Up, str_bot, 16).into_ui_actions().collect();
+    h.apply(fu);
+    let (_, _, zsc, zsi) = preview_media(&h.frame());
+    assert!(zsi.is_empty() && zsc.len() == 1 && zsc[0].2[3] > 0.0, "Size stays visible diameter guide at zero strength after Strength releases first");
+    let su: Vec<_> = h.touch(40, PointerPhase::Up, [size_knob2[0], size_knob2[1] - 12.0], 16).into_ui_actions().collect();
+    h.apply(su);
+
+    let str_id: String = h.snap.controls.resolve_phone_slider(1).expect("strength binding").field.id.into();
+    h.apply([UiAction::SetToolSetting { id: str_id, value: 0.7 }]);
+    let size_knob3 = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob 3"));
+    let str_knob3 = PhoneHarness::center(h.part_rect(PhonePart::Slider(1)).expect("strength knob 3"));
+    let a1: Vec<_> = h.touch(42, PointerPhase::Down, size_knob3, 2).into_ui_actions().collect();
+    let a2: Vec<_> = h.touch(42, PointerPhase::Move, [size_knob3[0], size_knob3[1] - 10.0], 16).into_ui_actions().collect();
+    let a3: Vec<_> = h.touch(43, PointerPhase::Down, str_knob3, 2).into_ui_actions().collect();
+    let a4: Vec<_> = h.touch(43, PointerPhase::Move, [str_knob3[0], str_knob3[1] + 18.0], 16).into_ui_actions().collect();
+    let a5: Vec<_> = h.touch(42, PointerPhase::Up, [size_knob3[0], size_knob3[1] - 10.0], 16).into_ui_actions().collect();
+    h.apply(a1.into_iter().chain(a2).chain(a3).chain(a4).chain(a5));
+    let (_, _, surv_c, surv_i) = preview_media(&h.frame());
+    assert!(surv_i.is_empty() && surv_c.len() == 1, "releasing Size first leaves Strength on fitted sample during stroke");
+
+    pen_stroke(&mut h, layer_engine::PenPhase::Up);
+    h.host.set_toolbar_stamp(Some((91_002, 128, 128, 1.0, 1.0, false)));
+    let (_, _, str_ho_c, str_ho_i) = preview_media(&h.frame());
+    assert!(str_ho_c.is_empty() && str_ho_i == vec![91_002], "Strength sample hands off to TextureReady on pen lift");
+    let a6: Vec<_> = h.touch(43, PointerPhase::Up, [str_knob3[0], str_knob3[1] + 18.0], 16).into_ui_actions().collect();
+    h.apply(a6);
+
+    h.apply([UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }]);
+    h.host.set_toolbar_stamp(None);
+    let _ = h.frame();
+    let p_knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("pencil size knob"));
+    let pd: Vec<_> = h.touch(44, PointerPhase::Down, p_knob, 2).into_ui_actions().collect();
+    let pu: Vec<_> = h.touch(44, PointerPhase::Up, p_knob, 16).into_ui_actions().collect();
+    h.apply(pd.into_iter().chain(pu));
+    let open = h.frame();
+    let (_, p_card, pc, pi) = preview_media(&open);
+    assert!(pi.is_empty() && pc.len() == 1, "reopening after brush change shows cold sample");
+
+    let bm_rect = h.part_rect(PhonePart::SliderBookmark(0)).expect("bookmark hit");
+    let bm_pt = PhoneHarness::center(bm_rect);
+    let bd: Vec<_> = h.touch(45, PointerPhase::Down, bm_pt, 2).into_ui_actions().collect();
+    let bu: Vec<_> = h.touch(45, PointerPhase::Up, bm_pt, 16).into_ui_actions().collect();
+    h.apply(bd.into_iter().chain(bu));
+    let key = h.snap.brush.brush.preset.to_string();
+    assert_eq!(
+        h.snap.settings.settings.slider_bookmarks.get(&key).map_or(0, |m| m.values(&layer_ui::ToolbarNumericBinding::BrushSize).len()),
+        1,
+    );
+
+    let from = PhoneHarness::center(p_card);
+    let track = PhoneHarness::center(h.part_rect(PhonePart::SliderTrack(0)).expect("slider track"));
+    let toward = (track[0] - from[0]).signum() * 60.0;
+    for (phase, part) in [(PointerPhase::Down, 0.0), (PointerPhase::Move, 0.35), (PointerPhase::Move, 0.7), (PointerPhase::Move, 1.0), (PointerPhase::Up, 1.0)] {
+        let _ = h.touch(46, phase, [from[0] + toward * part, from[1]], 16);
+        let _ = h.frame();
+    }
+    h.now += 1_000 * MS;
+    assert!(!h.frame().panels.requested_toolbar_stamp, "swipe from cold sample card closes preview");
+}
+
+#[test]
 fn steer37_phone_hidden_rail_opens_for_all_inputs_and_a_double_tap_anywhere_resets() {
     use ctk::{DisplayDensity, WindowChromeState};
 
