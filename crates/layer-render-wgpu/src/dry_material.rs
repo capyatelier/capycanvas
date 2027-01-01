@@ -161,6 +161,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
     };
     let operation_source:Cow<'static,str>=match operation {
         M::Deposit | M::Coverage | M::Clone => compose_wgsl(&[
+            include_str!("contact_step.wgsl"),
             include_str!("material_pointwise.wgsl"),
             preview,
             "fn material_result(p:vec4<f32>)->MaterialOutput {return pointwise_material_result(p);}"]),
@@ -1379,7 +1380,7 @@ mod tests {
         let fine_completion = names(&[include_str!("relief_completion_fine.wgsl")], &["relief_contact"]);
         let clone = names(&[include_str!("retouch_sample.wgsl"), include_str!("material_clone.wgsl")], &["clone_source_at"]);
         let blend = names(&[include_str!("blend_modes.wgsl")], &["blend_layer"]);
-        let pointwise = names(&[include_str!("material_pointwise.wgsl")], &[]);
+        let pointwise = names(&[include_str!("contact_step.wgsl"), include_str!("material_pointwise.wgsl")], &[]);
         let absent = |present: &BTreeSet<String>, feature: &BTreeSet<String>, what: &str| {
             let found: Vec<_> = present.intersection(feature).collect();
             assert!(found.is_empty(), "{what} reaches {found:?}");

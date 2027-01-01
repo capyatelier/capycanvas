@@ -49,32 +49,22 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
     let field = contact_field_with_paper(world, tooth);
     let selected = brush_selection_at(world);
     let skip_tag=preview_skip_tag(world,0u);
-    var held=vec2<f32>(0.0);
-    var held_strength=0.0;
+    var held = ContactJoin(vec2<f32>(0.0), 0.0);
     for (var offset = 0u; offset < range.y; offset += 1u) {
         let dab = dabs[range.x + offset];
-        let skipped=preview_skips(dab,world,skip_tag);
-        if skipped && !CONTACT_COPIES {continue;}
-        var footprint=vec2<f32>(0.0);
-        if !skipped {footprint=footprint_and_start(dab,world,field,dose,!aggregate)*selected;}
-        if CONTACT_COPIES {
-            var strength=copy_strength(footprint.x,dab,world);
-            if offset>0u && joins_contact(dab) {
-                footprint=vec2<f32>(select(footprint.x,held.x,held_strength>=strength),max(footprint.y,held.y));
-                strength=max(strength,held_strength);
-            }
-            held=footprint;
-            held_strength=strength;
-            if offset+1u<range.y && joins_contact(dabs[range.x+offset+1u]) {continue;}
-        }
-        let coverage=footprint.x;
+        let skipped = preview_skips(dab, world, skip_tag);
+        if skipped && !CONTACT_COPIES { continue; }
+        held = contact_join_footprint(dab, world, field, dose, !aggregate, selected, skipped, offset, held);
+        if contact_join_continues(range.x, offset, range.y) { continue; }
+        let footprint = held.footprint;
+        let coverage = footprint.x;
         if aggregate {
             if grip {dose=relief_dose(dab,footprint,dose);}
             else {dose+=coverage*abs(dab.flow)*dab.color.a;}
             continue;
         }
         if coverage <= 0.0 { continue; }
-        var requested_alpha = brush_alpha(dab,coverage/max(selected,0.000001))*selected;
+        var requested_alpha = contact_selected_alpha(dab, coverage, selected);
         if grip {
             let next=relief_dose(dab,footprint/max(selected,0.000001),dose);
             requested_alpha=(1.0-exp(dose-next))*selected;
@@ -87,9 +77,8 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
             }
         }
         let uniform_changing = dab.texture_sign.x == 3.0;
-        if contact_uniform() && MATERIAL_OPERATION != OP_CLONE && (requested_alpha < 1.0 || uniform_changing) {
-            let laid = brush_alpha(dab,footprint.y/max(selected,0.000001))*selected;
-            requested_alpha = clamp(working_ratio(requested_alpha-laid,1.0-laid),0.0,1.0);
+        if contact_uniform() && MATERIAL_OPERATION != OP_CLONE {
+            requested_alpha = contact_uniform_share(dab, requested_alpha, footprint.y, selected);
         }
         if telescoped {
             stroke_coverage = max(stroke_coverage,requested_alpha);
@@ -104,10 +93,10 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
                 stroke_coverage = next;
             } else {
                 if MATERIAL_OPERATION == OP_CLONE { source_alpha *= clone_source.a; }
-                stroke_coverage += (1.0-stroke_coverage)*source_alpha;
+                stroke_coverage = contact_coverage_advance(stroke_coverage, source_alpha);
             }
         } else if contact_uniform() {
-            let next_coverage = select(stroke_coverage + (1.0 - stroke_coverage) * requested_alpha,
+            let next_coverage = select(contact_coverage_advance(stroke_coverage, requested_alpha),
                 max(stroke_coverage, requested_alpha), MATERIAL_OPERATION == OP_CLONE);
             if MATERIAL_OPERATION == OP_CLONE {
                 source_alpha = clamp(
@@ -126,7 +115,7 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
         } else {
             if MATERIAL_OPERATION == OP_CLONE { source_alpha *= clone_source.a; }
             if MATERIAL_OPERATION == OP_COVERAGE || style.canvas_opacity.z < 1.0 {
-                let next_coverage = stroke_coverage + (1.0 - stroke_coverage) * source_alpha;
+                let next_coverage = contact_coverage_advance(stroke_coverage, source_alpha);
                 source_alpha = stroke_increment(stroke_coverage, next_coverage);
                 stroke_coverage = next_coverage;
             }
