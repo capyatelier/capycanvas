@@ -1997,6 +1997,10 @@ impl DabGenerator {
                     rest.pose.point.pressure = point.pressure;
                     self.rest = Some(rest);
                 }
+                if let Some(last) = self.last && self.swept_rest_change(last, self.incoming_ink(), brush).is_some() {
+                    let at_rest = StrokePoint { position: last.point.position, ..point };
+                    return self.feed_modeled_lanes(at_rest, lanes, brush, output);
+                }
                 return Rect::EMPTY;
             }
             self.rest = None;
@@ -2092,13 +2096,28 @@ impl DabGenerator {
         }
     }
 
+    fn incoming_ink(&self) -> Option<StrokeInk> {
+        if self.is_ordered() { self.sample_ink } else { self.sample_ink.or(self.ink_cursor.current) }
+    }
+
+    fn swept_rest_change(&self, prev: DynamicPoint, next_ink: Option<StrokeInk>, brush: &BrushSnapshot) -> Option<bool> {
+        if !is_swept_contact(brush) || brush.execution.retouches() { return None; }
+        if prev.base_ink.is_none() && next_ink.is_none() { return None; }
+        let (a, b) = (pose_ink(prev, brush), next_ink.unwrap_or_else(|| StrokeInk::from_brush(brush)));
+        let width = a.diameter != b.diameter;
+        let changed = width
+            || a.flow.clamp(0.0, 1.0) != b.flow.clamp(0.0, 1.0)
+            || (self.allow_tip_colors && brush.follows_live_color() && !colors_equal(a, b, brush));
+        changed.then_some(width)
+    }
+
     fn feed_point(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
         self.feed_point_lanes(point, [point.pressure; 5], brush, output)
     }
     fn feed_point_lanes(
         &mut self, point: StrokePoint, lanes: [f32; 5], brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
-        let ink = if self.is_ordered() { self.sample_ink } else { self.sample_ink.or(self.ink_cursor.current) };
+        let ink = self.incoming_ink();
         let current = self.characterize_lanes(point, lanes, ink, brush);
         if self.taper.is_some() && let Some(last) = self.last {
             self.interval_peak = self.interval_peak.max(last.point.pressure);
@@ -2159,6 +2178,10 @@ impl DabGenerator {
                     }
                     self.place_stamp(current, brush, output, &mut damage);
                 }
+            } else if self.swept_rest_change(last, current.base_ink, brush).is_some()
+                && pose_flow(last, brush) > 0.0
+            {
+                self.flush_pending_before_rest(last, brush, output, &mut damage);
             }
             self.note_silent_push(current, brush);
             self.last = Some(current);
@@ -2345,7 +2368,14 @@ impl DabGenerator {
             }
         }
 
-        let start = self.evaluation.last.unwrap_or(last);
+        let mut start = self.evaluation.last.unwrap_or(last);
+        if self.evaluation.last.is_some_and(|e| e.stroke_distance == last.stroke_distance)
+            && self.swept_rest_change(start, last.base_ink, brush) == Some(true)
+            && pose_flow(last, brush) > 0.0
+        {
+            self.anchor_run_start(last, brush);
+            start = self.evaluation.last.unwrap_or(last);
+        }
         let depart_ink = any_live_ink.then(|| {
             if last.stroke_distance <= start.stroke_distance { pose_ink(last, brush) } else { pose_ink(start, brush) }
         });
@@ -8756,5 +8786,156 @@ mod tests {
         assert!(Arc::ptr_eq(g.timed_entries.as_ref().unwrap(), &shared));
         assert!(reallocs <= 16, "1,000 single additions use amortized Vec growth without per-addition copy, got {reallocs}");
         assert!(g.second.as_ref().unwrap().generator.timed_entries.is_none(), "child holds only a cursor, not a copied schedule");
+    }
+
+    #[test]
+    fn swept_dry_and_eraser_rest_ink_changes_finish_incoming_and_resume_at_new_ink() {
+        use layer_core::{DefaultBrushPreset, SourceTarget, StrokeTool};
+        let target = SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1));
+        let red = [0.95, 0.08, 0.08, 1.0];
+        let blue = [0.08, 0.12, 0.95, 1.0];
+        let pt = |x: f32, p: f32, ms: u32| StrokePoint {
+            position: Point { x, y: 80.0 },
+            pressure: p,
+            tilt: [0.0, 0.0],
+            twist: 0.0,
+            elapsed_micros: ms * 1_000,
+        };
+        let make_brush = |preset: DefaultBrushPreset, with_pressure: bool, with_taper: bool| {
+            let mut b = layer_core::default_brush(preset);
+            b.diameter = 120.0;
+            b.flow = 1.0;
+            b.color_rgba_linear = red;
+            b.stabilization.strength = 0.0;
+            if !with_pressure { b.mappings = Arc::from([]); }
+            if with_taper {
+                b.taper.mode = layer_core::TaperMode::Fixed;
+                b.taper.fixed_widths = [0.5, 0.5];
+            }
+            b
+        };
+        let crosses_220 = |d: &Dab| {
+            let x0 = d.center.x - d.motion[0];
+            let x1 = d.center.x;
+            x0.min(x1) <= 220.0 && x0.max(x1) >= 220.0
+        };
+        let run = |brush: &BrushSnapshot, tool: StrokeTool, pts: Vec<StrokePoint>, changes: Option<Vec<(u32, StrokeInk)>>| {
+            let stroke = Stroke::new_with_ink(
+                StrokeId(70), target, tool, brush.clone(), pts, changes.map(Arc::from),
+            ).unwrap();
+            let mut dabs = Vec::new();
+            DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+            dabs
+        };
+
+        for (preset, tool) in [
+            (DefaultBrushPreset::GPen, StrokeTool::Brush),
+            (DefaultBrushPreset::HardEraser, StrokeTool::Eraser),
+            (DefaultBrushPreset::Pencil, StrokeTool::Brush),
+        ] {
+            let brush = make_brush(preset, false, false);
+            let down = StrokeInk::from_brush(&brush);
+            let narrow = StrokeInk { diameter: 12.0, ..down };
+            let zero = StrokeInk { flow: 0.0, ..down };
+            let to_blue = StrokeInk { color: blue, ..down };
+            let plain_ref = run(&brush, tool, vec![pt(80.0, 1.0, 0), pt(300.0, 1.0, 50), pt(350.0, 0.0, 100)], None);
+            let full_r = plain_ref.iter().find(|d| d.motion[0] > 0.0).unwrap().radii[0];
+            let narrow_r = full_r * (12.0 / 120.0);
+
+            for held in [false, true] {
+                let mut pts = vec![pt(80.0, 1.0, 0), pt(90.0, 1.0, 50)];
+                let mut t = 100u32;
+                if held {
+                    for _ in 0..3 { pts.push(pt(90.0, 1.0, t)); t += 50; }
+                }
+                let change_idx = pts.len() as u32;
+                pts.push(pt(90.0, 1.0, t));
+                pts.push(pt(300.0, 1.0, t + 50));
+                pts.push(pt(350.0, 0.0, t + 100));
+
+                let d_size = run(&brush, tool, pts.clone(), Some(vec![(change_idx - 1, down), (change_idx, narrow)]));
+                let at_90: Vec<&Dab> = d_size.iter().filter(|d| (d.center.x - 90.0).abs() < 1e-3 && d.motion[0] > 0.0).collect();
+                assert!(!at_90.is_empty() && at_90.iter().all(|d| (d.radii[0] - full_r).abs() < 0.5),
+                    "{preset:?} held={held}: old width complete at x=90 (want {full_r}): {at_90:?}");
+                let at_220: Vec<&Dab> = d_size.iter().filter(|d| crosses_220(d)).collect();
+                assert!(!at_220.is_empty(), "{preset:?} held={held}: stroke crosses x=220");
+                assert!(at_220.iter().all(|d| d.radii[0] <= narrow_r + 0.5 && d.previous[0] <= narrow_r + 0.5),
+                    "{preset:?} held={held}: nothing outside new width {narrow_r} at x=220: {at_220:?}");
+                if has_completions(&brush) {
+                    assert_eq!(d_size.iter().filter(|d| (d.center.x - 90.0).abs() < 1e-3 && d.motion == [0.0, 0.0]).count(), 0,
+                        "{preset:?} held={held}: resize at rest adds no duplicate Pencil caps at x=90");
+                }
+
+                let d_zero = run(&brush, tool, pts.clone(), Some(vec![(change_idx - 1, down), (change_idx, zero)]));
+                assert!(d_zero.iter().any(|d| (d.center.x - 90.0).abs() < 1e-3 && (d.radii[0] - full_r).abs() < 0.5),
+                    "{preset:?} held={held}: Strength->0 keeps incoming mark up to x=90: {d_zero:?}");
+                assert!(d_zero.iter().all(|d| d.center.x <= 90.0 + 1e-3),
+                    "{preset:?} held={held}: Strength->0 emits nothing past x=90: {d_zero:?}");
+
+                if tool == StrokeTool::Brush {
+                    let d_col = run(&brush, tool, pts.clone(), Some(vec![(change_idx - 1, down), (change_idx, to_blue)]));
+                    let inc_col: Vec<&Dab> = d_col.iter().filter(|d| d.center.x <= 90.0 + 1e-3).collect();
+                    let dep_col: Vec<&Dab> = d_col.iter().filter(|d| crosses_220(d)).collect();
+                    assert!(!inc_col.is_empty() && inc_col.iter().all(|d| d.color_rgba_linear[0] > 0.7 && d.color_rgba_linear[2] < 0.2),
+                        "{preset:?} held={held}: incoming stays red");
+                    assert!(!dep_col.is_empty() && dep_col.iter().all(|d| d.color_rgba_linear[2] > 0.7 && d.color_rgba_linear[0] < 0.2),
+                        "{preset:?} held={held}: departing turns blue");
+                }
+
+                let ret_changes = vec![(0, down), (1, narrow), (change_idx - 1, narrow), (change_idx, down)];
+                let d_ret = run(&brush, tool, pts.clone(), Some(ret_changes));
+                let ret_220: Vec<&Dab> = d_ret.iter().filter(|d| crosses_220(d)).collect();
+                assert!(!ret_220.is_empty() && ret_220.iter().all(|d| (d.radii[0] - full_r).abs() < 0.5 && (d.previous[0] - full_r).abs() < 0.5),
+                    "{preset:?} held={held}: return to pen-down width at rest resumes full width {full_r}: {ret_220:?}");
+
+                let mut lift_pts = vec![pt(80.0, 1.0, 0), pt(90.0, 1.0, 50)];
+                let mut lt = 100u32;
+                if held {
+                    for _ in 0..3 { lift_pts.push(pt(90.0, 1.0, lt)); lt += 50; }
+                }
+                let lift_idx = lift_pts.len() as u32;
+                lift_pts.push(pt(90.0, 0.0, lt));
+                for lift_ink in [narrow, zero] {
+                    let d_lift = run(&brush, tool, lift_pts.clone(), Some(vec![(lift_idx - 1, down), (lift_idx, lift_ink)]));
+                    assert!(d_lift.iter().any(|d| (d.center.x - 90.0).abs() < 1e-3 && (d.radii[0] - full_r).abs() < 0.5),
+                        "{preset:?} held={held}: change only at lift finishes incoming 80->90 at old width {full_r}");
+                }
+            }
+
+            let taper_b = make_brush(preset, false, true);
+            let t_down = StrokeInk::from_brush(&taper_b);
+            let t_narrow = StrokeInk { diameter: 12.0, ..t_down };
+            let t_pts = vec![pt(80.0, 1.0, 0), pt(90.0, 1.0, 50), pt(90.0, 1.0, 100), pt(300.0, 1.0, 150), pt(350.0, 0.0, 200)];
+            let d_taper = run(&taper_b, tool, t_pts, Some(vec![(1, t_down), (2, t_narrow)]));
+            let t_220: Vec<&Dab> = d_taper.iter().filter(|d| crosses_220(d)).collect();
+            assert!(!t_220.is_empty() && t_220.iter().all(|d| d.radii[0] <= narrow_r + 0.5 && d.previous[0] <= narrow_r + 0.5),
+                "{preset:?} taper: departing span stays within new width {narrow_r}: {t_220:?}");
+
+            let mut map_b = make_brush(preset, false, false);
+            map_b.mappings = Arc::from([layer_core::BrushMapping::pressure_size()]);
+            let m_down = StrokeInk::from_brush(&map_b);
+            let m_narrow = StrokeInk { diameter: 12.0, ..m_down };
+            let m_pts = vec![pt(80.0, 0.5, 0), pt(90.0, 0.5, 50), pt(90.0, 0.5, 100), pt(300.0, 0.5, 150), pt(350.0, 0.0, 200)];
+            let d_map_plain = run(&map_b, tool, m_pts.clone(), None);
+            let d_map = run(&map_b, tool, m_pts, Some(vec![(1, m_down), (2, m_narrow)]));
+            let old_r = d_map_plain.iter().find(|d| (d.center.x - 90.0).abs() < 1e-3 || d.center.x > 80.0).unwrap().radii[0];
+            let new_r = old_r * (12.0 / 120.0);
+            assert!(d_map.iter().any(|d| (d.center.x - 90.0).abs() < 1e-3 && (d.radii[0] - old_r).abs() < 1.0),
+                "{preset:?} mapped: incoming keeps old mapped width");
+            let m_220: Vec<&Dab> = d_map.iter().filter(|d| crosses_220(d)).collect();
+            assert!(!m_220.is_empty() && m_220.iter().all(|d| d.radii[0] <= new_r + 0.5 && d.previous[0] <= new_r + 0.5),
+                "{preset:?} mapped: departing uses new mapped width {new_r}: {m_220:?}");
+
+            let steady_pts = vec![pt(80.0, 1.0, 0), pt(120.0, 1.0, 50), pt(200.0, 1.0, 100), pt(300.0, 1.0, 150), pt(350.0, 0.0, 200)];
+            assert_eq!(
+                run(&brush, tool, steady_pts.clone(), None),
+                run(&brush, tool, steady_pts.clone(), Some(vec![])),
+                "{preset:?}: unchanged stroke keeps identical dabs",
+            );
+            let d_move = run(&brush, tool, steady_pts, Some(vec![(1, down), (2, narrow)]));
+            let at_200 = d_move.iter().find(|d| (d.center.x - 200.0).abs() < 1e-3 && d.motion[0] > 0.0).unwrap();
+            assert!((at_200.previous[0] - full_r).abs() < 0.5 && at_200.radii[0] <= narrow_r + 0.5,
+                "{preset:?}: change in motion interpolates directly without rest anchor: {at_200:?}");
+        }
     }
 }
