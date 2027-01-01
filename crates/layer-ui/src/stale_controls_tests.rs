@@ -1331,3 +1331,110 @@ fn blur_leaves_held_size_and_wheel_alive_through_refused_strength_and_lost_ends(
     assert!(s.dispatch(ControlInput::up(id_fresh, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(24.0), gesture_id: 0 })).unwrap().control_admitted);
     assert!((s.state().brush.diameter - 24.0).abs() < 0.5);
 }
+
+#[test]
+fn delayed_refresh_rejects_duplicates_and_switched_vector_paths_and_publishes_active_contacts() {
+    use crate::control_offers::{ControlSurface, Offer, Offers};
+    use crate::snapshot::UiSnapshot;
+    use crate::{ContactPhase, FigurePaint, FigureShape, LayerAction, LayerCanvasTool};
+    use std::sync::Arc;
+
+    let cid = |stream, serial| crate::ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let mut s = UiSession::blank_localized(
+        Recorder::default(),
+        [1400, 900],
+        Platform::Gtk,
+        Localizer::shared(UiLanguage::English),
+    )
+    .unwrap();
+    s.set_host_attention(true);
+
+    let publish = |s: &mut UiSession<Recorder>, prev: &UiSnapshot, seq: u64| {
+        prev.publish_session(s, crate::UiChange { revision: s.state().revision, regions: crate::regions::ALL, ..Default::default() }, seq)
+    };
+    let tol_down = UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Down, value: Some(0.12), gesture_id: 0 };
+    s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+    let snap0 = UiSnapshot::from_state(s.state(), Default::default(), 0);
+    let snap1 = publish(&mut s, &snap0, 1);
+    let tol_ref = snap1.controls.refresh_action_ref(&snap1.controls, ControlSurface::ToolPanel, None, &tol_down).unwrap();
+
+    let mut dup_controls = snap1.controls.clone();
+    let tp = dup_controls.surfaces[ControlSurface::ToolPanel.index()].as_ref().unwrap().as_ref().clone();
+    let mut entries = tp.entries.to_vec();
+    let dup_entry: Offer = entries[tol_ref.slot as usize].clone();
+    entries.push(dup_entry);
+    dup_controls.surfaces[ControlSurface::ToolPanel.index()] = Some(Arc::new(Offers {
+        revision: tp.revision,
+        surface: tp.surface,
+        entries: entries.into_boxed_slice(),
+        targets: tp.targets.clone(),
+    }));
+    assert!(
+        dup_controls.refresh_action_ref(&snap1.controls, ControlSurface::ToolPanel, None, &tol_down).is_none(),
+        "duplicate matching offers on equal revision must be rejected"
+    );
+    assert!(
+        snap1.controls.refresh_action_ref(&dup_controls, ControlSurface::ToolPanel, None, &tol_down).is_none(),
+        "duplicate captured offers on equal revision must be rejected"
+    );
+
+    let stroke_doc = |s: &mut UiSession<Recorder>, pts: &[[f32; 2]], base: u64| {
+        let m = s.state().camera.document_to_surface();
+        for (i, doc) in pts.iter().enumerate() {
+            let ts = (base + i as u64) * 10_000_000;
+            let pt = Point { x: m[0] * doc[0] + m[2] * doc[1] + m[4], y: m[1] * doc[0] + m[3] * doc[1] + m[5] };
+            let phase = if i == 0 { PenPhase::Down } else if i + 1 == pts.len() { PenPhase::Up } else { PenPhase::Move };
+            s.pen(PenEvent {
+                device_id: 1, sequence: base + i as u64, timestamp_ns: ts,
+                view_revision: s.state().camera.revision, surface_position: pt,
+                pressure: 0.7, tilt_radians: [0., 0.], twist_radians: 0., distance: 0.,
+                phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+            });
+            s.frame(ts, ts).unwrap();
+        }
+    };
+    s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Line, paint: FigurePaint::Outline } } }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.0 }).unwrap();
+    stroke_doc(&mut s, &[[140., 200.], [440., 200.]], 1);
+    stroke_doc(&mut s, &[[140., 340.], [440., 340.]], 10);
+    s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+    stroke_doc(&mut s, &[[290., 200.], [290., 200.]], 20);
+    assert_eq!(s.state().canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::VectorPaths));
+    let snap_a = publish(&mut s, &snap1, 2);
+    let size_down = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(20.0), gesture_id: 0 };
+    assert!(snap_a.controls.refresh_action_ref(&snap_a.controls, ControlSurface::ToolPanel, None, &size_down).is_some());
+    assert!(snap_a.controls.refresh_action_ref(&snap_a.controls, ControlSurface::Toolbar, None, &size_down).is_some());
+
+    stroke_doc(&mut s, &[[290., 340.], [290., 340.]], 30);
+    let snap_b = publish(&mut s, &snap_a, 3);
+    assert!(snap_b.controls.refresh_action_ref(&snap_a.controls, ControlSurface::ToolPanel, None, &size_down).is_none());
+    assert!(snap_b.controls.refresh_action_ref(&snap_a.controls, ControlSurface::Toolbar, None, &size_down).is_none());
+    assert!(snap_b.controls.refresh_action_ref(&snap_b.controls, ControlSurface::ToolPanel, None, &size_down).is_some());
+    assert!(snap_b.controls.refresh_action_ref(&snap_b.controls, ControlSurface::Toolbar, None, &size_down).is_some());
+
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    let base_snap = publish(&mut s, &snap_b, 10);
+    let id1 = cid(91, 1);
+    let sz_val = s.state().brush.diameter;
+    let sz_ref = base_snap.controls.find_action(ControlSurface::Toolbar, &UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 }).unwrap();
+    assert!(s.dispatch(ControlInput::down(sz_ref, id1, 0, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(sz_val + 8.0), gesture_id: 0 })).unwrap().control_admitted);
+    let held_snap = publish(&mut s, &base_snap, 11);
+    assert_eq!(held_snap.controls.active_contacts_seq, 11);
+    assert!(held_snap.controls.active_contacts.contains(&id1));
+
+    s.configure_workspace_manager(crate::ManagedWorkspace {
+        id: "test".into(), name: "Painting".into(), baseline: s.durable_workspace().layout,
+        switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+    }).unwrap();
+    s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::RenameLibrary { library: crate::LibraryKey::Main, name: "Desk".into() } }).unwrap();
+    let up_action = ControlInput::up(id1, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(sz_val + 8.0), gesture_id: 0 });
+    assert!(s.action_changes_active_contacts(&up_action));
+    let up_same = s.dispatch(up_action).unwrap();
+    assert_eq!(up_same.regions, 0, "sealed Up without a value change sets no BRUSH region");
+    let sealed_snap = held_snap.publish_session(&mut s, up_same, 12);
+    assert!(std::sync::Arc::ptr_eq(&sealed_snap.brush, &held_snap.brush), "sealed unchanged Up reuses brush Arc");
+    assert_eq!(sealed_snap.controls.active_contacts_seq, 12);
+    assert!(!sealed_snap.controls.active_contacts.contains(&id1), "sealed Up must remove id from active_contacts");
+    assert!(s.has_active_contact(id1), "session still keeps the setting occupying its place until queued write runs");
+}

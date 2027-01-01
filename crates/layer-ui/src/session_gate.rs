@@ -239,7 +239,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if outer {
             self.brush_op_queue.active_action = None;
             if std::mem::take(&mut self.brush_op_queue.deferred) {
-                return Ok(UiChange::default());
+                return Ok(std::mem::take(&mut self.deferred_change));
             }
         }
         match result {

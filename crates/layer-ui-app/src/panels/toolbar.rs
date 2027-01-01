@@ -119,7 +119,7 @@ impl ToolbarPanel {
         let had_drag = self.has_toolbar_contact() || self.controls.state.editing_id().is_some();
         let had_preview = self.tiles.brush_slider.shows_preview();
         let _ = self.tiles.brush_slider.cancel();
-        let _ = self.controls.state.cancel();
+        let _ = self.controls.cancel();
         self.controls.clear_bar_resets();
         let _ = super::cancel_slider_group(&mut self.sliders, None);
         self.gradient.clear_drag();

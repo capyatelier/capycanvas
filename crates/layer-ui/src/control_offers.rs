@@ -127,18 +127,21 @@ pub struct SliderFallback {
     pub value: f32,
 }
 
+pub(crate) type VectorPathTarget = (layer_core::OccurrenceHandle, Arc<std::collections::BTreeSet<layer_core::authored::vector::ItemId>>);
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ControlTarget {
     PhoneGrid { adoption_serial: u64, document: u64, hidden: bool },
-    Toolbar { context: ToolbarContext, adoption_serial: u64 },
+    Toolbar { context: ToolbarContext, adoption_serial: u64, vector_paths: Option<VectorPathTarget> },
     WorkspaceTiles { adoption_serial: u64, document: u64 },
     BrushSettings { serial: u64, context: ToolbarContext },
     CanvasBar {
         context: CanvasBarContext, document: u64, layer: Option<u64>, mask: bool,
         operation_serial: u64, crop_serial: u64,
         snap: Option<(u64, u64, layer_core::authored::vector::ItemId)>,
+        vector_paths: Option<VectorPathTarget>,
     },
-    SettingsBar { context: CanvasBarContext, toolbar: ToolbarContext, adoption_serial: u64 },
+    SettingsBar { context: CanvasBarContext, toolbar: ToolbarContext, adoption_serial: u64, vector_paths: Option<VectorPathTarget> },
     FilterBar { context: CanvasBarContext, trial_serial: u64, plan_generation: u64, editor_epoch: u64, page: Option<String>, bw_channel: u8 },
     LayerProperties { document: u64, layer: Option<(u64, u64)> },
     PhoneMenu { adoption_serial: u64, document: u64, route: PhoneMenuRoute, menu_serial: u64 },
@@ -209,6 +212,16 @@ impl Offers {
     pub(crate) fn open_bar_editor_ref(&self, context: CanvasBarContext, group: CanvasBarEditorGroup) -> Option<ControlRef> {
         self.entries.iter().position(|e| matches!(e.kind, OfferKind::OpenBarEditor(c, g) if c == context && g == group)).map(|s| self.control_ref(s))
     }
+    fn unique_offer_slot(&self, mut pred: impl FnMut(&Offer) -> bool) -> Result<Option<usize>, ()> {
+        let mut found = None;
+        for (slot, e) in self.entries.iter().enumerate() {
+            if pred(e) {
+                if found.is_some() { return Err(()); }
+                found = Some(slot);
+            }
+        }
+        Ok(found)
+    }
 }
 
 pub type BarResetList = Box<[(Arc<str>, SettingResetBinding)]>;
@@ -217,6 +230,8 @@ pub type BarResetList = Box<[(Arc<str>, SettingResetBinding)]>;
 pub struct ControlOffers {
     pub(crate) surfaces: [Option<Arc<Offers>>; ControlSurface::COUNT],
     pub(crate) revocations: [u64; ControlSurface::COUNT],
+    pub active_contacts: Box<[ContactId]>,
+    pub active_contacts_seq: u64,
     pub phone_sliders: [Option<SliderBinding>; 2],
     pub toolbar_sliders: [Option<SliderBinding>; 2],
     pub toolbar_slider_fallbacks: [Option<SliderFallback>; 2],
@@ -245,6 +260,7 @@ impl ControlOffers {
         }
     }
     pub fn surface(&self, surface: ControlSurface) -> Option<&Offers> { self.surfaces[surface.index()].as_deref() }
+    pub fn surface_offers(&self, surface: ControlSurface) -> Option<Arc<Offers>> { self.surfaces[surface.index()].clone() }
     pub fn surface_revision(&self, surface: ControlSurface) -> Option<u64> { self.surface(surface).map(|o| o.revision) }
     pub fn surface_revocation(&self, surface: ControlSurface) -> u64 { self.revocations[surface.index()] }
     pub fn resolve_phone_slider(&self, index: usize) -> Option<&SliderBinding> { self.phone_sliders.get(index)?.as_ref() }
@@ -268,6 +284,36 @@ impl ControlOffers {
         ControlSurface::from_u32(source.surface)
             .and_then(|s| self.surface(s))
             .is_some_and(|o| o.revision == source.revision && (source.slot as usize) < o.entries.len())
+    }
+    pub fn refresh_surface_action_ref(&self, cap_o: &Offers, surface: ControlSurface, group: Option<u64>, action: &UiAction) -> Option<ControlRef> {
+        let live_o = self.surface(surface)?;
+        let ok = |e: &Offer| !matches!(e.kind, OfferKind::Tile { double_only: true, .. }) && e.kind.accepts(action);
+        let cap_slot = match cap_o.unique_offer_slot(|e| e.group == group && ok(e)).ok()? {
+            Some(slot) => slot,
+            None if group.is_none() => cap_o.unique_offer_slot(ok).ok()??,
+            None => return None,
+        };
+        let cap = &cap_o.entries[cap_slot];
+        let target = cap_o.targets.get(cap.target as usize)?;
+        let slot = live_o.unique_offer_slot(|e| {
+            e.group == cap.group && live_o.targets.get(e.target as usize) == Some(target)
+                && std::mem::discriminant(&e.kind) == std::mem::discriminant(&cap.kind)
+                && e.kind.template_action().map(std::mem::discriminant) == cap.kind.template_action().map(std::mem::discriminant)
+                && ok(e)
+        }).ok()??;
+        Some(live_o.control_ref(slot))
+    }
+    pub fn refresh_action_ref(&self, captured: &Self, surface: ControlSurface, group: Option<u64>, action: &UiAction) -> Option<ControlRef> {
+        self.refresh_surface_action_ref(captured.surface(surface)?, surface, group, action)
+    }
+    pub fn refresh_reset(&self, captured: &Self, surface: ControlSurface, reset: SettingResetBinding) -> Option<SettingResetBinding> {
+        if reset.control.surface != surface as u32 { return None; }
+        let cap_o = captured.surface(surface).filter(|o| o.revision == reset.control.revision)?;
+        let cap = cap_o.entries.get(reset.control.slot as usize).filter(|e| matches!(e.kind, OfferKind::Reset(_)))?;
+        let target = cap_o.targets.get(cap.target as usize)?;
+        let live_o = self.surface(surface)?;
+        let slot = live_o.unique_offer_slot(|e| e.group == cap.group && live_o.targets.get(e.target as usize) == Some(target) && e.kind == cap.kind).ok()??;
+        Some(SettingResetBinding { entry_id: reset.entry_id, control: live_o.control_ref(slot) })
     }
     pub fn open_bar_editor(&self, source: ControlRef) -> Option<(CanvasBarContext, CanvasBarEditorGroup)> {
         let offers = self.surface(ControlSurface::from_u32(source.surface)?).filter(|o| o.revision == source.revision)?;
@@ -831,12 +877,16 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         Some(builder)
     }
 
+    fn toolbar_live_target(&self) -> ControlTarget {
+        ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial, vector_paths: self.restyling_vector_paths() }
+    }
+
     fn build_phone_rails_offers(&self) -> (Option<OfferBuilder>, [Option<ToolSetting>; 2]) {
         if self.phone_layout().is_none() || self.state.phone.pending_workspace_switch.is_some() || self.phone_sliders_suppressed() { return (None, [None, None]); }
         let pair = self.resolve_slider_pair();
         if pair[0].is_none() && pair[1].is_none() { return (None, pair); }
         let mut builder = OfferBuilder::new();
-        let target = builder.target(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial });
+        let target = builder.target(self.toolbar_live_target());
         for (binding, control, field) in [
             (ToolbarNumericBinding::BrushSize, ToolbarControl::BrushSizeSlider, &pair[0]),
             (ToolbarNumericBinding::BrushStrength, ToolbarControl::BrushStrengthSlider, &pair[1]),
@@ -853,7 +903,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn build_toolbar_offers(&self) -> ToolbarOffers {
         let mut builder = OfferBuilder::new();
-        let tool_target = builder.target(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial });
+        let tool_target = builder.target(self.toolbar_live_target());
         let pair = self.resolve_slider_pair();
         for (binding, control, field) in [(ToolbarNumericBinding::BrushSize, ToolbarControl::BrushSizeSlider, &pair[0]), (ToolbarNumericBinding::BrushStrength, ToolbarControl::BrushStrengthSlider, &pair[1])] {
             if let Some(field) = field {
@@ -939,7 +989,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn build_tool_panel_offers(&self, next: &UiSnapshot) -> Option<OfferBuilder> {
         let mut builder = OfferBuilder::new();
-        let target = builder.target(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial });
+        let target = builder.target(self.toolbar_live_target());
         self.visit_tool_choices(next, &mut |a| if ControlOffers::tool_choice_surface(a) == Some(ControlSurface::ToolPanel) { builder.push_action(target, a.clone()); });
         for row in &next.tool_panel.rows {
             match row {
@@ -1049,6 +1099,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             snap: (context.kind == CanvasBarKind::VectorSnap)
                 .then(|| self.active_recent_snap().and_then(|s| Some((s.revision, occurrence_token(s.layer), *s.items.first()?))))
                 .flatten(),
+            vector_paths: matches!(context.kind, CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints)
+                .then(|| self.restyling_vector_paths())
+                .flatten(),
         }
     }
 
@@ -1108,7 +1161,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             let t = self.filter_trial.as_ref()?;
             Some(ControlTarget::FilterBar { context: bar.context, trial_serial: t.serial, plan_generation: t.plan_generation, editor_epoch: t.editor.epoch, page: t.properties.page.clone(), bw_channel: t.bw_channel })
         } else {
-            Some(ControlTarget::SettingsBar { context: bar.context, toolbar: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial })
+            Some(ControlTarget::SettingsBar { context: bar.context, toolbar: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial, vector_paths: self.restyling_vector_paths() })
         }
     }
 
@@ -1131,7 +1184,19 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         self.controls.commit_surface(surface, builder);
     }
 
-    pub(crate) fn publish_controls(&mut self, next: &mut UiSnapshot) {
+    fn published_active_contacts(&self) -> Box<[ContactId]> {
+        let mut ids = Vec::new();
+        for id in self.held_edits().into_iter().filter_map(|e| e.id)
+            .chain(self.open_queued_downs().into_iter().filter_map(|(_, edit)| edit.contact_id()))
+        {
+            if !self.deferred_contact_ended(id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.into_boxed_slice()
+    }
+
+    pub(crate) fn publish_controls(&mut self, next: &mut UiSnapshot, acked_action_seq: u64) {
         self.sync_phone_bound_sliders();
         self.release_pressed_offers_if_idle();
         let bind = |offers: &Option<Arc<Offers>>, [s, k]: [Option<ToolSetting>; 2], bm: bool| match offers {
@@ -1176,7 +1241,10 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             tb_reset_slots.into_iter().map(|slot| slot.map(|(entry_id, s)| SettingResetBinding { entry_id, control: o.control_ref(s) })).collect()
         });
         next.controls = ControlOffers {
-            surfaces, revocations: self.controls.revocations, phone_sliders, toolbar_sliders, toolbar_slider_fallbacks, bar_resets, toolbar_option_resets,
+            surfaces, revocations: self.controls.revocations,
+            active_contacts: self.published_active_contacts(),
+            active_contacts_seq: acked_action_seq,
+            phone_sliders, toolbar_sliders, toolbar_slider_fallbacks, bar_resets, toolbar_option_resets,
             settings_bar_tap_owner: self.bar_tap_owner(ControlSurface::SettingsBar),
             toolbar_tap_owner: self.bar_tap_owner(ControlSurface::Toolbar),
         };
@@ -1198,11 +1266,11 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
         match target {
             ControlTarget::PhoneGrid { adoption_serial, document, hidden } => self.phone_layout().is_some() && self.controls.adoption_serial == *adoption_serial && self.state.document_file.epoch == *document && self.state.phone.hidden == *hidden,
-            ControlTarget::Toolbar { context, adoption_serial } => self.state.toolbar_context() == *context && self.controls.adoption_serial == *adoption_serial,
+            ControlTarget::Toolbar { context, adoption_serial, vector_paths } => self.state.toolbar_context() == *context && self.controls.adoption_serial == *adoption_serial && self.restyling_vector_paths() == *vector_paths,
             ControlTarget::WorkspaceTiles { adoption_serial, document } => self.controls.adoption_serial == *adoption_serial && self.state.document_file.epoch == *document,
             ControlTarget::BrushSettings { serial, context } => self.state.brush_settings.as_ref().is_some_and(|v| v.available) && self.controls.brush_settings_serial == *serial && self.state.toolbar_context() == *context,
             ControlTarget::CanvasBar { context, .. } => self.state.canvas_bar.as_ref().is_some_and(|b| b.context == *context) && self.canvas_bar_live_target(*context) == *target,
-            ControlTarget::SettingsBar { context, toolbar, adoption_serial } => self.state.settings_bar.as_ref().is_some_and(|b| b.context == *context) && self.state.toolbar_context() == *toolbar && self.controls.adoption_serial == *adoption_serial,
+            ControlTarget::SettingsBar { context, toolbar, adoption_serial, vector_paths } => self.state.settings_bar.as_ref().is_some_and(|b| b.context == *context) && self.state.toolbar_context() == *toolbar && self.controls.adoption_serial == *adoption_serial && self.restyling_vector_paths() == *vector_paths,
             ControlTarget::FilterBar { context, trial_serial, plan_generation, editor_epoch, page, bw_channel } => {
                 self.state.settings_bar.as_ref().is_some_and(|b| b.context == *context)
                     && self.filter_trial.as_ref().is_some_and(|t| t.serial == *trial_serial && t.plan_generation == *plan_generation && t.editor.epoch == *editor_epoch && t.properties.page == *page && t.bw_channel == *bw_channel)
@@ -1235,10 +1303,10 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     let t = self.filter_trial.as_ref()?;
                     Some(hash_of((surface, 1u8, t.serial, &t.properties.page, t.bw_channel)))
                 } else {
-                    Some(hash_of((surface, 2u8, self.controls.adoption_serial, tc.document, tc.layer, tc.mask, tc.brush, norm_tool, bar.key.as_deref())))
+                    Some(hash_of((surface, 2u8, self.controls.adoption_serial, tc.document, tc.layer, tc.mask, tc.brush, norm_tool, bar.key.as_deref(), self.restyling_vector_paths())))
                 }
             }
-            ControlSurface::Toolbar => Some(hash_of((surface, 3u8, self.controls.adoption_serial, tc.document, tc.layer, tc.mask, tc.brush, tc.operation, self.cropping(), norm_tool))),
+            ControlSurface::Toolbar => Some(hash_of((surface, 3u8, self.controls.adoption_serial, tc.document, tc.layer, tc.mask, tc.brush, tc.operation, self.cropping(), norm_tool, self.restyling_vector_paths()))),
             _ => None,
         }
     }
@@ -1253,7 +1321,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             ),
             ControlSurface::Toolbar => (
                 self.state.tool_options().iter().any(|o| option_setting_id(o).is_some_and(|id| hash_of(id) == group)),
-                Some(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial }),
+                Some(self.toolbar_live_target()),
             ),
             _ => return None,
         };
@@ -1423,6 +1491,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn edit_action(&self, action: &UiAction) -> EditAction { Self::classify_edit_action(Some(self), action) }
     pub(crate) fn action_contact(action: &UiAction) -> Option<(Option<ContactId>, EditContactPhase)> { Self::classify_edit_action(None, action).contact }
+    pub fn action_changes_active_contacts(&self, action: &UiAction) -> bool {
+        matches!(Self::action_contact(action), Some((Some(_), EditContactPhase::Down | EditContactPhase::End)))
+    }
 
     fn classify_edit_action(session: Option<&Self>, action: &UiAction) -> EditAction {
         use {
@@ -2283,7 +2354,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     fn finish_one_held(&mut self, held: &HeldEdit, cancel: bool) -> GateResult<UiChange> {
         let mut ch = self.end_held(held.owner, cancel)?;
         if ch.regions == 0 { ch = self.changed(regions::BRUSH, false); }
-        if let Some(s) = held.surface { self.controls.revocations[s.index()] = self.controls.revocations[s.index()].wrapping_add(1); }
         if cancel { self.controls.last_tap = None; }
         Ok(ch)
     }
@@ -2292,11 +2362,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let cancel = end == RetireEnd::Cancel;
         let owners: Vec<HeldEdit> = self.held_edits().into_iter().filter(|e| pick(self, e)).collect();
         let queue = !cancel && !self.workspace_read_only() && self.has_pending_brush_op() && self.has_active_brush_dispatch();
-        let (mut out, mut deferred) = (UiChange::default(), false);
+        let (mut out, mut deferred, mut sealed_public) = (UiChange::default(), false, false);
         for held in owners {
             if queue && self.held_writer_needs_gate(&held) {
                 if let Some(action) = self.held_finish_action(&held) && !Self::action_contact_key(&action).is_some_and(|(k, _)| self.contact_key_ended(&k)) {
                     self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::Action(action));
+                    sealed_public |= held.id.is_some();
                 }
                 deferred = true;
             } else {
@@ -2304,6 +2375,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             }
         }
         if deferred {
+            if sealed_public && out.regions == 0 { out = self.changed(regions::BRUSH, false); }
             if out.regions != 0 || out.canvas_wake { self.defer_publication(out); }
             return self.check_session_gate().map(|()| UiChange::default());
         }

@@ -1052,7 +1052,7 @@ impl CapyComponent {
                     I::Ime(ime) => ctx.state_mut().panels.get_mut_by_mount(mount)
                         .map_or_else(Update::ignored, |v| v.event(PanelEvent::Ime(ime))),
                     I::FocusLost(node) => {
-                        let snap = ctx.snapshot_arc();
+                        let snap = ctx.state().snapshot.clone().or_else(|| ctx.snapshot_arc());
                         ctx.state_mut().panels.get_mut_by_mount(mount)
                             .map_or_else(Update::ignored, |v| v.event(PanelEvent::FocusLost(node, snap.as_deref())))
                     }

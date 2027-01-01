@@ -112,16 +112,14 @@ impl ReproHarness {
 
     pub(super) fn publish(&mut self) -> crate::UiEventOutcome {
         self.seq += 1;
-        let mut snap = snap_from(&mut self.session, Some(&self.snap), self.seq);
+        let ack = self.acked_seq.unwrap_or(self.seq);
+        let mut snap = snap_from(&mut self.session, Some(&self.snap), ack);
         let loc = self.session.localization().clone();
         let label = layer_ui::DocumentTabLabel::new(1, &self.session.state().document_file, &loc);
         let selector = layer_ui::DrawingSelector::new(&[label], 1, &self.session.command(CommandId::NewDocument), &loc);
         Arc::make_mut(&mut snap).phone_menu = self.session.phone_menu()
             .filter(|_| self.session.state().phone.menu)
             .map(|menu| Arc::new(menu.view(&selector, self.platform, &loc)));
-        if let Some(ack) = self.acked_seq {
-            Arc::make_mut(&mut snap).acked_action_seq = ack;
-        }
         self.snap = snap;
         self.host.update_snapshot(self.snap.clone(), self.now)
     }
@@ -149,6 +147,8 @@ impl ReproHarness {
                 match cmd {
                     crate::SessionCommand::Ui { .. } | crate::SessionCommand::Proof(_) => {
                         let seq = self.host.next_action_seq();
+                        self.host.bind_command_dispatch_seq(&cmd, seq);
+                        self.acked_seq.get_or_insert(0);
                         self.pending.push((seq, cmd));
                         count += 1;
                     }
@@ -11740,5 +11740,352 @@ fn host_runs_disjoint_edits_together_and_drops_refused_bound_follow_ups() {
         send_live_pointer(&mut h, &mut second, mouse, PointerPhase::Up, ring_pt);
         publish_and_drain_live(&mut h, &mut second);
         assert!((h.session.state().brush.diameter - changed_size).abs() < 0.5, "refused bubble double-tap never resets ring even after blocker lifts");
+    }
+}
+
+#[test]
+fn delayed_number_press_refreshes_on_unrelated_change_and_drops_stale_vector_path_and_brush_switch() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use crate::overlays::OverlayPart;
+    use layer_core::authored::vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+    use layer_ui::BrushSettingsSection;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+    let vp = [1440.0, 900.0];
+    {
+        let mut doc = layer_core::Document::new(
+            layer_core::PortableId::random(), 600, 600,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let geom = PathGeometry::new(vec![Subpath::new(&[Anchor::corner([140., 200.]), Anchor::corner([420., 200.])], false)]).unwrap();
+        let style = Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 18.))]);
+        let path = PathItem::new(ItemId(1), Arc::new(geom), Arc::new(style));
+        let (vlayer, edit) = doc.create_vector_layer_edit("Lines", VectorObject::from_records(vec![Record::Path(path)]), None, 0).unwrap();
+        doc.apply(edit).unwrap();
+        doc.working.occurrence = Some(vlayer);
+        let mut session = UiSession::new_localized(
+            DummyRenderer::default(), doc, vp.map(|v| v as u32), Platform::Gtk,
+            layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+        ).unwrap();
+        let capture = WorkspaceCapture::from_template(&WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
+        session.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
+        let mut h = ReproHarness::from_session(session, Platform::Gtk, vp, WorkspacePreset::Illustrator);
+
+        h.apply_user([UiAction::Invoke { command: CommandId::SelectAll }]);
+        assert_eq!(h.snap.canvas_bar.as_ref().as_ref().map(|b| b.context.kind), Some(CanvasBarKind::VectorPaths));
+        assert!((h.snap.tool_setting("size").expect("path A size").value - 18.0).abs() < 0.1);
+
+        let readout_rect = |h: &ReproHarness| {
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(r, hit)| {
+                matches!(
+                    layout.parts.panel(*hit),
+                    Some((_, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("size"), .. }))
+                ).then_some(*r)
+            }).expect("path width NumericReadout")
+        };
+        let label_rect = |h: &ReproHarness| {
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(r, hit)| {
+                matches!(
+                    layout.parts.panel(*hit),
+                    Some((_, PanelPart::NumericLabel { id: crate::SliderId::ToolSetting("size"), .. }))
+                ).then_some(*r)
+            })
+        };
+
+        let r_a = readout_rect(&h);
+        let p_a = ReproHarness::center(r_a);
+        assert_eq!(h.send_mouse(PointerPhase::Down, p_a, 10), 0, "delayed readout press emits no Down yet");
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::DuplicateVectorPaths });
+        assert!((h.snap.tool_setting("size").expect("path B size").value - 18.0).abs() < 0.1);
+
+        assert_eq!(h.send_mouse(PointerPhase::Move, [p_a[0], p_a[1] - 40.0], 10), 0, "stale delayed scrub on path A must emit nothing");
+        assert_eq!(h.send_mouse(PointerPhase::Up, [p_a[0], p_a[1] - 40.0], 10), 0, "stale lift must emit nothing");
+
+        if let Some(lbl) = label_rect(&h) {
+            let l_pt = ReproHarness::center(lbl);
+            assert_eq!(h.send_mouse(PointerPhase::Down, l_pt, 10), 0);
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::DuplicateVectorPaths });
+            assert_eq!(h.send_mouse(PointerPhase::Up, l_pt, 10), 0, "stale label tap must emit nothing");
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::ClearSelected });
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::SelectAll });
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::DuplicateVectorPaths });
+        }
+
+        let r_b = readout_rect(&h);
+        let p_b = ReproHarness::center(r_b);
+        h.send_mouse(PointerPhase::Down, p_b, 10);
+        assert!(h.send_mouse(PointerPhase::Move, [p_b[0], p_b[1] - 40.0], 10) > 0, "fresh B drag must work");
+        h.send_mouse(PointerPhase::Up, [p_b[0], p_b[1] - 40.0], 10);
+        h.apply_pending_up_to(None);
+        let width_b = h.snap.tool_setting("size").unwrap().value;
+        assert!((width_b - 18.0).abs() > 0.5, "fresh B drag updated path B width: {width_b}");
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::ClearSelected });
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::SelectAll });
+        assert!((h.snap.tool_setting("size").unwrap().value - 18.0).abs() < 0.1, "path A stayed 18 px");
+
+        let click_and_type_20 = |h: &mut ReproHarness| {
+            let r = readout_rect(h);
+            let p = ReproHarness::center(r);
+            assert_eq!(h.send_mouse(PointerPhase::Down, p, 10), 0);
+            assert_eq!(h.send_mouse(PointerPhase::Up, p, 10), 0);
+            h.build();
+            assert!(h.host.text_input_active(), "clicking readout opens number editor");
+            for ch in ["2", "0"] {
+                h.now += 10 * MS;
+                let key = ctk::KeyPress { keysym: ch.as_bytes()[0] as u32, utf8: ch.into(), modifiers: Default::default() };
+                let out = h.host.key_event(&key, h.now);
+                assert_eq!(h.queue_outcome(out), 0);
+            }
+        };
+        let readout_shown = |h: &mut ReproHarness| {
+            h.build();
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(_, hit)| match layout.parts.panel(*hit) {
+                Some((_, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("size"), value, .. })) => Some(value),
+                _ => None,
+            }).expect("shown size readout value")
+        };
+
+        for blur_to_canvas in [false, true] {
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::SelectAll });
+            assert!((h.snap.tool_setting("size").unwrap().value - 18.0).abs() < 0.1);
+            click_and_type_20(&mut h);
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::DuplicateVectorPaths });
+            assert!((h.snap.tool_setting("size").unwrap().value - 18.0).abs() < 0.1);
+
+            h.now += 10 * MS;
+            let out = if blur_to_canvas {
+                h.host.focus_canvas(h.now)
+            } else {
+                let enter = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: Default::default() };
+                h.host.key_event(&enter, h.now)
+            };
+            assert_eq!(h.queue_outcome(out), 0, "blur={blur_to_canvas}: stale focused editor emits no action on B");
+            assert!(!h.host.text_input_active(), "blur={blur_to_canvas}: stale focused editor closes on miss");
+            assert!((readout_shown(&mut h) - 18.0).abs() < 0.1, "blur={blur_to_canvas}: no optimistic 20 on B");
+            assert!((h.snap.tool_setting("size").unwrap().value - 18.0).abs() < 0.1, "blur={blur_to_canvas}: B stayed 18");
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::ClearSelected });
+            h.dispatch_and_publish(UiAction::Invoke { command: CommandId::SelectAll });
+            assert!((h.snap.tool_setting("size").unwrap().value - 18.0).abs() < 0.1, "blur={blur_to_canvas}: A stayed 18");
+        }
+
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::SelectAll });
+        click_and_type_20(&mut h);
+        let layer_id = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        h.dispatch_and_publish(UiAction::Effect { action: EffectAction::LayerOpacity { layer: layer_id, opacity: 0.65 } });
+        h.now += 10 * MS;
+        let enter = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: Default::default() };
+        let out = h.host.key_event(&enter, h.now);
+        assert!(h.queue_outcome(out) > 0, "unrelated publication on A accepts 20");
+        h.apply_pending_up_to(None);
+        assert!((h.snap.tool_setting("size").unwrap().value - 20.0).abs() < 0.1, "A updated to 20 after unrelated publication");
+
+        h.dispatch_and_publish(UiAction::Invoke { command: CommandId::DuplicateVectorPaths });
+        h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 18.0 });
+        click_and_type_20(&mut h);
+        h.now += 10 * MS;
+        let out = h.host.focus_canvas(h.now);
+        assert!(h.queue_outcome(out) > 0, "fresh B edit accepts 20 on blur");
+        h.apply_pending_up_to(None);
+        assert!((h.snap.tool_setting("size").unwrap().value - 20.0).abs() < 0.1, "fresh B edit updated B to 20");
+    }
+
+    {
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.apply_user([UiAction::Invoke { command: CommandId::Fill }]);
+        h.dispatch_and_publish(UiAction::SetToolSetting { id: "tolerance".into(), value: 0.10 });
+        let rev0 = h.snap.controls.surface(ControlSurface::ToolPanel).unwrap().revision;
+        let layout = h.host.latest_layout();
+        let tol_r = layout.hits.iter().find_map(|(r, hit)| {
+            matches!(
+                layout.parts.panel(*hit),
+                Some((_, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("tolerance"), .. }))
+            ).then_some(*r)
+        }).expect("tolerance NumericReadout");
+        let pt = ReproHarness::center(tol_r);
+        assert_eq!(h.send_mouse(PointerPhase::Down, pt, 10), 0);
+
+        let layer_id = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        h.session.dispatch(UiAction::Effect { action: EffectAction::LayerOpacity { layer: layer_id, opacity: 0.55 } }).unwrap();
+        h.session.dispatch(UiAction::Invoke { command: CommandId::EdgesGrowShrink }).unwrap();
+        h.publish();
+        assert_ne!(h.snap.controls.surface(ControlSurface::ToolPanel).unwrap().revision, rev0, "ToolPanel revision bumped");
+
+        assert!(h.send_mouse(PointerPhase::Move, [pt[0], pt[1] - 30.0], 10) > 0, "delayed scrub refreshes after unrelated change");
+        h.send_mouse(PointerPhase::Up, [pt[0], pt[1] - 30.0], 10);
+        h.apply_pending_up_to(None);
+        let tol_after = h.snap.tool_setting("tolerance").unwrap().value;
+        assert!(tol_after > 0.105, "refreshed Tolerance scrub applied: {tol_after}");
+    }
+
+    {
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.apply_user([
+            UiAction::BrushSettings { action: BrushSettingsAction::Open },
+            UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Main } },
+        ]);
+        let pen_btn = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_overlay(*hit, |part| {
+                matches!(part, OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Setting(_)), target: FormTarget::Pen })).then_some(*r)
+            }).flatten()
+        }).expect("BrushSettings Pen dynamics button");
+        let pb = ReproHarness::center(pen_btn);
+        h.send_mouse(PointerPhase::Down, pb, 10);
+        h.send_mouse(PointerPhase::Up, pb, 10);
+        h.build();
+        let find_form_readout = |h: &ReproHarness, want_dyn: bool| {
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(r, hit)| {
+                layout.parts.with_overlay(*hit, |part| match part {
+                    OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Dynamic(id)), target: FormTarget::Readout }) if want_dyn => Some((*r, *id)),
+                    OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Setting(id)), target: FormTarget::Readout }) if !want_dyn => Some((*r, *id)),
+                    _ => None,
+                }).flatten()
+            })
+        };
+
+        let has_control = |h: &ReproHarness| h.pending.iter().any(|(_, c)| matches!(c, crate::SessionCommand::Ui { action: UiAction::Control { .. }, .. }));
+        let (dyn_r, dyn_id) = find_form_readout(&h, true).expect("BrushSettings Dynamic readout");
+        let dyn_before = h.snap.brush_settings.as_ref().unwrap().sections.iter()
+            .flat_map(|s| &s.rows).flat_map(|r| &r.setting.details.dynamics)
+            .find(|d| d.setting.id == dyn_id).unwrap().setting.value;
+        let dyn_pt = ReproHarness::center(dyn_r);
+        h.send_mouse(PointerPhase::Down, dyn_pt, 10);
+        assert!(!has_control(&h), "delayed Dynamic press emits no ControlInput yet");
+        h.dispatch_and_publish(UiAction::SetToolSetting { id: "opacity".into(), value: 0.72 });
+        assert!(h.send_mouse(PointerPhase::Move, [dyn_pt[0], dyn_pt[1] - 35.0], 10) > 0, "Dynamic delayed scrub refreshes");
+        h.send_mouse(PointerPhase::Up, [dyn_pt[0], dyn_pt[1] - 35.0], 10);
+        h.apply_pending_up_to(None);
+        let dyn_after = h.snap.brush_settings.as_ref().unwrap().sections.iter()
+            .flat_map(|s| &s.rows).flat_map(|r| &r.setting.details.dynamics)
+            .find(|d| d.setting.id == dyn_id).unwrap().setting.value;
+        assert!((dyn_after - dyn_before).abs() > 1e-3, "BrushSettings dynamic readout updated: {dyn_before} -> {dyn_after}");
+
+        h.apply_user([UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Stroke } }]);
+        let (ord_r, ord_id) = find_form_readout(&h, false).expect("BrushSettings ordinary readout");
+        let ord_pt = ReproHarness::center(ord_r);
+        h.send_mouse(PointerPhase::Down, ord_pt, 10);
+        assert!(!has_control(&h), "delayed ordinary press emits no ControlInput yet");
+        let before_preset = h.snap.brush.brush.preset;
+        h.session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        h.publish();
+        assert_ne!(h.snap.brush.brush.preset, before_preset);
+        let replacement_before = h.snap.brush_settings.as_ref().unwrap().row(ord_id).map(|r| r.setting.value);
+        h.send_mouse(PointerPhase::Move, [ord_pt[0], ord_pt[1] - 35.0], 10);
+        h.send_mouse(PointerPhase::Up, [ord_pt[0], ord_pt[1] - 35.0], 10);
+        assert!(!has_control(&h), "brush switch drops delayed BrushSettings scrub");
+        assert_eq!(h.snap.brush_settings.as_ref().unwrap().row(ord_id).map(|r| r.setting.value), replacement_before);
+    }
+}
+
+#[test]
+fn retired_and_refused_contacts_drop_only_their_own_press_without_extra_end() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use crate::overlays::OverlayPart;
+    use layer_ui::{BrushSettingsSection, PenInput};
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+    let vp = [1440.0, 900.0];
+    {
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SetToolSetting { id: "size".into(), value: 172.0 });
+        let sz_bound = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap();
+        let sz_down = UiAction::ToolSettingContact { id: sz_bound.field.id.into(), phase: ContactPhase::Down, value: None, gesture_id: 0 };
+        let blocker = cid(92, 1);
+        assert!(h.session.dispatch(ControlInput::down(sz_bound.edit, blocker, 0, sz_down)).unwrap().control_admitted);
+        h.publish();
+
+        let layout = h.host.latest_layout();
+        let slider = layout.hits.iter().find_map(|(r, hit)| {
+            matches!(layout.parts.panel(*hit), Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }))).then_some(*r)
+        }).expect("toolbar Size slider");
+        let start = [slider.x + slider.width * 0.5, slider.y + slider.height * 0.8];
+        let high = [slider.x + slider.width * 0.5, slider.y + slider.height * 0.12];
+        assert!(h.send_mouse(PointerPhase::Down, start, 10) > 0);
+        let down_seq = h.pending[0].0;
+        let _ = h.send_mouse(PointerPhase::Move, high, 10);
+        assert!(h.host.has_pointer_capture());
+
+        let lag = h.publish_ack(down_seq.saturating_sub(1));
+        assert!(lag.ops.is_empty());
+        assert!(h.host.has_pointer_capture(), "lagging ack must preserve capture");
+
+        let mut closing = crate::host::ClosingDocument { shown: h.snap.clone(), latest: h.snap.clone() };
+        let mut advanced_outer = (*h.snap).clone();
+        advanced_outer.acked_action_seq = down_seq + 5;
+        let overlaid = closing.overlay_live(Arc::new(advanced_outer));
+        assert_eq!(overlaid.acked_action_seq, down_seq + 5);
+        assert_eq!(overlaid.controls.active_contacts_seq, h.snap.controls.active_contacts_seq);
+        let ov_out = h.host.update_snapshot(overlaid, h.now);
+        assert!(ov_out.ops.is_empty());
+        assert!(h.host.has_pointer_capture(), "overlay_live advancing outer ack must not drop capture");
+
+        h.apply_pending_up_to(Some(down_seq));
+        let retired = h.publish_ack(down_seq);
+        assert!(retired.ops.is_empty(), "refused contact retirement must emit no extra Cancel/Lost: {:?}", retired.ops);
+        assert!(!h.host.has_pointer_capture(), "refused Size capture must be dropped");
+        assert!((h.snap.tool_setting("size").unwrap().value - 172.0).abs() < 0.5);
+        assert_eq!(h.send_mouse(PointerPhase::Up, high, 10), 0, "lift after refused capture emits nothing");
+        let _ = h.session.dispatch(ControlInput::cancel(blocker));
+    }
+
+    {
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.apply_user([
+            UiAction::BrushSettings { action: BrushSettingsAction::Open },
+            UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } },
+        ]);
+        h.session.dispatch(UiAction::BrushSettings {
+            action: BrushSettingsAction::SetPenCurve {
+                key: PenInput::Pressure.into(),
+                points: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
+            },
+        }).unwrap();
+        h.publish();
+        h.settle();
+
+        let layout = h.host.latest_layout();
+        let curve = layout.hits.iter().find_map(|(r, hit)| {
+            layout.parts.with_overlay(*hit, |part| {
+                matches!(part, OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Curve(PenInput::Pressure)), target: FormTarget::Surface })).then_some(*r)
+            }).flatten()
+        }).expect("pressure curve");
+        let (amount_r, _dyn_id) = layout.hits.iter().find_map(|(r, hit)| {
+            layout.parts.with_overlay(*hit, |part| match part {
+                OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::PenAmount(id)), target: FormTarget::Slider }) => Some((*r, *id)),
+                _ => None,
+            }).flatten()
+        }).expect("pen amount slider");
+
+        let amt_pt = [amount_r.x + amount_r.width * 0.5, amount_r.y + amount_r.height * 0.5];
+        let curve_mid = [curve.x + curve.width * 0.5, curve.y + curve.height * 0.5];
+        let curve_hi = [curve_mid[0], curve.y + curve.height * 0.2];
+
+        assert!(h.send_mouse(PointerPhase::Down, amt_pt, 10) > 0);
+        let amount_id = h.pending.iter().find_map(|(_, c)| match c {
+            crate::SessionCommand::Ui { action: UiAction::Control { input: ControlInput::Down { id, .. } }, .. } => Some(*id),
+            _ => None,
+        }).expect("amount Down");
+        assert!(h.send_touch(1, PointerPhase::Down, curve_mid, 10) > 0);
+        h.apply_pending_up_to(None);
+        assert!(h.snap.controls.active_contacts.contains(&amount_id));
+        assert_eq!(h.snap.controls.active_contacts.len(), 2, "both same-panel contacts active");
+
+        h.session.dispatch(ControlInput::cancel(amount_id)).unwrap();
+        let retire_out = h.publish();
+        assert!(retire_out.ops.is_empty(), "retiring one same-panel contact emits no extra Cancel/Lost: {:?}", retire_out.ops);
+        assert_eq!(h.send_mouse(PointerPhase::Move, [amt_pt[0] + 20.0, amt_pt[1]], 10), 0, "retired mouse press emits no Move");
+        assert!(h.send_touch(1, PointerPhase::Move, curve_hi, 10) > 0, "surviving curve press still moves");
+        assert!(h.send_touch(1, PointerPhase::Up, curve_hi, 10) > 0, "surviving curve press still finishes");
+        h.apply_pending_up_to(None);
+        let mid_y = h.snap.brush_settings.as_ref().unwrap().pen.active.iter()
+            .find(|p| p.input == PenInput::Pressure).unwrap().curve.points[1][1];
+        assert!(mid_y > 0.65, "surviving same-panel contact moved curve: {mid_y}");
     }
 }

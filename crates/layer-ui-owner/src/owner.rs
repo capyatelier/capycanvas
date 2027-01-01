@@ -2130,7 +2130,8 @@ impl OwnerRuntime {
 
     fn publish_snapshot(&mut self, mut change: UiChange, source: SnapshotSource) {
         let batched = std::mem::take(&mut self.batch_force_notify);
-        let ack_advanced = self.sync_acked_seq() != self.snapshot.acked_action_seq
+        let ack = self.sync_acked_seq();
+        let ack_advanced = (ack != self.snapshot.acked_action_seq || ack != self.snapshot.controls.active_contacts_seq)
             && !self.session.quiet_preview_active();
         let turn_pending = self.shown_snapshot.geometry_epoch < self.applied_geometry.turned_at;
         let force_notify_ui = matches!(source, SnapshotSource::Action) || batched || ack_advanced || turn_pending;
@@ -2519,6 +2520,7 @@ impl OwnerRuntime {
             }
         );
         let restores_settings = matches!(action, UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. });
+        let contact_boundary = self.session.action_changes_active_contacts(&action);
         let result = self.session.dispatch_user_action_from_surface(action, seq, surface);
         self.action_seq.acknowledge(seq, self.earliest_deferred_action_seq());
         match result {
@@ -2545,7 +2547,7 @@ impl OwnerRuntime {
                     }
                 }
                 self.batch_regions |= change.regions;
-                if change.regions != 0 || !self.session.quiet_preview_active() {
+                if change.regions != 0 || contact_boundary || !self.session.quiet_preview_active() {
                     self.batch_force_notify = true;
                 }
                 self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
@@ -5374,8 +5376,9 @@ impl ModelApp for OwnerLoopState {
         self.rt.pump_live_edit_dabs();
         self.rt.publish_language();
         self.rt.receive_canvas_replies();
+        let ack = self.rt.sync_acked_seq();
         if self.rt.session.renderer_mut().display_headroom != self.rt.session.state().display_headroom
-            || (self.rt.sync_acked_seq() != self.rt.snapshot.acked_action_seq
+            || ((ack != self.rt.snapshot.acked_action_seq || ack != self.rt.snapshot.controls.active_contacts_seq)
                 && !self.rt.session.quiet_preview_active())
         {
             let change = UiChange { revision: self.rt.session.state().revision, ..Default::default() };
@@ -27424,5 +27427,57 @@ mod tests {
         assert_ne!(owner2.session().engine().document().artwork.id, a_id);
         drop(owner2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_text_size_contact_publishes_on_down_refusal_and_up_but_not_on_moves() {
+        use layer_ui::{CommandId, ContactId, ContactPhase, ControlInput, ControlSurface, TextAction, TextWrite, UiAction};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.settle(64);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Text });
+        owner.dispatch(UiAction::Text { action: TextAction::New });
+        owner.dispatch(UiAction::Text { action: TextAction::Write { write: TextWrite::text("Sea") } });
+        owner.settle(64);
+
+        let drain_snapshots = |owner: &super::fixture::OwnerFixture| -> Vec<Arc<UiSnapshot>> {
+            owner.ui_messages().into_iter().filter_map(|msg| match msg {
+                UiMsg::Snapshot(snap) => Some(snap),
+                _ => None,
+            }).collect()
+        };
+        let _ = drain_snapshots(&owner);
+        let latest = owner.runtime().snapshot.clone();
+        let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+        let size_ref = [ControlSurface::Toolbar, ControlSurface::ToolPanel, ControlSurface::SettingsBar].into_iter()
+            .find_map(|s| latest.controls.find_action(s, &sz(ContactPhase::Down, None)))
+            .expect("Text Size offer");
+        let cid1 = ContactId::new(17, std::num::NonZeroU64::new(1).unwrap());
+        let cid2 = ContactId::new(17, std::num::NonZeroU64::new(2).unwrap());
+
+        owner.dispatch(ControlInput::down(size_ref, cid1, 0, sz(ContactPhase::Down, None)));
+        owner.deliver();
+        let down_snaps = drain_snapshots(&owner);
+        assert_eq!(down_snaps.len(), 1, "Down publishes once");
+        assert_eq!(down_snaps[0].controls.active_contacts.as_ref(), &[cid1]);
+        assert!(owner.runtime().session.quiet_preview_active());
+
+        for step in 1..=30 {
+            owner.dispatch(ControlInput::moved(cid1, sz(ContactPhase::Move, Some(30.0 + step as f32))));
+            owner.deliver();
+        }
+        assert!(drain_snapshots(&owner).is_empty(), "30 quiet-preview moves publish nothing");
+        assert!(owner.runtime().session.quiet_preview_active());
+
+        owner.dispatch(ControlInput::down(size_ref, cid2, 0, sz(ContactPhase::Down, Some(22.0))));
+        owner.deliver();
+        let refused_snaps = drain_snapshots(&owner);
+        assert_eq!(refused_snaps.len(), 1, "refused second Down publishes once");
+        assert_eq!(refused_snaps[0].controls.active_contacts.as_ref(), &[cid1]);
+
+        owner.dispatch(ControlInput::up(cid1, sz(ContactPhase::Up, Some(60.0))));
+        owner.deliver();
+        let up_snaps = drain_snapshots(&owner);
+        assert_eq!(up_snaps.len(), 1, "Up publishes once");
+        assert!(up_snaps[0].controls.active_contacts.is_empty());
     }
 }

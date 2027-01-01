@@ -571,7 +571,12 @@ impl ClosingDocument {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RunningEdit { pub(crate) press: ctk::PressId, pub(crate) id: layer_ui::ContactId, pub(crate) started: bool }
+pub(crate) struct RunningEdit {
+    pub(crate) press: ctk::PressId,
+    pub(crate) id: layer_ui::ContactId,
+    pub(crate) started: bool,
+    pub(crate) dispatch_seq: Option<u64>,
+}
 
 #[derive(Default)]
 pub(crate) struct RunningEdits { entries: Vec<RunningEdit> }
@@ -579,7 +584,7 @@ pub(crate) struct RunningEdits { entries: Vec<RunningEdit> }
 impl RunningEdits {
     pub(crate) fn begin(&mut self, stream: u64, press: ctk::PressId) -> layer_ui::ContactId {
         let id = crate::panels::alloc_contact_id(stream);
-        self.entries.push(RunningEdit { press, id, started: false });
+        self.entries.push(RunningEdit { press, id, started: false, dispatch_seq: None });
         id
     }
     pub(crate) fn step(&mut self, stream: u64, phase: ContactPhase, press: ctk::PressId) -> Option<layer_ui::ContactId> {
@@ -594,6 +599,9 @@ impl RunningEdits {
     pub(crate) fn has(&self, press: ctk::PressId) -> bool { self.entries.iter().any(|e| e.press == press && e.started) }
     pub(crate) fn mark_started(&mut self, id: layer_ui::ContactId) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) { e.started = true; }
+    }
+    pub(crate) fn bind_dispatch_seq(&mut self, id: layer_ui::ContactId, seq: u64) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) { e.dispatch_seq = Some(seq); }
     }
     pub(crate) fn get_by_id(&self, id: layer_ui::ContactId) -> Option<RunningEdit> { self.entries.iter().find(|e| e.id == id).copied() }
     pub(crate) fn remove_id(&mut self, id: layer_ui::ContactId) { self.entries.retain(|e| e.id != id); }
@@ -3682,6 +3690,15 @@ impl WorkspaceHost {
         sync_brush_loading_notice_in(&mut self.state, &mut self.components, snap, due, now_ns)
     }
 
+    pub fn bind_command_dispatch_seq(&mut self, cmd: &SessionCommand, seq: u64) {
+        if let Some(OpEditEvent::Down(id)) = classify_cmd_edit(cmd) {
+            self.state.running_edits.bind_dispatch_seq(id, seq);
+        }
+        if let SessionCommand::Ui { action, .. } = cmd {
+            self.bind_gallery_dispatch_seq(action, seq);
+        }
+    }
+
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> UiEventOutcome {
         self.state.running_job = next.progress.clone();
         let out = self.present_snapshot_raw(next, false, now_ns);
@@ -3760,6 +3777,14 @@ impl WorkspaceHost {
             || (brush_preset_changed && matches!(owner, ComponentKey::BrushSettings))
             || (doc_changed && matches!(owner, ComponentKey::Panel(_, Panel::Layers | Panel::Color | Panel::Proof | Panel::Properties | Panel::Adjustments | Panel::Navigator | Panel::Palettes))));
         let mut toolbar_changed = false;
+        let ended_presses: Vec<_> = self.state.running_edits.drain_where(|e| {
+            e.started
+                && e.dispatch_seq.is_some_and(|seq| next.controls.active_contacts_seq >= seq)
+                && !next.controls.active_contacts.contains(&e.id)
+        }).into_iter().map(|e| e.press).collect();
+        if !ended_presses.is_empty() {
+            toolbar_changed |= self.cancel_invalidated_presses(ended_presses, now_ns, &mut result);
+        }
         if self.components.has_capture() {
             let has_mounted = self.components.has_mounted_contact();
             let cancel_workspace = workspace_changed && (has_mounted
@@ -4733,6 +4758,10 @@ fn phase_event(phase: ContactPhase, id: layer_ui::ContactId) -> OpEditEvent {
 
 fn classify_op_edit(op: &AppOutputOp) -> Option<OpEditEvent> {
     let AppOutputOp::Action(cmd) = op else { return None };
+    classify_cmd_edit(cmd)
+}
+
+fn classify_cmd_edit(cmd: &SessionCommand) -> Option<OpEditEvent> {
     match cmd {
         SessionCommand::Ui { action, .. } => match action {
             UiAction::Control { input } => match input {

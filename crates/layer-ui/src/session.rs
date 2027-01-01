@@ -420,7 +420,7 @@ pub struct UiSession<R: CanvasRenderer> {
     input_pending: bool,
     host_requests_changed: bool,
     settings_changed: bool,
-    deferred_change: UiChange,
+    pub(crate) deferred_change: UiChange,
     pen_contact: bool,
     live_pen_device: Option<u64>,
     discarded_contacts: Vec<u64>,

@@ -1150,7 +1150,7 @@ impl ToolSettingsPanel {
     }
 
     pub(super) fn cancel_bar_interaction(&mut self) -> Update<AppIntent> {
-        let _ = self.controls.state.cancel();
+        let _ = self.controls.cancel();
         let _ = crate::panels::cancel_slider_group(&mut self.sliders, None);
         self.gradient.clear_drag();
         self.curve_drag = None;
@@ -1169,7 +1169,7 @@ impl ToolSettingsPanel {
     fn close_dynamics(&mut self) -> bool { self.dynamics.close() && self.cancel_dynamics_edit() }
 
     fn cancel_dynamics_edit(&mut self) -> bool {
-        let _ = self.controls.state.cancel();
+        let _ = self.controls.cancel();
         true
     }
 }
@@ -1483,7 +1483,7 @@ impl PanelModule for ToolSettingsPanel {
                         let surface = ctx.control_surface.unwrap_or(layer_ui::ControlSurface::LayerProperties);
                         let cid = ctx.edits.begin(crate::panels::STREAM_LEVELS, d.payload.press);
                         let intent = AppIntent::from(crate::panels::wrap_contact_action_in_group(
-                            surface, ctx.snapshot.map(|s| &s.controls), d.payload.reset.map(|r| r.entry_id),
+                            surface, ctx.snapshot.map(|s| &s.controls), d.payload.reset.map(|r| r.entry_id), None,
                             ctx.snapshot.map_or(0, |s| s.phone_turn_generation), ContactPhase::Down, cid, action,
                         ));
                         Update::intent(intent).with_capture()
@@ -1620,7 +1620,7 @@ impl NumericPanelControls {
             if is_down && let PanelEvent::Pointer { ctx, .. } = event {
                 if let Some(blur) = self.state.handle_focus_lost() {
                     let next_action_seq = &mut *ctx.next_action_seq;
-                    pending.blur = self.apply(sliders, ctx.snapshot, Some(&mut *ctx.edits), blur, || {
+                    pending.blur = self.apply(sliders, ctx.snapshot, ctx.live_snapshot, Some(&mut *ctx.edits), blur, || {
                         let seq = *next_action_seq; *next_action_seq += 1; seq
                     });
                 }
@@ -4498,6 +4498,7 @@ mod tests {
         let sync_bounds = |s: &mut UiSession<BoundsRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64, actions: Vec<UiAction>| {
             for action in actions {
                 *rev += 1;
+                host.bind_command_dispatch_seq(&crate::SessionCommand::ui(action.clone()), *rev);
                 let mut change = s.dispatch(action).unwrap();
                 for tick in 1..=3 {
                     let frame = s.frame(tick, tick).unwrap();

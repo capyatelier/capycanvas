@@ -1322,6 +1322,103 @@ fn brush_slider_waits_once_projects_up_seals_tails_and_orders_choice_across_rena
         let idx = resolved.brushes_of(ab_set).iter().position(|&b| b == ab).unwrap();
         assert!((s.tools.brush(resolved.brushes_of(copied_set)[idx]).unwrap().spacing - moved).abs() < 1e-4);
         assert!(!s.has_queued_brush_input());
+
+        {
+            let mut s = open_brush_library(DefaultBrushPreset::GPen);
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            manage_workspace(&mut s);
+            let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+                .or_else(|| s.test_controls().find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None))).unwrap();
+            rename_main(&mut s, "Desk");
+            let id = cid(5);
+            let snap0 = crate::UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+            let ch_down = s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap();
+            assert!(ch_down.control_admitted);
+            let ch_move = s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap();
+            let snap_moved = snap0.publish_session(&mut s, ch_down.merged(ch_move), 1);
+            assert_eq!(snap_moved.controls.active_contacts.as_ref(), &[id]);
+            assert!((snap_moved.brush.brush.diameter - 42.0).abs() < 1e-3);
+
+            let ch_up = s.dispatch(ControlInput::up(id, size(ContactPhase::Up, Some(42.0)))).unwrap();
+            assert!(ch_up.control_admitted && ch_up.regions == 0, "kept={kept}: unchanged Up sets no regions");
+            let snap_up = snap_moved.publish_session(&mut s, ch_up, 2);
+            assert!(snap_up.controls.active_contacts.is_empty(), "kept={kept}: ID disappears on unchanged Up");
+            assert!(Arc::ptr_eq(&snap_up.brush, &snap_moved.brush), "kept={kept}: unchanged Up reuses brush Arc");
+
+            let ch_crop = s.dispatch(UiAction::Invoke { command: CommandId::Crop }).unwrap();
+            assert_eq!(ch_crop.regions, 0, "kept={kept}: Crop after sealed Up sets no regions");
+            let snap_crop = snap_up.publish_session(&mut s, ch_crop, 3);
+            assert!(snap_crop.controls.active_contacts.is_empty());
+            assert!(Arc::ptr_eq(&snap_crop.brush, &snap_moved.brush), "kept={kept}: Crop reuses brush Arc");
+
+            let ch_pencil = s.dispatch(UiAction::Invoke { command: CommandId::Pencil }).unwrap();
+            assert_eq!(ch_pencil.regions, 0, "kept={kept}: Pencil after sealed Up sets no regions");
+            let snap_pencil = snap_crop.publish_session(&mut s, ch_pencil, 4);
+            assert!(snap_pencil.controls.active_contacts.is_empty());
+            assert!(Arc::ptr_eq(&snap_pencil.brush, &snap_moved.brush), "kept={kept}: Pencil reuses brush Arc");
+
+            answer_library_step(&mut s, kept);
+            assert!((s.tools.brush(gpen).unwrap().diameter - 42.0).abs() < 1e-3);
+            assert_eq!(s.state.brush.preset, DefaultBrushPreset::Pencil as u32);
+        }
+
+        {
+            let mut s = open_brush_library(DefaultBrushPreset::GPen);
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            manage_workspace(&mut s);
+            let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+                .or_else(|| s.test_controls().find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None))).unwrap();
+            rename_main(&mut s, "Desk");
+            let id = cid(6);
+            let snap0 = crate::UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+            let ch_down = s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap();
+            let ch_move = s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap();
+            let snap_moved = snap0.publish_session(&mut s, ch_down.merged(ch_move), 1);
+            assert_eq!(snap_moved.controls.active_contacts.as_ref(), &[id]);
+
+            let ch_crop = s.dispatch(UiAction::Invoke { command: CommandId::Crop }).unwrap();
+            assert_ne!(ch_crop.regions, 0, "kept={kept}: first choice sealing drag publishes removal");
+            let snap_crop = snap_moved.publish_session(&mut s, ch_crop, 2);
+            assert!(snap_crop.controls.active_contacts.is_empty());
+            let lost_count = s.queued_brush_actions().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Lost { id: lost } } if *lost == id)).count();
+            assert_eq!(lost_count, 1, "kept={kept}: choice seals drag with one Lost");
+
+            let ch_pencil = s.dispatch(UiAction::Invoke { command: CommandId::Pencil }).unwrap();
+            assert_eq!(ch_pencil.regions, 0, "kept={kept}: later waiting choice skips duplicate brush region");
+            let snap_pencil = snap_crop.publish_session(&mut s, ch_pencil, 3);
+            assert!(snap_pencil.controls.active_contacts.is_empty());
+            assert!(Arc::ptr_eq(&snap_pencil.brush, &snap_crop.brush), "kept={kept}: later choice reuses brush Arc");
+            let lost_count2 = s.queued_brush_actions().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Lost { id: lost } } if *lost == id)).count();
+            assert_eq!(lost_count2, 1, "kept={kept}: still exactly one Lost");
+
+            answer_library_step(&mut s, kept);
+            assert!((s.tools.brush(gpen).unwrap().diameter - 42.0).abs() < 1e-3);
+            assert_eq!(s.state.brush.preset, DefaultBrushPreset::Pencil as u32);
+        }
+
+        {
+            let mut s = open_brush_library(DefaultBrushPreset::GPen);
+            s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
+            manage_workspace(&mut s);
+            let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &size(ContactPhase::Down, None))
+                .or_else(|| s.test_controls().find_action(ControlSurface::ToolPanel, &size(ContactPhase::Down, None))).unwrap();
+            rename_main(&mut s, "Desk");
+            let id = cid(7);
+            let snap0 = crate::UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+            let ch_down = s.dispatch(ControlInput::down(size_ref, id, 0, size(ContactPhase::Down, Some(18.0)))).unwrap();
+            let ch_move = s.dispatch(ControlInput::moved(id, size(ContactPhase::Move, Some(42.0)))).unwrap();
+            let snap_moved = snap0.publish_session(&mut s, ch_down.merged(ch_move), 1);
+
+            let ch_up = s.dispatch(ControlInput::up(id, size(ContactPhase::Up, Some(64.0)))).unwrap();
+            assert!(ch_up.control_admitted && ch_up.regions & crate::regions::BRUSH != 0, "kept={kept}: changed Up refreshes BRUSH");
+            let snap_up = snap_moved.publish_session(&mut s, ch_up, 2);
+            assert!(snap_up.controls.active_contacts.is_empty());
+            assert!(!Arc::ptr_eq(&snap_up.brush, &snap_moved.brush));
+            assert!((snap_up.brush.brush.diameter - 64.0).abs() < 1e-3);
+
+            answer_library_step(&mut s, kept);
+            assert!((s.tools.brush(gpen).unwrap().diameter - 64.0).abs() < 1e-3);
+        }
     }
 }
 

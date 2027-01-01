@@ -1085,11 +1085,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             {
                 if !self.workspace_read_only() && self.has_pending_brush_op() {
                     let (setting_id, surface) = (edit.setting_id.clone(), edit.surface);
+                    let mut changed = false;
                     if let Some(v) = value && (v - latest_value).abs() > f32::EPSILON {
                         self.acting_on(surface, |s| s.move_live_brush_edit(true, preset, &setting_id, v, engine_gesture_id))?;
                         if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { latest_value, .. }, .. }) = self.controls.setting_mut(key) { *latest_value = v; }
+                        changed = true;
                     }
-                    return if self.queue_outer_brush_end() { Ok(self.changed(regions::BRUSH, true)) } else { Err(GateError::Deferred) };
+                    return if self.queue_outer_brush_end() { Ok(if changed { self.changed(regions::BRUSH, true) } else { UiChange::default() }) } else { Err(GateError::Deferred) };
                 }
                 self.check_session_gate()?;
             }

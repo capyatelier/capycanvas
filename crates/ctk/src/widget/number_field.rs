@@ -679,6 +679,10 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         self.editing.is_some()
     }
 
+    pub fn cancel_editing(&mut self) -> bool {
+        self.editing.take().is_some()
+    }
+
     pub fn focused_control(&self) -> Option<&K> {
         self.editing.as_ref().map(|f| &f.id)
             .or_else(|| self.drags.iter().find_map(|(_, d)| match d {

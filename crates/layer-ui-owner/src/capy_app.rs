@@ -1330,8 +1330,15 @@ impl CapyCtkApp {
         let dirty = AppDirty { rebuild: out.needs_rebuild, a11y: out.a11y_changed };
         let consumed = out.consumed;
         let ops = out.ops.into_iter().map(|op| op.map_action(|command| CapyAction(match command {
-            SessionCommand::Ui { action, surface } => { let seq = self.host.next_action_seq(); self.host.bind_gallery_dispatch_seq(&action, seq); OwnerMsg::DispatchAsync { action, seq, accepted_ns, surface } }
-            SessionCommand::Proof(action) => OwnerMsg::DispatchProofAsync { action, seq: self.host.next_action_seq(), accepted_ns },
+            SessionCommand::Ui { .. } | SessionCommand::Proof(_) => {
+                let seq = self.host.next_action_seq();
+                self.host.bind_command_dispatch_seq(&command, seq);
+                match command {
+                    SessionCommand::Ui { action, surface } => OwnerMsg::DispatchAsync { action, seq, accepted_ns, surface },
+                    SessionCommand::Proof(action) => OwnerMsg::DispatchProofAsync { action, seq, accepted_ns },
+                    _ => unreachable!(),
+                }
+            }
             SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
             SessionCommand::CloseDrawingTab(id) => OwnerMsg::CloseDrawingTab(id),
             SessionCommand::ReorderDrawingTab { id, before_id } => OwnerMsg::ReorderDrawingTab { id, before_id },

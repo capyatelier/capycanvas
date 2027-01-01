@@ -1275,7 +1275,7 @@ impl UiSnapshot {
                 Arc::from(session.open_surfaces())
             };
         }
-        session.publish_controls(&mut next);
+        session.publish_controls(&mut next, acked_action_seq);
         if next.layout.phone.bound_sliders != session.state().phone.bound_sliders {
             Arc::make_mut(&mut next.layout).phone.bound_sliders = session.state().phone.bound_sliders;
         }
