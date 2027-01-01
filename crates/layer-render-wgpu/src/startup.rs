@@ -2578,13 +2578,15 @@ mod gpu_tests {
         assert!(r.startup_needs_update(&doc,&brush,false));
         r.prepare_startup(&doc,&brush,false).unwrap();
         assert!(r.poll_startup().unwrap().brush_ready,"warmed tip classes cover the resized brush");
+        let eraser=brush_style(&doc,&brush,StrokeTool::Eraser);
+        assert!(Reach::of(&brush).any_size().batch_variants(&eraser).all(|extra| extra & AGGREGATE != 0),"eraser route excludes the mixed pigment variant");
         doc.working.selection=Some(layer_core::Selection::polygon(vec![
             layer_core::Point{x:0.,y:0.},layer_core::Point{x:64.,y:0.},layer_core::Point{x:0.,y:64.},
         ]).unwrap());
         doc.revision+=1;
         let selected=brush_style(&doc,&brush,StrokeTool::Brush);
         let mixed=r.pipelines.dry_material.selected_kernel(&selected,MaterialOperation::Deposit,false,FINE_TIP|COMPLETION);
-        assert!(!mixed.ready(),"a clipped brush needs the other pigment route");
+        assert!(mixed.ready(),"paint mixed route warms during speculative idle");
         r.prepare_startup(&doc,&brush,false).unwrap();
         assert!(r.raster_dependencies_ready(crate::test_support::packet(doc.scene(),[128;2]),None),"an empty frame does not wait for the selected brush");
         crate::test_support::wait_startup(&mut r,deadline,|p|p.brush_ready,format_args!("selected Pencil superset"));

@@ -91,7 +91,9 @@ pub(crate) struct EditableStroke {
     pub seed_stroke_id: StrokeId,
     pub stroke: Arc<Stroke>,
     pub live_holds: Arc<[(u32, u32)]>,
+    pub last_ink: Option<[[f32; 4]; 2]>,
     pub accepted_brush: Option<BrushSnapshot>,
+    pub accepted_secondary: Option<[f32; 4]>,
     pub before: RasterRevision,
     pub last_good_revision: RasterRevision,
     pub selection_version: Option<ContentStamp>,
@@ -108,6 +110,15 @@ impl EditableStroke {
     pub fn accepted_brush(&self) -> &BrushSnapshot {
         self.accepted_brush.as_ref().unwrap_or(&self.stroke.brush)
     }
+
+    pub fn accept_settle(&mut self, revision: RasterRevision, brush: BrushSnapshot, color_slot: Option<bool>, visible_bounds: Rect) {
+        self.last_good_revision = revision;
+        if color_slot == Some(false) { self.contact.primary_color_linear = brush.color_rgba_linear; }
+        else if color_slot == Some(true) { self.accepted_secondary = Some(brush.color_dynamics.secondary_color_rgba_linear); }
+        self.accepted_brush = Some(brush);
+        self.current_visible_bounds = visible_bounds;
+        self.repaint_damage_bounds = self.repaint_damage_bounds.union(visible_bounds);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,6 +133,7 @@ pub(crate) struct ActiveLiveSettle {
     pub target_generation: u64,
     pub attempt: StrokeId,
     pub brush: BrushSnapshot,
+    pub color_slot: Option<bool>,
     pub visible_bounds: Rect,
     pub publication: RasterRevision,
     pub stage: AttemptStage,
@@ -133,6 +145,7 @@ pub type LiveBrushEditFn = Box<dyn FnOnce(&BrushSnapshot) -> Option<BrushSnapsho
 pub enum LiveBrushEdit {
     Replace(Box<BrushSnapshot>),
     Apply(LiveBrushEditFn),
+    InkColor { secondary: bool, rgb: [f32; 3] },
 }
 
 impl LiveBrushEdit {
@@ -140,10 +153,20 @@ impl LiveBrushEdit {
         Self::Replace(Box::new(brush))
     }
 
+    pub fn ink_color(secondary: bool, rgb: [f32; 3]) -> Self { Self::InkColor { secondary, rgb } }
+    pub(crate) fn color_slot(&self) -> Option<bool> { match self { Self::InkColor { secondary, .. } => Some(*secondary), _ => None } }
+
     pub fn apply(self, base: &BrushSnapshot) -> Option<BrushSnapshot> {
         match self {
             Self::Replace(brush) => Some(*brush),
             Self::Apply(f) => f(base),
+            Self::InkColor { secondary, rgb } => {
+                if !rgb.iter().all(|v| v.is_finite()) { return None; }
+                let mut next = base.clone();
+                if secondary { next.color_dynamics.secondary_color_rgba_linear[..3].copy_from_slice(&rgb); }
+                else { next.color_rgba_linear[..3].copy_from_slice(&rgb); }
+                Some(next)
+            }
         }
     }
 }
@@ -160,6 +183,7 @@ pub struct LiveEditDabJob {
     pub is_settle: bool,
     pub(crate) stroke: Arc<Stroke>,
     pub(crate) live_holds: Arc<[(u32, u32)]>,
+    pub(crate) last_ink: Option<[[f32; 4]; 2]>,
     pub(crate) seed_stroke_id: StrokeId,
     pub(crate) brush: BrushSnapshot,
     pub(crate) space: layer_core::color::RgbSpace,
@@ -168,10 +192,17 @@ pub struct LiveEditDabJob {
 
 pub struct LiveEditDabOutput(pub(crate) Result<(Vec<Dab>, Rect), LiveEditNotice>);
 
+fn stroke_last_ink(stroke: &Stroke, last_ink: Option<[[f32; 4]; 2]>) -> [[f32; 4]; 2] {
+    last_ink.unwrap_or_else(|| stroke.ink_changes.as_deref().and_then(|c| c.last()).map_or(
+        [stroke.brush.color_rgba_linear, stroke.brush.color_dynamics.secondary_color_rgba_linear],
+        |&(_, ink)| [ink.color, ink.secondary],
+    ))
+}
+
 impl LiveEditDabJob {
     pub fn run(self) -> LiveEditDabOutput {
         let original_ink = self.stroke.ink_changes.as_deref()
-            .map(|changes| (layer_core::StrokeInk::from_brush(&self.stroke.brush), changes));
+            .map(|changes| (layer_core::StrokeInk::from_brush(&self.stroke.brush), stroke_last_ink(&self.stroke, self.last_ink), changes));
         LiveEditDabOutput(generate_live_dabs(
             &self.stroke.points, &self.stroke.taper_cuts, &self.live_holds, original_ink, self.stroke.pen_up,
             self.stroke.barrel_twist, self.stroke.ordered_context, self.seed_stroke_id, &self.brush, self.space, self.max_dabs,
@@ -193,7 +224,11 @@ impl LiveEditDabJob {
         };
         let mut bytes = bincode::serde::encode_to_vec(&request, bincode::config::standard()).map_err(|e| e.to_string())?;
         if let Some(changes) = self.stroke.ink_changes.as_deref() {
-            let suffix = LiveEditInkSuffix { down: layer_core::StrokeInk::from_brush(&self.stroke.brush), changes: changes.to_vec() };
+            let suffix = LiveEditInkSuffix {
+                down: layer_core::StrokeInk::from_brush(&self.stroke.brush),
+                last: stroke_last_ink(&self.stroke, self.last_ink),
+                changes: changes.to_vec(),
+            };
             bytes.extend(bincode::serde::encode_to_vec(&suffix, bincode::config::standard()).map_err(|e| e.to_string())?);
         }
         Ok(bytes)
@@ -215,6 +250,7 @@ pub(crate) struct SettlePrep {
     pub before: RasterRevision,
     pub last_good: RasterRevision,
     pub candidate_brush: BrushSnapshot,
+    pub color_slot: Option<bool>,
     pub style: DabStyle,
 }
 
@@ -241,6 +277,7 @@ pub(crate) struct ActiveLivePreview {
     pub ordinal: u32,
     pub pending_edit: Option<LiveBrushEdit>,
     pub brush: Option<BrushSnapshot>,
+    pub color_slot: Option<bool>,
     pub pending_job_id: Option<u64>,
     pub pending_style: Option<DabStyle>,
     pub prepared: Option<Arc<LiveDabs>>,
@@ -516,6 +553,15 @@ impl LiveEditState {
             .map(EditableStroke::accepted_brush)
     }
 
+    pub fn has_ink_profile(&self, latest_provisional: Option<&ProvisionalLiveContact>) -> bool {
+        if latest_provisional.is_some() { return false; }
+        if let Some(p) = self.pending_original.as_ref() {
+            return !p.invalidated && self.contact_generation_valid(&p.contact) && p.original_complete
+                && p.stroke.as_deref().is_some_and(|s| s.ink_changes.is_some());
+        }
+        self.editable.as_ref().filter(|e| self.contact_generation_valid(&e.contact)).is_some_and(|e| e.stroke.ink_changes.is_some())
+    }
+
     pub fn invalidate_pending_original(&mut self, notify: bool) {
         if let Some(target_gen) = self.pending_original.as_mut().map(|pending| {
             pending.invalidated = true;
@@ -735,11 +781,19 @@ pub(crate) fn is_authorized(editor: &Editor, editable: &EditableStroke, target_g
     true
 }
 
+fn ink_color_eligible(editable: &EditableStroke, brush: &BrushSnapshot, secondary: bool) -> bool {
+    editable.stroke.tool == StrokeTool::Brush && matches!(editable.target, SourceTarget::Paint(_))
+        && editable.contact.primary_color_linear[3] > 0.0 && brush.execution == BrushExecution::Dry
+        && !brush.is_stamp() && brush.transport.is_none() && brush.active_second_brush().is_none()
+        && editable.stroke.retouch.is_none() && (!secondary || brush.follows_live_secondary())
+}
+
 pub(crate) fn resolve_live_brush_and_style(
     renderer: &impl layer_render::CanvasRenderer,
     doc: &Document,
     editable: &EditableStroke,
     candidate_brush: &BrushSnapshot,
+    color_slot: Option<bool>,
 ) -> Option<(BrushSnapshot, DabStyle)> {
     if !is_live_edit_eligible(candidate_brush, editable.raw_tool, Some(editable.target)) {
         return None;
@@ -755,7 +809,24 @@ pub(crate) fn resolve_live_brush_and_style(
         Some(editable.input_scale),
     )
     .into_owned();
-    brush.color_rgba_linear = editable.contact.primary_color_linear;
+    if let Some(secondary) = color_slot {
+        if !ink_color_eligible(editable, &brush, secondary) { return None; }
+        if secondary {
+            brush.color_rgba_linear = editable.contact.primary_color_linear;
+            brush.color_dynamics.secondary_color_rgba_linear[3] =
+                editable.accepted_secondary.unwrap_or(editable.stroke.brush.color_dynamics.secondary_color_rgba_linear)[3];
+        } else {
+            brush.color_rgba_linear[3] = editable.contact.primary_color_linear[3];
+        }
+    } else {
+        brush.color_rgba_linear = editable.contact.primary_color_linear;
+    }
+    if color_slot != Some(true)
+        && let Some(sec) = editable.accepted_secondary
+        && brush.color_dynamics.secondary_color_source == layer_core::SecondColorSource::ColorPanel
+    {
+        brush.color_dynamics.secondary_color_rgba_linear = sec;
+    }
     if editable.target.is_coverage() {
         brush = brush.normalized_for_mask();
         brush.color_rgba_linear = [1.0, 1.0, 1.0, editable.contact.primary_color_linear[3]];
@@ -842,12 +913,14 @@ pub(crate) fn stage_tapered_stroke(
     Some(replica)
 }
 
+type LiveInkProfile<'a> = (layer_core::StrokeInk, [[f32; 4]; 2], &'a [(u32, layer_core::StrokeInk)]);
+
 #[allow(clippy::too_many_arguments)]
 fn generate_live_dabs(
     points: &[layer_core::StrokePoint],
     taper_cuts: &[u32],
     live_holds: &[(u32, u32)],
-    original_ink: Option<(layer_core::StrokeInk, &[(u32, layer_core::StrokeInk)])>,
+    original_ink: Option<LiveInkProfile<'_>>,
     pen_up: bool,
     barrel_twist: bool,
     ordered_context: Option<layer_core::OrderedStrokeContext>,
@@ -858,35 +931,36 @@ fn generate_live_dabs(
 ) -> Result<(Vec<Dab>, Rect), LiveEditNotice> {
     let mut scaled_brush = None;
     let mut scaled_changes = Vec::new();
+    let mut color_shift = None;
     let (brush, ink_changes): (&BrushSnapshot, &[(u32, layer_core::StrokeInk)]) = match original_ink {
-        Some((down, changes)) if !changes.is_empty() => {
+        Some((down, [orig_last_c, orig_last_s], changes)) if !changes.is_empty() => {
             let orig_peak_d = changes.iter().fold(down.diameter, |p, &(_, i)| p.max(i.diameter));
             let orig_peak_f = changes.iter().fold(down.flow, |p, &(_, i)| p.max(i.flow));
-            let req_peak_d = brush.resolved_diameter();
-            let req_peak_f = brush.flow.clamp(0.0, 1.0);
+            let (req_peak_d, req_peak_f) = (brush.resolved_diameter(), brush.flow.clamp(0.0, 1.0));
+            let (req_c, req_s) = (brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear);
             let same_d = orig_peak_d <= 0.0 || (req_peak_d - orig_peak_d).abs() <= 1e-6 * orig_peak_d;
             let same_f = (orig_peak_f == 0.0 && req_peak_f == 0.0)
                 || (orig_peak_f > 0.0 && (req_peak_f - orig_peak_f).abs() <= 1e-6 * orig_peak_f);
+            let (same_c, same_s) = (req_c[..3] == orig_last_c[..3], req_s[..3] == orig_last_s[..3]);
+            if !same_c || !same_s {
+                color_shift = Some([
+                    (!same_c).then(|| crate::brush::ColorSlotShift::new(space, orig_last_c, req_c)),
+                    (!same_s).then(|| crate::brush::ColorSlotShift::new(space, orig_last_s, req_s)),
+                ]);
+            }
             let mut down_brush = brush.clone();
+            (down_brush.color_rgba_linear, down_brush.color_dynamics.secondary_color_rgba_linear) = (down.color, down.secondary);
             if same_d && same_f {
-                down_brush.diameter = down.diameter;
-                down_brush.flow = down.flow;
+                (down_brush.diameter, down_brush.flow) = (down.diameter, down.flow);
                 (scaled_brush.insert(down_brush), changes)
             } else {
                 let (lo, hi) = brush.resolved_size_bounds();
-                let scale_d = |d: f32| {
-                    if same_d { d } else { (d * (req_peak_d / orig_peak_d)).clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER) }
-                };
-                let scale_f = |f: f32| {
-                    if same_f { f }
-                    else if orig_peak_f <= 0.0 { req_peak_f }
-                    else { (f * (req_peak_f / orig_peak_f)).clamp(0.0, 1.0) }
-                };
-                down_brush.diameter = scale_d(down.diameter);
-                down_brush.flow = scale_f(down.flow);
-                scaled_changes.extend(changes.iter().map(|&(idx, i)| {
-                    (idx, layer_core::StrokeInk { diameter: scale_d(i.diameter), flow: scale_f(i.flow) })
-                }));
+                let scale_d = |d: f32| if same_d { d } else { (d * (req_peak_d / orig_peak_d)).clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER) };
+                let scale_f = |f: f32| if same_f { f } else if orig_peak_f <= 0.0 { req_peak_f } else { (f * (req_peak_f / orig_peak_f)).clamp(0.0, 1.0) };
+                (down_brush.diameter, down_brush.flow) = (scale_d(down.diameter), scale_f(down.flow));
+                scaled_changes.extend(changes.iter().map(|&(idx, i)| (idx, layer_core::StrokeInk {
+                    diameter: scale_d(i.diameter), flow: scale_f(i.flow), ..i
+                })));
                 (scaled_brush.insert(down_brush), &scaled_changes)
             }
         }
@@ -895,6 +969,7 @@ fn generate_live_dabs(
     let mut generator = DabGenerator::new(space);
     let ctx = ordered_context.unwrap_or_else(|| layer_core::OrderedStrokeContext::for_view(true, brush.stabilization.input_scale, 1.0));
     generator.reset_for_stroke_with_context(seed_stroke_id, brush, ctx);
+    generator.set_color_shift(color_shift);
     generator.set_barrel_twist(barrel_twist);
     generator.set_dab_budget(Some(max_dabs));
     generator.begin_taper(brush);
@@ -950,7 +1025,7 @@ struct LiveEditDabRequest {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct LiveEditInkSuffix { down: layer_core::StrokeInk, changes: Vec<(u32, layer_core::StrokeInk)> }
+struct LiveEditInkSuffix { down: layer_core::StrokeInk, last: [[f32; 4]; 2], changes: Vec<(u32, layer_core::StrokeInk)> }
 
 type PackedDab = ([f32; 32], f32);
 
@@ -999,7 +1074,7 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
     let mut brush: BrushSnapshot = serde_json::from_slice(&req.brush_json).map_err(|e| e.to_string())?;
     brush.prepare_motion_kernels(None);
-    let original_ink = suffix.as_ref().map(|s| (s.down, s.changes.as_slice()));
+    let original_ink = suffix.as_ref().map(|s| (s.down, s.last, s.changes.as_slice()));
     let result = generate_live_dabs(
         &req.points, &req.taper_cuts, &req.live_holds, original_ink, req.pen_up, req.barrel_twist,
         req.ordered_context, StrokeId(req.seed_stroke_id), &brush, req.space, req.max_dabs,
@@ -1270,6 +1345,7 @@ mod tests {
                 is_settle: false,
                 stroke: charcoal_stroke,
                 live_holds: Arc::from([]),
+                last_ink: None,
                 seed_stroke_id: StrokeId(101),
                 brush: charcoal,
                 space: RgbSpace::Srgb,
@@ -1295,6 +1371,7 @@ mod tests {
                 is_settle: true,
                 stroke: ink_stroke,
                 live_holds: Arc::from([]),
+                last_ink: None,
                 seed_stroke_id: StrokeId(202),
                 brush: ink,
                 space: RgbSpace::DisplayP3,
@@ -1402,6 +1479,7 @@ mod tests {
             is_settle: true,
             stroke: Arc::clone(&pen_up_stroke),
             live_holds: Arc::from([]),
+            last_ink: None,
             seed_stroke_id: StrokeId(303),
             brush: second_tip_brush.clone(),
             space: RgbSpace::Srgb,
@@ -1420,6 +1498,7 @@ mod tests {
             is_settle: false,
             stroke: pen_down_stroke,
             live_holds: Arc::from([]),
+            last_ink: None,
             seed_stroke_id: StrokeId(404),
             brush: untapered_second.clone(),
             space: RgbSpace::Srgb,
@@ -1441,6 +1520,7 @@ mod tests {
             is_settle: false,
             stroke: dense_stroke,
             live_holds: Arc::from([]),
+            last_ink: None,
             seed_stroke_id: StrokeId(808),
             brush: dense_second,
             space: RgbSpace::Srgb,
@@ -1458,6 +1538,7 @@ mod tests {
                 is_settle: false,
                 stroke: pen_up_stroke,
                 live_holds: Arc::from([]),
+                last_ink: None,
                 seed_stroke_id: StrokeId(505),
                 brush: second_tip_brush,
                 space: RgbSpace::Srgb,
@@ -1475,6 +1556,7 @@ mod tests {
             is_settle: true,
             stroke: Arc::clone(&airbrush_stroke),
             live_holds: Arc::from([]),
+            last_ink: None,
             seed_stroke_id: StrokeId(606),
             brush: airbrush.clone(),
             space: RgbSpace::Srgb,
@@ -1491,6 +1573,7 @@ mod tests {
             is_settle: true,
             stroke: airbrush_stroke,
             live_holds: Arc::from([(1, 250_000), (1, 350_000)]),
+            last_ink: None,
             seed_stroke_id: StrokeId(606),
             brush: airbrush,
             space: RgbSpace::Srgb,
@@ -1515,6 +1598,7 @@ mod tests {
                     is_settle: true,
                     stroke,
                     live_holds: Arc::from([]),
+                    last_ink: None,
                     seed_stroke_id: StrokeId(seed),
                     brush,
                     space: RgbSpace::Srgb,
@@ -1687,6 +1771,7 @@ mod tests {
                     is_settle: true,
                     stroke: stroke.clone(),
                     live_holds: Arc::from([]),
+                    last_ink: None,
                     seed_stroke_id: StrokeId(808),
                     brush: edited.clone(),
                     space: RgbSpace::Srgb,
@@ -1748,6 +1833,7 @@ mod tests {
             is_settle: true,
             stroke,
             live_holds: Arc::from([]),
+            last_ink: None,
             seed_stroke_id: StrokeId(909),
             brush: tenth,
             space: layer_core::color::RgbSpace::Srgb,
@@ -1776,8 +1862,8 @@ mod tests {
             })
             .collect();
         let changes: Arc<[(u32, layer_core::StrokeInk)]> = Arc::from([
-            (4, layer_core::StrokeInk { diameter: 8.0, flow: down_brush.flow }),
-            (5, layer_core::StrokeInk { diameter: 24.0, flow: down_brush.flow }),
+            (4, layer_core::StrokeInk { diameter: 8.0, ..layer_core::StrokeInk::from_brush(&down_brush) }),
+            (5, layer_core::StrokeInk { diameter: 24.0, ..layer_core::StrokeInk::from_brush(&down_brush) }),
         ]);
         let stroke = Arc::new(
             Stroke::new_with_ink(
@@ -1801,6 +1887,7 @@ mod tests {
             is_settle: true,
             stroke: stroke.clone(),
             live_holds: Arc::from([]),
+            last_ink: None,
             seed_stroke_id: StrokeId(950),
             brush: peak_brush,
             space: layer_core::color::RgbSpace::Srgb,
@@ -1820,6 +1907,7 @@ mod tests {
             is_settle: true,
             stroke,
             live_holds: Arc::from([]),
+            last_ink: None,
             seed_stroke_id: StrokeId(950),
             brush: halved_brush,
             space: layer_core::color::RgbSpace::Srgb,
@@ -1837,8 +1925,8 @@ mod tests {
         let screen_down = zoom_ctx.sized(&screen_chosen).unwrap();
         let screen_peak_doc = (24.0 * zoom_scale).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
         let screen_changes: Arc<[(u32, layer_core::StrokeInk)]> = Arc::from([
-            (4, layer_core::StrokeInk { diameter: screen_down.resolved_diameter(), flow: screen_down.flow }),
-            (5, layer_core::StrokeInk { diameter: screen_peak_doc, flow: screen_down.flow }),
+            (4, layer_core::StrokeInk { diameter: screen_down.resolved_diameter(), ..layer_core::StrokeInk::from_brush(&screen_down) }),
+            (5, layer_core::StrokeInk { diameter: screen_peak_doc, ..layer_core::StrokeInk::from_brush(&screen_down) }),
         ]);
         let screen_pts: Vec<_> = (0..12u32)
             .map(|i| layer_core::StrokePoint {
@@ -1871,6 +1959,7 @@ mod tests {
             is_settle: true,
             stroke: screen_stroke,
             live_holds: Arc::from([]),
+            last_ink: None,
             seed_stroke_id: StrokeId(951),
             brush: screen_resolved_peak,
             space: layer_core::color::RgbSpace::Srgb,

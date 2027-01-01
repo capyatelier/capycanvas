@@ -1,11 +1,11 @@
 use super::{
     completion, connect_contact, corners::{CornerPoint, is_corner_dab, sharpens}, dry_radii, extend_link, has_completions, ContactLink,
-    incoming_heading, random_variant, size_jitter, supports_tip_variation, tip_diameter,
+    incoming_heading, pose_diameter, pose_flow, random_variant, size_jitter, supports_tip_variation, tip_diameter,
     DabGenerator, DynamicPoint, EvaluatedDab, Evaluation,
 };
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushCombine, BrushDryMedia, BrushExecution, BrushMapping, BrushSensor,
-    BrushSnapshot, BrushTarget, Point, TaperMode, MAX_BRUSH_MAPPINGS, combine,
+    BrushSnapshot, BrushTarget, Point, StrokeInk, TaperMode, MAX_BRUSH_MAPPINGS, combine, color::RgbSpace,
 };
 use layer_render::Dab;
 use std::collections::{HashMap, VecDeque};
@@ -473,12 +473,20 @@ impl Profile {
     }
 }
 
-fn between(from: DynamicPoint, to: DynamicPoint, t: f32) -> DynamicPoint {
+fn between(from: DynamicPoint, to: DynamicPoint, t: f32, brush: &BrushSnapshot, space: RgbSpace) -> DynamicPoint {
     let elapsed = (f64::from(from.point.elapsed_micros)
         + (f64::from(to.point.elapsed_micros) - f64::from(from.point.elapsed_micros)) * f64::from(t)) as u32;
     let twist = super::mix_angle_unwrapped(from.point.twist, to.point.twist, t, std::f32::consts::TAU);
     let dir = super::mix_angle_unwrapped(from.direction_turns, to.direction_turns, t, 1.0);
-    super::lerp_dynamic(from, to, t, elapsed, twist, dir)
+    super::lerp_dynamic(from, to, t, elapsed, twist, dir, (brush, space))
+}
+
+fn same_ink_tone(a: Option<StrokeInk>, b: Option<StrokeInk>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.flow == y.flow && x.color == y.color && x.secondary == y.secondary,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -533,8 +541,8 @@ impl Maxima {
 struct Outline {
     staged: u64,
     kept: VecDeque<u64>,
-    anchor: Option<(Dab, f32, u64, u8, Option<f32>)>,
-    run: Vec<(Dab, f32, u8, Option<f32>)>,
+    anchor: Option<(Dab, f32, u64, u8, Option<StrokeInk>)>,
+    run: Vec<(Dab, f32, u8, Option<StrokeInk>)>,
     multiple: usize,
     intervals: Maxima,
 }
@@ -553,7 +561,7 @@ impl Outline {
             return;
         };
         let mark = if stamp.is_some() { record.pose.stroke_distance } else { (record.pose.stroke_distance / unit).floor() };
-        let node = (dab, mark, sequence, record.copies, record.pose.base_flow);
+        let node = (dab, mark, sequence, record.copies, record.pose.base_ink);
         let Some(anchor) = self.anchor else {
             self.kept.push_back(sequence);
             self.anchor = Some(node);
@@ -574,8 +582,8 @@ impl Outline {
                     s.pair_fits((anchor.0, anchor.1, anchor.3), (dab, mark, record.copies), span)
                         && self.run.iter().all(|&(inner, _, copies, _)| s.inner_ok((&anchor.0, &dab), &inner, copies, span, f32::INFINITY))
                 }
-                None => latest.1 == before_mark && anchor.4 == record.pose.base_flow
-                    && self.run.iter().all(|(inner, _, _, bf)| *bf == record.pose.base_flow && redundant_at(&anchor.0, &dab, inner, f32::INFINITY, PATH_SHARE).is_some()),
+                None => latest.1 == before_mark && same_ink_tone(anchor.4, record.pose.base_ink)
+                    && self.run.iter().all(|(inner, _, _, bi)| same_ink_tone(*bi, record.pose.base_ink) && redundant_at(&anchor.0, &dab, inner, f32::INFINITY, PATH_SHARE).is_some()),
             };
             if !fits {
                 self.kept.push_back(sequence - 1);
@@ -589,7 +597,7 @@ impl Outline {
             self.run.clear();
             return;
         }
-        self.run.push((dab, mark, record.copies, record.pose.base_flow));
+        self.run.push((dab, mark, record.copies, record.pose.base_ink));
     }
 
     fn drain(&mut self, drained: impl Iterator<Item = ContactRecord>, remaining: usize) {
@@ -1015,14 +1023,13 @@ impl HeldStroke {
         brush: &BrushSnapshot,
         release: Release,
         mut emit: impl FnMut(&[Dab]),
-    ) {
-        let Some(plan) = generator.taper else {
-            return;
-        };
+    ) -> Option<[[f32; 4]; 2]> {
+        let plan = generator.taper?;
         let complete = has_completions(brush);
         let length = generator.modeled_length();
         let (profile, reach) = self.profile(&plan, &[], length, length, generator.lift_speed(), self.window.cap);
         let (mut records_done, mut dabs_done, mut corners_done, mut count, mut group_end, mut recorded) = (0, 0, 0, 0, None, 0);
+        let mut last_fed = None;
         let mut scratch = std::mem::take(&mut self.scratch);
         let Scratch { records: owned, dabs: input, shaped, group } = &mut scratch;
         group.clear();
@@ -1044,7 +1051,7 @@ impl HeldStroke {
             input.clear();
             input.extend(self.dabs.range(dabs_done..dabs_done + slice.dabs));
             shaped.clear();
-            let (_, next_prev) = generator.shape(brush, &profile, owned, self.previous, input, false, SAVED, shaped);
+            let (_, next_prev) = generator.shape(brush, &profile, owned, self.previous, input, false, SAVED, shaped, Some(&mut last_fed));
             self.previous = next_prev;
             if complete {
                 let final_recorded = release == Release::All
@@ -1090,6 +1097,7 @@ impl HeldStroke {
         self.dabs.drain(..dabs_done);
         self.corners.drain(..corners_done);
         self.released += recorded;
+        last_fed
     }
 
     pub(crate) fn present(&self, tip: &mut DabGenerator, brush: &BrushSnapshot, scale: f32, real: Option<f32>, start: usize, output: &mut Vec<Dab>) {
@@ -1210,8 +1218,8 @@ impl HeldStroke {
                     None => chain.get(list[a].0).copies > 0
                         && chain.get(list[m].0).copies > 0 && !chain.get(list[m].0).run_start
                         && chain.get(list[e].0).copies > 0 && !chain.get(list[e].0).run_start
-                        && chain.get(list[a].0).pose.base_flow == chain.get(list[m].0).pose.base_flow
-                        && chain.get(list[e].0).pose.base_flow == chain.get(list[m].0).pose.base_flow
+                        && same_ink_tone(chain.get(list[a].0).pose.base_ink, chain.get(list[m].0).pose.base_ink)
+                        && same_ink_tone(chain.get(list[e].0).pose.base_ink, chain.get(list[m].0).pose.base_ink)
                         && (chain.distance(list[m].0) / plan.unit).floor() == (chain.distance(list[m - 1].0) / plan.unit).floor()
                         && redundant_at(&list[a].1, &list[e].1, &list[m].1, scale, THIN_SHARE).is_some(),
                 }).into_iter().map(|pos| list[pos].0).collect();
@@ -1222,9 +1230,9 @@ impl HeldStroke {
             collected
         };
         let mut shaped = Vec::new();
-        let (_, joint) = tip.shape(brush, &profile, &held_records, self.previous, &held_dabs, false, resolution, &mut shaped);
+        let (_, joint) = tip.shape(brush, &profile, &held_records, self.previous, &held_dabs, false, resolution, &mut shaped, None);
         let mut body = Vec::new();
-        tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, &mut body);
+        tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, &mut body, None);
         Self::finish_present(output, start, recorded, body, joint, shaped, linking);
         if !stamp_indices.is_empty() { compensate_stamp_flow(&chain, &stamp_indices, &mut output[start..]); }
         self.push_corners(tip, brush, &profile, &reach, &chain, 0..self.corners.len() - self.open.corners, &preview_corners, output);
@@ -1305,6 +1313,7 @@ fn redundant_at(from: &Dab, to: &Dab, dab: &Dab, scale: f32, share: f32) -> Opti
         <= tolerance
         && (!marked
             || (from.flow == dab.flow && to.flow == dab.flow
+                && from.color_rgba_linear == dab.color_rgba_linear && to.color_rgba_linear == dab.color_rgba_linear
                 && from.texture_sign[0] == dab.texture_sign[0] && to.texture_sign[0] == dab.texture_sign[0]))
         && (dab.contact[0] - mix(from.contact[0], to.contact[0])).abs() <= 0.02
         && (dab.rotation[0] - mix(from.rotation[0], to.rotation[0])).abs().max((dab.rotation[1] - mix(from.rotation[1], to.rotation[1])).abs()) <= 0.02)
@@ -1410,7 +1419,7 @@ impl DabGenerator {
         transfer: Option<Transfer>,
     ) -> f32 {
         if !plan.extra_sizes {
-            let base = pose.base_diameter.unwrap_or_else(|| brush.resolved_diameter());
+            let base = pose_diameter(pose, brush);
             return mapped_width(brush, base, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
         }
         let inputs = self.rule_inputs(pose, brush, record.variant, record.index);
@@ -1438,7 +1447,7 @@ impl DabGenerator {
         if let Some(dry) = brush.contact.and_then(|c| c.dry) {
             let tilt = pose.point.tilt[0].hypot(pose.point.tilt[1]);
             let radii = dry_radii([diameter * 0.5, diameter * 0.5 / brush.aspect], dry.pose(tilt));
-            let base_flow = pose.base_flow.unwrap_or(brush.flow);
+            let base_flow = pose_flow(pose, brush);
             contact[0] = (shaped * brush.contact.unwrap().pressure_gain).clamp(0., 1.) * base_flow;
             return Dab { radii, contact, ..*template };
         }
@@ -1477,7 +1486,7 @@ impl DabGenerator {
         let mut shaped = Vec::new();
         if (!records.iter().any(|record| profile.transfer(record.pose.stroke_distance, record.peak, record.reach).is_some())
             && !records.iter().any(|record| record.copies == 0))
-            || !self.shape(brush, &profile, &records, None, &dabs[start..], false, SAVED, &mut shaped).0
+            || !self.shape(brush, &profile, &records, None, &dabs[start..], false, SAVED, &mut shaped, None).0
         {
             if complete && dabs.len() > start + 1 {
                 let mut completed = dabs.split_off(start);
@@ -1529,6 +1538,7 @@ impl DabGenerator {
         anchored: bool,
         resolution: Resolution,
         output: &mut Vec<Dab>,
+        mut last_fed: Option<&mut Option<[[f32; 4]; 2]>>,
     ) -> (bool, Option<(ContactRecord, Dab)>) {
         if records.iter().map(|record| usize::from(record.copies)).sum::<usize>() != input.len() {
             debug_assert!(false, "every tapered dab belongs to one record");
@@ -1542,13 +1552,19 @@ impl DabGenerator {
         let thinning = resolution.preview;
         let mut linked = previous.map(|(_, dab)| dab);
         let mut prev_end = previous.map(|(r, _)| (r.pose, r.variant, r.index, profile.transfer(r.pose.stroke_distance, r.peak, r.reach)));
-        let push = |linked: &mut Option<Dab>, prev_end: &mut Option<(DynamicPoint, u32, u32, Option<Transfer>)>, mut dab: Dab, curr_end: (DynamicPoint, u32, u32, Option<Transfer>), output: &mut Vec<Dab>| {
+        let mut push = |linked: &mut Option<Dab>, prev_end: &mut Option<(DynamicPoint, u32, u32, Option<Transfer>)>, mut dab: Dab, curr_end: (DynamicPoint, u32, u32, Option<Transfer>), output: &mut Vec<Dab>| {
             if connected { connect_contact(*linked, &mut dab, heading); }
             if dry
                 && let Some((prev_pose, prev_variant, prev_index, prev_transfer)) = *prev_end
                 && let Some(contact) = self.dry_end_contact(prev_pose, curr_end.0, brush, prev_variant, prev_index, prev_transfer)
             {
                 dab.previous_contact[0] = contact;
+            }
+            if let Some(slot) = last_fed.as_deref_mut()
+                && dab.color_rgba_linear[3] > 0.0
+                && if dry { dab.contact[0] > 0.0 } else { dab.flow > 0.0 }
+            {
+                *slot = Some(self.pose_colors(curr_end.0, brush));
             }
             *linked = Some(dab);
             *prev_end = Some(curr_end);
@@ -1604,7 +1620,7 @@ impl DabGenerator {
                     };
                     let measure = |dab: &Dab| (dab.radii[0] * 2., if dry { dab.contact[0] } else { 0. });
                     let at = |t: f32| {
-                        let pose = between(before.pose, record.pose, t);
+                        let pose = between(before.pose, record.pose, t, brush, self.space);
                         let transfer = transfer_at(pose);
                         measure(&self.evaluate_variant(&mut Evaluation::default(), pose, brush, record.variant, record.index, transfer).dab)
                     };
@@ -1614,7 +1630,7 @@ impl DabGenerator {
                     let inserted = match thinning {
                         Some(scale) => {
                             let candidate = |t: f32| {
-                                let pose = between(before.pose, record.pose, t);
+                                let pose = between(before.pose, record.pose, t, brush, self.space);
                                 let transfer = transfer_at(pose);
                                 let centre = Point { x: last.center.x + (dab.center.x - last.center.x) * t, y: last.center.y + (dab.center.y - last.center.y) * t };
                                 Dab { center: centre, ..self.estimated(brush, &profile.plan, &dab, record, pose, transfer) }
@@ -1631,7 +1647,7 @@ impl DabGenerator {
                                 };
                                 (distance / profile.plan.unit).floor()
                             };
-                            selection_by(candidates.len(), |a, m, e| before.pose.base_flow == record.pose.base_flow
+                            selection_by(candidates.len(), |a, m, e| same_ink_tone(before.pose.base_ink, record.pose.base_ink)
                                 && bucket(m) == bucket(m - 1)
                                 && redundant_at(&candidates[a], &candidates[e], &candidates[m], scale, PREVIEW_SHARE).is_some())
                                 .into_iter()
@@ -1642,7 +1658,7 @@ impl DabGenerator {
                         None => inserted,
                     };
                     for t in inserted {
-                        let pose = between(before.pose, record.pose, t);
+                        let pose = between(before.pose, record.pose, t, brush, self.space);
                         let transfer = transfer_at(pose);
                         let evaluated = self.evaluate_variant(&mut Evaluation::default(), pose, brush, record.variant, record.index, transfer);
                         let mut inserted = shaped_dab(&evaluated, random_variant(record.copy_seed));

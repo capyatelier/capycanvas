@@ -2644,10 +2644,13 @@ impl WgpuRasterizer {
                 self.require_brush(&render, &mut compiling.render);
                 self.require_brush(&compute, &mut compiling.compute);
             }
-            if !self.startup.as_ref().is_some_and(|startup|startup.strokes.covers(&batch.style)) {
+            let reach = dry_material::Reach::of_dabs(dabs);
+            if !self.startup.as_ref().is_some_and(|startup| startup.strokes.covers(&batch.style))
+                || (batch.style.mode == DabMode::Paint && reach.varies_color() && dry_material::aggregate_kernel(&batch.style))
+            {
                 let mask = layer_masks::MaskRenderer::is_mask(packet.scene, batch.target);
                 let mut required = compile::Needs::default();
-                required.style(self, &batch.style, dry_material::Reach::of_dabs(dabs), mask, batch.kind == DabBatchKind::Preview);
+                required.style(self, &batch.style, reach, mask, batch.kind == DabBatchKind::Preview);
                 self.require_brush(&required.render, &mut compiling.render);
                 self.require_brush(&required.compute, &mut compiling.compute);
             }

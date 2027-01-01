@@ -1732,7 +1732,7 @@ fn uniform_changing_strength_200px_960px_is_smooth_and_packet_cut_independent() 
                 twist: 0.0,
                 elapsed_micros: i * 4_000,
             });
-            changes.push((i, layer_core::StrokeInk { diameter: 200.0, flow }));
+            changes.push((i, layer_core::StrokeInk { diameter: 200.0, flow, ..layer_core::StrokeInk::from_brush(&brush) }));
         }
         let stroke = layer_core::Stroke::new_with_ink(
             StrokeId(1),
@@ -1800,4 +1800,205 @@ fn uniform_changing_strength_200px_960px_is_smooth_and_packet_cut_independent() 
             assert!(code(224) >= 253 && code(1176) < 35, "falling ramp 1.0->0.1: {} -> {}", code(224), code(1176));
         }
     }
+}
+
+#[test]
+fn uniform_changing_color_20px_200px_arc_and_encoded_are_smooth_and_packet_cut_independent() {
+    let extent = [1280, 512];
+    let space = RgbSpace::Srgb;
+    let h_red = layer_color::okhsv::from_rgb_in(space, [1.0, 0.0, 0.0], 0.0)[0];
+    let h_blue = layer_color::okhsv::from_rgb_in(space, [0.0, 0.0, 1.0], 0.0)[0];
+    let short_delta = (h_blue - h_red + 180.0).rem_euclid(360.0) - 180.0;
+
+    let arc_color = |t: f32| {
+        let h = (h_red + short_delta * t).rem_euclid(360.0);
+        let lin = layer_color::okhsv::Hue::new_in(space, h).linear_rgb(1.0, 1.0);
+        [lin[0] as f32, lin[1] as f32, lin[2] as f32, 1.0]
+    };
+    let encoded_color = |t: f32| {
+        [space.decode(f64::from(1.0 - t)) as f32, 0.0, space.decode(f64::from(t)) as f32, 1.0]
+    };
+
+    for (name, expected_moving, max_allowed_step, sampler) in [
+        ("okhsv_arc", 286usize, 3i32, &arc_color as &dyn Fn(f32) -> [f32; 4]),
+        ("encoded_rgb", 180usize, 2i32, &encoded_color as &dyn Fn(f32) -> [f32; 4]),
+    ] {
+        for reverse in [false, true] {
+            for diameter in [20.0_f32, 200.0] {
+                let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+                brush.diameter = diameter;
+                brush.flow = 1.0;
+                brush.opacity = 1.0;
+                brush.color_rgba_linear = sampler(if reverse { 1.0 } else { 0.0 });
+                brush.stabilization.strength = 0.0;
+                brush.taper.mode = layer_core::TaperMode::Off;
+                brush.mappings = std::sync::Arc::from([]);
+                brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+
+                let mut points = Vec::with_capacity(61);
+                let mut changes = Vec::with_capacity(61);
+                for i in 0..=60u32 {
+                    let frac = i as f32 / 60.0;
+                    let t = if reverse { 1.0 - frac } else { frac };
+                    points.push(layer_core::StrokePoint {
+                        position: Point { x: 160.0 + i as f32 * 16.0, y: 256.0 },
+                        pressure: 1.0,
+                        tilt: [0.0; 2],
+                        twist: 0.0,
+                        elapsed_micros: i * 4_000,
+                    });
+                    changes.push((i, layer_core::StrokeInk {
+                        color: sampler(t),
+                        ..layer_core::StrokeInk::from_brush(&brush)
+                    }));
+                }
+                let stroke = layer_core::Stroke::new_with_ink(
+                    StrokeId(1),
+                    SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                    layer_core::StrokeTool::Brush,
+                    brush.clone(),
+                    points,
+                    Some(changes.into()),
+                )
+                .unwrap();
+                let mut dabs = Vec::new();
+                layer_engine::DabGenerator::generate(&stroke, space, &mut dabs);
+                let moving = dabs.iter().filter(|d| d.motion != [0.0, 0.0]).count();
+                assert_eq!(moving, expected_moving, "{name} reverse={reverse} d={diameter} moving pieces");
+                assert!(!dabs[0].is_uniform_change());
+                assert!(dabs[1..].iter().all(|d| d.is_uniform_change()));
+
+                let mut style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+                style.blend_space = BlendSpace::Perceptual;
+
+                let render_ranges = |ranges: &[std::ops::Range<usize>]| -> Vec<[f64; 4]> {
+                    let mut canvas = Canvas::at(DocumentColor::default(), BlendSpace::Perceptual, None, extent);
+                    for (index, range) in ranges.iter().enumerate() {
+                        let slice = &dabs[range.clone()];
+                        let damage = slice.iter().fold(Rect::EMPTY, |r, d| r.union(d.bounds()));
+                        let batch = DabBatch {
+                            stroke_id: StrokeId(1),
+                            first_dab: 0,
+                            dab_count: slice.len() as u32,
+                            stroke_start: index == 0,
+                            stroke_end: index + 1 == ranges.len(),
+                            ..crate::test_support::dab_batch(canvas.base, style.clone(), damage)
+                        };
+                        crate::test_support::submit_ready(&mut canvas.r, FramePacket {
+                            dabs: slice,
+                            dab_batches: &[batch],
+                            blend_space: BlendSpace::Perceptual,
+                            ..packet(canvas.document.scene(), extent)
+                        }).unwrap();
+                    }
+                    canvas.composite()
+                };
+
+                let one_packet = render_ranges(std::slice::from_ref(&(0..dabs.len())));
+                let four_dab_ranges: Vec<_> = (0..dabs.len()).step_by(4).map(|s| s..(s + 4).min(dabs.len())).collect();
+                let four_dab = render_ranges(&four_dab_ranges);
+                let transition_cut = render_ranges(&[0..1, 1..dabs.len()]);
+                let bits = |p: &[f64; 4]| p.map(|v| (v as f32).to_bits());
+                for (i, ((a, b), c)) in one_packet.iter().zip(&four_dab).zip(&transition_cut).enumerate() {
+                    assert_eq!(bits(a), bits(b), "{name} rev={reverse} d={diameter} one-packet vs four-dab pixel {i}: {a:?} vs {b:?}");
+                    assert_eq!(bits(a), bits(c), "{name} rev={reverse} d={diameter} one-packet vs transition-cut pixel {i}: {a:?} vs {c:?}");
+                }
+
+                let enc_code = |x: usize, ch: usize| -> i32 {
+                    let p = one_packet[256 * extent[0] as usize + x];
+                    (p[ch].clamp(0.0, 1.0) * 255.0).round() as i32
+                };
+                let mut max_step = 0i32;
+                for x in 161..1120 {
+                    for ch in 0..3 {
+                        max_step = max_step.max((enc_code(x, ch) - enc_code(x - 1, ch)).abs());
+                    }
+                }
+                assert!(
+                    max_step <= max_allowed_step,
+                    "{name} rev={reverse} d={diameter} centerline step {max_step} exceeded {max_allowed_step}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pencil_first_color_change_within_batch_prepares_and_renders_mixed_paint() {
+    let extent = [256, 128];
+    let color = DocumentColor::default();
+    let reference = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut r = crate::test_support::staged_renderer(&reference, color);
+    let doc = Document::new(
+        layer_core::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+    brush.diameter = 18.0;
+    brush.flow = 0.8;
+    brush.color_rgba_linear = [0.9, 0.05, 0.05, 1.0];
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    r.shader_idle(true, false);
+    r.prepare_startup(&doc, &brush, false).unwrap();
+    crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("Pencil startup"));
+
+    let points: Vec<_> = (0..6u32)
+        .map(|i| layer_core::StrokePoint {
+            position: Point { x: 32.0 + i as f32 * 32.0, y: 64.0 },
+            pressure: 0.9,
+            tilt: [0.0; 2],
+            twist: 0.0,
+            elapsed_micros: i * 4_000,
+        })
+        .collect();
+    let blue = [0.05, 0.1, 0.9, 1.0];
+    let changes: std::sync::Arc<[(u32, layer_core::StrokeInk)]> = std::sync::Arc::from([
+        (2, layer_core::StrokeInk::from_brush(&brush)),
+        (3, layer_core::StrokeInk { color: blue, ..layer_core::StrokeInk::from_brush(&brush) }),
+    ]);
+    let stroke = layer_core::Stroke::new_with_ink(
+        StrokeId(1),
+        doc.working.target.unwrap(),
+        layer_core::StrokeTool::Brush,
+        brush.clone(),
+        points,
+        Some(changes),
+    )
+    .unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    let mut style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    style.blend_space = doc.composition().blend;
+    let damage = dabs.iter().fold(Rect::EMPTY, |r, d| r.union(d.bounds()));
+    let batch = DabBatch {
+        stroke_id: StrokeId(1),
+        first_dab: 0,
+        dab_count: dabs.len() as u32,
+        stroke_start: true,
+        stroke_end: true,
+        ..crate::test_support::dab_batch(doc.working.target.unwrap(), style, damage)
+    };
+    let frame = FramePacket {
+        dabs: &dabs,
+        dab_batches: std::slice::from_ref(&batch),
+        blend_space: doc.composition().blend,
+        ..packet(doc.scene(), extent)
+    };
+    crate::test_support::submit_ready(&mut r, frame).unwrap();
+    let rgba = r.readback_srgb_rgba8().unwrap();
+    let px = |x: usize| {
+        let i = (64 * extent[0] as usize + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    let left = px(48);
+    let right = px(176);
+    assert!(left[0] > left[2] + 40 && left[3] > 20, "left half must be red: {left:?}");
+    assert!(right[2] > right[0] + 40 && right[3] > 20, "right half must be blue: {right:?}");
+    drop(r);
+    drop(reference);
+    crate::finish_shader_compiler_shutdown();
 }

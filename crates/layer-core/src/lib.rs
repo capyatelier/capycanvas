@@ -2348,6 +2348,10 @@ impl BrushSnapshot {
             })
     }
 
+    pub fn follows_live_secondary(&self) -> bool {
+        self.uses_second_color() && self.color_dynamics.secondary_color_source == SecondColorSource::ColorPanel
+    }
+
     pub fn active_second_color(&self) -> Option<&TipSecondColor> {
         self.second_color
             .as_ref()
@@ -2816,13 +2820,34 @@ impl fmt::Display for BrushError {
 impl std::error::Error for BrushError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct StrokeInk { pub diameter: f32, pub flow: f32 }
+pub struct StrokeInk { pub diameter: f32, pub flow: f32, pub color: [f32; 4], pub secondary: [f32; 4] }
+
+fn mix_encoded_rgba(a: [f32; 4], b: [f32; 4], t: f32, space: color::RgbSpace) -> [f32; 4] {
+    if a == b || t <= 0.0 { return a; }
+    if t >= 1.0 { return b; }
+    let t = f64::from(t);
+    let rgb = [0, 1, 2].map(|c| {
+        let (ea, eb) = (space.encode(f64::from(a[c])), space.encode(f64::from(b[c])));
+        space.decode(ea + (eb - ea) * t) as f32
+    });
+    [rgb[0], rgb[1], rgb[2], (f64::from(a[3]) + (f64::from(b[3]) - f64::from(a[3])) * t) as f32]
+}
+
 impl StrokeInk {
-    pub fn from_brush(brush: &BrushSnapshot) -> Self { Self { diameter: brush.resolved_diameter(), flow: brush.flow.clamp(0.0, 1.0) } }
-    pub fn lerp(self, other: Self, t: f32) -> Self {
+    pub fn from_brush(brush: &BrushSnapshot) -> Self {
+        Self {
+            diameter: brush.resolved_diameter(), flow: brush.flow.clamp(0.0, 1.0),
+            color: brush.color_rgba_linear, secondary: brush.color_dynamics.secondary_color_rgba_linear,
+        }
+    }
+    pub fn lerp(self, other: Self, t: f32, space: color::RgbSpace) -> Self {
+        if self == other || t <= 0.0 { return self; }
+        if t >= 1.0 { return other; }
         Self {
             diameter: self.diameter + (other.diameter - self.diameter) * t,
             flow: self.flow + (other.flow - self.flow) * t,
+            color: mix_encoded_rgba(self.color, other.color, t, space),
+            secondary: mix_encoded_rgba(self.secondary, other.secondary, t, space),
         }
     }
 }

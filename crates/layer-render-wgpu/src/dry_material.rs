@@ -719,7 +719,7 @@ fn batch_contact_flags(style: &layer_render::DabStyle, dabs: &[DabGpu], owns: bo
     (if fine { FINE_TIP } else { 0 }) | if completion { COMPLETION } else { 0 }
 }
 
-fn aggregate_kernel(style: &layer_render::DabStyle) -> bool {
+pub(super) fn aggregate_kernel(style: &layer_render::DabStyle) -> bool {
     single_pigment_marked(style) && dry_flow(style)
 }
 
@@ -776,8 +776,13 @@ impl Reach {
 
     fn variants(self, style: &layer_render::DabStyle, required: bool) -> impl Iterator<Item = u32> {
         let aggregate = aggregate_kernel(style);
+        let live_mixed = !required
+            && style.mode == DabMode::Paint
+            && style.retouch.is_none()
+            && style.transport.is_none()
+            && style.second_brush.is_none();
         let pigments = [aggregate.then_some(AGGREGATE),
-            (!aggregate || (style.mode == DabMode::Paint && self.varying_color)).then_some(0)];
+            (!aggregate || (style.mode == DabMode::Paint && self.varying_color) || live_mixed).then_some(0)];
         let fine = fine_tip_capable(style);
         let tips = if required && style.execution == BrushExecution::Dry && style.contact.is_some_and(|c| c.dry.is_some()) {
             [fine.then(|| class_flags(style, FINE_TIP)), (!fine || self.coarse_tip).then(|| class_flags(style, 0)), None, None]

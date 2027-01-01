@@ -164,7 +164,7 @@ fn color_dynamics_identity_preserves_all_integer16_codes_and_secondary_endpoints
                 -v,
                 [0., 1. / 65535., 0.37, 1.][code as usize % 4],
             ];
-            let actual = resolve_color(space, color, &values, values.opacity, &brush, 321, 123);
+            let actual = resolve_color(space, [color, brush.color_dynamics.secondary_color_rgba_linear], &values, values.opacity, &brush, 321, 123);
             assert_eq!(actual.map(f32::to_bits), color.map(f32::to_bits));
         }
         let mut brush = brush.clone();
@@ -173,11 +173,11 @@ fn color_dynamics_identity_preserves_all_integer16_codes_and_secondary_endpoints
         brush.validate().unwrap();
         values.secondary_color = 1.;
         assert_eq!(
-            resolve_color(space, brush.color_rgba_linear, &values, values.opacity, &brush, 321, 123),
+            resolve_color(space, [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear], &values, values.opacity, &brush, 321, 123),
             brush.color_dynamics.secondary_color_rgba_linear
         );
         values.secondary_color = 0.5;
-        let actual = resolve_color(space, brush.color_rgba_linear, &values, values.opacity, &brush, 321, 123);
+        let actual = resolve_color(space, [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear], &values, values.opacity, &brush, 321, 123);
         for c in 0..4 {
             let expected = ((f64::from(brush.color_rgba_linear[c])
                 + f64::from(brush.color_dynamics.secondary_color_rgba_linear[c]))
@@ -397,7 +397,7 @@ fn classic_second_color_mix_interpolates_encoded_rgb_before_the_shifts() {
             for share in [0.025_f32, 0.075, 0.5] {
                 let resolved = |brush: &BrushSnapshot, hue: f32| {
                     let values = Registers { secondary_color: share, hue, ..Registers::default() };
-                    resolve_color(space, brush.color_rgba_linear, &values, 1., brush, 321, 123)
+                    resolve_color(space, [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear], &values, 1., brush, 321, 123)
                 };
                 brush.color_dynamics.classic_second_color_mix = false;
                 let light = resolved(&brush, 0.);
@@ -436,7 +436,7 @@ fn classic_second_color_mix_takes_one_share_from_target_and_both_jitters() {
     for (stamp, stroke) in [(3, 5), (321, 123), (77, 9)] {
         let mut resolved = |classic| {
             brush.color_dynamics.classic_second_color_mix = classic;
-            f64::from(resolve_color(RgbSpace::Srgb, brush.color_rgba_linear, &values, 1., &brush, stamp, stroke)[0])
+            f64::from(resolve_color(RgbSpace::Srgb, [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear], &values, 1., &brush, stamp, stroke)[0])
         };
         let share = resolved(false);
         assert!(share > 0.1 && share < 0.45);

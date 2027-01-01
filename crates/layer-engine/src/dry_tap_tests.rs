@@ -148,7 +148,7 @@ fn queued_correction_behind_up_keeps_gpen_size_change_and_matches_corrected_inpu
         };
         input.push(last).unwrap();
         engine.capture_queued_contact(last);
-        if index == 190 { engine.queue_ink_change(last, StrokeInk { diameter: 24., flow: 1. }); }
+        if index == 190 { engine.queue_ink_change(last, StrokeInk { diameter: 24., flow: 1., ..StrokeInk::from_brush(engine.brush()) }); }
         dry_tap_frame(&mut engine, last.timestamp_ns);
         if index >= 195 && engine.backend.preview.iter().any(|d| d.radii[0] * 2. > 12.) {
             predicted_past_24 = true;
@@ -179,7 +179,8 @@ fn queued_correction_behind_up_keeps_gpen_size_change_and_matches_corrected_inpu
         closed = engine.completed_stroke.clone().or(closed);
     }
     let stroke = closed.expect("stroke must settle");
-    assert_eq!(stroke.ink_changes.as_deref(), Some(&[(189, StrokeInk { diameter: 8., flow: 1. }), (190, StrokeInk { diameter: 24., flow: 1. })][..]));
+    let base_ink = StrokeInk::from_brush(&stroke.brush);
+    assert_eq!(stroke.ink_changes.as_deref(), Some(&[(189, StrokeInk { diameter: 8., flow: 1., ..base_ink }), (190, StrokeInk { diameter: 24., flow: 1., ..base_ink })][..]));
 
     let (mut ref_input, mut ref_engine) = setup("gpen reference");
     let mut ref_last = event(1, PenPhase::Down, 100.);
@@ -195,7 +196,7 @@ fn queued_correction_behind_up_keeps_gpen_size_change_and_matches_corrected_inpu
         };
         ref_input.push(ref_last).unwrap();
         ref_engine.capture_queued_contact(ref_last);
-        if index == 190 { ref_engine.queue_ink_change(ref_last, StrokeInk { diameter: 24., flow: 1. }); }
+        if index == 190 { ref_engine.queue_ink_change(ref_last, StrokeInk { diameter: 24., flow: 1., ..StrokeInk::from_brush(ref_engine.brush()) }); }
         dry_tap_frame(&mut ref_engine, ref_last.timestamp_ns);
     }
     let ref_up = PenEvent { pressure: 0.7, ..up };
