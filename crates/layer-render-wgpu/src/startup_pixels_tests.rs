@@ -26,6 +26,7 @@ fn staged_startup_matches_eager_pixels_and_waits_for_catalog() {
         previous: [0.0; 4],
         contact: [0.0; 4],
         previous_contact: [0.0; 4],
+        live: Default::default(),
     }];
     let batches = [crate::test_support::dab_batch(
         doc.working.target.unwrap(),

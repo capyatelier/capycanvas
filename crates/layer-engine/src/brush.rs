@@ -188,7 +188,6 @@ struct FirstGroup {
     dabs: Arc<[Dab]>,
     rest: f32,
     eff: f32,
-    run_start: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -281,7 +280,6 @@ struct SecondGenerator {
     join: layer_core::SecondBrushJoin,
     generator: Box<DabGenerator>,
     staged_taper: Vec<Dab>,
-    staged_starts: Vec<usize>,
     scratch: Vec<Dab>,
 }
 
@@ -298,7 +296,7 @@ pub struct DabGenerator {
     ink_cursor: InkCursor,
     uniform_changing: bool,
     color_shift: Option<[Option<ColorSlotShift>; 2]>, child_ink: Option<ChildInk>, pending_run_start: bool,
-    emitted_ink: Vec<(usize, [[f32; 4]; 2])>, emitted_starts: Vec<usize>, second_emitted_starts: Vec<usize>,
+    emitted_ink: Vec<(usize, [[f32; 4]; 2])>,
     input: InputPipeline,
     path: OrderedPath,
     barrel_twist: bool,
@@ -464,7 +462,7 @@ impl Default for DabGenerator {
             stabilized_ink: None,
             sample_ink: None,
             ink_cursor: InkCursor::default(), uniform_changing: false, color_shift: None, child_ink: None,
-            pending_run_start: false, emitted_ink: Vec::new(), emitted_starts: Vec::new(), second_emitted_starts: Vec::new(),
+            pending_run_start: false, emitted_ink: Vec::new(),
             input: InputPipeline::default(),
             path: OrderedPath::default(),
             barrel_twist: false,
@@ -617,7 +615,7 @@ impl DabGenerator {
         if brush.execution == layer_core::BrushExecution::Liquify || has_completions(brush) {
             output.push(evaluated.dab);
         } else {
-            preview.emit_contacts(evaluated, None, brush, true, &mut output, &mut damage);
+            preview.emit_contacts(evaluated, None, brush, &mut output, &mut damage);
         }
         self.last = Some(current);
         output
@@ -645,7 +643,7 @@ impl DabGenerator {
             generator.landing_radius = landing_radius;
             Box::new(SecondGenerator {
                 brush: resolved, join: second.join, generator,
-                staged_taper: Vec::new(), staged_starts: Vec::new(), scratch: Vec::new(),
+                staged_taper: Vec::new(), scratch: Vec::new(),
             })
         });
     }
@@ -697,7 +695,7 @@ impl DabGenerator {
             let (mut raw, mut scratch2) = (std::mem::take(&mut second.scratch), None);
             raw.clear();
             second.generator.preview_ordered(&mut scratch2, pending, pending_start, ink_changes, predicted, &second.brush, &mut raw);
-            push_second_raw(second, &mut raw, &mut self.second_hits, &mut self.second_emitted_starts);
+            push_second_raw(second, &mut raw, &mut self.second_hits);
             second.scratch = raw;
         }
     }
@@ -738,7 +736,6 @@ impl DabGenerator {
             self.drain_ordered_taper(brush, show_end, false, false, output);
         }
         if let Some(fg) = self.path.first_group.take() {
-            if fg.run_start && !fg.dabs.is_empty() { self.emitted_starts.push(output.len()); }
             output.extend_from_slice(&fg.dabs);
         }
         self.flush_contact_self(brush, output);
@@ -819,17 +816,16 @@ impl DabGenerator {
         let mut damage = Rect::EMPTY;
         let eff = if brush.shape.follow_tilt > 0.5 && self.ordered_context().is_pen { 0.0 } else { brush.shape.follow_direction };
         if !defer_first {
-            self.place_stamp_taper(curr, taper, true, brush, output, &mut damage);
+            self.place_stamp_taper(curr, taper, brush, output, &mut damage);
             return damage;
         }
         let mut first = Vec::new();
-        let (_, run_start) = self.place_stamp_taper(curr, taper, false, brush, &mut first, &mut damage);
+        self.place_stamp_taper(curr, taper, brush, &mut first, &mut damage);
         if first.is_empty() { return damage; }
         if eff != 0.0 || first.len() > 1 {
-            self.path.first_group = Some(FirstGroup { dabs: Arc::from(first), rest: resting_heading(eff, self.stroke_turn(brush)), eff, run_start });
+            self.path.first_group = Some(FirstGroup { dabs: Arc::from(first), rest: resting_heading(eff, self.stroke_turn(brush)), eff });
             return Rect::EMPTY;
         }
-        if run_start { self.emitted_starts.push(output.len()); }
         output.extend(first);
         damage
     }
@@ -959,7 +955,6 @@ impl DabGenerator {
         let q = std::f32::consts::FRAC_PI_4 + self.stroke_turn(brush);
         let dg = brush.grain.as_ref().filter(|g| g.placement == layer_core::GrainPlacement::Moving)
             .map_or(0.0, |g| g.rotate_with_stroke * (wrap_pi(q + fg.eff * dir) - wrap_pi(q + fg.eff * fg.rest)));
-        if fg.run_start && !fg.dabs.is_empty() { self.emitted_starts.push(output.len()); }
         for mut d in fg.dabs.iter().copied() {
             if fg.eff != 0.0 {
                 let turned = |[c, s]: [f32; 2]| [c * dc - s * ds, s * dc + c * ds];
@@ -1057,7 +1052,7 @@ impl DabGenerator {
                         });
                     }
                 } else {
-                    self.place_stamp_taper(at, taper, true, brush, output, &mut damage);
+                    self.place_stamp_taper(at, taper, brush, output, &mut damage);
                 }
             }
             if self.is_live_silent(to.base_ink, brush) { self.pending_run_start = true; }
@@ -1103,9 +1098,8 @@ impl DabGenerator {
             (self.path.chord, self.path.heading_rad, self.initial_direction) = ([0.0; 2], None, None);
             if tap_lift {
                 let (mut first, mut tmp) = (Vec::new(), Rect::EMPTY);
-                let (_, run_start) = self.place_stamp_taper(p.pose, Some(query), false, brush, &mut first, &mut tmp);
+                self.place_stamp_taper(p.pose, Some(query), brush, &mut first, &mut tmp);
                 if let Some(&d) = first.first() {
-                    if run_start { self.emitted_starts.push(output.len()); }
                     include_dab(damage, d);
                     output.push(d);
                 }
@@ -1116,7 +1110,7 @@ impl DabGenerator {
         } else {
             (self.path.chord, self.path.heading_rad, self.initial_direction) =
                 (p.chord, p.heading_rad, p.initial_direction);
-            self.place_stamp_taper(p.pose, Some(query), true, brush, output, damage);
+            self.place_stamp_taper(p.pose, Some(query), brush, output, damage);
         }
         *emit_start = self.pending_run_start;
         (self.path.chord, self.path.heading_rad, self.initial_direction, self.pending_run_start) = saved;
@@ -1186,9 +1180,6 @@ impl DabGenerator {
         preview.corners = None;
         preview.corner_points.clear();
         preview.emitted_ink.clear();
-        preview.emitted_starts.clear();
-        preview.second_emitted_starts.clear();
-        if let Some(s) = preview.second.as_mut() { s.generator.emitted_starts.clear(); s.staged_starts.clear(); }
         preview
     }
 
@@ -1290,11 +1281,6 @@ impl DabGenerator {
         self.advance_ink_self(index, changes, brush);
         if let Some(second) = &mut self.second { second.generator.advance_ink(index, changes, &second.brush); }
     }
-    pub(crate) fn emitted_start_at(&self, index: usize, cursor: &mut usize) -> bool {
-        while self.emitted_starts.get(*cursor).is_some_and(|&i| i < index) { *cursor += 1; }
-        (self.emitted_starts.get(*cursor) == Some(&index)).then(|| *cursor += 1).is_some()
-    }
-    pub(crate) fn clear_emitted_starts(&mut self) { self.emitted_starts.clear(); }
     pub(crate) fn apply_admitted_records(&mut self, admitted: Option<&[bool]>, starts: &[usize]) {
         let (mut raw, mut kept_off, mut s_cur) = (0usize, 0usize, 0usize);
         self.records.retain_mut(|record| {
@@ -1310,8 +1296,6 @@ impl DabGenerator {
         });
         if s_cur < starts.len() && let Some(first) = self.records.iter_mut().find(|r| r.copies > 0) { first.run_start = true; }
     }
-    #[cfg(test)]
-    pub(crate) fn emitted_starts(&self) -> &[usize] { &self.emitted_starts }
     fn note_emitted_ink(&mut self, index: usize, pose: DynamicPoint, brush: &BrushSnapshot) {
         if self.taper.is_none() && self.ink_cursor.current.is_some() { self.emitted_ink.push((index, self.pose_colors(pose, brush))); }
     }
@@ -1434,7 +1418,7 @@ impl DabGenerator {
                 main_tip.last_contact = Some(opening.dab);
                 main_tip.evaluation.last = Some(rest.pose);
                 output.push(opening.dab);
-                main_tip.record_contact(opening.pose, opening.variant, opening.index, 0, 1, true, None);
+                main_tip.record_contact(opening.pose, opening.variant, opening.index, 0, 1, true);
             }
             return main(&mut main_tip, false, output);
         }
@@ -1619,10 +1603,9 @@ impl DabGenerator {
             if self.budget_exceeded { break; }
             let evaluated = self.eval_dab(pose, brush, false);
             if !liquify_skipped(evaluated.dab, brush) {
-                let (marked, group_start) = (self.pending_run_start, output.len());
-                if self.emit_copies(&evaluated, brush, false, output, &mut damage).1 > 0 && marked {
+                let marked = self.pending_run_start;
+                if self.emit_copies(&evaluated, brush, false, marked && brush.is_stamp(), output, &mut damage).1 > 0 && marked {
                     self.pending_run_start = false;
-                    if brush.is_stamp() { self.emitted_starts.push(group_start); }
                 }
             }
         }
@@ -1772,7 +1755,7 @@ impl DabGenerator {
                 self.evaluation.last = Some(rest.pose);
                 if self.taper.is_some() {
                     output.push(opening.dab);
-                    self.record_contact(opening.pose, opening.variant, opening.index, 0, 1, true, None);
+                    self.record_contact(opening.pose, opening.variant, opening.index, 0, 1, true);
                 } else if let Some(path) = &mut self.dry_completion {
                     path.replace_opening(opening.dab);
                 }
@@ -1991,7 +1974,7 @@ impl DabGenerator {
         {
             let _ = path.append(dab);
         }
-        self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 0, true, None);
+        self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 0, true);
     }
 
     /// Swept contacts already cover the space between poses. Keep modeled input
@@ -2200,7 +2183,7 @@ impl DabGenerator {
             let mut raw = std::mem::take(&mut second.scratch);
             raw.clear();
             second.generator.finish_contact(&second.brush, &mut raw);
-            push_second_raw(second, &mut raw, &mut self.second_hits, &mut self.second_emitted_starts);
+            push_second_raw(second, &mut raw, &mut self.second_hits);
             second.scratch = raw;
             let (tapered, expands) = (second.generator.taper.is_some(), second.join.paints_outside_main());
             if tapered { damage = damage.union(self.flush_staged_second()); }
@@ -2214,7 +2197,6 @@ impl DabGenerator {
         let mut staged = std::mem::take(&mut second.staged_taper);
         second.generator.shape_final(&second.brush, &mut staged, 0);
         let base = self.second_hits.len();
-        self.second_emitted_starts.extend(second.staged_starts.drain(..).map(|i| base + i));
         self.second_hits.extend(staged.into_iter().map(Dab::as_second_tip));
         if second.join.paints_outside_main() { damage_for_dabs(&self.second_hits[base..]) } else { Rect::EMPTY }
     }
@@ -2226,7 +2208,6 @@ impl DabGenerator {
         }
         if let Some(fg) = self.path.first_group.take() {
             let slice = if self.path.moved { &fg.dabs[..] } else { &fg.dabs[..1.min(fg.dabs.len())] };
-            if fg.run_start && !slice.is_empty() { self.emitted_starts.push(output.len()); }
             for &d in slice { include_dab(&mut damage, d); output.push(d); }
         }
         if has_completions(brush) && self.rest.is_some() {
@@ -2252,19 +2233,20 @@ impl DabGenerator {
     fn place_stamp(
         &mut self, pose: DynamicPoint, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
     ) -> f32 {
-        self.place_stamp_taper(pose, None, true, brush, output, damage).0
+        self.place_stamp_taper(pose, None, brush, output, damage)
     }
     fn place_stamp_taper(
         &mut self, pose: DynamicPoint, taper: Option<ordered_taper::TaperQuery<'_>>,
-        publish_start: bool, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
-    ) -> (f32, bool) {
+        brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
+    ) -> f32 {
         let silent = brush.is_stamp() && self.is_live_silent(pose.base_ink, brush);
-        if silent && self.is_ordered() { self.pending_run_start = true; return (0.0, false); }
+        if silent && self.is_ordered() { self.pending_run_start = true; return 0.0; }
         let prev_pose = self.evaluation.last;
         let evaluated = self.eval_dab_taper(pose, brush, true, taper);
         let gap = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px, brush.wet_mix.mix_as_one);
-        if silent { self.pending_run_start = true; return (gap, false); }
-        (gap, self.emit_contacts(evaluated, prev_pose, brush, publish_start, output, damage))
+        if silent { self.pending_run_start = true; return gap; }
+        self.emit_contacts(evaluated, prev_pose, brush, output, damage);
+        gap
     }
 
     fn release_imprint(&mut self, moving: Option<DynamicPoint>, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) {
@@ -2305,7 +2287,7 @@ impl DabGenerator {
         raw.clear();
         f(second, &mut raw);
         let before = self.second_hits.len();
-        push_second_raw(second, &mut raw, &mut self.second_hits, &mut self.second_emitted_starts);
+        push_second_raw(second, &mut raw, &mut self.second_hits);
         second.scratch = raw;
         if second.join.paints_outside_main() {
             damage_for_dabs(&self.second_hits[before..])
@@ -2322,7 +2304,7 @@ impl DabGenerator {
         let emitted = second.generator.append_rest(silence_micros, &second.brush, &mut raw);
         let before = self.second_hits.len();
         if emitted.is_some() {
-            push_second_raw(second, &mut raw, &mut self.second_hits, &mut self.second_emitted_starts);
+            push_second_raw(second, &mut raw, &mut self.second_hits);
         }
         second.scratch = raw;
         emitted?;
@@ -2340,8 +2322,6 @@ impl DabGenerator {
     pub(crate) fn drain_second(&mut self, output: &mut Vec<Dab>) -> Rect {
         let expands = self.second.as_ref().is_some_and(|s| s.join.paints_outside_main());
         let damage = if expands { damage_for_dabs(&self.second_hits) } else { Rect::EMPTY };
-        let base = output.len();
-        self.emitted_starts.extend(self.second_emitted_starts.drain(..).map(|i| base + i));
         output.append(&mut self.second_hits);
         damage
     }
@@ -2814,6 +2794,7 @@ impl DabGenerator {
             } else if brush.execution == layer_core::BrushExecution::Watercolor {
                 [elapsed_dt, prev_pressure, tilt_direction, lean.sin()]
             } else { [0.; 4] },
+            live: Default::default(),
         };
         let grain_frame = brush.grain.as_ref().zip(grain_eligibility).and_then(|(grain, eg)| {
             (eg.follows_stroke() || eg.contact).then(|| {
@@ -2888,30 +2869,26 @@ impl DabGenerator {
         evaluated: EvaluatedDab,
         prev_pose: Option<DynamicPoint>,
         brush: &BrushSnapshot,
-        publish_start: bool,
         output: &mut Vec<Dab>,
         damage: &mut Rect,
-    ) -> bool {
+    ) {
         if liquify_skipped(evaluated.dab, brush) {
-            return false;
+            return;
         }
         if has_completions(brush) {
             self.emit_dry(evaluated, prev_pose, brush, output, damage);
-            return false;
+            return;
         }
         let marked = self.pending_run_start;
         let opening = self.last_contact.is_none() || marked;
-        let group_start = output.len();
-        let (copy_seed, count) = self.emit_copies(&evaluated, brush, true, output, damage);
-        if count == 0 { return false; }
+        let (copy_seed, count) = self.emit_copies(&evaluated, brush, true, marked && brush.is_stamp(), output, damage);
+        if count == 0 { return; }
         self.pending_run_start = false;
-        let run_start = marked && brush.is_stamp();
-        self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count, opening, (publish_start && run_start).then_some(group_start));
+        self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count, opening);
         if let Some(corners) = &mut self.corners && let Some(&dab) = output.last() {
             corners.append(dab, self.records.last().copied(), f64::from(brush.corner_sharpness), &mut self.corner_points);
             self.flush_corner_points(output, damage);
         }
-        run_start
     }
 
     fn flush_corner_points(&mut self, output: &mut Vec<Dab>, damage: &mut Rect) {
@@ -2937,7 +2914,7 @@ impl DabGenerator {
         true
     }
 
-    fn emit_copies(&mut self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, connect: bool, output: &mut Vec<Dab>, damage: &mut Rect) -> (u32, u8) {
+    fn emit_copies(&mut self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, connect: bool, run_start: bool, output: &mut Vec<Dab>, damage: &mut Rect) -> (u32, u8) {
         let stamp = brush.is_stamp();
         let count = if !stamp || self.steady { 1 } else if brush.shape.count_law == layer_core::CountLaw::GatedExcess {
             let n = brush.shape.count.clamp(1, 16);
@@ -2983,6 +2960,7 @@ impl DabGenerator {
             } else if is_swept_contact(brush) {
                 connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab, self.contact_link);
             }
+            if particle == 0 && run_start { dab.live.run_start = true; }
             include_dab(damage, dab);
             if connect { self.last_contact = Some(dab); }
             self.path.emitted_copies = self.path.emitted_copies.saturating_add(1);
@@ -3080,9 +3058,7 @@ impl DabGenerator {
         dab.previous_contact[3] = (t_out / a_px.max(1.0)).max(0.001);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_contact(&mut self, pose: DynamicPoint, variant: u32, index: u32, copy_seed: u32, copies: u8, run_start: bool, start: Option<usize>) {
-        if let Some(at) = start { self.emitted_starts.push(at); }
+    fn record_contact(&mut self, pose: DynamicPoint, variant: u32, index: u32, copy_seed: u32, copies: u8, run_start: bool) {
         if self.taper.is_none() {
             return;
         }
@@ -3300,7 +3276,7 @@ impl DabGenerator {
                 include_dab(damage, dab);
                 self.note_emitted_ink(output.len(), evaluated.pose, brush);
                 output.push(dab);
-                self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1, false, None);
+                self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1, false);
             }
             for dab in ending {
                 if !self.consume_dab_budget() {
@@ -3353,7 +3329,7 @@ impl DabGenerator {
                 include_dab(&mut damage, tap.dab);
                 self.note_emitted_ink(output.len(), tap.pose, brush);
                 output.push(tap.dab);
-                self.record_contact(tap.pose, tap.variant, tap.index, 0, 1, true, None);
+                self.record_contact(tap.pose, tap.variant, tap.index, 0, 1, true);
             }
             if self.taper.is_none() {
                 self.dry_completion = Some(Default::default());
@@ -3820,14 +3796,10 @@ fn pack_native_stamp_grain(
 
 const SECOND_TIP_SEED: u32 = 0x5345_4332;
 
-fn push_second_raw(second: &mut SecondGenerator, raw: &mut Vec<Dab>, hits: &mut Vec<Dab>, starts: &mut Vec<usize>) {
+fn push_second_raw(second: &mut SecondGenerator, raw: &mut Vec<Dab>, hits: &mut Vec<Dab>) {
     if second.generator.taper.is_some() {
-        let base = second.staged_taper.len();
-        second.staged_starts.extend(second.generator.emitted_starts.drain(..).map(|i| base + i));
         second.staged_taper.append(raw);
     } else {
-        let base = hits.len();
-        starts.extend(second.generator.emitted_starts.drain(..).map(|i| base + i));
         hits.extend(raw.drain(..).map(Dab::as_second_tip));
     }
 }
@@ -4578,6 +4550,7 @@ mod tests {
                 previous: [0.0; 4],
                 contact: [0.0; 4],
                 previous_contact: [0.0; 4],
+                live: Default::default(),
             },
         );
         assert_eq!(damage.min, Point { x: 18.0, y: 19.0 });
@@ -6946,23 +6919,19 @@ mod tests {
             let mut g = DabGenerator::new(RgbSpace::Srgb);
             g.reset_for_stroke_with_context(StrokeId(510), brush, ctx);
             g.begin_taper(brush);
-            let (mut dabs, mut starts) = (Vec::new(), Vec::new());
+            let mut dabs = Vec::new();
             if per_point {
                 for (i, &pt) in pts.iter().enumerate() {
                     g.advance_ink(i, changes, brush);
                     if i + 1 == pts.len() { g.append_end(pt, brush, &mut dabs); } else { g.append_committed(pt, brush, &mut dabs); }
-                    starts.extend_from_slice(g.emitted_starts());
-                    g.clear_emitted_starts();
                 }
                 g.finish(brush, &mut dabs);
-                starts.extend_from_slice(g.emitted_starts());
-                g.clear_emitted_starts();
             } else {
                 g.append_points_with_ink_checked(pts, 0, changes, &[], brush, true, &mut dabs, |_, _| true);
                 g.finish(brush, &mut dabs);
-                starts.extend_from_slice(g.emitted_starts());
             }
             if g.taper.is_some() { g.shape_final(brush, &mut dabs, 0); }
+            let starts: Vec<usize> = dabs.iter().enumerate().filter(|(_, d)| d.live.run_start).map(|(i, _)| i).collect();
             if brush.taper.mode != layer_core::TaperMode::Off {
                 assert!(g.taper.is_some());
             }
@@ -7226,8 +7195,8 @@ mod tests {
         g2.finish(&linked_zero, &mut dabs2);
         let primary_count = dabs2.len();
         g2.drain_second(&mut dabs2);
-        assert!(g2.emitted_starts().contains(&0), "primary zero-down start recorded");
-        assert!(g2.emitted_starts().contains(&primary_count), "tapered second-tip zero-down start survives staging");
+        assert!(dabs2[0].live.run_start, "primary zero-down start recorded");
+        assert!(dabs2[primary_count].live.run_start, "tapered second-tip zero-down start survives staging");
     }
 
     #[test]
@@ -7424,7 +7393,7 @@ mod tests {
             let prim_len = dabs.len();
             g.drain_second(&mut dabs);
             let child_dabs: Vec<Dab> = dabs[prim_len..].to_vec();
-            let child_starts: Vec<usize> = g.emitted_starts().iter().copied().filter(|&i| i >= prim_len).map(|i| i - prim_len).collect();
+            let child_starts: Vec<usize> = child_dabs.iter().enumerate().filter(|(_, d)| d.live.run_start).map(|(i, _)| i).collect();
             (child_dabs, child_starts)
         };
         let floor_flow = 0.8_f32.powf(2.5);
@@ -7460,6 +7429,128 @@ mod tests {
             assert_eq!(starts.len(), 1, "{filter:?} linked child must mark resumed start");
             let s = starts[0];
             assert!(s > 0 && dabs[s].center.x - dabs[s - 1].center.x > 40.0, "{filter:?} start lands after zero gap");
+        }
+    }
+
+    #[test]
+    fn dab_live_run_start_preserves_held_first_group_taper_transfer_and_unchanged_presets() {
+        let mut ordered = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter: 20.0,
+            spacing: 0.5,
+            flow: 0.6,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            ..Default::default()
+        };
+        ordered.stabilization.filter = layer_core::InputFilter::Ordered;
+        ordered.stabilization.strength = 0.0;
+        ordered.shape.angle_law = layer_core::AngleLaw::Simultaneous;
+        ordered.shape.follow_direction = 1.0;
+        ordered.shape.count = 2;
+
+        let pts = [
+            crate::test_support::point(20.0, 20.0, 1.0, 0),
+            crate::test_support::point(40.0, 20.0, 1.0, 8_000),
+            crate::test_support::point(70.0, 20.0, 1.0, 16_000),
+        ];
+        let mut g = DabGenerator::new(RgbSpace::Srgb);
+        g.reset_for_stroke(StrokeId(560), &ordered);
+        let mut dabs = Vec::new();
+        g.append_committed(pts[0], &ordered, &mut dabs);
+        assert!(dabs.is_empty() && g.path.first_group.is_some(), "first group is held until heading");
+        let mut preview = Vec::new();
+        let mut scratch = None;
+        g.preview().preview_ordered(&mut scratch, &[], 0, &[], &[], &ordered, &mut preview);
+        assert_eq!(preview.len(), 2);
+        assert!(preview.iter().all(|d| d.live == layer_render::DabLive::default()));
+        let mut tap_finish = Vec::new();
+        g.clone().finish(&ordered, &mut tap_finish);
+        assert_eq!(tap_finish.len(), 1);
+        assert_eq!(tap_finish[0].live, layer_render::DabLive::default());
+        g.append_committed(pts[1], &ordered, &mut dabs);
+        g.finish(&ordered, &mut dabs);
+        assert!(dabs.len() >= 2 && dabs.iter().all(|d| d.live == layer_render::DabLive::default()));
+
+        let mut ordered_zero = ordered.clone();
+        ordered_zero.flow = 0.0;
+        let down_z = StrokeInk::from_brush(&ordered_zero);
+        let changes_z = [(0, down_z), (1, StrokeInk { flow: 0.6, ..down_z }), (2, StrokeInk { flow: 0.6, ..down_z })];
+        let mut gz = DabGenerator::new(RgbSpace::Srgb);
+        gz.reset_for_stroke(StrokeId(561), &ordered_zero);
+        let mut z_dabs = Vec::new();
+        gz.append_points_with_ink_checked(&pts, 0, &changes_z, &[], &ordered_zero, true, &mut z_dabs, |_, _| true);
+        gz.finish(&ordered_zero, &mut z_dabs);
+        assert!(z_dabs.len() >= 2);
+        assert!(z_dabs[0].live.run_start, "first surviving copy after zero Down carries run_start");
+        assert!(!z_dabs[1].live.run_start, "second copy of resumed group keeps run_start false");
+
+        let mut tapered = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter: 40.0,
+            spacing: 0.25,
+            flow: 0.5,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2.0, 2.0], ..Default::default() },
+            mappings: std::sync::Arc::from([layer_core::BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                curve: layer_core::BrushCurve::LINEAR,
+                rule: None,
+            }]),
+            ..Default::default()
+        };
+        tapered.stabilization.strength = 0.0;
+        let tdown = StrokeInk::from_brush(&tapered);
+        let tpts: Vec<_> = (0..=40u32).map(|i| crate::test_support::point(20.0 + i as f32 * 5.0, 40.0, 1.0, i * 4_000)).collect();
+        let tchanges = [(1, tdown), (2, StrokeInk { flow: 0.0, ..tdown }), (3, StrokeInk { flow: 0.5, ..tdown })];
+        let mut gt = DabGenerator::new(RgbSpace::Srgb);
+        gt.reset_for_stroke(StrokeId(562), &tapered);
+        assert!(gt.begin_taper(&tapered));
+        let mut held = taper::HeldStroke::with_cuts(&[tpts.len() as u32]);
+        let mut fed = Vec::new();
+        for (i, &p) in tpts.iter().enumerate() {
+            gt.advance_ink(i, &tchanges, &tapered);
+            gt.append_committed(p, &tapered, &mut fed);
+            for d in &mut fed { d.live.size_scale = 1.75; }
+            held.stage(&mut gt, fed.drain(..), i as u32 + 1);
+        }
+        held.seal();
+        let mut prev_t = Vec::new();
+        held.present(&mut gt, &tapered, 1.0, None, 0, &mut prev_t);
+        let mut rel_t = Vec::new();
+        held.release(&gt, &tapered, taper::Release::All, |s| rel_t.extend_from_slice(s));
+        for (label, list) in [("present", &prev_t), ("release", &rel_t)] {
+            assert!(!list[0].live.run_start, "{label}: ordinary thinned opening must not invent run_start");
+            assert_eq!(list[0].live.size_scale, 1.75, "{label}: transfer restores original live.size_scale");
+            assert!(list[0].radii[0] < list[list.len() / 2].radii[0] * 0.7, "{label}: opening actually hit transfer");
+            let marked: Vec<usize> = list.iter().enumerate().filter(|(_, d)| d.live.run_start).map(|(i, _)| i).collect();
+            assert_eq!(marked.len(), 1, "{label}: resumed contact keeps its single run_start through taper transfer");
+            let m = marked[0];
+            assert!(m > 0 && list[m].radii[0] < list[list.len() / 2].radii[0] * 0.9, "{label}: resumed contact also hit transfer");
+            assert_eq!(list[m].live.size_scale, 1.75, "{label}: resumed transfer restores original live.size_scale");
+        }
+
+        let sweep_pts: Vec<_> = (0..8u32).map(|i| crate::test_support::point(40.0 + i as f32 * 12.0, 60.0, 0.75, i * 8_000)).collect();
+        for preset in layer_core::DefaultBrushPreset::ALL {
+            let brush = layer_core::default_brush(preset);
+            let mut stroke = layer_core::Stroke::new(
+                StrokeId(570),
+                layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                layer_core::StrokeTool::Brush,
+                brush,
+                sweep_pts.clone(),
+            ).unwrap();
+            stroke.pen_up = true;
+            let mut out = Vec::new();
+            DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut out);
+            assert!(out.iter().all(|d| d.live == layer_render::DabLive::default()), "{preset:?}: unchanged stroke must keep default DabLive");
         }
     }
 }

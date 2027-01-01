@@ -64,6 +64,7 @@ pub(super) fn dab(color: [f32; 4]) -> Dab {
         previous: [0.0; 4],
         contact: [0.0; 4],
         previous_contact: [0.0; 4],
+        live: Default::default(),
     }
 }
 pub(super) fn batch(target: SourceTarget) -> DabBatch {

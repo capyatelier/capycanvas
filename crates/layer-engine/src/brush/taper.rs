@@ -322,6 +322,7 @@ impl TaperPlan {
             previous: [radius, radius, 1., 0.],
             contact: [0.; 4],
             previous_contact: [0.; 4],
+            live: Default::default(),
         }
         .bounds();
         let span = ((swept.max.x - swept.min.x) / tile).ceil() as usize + 1;
@@ -1522,6 +1523,7 @@ impl DabGenerator {
             let evaluated = own.as_ref().unwrap_or(evaluated);
             let mut dab = self.copy_contact(evaluated, brush, image, copy_seed).0;
             super::pack_native_stamp_grain(evaluated, image, brush.resolved_diameter(), &mut dab);
+            dab.live = original.live;
             dab
         } else {
             let mut dab = original;

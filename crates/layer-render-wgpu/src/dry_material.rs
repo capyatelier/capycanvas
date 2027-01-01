@@ -1027,6 +1027,7 @@ mod tests {
             previous: [4., 4., 1., 0.],
             contact: [0.5, 0., 0.7, 0.],
             previous_contact: [0.5, 0., 0.7, 0.],
+            live: Default::default(),
         };
         let completion = body.completion([-1., 0.], [0.; 2], 1.);
         let style = |preset| {

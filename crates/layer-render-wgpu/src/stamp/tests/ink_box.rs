@@ -358,6 +358,7 @@ fn mixed_color_array_bounds_match_uncropped_rendering_at_tile_boundary() {
             contact: [0.0; 4],
             material: [0.0; 4],
             texture_sign: [1.0, 1.0],
+            live: Default::default(),
         };
         let mut batch = make_batch(tid, stroke_id, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent);
         batch.damage = style.damage(&[dab]);

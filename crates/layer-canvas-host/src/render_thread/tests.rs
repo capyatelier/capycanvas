@@ -1587,7 +1587,7 @@ fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
     let before=renderer.readback_srgb_rgba8().unwrap();
     let dab=Dab {center:layer_core::Point {x:200.,y:300.},radii:[60.;2],rotation:[1.,0.],dilution: 0.0, motion:[0.;2],
         color_rgba_linear:[0.9,0.02,0.1,0.8],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.,0.,1.,0.],
-        previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
+        previous:[0.;4],contact:[0.;4],previous_contact:[0.;4],live:Default::default()};
     let style=layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),layer_core::StrokeTool::Brush);
     for kind in [layer_render::DabBatchKind::Preview,layer_render::DabBatchKind::Persistent] {
         let mut frame=next_frame(false);frame.dabs=vec![dab].into();
@@ -1780,6 +1780,7 @@ fn render_worker_forwards_stamp_publication_and_display_and_tracks_settling() {
                 previous: [0.; 4],
                 contact: [0.; 4],
                 previous_contact: [0.; 4],
+                live: Default::default(),
             })
         })
         .collect();
@@ -2644,6 +2645,7 @@ impl SettlingCaptureFixture {
             previous: [0.0; 4],
             contact: [0.0; 4],
             previous_contact: [0.0; 4],
+            live: Default::default(),
         };
         let mut dabs = Vec::with_capacity(total_pages);
         dabs.push(make_dab(192.0, 128.0, 48.0, [0.02, 0.9, 0.02, 1.0]));
@@ -2809,6 +2811,7 @@ fn a_deferred_frame_followed_by_stamp_display_behind_context_capture_matches_wit
             previous: [0.0; 4],
             contact: [0.0; 4],
             previous_contact: [0.0; 4],
+            live: Default::default(),
         }];
         let unpublished2 = layer_core::raster::RasterRevision::pending();
         let batch = DabBatch {
@@ -4421,6 +4424,7 @@ fn frame_requests_ink_tracks_dabs_and_new_vector_previews() {
         previous: [0.; 4],
         contact: [0.; 4],
         previous_contact: [0.; 4],
+        live: Default::default(),
     };
     assert!(frame_requests_ink(&[dab], Some(&empty), &empty));
 
@@ -5642,7 +5646,7 @@ impl BrowserScene {
         let dab = Dab {
             center: layer_core::Point { x: center[0], y: center[1] }, radii: [24.; 2], rotation: [1., 0.], dilution: 0.0, motion: [0.; 2],
             color_rgba_linear: rgba, flow: 1., hardness: 1., texture_sign: [1.; 2], material: [0., 0., 1., 0.],
-            previous: [0.; 4], contact: [0.; 4], previous_contact: [0.; 4],
+            previous: [0.; 4], contact: [0.; 4], previous_contact: [0.; 4], live: Default::default(),
         };
         let batch = DabBatch {
             preview_end: None, stroke_id: layer_core::StrokeId(stroke_id), target: self.document.working.target.unwrap(),
@@ -6137,6 +6141,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
         previous: [0.0; 4],
         contact: [1.0, 0.0, 0.0, 0.0],
         previous_contact: [0.0; 4],
+        live: Default::default(),
     };
 
     owner.submit(FramePacket {

@@ -1648,6 +1648,7 @@ mod tests {
             contact: [1.0; 4],
             previous_contact: [0.0; 4],
             material: [0.0, 0.5, 1.0, 0.0],
+            live: Default::default(),
         }
     }
 

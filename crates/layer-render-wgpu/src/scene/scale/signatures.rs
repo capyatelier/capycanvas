@@ -1988,7 +1988,7 @@ pub(super) mod tests {
         assert!(matches!(effect_version(layer_core::EffectView::new(&program,&instance.values)),Err(GpuRasterError::Effect(_))));
     }
 
-    fn preview_dab(x:f32)->Dab {Dab {center:layer_core::Point {x,y:32.},radii:[8.;2],rotation:[1.,0.],dilution: 0.0, motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]}}
+    fn preview_dab(x:f32)->Dab {Dab {center:layer_core::Point {x,y:32.},radii:[8.;2],rotation:[1.,0.],dilution: 0.0, motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4],live:Default::default()}}
     fn declaration(document:&Document,batches:&[DabBatch],dabs:&[Dab],fill:Option<layer_render::FillPreview>)->PreviewDeclaration {contact_declaration(document,batches,dabs,fill,None)}
     fn contact_declaration(document:&Document,batches:&[DabBatch],dabs:&[Dab],fill:Option<layer_render::FillPreview>,stamps:Option<Arc<PreviewStamps>>)->PreviewDeclaration {
         PreviewDeclaration::from_scene(FramePacket {dab_batches:batches,dabs,..packet(document.scene(),document.composition().size)},IdMap::default(),IdMap::default(),PreviewQuality::default(),fill,stamps).unwrap().unwrap()
@@ -2078,7 +2078,7 @@ pub(super) mod tests {
         let mut batch=dab_batch(target,dry_preview_style(),layer_core::Rect::from_extent([256;2]));
         batch.kind=DabBatchKind::Preview;
         let dab=Dab {center:Default::default(),radii:[1.;2],rotation:[1.,0.],dilution: 0.0, motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,
-            texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
+            texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4],live:Default::default()};
         let dabs=[dab;28];
         let frame=packet(document.scene(),document.composition().size);
         let first=Prepared::from_scene(FramePacket {dab_batches:std::slice::from_ref(&batch),dabs:&dabs[..1],..frame},Declared::default()).unwrap();let node=source(target);

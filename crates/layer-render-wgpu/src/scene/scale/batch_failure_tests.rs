@@ -513,7 +513,7 @@ fn pending_level_4_stamp_group_survives_blocked_step_and_encode_failure() {
             radii: [36.0, 36.0], rotation: [1.0, 0.0], dilution: 0.0, motion: [1.0, 0.0],
             color_rgba_linear: [0.85, 0.2 + 0.1 * i as f32, 0.15, 1.0],
             flow: 0.8, hardness: 0.8, texture_sign: [1.0, 1.0], material: [0.0, 0.0, 1.0, 0.0],
-            previous: [0.0; 4], contact: [0.0; 4], previous_contact: [0.0; 4],
+            previous: [0.0; 4], contact: [0.0; 4], previous_contact: [0.0; 4], live: Default::default(),
         }).collect();
         let batches = [DabBatch {
             preview_end: None, stroke_id: StrokeId(1), target: id, kind: DabBatchKind::Persistent,

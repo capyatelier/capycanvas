@@ -429,7 +429,7 @@ fn prepare_authored_preview(
             center: Point { x: 0.5 * canvas[0], y: 0.5 * canvas[1] }, radii: [0.5 * d; 2], rotation: [1.0, 0.0],
             dilution: 0.0, motion: [0.0; 2], color_rgba_linear: brush.color_rgba_linear, flow: 1.0, hardness: brush.hardness,
             texture_sign: [1.0; 2], material: [gd, 0.0, 0.0, 0.0], previous: [0.0; 4],
-            contact: [1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 0.0, 1.0],
+            contact: [1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 0.0, 1.0], live: Default::default(),
         });
     }
     let u = upper / layer_core::tip_unit_px(matches!(brush.tip, layer_core::BrushTip::AnalyticEllipse));

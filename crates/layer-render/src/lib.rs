@@ -181,6 +181,19 @@ pub struct PaperOverlay {
     pub moving: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct DabLive {
+    pub size_scale: f32,
+    pub run_start: bool,
+}
+
+impl Default for DabLive {
+    fn default() -> Self {
+        Self { size_scale: 1.0, run_start: false }
+    }
+}
+
 /// Fully resolved brush contact consumed directly by a GPU renderer.
 /// Pressure curves, filtering, spacing, and randomness have already been
 /// evaluated by `layer-engine`.
@@ -217,6 +230,7 @@ pub struct Dab {
     /// Ink with strands carries its incoming travel direction in place of tilt and seed.
     pub previous_contact: [f32; 4],
     pub dilution: f32,
+    pub live: DabLive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +321,7 @@ impl Dab {
             contact: [0., 0., distance, 0.],
             previous_contact: [0.; 4],
             dilution: 0.,
+            live: Default::default(),
         }
     }
 
@@ -3377,11 +3392,13 @@ mod tests {
 
     #[test]
     fn brush_contact_layout_includes_swept_pose_and_sensor_values() {
-        assert_eq!(std::mem::size_of::<Dab>(), 132);
+        assert_eq!(std::mem::size_of::<Dab>(), 140);
         assert_eq!(std::mem::align_of::<Dab>(), 4);
         assert_eq!(std::mem::offset_of!(Dab, previous), 80);
         assert_eq!(std::mem::offset_of!(Dab, contact), 96);
         assert_eq!(std::mem::offset_of!(Dab, previous_contact), 112);
+        assert_eq!(std::mem::offset_of!(Dab, dilution), 128);
+        assert_eq!(std::mem::offset_of!(Dab, live), 132);
     }
     mod submission_contract {
         use super::*;
@@ -3528,6 +3545,7 @@ mod tests {
                 contact: [1.0, 0.0, 0.0, 1.0],
                 previous_contact: [0.0; 4],
                 material: [0.0; 4],
+                live: Default::default(),
             };
             let round = make([32.0, 32.0]);
             let round_small = make([8.0, 8.0]);
@@ -3602,6 +3620,7 @@ mod tests {
                     contact: [1.0, 0.0, x / size, 1.0],
                     previous_contact: [0.0; 4],
                     material: [0.0, 0.8333, 0.09, 0.0],
+                    live: Default::default(),
                 }
             };
             let run_all = |dabs: &[Dab]| {
@@ -3704,7 +3723,7 @@ mod tests {
                 center: Point { x: 64.0, y: 32.0 }, radii: [16.0, 16.0], rotation: [1.0, 0.0],
                 motion: [1.0, 0.0], texture_sign: [1.0, 1.0], hardness: 1.0, flow: 1.0, dilution: 0.2,
                 color_rgba_linear: [0.2, 0.3, 0.4, 1.0], previous: [0.0; 4], contact: [1.0; 4],
-                previous_contact: [0.0; 4], material: [0.0, 0.5, 1.0, 0.0],
+                previous_contact: [0.0; 4], material: [0.0, 0.5, 1.0, 0.0], live: Default::default(),
             };
             let dabs = vec![dab; 20];
             let groups = stamp_wet_strip_groups(&knife, &dabs, [512, 64]);
@@ -3770,6 +3789,7 @@ mod tests {
                 contact: [1.0, 0.0, dist, 1.0],
                 previous_contact: [0.0; 4],
                 material: [0.0, 0.9, 0.25, 0.0],
+                live: Default::default(),
             };
             let dabs_33: Vec<Dab> = (-8..=24).enumerate().map(|(i, y)| make(64.0, y as f32, 32.0, i as f32 / 64.0)).collect();
             assert!(stamp_dab_pixel_bounds_for_style(&dabs_33[0], &style, [128, 128], 0).is_none());
@@ -3890,6 +3910,7 @@ mod tests {
                 contact: [if second { -1.0 } else { 1.0 }, 0.0, 0.0, 0.0],
                 previous_contact: [0.0; 4],
                 material: [0.0, 0.5, 1.0, 0.0],
+                live: Default::default(),
             };
 
             let base_brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);

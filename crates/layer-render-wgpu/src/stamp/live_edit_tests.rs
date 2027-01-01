@@ -828,6 +828,7 @@ fn live_edit_delayed_pan_during_oversized_preview_preserves_displayed_stroke() {
         previous: [0.0; 4],
         contact: [1.0, 0.0, 0.0, 0.0],
         previous_contact: [0.0; 4],
+        live: Default::default(),
     }];
     let attempt = layer_core::StrokeId::transient(77);
     let live_frame = layer_render::LiveEditFrame {
@@ -3342,6 +3343,7 @@ fn live_edit_split_keeps_one_storage_per_edit_and_may_round_only_at_added_store_
             previous: [0.0; 4],
             contact: [1.0, 0.0, 0.0, 0.0],
             previous_contact: [0.0; 4],
+            live: Default::default(),
         };
         let (doc2, target2) = make_doc();
         let (mut p2, mut e2) = make_eng(doc2);

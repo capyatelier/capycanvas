@@ -596,7 +596,7 @@ mod tests {
             center:layer_core::Point {x:512.5,y:512.5},radii:[400.;2],rotation:[1.,0.],
             color_rgba_linear:[1.;4],flow:1.,hardness:0.5,texture_sign:[1.;2],
             material:[0.;4],dilution: 0.0, motion:[0.;2],previous:[400.,400.,1.,0.],
-            contact:[1.,0.,0.,0.],previous_contact:[1.,0.,0.,0.],
+            contact:[1.,0.,0.,0.],previous_contact:[1.,0.,0.,0.],live:Default::default(),
         };
         let mut batch=crate::test_support::dab_batch(SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),style,ordinary.bounds());
         batch.dab_count=1;
@@ -736,7 +736,7 @@ mod tests {
             center: layer_core::Point { x, y: 64. }, radii: [20.; 2], rotation: [1., 0.],
             color_rgba_linear: [1.; 4], flow: 1., hardness: 0.5, texture_sign: [1.; 2],
             material: [0., 0., 1., 0.], dilution: 0.0, motion: [0.; 2], previous: [20., 20., 1., 0.],
-            contact: [1., 0., 2., 7.], previous_contact: [1., 0., 1., 7.],
+            contact: [1., 0., 2., 7.], previous_contact: [1., 0., 1., 7.], live: Default::default(),
         });
         let mut style = crate::tests::test_style(BrushExecution::Dry);
         style.contact = Some(Default::default());

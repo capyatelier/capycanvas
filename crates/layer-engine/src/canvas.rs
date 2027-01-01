@@ -5328,13 +5328,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let mut kept = start;
         let track_ink = active.taper.is_none();
         let mut ink_cursor = 0usize;
-        let mut start_cursor = 0usize;
         let mut refused_mask: Option<Vec<bool>> = None;
         let mut start_offsets = Vec::new();
         let total_whole = active.room.whole().saturating_add(active.extra_targets.iter().map(|e| e.room.whole()).sum::<usize>());
         let second_expands = active.style.second_brush.as_ref().is_some_and(|s| s.join.paints_outside_main());
         for index in start..generated {
-            let dab = self.dabs[index];
+            let mut dab = self.dabs[index];
             let primary_dab = translate_dab(dab, active.primary_delta);
             let admitted = if dab.is_second_tip() && !second_expands {
                 true
@@ -5365,10 +5364,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if !admitted && refused_mask.is_none() { refused_mask = Some(vec![true; index - start]); }
                 if let Some(mask) = refused_mask.as_mut() { mask.push(admitted); }
             }
-            if self.dab_generator.emitted_start_at(index, &mut start_cursor) { active.pending_start[slot] = true; }
+            if dab.live.run_start { (active.pending_start[slot], dab.live.run_start) = (true, false); }
             if admitted {
-                if std::mem::take(&mut active.pending_start[slot]) && slot == 0 && !track_ink {
-                    start_offsets.push(kept - start);
+                if std::mem::take(&mut active.pending_start[slot]) {
+                    dab.live.run_start = true;
+                    if slot == 0 && !track_ink { start_offsets.push(kept - start); }
                 }
                 if track_ink && !dab.is_second_tip() && !dab.is_completion()
                     && crate::live_edit::live_dab_is_fed(&active.style, &dab)
@@ -5389,7 +5389,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if track_ink {
             self.dab_generator.clear_emitted_ink();
         }
-        self.dab_generator.clear_emitted_starts();
         self.dabs.truncate(kept);
         if active.room.refused && !refused {
             self.metrics.saved_tile_refusals = self.metrics.saved_tile_refusals.saturating_add(1);
@@ -15777,6 +15776,7 @@ mod tests {
                 previous: [0.0; 4],
                 contact: [0.0; 4],
                 previous_contact: [0.0; 4],
+                live: Default::default(),
             })
             .collect::<Vec<_>>();
         let make_batch = |execution, first_dab, dab_count| {
@@ -17246,6 +17246,7 @@ mod tests {
             previous: [0.0; 4],
             contact: [0.0; 4],
             previous_contact: [0.0; 4],
+            live: Default::default(),
         };
         let pages = layer_render::stamp_touched_pages(&style, &[dab], [512, 256], 0);
         assert_eq!(pages.into_iter().collect::<Vec<_>>(), [[0, 0]], "a wet edge stays on the pages its paint touches");
@@ -17517,6 +17518,7 @@ mod tests {
             previous: [0.0; 4],
             contact: [0.0; 4],
             previous_contact: [0.0; 4],
+            live: Default::default(),
         };
         let analytic_style = DabStyle::for_brush(&brush, StrokeTool::Brush);
         assert_eq!(
@@ -18496,6 +18498,7 @@ mod tests {
             previous: [4.0, 4.0, 1.0, 0.0],
             contact: [1.0, 0.0, 0.0, 0.0],
             previous_contact: [0.0; 4],
+            live: Default::default(),
         };
         assert_eq!(
             crate::live_edit::admit_live_replacement_with_capacity(
@@ -22819,6 +22822,10 @@ mod tests {
                 (dabs.iter().copied().filter(|d| !d.is_second_tip()).collect(), dabs.iter().copied().filter(|d| d.is_second_tip()).collect())
             };
             let (clean_s, clean_d, rec_bytes) = run_live(false, true);
+            let (clean_main, clean_child) = split_tips(&clean_d);
+            assert!(!clean_main[0].live.run_start && !clean_child[0].live.run_start, "ordinary opening keeps run_start false ({filter:?})");
+            assert_eq!(clean_main.iter().filter(|d| d.live.run_start).count(), 1, "main resumed start on dab ({filter:?})");
+            assert_eq!(clean_child.iter().filter(|d| d.live.run_start).count(), 1, "child resumed start on dab ({filter:?})");
             let (pred_s, pred_d, _) = run_live(true, false);
             assert_eq!(split_tips(&clean_d), split_tips(&pred_d), "corrected prediction matches clean ({filter:?})");
             assert_eq!(clean_s.ink_changes, pred_s.ink_changes);
@@ -22980,5 +22987,141 @@ mod tests {
         t_eng.capture_queued_contact(e5);
         t_eng.render_frame().unwrap();
         assert!(!t_eng.backend.persistent.is_empty());
+        assert_eq!(t_eng.backend.persistent.iter().filter(|d| d.live.run_start).count(), 1);
+        assert!(t_eng.backend.persistent[0].live.run_start);
+    }
+
+    #[test]
+    fn admit_stroke_dabs_moves_only_run_start_across_refused_copies_packets_and_tips() {
+        let make_dab = |x: f32, flow: f32, size_scale: f32, run_start: bool, second: bool| {
+            let mut dab = Dab {
+                center: Point { x, y: 64.0 },
+                radii: [8.0, 8.0],
+                rotation: [1.0, 0.0],
+                dilution: 0.0,
+                motion: [1.0, 0.0],
+                color_rgba_linear: [0.8, 0.2, 0.1, 1.0],
+                flow,
+                hardness: 1.0,
+                texture_sign: [1.0, 1.0],
+                material: [0.0; 4],
+                previous: [0.0; 4],
+                contact: [1.0, 0.0, 0.0, 0.0],
+                previous_contact: [0.0; 4],
+                live: layer_render::DabLive { size_scale, run_start },
+            };
+            if second { dab = dab.as_second_tip(); }
+            dab
+        };
+
+        let mut child = layer_core::BrushSnapshot { diameter: 20.0, spacing: 0.5, flow: 0.5, ..Default::default() };
+        child.stabilization.strength = 0.0;
+        let mut brush = child.clone();
+        brush.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(child),
+            join: layer_core::SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 1.0,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: Some(0.5),
+        });
+        let (mut input, mut eng) = engine("admit-live-start", 512, 128);
+        eng.set_brush(brush).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        eng.render_frame().unwrap();
+        let down = event(1, PenPhase::Down, 64.0);
+        input.push(down).unwrap();
+        eng.render_frame().unwrap();
+        eng.active_stroke.as_mut().unwrap().room.added.insert([0, 0]);
+        eng.active_stroke.as_mut().unwrap().room.free = 0;
+
+        let start = eng.dabs.len();
+        eng.dabs.push(make_dab(320.0, 0.25, 2.0, true, false));
+        eng.dabs.push(make_dab(64.0, 0.75, 3.0, false, false));
+        assert!(eng.admit_stroke_dabs(start));
+        assert_eq!(eng.dabs.len(), start + 1);
+        assert_eq!(eng.dabs[start].live, layer_render::DabLive { size_scale: 3.0, run_start: true });
+        assert_eq!(eng.dabs[start].flow, 0.75);
+        assert!(!eng.active_stroke.as_ref().unwrap().pending_start[0]);
+
+        let p1 = eng.dabs.len();
+        eng.dabs.push(make_dab(320.0, 0.2, 2.5, true, false));
+        eng.dabs.push(make_dab(340.0, 0.3, 2.6, false, false));
+        assert!(eng.admit_stroke_dabs(p1));
+        assert_eq!(eng.dabs.len(), p1);
+        assert_eq!(eng.active_stroke.as_ref().unwrap().pending_start, [true, false]);
+
+        let p_child_ok = eng.dabs.len();
+        eng.dabs.push(make_dab(64.0, 0.4, 1.2, false, true));
+        assert!(!eng.admit_stroke_dabs(p_child_ok));
+        assert!(!eng.dabs[p_child_ok].live.run_start, "child in between must not steal main pending_start");
+        assert_eq!(eng.active_stroke.as_ref().unwrap().pending_start, [true, false]);
+
+        let p_child_ref = eng.dabs.len();
+        eng.dabs.push(make_dab(320.0, 0.4, 1.3, true, true));
+        assert!(eng.admit_stroke_dabs(p_child_ref));
+        assert_eq!(eng.active_stroke.as_ref().unwrap().pending_start, [true, true]);
+
+        let p2 = eng.dabs.len();
+        eng.dabs.push(make_dab(64.0, 0.9, 1.8, false, false));
+        assert!(!eng.admit_stroke_dabs(p2));
+        assert_eq!(eng.dabs[p2].live, layer_render::DabLive { size_scale: 1.8, run_start: true });
+        assert_eq!(eng.active_stroke.as_ref().unwrap().pending_start, [false, true]);
+
+        let p3 = eng.dabs.len();
+        eng.dabs.push(make_dab(64.0, 0.6, 1.4, false, true));
+        assert!(!eng.admit_stroke_dabs(p3));
+        assert_eq!(eng.dabs[p3].live, layer_render::DabLive { size_scale: 1.4, run_start: true });
+        assert_eq!(eng.active_stroke.as_ref().unwrap().pending_start, [false, false]);
+
+        let mut tapered = layer_core::BrushSnapshot {
+            diameter: 20.0,
+            spacing: 0.5,
+            flow: 0.5,
+            shape: layer_core::BrushShape { count: 2, ..Default::default() },
+            taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [1.0, 1.0], ..Default::default() },
+            mappings: Arc::from([layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Pressure,
+                target: layer_core::BrushTarget::Diameter,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                curve: layer_core::BrushCurve::LINEAR,
+                rule: None,
+            }]),
+            ..Default::default()
+        };
+        tapered.stabilization.strength = 0.0;
+        let (mut t_in, mut t_eng) = engine("admit-live-taper", 512, 128);
+        t_eng.set_brush(tapered.clone()).unwrap();
+        t_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        t_eng.render_frame().unwrap();
+        let td = event(1, PenPhase::Down, 64.0);
+        t_in.push(td).unwrap();
+        t_eng.render_frame().unwrap();
+        t_eng.active_stroke.as_mut().unwrap().room.added.insert([0, 0]);
+        t_eng.active_stroke.as_mut().unwrap().room.free = 0;
+
+        let t_start = t_eng.dabs.len();
+        t_eng.dab_generator.append_committed(crate::test_support::point(64.0, 64.0, 1.0, 8_000), &tapered, &mut t_eng.dabs);
+        t_eng.dab_generator.append_committed(crate::test_support::point(84.0, 64.0, 1.0, 16_000), &tapered, &mut t_eng.dabs);
+        assert!(t_eng.dabs.len() - t_start >= 4);
+        t_eng.dabs[t_start].center.x = 64.0;
+        t_eng.dabs[t_start + 1].center.x = 64.0;
+        t_eng.dabs[t_start + 2] = make_dab(320.0, 0.2, 2.0, true, false);
+        t_eng.dabs[t_start + 3] = make_dab(64.0, 0.8, 3.5, false, false);
+        assert!(t_eng.admit_stroke_dabs(t_start));
+        assert!(!t_eng.dabs[t_start].live.run_start, "ordinary opening stays unmarked");
+        assert_eq!(t_eng.dabs[t_start + 2].live, layer_render::DabLive { size_scale: 3.5, run_start: true });
+        assert_eq!(t_eng.dabs[t_start + 2].flow, 0.8);
+        let t_end = t_eng.dabs.len();
+        t_eng.active_stroke.as_mut().unwrap().taper.as_mut().unwrap().stage(&mut t_eng.dab_generator, t_eng.dabs.drain(t_start..t_end), 2);
+        let mut released = Vec::new();
+        t_eng.active_stroke.as_mut().unwrap().taper.as_mut().unwrap().seal();
+        t_eng.active_stroke.as_mut().unwrap().taper.as_mut().unwrap().release(&t_eng.dab_generator, &tapered, Release::All, |s| released.extend_from_slice(s));
+        assert!(released.iter().any(|d| d.live == layer_render::DabLive { size_scale: 3.5, run_start: true }), "tapered surviving copy keeps live mark and scale through release");
     }
 }

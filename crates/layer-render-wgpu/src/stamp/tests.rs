@@ -168,6 +168,7 @@ pub(super) fn make_dab(center: [f32; 2], radius: f32, color: [f32; 4], flow: f32
         previous: [0.0; 4],
         contact: [0.0; 4],
         previous_contact: [0.0; 4],
+        live: Default::default(),
     }
 }
 
@@ -18459,7 +18460,7 @@ fn swatch_step_excludes_direct_queue_work_and_measures_idle_slice() {
         radii: [18.0, 18.0], rotation: [1.0, 0.0], dilution: 0.0, motion: [4.0, 0.0],
         color_rgba_linear: [0.8, 0.2, 0.2, 1.0], flow: 0.8, hardness: 0.5,
         texture_sign: [1.0; 2], material: [0.0; 4], previous: [0.0; 4],
-        contact: [1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 0.0, 1.0],
+        contact: [1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 0.0, 1.0], live: Default::default(),
     }).collect();
     let req = layer_render::BrushStampRequest {
         style, dabs, bounds: layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 520.0, y: 80.0 } },

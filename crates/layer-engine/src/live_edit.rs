@@ -1032,7 +1032,7 @@ struct LiveEditDabRequest {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LiveEditInkSuffix { down: layer_core::StrokeInk, last: [[f32; 4]; 2], second_flow: Option<(f32, Option<f32>)>, changes: Vec<(u32, layer_core::StrokeInk)> }
 
-type PackedDab = ([f32; 32], f32);
+type PackedDab = ([f32; 32], f32, f32, bool);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LiveEditDabReply {
@@ -1048,10 +1048,10 @@ fn pack_dab(d: Dab) -> PackedDab {
         d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
         d.contact[0], d.contact[1], d.contact[2], d.contact[3],
         d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
-    ], d.dilution)
+    ], d.dilution, d.live.size_scale, d.live.run_start)
 }
 
-fn unpack_dab((w, dilution): PackedDab) -> Dab {
+fn unpack_dab((w, dilution, size_scale, run_start): PackedDab) -> Dab {
     Dab {
         center: layer_core::Point { x: w[0], y: w[1] },
         radii: [w[2], w[3]],
@@ -1066,6 +1066,7 @@ fn unpack_dab((w, dilution): PackedDab) -> Dab {
         contact: [w[24], w[25], w[26], w[27]],
         previous_contact: [w[28], w[29], w[30], w[31]],
         dilution,
+        live: layer_render::DabLive { size_scale, run_start },
     }
 }
 
@@ -1228,9 +1229,9 @@ pub(crate) fn live_frame_for_restore(
 mod tests {
     use super::*;
 
-    fn bits(dab: Dab) -> ([u32; 32], u32) {
-        let (values, dilution) = pack_dab(dab);
-        (values.map(f32::to_bits), dilution.to_bits())
+    fn bits(dab: Dab) -> ([u32; 32], u32, u32, bool) {
+        let (values, dilution, size_scale, run_start) = pack_dab(dab);
+        (values.map(f32::to_bits), dilution.to_bits(), size_scale.to_bits(), run_start)
     }
 
     fn rich_stroke_points() -> Vec<layer_core::StrokePoint> {
@@ -1299,7 +1300,7 @@ mod tests {
             center: layer_core::Point { x: 1.0, y: 2.0 },
             radii: [3.0, 4.0],
             rotation: [5.0, 6.0],
-            dilution: 0.0, motion: [7.0, 8.0],
+            dilution: 33.0, motion: [7.0, 8.0],
             color_rgba_linear: [9.0, 10.0, 11.0, 12.0],
             flow: 13.0,
             hardness: 14.0,
@@ -1308,8 +1309,18 @@ mod tests {
             previous: [21.0, 22.0, 23.0, 24.0],
             contact: [25.0, 26.0, 27.0, 28.0],
             previous_contact: [29.0, 30.0, 31.0, 32.0],
+            live: layer_render::DabLive { size_scale: 1.5, run_start: true },
         };
-        assert_eq!(unpack_dab(pack_dab(dab)), dab);
+        let packed = pack_dab(dab);
+        let unpacked = unpack_dab(packed);
+        assert_eq!(unpacked, dab);
+        assert_eq!(bits(unpacked).0, bits(dab).0);
+        assert_eq!(bits(unpacked).1, bits(dab).1);
+        assert_eq!(unpacked.live.size_scale.to_bits(), 1.5_f32.to_bits());
+        assert!(unpacked.live.run_start);
+        let plain = Dab { live: Default::default(), ..dab };
+        assert_eq!(bits(unpack_dab(pack_dab(plain))).0, bits(dab).0);
+        assert_eq!(unpack_dab(pack_dab(plain)).live, layer_render::DabLive::default());
     }
 
     #[test]

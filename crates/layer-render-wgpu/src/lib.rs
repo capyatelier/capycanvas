@@ -6744,7 +6744,7 @@ struct DabLanes {
 
 impl From<Dab> for DabLanes {
     fn from(dab: Dab) -> Self {
-        let Dab { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact, dilution: _ } = dab;
+        let Dab { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact, dilution: _, live: _ } = dab;
         Self { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact }
     }
 }
@@ -6752,7 +6752,7 @@ impl From<Dab> for DabLanes {
 impl DabLanes {
     fn dab(self) -> Dab {
         let Self { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact } = self;
-        Dab { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact, dilution: 0. }
+        Dab { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact, dilution: 0., live: Default::default() }
     }
 }
 
@@ -7632,6 +7632,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             previous: [0.0; 4],
             contact: [0.0; 4],
             previous_contact: [0.0; 4],
+            live: Default::default(),
         }
     }
 
