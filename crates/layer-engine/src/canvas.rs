@@ -2793,11 +2793,23 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.ruler_overrides.retain(|(seq, ..)| *seq != down_sequence);
         self.ruler_overrides.push((down_sequence, constraint, None));
     }
-    pub fn set_ruler_redirect(&mut self, down_sequence: u64, constraint: layer_core::RulerConstraint, old_down: (u64, u64), retained_sequences: Vec<u64>) {
+    pub fn set_ruler_redirect(
+        &mut self,
+        down_sequence: u64,
+        constraint: layer_core::RulerConstraint,
+        old_down: (u64, u64),
+        retained_sequences: impl IntoIterator<Item = u64>,
+    ) {
         self.ruler_overrides.retain(|(seq, ..)| *seq != down_sequence);
-        self.ruler_overrides.push((down_sequence, constraint, Some(RulerRedirect {
-            old_down, retained_sequences, transferred_timed: Vec::new(), transferred_rests: Vec::new(),
-        })));
+        let tracks = self.active_stroke.as_ref().is_some_and(|a| a.down_key == old_down && tracks_timed_ruler(&a.brush, a.ruler))
+            || self.ruler_overrides.iter().any(|(seq, _, r)| *seq == old_down.1 && r.is_some());
+        let redirect = tracks.then(|| RulerRedirect {
+            old_down,
+            retained_sequences: retained_sequences.into_iter().collect(),
+            transferred_timed: Vec::new(),
+            transferred_rests: Vec::new(),
+        });
+        self.ruler_overrides.push((down_sequence, constraint, redirect));
     }
     pub fn bind_redirect_held_ink(&mut self, old_down: (u64, u64), new_down: (u64, u64)) {
         let mut attached = self.pending_held_ink.iter().rposition(|(k, ..)| *k == old_down).map(|p| self.pending_held_ink.remove(p).2);
@@ -24553,6 +24565,23 @@ mod tests {
             inp.push(steer).unwrap();
             eng.capture_queued_contact(steer);
             eng.render_frame_at(150_000_000).unwrap();
+        }
+
+        {
+            let untimed = make_brush(0.0, layer_core::InputFilter::Causal, None);
+            let (mut inp, mut eng) = engine("spray-fix3-untimed-lazy-redirect", 512, 256);
+            eng.set_brush(untimed).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.render_frame_at(1_000_000).unwrap();
+            let ev_d = mk(1, PenPhase::Down, 100.0, 1_000_000);
+            let ev_m = mk(2, PenPhase::Move, 110.0, 11_000_000);
+            eng.set_ruler_override(1, constraint);
+            inp.push(ev_d).unwrap();
+            inp.push(ev_m).unwrap();
+            eng.render_frame_at(11_000_000).unwrap();
+            let fail_iter = std::iter::from_fn::<u64, _>(|| panic!("untimed redirect must not read retained_sequences"));
+            eng.set_ruler_redirect(4, constraint, (ev_d.device_id, 1), fail_iter);
+            assert!(eng.ruler_overrides.iter().any(|(seq, _, r)| *seq == 4 && r.is_none()));
         }
 
         for filter in [layer_core::InputFilter::Causal, layer_core::InputFilter::Ordered] {

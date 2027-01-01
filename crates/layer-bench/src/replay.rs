@@ -181,8 +181,11 @@ pub fn run(path: &Path, directory: &Path) -> Result<(), Box<dyn Error>> {
 
 fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
     let records = recording::read(File::open(path).map_err(|error| format!("{}: {error}", path.display()))?)?;
-    let (mut package, mut begins, mut raw, mut inks, mut contact_timed, mut timed_silences) =
-        (Vec::new(), VecDeque::new(), Vec::new(), HashMap::new(), HashMap::<u64, Vec<layer_core::TimedInkChange>>::new(), HashMap::<(u64, u32), u32>::new());
+    let (mut package, mut begins, mut raw, mut inks, mut contact_timed) = (
+        Vec::new(), VecDeque::new(), Vec::new(),
+        HashMap::<(u64, u32), (Option<layer_core::StrokeInk>, u32)>::new(),
+        HashMap::<u64, Vec<layer_core::TimedInkChange>>::new(),
+    );
     let mut records = records.into_iter().peekable();
     while let Some(record) = records.next() {
         match record {
@@ -194,12 +197,11 @@ fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
                 begins.push_back((id, timestamp_ns, policy, serde_json::from_str::<recording::Contact>(&settings)?));
             }
             Record::Raw { delivery_ns, event, transform, .. } => raw.push((delivery_ns, event, transform)),
-            Record::Ink { contact, ordinal, ink } => { inks.insert((contact, ordinal), ink); }
+            Record::Ink { contact, ordinal, ink } => { inks.entry((contact, ordinal)).or_default().0 = Some(ink); }
             Record::TimedInk { contact, ordinal, silence_micros, entry } => {
-                let list = contact_timed.entry(contact).or_default();
-                if let Some(entry) = entry { list.push(entry); }
+                if let Some(entry) = entry { contact_timed.entry(contact).or_default().push(entry); }
                 if silence_micros > 0 {
-                    let slot = timed_silences.entry((contact, ordinal)).or_default();
+                    let slot = &mut inks.entry((contact, ordinal)).or_default().1;
                     *slot = (*slot).max(silence_micros);
                 }
             }
@@ -240,11 +242,12 @@ fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
         let Some(contact) = contact else { continue };
         let (ink, timed) = if real && !event.flags.contains(SampleFlags::CORRECTION) && event.is_finite() {
             if begins_here {
-                let id = ordinals[contact].0;
-                (None, contact_timed.remove(&id).map(|entries| (std::sync::Arc::from(entries), timed_silences.remove(&ordinals[contact]).unwrap_or(0))))
+                let entries = contact_timed.remove(&ordinals[contact].0);
+                let silence = inks.remove(&ordinals[contact]).map_or(0, |(_, s)| s);
+                (None, (entries.is_some() || silence > 0).then(|| (entries.map(std::sync::Arc::from).unwrap_or_default(), silence)))
             } else if matches!(event.phase, PenPhase::Move | PenPhase::Up) {
                 ordinals[contact].1 += 1;
-                (inks.remove(&ordinals[contact]), timed_silences.remove(&ordinals[contact]).map(|s| (std::sync::Arc::default(), s)))
+                inks.remove(&ordinals[contact]).map_or((None, None), |(ink, s)| (ink, (s > 0).then(|| (std::sync::Arc::default(), s))))
             } else { (None, None) }
         } else { (None, None) };
         if !event.flags.contains(SampleFlags::CORRECTION) { included.insert((event.device_id, event.sequence), contact); }

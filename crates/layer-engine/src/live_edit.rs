@@ -205,7 +205,7 @@ impl LiveEditDabJob {
         let second_flow = self.stroke.brush.second_brush.as_ref().map(|s| (s.brush.flow, s.main_flow));
         let original_ink = self.stroke.has_ink_changes().then(|| (
             layer_core::StrokeInk::from_brush(&self.stroke.brush), stroke_last_ink(&self.stroke, self.last_ink), second_flow,
-            self.stroke.ink_changes.as_deref().unwrap_or(&[]), self.stroke.timed_ink_changes.as_deref().unwrap_or(&[]), brush_spray_rates(&self.stroke.brush),
+            self.stroke.ink_changes.as_deref().unwrap_or(&[]), self.stroke.timed_ink_changes.as_ref(), brush_spray_rates(&self.stroke.brush),
         ));
         LiveEditDabOutput(generate_live_dabs(
             &self.stroke.points, &self.stroke.taper_cuts, &self.live_holds, original_ink, self.stroke.pen_up,
@@ -931,7 +931,7 @@ pub(crate) fn stage_tapered_stroke(
 
 type LiveInkProfile<'a> = (
     layer_core::StrokeInk, [[f32; 4]; 2], Option<(f32, Option<f32>)>,
-    &'a [(u32, layer_core::StrokeInk)], &'a [layer_core::TimedInkChange], [f32; 2],
+    &'a [(u32, layer_core::StrokeInk)], Option<&'a Arc<[layer_core::TimedInkChange]>>, [f32; 2],
 );
 
 fn scale_live_down_brush(
@@ -958,9 +958,10 @@ fn scale_live_down_brush(
 #[allow(clippy::type_complexity)]
 fn scale_live_down(
     brush: &BrushSnapshot, down: layer_core::StrokeInk, second_flow: Option<(f32, Option<f32>)>,
-    changes: &[(u32, layer_core::StrokeInk)], timed: &[layer_core::TimedInkChange], orig_rates: [f32; 2],
+    changes: &[(u32, layer_core::StrokeInk)], timed: Option<&Arc<[layer_core::TimedInkChange]>>, orig_rates: [f32; 2],
 ) -> (BrushSnapshot, Option<Vec<(u32, layer_core::StrokeInk)>>, Option<Arc<[layer_core::TimedInkChange]>>) {
-    let (down_brush, opd, opf, rpd, rpf, same_d, same_f) = scale_live_down_brush(brush, down, second_flow, changes, timed);
+    let slice = timed.map_or(&[][..], |t| t.as_ref());
+    let (down_brush, opd, opf, rpd, rpf, same_d, same_f) = scale_live_down_brush(brush, down, second_flow, changes, slice);
     let new_rates = brush_spray_rates(&down_brush);
     let remap = |e: layer_core::TimedInkChange| {
         let (orig_r, new_r) = (orig_rates[usize::from(e.second)], new_rates[usize::from(e.second)]);
@@ -970,7 +971,7 @@ fn scale_live_down(
         }
     };
     if same_d && same_f {
-        let tm = (!timed.is_empty()).then(|| if orig_rates == new_rates { Arc::from(timed) } else { timed.iter().copied().map(remap).collect() });
+        let tm = timed.filter(|t| !t.is_empty()).map(|t| if orig_rates == new_rates { Arc::clone(t) } else { t.iter().copied().map(remap).collect() });
         return (down_brush, None, tm);
     }
     let scale = |i: layer_core::StrokeInk| {
@@ -979,7 +980,7 @@ fn scale_live_down(
         layer_core::StrokeInk { diameter, flow, ..i }
     };
     let scaled = (!changes.is_empty()).then(|| changes.iter().map(|&(idx, i)| (idx, scale(i))).collect());
-    let tm = (!timed.is_empty()).then(|| timed.iter().copied().map(|e| { let e = remap(e); layer_core::TimedInkChange { ink: scale(e.ink), ..e } }).collect());
+    let tm = (!slice.is_empty()).then(|| slice.iter().copied().map(|e| { let e = remap(e); layer_core::TimedInkChange { ink: scale(e.ink), ..e } }).collect());
     (down_brush, scaled, tm)
 }
 
@@ -1002,7 +1003,7 @@ fn generate_live_dabs(
     let mut timed_schedule = None;
     let mut color_shift = None;
     let (brush, ink_changes): (&BrushSnapshot, &[(u32, layer_core::StrokeInk)]) = match original_ink {
-        Some((down, [orig_last_c, orig_last_s], second_flow, changes, timed, orig_rates)) if !changes.is_empty() || !timed.is_empty() => {
+        Some((down, [orig_last_c, orig_last_s], second_flow, changes, timed, orig_rates)) if !changes.is_empty() || timed.is_some_and(|t| !t.is_empty()) => {
             let (req_c, req_s) = (brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear);
             let (same_c, same_s) = (req_c[..3] == orig_last_c[..3], req_s[..3] == orig_last_s[..3]);
             if !same_c || !same_s {
@@ -1132,7 +1133,8 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
     let mut brush: BrushSnapshot = serde_json::from_slice(&req.brush_json).map_err(|e| e.to_string())?;
     brush.prepare_motion_kernels(None);
-    let original_ink = suffix.as_ref().map(|s| (s.down, s.last, s.second_flow, s.changes.as_slice(), s.timed.as_slice(), s.orig_rates));
+    let timed_arc: Option<Arc<[layer_core::TimedInkChange]>> = suffix.as_ref().filter(|s| !s.timed.is_empty()).map(|s| Arc::from(s.timed.as_slice()));
+    let original_ink = suffix.as_ref().map(|s| (s.down, s.last, s.second_flow, s.changes.as_slice(), timed_arc.as_ref(), s.orig_rates));
     let result = generate_live_dabs(
         &req.points, &req.taper_cuts, &req.live_holds, original_ink, req.pen_up, req.barrel_twist,
         req.ordered_context, StrokeId(req.seed_stroke_id), &brush, req.space, req.max_dabs,
@@ -2040,5 +2042,14 @@ mod tests {
         for (i, (a, b)) in screen_id_dabs.iter().zip(&screen_expected).enumerate() {
             assert_eq!(bits(*a), bits(*b), "zoom 0.33 screen-sized identity dab {i} must match bitwise");
         }
+
+        let mut spray = BrushSnapshot { diameter: 20.0, flow: 0.8, ..Default::default() };
+        spray.path.continuous_rate_hz = 50.0;
+        let down = layer_core::StrokeInk::from_brush(&spray);
+        let timed_in: Arc<[layer_core::TimedInkChange]> = Arc::from([layer_core::TimedInkChange {
+            point_count: 2, rest_sample: 1, ordinal: 1, elapsed_micros: 20_000, silence_micros: 0, second: false, ink: down,
+        }]);
+        let (_, _, timed_out) = scale_live_down(&spray, down, None, &[], Some(&timed_in), [50.0, 0.0]);
+        assert!(Arc::ptr_eq(timed_out.as_ref().unwrap(), &timed_in), "unchanged rate and scale must pass input Arc through");
     }
 }

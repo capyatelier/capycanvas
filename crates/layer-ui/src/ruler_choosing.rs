@@ -198,9 +198,15 @@ impl<B: CanvasRenderer> UiSession<B> {
             flags: SampleFlags(first.flags.0 & !SampleFlags::CORRECTION.0),
             ..first
         };
-        let retained = if next.reset_leg { Vec::new() } else { next.replay.iter().map(|e| e.sequence).collect() };
         if self.deliver_paint_event(next.target, cancel, None).is_err() { return false; }
-        self.engine.set_ruler_redirect(down_seq, next.chosen, old_down, retained);
+        if next.target == RechooseTarget::Paint {
+            self.engine.set_ruler_redirect(
+                down_seq, next.chosen, old_down,
+                (!next.reset_leg).then_some(next.replay.as_slice()).into_iter().flatten().map(|e| e.sequence),
+            );
+        } else {
+            self.engine.set_ruler_override(down_seq, next.chosen);
+        }
         if self.deliver_paint_event(next.target, down, Some(&carried)).is_err() {
             self.engine.take_ruler_override(down_seq);
             return false;
