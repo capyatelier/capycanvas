@@ -123,6 +123,7 @@ impl ScenePartTables {
                 | PanelPart::NumericRange { .. } | PanelPart::ProofDial { .. } | PanelPart::CurvePlot { .. } | PanelPart::LevelsPlot { .. }
                 | PanelPart::GradientBar { .. }),
             Some(Part::Bubble(p)) => matches!(p, BubblePart::Ring { .. } | BubblePart::Wheel { .. } | BubblePart::Intensity { .. }),
+            Some(Part::Phone(PhonePart::Slider(_) | PhonePart::SliderTrack(_))) => true,
             Some(Part::Overlay(OverlayPart::Form(FormPart { item, target }))) => match target {
                 FormTarget::Slider | FormTarget::Readout => true,
                 FormTarget::Surface if *item == DialogItem::ColorWheel => at.is_none_or(|(rect, pos, snap)| {
@@ -144,6 +145,7 @@ impl ScenePartTables {
                 .filter_map(|i| pa.numeric_value_at(i).map(|v| v.0))
                 .any(|x| [0u8, 1].into_iter().filter_map(|j| pb.numeric_value_at(j).map(|v| v.0)).any(|y| x == y)),
             (Some(Part::Overlay(OverlayPart::Form(fa))), Some(Part::Overlay(OverlayPart::Form(fb)))) => fa.item == fb.item,
+            (Some(Part::Phone(PhonePart::Slider(i) | PhonePart::SliderTrack(i))), Some(Part::Phone(PhonePart::Slider(j) | PhonePart::SliderTrack(j)))) => i == j,
             _ => false,
         }
     }

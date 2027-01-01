@@ -229,6 +229,8 @@ struct BrushSliderContact<K> {
     relative: bool,
     deferred: bool,
     closes: bool,
+    shows_preview: bool,
+    overlapped: bool,
     pick: Option<(f32, f32)>,
     geometry: BrushSliderGeometry,
 }
@@ -351,6 +353,27 @@ impl<K: Copy> BrushSliderState<K> {
     pub fn held_by_other(&self, event: &ctk::PointerEvent) -> bool {
         self.contacts.held_by_other(event) || event.yields_to(self.preview_swipe.held_press())
     }
+    pub fn blocks_rail_entry(&self, event: &ctk::PointerEvent, tile_id: u32) -> bool {
+        let live_other = |press: ctk::PressId| {
+            if event.press_id().is_some() {
+                event.yields_to(press)
+            } else {
+                !event.belongs_to(press)
+            }
+        };
+        self.preview_swipe.held_press().is_some_and(live_other)
+            || self.contacts.iter().any(|(press, c)| c.tile.id == tile_id && live_other(press))
+    }
+    fn surviving_preview_tile(&self) -> Option<u32> {
+        self.contacts
+            .values()
+            .filter(|c| c.pick.is_none() && (c.shows_preview || c.moved))
+            .map(|c| c.tile.id)
+            .last()
+    }
+    pub fn was_overlapped(&self, press: ctk::PressId) -> bool {
+        self.contacts.get(press).is_some_and(|c| c.overlapped)
+    }
     pub fn is_relative(&self) -> bool { self.contacts.values().any(|c| c.relative) }
     pub fn is_picking(&self) -> bool { self.contacts.values().any(|c| c.pick.is_some()) }
     pub fn is_contact_on(&self, tile_id: u32) -> bool {
@@ -396,9 +419,10 @@ impl<K: Copy> BrushSliderState<K> {
         bookmarks: &[f32],
         loc: &Localizer,
     ) -> Option<(ctk::PressId, BrushSliderEvent)> {
-        if self.held_by_other(event) {
+        if self.blocks_rail_entry(event, spec.tile.id) {
             return None;
         }
+        self.contacts.retain_live(event);
         let press = event.press_or_alloc();
         Some((press, self.begin_contact(press, spec, event.display_density, event.policy, hidden, bookmarks, loc)))
     }
@@ -415,9 +439,16 @@ impl<K: Copy> BrushSliderState<K> {
         loc: &Localizer,
     ) -> BrushSliderEvent {
         let source = press.source;
-        self.contacts.clear();
+        self.contacts.retain(|p, _| p.source != source);
+        let overlapped = !self.contacts.is_empty();
+        if overlapped {
+            for c in self.contacts.values_mut() {
+                c.overlapped = true;
+            }
+        } else {
+            self.preview_tile = self.preview_tile.filter(|&shown| shown == spec.tile.id);
+        }
         self.preview_swipe.track = None;
-        self.preview_tile = self.preview_tile.filter(|&shown| shown == spec.tile.id);
         let slop = brush_slider_drag_slop(source, policy);
         let resolved = |value: f32| spec.numeric.resolve(f64::from(value), NumericOperation::Format).ok().map(|r| (r.value as f32, r.fill as f32));
         let initial_fill = resolved(spec.value).map_or(spec.fill, |(_, fill)| fill).clamp(0.0, 1.0);
@@ -425,7 +456,7 @@ impl<K: Copy> BrushSliderState<K> {
         let in_grab_zone = spec.geometry.in_grab_zone(spec.pos, initial_fill, density);
         let knob_probe = if hidden { spec.geometry.onto_track_axis(spec.pos) } else { spec.pos };
         let on_knob = spec.geometry.is_press_on_knob(knob_probe, initial_fill, source, density);
-        let closes = !hidden && on_knob && self.preview_tile == Some(spec.tile.id);
+        let closes = !overlapped && !hidden && on_knob && self.preview_tile == Some(spec.tile.id);
         let position = spec.geometry.position_for_point(spec.pos);
         let travel = f64::from(spec.geometry.travel_length().max(1.0));
         let marks_apply = spec.numeric.same_rules(&spec.tile.binding.numeric());
@@ -434,7 +465,11 @@ impl<K: Copy> BrushSliderState<K> {
             .flatten()
             .filter(|&(value, _)| resolved(spec.value).is_none_or(|(current, _)| current != value));
         if on_knob || pick.is_some() {
-            self.preview_tile = pick.is_none().then_some(spec.tile.id);
+            if pick.is_none() {
+                self.preview_tile = Some(spec.tile.id);
+            } else if !overlapped {
+                self.preview_tile = None;
+            }
             self.contacts.insert(press, BrushSliderContact {
                 tile: spec.tile,
                 numeric: spec.numeric,
@@ -450,6 +485,8 @@ impl<K: Copy> BrushSliderState<K> {
                 relative: is_touch && in_grab_zone,
                 deferred: true,
                 closes,
+                shows_preview: self.preview_tile == Some(spec.tile.id),
+                overlapped,
                 pick,
                 geometry: spec.geometry,
             });
@@ -485,6 +522,8 @@ impl<K: Copy> BrushSliderState<K> {
             relative: false,
             deferred: false,
             closes: false,
+            shows_preview: self.preview_tile == Some(spec.tile.id),
+            overlapped,
             pick: None,
             geometry: spec.geometry,
         });
@@ -524,19 +563,27 @@ impl<K: Copy> BrushSliderState<K> {
     pub fn release(&mut self, press: ctk::PressId, pos: [f32; 2], double_tap: bool) -> BrushSliderEvent {
         self.move_pointer(press, pos);
         let Some(c) = self.contacts.take(press) else { return BrushSliderEvent::None };
+        let survivor = self.surviving_preview_tile();
         if c.moved {
-            if self.preview_tile == Some(c.tile.id) { self.preview_tile = None; }
+            if self.preview_tile == Some(c.tile.id) || survivor.is_some() {
+                self.preview_tile = survivor;
+            }
             return BrushSliderEvent::Updated { value: c.value, fill: c.fill, commit: true, dragged: true };
         }
         let picked = c.pick.or_else(|| (!c.deferred).then_some((c.value, c.fill)));
-        if double_tap {
+        if double_tap && !c.overlapped {
             if self.preview_tile == Some(c.tile.id) { self.preview_tile = None; }
             return BrushSliderEvent::Reset { value: picked.map(|(value, _)| value) };
         }
         if let Some((value, fill)) = picked {
+            if let Some(surviving) = survivor {
+                self.preview_tile = Some(surviving);
+            }
             return BrushSliderEvent::Updated { value, fill, commit: true, dragged: false };
         }
-        if c.closes {
+        if let Some(surviving) = survivor {
+            self.preview_tile = Some(surviving);
+        } else if c.closes {
             if self.preview_tile == Some(c.tile.id) { self.preview_tile = None; }
         } else {
             self.preview_tile = Some(c.tile.id);
@@ -546,7 +593,9 @@ impl<K: Copy> BrushSliderState<K> {
 
     pub fn cancel_press(&mut self, press: ctk::PressId) -> BrushSliderEvent {
         let Some(c) = self.contacts.take(press) else { return BrushSliderEvent::None };
-        if self.preview_tile == Some(c.tile.id) { self.preview_tile = None; }
+        if self.preview_tile == Some(c.tile.id) {
+            self.preview_tile = self.surviving_preview_tile();
+        }
         BrushSliderEvent::Cancelled { origin_value: c.origin_value }
     }
 
@@ -972,9 +1021,10 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         loc: &Localizer,
         reduced: bool,
     ) -> Option<(ctk::PressId, BrushSliderEvent)> {
-        if self.slider.held_by_other(event) {
+        if self.slider.blocks_rail_entry(event, index as u32) {
             return None;
         }
+        self.slider.contacts.retain_live(event);
         let press = event.press_or_alloc();
         let change = self.begin_press(
             press,
@@ -1006,7 +1056,11 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         reduced: bool,
     ) -> BrushSliderEvent {
         let hidden = rests_peeking && !self.is_open(index);
-        self.second_tap = self.second_tap.filter(|&(tapped, ..)| tapped == index);
+        self.second_tap = if self.slider.is_dragging() {
+            None
+        } else {
+            self.second_tap.filter(|&(tapped, ..)| tapped == index)
+        };
         let event = self.slider.begin_contact(press, spec, density, policy, hidden, bookmarks, loc);
         self.sync_reveals(now_ns, reduced);
         event
@@ -1026,8 +1080,9 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         reduced: bool,
     ) -> BrushSliderEvent {
         let index = self.slider.target_for(press).map(|(tile, _)| tile.id as usize);
+        let overlapped = self.slider.was_overlapped(press);
         let event = self.slider.release(press, pos, double_tap);
-        let closed = event == BrushSliderEvent::None && !self.slider.shows_preview();
+        let closed = !overlapped && !self.slider.is_dragging() && event == BrushSliderEvent::None && !self.slider.shows_preview();
         self.second_tap = index
             .zip(second_tap)
             .filter(|_| closed)
@@ -3881,6 +3936,235 @@ mod tests {
                 }).expect("slider stamp image");
                 assert_eq!(tint, expected, "dark={} untinted={untinted}", theme.palette.dark);
             }
+        }
+    }
+
+    #[test]
+    fn independent_brush_rails_drag_preserve_surviving_preview_reject_same_rail_and_veto_overlap_reset() {
+        const MS: u64 = 1_000_000;
+        let loc = Localizer::shared(UiLanguage::English);
+        let density = ctk::DisplayDensity::default();
+        let policy = ctk::GesturePolicy::logical(1.0);
+        let vp = [390.0, 844.0];
+        let safe_rect = Rect::new(0.0, 0.0, vp[0], vp[1]);
+        let size_num = ToolbarNumericBinding::BrushSize.numeric();
+        let str_num = ToolbarNumericBinding::BrushStrength.numeric();
+        let size_v0 = 24.0_f32;
+        let str_v0 = 0.6_f32;
+        let size_f0 = crate::components::number_row::resolve_slider_fill_and_text(&size_num, size_v0).0;
+        let str_f0 = crate::components::number_row::resolve_slider_fill_and_text(&str_num, str_v0).0;
+        let size_tile = BrushSliderTile { id: 0, binding: ToolbarNumericBinding::BrushSize };
+        let str_tile = BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushStrength };
+        let rect0 = Rect::new(8.0, 120.0, 40.0, 220.0);
+        let rect1 = Rect::new(8.0, 380.0, 40.0, 220.0);
+        let geom0 = PhoneEdgeSliderLayout::compute(rect0, safe_rect, size_f0).geometry;
+        let geom1 = PhoneEdgeSliderLayout::compute(rect1, safe_rect, str_f0).geometry;
+        let knob_pt = |geom: BrushSliderGeometry, fill: f32| {
+            let t = geom.thumb_rect_at(fill);
+            [t.x + t.width * 0.5, t.y + t.height * 0.5]
+        };
+        let point_for_val = |geom: BrushSliderGeometry, num: &NumericControl, v: f32| {
+            let fill = crate::components::number_row::resolve_slider_fill_and_text(num, v).0;
+            let t = geom.thumb_rect_at(fill);
+            [t.x + t.width * 0.5, t.y + t.height * 0.5]
+        };
+        let make_spec = |tile: BrushSliderTile, num: &NumericControl, v: f32, f: f32, geom: BrushSliderGeometry, pos: [f32; 2]| BrushSliderContactSpec {
+            tile,
+            numeric: num.clone(),
+            target: tile.id,
+            pos,
+            value: v,
+            fill: f,
+            geometry: geom,
+        };
+        let ev = |src: ctk::PointerSource, phase: ctk::PointerPhase, pos: [f32; 2], ns: u64| {
+            ctk::PointerEvent::from_source(src, phase, pos, vp, ns)
+                .with_device_ns(ns)
+                .with_policy(policy)
+                .with_display_density(density)
+        };
+        let t1 = ctk::PointerSource::Touch { id: 1 };
+        let t2 = ctk::PointerSource::Touch { id: 2 };
+        let t3 = ctk::PointerSource::Touch { id: 3 };
+
+        for first_is_size in [true, false] {
+            for lift_second_first in [true, false] {
+                let mut state = BrushSliderState::<u32>::new();
+                let (tile_a, num_a, v_a, f_a, g_a) = if first_is_size {
+                    (size_tile, &size_num, size_v0, size_f0, geom0)
+                } else {
+                    (str_tile, &str_num, str_v0, str_f0, geom1)
+                };
+                let (tile_b, num_b, v_b, f_b, g_b) = if first_is_size {
+                    (str_tile, &str_num, str_v0, str_f0, geom1)
+                } else {
+                    (size_tile, &size_num, size_v0, size_f0, geom0)
+                };
+                let ka = knob_pt(g_a, f_a);
+                let kb = knob_pt(g_b, f_b);
+                let (pa, _) = state.begin_event(&ev(t1, ctk::PointerPhase::Down, ka, 10 * MS), make_spec(tile_a, num_a, v_a, f_a, g_a, ka), false, &[], &loc).unwrap();
+                assert_eq!(state.preview_tile(), Some(tile_a.id));
+                let (pb, _) = state.begin_event(&ev(t2, ctk::PointerPhase::Down, kb, 20 * MS), make_spec(tile_b, num_b, v_b, f_b, g_b, kb), false, &[], &loc).unwrap();
+                assert_eq!(state.preview_tile(), Some(tile_b.id));
+                assert!(state.was_overlapped(pa) && state.was_overlapped(pb));
+
+                let ma = [ka[0], ka[1] - 32.0];
+                let mb = [kb[0], kb[1] - 32.0];
+                assert!(matches!(state.move_pointer(pa, ma), BrushSliderEvent::Updated { dragged: true, commit: false, .. }));
+                assert_eq!(state.preview_tile(), Some(tile_a.id));
+                assert!(matches!(state.move_pointer(pb, mb), BrushSliderEvent::Updated { dragged: true, commit: false, .. }));
+                assert_eq!(state.preview_tile(), Some(tile_b.id));
+
+                let (first_lift, second_lift, lift_pos, survive_tile, survive_pos) = if lift_second_first {
+                    (pb, pa, [mb[0], mb[1] - 4.0], tile_a, [ma[0], ma[1] - 18.0])
+                } else {
+                    (pa, pb, [ma[0], ma[1] - 4.0], tile_b, [mb[0], mb[1] - 18.0])
+                };
+                assert!(matches!(state.release(first_lift, lift_pos, false), BrushSliderEvent::Updated { commit: true, dragged: true, .. }));
+                assert_eq!(state.preview_tile(), Some(survive_tile.id), "first_is_size={first_is_size} lift_second_first={lift_second_first}: release restores survivor card");
+                assert!(matches!(state.move_pointer(second_lift, survive_pos), BrushSliderEvent::Updated { commit: false, dragged: true, .. }));
+                assert_eq!(state.preview_tile(), Some(survive_tile.id));
+                assert!(matches!(state.release(second_lift, survive_pos, false), BrushSliderEvent::Updated { commit: true, dragged: true, .. }));
+                assert_eq!(state.preview_tile(), None);
+            }
+        }
+
+        {
+            let mut state = BrushSliderState::<u32>::new();
+            let k0 = knob_pt(geom0, size_f0);
+            let k1 = knob_pt(geom1, str_f0);
+            let bm_val = 120.0_f32;
+            let bm_pt = point_for_val(geom0, &size_num, bm_val);
+            let (p0, ev0) = state.begin_event(&ev(t1, ctk::PointerPhase::Down, bm_pt, 10 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, bm_pt), true, &[bm_val], &loc).unwrap();
+            assert_eq!(ev0, BrushSliderEvent::None);
+            assert!(state.is_picking());
+            assert!(!state.is_contact_on(0));
+            assert!(state.begin_event(&ev(t2, ctk::PointerPhase::Down, k0, 15 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), true, &[bm_val], &loc).is_none());
+            assert!(state.begin_event(&ev(t3, ctk::PointerPhase::Down, bm_pt, 18 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, bm_pt), true, &[bm_val], &loc).is_none());
+            let (p1, _) = state.begin_event(&ev(t2, ctk::PointerPhase::Down, k1, 20 * MS), make_spec(str_tile, &str_num, str_v0, str_f0, geom1, k1), false, &[], &loc).unwrap();
+            assert_eq!(state.preview_tile(), Some(1));
+            assert!(matches!(state.release(p0, bm_pt, false), BrushSliderEvent::Updated { value, commit: true, dragged: false, .. } if (value - bm_val).abs() < 1e-2));
+            assert_eq!(state.preview_tile(), Some(1));
+            assert!(matches!(state.cancel_press(p1), BrushSliderEvent::Cancelled { .. }));
+            assert_eq!(state.preview_tile(), None);
+        }
+
+        {
+            let mut state = BrushSliderState::<u32>::new();
+            let k0 = knob_pt(geom0, size_f0);
+            let k1 = knob_pt(geom1, str_f0);
+            let str_bm = 0.25_f32;
+            let str_bm_pt = point_for_val(geom1, &str_num, str_bm);
+            let (p0, _) = state.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 10 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), false, &[], &loc).unwrap();
+            assert!(matches!(state.move_pointer(p0, [k0[0], k0[1] - 28.0]), BrushSliderEvent::Updated { dragged: true, .. }));
+            assert!(state.begin_event(&ev(t3, ctk::PointerPhase::Down, k0, 14 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), false, &[], &loc).is_none());
+            let (p1, ev1) = state.begin_event(&ev(t2, ctk::PointerPhase::Down, str_bm_pt, 18 * MS), make_spec(str_tile, &str_num, str_v0, str_f0, geom1, str_bm_pt), true, &[str_bm], &loc).unwrap();
+            assert_eq!(ev1, BrushSliderEvent::None);
+            assert_eq!(state.preview_tile(), Some(0));
+            assert!(matches!(state.release(p1, str_bm_pt, false), BrushSliderEvent::Updated { value, commit: true, dragged: false, .. } if (value - str_bm).abs() < 1e-2));
+            assert_eq!(state.preview_tile(), Some(0));
+            assert!(matches!(state.release(p0, [k0[0], k0[1] - 36.0], false), BrushSliderEvent::Updated { commit: true, dragged: true, .. }));
+            assert_eq!(state.preview_tile(), None);
+
+            let t0 = point_for_val(geom0, &size_num, 120.0);
+            let t1_pt = point_for_val(geom1, &str_num, 0.25);
+            for lift_size_first in [true, false] {
+                let (ps, evs) = state.begin_event(&ev(t1, ctk::PointerPhase::Down, t0, 50 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, t0), false, &[], &loc).unwrap();
+                assert!(matches!(evs, BrushSliderEvent::Updated { commit: false, dragged: false, .. }));
+                assert_eq!(state.preview_tile(), None);
+                let (pf, evf) = state.begin_event(&ev(t2, ctk::PointerPhase::Down, t1_pt, 55 * MS), make_spec(str_tile, &str_num, str_v0, str_f0, geom1, t1_pt), false, &[], &loc).unwrap();
+                assert!(matches!(evf, BrushSliderEvent::Updated { commit: false, dragged: false, .. }));
+                assert_eq!(state.preview_tile(), None);
+                if lift_size_first {
+                    assert!(matches!(state.release(ps, t0, false), BrushSliderEvent::Updated { commit: true, dragged: false, .. }));
+                    assert_eq!(state.preview_tile(), None);
+                    assert!(matches!(state.release(pf, t1_pt, false), BrushSliderEvent::Updated { commit: true, dragged: false, .. }));
+                    assert_eq!(state.preview_tile(), None);
+                } else {
+                    assert!(matches!(state.release(pf, t1_pt, false), BrushSliderEvent::Updated { commit: true, dragged: false, .. }));
+                    assert_eq!(state.preview_tile(), None);
+                    assert!(matches!(state.release(ps, t0, false), BrushSliderEvent::Updated { commit: true, dragged: false, .. }));
+                    assert_eq!(state.preview_tile(), None);
+                }
+            }
+
+            for lift_size_first in [true, false] {
+                let (ps, _) = state.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 70 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), false, &[], &loc).unwrap();
+                assert!(matches!(state.move_pointer(ps, [k0[0], k0[1] - 28.0]), BrushSliderEvent::Updated { dragged: true, .. }));
+                assert_eq!(state.preview_tile(), Some(0));
+                let (pf, evf) = state.begin_event(&ev(t2, ctk::PointerPhase::Down, t1_pt, 75 * MS), make_spec(str_tile, &str_num, str_v0, str_f0, geom1, t1_pt), false, &[], &loc).unwrap();
+                assert!(matches!(evf, BrushSliderEvent::Updated { commit: false, dragged: false, .. }));
+                assert_eq!(state.preview_tile(), Some(0));
+                if lift_size_first {
+                    assert!(matches!(state.release(ps, [k0[0], k0[1] - 28.0], false), BrushSliderEvent::Updated { commit: true, dragged: true, .. }));
+                    assert_eq!(state.preview_tile(), None);
+                    assert!(matches!(state.release(pf, t1_pt, false), BrushSliderEvent::Updated { commit: true, dragged: false, .. }));
+                    assert_eq!(state.preview_tile(), None);
+                } else {
+                    assert!(matches!(state.release(pf, t1_pt, false), BrushSliderEvent::Updated { commit: true, dragged: false, .. }));
+                    assert_eq!(state.preview_tile(), Some(0));
+                    assert!(matches!(state.release(ps, [k0[0], k0[1] - 28.0], false), BrushSliderEvent::Updated { commit: true, dragged: true, .. }));
+                    assert_eq!(state.preview_tile(), None);
+                }
+            }
+
+            let (p_open, _) = state.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 100 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), false, &[], &loc).unwrap();
+            assert_eq!(state.release(p_open, k0, false), BrushSliderEvent::None);
+            assert_eq!(state.preview_tile(), Some(0));
+            state.preview_swipe.painted_side.set(Some(Edge::Left));
+            let swipe_move = ev(t1, ctk::PointerPhase::Move, [64.0, 200.0], 120 * MS);
+            let claim = ctk::SwipeClaimStart { origin: [80.0, 200.0], lane: ctk::ContactLane::of(t1), device_ns: 110 * MS, now_ns: 110 * MS };
+            assert!(state.begin_preview_swipe(claim, &swipe_move, false));
+            assert!(state.begin_event(&ev(t2, ctk::PointerPhase::Down, k0, 125 * MS), make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), false, &[], &loc).is_none());
+            assert!(state.begin_event(&ev(t2, ctk::PointerPhase::Down, k1, 130 * MS), make_spec(str_tile, &str_num, str_v0, str_f0, geom1, k1), false, &[], &loc).is_none());
+        }
+
+        {
+            let mut ctrl = PhoneEdgeSliderController::<u32>::new();
+            let k0 = knob_pt(geom0, size_f0);
+            let k1 = knob_pt(geom1, str_f0);
+            let second_tap = ctk::SecondTap { at: k0, reach: 40.0, within_ns: 300 * MS };
+
+            let (p_open, _) = ctrl.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 10 * MS), 0, true, make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), &[], &loc, true).unwrap();
+            assert_eq!(ctrl.release(p_open, k0, false, Some(second_tap), 20 * MS, true), BrushSliderEvent::None);
+            assert!(ctrl.has_open_preview() && ctrl.is_open(0) && !ctrl.is_open(1));
+
+            let (p_close, _) = ctrl.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 40 * MS), 0, true, make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), &[], &loc, true).unwrap();
+            assert_eq!(ctrl.release(p_close, k0, false, Some(second_tap), 50 * MS, true), BrushSliderEvent::None);
+            assert!(ctrl.second_tap().is_some() && ctrl.wake_at_ns().is_some());
+
+            let (p_reset, _) = ctrl.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 70 * MS), 0, true, make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), &[], &loc, true).unwrap();
+            assert!(matches!(ctrl.release(p_reset, k0, true, Some(second_tap), 80 * MS, true), BrushSliderEvent::Reset { .. }));
+
+            let (p_open2, _) = ctrl.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 500 * MS), 0, true, make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), &[], &loc, true).unwrap();
+            assert_eq!(ctrl.release(p_open2, k0, false, Some(second_tap), 510 * MS, true), BrushSliderEvent::None);
+            let (p_close2, _) = ctrl.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 530 * MS), 0, true, make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), &[], &loc, true).unwrap();
+            assert_eq!(ctrl.release(p_close2, k0, false, Some(second_tap), 540 * MS, true), BrushSliderEvent::None);
+            assert!(ctrl.second_tap().is_some());
+
+            let (pa, _) = ctrl.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 560 * MS), 0, true, make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), &[], &loc, true).unwrap();
+            assert!(ctrl.takes_open_presses(0) && !ctrl.has_open_preview() && ctrl.wake_at_ns().is_none());
+            let (pb, _) = ctrl.begin_event(&ev(t2, ctk::PointerPhase::Down, k1, 565 * MS), 1, true, make_spec(str_tile, &str_num, str_v0, str_f0, geom1, k1), &[], &loc, true).unwrap();
+            assert!(ctrl.second_tap().is_none() && ctrl.wake_at_ns().is_none());
+            assert!(ctrl.takes_open_presses(0) && ctrl.takes_open_presses(1));
+            assert!(!ctrl.has_open_preview());
+            assert_eq!(ctrl.slider().preview_tile(), Some(1));
+
+            assert_eq!(ctrl.release(pa, k0, true, Some(second_tap), 575 * MS, true), BrushSliderEvent::None);
+            assert!(ctrl.second_tap().is_none() && ctrl.slider().preview_tile() == Some(1));
+            let second_tap_b = ctk::SecondTap { at: k1, reach: 40.0, within_ns: 300 * MS };
+            assert_eq!(ctrl.release(pb, k1, true, Some(second_tap_b), 585 * MS, true), BrushSliderEvent::None);
+            assert!(ctrl.second_tap().is_none() && ctrl.wake_at_ns().is_none());
+
+            let (pa2, _) = ctrl.begin_event(&ev(t1, ctk::PointerPhase::Down, k0, 900 * MS), 0, true, make_spec(size_tile, &size_num, size_v0, size_f0, geom0, k0), &[], &loc, true).unwrap();
+            let (pb2, _) = ctrl.begin_event(&ev(t2, ctk::PointerPhase::Down, k1, 910 * MS), 1, true, make_spec(str_tile, &str_num, str_v0, str_f0, geom1, k1), &[], &loc, true).unwrap();
+            assert_eq!(ctrl.slider().preview_tile(), Some(1));
+            assert!(matches!(ctrl.cancel_press(pb2, 920 * MS, true), BrushSliderEvent::Cancelled { .. }));
+            assert_eq!(ctrl.slider().preview_tile(), Some(0));
+            assert!(ctrl.is_open(0) && !ctrl.is_open(1));
+            assert!(matches!(ctrl.move_pointer(pa2, [k0[0], k0[1] - 28.0]), BrushSliderEvent::Updated { dragged: true, .. }));
+            assert!(matches!(ctrl.release(pa2, [k0[0], k0[1] - 28.0], false, None, 930 * MS, true), BrushSliderEvent::Updated { commit: true, dragged: true, .. }));
+            assert_eq!(ctrl.slider().preview_tile(), None);
         }
     }
 }

@@ -3171,5 +3171,163 @@ fn phone_sheet_policy_fits_portrait_menu_and_settings_bar_between_open_and_expan
     }
 }
 
+#[test]
+fn two_phone_rail_edits_project_last_surviving_tuple_across_finish_cancel_defer_revalidate_and_retire() {
+    use crate::{BrushLibraryAction, LibraryKey};
+    use layer_core::DefaultBrushPreset;
+
+    let setup = || {
+        let mut s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        s
+    };
+    let rail_down = |s: &mut UiSession<Recorder>, idx: usize, cid_num: u64, value: Option<f32>| {
+        let controls = s.test_controls();
+        let bound = controls.resolve_phone_slider(idx).unwrap();
+        let cid = UiSession::<Recorder>::test_contact_id(cid_num);
+        let id = bound.field.id.to_string();
+        let edit = bound.edit;
+        drop(controls);
+        let res = s.dispatch(ControlInput::down(
+            edit,
+            cid,
+            s.state.phone.turn_generation,
+            UiAction::ToolSettingContact { id: id.clone(), phase: ContactPhase::Down, value, gesture_id: 0 },
+        )).unwrap();
+        (cid, id, res)
+    };
+    let rail_move = |s: &mut UiSession<Recorder>, cid: ContactId, id: &str, value: f32| {
+        s.dispatch(ControlInput::moved(
+            cid,
+            UiAction::ToolSettingContact { id: id.into(), phase: ContactPhase::Move, value: Some(value), gesture_id: 0 },
+        )).unwrap()
+    };
+    let rail_up = |s: &mut UiSession<Recorder>, cid: ContactId, id: &str, value: Option<f32>| {
+        s.dispatch(ControlInput::up(
+            cid,
+            UiAction::ToolSettingContact { id: id.into(), phase: ContactPhase::Up, value, gesture_id: 0 },
+        )).unwrap()
+    };
+
+    {
+        let mut s = setup();
+        let ctx0 = s.state.toolbar_context();
+        let (c_sz, id_sz, r1) = rail_down(&mut s, 0, 1, None);
+        assert!(r1.control_admitted);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushSizeSlider, 8.0, ctx0)));
+        assert!(rail_move(&mut s, c_sz, &id_sz, 40.0).control_admitted);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushSizeSlider, 8.0, ctx0)));
+
+        let (c_st, id_st, r2) = rail_down(&mut s, 1, 2, None);
+        assert!(r2.control_admitted);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushStrengthSlider, 1.0, ctx0)));
+        assert!(rail_move(&mut s, c_st, &id_st, 0.4).control_admitted);
+
+        let (_, _, dup_sz) = rail_down(&mut s, 0, 3, Some(20.0));
+        assert!(!dup_sz.control_admitted);
+        assert_eq!(s.controls.active_settings.len(), 2);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushStrengthSlider, 1.0, ctx0)));
+
+        let up_st = rail_up(&mut s, c_st, &id_st, Some(0.4));
+        assert!(up_st.control_admitted);
+        assert_ne!(up_st.regions & regions::BRUSH, 0);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushSizeSlider, 8.0, ctx0)));
+
+        let up_sz = rail_up(&mut s, c_sz, &id_sz, Some(40.0));
+        assert!(up_sz.control_admitted);
+        assert_eq!(s.state.phone.slider, None);
+    }
+
+    {
+        let mut s = setup();
+        let ctx0 = s.state.toolbar_context();
+        let (c_sz, id_sz, _) = rail_down(&mut s, 0, 10, None);
+        let (c_st, id_st, _) = rail_down(&mut s, 1, 11, None);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushStrengthSlider, 1.0, ctx0)));
+        assert!(rail_up(&mut s, c_sz, &id_sz, Some(32.0)).control_admitted);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushStrengthSlider, 1.0, ctx0)));
+        assert!(rail_up(&mut s, c_st, &id_st, Some(0.5)).control_admitted);
+        assert_eq!(s.state.phone.slider, None);
+    }
+
+    {
+        let mut s = setup();
+        let ctx0 = s.state.toolbar_context();
+        let (c_sz, id_sz, _) = rail_down(&mut s, 0, 20, None);
+        let (c_st, _, _) = rail_down(&mut s, 1, 21, None);
+        assert!(s.dispatch(ControlInput::cancel(c_st)).unwrap().control_admitted);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushSizeSlider, 8.0, ctx0)));
+        assert!(rail_up(&mut s, c_sz, &id_sz, None).control_admitted);
+        assert_eq!(s.state.phone.slider, None);
+
+        let (c_sz2, _, _) = rail_down(&mut s, 0, 22, None);
+        let (c_st2, _, _) = rail_down(&mut s, 1, 23, None);
+        assert!(s.dispatch(ControlInput::cancel(c_sz2)).unwrap().control_admitted);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushStrengthSlider, 1.0, ctx0)));
+        assert!(s.dispatch(ControlInput::cancel(c_st2)).unwrap().control_admitted);
+        assert_eq!(s.state.phone.slider, None);
+    }
+
+    {
+        let mut s = setup();
+        let ctx0 = s.state.toolbar_context();
+        s.configure_workspace_manager(ManagedWorkspace {
+            id: "test".into(),
+            name: "Painting".into(),
+            baseline: durable_layout(&s.state.workspace.layout),
+            switcher: Vec::new(),
+            switcher_phone_grids: Default::default(),
+            choices: Vec::new(),
+        }).unwrap();
+        let (c_sz, id_sz, _) = rail_down(&mut s, 0, 30, None);
+        assert!(rail_move(&mut s, c_sz, &id_sz, 30.0).control_admitted);
+        let (c_st, id_st, _) = rail_down(&mut s, 1, 31, None);
+        assert!(rail_move(&mut s, c_st, &id_st, 0.5).control_admitted);
+        s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+        assert!(s.has_pending_brush_op());
+
+        let deferred_up = rail_up(&mut s, c_st, &id_st, Some(0.5));
+        assert!(deferred_up.control_admitted);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushStrengthSlider, 1.0, ctx0)));
+
+        let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+            HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+            _ => None,
+        }).expect("pending brush op");
+        let loc = s.localization().clone();
+        let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+        s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushSizeSlider, 8.0, ctx0)));
+        assert!(rail_up(&mut s, c_sz, &id_sz, Some(30.0)).control_admitted);
+        assert_eq!(s.state.phone.slider, None);
+    }
+
+    {
+        let mut s = setup();
+        let ctx0 = s.state.toolbar_context();
+        let (c_sz, _, _) = rail_down(&mut s, 0, 40, None);
+        let (c_st, _, _) = rail_down(&mut s, 1, 41, None);
+        s.set_viewport_rotated([844.0, 390.0], [844, 390], 1).unwrap();
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushStrengthSlider, 1.0, ctx0)));
+        assert!(s.dispatch(ControlInput::cancel(c_st)).unwrap().control_admitted);
+        assert_eq!(s.state.phone.slider, Some((ToolbarControl::BrushSizeSlider, 8.0, ctx0)));
+        assert!(!s.dispatch(ControlInput::cancel(c_st)).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::cancel(c_sz)).unwrap().control_admitted);
+        assert_eq!(s.state.phone.slider, None);
+        assert!(!s.dispatch(ControlInput::cancel(c_sz)).unwrap().control_admitted);
+
+        let (c_sz2, _, _) = rail_down(&mut s, 0, 42, None);
+        let (c_st2, _, _) = rail_down(&mut s, 1, 43, None);
+        assert_eq!(s.controls.active_settings.len(), 2);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::MaruPen as u32 }).unwrap();
+        assert!(s.controls.active_settings.is_empty());
+        assert_eq!(s.state.phone.slider, None);
+        assert!(!s.dispatch(ControlInput::cancel(c_sz2)).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::cancel(c_st2)).unwrap().control_admitted);
+    }
+}
+
 
 include!("phone_restore_tests.rs");

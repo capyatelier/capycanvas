@@ -445,10 +445,10 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                 phone_slider_steer(index),
                 None,
             );
-            out.in_popup(entry, |out| out.with_exclusive_touch(|out| {
+            out.in_popup(entry, |out| {
                 out.hit_unconditional(track, hit);
                 out.hit_touch_only(thumb, hit);
-            }));
+            });
         }
         out.with_effect(content.effect, |out| {
             for (index, entry) in content.entries.iter().enumerate() {
@@ -466,7 +466,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                 hit_layouts[index] = hit_layout;
                 let part = PhonePart::Slider(index);
                 let a11y_rect = entry.rect.intersect(viewport);
-                let state = out.with_steer(Some(ctk_scene::SteerTarget::keep(phone_slider_steer(index))), |out| out.with_exclusive_touch(|out| {
+                let state = out.with_steer(Some(ctk_scene::SteerTarget::keep(phone_slider_steer(index))), |out| {
                     if !hit_layout.track_peek_hit.is_empty() {
                         let track_hit = controls.hit(PhonePart::SliderTrack(index));
                         out.hit_unconditional(hit_layout.track_peek_hit, track_hit);
@@ -486,7 +486,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                             node
                         },
                     )
-                }));
+                });
                 paint_phone_edge_slider_layout(
                     out,
                     theme,

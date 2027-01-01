@@ -371,6 +371,7 @@ impl ToolbarInteraction {
         }
         let press = self.brush_slider.resolve(event)?;
         let (tile, target @ (setting_id, _)) = self.brush_slider.target_for(press)?;
+        let overlapped = self.brush_slider.was_overlapped(press);
         let ended = event.phase != PointerPhase::Move;
         let contact_id = ctx.edits.get(press);
         let mut out = Update::consumed();
@@ -379,7 +380,10 @@ impl ToolbarInteraction {
             PointerPhase::Up => self.brush_slider.release(press, event.pos, event.is_double_click()),
             _ => self.brush_slider.cancel_press(press),
         };
-        if ended { out = out.with_release().with_rebuild(); }
+        if ended {
+            out = out.with_release().with_rebuild();
+            if overlapped { out = out.veto_tap(); }
+        }
         let id = brush_slider_id(tile);
         match change {
             BrushSliderEvent::Updated { value, commit, dragged, .. } => {
@@ -498,13 +502,11 @@ fn paint_brush_wedge_tile(
         return None;
     }
     ctx.with_steer(Some(ctk_scene::SteerTarget::keep(toolbar_slider_steer(ctx.panel_mount, tile_id))), |ctx| {
-        ctx.with_exclusive_touch(|ctx| {
-            ctx.bind_slider(slider_id.clone(), thumb_tx, geom.travel_rect, geom.vertical, super::SliderSurface::Scrub, Some(geom.track_rect), geom.track_rect, numeric, value);
-            ctx.parts.declare_tip(&PanelPartKey::Slider(slider_id), localization.text(binding.caption(numeric.on_screen)));
-            if !geom.cap_rect.is_empty() && let Some(view) = ctx.snapshot.toolbar_tile(ctx.panel, tile_id, tile.control()) {
-                bind_toolbar_tile(ctx, ctx.panel, geom.cap_rect, tile_id, view);
-            }
-        });
+        ctx.bind_slider(slider_id.clone(), thumb_tx, geom.travel_rect, geom.vertical, super::SliderSurface::Scrub, Some(geom.track_rect), geom.track_rect, numeric, value);
+        ctx.parts.declare_tip(&PanelPartKey::Slider(slider_id), localization.text(binding.caption(numeric.on_screen)));
+        if !geom.cap_rect.is_empty() && let Some(view) = ctx.snapshot.toolbar_tile(ctx.panel, tile_id, tile.control()) {
+            ctx.with_exclusive_touch(|ctx| bind_toolbar_tile(ctx, ctx.panel, geom.cap_rect, tile_id, view));
+        }
     });
     Some((value, geom.thumb_rect_at(fill), bound.is_some_and(|b| b.bookmark.is_some()), bookmarks.iter().any(|b| b.selected)))
 }
@@ -2528,7 +2530,8 @@ mod tests {
         let fill = resolve_slider_fill_and_text(&numeric, session.state().brush.diameter).0;
         let thumb = geom.thumb_rect_at(fill);
         let knob = [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5];
-        assert!(initial_scene.scene.hit_regions.exclusive_touch_at(knob), "docked brush rail opts into exclusive touch");
+        assert!(!initial_scene.scene.hit_regions.exclusive_touch_at(knob), "docked brush rail is no longer exclusive touch");
+        assert!(initial_scene.scene.hit_regions.hit_test(knob).is_some_and(|r| r.live_adjustment), "docked brush rail is marked as live adjustment");
         let ordinary_tile = host.latest_layout().hits.iter().find_map(|(r, h)| {
             host.latest_layout().parts.with_panel(*h, |_, part| {
                 matches!(part, PanelPart::ToolbarTile { control, .. } if control.slider().is_none()).then_some([r.x + r.width * 0.5, r.y + r.height * 0.5])

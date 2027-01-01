@@ -5260,6 +5260,53 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
         actions
     };
 
+    let down_id = |actions: &[UiAction]| actions.iter().find_map(|a| match a {
+        UiAction::Control { input: ControlInput::Down { id, .. } } => Some(*id),
+        _ => None,
+    });
+
+    let solo_desktop = || {
+        let vp = [1440.0, 900.0];
+        let mut hs = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        let size_r = hs.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            matches!(hs.host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }))).then_some(*r)
+        }).expect("desktop size rail");
+        let s_start = ReproHarness::center(size_r);
+        let s_mid = [s_start[0], (size_r.y + 8.0).min(s_start[1] - 32.0)];
+        let s_end = [s_start[0], (size_r.y + 4.0).min(s_start[1] - 48.0)];
+        hs.now += 10 * MS;
+        let d = hs.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, s_start, vp, hs.now));
+        apply_all(&mut hs, d);
+        hs.now += 10 * MS;
+        let m1 = hs.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s_mid, vp, hs.now));
+        apply_all(&mut hs, m1);
+        hs.now += 10 * MS;
+        let m2 = hs.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s_end, vp, hs.now));
+        apply_all(&mut hs, m2);
+        hs.now += 10 * MS;
+        let u = hs.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, s_end, vp, hs.now));
+        apply_all(&mut hs, u);
+        hs.publish();
+        let expected_size = hs.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().field.value;
+
+        let mut hf = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        let strength_r = hf.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            matches!(hf.host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarStrength(_), .. }))).then_some(*r)
+        }).expect("desktop strength rail");
+        let st_start = ReproHarness::center(strength_r);
+        let st_move = [st_start[0], st_start[1] - 36.0];
+        let d = hf.touch(1, PointerPhase::Down, st_start, 10);
+        apply_all(&mut hf, d);
+        let m = hf.touch(1, PointerPhase::Move, st_move, 10);
+        apply_all(&mut hf, m);
+        let u = hf.touch(1, PointerPhase::Up, st_move, 10);
+        apply_all(&mut hf, u);
+        hf.publish();
+        let expected_strength = hf.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().field.value;
+        (expected_size, expected_strength)
+    };
+    let (solo_desktop_size, solo_desktop_strength) = solo_desktop();
+
     for finger_releases_first in [true, false] {
         let vp = [1440.0, 900.0];
         let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
@@ -5277,7 +5324,6 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
         let size_r = find_slider(&h, true);
         let strength_r = find_slider(&h, false);
         let initial_size = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().field.value;
-        let initial_strength = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().field.value;
 
         let s_start = ReproHarness::center(size_r);
         let s_mid = [s_start[0], (size_r.y + 8.0).min(s_start[1] - 32.0)];
@@ -5287,7 +5333,7 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
 
         h.now += 10 * MS;
         let d_mouse = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, s_start, vp, h.now));
-        apply_all(&mut h, d_mouse);
+        let size_cid = down_id(&apply_all(&mut h, d_mouse)).expect("desktop Size Down accepted");
         h.now += 10 * MS;
         let m_mouse = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s_mid, vp, h.now));
         apply_all(&mut h, m_mouse);
@@ -5295,14 +5341,22 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
         let moved_size = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().field.value;
         assert!((moved_size - initial_size).abs() > 1.0, "desktop Size drag must move value: {initial_size} -> {moved_size}");
 
+        let dup_d = h.touch(9, PointerPhase::Down, s_start, 10);
+        assert!(dup_d.ui_actions().next().is_none(), "same-rail duplicate Size Down must be rejected: {:?}", dup_d.ops);
+        let dup_m = h.touch(9, PointerPhase::Move, [s_start[0], s_start[1] + 24.0], 10);
+        assert!(dup_m.ui_actions().next().is_none());
+        let dup_u = h.touch(9, PointerPhase::Up, [s_start[0], s_start[1] + 24.0], 10);
+        assert!(dup_u.ui_actions().next().is_none());
+
         let d_touch = h.touch(1, PointerPhase::Down, st_start, 10);
-        assert!(d_touch.ui_actions().next().is_none(), "desktop second slider Down must be rejected: {:?}", d_touch.ops);
+        let strength_cid = down_id(&apply_all(&mut h, d_touch)).expect("desktop Strength Down accepted");
+        assert_ne!(size_cid, strength_cid, "desktop rails must get distinct accepted IDs");
         let m_touch = h.touch(1, PointerPhase::Move, st_move, 10);
-        assert!(m_touch.ui_actions().next().is_none());
+        apply_all(&mut h, m_touch);
 
         if finger_releases_first {
             let u_touch = h.touch(1, PointerPhase::Up, st_move, 10);
-            assert!(u_touch.ui_actions().next().is_none());
+            apply_all(&mut h, u_touch);
             h.now += 10 * MS;
             let m2 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s_end, vp, h.now));
             apply_all(&mut h, m2);
@@ -5317,16 +5371,60 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
             let u_mouse = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, s_end, vp, h.now));
             apply_all(&mut h, u_mouse);
             let u_touch = h.touch(1, PointerPhase::Up, st_move, 10);
-            assert!(u_touch.ui_actions().next().is_none());
+            apply_all(&mut h, u_touch);
         }
         h.publish();
         let final_size = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().field.value;
         let final_strength = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().field.value;
-        assert!((final_size - initial_size).abs() > 1.0 && final_size >= moved_size - 0.5,
-            "desktop finger_releases_first={finger_releases_first}: Size must keep its value ({initial_size} -> {moved_size} -> {final_size})");
-        assert!((final_strength - initial_strength).abs() < 1e-4,
-            "desktop finger_releases_first={finger_releases_first}: Strength must stay unchanged ({initial_strength} -> {final_strength})");
+        assert!((final_size - solo_desktop_size).abs() < 1e-3,
+            "desktop finger_releases_first={finger_releases_first}: Size {final_size} != solo {solo_desktop_size}");
+        assert!((final_strength - solo_desktop_strength).abs() < 1e-3,
+            "desktop finger_releases_first={finger_releases_first}: Strength {final_strength} != solo {solo_desktop_strength}");
     }
+
+    let solo_phone = || {
+        let vp = [390.0, 844.0];
+        let mut hs = ReproHarness::new(Platform::Android, vp, WorkspacePreset::Illustrator);
+        let rail0 = hs.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            let p = hs.host.latest_layout().parts.phone(*hit);
+            let c = ReproHarness::center(*r);
+            (matches!(p, Some(PhonePart::Slider(0) | PhonePart::SliderTrack(0)))
+                && hs.host.latest_layout().hits.hit_test_owned_for(c, PointerSource::Mouse { button: ctk::MouseButton::Primary }).is_some())
+                .then_some(*r)
+        }).expect("mouse-hittable phone Size rail");
+        let s_start = ReproHarness::center(rail0);
+        let s_mid = [s_start[0], s_start[1] - 40.0];
+        let s_end = [s_start[0], s_start[1] - 60.0];
+        hs.now += 10 * MS;
+        let d = hs.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, s_start, vp, hs.now));
+        apply_all(&mut hs, d);
+        hs.now += 10 * MS;
+        let m1 = hs.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s_mid, vp, hs.now));
+        apply_all(&mut hs, m1);
+        hs.now += 10 * MS;
+        let m2 = hs.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s_end, vp, hs.now));
+        apply_all(&mut hs, m2);
+        hs.now += 10 * MS;
+        let u = hs.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, s_end, vp, hs.now));
+        apply_all(&mut hs, u);
+        hs.publish();
+        let expected_size = hs.snap.controls.resolve_phone_slider(0).unwrap().field.value;
+
+        let mut hf = ReproHarness::new(Platform::Android, vp, WorkspacePreset::Illustrator);
+        let rail1 = hf.phone_part_rect(PhonePart::Slider(1)).expect("phone Strength rail");
+        let st_start = ReproHarness::center(rail1);
+        let st_move = [st_start[0], st_start[1] - 40.0];
+        let d = hf.touch(1, PointerPhase::Down, st_start, 10);
+        apply_all(&mut hf, d);
+        let m = hf.touch(1, PointerPhase::Move, st_move, 10);
+        apply_all(&mut hf, m);
+        let u = hf.touch(1, PointerPhase::Up, st_move, 10);
+        apply_all(&mut hf, u);
+        hf.publish();
+        let expected_strength = hf.snap.controls.resolve_phone_slider(1).unwrap().field.value;
+        (expected_size, expected_strength)
+    };
+    let (solo_phone_size, solo_phone_strength) = solo_phone();
 
     for finger_releases_first in [true, false] {
         let vp = [390.0, 844.0];
@@ -5340,7 +5438,6 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
         }).expect("mouse-hittable phone Size rail");
         let rail1 = h.phone_part_rect(PhonePart::Slider(1)).expect("phone Strength rail");
         let initial_size = h.snap.controls.resolve_phone_slider(0).unwrap().field.value;
-        let initial_strength = h.snap.controls.resolve_phone_slider(1).unwrap().field.value;
 
         let s_start = ReproHarness::center(rail0);
         let s_mid = [s_start[0], s_start[1] - 40.0];
@@ -5350,7 +5447,7 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
 
         h.now += 10 * MS;
         let d_mouse = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, s_start, vp, h.now));
-        apply_all(&mut h, d_mouse);
+        let size_cid = down_id(&apply_all(&mut h, d_mouse)).expect("phone Size Down accepted");
         h.now += 10 * MS;
         let m_mouse = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s_mid, vp, h.now));
         apply_all(&mut h, m_mouse);
@@ -5358,14 +5455,22 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
         let moved_size = h.snap.controls.resolve_phone_slider(0).unwrap().field.value;
         assert!((moved_size - initial_size).abs() > 1.0, "phone Size drag must move value: {initial_size} -> {moved_size}");
 
+        let dup_d = h.touch(9, PointerPhase::Down, s_start, 10);
+        assert!(dup_d.ui_actions().next().is_none(), "phone same-rail duplicate Size Down must be rejected: {:?}", dup_d.ops);
+        let dup_m = h.touch(9, PointerPhase::Move, [s_start[0], s_start[1] + 24.0], 10);
+        assert!(dup_m.ui_actions().next().is_none());
+        let dup_u = h.touch(9, PointerPhase::Up, [s_start[0], s_start[1] + 24.0], 10);
+        assert!(dup_u.ui_actions().next().is_none());
+
         let d_touch = h.touch(1, PointerPhase::Down, st_start, 10);
-        assert!(d_touch.ui_actions().next().is_none(), "phone second rail Down must be rejected: {:?}", d_touch.ops);
+        let strength_cid = down_id(&apply_all(&mut h, d_touch)).expect("phone Strength Down accepted");
+        assert_ne!(size_cid, strength_cid, "phone rails must get distinct accepted IDs");
         let m_touch = h.touch(1, PointerPhase::Move, st_move, 10);
-        assert!(m_touch.ui_actions().next().is_none());
+        apply_all(&mut h, m_touch);
 
         if finger_releases_first {
             let u_touch = h.touch(1, PointerPhase::Up, st_move, 10);
-            assert!(u_touch.ui_actions().next().is_none());
+            apply_all(&mut h, u_touch);
             h.now += 10 * MS;
             let m2 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s_end, vp, h.now));
             apply_all(&mut h, m2);
@@ -5380,15 +5485,15 @@ fn second_value_control_press_is_rejected_while_first_slider_drag_runs_on_deskto
             let u_mouse = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, s_end, vp, h.now));
             apply_all(&mut h, u_mouse);
             let u_touch = h.touch(1, PointerPhase::Up, st_move, 10);
-            assert!(u_touch.ui_actions().next().is_none());
+            apply_all(&mut h, u_touch);
         }
         h.publish();
         let final_size = h.snap.controls.resolve_phone_slider(0).unwrap().field.value;
         let final_strength = h.snap.controls.resolve_phone_slider(1).unwrap().field.value;
-        assert!((final_size - initial_size).abs() > 1.0 && final_size >= moved_size - 0.5,
-            "phone finger_releases_first={finger_releases_first}: Size must keep its value ({initial_size} -> {moved_size} -> {final_size})");
-        assert!((final_strength - initial_strength).abs() < 1e-4,
-            "phone finger_releases_first={finger_releases_first}: Strength must stay unchanged ({initial_strength} -> {final_strength})");
+        assert!((final_size - solo_phone_size).abs() < 1e-3,
+            "phone finger_releases_first={finger_releases_first}: Size {final_size} != solo {solo_phone_size}");
+        assert!((final_strength - solo_phone_strength).abs() < 1e-3,
+            "phone finger_releases_first={finger_releases_first}: Strength {final_strength} != solo {solo_phone_strength}");
     }
 }
 
@@ -13658,4 +13763,1005 @@ fn waiting_pen_first_press_drains_duplicates_expires_on_brush_switch_and_respect
     };
     check_ignore_fingers_first_pen(false);
     check_ignore_fingers_first_pen(true);
+}
+
+#[test]
+fn two_brush_rails_drag_concurrently_preserve_card_and_veto_overlap_reset_on_dock_and_phone() {
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::ToolbarControl;
+    use layer_ui_kit::components::brush_slider::BrushSliderGeometry;
+    use layer_ui_kit::components::number_row::resolve_slider_fill_and_text;
+
+    let dock_rail = |h: &ReproHarness, want_size: bool| {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().find_map(|(r, hit)| {
+            match layout.parts.panel(*hit) {
+                Some((_, PanelPart::Slider { id, track_offset, vertical, numeric, .. }))
+                    if (want_size && matches!(id, crate::SliderId::ToolbarSize(_)))
+                        || (!want_size && matches!(id, crate::SliderId::ToolbarStrength(_))) =>
+                {
+                    let geom = BrushSliderGeometry::for_tile_hit(*r, track_offset.translate(r.x, r.y), vertical);
+                    Some((geom, numeric.clone()))
+                }
+                _ => None,
+            }
+        }).expect("docked brush rail")
+    };
+    let dock_card_control = |h: &ReproHarness| {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit) {
+            Some((_, PanelPart::Action { action, .. })) => match unwrap_control_inner(&action) {
+                UiAction::ToggleSliderBookmark { control } => Some((*control, *r)),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let phone_card_bookmark = |h: &ReproHarness| {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().find_map(|(r, hit)| match layout.parts.phone(*hit) {
+            Some(PhonePart::SliderBookmark(idx)) => Some((idx, *r)),
+            _ => None,
+        })
+    };
+    let session_strength = |h: &ReproHarness| h.session.state().tool_settings.iter().find(|s| s.id == "flow").unwrap().value;
+    let rail_point = |geom: BrushSliderGeometry, num: &layer_ui::NumericControl, v: f32| {
+        let fill = resolve_slider_fill_and_text(num, v).0;
+        let thumb = geom.thumb_rect_at(fill);
+        [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5]
+    };
+    let apply_and_build = |h: &mut ReproHarness, out: crate::UiEventOutcome| {
+        let actions: Vec<_> = out.into_ui_actions().collect();
+        for a in &actions {
+            h.session.dispatch(a.clone()).unwrap();
+        }
+        h.publish();
+        let scene = h.build();
+        (actions, scene)
+    };
+
+    for size_first in [true, false] {
+        for lift_second_first in [true, false] {
+            let vp = [1440.0, 900.0];
+            let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+            h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+            h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+            h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+            let _ = h.build();
+            let (sz_g, sz_n) = dock_rail(&h, true);
+            let (st_g, st_n) = dock_rail(&h, false);
+            let sz_k = rail_point(sz_g, &sz_n, 8.0);
+            let st_k = rail_point(st_g, &st_n, 1.0);
+            let sz_40 = rail_point(sz_g, &sz_n, 40.0);
+            let st_40 = rail_point(st_g, &st_n, 0.4);
+            let sz_60 = rail_point(sz_g, &sz_n, 60.0);
+            let st_70 = rail_point(st_g, &st_n, 0.7);
+            let (a_k, a_m, a_m2, a_ctrl, b_k, b_m, b_m2, b_ctrl) = if size_first {
+                (sz_k, sz_40, sz_60, ToolbarControl::BrushSizeSlider, st_k, st_40, st_70, ToolbarControl::BrushStrengthSlider)
+            } else {
+                (st_k, st_40, st_70, ToolbarControl::BrushStrengthSlider, sz_k, sz_40, sz_60, ToolbarControl::BrushSizeSlider)
+            };
+
+            let d1 = h.touch(1, PointerPhase::Down, a_k, 10);
+            let _ = apply_and_build(&mut h, d1);
+            let m1 = h.touch(1, PointerPhase::Move, a_m, 10);
+            let _ = apply_and_build(&mut h, m1);
+            assert_eq!(dock_card_control(&h).map(|(c, _)| c), Some(a_ctrl));
+
+            let dup_k = h.touch(9, PointerPhase::Down, a_k, 10);
+            assert!(dup_k.ui_actions().next().is_none(), "duplicate docked knob rejected");
+            let _ = h.touch(9, PointerPhase::Up, a_k, 10);
+            let (_, bm_r) = dock_card_control(&h).expect("docked card bookmark button");
+            let bm_d = h.touch(8, PointerPhase::Down, ReproHarness::center(bm_r), 10);
+            let bm_u = h.touch(8, PointerPhase::Up, ReproHarness::center(bm_r), 10);
+            assert!(bm_d.ui_actions().next().is_none() && bm_u.ui_actions().next().is_none(), "bookmark button rejected during active rail drag");
+
+            let d2 = h.touch(2, PointerPhase::Down, b_k, 10);
+            let _ = apply_and_build(&mut h, d2);
+            let m2 = h.touch(2, PointerPhase::Move, b_m, 10);
+            let _ = apply_and_build(&mut h, m2);
+            assert_eq!(dock_card_control(&h).map(|(c, _)| c), Some(b_ctrl));
+
+            if lift_second_first {
+                let u2 = h.touch(2, PointerPhase::Up, b_m, 10);
+                let _ = apply_and_build(&mut h, u2);
+                assert_eq!(dock_card_control(&h).map(|(c, _)| c), Some(a_ctrl));
+                let m1b = h.touch(1, PointerPhase::Move, a_m2, 10);
+                let _ = apply_and_build(&mut h, m1b);
+                let u1 = h.touch(1, PointerPhase::Up, a_m2, 10);
+                let _ = apply_and_build(&mut h, u1);
+            } else {
+                let u1 = h.touch(1, PointerPhase::Up, a_m, 10);
+                let _ = apply_and_build(&mut h, u1);
+                assert_eq!(dock_card_control(&h).map(|(c, _)| c), Some(b_ctrl));
+                let m2b = h.touch(2, PointerPhase::Move, b_m2, 10);
+                let _ = apply_and_build(&mut h, m2b);
+                let u2 = h.touch(2, PointerPhase::Up, b_m2, 10);
+                let _ = apply_and_build(&mut h, u2);
+            }
+            assert!(dock_card_control(&h).is_none());
+            let (exp_sz, exp_st) = match (size_first, lift_second_first) {
+                (true, true) | (false, false) => (60.0_f32, 0.4_f32),
+                (true, false) | (false, true) => (40.0_f32, 0.7_f32),
+            };
+            assert!((h.session.state().brush.diameter - exp_sz).abs() < 3.0, "dock size_first={size_first} lift_second={lift_second_first}: size {}", h.session.state().brush.diameter);
+            assert!((session_strength(&h) - exp_st).abs() < 0.06, "dock size_first={size_first} lift_second={lift_second_first}: strength {}", session_strength(&h));
+        }
+    }
+
+    for vp in [[390.0_f32, 844.0], [844.0, 390.0]] {
+        for size_first in [true, false] {
+            for lift_second_first in [true, false] {
+                let mut h = ReproHarness::new(Platform::Android, vp, WorkspacePreset::Illustrator);
+                h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+                h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+                h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+                let _ = h.build();
+                let ctx0 = h.session.state().toolbar_context();
+                let phone = h.host.latest_layout().resolved.as_ref().unwrap().phone.clone().unwrap();
+                let sz_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 0));
+                let st_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 1));
+                let sz_n = h.snap.controls.resolve_phone_slider(0).unwrap().field.numeric.clone();
+                let st_n = h.snap.controls.resolve_phone_slider(1).unwrap().field.numeric.clone();
+                let sz_k = ReproHarness::center(h.phone_part_rect(PhonePart::Slider(0)).expect("phone size knob"));
+                let st_k = ReproHarness::center(h.phone_part_rect(PhonePart::Slider(1)).expect("phone strength knob"));
+                let sz_40 = [sz_k[0], rail_point(sz_g, &sz_n, 40.0)[1]];
+                let st_40 = [st_k[0], rail_point(st_g, &st_n, 0.4)[1]];
+                let sz_60 = [sz_k[0], rail_point(sz_g, &sz_n, 60.0)[1]];
+                let st_70 = [st_k[0], rail_point(st_g, &st_n, 0.7)[1]];
+
+                let check_card_sync = |h: &ReproHarness, scene: &crate::BuiltScene, expected_idx: usize, step: &str| {
+                    assert_eq!(phone_card_bookmark(h).map(|(i, _)| i), Some(expected_idx), "{step}: card index");
+                    let entry = h.host.state.phone.slider_popup_entry(&h.snap).expect("slider_popup_entry");
+                    let pop = scene.scene.hit_regions.popover().expect("built popover");
+                    assert_eq!(pop.id, entry.id, "{step}: generation matches");
+                    assert_eq!(pop.steered_by, entry.steered_by, "{step}: steer matches");
+                    assert_eq!(entry.steered_by, ctk_scene::SteerKeys::one(layer_ui_kit::components::header::phone::phone_slider_steer(expected_idx)), "{step}: steer index matches");
+                };
+
+                let (a_idx, a_k, a_m, a_m2, a_tuple, b_idx, b_k, b_m, b_m2, b_tuple) = if size_first {
+                    (0usize, sz_k, sz_40, sz_60, (ToolbarControl::BrushSizeSlider, 8.0_f32, ctx0),
+                     1usize, st_k, st_40, st_70, (ToolbarControl::BrushStrengthSlider, 1.0_f32, ctx0))
+                } else {
+                    (1usize, st_k, st_40, st_70, (ToolbarControl::BrushStrengthSlider, 1.0_f32, ctx0),
+                     0usize, sz_k, sz_40, sz_60, (ToolbarControl::BrushSizeSlider, 8.0_f32, ctx0))
+                };
+
+                let d1 = h.touch(1, PointerPhase::Down, a_k, 10);
+                let (_, s1) = apply_and_build(&mut h, d1);
+                check_card_sync(&h, &s1, a_idx, "after A down");
+                let m1 = h.touch(1, PointerPhase::Move, a_m, 10);
+                let (_, s1m) = apply_and_build(&mut h, m1);
+                check_card_sync(&h, &s1m, a_idx, "after A move");
+                assert_eq!(h.session.state().phone.slider, Some(a_tuple));
+
+                let dup = h.touch(9, PointerPhase::Down, a_k, 10);
+                assert!(dup.ui_actions().next().is_none(), "phone duplicate knob rejected");
+                let _ = h.touch(9, PointerPhase::Up, a_k, 10);
+                let (_, bm_r) = phone_card_bookmark(&h).expect("phone card bookmark button");
+                assert!(h.touch(8, PointerPhase::Down, ReproHarness::center(bm_r), 10).ui_actions().next().is_none());
+                assert!(h.touch(8, PointerPhase::Up, ReproHarness::center(bm_r), 10).ui_actions().next().is_none());
+
+                let d2 = h.touch(2, PointerPhase::Down, b_k, 10);
+                let (_, s2) = apply_and_build(&mut h, d2);
+                check_card_sync(&h, &s2, b_idx, "after B down");
+                let m2 = h.touch(2, PointerPhase::Move, b_m, 10);
+                let (_, s2m) = apply_and_build(&mut h, m2);
+                check_card_sync(&h, &s2m, b_idx, "after B move");
+                assert_eq!(h.session.state().phone.slider, Some(b_tuple));
+
+                let m1_back = h.touch(1, PointerPhase::Move, [a_m[0], a_m[1] - 4.0], 10);
+                let (_, s1b) = apply_and_build(&mut h, m1_back);
+                check_card_sync(&h, &s1b, a_idx, "after A move switches card back");
+
+                let m2_back = h.touch(2, PointerPhase::Move, [b_m[0], b_m[1] - 4.0], 10);
+                let (_, s2b) = apply_and_build(&mut h, m2_back);
+                check_card_sync(&h, &s2b, b_idx, "after B move switches card to B");
+
+                if lift_second_first {
+                    let u2 = h.touch(2, PointerPhase::Up, b_m, 10);
+                    let (_, su2) = apply_and_build(&mut h, u2);
+                    check_card_sync(&h, &su2, a_idx, "after B lift restores A card");
+                    assert_eq!(h.session.state().phone.slider, Some(a_tuple));
+                    let m1c = h.touch(1, PointerPhase::Move, a_m2, 10);
+                    let _ = apply_and_build(&mut h, m1c);
+                    let u1 = h.touch(1, PointerPhase::Up, a_m2, 10);
+                    let _ = apply_and_build(&mut h, u1);
+                } else {
+                    let u1 = h.touch(1, PointerPhase::Up, a_m, 10);
+                    let (_, su1) = apply_and_build(&mut h, u1);
+                    check_card_sync(&h, &su1, b_idx, "after A lift keeps B card");
+                    assert_eq!(h.session.state().phone.slider, Some(b_tuple));
+                    let m2c = h.touch(2, PointerPhase::Move, b_m2, 10);
+                    let _ = apply_and_build(&mut h, m2c);
+                    let u2 = h.touch(2, PointerPhase::Up, b_m2, 10);
+                    let _ = apply_and_build(&mut h, u2);
+                }
+                assert_eq!(h.session.state().phone.slider, None);
+                assert!(phone_card_bookmark(&h).is_none());
+            }
+        }
+    }
+
+    for is_phone in [false, true] {
+        let vp = if is_phone { [390.0_f32, 844.0] } else { [1440.0, 900.0] };
+        let platform = if is_phone { Platform::Android } else { Platform::Gtk };
+        let mut h = ReproHarness::new(platform, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 48.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 0.45 });
+        let _ = h.build();
+        let (k0, k1) = if is_phone {
+            (
+                ReproHarness::center(h.phone_part_rect(PhonePart::Slider(0)).unwrap()),
+                ReproHarness::center(h.phone_part_rect(PhonePart::Slider(1)).unwrap()),
+            )
+        } else {
+            let (g0, n0) = dock_rail(&h, true);
+            let (g1, n1) = dock_rail(&h, false);
+            (rail_point(g0, &n0, 48.0), rail_point(g1, &n1, 0.45))
+        };
+
+        let d = h.touch(1, PointerPhase::Down, k0, 10);
+        let _ = apply_and_build(&mut h, d);
+        let u = h.touch(1, PointerPhase::Up, k0, 10);
+        let _ = apply_and_build(&mut h, u);
+
+        let d_a = h.touch(1, PointerPhase::Down, k0, 20);
+        let _ = apply_and_build(&mut h, d_a);
+        let d_b = h.touch(2, PointerPhase::Down, k1, 10);
+        let _ = apply_and_build(&mut h, d_b);
+        let u_a = h.touch(1, PointerPhase::Up, k0, 10);
+        let _ = apply_and_build(&mut h, u_a);
+        assert!((h.session.state().brush.diameter - 48.0).abs() < 1e-2, "is_phone={is_phone}: overlapped tap 2 on Size must not reset");
+        let u_b = h.touch(2, PointerPhase::Up, k1, 10);
+        let _ = apply_and_build(&mut h, u_b);
+        assert!((session_strength(&h) - 0.45).abs() < 1e-2, "is_phone={is_phone}: last lift on Strength must not reset");
+
+        let d_b2 = h.touch(2, PointerPhase::Down, k1, 20);
+        let _ = apply_and_build(&mut h, d_b2);
+        let u_b2 = h.touch(2, PointerPhase::Up, k1, 10);
+        let _ = apply_and_build(&mut h, u_b2);
+        assert!((session_strength(&h) - 0.45).abs() < 1e-2, "is_phone={is_phone}: tap immediately after overlapped last lift must not reset");
+
+        h.now += 600 * MS;
+        let d_m1 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, k0, vp, h.now).with_device_ns(h.now));
+        let _ = apply_and_build(&mut h, d_m1);
+        h.now += 15 * MS;
+        let u_m1 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, k0, vp, h.now).with_device_ns(h.now));
+        let _ = apply_and_build(&mut h, u_m1);
+        h.now += 20 * MS;
+        let d_m2 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, k0, vp, h.now).with_device_ns(h.now));
+        let _ = apply_and_build(&mut h, d_m2);
+        let d_t = h.touch(3, PointerPhase::Down, k1, 10);
+        let _ = apply_and_build(&mut h, d_t);
+        h.now += 15 * MS;
+        let u_m2 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, k0, vp, h.now).with_device_ns(h.now));
+        let _ = apply_and_build(&mut h, u_m2);
+        assert!((h.session.state().brush.diameter - 48.0).abs() < 1e-2, "is_phone={is_phone}: mouse+touch overlap must not reset Size");
+        let u_t = h.touch(3, PointerPhase::Up, k1, 10);
+        let _ = apply_and_build(&mut h, u_t);
+        h.now += 20 * MS;
+        let d_m3 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, k0, vp, h.now).with_device_ns(h.now));
+        let _ = apply_and_build(&mut h, d_m3);
+        h.now += 15 * MS;
+        let u_m3 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, k0, vp, h.now).with_device_ns(h.now));
+        let _ = apply_and_build(&mut h, u_m3);
+        assert!((h.session.state().brush.diameter - 48.0).abs() < 1e-2, "is_phone={is_phone}: follow-up mouse tap after overlap must not reset Size");
+    }
+
+    for is_phone in [false, true] {
+        let vp = if is_phone { [844.0_f32, 390.0] } else { [1440.0, 900.0] };
+        let platform = if is_phone { Platform::Android } else { Platform::Gtk };
+        let card_open = |h: &ReproHarness| {
+            if is_phone {
+                phone_card_bookmark(h).is_some() || h.host.state.phone.sliders.slider().preview_tile().is_some()
+            } else {
+                dock_card_control(h).is_some()
+            }
+        };
+        for lift_size_first in [true, false] {
+            let mut h = ReproHarness::new(platform, vp, WorkspacePreset::Illustrator);
+            h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+            h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+            h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+            let _ = h.build();
+            let (sz_t, st_t) = if is_phone {
+                let phone = h.host.latest_layout().resolved.as_ref().unwrap().phone.clone().unwrap();
+                let sz_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 0));
+                let st_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 1));
+                let sz_n = h.snap.controls.resolve_phone_slider(0).unwrap().field.numeric.clone();
+                let st_n = h.snap.controls.resolve_phone_slider(1).unwrap().field.numeric.clone();
+                let sz_x = ReproHarness::center(h.phone_part_rect(PhonePart::SliderTrack(0)).unwrap())[0];
+                let st_x = ReproHarness::center(h.phone_part_rect(PhonePart::SliderTrack(1)).unwrap())[0];
+                ([sz_x, rail_point(sz_g, &sz_n, 160.0)[1]], [st_x, rail_point(st_g, &st_n, 0.2)[1]])
+            } else {
+                let (sz_g, sz_n) = dock_rail(&h, true);
+                let (st_g, st_n) = dock_rail(&h, false);
+                (rail_point(sz_g, &sz_n, 160.0), rail_point(st_g, &st_n, 0.2))
+            };
+            let d1 = h.touch(1, PointerPhase::Down, sz_t, 15);
+            let _ = apply_and_build(&mut h, d1);
+            assert!(!card_open(&h), "is_phone={is_phone} lift_size_first={lift_size_first}: first bare track Down opens no card");
+            let d2 = h.touch(2, PointerPhase::Down, st_t, 15);
+            let _ = apply_and_build(&mut h, d2);
+            assert!(!card_open(&h), "is_phone={is_phone} lift_size_first={lift_size_first}: second bare track Down opens no card");
+            if lift_size_first {
+                let u1 = h.touch(1, PointerPhase::Up, sz_t, 15);
+                let _ = apply_and_build(&mut h, u1);
+                assert!(!card_open(&h), "is_phone={is_phone}: lifting Size leaves bare Strength card closed");
+                let u2 = h.touch(2, PointerPhase::Up, st_t, 15);
+                let _ = apply_and_build(&mut h, u2);
+                assert!(!card_open(&h), "is_phone={is_phone}: last lift leaves card closed");
+            } else {
+                let u2 = h.touch(2, PointerPhase::Up, st_t, 15);
+                let _ = apply_and_build(&mut h, u2);
+                assert!(!card_open(&h), "is_phone={is_phone}: lifting Strength leaves bare Size card closed");
+                let u1 = h.touch(1, PointerPhase::Up, sz_t, 15);
+                let _ = apply_and_build(&mut h, u1);
+                assert!(!card_open(&h), "is_phone={is_phone}: last lift leaves card closed");
+            }
+            assert!(h.session.state().brush.diameter > 80.0, "is_phone={is_phone}: Size moved on bare track tap");
+            assert!(session_strength(&h) < 0.5, "is_phone={is_phone}: Strength moved on bare track tap");
+        }
+
+        for lift_size_first in [true, false] {
+            let mut h = ReproHarness::new(platform, vp, WorkspacePreset::Illustrator);
+            h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+            h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+            h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+            let _ = h.build();
+            let (sz_k, sz_40, st_t) = if is_phone {
+                let phone = h.host.latest_layout().resolved.as_ref().unwrap().phone.clone().unwrap();
+                let sz_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 0));
+                let st_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 1));
+                let sz_n = h.snap.controls.resolve_phone_slider(0).unwrap().field.numeric.clone();
+                let st_n = h.snap.controls.resolve_phone_slider(1).unwrap().field.numeric.clone();
+                let sz_k = ReproHarness::center(h.phone_part_rect(PhonePart::Slider(0)).unwrap());
+                let st_x = ReproHarness::center(h.phone_part_rect(PhonePart::SliderTrack(1)).unwrap())[0];
+                (sz_k, [sz_k[0], rail_point(sz_g, &sz_n, 40.0)[1]], [st_x, rail_point(st_g, &st_n, 0.2)[1]])
+            } else {
+                let (sz_g, sz_n) = dock_rail(&h, true);
+                let (st_g, st_n) = dock_rail(&h, false);
+                (rail_point(sz_g, &sz_n, 8.0), rail_point(sz_g, &sz_n, 40.0), rail_point(st_g, &st_n, 0.2))
+            };
+            let d1 = h.touch(1, PointerPhase::Down, sz_k, 15);
+            let _ = apply_and_build(&mut h, d1);
+            let m1 = h.touch(1, PointerPhase::Move, sz_40, 15);
+            let _ = apply_and_build(&mut h, m1);
+            assert!(card_open(&h), "is_phone={is_phone}: Size drag opens card");
+            let d2 = h.touch(2, PointerPhase::Down, st_t, 15);
+            let _ = apply_and_build(&mut h, d2);
+            if lift_size_first {
+                let u1 = h.touch(1, PointerPhase::Up, sz_40, 15);
+                let _ = apply_and_build(&mut h, u1);
+                assert!(!card_open(&h), "is_phone={is_phone}: Size lift does not open bare Strength card");
+                let u2 = h.touch(2, PointerPhase::Up, st_t, 15);
+                let _ = apply_and_build(&mut h, u2);
+                assert!(!card_open(&h), "is_phone={is_phone}: Strength lift keeps card closed");
+            } else {
+                let u2 = h.touch(2, PointerPhase::Up, st_t, 15);
+                let _ = apply_and_build(&mut h, u2);
+                assert!(card_open(&h), "is_phone={is_phone}: Strength lift keeps dragging Size card open");
+                let u1 = h.touch(1, PointerPhase::Up, sz_40, 15);
+                let _ = apply_and_build(&mut h, u1);
+                assert!(!card_open(&h), "is_phone={is_phone}: Size lift closes card");
+            }
+            assert!((h.session.state().brush.diameter - 40.0).abs() < 3.0);
+            assert!(session_strength(&h) < 0.5);
+        }
+    }
+}
+
+#[test]
+fn two_brush_rails_survive_refusal_stale_ack_cancel_turn_and_replacement_on_dock_and_phone() {
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::ToolbarControl;
+    use layer_ui_kit::components::brush_slider::BrushSliderGeometry;
+    use layer_ui_kit::components::number_row::resolve_slider_fill_and_text;
+
+    let rail_point = |geom: BrushSliderGeometry, num: &layer_ui::NumericControl, v: f32| {
+        let fill = resolve_slider_fill_and_text(num, v).0;
+        let thumb = geom.thumb_rect_at(fill);
+        [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5]
+    };
+    let end_ids = |actions: &[UiAction]| -> Vec<layer_ui::ContactId> {
+        actions.iter().filter_map(|a| match a {
+            UiAction::Control { input: ControlInput::Cancel { id } | ControlInput::Lost { id } | ControlInput::Up { id, .. } } => Some(*id),
+            _ => None,
+        }).collect()
+    };
+    let down_id = |actions: &[UiAction]| -> Option<layer_ui::ContactId> {
+        actions.iter().find_map(|a| match a {
+            UiAction::Control { input: ControlInput::Down { id, .. } } => Some(*id),
+            _ => None,
+        })
+    };
+    let mut next_dispatch_seq = 10u64;
+    let mut apply_seq = |h: &mut ReproHarness, out: crate::UiEventOutcome, publish_snap: bool| {
+        let mut actions = Vec::new();
+        let mut admitted = Vec::new();
+        let mut last_seq = next_dispatch_seq;
+        for op in out.ops {
+            if let crate::AppOutputOp::Action(cmd) = op {
+                next_dispatch_seq += 1;
+                last_seq = next_dispatch_seq;
+                h.host.bind_command_dispatch_seq(&cmd, last_seq);
+                if let crate::SessionCommand::Ui { action, .. } = cmd {
+                    let res = h.session.dispatch(action.clone()).unwrap();
+                    admitted.push(res.control_admitted);
+                    actions.push(action);
+                }
+            }
+        }
+        if publish_snap {
+            h.publish();
+            let _ = h.build();
+        }
+        (actions, admitted, last_seq)
+    };
+
+    {
+        let vp = [390.0_f32, 844.0];
+        let mut h = ReproHarness::new(Platform::Android, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        let _ = h.build();
+        let ctx0 = h.session.state().toolbar_context();
+        let phone = h.host.latest_layout().resolved.as_ref().unwrap().phone.clone().unwrap();
+        let sz_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 0));
+        let st_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 1));
+        let sz_n = h.snap.controls.resolve_phone_slider(0).unwrap().field.numeric.clone();
+        let st_n = h.snap.controls.resolve_phone_slider(1).unwrap().field.numeric.clone();
+        let sz_k = ReproHarness::center(h.phone_part_rect(PhonePart::Slider(0)).unwrap());
+        let st_k = ReproHarness::center(h.phone_part_rect(PhonePart::Slider(1)).unwrap());
+        let st_track_x = ReproHarness::center(h.phone_part_rect(PhonePart::SliderTrack(1)).unwrap())[0];
+        let sz_40 = [sz_k[0], rail_point(sz_g, &sz_n, 40.0)[1]];
+        let st_40 = [st_track_x, rail_point(st_g, &st_n, 0.4)[1]];
+        let sz_60 = [sz_k[0], rail_point(sz_g, &sz_n, 60.0)[1]];
+
+        let d1 = h.touch(1, PointerPhase::Down, sz_k, 10);
+        let (a1, _, _) = apply_seq(&mut h, d1, false);
+        let cid_sz = down_id(&a1).expect("Size Down");
+        let m1 = h.touch(1, PointerPhase::Move, sz_40, 10);
+        let _ = apply_seq(&mut h, m1, false);
+        let unacked_sz = h.host.state.phone.slider_value(0, 8.0);
+        assert!((unacked_sz - 40.0).abs() < 3.0);
+
+        let dup = h.touch(9, PointerPhase::Down, sz_k, 10);
+        assert!(dup.ui_actions().next().is_none(), "duplicate Size rejected while unacknowledged");
+        assert!((h.host.state.phone.slider_value(0, 8.0) - unacked_sz).abs() < 1e-3);
+
+        let strength_ref = h.snap.controls.resolve_phone_slider(1).unwrap().edit;
+        let blocker_cid = layer_ui::ContactId::new(99, std::num::NonZeroU64::new(1).unwrap());
+        assert!(h.session.dispatch(ControlInput::down(
+            strength_ref,
+            blocker_cid,
+            h.session.state().phone.turn_generation,
+            UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 },
+        )).unwrap().control_admitted);
+
+        let d2 = h.touch(2, PointerPhase::Down, st_40, 10);
+        let (a2, adm2, seq_b) = apply_seq(&mut h, d2, false);
+        assert!(!a2.is_empty() && adm2.iter().all(|&ok| !ok), "second begin refused against older host snapshot: {a2:?}");
+        let mut stale_snap = (*crate::tests::snap_from(&mut h.session, None, 200)).clone();
+        stale_snap.acked_action_seq = 0;
+        stale_snap.controls.active_contacts_seq = seq_b;
+        let stale_arc = Arc::new(stale_snap);
+        h.snap = stale_arc.clone();
+        let update_out = h.host.update_snapshot(stale_arc, h.now + 5 * MS);
+        assert!(end_ids(&update_out.into_ui_actions().collect::<Vec<_>>()).is_empty(), "refused press cancellation emits no extra end");
+        let _ = h.build();
+        assert_eq!(h.host.state.phone.sliders.slider().preview_tile(), Some(0), "card restored to surviving Size after refusal");
+        assert!((h.host.state.phone.slider_value(0, 8.0) - unacked_sz).abs() < 1e-3, "unacknowledged Size survives stale ack");
+        assert!((h.host.state.phone.slider_value(1, 1.0) - 1.0).abs() < 1e-3, "refused Strength optimistic value cleared");
+        assert!(h.touch(2, PointerPhase::Move, st_k, 10).ui_actions().next().is_none(), "late Move of refused press emits nothing");
+        assert!(h.touch(2, PointerPhase::Up, st_k, 10).ui_actions().next().is_none(), "late Up of refused press emits nothing");
+
+        assert!(h.session.dispatch(ControlInput::cancel(blocker_cid)).unwrap().control_admitted);
+        assert_eq!(h.session.state().phone.slider, Some((ToolbarControl::BrushSizeSlider, 8.0, ctx0)));
+        h.publish();
+        let _ = h.build();
+
+        let d2_ok = h.touch(3, PointerPhase::Down, st_k, 10);
+        let (a2_ok, _, _) = apply_seq(&mut h, d2_ok, true);
+        let cid_st = down_id(&a2_ok).expect("Strength Down accepted");
+        let m2_ok = h.touch(3, PointerPhase::Move, st_40, 10);
+        let _ = apply_seq(&mut h, m2_ok, true);
+        assert_eq!(h.host.state.phone.sliders.slider().preview_tile(), Some(1));
+        assert_eq!(h.session.state().phone.slider, Some((ToolbarControl::BrushStrengthSlider, 1.0, ctx0)));
+
+        h.now += 10 * MS;
+        let cancel_st = h.host.dispatch_pointer(
+            PointerEvent::touch(3, PointerPhase::Cancel, st_40, vp, h.now)
+                .with_device_ns(h.now)
+                .with_palm(ctk::PalmTouch::ROLLBACK),
+        );
+        let (ca, _, _) = apply_seq(&mut h, cancel_st, true);
+        assert_eq!(end_ids(&ca), vec![cid_st]);
+        assert_eq!(h.host.state.phone.sliders.slider().preview_tile(), Some(0));
+        assert_eq!(h.session.state().phone.slider, Some((ToolbarControl::BrushSizeSlider, 8.0, ctx0)));
+        assert!((h.session.state().tool_settings.iter().find(|s| s.id == "flow").unwrap().value - 1.0).abs() < 1e-2);
+
+        let m1_after = h.touch(1, PointerPhase::Move, sz_60, 10);
+        let _ = apply_seq(&mut h, m1_after, true);
+        let d2_turn = h.touch(4, PointerPhase::Down, st_k, 10);
+        let (a2_turn, _, _) = apply_seq(&mut h, d2_turn, true);
+        let cid_st2 = down_id(&a2_turn).expect("second Strength Down");
+        let m2_turn = h.touch(4, PointerPhase::Move, st_40, 10);
+        let _ = apply_seq(&mut h, m2_turn, true);
+
+        h.session.set_viewport_rotated([844.0, 390.0], [844, 390], 1).unwrap();
+        let turn_snap = crate::tests::snap_from(&mut h.session, None, 300);
+        h.snap = turn_snap.clone();
+        let turn_out = h.host.update_snapshot(turn_snap, h.now + 20 * MS);
+        let turn_actions: Vec<_> = turn_out.into_ui_actions().collect();
+        let ended = end_ids(&turn_actions);
+        assert_eq!(ended.len(), 2, "phone turn ends both accepted presses once: {turn_actions:?}");
+        assert!(ended.contains(&cid_sz) && ended.contains(&cid_st2));
+        for a in turn_actions {
+            assert!(h.session.dispatch(a).unwrap().control_admitted);
+        }
+        assert_eq!(h.session.state().phone.slider, None);
+        assert!(h.touch(1, PointerPhase::Up, sz_60, 10).ui_actions().next().is_none(), "late old Size lift emits nothing after turn");
+        assert!(h.touch(4, PointerPhase::Up, st_40, 10).ui_actions().next().is_none(), "late old Strength lift emits nothing after turn");
+    }
+
+    {
+        let vp = [390.0_f32, 844.0];
+        let mut h = ReproHarness::new(Platform::Android, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+        let _ = h.build();
+        let sz_k = ReproHarness::center(h.phone_part_rect(PhonePart::Slider(0)).unwrap());
+        let st_k = ReproHarness::center(h.phone_part_rect(PhonePart::Slider(1)).unwrap());
+        let d1 = h.touch(1, PointerPhase::Down, sz_k, 10);
+        let (a1, _, _) = apply_seq(&mut h, d1, true);
+        let cid1 = down_id(&a1).unwrap();
+        let d2 = h.touch(2, PointerPhase::Down, st_k, 10);
+        let (a2, _, _) = apply_seq(&mut h, d2, true);
+        let cid2 = down_id(&a2).unwrap();
+
+        h.session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::Menu }).unwrap();
+        let rep_snap = crate::tests::snap_from(&mut h.session, None, 400);
+        h.snap = rep_snap.clone();
+        let rep_out = h.host.update_snapshot(rep_snap, h.now + 20 * MS);
+        let rep_actions: Vec<_> = rep_out.into_ui_actions().collect();
+        let ended = end_ids(&rep_actions);
+        assert_eq!(ended.len(), 2, "replacement ends both presses once: {rep_actions:?}");
+        assert!(ended.contains(&cid1) && ended.contains(&cid2));
+        for a in rep_actions {
+            let _ = h.session.dispatch(a).unwrap();
+        }
+        assert_eq!(h.session.state().phone.slider, None);
+        assert!(h.touch(1, PointerPhase::Up, sz_k, 10).ui_actions().next().is_none());
+        assert!(h.touch(2, PointerPhase::Up, st_k, 10).ui_actions().next().is_none());
+    }
+
+    {
+        let vp = [1440.0_f32, 900.0];
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        let _ = h.build();
+        let find_dock = |h: &ReproHarness, want_size: bool| {
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit) {
+                Some((_, PanelPart::Slider { id, track_offset, vertical, numeric, .. }))
+                    if (want_size && matches!(id, crate::SliderId::ToolbarSize(_)))
+                        || (!want_size && matches!(id, crate::SliderId::ToolbarStrength(_))) =>
+                {
+                    Some((BrushSliderGeometry::for_tile_hit(*r, track_offset.translate(r.x, r.y), vertical), numeric.clone()))
+                }
+                _ => None,
+            }).unwrap()
+        };
+        let (sz_g, sz_n) = find_dock(&h, true);
+        let (st_g, st_n) = find_dock(&h, false);
+        let sz_k = rail_point(sz_g, &sz_n, 8.0);
+        let sz_40 = rail_point(sz_g, &sz_n, 40.0);
+        let st_40 = rail_point(st_g, &st_n, 0.4);
+
+        let d1 = h.touch(1, PointerPhase::Down, sz_k, 10);
+        let _ = apply_seq(&mut h, d1, false);
+        let m1 = h.touch(1, PointerPhase::Move, sz_40, 10);
+        let _ = apply_seq(&mut h, m1, false);
+
+        let strength_ref = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().edit;
+        let blocker_cid = layer_ui::ContactId::new(99, std::num::NonZeroU64::new(2).unwrap());
+        assert!(h.session.dispatch(ControlInput::down(
+            strength_ref,
+            blocker_cid,
+            h.session.state().phone.turn_generation,
+            UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 },
+        )).unwrap().control_admitted);
+
+        let d2 = h.touch(2, PointerPhase::Down, st_40, 10);
+        let (a2, adm2, seq_b) = apply_seq(&mut h, d2, false);
+        assert!(!a2.is_empty() && adm2.iter().all(|&ok| !ok));
+        let mut stale_snap = (*crate::tests::snap_from(&mut h.session, None, 200)).clone();
+        stale_snap.acked_action_seq = 0;
+        stale_snap.controls.active_contacts_seq = seq_b;
+        let stale_arc = Arc::new(stale_snap);
+        h.snap = stale_arc.clone();
+        let update_out = h.host.update_snapshot(stale_arc, h.now + 5 * MS);
+        assert!(end_ids(&update_out.into_ui_actions().collect::<Vec<_>>()).is_empty());
+        let _ = h.build();
+        let card_ctrl = h.host.latest_layout().hits.iter().find_map(|(_, hit)| match h.host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::Action { action, .. })) => match unwrap_control_inner(&action) {
+                UiAction::ToggleSliderBookmark { control } => Some(*control),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(card_ctrl, Some(ToolbarControl::BrushSizeSlider), "docked card restored to Size after refused Strength begin");
+        assert!(h.touch(2, PointerPhase::Up, st_40, 10).ui_actions().next().is_none());
+        assert!(h.session.dispatch(ControlInput::cancel(blocker_cid)).unwrap().control_admitted);
+        let u1 = h.touch(1, PointerPhase::Up, sz_40, 10);
+        let _ = apply_seq(&mut h, u1, true);
+        assert!((h.session.state().brush.diameter - 40.0).abs() < 3.0);
+        assert!((h.session.state().tool_settings.iter().find(|s| s.id == "flow").unwrap().value - 1.0).abs() < 1e-2);
+    }
+}
+
+#[test]
+fn two_brush_rails_with_pen_on_paper_slop_live_ink_palm_rollback_and_undo_guard() {
+    use ctk_runtime::router::PenPhase;
+    use layer_core::DefaultBrushPreset;
+    use layer_engine::PenPhase as EngPenPhase;
+    use layer_ui::ToolbarControl;
+    use layer_ui_kit::components::brush_slider::BrushSliderGeometry;
+    use layer_ui_kit::components::number_row::resolve_slider_fill_and_text;
+
+    let session_strength = |h: &ReproHarness| h.session.state().tool_settings.iter().find(|s| s.id == "flow").unwrap().value;
+    let rail_point = |geom: BrushSliderGeometry, num: &layer_ui::NumericControl, v: f32| {
+        let fill = resolve_slider_fill_and_text(num, v).0;
+        let thumb = geom.thumb_rect_at(fill);
+        [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5]
+    };
+    let make_harness = |is_phone: bool| {
+        let vp = if is_phone { [390.0_f32, 844.0] } else { [1440.0, 900.0] };
+        let platform = if is_phone { Platform::Android } else { Platform::Gtk };
+        let mut h = ReproHarness::new(platform, vp, WorkspacePreset::Illustrator);
+        h.dispatch_and_publish(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        h.dispatch_and_publish(UiAction::SetBrushStrength { value: 1.0 });
+        let scene = h.build();
+        let mut r = crate::tests::TestRouter::new();
+        r.set_layout(vp, 1.0);
+        r.set_palm(ctk::DrawingHand::Right, false);
+        r.sync(scene.scene.hit_regions);
+        (h, r, vp)
+    };
+    let rail_geoms = |h: &ReproHarness, is_phone: bool| {
+        if is_phone {
+            let phone = h.host.latest_layout().resolved.as_ref().unwrap().phone.clone().unwrap();
+            let sz_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 0));
+            let st_g = layer_ui_kit::components::header::phone::phone_slider_geometry_in(&phone, layer_ui_kit::components::header::phone::phone_slider_open_rect(&phone, 1));
+            let sz_n = h.snap.controls.resolve_phone_slider(0).unwrap().field.numeric.clone();
+            let st_n = h.snap.controls.resolve_phone_slider(1).unwrap().field.numeric.clone();
+            let sz_x = ReproHarness::center(h.phone_part_rect(PhonePart::SliderTrack(0)).unwrap())[0];
+            let st_x = ReproHarness::center(h.phone_part_rect(PhonePart::SliderTrack(1)).unwrap())[0];
+            ((sz_g, sz_n, sz_x), (st_g, st_n, st_x))
+        } else {
+            let find = |want_size: bool| {
+                let layout = h.host.latest_layout();
+                layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit) {
+                    Some((_, PanelPart::Slider { id, track_offset, vertical, numeric, .. }))
+                        if (want_size && matches!(id, crate::SliderId::ToolbarSize(_)))
+                            || (!want_size && matches!(id, crate::SliderId::ToolbarStrength(_))) =>
+                    {
+                        let g = BrushSliderGeometry::for_tile_hit(*r, track_offset.translate(r.x, r.y), vertical);
+                        Some((g, numeric.clone(), r.x + r.width * 0.5))
+                    }
+                    _ => None,
+                }).unwrap()
+            };
+            (find(true), find(false))
+        }
+    };
+    let card_is_size = |h: &ReproHarness, is_phone: bool| -> Option<bool> {
+        let layout = h.host.latest_layout();
+        if is_phone {
+            layout.hits.iter().find_map(|(_, hit)| match layout.parts.phone(*hit) {
+                Some(PhonePart::SliderBookmark(idx)) => Some(idx == 0),
+                _ => None,
+            })
+        } else {
+            layout.hits.iter().find_map(|(_, hit)| match layout.parts.panel(*hit) {
+                Some((_, PanelPart::Action { action, .. })) => match unwrap_control_inner(&action) {
+                    UiAction::ToggleSliderBookmark { control: ToolbarControl::BrushSizeSlider } => Some(true),
+                    UiAction::ToggleSliderBookmark { control: ToolbarControl::BrushStrengthSlider } => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            })
+        }
+    };
+    let pen_pos_for = |vp: [f32; 2]| [vp[0] * 0.5, vp[1] * 0.5];
+    let tilt = [0.35_f32, 0.0];
+
+    for is_phone in [false, true] {
+        let (mut h, mut r, vp) = make_harness(is_phone);
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 450.0 });
+        h.dispatch_and_publish(UiAction::ToggleSliderBookmark { control: ToolbarControl::BrushSizeSlider });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        let scene = h.build();
+        r.sync(scene.scene.hit_regions);
+        let ((sz_g, sz_n, sz_x), (st_g, st_n, st_x)) = rail_geoms(&h, is_phone);
+        let sz_track_pt = [sz_x, rail_point(sz_g, &sz_n, 100.0)[1]];
+        let sz_bm_pt = [sz_x, rail_point(sz_g, &sz_n, 450.0)[1]];
+        let st_track_pt = [st_x, rail_point(st_g, &st_n, 0.2)[1]];
+
+        let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos_for(vp), tilt, (vp, 1.0), 10 * MS);
+        for (slot, pt) in [(1, sz_track_pt), (2, sz_bm_pt), (3, st_track_pt)] {
+            assert!(r.touch(&mut h.host, slot, PointerPhase::Down, pt, (vp, 1.0), 20 * MS).ops.is_empty(),
+                "is_phone={is_phone} slot={slot}: no early snap from begin_contact while pen is on paper");
+            assert!(r.touch(&mut h.host, slot, PointerPhase::Move, [pt[0], pt[1] - 3.0], (vp, 1.0), 25 * MS).ops.is_empty());
+            assert!(r.touch(&mut h.host, slot, PointerPhase::Up, [pt[0], pt[1] - 3.0], (vp, 1.0), 30 * MS).ops.is_empty(),
+                "is_phone={is_phone} slot={slot}: still lift causes no snap, bookmark commit, or reset");
+        }
+        assert!((h.session.state().brush.diameter - 8.0).abs() < 1e-2);
+        assert!((session_strength(&h) - 1.0).abs() < 1e-2);
+        let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos_for(vp), tilt, (vp, 1.0), 35 * MS);
+
+        let solo_d = routed_touch(&mut h, &mut r, 4, PointerPhase::Down, sz_track_pt, (vp, 1.0), 50 * MS);
+        assert!(!solo_d.is_empty(), "is_phone={is_phone}: solo finger track snap preserved");
+        let _ = routed_touch(&mut h, &mut r, 4, PointerPhase::Up, sz_track_pt, (vp, 1.0), 60 * MS);
+        assert!((h.session.state().brush.diameter - 100.0).abs() < 16.0, "is_phone={is_phone}: solo track snapped to ~100, got {}", h.session.state().brush.diameter);
+
+        let sz_100_k = [sz_x, rail_point(sz_g, &sz_n, h.session.state().brush.diameter)[1]];
+        let _ = routed_touch(&mut h, &mut r, 5, PointerPhase::Down, sz_100_k, (vp, 1.0), 200 * MS);
+        let _ = routed_touch(&mut h, &mut r, 5, PointerPhase::Up, sz_100_k, (vp, 1.0), 210 * MS);
+        let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos_for(vp), tilt, (vp, 1.0), 220 * MS);
+        assert!(r.touch(&mut h.host, 6, PointerPhase::Down, sz_100_k, (vp, 1.0), 230 * MS).ops.is_empty());
+        let sz_40_pt = [sz_x, rail_point(sz_g, &sz_n, 40.0)[1]];
+        let _ = routed_touch(&mut h, &mut r, 6, PointerPhase::Move, sz_40_pt, (vp, 1.0), 240 * MS);
+        let _ = routed_touch(&mut h, &mut r, 6, PointerPhase::Up, sz_40_pt, (vp, 1.0), 250 * MS);
+        let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos_for(vp), tilt, (vp, 1.0), 260 * MS);
+        assert!((h.session.state().brush.diameter - 40.0).abs() < 6.0, "is_phone={is_phone}: first drag after quick tap does not reset, got {}", h.session.state().brush.diameter);
+    }
+
+    for is_phone in [false, true] {
+        for timing in 0u8..3 {
+            let (mut h, mut r, vp) = make_harness(is_phone);
+            let ((sz_g, sz_n, sz_x), (st_g, st_n, st_x)) = rail_geoms(&h, is_phone);
+            let sz_k = [sz_x, rail_point(sz_g, &sz_n, 8.0)[1]];
+            let st_k = [st_x, rail_point(st_g, &st_n, 1.0)[1]];
+            let sz_40 = [sz_x, rail_point(sz_g, &sz_n, 40.0)[1]];
+            let st_40 = [st_x, rail_point(st_g, &st_n, 0.4)[1]];
+            if timing == 1 {
+                let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos_for(vp), tilt, (vp, 1.0), 5 * MS);
+            }
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, sz_k, (vp, 1.0), 10 * MS);
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, sz_40, (vp, 1.0), 15 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, st_k, (vp, 1.0), 20 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, st_40, (vp, 1.0), 25 * MS);
+            if timing == 2 {
+                let (_, land) = r.pen(&mut h.host, PenPhase::Down, pen_pos_for(vp), tilt, (vp, 1.0), 30 * MS);
+                assert!(land.ops.is_empty(), "is_phone={is_phone}: pen landing after both drags must not cancel either");
+            }
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, sz_40, (vp, 1.0), 35 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, st_40, (vp, 1.0), 40 * MS);
+            if timing != 0 {
+                let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos_for(vp), tilt, (vp, 1.0), 45 * MS);
+            }
+            assert!((h.session.state().brush.diameter - 40.0).abs() < 3.0, "is_phone={is_phone} timing={timing}: size {}", h.session.state().brush.diameter);
+            assert!((session_strength(&h) - 0.4).abs() < 0.06, "is_phone={is_phone} timing={timing}: strength {}", session_strength(&h));
+        }
+    }
+
+    for is_phone in [false, true] {
+        for swap_fields in [false, true] {
+            let (mut h, mut r, vp) = make_harness(is_phone);
+            h.session.frame(h.now, h.now).unwrap();
+            h.session.engine().recording.lock().unwrap().start("live_rails").unwrap();
+            let ((sz_g, sz_n, sz_x), (st_g, st_n, st_x)) = rail_geoms(&h, is_phone);
+            let sz_k = [sz_x, rail_point(sz_g, &sz_n, 8.0)[1]];
+            let st_k = [st_x, rail_point(st_g, &st_n, 1.0)[1]];
+            let sz_40 = [sz_x, rail_point(sz_g, &sz_n, 40.0)[1]];
+            let st_40 = [st_x, rail_point(st_g, &st_n, 0.4)[1]];
+            let sz_60 = [sz_x, rail_point(sz_g, &sz_n, 60.0)[1]];
+            let st_70 = [st_x, rail_point(st_g, &st_n, 0.7)[1]];
+
+            let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos_for(vp), tilt, (vp, 1.0), 10 * MS);
+            pen_sample_in(&mut h, 1, EngPenPhase::Down, [100.0, 120.0]);
+
+            let (first_start, first_pt, second_start, second_pt, survive_next) = if !swap_fields {
+                (sz_k, sz_40, st_k, st_40, st_70)
+            } else {
+                (st_k, st_40, sz_k, sz_40, sz_60)
+            };
+
+            assert!(r.touch(&mut h.host, 1, PointerPhase::Down, first_start, (vp, 1.0), 15 * MS).ops.is_empty());
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, first_pt, (vp, 1.0), 20 * MS);
+            let resolved_first = if !swap_fields { h.session.state().brush.diameter } else { session_strength(&h) };
+            pen_sample_in(&mut h, 2, EngPenPhase::Move, [150.0, 120.0]);
+
+            assert!(r.touch(&mut h.host, 2, PointerPhase::Down, second_start, (vp, 1.0), 25 * MS).ops.is_empty());
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, second_pt, (vp, 1.0), 30 * MS);
+            let resolved_second = if !swap_fields { session_strength(&h) } else { h.session.state().brush.diameter };
+            pen_sample_in(&mut h, 3, EngPenPhase::Move, [200.0, 120.0]);
+
+            let (resolved_sz, resolved_st) = if !swap_fields { (resolved_first, resolved_second) } else { (resolved_second, resolved_first) };
+            assert!((resolved_sz - 40.0).abs() < 3.0 && (resolved_st - 0.4).abs() < 0.06);
+
+            h.now += 10 * MS;
+            let palm_cancel = PointerEvent::touch(1, PointerPhase::Cancel, first_pt, vp, h.now)
+                .with_device_ns(h.now)
+                .with_palm(ctk::PalmTouch::ROLLBACK);
+            let cancel_out = h.host.dispatch_pointer(palm_cancel);
+            let cancel_actions = apply_routed(&mut h, cancel_out);
+            assert_eq!(cancel_actions.iter().filter(|a| matches!(a, UiAction::Control { input: ControlInput::Cancel { .. } })).count(), 1);
+            let _ = h.build();
+
+            assert_eq!(card_is_size(&h, is_phone), Some(swap_fields), "is_phone={is_phone} swap={swap_fields}: card shows surviving rail");
+            if is_phone {
+                let surv_idx = if swap_fields { 0 } else { 1 };
+                let expected_surv = if swap_fields { resolved_sz } else { resolved_st };
+                assert!((h.host.state.phone.slider_value(surv_idx, 0.0) - expected_surv).abs() < 1e-2, "surviving phone thumb keeps value");
+            }
+
+            pen_sample_in(&mut h, 4, EngPenPhase::Move, [250.0, 120.0]);
+            pen_sample_in(&mut h, 5, EngPenPhase::Up, [250.0, 120.0]);
+            let _ = r.pen(&mut h.host, PenPhase::Up, pen_pos_for(vp), tilt, (vp, 1.0), 60 * MS);
+
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, survive_next, (vp, 1.0), 70 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, survive_next, (vp, 1.0), 80 * MS);
+            h.session.frame(h.now + 100 * MS, h.now + 100 * MS).unwrap();
+            h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+
+            let (contact, inks) = recorded_contact_and_inks(&h.session);
+            assert!((contact.brush.diameter - 8.0).abs() < 1e-2 && (contact.brush.flow - 1.0).abs() < 1e-2);
+            assert_eq!(inks.len(), 3, "is_phone={is_phone} swap={swap_fields}: expected 3 ink records, got {inks:?}");
+            if !swap_fields {
+                assert_eq!(inks[0].0, 1);
+                assert!((inks[0].1.diameter - resolved_sz).abs() < 1e-2 && (inks[0].1.flow - 1.0).abs() < 1e-2);
+                assert_eq!(inks[1].0, 2);
+                assert!((inks[1].1.diameter - resolved_sz).abs() < 1e-2 && (inks[1].1.flow - resolved_st).abs() < 1e-2);
+                assert_eq!(inks[2].0, 3);
+                assert!((inks[2].1.diameter - 8.0).abs() < 1e-2 && (inks[2].1.flow - resolved_st).abs() < 1e-2);
+                assert!((session_strength(&h) - 0.7).abs() < 0.06, "further Strength move succeeded");
+            } else {
+                assert_eq!(inks[0].0, 1);
+                assert!((inks[0].1.diameter - 8.0).abs() < 1e-2 && (inks[0].1.flow - resolved_st).abs() < 1e-2);
+                assert_eq!(inks[1].0, 2);
+                assert!((inks[1].1.diameter - resolved_sz).abs() < 1e-2 && (inks[1].1.flow - resolved_st).abs() < 1e-2);
+                assert_eq!(inks[2].0, 3);
+                assert!((inks[2].1.diameter - resolved_sz).abs() < 1e-2 && (inks[2].1.flow - 1.0).abs() < 1e-2);
+                assert!((h.session.state().brush.diameter - 60.0).abs() < 3.0, "further Size move succeeded");
+            }
+        }
+    }
+
+    for is_phone in [false, true] {
+        for blocked in [false, true] {
+            let (mut h, mut r, vp) = make_harness(is_phone);
+            if is_phone {
+                let mut ws = h.session.state().workspace.clone();
+                let mut grid_cfg = ws.layout.effective_phone_grid(WorkspacePreset::Illustrator).into_owned();
+                let next_id = grid_cfg.tiles.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                if !grid_cfg.tiles.iter().any(|t| t.kind == layer_ui::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Undo })) {
+                    grid_cfg.tiles.insert(0, layer_ui::PhoneGridTile {
+                        id: next_id,
+                        kind: layer_ui::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Undo }),
+                    });
+                    ws.layout.phone_grid = Some(grid_cfg);
+                    h.dispatch_and_publish(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+                }
+            }
+            pen_sample_in(&mut h, 1, EngPenPhase::Down, [80.0, 80.0]);
+            pen_sample_in(&mut h, 2, EngPenPhase::Up, [120.0, 80.0]);
+            h.session.frame(h.now + 20 * MS, h.now + 20 * MS).unwrap();
+            h.publish();
+            let scene = h.build();
+            r.sync(scene.scene.hit_regions);
+            let hist_after_prior = h.session.engine().undo_len();
+            assert!(hist_after_prior >= 1);
+
+            let ((sz_g, sz_n, sz_x), (st_g, st_n, st_x)) = rail_geoms(&h, is_phone);
+            let sz_k = [sz_x, rail_point(sz_g, &sz_n, 8.0)[1]];
+            let st_k = [st_x, rail_point(st_g, &st_n, 1.0)[1]];
+            let sz_40 = [sz_x, rail_point(sz_g, &sz_n, 40.0)[1]];
+            let st_40 = [st_x, rail_point(st_g, &st_n, 0.4)[1]];
+            let sz_60 = [sz_x, rail_point(sz_g, &sz_n, 60.0)[1]];
+            let undo_pt = ReproHarness::center(h.host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+                let parts = &h.host.latest_layout().parts;
+                if is_phone {
+                    let tile_id = h.snap.phone_bar.as_ref()?.tiles.iter().find_map(|t| match t.kind {
+                        layer_ui::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Undo }) => Some(t.id),
+                        _ => None,
+                    })?;
+                    matches!(parts.phone(*hit), Some(PhonePart::Tile(id)) if id == tile_id).then_some(*rect)
+                } else {
+                    let hdr = matches!(parts.header(*hit), Some(crate::header::HeaderPart::Item {
+                        item: layer_ui::HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Undo } }, ..
+                    }));
+                    let tile = matches!(parts.panel(*hit), Some((_, PanelPart::ToolbarTile {
+                        control: ToolbarControl::Command { command: CommandId::Undo }, ..
+                    })));
+                    (hdr || tile).then_some(*rect)
+                }
+            }).expect("Undo button"));
+
+            h.session.engine().recording.lock().unwrap().start("pen_up_first").unwrap();
+            if blocked { h.session.renderer_mut().painting_unready = true; }
+
+            let last_setting_val = |actions: &[UiAction]| actions.iter().rev().find_map(|a| {
+                let inner = match a { UiAction::Control { input } => input.inner_action()?, other => other };
+                match inner {
+                    UiAction::ToolSettingContact { value: Some(v), .. } => Some(*v),
+                    _ => None,
+                }
+            }).expect("slider contact value");
+
+            let _ = r.pen(&mut h.host, PenPhase::Down, pen_pos_for(vp), tilt, (vp, 1.0), 10 * MS);
+            pen_sample_in(&mut h, 10, EngPenPhase::Down, [100.0, 140.0]);
+            assert!(r.touch(&mut h.host, 1, PointerPhase::Down, sz_k, (vp, 1.0), 15 * MS).ops.is_empty());
+            let sz40_acts = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, sz_40, (vp, 1.0), 20 * MS);
+            let resolved_sz40 = last_setting_val(&sz40_acts);
+            assert!((resolved_sz40 - 40.0).abs() < 3.0);
+            pen_sample_in(&mut h, 11, EngPenPhase::Move, [160.0, 140.0]);
+            assert!(r.touch(&mut h.host, 2, PointerPhase::Down, st_k, (vp, 1.0), 25 * MS).ops.is_empty());
+            let st40_acts = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, st_40, (vp, 1.0), 30 * MS);
+            let resolved_st40 = last_setting_val(&st40_acts);
+            assert!((resolved_st40 - 0.4).abs() < 0.06);
+            pen_sample_in(&mut h, 12, EngPenPhase::Move, [220.0, 140.0]);
+
+            assert!(r.touch(&mut h.host, 3, PointerPhase::Down, undo_pt, (vp, 1.0), 35 * MS).ops.is_empty(),
+                "is_phone={is_phone} blocked={blocked}: third finger on Undo suppressed before pen lift");
+            assert!(r.touch(&mut h.host, 3, PointerPhase::Up, undo_pt, (vp, 1.0), 40 * MS).ops.is_empty());
+            if !blocked {
+                assert!((h.session.state().brush.diameter - resolved_sz40).abs() < 1e-2);
+                assert!((session_strength(&h) - resolved_st40).abs() < 1e-2);
+            }
+
+            pen_sample_in(&mut h, 13, EngPenPhase::Up, [220.0, 140.0]);
+            let (_, pu) = r.pen(&mut h.host, PenPhase::Up, pen_pos_for(vp), tilt, (vp, 1.0), 45 * MS);
+            assert!(pu.ops.is_empty());
+
+            let sz60_acts = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, sz_60, (vp, 1.0), 50 * MS);
+            let resolved_sz60 = last_setting_val(&sz60_acts);
+            assert!((resolved_sz60 - 60.0).abs() < 3.0);
+            let _ = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, sz_60, (vp, 1.0), 55 * MS);
+            h.now += 10 * MS;
+            let cancel_st = h.host.dispatch_pointer(
+                PointerEvent::touch(2, PointerPhase::Cancel, st_40, vp, h.now)
+                    .with_device_ns(h.now)
+                    .with_palm(ctk::PalmTouch::ROLLBACK),
+            );
+            let _ = apply_routed(&mut h, cancel_st);
+            let _ = r.touch(&mut h.host, 2, PointerPhase::Cancel, st_40, (vp, 1.0), 65 * MS);
+
+            h.session.renderer_mut().painting_unready = false;
+            h.session.frame(h.now + 80 * MS, h.now + 80 * MS).unwrap();
+            h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+            let (_, inks) = recorded_contact_and_inks(&h.session);
+            assert_eq!(inks.len(), 2, "is_phone={is_phone} blocked={blocked}: stroke stops at 40 and 0.4: {inks:?}");
+            assert!(
+                (inks[1].1.diameter - resolved_sz40).abs() < 1e-2 && (inks[1].1.flow - resolved_st40).abs() < 1e-2,
+                "is_phone={is_phone} blocked={blocked}: inks={inks:?} expected=({resolved_sz40}, {resolved_st40})",
+            );
+            assert_eq!(h.session.engine().undo_len(), hist_after_prior + 1, "no pending Undo ran");
+
+            h.session.engine().recording.lock().unwrap().saved();
+            h.session.engine().recording.lock().unwrap().start("next_stroke").unwrap();
+            pen_sample_in(&mut h, 20, EngPenPhase::Down, [100.0, 220.0]);
+            pen_sample_in(&mut h, 21, EngPenPhase::Up, [160.0, 220.0]);
+            h.session.frame(h.now + 100 * MS, h.now + 100 * MS).unwrap();
+            h.session.engine().recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+            let (next_contact, _) = recorded_contact_and_inks(&h.session);
+            assert!((next_contact.brush.diameter - resolved_sz60).abs() < 1e-2 && (next_contact.brush.flow - 1.0).abs() < 1e-2,
+                "is_phone={is_phone} blocked={blocked}: next Down takes final pair ({resolved_sz60}, 1.0), got {:?}", next_contact.brush);
+
+            h.publish();
+            let scene2 = h.build();
+            r.sync(scene2.scene.hit_regions);
+            let undo_before = h.session.engine().undo_len();
+            let _ = routed_touch(&mut h, &mut r, 4, PointerPhase::Down, undo_pt, (vp, 1.0), 120 * MS);
+            let _ = routed_touch(&mut h, &mut r, 4, PointerPhase::Up, undo_pt, (vp, 1.0), 130 * MS);
+            assert_eq!(h.session.engine().undo_len(), undo_before - 1, "is_phone={is_phone} blocked={blocked}: one ordinary document Undo runs after controls end");
+        }
+    }
 }

@@ -11387,7 +11387,8 @@ fn steer37_phone_preview_card_hit_bookmark_and_nonmodal_outside_canvas_dismiss()
     h.apply(d2.into_iter().chain(u2));
     let open_scene = h.frame();
     assert!(open_scene.panels.requested_toolbar_stamp, "knob tap after drag reopens preview");
-    assert!(open_scene.scene.hit_regions.exclusive_touch_at(new_knob), "phone brush rail opts into exclusive touch");
+    assert!(!open_scene.scene.hit_regions.exclusive_touch_at(new_knob), "phone brush rail is no longer exclusive touch");
+    assert!(open_scene.scene.hit_regions.hit_test(new_knob).is_some_and(|r| r.live_adjustment), "phone brush rail is marked as live adjustment");
     let receipt = open_scene.scene.hit_regions.popover().expect("phone preview must publish popover surface");
     let receipt_bounds = open_scene.scene.hit_regions.surface_bounds(receipt.id).expect("phone preview bounds");
     assert!(!receipt.preset.blocks_canvas(ctk_scene::HitPointerKind::Touch), "outside press must pass through to canvas");

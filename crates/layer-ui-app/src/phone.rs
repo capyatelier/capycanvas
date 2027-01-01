@@ -2591,6 +2591,7 @@ impl PhoneSlidersComponent {
             let Some((tile, target @ (setting_id, _))) = ctx.state().phone.sliders.target_for(press) else {
                 return Update::consumed().with_release().with_rebuild();
             };
+            let overlapped = ctx.state().phone.sliders.slider().was_overlapped(press);
             let idx = (tile.id as usize).min(1);
             let (result, released) = match event.phase {
                 PointerPhase::Move => (ctx.state_mut().phone.sliders.move_pointer(press, event.pos), false),
@@ -2603,6 +2604,7 @@ impl PhoneSlidersComponent {
             };
             let contact_id = ctx.state().running_edits.get(press);
             let mut out = if released { Update::consumed().with_release().with_rebuild() } else { Update::consumed().with_rebuild() };
+            if released && overlapped { out = out.veto_tap(); }
             match result {
                 BrushSliderEvent::Updated { value, commit, dragged, .. } => {
                     if dragged { out = out.veto_tap(); }
