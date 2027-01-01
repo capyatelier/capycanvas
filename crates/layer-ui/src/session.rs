@@ -6602,8 +6602,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if event.phase == PenPhase::Down
             && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
-            && self.liquify_preview_active()
-            && let Err(error) = self.liquify_contact(ContactPhase::Up) { self.notify(error); }
+            && let Err(error) = self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_liquify_amount)
+        {
+            self.notify(error);
+        }
         self.admit_pen(event);
         self.end_unused_finger_tool(event.phase != PenPhase::Cancel);
     }
@@ -8873,14 +8875,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.retire_for_choice()?;
         } else if switched {
             self.defer_retire_controls(control_offers::RetireEnd::Cancel, Self::holds_live_brush)?;
-            self.defer_retire_controls(control_offers::RetireEnd::Finish, Self::holds_brush)?;
+            self.defer_retire_controls(control_offers::RetireEnd::Finish, |s, e| s.holds_brush(e) || s.holds_liquify_amount(e))?;
         }
         let mut brush = self.prepared_brush_in_for(id, self.engine.document().composition().color.space, effective_erasing)?;
         self.prepare_brush_tips(&mut brush, true)?;
         if cancel_gesture {
-            if self.liquify_preview_active() {
-                self.liquify_contact(ContactPhase::Up)?;
-            }
             self.cancel_layer_gesture()?;
         }
         self.engine.set_brush(brush.clone()).map_err(error)?;

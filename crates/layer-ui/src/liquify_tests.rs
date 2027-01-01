@@ -467,16 +467,47 @@ fn liquify_contact_rejects_changed_target_or_alpha_lock() {
 
 #[test]
 fn liquify_amount_contact_commits_before_a_new_pen_down() {
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let amt = |phase, value| UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 };
+    let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let current_amount = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+
     let mut s = deformed();
     invoke(&mut s, CommandId::LiquifyAdjust);
     let target = s.engine.document().working.target.unwrap();
     let original = s.engine.document().target_raster(target).unwrap().identity();
-    amount_contact(&mut s, ContactPhase::Down, None);
-    amount_contact(&mut s, ContactPhase::Move, Some(0.4));
-    let down = event(&s, 2, PenPhase::Down, 0.5);
-    s.pen(down);
+    let controls = s.test_controls();
+    let amount_ref = controls.find_action(ControlSurface::ToolPanel, &amt(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::Toolbar, &amt(ContactPhase::Down, None))).unwrap();
+    let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::ToolPanel, &sz(ContactPhase::Down, None))).unwrap();
+    let (aid, sid) = (cid(1, 1), cid(2, 1));
+    assert!(s.dispatch(ControlInput::down(amount_ref, aid, 0, amt(ContactPhase::Down, None))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.6)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::down(size_ref, sid, 0, sz(ContactPhase::Down, Some(42.0)))).unwrap().control_admitted);
+
+    s.pen(event(&s, 2, PenPhase::Down, 0.5));
+    s.pen(event(&s, 3, PenPhase::Cancel, 0.0));
     assert!(!s.liquify_preview_active());
     assert_ne!(s.engine.document().target_raster(target).unwrap().identity(), original);
+    assert!(!s.has_active_contact(aid));
+    assert!(s.has_active_contact(sid));
+    assert!(!s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.25)))).unwrap().control_admitted);
+    assert!((current_amount(&s) - 0.6).abs() < 1e-4);
+
+    assert!(s.dispatch(ControlInput::moved(sid, sz(ContactPhase::Move, Some(56.0)))).unwrap().control_admitted);
+    assert!((s.state.brush.diameter - 56.0).abs() < 1e-3);
+
+    for frame in 1..=3 { s.frame(frame, frame).unwrap(); }
+    let amount_ref2 = s.test_controls().find_action(ControlSurface::ToolPanel, &amt(ContactPhase::Down, None))
+        .or_else(|| s.test_controls().find_action(ControlSurface::Toolbar, &amt(ContactPhase::Down, None))).unwrap();
+    let aid2 = cid(1, 2);
+    assert!(s.dispatch(ControlInput::down(amount_ref2, aid2, 0, amt(ContactPhase::Down, None))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(aid2, amt(ContactPhase::Move, Some(0.3)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::up(aid2, amt(ContactPhase::Up, None))).unwrap().control_admitted);
+    assert!((current_amount(&s) - 0.3).abs() < 1e-4);
+    assert!(s.dispatch(ControlInput::up(sid, sz(ContactPhase::Up, Some(60.0)))).unwrap().control_admitted);
+    assert!((s.state.brush.diameter - 60.0).abs() < 1e-3);
 }
 
 #[test]
@@ -1095,4 +1126,64 @@ fn liquify_amount_and_size_zero_gestures_run_together_and_refuse_competing_size(
     assert!(s.dispatch(ControlInput::up(sid2, sz(ContactPhase::Up, Some(80.0)))).unwrap().control_admitted);
     assert!((current_amount(&s) - 0.4).abs() < 1e-4);
     assert!((s.state.brush.diameter - 80.0).abs() < 1e-3);
+}
+
+#[test]
+fn closing_liquify_adjust_commits_held_amount_once_retires_its_contact_and_keeps_size() {
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let amt = |phase, value| UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 };
+    let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let current_amount = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|f| f.id == "liquify_amount").unwrap().value;
+
+    let mut s = deformed();
+    let before = s.engine.document().artwork.clone();
+    let before_checkpoint = s.engine.checkpoint();
+    invoke(&mut s, CommandId::LiquifyAdjust);
+    let controls = s.test_controls();
+    let amount_ref = controls.find_action(ControlSurface::ToolPanel, &amt(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::Toolbar, &amt(ContactPhase::Down, None))).unwrap();
+    let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None))
+        .or_else(|| controls.find_action(ControlSurface::ToolPanel, &sz(ContactPhase::Down, None))).unwrap();
+    let (aid, sid) = (cid(1, 1), cid(2, 1));
+    assert!(s.dispatch(ControlInput::down(amount_ref, aid, 0, amt(ContactPhase::Down, None))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.6)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::down(size_ref, sid, 0, sz(ContactPhase::Down, Some(42.0)))).unwrap().control_admitted);
+    assert!(s.liquify_preview_active());
+    assert_eq!(s.engine.checkpoint(), before_checkpoint);
+
+    invoke(&mut s, CommandId::LiquifyAdjust);
+    assert!(!s.liquify_preview_active());
+    assert!(s.operation.liquify.is_none());
+    assert!(!s.has_active_contact(aid));
+    assert!(s.has_active_contact(sid));
+    assert!(!s.dispatch(ControlInput::moved(aid, amt(ContactPhase::Move, Some(0.2)))).unwrap().control_admitted);
+    assert_eq!(s.engine.checkpoint(), before_checkpoint + 1);
+    s.frame(1, 1).unwrap();
+    assert_eq!(s.engine.backend().liquify_amount_batches, vec![0.6]);
+    s.frame(2, 2).unwrap();
+    assert!(s.engine.backend().liquify_amount_batches.is_empty());
+
+    invoke(&mut s, CommandId::LiquifyAdjust);
+    s.frame(3, 3).unwrap();
+    assert!(s.operation.liquify.is_some());
+    assert!(!s.liquify_preview_active());
+    assert!((current_amount(&s) - 1.0).abs() < 1e-4);
+    assert!(s.engine.backend().liquify_amount_batches.is_empty());
+
+    assert!(s.dispatch(ControlInput::moved(sid, sz(ContactPhase::Move, Some(56.0)))).unwrap().control_admitted);
+    assert!((s.state.brush.diameter - 56.0).abs() < 1e-3);
+    assert!(s.dispatch(ControlInput::up(sid, sz(ContactPhase::Up, Some(60.0)))).unwrap().control_admitted);
+    assert!((s.state.brush.diameter - 60.0).abs() < 1e-3);
+
+    let amount_ref2 = s.test_controls().find_action(ControlSurface::ToolPanel, &amt(ContactPhase::Down, None))
+        .or_else(|| s.test_controls().find_action(ControlSurface::Toolbar, &amt(ContactPhase::Down, None))).unwrap();
+    let aid2 = cid(1, 2);
+    assert!(s.dispatch(ControlInput::down(amount_ref2, aid2, 0, amt(ContactPhase::Down, None))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(aid2, amt(ContactPhase::Move, Some(0.3)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::up(aid2, amt(ContactPhase::Up, None))).unwrap().control_admitted);
+    assert!((current_amount(&s) - 0.3).abs() < 1e-4);
+
+    assert!(s.engine.undo().unwrap());
+    assert!(s.engine.undo().unwrap());
+    assert_eq!(s.engine.document().artwork, before);
 }

@@ -36,7 +36,12 @@ impl Adjustment {
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn liquify_action(&mut self, reset: bool) -> Result<(), String> {
         self.require_document_idle()?;
-        if !reset && self.operation.liquify.take().is_some() { self.refresh_tools(); return Ok(()); }
+        if !reset && self.operation.liquify.is_some() {
+            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_liquify_amount)?;
+            self.operation.liquify = None;
+            self.refresh_tools();
+            return Ok(());
+        }
         let selection = self.engine.liquify_selection_targets();
         let live = self.engine.liquify_contexts();
         let members: Vec<layer_engine::LiquifyMember> = if !live.is_empty() {
@@ -129,8 +134,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn liquify_controls(&mut self) {
         let selection = self.engine.liquify_selection_targets();
         let document = self.engine.document();
-        if self.operation.liquify.as_ref().is_some_and(|a| !a.valid(document, &selection, self.engine.checkpoint()))
-        { self.engine.clear_liquify_preview(); self.operation.liquify = None; }
+        if self.operation.liquify.as_ref().is_some_and(|a| !a.valid(document, &selection, self.engine.checkpoint())) {
+            self.engine.clear_liquify_preview();
+            self.operation.liquify = None;
+            self.try_retire_controls(control_offers::RetireEnd::Cancel, Self::holds_liquify_amount);
+        }
         if self.layer_interaction.tool != LayerCanvasTool::Paint
             || self.engine.configured_brush().execution != layer_core::BrushExecution::Liquify { return; }
         self.state.tool_actions.extend([CommandId::LiquifyAdjust, CommandId::LiquifyReset]

@@ -2158,6 +2158,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     pub(crate) fn holds_step_slider(&self, e: &HeldEdit) -> bool { matches!(e.owner, Owner::Setting(_)) && self.setting_of(e).is_some_and(|s| self.is_step_setting(&s.setting_id)) }
     pub(crate) fn holds_brush_editor(&self, e: &HeldEdit) -> bool { e.surface == Some(ControlSurface::BrushSettings) || e.owner == Owner::BrushCurve }
     pub(crate) fn holds_brush_preview(&self, e: &HeldEdit) -> bool { self.setting_of(e).is_some_and(|s| matches!(s.kind, SettingEditKind::Brush(_))) }
+    pub(crate) fn holds_liquify_amount(&self, e: &HeldEdit) -> bool { self.setting_of(e).is_some_and(|s| matches!(s.kind, SettingEditKind::Liquify)) }
     pub(crate) fn holds_brush_preset(&self, e: &HeldEdit, preset: u32) -> bool {
         self.setting_of(e).is_some_and(|s| matches!(&s.kind, SettingEditKind::Brush(b) if b.preset == preset) || matches!(s.kind, SettingEditKind::LiveBrush { preset: p, .. } if p == preset))
             || (e.owner == Owner::BrushCurve && self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).is_some_and(|d| d.preset == preset))
