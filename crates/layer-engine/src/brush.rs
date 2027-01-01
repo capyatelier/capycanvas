@@ -299,7 +299,6 @@ pub struct DabGenerator {
     ink_cursor: InkCursor,
     uniform_changing: bool,
     color_shift: Option<[Option<ColorSlotShift>; 2]>, child_ink: Option<ChildInk>, pending_run_start: bool, size_changed: bool,
-    emitted_ink: Vec<(usize, [[f32; 4]; 2])>,
     last_spacing_gap: f32, last_spacing_factor: f32, last_size_scale: f32, spacing_credit: Option<f64>,
     input: InputPipeline,
     path: OrderedPath,
@@ -471,7 +470,7 @@ impl Default for DabGenerator {
             stabilized_ink: None,
             sample_ink: None,
             ink_cursor: InkCursor::default(), uniform_changing: false, color_shift: None, child_ink: None,
-            pending_run_start: false, size_changed: false, emitted_ink: Vec::new(),
+            pending_run_start: false, size_changed: false,
             last_spacing_gap: 0.0, last_spacing_factor: 0.0, last_size_scale: 1.0, spacing_credit: None,
             input: InputPipeline::default(),
             path: OrderedPath::default(),
@@ -1241,7 +1240,6 @@ impl DabGenerator {
         preview.dry_completion = None;
         preview.corners = None;
         preview.corner_points.clear();
-        preview.emitted_ink.clear();
         preview
     }
 
@@ -1406,17 +1404,6 @@ impl DabGenerator {
         });
         if s_cur < starts.len() && let Some(first) = self.records.iter_mut().find(|r| r.copies > 0) { first.run_start = true; }
     }
-    fn note_emitted_ink(&mut self, index: usize, pose: DynamicPoint, brush: &BrushSnapshot) {
-        if self.taper.is_none() && (self.ink_cursor.current.is_some() || pose.base_ink.is_some()) {
-            self.emitted_ink.push((index, self.pose_colors(pose, brush)));
-        }
-    }
-    pub(crate) fn emitted_ink_at(&self, index: usize, cursor: &mut usize) -> Option<[[f32; 4]; 2]> {
-        while self.emitted_ink.get(*cursor).is_some_and(|&(i, _)| i < index) { *cursor += 1; }
-        let &(i, ink) = self.emitted_ink.get(*cursor)?;
-        (i == index).then(|| { *cursor += 1; ink })
-    }
-    pub(crate) fn clear_emitted_ink(&mut self) { self.emitted_ink.clear(); }
 
     pub(crate) fn append_points(&mut self, points: &[StrokePoint], brush: &BrushSnapshot, ending: bool, output: &mut Vec<Dab>) -> Rect {
         self.append_points_checked(points, &[], brush, ending, output, |_, _| true)
@@ -3042,6 +3029,12 @@ impl DabGenerator {
         let [held_tilt, held_seed] = if self.contact_link == ContactLink::Motion { [0.; 2] }
             else { [contact_tilt, bleed.map_or((self.stroke_seed & 65535) as f32, |b| b.1)] };
         let colors = self.pose_colors(point, brush);
+        let down_colors = [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear];
+        let live = if self.child_ink.is_none() && colors != down_colors {
+            layer_render::DabLive::default().with_base_colors(Some(colors))
+        } else {
+            Default::default()
+        };
         let dab = Dab {
             center,
             radii,
@@ -3077,7 +3070,7 @@ impl DabGenerator {
             } else if brush.execution == layer_core::BrushExecution::Watercolor {
                 [elapsed_dt, prev_pressure, tilt_direction, lean.sin()]
             } else { [0.; 4] },
-            live: Default::default(),
+            live,
         };
         let grain_frame = brush.grain.as_ref().zip(grain_eligibility).and_then(|(grain, eg)| {
             (eg.follows_stroke() || eg.contact).then(|| {
@@ -3252,7 +3245,6 @@ impl DabGenerator {
             include_dab(damage, dab);
             if connect { self.last_contact = Some(dab); }
             self.path.emitted_copies = self.path.emitted_copies.saturating_add(1);
-            self.note_emitted_ink(output.len(), evaluated.pose, brush);
             output.push(dab);
         }
         (copy_seed, count)
@@ -3562,7 +3554,6 @@ impl DabGenerator {
                     return;
                 }
                 include_dab(damage, dab);
-                self.note_emitted_ink(output.len(), evaluated.pose, brush);
                 output.push(dab);
                 self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1, false);
             }
@@ -3615,7 +3606,6 @@ impl DabGenerator {
                 }
                 let tap = self.imprint(rest.pose, brush);
                 include_dab(&mut damage, tap.dab);
-                self.note_emitted_ink(output.len(), tap.pose, brush);
                 output.push(tap.dab);
                 self.record_contact(tap.pose, tap.variant, tap.index, 0, 1, true);
             }

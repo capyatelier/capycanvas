@@ -5616,7 +5616,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let generated = self.dabs.len();
         let mut kept = start;
         let track_ink = active.taper.is_none();
-        let mut ink_cursor = 0usize;
+        let check_corners = crate::brush::sharpens(&active.brush);
         let mut refused_mask: Option<Vec<bool>> = None;
         let mut start_offsets = Vec::new();
         let total_whole = active.room.whole().saturating_add(active.extra_targets.iter().map(|e| e.room.whole()).sum::<usize>());
@@ -5660,13 +5660,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     if slot == 0 && !track_ink { start_offsets.push(kept - start); }
                 }
                 if track_ink && !dab.is_second_tip() && !dab.is_completion()
+                    && !(check_corners && crate::brush::is_corner_dab(&dab))
                     && crate::live_edit::live_dab_is_fed(&active.style, &dab)
                 {
-                    if let Some(ink) = self.dab_generator.emitted_ink_at(index, &mut ink_cursor) {
-                        active.last_fed_ink = Some(ink);
-                    } else if active.last_fed_ink.is_none() && !crate::brush::is_corner_dab(&dab) {
-                        active.last_fed_ink = Some([active.brush.color_rgba_linear, active.brush.color_dynamics.secondary_color_rgba_linear]);
-                    }
+                    active.last_fed_ink = Some(dab.live.base_colors().unwrap_or([
+                        active.brush.color_rgba_linear,
+                        active.brush.color_dynamics.secondary_color_rgba_linear,
+                    ]));
                 }
                 self.dabs[kept] = dab;
                 kept += 1;
@@ -5674,9 +5674,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         if refused_mask.is_some() || !start_offsets.is_empty() {
             self.dab_generator.apply_admitted_records(refused_mask.as_deref(), &start_offsets);
-        }
-        if track_ink {
-            self.dab_generator.clear_emitted_ink();
         }
         self.dabs.truncate(kept);
         if active.room.refused && !refused {
@@ -22655,6 +22652,110 @@ mod tests {
     }
 
     #[test]
+    fn dab_live_base_colors_absent_shifted_return_to_down_and_refused_tail() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let green = [0.0, 0.85, 0.15, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+
+        for taper in [layer_core::TaperMode::Off, layer_core::TaperMode::Fixed] {
+            let (mut input, mut eng) = engine("base-colors-return-to-down", 512, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let mut brush = default_brush(DefaultBrushPreset::GPen);
+            brush.diameter = 16.0;
+            brush.flow = 0.8;
+            brush.color_rgba_linear = red;
+            brush.color_dynamics.stamp_hue_jitter = 0.3;
+            brush.stabilization.strength = 0.0;
+            brush.taper = layer_core::BrushTaper { mode: taper, fixed_widths: [2.0, 2.0], ..Default::default() };
+            eng.set_paint_color(red_color);
+            eng.set_brush(brush.clone()).unwrap();
+
+            for (seq, phase, x, col) in [
+                (1, PenPhase::Down, 24.0, None),
+                (2, PenPhase::Move, 64.0, None),
+                (3, PenPhase::Move, 112.0, Some(blue)),
+                (4, PenPhase::Move, 160.0, Some(red)),
+                (5, PenPhase::Up, 200.0, None),
+            ] {
+                let ev = PenEvent {
+                    sequence: seq,
+                    timestamp_ns: seq * 8_000_000,
+                    phase,
+                    surface_position: Point { x, y: 64.0 },
+                    pressure: 0.9,
+                    ..event(seq, phase, x)
+                };
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(c) = col {
+                    eng.queue_ink_change(ev, StrokeInk { color: c, ..StrokeInk::from_brush(&brush) });
+                }
+            }
+            eng.render_frame_at(64_000_000).unwrap();
+            let dabs = &eng.backend.persistent;
+            let main_dabs: Vec<Dab> = dabs.iter().copied().filter(|d| !d.is_second_tip() && !d.is_completion()).collect();
+            assert!(!main_dabs.is_empty());
+            assert_eq!(main_dabs.first().unwrap().live.base_colors(), None, "{taper:?}: unchanged Down print stays absent");
+            assert!(main_dabs.iter().any(|d| d.live.base_colors().is_some_and(|p| p[0] == blue)), "{taper:?}: changed blue print carries straight base");
+            assert_eq!(main_dabs.last().unwrap().live.base_colors(), None, "{taper:?}: return to Down may be absent");
+            assert_eq!(eng.take_used_colors().collect::<Vec<_>>(), vec![red_color], "{taper:?}: red->blue->red ends red");
+            assert_eq!(eng.live_edit_accepted_brush().unwrap().color_rgba_linear, red);
+
+            assert_eq!(
+                eng.settle_last_stroke(crate::LiveBrushEdit::ink_color(false, [green[0], green[1], green[2]])),
+                crate::LiveEditSubmitResult::Accepted,
+            );
+            eng.render_frame_at(80_000_000).unwrap();
+            let job = eng.take_live_edit_dab_job().expect("live edit job");
+            let wire = crate::LiveEditDabJob::decode_reply(
+                crate::live_edit_dabs_worker_job(job.encode_request().unwrap()),
+            ).0.unwrap().0;
+            let direct = job.run().0.unwrap().0;
+            assert_eq!(direct, wire, "{taper:?}: worker round-trip matches direct including base_colors");
+            let first_shifted = direct.iter().find(|d| !d.is_second_tip() && !d.is_completion()).unwrap();
+            assert!(first_shifted.live.has_colors, "{taper:?}: shift marks even otherwise unmarked Down pose");
+            assert_ne!(first_shifted.live.base_colors().unwrap()[0], red);
+        }
+
+        let (mut r_in, mut r_eng) = engine("refused-tail-keeps-red", 512, 256);
+        r_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = 16.0;
+        brush.flow = 0.8;
+        brush.color_rgba_linear = red;
+        brush.stabilization.strength = 0.0;
+        r_eng.set_paint_color(red_color);
+        r_eng.set_brush(brush.clone()).unwrap();
+        for (seq, phase, x) in [(1, PenPhase::Down, 24.0), (2, PenPhase::Move, 64.0), (3, PenPhase::Move, 224.0)] {
+            let ev = PenEvent { sequence: seq, timestamp_ns: seq * 8_000_000, phase, surface_position: Point { x, y: 64.0 }, pressure: 0.9, ..event(seq, phase, x) };
+            r_in.push(ev).unwrap();
+            r_eng.capture_queued_contact(ev);
+        }
+        r_eng.render_frame_at(24_000_000).unwrap();
+        r_eng.active_stroke.as_mut().unwrap().room.added.insert([0, 0]);
+        r_eng.active_stroke.as_mut().unwrap().room.free = 0;
+        for (seq, phase, x, col) in [(4, PenPhase::Move, 276.0, None), (5, PenPhase::Move, 340.0, Some(blue))] {
+            let ev = PenEvent { sequence: seq, timestamp_ns: seq * 8_000_000, phase, surface_position: Point { x, y: 64.0 }, pressure: 0.9, ..event(seq, phase, x) };
+            r_in.push(ev).unwrap();
+            r_eng.capture_queued_contact(ev);
+            if let Some(c) = col { r_eng.queue_ink_change(ev, StrokeInk { color: c, ..StrokeInk::from_brush(&brush) }); }
+        }
+        r_eng.render_frame_at(48_000_000).unwrap();
+        assert_eq!(
+            r_eng.active_stroke.as_ref().unwrap().last_fed_ink,
+            Some([red, brush.color_dynamics.secondary_color_rgba_linear]),
+            "refused blue moves leave active last_fed_ink at red",
+        );
+        let up = PenEvent { sequence: 6, timestamp_ns: 48_000_000, phase: PenPhase::Up, surface_position: Point { x: 380.0, y: 64.0 }, pressure: 0.9, ..event(6, PenPhase::Up, 380.0) };
+        r_in.push(up).unwrap();
+        r_eng.capture_queued_contact(up);
+        r_eng.render_frame_at(64_000_000).unwrap();
+        assert_eq!(r_eng.take_used_colors().collect::<Vec<_>>(), vec![red_color], "refused blue tail leaves last fed color at red");
+        assert!(r_eng.live_edit_accepted_brush().is_none());
+    }
+
+    #[test]
     fn dry_color_live_edit_shifts_oklab_preserves_alpha_hdr_other_slot_and_matches_tapered_live_worker_replay() {
         let dab_bits = |d: Dab| {
             [
@@ -23302,7 +23403,7 @@ mod tests {
                 previous: [0.0; 4],
                 contact: [1.0, 0.0, 0.0, 0.0],
                 previous_contact: [0.0; 4],
-                live: layer_render::DabLive { size_scale, run_start },
+                live: layer_render::DabLive { size_scale, run_start, ..Default::default() },
             };
             if second { dab = dab.as_second_tip(); }
             dab
@@ -23331,13 +23432,28 @@ mod tests {
         eng.active_stroke.as_mut().unwrap().room.free = 0;
 
         let start = eng.dabs.len();
-        eng.dabs.push(make_dab(320.0, 0.25, 2.0, true, false));
-        eng.dabs.push(make_dab(64.0, 0.75, 3.0, false, false));
+        let refused_pair = [[0.1, 0.2, 0.9, 1.0], [0.9, 0.8, 0.1, 1.0]];
+        let kept_pair = [[0.2, 0.8, 0.3, 1.0], [0.4, 0.1, 0.7, 1.0]];
+        let mut refused_d = make_dab(320.0, 0.25, 2.0, true, false);
+        refused_d.live = refused_d.live.with_base_colors(Some(refused_pair));
+        let mut kept_d = make_dab(64.0, 0.75, 3.0, false, false);
+        kept_d.live = kept_d.live.with_base_colors(Some(kept_pair));
+        eng.dabs.push(refused_d);
+        eng.dabs.push(kept_d);
         assert!(eng.admit_stroke_dabs(start));
         assert_eq!(eng.dabs.len(), start + 1);
-        assert_eq!(eng.dabs[start].live, layer_render::DabLive { size_scale: 3.0, run_start: true });
+        assert_eq!(eng.dabs[start].live, layer_render::DabLive { size_scale: 3.0, run_start: true, ..Default::default() }.with_base_colors(Some(kept_pair)));
+        assert_eq!(eng.active_stroke.as_ref().unwrap().last_fed_ink, Some(kept_pair));
         assert_eq!(eng.dabs[start].flow, 0.75);
         assert!(!eng.active_stroke.as_ref().unwrap().pending_start[0]);
+
+        let p_refused_tail = eng.dabs.len();
+        let mut tail_d = make_dab(320.0, 0.9, 1.0, false, false);
+        tail_d.live = tail_d.live.with_base_colors(Some(refused_pair));
+        eng.dabs.push(tail_d);
+        assert!(eng.admit_stroke_dabs(p_refused_tail));
+        assert_eq!(eng.dabs.len(), p_refused_tail);
+        assert_eq!(eng.active_stroke.as_ref().unwrap().last_fed_ink, Some(kept_pair), "refused tail must not advance last_fed_ink");
 
         let p1 = eng.dabs.len();
         eng.dabs.push(make_dab(320.0, 0.2, 2.5, true, false));
@@ -23360,13 +23476,13 @@ mod tests {
         let p2 = eng.dabs.len();
         eng.dabs.push(make_dab(64.0, 0.9, 1.8, false, false));
         assert!(!eng.admit_stroke_dabs(p2));
-        assert_eq!(eng.dabs[p2].live, layer_render::DabLive { size_scale: 1.8, run_start: true });
+        assert_eq!(eng.dabs[p2].live, layer_render::DabLive { size_scale: 1.8, run_start: true, ..Default::default() });
         assert_eq!(eng.active_stroke.as_ref().unwrap().pending_start, [false, true]);
 
         let p3 = eng.dabs.len();
         eng.dabs.push(make_dab(64.0, 0.6, 1.4, false, true));
         assert!(!eng.admit_stroke_dabs(p3));
-        assert_eq!(eng.dabs[p3].live, layer_render::DabLive { size_scale: 1.4, run_start: true });
+        assert_eq!(eng.dabs[p3].live, layer_render::DabLive { size_scale: 1.4, run_start: true, ..Default::default() });
         assert_eq!(eng.active_stroke.as_ref().unwrap().pending_start, [false, false]);
 
         let mut tapered = layer_core::BrushSnapshot {
@@ -23409,14 +23525,14 @@ mod tests {
         t_eng.dabs[t_start + 3] = make_dab(64.0, 0.8, 3.5, false, false);
         assert!(t_eng.admit_stroke_dabs(t_start));
         assert!(!t_eng.dabs[t_start].live.run_start, "ordinary opening stays unmarked");
-        assert_eq!(t_eng.dabs[t_start + 2].live, layer_render::DabLive { size_scale: 3.5, run_start: true });
+        assert_eq!(t_eng.dabs[t_start + 2].live, layer_render::DabLive { size_scale: 3.5, run_start: true, ..Default::default() });
         assert_eq!(t_eng.dabs[t_start + 2].flow, 0.8);
         let t_end = t_eng.dabs.len();
         t_eng.active_stroke.as_mut().unwrap().taper.as_mut().unwrap().stage(&mut t_eng.dab_generator, t_eng.dabs.drain(t_start..t_end), 2);
         let mut released = Vec::new();
         t_eng.active_stroke.as_mut().unwrap().taper.as_mut().unwrap().seal();
         t_eng.active_stroke.as_mut().unwrap().taper.as_mut().unwrap().release(&t_eng.dab_generator, &tapered, Release::All, |s| released.extend_from_slice(s));
-        assert!(released.iter().any(|d| d.live == layer_render::DabLive { size_scale: 3.5, run_start: true }), "tapered surviving copy keeps live mark and scale through release");
+        assert!(released.iter().any(|d| d.live == layer_render::DabLive { size_scale: 3.5, run_start: true, ..Default::default() }), "tapered surviving copy keeps live mark and scale through release");
     }
 
     #[test]

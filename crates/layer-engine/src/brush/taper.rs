@@ -1563,6 +1563,8 @@ impl DabGenerator {
         let heading = ContactLink::of(brush);
         let shaped_dab = |e: &EvaluatedDab, s| if dry { e.dab } else { self.copy_contact(e, brush, 0, s).0 };
         let thinning = resolution.preview;
+        let down_colors = [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear];
+        let check_corners = sharpens(brush);
         let mut linked = previous.map(|(_, dab)| dab);
         let mut prev_end = previous.map(|(r, _)| (r.pose, r.variant, r.index, profile.transfer(r.pose.stroke_distance, r.peak, r.reach)));
         let mut push = |linked: &mut Option<Dab>, prev_end: &mut Option<(DynamicPoint, u32, u32, Option<Transfer>)>, mut dab: Dab, curr_end: (DynamicPoint, u32, u32, Option<Transfer>), output: &mut Vec<Dab>| {
@@ -1574,10 +1576,16 @@ impl DabGenerator {
                 dab.previous_contact[0] = contact;
             }
             if let Some(slot) = last_fed.as_deref_mut()
-                && dab.color_rgba_linear[3] > 0.0
-                && if dry { dab.contact[0] > 0.0 } else { dab.flow > 0.0 }
+                && !dab.is_second_tip()
+                && !dab.is_completion()
+                && !(check_corners && is_corner_dab(&dab))
+                && if dry {
+                    dab.contact[0] > 0.0 && dab.color_rgba_linear[3] > 0.0
+                } else {
+                    layer_render::stamp_dab_is_fed(brush.rendering.accumulation, &dab)
+                }
             {
-                *slot = Some(self.pose_colors(curr_end.0, brush));
+                *slot = Some(dab.live.base_colors().unwrap_or(down_colors));
             }
             *linked = Some(dab);
             *prev_end = Some(curr_end);

@@ -1085,7 +1085,7 @@ struct LiveEditInkSuffix {
     #[serde(default)] orig_rates: [f32; 2],
 }
 
-type PackedDab = ([f32; 32], f32, f32, bool);
+type PackedDab = ([f32; 32], f32, f32, bool, Option<[[f32; 4]; 2]>);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LiveEditDabReply {
@@ -1101,10 +1101,10 @@ fn pack_dab(d: Dab) -> PackedDab {
         d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
         d.contact[0], d.contact[1], d.contact[2], d.contact[3],
         d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
-    ], d.dilution, d.live.size_scale, d.live.run_start)
+    ], d.dilution, d.live.size_scale, d.live.run_start, d.live.base_colors())
 }
 
-fn unpack_dab((w, dilution, size_scale, run_start): PackedDab) -> Dab {
+fn unpack_dab((w, dilution, size_scale, run_start, colors): PackedDab) -> Dab {
     Dab {
         center: layer_core::Point { x: w[0], y: w[1] },
         radii: [w[2], w[3]],
@@ -1119,7 +1119,7 @@ fn unpack_dab((w, dilution, size_scale, run_start): PackedDab) -> Dab {
         contact: [w[24], w[25], w[26], w[27]],
         previous_contact: [w[28], w[29], w[30], w[31]],
         dilution,
-        live: layer_render::DabLive { size_scale, run_start },
+        live: layer_render::DabLive { size_scale, run_start, ..Default::default() }.with_base_colors(colors),
     }
 }
 
@@ -1280,9 +1280,16 @@ pub(crate) fn live_frame_for_restore(
 mod tests {
     use super::*;
 
-    fn bits(dab: Dab) -> ([u32; 32], u32, u32, bool) {
-        let (values, dilution, size_scale, run_start) = pack_dab(dab);
-        (values.map(f32::to_bits), dilution.to_bits(), size_scale.to_bits(), run_start)
+    #[allow(clippy::type_complexity)]
+    fn bits(dab: Dab) -> ([u32; 32], u32, u32, bool, Option<[[u32; 4]; 2]>) {
+        let (values, dilution, size_scale, run_start, colors) = pack_dab(dab);
+        (
+            values.map(f32::to_bits),
+            dilution.to_bits(),
+            size_scale.to_bits(),
+            run_start,
+            colors.map(|p| p.map(|c| c.map(f32::to_bits))),
+        )
     }
 
     fn rich_stroke_points() -> Vec<layer_core::StrokePoint> {
@@ -1347,6 +1354,7 @@ mod tests {
 
     #[test]
     fn dab_wire_pack_preserves_every_field() {
+        let pair = [[0.25, 0.5, 0.75, 1.0], [0.1, 0.9, 0.3, 0.8]];
         let dab = Dab {
             center: layer_core::Point { x: 1.0, y: 2.0 },
             radii: [3.0, 4.0],
@@ -1360,18 +1368,20 @@ mod tests {
             previous: [21.0, 22.0, 23.0, 24.0],
             contact: [25.0, 26.0, 27.0, 28.0],
             previous_contact: [29.0, 30.0, 31.0, 32.0],
-            live: layer_render::DabLive { size_scale: 1.5, run_start: true },
+            live: layer_render::DabLive { size_scale: 1.5, run_start: true, ..Default::default() }.with_base_colors(Some(pair)),
         };
         let packed = pack_dab(dab);
         let unpacked = unpack_dab(packed);
         assert_eq!(unpacked, dab);
-        assert_eq!(bits(unpacked).0, bits(dab).0);
-        assert_eq!(bits(unpacked).1, bits(dab).1);
+        assert_eq!(bits(unpacked), bits(dab));
         assert_eq!(unpacked.live.size_scale.to_bits(), 1.5_f32.to_bits());
         assert!(unpacked.live.run_start);
+        assert_eq!(unpacked.live.base_colors(), Some(pair));
         let plain = Dab { live: Default::default(), ..dab };
         assert_eq!(bits(unpack_dab(pack_dab(plain))).0, bits(dab).0);
         assert_eq!(unpack_dab(pack_dab(plain)).live, layer_render::DabLive::default());
+        assert_eq!(unpack_dab(pack_dab(plain)).live.base_colors(), None);
+        assert_eq!(bits(unpack_dab(pack_dab(plain))).4, None);
     }
 
     #[test]

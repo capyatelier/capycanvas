@@ -185,12 +185,28 @@ pub struct PaperOverlay {
 #[repr(C)]
 pub struct DabLive {
     pub size_scale: f32,
+    pub colors: [[f32; 4]; 2],
     pub run_start: bool,
+    pub has_colors: bool,
 }
 
 impl Default for DabLive {
     fn default() -> Self {
-        Self { size_scale: 1.0, run_start: false }
+        Self { size_scale: 1.0, colors: [[0.0; 4]; 2], run_start: false, has_colors: false }
+    }
+}
+
+impl DabLive {
+    pub fn base_colors(self) -> Option<[[f32; 4]; 2]> {
+        self.has_colors.then_some(self.colors)
+    }
+
+    pub fn with_base_colors(mut self, colors: Option<[[f32; 4]; 2]>) -> Self {
+        match colors {
+            Some(pair) => { self.colors = pair; self.has_colors = true; }
+            None => { self.colors = [[0.0; 4]; 2]; self.has_colors = false; }
+        }
+        self
     }
 }
 
@@ -3396,7 +3412,8 @@ mod tests {
 
     #[test]
     fn brush_contact_layout_includes_swept_pose_and_sensor_values() {
-        assert_eq!(std::mem::size_of::<Dab>(), 140);
+        assert_eq!(std::mem::size_of::<DabLive>(), 40);
+        assert_eq!(std::mem::size_of::<Dab>(), 172);
         assert_eq!(std::mem::align_of::<Dab>(), 4);
         assert_eq!(std::mem::offset_of!(Dab, previous), 80);
         assert_eq!(std::mem::offset_of!(Dab, contact), 96);
