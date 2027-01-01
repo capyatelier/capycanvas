@@ -2998,6 +2998,7 @@ impl InputRouter {
         }
         let device_id = batch.device().id;
         let tool_id = batch.contact();
+        let source = ctk::PenHandoffSource { device_id, contact: tool_id, tool_kind: batch.tool() as u8 };
         let scale = scale.max(f32::EPSILON);
         let logical = |sample: &ValidatedSample| [sample.position[0] / scale, sample.position[1] / scale];
         let (first, last) = (*batch.first(), *batch.last());
@@ -3010,13 +3011,13 @@ impl InputRouter {
                 let mut route = PenRoute::Content;
                 let mut dismiss: Arc<[ctk_scene::SurfaceId]> = Arc::default();
                 if first.phase == PenPhase::Down {
-                    let (r, d) = self.route_pen_down(tool_id, logical(&first), first.tilt, scale, modifiers, press_grant, pinned, first.time_ns, &mut *emit);
+                    let (r, d) = self.route_pen_down(source, logical(&first), first.tilt, scale, modifiers, press_grant, pinned, first.time_ns, &mut *emit);
                     route = r;
                     dismiss = d;
                     was_ignored = self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored());
                 }
                 if first.phase != PenPhase::Down || (batch.samples().len() > 1 && last.phase != PenPhase::Down) {
-                    let next = self.route_pen(tool_id, last.phase, logical(&last), last.tilt, scale, modifiers, last.time_ns, &mut *emit);
+                    let next = self.route_pen(source, last.phase, logical(&last), last.tilt, scale, modifiers, (first.time_ns, last.time_ns), &mut *emit);
                     route = match (route, next) {
                         (PenRoute::Content, PenRoute::Content) => PenRoute::Content,
                         (PenRoute::Consumed, _) | (_, PenRoute::Consumed) => PenRoute::Consumed,
@@ -3101,18 +3102,20 @@ impl InputRouter {
 
     #[allow(clippy::too_many_arguments)]
     fn route_pen_down(
-        &mut self, tool_id: u64, position_logical: [f32; 2], tilt: [f32; 2], scale: f32, modifiers: KeyModifiers,
+        &mut self, source: ctk::PenHandoffSource, position_logical: [f32; 2], tilt: [f32; 2], scale: f32, modifiers: KeyModifiers,
         press_grant: Option<PressGrant>, pinned: Option<&Arc<PresentedHitSnapshot>>, input_ns: u64, mut emit: impl FnMut(RouterAction),
     ) -> (PenRoute, Arc<[ctk_scene::SurfaceId]>) {
+        let tool_id = source.contact;
         self.sync_palm();
         if let Some(old_pos) = self.pen_captures.get(&tool_id).map(|c| c.pos) {
-            if self.route_pen(tool_id, PenPhase::Cancel, position_logical, tilt, scale, modifiers, input_ns, &mut emit) == PenRoute::Content {
+            if self.route_pen(source, PenPhase::Cancel, position_logical, tilt, scale, modifiers, (input_ns, input_ns), &mut emit) == PenRoute::Content {
                 emit(RouterAction::ContentEndHeldPens);
             } else {
                 self.cancel_pen_side_button(old_pos, input_ns);
             }
         }
         if !self.hits_ready(pinned) {
+            self.arbiter.clear_pen_handoff();
             self.pen_captures.insert(tool_id, ContactCapture::new(position_logical, CaptureTarget::Suppressed));
             return (PenRoute::Consumed, Arc::default());
         }
@@ -3203,22 +3206,24 @@ impl InputRouter {
     #[allow(clippy::too_many_arguments)]
     fn route_pen(
         &mut self,
-        tool_id: u64,
+        source: ctk::PenHandoffSource,
         phase: PenPhase,
         position_logical: [f32; 2],
         tilt: [f32; 2],
         scale: f32,
         modifiers: KeyModifiers,
-        input_ns: u64,
+        (first_ns, input_ns): (u64, u64),
         mut emit: impl FnMut(RouterAction),
     ) -> PenRoute {
+        let tool_id = source.contact;
         self.sync_palm();
         match phase {
             PenPhase::Move => {
                 if self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored()) {
+                    self.arbiter.clear_pen_handoff();
                     return PenRoute::Consumed;
                 }
-                let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Move, Some(position_logical), Some(tilt));
+                let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Move, Some(position_logical), Some(tilt), None);
                 let Some(capture) = self.pen_captures.get_mut(&tool_id) else {
                     return PenRoute::Content;
                 };
@@ -3258,7 +3263,7 @@ impl InputRouter {
             PenPhase::Up | PenPhase::Cancel => {
                 if self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored()) {
                     self.pen_captures.remove(&tool_id);
-                    let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Cancel, None, None);
+                    let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Cancel, None, None, None);
                     return PenRoute::Consumed;
                 }
                 let capture = self.pen_captures.remove(&tool_id);
@@ -3272,6 +3277,7 @@ impl InputRouter {
                     if phase == PenPhase::Up { PointerPhase::Up } else { PointerPhase::Cancel },
                     Some(pos),
                     Some(tilt),
+                    (phase == PenPhase::Up).then_some((source, input_ns)),
                 );
                 if phase == PenPhase::Up {
                     self.remember_hover(pos, PointerSource::Pen { tool_id }, modifiers);
@@ -3338,17 +3344,19 @@ impl InputRouter {
                     if target.is_ignored() || *target == CaptureTarget::Content {
                         self.pen_captures.remove(&tool_id);
                     } else {
+                        self.arbiter.clear_pen_handoff();
                         self.withdraw_content_hover(&mut emit);
                         return PenRoute::Consumed;
                     }
                 }
                 if !self.hits_ready(None) {
+                    self.arbiter.clear_pen_handoff();
                     self.withdraw_content_hover(&mut emit);
                     return PenRoute::Consumed;
                 }
                 let geometry = self.shared.shell.layout.load().palm_geometry();
                 let active = self.active_touch_positions();
-                let actions = self.arbiter.observe_pen_hover_with_touches(position_logical, Some(tilt), geometry, &active);
+                let actions = self.arbiter.observe_pen_hover(Some((source, first_ns)), position_logical, Some(tilt), geometry, &active);
                 self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
                 if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
@@ -3397,7 +3405,7 @@ impl InputRouter {
 
     fn pen_leave(&mut self, tool_id: u64, input_ns: u64, mut emit: impl FnMut(RouterAction)) {
         self.arbiter.end_pen_hover();
-        let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Leave, None, None);
+        let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Leave, None, None, None);
         self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
         let was_over_chrome = std::mem::take(&mut self.pen_over_chrome);
         self.cancel_pen_side_button([0.0, 0.0], input_ns);
@@ -11537,5 +11545,186 @@ mod tests {
         assert!(send_pen(&mut tiltless, content_input::ToolKind::Pen, PenPhase::Move, pen_move, [0.0, 0.0], 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
         let _ = send_touch(&mut tiltless, 1, PointerPhase::Down, rail, 30);
         assert!(drain_ui(&mut tiltless).is_empty(), "tiltless pen stays unknown and suppresses 225 deg rail");
+
+        let make_scaled = |rail_rect: Rect| {
+            let mut f = RouterFixture::new();
+            f.router.store_layout(ShellLayout {
+                geometry_epoch: 1,
+                size: SurfaceSize::Logical([960, 600]),
+                scale: 2.0,
+                configured: true,
+                ..ShellLayout::default()
+            }, 1, |_| {});
+            let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let id = b.push(rail_rect, true, None);
+            let mut regions = b.build();
+            for r in Arc::make_mut(&mut regions.0) {
+                if r.id == id { r.live_adjustment = true; }
+            }
+            let _ = f.shared.ui.install_presented(SampledPresentation {
+                snapshot: PresentedHitSnapshot {
+                    scene_seq: 1,
+                    regions: Arc::new(regions),
+                    geometry_generation: 1,
+                    ..PresentedHitSnapshot::default()
+                },
+                direct_scroll_targets: Vec::new(),
+            });
+            f.shared.ui.set_palm(PresentedPalm {
+                policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Auto, ignore_fingers_on_controls: false },
+                pen_seen: true,
+            });
+            f
+        };
+        let send_pen_s = |f: &mut RouterFixture, (dev, contact, tool): (u64, u64, content_input::ToolKind), samples: &[(PenPhase, [f32; 2], [f32; 2], u64)]| {
+            let device = Arc::new(InputDevice::pen(dev, Default::default(), Default::default(), 1));
+            let built: Vec<_> = samples.iter().map(|&(phase, pos, tilt, time_ns)| Sample {
+                position: pos,
+                pressure: if phase == PenPhase::Hover { 0.0 } else { 0.5 },
+                tilt,
+                twist: 0.0,
+                distance: if phase == PenPhase::Hover { 0.2 } else { 0.0 },
+                time_ns,
+                phase,
+                estimate: None,
+            }).collect();
+            let meta = BatchMeta::new(device, contact, tool, content_input::SampleFlags::NONE, built.last().unwrap().time_ns);
+            let batches = f.normalizers.entry(contact).or_default().normalize_real(meta, &built);
+            let mut acts = Vec::new();
+            for batch in batches {
+                acts.extend(f.send(RouterInput::Contact(ContactInput { batch, scale: 2.0, modifiers: KeyModifiers::default(), press_grant: None })));
+            }
+            acts
+        };
+        let send_touch_s = |f: &mut RouterFixture, slot: i32, phase: PointerPhase, phys: [f32; 2], time_ns: u64| {
+            f.send(RouterInput::Touch {
+                scale: 2.0,
+                contacts: vec![TouchInput { slot, phase, position_logical: Some([phys[0] * 0.5, phys[1] * 0.5]), press_grant: None, time: InputTimestamp::same(time_ns) }],
+            })
+        };
+
+        let right_rail = Rect::new(912.0, 100.0, 48.0, 300.0);
+        let left_rail_s = Rect::new(0.0, 100.0, 48.0, 300.0);
+        let clear_r = [0.349_f32, 0.0];
+        let clear_l = [-0.349_f32, 0.0];
+        let unclear = [0.0_f32, 0.349];
+
+        for (label, up_pt, finger_pt, batched) in [
+            ("B6 single", [1800.0, 308.5], [1872.9, 344.8], false),
+            ("B6 batched", [1800.0, 308.5], [1872.9, 344.8], true),
+            ("B9 single", [1832.0, 296.5], [1872.9, 332.8], false),
+        ] {
+            for tool in [content_input::ToolKind::Pen, content_input::ToolKind::Eraser] {
+                let mut f = make_scaled(right_rail);
+                let id = (541, 1, tool);
+                let _ = send_pen_s(&mut f, id, &[(PenPhase::Down, [1872.0, 351.5], clear_r, 10 * ms)]);
+                let _ = send_pen_s(&mut f, id, &[(PenPhase::Move, up_pt, clear_r, 20 * ms)]);
+                let _ = send_pen_s(&mut f, id, &[(PenPhase::Up, up_pt, clear_r, 30 * ms)]);
+                let _ = drain_ui(&mut f);
+                if batched {
+                    let _ = send_pen_s(&mut f, id, &[
+                        (PenPhase::Hover, up_pt, unclear, 30 * ms),
+                        (PenPhase::Hover, [up_pt[0] - 0.1, up_pt[1] + 0.1], unclear, 38 * ms),
+                    ]);
+                } else {
+                    let _ = send_pen_s(&mut f, id, &[(PenPhase::Hover, up_pt, unclear, 30 * ms)]);
+                    let _ = send_pen_s(&mut f, id, &[(PenPhase::Hover, [up_pt[0] - 0.1, up_pt[1] + 0.1], unclear, 38 * ms)]);
+                }
+                let _ = send_pen_s(&mut f, id, &[(PenPhase::Hover, [up_pt[0] - 0.2, up_pt[1] + 0.2], unclear, 55 * ms)]);
+                let _ = drain_ui(&mut f);
+                let _ = send_touch_s(&mut f, 1, PointerPhase::Down, finger_pt, 80 * ms);
+                let _ = send_touch_s(&mut f, 1, PointerPhase::Move, [finger_pt[0], finger_pt[1] + 31.0], 100 * ms);
+                let _ = send_touch_s(&mut f, 1, PointerPhase::Up, [finger_pt[0], finger_pt[1] + 31.0], 120 * ms);
+                let msgs = drain_ui(&mut f);
+                assert!(msgs.is_empty(), "{label} {tool:?}: continuous hover must keep Right hand and suppress finger, got count={}", msgs.len());
+                let _ = f.send(RouterInput::ContactLeave { contact: 1, time_ns: 200 * ms });
+                let _ = drain_ui(&mut f);
+                let _ = send_touch_s(&mut f, 2, PointerPhase::Down, finger_pt, 220 * ms);
+                let after_exit = drain_ui(&mut f);
+                assert!(after_exit.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })),
+                    "{label} {tool:?}: after Exit with no anchor, finger reaches rail again");
+            }
+        }
+
+        let mut paper = make_scaled(right_rail);
+        let pid = (541, 1, content_input::ToolKind::Pen);
+        assert!(send_pen_s(&mut paper, pid, &[(PenPhase::Down, [1600.0, 308.5], clear_r, 10 * ms)]).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        let _ = send_pen_s(&mut paper, pid, &[(PenPhase::Up, [1800.0, 308.5], clear_r, 30 * ms)]);
+        let _ = send_pen_s(&mut paper, pid, &[(PenPhase::Hover, [1800.0, 308.5], unclear, 30 * ms)]);
+        let _ = drain_ui(&mut paper);
+        let _ = send_touch_s(&mut paper, 1, PointerPhase::Down, [1872.9, 344.8], 80 * ms);
+        assert!(drain_ui(&mut paper).is_empty(), "paper Up -> same-time unclear hover keeps Right hand");
+
+        let mut mirrored = make_scaled(left_rail_s);
+        let mid = (541, 1, content_input::ToolKind::Pen);
+        let _ = send_pen_s(&mut mirrored, mid, &[(PenPhase::Down, [48.0, 351.5], clear_l, 10 * ms)]);
+        let _ = send_pen_s(&mut mirrored, mid, &[(PenPhase::Up, [120.0, 308.5], clear_l, 30 * ms)]);
+        let _ = send_pen_s(&mut mirrored, mid, &[(PenPhase::Hover, [120.0, 308.5], unclear, 30 * ms)]);
+        let _ = drain_ui(&mut mirrored);
+        let _ = send_touch_s(&mut mirrored, 1, PointerPhase::Down, [47.1, 344.8], 80 * ms);
+        assert!(drain_ui(&mut mirrored).is_empty(), "mirrored Left hand survives same-time unclear hover");
+
+        let mut rev = make_scaled(right_rail);
+        let rid = (541, 1, content_input::ToolKind::Pen);
+        let _ = send_pen_s(&mut rev, rid, &[(PenPhase::Down, [1872.0, 351.5], clear_r, 10 * ms)]);
+        let _ = send_pen_s(&mut rev, rid, &[(PenPhase::Up, [1800.0, 308.5], clear_r, 30 * ms)]);
+        let _ = send_pen_s(&mut rev, rid, &[(PenPhase::Hover, [1800.0, 308.5], unclear, 30 * ms)]);
+        let _ = send_pen_s(&mut rev, rid, &[(PenPhase::Hover, [1800.0, 308.5], clear_l, 40 * ms)]);
+        let _ = send_pen_s(&mut rev, rid, &[(PenPhase::Hover, [1800.0, 308.5], unclear, 50 * ms)]);
+        let _ = drain_ui(&mut rev);
+        let _ = send_touch_s(&mut rev, 1, PointerPhase::Down, [1872.9, 344.8], 80 * ms);
+        assert!(drain_ui(&mut rev).iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })),
+            "clear Left reversal inside same hover remembers Left across unclear move, admitting right rail");
+
+        for (case, hov_id, hov_time) in [
+            ("one tick late", (541, 1, content_input::ToolKind::Pen), 30 * ms + 1),
+            ("other device", (542, 1, content_input::ToolKind::Pen), 30 * ms),
+            ("other contact", (541, 2, content_input::ToolKind::Pen), 30 * ms),
+            ("other tool kind", (541, 1, content_input::ToolKind::Eraser), 30 * ms),
+        ] {
+            let mut f = make_scaled(right_rail);
+            let _ = send_pen_s(&mut f, (541, 1, content_input::ToolKind::Pen), &[(PenPhase::Down, [1872.0, 351.5], clear_r, 10 * ms)]);
+            let _ = send_pen_s(&mut f, (541, 1, content_input::ToolKind::Pen), &[(PenPhase::Up, [1800.0, 308.5], clear_r, 30 * ms)]);
+            let _ = drain_ui(&mut f);
+            let _ = send_pen_s(&mut f, hov_id, &[(PenPhase::Hover, [1800.0, 308.5], unclear, hov_time)]);
+            let _ = drain_ui(&mut f);
+            let _ = send_touch_s(&mut f, 1, PointerPhase::Down, [1872.9, 344.8], 80 * ms);
+            assert!(drain_ui(&mut f).iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })),
+                "{case}: must NOT inherit Right hand; B6 at 333.5 deg escapes unknown sector");
+        }
+
+        for teardown in ["cancel", "focus_loss"] {
+            let mut f = make_scaled(right_rail);
+            let id = (541, 1, content_input::ToolKind::Pen);
+            let _ = send_pen_s(&mut f, id, &[(PenPhase::Down, [1872.0, 351.5], clear_r, 10 * ms)]);
+            if teardown == "cancel" {
+                let _ = send_pen_s(&mut f, id, &[(PenPhase::Cancel, [1800.0, 308.5], clear_r, 30 * ms)]);
+            } else {
+                let _ = send_pen_s(&mut f, id, &[(PenPhase::Up, [1800.0, 308.5], clear_r, 30 * ms)]);
+                let _ = f.send(RouterInput::WindowFocus { focused: false, scale: 2.0, time: InputTimestamp::same(30 * ms) });
+                let _ = f.send(RouterInput::WindowFocus { focused: true, scale: 2.0, time: InputTimestamp::same(30 * ms) });
+            }
+            let _ = drain_ui(&mut f);
+            let _ = send_pen_s(&mut f, id, &[(PenPhase::Hover, [1800.0, 308.5], unclear, 30 * ms)]);
+            let _ = drain_ui(&mut f);
+            let _ = send_touch_s(&mut f, 1, PointerPhase::Down, [1872.9, 344.8], 80 * ms);
+            assert!(drain_ui(&mut f).iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })),
+                "{teardown}: handoff must be discarded");
+        }
+
+        let mut pred = make_scaled(right_rail);
+        let pid = (541, 1, content_input::ToolKind::Pen);
+        let _ = send_pen_s(&mut pred, pid, &[(PenPhase::Down, [1600.0, 308.5], clear_r, 10 * ms)]);
+        let _ = send_pen_s(&mut pred, pid, &[(PenPhase::Up, [1800.0, 308.5], clear_r, 30 * ms)]);
+        let pdev = Arc::new(InputDevice::pen(541, Default::default(), Default::default(), 1));
+        let pmeta = BatchMeta::new(pdev, 1, content_input::ToolKind::Pen, content_input::SampleFlags::PREDICTED, 30 * ms);
+        let psample = Sample { position: [1800.0, 308.5], pressure: 0.0, tilt: clear_l, twist: 0.0, distance: 0.2, time_ns: 30 * ms, phase: PenPhase::Hover, estimate: None };
+        for batch in pred.normalizers.entry(1).or_default().normalize_predicted(pmeta, &[psample]) {
+            let _ = pred.send(RouterInput::Contact(ContactInput { batch, scale: 2.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        }
+        let _ = send_pen_s(&mut pred, pid, &[(PenPhase::Hover, [1800.0, 308.5], unclear, 30 * ms)]);
+        let _ = drain_ui(&mut pred);
+        let _ = send_touch_s(&mut pred, 1, PointerPhase::Down, [1872.9, 344.8], 80 * ms);
+        assert!(drain_ui(&mut pred).is_empty(), "predicted batch between Up and Hover does not disturb handoff");
     }
 }

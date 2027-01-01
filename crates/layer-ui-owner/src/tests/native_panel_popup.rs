@@ -358,9 +358,9 @@ fn router_is_sole_palm_authority_for_live_canvas_hover_and_pen_pose() {
     let blend_r = app2.host.target_rect(TargetQuery::LayerBlend).expect("blend button");
     let blend_pt = [blend_r.x + blend_r.width * 0.5, blend_r.y + blend_r.height * 0.5];
     let diag_up_right = [blend_pt[0] + 40.0, blend_pt[1] - 40.0];
-    let mut unknown_probe = ctk::ContactArbiter::default();
-    unknown_probe.observe_pen_hover(diag_up_right, Some([0.0, 0.0]));
     let geom2 = shared2.shell.layout.load().palm_geometry();
+    let mut unknown_probe = ctk::ContactArbiter::default();
+    unknown_probe.observe_pen_hover(None, diag_up_right, Some([0.0, 0.0]), geom2, &[]);
     assert!(unknown_probe.in_palm_zone(blend_pt, geom2), "precondition: 225 deg down-left must lie inside Unknown-hand zone");
     send_pen(&mut router2, &mut norm2, PenPhase::Down, diag_up_right, [0.35, 0.0], 400 * ms);
     send_pen(&mut router2, &mut norm2, PenPhase::Up, diag_up_right, [0.35, 0.0], 420 * ms);

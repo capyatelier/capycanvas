@@ -221,6 +221,30 @@ impl TestRouter {
         (actions, out)
     }
 
+    pub(crate) fn pen_batch(
+        &mut self,
+        host: &mut WorkspaceHost,
+        (device_id, contact, tool): (u64, u64, layer_engine::ToolKind),
+        samples: &[ctk_runtime::router::Sample],
+        (vp, scale): ([f32; 2], f32),
+    ) -> (Vec<ctk_runtime::router::RouterAction>, crate::UiEventOutcome) {
+        let device = Arc::new(ctk_runtime::router::InputDevice::pen(device_id, Default::default(), Default::default(), 1));
+        let now_ns = samples.last().expect("sample").time_ns;
+        let meta = ctk_runtime::router::BatchMeta::new(device, contact, tool, layer_engine::SampleFlags::NONE, now_ns);
+        let batches = self.pen_normalizer.normalize_real(meta, samples);
+        let mut actions = Vec::new();
+        for batch in batches {
+            self.router.handle(ctk_runtime::router::RouterInput::Contact(ctk_runtime::router::ContactInput {
+                batch,
+                scale,
+                modifiers: ctk::KeyModifiers::default(),
+                press_grant: None,
+            }), |a| actions.push(a));
+        }
+        let out = self.drain(host, vp);
+        (actions, out)
+    }
+
     pub(crate) fn pen_leave(&mut self, host: &mut WorkspaceHost, vp: [f32; 2], now_ns: u64) -> crate::UiEventOutcome {
         self.router.handle(ctk_runtime::router::RouterInput::ContactLeave { contact: 1, time_ns: now_ns }, |_| {});
         self.pen_normalizer.reset();

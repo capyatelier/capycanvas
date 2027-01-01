@@ -924,6 +924,19 @@ pub enum TouchDecision { Allow, Suppress }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PenTouchAction { Continue, Cancel, CancelKeepView }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PenHandoffSource {
+    pub device_id: u64,
+    pub contact: u64,
+    pub tool_kind: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PenHandHandoff {
+    Pending { source: PenHandoffSource, hand: DrawingHand, up_ns: u64 },
+    Active { source: PenHandoffSource, hand: DrawingHand },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PenPose { pos: [f32; 2], auto_hand: Option<DrawingHand> }
 
@@ -937,6 +950,7 @@ pub struct ContactArbiter {
     policy: PalmPolicy,
     pen_seen: bool,
     pen_hovering: bool,
+    pen_handoff: Option<PenHandHandoff>,
     pen_contacts: Vec<(u64, Option<DrawingHand>)>,
     active_touches: Vec<u64>,
     suppressed_touches: Vec<u64>,
@@ -997,15 +1011,39 @@ impl ContactArbiter {
         actions
     }
 
-    pub fn observe_pen_hover(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>) {
-        self.pen_seen = true;
-        if !self.pen_active() { self.pen_hovering = true; }
-        self.record_pen_pose(pos, tilt.and_then(auto_hand_from_tilt));
-    }
+    pub fn clear_pen_handoff(&mut self) { self.pen_handoff = None; }
 
-    pub fn observe_pen_hover_with_touches(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
+    pub fn observe_pen_hover(
+        &mut self,
+        source: Option<(PenHandoffSource, u64)>,
+        pos: [f32; 2],
+        tilt: Option<[f32; 2]>,
+        geometry: PalmGeometry,
+        touches: &[(u64, [f32; 2])],
+    ) -> Vec<(u64, PenTouchAction)> {
         let entry = !self.pen_hovering && !self.pen_active();
-        self.observe_pen_hover(pos, tilt);
+        self.pen_seen = true;
+        let clear = tilt.and_then(auto_hand_from_tilt);
+        if self.pen_active() {
+            self.pen_handoff = None;
+            self.record_pen_pose(pos, clear);
+            return Vec::new();
+        }
+        let matched = match (self.pen_hovering, self.pen_handoff, source) {
+            (false, Some(PenHandHandoff::Pending { source: s, hand, up_ns }), Some((src, t))) if s == src && up_ns == t => Some((s, hand)),
+            (true, Some(PenHandHandoff::Active { source: s, hand }), Some((src, _))) if s == src => Some((s, hand)),
+            _ => None,
+        };
+        let carried = if let Some((source, hand)) = matched {
+            let resolved = clear.unwrap_or(hand);
+            self.pen_handoff = Some(PenHandHandoff::Active { source, hand: resolved });
+            Some(resolved)
+        } else {
+            self.pen_handoff = None;
+            clear
+        };
+        self.pen_hovering = true;
+        self.record_pen_pose(pos, carried);
         if entry { self.classify_active_touches(false, geometry, touches, |_| false) } else { Vec::new() }
     }
 
@@ -1014,7 +1052,7 @@ impl ContactArbiter {
     }
 
     pub fn on_pen_down_with(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])], spare: impl Fn(u64) -> bool) -> Vec<(u64, PenTouchAction)> {
-        self.on_pen_event(tool_id, PointerPhase::Down, Some(pos), tilt);
+        self.on_pen_event(tool_id, PointerPhase::Down, Some(pos), tilt, None);
         let allow_spare = !self.controls_ignored();
         let actions = self.classify_active_touches(true, geometry, touches, |id| allow_spare && spare(id));
         for &(id, act) in &actions {
@@ -1026,21 +1064,23 @@ impl ContactArbiter {
         actions
     }
 
-    pub fn end_pen_hover(&mut self) { self.pen_hovering = false; }
+    pub fn end_pen_hover(&mut self) { self.pen_hovering = false; self.pen_handoff = None; }
 
-    pub fn on_pen_event(&mut self, tool_id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, tilt: Option<[f32; 2]>) -> bool {
+    pub fn on_pen_event(&mut self, tool_id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, tilt: Option<[f32; 2]>, handoff: Option<(PenHandoffSource, u64)>) -> bool {
         let existing = self.pen_contacts.iter().position(|(id, _)| *id == tool_id);
         let saved = existing.and_then(|i| self.pen_contacts[i].1);
         let was_active = existing.is_some() || self.pen_hovering;
         let real_use = pos.is_some() || !matches!(phase, PointerPhase::Cancel | PointerPhase::Leave) || was_active;
         if real_use { self.pen_seen = true; }
+        let clear = tilt.and_then(auto_hand_from_tilt);
         let fallback = match phase {
             PointerPhase::Down => None,
             PointerPhase::Move => saved,
             _ => if existing.is_some() { saved } else { self.last_pen.and_then(|pen| pen.auto_hand) },
         };
-        let auto_hand = tilt.and_then(auto_hand_from_tilt).or(fallback);
+        let auto_hand = clear.or(fallback);
         if let Some(pos) = pos { self.record_pen_pose(pos, auto_hand); }
+        self.pen_handoff = None;
         match phase {
             PointerPhase::Down => {
                 self.pen_hovering = false;
@@ -1051,7 +1091,12 @@ impl ContactArbiter {
                 return true;
             }
             PointerPhase::Move => if let Some(i) = existing { self.pen_contacts[i].1 = auto_hand; } else { self.pen_contacts.push((tool_id, auto_hand)); }
-            PointerPhase::Up => if let Some(i) = existing { self.pen_contacts.remove(i); }
+            PointerPhase::Up => if let Some(i) = existing {
+                if pos.is_some() && let Some((source, up_ns)) = handoff && let Some(hand) = clear.or(saved) {
+                    self.pen_handoff = Some(PenHandHandoff::Pending { source, hand, up_ns });
+                }
+                self.pen_contacts.remove(i);
+            }
             PointerPhase::Cancel | PointerPhase::Leave => { if let Some(i) = existing { self.pen_contacts.remove(i); } self.pen_hovering = false; }
         }
         false
@@ -1104,6 +1149,7 @@ impl ContactArbiter {
     pub fn end_live_pens(&mut self) {
         self.pen_contacts.clear();
         self.pen_hovering = false;
+        self.pen_handoff = None;
     }
 }
 

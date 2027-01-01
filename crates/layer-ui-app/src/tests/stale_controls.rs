@@ -15456,6 +15456,134 @@ fn auto_hand_keeps_side_across_unclear_pen_move_for_rail_and_eraser_in_scene() {
     assert!(rt.touch(&mut ht.host, 1, PointerPhase::Move, rail_target, (vp, 1.0), 40 * MS).ops.is_empty());
     assert!(rt.touch(&mut ht.host, 1, PointerPhase::Up, rail_target, (vp, 1.0), 50 * MS).ops.is_empty());
     assert!((strength_val(&ht) - 1.0).abs() < 1e-3, "tiltless pen stays unknown and suppresses 225 deg rail");
+
+    let run_hover_handoff_scene = |dock_right: bool, tool: layer_engine::ToolKind, paper_up: bool, batched: bool, reversal: bool, up_phys: [f32; 2], finger_phys: [f32; 2], expect_knob_y_phys: Option<f32>, label: &str| {
+        let vp_s = [960.0, 600.0];
+        let scale = 2.0;
+        let phys = [(vp_s[0] * scale) as u32, (vp_s[1] * scale) as u32];
+        let mut session = test_session_with_preset(Platform::Android, phys, WorkspacePreset::Painter);
+        if dock_right {
+            let mut ws = session.state().workspace.clone();
+            let brush_controls = ws.layout.panels.iter()
+                .find(|p| p.tiles().iter().any(|t| t.control == layer_ui::ToolbarControl::BrushSizeSlider))
+                .expect("Painter brush controls").id;
+            ws.layout.move_panel(vp_s, brush_controls, layer_ui::DockTarget::CompactEdge { edge: layer_ui::Edge::Right, alignment: layer_ui::EdgeAlignment::Center }).unwrap();
+            let _ = session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        }
+        let mut h = Box::new(ReproHarness::from_session(session, Platform::Android, vp_s, WorkspacePreset::Painter));
+        h.scale = scale;
+        let snap = apply_host_measurements(&mut h.session, vp_s, scale, 2);
+        h.snap = snap;
+        h.host.update_snapshot(h.snap.clone(), 0);
+        h.settle();
+        h.dispatch_and_publish(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
+        h.dispatch_and_publish(UiAction::SetBrushSize { value: 8.0 });
+        let (tr_sz, num_sz) = {
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+                Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), track_offset, numeric, .. })) =>
+                    Some((track_offset.translate(rect.x, rect.y), numeric.clone())),
+                _ => None,
+            }).expect("toolbar size slider")
+        };
+        let knob_y_phys = |h: &ReproHarness| {
+            let val = h.session.state().brush.diameter;
+            let fill = crate::panel_ctx::resolve_slider_fill_and_text(&num_sz, val).0;
+            (tr_sz.max_y() - tr_sz.height * fill) * scale
+        };
+        if dock_right && !paper_up {
+            let fill_at_351 = ((tr_sz.max_y() - 351.5 / scale) / tr_sz.height).clamp(0.0, 1.0);
+            let start_val = num_sz.resolve_position(8.0, fill_at_351) as f32;
+            h.dispatch_and_publish(UiAction::SetBrushSize { value: start_val });
+        }
+        let scene = h.build();
+        let mut r = Box::new(crate::tests::TestRouter::new());
+        r.set_layout(vp_s, scale);
+        r.set_palm(ctk::DrawingHand::Auto, false);
+        r.sync(scene.scene.hit_regions);
+
+        let clear = if dock_right { [0.349_f32, 0.0] } else { [-0.349_f32, 0.0] };
+        let opposite = [-clear[0], 0.0];
+        let unclear = [0.0_f32, 0.349];
+        let mk = |phase: PenPhase, pos: [f32; 2], tilt: [f32; 2], time_ns: u64| ctk_runtime::router::Sample {
+            position: pos,
+            pressure: if phase == PenPhase::Hover { 0.0 } else { 1.0 },
+            tilt,
+            twist: 0.0,
+            distance: if phase == PenPhase::Hover { 0.2 } else { 0.0 },
+            time_ns,
+            phase,
+            estimate: None,
+        };
+        let id = (541, 1, tool);
+        let start_phys = if paper_up {
+            if dock_right { [1600.0, 308.5] } else { [320.0, 308.5] }
+        } else if dock_right {
+            [1872.0, 351.5]
+        } else {
+            [(tr_sz.x + tr_sz.width * 0.5) * scale, (tr_sz.y + tr_sz.height * 0.5) * scale]
+        };
+        let (_, down_out) = r.pen_batch(&mut h.host, id, &[mk(PenPhase::Down, start_phys, clear, 10 * MS)], (vp_s, scale));
+        let _ = apply_routed(&mut h, down_out);
+        let (_, mv_out) = r.pen_batch(&mut h.host, id, &[mk(PenPhase::Move, up_phys, clear, 20 * MS)], (vp_s, scale));
+        let _ = apply_routed(&mut h, mv_out);
+        let (_, up_out) = r.pen_batch(&mut h.host, id, &[mk(PenPhase::Up, up_phys, clear, 30 * MS)], (vp_s, scale));
+        let _ = apply_routed(&mut h, up_out);
+        let b_after_up = h.build();
+        r.sync(b_after_up.scene.hit_regions);
+        let diam_after_up = h.session.state().brush.diameter;
+        if let Some(exp_y) = expect_knob_y_phys {
+            let y_now = knob_y_phys(&h);
+            assert!((y_now - exp_y).abs() < 6.0, "{label}: expected knob y≈{exp_y}, got {y_now}");
+        }
+
+        if batched {
+            let _ = r.pen_batch(&mut h.host, id, &[
+                mk(PenPhase::Hover, up_phys, unclear, 30 * MS),
+                mk(PenPhase::Hover, [up_phys[0] - 0.1, up_phys[1] + 0.1], unclear, 38 * MS),
+            ], (vp_s, scale));
+        } else {
+            let _ = r.pen_batch(&mut h.host, id, &[mk(PenPhase::Hover, up_phys, unclear, 30 * MS)], (vp_s, scale));
+            let _ = r.pen_batch(&mut h.host, id, &[mk(PenPhase::Hover, [up_phys[0] - 0.1, up_phys[1] + 0.1], unclear, 38 * MS)], (vp_s, scale));
+        }
+        if reversal {
+            let _ = r.pen_batch(&mut h.host, id, &[mk(PenPhase::Hover, [up_phys[0] - 0.2, up_phys[1] + 0.2], opposite, 46 * MS)], (vp_s, scale));
+        }
+        let _ = r.pen_batch(&mut h.host, id, &[mk(PenPhase::Hover, [up_phys[0] - 0.3, up_phys[1] + 0.3], unclear, 55 * MS)], (vp_s, scale));
+
+        let f_down = [finger_phys[0] / scale, finger_phys[1] / scale];
+        let f_end = [f_down[0], f_down[1] + 31.0 / scale];
+        let d_acts = routed_touch(&mut h, &mut r, 1, PointerPhase::Down, f_down, (vp_s, scale), 80 * MS);
+        let m_acts = routed_touch(&mut h, &mut r, 1, PointerPhase::Move, f_end, (vp_s, scale), 100 * MS);
+        let u_acts = routed_touch(&mut h, &mut r, 1, PointerPhase::Up, f_end, (vp_s, scale), 120 * MS);
+        if reversal {
+            assert!(!d_acts.is_empty() || !m_acts.is_empty(), "{label}: clear reversal admits finger on rail");
+        } else {
+            assert!(d_acts.is_empty() && m_acts.is_empty() && u_acts.is_empty(),
+                "{label}: zero finger actions expected during continuous hover, got d={d_acts:?} m={m_acts:?} u={u_acts:?}");
+            assert!(!h.host.has_pointer_capture(), "{label}: no UI capture");
+            assert!((h.session.state().brush.diameter - diam_after_up).abs() < 1e-3,
+                "{label}: Size unchanged ({diam_after_up} -> {})", h.session.state().brush.diameter);
+            if let Some(exp_y) = expect_knob_y_phys {
+                let y_after = knob_y_phys(&h);
+                assert!((y_after - exp_y).abs() < 6.0, "{label}: knob stayed y≈{exp_y}, got {y_after}");
+            }
+            let _ = r.pen_leave(&mut h.host, vp_s, 200 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Down, f_down, (vp_s, scale), 220 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Move, f_end, (vp_s, scale), 240 * MS);
+            let _ = routed_touch(&mut h, &mut r, 2, PointerPhase::Up, f_end, (vp_s, scale), 260 * MS);
+            assert!((h.session.state().brush.diameter - diam_after_up).abs() > 0.5,
+                "{label}: after Exit with no anchor, finger slides Size again (still {})", h.session.state().brush.diameter);
+        }
+    };
+
+    run_hover_handoff_scene(true, layer_engine::ToolKind::Pen, false, false, false, [1800.0, 308.5], [1872.9, 344.8], Some(310.0), "B6 rail Up");
+    run_hover_handoff_scene(true, layer_engine::ToolKind::Pen, false, true, false, [1800.0, 308.5], [1872.9, 344.8], Some(310.0), "B6 batched hover");
+    run_hover_handoff_scene(true, layer_engine::ToolKind::Pen, false, false, false, [1832.0, 296.5], [1872.9, 332.8], Some(298.0), "B9 rail Up");
+    run_hover_handoff_scene(true, layer_engine::ToolKind::Pen, true, false, false, [1800.0, 308.5], [1872.9, 344.8], None, "B6 paper Up");
+    run_hover_handoff_scene(true, layer_engine::ToolKind::Eraser, false, false, false, [1800.0, 308.5], [1872.9, 344.8], Some(310.0), "B6 eraser Up");
+    run_hover_handoff_scene(false, layer_engine::ToolKind::Pen, false, false, false, [120.0, 308.5], [47.1, 344.8], None, "mirrored Left rail Up");
+    run_hover_handoff_scene(true, layer_engine::ToolKind::Pen, false, false, true, [1800.0, 308.5], [1872.9, 344.8], Some(310.0), "B6 reversal inside hover");
 }
 
 #[test]

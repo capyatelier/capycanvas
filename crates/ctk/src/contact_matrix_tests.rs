@@ -1804,7 +1804,7 @@ fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
     };
 
     let mut right = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
-    right.observe_pen_hover(pen_pos, Some([0.0, 0.0]));
+    right.observe_pen_hover(None, pen_pos, Some([0.0, 0.0]), geom, &[]);
     for deg in [270.0, 275.0, 315.0, 0.0, 29.5] {
         assert!(right.in_palm_zone(at_angle(deg, 100.0), geom), "right hand {deg}° inside");
     }
@@ -1814,7 +1814,7 @@ fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
     assert!(!right.in_palm_zone(at_angle(315.0, expected_r + 1.0), geom), "beyond radius outside");
 
     let mut left = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Left, ignore_fingers_on_controls: false });
-    left.observe_pen_hover(pen_pos, Some([0.35, 0.0]));
+    left.observe_pen_hover(None, pen_pos, Some([0.35, 0.0]), geom, &[]);
     for deg in [100.5, 180.0, 225.0, 270.0] {
         assert!(left.in_palm_zone(at_angle(deg, 100.0), geom), "left hand {deg}° inside");
     }
@@ -1823,20 +1823,20 @@ fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
     }
 
     let mut auto = ContactArbiter::default();
-    auto.observe_pen_hover(pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]));
+    auto.observe_pen_hover(None, pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), geom, &[]);
     assert!(auto.in_palm_zone(at_angle(315.0, 100.0), geom));
     assert!(auto.in_palm_zone(at_angle(0.0, 100.0), geom));
     assert!(!auto.in_palm_zone(at_angle(225.0, 100.0), geom));
 
-    auto.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]));
+    auto.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]), None);
     assert!(auto.in_palm_zone(at_angle(0.0, 100.0), geom), "auto keeps the side after a lift");
 
-    auto.observe_pen_hover(pen_pos, Some([-(PEN_TILT_HAND_THRESHOLD_RAD + 0.05), 0.0]));
+    auto.observe_pen_hover(None, pen_pos, Some([-(PEN_TILT_HAND_THRESHOLD_RAD + 0.05), 0.0]), geom, &[]);
     assert!(auto.in_palm_zone(at_angle(225.0, 100.0), geom));
     assert!(auto.in_palm_zone(at_angle(180.0, 100.0), geom));
     assert!(!auto.in_palm_zone(at_angle(315.0, 100.0), geom));
 
-    auto.observe_pen_hover(pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD * 0.5, 0.4]));
+    auto.observe_pen_hover(None, pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD * 0.5, 0.4]), geom, &[]);
     for deg in [210.5, 225.0, 270.0, 315.0, 329.5] {
         assert!(auto.in_palm_zone(at_angle(deg, 100.0), geom), "unknown hand inside at {deg}°");
     }
@@ -1844,7 +1844,7 @@ fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
         assert!(!auto.in_palm_zone(at_angle(deg, 100.0), geom), "unknown hand outside at {deg}°");
     }
 
-    auto.observe_pen_hover(pen_pos, Some([0.0, 0.0]));
+    auto.observe_pen_hover(None, pen_pos, Some([0.0, 0.0]), geom, &[]);
     assert!(auto.in_palm_zone(at_angle(270.0, 100.0), geom));
     assert!(!auto.in_palm_zone(at_angle(180.0, 100.0), geom), "left Size slider stays free when hand is unknown");
 
@@ -1870,20 +1870,20 @@ fn palm_zone_exact_ten_degree_tilt_and_contact_lift() {
     };
 
     let mut exact = ContactArbiter::default();
-    exact.observe_pen_hover(pen_pos, Some([10.0_f32.to_radians(), 0.0]));
+    exact.observe_pen_hover(None, pen_pos, Some([10.0_f32.to_radians(), 0.0]), geom, &[]);
     assert!(!exact.in_palm_zone(at_angle(0.0, 100.0), geom), "independent 10 deg tilt must remain unknown");
     assert!(exact.in_palm_zone(at_angle(225.0, 100.0), geom), "independent 10 deg tilt stays in unknown sector");
 
     let mut tilted = ContactArbiter::default();
-    tilted.observe_pen_hover(pen_pos, Some([10.5_f32.to_radians(), 0.0]));
+    tilted.observe_pen_hover(None, pen_pos, Some([10.5_f32.to_radians(), 0.0]), geom, &[]);
     assert!(tilted.in_palm_zone(at_angle(0.0, 100.0), geom), "independent 10.5 deg tilt must resolve Right hand");
     assert!(!tilted.in_palm_zone(at_angle(225.0, 100.0), geom), "Right hand excludes 225 deg");
     assert!((PEN_TILT_HAND_THRESHOLD_RAD - 10.0_f32.to_radians()).abs() < 1e-6);
 
     let mut stroke = ContactArbiter::default();
-    stroke.on_pen_event(7, PointerPhase::Down, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]));
-    stroke.on_pen_event(7, PointerPhase::Move, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]));
-    stroke.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]));
+    stroke.on_pen_event(7, PointerPhase::Down, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), None);
+    stroke.on_pen_event(7, PointerPhase::Move, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), None);
+    stroke.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]), None);
     assert!(stroke.in_palm_zone(at_angle(0.0, 100.0), geom), "Right hand from Down/Move survives a zero-tilt Up");
     assert!(!stroke.in_palm_zone(at_angle(225.0, 100.0), geom), "Left-down 225 deg stays outside the Right sector");
 }
@@ -1911,8 +1911,8 @@ fn palm_zone_keeps_auto_hand_across_unclear_moves_and_reverses_on_clear_tilt() {
             let mut a = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
             let start = [183.0, 354.0];
             let moved = [195.0, 362.0];
-            a.on_pen_event(7, PointerPhase::Down, Some(start), Some(clear_tilt));
-            a.on_pen_event(7, PointerPhase::Move, Some(moved), unclear);
+            a.on_pen_event(7, PointerPhase::Down, Some(start), Some(clear_tilt), None);
+            a.on_pen_event(7, PointerPhase::Move, Some(moved), unclear, None);
             assert_eq!(check_allow(&mut a, 1, offset(moved, free_deg, 212.0)), Allow, "clear={clear_tilt:?} unclear={unclear:?} free={free_deg}");
             assert_eq!(check_allow(&mut a, 2, offset(moved, blocked_deg, 100.0)), Suppress, "clear={clear_tilt:?} unclear={unclear:?} blocked={blocked_deg}");
         }
@@ -1922,17 +1922,17 @@ fn palm_zone_keeps_auto_hand_across_unclear_moves_and_reverses_on_clear_tilt() {
     let p0 = [300.0, 350.0];
     let p1 = [320.0, 355.0];
     let p2 = [340.0, 360.0];
-    late.on_pen_event(7, PointerPhase::Down, Some(p0), Some([0.0, 0.40]));
+    late.on_pen_event(7, PointerPhase::Down, Some(p0), Some([0.0, 0.40]), None);
     assert_eq!(check_allow(&mut late, 10, offset(p0, 225.0, 212.0)), Suppress, "unclear Down starts unknown");
-    late.on_pen_event(7, PointerPhase::Move, Some(p1), Some([0.35, 0.40]));
-    late.on_pen_event(7, PointerPhase::Move, Some(p2), Some([0.05, 0.40]));
+    late.on_pen_event(7, PointerPhase::Move, Some(p1), Some([0.35, 0.40]), None);
+    late.on_pen_event(7, PointerPhase::Move, Some(p2), Some([0.05, 0.40]), None);
     assert_eq!(check_allow(&mut late, 11, offset(p2, 225.0, 212.0)), Allow, "first clear Move sets Right and survives unclear Move");
     assert_eq!(check_allow(&mut late, 12, offset(p2, 0.0, 100.0)), Suppress);
 
     let p3 = [360.0, 365.0];
     let p4 = [380.0, 370.0];
-    late.on_pen_event(7, PointerPhase::Move, Some(p3), Some([-0.35, 0.40]));
-    late.on_pen_event(7, PointerPhase::Move, Some(p4), Some([0.05, 0.40]));
+    late.on_pen_event(7, PointerPhase::Move, Some(p3), Some([-0.35, 0.40]), None);
+    late.on_pen_event(7, PointerPhase::Move, Some(p4), Some([0.05, 0.40]), None);
     assert_eq!(check_allow(&mut late, 13, offset(p4, 315.0, 212.0)), Allow, "clear reversal switches to Left and survives unclear Move");
     assert_eq!(check_allow(&mut late, 14, offset(p4, 180.0, 100.0)), Suppress);
 }
@@ -1961,29 +1961,29 @@ fn palm_zone_starts_fresh_on_down_isolates_hover_and_tracks_hand_per_pen_id() {
 
     for unclear in [Some([0.0, 0.0]), Some([0.10, 0.40]), None] {
         let mut h = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
-        h.observe_pen_hover(pen, Some([0.35, 0.40]));
-        h.observe_pen_hover(pen, unclear);
+        h.observe_pen_hover(None, pen, Some([0.35, 0.40]), geom, &[]);
+        h.observe_pen_hover(None, pen, unclear, geom, &[]);
         assert_unknown(&mut h, pen, "clear hover then unclear hover");
 
         let mut hd = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
-        hd.observe_pen_hover(pen, Some([0.35, 0.40]));
-        hd.on_pen_event(7, PointerPhase::Down, Some(pen), unclear);
+        hd.observe_pen_hover(None, pen, Some([0.35, 0.40]), geom, &[]);
+        hd.on_pen_event(7, PointerPhase::Down, Some(pen), unclear, None);
         assert_unknown(&mut hd, pen, "clear hover then unclear Down");
     }
 
     for end_kind in ["up", "cancel_pos", "cancel_none", "leave", "end_live_pens"] {
         for unclear in [Some([0.0, 0.0]), None] {
             let mut a = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
-            a.on_pen_event(7, PointerPhase::Down, Some(pen), Some([0.35, 0.40]));
+            a.on_pen_event(7, PointerPhase::Down, Some(pen), Some([0.35, 0.40]), None);
             match end_kind {
-                "up" => { a.on_pen_event(7, PointerPhase::Up, Some(pen), Some([0.0, 0.0])); }
-                "cancel_pos" => { a.on_pen_event(7, PointerPhase::Cancel, Some(pen), Some([0.0, 0.0])); }
-                "cancel_none" => { a.on_pen_event(7, PointerPhase::Cancel, None, None); }
-                "leave" => { a.on_pen_event(7, PointerPhase::Leave, None, None); }
+                "up" => { a.on_pen_event(7, PointerPhase::Up, Some(pen), Some([0.0, 0.0]), None); }
+                "cancel_pos" => { a.on_pen_event(7, PointerPhase::Cancel, Some(pen), Some([0.0, 0.0]), None); }
+                "cancel_none" => { a.on_pen_event(7, PointerPhase::Cancel, None, None, None); }
+                "leave" => { a.on_pen_event(7, PointerPhase::Leave, None, None, None); }
                 "end_live_pens" => { a.end_live_pens(); }
                 _ => unreachable!(),
             }
-            a.on_pen_event(7, PointerPhase::Down, Some(pen), unclear);
+            a.on_pen_event(7, PointerPhase::Down, Some(pen), unclear, None);
             assert_unknown(&mut a, pen, &format!("after {end_kind} fresh unclear Down {unclear:?}"));
         }
     }
@@ -1992,18 +1992,122 @@ fn palm_zone_starts_fresh_on_down_isolates_hover_and_tracks_hand_per_pen_id() {
     let p7 = [500.0, 400.0];
     let p8 = [700.0, 400.0];
     let p7m = [510.0, 405.0];
-    multi.on_pen_event(7, PointerPhase::Down, Some(p7), Some([0.35, 0.40]));
-    multi.on_pen_event(8, PointerPhase::Down, Some(p8), Some([-0.35, 0.40]));
-    multi.on_pen_event(7, PointerPhase::Move, Some(p7m), Some([0.05, 0.40]));
+    multi.on_pen_event(7, PointerPhase::Down, Some(p7), Some([0.35, 0.40]), None);
+    multi.on_pen_event(8, PointerPhase::Down, Some(p8), Some([-0.35, 0.40]), None);
+    multi.on_pen_event(7, PointerPhase::Move, Some(p7m), Some([0.05, 0.40]), None);
     assert_eq!(check_allow(&mut multi, 20, offset(p7m, 225.0, 212.0)), Allow, "ID 7 keeps Right after ID 8 Left Down");
     assert_eq!(check_allow(&mut multi, 21, offset(p7m, 0.0, 100.0)), Suppress, "ID 7 Right suppresses 0 deg");
 
     let mut hov = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
-    hov.on_pen_event(7, PointerPhase::Down, Some(p7), Some([0.35, 0.40]));
-    hov.observe_pen_hover(p8, Some([-0.35, 0.40]));
-    hov.on_pen_event(7, PointerPhase::Move, Some(p7m), Some([0.05, 0.40]));
+    hov.on_pen_event(7, PointerPhase::Down, Some(p7), Some([0.35, 0.40]), None);
+    hov.observe_pen_hover(None, p8, Some([-0.35, 0.40]), geom, &[]);
+    hov.on_pen_event(7, PointerPhase::Move, Some(p7m), Some([0.05, 0.40]), None);
     assert_eq!(check_allow(&mut hov, 30, offset(p7m, 225.0, 212.0)), Allow, "ID 7 keeps Right across intervening Left hover");
     assert_eq!(check_allow(&mut hov, 31, offset(p7m, 0.0, 100.0)), Suppress);
+}
+
+#[test]
+fn continuous_hover_handoff_keeps_hand_on_same_time_match_and_discards_otherwise() {
+    use crate::{ContactArbiter, DrawingHand, PalmGeometry, PenHandoffSource, TouchDecision::*, TouchRisk};
+
+    let geom = PalmGeometry::new([960.0, 600.0], None);
+    let b6_up = [900.0, 154.25];
+    let b6_finger = [936.45, 172.4];
+    let b9_up = [916.0, 148.25];
+    let b9_finger = [936.45, 166.4];
+    let clear_r = Some([0.349_f32, 0.0]);
+    let clear_l = Some([-0.349_f32, 0.0]);
+    let unclear = Some([0.0_f32, 0.349]);
+    let src = PenHandoffSource { device_id: 541, contact: 1, tool_kind: 0 };
+    let t_up = 30_000_000u64;
+    let check_allow = |a: &mut ContactArbiter, id: u64, pos: [f32; 2]| {
+        let d = a.admit_touch_with(id, PointerPhase::Down, Some(pos), geom, TouchRisk::Standard, true);
+        let _ = a.admit_touch_with(id, PointerPhase::Up, Some(pos), geom, TouchRisk::Standard, true);
+        d
+    };
+    let hover_for = |a: &mut ContactArbiter, s: PenHandoffSource, t: u64, pos: [f32; 2], tilt: Option<[f32; 2]>| {
+        let _ = a.observe_pen_hover(Some((s, t)), pos, tilt, geom, &[]);
+    };
+    let make = || ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+
+    let mut match_case = make();
+    match_case.on_pen_event(1, PointerPhase::Down, Some([936.0, 175.75]), clear_r, None);
+    match_case.on_pen_event(1, PointerPhase::Up, Some(b6_up), clear_r, Some((src, t_up)));
+    assert!(!match_case.pen_active(), "Up retires contact immediately");
+    assert_eq!(check_allow(&mut match_case, 1, b6_finger), Allow, "pending offer alone does not keep palm zone active");
+    hover_for(&mut match_case, src, t_up, b6_up, unclear);
+    hover_for(&mut match_case, src, t_up + 8_000_000, [b6_up[0] - 0.05, b6_up[1] + 0.05], unclear);
+    assert_eq!(check_allow(&mut match_case, 2, b6_finger), Suppress, "B6 continuous hover keeps Right hand");
+    match_case.end_pen_hover();
+    assert_eq!(check_allow(&mut match_case, 3, b6_finger), Allow, "after Exit with no anchor, B6 slides again");
+
+    let mut b9 = make();
+    b9.on_pen_event(1, PointerPhase::Down, Some([936.0, 175.75]), clear_r, None);
+    b9.on_pen_event(1, PointerPhase::Up, Some(b9_up), unclear, Some((src, t_up)));
+    hover_for(&mut b9, src, t_up, b9_up, unclear);
+    assert_eq!(check_allow(&mut b9, 4, b9_finger), Suppress, "saved Right side carries across unclear Up and unclear Hover");
+
+    let mut clear_up_wins = make();
+    clear_up_wins.on_pen_event(1, PointerPhase::Down, Some([936.0, 175.75]), clear_r, None);
+    clear_up_wins.on_pen_event(1, PointerPhase::Up, Some(b6_up), clear_l, Some((src, t_up)));
+    hover_for(&mut clear_up_wins, src, t_up, b6_up, unclear);
+    assert_eq!(check_allow(&mut clear_up_wins, 5, b6_finger), Allow, "clear Left tilt on Up wins over saved Right");
+
+    let mut rev = make();
+    rev.on_pen_event(1, PointerPhase::Down, Some([936.0, 175.75]), clear_r, None);
+    rev.on_pen_event(1, PointerPhase::Up, Some(b6_up), clear_r, Some((src, t_up)));
+    hover_for(&mut rev, src, t_up, b6_up, unclear);
+    hover_for(&mut rev, src, t_up + 5_000_000, b6_up, clear_l);
+    hover_for(&mut rev, src, t_up + 10_000_000, b6_up, unclear);
+    assert_eq!(check_allow(&mut rev, 6, b6_finger), Allow, "clear Left reversal remembered across later unclear move in same hover");
+
+    let mut orphan = make();
+    orphan.observe_pen_hover(None, b6_up, clear_r, geom, &[]);
+    orphan.end_pen_hover();
+    orphan.on_pen_event(1, PointerPhase::Up, Some(b6_up), unclear, Some((src, t_up)));
+    hover_for(&mut orphan, src, t_up, b6_up, unclear);
+    assert_eq!(check_allow(&mut orphan, 7, b6_finger), Allow, "orphan Up never seeds handoff from global last_pen");
+
+    for (label, hov_src, hov_t) in [
+        ("one tick late", src, t_up + 1),
+        ("other device", PenHandoffSource { device_id: 542, ..src }, t_up),
+        ("other contact", PenHandoffSource { contact: 2, ..src }, t_up),
+        ("other tool end", PenHandoffSource { tool_kind: 1, ..src }, t_up),
+    ] {
+        let mut a = make();
+        a.on_pen_event(1, PointerPhase::Down, Some([936.0, 175.75]), clear_r, None);
+        a.on_pen_event(1, PointerPhase::Up, Some(b6_up), clear_r, Some((src, t_up)));
+        hover_for(&mut a, hov_src, hov_t, b6_up, unclear);
+        assert_eq!(check_allow(&mut a, 10, b6_finger), Allow, "{label}: mismatch discards handoff so B6 escapes unknown sector");
+    }
+
+    for kind in ["cancel_pos", "cancel_none", "leave", "end_live_pens", "fresh_down", "exit"] {
+        let mut a = make();
+        a.on_pen_event(1, PointerPhase::Down, Some([936.0, 175.75]), clear_r, None);
+        match kind {
+            "cancel_pos" => { a.on_pen_event(1, PointerPhase::Cancel, Some(b6_up), clear_r, None); }
+            "cancel_none" => { a.on_pen_event(1, PointerPhase::Cancel, None, None, None); }
+            "leave" => { a.on_pen_event(1, PointerPhase::Leave, None, None, None); }
+            "end_live_pens" => {
+                a.on_pen_event(1, PointerPhase::Up, Some(b6_up), clear_r, Some((src, t_up)));
+                a.end_live_pens();
+            }
+            "fresh_down" => {
+                a.on_pen_event(1, PointerPhase::Up, Some(b6_up), clear_r, Some((src, t_up)));
+                a.on_pen_event(1, PointerPhase::Down, Some(b6_up), unclear, None);
+                a.on_pen_event(1, PointerPhase::Up, Some(b6_up), unclear, Some((src, t_up + 5)));
+            }
+            "exit" => {
+                a.on_pen_event(1, PointerPhase::Up, Some(b6_up), clear_r, Some((src, t_up)));
+                hover_for(&mut a, src, t_up, b6_up, unclear);
+                a.end_pen_hover();
+            }
+            _ => unreachable!(),
+        }
+        let check_t = if kind == "fresh_down" { t_up + 5 } else { t_up };
+        hover_for(&mut a, src, check_t, b6_up, unclear);
+        assert_eq!(check_allow(&mut a, 20, b6_finger), Allow, "{kind}: handoff discarded");
+    }
 }
 
 #[test]
@@ -2012,15 +2116,16 @@ fn the_palm_zone_ends_with_the_pen_unless_a_palm_it_caught_still_rests() {
 
     let (pen, tilt) = ([600.0, 450.0], Some([0.35, 0.0]));
     let (in_zone, beside, outside) = ([680.0, 520.0], [720.0, 540.0], [200.0, 200.0]);
+    let geom = PalmGeometry::new([1200.0, 900.0], None);
     let touch = |a: &mut ContactArbiter, id, phase, pos| {
-        a.admit_touch(id, phase, Some(pos), PalmGeometry::new([1200.0, 900.0], None), TouchRisk::Standard)
+        a.admit_touch(id, phase, Some(pos), geom, TouchRisk::Standard)
     };
     for (hovers, ignore_fingers_on_controls) in [(false, false), (true, false), (false, true)] {
         let policy = PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls };
         let stroke = |a: &mut ContactArbiter| {
-            a.on_pen_event(7, PointerPhase::Down, Some(pen), tilt);
-            a.on_pen_event(7, PointerPhase::Up, Some(pen), tilt);
-            if hovers { a.observe_pen_hover(pen, tilt); }
+            a.on_pen_event(7, PointerPhase::Down, Some(pen), tilt, None);
+            a.on_pen_event(7, PointerPhase::Up, Some(pen), tilt, None);
+            if hovers { a.observe_pen_hover(None, pen, tilt, geom, &[]); }
         };
         let after_lift = if ignore_fingers_on_controls { Suppress } else { Allow };
 
@@ -2039,7 +2144,7 @@ fn the_palm_zone_ends_with_the_pen_unless_a_palm_it_caught_still_rests() {
         }
 
         let mut a = ContactArbiter::new(policy);
-        a.observe_pen_hover(pen, tilt);
+        a.observe_pen_hover(None, pen, tilt, geom, &[]);
         assert_eq!(touch(&mut a, 1, PointerPhase::Down, in_zone), Suppress);
         stroke(&mut a);
         a.end_pen_hover();
@@ -2050,9 +2155,9 @@ fn the_palm_zone_ends_with_the_pen_unless_a_palm_it_caught_still_rests() {
     }
 
     let mut a = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
-    a.on_pen_event(7, PointerPhase::Down, Some(pen), tilt);
+    a.on_pen_event(7, PointerPhase::Down, Some(pen), tilt, None);
     assert_eq!(touch(&mut a, 1, PointerPhase::Down, outside), Suppress);
-    a.on_pen_event(7, PointerPhase::Up, Some(pen), tilt);
+    a.on_pen_event(7, PointerPhase::Up, Some(pen), tilt, None);
     assert_eq!(touch(&mut a, 2, PointerPhase::Down, in_zone), Allow, "a finger outside the zone is not a palm");
 }
 
@@ -2065,17 +2170,17 @@ fn pen_arrival_classifier_anchors_in_zone_preserves_outside_on_hover_and_keeps_v
     let mut right = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
     assert_eq!(right.admit_touch(1, PointerPhase::Down, Some([680.0, 500.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
     assert_eq!(right.admit_touch(2, PointerPhase::Down, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
-    let hover = right.observe_pen_hover_with_touches([600.0, 450.0], Some([0.35, 0.0]), geom, &[(1, [680.0, 500.0]), (2, [350.0, 300.0])]);
+    let hover = right.observe_pen_hover(None, [600.0, 450.0], Some([0.35, 0.0]), geom, &[(1, [680.0, 500.0]), (2, [350.0, 300.0])]);
     assert_eq!(hover, vec![(1, PenTouchAction::Cancel), (2, PenTouchAction::Continue)]);
     assert!(right.is_touch_suppressed(1) && !right.is_touch_suppressed(2));
 
-    let hover_move = right.observe_pen_hover_with_touches([300.0, 260.0], Some([0.35, 0.0]), geom, &[(2, [350.0, 300.0])]);
+    let hover_move = right.observe_pen_hover(None, [300.0, 260.0], Some([0.35, 0.0]), geom, &[(2, [350.0, 300.0])]);
     assert!(hover_move.is_empty());
 
     right.end_pen_hover();
     assert_eq!(right.admit_touch(3, PointerPhase::Down, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Suppress, "a palm caught on arrival keeps the zone after hover exit");
     assert_eq!(right.admit_touch(3, PointerPhase::Up, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
-    let reentry = right.observe_pen_hover_with_touches([280.0, 260.0], Some([0.35, 0.0]), geom, &[(2, [350.0, 300.0])]);
+    let reentry = right.observe_pen_hover(None, [280.0, 260.0], Some([0.35, 0.0]), geom, &[(2, [350.0, 300.0])]);
     assert_eq!(reentry, vec![(2, PenTouchAction::Cancel)], "hover re-entry beside a resting palm must re-evaluate at new pose");
     assert_eq!(right.admit_touch(1, PointerPhase::Up, Some([680.0, 500.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
     assert_eq!(right.admit_touch(2, PointerPhase::Up, Some([350.0, 300.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
@@ -2087,7 +2192,7 @@ fn pen_arrival_classifier_anchors_in_zone_preserves_outside_on_hover_and_keeps_v
     assert_eq!(down.admit_touch(11, PointerPhase::Down, Some([200.0, 200.0]), geom, TouchRisk::Standard), TouchDecision::Allow);
     let actions = down.on_pen_down(7, [600.0, 450.0], Some([0.35, 0.0]), geom, &[(10, [680.0, 500.0]), (11, [200.0, 200.0])]);
     assert_eq!(actions, vec![(10, PenTouchAction::Cancel), (11, PenTouchAction::CancelKeepView)]);
-    down.on_pen_event(7, PointerPhase::Up, Some([600.0, 450.0]), Some([0.35, 0.0]));
+    down.on_pen_event(7, PointerPhase::Up, Some([600.0, 450.0]), Some([0.35, 0.0]), None);
     assert_eq!(down.admit_touch(12, PointerPhase::Down, Some([690.0, 510.0]), geom, TouchRisk::Standard), TouchDecision::Suppress, "in-zone Down contact is anchored");
     assert_eq!(down.admit_touch(12, PointerPhase::Up, Some([690.0, 510.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
     assert_eq!(down.admit_touch(10, PointerPhase::Up, Some([680.0, 500.0]), geom, TouchRisk::Standard), TouchDecision::Suppress);
@@ -2112,7 +2217,7 @@ fn focus_loss_end_live_pens_preserves_anchor_across_regain() {
 
     let mut anchor = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
     assert_eq!(anchor.admit_touch(1, PointerPhase::Down, Some(in_zone), geom, TouchRisk::Standard), TouchDecision::Allow);
-    assert_eq!(anchor.observe_pen_hover_with_touches(pen_pos, Some([0.35, 0.0]), geom, &[(1, in_zone)]), vec![(1, PenTouchAction::Cancel)]);
+    assert_eq!(anchor.observe_pen_hover(None, pen_pos, Some([0.35, 0.0]), geom, &[(1, in_zone)]), vec![(1, PenTouchAction::Cancel)]);
     anchor.end_pen_hover();
     anchor.end_live_pens();
     assert_eq!(anchor.admit_touch(2, PointerPhase::Down, Some(in_zone), geom, TouchRisk::Standard), TouchDecision::Suppress,
