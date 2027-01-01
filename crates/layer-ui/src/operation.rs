@@ -229,6 +229,7 @@ pub(super) struct Operation {
 impl Operation {
     pub(super) const DEFAULT_PERSPECTIVE: bool = false;
     pub(super) fn start_mode(&self) -> Option<TransformMode> { self.current.as_ref().map(|t| t.start_mode) }
+    pub(super) fn transform_previous(&self) -> Option<LayerCanvasTool> { self.current.as_ref().map(|t| t.previous) }
     /// A transform or crop session is open. A Move drag of selected pixels
     /// is part of its contact instead.
     pub fn active(&self) -> bool {

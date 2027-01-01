@@ -457,7 +457,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or_else(|| self.interaction.restores.iter().rev().find_map(|restore| restore_tool(*restore)));
         let choice = base.unwrap_or_else(|| crate::interaction::ToolChoice {
             canvas: self.eyedropper.picking.previous
-                .or(self.operation.crop.as_ref().map(|crop| crop.previous()).or(self.operation.edge.as_ref().map(|edge| edge.previous())))
+                .or(self.operation.transform_previous())
+                .or(self.operation.crop.as_ref().map(|crop| crop.previous()))
+                .or(self.operation.edge.as_ref().map(|edge| edge.previous()))
                 .unwrap_or(self.layer_interaction.tool),
             preset: self.state.brush.preset,
             erasing: self.is_erasing(),

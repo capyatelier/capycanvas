@@ -854,3 +854,26 @@ fn sketch_transform_button_toggles_remembers_mode_and_skips_untouched_warp_and_d
         ).is_ok());
     }
 }
+
+#[test]
+fn editing_state_keeps_previous_tool_during_transform_so_a_second_session_paints() {
+    let mut s = bake_session(true);
+    assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Paint);
+    invoke(&mut s, CommandId::ScaleRotate);
+    if s.content_bounds.busy() { reply_bounds(&mut s, [0., 0., 16., 8.]); }
+    assert!(s.operation.transforming());
+    assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Transform);
+
+    let editing = s.editing_state();
+    assert_eq!(editing.canvas_tool, LayerCanvasTool::Paint);
+
+    let mut second = session(Platform::Gtk);
+    second.restore_editing(editing).unwrap();
+    assert_eq!(second.state.layer_tools.tool, LayerCanvasTool::Paint);
+    assert!(!second.engine.can_undo());
+    second.pen(event(&second, 1, PenPhase::Down, 0.5));
+    second.pen(event(&second, 2, PenPhase::Move, 0.6));
+    second.pen(event(&second, 3, PenPhase::Up, 0.0));
+    second.frame(10_000_000, 18_000_000).unwrap();
+    assert!(second.engine.can_undo());
+}
