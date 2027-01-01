@@ -1465,7 +1465,7 @@ impl DabGenerator {
         }
         let ratio = diameter / (2. * template.radii[0]).max(f32::EPSILON);
         contact[0] = shaped;
-        contact[2] = pose.stroke_distance / brush.resolved_diameter();
+        contact[2] = if self.size_changed { pose.stroke_diameters } else { pose.stroke_distance / brush.resolved_diameter() };
         Dab { radii: template.radii.map(|radius| radius * ratio), contact, ..*template }
     }
 

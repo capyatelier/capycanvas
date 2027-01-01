@@ -160,6 +160,7 @@ pub(super) struct PendingPose {
 pub(super) struct WalkCheckpoint {
     pub heading_vec: [f32; 2], pub heading_rad: Option<f32>, pub initial_direction: Option<f32>,
     pub pending_gap: Option<f32>, pub gap_index: u32, pub moved: bool, pub pose_ordinal: usize, pub pending_start: bool,
+    pub credit: Option<f64>, pub gap_mult: Option<f32>, pub last_gap: f32,
 }
 
 #[derive(Clone, Copy, Debug)]

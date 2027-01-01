@@ -81,6 +81,7 @@ struct DynamicPoint {
     direction_turns: f32,
     direction_unwrapped: f32,
     stroke_distance: f32,
+    stroke_diameters: f32,
     base_ink: Option<StrokeInk>,
 }
 
@@ -203,6 +204,7 @@ struct OrderedPath {
     chord: [f32; 2],
     pending_gap: Option<f32>,
     gap_index: u32,
+    credit: Option<f64>, gap_mult: Option<f32>, last_gap: f32,
     first_group: Option<FirstGroup>,
     moved: bool,
     emitted_copies: usize,
@@ -595,7 +597,7 @@ impl DabGenerator {
             ordered_filter::eval_response_lanes(brush.natural_curves.as_deref(), point.pressure)
         } else { [point.pressure; 5] };
         let prev_initial = self.initial_direction;
-        let mut current = self.characterize_lanes(point, lanes, None);
+        let mut current = self.characterize_lanes(point, lanes, None, brush);
         if let Some(heading) = hover_heading {
             self.initial_direction = prev_initial;
             let (turns, unwrapped) = if let Some([hdx, hdy]) = heading {
@@ -812,7 +814,7 @@ impl DabGenerator {
         let g = self.tip_geometry(pose, &v, brush, self.path.chord, q);
         let (round, thin) = g.taper.map_or((g.roundness, 1.0), |t| (t.round_out, t.d));
         let legacy = brush.options.as_deref().is_some_and(|o| o.legacy_spacing_stride);
-        layer_core::spacing_step_px(
+        layer_core::spacing_step_raw_px(
             brush.spacing, legacy, g.diameter, brush.tip == layer_core::BrushTip::AnalyticEllipse, round, thin,
         )
     }
@@ -846,7 +848,8 @@ impl DabGenerator {
         let prev_source = self.path.last_source;
         self.path.last_source = source;
         let Some(c) = self.last else {
-            let curr = dyn_pt(pt, lanes, 0.0, 0.0, ink);
+            if ink.is_some() && self.local_diameter(ink, brush) != brush.resolved_diameter() { self.size_changed = true; }
+            let curr = dyn_pt(pt, lanes, 0.0, 0.0, 0.0, ink);
             self.last = Some(curr);
             if self.is_live_silent(curr.base_ink, brush) { self.pending_run_start = true; }
             if let Some(taper) = &mut self.path.taper {
@@ -882,7 +885,7 @@ impl DabGenerator {
             }
             return Rect::EMPTY;
         }
-        let curr = dyn_pt(pt, lanes, speed, tail.stroke_distance + px, ink);
+        let curr = dyn_pt(pt, lanes, speed, tail.stroke_distance + px, 0.0, ink);
         if ctx.plain_chords() {
             if dipped { (self.pending_run_start, self.path.chord_depart_silent) = (true, true); }
             return self.step_ordered_chord(c, curr, None, brush, output);
@@ -911,9 +914,12 @@ impl DabGenerator {
         damage
     }
     fn step_ordered_chord(
-        &mut self, p1: DynamicPoint, p2: DynamicPoint, p3: Option<DynamicPoint>,
+        &mut self, mut p1: DynamicPoint, p2: DynamicPoint, p3: Option<DynamicPoint>,
         brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
+        let (d_ref, was_changed) = (brush.resolved_diameter(), self.size_changed);
+        if self.local_diameter(p1.base_ink, brush) != d_ref || self.local_diameter(p2.base_ink, brush) != d_ref { self.size_changed = true; }
+        if !was_changed && self.size_changed { p1.stroke_diameters = p1.stroke_distance / d_ref; }
         let p0 = if p3.is_some() || !self.ordered_context().plain_chords() { self.path.prev } else { None };
         let depart_silent = std::mem::take(&mut self.path.chord_depart_silent);
         let Some(mut taper) = self.path.taper.take() else {
@@ -922,7 +928,7 @@ impl DabGenerator {
             return damage;
         };
         let cp = self.walk_checkpoint(taper.pose_end());
-        let end_distance = if taper.raw.start_settled(taper.plan) && taper.start_walked {
+        let (end_distance, end_diameters) = if taper.raw.start_settled(taper.plan) && taper.start_walked {
             let mut poses = std::mem::take(&mut taper.poses);
             let query = taper.query(p2.stroke_distance, false);
             let (end_pt, _) = self.walk_ordered_chord(p0, p1, p2, p3, Some(query), Some(&mut poses), brush, output);
@@ -931,15 +937,15 @@ impl DabGenerator {
             if taper.plan.end_rewalks() {
                 taper.push_chord(ordered_taper::RecordedChord { p0, p1, p2, p3, end_distance: d, cp, depart_silent });
             } else { taper.push_knot(d); }
-            d
+            (d, end_pt.stroke_diameters)
         } else {
-            let d = chord_arc_length(p0, p1, p2, p3);
+            let (d, sd) = chord_arc_length(self, p0, p1, p2, p3, brush);
             taper.push_chord(ordered_taper::RecordedChord { p0, p1, p2, p3, end_distance: d, cp, depart_silent });
             self.settle_taper_start(&mut taper, d, brush);
-            d
+            (d, sd)
         };
         self.path.taper = Some(taper);
-        (self.path.prev, self.last) = (Some(p1), Some(DynamicPoint { stroke_distance: end_distance, ..p2 }));
+        (self.path.prev, self.last) = (Some(p1), Some(DynamicPoint { stroke_distance: end_distance, stroke_diameters: end_diameters, ..p2 }));
         Rect::EMPTY
     }
     fn walk_checkpoint(&self, pose_ordinal: usize) -> ordered_taper::WalkCheckpoint {
@@ -948,6 +954,7 @@ impl DabGenerator {
             initial_direction: self.initial_direction, pending_gap: self.path.pending_gap,
             gap_index: self.path.gap_index, moved: self.path.moved, pose_ordinal,
             pending_start: self.pending_run_start,
+            credit: self.path.credit, gap_mult: self.path.gap_mult, last_gap: self.path.last_gap,
         }
     }
     fn settle_taper_start(&mut self, taper: &mut ordered_taper::OrderedTaper, walked: f32, brush: &BrushSnapshot) {
@@ -987,7 +994,7 @@ impl DabGenerator {
         let down = self.base_down_ink(brush);
         let sp_speed = brush.options.as_deref().map_or(0.0, |o| o.spacing_speed);
         let max_poses = self.dab_budget.map_or(400_000, |b| b.min(400_000));
-        let (mut from, mut arc, mut damage) = (p1, p1.stroke_distance, Rect::EMPTY);
+        let (mut from, mut arc, mut damage, mut phased) = (p1, p1.stroke_distance, Rect::EMPTY, self.path.credit.is_some());
         for i in 1..=pieces {
             let t = i as f32 / pieces as f32;
             let mut to = ordered_interpolate(p1, p2, t, down, self.space);
@@ -1000,6 +1007,12 @@ impl DabGenerator {
             let l = dx.hypot(dy);
             arc += l;
             to.stroke_distance = arc;
+            let (d_from, d_to) = (self.local_diameter(from.base_ink, brush), self.local_diameter(to.base_ink, brush));
+            let changed = phased || d_from != d_ref || d_to != d_ref;
+            to.stroke_diameters = if changed {
+                if !phased { (from.stroke_diameters, phased) = (from.stroke_distance / d_ref, true); }
+                from.stroke_diameters + self.phase_credit(from.base_ink, to.base_ink, l, brush)
+            } else { 0.0 };
             if l <= 1e-4 {
                 if self.is_live_silent(from.base_ink, brush) || self.is_live_silent(to.base_ink, brush) { self.pending_run_start = true; }
                 from = to;
@@ -1029,38 +1042,56 @@ impl DabGenerator {
                 }
             }
             if self.is_live_silent(from.base_ink, brush) { self.pending_run_start = true; }
-            let (mut last, mut done) = (self.ordered_step(from, brush, taper), 0.0_f32);
-            while !self.budget_exceeded
-                && self.path.emitted_copies + poses.as_ref().map_or(0, |b| b.len()) < max_poses
-            {
-                let rem = self.path.pending_gap.take().unwrap_or_else(|| {
-                    let at = ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0), down, self.space);
-                    let j = if brush.path.spacing_jitter > 0.0 {
-                        let c = brush.natural_curve_sample(
-                            layer_core::ResponseChannel::PlotSpacingJitter, at.response_lanes[4].clamp(0.0, 1.0),
-                        );
-                        let seed = stamp_dab_seed(self.stroke_seed, self.path.gap_index, 0x7f4a_7c15);
-                        c * brush.path.spacing_jitter * 10.0 * half_open_unit(seed)
-                    } else { 0.0 };
-                    let widen = at.speed.clamp(0.0, 1.0) * sp_speed * 10.0 + j;
-                    self.path.gap_index = self.path.gap_index.wrapping_add(1);
-                    last = ((1.0 + widen.max(0.0)) * 0.5 * (last + self.ordered_step(at, brush, taper))).max(0.25);
-                    last
-                });
-                if done + rem > l { self.path.pending_gap = Some(done + rem - l); break; }
-                done += rem;
-                let at = ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0), down, self.space);
-                if let Some(buf) = poses.as_deref_mut() {
-                    if self.is_live_silent(at.base_ink, brush) { self.pending_run_start = true; }
-                    else {
-                        let run_start = std::mem::take(&mut self.pending_run_start);
-                        buf.push_back(ordered_taper::PendingPose {
-                            pose: at, chord: self.path.chord, heading_rad: self.path.heading_rad,
-                            initial_direction: self.initial_direction, first: false, run_start,
-                        });
-                    }
-                } else {
-                    self.place_stamp_taper(at, taper, brush, output, &mut damage);
+            let draw_mult = |this: &mut Self, at: DynamicPoint| -> f32 {
+                let j = if brush.path.spacing_jitter > 0.0 {
+                    let c = brush.natural_curve_sample(layer_core::ResponseChannel::PlotSpacingJitter, at.response_lanes[4].clamp(0.0, 1.0));
+                    c * brush.path.spacing_jitter * 10.0 * half_open_unit(stamp_dab_seed(this.stroke_seed, this.path.gap_index, 0x7f4a_7c15))
+                } else { 0.0 };
+                this.path.gap_index = this.path.gap_index.wrapping_add(1);
+                1.0 + (at.speed.clamp(0.0, 1.0) * sp_speed * 10.0 + j).max(0.0)
+            };
+            if changed {
+                self.size_changed = true;
+                let mut credit = self.path.credit.unwrap_or_else(|| self.path.pending_gap.take().map_or(0.0, |rem|
+                    if self.path.last_gap > 0.0 { (1.0 - f64::from(rem) / f64::from(self.path.last_gap)).clamp(0.0, 1.0) } else { 0.0 }
+                ));
+                let len = f64::from(l);
+                let (_, _, _, _, ks, kn) = self.diameter_knots_for(from.base_ink, to.base_ink, len, brush);
+                let pose_at = |this: &Self, u: f64| {
+                    let mut p = ordered_interpolate(from, to, (u / len).clamp(0.0, 1.0) as f32, down, this.space);
+                    p.stroke_diameters = from.stroke_diameters + this.phase_credit(from.base_ink, p.base_ink, u as f32, brush);
+                    p
+                };
+                let mut u = 0.0_f64;
+                while u < len && !self.budget_exceeded && self.path.emitted_copies + poses.as_ref().map_or(0, |b| b.len()) < max_poses {
+                    let mult = f64::from(self.path.gap_mult.unwrap_or_else(|| { let m = draw_mult(self, pose_at(self, u)); self.path.gap_mult = Some(m); m }));
+                    let Some(hit) = ks[..kn].windows(2).find_map(|w| {
+                        let (q0, q1) = (w[0].max(u), w[1]);
+                        (q1 > q0).then(|| advance_floored_credit(
+                            &mut credit, mult * f64::from(self.ordered_step(pose_at(self, q0), brush, taper)),
+                            mult * f64::from(self.ordered_step(pose_at(self, q1), brush, taper)), 0.25 * mult, q0, q1,
+                        )).flatten()
+                    }) else { break; };
+                    (u, self.path.gap_mult) = (hit.min(len), None);
+                    self.emit_ordered_pose(pose_at(self, u), taper, poses.as_deref_mut(), brush, output, &mut damage);
+                }
+                self.path.credit = Some(credit.clamp(0.0, 1.0));
+            } else {
+                let (mut last, mut done) = (self.ordered_step(from, brush, taper).max(0.25), 0.0_f32);
+                while !self.budget_exceeded && self.path.emitted_copies + poses.as_ref().map_or(0, |b| b.len()) < max_poses {
+                    let rem = self.path.pending_gap.take().unwrap_or_else(|| {
+                        let at = ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0), down, self.space);
+                        let mult = draw_mult(self, at);
+                        self.path.gap_mult = Some(mult);
+                        last = (mult * 0.5 * (last + self.ordered_step(at, brush, taper).max(0.25))).max(0.25);
+                        self.path.last_gap = last;
+                        last
+                    });
+                    if done + rem > l { self.path.pending_gap = Some(done + rem - l); break; }
+                    (done, self.path.gap_mult) = (done + rem, None);
+                    let mut at = ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0), down, self.space);
+                    if poses.is_some() || self.size_changed { at.stroke_diameters = at.stroke_distance / d_ref; }
+                    self.emit_ordered_pose(at, taper, poses.as_deref_mut(), brush, output, &mut damage);
                 }
             }
             if self.is_live_silent(to.base_ink, brush) { self.pending_run_start = true; }
@@ -1068,6 +1099,19 @@ impl DabGenerator {
         }
         self.path.chord = [0.0; 2];
         (from, damage)
+    }
+    fn emit_ordered_pose(
+        &mut self, at: DynamicPoint, taper: Option<ordered_taper::TaperQuery<'_>>,
+        poses: Option<&mut VecDeque<ordered_taper::PendingPose>>, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
+    ) {
+        let Some(buf) = poses else { self.place_stamp_taper(at, taper, brush, output, damage); return; };
+        if self.is_live_silent(at.base_ink, brush) { self.pending_run_start = true; } else {
+            let run_start = std::mem::take(&mut self.pending_run_start);
+            buf.push_back(ordered_taper::PendingPose {
+                pose: at, chord: self.path.chord, heading_rad: self.path.heading_rad,
+                initial_direction: self.initial_direction, first: false, run_start,
+            });
+        }
     }
     fn rewalk_taper_from(
         &mut self, taper: &mut ordered_taper::OrderedTaper, idx: usize, walked: f32, end_active: bool,
@@ -1079,6 +1123,7 @@ impl DabGenerator {
             (cp.heading_vec, cp.heading_rad, cp.initial_direction);
         (self.path.pending_gap, self.path.gap_index, self.path.moved, self.pending_run_start) =
             (cp.pending_gap, cp.gap_index, cp.moved, cp.pending_start);
+        (self.path.credit, self.path.gap_mult, self.path.last_gap) = (cp.credit, cp.gap_mult, cp.last_gap);
         let keep = cp.pose_ordinal.saturating_sub(taper.emitted_poses);
         taper.poses.truncate(keep);
         if keep == 1 && let Some(fp) = taper.poses.front_mut().filter(|p| p.first) && cp.heading_rad.is_none() {
@@ -1133,7 +1178,8 @@ impl DabGenerator {
                 theta += delta;
                 let pos = Point { x: cur.position().x + h * theta.cos(), y: cur.position().y + h * theta.sin() };
                 let next = DynamicPoint {
-                    point: StrokePoint { position: pos, ..cur.point }, stroke_distance: cur.stroke_distance + h, ..cur
+                    point: StrokePoint { position: pos, ..cur.point }, stroke_distance: cur.stroke_distance + h,
+                    stroke_diameters: 0.0, ..cur
                 };
                 self.step_ordered_chord(cur, next, None, brush, output);
                 cur = self.last.unwrap();
@@ -1263,9 +1309,9 @@ impl DabGenerator {
     }
     fn raw_diameter(&self, ink: Option<StrokeInk>, brush: &BrushSnapshot) -> f64 {
         match (self.child_ink, ink) {
-            (Some(c), Some(v)) => c.size_offset + c.size_ratio * c.main_size.filter(|&s| s as f32 == v.diameter).unwrap_or(f64::from(v.diameter)),
-            (_, Some(v)) => f64::from(v.diameter),
-            (_, None) => f64::from(brush.resolved_diameter()),
+            (Some(c), v) => { let d = v.unwrap_or(c.main_down).diameter; c.size_offset + c.size_ratio * c.main_size.filter(|&s| s as f32 == d).unwrap_or(f64::from(d)) }
+            (None, Some(v)) => f64::from(v.diameter),
+            (None, None) => f64::from(brush.resolved_diameter()),
         }
     }
     fn diameter_clamp_bounds(&self, brush: &BrushSnapshot) -> (f64, f64) {
@@ -1301,6 +1347,13 @@ impl DabGenerator {
         (ks[n], n) = (len, n + 1);
         ks[..n].sort_by(f64::total_cmp);
         (r0, r1, lo, hi, ks, n)
+    }
+    fn phase_credit(&self, a: Option<StrokeInk>, b: Option<StrokeInk>, ds: f32, brush: &BrushSnapshot) -> f32 {
+        if ds <= 0.0 { return 0.0; }
+        let len = f64::from(ds);
+        let (r0, r1, lo, hi, ks, n) = self.diameter_knots_for(a, b, len, brush);
+        let d = |u: f64| (r0 + (r1 - r0) * (u / len)).clamp(lo, hi);
+        ks[..n].windows(2).map(|w| spacing_credit(d(w[0]), d(w[1]), w[1] - w[0])).sum::<f64>() as f32
     }
     fn local_flow(&self, ink: Option<StrokeInk>, brush: &BrushSnapshot) -> f32 {
         match (self.child_ink, ink) {
@@ -1642,7 +1695,7 @@ impl DabGenerator {
         if count == 0 { return None; }
         rest.emitted = rest.emitted.saturating_add(count as u32);
         let pose = self.last.map_or_else(
-            || dyn_pt(rest.latest, [rest.latest.pressure; 5], 0., 0., self.ink_cursor.current),
+            || dyn_pt(rest.latest, [rest.latest.pressure; 5], 0., 0., 0., self.ink_cursor.current),
             |last| DynamicPoint { point: rest.latest, speed: 0., base_ink: self.ink_cursor.current.or(last.base_ink), ..last },
         );
         if brush.is_stamp() && self.is_live_silent(pose.base_ink, brush) { self.pending_run_start = true; return None; }
@@ -1897,8 +1950,7 @@ impl DabGenerator {
         &mut self, point: StrokePoint, lanes: [f32; 5], brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
         let ink = self.sample_ink.or(self.ink_cursor.current);
-        if ink.is_some() && self.local_diameter(ink, brush) != brush.resolved_diameter() { self.size_changed = true; }
-        let current = self.characterize_lanes(point, lanes, ink);
+        let current = self.characterize_lanes(point, lanes, ink, brush);
         if self.taper.is_some() && let Some(last) = self.last {
             self.interval_peak = self.interval_peak.max(last.point.pressure);
         }
@@ -2000,15 +2052,17 @@ impl DabGenerator {
             let offset = f64::from(brush.path.spacing_offset_px.max(0.0));
             let floor = f64::from(if brush.wet_mix.mix_as_one { MIX_AS_ONE_MIN_DAB_DISTANCE } else { MIN_DAB_DISTANCE });
             let mut u = 0.0_f64;
-            while u < len && emitted < MAX_DABS_PER_SEGMENT && !self.budget_exceeded {
+            while u < len && !self.budget_exceeded {
                 let scale = f64::from(self.last_size_scale) * f64::from(self.last_spacing_factor.max(0.005));
                 let raw_g = |x: f64| (r0 + (r1 - r0) * (x / len)).clamp(d_lo, d_hi) * scale + offset;
                 let Some(hit) = ks[..kn].windows(2).find_map(|w| {
                     let (p0, p1) = (w[0].max(u), w[1]);
                     (p1 > p0).then(|| advance_floored_credit(&mut credit, raw_g(p0), raw_g(p1), floor, p0, p1)).flatten()
                 }) else { break; };
+                if emitted >= MAX_DABS_PER_SEGMENT { credit = 1.0; break; }
                 u = hit.min(len);
-                let pose = interpolate(seg_start, current, (u / len) as f32, down, self.space);
+                let mut pose = interpolate(seg_start, current, (u / len) as f32, down, self.space);
+                pose.stroke_diameters = seg_start.stroke_diameters + self.phase_credit(seg_start.base_ink, pose.base_ink, u as f32, brush);
                 self.place_stamp(pose, brush, output, &mut damage);
                 emitted += 1;
             }
@@ -2402,7 +2456,7 @@ impl DabGenerator {
     }
 
     pub(crate) fn path_diameters(&self, brush: &BrushSnapshot) -> f32 {
-        self.last.map_or(0., |last| last.stroke_distance / brush.diameter.max(0.01))
+        self.last.map_or(0., |last| if self.size_changed { last.stroke_diameters } else { last.stroke_distance / brush.diameter.max(0.01) })
     }
 
     pub(crate) fn drain_second(&mut self, output: &mut Vec<Dab>) -> Rect {
@@ -2474,11 +2528,14 @@ impl DabGenerator {
 
     #[cfg(test)]
     fn characterize(&mut self, point: StrokePoint) -> DynamicPoint {
-        self.characterize_lanes(point, [point.pressure; 5], None)
+        self.characterize_lanes(point, [point.pressure; 5], None, &BrushSnapshot::default())
     }
 
-    fn characterize_lanes(&mut self, point: StrokePoint, response_lanes: [f32; 5], base_ink: Option<StrokeInk>) -> DynamicPoint {
-        let Some(last) = self.last else { return dyn_pt(point, response_lanes, 0.0, 0.0, base_ink); };
+    fn characterize_lanes(&mut self, point: StrokePoint, response_lanes: [f32; 5], base_ink: Option<StrokeInk>, brush: &BrushSnapshot) -> DynamicPoint {
+        let (d_ref, was_changed) = (brush.resolved_diameter(), self.size_changed);
+        if base_ink.is_some() && self.local_diameter(base_ink, brush) != d_ref { self.size_changed = true; }
+        if !was_changed && self.size_changed && let Some(last) = self.last.as_mut() { last.stroke_diameters = last.stroke_distance / d_ref; }
+        let Some(last) = self.last else { return dyn_pt(point, response_lanes, 0.0, 0.0, 0.0, base_ink); };
         let dx = point.position.x - last.point.position.x;
         let dy = point.position.y - last.point.position.y;
         let distance = dx.hypot(dy);
@@ -2506,6 +2563,7 @@ impl DabGenerator {
         } else {
             (last.direction_turns, last.direction_unwrapped)
         };
+        let stroke_diameters = if self.size_changed { last.stroke_diameters + self.phase_credit(last.base_ink, base_ink, distance, brush) } else { 0.0 };
         DynamicPoint {
             point,
             response_lanes,
@@ -2513,6 +2571,7 @@ impl DabGenerator {
             direction_turns,
             direction_unwrapped,
             stroke_distance: last.stroke_distance + distance,
+            stroke_diameters,
             base_ink,
         }
     }
@@ -2763,7 +2822,11 @@ impl DabGenerator {
             evaluation.edge_normal = [-travel[1] / length, travel[0] / length];
         }
         evaluation.last = Some(point);
-        let paint_left = (-brush.wet_mix.charge_depletion * point.stroke_distance / brush_diameter).exp();
+        let (stroke_diameters, paint_left) = if self.size_changed {
+            (point.stroke_diameters, (-brush.wet_mix.charge_depletion * point.stroke_diameters).exp())
+        } else {
+            (point.stroke_distance / brush_diameter, (-brush.wet_mix.charge_depletion * point.stroke_distance / brush_diameter).exp())
+        };
         let one_sided = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided;
         let one_sided_stamp = one_sided && brush.is_stamp();
         let grain_eligibility = brush.grain.as_ref().map(|grain| layer_core::StampGrainEligibility::resolve(
@@ -2870,7 +2933,7 @@ impl DabGenerator {
             contact: dry_relief.map_or([
                 shaped_pressure,
                 held_tilt,
-                point.stroke_distance / brush_diameter,
+                stroke_diameters,
                 held_seed,
             ], |r| [pressure, r[0], r[1], r[2]]),
             dilution: values.dilution.clamp(0.0, 1.0),
@@ -2925,7 +2988,7 @@ impl DabGenerator {
             tilt_fade,
             taper: taper_hit,
             values: Registers { opacity, ..*values },
-            pose: point,
+            pose: DynamicPoint { stroke_diameters, ..point },
             variant,
             index: dab_index,
         }
@@ -3047,6 +3110,11 @@ impl DabGenerator {
                 connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab, self.contact_link);
             }
             if particle == 0 && run_start { dab.live.run_start = true; }
+            if stamp && self.size_changed {
+                let local_d = self.local_diameter(evaluated.pose.base_ink, brush);
+                let down_d = brush.resolved_diameter();
+                if local_d != down_d { dab.live.size_scale = local_d / down_d.max(0.01); }
+            }
             include_dab(damage, dab);
             if connect { self.last_contact = Some(dab); }
             self.path.emitted_copies = self.path.emitted_copies.saturating_add(1);
@@ -3504,22 +3572,30 @@ fn signed_speed_factor(a: f32, speed: f32) -> f32 {
 }
 
 fn chord_arc_length(
-    p0: Option<DynamicPoint>, p1: DynamicPoint, p2: DynamicPoint, p3: Option<DynamicPoint>,
-) -> f32 {
+    stroke: &DabGenerator, p0: Option<DynamicPoint>, p1: DynamicPoint, p2: DynamicPoint, p3: Option<DynamicPoint>, brush: &BrushSnapshot,
+) -> (f32, f32) {
     let clen = (p2.position().x - p1.position().x).hypot(p2.position().y - p1.position().y);
     let pieces = if clen.is_finite() { ((clen / 4.0).ceil() as usize).clamp(1, 64) } else { 1 };
-    let (mut prev, mut arc) = (p1.position(), p1.stroke_distance);
+    let (down, mut prev, mut prev_ink, mut arc, mut phase) =
+        (stroke.base_down_ink(brush), p1.position(), p1.base_ink, p1.stroke_distance, p1.stroke_diameters);
     for i in 1..=pieces {
+        let t = i as f32 / pieces as f32;
         let to = if i < pieces {
             catmull_rom(
-                p0.map(DynamicPoint::position), p1.position(), p2.position(), p3.map(DynamicPoint::position),
-                i as f32 / pieces as f32,
+                p0.map(DynamicPoint::position), p1.position(), p2.position(), p3.map(DynamicPoint::position), t,
             )
         } else { p2.position() };
-        arc += (to.x - prev.x).hypot(to.y - prev.y);
+        let l = (to.x - prev.x).hypot(to.y - prev.y);
+        arc += l;
+        if stroke.size_changed {
+            let to_ink = (p1.base_ink.is_some() || p2.base_ink.is_some())
+                .then(|| p1.base_ink.unwrap_or(down).lerp(p2.base_ink.unwrap_or(down), t, stroke.space));
+            phase += stroke.phase_credit(prev_ink, to_ink, l, brush);
+            prev_ink = to_ink;
+        }
         prev = to;
     }
-    arc
+    (arc, if stroke.size_changed { phase } else { 0.0 })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3837,7 +3913,7 @@ impl RuleInputs<'_> {
             BrushSensor::FadeSteps if brush.path.fade_steps == 0 => 0.0,
             BrushSensor::FadeSteps => self.dab_index as f32 / brush.path.fade_steps as f32,
             BrushSensor::StrokeRandom => hash_to_unit(hash32(self.stroke.stroke_seed ^ salt ^ 0x517c_c1b7)),
-            BrushSensor::StrokeDiameters => point.stroke_distance / self.diameter,
+            BrushSensor::StrokeDiameters => if self.stroke.size_changed { point.stroke_diameters } else { point.stroke_distance / self.diameter },
         }
     }
 }
@@ -3925,6 +4001,7 @@ fn stroke_color_from_seed(space: RgbSpace, stroke_seed: u32, brush: &BrushSnapsh
         direction_turns: 0.0,
         direction_unwrapped: 0.0,
         stroke_distance: 0.0,
+        stroke_diameters: 0.0,
         base_ink: None,
     };
     let rgba = if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
@@ -3966,6 +4043,7 @@ fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f
         direction_turns: dir,
         direction_unwrapped: mix(a.direction_unwrapped, b.direction_unwrapped, t),
         stroke_distance: mix(a.stroke_distance, b.stroke_distance, t),
+        stroke_diameters: mix(a.stroke_diameters, b.stroke_diameters, t),
         base_ink: if a.base_ink.is_none() && b.base_ink.is_none() { None } else { Some(a.base_ink.unwrap_or(down).lerp(b.base_ink.unwrap_or(down), t, space)) },
     }
 }
@@ -3995,7 +4073,7 @@ fn ordered_interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: StrokeInk
     out
 }
 
-fn dyn_pt(point: StrokePoint, response_lanes: [f32; 5], speed: f32, stroke_distance: f32, base_ink: Option<StrokeInk>) -> DynamicPoint {
+fn dyn_pt(point: StrokePoint, response_lanes: [f32; 5], speed: f32, stroke_distance: f32, stroke_diameters: f32, base_ink: Option<StrokeInk>) -> DynamicPoint {
     DynamicPoint {
         point,
         response_lanes,
@@ -4003,6 +4081,7 @@ fn dyn_pt(point: StrokePoint, response_lanes: [f32; 5], speed: f32, stroke_dista
         direction_turns: 0.0,
         direction_unwrapped: 0.0,
         stroke_distance,
+        stroke_diameters,
         base_ink,
     }
 }
@@ -6989,6 +7068,55 @@ mod tests {
     }
 
     #[test]
+    fn missing_later_tip_image_does_not_repeat_resumed_run_start() {
+        let mut img_brush = layer_core::BrushSnapshot {
+            diameter: 20.0,
+            spacing: 0.5,
+            flow: 0.0,
+            shape: layer_core::BrushShape { count: 2, ..Default::default() },
+            mappings: std::sync::Arc::from([]),
+            tip: layer_core::BrushTip::Masks {
+                assets: std::sync::Arc::from([layer_core::AssetId::from("test:a")]),
+                order: layer_core::BrushTipOrder::Repeat,
+            },
+            tip_images: std::sync::Arc::from([layer_core::BrushTipImage {
+                when: vec![layer_core::BrushCondition {
+                    sensor: BrushSensor::Random,
+                    range: [None, Some(0.2)],
+                }],
+                weight: 1.0,
+                rules: std::sync::Arc::from([]),
+            }]),
+            ..Default::default()
+        };
+        img_brush.stabilization.strength = 0.0;
+        let down = StrokeInk::from_brush(&img_brush);
+        let changes = [(0, down), (1, StrokeInk { flow: 1.0, ..down })];
+        let pts: Vec<_> = (0..16u32)
+            .map(|i| crate::test_support::point(20.0 + 10.0 * i as f32, 20.0, 1.0, 5_000 * i))
+            .collect();
+
+        for per_point in [false, true] {
+            let mut g = DabGenerator::new(RgbSpace::Srgb);
+            g.reset_for_stroke(StrokeId(510), &img_brush);
+            let mut dabs = Vec::new();
+            if per_point {
+                for (i, &p) in pts.iter().enumerate() {
+                    g.advance_ink(i, &changes, &img_brush);
+                    g.append_committed(p, &img_brush, &mut dabs);
+                }
+            } else {
+                g.append_points_with_ink_checked(&pts, 0, &changes, &[], &img_brush, true, &mut dabs, |_, _| true);
+            }
+            g.finish(&img_brush, &mut dabs);
+            let xs: Vec<f32> = dabs.iter().map(|d| d.center.x).collect();
+            let starts: Vec<usize> = dabs.iter().enumerate().filter(|(_, d)| d.live.run_start).map(|(i, _)| i).collect();
+            assert_eq!(xs, vec![60.0, 90.0, 140.0, 160.0, 170.0], "per_point={per_point}");
+            assert_eq!(starts, vec![0], "per_point={per_point}: only first print carries run_start");
+        }
+    }
+
+    #[test]
     fn stamp_strength_zero_down_short_gap_rest_departures_and_centers() {
         let make_brush = |filter: layer_core::InputFilter, taper_on: bool, destep: bool| {
             let taper_map = layer_core::BrushMapping {
@@ -7163,7 +7291,7 @@ mod tests {
         grain_brush.stabilization.strength = 0.0;
         let mut gg = DabGenerator::new(RgbSpace::Srgb);
         gg.reset_for_stroke(StrokeId(511), &grain_brush);
-        let zpose = dyn_pt(pt(20.0, 0), [1.0; 5], 0.0, 0.0, Some(StrokeInk { flow: 0.0, ..StrokeInk::from_brush(&grain_brush) }));
+        let zpose = dyn_pt(pt(20.0, 0), [1.0; 5], 0.0, 0.0, 0.0, Some(StrokeInk { flow: 0.0, ..StrokeInk::from_brush(&grain_brush) }));
         let eval = gg.eval_dab(zpose, &grain_brush, false);
         assert_eq!(eval.grain_frame.unwrap().load, 0.0);
 
@@ -7820,5 +7948,491 @@ mod tests {
             fd_move.iter().map(|d| [d.center.x.to_bits(), d.center.y.to_bits()]).collect::<Vec<_>>(),
             "pure Strength change keeps exact scheduled centers"
         );
+    }
+
+    #[test]
+    fn ordered_stamp_size_spacing_phase_integral_rewalk_and_size_scale() {
+        for filter in [layer_core::InputFilter::Causal, layer_core::InputFilter::Ordered] {
+            let mut phase_brush = layer_core::BrushSnapshot {
+                tip: layer_core::BrushTip::Mask(layer_core::AssetId::from("test:mask")),
+                diameter: 20.0,
+                spacing: 0.5,
+                flow: 1.0,
+                opacity: 1.0,
+                stamp_opacity: 1.0,
+                mappings: std::sync::Arc::from([layer_core::BrushMapping {
+                    sensor: BrushSensor::StrokeDiameters,
+                    target: BrushTarget::Flow,
+                    combine: layer_core::BrushCombine::Multiply,
+                    input_min: 0.0,
+                    input_max: 4.0,
+                    output_scale: -0.5,
+                    output_bias: 1.0,
+                    curve: layer_core::BrushCurve::LINEAR,
+                    rule: None,
+                }]),
+                ..Default::default()
+            };
+            phase_brush.stabilization.filter = filter;
+            phase_brush.stabilization.strength = 0.0;
+            phase_brush.wet_mix.charge = 1.0;
+            phase_brush.wet_mix.charge_depletion = 0.5;
+            let down = StrokeInk::from_brush(&phase_brush);
+            let pts = [
+                crate::test_support::point(20.0, 40.0, 1.0, 0),
+                crate::test_support::point(40.0, 40.0, 1.0, 10_000),
+                crate::test_support::point(40.0, 40.0, 1.0, 12_000),
+                crate::test_support::point(80.0, 40.0, 1.0, 22_000),
+            ];
+            let changes = [
+                (0, down),
+                (1, down),
+                (2, StrokeInk { diameter: 40.0, ..down }),
+                (3, StrokeInk { diameter: 40.0, ..down }),
+            ];
+            let mut g = DabGenerator::new(RgbSpace::Srgb);
+            g.reset_for_stroke(StrokeId(620), &phase_brush);
+            let mut dabs = Vec::new();
+            g.append_points_with_ink_checked(&pts, 0, &changes, &[], &phase_brush, true, &mut dabs, |_, _| true);
+            g.finish(&phase_brush, &mut dabs);
+            assert!((g.path_diameters(&phase_brush) - 2.0).abs() < 1e-3, "{filter:?}: 20/20 + 40/40 = 2.0, got {}", g.path_diameters(&phase_brush));
+            let last = dabs.last().unwrap();
+            let expected_phase = 1.0 + (last.center.x - 40.0) / 40.0;
+            assert!((last.contact[2] - expected_phase).abs() < 1e-3, "{filter:?}: contact[2]={} expected={expected_phase}", last.contact[2]);
+            let expected_flow = 1.0 - 0.5 * (expected_phase / 4.0).clamp(0.0, 1.0);
+            assert!((last.flow - expected_flow).abs() < 2e-3, "{filter:?}: StrokeDiameters flow={} expected={expected_flow}", last.flow);
+            let expected_deposit = (-0.5 * expected_phase).exp();
+            assert!((last.material[2] - expected_deposit).abs() < 2e-3, "{filter:?}: paint_left={} expected={expected_deposit}", last.material[2]);
+            assert!((last.live.size_scale - 2.0).abs() < 1e-5, "{filter:?}: size_scale=40/20=2.0");
+            assert_eq!(dabs[0].live.size_scale, 1.0, "{filter:?}: unchanged Down pose keeps exact 1.0");
+        }
+
+        let mut ord = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::Mask(layer_core::AssetId::from("test:mask")),
+            diameter: 20.0,
+            spacing: 0.25,
+            flow: 0.2,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            mappings: std::sync::Arc::from([]),
+            ..Default::default()
+        };
+        ord.stabilization.filter = layer_core::InputFilter::Ordered;
+        ord.stabilization.strength = 0.0;
+        let down = StrokeInk::from_brush(&ord);
+        let pts = [
+            crate::test_support::point(20.0, 40.0, 1.0, 0),
+            crate::test_support::point(60.0, 40.0, 1.0, 20_000),
+        ];
+        let changes = [(0, down), (1, StrokeInk { diameter: 40.0, flow: 0.8, ..down })];
+        let mut g = DabGenerator::new(RgbSpace::Srgb);
+        g.reset_for_stroke(StrokeId(621), &ord);
+        let mut dabs = Vec::new();
+        g.append_points_with_ink_checked(&pts, 0, &changes, &[], &ord, true, &mut dabs, |_, _| true);
+        g.finish(&ord, &mut dabs);
+        let ga = f64::from(layer_core::spacing_step_raw_px(0.25, false, 20.0, false, 1.0, 1.0));
+        let gb = f64::from(layer_core::spacing_step_raw_px(0.25, false, 40.0, false, 1.0, 1.0));
+        let expected_u = spacing_invert(ga, gb, 40.0, 1.0) as f32;
+        assert!((dabs[1].center.x - (20.0 + expected_u)).abs() < 1e-3, "ordered first center {}", dabs[1].center.x);
+        let expected_d = 20.0 + 20.0 * (expected_u / 40.0);
+        assert!((dabs[1].radii[0] * 2.0 - expected_d).abs() < 1e-3);
+        assert!((dabs[1].live.size_scale - expected_d / 20.0).abs() < 1e-5);
+
+        let mut child = ord.clone();
+        child.flow = 0.5;
+        let mut clamped_ord = ord.clone();
+        clamped_ord.diameter = 10.0;
+        clamped_ord.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(child.clone()),
+            join: layer_core::SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 0.5,
+            size_offset: -10.0,
+            main_size: Some(10.0),
+            main_flow: None,
+        });
+        let cpts = [
+            crate::test_support::point(20.0, 40.0, 1.0, 0),
+            crate::test_support::point(40.0, 40.0, 1.0, 10_000),
+            crate::test_support::point(80.0, 40.0, 1.0, 20_000),
+        ];
+        let cdown = StrokeInk::from_brush(&clamped_ord);
+        let cchanges = [
+            (0, StrokeInk { diameter: 10.0, ..cdown }),
+            (1, StrokeInk { diameter: 20.0, ..cdown }),
+            (2, StrokeInk { diameter: 30.0, ..cdown }),
+        ];
+        let mut gco = DabGenerator::new(RgbSpace::Srgb);
+        gco.reset_for_stroke(StrokeId(622), &clamped_ord);
+        let mut cdabs = Vec::new();
+        gco.append_points_with_ink_checked(&cpts, 0, &cchanges, &[], &clamped_ord, true, &mut cdabs, |_, _| true);
+        gco.finish(&clamped_ord, &mut cdabs);
+        gco.drain_second(&mut cdabs);
+        let sec: Vec<_> = cdabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert!(sec.iter().all(|d| !d.live.run_start), "ordered clamped child never restarts");
+        assert!((sec[0].radii[0] * 2.0 - 0.01).abs() < 1e-4);
+        assert!(sec.last().unwrap().radii[0] * 2.0 > 4.0);
+        assert!((sec.last().unwrap().live.size_scale - (sec.last().unwrap().radii[0] * 2.0) / 0.01).abs() < 1.0);
+
+        let mut ord_taper = ord.clone();
+        ord_taper.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+        ord_taper.options = Some(std::sync::Arc::new(layer_core::BrushOptions {
+            taper_clock: Some(layer_core::TaperClock::Classic),
+            pen_taper: Some([0.2, 0.2, 0.8, 0.0, 0.0]),
+            ..Default::default()
+        }));
+        let tpts: Vec<_> = (0..=10u32).map(|i| crate::test_support::point(20.0 + i as f32 * 10.0, 40.0, 1.0, i * 8_000)).collect();
+        let tdown = StrokeInk::from_brush(&ord_taper);
+        let tchanges = [(0, tdown), (4, StrokeInk { diameter: 40.0, ..tdown }), (8, tdown)];
+        let mut g_whole = DabGenerator::new(RgbSpace::Srgb);
+        g_whole.reset_for_stroke(StrokeId(623), &ord_taper);
+        let mut whole = Vec::new();
+        g_whole.append_points_with_ink_checked(&tpts, 0, &tchanges, &[], &ord_taper, true, &mut whole, |_, _| true);
+        g_whole.finish(&ord_taper, &mut whole);
+        let mut g_step = DabGenerator::new(RgbSpace::Srgb);
+        g_step.reset_for_stroke(StrokeId(623), &ord_taper);
+        let mut stepped = Vec::new();
+        for (i, &p) in tpts.iter().enumerate() {
+            g_step.advance_ink(i, &tchanges, &ord_taper);
+            g_step.append_committed(p, &ord_taper, &mut stepped);
+        }
+        g_step.finish(&ord_taper, &mut stepped);
+        assert_eq!(whole, stepped, "ordered taper rewalk matches single-batch and incremental");
+        assert_eq!(whole.last().unwrap().live.size_scale, 1.0, "returning to Down diameter restores exact size_scale 1.0");
+    }
+
+    #[test]
+    fn clamped_child_first_ramp_and_segment_dab_limit_keep_exact_spacing() {
+        let mut child = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter: 20.0,
+            spacing: 0.25,
+            flow: 0.5,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            mappings: std::sync::Arc::from([]),
+            ..Default::default()
+        };
+        child.stabilization.strength = 0.0;
+        let mut pair = child.clone();
+        pair.diameter = 10.0;
+        pair.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(child.clone()),
+            join: layer_core::SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 0.5,
+            size_offset: -10.0,
+            main_size: Some(10.0),
+            main_flow: None,
+        });
+        let down = StrokeInk::from_brush(&pair);
+        let run_child = |brush: &BrushSnapshot, pts: &[StrokePoint], changes: &[(u32, StrokeInk)]| -> Vec<Dab> {
+            let mut g = DabGenerator::new(RgbSpace::Srgb);
+            g.reset_for_stroke(StrokeId(630), brush);
+            let mut out = Vec::new();
+            g.append_points_with_ink_checked(pts, 0, changes, &[], brush, true, &mut out, |_, _| true);
+            g.finish(brush, &mut out);
+            g.drain_second(&mut out);
+            out.into_iter().filter(|d| d.is_second_tip()).collect()
+        };
+        let one_seg = run_child(
+            &pair,
+            &[crate::test_support::point(20.0, 40.0, 1.0, 0), crate::test_support::point(60.0, 40.0, 1.0, 20_000)],
+            &[(0, down), (1, StrokeInk { diameter: 30.0, ..down })],
+        );
+        let with_mid = run_child(
+            &pair,
+            &[
+                crate::test_support::point(20.0, 40.0, 1.0, 0),
+                crate::test_support::point(40.0, 40.0, 1.0, 10_000),
+                crate::test_support::point(60.0, 40.0, 1.0, 20_000),
+            ],
+            &[(0, down), (1, StrokeInk { diameter: 20.0, ..down }), (2, StrokeInk { diameter: 30.0, ..down })],
+        );
+        assert_eq!(one_seg.len(), 122, "single segment clamped child prints");
+        assert_eq!(with_mid.len(), 122, "midpoint clamped child prints");
+
+        let mut capped_child = child.clone();
+        capped_child.bounds.minimum_size = 6.0;
+        capped_child.options = Some(std::sync::Arc::new(layer_core::BrushOptions { spacing_caps_size: true, ..Default::default() }));
+        let mut pair_cap = pair.clone();
+        pair_cap.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(capped_child),
+            join: layer_core::SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 0.5,
+            size_offset: -4.0,
+            main_size: Some(10.0),
+            main_flow: None,
+        });
+        let cdown = StrokeInk::from_brush(&pair_cap);
+        let cap_one = run_child(
+            &pair_cap,
+            &[crate::test_support::point(20.0, 40.0, 1.0, 0), crate::test_support::point(60.0, 40.0, 1.0, 20_000)],
+            &[(0, cdown), (1, StrokeInk { diameter: 30.0, ..cdown })],
+        );
+        let cap_mid = run_child(
+            &pair_cap,
+            &[
+                crate::test_support::point(20.0, 40.0, 1.0, 0),
+                crate::test_support::point(40.0, 40.0, 1.0, 10_000),
+                crate::test_support::point(60.0, 40.0, 1.0, 20_000),
+            ],
+            &[(0, cdown), (1, StrokeInk { diameter: 20.0, ..cdown }), (2, StrokeInk { diameter: 30.0, ..cdown })],
+        );
+        assert_eq!(cap_one.len(), 24);
+        assert_eq!(cap_mid.len(), 24);
+
+        let mut limit_brush = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter: 1.0,
+            spacing: 0.125,
+            flow: 1.0,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            mappings: std::sync::Arc::from([]),
+            ..Default::default()
+        };
+        limit_brush.stabilization.strength = 0.0;
+        let ldown = StrokeInk::from_brush(&limit_brush);
+        let run_lim = |pts: &[StrokePoint], changes: &[(u32, StrokeInk)]| -> Vec<Dab> {
+            let mut g = DabGenerator::new(RgbSpace::Srgb);
+            g.reset_for_stroke(StrokeId(631), &limit_brush);
+            let mut out = Vec::new();
+            g.append_points_with_ink_checked(pts, 0, changes, &[], &limit_brush, true, &mut out, |_, _| true);
+            g.finish(&limit_brush, &mut out);
+            out
+        };
+        let past_cap = run_lim(
+            &[
+                crate::test_support::point(0.0, 20.0, 1.0, 0),
+                crate::test_support::point(16_384.125, 20.0, 1.0, 10_000),
+                crate::test_support::point(16_385.125, 20.0, 1.0, 20_000),
+            ],
+            &[(0, ldown), (1, StrokeInk { diameter: 1.5, ..ldown }), (2, StrokeInk { diameter: 1.5, ..ldown })],
+        );
+        let next_after = past_cap.iter().find(|d| d.center.x > 16_384.0 + 1e-4).expect("print after cap");
+        assert!((next_after.center.x - 16_384.25).abs() < 1e-3, "got {}", next_after.center.x);
+
+        let exact_end = run_lim(
+            &[
+                crate::test_support::point(0.0, 20.0, 1.0, 0),
+                crate::test_support::point(16_384.25, 20.0, 1.0, 10_000),
+                crate::test_support::point(16_385.25, 20.0, 1.0, 20_000),
+            ],
+            &[(0, ldown), (1, StrokeInk { diameter: 1.5, ..ldown }), (2, StrokeInk { diameter: 1.5, ..ldown })],
+        );
+        let next_exact = exact_end.iter().find(|d| d.center.x > 16_384.0 + 1e-4).expect("print at exact cap endpoint");
+        assert!((next_exact.center.x - 16_384.25).abs() < 1e-3, "exact endpoint got {}", next_exact.center.x);
+    }
+
+    #[test]
+    fn ordered_timed_taper_phase_never_falls_under_live_size_jump() {
+        let mut brush = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter: 2.0,
+            spacing: 0.12,
+            flow: 0.6,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            options: Some(std::sync::Arc::new(layer_core::BrushOptions {
+                taper_clock: Some(layer_core::TaperClock::Timed),
+                pen_taper: Some([0.8, 0.2, 0.8, 0.0, 0.0]),
+                ..Default::default()
+            })),
+            mappings: std::sync::Arc::from([layer_core::BrushMapping {
+                sensor: BrushSensor::StrokeDiameters,
+                target: BrushTarget::Flow,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 8.0,
+                output_scale: -0.8,
+                output_bias: 1.0,
+                curve: layer_core::BrushCurve::LINEAR,
+                rule: None,
+            }]),
+            ..Default::default()
+        };
+        brush.stabilization.filter = layer_core::InputFilter::Ordered;
+        brush.stabilization.strength = 0.0;
+        let down = StrokeInk::from_brush(&brush);
+        let pts = [
+            crate::test_support::point(20.0, 40.0, 1.0, 0),
+            crate::test_support::point(60.0, 40.0, 1.0, 10_000),
+            crate::test_support::point(65.0, 40.0, 1.0, 20_000),
+            crate::test_support::point(130.0, 40.0, 1.0, 30_000),
+        ];
+        let big = StrokeInk { diameter: 20.0, ..down };
+        let changes = [(0, down), (1, big), (2, big), (3, big)];
+        let mut g = DabGenerator::new(RgbSpace::Srgb);
+        g.reset_for_stroke_with_context(StrokeId(640), &brush, layer_core::OrderedStrokeContext::for_view(true, 1.0, 1.0));
+        let mut dabs = Vec::new();
+        g.append_points_with_ink_checked(&pts, 0, &changes, &[], &brush, true, &mut dabs, |_, _| true);
+        g.finish(&brush, &mut dabs);
+        assert!(dabs.len() > 10);
+        for (idx, w) in dabs.windows(2).enumerate() {
+            assert!(
+                w[1].contact[2] >= w[0].contact[2],
+                "phase fell at print {idx} -> {}: {} -> {} (x {} -> {})",
+                idx + 1, w[0].contact[2], w[1].contact[2], w[0].center.x, w[1].center.x
+            );
+            assert!(
+                w[1].flow <= w[0].flow + 1e-6,
+                "flow rose at print {idx} -> {}: {} -> {} (x {} -> {})",
+                idx + 1, w[0].flow, w[1].flow, w[0].center.x, w[1].center.x
+            );
+        }
+    }
+
+    #[test]
+    fn all_stamp_presets_straight_and_curved_match_main_hashes_bit_for_bit() {
+        use layer_core::DefaultBrushPreset as P;
+        const MAIN_HASHES: &[(P, u64, u64)] = &[
+            (P::SoftEraser, 0x195bd290456f6e02, 0x05408e264f6a27a3),
+            (P::Paintbrush, 0xf36bec6c7dd4020a, 0x13678df0028ac31f),
+            (P::Airbrush, 0x412e2d6d3e5fecf0, 0x5b708cef4081fda6),
+            (P::Marker, 0xb8e795c0a9b0c77a, 0xb14df0812ed9e28c),
+            (P::Spray, 0x8c7bcadbf209b835, 0x4c333ee034df2628),
+            (P::DualTexture, 0x8dc951f81b93420e, 0x4d3acb8b79d933ca),
+            (P::WetRound, 0xa6c6ba6ea7d7b358, 0xba34d9a02b3fdcc7),
+            (P::MultiplyGlaze, 0xec7b4828dd07dd96, 0x5859a58d893b3eed),
+            (P::OpaqueGouache, 0x81384280298a7915, 0xad38b89fc3ed7152),
+            (P::LoadedOil, 0x2708ad6a0719ba95, 0xe39437e02890d816),
+            (P::PaletteKnife, 0x1d7dc0a977055aef, 0x3cf71ac57b4de6c9),
+            (P::BristlePaintbrush, 0xf34a02ea886a2e87, 0x30c91ed4dd276133),
+            (P::WetBlender, 0x3244221a3d668aed, 0x174aa0e4f8988bb5),
+            (P::ColorMixer, 0xc1d97d5d9b2b710d, 0x62eb364d11ca2633),
+            (P::MixingBrush, 0xc995ca5d417becf7, 0xf4b49f3f167c0701),
+            (P::FlyingWhite, 0xf8cadab9c6b3ad96, 0x706c22f48bed04fc),
+            (P::Sketcher, 0x001f70cdb546d05c, 0x33f62738d476982f),
+            (P::Chisel, 0xac8a5add11967d18, 0x3c1da9a7d0270d03),
+            (P::BulletTip, 0xe8048aebc7cb9269, 0x2896c84187a9943d),
+            (P::BrushNib, 0xf895811700b1e94c, 0x81f8f1c2cbd82e9d),
+            (P::PaintMarker, 0x80bd246108f84a90, 0xa182eb046143da7e),
+            (P::Smoky, 0x28447e7a7666f8b5, 0x5be26e4264dee816),
+            (P::PowderPastel, 0x04cb0436aac9c9ba, 0xa31791d738cf3edf),
+            (P::OilStick, 0x891690694c6aec78, 0xaaa752e7785be57d),
+            (P::Scumble, 0x254855559b5b617a, 0xed4fa135ae241ed5),
+            (P::Bright, 0xf3908198d5cf3c16, 0x32bad8dde413f4b1),
+            (P::SprayCan, 0x074256f3057fd340, 0xcbb8f7f202e8467f),
+            (P::Spatter, 0x36ceff06c66db814, 0x8be644bec7b25ff9),
+            (P::TexturedSmear, 0x8071bce2cf95723b, 0x96b2675273c2cb62),
+            (P::CanvasSmear, 0x9d7877fe948dae9e, 0xda4aa16cdd61a8d2),
+            (P::StreakySmear, 0xc5033616e40672c3, 0x140be5b89fb9cca6),
+            (P::GouacheFlat, 0x72c1551b90c27087, 0x45141e7bfa6153fe),
+            (P::AcrylicRound, 0x9a10260d2fe5e603, 0x509e8e00a410b1fa),
+            (P::Scrub, 0x64fbc0b46c6bc79f, 0x894a89efcb95c8df),
+            (P::Spotter, 0xc899939325bb9072, 0x8df98403f4c32261),
+            (P::AllaPrima, 0xdbb4b72235cdeb3f, 0xe4e3fccbd467bad8),
+            (P::HogFlat, 0x11efa7267abd08d3, 0x3bf4b565c90544c3),
+            (P::Mongoose, 0xa34871b226894776, 0xab13adb86743e8b4),
+            (P::PaintingKnife, 0x53ca97b2ebd16e01, 0x875ca5d72e4807a0),
+            (P::InkSplash, 0x6a8c29124caaf25d, 0x01d11840d7edaada),
+            (P::TeaGouacheWash, 0x07b50aeabccb76a5, 0xead8858df707c937),
+            (P::CoffeeGouacheWash, 0xb2bafdd4de273ee5, 0x9f309e8bcc9ad2a8),
+            (P::SoftLayeredGouache, 0xf1f4d01e04619e05, 0xf0c9cbba1550c897),
+            (P::DoubleLoadedAcrylicFlat, 0x0fcc4768e1fb46fb, 0xdc669dd27ef00b97),
+            (P::ScatteredGouache, 0x12df990af6b2a1a2, 0xd92b86c290472a8b),
+            (P::AcrylicFan, 0x2bd6ffa47bcd76b2, 0x8a84831eae50dc92),
+            (P::BristleDab, 0x8d8ba216fc6ce2a2, 0x362d8582bf0f50ee),
+            (P::OilFineRound, 0x1fec52e1386ca0fe, 0xc2b9fc3aa59857ee),
+            (P::OilGlaze, 0x146e7d08a0d6513a, 0x3345a742c2bc91f6),
+            (P::HeavySplash, 0x0180af0dcc55160a, 0x6e5758271da1c98d),
+            (P::FlicksFlecks, 0x029b9bb8f1c4a258, 0x55a0869555f660fa),
+            (P::SeaSponge, 0xa1a83b96d4e1534d, 0xab8bea05055c52fc),
+            (P::ToothbrushSpray, 0x81a5133af867252a, 0x46251678213c44ad),
+            (P::MistyGrain, 0xffcc7a2e1c437b8a, 0x8b1b5e90be0db975),
+            (P::PaintMarkerChisel, 0xfe6e95674445ff0e, 0x43462ee680c15b04),
+            (P::SplitPickup, 0x2ffa4cbca93bb47b, 0xb5a14722cacdf2c1),
+            (P::CharcoalDust, 0xb1f8df4571040671, 0xe95c2de03112071f),
+            (P::PastelStipple, 0x52bc5a229982c28c, 0x02140257fe9c2176),
+            (P::KneadedEraser, 0x1de14021f38780d4, 0xb6bab083aa62b632),
+            (P::Scrape, 0x85426cdbd62415bd, 0x35955a698303b89a),
+            (P::TornPaper, 0xfa429d58126894b0, 0x378a9d2610dacc58),
+            (P::PaperTowel, 0x9840047d9f84a3b4, 0x504f1ebaacc6baf4),
+            (P::Sumi, 0x06d0d0a89428d00d, 0x65f620c4a51f2f42),
+            (P::WetSumi, 0x4e6fb4cdf34af073, 0x297283323bafd207),
+            (P::SplitEdgeSumi, 0x3491fb79c22f8ff5, 0x8d5dc1a232131aec),
+            (P::GrainySumi, 0x024fe8e06d463d28, 0x496a2ba8e5312793),
+            (P::SplinterSumi, 0x6709259abb79edb9, 0x13d03da822ec5f85),
+            (P::SplayedSumi, 0x08976f2c653ab569, 0xf1b61f034d93e6d9),
+            (P::FadingWash, 0xfaba91172473f61c, 0x483d25f46e0b0f15),
+            (P::SplitLiner, 0xb8667128bfb5b869, 0x70962be959d4b19c),
+            (P::BandedInk, 0xe6b7093b44d27d75, 0xf21b16bb646cda20),
+            (P::Halftone, 0x953ae2887edc30d7, 0x5944f801cbc383c1),
+            (P::Flint, 0x69b83cc9a627f291, 0xfdcb4c10e20d0108),
+            (P::CrumblingCharcoal, 0x97272993959d054d, 0x7bba8489bd3ed6f2),
+            (P::Crosshatch, 0x4fd20015d61fa59e, 0xc6fd880d92289f65),
+            (P::Hatching, 0xd21a83fcb09bc2ae, 0x3567a34660e51382),
+            (P::PaintRoller, 0xe4d22d9b8430b2eb, 0x4feb2a99b8545583),
+            (P::Mistley, 0x75b6543d60adcf61, 0x2a4df84ecdcf9ee8),
+            (P::Inkpen, 0x705663da1905342f, 0x35a3c1a487114278),
+            (P::BlackboardChalk, 0xd1e3b890d1b30119, 0xb0f722785c8e45d4),
+            (P::FlakySpray, 0xe2b6d7d64e81b2aa, 0x9f2145f41d4aadd9),
+            (P::PavementChalk, 0xa4d8b4ea4b149219, 0xb3a5f595b6907834),
+            (P::ParallelLines, 0x624af0aebe5e321b, 0x488c7359653e68c2),
+            (P::Worstead, 0x3ce7a43e5392b59f, 0x8980818a917c09a4),
+            (P::Leafield, 0x2aceaacab80a4fca, 0xd1a0a16c92da928a),
+            (P::Rake, 0xe4012addb8e40ebc, 0x54e2c4c12749e733),
+            (P::BroadCharcoal, 0x214d907e05b0ba10, 0x0abf0e149d1982e2),
+            (P::PorousGouache, 0x94826b8b7dfa2cac, 0xaf4dc2c7640eddf7),
+            (P::GranulatingWash, 0xe83e92c54acf4f2f, 0x60028a4a08973f43),
+            (P::DraggedCharcoal, 0x74c3db218b5da502, 0x4a8d166b38f512a1),
+            (P::CurlingSmoke, 0xf012bd48c237d4ac, 0x079852f25bfd2200),
+            (P::WaterMarker, 0x2984ad6ad3bb95fc, 0x26174b445ed1b7a1),
+            (P::DryScript, 0xdf2ff86686afd940, 0x80b84f9328cfa7c0),
+            (P::WornHalftone, 0x0bc8ea9e0a49bb16, 0xf9c35ef2c52efeb6),
+            (P::DryFlat, 0xfc94ec1db3b73ea6, 0xc9b8aee514a13352),
+            (P::CharcoalVeil, 0x441214d5c84c12ff, 0x6b41146b8f7f4c12),
+        ];
+        let hash_dabs = |dabs: &[Dab]| -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut mix = |w: u32| { h ^= u64::from(w); h = h.wrapping_mul(0x0000_0100_0000_01b3); };
+            mix(dabs.len() as u32);
+            for d in dabs {
+                assert_eq!(d.live, layer_render::DabLive::default());
+                for f in [
+                    d.center.x, d.center.y, d.radii[0], d.radii[1], d.rotation[0], d.rotation[1],
+                    d.motion[0], d.motion[1], d.color_rgba_linear[0], d.color_rgba_linear[1],
+                    d.color_rgba_linear[2], d.color_rgba_linear[3], d.flow, d.hardness,
+                    d.texture_sign[0], d.texture_sign[1], d.material[0], d.material[1], d.material[2],
+                    d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
+                    d.contact[0], d.contact[1], d.contact[2], d.contact[3],
+                    d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
+                    d.dilution,
+                ] {
+                    mix(f.to_bits());
+                }
+            }
+            h
+        };
+        let straight: Vec<_> = (0..8u32).map(|i| crate::test_support::point(40.0 + i as f32 * 12.0, 60.0, 0.75, i * 8_000)).collect();
+        let curved: Vec<_> = (0..12u32).map(|i| {
+            let t = i as f32 / 11.0;
+            crate::test_support::point(40.0 + i as f32 * 11.0, 60.0 + (t * std::f32::consts::TAU).sin() * 28.0, 0.35 + 0.55 * (t * std::f32::consts::PI).sin(), i * 8_000)
+        }).collect();
+        let run = |preset: P, pts: &[StrokePoint]| {
+            let brush = layer_core::default_brush(preset);
+            let mut stroke = layer_core::Stroke::new(
+                StrokeId(570),
+                layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                layer_core::StrokeTool::Brush,
+                brush,
+                pts.to_vec(),
+            ).unwrap();
+            stroke.pen_up = true;
+            let mut out = Vec::new();
+            DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut out);
+            out
+        };
+        let stamps: Vec<P> = P::ALL.iter().copied().filter(|&p| layer_core::default_brush(p).is_stamp()).collect();
+        assert_eq!(stamps.len(), MAIN_HASHES.len());
+        for (&preset, &(expected_preset, want_straight, want_curved)) in stamps.iter().zip(MAIN_HASHES) {
+            assert_eq!(preset, expected_preset);
+            let s = run(preset, &straight);
+            let c = run(preset, &curved);
+            assert_eq!(hash_dabs(&s), want_straight, "{preset:?} straight mismatch");
+            assert_eq!(hash_dabs(&c), want_curved, "{preset:?} curved mismatch");
+        }
     }
 }

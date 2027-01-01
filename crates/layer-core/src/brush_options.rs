@@ -466,10 +466,13 @@ pub fn resolve_size_bounds_px(spacing: f32, analytic: bool, capped: bool, min_px
     (upper.min(min_px).max(0.0), upper)
 }
 pub fn slider_diameter_px(lower: f32, upper: f32, slider: f32) -> f32 { (lower + (upper - lower) * slider.clamp(0.0, 1.0).powf(2.2)).max(0.5) }
-pub fn spacing_step_px(spacing: f32, legacy_stride: bool, diameter: f32, analytic: bool, aspect: f32, taper_thinning: f32) -> f32 {
+pub fn spacing_step_raw_px(spacing: f32, legacy_stride: bool, diameter: f32, analytic: bool, aspect: f32, taper_thinning: f32) -> f32 {
     let square = if analytic { diameter / ANALYTIC_UNIT_SCALE } else { diameter };
     let stride = if legacy_stride { FRAC_1_SQRT_2 } else { 1.0 };
-    (spacing.max(0.005) * square * taper_thinning * (262.0 / 256.0) * aspect.min(1.0) * stride + spacing_offset_px(spacing)).max(0.25)
+    spacing.max(0.005) * square * taper_thinning * (262.0 / 256.0) * aspect.min(1.0) * stride + spacing_offset_px(spacing)
+}
+pub fn spacing_step_px(spacing: f32, legacy_stride: bool, diameter: f32, analytic: bool, aspect: f32, taper_thinning: f32) -> f32 {
+    spacing_step_raw_px(spacing, legacy_stride, diameter, analytic, aspect, taper_thinning).max(0.25)
 }
 pub fn decode_scatter_diameters(raw: f64) -> f32 { 3.0 * ((raw / 3.0).max(0.0).powf(1.0 / 2.2) as f32).clamp(0.0, 2.0).powf(2.2) }
 pub const MIN_GRAIN_SCALE: f32 = 16.0 * (4.0 / 1024.0) * (4.0 / 1024.0);

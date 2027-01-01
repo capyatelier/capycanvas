@@ -315,6 +315,7 @@ fn the_start_follows_its_prefix_peak_and_the_end_its_running_peak() {
         direction_turns: 0.,
         direction_unwrapped: 0.,
         stroke_distance: d,
+        stroke_diameters: 0.,
         base_ink: None,
     };
     let records: Vec<_> = [(0., 0.2, 0.2), (1., 0.3, 0.9), (2., 0.5, 0.5), (8., 0.6, 0.6), (9., 0.4, 0.7), (10., 0.1, 0.4)]

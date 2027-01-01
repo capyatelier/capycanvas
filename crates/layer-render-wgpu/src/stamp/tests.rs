@@ -22693,3 +22693,124 @@ fn live_stamp_stroke_matches_unmoved_layer_across_offsets_and_edge_inside_docume
     }
     assert!(failures.is_empty(), "live/settled mismatches against unmoved layer:\n{}", failures.join("\n"));
 }
+
+#[test]
+fn max_dry_dabs_bounds_grown_rotated_padded_and_child_prints() {
+    let mut child = layer_core::BrushSnapshot { diameter: 20.0, spacing: 0.25, ..Default::default() };
+    child.tip = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:sq"));
+    let mut main = child.clone();
+    main.second_brush = Some(layer_core::BrushSecond {
+        brush: Box::new(child),
+        join: layer_core::SecondBrushJoin::Normal,
+        strength: 1.0,
+        size_ratio: 1.0,
+        size_offset: 0.0,
+        main_size: Some(20.0),
+        main_flow: None,
+    });
+    let main_style = DabStyle::for_brush(&main, layer_core::StrokeTool::Brush);
+    let child_style = second_accum_style(&main_style, main_style.second_brush.as_deref().unwrap());
+    for (label, style) in [("main", &main_style), ("child", &child_style)] {
+        let small = make_dab([64.0, 64.0], 10.0, [1.0; 4], 1.0, 1.0);
+        assert_eq!(max_dry_dabs(style, &[small], 0), 131_072, "{label}: baseline at 20 px");
+        let mut grown = make_dab([1024.0, 1024.0], 1024.0, [1.0; 4], 1.0, 1.0);
+        grown.live.size_scale = 102.4;
+        let grown_limit = max_dry_dabs(style, &[small, grown], 0);
+        assert!(grown_limit <= 481, "{label}: 20->2048 lowers limit to <= 481, got {grown_limit}");
+        let mut rotated = grown;
+        rotated.rotation = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+        let rot_limit = max_dry_dabs(style, &[rotated], 0);
+        assert!(rot_limit < grown_limit, "{label}: 45 deg rotation lowers bound {rot_limit} < {grown_limit}");
+        let pad_limit = max_dry_dabs(style, &[grown], 16);
+        assert!(pad_limit <= grown_limit, "{label}: padding respects bound {pad_limit} <= {grown_limit}");
+        let mut sym = style.clone();
+        sym.symmetry = Some(layer_render::DabSymmetry {
+            guide: layer_core::Symmetry {
+                center: Point { x: 0.0, y: 0.0 },
+                axis: Point { x: 1.0, y: 0.0 },
+                mode: layer_core::SymmetryMode::Mirror,
+                sections: 4,
+            },
+            placed: true,
+        });
+        let sym_limit = max_dry_dabs(&sym, &[grown], 0);
+        assert!(sym_limit >= 4 && sym_limit % 4 == 0 && sym_limit <= 481, "{label}: symmetry keeps groups intact ({sym_limit})");
+    }
+    let circle_brush = layer_core::BrushSnapshot {
+        tip: layer_core::BrushTip::AnalyticEllipse,
+        diameter: 64.0,
+        spacing: 0.25,
+        ..Default::default()
+    };
+    let circle_style = DabStyle::for_brush(&circle_brush, layer_core::StrokeTool::Brush);
+    let circle = make_dab([64.0, 64.0], 32.0, [1.0; 4], 1.0, 1.0);
+    assert_eq!(max_dry_dabs(&circle_style, &[circle], 0), 131_072);
+}
+
+#[test]
+fn follows_stroke_ribbon_grain_scales_repeat_length_by_dab_live_size_scale() {
+    let make_brush = |diameter: f32| {
+        let mut b = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::AnalyticEllipse,
+            diameter,
+            spacing: 0.25,
+            flow: 1.0,
+            opacity: 1.0,
+            stamp_opacity: 1.0,
+            color_rgba_linear: [0.85, 0.25, 0.15, 1.0],
+            grain: Some(layer_core::BrushGrain {
+                depth: 1.0,
+                texture: Some(layer_core::AssetId::from("test:ribbon-grain")),
+                placement: layer_core::GrainPlacement::FollowsStroke,
+                mode: layer_core::GrainBlendMode::Multiply,
+                repeat_length: 2.0,
+                texture_width: 1.0,
+                offset_jitter: false,
+                ..layer_core::BrushGrain::paper(1.0)
+            }),
+            ..Default::default()
+        };
+        b.stabilization.strength = 0.0;
+        b
+    };
+    let style20 = DabStyle::for_brush(&make_brush(20.0), layer_core::StrokeTool::Brush);
+    let style60 = DabStyle::for_brush(&make_brush(60.0), layer_core::StrokeTool::Brush);
+    let tile20 = [40.0, 2.0, 0.0, 0.0];
+    let tile60 = [120.0, 2.0, 0.0, 0.0];
+    let axes = [1.0, 0.0, 0.0, 0.0];
+    let mut dab_scaled = make_dab([64.0, 64.0], 30.0, [0.85, 0.25, 0.15, 1.0], 1.0, 1.0);
+    dab_scaled.material[0] = 1.0;
+    dab_scaled.contact = [1.0, 0.0, 1.5, 0.0];
+    dab_scaled.previous_contact = [0.0, 0.0, 0.0, 60.0];
+    dab_scaled.live.size_scale = 3.0;
+    let dab_fixed = Dab { live: Default::default(), ..dab_scaled };
+    let (xf_scaled, off_scaled, lod_scaled) = binning::dab_stroke_grain_xform(&style20, &dab_scaled, tile20, axes, [64, 64], [1.0, 1.0], [1.0, 1.0]);
+    let (xf_fixed, off_fixed, lod_fixed) = binning::dab_stroke_grain_xform(&style60, &dab_fixed, tile60, axes, [64, 64], [1.0, 1.0], [1.0, 1.0]);
+    assert_eq!(xf_scaled, xf_fixed);
+    assert_eq!(off_scaled, off_fixed);
+    assert_eq!(lod_scaled, lod_fixed);
+
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let grain_bytes: Vec<u8> = (0..64)
+        .flat_map(|_| (0..64).map(|x| if (x / 8) % 2 == 0 { 240u8 } else { 40u8 }))
+        .collect();
+    r.prepare_asset(
+        &AssetId::from("test:ribbon-grain"),
+        HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &grain_bytes },
+    ).unwrap();
+    let extent = [128, 128];
+    let render = |r: &mut WgpuRasterizer, style: &DabStyle, dab: Dab, sid: u64| {
+        let doc = doc_with_color(extent, color);
+        let tid = target(&doc);
+        let mut batch = make_batch(tid, sid, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent);
+        batch.damage = style.damage(&[dab]);
+        submit_settled(r, FramePacket { reset_layers: true, dabs: &[dab], dab_batches: &[batch], ..packet(doc.scene(), extent) });
+        canonical_pixels(r)
+    };
+    let grown_px = render(&mut r, &style20, dab_scaled, 10);
+    let fixed_px = render(&mut r, &style60, dab_fixed, 10);
+    let unscaled_px = render(&mut r, &style20, dab_fixed, 10);
+    assert_eq!(grown_px, fixed_px, "grown ribbon grain must match fixed 60 px period");
+    assert_ne!(grown_px, unscaled_px, "unscaled 20 px grain tile must differ from 60 px period");
+}

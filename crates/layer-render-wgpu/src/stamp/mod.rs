@@ -156,8 +156,17 @@ fn dispatch_chunks(len: usize, limit: u32) -> impl Iterator<Item = std::ops::Ran
     (0..len).step_by(step).map(move |start| start..(start + step).min(len))
 }
 
-fn max_dry_dabs(style: &DabStyle) -> usize {
-    let slots_per_dab = ((style.diameter.max(1.0) / SLOT_SIDE as f32).ceil() as usize + 1).pow(2);
+pub(crate) fn max_dry_dabs(style: &DabStyle, dabs: &[Dab], pad: u32) -> usize {
+    let mut slots_per_dab = ((style.diameter.max(1.0) / SLOT_SIDE as f32).ceil() as usize + 1).pow(2);
+    if dabs.iter().any(|dab| dab.live.size_scale != 1.0) {
+        let pad = pad as f32;
+        for dab in dabs {
+            let [hx, hy] = layer_render::stamp_half_extent_full(dab, style, 0);
+            let sx = ((2.0 * (hx + pad)).max(1.0) / SLOT_SIDE as f32).ceil() as usize + 1;
+            let sy = ((2.0 * (hy + pad)).max(1.0) / SLOT_SIDE as f32).ceil() as usize + 1;
+            slots_per_dab = slots_per_dab.max(sx.saturating_mul(sy));
+        }
+    }
     let copies = style.copies();
     (MAX_DRY_STAMP_SUBTILES_PER_DISPATCH / slots_per_dab.max(1) / copies).max(1) * copies
 }
@@ -5556,7 +5565,6 @@ impl WgpuRasterizer {
                     .map(|c| c.pitch)
             })
             .flatten();
-        let max_dry_dabs = max_dry_dabs(&style);
         let direct = style.stamp_direct_feedback(is_mask);
         let needs_seed = style.stamp_starts_from_canvas(is_mask);
         let hairlined = hairlines(slice, &style, 0);
@@ -5567,6 +5575,7 @@ impl WgpuRasterizer {
         let mut batch_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
         let mut updated_active = false;
         let chunks_src: &[Dab] = if direct { raw_slice } else { &hairlined };
+        let max_dry_dabs = max_dry_dabs(&style, chunks_src, reduced_pitch.unwrap_or(0));
         for (chunk_idx, chunk) in chunks_src.chunks(max_dry_dabs).enumerate() {
             let first_hit = batch.first_stroke_dab.saturating_add((chunk_idx * max_dry_dabs) as u64);
             let binned = bin_dabs_shifted(
@@ -6061,7 +6070,7 @@ impl WgpuRasterizer {
         let mut page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
         let mut page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         let mut touched_set: BTreeSet<[u32; 2]> = BTreeSet::new();
-        for chunk in dabs.chunks(max_dry_dabs(style)) {
+        for chunk in dabs.chunks(max_dry_dabs(style, dabs, 0)) {
             let binned = bin_dabs_shifted(
                 style, chunk, extent, tip, self.device.working_space(), StorageMode::Scalar, relief,
                 grain_tile, grain_axes, grain_extent, None, 0, None, 0, tile_clip, stream,

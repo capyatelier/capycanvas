@@ -602,7 +602,7 @@ pub(crate) fn dab_stroke_grain_xform(
     scale: [f32; 2],
     step: [f32; 2],
 ) -> ([f32; 4], [f32; 2], f32) {
-    let l_doc = grain_tile[0].max(1e-4);
+    let l_doc = (grain_tile[0] * dab.live.size_scale).max(1e-4);
     let repeat = grain_tile[1].max(0.25);
     let w_doc = if dab.previous_contact[3].is_finite() && dab.previous_contact[3] > 0.0 {
         dab.previous_contact[3]

@@ -1678,6 +1678,10 @@ fn stamp_reach_pixel_bounds(
     clamp_pixel_box(dab.center.x * inv_scale, dab.center.y * inv_scale, hx, hy, extent)
 }
 
+pub fn stamp_half_extent_full(dab: &Dab, style: &DabStyle, display_shift: u32) -> [f32; 2] {
+    stamp_half_extent(dab, style, display_shift, [1.0; 2])
+}
+
 pub fn stamp_dab_full_pixel_bounds(dab: &Dab, style: &DabStyle, extent: [u32; 2], display_shift: u32) -> Option<PixelBox> {
     stamp_reach_pixel_bounds(dab, style, extent, display_shift, [1.0; 2])
 }
