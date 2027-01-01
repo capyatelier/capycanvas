@@ -812,3 +812,23 @@ fn raster_swap_rejects_conflicting_tile_ids_in_candidate_and_undo() {
     );
     assert_eq!(editor.document(), &before_mixed);
 }
+
+#[test]
+fn id_hasher_mixes_aligned_two_part_keys() {
+    use crate::authored::vector::IdBuild;
+    use std::hash::BuildHasher;
+
+    let build = IdBuild::default();
+    let mask = 4095u64;
+    for step in [16u64, 64, 4096] {
+        let mut buckets = HashMap::<u64, usize>::new();
+        for i in 0..4096u64 {
+            let bucket = build.hash_one((0u8, 0x7f12_3456_0000 + i * step)) & mask;
+            *buckets.entry(bucket).or_default() += 1;
+        }
+        assert!(buckets.len() >= 2000, "step={step} used only {}/4096 buckets", buckets.len());
+        assert!(buckets.values().copied().max().unwrap_or(0) <= 16, "step={step} max bucket too deep");
+    }
+    let kinds: std::collections::HashSet<u64> = (0..6u8).map(|kind| build.hash_one((kind, 0x7f12_3456_1000u64)) & mask).collect();
+    assert_eq!(kinds.len(), 6);
+}

@@ -139,9 +139,9 @@ impl Owner {
     }
     fn classify(snapshot:&Snapshot)->Classification {
         let current=&snapshot.current;
-        let mut owners=HashMap::new();current.resident_owners(&mut owners);
+        let mut owners=HashMap::with_hasher(crate::authored::vector::IdBuild::default());current.resident_owners(&mut owners);
         let mut classification=Classification {authored_metadata:current.authored_metadata as u64,history_metadata:current.metadata_bytes.saturating_sub(current.authored_metadata) as u64,..Default::default()};
-        let mut inventories=vec![Arc::as_ptr(current)];let mut captured=HashMap::new();
+        let mut inventories=vec![Arc::as_ptr(current)];let mut captured=HashMap::with_hasher(crate::authored::vector::IdBuild::default());
         let committed=|reservation:&MemoryReservation|!reservation.active() || snapshot.reservation.as_ref()==Some(reservation);
         for capture in snapshot.captures.iter().filter(|capture|capture.reservation.as_ref().is_none_or(committed)) {
             if inventories.contains(&Arc::as_ptr(&capture.inventory)) {continue;}

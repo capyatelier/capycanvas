@@ -380,11 +380,22 @@ impl RetainedTiles {
             }
         }
     }
-    pub(crate) fn resident_owners(&self, owners:&mut std::collections::HashMap<(u8,u64),(usize,bool)>) {
-        fn charge(owners:&mut std::collections::HashMap<(u8,u64),(usize,bool)>,key:(u8,u64),size:usize,current:bool) {
+    pub(crate) fn resident_owners<S:std::hash::BuildHasher>(&self, owners:&mut std::collections::HashMap<(u8,u64),(usize,bool),S>) {
+        fn charge<S:std::hash::BuildHasher>(owners:&mut std::collections::HashMap<(u8,u64),(usize,bool),S>,key:(u8,u64),size:usize,current:bool) {
             owners.entry(key).and_modify(|(bytes,authored)|{*bytes=(*bytes).max(size);*authored|=current;}).or_insert((size,current));
         }
-        let blob=|owners:&mut std::collections::HashMap<(u8,u64),(usize,bool)>,blob:&Arc<TileBlob>,current|{
+        let (mut authored_tiles,mut history_tiles,mut max_tiles)=(0usize,0usize,0usize);
+        for raster in &self.rasters {
+            if let Some(Ok(data))=raster.try_data() {
+                let len=data.tiles.len();max_tiles=max_tiles.max(len);
+                if self.authored_rasters.contains(&raster.identity()) {authored_tiles=authored_tiles.saturating_add(len);}
+                else {history_tiles=history_tiles.saturating_add(len);}
+            }
+        }
+        let estimated=self.sources.len().saturating_add(self.backings.len()).saturating_add(self.rasters.len().saturating_mul(4))
+            .saturating_add(authored_tiles.saturating_add(history_tiles/8).max(max_tiles));
+        owners.reserve(estimated.saturating_sub(owners.len()));
+        let blob=|owners:&mut std::collections::HashMap<(u8,u64),(usize,bool),S>,blob:&Arc<TileBlob>,current|{
             #[cfg(test)] RESIDENT_READS.with(|reads|reads.set(reads.get()+1));
             let (identity,size)=blob.compressed.resident_owner();charge(owners,(0,identity as u64),size,current);
             if let Some((identity,size))=blob.compressed.backing_owner() {charge(owners,(1,identity),size,current);}
@@ -396,11 +407,13 @@ impl RetainedTiles {
             match raster.try_data() {
                 Some(Ok(data))=>{for (identity,bytes) in data.tiles.metadata_owners() {charge(owners,(CONTENT_TREE_METADATA,identity),bytes,current);}
                     let mut pending=0usize;for tile in data.tiles.values() {
-                    if read.get(&tile.identity()).is_some_and(|&authored|authored || !current) {continue;}
+                    let id=tile.identity();
+                    let seen=read.get(&id).copied();
+                    if seen.is_some_and(|authored|authored || !current) {continue;}
                     if let Some(Ok(backing))=tile.try_backing() {
                         blob(owners,&backing,current);
-                        if let Some(authored)=read.get_mut(&tile.identity()) {*authored|=current;}
-                        else if read.len()<READ_TILE_CAPACITY {read.insert(tile.identity(),current);}
+                        if seen.is_some() {*read.get_mut(&id).unwrap()=true;}
+                        else if read.len()<READ_TILE_CAPACITY {read.insert(id,current);}
                     }
                     else {pending=pending.saturating_add(crate::raster::MAX_COMPRESSED_TILE_BYTES);}
                 }charge(owners,(3,raster.identity()),pending,current);},

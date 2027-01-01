@@ -49,12 +49,13 @@ pub enum Arrange { Front, Forward, Backward, Back }
 #[derive(Default)]
 pub struct IdHasher(u64);
 impl Hasher for IdHasher {
-    #[inline] fn finish(&self) -> u64 { self.0 }
+    #[inline] fn finish(&self) -> u64 { self.0 ^ (self.0 >> 32) ^ (self.0 >> 48) }
     #[inline] fn write(&mut self, bytes: &[u8]) {
         let (words, rest) = bytes.as_chunks::<8>();
         for &word in words { self.write_u64(u64::from_le_bytes(word)); }
         if !rest.is_empty() { let mut word = [0; 8]; word[..rest.len()].copy_from_slice(rest); self.write_u64(u64::from_le_bytes(word)); }
     }
+    #[inline] fn write_u8(&mut self, value: u8) { self.write_u64(u64::from(value)); }
     #[inline] fn write_u64(&mut self, value: u64) { self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15); }
     #[inline] fn write_u128(&mut self, value: u128) { self.write_u64(value as u64); self.write_u64((value >> 64) as u64); }
     #[inline] fn write_u32(&mut self, value: u32) { self.write_u64(u64::from(value)); }
