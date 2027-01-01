@@ -107,6 +107,7 @@ mod deadline_timer {
 }
 static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TILE_OWNER: AtomicU64 = AtomicU64::new(1);
+static FAILURES: AtomicU64 = AtomicU64::new(1);
 fn next_tile_owner() -> u64 {
     NEXT_TILE_OWNER.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).expect("Raster tile identity exhausted")
 }
@@ -159,7 +160,11 @@ impl<T> Publication<T> {
         if state.is_some() {
             return Err("Raster revision was already published".into());
         }
+        let failed = value.is_err();
         *state = Some(value);
+        if failed {
+            FAILURES.fetch_add(1, Ordering::Release);
+        }
         self.ready.notify_all();
         let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
         drop(state);
@@ -781,6 +786,7 @@ struct RasterPublication {
     data: Publication<RasterData>,
     pending_bytes: AtomicU64,
     pending_tiles: AtomicU64,
+    sound_at: AtomicU64,
 }
 impl Default for RasterRevision {
     fn default() -> Self {
@@ -804,10 +810,17 @@ impl RasterRevision {
     pub fn failed(&self) -> bool {
         match self.try_data() {
             Some(Err(_)) => true,
-            Some(Ok(data)) => data
-                .tiles
-                .values()
-                .any(|t| matches!(t.try_backing(), Some(Err(_)))),
+            Some(Ok(data)) => {
+                let failures = FAILURES.load(Ordering::Acquire);
+                if self.0.sound_at.load(Ordering::Acquire) == failures {
+                    return false;
+                }
+                let failed = data.tiles.values().any(|t| matches!(t.try_backing(), Some(Err(_))));
+                if !failed {
+                    self.0.sound_at.store(failures, Ordering::Release);
+                }
+                failed
+            }
             None => false,
         }
     }
@@ -841,6 +854,7 @@ impl RasterRevision {
             data: Publication::default(),
             pending_bytes: AtomicU64::new(bytes),
             pending_tiles: AtomicU64::new(u64::MAX),
+            sound_at: AtomicU64::new(0),
         }), Arc::default())
     }
     /// A producer admitting a larger native publication must account its
@@ -1341,6 +1355,33 @@ mod tests {
             .publish(Err("cancelled before submission".into()))
             .unwrap();
         assert!(revision.wait_data().is_err());
+    }
+    #[test]
+    fn a_sound_revision_is_checked_again_only_after_a_failure() {
+        let descriptor = RasterPlane::Color.descriptor(Default::default());
+        let tiles: Vec<_> = (0..2).map(|_| RasterTile::pending(descriptor)).collect();
+        let revision = RasterRevision::backed(RasterData {
+            tiles: (0u32..).zip(&tiles).map(|(x, tile)| (TileKey { plane: RasterPlane::Color, coordinate: [x, 0] }, tile.clone())).collect(),
+            ..Default::default()
+        });
+        loop {
+            assert!(!revision.failed());
+            let failures = super::FAILURES.load(std::sync::atomic::Ordering::Acquire);
+            let reading = tiles[0].0.data.value.lock().unwrap();
+            let (done, checked) = std::sync::mpsc::channel();
+            let again = revision.clone();
+            let check = std::thread::spawn(move || done.send(again.failed()).unwrap());
+            let answer = checked.recv_timeout(std::time::Duration::from_secs(5));
+            drop(reading);
+            check.join().unwrap();
+            if failures == super::FAILURES.load(std::sync::atomic::Ordering::Acquire) {
+                assert_eq!(answer, Ok(false), "a sound revision read its tiles again");
+                break;
+            }
+        }
+        tiles[1].publish(Err("Device lost before capture".into())).unwrap();
+        assert!(revision.failed());
+        assert!(revision.clone().failed());
     }
     #[test]
     fn independently_compressed_tiles_reject_corruption_and_expansion() {
