@@ -6848,8 +6848,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 PenPhase::Down => {
                     if self.live_pen_contact() { self.live_pen_device = Some(event.device_id); }
                     if let Some(stroke) = self.live_stroke.filter(|s| s.key == (event.device_id, event.sequence)) {
-                        if stroke.meta.selection_field.is_some() {
-                            self.finish_confirmed_stroke(None, stroke.meta, stroke.effective, immediate);
+                        if stroke.meta.is_selection() {
+                            self.finish_confirmed_stroke(stroke.target, stroke.meta, stroke.effective, immediate);
                         } else {
                             let down = start.as_deref().and_then(|s| s.resolved.as_ref());
                             let b = down.map_or_else(|| self.engine.configured_brush(), |d| d.brush());

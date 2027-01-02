@@ -854,7 +854,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some((other, self.tip_link.as_ref().filter(|l| (l.preset, l.other, l.wrote) == (preset, other, now)).map_or(now, |l| l.from)))
     }
     pub(crate) fn brush_setting_amends_last_stroke(&self, id: &str, surface: Option<ControlSurface>) -> bool {
-        self.working_write(Some(id), self.state.brush.preset, self.is_erasing(), surface) == deferred_edits::WorkingWrite::Ordinary
+        !(self.mask_paint_dry() && self.working_setting_narrow_place(id, surface).is_some())
+            && self.working_write(Some(id), self.state.brush.preset, self.is_erasing(), surface) == deferred_edits::WorkingWrite::Ordinary
             && self.edit_last_stroke.enabled
             && (!tool_settings::is_working_setting(id) || self.engine.live_edit_preset_id() == Some(self.state.brush.preset))
     }

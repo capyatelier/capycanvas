@@ -564,15 +564,21 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.painted_selections.next_id = self.painted_selections.next_id.wrapping_add(1);
             let id = self.painted_selections.next_id;
             let field = deferred_edits::selection_ink_field(self.layer_interaction.tool, mask);
+            let mask_paint = deferred_edits::paints_selection_mask(self.layer_interaction.tool, mask);
             let matched_start = start.filter(|bs| bs.selection_meta.is_some_and(|m| m.selection_field == field && m.snap == snap));
             let raw_size = matched_start.and_then(|bs| bs.selection_size).or_else(|| field.map(|f| self.selection_size_value(f)));
-            let brush = if let Some(bs) = matched_start {
+            let mut brush = if let Some(bs) = matched_start {
                 bs.brush.clone()
             } else if snap {
                 self.selection_tools.options.brush.brush_for_snap()
             } else {
                 self.selection_paint_brush()
             };
+            let mask_target = mask_paint.then_some((self.state.brush.preset, self.is_erasing()));
+            if mask_paint && let Some(bs) = start.filter(|bs| deferred_edits::paints_selection_mask(bs.canvas_tool, bs.selection_mask) && Some((bs.preset, bs.brush_tool == Tool::Eraser)) == mask_target) {
+                (brush.diameter, brush.flow) = (bs.brush.diameter, bs.brush.flow);
+            }
+            let mask_ink = mask_paint.then(|| layer_core::StrokeInk::from_brush(&brush));
             let stroke = SelectionStroke::new(
                 id,
                 brush,
@@ -597,7 +603,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 unfilled:paint,
                 edge,
                 snap: snap_gesture,
-                key: field.map(|_| (event.device_id, event.sequence)),
+                key: (field.is_some() || mask_paint).then_some((event.device_id, event.sequence)),
                 id,
                 owner:self.engine.document().owner,
                 target,
@@ -625,13 +631,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 update: None,
             });
             if let (Some(field), Some(raw_size)) = (field, raw_size) {
-                self.confirm_selection_paint(&event, deferred_edits::StrokeInkMeta::for_selection(field, snap), raw_size);
+                self.confirm_selection_paint(&event, None, deferred_edits::StrokeInkMeta::for_selection(field, snap), deferred_edits::selection_seed_ink(raw_size));
+            } else if let Some(seed) = mask_ink {
+                self.confirm_selection_paint(&event, mask_target, deferred_edits::StrokeInkMeta::for_mask(), seed);
             }
         }
         let transform = self.state.camera.input_transform();
         let doc_pos = transform.map(event.surface_position);
         let matched_live = self.painted_selections.gestures.back().filter(|g| !g.ended)
-            .is_some_and(|g| g.key.is_some_and(|k| self.live_stroke.is_some_and(|s| s.key == k && s.meta.selection_field.is_some())));
+            .is_some_and(|g| g.key.is_some_and(|k| self.live_stroke.is_some_and(|s| s.key == k && s.meta.is_selection())));
         let Some(gesture) = self
             .painted_selections
             .gestures

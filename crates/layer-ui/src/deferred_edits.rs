@@ -88,13 +88,15 @@ pub(super) fn selection_ink_field(canvas_tool: LayerCanvasTool, selection_mask: 
         _ => None,
     }
 }
-fn selection_seed_ink(size: f32) -> layer_core::StrokeInk {
+pub(super) fn paints_selection_mask(canvas_tool: LayerCanvasTool, selection_mask: bool) -> bool { canvas_tool == LayerCanvasTool::Paint && selection_mask }
+pub(super) fn selection_seed_ink(size: f32) -> layer_core::StrokeInk {
     layer_core::StrokeInk { diameter: size, flow: 1.0, color: [1.; 4], secondary: [1.; 4] }
 }
+fn mask_seed_ink(brush: &layer_core::BrushSnapshot) -> layer_core::StrokeInk { layer_core::StrokeInk { color: [1.; 4], ..layer_core::StrokeInk::from_brush(brush) } }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StrokeInkMeta {
     pub(crate) retouching: bool, pub(crate) panel_secondary: bool, pub(crate) timed: bool,
-    pub(crate) selection_field: Option<&'static str>, pub(crate) snap: bool,
+    pub(crate) selection_field: Option<&'static str>, pub(crate) snap: bool, pub(crate) selection_mask: bool,
 }
 impl StrokeInkMeta {
     pub(crate) fn for_brush(tool: Tool, brush: &layer_core::BrushSnapshot) -> Self {
@@ -104,11 +106,14 @@ impl StrokeInkMeta {
             timed: brush.path.continuous_rate_hz > 0.0 || brush.active_second_brush().is_some_and(|s| s.brush.path.continuous_rate_hz > 0.0),
             selection_field: None,
             snap: false,
+            selection_mask: false,
         }
     }
     pub(crate) fn for_selection(field: &'static str, snap: bool) -> Self {
         Self { selection_field: Some(field), snap, ..Self::default() }
     }
+    pub(crate) fn for_mask() -> Self { Self { selection_mask: true, ..Self::default() } }
+    pub(crate) fn is_selection(self) -> bool { self.selection_field.is_some() || self.selection_mask }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StrokeBinding {
@@ -611,24 +616,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.setting_of(held)
             .map_or_else(|| control_offers::StartDeps::from_places(held.places), |s| self.setting_start_deps(&s.setting_id, held.places))
     }
-    fn stored_setting_start_deps(&self, unscoped: &UiAction, places: control_offers::EditPlaces) -> Option<control_offers::StartDeps> {
-        let setting = match unscoped {
+    fn action_setting<'a>(&'a self, unscoped: &'a UiAction) -> Option<Option<&'a str>> {
+        Some(match unscoped {
             UiAction::ToolSettingContact { id, phase: ContactPhase::Down, .. }
             | UiAction::SetToolSetting { id, .. }
-            | UiAction::ResetToolSetting { id } => id.as_str(),
-            UiAction::StepToolSetting { id, .. } => self.step_tool_setting_target(id)
+            | UiAction::ResetToolSetting { id } => Some(id.as_str()),
+            UiAction::StepToolSetting { id, .. } => Some(self.step_tool_setting_target(id)
                 .or_else(|| (id != "strength").then(|| self.bound_setting(id)).flatten())
-                .map_or(id.as_str(), |f| f.id),
-            UiAction::SetBrushSize { .. } => self.size_setting(),
-            UiAction::SetBrushOpacity { .. } => if self.selection_brush_active() { "selection_brush_opacity" } else { "opacity" },
-            UiAction::SetBrushStrength { .. } => ToolbarNumericBinding::BrushStrength.field(&self.state).map_or("strength", |f| f.id),
-            UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position, .. } } => {
-                return Some(self.bubble_ring_setting(*id, *position)
-                    .map_or_else(|| control_offers::StartDeps::from_places(places), |k| self.setting_start_deps(k, places)));
-            }
+                .map_or(id.as_str(), |f| f.id)),
+            UiAction::SetBrushSize { .. } => Some(self.size_setting()),
+            UiAction::SetBrushOpacity { .. } => Some(if self.selection_brush_active() { "selection_brush_opacity" } else { "opacity" }),
+            UiAction::SetBrushStrength { .. } => Some(ToolbarNumericBinding::BrushStrength.field(&self.state).map_or("strength", |f| f.id)),
+            UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position, .. } } => self.bubble_ring_setting(*id, *position),
             _ => return None,
-        };
-        Some(self.setting_start_deps(setting, places))
+        })
+    }
+    fn stored_setting_start_deps(&self, unscoped: &UiAction, places: control_offers::EditPlaces) -> Option<control_offers::StartDeps> {
+        Some(self.action_setting(unscoped)?.map_or_else(|| control_offers::StartDeps::from_places(places), |k| self.setting_start_deps(k, places)))
     }
     fn queued_action_start_deps(&self, action: &UiAction, stored_places: control_offers::EditPlaces, from_brush_queue: bool, deps: &mut control_offers::StartDeps) {
         use control_offers::StartDeps as S;
@@ -712,7 +716,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let raw_size = overlay.filter(|o| o.2 == field).map_or_else(|| self.selection_size_value(field), |o| o.3);
             (self.selection_stroke_brush(field, snap, Some(raw_size)), Some(StrokeInkMeta::for_selection(field, snap)), Some(raw_size))
         } else {
-            let brush = if self.has_active_live_slider() {
+            let brush = if self.has_active_live_slider() || (paints_selection_mask(canvas_tool, selection_mask) && overlay.is_none()) {
                 self.engine.configured_brush().clone()
             } else {
                 let mut b = self.build_configured_brush_with(overlay).unwrap_or_else(|_| self.engine.configured_brush().clone());
@@ -769,7 +773,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             captured.frozen_field = Some((0, false, field, self.selection_size_value(field)));
         } else if captured.brush.is_none() && captured.frozen_field.is_none()
-            && self.layer_interaction.tool == LayerCanvasTool::Paint && self.selection_masks.target().is_none()
+            && self.layer_interaction.tool == LayerCanvasTool::Paint
             && !self.has_active_live_slider() && !deps.overlaps(S::DESTINATION)
         {
             let opposite_narrow = |id: &str, expected: control_offers::EditPlaces| {
@@ -777,16 +781,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && matches!(&e.kind, control_offers::SettingEditKind::Brush(b) if b.preset == self.state.brush.preset && b.erasing == self.is_erasing()))
                     .map_or_else(|| self.setting_places_for(id, None) == expected, |e| e.places == expected)
             };
+            let value_of = |id: &str, shown: Option<f32>| if self.selection_masks.target().is_some() {
+                self.prepared_brush_in_for(self.state.brush.preset, self.engine.document().composition().color.space, self.is_erasing()).ok().and_then(|b| tool_settings::value(&b, id))
+            } else { shown };
             if deps.overlaps(S::STRENGTH) && !deps.overlaps(S::SIZE)
                 && opposite_narrow("size", control_offers::EditPlaces::SIZE)
-                && let Some(v) = self.shown_setting_value("size")
+                && let Some(v) = value_of("size", self.shown_setting_value("size"))
             {
                 captured.frozen_field = Some((self.state.brush.preset, self.is_erasing(), "size", v));
             } else if deps.overlaps(S::SIZE) && !deps.overlaps(S::STRENGTH)
                 && let Some(f) = ToolbarNumericBinding::BrushStrength.field(&self.state)
                 && opposite_narrow(f.id, control_offers::EditPlaces::STRENGTH)
+                && let Some(v) = value_of(f.id, Some(f.value))
             {
-                captured.frozen_field = Some((self.state.brush.preset, self.is_erasing(), f.id, f.value));
+                captured.frozen_field = Some((self.state.brush.preset, self.is_erasing(), f.id, v));
             }
         }
         if captured.color.is_none() && !deps.overlaps(S::COLOR) { captured.color = Some(self.state.colors.clone()); }
@@ -908,7 +916,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.clear_press_binding(key);
     }
     pub(crate) fn clear_selection_live_stroke(&mut self) {
-        if let Some(stroke) = self.live_stroke.take_if(|s| s.meta.selection_field.is_some()) {
+        if let Some(stroke) = self.live_stroke.take_if(|s| s.meta.is_selection()) {
             self.clear_press_binding(stroke.key);
         }
     }
@@ -933,13 +941,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             && down.map_or_else(|| self.engine.stroke_refusal(event), |d| self.engine.stroke_refusal_for(event, d)).is_none()
     }
     fn may_selection_paint(&self, event: &PenEvent, canvas_tool: LayerCanvasTool, selection_mask: bool) -> bool {
-        selection_ink_field(canvas_tool, selection_mask).is_some()
+        (selection_ink_field(canvas_tool, selection_mask).is_some() || paints_selection_mask(canvas_tool, selection_mask))
             && !(event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open())
             && self.eyedropper.picking.previous.is_none() && !self.eyedropper.picking.consumed.contains(&(PointerKind::from(event.tool), event.device_id))
             && match canvas_tool {
                 LayerCanvasTool::RefineEdge => self.refining_edge(),
                 LayerCanvasTool::PaintUnfilled { .. } => self.engine.document().drawing_content().is_some() || self.vector_tool_accepts(),
-                _ => self.mask_brush_reason().is_none(),
+                _ => !self.deferred_edits.is_empty() || self.has_queued_brush_input() || self.mask_brush_reason().is_none(),
             }
     }
     fn eraser_end_changes_tool(&self, event: &PenEvent) -> bool {
@@ -968,6 +976,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let ok = self.may_selection_paint(event, bs.canvas_tool, bs.selection_mask);
                 let size = bs.selection_size.unwrap_or_else(|| self.selection_size_value(meta.selection_field.unwrap()));
                 (None, if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, meta, selection_seed_ink(size))
+            } else if paints_selection_mask(bs.canvas_tool, bs.selection_mask) {
+                let ok = self.may_selection_paint(event, bs.canvas_tool, bs.selection_mask);
+                (Some((bs.preset, bs.brush_tool == Tool::Eraser)), if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, StrokeInkMeta::for_mask(), mask_seed_ink(&bs.brush))
             } else {
                 let ok = self.may_raster_paint(event, bs.canvas_tool, bs.selection_mask, start.and_then(|s| s.resolved.as_ref()));
                 let meta = StrokeInkMeta::for_brush(bs.brush_tool, &bs.brush);
@@ -979,12 +990,21 @@ impl<R: CanvasRenderer> UiSession<R> {
             let ok = self.may_selection_paint(event, self.layer_interaction.tool, self.selection_masks.target().is_some());
             let snap = field == "selection_brush_size" && self.snap_selection_active();
             (None, if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, StrokeInkMeta::for_selection(field, snap), selection_seed_ink(raw_size))
+        } else if let Some(ov) = start.and_then(|s| s.frozen_field)
+            .filter(|o| paints_selection_mask(self.layer_interaction.tool, self.selection_masks.target().is_some()) && (o.0, o.1) == (self.state.brush.preset, self.is_erasing()))
+        {
+            let ok = self.may_selection_paint(event, self.layer_interaction.tool, true);
+            let b = self.build_configured_brush_with(Some(ov)).unwrap_or_else(|_| self.engine.configured_brush().clone());
+            (Some((ov.0, ov.1)), if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, StrokeInkMeta::for_mask(), mask_seed_ink(&b))
         } else if start.is_some() && (existing_only || self.queued_start_deps(Some(event)).overlaps(control_offers::StartDeps::DESTINATION)) {
             (None, InkEligibility::Unresolved, StrokeInkMeta::default(), self.seed_contact_ink(start, self.engine.configured_brush(), StrokeInkMeta::default()))
         } else if let Some(field) = selection_ink_field(self.layer_interaction.tool, self.selection_masks.target().is_some()) {
             let ok = self.may_selection_paint(event, self.layer_interaction.tool, self.selection_masks.target().is_some());
             let snap = field == "selection_brush_size" && self.snap_selection_active();
             (None, if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, StrokeInkMeta::for_selection(field, snap), selection_seed_ink(self.selection_size_value(field)))
+        } else if paints_selection_mask(self.layer_interaction.tool, self.selection_masks.target().is_some()) {
+            let ok = self.may_selection_paint(event, self.layer_interaction.tool, true);
+            (Some((self.state.brush.preset, self.is_erasing())), if ok { InkEligibility::Unresolved } else { InkEligibility::Excluded }, StrokeInkMeta::for_mask(), mask_seed_ink(self.engine.configured_brush()))
         } else {
             let ok = self.may_raster_paint(event, self.layer_interaction.tool, self.selection_masks.target().is_some(), None);
             let b = self.engine.configured_brush();
@@ -1007,11 +1027,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
     }
-    pub(crate) fn confirm_selection_paint(&mut self, event: &PenEvent, meta: StrokeInkMeta, raw_size: f32) {
+    pub(crate) fn confirm_selection_paint(&mut self, event: &PenEvent, target: Option<(u32, bool)>, meta: StrokeInkMeta, ink: layer_core::StrokeInk) {
         if !(event.tool == layer_engine::ToolKind::Finger && self.finger_tool_borrowing()) {
-            let ink = selection_seed_ink(raw_size);
             self.live_stroke = Some(LiveStroke {
-                key: contact_key(event), delivered_key: None, target: None, meta,
+                key: contact_key(event), delivered_key: None, target, meta,
                 effective: ink, delivered: ink, ordered_patch: InkPatch::default(), held_pending: false, observed: ink,
             });
         }
@@ -1021,7 +1040,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         (stroke.target, stroke.meta, stroke.effective, stroke.delivered, stroke.observed, stroke.ordered_patch) = (target, meta, down_ink, down_ink, down_ink, InkPatch::default());
         let key = stroke.key;
         if let Some((_, _, Some(press))) = self.contact_samples.iter_mut().find(|(c, _, p)| *c == key.0 && p.is_some_and(|p| p.key == key)) {
-            let reset_pending = immediate || (press.target.is_none() && press.meta.selection_field.is_none());
+            let reset_pending = immediate || (press.target.is_none() && !press.meta.is_selection());
             (press.target, press.eligibility, press.meta) = (target, InkEligibility::Eligible, meta);
             if reset_pending { (press.observed, press.pending, press.physical, press.held_dirty) = (Some(down_ink), InkPatch::default(), InkPatch::default(), false); }
             else { press.observed = Some(press.physical.apply_to(down_ink)); }
@@ -1033,7 +1052,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             return layer_core::StrokeInk { diameter: self.selection_size_value(field), ..base };
         }
         let space = self.engine.document().composition().color.space;
-        let (color, secondary) = if meta.retouching { ([0., 0., 0., 1.], base.secondary) }
+        let (color, secondary) = if meta.selection_mask { (base.color, base.secondary) }
+            else if meta.retouching { ([0., 0., 0., 1.], base.secondary) }
             else if meta.panel_secondary {
                 let primary = if colors.paint_slot() == ColorSlot::Temporary { colors.temporary } else { colors.foreground };
                 primary.linear_in(space).ok().zip(colors.background.linear_in(space).ok()).unwrap_or((base.color, base.secondary))
@@ -1134,8 +1154,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(p) = patch { merged.merge(p); }
         Some(merged.apply_to(s.effective))
     }
-    fn open_press_key(&self) -> Option<(u64, u64)> {
-        (!self.finger_tool_swapped()).then(|| self.contact_samples.iter().rev().find_map(|(_, _, p)| p.filter(|p| p.eligibility != InkEligibility::Excluded).map(|p| p.key))).flatten()
+    fn open_press(&self) -> Option<StrokeBinding> {
+        (!self.finger_tool_swapped()).then(|| self.contact_samples.iter().rev().find_map(|(_, _, p)| p.filter(|p| p.eligibility != InkEligibility::Excluded))).flatten()
     }
     pub(crate) fn working_write(&self, id: Option<&str>, preset: u32, erasing: bool, surface: Option<ControlSurface>) -> WorkingWrite {
         if id.is_some_and(|id| self.working_setting_narrow_place(id, surface).is_none()) || self.finger_tool_swapped() {
@@ -1883,16 +1903,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             .fold(control_offers::EditPlaces::NONE, |acc, (_, _, places)| acc.union(places))
     }
     pub(crate) fn deferred_stroke_tag(&self, original: &UiAction, preview: Option<&UiAction>, places: control_offers::EditPlaces) -> Option<(u64, u64)> {
-        let key = self.open_press_key()?;
-        if self.typing.open() || (!self.refining_edge() && self.selection_masks.target().is_some()) || self.restyling_vector_paths().is_some() { return None; }
-        let ok_place = |p: control_offers::EditPlaces| matches!(p, control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH | control_offers::EditPlaces::COLOR);
+        let press = self.open_press()?;
+        let key = press.key;
+        if self.typing.open() || self.restyling_vector_paths().is_some() { return None; }
+        let mask = !self.refining_edge() && (self.selection_masks.target().is_some() || press.meta.selection_mask);
+        let ok_place = |p: control_offers::EditPlaces| matches!(p, control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH) || (!mask && p == control_offers::EditPlaces::COLOR);
         if let Some((ck, phase)) = Self::action_contact_key(original) && phase != control_offers::EditContactPhase::Down {
             if let UiAction::Bubble { action: BubbleAction::AfterCancel { then, .. } } = original.unscoped()
                 && held_actions::selects_tool(&UiAction::Bubble { action: (**then).clone() }) { return None; }
-            let down_places = self.deferred_edits.iter().rev().find_map(|edit| match &edit.input {
-                EditInput::Action(a) if Self::action_contact_key(a) == Some((ck.clone(), control_offers::EditContactPhase::Down)) => Some(edit.places),
-                _ => None,
-            }).or_else(|| self.held_edits().into_iter().find_map(|h| match &ck {
+            let (down_places, owner_ok) = self.live_queued_actions_with_places()
+                .filter(|(a, _)| Self::action_contact_key(a) == Some((ck.clone(), control_offers::EditContactPhase::Down)))
+                .last().map(|(_, p)| (p, true))
+                .or_else(|| self.held_edits().into_iter().find_map(|h| match &ck {
                 ContactKey::Tagged(id) => h.id == Some(*id),
                 ContactKey::Setting(name) => self.setting_of(&h).is_some_and(|s| s.setting_id == *name),
                 ContactKey::Ring(bid) => matches!(h.owner, control_offers::Owner::Ring(_)) && h.id.is_none()
@@ -1900,10 +1922,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ContactKey::Wheel(bid) | ContactKey::Intensity(bid) => h.owner == control_offers::Owner::Wheel && self.color_history.bubble_id() == Some(*bid),
                 ContactKey::Color => matches!(h.owner, control_offers::Owner::Color | control_offers::Owner::Wheel),
                 ContactKey::Curve(_) | ContactKey::Effect => false,
-            }.then_some(h.places)))?;
-            return ok_place(down_places).then_some(key);
+            }.then(|| (h.places, !mask || self.setting_of(&h).is_some_and(|s| matches!(&s.kind, control_offers::SettingEditKind::Brush(b) if !b.figure_outline && press.target.is_none_or(|t| t == (b.preset, b.erasing))))))))?;
+            return (ok_place(down_places) && owner_ok).then_some(key);
         }
-        match preview?.unscoped() {
+        let preview = preview?;
+        if mask {
+            return (ok_place(places) && self.action_setting(preview.unscoped()).flatten().is_some_and(tool_settings::is_working_setting)).then_some(key);
+        }
+        match preview.unscoped() {
             UiAction::Invoke { command: CommandId::ResetMaskColors | CommandId::SwapMaskColors } => None,
             UiAction::ScopedColorContact { scope, .. } if !scope.matches(self.color_edit_context()) => None,
             UiAction::ColorEdit { context, .. } if context.mask.is_some() => None,

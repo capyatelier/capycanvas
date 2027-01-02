@@ -3382,4 +3382,696 @@ mod painted_selection_checks {
         assert!(next_dabs.iter().any(|d| d.center.x <= 170. && (d.radii[0] - 10.).abs() < 1e-3));
         assert!(next_dabs.iter().any(|d| d.center.x >= 260. && (d.radii[0] - 25.).abs() < 1e-3));
     }
+
+    fn drain_mask_gestures(s: &mut UiSession<Recorder>, tick: &mut u64, mask_value: u32) {
+        for _ in 0..64 {
+            if s.engine.backend().selection_updates.last().is_some_and(|u| u.finish)
+                && s.painted_selections.busy()
+            {
+                reply(s, mask_value);
+            }
+            *tick += 1;
+            s.frame(*tick * 10_000_000, *tick * 10_000_000).unwrap();
+            if s.deferred_edits.is_empty() && !s.painted_selections.busy() && !s.has_queued_brush_input() {
+                break;
+            }
+        }
+    }
+
+    fn mask_dabs_for(s: &UiSession<Recorder>, id: u64) -> Vec<layer_render::Dab> {
+        let mut out = Vec::new();
+        for u in s.engine.backend().selection_updates.iter().filter(|u| u.id == id) {
+            if u.restart { out.clear(); }
+            out.extend_from_slice(&u.dabs);
+        }
+        out
+    }
+
+    fn slider_action(id: &str, phase: ContactPhase, value: Option<f32>) -> UiAction {
+        UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 }
+    }
+
+    fn toolbar_slider_ref(s: &mut UiSession<Recorder>, binding: ToolbarNumericBinding) -> crate::ControlRef {
+        s.test_controls().resolve_toolbar_slider(binding).unwrap().edit
+    }
+
+    fn enter_mask(s: &mut UiSession<Recorder>, saved: bool) -> Option<layer_core::OccurrenceHandle> {
+        if saved {
+            invoke(s, CommandId::NewSelectionLayer);
+            s.engine.document().working.occurrence
+        } else {
+            invoke(s, CommandId::QuickMask);
+            None
+        }
+    }
+
+    fn prepare_flat_dry_brush(s: &mut UiSession<Recorder>, preset: layer_core::DefaultBrushPreset, size: f32, flow: f32) {
+        s.select_brush(preset as u32).unwrap();
+        let _ = s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 });
+        let _ = s.dispatch(UiAction::SetToolSetting { id: "flow@pressure".into(), value: 0.0 });
+        let _ = s.dispatch(UiAction::SetToolSetting { id: "opacity@pressure".into(), value: 0.0 });
+        let _ = s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 });
+        s.dispatch(UiAction::SetBrushSize { value: size }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: flow }).unwrap();
+    }
+
+    #[test]
+    fn mask_live_size_and_strength_prefix_silence_taper_and_cutoff() {
+        for saved in [false, true] {
+            let run_unchanged = |hold_motionless: bool| {
+                let mut s = session(Platform::Gtk);
+                prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 12.0, 0.25);
+                let occ = enter_mask(&mut s, saved);
+                let sz = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushSize);
+                let cid = UiSession::<Recorder>::test_contact_id(10);
+                if hold_motionless {
+                    assert!(s.dispatch(ControlInput::down(sz, cid, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, None))).unwrap().control_admitted);
+                }
+                pen_at(&mut s, 1, PenPhase::Down, [60., 160.]);
+                pen_at(&mut s, 2, PenPhase::Move, [160., 160.]);
+                pen_at(&mut s, 3, PenPhase::Move, [260., 160.]);
+                pen_at(&mut s, 4, PenPhase::Up, [320., 160.]);
+                if hold_motionless {
+                    assert!(s.dispatch(ControlInput::up(cid, slider_action("size", ContactPhase::Up, None))).unwrap().control_admitted);
+                }
+                let mut tick = 1;
+                s.frame(10_000_000, 10_000_000).unwrap();
+                let u = s.engine.backend().selection_updates.last().unwrap().clone();
+                let dabs = mask_dabs_for(&s, u.id);
+                drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+                let coverage = match occ {
+                    Some(id) => Some(s.engine.document().saved_selection(id).unwrap()),
+                    None => s.engine.document().working.selection.clone(),
+                };
+                (dabs, u.mode, u.opacity.to_bits(), u.gray.to_bits(), u.finish, u.restart, coverage, s.engine.undo_len(), s.engine.redo_len(), s.engine.checkpoint())
+            };
+            assert_eq!(run_unchanged(true), run_unchanged(false), "saved={saved}: motionless control matches baseline");
+
+            let run_moving = |delayed: bool| {
+                let mut s = session(Platform::Gtk);
+                prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 12.0, 0.25);
+                enter_mask(&mut s, saved);
+                let mut tick = 1;
+                let mut prev_id = 0;
+                if delayed {
+                    pen_at(&mut s, 1, PenPhase::Down, [40., 40.]);
+                    pen_at(&mut s, 2, PenPhase::Up, [50., 40.]);
+                    s.frame(10_000_000, 10_000_000).unwrap();
+                    prev_id = s.engine.backend().selection_updates.last().unwrap().id;
+                    invoke(&mut s, CommandId::Undo);
+                }
+                let sz = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushSize);
+                let fl = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushStrength);
+                let c_sz = UiSession::<Recorder>::test_contact_id(21);
+                let c_fl = UiSession::<Recorder>::test_contact_id(22);
+                pen_at(&mut s, 10, PenPhase::Down, [40., 220.]);
+                pen_at(&mut s, 11, PenPhase::Move, [120., 220.]);
+                assert!(s.dispatch(ControlInput::down(sz, c_sz, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::moved(c_sz, slider_action("size", ContactPhase::Move, Some(64.0)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::up(c_sz, slider_action("size", ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+                pen_at(&mut s, 12, PenPhase::Move, [180., 220.]);
+                pen_at(&mut s, 13, PenPhase::Move, [260., 220.]);
+                assert!(s.dispatch(ControlInput::down(fl, c_fl, s.state.phone.turn_generation, slider_action("flow", ContactPhase::Down, Some(0.25)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::moved(c_fl, slider_action("flow", ContactPhase::Move, Some(1.0)))).unwrap().control_admitted);
+                pen_at(&mut s, 14, PenPhase::Move, [320., 220.]);
+                pen_at(&mut s, 15, PenPhase::Move, [400., 220.]);
+                assert!(s.dispatch(ControlInput::moved(c_fl, slider_action("flow", ContactPhase::Move, Some(0.0)))).unwrap().control_admitted);
+                pen_at(&mut s, 16, PenPhase::Move, [460., 220.]);
+                pen_at(&mut s, 17, PenPhase::Move, [540., 220.]);
+                assert!(s.dispatch(ControlInput::moved(c_fl, slider_action("flow", ContactPhase::Move, Some(0.25)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::up(c_fl, slider_action("flow", ContactPhase::Up, Some(0.25)))).unwrap().control_admitted);
+                pen_at(&mut s, 18, PenPhase::Move, [600., 220.]);
+                pen_at(&mut s, 19, PenPhase::Up, [680., 220.]);
+                drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+                let id = s.engine.backend().selection_updates.iter().rev().find(|u| u.id != prev_id).unwrap().id;
+                mask_dabs_for(&s, id)
+            };
+            let imm = run_moving(false);
+            let del = run_moving(true);
+            let sig = |v: &[layer_render::Dab]| v.iter().map(|d| (d.center.x.to_bits(), d.center.y.to_bits(), d.radii[0].to_bits(), d.flow.to_bits())).collect::<Vec<_>>();
+            assert_eq!(sig(&del), sig(&imm), "saved={saved}: delayed matches immediate");
+            let prefix: Vec<_> = imm.iter().filter(|d| d.center.x <= 115.).collect();
+            let grown: Vec<_> = imm.iter().filter(|d| d.center.x >= 185. && d.center.x <= 255.).collect();
+            let loud: Vec<_> = imm.iter().filter(|d| d.center.x >= 325. && d.center.x <= 395.).collect();
+            let silent: Vec<_> = imm.iter().filter(|d| d.center.x >= 465. && d.center.x <= 535.).collect();
+            let resumed: Vec<_> = imm.iter().filter(|d| d.center.x >= 605. && d.center.x <= 675.).collect();
+            assert!(!prefix.is_empty() && prefix.iter().all(|d| (d.radii[0] - 6.0).abs() < 0.2 && (d.flow - 0.25).abs() < 0.02), "saved={saved} prefix");
+            assert!(!grown.is_empty() && grown.iter().all(|d| (d.radii[0] - 32.0).abs() < 0.5 && (d.flow - 0.25).abs() < 0.02), "saved={saved} grown");
+            assert!(!loud.is_empty() && loud.iter().all(|d| (d.radii[0] - 32.0).abs() < 0.5 && (d.flow - 1.0).abs() < 0.02), "saved={saved} loud");
+            assert!(silent.is_empty() || silent.iter().all(|d| d.flow <= 1e-4), "saved={saved} silent: {silent:?}");
+            assert!(!resumed.is_empty() && resumed.iter().all(|d| (d.radii[0] - 32.0).abs() < 0.5 && (d.flow - 0.25).abs() < 0.02), "saved={saved} resumed");
+
+            let run_taper = |delayed: bool| {
+                let mut s = session(Platform::Gtk);
+                s.select_brush(layer_core::DefaultBrushPreset::GPen as u32).unwrap();
+                assert!(s.command(CommandId::TaperFixed).enabled);
+                invoke(&mut s, CommandId::TaperFixed);
+                s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+                s.dispatch(UiAction::SetBrushSize { value: 12.0 }).unwrap();
+                enter_mask(&mut s, saved);
+                let mut tick = 1;
+                let mut prev_id = 0;
+                if delayed {
+                    pen_at(&mut s, 1, PenPhase::Down, [40., 40.]);
+                    pen_at(&mut s, 2, PenPhase::Up, [50., 40.]);
+                    s.frame(10_000_000, 10_000_000).unwrap();
+                    prev_id = s.engine.backend().selection_updates.last().unwrap().id;
+                    invoke(&mut s, CommandId::Undo);
+                }
+                let sz = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushSize);
+                let cid = UiSession::<Recorder>::test_contact_id(25);
+                pen_at(&mut s, 10, PenPhase::Down, [60., 220.]);
+                pen_at(&mut s, 11, PenPhase::Move, [160., 220.]);
+                assert!(s.dispatch(ControlInput::down(sz, cid, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::moved(cid, slider_action("size", ContactPhase::Move, Some(64.0)))).unwrap().control_admitted);
+                pen_at(&mut s, 12, PenPhase::Move, [280., 220.]);
+                pen_at(&mut s, 13, PenPhase::Up, [380., 220.]);
+                assert!(s.dispatch(ControlInput::up(cid, slider_action("size", ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+                drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+                let updates: Vec<_> = s.engine.backend().selection_updates.iter().filter(|u| u.id != prev_id).collect();
+                assert!(updates.iter().any(|u| u.restart && u.finish), "saved={saved} delayed={delayed} tapered replay");
+                let id = updates.last().unwrap().id;
+                mask_dabs_for(&s, id)
+            };
+            let t_imm = run_taper(false);
+            let t_del = run_taper(true);
+            assert_eq!(sig(&t_del), sig(&t_imm), "saved={saved}: tapered delayed matches immediate");
+            assert!(t_imm.iter().any(|d| d.center.x >= 240. && d.radii[0] > 20.0));
+        }
+
+        let mut cutoff = session(Platform::Gtk);
+        prepare_flat_dry_brush(&mut cutoff, layer_core::DefaultBrushPreset::DryScumble, 12.0, 0.25);
+        assert!(cutoff.engine.configured_brush().has_strength_scaled_cutoff());
+        invoke(&mut cutoff, CommandId::QuickMask);
+        let c_sz = toolbar_slider_ref(&mut cutoff, ToolbarNumericBinding::BrushSize);
+        let c_fl = toolbar_slider_ref(&mut cutoff, ToolbarNumericBinding::BrushStrength);
+        let id_sz = UiSession::<Recorder>::test_contact_id(31);
+        let id_fl = UiSession::<Recorder>::test_contact_id(32);
+        pen_at(&mut cutoff, 1, PenPhase::Down, [60., 200.]);
+        pen_at(&mut cutoff, 2, PenPhase::Move, [140., 200.]);
+        assert!(cutoff.dispatch(ControlInput::down(c_sz, id_sz, cutoff.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+        assert!(cutoff.dispatch(ControlInput::moved(id_sz, slider_action("size", ContactPhase::Move, Some(64.0)))).unwrap().control_admitted);
+        assert!(cutoff.dispatch(ControlInput::down(c_fl, id_fl, cutoff.state.phone.turn_generation, slider_action("flow", ContactPhase::Down, Some(0.25)))).unwrap().control_admitted);
+        assert!(cutoff.dispatch(ControlInput::moved(id_fl, slider_action("flow", ContactPhase::Move, Some(1.0)))).unwrap().control_admitted);
+        pen_at(&mut cutoff, 3, PenPhase::Move, [280., 200.]);
+        pen_at(&mut cutoff, 4, PenPhase::Up, [340., 200.]);
+        assert!(cutoff.dispatch(ControlInput::up(id_sz, slider_action("size", ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+        assert!(cutoff.dispatch(ControlInput::up(id_fl, slider_action("flow", ContactPhase::Up, Some(1.0)))).unwrap().control_admitted);
+        let mut tick = 1;
+        drain_mask_gestures(&mut cutoff, &mut tick, 0x0000_00ff);
+        let cutoff_dabs = mask_dabs_for(&cutoff, cutoff.engine.backend().selection_updates.last().unwrap().id);
+        let c_start: Vec<_> = cutoff_dabs.iter().filter(|d| d.center.x <= 130.).collect();
+        let c_end: Vec<_> = cutoff_dabs.iter().filter(|d| d.center.x >= 260.).collect();
+        assert!(!c_start.is_empty() && !c_end.is_empty());
+        assert!(c_end.iter().all(|d| d.radii[0] > 20.0), "cutoff parent still grows size");
+        assert!(c_end.iter().all(|d| (d.flow - c_start[0].flow).abs() < 0.02), "cutoff parent holds strength fixed");
+
+        let mut child = session(Platform::Gtk);
+        prepare_flat_dry_brush(&mut child, layer_core::DefaultBrushPreset::Airbrush, 12.0, 0.25);
+        child.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: 1.0 }).unwrap();
+        let mut with_child = child.engine.configured_brush().clone();
+        assert!(!with_child.has_strength_scaled_cutoff());
+        let sec = with_child.second_brush.as_mut().unwrap();
+        sec.brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+        sec.brush.shape.amplitude_law = layer_core::AmplitudeLaw::Symmetric;
+        sec.brush.rendering.alpha_threshold = 0.5;
+        assert!(sec.brush.has_strength_scaled_cutoff());
+        child.engine.set_brush(with_child).unwrap();
+        invoke(&mut child, CommandId::QuickMask);
+        let fl_ref = toolbar_slider_ref(&mut child, ToolbarNumericBinding::BrushStrength);
+        let id_cfl = UiSession::<Recorder>::test_contact_id(33);
+        pen_at(&mut child, 1, PenPhase::Down, [60., 200.]);
+        pen_at(&mut child, 2, PenPhase::Move, [140., 200.]);
+        assert!(child.dispatch(ControlInput::down(fl_ref, id_cfl, child.state.phone.turn_generation, slider_action("flow", ContactPhase::Down, Some(0.25)))).unwrap().control_admitted);
+        assert!(child.dispatch(ControlInput::moved(id_cfl, slider_action("flow", ContactPhase::Move, Some(1.0)))).unwrap().control_admitted);
+        pen_at(&mut child, 3, PenPhase::Move, [260., 200.]);
+        pen_at(&mut child, 4, PenPhase::Up, [320., 200.]);
+        assert!(child.dispatch(ControlInput::up(id_cfl, slider_action("flow", ContactPhase::Up, Some(1.0)))).unwrap().control_admitted);
+        let mut tick = 1;
+        drain_mask_gestures(&mut child, &mut tick, 0x0000_00ff);
+        let child_dabs = mask_dabs_for(&child, child.engine.backend().selection_updates.last().unwrap().id);
+        assert!(child_dabs.iter().any(|d| d.center.x <= 130. && (d.flow - 0.25).abs() < 0.02));
+        assert!(child_dabs.iter().any(|d| d.center.x >= 240. && (d.flow - 1.0).abs() < 0.02), "discarded cutoff child allows parent strength live edit");
+    }
+
+    #[test]
+    fn mask_live_controls_finger_pen_orders_cancel_duplicate_edit_last_stroke() {
+        for finger_first in [false, true] {
+            for finger_lifts_first in [false, true] {
+                let mut s = session(Platform::Gtk);
+                prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 12.0, 0.5);
+                invoke(&mut s, CommandId::QuickMask);
+                let sz = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushSize);
+                let cid = UiSession::<Recorder>::test_contact_id(40);
+                if finger_first {
+                    assert!(s.dispatch(ControlInput::down(sz, cid, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+                    pen_at(&mut s, 1, PenPhase::Down, [60., 200.]);
+                } else {
+                    pen_at(&mut s, 1, PenPhase::Down, [60., 200.]);
+                    assert!(s.dispatch(ControlInput::down(sz, cid, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+                }
+                pen_at(&mut s, 2, PenPhase::Move, [140., 200.]);
+                assert!(s.dispatch(ControlInput::moved(cid, slider_action("size", ContactPhase::Move, Some(56.0)))).unwrap().control_admitted);
+                pen_at(&mut s, 3, PenPhase::Move, [260., 200.]);
+                if finger_lifts_first {
+                    assert!(s.dispatch(ControlInput::up(cid, slider_action("size", ContactPhase::Up, Some(56.0)))).unwrap().control_admitted);
+                    pen_at(&mut s, 4, PenPhase::Up, [320., 200.]);
+                } else {
+                    pen_at(&mut s, 4, PenPhase::Up, [320., 200.]);
+                    assert!(s.dispatch(ControlInput::moved(cid, slider_action("size", ContactPhase::Move, Some(80.0)))).unwrap().control_admitted);
+                    assert!(s.dispatch(ControlInput::up(cid, slider_action("size", ContactPhase::Up, Some(80.0)))).unwrap().control_admitted);
+                }
+                let mut tick = 1;
+                drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+                let dabs = mask_dabs_for(&s, s.engine.backend().selection_updates.last().unwrap().id);
+                assert!(dabs.iter().any(|d| d.center.x <= 130. && (d.radii[0] - 6.0).abs() < 0.2), "ff={finger_first} flf={finger_lifts_first} start");
+                assert!(dabs.iter().any(|d| d.center.x >= 240. && (d.radii[0] - 28.0).abs() < 0.5), "ff={finger_first} flf={finger_lifts_first} moved");
+                assert!(dabs.iter().all(|d| d.radii[0] < 35.0), "ff={finger_first} flf={finger_lifts_first}: move after pen Up stays out");
+            }
+        }
+
+        for delayed in [false, true] {
+            let mut s = session(Platform::Gtk);
+            prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 12.0, 0.25);
+            invoke(&mut s, CommandId::NewSelectionLayer);
+            let mut tick = 1;
+            let mut prev_id = 0;
+            if delayed {
+                pen_at(&mut s, 1, PenPhase::Down, [40., 40.]);
+                pen_at(&mut s, 2, PenPhase::Up, [50., 40.]);
+                s.frame(10_000_000, 10_000_000).unwrap();
+                prev_id = s.engine.backend().selection_updates.last().unwrap().id;
+                invoke(&mut s, CommandId::Undo);
+            }
+            let sz = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushSize);
+            let fl = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushStrength);
+            let c_sz = UiSession::<Recorder>::test_contact_id(51);
+            let c_dup = UiSession::<Recorder>::test_contact_id(52);
+            let c_fl = UiSession::<Recorder>::test_contact_id(53);
+            pen_at(&mut s, 10, PenPhase::Down, [60., 220.]);
+            pen_at(&mut s, 11, PenPhase::Move, [140., 220.]);
+            assert!(s.dispatch(ControlInput::down(sz, c_sz, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::down(fl, c_fl, s.state.phone.turn_generation, slider_action("flow", ContactPhase::Down, Some(0.25)))).unwrap().control_admitted);
+            assert!(!s.dispatch(ControlInput::down(sz, c_dup, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(90.0)))).unwrap().control_admitted, "delayed={delayed}: duplicate Size owner rejected");
+            assert!(s.dispatch(ControlInput::moved(c_sz, slider_action("size", ContactPhase::Move, Some(60.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(c_fl, slider_action("flow", ContactPhase::Move, Some(0.8)))).unwrap().control_admitted);
+            pen_at(&mut s, 12, PenPhase::Move, [260., 220.]);
+            assert!(s.dispatch(ControlInput::cancel(c_sz)).unwrap().control_admitted);
+            pen_at(&mut s, 13, PenPhase::Move, [380., 220.]);
+            assert!(s.dispatch(ControlInput::lost(c_fl)).unwrap().control_admitted);
+            pen_at(&mut s, 14, PenPhase::Up, [440., 220.]);
+            drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+            let id = s.engine.backend().selection_updates.iter().rev().find(|u| u.id != prev_id).unwrap().id;
+            let dabs = mask_dabs_for(&s, id);
+            assert!(dabs.iter().any(|d| d.center.x >= 210. && d.center.x <= 265. && (d.radii[0] - 30.0).abs() < 0.5 && (d.flow - 0.8).abs() < 0.03), "delayed={delayed}: both held");
+            assert!(dabs.iter().any(|d| d.center.x >= 340. && d.center.x <= 390. && (d.radii[0] - 6.0).abs() < 0.3 && (d.flow - 0.8).abs() < 0.03), "delayed={delayed}: size canceled while strength stayed");
+            assert!(!s.has_held_edit(), "delayed={delayed}: lost ended remaining preview");
+        }
+
+        let gpen = layer_core::DefaultBrushPreset::GPen as u32;
+        for (finger_first, queue_flow_first) in [(false, false), (true, false), (true, true)] {
+            let mut s = session(Platform::Gtk);
+            prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::GPen, 12.0, 0.5);
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+            invoke(&mut s, CommandId::EditLastStroke);
+            let sz_art = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushSize);
+            let c_art = UiSession::<Recorder>::test_contact_id(60);
+            assert!(s.dispatch(ControlInput::down(sz_art, c_art, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+            pen_at(&mut s, 1, PenPhase::Down, [60., 360.]);
+            pen_at(&mut s, 2, PenPhase::Move, [140., 360.]);
+            assert!(s.dispatch(ControlInput::moved(c_art, slider_action("size", ContactPhase::Move, Some(50.0)))).unwrap().control_admitted);
+            pen_at(&mut s, 3, PenPhase::Move, [220., 360.]);
+            assert!(s.dispatch(ControlInput::moved(c_art, slider_action("size", ContactPhase::Move, Some(12.0)))).unwrap().control_admitted);
+            pen_at(&mut s, 4, PenPhase::Up, [280., 360.]);
+            assert!(s.dispatch(ControlInput::up(c_art, slider_action("size", ContactPhase::Up, Some(12.0)))).unwrap().control_admitted);
+            for t in 1u64..10 { s.frame(t * 10_000_000, t * 10_000_000).unwrap(); }
+            assert_eq!(s.engine.live_edit_preset_id(), Some(gpen));
+            assert!((s.shown_setting_value("size").unwrap() - 12.0).abs() < 0.5);
+            assert!(s.engine.backend().recorded_dabs.iter().any(|d| d.radii[0] >= 24.5));
+            let art_doc = s.engine.document().clone();
+            let art_checkpoint = s.engine.checkpoint();
+            let art_undo = s.engine.undo_len();
+            s.engine.backend_mut().recorded_dabs.clear();
+
+            invoke(&mut s, CommandId::QuickMask);
+            let mut tick = 20;
+            let mut prev_id = 0;
+            if queue_flow_first {
+                pen_at(&mut s, 20, PenPhase::Down, [40., 40.]);
+                pen_at(&mut s, 21, PenPhase::Up, [50., 40.]);
+                s.frame(tick * 10_000_000, tick * 10_000_000).unwrap();
+                prev_id = s.engine.backend().selection_updates.last().unwrap().id;
+                invoke(&mut s, CommandId::Undo);
+                let fl_m = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushStrength);
+                let c_fl = UiSession::<Recorder>::test_contact_id(601);
+                assert!(s.dispatch(ControlInput::down(fl_m, c_fl, s.state.phone.turn_generation, slider_action("flow", ContactPhase::Down, Some(0.5)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::moved(c_fl, slider_action("flow", ContactPhase::Move, Some(0.9)))).unwrap().control_admitted);
+                assert!(s.dispatch(ControlInput::up(c_fl, slider_action("flow", ContactPhase::Up, Some(0.9)))).unwrap().control_admitted);
+            }
+            let sz_m = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushSize);
+            let c_m = UiSession::<Recorder>::test_contact_id(610);
+            if finger_first {
+                assert!(s.dispatch(ControlInput::down(sz_m, c_m, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, None))).unwrap().control_admitted);
+                pen_at(&mut s, 30, PenPhase::Down, [80., 180.]);
+            } else {
+                pen_at(&mut s, 30, PenPhase::Down, [80., 180.]);
+                assert!(s.dispatch(ControlInput::down(sz_m, c_m, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, None))).unwrap().control_admitted);
+            }
+            pen_at(&mut s, 31, PenPhase::Move, [160., 180.]);
+            assert!(s.dispatch(ControlInput::moved(c_m, slider_action("size", ContactPhase::Move, Some(44.0)))).unwrap().control_admitted);
+            pen_at(&mut s, 32, PenPhase::Move, [260., 180.]);
+            pen_at(&mut s, 33, PenPhase::Up, [320., 180.]);
+            assert!(s.dispatch(ControlInput::up(c_m, slider_action("size", ContactPhase::Up, Some(44.0)))).unwrap().control_admitted);
+            drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+
+            let id = s.engine.backend().selection_updates.iter().rev().find(|u| u.id != prev_id).unwrap().id;
+            let dabs = mask_dabs_for(&s, id);
+            assert!(dabs.iter().any(|d| d.center.x <= 130. && (d.radii[0] - 6.0).abs() < 0.3), "ff={finger_first} qf={queue_flow_first}: first dab must not use artwork peak 50");
+            assert!(dabs.iter().any(|d| d.center.x >= 240. && (d.radii[0] - 22.0).abs() < 0.5), "ff={finger_first} qf={queue_flow_first}: moved to 44");
+            if queue_flow_first {
+                assert!(dabs.iter().all(|d| (d.flow - 0.9).abs() < 0.05), "queued Strength applies to first dab too");
+            }
+            assert!(s.engine.backend().recorded_dabs.is_empty(), "no artwork dabs while painting mask");
+            assert_live_artwork_eq(s.engine.document(), &art_doc);
+            assert_eq!(s.engine.checkpoint(), art_checkpoint);
+            assert_eq!(s.engine.undo_len(), art_undo + 1);
+
+            pen_at(&mut s, 40, PenPhase::Down, [80., 260.]);
+            pen_at(&mut s, 41, PenPhase::Up, [140., 260.]);
+            drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+            let next_id = s.engine.backend().selection_updates.last().unwrap().id;
+            let next_dabs = mask_dabs_for(&s, next_id);
+            assert!(next_dabs.iter().all(|d| (d.radii[0] - 22.0).abs() < 0.5), "next stroke keeps committed 44px size");
+        }
+    }
+
+    #[test]
+    fn mask_live_controls_rename_delay_lock_cancel_and_command_order() {
+        use crate::{BrushLibraryAction, BubbleAction, BubbleGrab, LibraryKey, ManagedWorkspace, ToolbarControl};
+
+        for (kept, cancel_instead) in [(true, false), (false, false), (true, true)] {
+            let mut s = session(Platform::Gtk);
+            prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 12.0, 0.5);
+            s.configure_workspace_manager(ManagedWorkspace {
+                id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+                switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+            }).unwrap();
+            invoke(&mut s, CommandId::QuickMask);
+            s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+            let sz = toolbar_slider_ref(&mut s, ToolbarNumericBinding::BrushSize);
+            let cid = UiSession::<Recorder>::test_contact_id(70);
+            pen_at(&mut s, 1, PenPhase::Down, [60., 180.]);
+            pen_at(&mut s, 2, PenPhase::Move, [140., 180.]);
+            assert!(s.dispatch(ControlInput::down(sz, cid, s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::moved(cid, slider_action("size", ContactPhase::Move, Some(40.0)))).unwrap().control_admitted);
+            pen_at(&mut s, 3, PenPhase::Move, [240., 180.]);
+            if cancel_instead {
+                assert!(s.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+            } else {
+                assert!(s.dispatch(ControlInput::up(cid, slider_action("size", ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+            }
+            pen_at(&mut s, 4, PenPhase::Move, [360., 180.]);
+            s.frame(20_000_000, 20_000_000).unwrap();
+            let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+                HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+                _ => None,
+            }).unwrap();
+            if kept {
+                let loc = s.localization().clone();
+                let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+                s.apply_accepted_brush_op(None, None, receipt).unwrap();
+            } else {
+                s.finish_rejected_brush_op(op.history_step_id());
+            }
+            pen_at(&mut s, 5, PenPhase::Move, [460., 180.]);
+            pen_at(&mut s, 6, PenPhase::Up, [520., 180.]);
+            let mut tick = 4;
+            drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+            let dabs = mask_dabs_for(&s, s.engine.backend().selection_updates.last().unwrap().id);
+            let after_end: Vec<_> = dabs.iter().filter(|d| d.center.x >= 365. && d.center.x <= 500.).collect();
+            let expected_r = if cancel_instead { 6.0 } else { 32.0 };
+            assert!(!after_end.is_empty() && after_end.iter().all(|d| (d.radii[0] - expected_r).abs() < 0.5), "kept={kept} cancel={cancel_instead}: {after_end:?}");
+        }
+
+        for size_first in [true, false] {
+            let mut s = session(Platform::Gtk);
+            prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 12.0, 0.25);
+            let panel = s.layout([960., 720.]).groups.iter().flat_map(|g| g.panels.clone()).find(|p| p.kind() == crate::PanelKind::Tiles).unwrap();
+            let tile_id = s.try_mutate_session(|m| {
+                m.workspace.layout.insert_tools(panel, None, &[ToolbarControl::ColorPicker])?;
+                Ok(m.workspace.layout.panels.iter().find_map(|cfg| {
+                    let crate::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+                    (cfg.id == panel).then(|| tiles.last().map(|t| t.id)).flatten()
+                }).unwrap())
+            }).unwrap();
+            for (phase, position) in [(ContactPhase::Down, [40., 40.]), (ContactPhase::Move, [520., 360.]), (ContactPhase::Up, [520., 360.])] {
+                s.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
+                    grab: BubbleGrab::Tile { panel, tile: tile_id }, phase, position, viewport: [960., 720.], velocity: None, drop_under: crate::DropSurface::Canvas,
+                } }).unwrap();
+            }
+            invoke(&mut s, CommandId::QuickMask);
+            let b = s.bubbles().into_iter().find(|b| b.kind == crate::BubbleKind::Controls).unwrap();
+            let size_arc = b.rings.iter().find(|r| r.setting == "size" && r.enabled).unwrap().arc;
+            let flow_arc = b.rings.iter().find(|r| r.setting == "flow" && r.enabled).unwrap().arc;
+            let frac = |id: &str, target: f64| {
+                let n = &s.state.tool_settings.iter().find(|f| f.id == id).unwrap().numeric;
+                n.resolve(target, crate::NumericOperation::Format).unwrap().fill as f32
+            };
+            let p_sz = size_arc.point(frac("size", 52.0));
+            let p_fl = flow_arc.point(frac("flow", 0.9));
+
+            pen_at(&mut s, 1, PenPhase::Down, [40., 40.]);
+            pen_at(&mut s, 2, PenPhase::Up, [50., 40.]);
+            s.frame(10_000_000, 10_000_000).unwrap();
+            let first_id = s.engine.backend().selection_updates.last().unwrap().id;
+            invoke(&mut s, CommandId::Undo);
+            pen_at(&mut s, 10, PenPhase::Down, [60., 220.]);
+            pen_at(&mut s, 11, PenPhase::Move, [140., 220.]);
+            let c1 = UiSession::<Recorder>::test_contact_id(81);
+            let c2 = UiSession::<Recorder>::test_contact_id(82);
+            let send_ring = |s: &mut UiSession<Recorder>, cid, p| {
+                s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: b.id, phase: ContactPhase::Down, position: p, contact: Some(cid) } }).unwrap();
+                s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: b.id, phase: ContactPhase::Up, position: p, contact: Some(cid) } }).unwrap();
+            };
+            if size_first {
+                send_ring(&mut s, c1, p_sz);
+                pen_at(&mut s, 12, PenPhase::Move, [260., 220.]);
+                send_ring(&mut s, c2, p_fl);
+            } else {
+                send_ring(&mut s, c1, p_fl);
+                pen_at(&mut s, 12, PenPhase::Move, [260., 220.]);
+                send_ring(&mut s, c2, p_sz);
+            }
+            pen_at(&mut s, 13, PenPhase::Move, [380., 220.]);
+            pen_at(&mut s, 14, PenPhase::Up, [440., 220.]);
+            let mut tick = 2;
+            drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+            let id = s.engine.backend().selection_updates.iter().rev().find(|u| u.id != first_id).unwrap().id;
+            let dabs = mask_dabs_for(&s, id);
+            assert!(dabs.iter().any(|d| d.center.x <= 130. && (d.radii[0] - 6.0).abs() < 0.3 && (d.flow - 0.25).abs() < 0.03), "size_first={size_first} prefix");
+            assert!(dabs.iter().any(|d| d.center.x >= 350. && (d.radii[0] - 26.0).abs() < 1.5 && (d.flow - 0.9).abs() < 0.05), "size_first={size_first} end");
+        }
+
+        let mut locked_s = session(Platform::Gtk);
+        prepare_flat_dry_brush(&mut locked_s, layer_core::DefaultBrushPreset::Airbrush, 12.0, 0.5);
+        let saved_occ = enter_mask(&mut locked_s, true).unwrap();
+        let tok = crate::session::occurrence_token(saved_occ);
+        pen_at(&mut locked_s, 1, PenPhase::Down, [40., 40.]);
+        pen_at(&mut locked_s, 2, PenPhase::Up, [50., 40.]);
+        locked_s.frame(10_000_000, 10_000_000).unwrap();
+        let g1 = locked_s.engine.backend().selection_updates.last().unwrap().id;
+        let sz_ref = toolbar_slider_ref(&mut locked_s, ToolbarNumericBinding::BrushSize);
+        let c_lock = UiSession::<Recorder>::test_contact_id(90);
+        locked_s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: tok, value: true } }).unwrap();
+        pen_at(&mut locked_s, 10, PenPhase::Down, [80., 180.]);
+        pen_at(&mut locked_s, 11, PenPhase::Move, [160., 180.]);
+        assert!(locked_s.dispatch(ControlInput::down(sz_ref, c_lock, locked_s.state.phone.turn_generation, slider_action("size", ContactPhase::Down, Some(12.0)))).unwrap().control_admitted);
+        assert!(locked_s.dispatch(ControlInput::up(c_lock, slider_action("size", ContactPhase::Up, Some(48.0)))).unwrap().control_admitted);
+        pen_at(&mut locked_s, 12, PenPhase::Up, [220., 180.]);
+        let mut tick = 2;
+        drain_mask_gestures(&mut locked_s, &mut tick, 0x0000_00ff);
+        assert_eq!(locked_s.engine.backend().selection_updates.last().unwrap().id, g1, "locked layer refuses queued stroke");
+        assert!(locked_s.live_stroke.is_none());
+        assert!((locked_s.state.brush.diameter - 48.0).abs() < 0.5, "stale tail updates setting only");
+
+        locked_s.dispatch(UiAction::SetBrushSize { value: 12.0 }).unwrap();
+        assert!(locked_s.engine.document().is_locked(saved_occ));
+        let other_saved = enter_mask(&mut locked_s, true).unwrap();
+        assert_ne!(other_saved, saved_occ);
+        pen_at(&mut locked_s, 20, PenPhase::Down, [40., 40.]);
+        pen_at(&mut locked_s, 21, PenPhase::Up, [50., 40.]);
+        locked_s.frame(tick * 10_000_000, tick * 10_000_000).unwrap();
+        let g2 = locked_s.engine.backend().selection_updates.last().unwrap().id;
+        locked_s.dispatch(UiAction::Layer { action: LayerAction::Select { id: tok, mask: false } }).unwrap();
+        locked_s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: tok, value: false } }).unwrap();
+        pen_at(&mut locked_s, 30, PenPhase::Down, [80., 220.]);
+        pen_at(&mut locked_s, 31, PenPhase::Move, [160., 220.]);
+        locked_s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(12.0), gesture_id: 91 }).unwrap();
+        locked_s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(60.0), gesture_id: 91 }).unwrap();
+        pen_at(&mut locked_s, 32, PenPhase::Move, [280., 220.]);
+        pen_at(&mut locked_s, 33, PenPhase::Up, [340., 220.]);
+        drain_mask_gestures(&mut locked_s, &mut tick, 0x0000_00ff);
+        let g3 = locked_s.engine.backend().selection_updates.last().unwrap().id;
+        assert_ne!(g3, g2, "queued unlock before Down admits stroke");
+        assert_eq!(locked_s.selection_masks.target(), Some(layer_core::SelectionTarget::Saved(saved_occ)));
+        assert!(!locked_s.engine.document().is_locked(saved_occ));
+        let g3_dabs = mask_dabs_for(&locked_s, g3);
+        assert!(g3_dabs.iter().any(|d| d.center.x <= 150. && (d.radii[0] - 6.0).abs() < 0.3));
+        assert!(g3_dabs.iter().any(|d| d.center.x >= 260. && (d.radii[0] - 30.0).abs() < 0.5));
+
+        locked_s.dispatch(UiAction::SetBrushSize { value: 12.0 }).unwrap();
+        locked_s.renderer_mut().painting_unready = true;
+        let held_down = PenEvent { surface_position: surface_at(&locked_s, [80., 250.]), ..event(&locked_s, 35, PenPhase::Down, 1.0) };
+        locked_s.admit_pen(held_down);
+        assert!(locked_s.holding_input());
+        locked_s.admit_pen(PenEvent { phase: PenPhase::Cancel, sequence: 36, ..held_down });
+        assert!(!locked_s.holding_input());
+        assert!(locked_s.live_stroke.is_none());
+        locked_s.renderer_mut().painting_unready = false;
+
+        locked_s.dispatch(UiAction::SetBrushSize { value: 12.0 }).unwrap();
+        let down_cancel = PenEvent { surface_position: surface_at(&locked_s, [80., 260.]), ..event(&locked_s, 40, PenPhase::Down, 1.0) };
+        locked_s.pen(down_cancel);
+        assert!(locked_s.live_stroke.is_some());
+        locked_s.selection_brush_pen(PenEvent { phase: PenPhase::Cancel, sequence: 41, ..down_cancel }).unwrap();
+        assert!(locked_s.live_stroke.is_none());
+        pen_at(&mut locked_s, 50, PenPhase::Down, [80., 280.]);
+        pen_at(&mut locked_s, 51, PenPhase::Move, [160., 280.]);
+        locked_s.dispatch(UiAction::SetBrushSize { value: 40.0 }).unwrap();
+        pen_at(&mut locked_s, 52, PenPhase::Move, [260., 280.]);
+        pen_at(&mut locked_s, 53, PenPhase::Up, [300., 280.]);
+        drain_mask_gestures(&mut locked_s, &mut tick, 0x0000_00ff);
+        let g4_dabs = mask_dabs_for(&locked_s, locked_s.engine.backend().selection_updates.last().unwrap().id);
+        assert!(g4_dabs.iter().any(|d| d.center.x >= 240. && (d.radii[0] - 20.0).abs() < 0.5));
+
+        let mut eraser_s = session(Platform::Gtk);
+        let gpen = layer_core::DefaultBrushPreset::GPen as u32;
+        prepare_flat_dry_brush(&mut eraser_s, layer_core::DefaultBrushPreset::GPen, 16.0, 0.5);
+        invoke(&mut eraser_s, CommandId::Eraser);
+        eraser_s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 }).unwrap();
+        eraser_s.dispatch(UiAction::SetBrushSize { value: 90.0 }).unwrap();
+        eraser_s.select_brush(gpen).unwrap();
+        eraser_s.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Eraser), erase: true };
+        invoke(&mut eraser_s, CommandId::QuickMask);
+        let e_down = PenEvent { tool: ToolKind::Eraser, surface_position: surface_at(&eraser_s, [80., 160.]), ..event(&eraser_s, 1, PenPhase::Down, 1.0) };
+        eraser_s.pen(e_down);
+        eraser_s.pen(PenEvent { phase: PenPhase::Up, sequence: 2, surface_position: surface_at(&eraser_s, [120., 160.]), ..e_down });
+        let mut tick = 1;
+        drain_mask_gestures(&mut eraser_s, &mut tick, 0x0000_00ff);
+        pen_at(&mut eraser_s, 10, PenPhase::Down, [80., 240.]);
+        assert_eq!(eraser_s.state.brush.preset, gpen);
+        assert!(!eraser_s.is_erasing());
+        pen_at(&mut eraser_s, 11, PenPhase::Move, [160., 240.]);
+        eraser_s.dispatch(UiAction::SetBrushSize { value: 52.0 }).unwrap();
+        pen_at(&mut eraser_s, 12, PenPhase::Move, [260., 240.]);
+        pen_at(&mut eraser_s, 13, PenPhase::Up, [320., 240.]);
+        invoke(&mut eraser_s, CommandId::ReturnToArtwork);
+        assert!(eraser_s.selection_masks.target().is_some(), "ReturnToArtwork waits for capture");
+        drain_mask_gestures(&mut eraser_s, &mut tick, 0x0000_00ff);
+        assert!(eraser_s.selection_masks.target().is_none(), "ReturnToArtwork runs after capture");
+        let tip_dabs = mask_dabs_for(&eraser_s, eraser_s.engine.backend().selection_updates.last().unwrap().id);
+        assert!(tip_dabs.iter().any(|d| d.center.x <= 150. && (d.radii[0] - 8.0).abs() < 0.3));
+        assert!(tip_dabs.iter().any(|d| d.center.x >= 250. && (d.radii[0] - 26.0).abs() < 0.5));
+
+        let mut layer_ord = session(Platform::Gtk);
+        prepare_flat_dry_brush(&mut layer_ord, layer_core::DefaultBrushPreset::Airbrush, 14.0, 0.5);
+        let saved_id = enter_mask(&mut layer_ord, true).unwrap();
+        pen_at(&mut layer_ord, 1, PenPhase::Down, [60., 180.]);
+        pen_at(&mut layer_ord, 2, PenPhase::Up, [120., 180.]);
+        layer_ord.frame(10_000_000, 10_000_000).unwrap();
+        invoke(&mut layer_ord, CommandId::Undo);
+        invoke(&mut layer_ord, CommandId::Undo);
+        let mut tick = 2;
+        drain_mask_gestures(&mut layer_ord, &mut tick, 0x0000_00ff);
+        assert!(layer_ord.engine.document().scene().occurrence(saved_id).is_none());
+        assert!(layer_ord.selection_masks.target().is_none());
+        invoke(&mut layer_ord, CommandId::Redo);
+        assert!(layer_ord.engine.document().scene().occurrence(saved_id).is_some());
+    }
+
+    #[test]
+    fn mask_live_controls_exclusions_saved_history_and_reopen() {
+        use layer_core::{EffectValue, color::{RgbColor, RgbSpace}};
+        let mut s = session(Platform::Gtk);
+        prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 16.0, 0.5);
+        let art_layer = s.engine.document().working.occurrence.unwrap();
+        let art_palette = s.state.colors.clone();
+        let saved = enter_mask(&mut s, true).unwrap();
+        let layers_before = s.state.layers.len();
+        s.engine.backend_mut().recorded_dabs.clear();
+
+        let start_gray = s.mask_paint_value(false);
+        pen_at(&mut s, 1, PenPhase::Down, [60., 200.]);
+        pen_at(&mut s, 2, PenPhase::Move, [140., 200.]);
+        let mid_gray = RgbColor::new(RgbSpace::Srgb, [0.5, 0.5, 0.5, 1.0]).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Foreground, color: mid_gray } }).unwrap();
+        s.dispatch(UiAction::SetBrushOpacity { value: 0.2 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.9 }).unwrap();
+        pen_at(&mut s, 3, PenPhase::Move, [240., 200.]);
+        pen_at(&mut s, 4, PenPhase::Up, [300., 200.]);
+        s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: crate::session::occurrence_token(saved), key: "mask_mode".into(), value: EffectValue::Choice(1) } }).unwrap();
+        invoke(&mut s, CommandId::SwapMaskColors);
+        invoke(&mut s, CommandId::ResetMaskColors);
+        let mut tick = 1;
+        drain_mask_gestures(&mut s, &mut tick, 0x0000_00c0);
+        let u1 = s.engine.backend().selection_updates.last().unwrap();
+        assert_eq!(u1.gray, start_gray, "mask gray stays constant after admission");
+        assert_eq!(u1.opacity, 1.0, "mask gesture opacity stays 1.0");
+        assert!(s.engine.backend().recorded_dabs.is_empty(), "no artwork dabs");
+        assert_eq!(s.state.colors, art_palette, "artwork palette unchanged");
+        assert_eq!(s.state.layers.len(), layers_before, "no extra layer");
+
+        let before_changed = s.engine.document().saved_selection(saved).unwrap();
+        let erase_gray = s.mask_paint_value(true);
+        let phys_erase = PenEvent { tool: ToolKind::Eraser, surface_position: surface_at(&s, [80., 260.]), ..event(&s, 10, PenPhase::Down, 1.0) };
+        s.pen(phys_erase);
+        s.dispatch(UiAction::SetBrushSize { value: 44.0 }).unwrap();
+        s.pen(PenEvent { phase: PenPhase::Move, sequence: 11, surface_position: surface_at(&s, [180., 260.]), ..phys_erase });
+        s.pen(PenEvent { phase: PenPhase::Up, sequence: 12, surface_position: surface_at(&s, [240., 260.]), ..phys_erase });
+        drain_mask_gestures(&mut s, &mut tick, 0x0000_0040);
+        let erase_u = s.engine.backend().selection_updates.last().unwrap();
+        assert_eq!(erase_u.gray, erase_gray);
+        assert!(mask_dabs_for(&s, erase_u.id).iter().any(|d| d.center.x >= 170. && (d.radii[0] - 22.0).abs() < 0.5));
+        let after_changed = s.engine.document().saved_selection(saved).unwrap();
+        assert_ne!(after_changed, before_changed);
+
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.document().saved_selection(saved).unwrap(), before_changed);
+        invoke(&mut s, CommandId::Redo);
+        assert_eq!(s.engine.document().saved_selection(saved).unwrap(), after_changed);
+        let saved_id = s.engine.document().artwork.occurrences.id(saved).unwrap();
+        let reopened = package_roundtrip(s.engine.document());
+        assert_eq!(reopened.saved_selection(reopened.artwork.occurrences.resolve(saved_id).unwrap()).unwrap(), after_changed);
+        s.layer_action(LayerAction::Select { id: crate::session::occurrence_token(art_layer), mask: false }).unwrap();
+        assert!(s.selection_masks.target().is_none());
+        s.layer_action(LayerAction::Select { id: crate::session::occurrence_token(saved), mask: false }).unwrap();
+        assert_eq!(s.engine.document().saved_selection(saved).unwrap(), after_changed);
+
+        invoke(&mut s, CommandId::FillSelectionMask);
+        assert!(s.live_stroke.is_none(), "Gray fill has no live stroke binding");
+        drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+        assert_ne!(s.engine.document().saved_selection(saved).unwrap(), after_changed);
+
+        invoke(&mut s, CommandId::ReturnToArtwork);
+        invoke(&mut s, CommandId::SelectionBrush);
+        s.selection_tools.options.brush.pressure_size = false;
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20.0 }).unwrap();
+        pen_at(&mut s, 30, PenPhase::Down, [60., 160.]);
+        s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 50.0 }).unwrap();
+        pen_at(&mut s, 31, PenPhase::Move, [160., 160.]);
+        pen_at(&mut s, 32, PenPhase::Up, [220., 160.]);
+        drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+        let sel_dabs = mask_dabs_for(&s, s.engine.backend().selection_updates.last().unwrap().id);
+        assert!(sel_dabs.iter().any(|d| d.center.x >= 150. && (d.radii[0] - 25.0).abs() < 0.3));
+
+        invoke(&mut s, CommandId::RefineEdge);
+        s.dispatch(UiAction::SetToolSetting { id: refine_edge::EDGE_SIZE.into(), value: 20.0 }).unwrap();
+        pen_at(&mut s, 40, PenPhase::Down, [60., 220.]);
+        s.dispatch(UiAction::SetToolSetting { id: refine_edge::EDGE_SIZE.into(), value: 48.0 }).unwrap();
+        pen_at(&mut s, 41, PenPhase::Move, [160., 220.]);
+        pen_at(&mut s, 42, PenPhase::Up, [220., 220.]);
+        s.frame(tick * 10_000_000, tick * 10_000_000).unwrap();
+        let edge_dabs = mask_dabs_for(&s, s.engine.backend().selection_updates.last().unwrap().id);
+        assert!(edge_dabs.iter().any(|d| d.center.x >= 155. && (d.radii[0] - 24.0).abs() < 0.5));
+    }
 }

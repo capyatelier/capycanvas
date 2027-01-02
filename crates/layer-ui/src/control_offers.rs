@@ -1448,6 +1448,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         self.held_edits().iter().any(|e| e.id == Some(id))
     }
 
+    pub(crate) fn mask_paint_dry(&self) -> bool {
+        self.selection_masks.target().is_some() && self.layer_interaction.tool == LayerCanvasTool::Paint && self.engine.configured_brush().execution == layer_core::BrushExecution::Dry
+    }
     pub(crate) fn working_setting_narrow_place(&self, id: &str, surface: Option<ControlSurface>) -> Option<EditPlaces> {
         if self.refining_edge() || self.setting_route(id) != crate::session::SettingRoute::Brush || !tool_settings::is_working_setting(id) { return None; }
         let preset = self.state.brush.preset;
@@ -1470,7 +1473,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 if self.refining_edge() { return EditPlaces::DRAWING; }
                 let preset = self.state.brush.preset;
                 let narrow = self.working_setting_narrow_place(id, surface);
-                if let Some(place) = narrow && self.working_write(None, preset, self.is_erasing(), None) != crate::session::deferred_edits::WorkingWrite::Ordinary { return place; }
+                if let Some(place) = narrow && (self.mask_paint_dry() || self.working_write(None, preset, self.is_erasing(), None) != crate::session::deferred_edits::WorkingWrite::Ordinary) { return place; }
                 if self.edit_last_stroke.enabled && self.engine.live_edit_preset_id() == Some(preset) {
                     return EditPlaces::BRUSH.union(EditPlaces::DRAWING);
                 }
