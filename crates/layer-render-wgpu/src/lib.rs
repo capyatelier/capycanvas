@@ -2389,11 +2389,15 @@ impl WgpuRasterizer {
         Ok(())
     }
 
-    fn paper_ready(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<bool, GpuRasterError> {
+    fn missing_paper(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<Option<AssetId>, GpuRasterError> {
         self.prepare_paper(style, priority)?;
         Ok(Self::style_paper_bindings(style)
             .filter_map(|binding| paper::PaperTile::id_for(&binding))
-            .all(|id| self.papers.view(&id).is_some()))
+            .find(|id| self.papers.view(id).is_none()))
+    }
+
+    fn paper_ready(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<bool, GpuRasterError> {
+        Ok(self.missing_paper(style, priority)?.is_none())
     }
 
     fn paper_style(&self, style: &layer_render::DabStyle) -> (paper::Grain, f32) {
@@ -2553,6 +2557,10 @@ impl WgpuRasterizer {
 
     fn ensure_texture_set(&mut self, style: &layer_render::DabStyle) -> Result<TextureSetKey, GpuRasterError> {
         self.prepare_paper(style, startup::BRUSH)?;
+        self.bind_texture_set(style)
+    }
+
+    fn bind_texture_set(&mut self, style: &layer_render::DabStyle) -> Result<TextureSetKey, GpuRasterError> {
         let key = Self::texture_set_key(style);
         if self.texture_sets.iter().any(|set| set.key == key) {
             return Ok(key);

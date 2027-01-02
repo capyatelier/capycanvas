@@ -3921,3 +3921,82 @@ fn capture_budget_exceeded_in_area_settle_refuses_as_stroke_memory_letting_next_
     let reply = crate::test_support::wait_until("aligned B capture timed out", || r.take_selection_paint().ok_or(())).unwrap();
     assert!(reply.changed);
 }
+
+#[test]
+fn staged_chisel_selection_paint_waits_for_its_unbound_paper_before_binding() {
+    use layer_core::{DefaultBrushPreset, Document, DocumentNames, ImageResolution, StrokeTool};
+    use layer_render::DabStyle;
+
+    let color = layer_core::color::DocumentColor::default();
+    let reference = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut r = crate::test_support::staged_renderer(&reference, color);
+    r.papers = crate::paper::Papers::from_recipes(Arc::new(crate::paper::Recipes::new(&r.device)));
+
+    let mut doc = Document::new(
+        layer_core::authored::PortableId::random(),
+        128,
+        128,
+        DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().resolution = Some(ImageResolution::ppi(600));
+    doc.fit_papers_to_resolution();
+    let brush = layer_core::default_brush(DefaultBrushPreset::Chisel);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    r.prepare_startup(&doc, &brush, false).unwrap();
+    crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("chisel startup"));
+    r.document_extent = [128, 128];
+
+    let mut drawing_style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    drawing_style.paper = doc.nearest_paper_binding(doc.drawing_target());
+    let selection_style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let drawing_id = crate::paper::PaperTile::id_for(&WgpuRasterizer::grain_paper_binding(&drawing_style).unwrap()).unwrap();
+    let selection_id = crate::paper::PaperTile::id_for(&WgpuRasterizer::grain_paper_binding(&selection_style).unwrap()).unwrap();
+    assert_ne!(drawing_id, selection_id);
+    assert!(r.papers.view(&drawing_id).is_some());
+    assert!(r.papers.view(&selection_id).is_none());
+
+    let mut contact = dab([1.; 4]);
+    contact.center = Point { x: 64., y: 64. };
+    contact.radii = [16.; 2];
+    contact.flow = 1.;
+    contact.hardness = 1.;
+    let update = SelectionPaint {
+        id: 1801,
+        before: Arc::new(Selection::empty()),
+        mode: SelectionPaintMode::Gray,
+        opacity: 1.,
+        gray: 1.,
+        gradient: None,
+        style: selection_style,
+        dabs: vec![contact],
+        enclosed: None,
+        area: None,
+        finish: false,
+        restart: false,
+    };
+
+    assert!(!self::paint(&mut r, &update).unwrap());
+    assert!(r.selection_paint_damage.is_empty());
+    assert!(r.selection_painter.as_ref().unwrap().active.is_none());
+    assert_eq!(r.selection_painter.as_ref().unwrap().paper.as_ref(), Some(&selection_id));
+    assert!(r.selection_paint_outstanding().is_some());
+
+    while r.papers.view(&selection_id).is_none() {
+        r.poll_startup().unwrap();
+        assert!(std::time::Instant::now() < deadline, "selection paper tile did not bake");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(r.selection_paint_outstanding(), Some(frame_demand::Outstanding::Runnable));
+    assert!(self::paint(&mut r, &update).unwrap());
+    assert!(r.selection_painter.as_ref().unwrap().paper.is_none());
+
+    let mask = receive(&mut r, update);
+    assert!(value(&mask, 64, 64) > 0, "expected coverage under Chisel dab");
+    assert_eq!(value(&mask, 2, 2), 0, "expected zero coverage outside Chisel dab");
+    assert_eq!(value(&mask, 125, 125), 0, "expected zero coverage at far corner");
+
+    drop(r);
+    drop(reference);
+    crate::startup::finish_shader_compiler_shutdown();
+}

@@ -61,6 +61,7 @@ pub(super) struct SelectionPainter {
     recipes: Arc<Pipelines>,
     pub active: Option<Painting>,
     pub(super) compiling: Option<compile::Needs>,
+    pub(super) paper: Option<AssetId>,
     pub(super) pending: Option<PendingCapture>,
     tier: Arc<crate::residency::Tier>,
     charge: crate::residency::Charge,
@@ -182,6 +183,7 @@ impl SelectionPainter {
             recipes,
             active: None,
             compiling: None,
+            paper: None,
             pending: None,
             tier: tier.clone(),
             charge: tier.charge(0),
@@ -776,7 +778,9 @@ impl SelectionPainter {
         } else {
             PixelRect::EMPTY
         };
-        let key = r.ensure_texture_set(&update.style)?;
+        self.paper = r.missing_paper(&update.style, startup::BRUSH)?;
+        if self.paper.is_some() { return Ok((false, PixelRect::EMPTY)); }
+        let key = r.bind_texture_set(&update.style)?;
         let textures = r.texture_sets.iter().find(|t| t.key == key).unwrap().bind_group.clone();
         let records = update.gradient.as_ref().map(|g| g.gradient.parameters()).transpose().map_err(GpuRasterError::Effect)?.unwrap_or([[0.; 4]; 65]);
         let gradient = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1135,6 +1139,11 @@ impl WgpuRasterizer {
         if let Some(needs) = &painter.compiling {
             return Some(if needs.ready() || needs.failed() || self.compilation.check().is_err() { frame_demand::Outstanding::Runnable } else { frame_demand::Outstanding::Blocked(frame_demand::Input::Compile) });
         }
+        if let Some(id) = &painter.paper {
+            return Some(if self.papers.view(id).is_some() || self.compilation.check().is_err() { frame_demand::Outstanding::Runnable } else {
+                self.papers.outstanding_for(id, self.image_decode_waiting()).unwrap_or(frame_demand::Outstanding::Runnable)
+            });
+        }
         if let Some(PendingCapture::WaitingRam(_, _, wait)) = &painter.pending {
             return Some(if self.factory.memory_budget().wait_ram_update(wait.seen, self.preparation_wake.as_ref()) {
                 frame_demand::Outstanding::Blocked(frame_demand::Input::Residency)
@@ -1152,7 +1161,7 @@ impl WgpuRasterizer {
             .unwrap_or_else(|| SelectionPainter::from_pipelines(self.recipes.selection_paint.clone(), &self.raster_tiers.paint));
         let had_active = painter.active.is_some();
         let result = painter.update(self, update);
-        if result.is_err() { painter.active = None; }
+        if result.is_err() { painter.active = None; painter.paper = None; }
         painter.account();
         let applied = match result {
             Ok((done, damage)) => {
