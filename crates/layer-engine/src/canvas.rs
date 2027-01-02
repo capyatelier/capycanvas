@@ -1768,6 +1768,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.composite_all|=image;
         Ok(())
     }
+    pub fn restore_working(&mut self, working: layer_core::WorkingState) -> Result<(), DocumentError> {
+        self.preview_edit_inner(Edit::Working(working), None)
+    }
+    pub fn install_text_layout(&mut self, edits: Vec<layer_core::RecordChange<layer_core::authored::vector::VectorObject>>) -> Result<(), DocumentError> {
+        self.preview_edit_inner(Edit::Batch(edits.into_iter().map(Edit::Vector).collect()), None)
+    }
     fn preview_edit_inner(&mut self, edit: Edit, reservation: Option<layer_core::MemoryReservation>) -> Result<(), DocumentError> {
         self.require_renderer_color(edit.resulting_color(self.document().composition().color))?;
         self.require_edit_handed_off(&edit)?;

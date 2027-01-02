@@ -453,6 +453,7 @@ commands-selection-border-width = ความกว้างเส้นขอ�
 commands-selection-smooth-radius = รัศมีความเรียบ
 commands-selection-adjustment-closed = พื้นที่เลือกเปลี่ยนไป จึงปิดการปรับพื้นที่เลือกแล้ว
 commands-frequency-separation-closed = ภาพวาดเปลี่ยนไป จึงปิด “แยกความถี่” แล้ว
+commands-move-cancelled-drawing-changed = ภาพวาดเปลี่ยนไป จึงยกเลิกการย้ายแล้ว
 commands-cut-drawing-changed = ภาพวาดเปลี่ยนไประหว่างตัด จึงคัดลอกพิกเซลแล้วแต่ไม่ได้ลบ
 commands-selection-mask-tools = เลือกพู่กันแห้ง ยางลบ เติมสี ไล่ระดับสี หรือมือ เพื่อแก้ไขมาสก์พื้นที่เลือก
 commands-tonal-no-visible-pixels = ไม่มีพิกเซลที่มองเห็นได้ในบริเวณที่เลือก

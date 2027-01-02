@@ -1760,8 +1760,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             let committed = match action {
                 Some(a) if !(shown.as_ref() == Some(&a) && self.text_edits.has_pending()) => self.effect_action_ungated(a),
                 _ if self.text_edits.has_pending() => self.commit_pending_text_edit().map(|_| ()),
-                _ => Ok(()),
+                _ => { self.cancel_balloon_prop_preview(); Ok(()) }
             };
+            if committed.is_err() { self.cancel_balloon_prop_preview(); }
             self.property_editor.commit_revision(self.engine.document().revision);
             return committed;
         }

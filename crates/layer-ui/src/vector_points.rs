@@ -314,8 +314,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn commit_vector_points(&mut self, layer: OccurrenceHandle, original: VectorObject, edited: BTreeMap<Position, PathItem>) -> Result<(), String> {
         if edited.iter().all(|(position, path)| original.record(*position).and_then(Record::path) == Some(path)) { self.end_points_preview(); return Ok(()); }
         self.end_path_preview();
-        let updated = original.edit_paths_tree(edited.into_iter().map(|(pos, path)| (pos, Some(path))).collect()).map_err(str::to_string)?;
-        self.put_points(layer, updated)?;
+        let updated = original.edit_paths_tree(edited.into_iter().map(|(pos, path)| (pos, Some(path))).collect()).map_err(str::to_string);
+        if let Err(err) = updated.and_then(|updated| self.put_points(layer, updated)) {
+            self.end_points_preview();
+            return Err(err);
+        }
         self.remember_vector_points(layer);
         Ok(())
     }
@@ -401,7 +404,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn cancel_vector_points(&mut self) -> bool {
         let Some(gesture) = self.vector_points.gesture.take() else { return false };
         self.vector_taps.clear_sequence();
-        if matches!(gesture, Gesture::Drag { edited: Some(_), .. }) { self.end_points_preview(); }
+        if matches!(gesture, Gesture::Drag { edited: Some(_), .. }) || self.balloons.prop_preview.is_some() { self.end_points_preview(); }
         self.layer_interaction.changed = true;
         true
     }
@@ -409,8 +412,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.end_path_preview();
         if self.points_layer().is_some_and(|layer| self.text_curve(layer).is_some() || self.balloon_body_curve(layer).is_some()) {
             self.cancel_pending_text_edit();
-            self.cancel_balloon_prop_preview();
         }
+        self.cancel_balloon_prop_preview();
     }
     pub(super) fn selected_points(&self) -> BTreeMap<ItemId, BTreeSet<AnchorRef>> {
         let mut grouped: BTreeMap<ItemId, BTreeSet<AnchorRef>> = BTreeMap::new();

@@ -456,6 +456,7 @@ commands-selection-border-width = Randbreite
 commands-selection-smooth-radius = Glättungsradius
 commands-selection-adjustment-closed = Die Auswahl hat sich geändert, daher wurde ihre Anpassung geschlossen
 commands-frequency-separation-closed = Die Zeichnung hat sich geändert, daher wurde Frequenztrennung geschlossen
+commands-move-cancelled-drawing-changed = Die Zeichnung hat sich geändert, daher wurde das Verschieben abgebrochen
 commands-cut-drawing-changed = Die Zeichnung hat sich beim Ausschneiden geändert, daher wurden die Pixel kopiert, aber nicht gelöscht
 commands-selection-mask-tools = Zum Bearbeiten der Auswahlmaske einen trockenen Pinsel, Radierer, Füllung, Farbverlauf oder Hand wählen
 commands-tonal-no-visible-pixels = Keine sichtbaren Pixel im gewählten Bereich

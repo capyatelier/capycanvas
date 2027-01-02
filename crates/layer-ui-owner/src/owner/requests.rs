@@ -7006,7 +7006,7 @@ pub(super) mod tests {
         owner.hold_snapshots();
         owner.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate });
         answer_bounds(&mut owner);
-        assert!(!owner.session().can_capture_session());
+        assert!(owner.session().can_capture_session());
         owner.hold_lane(FILE_REQUESTS, false);
         turn_until(&mut owner, "save protects without waiting for transform", |o| {
             o.runtime().requests.saves.values().any(|s| s.proof.is_some()) && held.lock().unwrap().len() == 1

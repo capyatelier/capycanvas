@@ -821,6 +821,7 @@ commands-selection-border-width = Lebar bingkai
 commands-selection-smooth-radius = Radius penghalusan
 commands-selection-adjustment-closed = Seleksi berubah, jadi penyesuaiannya ditutup
 commands-frequency-separation-closed = Gambar berubah, jadi Pemisahan Frekuensi ditutup
+commands-move-cancelled-drawing-changed = Gambar berubah, jadi pemindahan dibatalkan
 commands-cut-drawing-changed = Gambar berubah saat memotong, jadi piksel disalin tetapi tidak dihapus
 commands-selection-mask-tools = Pilih kuas kering, Penghapus, Isi, Gradasi, atau Tangan untuk mengedit mask seleksi
 commands-tonal-no-visible-pixels = Tidak ada piksel yang terlihat di area yang dipilih

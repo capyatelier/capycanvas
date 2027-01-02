@@ -453,6 +453,7 @@ commands-selection-border-width = 테두리 너비
 commands-selection-smooth-radius = 매끄러움 반경
 commands-selection-adjustment-closed = 선택 영역이 바뀌어 조정을 닫았습니다.
 commands-frequency-separation-closed = 그림이 바뀌어 주파수 분리를 닫았습니다.
+commands-move-cancelled-drawing-changed = 그림이 바뀌어 이동을 취소했습니다.
 commands-cut-drawing-changed = 잘라내는 동안 그림이 바뀌어 픽셀을 복사했지만 지우지는 않았습니다.
 commands-selection-mask-tools = 선택 영역 마스크를 편집하려면 마른 브러시, 지우개, 채우기, 그레이디언트 또는 손을 선택하세요.
 commands-tonal-no-visible-pixels = 선택한 부분에 보이는 픽셀이 없습니다.

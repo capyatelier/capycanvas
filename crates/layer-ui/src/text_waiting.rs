@@ -1,6 +1,6 @@
 use super::*;
 use crate::font_replacements::replaced_fonts;
-use layer_core::{Edit, Point, RecordChange, Revision, authored::{OccurrenceHandle, text::{Story, TextState}, vector::{ItemId, Record, VectorObject}}};
+use layer_core::{Point, RecordChange, Revision, authored::{OccurrenceHandle, text::{Story, TextState}, vector::{ItemId, Record, VectorObject}}};
 use layer_text::{Outcome, ProposalMedia};
 use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 use web_time::Instant;
@@ -156,11 +156,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 done.insert((layer, item));
             }
-            if !object.same_root(&was) { edits.push(Edit::Vector(RecordChange::replace(&document.artwork.vectors, handle, Some(object))?)); }
+            if !object.same_root(&was) { edits.push(RecordChange::replace(&document.artwork.vectors, handle, Some(object))?); }
         }
         self.typing.waiting.texts.retain(|text| !done.contains(&(text.layer, text.item)));
         if edits.is_empty() { return Ok(false); }
-        self.engine.preview_edit(Edit::Batch(edits)).map_err(error)?;
+        self.engine.install_text_layout(edits).map_err(error)?;
         if known { self.typing.waiting.seen = Some(self.document_stamp()); }
         self.refresh_document();
         Ok(true)

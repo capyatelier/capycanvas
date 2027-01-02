@@ -314,7 +314,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let current = &self.engine.document().working;
                 let mut working = draft.working;
                 working.selection.clone_from(&current.selection);
-                if working != *current { self.engine.preview_edit(layer_core::Edit::Working(working)).map_err(error)?; }
+                if working != *current { self.engine.restore_working(working).map_err(error)?; }
                 self.set_canvas_tool(draft.tool);
                 self.layer_interaction.path = draft.path;
                 self.vector_paths.restore_contact(draft.paths);

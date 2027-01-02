@@ -126,3 +126,126 @@ fn the_guard_recognises_a_discarded_change() {
     assert!(calls(&found[0], "set_workspace_access"));
     assert!(!calls("self.dispatch_with(a)", "dispatch"));
 }
+
+fn strip_comments_and_strings(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(text.len()), 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut depth = 1usize;
+                while i + 1 < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' { depth += 1; i += 2; }
+                    else if bytes[i] == b'*' && bytes[i + 1] == b'/' { depth -= 1; i += 2; }
+                    else { i += 1; }
+                }
+            }
+            b'"' => {
+                out.push(' ');
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' { i += if bytes[i] == b'\\' { 2 } else { 1 }; }
+                if i < bytes.len() { i += 1; }
+            }
+            b'\'' if bytes.get(i + 2) == Some(&b'\'') || (bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'')) => {
+                out.push(' ');
+                i += if bytes.get(i + 1) == Some(&b'\\') { 4 } else { 3 };
+            }
+            _ => {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+fn count_preview_calls(text: &str) -> usize {
+    let code = strip_comments_and_strings(text);
+    const WRAPPERS: [&str; 3] = ["preview_edit", "preview_reserved_edit", "cancel_preview_edit"];
+    const DIRECT: [&str; 6] = [
+        "editor.preview", "editor.preview_reserved", "editor.cancel_preview",
+        "Editor::preview", "Editor::preview_reserved", "Editor::cancel_preview",
+    ];
+    let mut total = 0;
+    for name in WRAPPERS {
+        for (at, _) in code.match_indices(name) {
+            let before = &code[..at];
+            let after = code[at + name.len()..].trim_start();
+            if !after.starts_with('(') { continue; }
+            if before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') { continue; }
+            if before.trim_end().ends_with("fn") && before.trim_end().strip_suffix("fn").is_none_or(|p| !p.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')) {
+                continue;
+            }
+            total += 1;
+        }
+    }
+    for name in DIRECT {
+        for (at, _) in code.match_indices(name) {
+            let before = &code[..at];
+            let after = code[at + name.len()..].trim_start();
+            if !after.starts_with('(') { continue; }
+            if before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') { continue; }
+            total += 1;
+        }
+    }
+    total
+}
+
+#[test]
+fn preview_document_writes_come_only_from_registered_draft_owners() {
+    let expected: std::collections::BTreeMap<&str, usize> = [
+        ("crates/layer-engine/src/canvas.rs", 3),
+        ("crates/layer-ui/src/art_layers.rs", 6),
+        ("crates/layer-ui/src/document_color_edit.rs", 2),
+        ("crates/layer-ui/src/effects.rs", 4),
+        ("crates/layer-ui/src/fill_gesture.rs", 5),
+        ("crates/layer-ui/src/object_editing.rs", 12),
+        ("crates/layer-ui/src/object_motion.rs", 3),
+        ("crates/layer-ui/src/operation.rs", 1),
+        ("crates/layer-ui/src/operation/placement.rs", 1),
+        ("crates/layer-ui/src/selection_properties.rs", 1),
+        ("crates/layer-ui/src/text_balloon.rs", 5),
+        ("crates/layer-ui/src/text_balloon_properties.rs", 1),
+        ("crates/layer-ui/src/text_canvas.rs", 1),
+        ("crates/layer-ui/src/text_layout_queue.rs", 5),
+        ("crates/layer-ui/src/text_properties.rs", 1),
+        ("crates/layer-ui/src/vector_lines.rs", 3),
+        ("crates/layer-ui/src/vector_moves.rs", 8),
+        ("crates/layer-ui/src/vector_points.rs", 1),
+    ].into_iter().collect();
+    let root = workspace();
+    let mut found = std::collections::BTreeMap::new();
+    for top in ["crates", "apps"] {
+        let dir = root.join(top);
+        if !dir.is_dir() { continue; }
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let src = entry.path().join("src");
+            if !src.is_dir() { continue; }
+            let mut files = Vec::new();
+            sources(&src, &mut files);
+            for file in files {
+                let count = count_preview_calls(&production_text(&file));
+                if count > 0 {
+                    let rel = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                    found.insert(rel, count);
+                }
+            }
+        }
+    }
+    let expected_owned: std::collections::BTreeMap<String, usize> = expected.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    assert_eq!(found, expected_owned, "unregistered or changed preview write caller; register its ActiveDraft owner or use a named lasting write");
+}
+
+#[test]
+fn the_preview_guard_rejects_unregistered_wrappers_and_direct_editor_previews() {
+    assert_eq!(count_preview_calls("fn preview_edit(&mut self) {} fn f() { self.engine.restore_working(w); }"), 0);
+    assert_eq!(count_preview_calls("fn f() { self.engine.preview_edit(e)?; }"), 1);
+    assert_eq!(count_preview_calls("fn f() { self.engine.preview_reserved_edit(e, r)?; self.engine.cancel_preview_edit(inv)?; }"), 2);
+    assert_eq!(count_preview_calls("fn f() { self.editor.preview(e)?; Editor::cancel_preview(&mut ed, inv)?; }"), 2);
+    assert_eq!(count_preview_calls("// self.engine.preview_edit(e)\nlet s = \"self.engine.preview_edit(e)\";"), 0);
+}

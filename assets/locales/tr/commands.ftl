@@ -453,6 +453,7 @@ commands-selection-border-width = Kenarlık genişliği
 commands-selection-smooth-radius = Düzleştirme yarıçapı
 commands-selection-adjustment-closed = Seçim değiştiği için ayarı kapatıldı
 commands-frequency-separation-closed = Çizim değiştiği için Frekans ayrımı kapatıldı
+commands-move-cancelled-drawing-changed = Çizim değiştiği için taşıma iptal edildi
 commands-cut-drawing-changed = Kesme sırasında çizim değiştiği için pikseller kopyalandı ama silinmedi
 commands-selection-mask-tools = Seçim maskesini düzenlemek için kuru fırça, Silgi, Doldur, Gradyan veya El seçin
 commands-tonal-no-visible-pixels = Seçilen bölgede görünür piksel yok

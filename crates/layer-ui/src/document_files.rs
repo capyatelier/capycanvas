@@ -23,6 +23,19 @@ impl FileFailure {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveDraft {
+    Place, ObjectDrag, ObjectMotion, EffectGesture, BalloonPreview, SdrGesture, MoveLayer, FillPreview,
+    MaskMove, VisibilitySweep, VectorErase, BalloonDrag, VectorMove, TextPinch, ProvisionalAnchor,
+}
+impl ActiveDraft {
+    pub(crate) const ALL: [Self; 15] = [
+        Self::Place, Self::ObjectDrag, Self::ObjectMotion, Self::EffectGesture, Self::BalloonPreview,
+        Self::SdrGesture, Self::MoveLayer, Self::FillPreview, Self::MaskMove, Self::VisibilitySweep,
+        Self::VectorErase, Self::BalloonDrag, Self::VectorMove, Self::TextPinch, Self::ProvisionalAnchor,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentIdleReason { CanvasInteraction, WaitTransform, ApplyCrop, ApplyRefineEdge, ApplyTransform, CanvasOperation }
@@ -1792,6 +1805,50 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
     }
 
+    fn draft_active(&self, draft: ActiveDraft) -> bool {
+        match draft {
+            ActiveDraft::Place => self.objects.placing(),
+            ActiveDraft::ObjectDrag => self.objects.dragging() || self.objects.nudging(),
+            ActiveDraft::ObjectMotion => self.object_motion.is_some(),
+            ActiveDraft::EffectGesture => self.effect_gesture.is_some(),
+            ActiveDraft::BalloonPreview => self.balloons.prop_preview.is_some(),
+            ActiveDraft::SdrGesture => self.sdr_gesture.is_some(),
+            ActiveDraft::MoveLayer => self.operation.moving_layer(),
+            ActiveDraft::FillPreview => self.region_tools.has_fill_preview(),
+            ActiveDraft::MaskMove => self.layer_interaction.moving_mask(),
+            ActiveDraft::VisibilitySweep => self.layer_interaction.sweeping_visibility(),
+            ActiveDraft::VectorErase => self.vector_lines.erasing(),
+            ActiveDraft::BalloonDrag => self.balloons.dragging(),
+            ActiveDraft::VectorMove => self.vector_moves.gesturing(),
+            ActiveDraft::TextPinch => self.typing.pinching(),
+            ActiveDraft::ProvisionalAnchor => self.vector_taps.provisional_anchor.is_some(),
+        }
+    }
+
+    pub(crate) fn active_drafts(&self) -> impl Iterator<Item = ActiveDraft> + '_ {
+        ActiveDraft::ALL.into_iter().filter(|&draft| self.draft_active(draft))
+    }
+
+    fn cancel_draft(&mut self, draft: ActiveDraft) -> Result<(), String> {
+        match draft {
+            ActiveDraft::Place => self.cancel_object_interaction().map(|_| ()),
+            ActiveDraft::ObjectDrag => self.finish_object_gesture(false).map(|_| ()),
+            ActiveDraft::ObjectMotion => { let change = self.cancel_object_motion()?; self.defer_publication(change); Ok(()) }
+            ActiveDraft::EffectGesture => self.cancel_effect_gesture().map(|_| ()),
+            ActiveDraft::BalloonPreview => { self.cancel_balloon_prop_preview(); Ok(()) }
+            ActiveDraft::SdrGesture => self.finish_sdr_gesture(true, None).map(|_| ()),
+            ActiveDraft::MoveLayer => self.cancel_transform().map(|_| ()),
+            ActiveDraft::FillPreview => { self.abandon_region(); self.restore_fill_cancel(); Ok(()) }
+            ActiveDraft::MaskMove => self.cancel_mask_move().map(|_| ()),
+            ActiveDraft::VisibilitySweep => self.cancel_visibility_sweep().map(|_| ()),
+            ActiveDraft::VectorErase => { self.cancel_vector_erase(); self.clear_vector_live_stroke(); Ok(()) }
+            ActiveDraft::BalloonDrag => { self.cancel_balloon_handle_drag(); Ok(()) }
+            ActiveDraft::VectorMove => { self.cancel_vector_move(); Ok(()) }
+            ActiveDraft::TextPinch => if let Some(id) = self.typing.visit_id() { self.text_pinch_end(id, false).map(|_| ()) } else { Ok(()) },
+            ActiveDraft::ProvisionalAnchor => self.cancel_provisional_vector_anchor(),
+        }
+    }
+
     pub(crate) fn require_raster_snapshot(&self) -> Result<(), String> {
         if self.holding_input() {
             return Err(FileFailure::CanvasOperation.message(self.localization()));
@@ -1801,22 +1858,15 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn require_session_capture(&self) -> Result<(), String> {
         if self.painted_selections.busy() { return Err(FileFailure::SelectionCapture.message(self.localization())); }
-        if self.sdr_gesture.is_some() || self.object_motion.is_some()
-            || self.effect_gesture.is_some()
+        if self.active_drafts().next().is_some()
             || self.targeted_curve_busy() || self.auto_levels.is_some()
             || self.eyedropper.calibration.as_ref().is_some_and(|calibration| calibration.request.is_some())
-            || (self.operation.active() && !self.applying_edge())
-            || self.objects.placing()
-            || self.objects.dragging()
+            || self.content_bounds.baking()
+            || self.operation.dragging() || self.operation.nudging()
             || (self.region_tools.busy() && !self.refine_previewing())
             || self.region_tools.publishing_edit()
-            || !self.layer_interaction.path.is_empty()
-            || self.layer_interaction.sweeping_visibility()
-            || self.vector_lines.erasing()
-            || self.vector_moves.gesturing()
-            || self.balloons.dragging()
-            || self.typing.pinching()
-            || self.vector_taps.provisional_anchor.is_some()
+            || self.selection_tools.contact
+            || !self.path_allows_navigation()
         {
             Err(FileFailure::CanvasOperation.message(self.localization()))
         } else {
@@ -1856,23 +1906,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn cancel_unfinished(&mut self) -> Result<(), String> {
         self.cancel_close_question();
         let _ = self.discard_trial_internal();
-        self.finish_sdr_gesture(true, None)?;
-        self.cancel_effect_gesture()?;
-        if self.object_motion.is_some() { let change = self.cancel_object_motion()?; self.defer_publication(change); }
+        self.cancel_vector_points();
         if self.painted_selections.has_contact() { self.cancel_selection_contact(); }
-        self.cancel_visibility_sweep()?;
         self.cancel_targeted_contact()?;
-        if self.vector_lines.erasing() { self.cancel_vector_erase(); self.clear_vector_live_stroke(); }
-        self.cancel_provisional_vector_anchor()?;
-        self.cancel_vector_move();
-        if self.objects.dragging() { self.finish_object_gesture(false)?; }
         if self.region_tools.has_live_contact() { self.abandon_region(); self.restore_fill_cancel(); }
-        if let Some(id) = self.typing.visit_id() { self.text_pinch_end(id, false)?; }
-        if self.waits_for_painter().is_some() {
+        if self.waits_for_painter().is_some() || self.selection_tools.contact || !self.path_allows_navigation() {
             self.cancel_layer_gesture()?;
             self.refresh_tools();
             let change = self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS, true);
             self.defer_publication(change);
+        }
+        for draft in ActiveDraft::ALL {
+            if self.draft_active(draft) { self.cancel_draft(draft)?; }
         }
         self.prepare_document_action()
     }

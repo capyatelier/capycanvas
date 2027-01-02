@@ -1016,7 +1016,14 @@ impl OwnerRuntime {
 
     #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Shared single-threaded Wasm ownership preserves the native Arc contract"))]
     pub(super) fn prepare_leave(&mut self, tab: u64) -> Result<Departure, String> {
-        let file = self.drawing_tabs.session_for_mut(&mut self.session, tab).and_then(|session| session.saved_for_away());
+        let session = self.drawing_tabs.session_for_mut(&mut self.session, tab).ok_or("Drawing tab closed")?;
+        if !session.is_startup_drawing() && session.ready_to_close().is_none() {
+            if let Some(reason) = session.waits_for_painter() { return Err(reason); }
+            if session.owes_edit() {
+                return Err(layer_ui::DocumentIdleReason::CanvasOperation.message(&self.localization).to_string());
+            }
+        }
+        let file = session.saved_for_away();
         if let Some(file) = file && let Some(capture) = self.capture_for_hold(tab)? {
             return Ok(Departure::Kept(KeepCapture { capture: Arc::new(capture), file, at_ms: wall_now_ms() }));
         }

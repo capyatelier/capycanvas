@@ -456,6 +456,7 @@ commands-selection-border-width = Anchura del borde
 commands-selection-smooth-radius = Radio de suavizado
 commands-selection-adjustment-closed = La selección ha cambiado, así que se ha cerrado su ajuste
 commands-frequency-separation-closed = El dibujo ha cambiado, así que se ha cerrado Separación de frecuencias
+commands-move-cancelled-drawing-changed = El dibujo ha cambiado, así que se ha cancelado el movimiento
 commands-cut-drawing-changed = El dibujo ha cambiado al cortar, así que los píxeles se han copiado pero no se han borrado
 commands-selection-mask-tools = Para editar la máscara de selección, elige un pincel seco, Borrador, Rellenar, Degradado o Mano
 commands-tonal-no-visible-pixels = No hay píxeles visibles en la zona elegida

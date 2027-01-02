@@ -456,6 +456,7 @@ commands-selection-border-width = Larghezza bordo
 commands-selection-smooth-radius = Raggio di smussatura
 commands-selection-adjustment-closed = La selezione è cambiata, quindi la sua regolazione è stata chiusa
 commands-frequency-separation-closed = Il disegno è cambiato, quindi Separazione di frequenze è stata chiusa
+commands-move-cancelled-drawing-changed = Il disegno è cambiato, quindi lo spostamento è stato annullato
 commands-cut-drawing-changed = Il disegno è cambiato durante il taglio, quindi i pixel sono stati copiati ma non cancellati
 commands-selection-mask-tools = Per modificare la maschera di selezione scegli un pennello asciutto, Gomma, Riempi, Sfumatura o Mano
 commands-tonal-no-visible-pixels = Nessun pixel visibile nell’area scelta

@@ -453,6 +453,7 @@ commands-selection-border-width = 邊界寬度
 commands-selection-smooth-radius = 平滑半徑
 commands-selection-adjustment-closed = 選取範圍已變更，其調整已關閉
 commands-frequency-separation-closed = 繪畫已變更，「頻率分離」已關閉
+commands-move-cancelled-drawing-changed = 繪畫已變更，移動已取消
 commands-cut-drawing-changed = 剪下時繪畫發生變更，因此像素已複製但未擦除
 commands-selection-mask-tools = 編輯選取範圍遮罩時，請選擇乾筆刷、橡皮擦、填色、漸層或手掌
 commands-tonal-no-visible-pixels = 所選區域中沒有可見像素

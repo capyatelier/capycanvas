@@ -3711,3 +3711,85 @@ fn moving_balloons_and_texts_hides_handles_like_plain_shapes() {
     lay_out(&mut cs);
     text(&mut cs, TextAction::Done);
 }
+
+#[test]
+fn unlinked_balloon_preview_blocks_save_and_restores_on_failure_and_shutdown() {
+    let make_unlinked_rounded = || {
+        let mut s = typing_session_sized(900, 600);
+        invoke(&mut s, CommandId::Balloon);
+        s.dispatch(UiAction::Balloon { action: BalloonAction::SetShape { shape: BalloonShape::Rounded } }).unwrap();
+        drag_canvas(&mut s, 10, [180.0, 140.0], [460.0, 280.0]);
+        text(&mut s, TextAction::Done);
+        let (layer, pid, _) = balloon_paths(&s).remove(0);
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [pid].into()).unwrap();
+        (s, layer, pid)
+    };
+
+    let (mut s, layer, _pid) = make_unlinked_rounded();
+    let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let steps = s.engine.undo_len();
+    let tok = occurrence_token(layer);
+    s.dispatch(UiAction::Effect {
+        action: EffectAction::Gesture {
+            phase: ContactPhase::Down,
+            action: Box::new(EffectAction::Set { layer: tok, key: "balloon_corner_radius".into(), value: layer_core::EffectValue::Number(42.0) }),
+        },
+    }).unwrap();
+    assert!(s.balloons.prop_preview.is_some());
+    assert!(s.require_session_capture().is_err());
+    assert!(!s.command(CommandId::SaveDocument).enabled);
+    assert!(s.active_drafts().any(|d| d == crate::session::ActiveDraft::BalloonPreview));
+
+    let mut locked = s.engine.document().scene().occurrence(layer).unwrap().clone();
+    locked.locked = true;
+    let lock_edit = layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, layer, Some(locked)).unwrap());
+    s.engine.preview_edit(lock_edit).unwrap();
+    assert!(s.dispatch(UiAction::Effect {
+        action: EffectAction::Gesture {
+            phase: ContactPhase::Up,
+            action: Box::new(EffectAction::Set { layer: tok, key: "balloon_corner_radius".into(), value: layer_core::EffectValue::Number(48.0) }),
+        },
+    }).is_err());
+    assert!(s.balloons.prop_preview.is_none());
+    assert!(s.require_session_capture().is_ok());
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
+    assert_eq!(s.engine.undo_len(), steps);
+
+    for case in ["failed_release", "shutdown"] {
+        let (mut s, layer, pid) = make_unlinked_rounded();
+        let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let steps = s.engine.undo_len();
+        invoke(&mut s, CommandId::EditPoints);
+        let curve = s.balloon_body_curve(layer).unwrap();
+        let anchor_local = curve.path_item(pid).unwrap().geometry.subpaths()[0].anchor(0).point();
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+        let anchor = curve.transform().map(anchor_local);
+        let start = [anchor[0] + ox, anchor[1] + oy];
+        let moved = [start[0] - 40.0, start[1]];
+        send_balloon_pen(&mut s, 300, PenPhase::Down, start, 0.5);
+        send_balloon_pen(&mut s, 301, PenPhase::Move, moved, 0.5);
+        assert!(s.balloons.prop_preview.is_some(), "{case}");
+        assert!(s.require_session_capture().is_err(), "{case}");
+        assert!(!s.command(CommandId::SaveDocument).enabled, "{case}");
+        assert!(s.active_drafts().any(|d| d == crate::session::ActiveDraft::BalloonPreview), "{case}");
+        assert_ne!(s.engine.document().scene().vector_layer(layer).unwrap(), &before, "{case}");
+
+        if case == "failed_release" {
+            let mut locked = s.engine.document().scene().occurrence(layer).unwrap().clone();
+            locked.locked = true;
+            let lock_edit = layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, layer, Some(locked)).unwrap());
+            s.engine.preview_edit(lock_edit).unwrap();
+            let mut up = event(&s, 302, PenPhase::Up, 0.5);
+            up.surface_position = surface_at(&s, moved);
+            assert!(s.layer_pen(up).is_err());
+        } else {
+            s.cancel_unfinished().unwrap();
+        }
+        assert!(!s.vector_points.gesturing(), "{case}");
+        assert!(s.balloons.prop_preview.is_none(), "{case}");
+        assert!(s.require_session_capture().is_ok(), "{case}");
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before, "{case}");
+        assert_eq!(s.engine.undo_len(), steps, "{case}");
+    }
+}

@@ -456,6 +456,7 @@ commands-selection-border-width = Largeur de bordure
 commands-selection-smooth-radius = Rayon de lissage
 commands-selection-adjustment-closed = La sélection a changé, son ajustement a donc été fermé
 commands-frequency-separation-closed = Le dessin a changé, Séparation de fréquences a donc été fermée
+commands-move-cancelled-drawing-changed = Le dessin a changé, le déplacement a donc été annulé
 commands-cut-drawing-changed = Le dessin a changé pendant la coupe, les pixels ont donc été copiés mais pas effacés
 commands-selection-mask-tools = Pour modifier le masque de sélection, choisir un pinceau sec, Gomme, Remplissage, Dégradé ou Main
 commands-tonal-no-visible-pixels = Aucun pixel visible dans la zone choisie

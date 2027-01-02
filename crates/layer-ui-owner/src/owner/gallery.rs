@@ -28969,7 +28969,7 @@ mod tests {
                     for _ in 0..8 { owner.turn(); }
                     tap(&mut owner, ContactPhase::Down, [550.0, 400.0]);
                     tap(&mut owner, ContactPhase::Up, [550.0, 400.0]);
-                    assert!(settle_until(&mut owner, |o| !o.session().can_capture_session()), "{state}");
+                    assert!(settle_until(&mut owner, |o| o.session().waits_for_painter().is_some() && o.session().can_capture_session()), "{state}");
                 }
                 "vector_erase" | "vector_move" => {
                     owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::NewVector });
@@ -31168,7 +31168,7 @@ mod tests {
             if owner.session().state().layer_tools.tool == layer_ui::LayerCanvasTool::Transform { break; }
         }
         assert_eq!(owner.session().state().layer_tools.tool, layer_ui::LayerCanvasTool::Transform);
-        assert!(!owner.session().can_capture_session());
+        assert!(owner.session().can_capture_session());
         assert!(!owner.runtime().recovery.as_ref().unwrap().is_current(art_tab, &owner.session().session_stamp()));
 
         owner.hold_lane("capy-gallery", false);
@@ -31584,6 +31584,7 @@ mod tests {
     #[test]
     fn a_drawing_with_open_transform_stays_open_when_another_is_tapped() {
         use layer_render::{SnapshotRequest, SnapshotResult};
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let (dir, roots) = temp_roots("transform-stays-on-tap");
         let primary = dir.join("documents");
         std::fs::create_dir_all(&primary).unwrap();
@@ -31690,6 +31691,353 @@ mod tests {
         assert!(owner.session().engine().can_undo());
         owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
         assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 1 && o.session().engine().can_redo()));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_drawings_during_a_balloon_radius_drag_does_not_lose_a_later_line() {
+        let (dir, _, mut owner) = launched("balloon-radius-switch");
+        let first = create_unsaved_drawing(&mut owner, "First", 1);
+        let second = create_unsaved_drawing(&mut owner, "Second", 1);
+        select_tab(&mut owner, first);
+        let tap = |owner: &mut OwnerFixture, phase, pos| {
+            owner.clock.advance_ms(16);
+            owner.send(OwnerMsg::Pointer {
+                id: 1,
+                phase,
+                button: PointerButton::Primary,
+                position_physical: pos,
+                time: InputTimestamp::same(owner.clock.now_ns()),
+                dismiss_surfaces: Arc::default(),
+            });
+            owner.turn();
+        };
+        owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::NewVector });
+        assert!(settle_until(&mut owner, |o| o.session().editor_stamp().undo.len() == 2));
+        let layer = owner.session().engine().document().working.occurrence.unwrap();
+        let tok = layer_ui::occurrence_token(layer);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Balloon });
+        for _ in 0..4 { owner.turn(); }
+        tap(&mut owner, ContactPhase::Down, [500.0, 350.0]);
+        tap(&mut owner, ContactPhase::Move, [650.0, 450.0]);
+        tap(&mut owner, ContactPhase::Up, [650.0, 450.0]);
+        for _ in 0..8 { owner.turn(); }
+        owner.dispatch(UiAction::Text { action: layer_ui::TextAction::Done });
+        for _ in 0..8 { owner.turn(); }
+        owner.dispatch(UiAction::Invoke { command: CommandId::Move });
+        assert!(settle_until(&mut owner, |o| o.session().editor_stamp().undo.len() == 3));
+
+        let balloon_id = owner.session().engine().document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1.id;
+        owner.app_mut().rt.session.dispatch(UiAction::Effect {
+            action: layer_ui::EffectAction::Set {
+                layer: tok,
+                key: "balloon_body_shape".into(),
+                value: layer_core::EffectValue::Choice(1),
+            },
+        }).unwrap();
+        assert!(settle_until(&mut owner, |o| o.session().editor_stamp().undo.len() == 4));
+        let initial_radius = match &owner.session().engine().document().scene().vector_layer(layer).unwrap().path_item(balloon_id).unwrap().balloon.as_deref().unwrap().body(1).unwrap().kind {
+            layer_core::authored::text::BalloonBodyKind::RoundedRect(r) => r[0],
+            other => panic!("expected rounded balloon, got {other:?}"),
+        };
+
+        owner.app_mut().rt.session.dispatch(UiAction::Effect {
+            action: layer_ui::EffectAction::Gesture {
+                phase: ContactPhase::Down,
+                action: Box::new(layer_ui::EffectAction::Set {
+                    layer: tok,
+                    key: "balloon_corner_radius".into(),
+                    value: layer_core::EffectValue::Number(42.0),
+                }),
+            },
+        }).unwrap();
+        owner.turn();
+        owner.app_mut().rt.session.dispatch(UiAction::Effect {
+            action: layer_ui::EffectAction::Gesture {
+                phase: ContactPhase::Move,
+                action: Box::new(layer_ui::EffectAction::Set {
+                    layer: tok,
+                    key: "balloon_corner_radius".into(),
+                    value: layer_core::EffectValue::Number(48.0),
+                }),
+            },
+        }).unwrap();
+        owner.turn();
+
+        select_tab(&mut owner, second);
+        select_tab(&mut owner, first);
+
+        let radius_after_switch = match &owner.session().engine().document().scene().vector_layer(layer).unwrap().path_item(balloon_id).unwrap().balloon.as_deref().unwrap().body(1).unwrap().kind {
+            layer_core::authored::text::BalloonBodyKind::RoundedRect(r) => r[0],
+            other => panic!("expected rounded balloon, got {other:?}"),
+        };
+
+        owner.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::Tool {
+                tool: layer_ui::LayerCanvasTool::Figure {
+                    shape: layer_ui::FigureShape::Path,
+                    paint: layer_ui::FigurePaint::Outline,
+                },
+            },
+        });
+        for _ in 0..4 { owner.turn(); }
+        tap(&mut owner, ContactPhase::Down, [460.0, 290.0]);
+        tap(&mut owner, ContactPhase::Up, [460.0, 290.0]);
+        tap(&mut owner, ContactPhase::Down, [660.0, 290.0]);
+        tap(&mut owner, ContactPhase::Up, [660.0, 290.0]);
+        owner.dispatch(UiAction::Invoke { command: CommandId::FinishPath });
+        assert!(settle_until(&mut owner, |o| o.session().editor_stamp().undo.len() == 5));
+
+        let line_id = owner
+            .session()
+            .engine()
+            .document()
+            .scene()
+            .vector_layer(layer)
+            .unwrap()
+            .paths()
+            .find(|(_, p)| p.id != balloon_id)
+            .expect("drawn line exists")
+            .1
+            .id;
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Move });
+        for _ in 0..4 { owner.turn(); }
+        tap(&mut owner, ContactPhase::Down, [575.0, 400.0]);
+        tap(&mut owner, ContactPhase::Up, [575.0, 400.0]);
+        for _ in 0..4 { owner.turn(); }
+
+        owner.app_mut().rt.session.dispatch(UiAction::Effect {
+            action: layer_ui::EffectAction::Set {
+                layer: tok,
+                key: "balloon_corner_radius".into(),
+                value: layer_core::EffectValue::Number(20.0),
+            },
+        }).unwrap();
+        assert!(settle_until(&mut owner, |o| o.session().editor_stamp().undo.len() == 6));
+        let obj_after_second = owner.session().engine().document().scene().vector_layer(layer).unwrap();
+        assert!(obj_after_second.path_item(line_id).is_some(), "line must survive second radius change");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        assert!(settle_until(&mut owner, |o| o.session().editor_stamp().undo.len() == 5));
+        let obj_after_undo = owner.session().engine().document().scene().vector_layer(layer).unwrap();
+        assert!(obj_after_undo.path_item(line_id).is_some(), "line must survive Undo of second radius change");
+        assert_eq!(radius_after_switch, initial_radius, "abandoned radius drag restores on switch");
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_modes_and_pending_applies_stay_open_across_tap_reload_and_delete() {
+        use layer_render::{SnapshotRequest, SnapshotResult};
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let tap = |owner: &mut OwnerFixture, phase: ContactPhase, pos: [f32; 2]| {
+            owner.clock.advance_ms(16);
+            owner.send(OwnerMsg::Pointer {
+                id: 1,
+                phase,
+                button: PointerButton::Primary,
+                position_physical: pos,
+                time: InputTimestamp::same(owner.clock.now_ns()),
+                dismiss_surfaces: Arc::default(),
+            });
+            owner.turn();
+        };
+        let open_transform = |owner: &mut OwnerFixture| {
+            owner.hold_snapshots();
+            owner.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate });
+            for _ in 0..64 {
+                owner.turn();
+                owner.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+                owner.answer_snapshots(|req| match req {
+                    SnapshotRequest::Bounds(_) => Ok(SnapshotResult::Bounds(layer_core::Rect {
+                        min: layer_core::Point { x: 100., y: 80. },
+                        max: layer_core::Point { x: 300., y: 240. },
+                    })),
+                    SnapshotRequest::TransformPixels(plan) => Ok(SnapshotResult::TransformPixels(plan.output.clone())),
+                    other => Err(format!("unexpected {other:?}")),
+                });
+                if owner.session().state().layer_tools.tool == layer_ui::LayerCanvasTool::Transform { break; }
+            }
+            assert_eq!(owner.session().state().layer_tools.tool, layer_ui::LayerCanvasTool::Transform);
+        };
+
+        for with_undo in [false, true] {
+            for mode in ["transform", "crop", "polygon"] {
+                let triggers: &[&str] = if mode == "polygon" {
+                    &["reload_outside", "delete", "close_tab"]
+                } else {
+                    &["tap_other", "reload_outside", "delete"]
+                };
+                for &trigger in triggers {
+                    let tag = format!("{trigger}/{mode}/undo={with_undo}");
+                    let (dir, roots) = temp_roots(&format!("leave-open-{trigger}-{mode}-{with_undo}"));
+                    let primary = dir.join("documents");
+                    std::fs::create_dir_all(&primary).unwrap();
+                    let mut owner = launch_with_recovery(&roots, &primary, false);
+                    reveal_launch(&mut owner);
+                    owner.publish_backing();
+                    owner.worker.show_drawing();
+
+                    let beta = create_saved_drawing(&mut owner, "Beta");
+                    change(&mut owner);
+                    change(&mut owner);
+                    owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+                    assert!(settle_until(&mut owner, |o| !o.runtime().gallery_has_in_flight_writes() && !o.session().state().document_file.modified), "{tag}");
+                    close_current_tab(&mut owner, &beta);
+
+                    let alpha = create_saved_drawing(&mut owner, "Alpha");
+                    for (phase, pos) in [(ContactPhase::Down, [600.0, 400.0]), (ContactPhase::Move, [650.0, 440.0]), (ContactPhase::Up, [680.0, 460.0])] {
+                        tap(&mut owner, phase, pos);
+                    }
+                    assert!(settle_until(&mut owner, |o| !o.session().engine().has_active_stroke() && !o.session().engine().has_pending_input() && o.session().can_capture_session()), "{tag}");
+                    owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+                    assert!(settle_until(&mut owner, |o| !o.runtime().gallery_has_in_flight_writes() && !o.session().state().document_file.modified), "{tag}");
+
+                    let target = if with_undo {
+                        assert!(owner.session().engine().can_undo(), "{tag}");
+                        alpha.clone()
+                    } else {
+                        std::fs::copy(primary.join("Alpha.capy"), primary.join("Fresh.capy")).unwrap();
+                        close_current_tab(&mut owner, &alpha);
+                        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+                        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.drawings.iter().any(|d| d.name == "Fresh")), "{tag}");
+                        let fresh = owner_drawing_ref(&owner, "Fresh");
+                        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: fresh.clone() } });
+                        assert!(settle_until(&mut owner, |o| {
+                            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                                && o.runtime().gallery_tab_for_ref(&fresh) == Some(o.runtime().drawing_tabs.selected())
+                        }), "{tag}");
+                        assert!(!owner.session().engine().can_undo() && !owner.session().engine().can_redo(), "{tag}");
+                        fresh
+                    };
+                    let tab = owner.runtime().drawing_tabs.selected();
+                    let doc_owner = owner.session().engine().document().owner;
+                    let undo_before = owner.session().editor_stamp().undo.len();
+
+                    let expected_tool = match mode {
+                        "transform" => {
+                            open_transform(&mut owner);
+                            layer_ui::LayerCanvasTool::Transform
+                        }
+                        "crop" => {
+                            owner.dispatch(UiAction::Invoke { command: CommandId::Crop });
+                            assert!(settle_until(&mut owner, |o| o.session().state().layer_tools.tool == layer_ui::LayerCanvasTool::Crop && o.session().waits_for_painter().is_some()), "{tag}");
+                            layer_ui::LayerCanvasTool::Crop
+                        }
+                        "polygon" => {
+                            owner.dispatch(UiAction::Invoke { command: CommandId::PolygonSelect });
+                            for _ in 0..8 { owner.turn(); }
+                            tap(&mut owner, ContactPhase::Down, [550.0, 400.0]);
+                            tap(&mut owner, ContactPhase::Up, [550.0, 400.0]);
+                            assert!(settle_until(&mut owner, |o| o.session().waits_for_painter().is_some() && o.session().can_capture_session()), "{tag}");
+                            layer_ui::LayerCanvasTool::Selection { kind: layer_ui::SelectionTool::Polygon }
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(!owner.session().save_status().unsaved(), "{tag}");
+                    assert!(owner.session().can_capture_session(), "{tag}");
+                    assert!(owner.session().waits_for_painter().is_some(), "{tag}");
+
+                    match trigger {
+                        "tap_other" => {
+                            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+                            assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery), "{tag}");
+                            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: beta.clone() } });
+                            assert!(settle_until(&mut owner, |o| {
+                                o.runtime().gallery.state.screen == ScreenMode::Canvas
+                                    && o.runtime().gallery_tab_for_ref(&beta) == Some(o.runtime().drawing_tabs.selected())
+                            }), "{tag}");
+                            assert_eq!(owner.runtime().drawing_tabs.order().len(), 2, "{tag}");
+                            assert_eq!(owner.runtime().gallery_tab_for_ref(&target), Some(tab), "{tag}");
+                        }
+                        "reload_outside" => {
+                            let target_name = if with_undo { "Alpha.capy" } else { "Fresh.capy" };
+                            let beta_bytes = std::fs::metadata(primary.join("Beta.capy")).unwrap().len();
+                            std::fs::copy(primary.join("Beta.capy"), primary.join(target_name)).unwrap();
+                            if mode == "polygon" {
+                                owner.app_mut().rt.gallery.refresh_list();
+                                assert!(settle_until(&mut owner, |o| {
+                                    o.runtime().gallery.state.drawings.iter().any(|d| d.id == target && d.bytes == beta_bytes)
+                                }), "{tag}");
+                            } else {
+                                owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+                                assert!(settle_until(&mut owner, |o| {
+                                    o.runtime().gallery.state.screen == ScreenMode::Gallery
+                                        && o.runtime().gallery.state.drawings.iter().any(|d| d.id == target && d.bytes == beta_bytes)
+                                }), "{tag}");
+                            }
+                            let serial = owner.runtime().gallery.flight.as_ref().map(|f| f.serial);
+                            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: target.clone() } });
+                            assert!(settle_until(&mut owner, |o| {
+                                o.runtime().gallery.flight.as_ref().is_some_and(|f| Some(f.serial) != serial && f.phase == GalleryFlightPhase::Refused)
+                            }), "{tag}");
+                            assert_eq!(owner.runtime().drawing_tabs.order(), &[tab], "{tag}");
+                            assert_eq!(owner.runtime().gallery_tab_for_ref(&target), Some(tab), "{tag}");
+                        }
+                        "delete" => {
+                            if mode != "polygon" {
+                                owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+                                assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery && o.runtime().gallery.state.listed), "{tag}");
+                            }
+                            owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![target.clone()] } });
+                            assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.trash_count() == 1 && o.runtime().gallery.mutations_in_flight == 0), "{tag}");
+                            assert_eq!(owner.runtime().drawing_tabs.order(), &[tab], "{tag}");
+                        }
+                        "close_tab" => {
+                            owner.send(OwnerMsg::CloseDrawingTab(tab.to_string()));
+                            assert!(settle_until(&mut owner, |o| o.host_error().is_some()), "{tag}");
+                            assert_eq!(owner.runtime().drawing_tabs.order(), &[tab], "{tag}");
+                            assert_eq!(owner.runtime().gallery_tab_for_ref(&target), Some(tab), "{tag}");
+                        }
+                        _ => unreachable!(),
+                    }
+
+                    let kept = owner.runtime().drawing_tabs.session_for(owner.session(), tab).expect("tab kept open");
+                    assert_eq!(kept.engine().document().owner, doc_owner, "{tag}");
+                    assert_eq!(kept.editor_stamp().undo.len(), undo_before, "{tag}");
+                    assert_eq!(kept.state().layer_tools.tool, expected_tool, "{tag}");
+                    assert!(kept.waits_for_painter().is_some(), "{tag}");
+                    if trigger != "close_tab" { assert!(owner.host_error().is_none(), "{tag}"); }
+                    drop(owner);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        let (dir, roots) = temp_roots("leave-open-applying-owes-edit");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let mut owner = launch_with_recovery(&roots, &primary, false);
+        reveal_launch(&mut owner);
+        owner.publish_backing();
+        owner.worker.show_drawing();
+        let alpha = create_saved_drawing(&mut owner, "Alpha");
+        for (phase, pos) in [(ContactPhase::Down, [600.0, 400.0]), (ContactPhase::Move, [650.0, 440.0]), (ContactPhase::Up, [680.0, 460.0])] {
+            tap(&mut owner, phase, pos);
+        }
+        assert!(settle_until(&mut owner, |o| !o.session().engine().has_active_stroke() && !o.session().engine().has_pending_input() && o.session().can_capture_session()));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| !o.runtime().gallery_has_in_flight_writes() && !o.session().state().document_file.modified));
+        std::fs::copy(primary.join("Alpha.capy"), primary.join("Fresh.capy")).unwrap();
+        close_current_tab(&mut owner, &alpha);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.drawings.iter().any(|d| d.name == "Fresh")));
+        let fresh = owner_drawing_ref(&owner, "Fresh");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: fresh.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && o.runtime().gallery_tab_for_ref(&fresh) == Some(o.runtime().drawing_tabs.selected())));
+        let tab = owner.runtime().drawing_tabs.selected();
+        assert!(!owner.session().engine().can_undo() && !owner.session().engine().can_redo());
+
+        open_transform(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::TransformFlipHorizontal });
+        owner.turn();
+        owner.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform });
+        assert!(settle_until(&mut owner, |o| o.session().owes_edit() && o.session().waits_for_painter().is_none()));
+        assert!(owner.app_mut().rt.session.saved_for_away().is_none());
+        assert!(owner.app_mut().rt.prepare_leave(tab).is_err(), "applying transform refuses prepare_leave while owes_edit");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

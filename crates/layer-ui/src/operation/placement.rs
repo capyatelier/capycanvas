@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 
 pub(super) struct Placement {
     pub(super) members: Vec<(OccurrenceHandle, Occurrence)>,
-    rollback: Edit,
     selected: BTreeSet<OccurrenceHandle>,
     roots: Vec<OccurrenceHandle>,
 }
@@ -75,7 +74,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let bounds = self.measured_target_bounds().filter(|_| !objects).unwrap_or_else(||
             if single { source_frame(doc, active) } else { batch_bounds(doc, &members) });
         if bounds.is_empty() { return Err("The layers have no pixels to transform".into()); }
-        let rollback = Edit::Batch(replacement_edits(doc, &members)?);
         let basis = if single { Affine::translation(layer_core::offsets::point(doc.layer_offset(active))) } else { Affine::IDENTITY };
         let mut transaction = Transaction::new(self.operation.serial.wrapping_add(1), ResolvedTransform::default(), None,
             doc.revision, basis, bounds, Pose::identity());
@@ -86,7 +84,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         transaction.accepted = transaction.geometry.clone();
         self.operation.serial = self.operation.serial.wrapping_add(1);
         self.operation.current = Some(Transaction {
-            placement: Some(Placement { members, rollback, selected, roots }),
+            placement: Some(Placement { members, selected, roots }),
             ..transaction
         });
         if let Err(cause) = self.update_transform() {
@@ -109,37 +107,41 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn finish_layer_placement(&mut self, apply: bool) -> Result<(), String> {
         let t = self.operation.current.as_ref().ok_or("No active placement")?;
         let placement = t.placement.as_ref().ok_or("No active placement")?;
-        let current: Vec<_> = placement.members.iter().map(|(handle, _)|
-            self.engine.document().scene().occurrence(*handle).cloned().map(|o| (*handle, o)).ok_or("The placed layer was removed")
-        ).collect::<Result<_, _>>()?;
-        if apply && (t.revision != self.engine.document().revision
-            || current.iter().any(|(handle, _)| self.engine.document().is_position_locked(*handle))) {
-            return Err("The destination changed; cancel this placement".into());
+        let doc = self.engine.document();
+        let (mut back, mut edits, mut missing, mut locked) = (Vec::new(), Vec::new(), false, None);
+        for (handle, saved) in &placement.members {
+            let Some(live) = doc.scene().occurrence(*handle) else { missing = true; continue; };
+            if locked.is_none() && doc.is_position_locked(*handle) { locked = Some(*handle); }
+            if live.offset != saved.offset {
+                let mut restored = live.clone();
+                restored.offset = saved.offset;
+                back.push(Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences, *handle, Some(restored))?));
+                edits.push(Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences, *handle, Some(live.clone()))?));
+            }
         }
-        let selected = placement.selected.clone();
-        let mut original = self.engine.document().clone();
-        let restore_preview = original.apply(placement.rollback.clone()).map_err(error)?;
-        let repeat = placement.repeat_delta(t);
-        let changed = current.iter().any(|(h, o)| original.scene().occurrence(*h) != Some(o));
+        let changed = !back.is_empty();
+        let mut failure = if !apply { None }
+            else if let Some(handle) = locked { Some(crate::session::notices::protected_position_text(doc, handle, self.localization()).to_string()) }
+            else if missing || t.revision != doc.revision { Some(self.localization().text(MessageId::COMMANDS_MOVE_CANCELLED_DRAWING_CHANGED).to_string()) }
+            else { None };
+        if apply && changed && failure.is_none() {
+            match doc.paint_extent_plan(&member_targets(doc, &placement.members), layer_core::ProjectLimits::default()) {
+                Ok(extents) => edits.extend(extents),
+                Err(cause) => failure = Some(error(cause)),
+            }
+        }
+        let (selected, repeat) = (placement.selected.clone(), placement.repeat_delta(t));
         if changed {
-            let rollback = placement.rollback.clone();
-            let mut edits = vec![restore_preview.clone()];
-            if apply {
-                edits.extend(self.engine.document().paint_extent_plan(&member_targets(self.engine.document(), &current), layer_core::ProjectLimits::default()).map_err(error)?);
-                original.apply(Edit::Batch(edits.clone())).map_err(error)?;
-            }
-            self.engine.preview_edit(rollback).map_err(error)?;
-            if apply && let Err(cause) = self.engine.apply_edit(Edit::Batch(edits)) {
-                self.engine.preview_edit(restore_preview).map_err(error)?;
-                self.operation.current.as_mut().unwrap().revision = self.engine.document().revision;
-                return Err(error(cause));
+            self.engine.preview_edit(Edit::Batch(back)).map_err(error)?;
+            if apply && failure.is_none() && let Err(cause) = self.engine.apply_edit(Edit::Batch(edits)) {
+                failure = Some(error(cause));
             }
         }
-        if apply && changed && let Some(delta) = repeat { self.operation.last_transform = Some(delta); }
+        if apply && failure.is_none() && changed && let Some(delta) = repeat { self.operation.last_transform = Some(delta); }
         self.operation.nudging = None;
         self.operation.current = None;
         self.engine.backend_mut().prepare_moving_layer(None);
-        self.set_selected_layers(selected)?;
+        let _ = self.set_selected_layers(selected);
         self.layer_interaction.path.clear();
         self.layer_interaction.tool = LayerCanvasTool::Move;
         self.state.layer_tools.tool = LayerCanvasTool::Move;
@@ -148,6 +150,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_document();
         self.refresh_tools();
         self.refresh_commands();
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 }

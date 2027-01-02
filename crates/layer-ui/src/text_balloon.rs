@@ -1503,8 +1503,11 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn cancel_balloon_prop_preview(&mut self) -> bool {
         let Some((layer, original)) = self.balloons.prop_preview.take() else { return false };
-        if let Ok(restore) = self.engine.document().vector_object_edit(layer, original) {
-            let _ = self.engine.preview_edit(restore);
+        let doc = self.engine.document();
+        if let Some(handle) = doc.scene().vector_handle(layer)
+            && let Ok(change) = layer_core::RecordChange::replace(&doc.artwork.vectors, handle, Some(original))
+        {
+            let _ = self.engine.preview_edit(layer_core::Edit::Vector(change));
         }
         self.layer_interaction.changed = true;
         true
@@ -2189,11 +2192,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let updated = base_obj.edit_balloon(pid, next_recipe, &[])?;
         match mode {
             TextEditMode::Preview => {
-                if self.balloons.prop_preview.is_none() {
-                    self.balloons.prop_preview = Some((layer, base_obj));
-                }
+                if self.balloons.prop_preview.as_ref().is_some_and(|(l, _)| *l != layer) { self.cancel_balloon_prop_preview(); }
                 let edit = self.engine.document().vector_object_edit(layer, updated).map_err(error)?;
                 self.engine.preview_edit(edit).map_err(error)?;
+                if self.balloons.prop_preview.is_none() { self.balloons.prop_preview = Some((layer, base_obj)); }
             }
             TextEditMode::Commit | TextEditMode::Shape(_) => {
                 self.cancel_balloon_prop_preview();

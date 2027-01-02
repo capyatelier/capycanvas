@@ -458,6 +458,7 @@ commands-selection-border-width = Ширина границы
 commands-selection-smooth-radius = Радиус сглаживания
 commands-selection-adjustment-closed = Выделение изменилось, поэтому его настройка закрыта
 commands-frequency-separation-closed = Рисунок изменился, поэтому окно «Частотное разложение» закрыто
+commands-move-cancelled-drawing-changed = Рисунок изменился, поэтому перемещение отменено
 commands-cut-drawing-changed = Рисунок изменился во время вырезания, поэтому пиксели скопированы, но не стёрты
 commands-selection-mask-tools = Для редактирования маски выделения выберите сухую кисть, ластик, заливку, градиент или руку
 commands-tonal-no-visible-pixels = В выбранной области нет видимых пикселей

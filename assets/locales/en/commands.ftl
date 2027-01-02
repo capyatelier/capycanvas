@@ -456,6 +456,7 @@ commands-selection-border-width = Border width
 commands-selection-smooth-radius = Smooth radius
 commands-selection-adjustment-closed = The selection changed, so its refinement was closed
 commands-frequency-separation-closed = The drawing changed, so Frequency Separation was closed
+commands-move-cancelled-drawing-changed = The drawing changed, so the move was cancelled
 commands-cut-drawing-changed = The drawing changed while cutting, so the pixels were copied but not erased
 commands-selection-mask-tools = Choose a dry brush, eraser, fill, gradient, or Hand for selection mask editing
 commands-tonal-no-visible-pixels = No visible pixels in the sampled region

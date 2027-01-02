@@ -2595,4 +2595,596 @@ pub(crate) mod tests {
         let restore = SessionRestore { editor: layer_core::Editor::new(s.engine.document().clone()), state: captured.state, view: None, last_export: None, adoption: None };
         assert_eq!(restore.into_copy(&en).state.unsaved_name.as_deref(), Some("Untitled 3 copy"));
     }
+
+    #[test]
+    fn move_layer_nudge_and_drag_guard_copy_and_restore_on_cancel_refusal_and_shutdown() {
+        let to_surface = |s: &UiSession<Recorder>, p: layer_core::Point| crate::session::test_support::on_surface(s, p);
+        let make_painted = || {
+            let mut s = session(Platform::Gtk);
+            s.set_viewport([800., 600.], [800, 600]).unwrap();
+            s.frame(0, 0).unwrap();
+            for (seq, phase, pt) in [(1, PenPhase::Down, [120., 120.]), (2, PenPhase::Move, [200., 120.]), (3, PenPhase::Up, [200., 120.])] {
+                s.pen(PenEvent {
+                    device_id: 1, sequence: seq, timestamp_ns: seq * 1_000_000, view_revision: s.state.camera.revision,
+                    surface_position: layer_core::Point { x: pt[0], y: pt[1] }, pressure: 1., tilt_radians: [0.; 2],
+                    twist_radians: 0., distance: 0., phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                });
+            }
+            s.frame(10_000_000, 10_000_000).unwrap();
+            layer(&mut s, LayerAction::New { group: false, clipped: false });
+            invoke(&mut s, CommandId::Undo);
+            assert!(s.engine.can_undo() && s.engine.can_redo());
+            invoke(&mut s, CommandId::Move);
+            s
+        };
+
+        let mut s = make_painted();
+        let before_art = s.engine.document().artwork.clone();
+        let steps = s.engine.undo_len();
+        assert!(s.transform_nudge("arrowright", true, true, Modifiers::default()).unwrap());
+        assert!(s.operation.moving_layer());
+        assert!(s.active_drafts().any(|d| d == ActiveDraft::MoveLayer));
+        assert!(s.require_session_capture().is_err());
+        assert!(!s.command(CommandId::SaveDocument).enabled);
+        assert!(s.transform_nudge("escape", true, true, Modifiers::default()).unwrap());
+        assert!(!s.operation.moving_layer());
+        assert!(s.require_session_capture().is_ok());
+        assert_eq!(s.engine.document().artwork, before_art);
+        assert_eq!(s.engine.undo_len(), steps);
+        assert!(s.engine.can_redo());
+
+        assert!(s.transform_nudge("arrowright", true, true, Modifiers::default()).unwrap());
+        assert!(s.transform_nudge("arrowright", false, true, Modifiers::default()).unwrap());
+        assert!(!s.operation.moving_layer());
+        assert!(s.require_session_capture().is_ok());
+        assert_eq!(s.engine.undo_len(), steps + 1);
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.document().artwork, before_art);
+
+        for apply in [false, true] {
+            let mut s = make_painted();
+            let active = s.engine.document().working.occurrence.unwrap();
+            let before_offset = s.engine.document().layer_offset(active);
+            assert!(s.transform_nudge("arrowright", true, true, Modifiers::default()).unwrap());
+            assert_ne!(s.engine.document().layer_offset(active), before_offset);
+            let mut expected = s.engine.document().clone();
+            let mut restored = expected.scene().occurrence(active).unwrap().clone();
+            restored.offset = before_offset;
+            expected.apply(layer_core::Edit::Occurrence(
+                layer_core::RecordChange::replace(&expected.artwork.occurrences, active, Some(restored)).unwrap(),
+            )).unwrap();
+            let mut sib = expected.scene().occurrence(active).unwrap().clone();
+            sib.name = "Renamed in between".into();
+            let rename_live = {
+                let mut live = s.engine.document().scene().occurrence(active).unwrap().clone();
+                live.name = "Renamed in between".into();
+                layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, active, Some(live)).unwrap())
+            };
+            expected.apply(layer_core::Edit::Occurrence(
+                layer_core::RecordChange::replace(&expected.artwork.occurrences, active, Some(sib)).unwrap(),
+            )).unwrap();
+            s.engine.apply_edit(rename_live).unwrap();
+
+            let res = s.finish_transform_nudge(apply);
+            if apply {
+                let msg = res.unwrap_err();
+                assert_eq!(msg, s.localization().text(MessageId::COMMANDS_MOVE_CANCELLED_DRAWING_CHANGED).as_ref());
+            } else {
+                assert!(res.unwrap());
+            }
+            assert!(!s.operation.moving_layer());
+            assert!(s.active_drafts().next().is_none());
+            assert!(s.require_session_capture().is_ok());
+            assert_eq!(s.engine.document().artwork, expected.artwork, "apply={apply}: pre-move offset + intermediate rename");
+        }
+
+        let mut s = make_painted();
+        let active = s.engine.document().working.occurrence.unwrap();
+        let before_offset = s.engine.document().layer_offset(active);
+        assert!(s.transform_nudge("arrowright", true, true, Modifiers::default()).unwrap());
+        let mut locked_live = s.engine.document().scene().occurrence(active).unwrap().clone();
+        locked_live.position_locked = true;
+        s.engine.apply_edit(layer_core::Edit::Occurrence(
+            layer_core::RecordChange::replace(&s.engine.document().artwork.occurrences, active, Some(locked_live)).unwrap(),
+        )).unwrap();
+        assert!(s.transform_nudge("arrowright", false, true, Modifiers::default()).is_err());
+        assert!(!s.operation.moving_layer());
+        assert!(s.active_drafts().next().is_none());
+        assert!(s.require_session_capture().is_ok());
+        assert_eq!(s.engine.document().layer_offset(active), before_offset);
+        assert!(s.engine.document().scene().occurrence(active).unwrap().position_locked);
+
+        let mut s = make_painted();
+        let active = s.engine.document().working.occurrence.unwrap();
+        let before_offset = s.engine.document().layer_offset(active);
+        let before_art = s.engine.document().artwork.clone();
+        let down = PenEvent {
+            device_id: 1, sequence: 20, timestamp_ns: 20_000_000, view_revision: s.state.camera.revision,
+            surface_position: to_surface(&s, layer_core::Point { x: 160., y: 120. }), pressure: 1., tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+        };
+        let mv = PenEvent { sequence: 21, timestamp_ns: 21_000_000, surface_position: to_surface(&s, layer_core::Point { x: 185., y: 120. }), phase: PenPhase::Move, ..down };
+        let up = PenEvent { sequence: 22, timestamp_ns: 22_000_000, phase: PenPhase::Up, ..mv };
+        s.layer_pen(down).unwrap();
+        s.layer_pen(mv).unwrap();
+        assert!(s.operation.moving_layer() && s.require_session_capture().is_err());
+        assert_ne!(s.engine.document().layer_offset(active), before_offset);
+        s.engine.backend_mut().settling = true;
+        assert!(s.layer_pen(up).is_err());
+        s.engine.backend_mut().settling = false;
+        assert!(!s.operation.moving_layer());
+        assert!(s.active_drafts().next().is_none());
+        assert!(s.require_session_capture().is_ok());
+        assert_eq!(s.engine.document().artwork, before_art);
+
+        let mut s = make_painted();
+        let before_art = s.engine.document().artwork.clone();
+        let steps = s.engine.undo_len();
+        assert!(s.transform_nudge("arrowright", true, true, Modifiers::default()).unwrap());
+        s.cancel_unfinished().unwrap();
+        assert!(!s.operation.moving_layer() && s.require_session_capture().is_ok());
+        assert_eq!(s.engine.document().artwork, before_art);
+        assert_eq!(s.engine.undo_len(), steps);
+    }
+
+    #[test]
+    fn passive_modes_allow_private_copy_while_held_handles_block_it() {
+        let to_surface = |s: &UiSession<Recorder>, p: layer_core::Point| crate::session::test_support::on_surface(s, p);
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([800., 600.], [800, 600]).unwrap();
+        s.frame(0, 0).unwrap();
+        for (seq, phase, pt) in [(1, PenPhase::Down, [120., 120.]), (2, PenPhase::Move, [260., 220.]), (3, PenPhase::Up, [260., 220.])] {
+            s.pen(PenEvent {
+                device_id: 1, sequence: seq, timestamp_ns: seq * 1_000_000, view_revision: s.state.camera.revision,
+                surface_position: to_surface(&s, layer_core::Point { x: pt[0], y: pt[1] }), pressure: 1., tilt_radians: [0.; 2],
+                twist_radians: 0., distance: 0., phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+            });
+        }
+        s.frame(10_000_000, 10_000_000).unwrap();
+
+        invoke(&mut s, CommandId::Crop);
+        assert!(s.cropping() && s.waits_for_painter().is_some());
+        assert!(s.can_capture_session() && s.capture_session().is_ok(), "idle Crop allows private copy");
+        let crop_center = s.operation.crop.as_ref().unwrap().frame.center;
+        let c_down = PenEvent {
+            device_id: 1, sequence: 10, timestamp_ns: 20_000_000, view_revision: s.state.camera.revision,
+            surface_position: to_surface(&s, crop_center), pressure: 1., tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+        };
+        s.layer_pen(c_down).unwrap();
+        assert!(!s.can_capture_session() && s.require_session_capture().is_err(), "held Crop drag blocks copy");
+        s.layer_pen(PenEvent { sequence: 11, phase: PenPhase::Up, ..c_down }).unwrap();
+        assert!(s.can_capture_session(), "released Crop drag allows copy again");
+        invoke(&mut s, CommandId::CancelTransform);
+
+        invoke(&mut s, CommandId::ScaleRotate);
+        s.frame(30_000_000, 30_000_000).unwrap();
+        if s.content_bounds.busy() {
+            s.engine.backend_mut().bounds_reply = Some(Ok(
+                layer_core::Rect { min: layer_core::Point { x: 100., y: 100. }, max: layer_core::Point { x: 280., y: 240. } },
+            ));
+            s.frame(40_000_000, 40_000_000).unwrap();
+        }
+        assert!(s.operation.transforming() && s.waits_for_painter().is_some());
+        assert!(s.can_capture_session() && s.capture_session().is_ok(), "idle Transform allows private copy");
+        let t_handle = s.operation.quad()[0];
+        let t_down = PenEvent {
+            device_id: 1, sequence: 20, timestamp_ns: 50_000_000, view_revision: s.state.camera.revision,
+            surface_position: to_surface(&s, t_handle), pressure: 1., tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+        };
+        s.layer_pen(t_down).unwrap();
+        assert!(!s.can_capture_session() && s.require_session_capture().is_err(), "held Transform handle blocks copy");
+        s.layer_pen(PenEvent { sequence: 21, phase: PenPhase::Up, ..t_down }).unwrap();
+        assert!(s.can_capture_session(), "released Transform handle allows copy again");
+        invoke(&mut s, CommandId::CancelTransform);
+
+        invoke(&mut s, CommandId::SelectAll);
+        invoke(&mut s, CommandId::RefineEdge);
+        s.frame(60_000_000, 60_000_000).unwrap();
+        assert!(s.refining_edge() && s.waits_for_painter().is_some());
+        assert!(s.can_capture_session() && s.capture_session().is_ok(), "idle Refine Edge allows private copy");
+        let r_down = PenEvent {
+            device_id: 1, sequence: 30, timestamp_ns: 70_000_000, view_revision: s.state.camera.revision,
+            surface_position: to_surface(&s, layer_core::Point { x: 160., y: 160. }), pressure: 1., tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+        };
+        s.pen(r_down);
+        s.frame(75_000_000, 75_000_000).unwrap();
+        assert!(!s.can_capture_session() && s.require_session_capture().is_err(), "held Refine Edge brush blocks copy");
+        s.pen(PenEvent { sequence: 31, timestamp_ns: 78_000_000, phase: PenPhase::Up, ..r_down });
+        s.frame(80_000_000, 80_000_000).unwrap();
+        let request_id = s.engine.backend().selection_updates.last().unwrap().id;
+        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+            changed: false,
+            request_id,
+            pixels: Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0; 4], vec![0]).unwrap()),
+        });
+        s.frame(85_000_000, 85_000_000).unwrap();
+        assert!(s.refining_edge() && s.can_capture_session(), "released Refine Edge brush allows copy again");
+        invoke(&mut s, CommandId::CancelTransform);
+
+        invoke(&mut s, CommandId::PolygonSelect);
+        let p1 = PenEvent {
+            device_id: 1, sequence: 40, timestamp_ns: 90_000_000, view_revision: s.state.camera.revision,
+            surface_position: to_surface(&s, layer_core::Point { x: 150., y: 150. }), pressure: 1., tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+        };
+        s.layer_pen(p1).unwrap();
+        assert!(!s.can_capture_session() && s.require_session_capture().is_err(), "held Polygon tap blocks copy");
+        s.layer_pen(PenEvent { sequence: 41, phase: PenPhase::Up, ..p1 }).unwrap();
+        assert!(!s.layer_interaction.path.is_empty() && s.waits_for_painter().is_some());
+        assert!(s.can_capture_session() && s.capture_session().is_ok(), "polygon between two taps allows private copy");
+        let p2 = PenEvent { sequence: 42, surface_position: to_surface(&s, layer_core::Point { x: 260., y: 150. }), ..p1 };
+        s.layer_pen(p2).unwrap();
+        assert!(!s.can_capture_session(), "second held Polygon contact blocks copy");
+        s.layer_pen(PenEvent { sequence: 43, phase: PenPhase::Up, ..p2 }).unwrap();
+        assert!(s.can_capture_session());
+    }
+
+    #[test]
+    fn every_active_draft_is_listed_blocks_capture_and_cancels_cleanly() {
+        let to_surface = |s: &UiSession<Recorder>, p: layer_core::Point| crate::session::test_support::on_surface(s, p);
+        let make_dirty = || {
+            let mut s = session(Platform::Gtk);
+            s.engine.backend_mut().tiled_sources = true;
+            s.state.settings.finger_drawing = crate::FingerDrawing::On;
+            s.set_viewport([900., 600.], [900, 600]).unwrap();
+            let fonts = Arc::new(crate::font_files::LibraryFonts::new(crate::fonts::tests::MENU_FONT_FILE));
+            s.install_text_layout(&(Arc::new(crate::Typesetter::new(fonts)) as Arc<dyn crate::TextLayout>));
+            s.frame(0, 0).unwrap();
+            for (seq, phase, pt) in [(1, PenPhase::Down, [120., 120.]), (2, PenPhase::Move, [200., 120.]), (3, PenPhase::Up, [200., 120.])] {
+                s.pen(PenEvent {
+                    device_id: 1, sequence: seq, timestamp_ns: seq * 1_000_000, view_revision: s.state.camera.revision,
+                    surface_position: to_surface(&s, layer_core::Point { x: pt[0], y: pt[1] }), pressure: 1., tilt_radians: [0.; 2],
+                    twist_radians: 0., distance: 0., phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                });
+            }
+            s.frame(10_000_000, 10_000_000).unwrap();
+            s
+        };
+        let seed_redo = |s: &mut UiSession<Recorder>| {
+            layer(s, LayerAction::New { group: false, clipped: false });
+            invoke(s, CommandId::Undo);
+            assert!(s.engine.can_undo() && s.engine.can_redo());
+        };
+        let make_vector_line = |s: &mut UiSession<Recorder>| -> layer_core::authored::OccurrenceHandle {
+            layer(s, LayerAction::NewVector);
+            let vl = s.engine.document().working.occurrence.unwrap();
+            let [ox, oy] = s.engine.document().scene().occurrence_offset64(vl);
+            let color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0., 0., 0., 1.]).unwrap();
+            let mut stroke = layer_core::authored::vector::Stroke::new(layer_core::authored::vector::Paint::color(color), 6.);
+            stroke.cap = layer_core::authored::vector::Cap::Round;
+            stroke.join = layer_core::authored::vector::Join::Round;
+            let style = Arc::new(layer_core::authored::vector::Style::new(vec![layer_core::authored::vector::PaintEntry::Stroke(stroke)]));
+            let sub1 = layer_core::authored::vector::Subpath::new(&[
+                layer_core::authored::vector::Anchor::corner([150. - ox, 150. - oy]),
+                layer_core::authored::vector::Anchor::corner([350. - ox, 150. - oy]),
+                layer_core::authored::vector::Anchor::corner([250. - ox, 320. - oy]),
+            ], false);
+            let sub2 = layer_core::authored::vector::Subpath::new(&[
+                layer_core::authored::vector::Anchor::corner([250. - ox, 320. - oy]),
+                layer_core::authored::vector::Anchor::corner([150. - ox, 150. - oy]),
+            ], false);
+            let p1 = layer_core::authored::vector::PathItem::new(
+                layer_core::authored::vector::ItemId(1),
+                Arc::new(layer_core::authored::vector::PathGeometry::new(vec![sub1]).unwrap()),
+                style.clone(),
+            );
+            let p2 = layer_core::authored::vector::PathItem::new(
+                layer_core::authored::vector::ItemId(2),
+                Arc::new(layer_core::authored::vector::PathGeometry::new(vec![sub2]).unwrap()),
+                style,
+            );
+            let src = layer_core::authored::vector::VectorObject::from_records(vec![
+                layer_core::authored::vector::Record::Path(p1),
+                layer_core::authored::vector::Record::Path(p2),
+            ]);
+            let obj = s.engine.document().scene().vector_layer(vl).unwrap().clone();
+            let (_, updated) = src.copy_items_into(&[layer_core::authored::vector::ItemId(1), layer_core::authored::vector::ItemId(2)].into(), &obj, None).unwrap();
+            let edit = s.engine.document().vector_object_edit(vl, updated).unwrap();
+            s.engine.apply_edit(edit).unwrap();
+            vl
+        };
+        let make_unlinked_balloon = |s: &mut UiSession<Recorder>| -> (layer_core::authored::OccurrenceHandle, layer_core::authored::vector::ItemId) {
+            invoke(s, CommandId::Balloon);
+            s.dispatch(UiAction::Balloon { action: crate::BalloonAction::SetShape { shape: crate::BalloonShape::Rounded } }).unwrap();
+            let down = PenEvent {
+                device_id: 1, sequence: 10, timestamp_ns: 20_000_000, view_revision: s.state.camera.revision,
+                surface_position: to_surface(s, layer_core::Point { x: 180., y: 140. }), pressure: 0.5, tilt_radians: [0.; 2],
+                twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+            };
+            let mv = PenEvent { sequence: 11, timestamp_ns: 21_000_000, surface_position: to_surface(s, layer_core::Point { x: 460., y: 280. }), phase: PenPhase::Move, ..down };
+            let up = PenEvent { sequence: 12, timestamp_ns: 22_000_000, phase: PenPhase::Up, ..mv };
+            s.layer_pen(down).unwrap();
+            s.layer_pen(mv).unwrap();
+            s.layer_pen(up).unwrap();
+            s.dispatch(UiAction::Text { action: crate::TextAction::Done }).unwrap();
+            let vl = s.engine.document().working.occurrence.unwrap();
+            let pid = s.engine.document().scene().vector_layer(vl).unwrap().paths().next().unwrap().1.id;
+            invoke(s, CommandId::Move);
+            s.select_vector_items(vl, [pid].into()).unwrap();
+            (vl, pid)
+        };
+        let img = || (*layer_core::color::source::rgba8_source([64, 64], |_, _| [255, 255, 255, 255])).clone();
+        let live_artwork = |s: &UiSession<Recorder>| {
+            let a = &s.engine.document().artwork;
+            (
+                a.stacks.iter().map(|(h, id, v)| (h, id, v.clone())).collect::<Vec<_>>(),
+                a.occurrences.iter().map(|(h, id, v)| (h, id, v.clone())).collect::<Vec<_>>(),
+                a.objects.iter().map(|(h, id, v)| (h, id, v.clone())).collect::<Vec<_>>(),
+                a.vectors.iter().map(|(h, id, v)| (h, id, v.clone())).collect::<Vec<_>>(),
+                a.effects.iter().map(|(h, id, v)| (h, id, v.clone())).collect::<Vec<_>>(),
+                a.outputs.iter().map(|(h, id, v)| (h, id, v.clone())).collect::<Vec<_>>(),
+            )
+        };
+        let live_state = |s: &UiSession<Recorder>| {
+            let mut working = s.engine.document().working.clone();
+            working.generation = 0;
+            (live_artwork(s), working, s.engine.undo_len(), s.engine.redo_len())
+        };
+
+        let mut seen = std::collections::BTreeSet::new();
+        for draft in ActiveDraft::ALL {
+            assert!(seen.insert(draft as u8), "duplicate entry in ActiveDraft::ALL: {draft:?}");
+            let mut s = make_dirty();
+            match draft {
+                ActiveDraft::SdrGesture => {
+                    let mut doc = layer_core::Document::new(
+                        layer_core::PortableId::random(),
+                        512,
+                        512,
+                        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+                    );
+                    let mut composition = doc.composition().clone();
+                    composition.color.depth = layer_core::color::SampleDepth::F32;
+                    let color = composition.color;
+                    doc.apply(layer_core::Edit::Composition(
+                        layer_core::RecordChange::replace(&doc.artwork.compositions, doc.artwork.root, Some(composition)).unwrap(),
+                    )).unwrap();
+                    s = UiSession::new(Recorder { color, ..Default::default() }, doc, [900, 600], Platform::Gtk).unwrap();
+                    s.frame(0, 0).unwrap();
+                    layer(&mut s, LayerAction::New { group: false, clipped: false });
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    s.edit_sdr_rendition(ContactPhase::Down, layer_core::color::hdr::SdrRendition { contrast: 1.4, ..Default::default() }).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::ObjectMotion => {
+                    s.place_layer_sources(vec![("Photo".into(), img())], None, None).unwrap();
+                    invoke(&mut s, CommandId::ApplyTransform);
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    let obj = *s.engine.document().selected_objects().iter().next().unwrap();
+                    s.begin_object_motion(&[obj]).unwrap();
+                    s.preview_object_motion(layer_core::authored::Affine64([1., 0., 0., 1., 15., 0.])).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::EffectGesture => {
+                    s.dispatch(UiAction::Effect { action: crate::EffectAction::Insert { effect: "levels".into() } }).unwrap();
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    let tok = crate::occurrence_token(s.engine.document().working.occurrence.unwrap());
+                    s.dispatch(UiAction::Effect {
+                        action: crate::EffectAction::Gesture {
+                            phase: ContactPhase::Down,
+                            action: Box::new(crate::EffectAction::Set { layer: tok, key: "gamma".into(), value: layer_core::EffectValue::Number(1.7) }),
+                        },
+                    }).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::MoveLayer => {
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    invoke(&mut s, CommandId::Move);
+                    assert!(s.transform_nudge("arrowright", true, true, Modifiers::default()).unwrap());
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::ObjectDrag => {
+                    s.place_layer_sources(vec![("Photo".into(), img())], None, None).unwrap();
+                    invoke(&mut s, CommandId::ApplyTransform);
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    invoke(&mut s, CommandId::Move);
+                    assert!(s.object_nudge("arrowright", true, true, Modifiers::default()).unwrap());
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::Place => {
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    s.place_layer_sources(vec![("Photo".into(), img())], None, None).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    assert!(s.objects.placing());
+                    s.cancel_unfinished().unwrap();
+                    assert!(!s.objects.placing());
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::FillPreview => {
+                    make_vector_line(&mut s);
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: crate::RegionSource::Editing } } }).unwrap();
+                    s.dispatch(UiAction::SetColor { rgba: [0.1, 0.7, 0.3, 1.] }).unwrap();
+                    let down = PenEvent {
+                        device_id: 1, sequence: 10, timestamp_ns: 20_000_000, view_revision: s.state.camera.revision,
+                        surface_position: to_surface(&s, layer_core::Point { x: 250., y: 200. }), pressure: 1., tilt_radians: [0.; 2],
+                        twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                    };
+                    s.pen(down);
+                    s.frame(20_000_000, 20_000_000).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::MaskMove => {
+                    let active = s.engine.document().working.occurrence.unwrap();
+                    let tok = crate::occurrence_token(active);
+                    layer(&mut s, LayerAction::AddMask { id: tok, replace: false });
+                    layer(&mut s, LayerAction::LinkMask { id: tok, value: false });
+                    seed_redo(&mut s);
+                    layer(&mut s, LayerAction::Select { id: tok, mask: true });
+                    let before = live_state(&s);
+                    invoke(&mut s, CommandId::Move);
+                    let down = PenEvent {
+                        device_id: 1, sequence: 10, timestamp_ns: 20_000_000, view_revision: s.state.camera.revision,
+                        surface_position: to_surface(&s, layer_core::Point { x: 160., y: 160. }), pressure: 1., tilt_radians: [0.; 2],
+                        twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                    };
+                    s.layer_pen(down).unwrap();
+                    s.layer_pen(PenEvent { sequence: 11, surface_position: to_surface(&s, layer_core::Point { x: 190., y: 160. }), phase: PenPhase::Move, ..down }).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::VisibilitySweep => {
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    let tok = crate::occurrence_token(s.engine.document().working.occurrence.unwrap());
+                    s.dispatch(UiAction::Layer { action: LayerAction::VisibilitySweep { phase: ContactPhase::Down, id: Some(tok), value: false } }).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::VectorErase => {
+                    make_vector_line(&mut s);
+                    seed_redo(&mut s);
+                    let before = live_state(&s);
+                    invoke(&mut s, CommandId::Eraser);
+                    invoke(&mut s, CommandId::EraseWholePaths);
+                    s.dispatch(UiAction::SetBrushSize { value: 16. }).unwrap();
+                    let down = PenEvent {
+                        device_id: 1, sequence: 10, timestamp_ns: 20_000_000, view_revision: s.state.camera.revision,
+                        surface_position: to_surface(&s, layer_core::Point { x: 250., y: 130. }), pressure: 1., tilt_radians: [0.; 2],
+                        twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                    };
+                    s.pen(down);
+                    s.pen(PenEvent { sequence: 11, timestamp_ns: 21_000_000, surface_position: to_surface(&s, layer_core::Point { x: 250., y: 170. }), phase: PenPhase::Move, ..down });
+                    s.frame(25_000_000, 25_000_000).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::BalloonDrag => {
+                    let (vl, pid) = make_unlinked_balloon(&mut s);
+                    seed_redo(&mut s);
+                    s.select_vector_items(vl, [pid].into()).unwrap();
+                    let before = live_state(&s);
+                    let (_, _, path, to_canvas) = s.selected_single_balloon().unwrap();
+                    let start = crate::session::text_balloon::balloon_handles(&path, 1, to_canvas).into_iter()
+                        .find(|h| h.kind == crate::session::text_balloon::BalloonHandleKind::Body { body_key: 1, corner: [1, 0] })
+                        .unwrap().canvas_point;
+                    let down = PenEvent {
+                        device_id: 1, sequence: 20, timestamp_ns: 30_000_000, view_revision: s.state.camera.revision,
+                        surface_position: to_surface(&s, layer_core::Point { x: start[0] as f32, y: start[1] as f32 }), pressure: 0.5, tilt_radians: [0.; 2],
+                        twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                    };
+                    s.layer_pen(down).unwrap();
+                    s.layer_pen(PenEvent { sequence: 21, surface_position: to_surface(&s, layer_core::Point { x: (start[0] + 40.) as f32, y: start[1] as f32 }), phase: PenPhase::Move, ..down }).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::VectorMove => {
+                    let vl = make_vector_line(&mut s);
+                    let pid = s.engine.document().scene().vector_layer(vl).unwrap().paths().next().unwrap().1.id;
+                    seed_redo(&mut s);
+                    invoke(&mut s, CommandId::Move);
+                    s.select_vector_items(vl, [pid].into()).unwrap();
+                    let before = live_state(&s);
+                    let down = PenEvent {
+                        device_id: 1, sequence: 20, timestamp_ns: 30_000_000, view_revision: s.state.camera.revision,
+                        surface_position: to_surface(&s, layer_core::Point { x: 250., y: 150. }), pressure: 1., tilt_radians: [0.; 2],
+                        twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                    };
+                    s.layer_pen(down).unwrap();
+                    s.layer_pen(PenEvent { sequence: 21, surface_position: to_surface(&s, layer_core::Point { x: 290., y: 170. }), phase: PenPhase::Move, ..down }).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::BalloonPreview => {
+                    let (vl, pid) = make_unlinked_balloon(&mut s);
+                    seed_redo(&mut s);
+                    s.select_vector_items(vl, [pid].into()).unwrap();
+                    invoke(&mut s, CommandId::EditPoints);
+                    let before = live_state(&s);
+                    let curve = s.balloon_body_curve(vl).unwrap();
+                    let anchor = curve.transform().map(curve.path_item(pid).unwrap().geometry.subpaths()[0].anchor(0).point());
+                    let [ox, oy] = s.engine.document().scene().occurrence_offset64(vl);
+                    let start = layer_core::Point { x: (anchor[0] + ox) as f32, y: (anchor[1] + oy) as f32 };
+                    let down = PenEvent {
+                        device_id: 1, sequence: 20, timestamp_ns: 30_000_000, view_revision: s.state.camera.revision,
+                        surface_position: to_surface(&s, start), pressure: 0.5, tilt_radians: [0.; 2],
+                        twist_radians: 0., distance: 0., phase: PenPhase::Down, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                    };
+                    s.layer_pen(down).unwrap();
+                    s.layer_pen(PenEvent { sequence: 21, surface_position: to_surface(&s, layer_core::Point { x: start.x - 35., y: start.y }), phase: PenPhase::Move, ..down }).unwrap();
+                    s.frame(35_000_000, 35_000_000).unwrap();
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::TextPinch => {
+                    s.dispatch(UiAction::Invoke { command: CommandId::NewText }).unwrap();
+                    s.dispatch(UiAction::Text { action: crate::TextAction::Write { write: crate::TextWrite::text("Hi") } }).unwrap();
+                    while let Some(job) = s.take_text_layout() { s.finish_text_layout(job.run()).unwrap(); }
+                    s.dispatch(UiAction::Text { action: crate::TextAction::Done }).unwrap();
+                    s.frame(15_000_000, 15_000_000).unwrap();
+                    let vl = s.engine.document().working.occurrence.unwrap();
+                    let tid = s.engine.document().scene().vector_layer(vl).unwrap().records().find_map(|(_, r)| r.text().map(|t| t.id)).unwrap();
+                    seed_redo(&mut s);
+                    s.select_vector_items(vl, [tid].into()).unwrap();
+                    let before = live_state(&s);
+                    s.dispatch(UiAction::Text { action: crate::TextAction::Edit }).unwrap();
+                    let id = s.typing.visit_id().unwrap();
+                    assert!(s.text_pinch_begin(id, false));
+                    assert!(s.text_pinch_apply(id, layer_core::authored::Affine64([1., 0., 0., 1., 24., 0.])).unwrap());
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+                ActiveDraft::ProvisionalAnchor => {
+                    let vl = make_vector_line(&mut s);
+                    let pid = s.engine.document().scene().vector_layer(vl).unwrap().paths().next().unwrap().1.id;
+                    seed_redo(&mut s);
+                    s.select_vector_items(vl, [pid].into()).unwrap();
+                    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::EditPoints } }).unwrap();
+                    let before = live_state(&s);
+                    let pt = to_surface(&s, layer_core::Point { x: 150., y: 150. });
+                    let rev = s.state.camera.revision;
+                    let ev = |seq, t, phase| PenEvent {
+                        device_id: 3, sequence: seq, timestamp_ns: t, view_revision: rev,
+                        surface_position: pt, pressure: 1., tilt_radians: [0.; 2],
+                        twist_radians: 0., distance: 0., phase, tool: layer_engine::ToolKind::Finger, flags: layer_engine::SampleFlags::PRIMARY,
+                    };
+                    let ptr = |phase, t| UiInput::Pointer {
+                        id: 3, phase, kind: PointerKind::Touch, button: PointerButton::Primary, position: [pt.x, pt.y], time_ns: t,
+                    };
+                    s.input(ptr(ContactPhase::Down, 100_000_000)).unwrap();
+                    s.pen(ev(30, 100_000_000, PenPhase::Down));
+                    s.pen(ev(31, 120_000_000, PenPhase::Up));
+                    s.input(ptr(ContactPhase::Up, 120_000_000)).unwrap();
+                    s.input(ptr(ContactPhase::Down, 180_000_000)).unwrap();
+                    s.pen(ev(32, 180_000_000, PenPhase::Down));
+                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    s.cancel_unfinished().unwrap();
+                    assert_eq!(live_state(&s), before, "{draft:?}");
+                }
+            }
+            assert!(s.active_drafts().next().is_none(), "{draft:?}: cancelled cleanly");
+            assert!(s.require_session_capture().is_ok(), "{draft:?}: capture unlocked after cancel");
+            assert!(s.engine.can_redo(), "{draft:?}: redo preserved");
+        }
+        assert_eq!(seen.len(), ActiveDraft::ALL.len());
+    }
 }

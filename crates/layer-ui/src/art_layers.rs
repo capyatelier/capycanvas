@@ -607,6 +607,7 @@ pub(super) struct LayerInteraction {
 }
 impl LayerInteraction {
     pub fn sweeping_visibility(&self) -> bool { self.visibility_sweep.is_some() }
+    pub fn moving_mask(&self) -> bool { self.original.is_some() }
     pub fn depth(&self, doc: &Document, id: OccurrenceHandle) -> u32 {
         let scene = doc.scene();
         let mut parent = scene.parent(id);
@@ -1139,6 +1140,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.operation.placing() || self.objects.placing() {
             return Err(self.localization().text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_TRANSFORM_FIRST).to_string());
         }
+        if self.balloons.prop_preview.is_some() { self.cancel_balloon_prop_preview(); }
         let previous = self.engine.document().working.selection.clone();
         run(&mut self.engine).map_err(error)?;
         if previous.is_some() && self.engine.document().working.selection.is_none() { self.selection_masks.reselect = previous; }
@@ -2610,11 +2612,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.layer_interaction.path.is_empty() {
             return Ok(tonal || selection || region || transform || typing_press || sweep || matching || prompt || shape_drag);
         }
-        if let Some((id, original)) = self.layer_interaction.original.take() {
-            self.engine
-                .preview_edit(self.occurrence_change(id, original)?)
-                .map_err(error)?;
-        }
+        self.cancel_mask_move()?;
+        self.layer_interaction.path.clear();
+        self.layer_interaction.changed = true;
+        Ok(true)
+    }
+
+    pub(super) fn cancel_mask_move(&mut self) -> Result<bool, String> {
+        let Some((id, original)) = self.layer_interaction.original.take() else { return Ok(false) };
+        self.engine.preview_edit(self.occurrence_change(id, original)?).map_err(error)?;
         self.layer_interaction.path.clear();
         self.layer_interaction.changed = true;
         Ok(true)

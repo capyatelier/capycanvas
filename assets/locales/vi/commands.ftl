@@ -453,6 +453,7 @@ commands-selection-border-width = Độ rộng viền
 commands-selection-smooth-radius = Bán kính làm mịn
 commands-selection-adjustment-closed = Vùng chọn đã thay đổi nên phần điều chỉnh đã đóng
 commands-frequency-separation-closed = Bản vẽ đã thay đổi nên Tách tần số đã đóng
+commands-move-cancelled-drawing-changed = Bản vẽ đã thay đổi nên thao tác di chuyển đã bị hủy
 commands-cut-drawing-changed = Bản vẽ đã thay đổi trong khi cắt nên các điểm ảnh đã được sao chép nhưng chưa bị xóa
 commands-selection-mask-tools = Hãy chọn cọ khô, Tẩy, Tô đầy, Chuyển màu hoặc Bàn tay để sửa mặt nạ vùng chọn
 commands-tonal-no-visible-pixels = Không có điểm ảnh nào hiển thị trong vùng đã lấy

@@ -275,6 +275,9 @@ impl RegionTools {
     pub(super) fn has_live_contact(&self) -> bool {
         self.contact.is_some() || self.gesture.as_ref().is_some_and(|g| !g.released)
     }
+    pub(super) fn has_fill_preview(&self) -> bool {
+        self.rollback.is_some() || self.gesture.as_ref().is_some_and(|g| g.vector.is_some() || g.amendment.is_some())
+    }
     pub fn publishing_edit(&self) -> bool {
         self.trace.is_some() || self.gesture.is_some() || self.lines.waiting() || self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Region { .. }|Purpose::Trace {..}|Purpose::FlatAreas))
     }

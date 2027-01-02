@@ -453,6 +453,7 @@ commands-selection-border-width = 縁取りの幅
 commands-selection-smooth-radius = 滑らかさの半径
 commands-selection-adjustment-closed = 選択範囲が変わったため、調整を閉じました。
 commands-frequency-separation-closed = 描画が変わったため、「周波数分離」を閉じました。
+commands-move-cancelled-drawing-changed = 描画が変わったため、移動を取り消しました。
 commands-cut-drawing-changed = 切り取り中に描画が変わったため、ピクセルはコピーされましたが、消去されていません。
 commands-selection-mask-tools = 選択範囲のマスクを編集するには、乾いたブラシ、消しゴム、塗りつぶし、グラデーション、手のひらのいずれかを選んでください。
 commands-tonal-no-visible-pixels = 選んだ範囲に見えるピクセルがありません。
