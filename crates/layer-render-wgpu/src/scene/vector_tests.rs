@@ -5613,3 +5613,39 @@ fn a_zoomed_view_is_composed_alike_with_text_shown_or_hidden() {
     };
     for layers in [1, 8] {assert!(walk(layers, true) == walk(layers, false), "{layers} text layers change the composed window");}
 }
+
+#[test]
+fn ink_profile_invalidates_outline_reuse_and_preview_damage() {
+    use layer_core::authored::vector::{InkProfile, InkStop};
+    use layer_core::color::{RgbColor, RgbSpace};
+    let s = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let geo = Arc::new(PathGeometry::new(vec![Subpath::new(&[[10., 20.], [120., 20.], [240., 20.]].map(Anchor::corner), false)]).unwrap());
+    let mk = |space: RgbSpace, base: [f32; 4], stops: Option<Vec<InkStop>>| {
+        let mut st = Stroke::new(Paint::color(RgbColor::new(space, base).unwrap()), 10.);
+        st.cap = Cap::Round;
+        st.join = Join::Round;
+        st.ink_profile = stops.map(|v| Arc::new(InkProfile::new(v).unwrap()));
+        PathItem::new(ItemId(7), geo.clone(), Arc::new(Style::new(vec![PaintEntry::Stroke(st)])))
+    };
+    let plain_r = mk(RgbSpace::Srgb, [1., 0., 0., 1.], None);
+    let plain_b = mk(RgbSpace::Srgb, [0., 0., 1., 1.], None);
+    let base_stops = vec![s(0, 0., [1., 0., 0., 1.], 1.), s(0, 0.5, [0.5, 0.5, 0., 1.], 0.8), s(0, 1., [0., 1., 0., 1.], 1.)];
+    let marked = mk(RgbSpace::Srgb, [1., 0., 0., 1.], Some(base_stops.clone()));
+    let marked_same = mk(RgbSpace::Srgb, [1., 0., 0., 1.], Some(base_stops.clone()));
+    let marked_p3 = mk(RgbSpace::DisplayP3, [1., 0., 0., 1.], Some(base_stops.clone()));
+    let marked_base = mk(RgbSpace::Srgb, [0., 1., 0., 1.], Some(base_stops.clone()));
+    let mut flow_stops = base_stops;
+    flow_stops[1].flow = 0.2;
+    let marked_flow = mk(RgbSpace::Srgb, [1., 0., 0., 1.], Some(flow_stops));
+
+    assert!(same_outline(&plain_r.style, &plain_b.style));
+    assert!(same_outline(&marked.style, &marked_same.style));
+    assert!(!same_outline(&plain_r.style, &marked.style));
+    assert!(!same_outline(&marked.style, &marked_flow.style));
+    assert!(!same_outline(&marked.style, &marked_p3.style));
+    assert!(!same_outline(&marked.style, &marked_base.style));
+
+    assert!(path_damage([0.; 2], Affine64::default(), &plain_r, &marked).is_none());
+    assert!(path_damage([0.; 2], Affine64::default(), &marked, &marked_flow).is_none());
+    assert!(path_damage([0.; 2], Affine64::default(), &marked, &marked_same).is_some());
+}

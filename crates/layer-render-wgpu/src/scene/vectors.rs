@@ -367,6 +367,8 @@ fn same_outline(a: &layer_core::authored::vector::Style, b: &layer_core::authore
                 && a.join == b.join
                 && a.miter_limit == b.miter_limit
                 && a.profile == b.profile
+                && same_opt_arc(&a.ink_profile, &b.ink_profile)
+                && (a.ink_profile.is_none() || a.paint.rgb() == b.paint.rgb())
         }
         _ => false,
     })
@@ -684,7 +686,9 @@ pub(crate) fn preview_damage(scene: SceneView<'_>, old: Option<&layer_render::Ve
 fn path_damage(offset: [f64; 2], transform: Affine64, old: &PathItem, new: &PathItem) -> Option<Vec<DocRect>> {
     let changed_style = old.style.entries.len() != new.style.entries.len()
         || old.style.entries.iter().zip(new.style.entries.iter()).any(|(a, b)| match (a, b) {
-            (PaintEntry::Stroke(a), PaintEntry::Stroke(b)) => a.paint != b.paint || a.cap != b.cap || a.join != b.join,
+            (PaintEntry::Stroke(a), PaintEntry::Stroke(b)) => {
+                a.paint != b.paint || a.cap != b.cap || a.join != b.join || !same_opt_arc(&a.ink_profile, &b.ink_profile)
+            }
             (a, b) => a != b,
         });
     let (Some((old_half, old_line, old_profile)), Some((new_half, new_line, new_profile)), false) = (half_widths(old), half_widths(new), changed_style) else { return None };

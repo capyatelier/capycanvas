@@ -915,6 +915,13 @@ fn hash_paint_entry(name: &mut Recipe, entry: &layer_core::authored::vector::Pai
                     name.floats(knot.bits());
                 }
             }
+            if let Some(ink) = &stroke.ink_profile {
+                name.add(&(0x696e_6b70_u32, ink.stops().len()));
+                for stop in ink.stops() {
+                    name.add(&stop.segment);
+                    name.floats([stop.t, stop.rgba[0], stop.rgba[1], stop.rgba[2], stop.rgba[3], stop.flow]);
+                }
+            }
         }
         PaintEntry::Opaque(_) => {}
     }
@@ -1784,6 +1791,35 @@ pub(super) mod tests {
         let content=index.content(document.scene(),owner).unwrap();let node=Arc::new(graph::Expression::Objects {content,preview:true});
         let after=prepared(&document).expected(&node,PixelRect::full(extent).into(),0,0).unwrap();
         assert_eq!(before.matches(&after),Some(false));
+
+        let pts=[[10.,20.],[120.,20.],[240.,20.],[360.,20.]].map(Anchor::corner);
+        let geo=Arc::new(PathGeometry::new(vec![Subpath::new(&pts,false)]).unwrap());
+        let mk=|stops:Option<Vec<InkStop>>| {
+            let mut st=Stroke::new(Paint::color(layer_core::color::RgbColor::new(Default::default(),[1.,0.,0.,1.]).unwrap()),10.);
+            st.cap=Cap::Round;st.join=Join::Round;
+            st.ink_profile=stops.map(|s|Arc::new(InkProfile::new(s).unwrap()));
+            PathItem::new(ItemId(77),geo.clone(),Arc::new(Style::new(vec![PaintEntry::Stroke(st)])))
+        };
+        let s=|seg,t,rgba,flow| InkStop {segment:seg,t,rgba,flow};
+        let plain_p=mk(None);
+        let base_stops=vec![
+            s(0,0.,[1.,0.,0.,1.],1.), s(0,0.5,[0.5,0.5,0.,1.],0.8), s(0,1.,[0.,1.,0.,1.],1.),
+            s(1,0.,[0.,0.,1.,1.],1.), s(1,1.,[0.,0.,1.,1.],1.),
+        ];
+        let marked_p=mk(Some(base_stops.clone()));
+        let distant_p=mk(Some([base_stops.as_slice(),&[s(2,1.,[1.,1.,0.,1.],0.5)]].concat()));
+        let mut arriving_stops=base_stops.clone();
+        arriving_stops[2]=s(0,1.,[1.,0.,1.,1.],1.);
+        let arriving_p=mk(Some(arriving_stops));
+        let mut flow_stops=base_stops.clone();
+        flow_stops[1]=s(0,0.5,[0.5,0.5,0.,1.],0.2);
+        let flow_p=mk(Some(flow_stops));
+        let (v_plain,v_marked)=(path_version(&plain_p),path_version(&marked_p));
+        assert_eq!(v_plain.matches(&path_version(&mk(None))),Some(true));
+        assert_eq!(v_plain.matches(&v_marked),Some(false));
+        assert_eq!(v_marked.matches(&path_version(&distant_p)),Some(false));
+        assert_eq!(v_marked.matches(&path_version(&arriving_p)),Some(false));
+        assert_eq!(v_marked.matches(&path_version(&flow_p)),Some(false));
     }
 
     #[test]
