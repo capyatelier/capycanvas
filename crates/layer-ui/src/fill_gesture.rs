@@ -406,18 +406,29 @@ impl<R:CanvasRenderer> UiSession<R> {
     fn commit_fill_gesture(&mut self)->Result<(),String> {
         if self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.vector.is_some()) {return self.commit_vector_fill();}
         if !self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.admitted && gesture.released && !gesture.waiting && gesture.ready.is_some()){return Ok(());}
-        let gesture=self.region_tools.gesture.take().unwrap();let ready=gesture.ready.as_ref().unwrap();
-        let empty=ready.areas.iter().all(|(result,_)|result.pixels.bounds()==[0;4]);
+        let mut gesture=self.region_tools.gesture.take().unwrap();
+        let empty=gesture.ready.as_ref().unwrap().areas.iter().all(|(result,_)|result.pixels.bounds()==[0;4]);
         if self.region_tools.preview_active {self.engine.set_fill_preview(None);self.region_tools.preview_active=false;}
         if empty && gesture.amendment.is_some() {
             self.region_tools.gesture=Some(gesture);self.abandon_region();self.clear_fill_preview();return Ok(());
         }
         if empty {self.finish_fill_reveal();}
         if !empty {
-            let committed=Self::fill_areas(ready).and_then(|areas|if let Some((checkpoint,_))=&gesture.amendment {
+            let committed=Self::fill_areas(gesture.ready.as_ref().unwrap()).and_then(|areas|if let Some((checkpoint,after))=&gesture.amendment {
+                let Some((handle,before))=&gesture.before else {return Err("The fill target changed".into());};
+                if self.engine.checkpoint()!=*checkpoint || self.engine.document().owner!=gesture.owner
+                    || self.engine.document().drawing_content()!=Some(layer_core::SourceTarget::Paint(*handle)) {
+                    return Err("The fill changed".into());
+                }
                 let operations=self.stored_operations(areas)?;
-                self.engine.amend_raster_operations(operations,*checkpoint).map_err(error).map(|()|{self.layer_interaction.changed=true;})
-            }else{self.paint_operations(areas,ready.color.as_slice())});
+                let restored=layer_core::RecordChange::replace(&self.engine.document().artwork.paint,*handle,Some(after.clone()))
+                    .map(layer_core::Edit::Paint).map_err(str::to_string)?;
+                self.engine.preview_edit(restored).map_err(error)?;
+                let (checkpoint,handle,before)=(*checkpoint,*handle,before.clone());
+                gesture.amendment=None;
+                self.engine.amend_raster_operations(operations,checkpoint,(layer_core::SourceTarget::Paint(handle),before))
+                    .map_err(error).map(|()|{self.layer_interaction.changed=true;})
+            }else{self.paint_operations(areas,gesture.ready.as_ref().unwrap().color.as_slice())});
             if let Err(cause)=committed {self.region_tools.gesture=Some(gesture);self.abandon_region();self.clear_fill_preview();return Err(cause);}
             if let (Some(before),Some(request),Some(ready))=(gesture.before,gesture.request,gesture.ready) {
                 self.region_tools.completed=Some(Completed {checkpoint:self.engine.checkpoint(),owner:self.engine.document().owner,before,request,ready});

@@ -109,11 +109,12 @@ fn fill_amendment_restores_the_original_source_and_keeps_one_undo_entry() {
     let replace=|engine:&layer_engine::CanvasEngine<WgpuRasterizer>,source|layer_core::Edit::Paint(layer_core::RecordChange::replace(&engine.document().artwork.paint,handle,Some(source)).unwrap());
     engine.preview_edit(replace(&engine,original_source.clone())).unwrap();flush_engine(&mut engine);
     assert_eq!(engine.backend_mut().readback_srgb_rgba8().unwrap(),original);
-    engine.preview_edit(replace(&engine,filled_source)).unwrap();flush_engine(&mut engine);
+    engine.preview_edit(replace(&engine,filled_source.clone())).unwrap();flush_engine(&mut engine);
     assert_eq!(engine.backend_mut().readback_srgb_rgba8().unwrap(),filled);
-    engine.preview_edit(replace(&engine,original_source)).unwrap();flush_engine(&mut engine);
+    engine.preview_edit(replace(&engine,original_source.clone())).unwrap();flush_engine(&mut engine);
     operation.coverage.selection=Some(rectangle([8,8,24,24]));
-    engine.amend_raster_operations(vec![(target,operation)],checkpoint).unwrap();flush_engine(&mut engine);
+    engine.preview_edit(replace(&engine,filled_source)).unwrap();
+    engine.amend_raster_operations(vec![(target,operation)],checkpoint,(target,original_source)).unwrap();flush_engine(&mut engine);
     assert_ne!(engine.backend_mut().readback_srgb_rgba8().unwrap(),filled);
     assert!(engine.undo().unwrap());flush_engine(&mut engine);
     assert_eq!(engine.backend_mut().readback_srgb_rgba8().unwrap(),original);assert!(!engine.can_undo());

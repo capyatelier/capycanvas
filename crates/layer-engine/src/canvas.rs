@@ -1871,8 +1871,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.append_operations(Vec::new(), vec![(id, operation)], None, false, None, None)
     }
 
-    pub fn amend_raster_operations(&mut self,operations:Vec<(SourceTarget,layer_core::RasterOperation)>,checkpoint:u64)->Result<(),DocumentError> {
-        self.append_operations(Vec::new(),operations,None,false,Some(checkpoint),None)
+    pub fn amend_raster_operations(
+        &mut self,
+        operations: Vec<(SourceTarget, layer_core::RasterOperation)>,
+        checkpoint: u64,
+        before: (SourceTarget, layer_core::authored::PaintSource),
+    ) -> Result<(), DocumentError> {
+        self.append_operations(Vec::new(), operations, None, false, Some((checkpoint, before)), None)
     }
 
     /// Apply `prefix` edits, such as inserting layers, and run pixel operations
@@ -2013,10 +2018,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         operations: Vec<(SourceTarget, layer_core::RasterOperation)>,
         selection_after: Option<Option<layer_core::Selection>>,
         reaches_locked_sources: bool,
-        amend:Option<u64>,
+        amend: Option<(u64, (SourceTarget, layer_core::authored::PaintSource))>,
         reservation: Option<layer_core::MemoryReservation>,
     ) -> Result<(), DocumentError> {
-        if amend.is_some_and(|checkpoint|checkpoint!=self.checkpoint()) {return Err(DocumentError::InvalidLayerOperation("The fill changed"));}
+        if let Some((checkpoint, (base_target, _))) = &amend {
+            if *checkpoint != self.checkpoint() {
+                return Err(DocumentError::InvalidLayerOperation("The fill changed"));
+            }
+            if !matches!(base_target, SourceTarget::Paint(_)) || operations.iter().any(|(target, _)| *target != *base_target) {
+                return Err(DocumentError::InvalidLayerOperation("The fill target changed"));
+            }
+        }
         for edit in &prefix { self.require_edit_handed_off(edit)?; }
         self.require_handed_off(operations.iter().map(|(target, _)| *target))?;
         self.flush_pending_edits()?;
@@ -2031,8 +2043,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let mut restores = Vec::new();
         let mut reservations = std::collections::BTreeMap::<SourceTarget, Rect>::new();
         for (target, mut operation) in operations {
-            let pixels = document.target_raster(target)
-                .ok_or(DocumentError::InvalidLayerOperation("Missing paint source"))?.clone();
+            let current_pixels = document.target_raster(target)
+                .ok_or(DocumentError::InvalidLayerOperation("Missing paint source"))?;
+            let base_paint = amend.as_ref().and_then(|(_, (at, source))| (*at == target).then_some(source));
+            let pixels = base_paint.map_or_else(|| current_pixels.clone(), |source| source.raster.clone());
             let blocked = !reaches_locked_sources && document.target_owner(target).is_some_and(|owner| match target {
                 SourceTarget::Paint(_) => document.is_pixels_locked(owner) || (matches!(operation.kind, layer_core::RasterOperationKind::Transform(_)) && document.is_position_locked(owner)),
                 SourceTarget::Coverage(_) => document.is_locked(owner) || (matches!(operation.kind, layer_core::RasterOperationKind::Transform(_)) && document.scene().occurrence(owner).and_then(|o| o.mask.as_ref()).is_some_and(|m| m.linked) && document.is_position_locked(owner)),
@@ -2062,7 +2076,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .ok_or(DocumentError::InvalidLayerOperation("Raster capture exceeds the memory limit"))?;
             let (_, history) = sources.entry(target).or_insert_with(|| (
                 layer_core::raster::RasterRevision::pending_within(bytes),
-                document.target_operations(target).unwrap_or_default().to_vec(),
+                base_paint.map(|source| source.operations.as_slice())
+                    .or_else(|| document.target_operations(target))
+                    .unwrap_or_default().to_vec(),
             ));
             let index = history.len() as u32;
             self.bind_operation_context(&mut operation);
@@ -2088,7 +2104,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         for (target, (raster, operations)) in sources {
             match target {
                 SourceTarget::Paint(handle) => {
-                    let mut source = document.artwork.paint.get(handle).unwrap().clone();
+                    let mut source = amend.as_ref()
+                        .and_then(|(_, (at, base))| (*at == target).then(|| base.clone()))
+                        .unwrap_or_else(|| document.artwork.paint.get(handle).unwrap().clone());
                     source.raster = raster;
                     source.operations = Arc::new(operations);
                     edits.push(Edit::Paint(layer_core::RecordChange::replace(&document.artwork.paint, handle, Some(source)).map_err(DocumentError::InvalidLayerOperation)?));

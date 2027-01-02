@@ -244,6 +244,78 @@ mod enclose_fill_checks {
     }
 
     #[test]
+    fn fill_seal_amendment_recovers_live_fill_when_publication_fails() {
+        for platform in Platform::ALL {
+            let mut s=session(platform);invoke(&mut s,CommandId::Fill);
+            let target=s.engine.document().drawing_content().unwrap();
+            let before_checkpoint=s.engine.checkpoint();
+            let before_raster=s.engine.document().target_raster(target).unwrap().clone();
+            contact(&mut s,PenPhase::Down,[40.,60.]);s.frame(20_000_000,20_000_000).unwrap();
+            let request=s.renderer_mut().region_requests.last().unwrap().clone();reply(&mut s,&request);
+            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {active:2,line_bounded:true,
+                seals:vec![layer_render::RegionSeal {id:7,start:[100,80],bend:None,end:[104,80]}].into()});
+            s.frame(30_000_000,30_000_000).unwrap();contact(&mut s,PenPhase::Up,[40.,60.]);
+            s.frame(40_000_000,40_000_000).unwrap();s.frame(50_000_000,50_000_000).unwrap();
+            let filled_checkpoint=s.engine.checkpoint();
+            let filled_raster=s.engine.document().target_raster(target).unwrap().clone();
+            assert_ne!(filled_raster,before_raster);
+
+            contact(&mut s,PenPhase::Down,[102.,80.]);s.frame(60_000_000,60_000_000).unwrap();
+            let amend_request=s.renderer_mut().region_requests.last().unwrap().clone();
+            assert_eq!(amend_request.fill.as_ref().unwrap().excluded_seals.as_ref(),&[7][..]);
+            reply(&mut s,&amend_request);s.frame(70_000_000,70_000_000).unwrap();
+            assert!(s.renderer_mut().fill_preview.is_some());
+
+            contact(&mut s,PenPhase::Up,[102.,80.]);
+            s.renderer_mut().memory_refusals.push(layer_render::Refusal {stroke:layer_core::StrokeId(0),drawn:0,hits:0});
+            s.frame(80_000_000,80_000_000).unwrap();
+            s.frame(90_000_000,90_000_000).unwrap();
+            assert_eq!(s.engine.checkpoint(),filled_checkpoint,"{platform:?}: failed seal publication must return to the fill checkpoint");
+            assert_eq!(s.engine.document().target_raster(target).unwrap(),&filled_raster,"{platform:?}: failed seal publication must keep the completed fill");
+            assert!(s.engine.can_undo() && !s.engine.can_redo());
+            invoke(&mut s,CommandId::Undo);
+            assert_eq!(s.engine.checkpoint(),before_checkpoint);
+            assert_eq!(s.engine.document().target_raster(target).unwrap(),&before_raster);
+            assert!(!s.engine.can_undo());
+        }
+    }
+
+    #[test]
+    fn fill_seal_amendment_cancel_blur_and_switch_restore_live_fill() {
+        for mode in 0..3u8 {
+            let mut s=session(Platform::Web);invoke(&mut s,CommandId::Fill);
+            let target=s.engine.document().drawing_content().unwrap();
+            let before_raster=s.engine.document().target_raster(target).unwrap().clone();
+            contact(&mut s,PenPhase::Down,[40.,60.]);s.frame(20_000_000,20_000_000).unwrap();
+            let request=s.renderer_mut().region_requests.last().unwrap().clone();reply(&mut s,&request);
+            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {active:2,line_bounded:true,
+                seals:vec![layer_render::RegionSeal {id:7,start:[100,80],bend:None,end:[104,80]}].into()});
+            s.frame(30_000_000,30_000_000).unwrap();contact(&mut s,PenPhase::Up,[40.,60.]);
+            s.frame(40_000_000,40_000_000).unwrap();s.frame(50_000_000,50_000_000).unwrap();
+            let filled_checkpoint=s.engine.checkpoint();
+            let filled_raster=s.engine.document().target_raster(target).unwrap().clone();
+
+            contact(&mut s,PenPhase::Down,[102.,80.]);s.frame(60_000_000,60_000_000).unwrap();
+            let amend_request=s.renderer_mut().region_requests.last().unwrap().clone();
+            reply(&mut s,&amend_request);s.frame(70_000_000,70_000_000).unwrap();
+            assert!(s.renderer_mut().fill_preview.is_some());
+
+            match mode {
+                0 => contact(&mut s,PenPhase::Cancel,[102.,80.]),
+                1 => { s.input(UiInput::Blur).unwrap(); }
+                _ => { invoke(&mut s,CommandId::Brush); }
+            }
+            s.frame(80_000_000,80_000_000).unwrap();
+            assert!(s.renderer_mut().fill_preview.is_none(),"mode {mode}");
+            assert_eq!(s.engine.checkpoint(),filled_checkpoint,"mode {mode}");
+            assert_eq!(s.engine.document().target_raster(target).unwrap(),&filled_raster,"mode {mode}");
+            invoke(&mut s,CommandId::Undo);
+            assert_eq!(s.engine.document().target_raster(target).unwrap(),&before_raster,"mode {mode}");
+            assert!(!s.engine.can_undo(),"mode {mode}");
+        }
+    }
+
+    #[test]
     fn fill_slides_keep_only_the_newest_request_before_release() {
         for platform in Platform::ALL {for line in [false,true] {
             let mut s=session(platform);invoke(&mut s,CommandId::Fill);
