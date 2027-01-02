@@ -161,7 +161,7 @@ pub(super) struct WashInterval {
 impl WashInterval {
     pub fn accept(&mut self, diameter: f32, dabs: &[Dab]) -> bool {
         for dab in dabs {
-            let diameter = diameter.max(2. * dab.radii[0].max(dab.radii[1]));
+            let diameter = (diameter * dab.live.size_scale).max(2. * dab.radii[0].max(dab.radii[1]));
             let groups = |motion: f32| (((diameter + motion.abs()) / 32.).ceil() as u32).saturating_add(1);
             self.visits = self.visits.saturating_add(u64::from(groups(dab.motion[0])) * u64::from(groups(dab.motion[1])));
             self.time += dab.previous_contact[0].max(0.);

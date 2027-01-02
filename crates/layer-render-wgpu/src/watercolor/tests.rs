@@ -107,6 +107,7 @@ fn simple_brush_and_dabs(dabs: &[SimpleDab]) -> Option<(BrushRecordInit, [f32; 2
             reach_cells: (d.radii[0].max(d.radii[1]) * 1.07 + 4.0) / CELL_PIXELS as f32,
             contact_reach_cells: (d.radii[0].max(d.radii[1]) * 1.07 + 4.0) / CELL_PIXELS as f32,
             native_contact: 1.35 * r_cells < 3.0,
+            r_cells,
             absorbance: d.absorbance,
             pitch: CellPitch::Fine,
         }
@@ -10867,4 +10868,168 @@ fn live_wash_strength_zero_water_and_pigment_load_across_wet_paint() {
     });
     let mixed = h.tile_rgba(&wet_layer, 0, [0, 0])[32 * 64 + 48];
     assert!(mixed[1] > red_before[1] * 4.0 && mixed[3] > 0.05, "blue over wet red must add R absorbance while keeping wet red: before={red_before:?} after={mixed:?}");
+}
+
+#[test]
+fn live_wash_size_compact_tip_word_edge_scale_and_packet_cuts() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::{DabLive, DabStyle};
+
+    let h = Harness::new(true);
+    let make = |x: f32, r_px: f32, size_scale: f32, motion: [f32; 2], flow: f32| {
+        let mut d = crate::tests::test_dab([x, 128.0], [0.04, 0.04, 0.95, 1.0], flow);
+        d.radii = [r_px, r_px];
+        d.motion = motion;
+        d.contact = [0.6, 0.0, 0.0, 0.0];
+        d.previous_contact = [1.0 / 240.0, 0.6, 0.0, 0.0];
+        d.live = DabLive { size_scale, ..Default::default() };
+        d
+    };
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let cell_px = pitch.cell_pixels() as f32;
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+        brush.diameter = 16.0;
+        if let Some(c) = &mut brush.contact {
+            c.edge_relative = 0.12;
+        }
+        let mut fixed = brush.clone();
+        if let Some(c) = &mut fixed.contact {
+            c.edge_relative = 0.0;
+            c.edge_scale = 5.0;
+        }
+        let style_rel = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let style_fix = DabStyle::for_brush(&fixed, StrokeTool::Brush);
+        let d0 = make(64.0, 8.0, 1.0, [0.0, 0.0], brush.flow);
+        let (_, init_rel, _) = super::wet::StrokeRecord::open(&d0, &style_rel, pitch);
+        let (_, init_fix, _) = super::wet::StrokeRecord::open(&d0, &style_fix, pitch);
+        assert_eq!(init_rel.bytes(), init_fix.bytes(), "{pitch:?}: 12% at 16px matches fixed 5px opening brush bytes");
+
+        let mut wide_down = brush.clone();
+        wide_down.diameter = 128.0;
+        let wide_style = DabStyle::for_brush(&wide_down, StrokeTool::Brush);
+        let (_, init_wide, _) = super::wet::StrokeRecord::open(&make(64.0, 64.0, 1.0, [0.0, 0.0], brush.flow), &wide_style, pitch);
+        assert!((init_wide.char_p[3] - 15.36 / CELL_PIXELS as f32).abs() < 1e-4, "{pitch:?}: fresh 128px resolves 15.36px blots, got {}", init_wide.char_p[3] * CELL_PIXELS as f32);
+
+        let mut narrow = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+        narrow.diameter = 2.0 * cell_px * 2.0;
+        let nstyle = DabStyle::for_brush(&narrow, StrokeTool::Brush);
+        let (mut rec, _, _) = super::wet::StrokeRecord::open(&make(64.0, 1.5 * cell_px, 1.0, [0.0, 0.0], narrow.flow), &nstyle, pitch);
+        let g_open = rec.advance(&make(64.0, 1.5 * cell_px, 1.0, [0.0, 0.0], narrow.flow), &nstyle).unwrap().0;
+        let g_same_clamp = rec.advance(&make(66.0, 1.5 * cell_px, 1.25, [2.0, 0.0], narrow.flow), &nstyle).unwrap().0;
+        let g_mid = rec.advance(&make(68.0, 1.5 * cell_px, 1.75, [2.0, 0.0], narrow.flow), &nstyle).unwrap().0;
+        let g_wide = rec.advance(&make(70.0, 1.5 * cell_px, 2.5, [2.0, 0.0], narrow.flow), &nstyle).unwrap().0;
+        let g_ret = rec.advance(&make(72.0, 1.5 * cell_px, 1.0, [2.0, 0.0], narrow.flow), &nstyle).unwrap().0;
+        assert!(g_open.native_contact && (g_open.r_cells - 2.0).abs() < 1e-4 && (g_open.words()[22] - 3.0).abs() < 1e-4);
+        assert!(g_same_clamp.native_contact && (g_same_clamp.r_cells - 2.5).abs() < 1e-4 && (g_same_clamp.words()[22] - 3.0).abs() < 1e-4);
+        assert!(g_mid.native_contact && (g_mid.r_cells - 3.5).abs() < 1e-4 && (g_mid.words()[22] - 3.5).abs() < 1e-4);
+        assert!(!g_wide.native_contact && (g_wide.r_cells - 5.0).abs() < 1e-4 && (g_wide.words()[22] - 4.0).abs() < 1e-4);
+        assert!(g_ret.native_contact && (g_ret.r_cells - 2.0).abs() < 1e-4 && (g_ret.words()[22] - 3.0).abs() < 1e-4);
+
+        let step_px = 0.12 * cell_px;
+        let (mut span_rec, _, _) = super::wet::StrokeRecord::open(&make(64.0, 1.5 * cell_px, 1.0, [0.0, 0.0], narrow.flow), &nstyle, pitch);
+        let s0 = span_rec.advance(&make(64.0, 1.5 * cell_px, 1.0, [0.0, 0.0], narrow.flow), &nstyle).unwrap().0;
+        let s1 = span_rec.advance(&make(64.0 + step_px, 1.5 * cell_px, 1.25, [step_px, 0.0], narrow.flow), &nstyle).unwrap().0;
+        let s2 = span_rec.advance(&make(64.0 + 2.0 * step_px, 1.5 * cell_px, 1.25, [step_px, 0.0], narrow.flow), &nstyle).unwrap().0;
+        let s3 = span_rec.advance(&make(64.0 + 3.0 * step_px, 1.5 * cell_px, 1.0, [step_px, 0.0], narrow.flow), &nstyle).unwrap().0;
+        let mut admitted = Vec::new();
+        span_rec.admit(s0, &mut admitted);
+        assert_eq!(admitted.len(), 1);
+        span_rec.admit(s1, &mut admitted);
+        span_rec.admit(s2, &mut admitted);
+        assert_eq!(admitted.len(), 1, "{pitch:?}: equal r_cells joins spans");
+        span_rec.admit(s3, &mut admitted);
+        assert_eq!(admitted.len(), 2, "{pitch:?}: unequal r_cells splits spans");
+        span_rec.release(&mut admitted);
+        assert_eq!(admitted.len(), 3);
+
+        if pitch == CellPitch::Fine {
+            let tiles = [[0, 0], [1, 0]];
+            for shear in [0.0_f32, 1.0] {
+                let mut sb = narrow.clone();
+                if let Some(c) = &mut sb.contact { c.hair_drag = shear; }
+                let sstyle = DabStyle::for_brush(&sb, StrokeTool::Brush);
+                let (mut srec, sinit, stip) = super::wet::StrokeRecord::open(&make(64.0, 1.5 * cell_px, 1.0, [0.0, 0.0], sb.flow), &sstyle, pitch);
+                let seq = [
+                    srec.advance(&make(64.0, 1.5 * cell_px, 1.0, [0.0, 0.0], sb.flow), &sstyle).unwrap().0,
+                    srec.advance(&make(66.0, 1.5 * cell_px, 1.25, [2.0, 0.0], sb.flow), &sstyle).unwrap().0,
+                    srec.advance(&make(68.0, 1.5 * cell_px, 1.75, [2.0, 0.0], sb.flow), &sstyle).unwrap().0,
+                    srec.advance(&make(70.0, 1.5 * cell_px, 2.5, [2.0, 0.0], sb.flow), &sstyle).unwrap().0,
+                    srec.advance(&make(72.0, 1.5 * cell_px, 1.0, [2.0, 0.0], sb.flow), &sstyle).unwrap().0,
+                ];
+                let mut scalar_single = h.layer_in(&tiles, [512, 256]);
+                let mut ribbon_single = h.layer_in(&tiles, [512, 256]);
+                let mut ribbon_split = h.layer_in(&tiles, [512, 256]);
+                h.run_with_uploads(|e, u| {
+                    scalar_single.open_brush(e, u, 0, &sinit, stip).unwrap();
+                    scalar_single.inject_stroke(e, u, 0, &seq, false, false).unwrap();
+                });
+                h.run_with_uploads(|e, u| {
+                    ribbon_single.open_brush(e, u, 0, &sinit, stip).unwrap();
+                    ribbon_single.inject_stroke(e, u, 0, &seq, true, true).unwrap();
+                });
+                h.run_with_uploads(|e, u| {
+                    ribbon_split.open_brush(e, u, 0, &sinit, stip).unwrap();
+                    ribbon_split.inject_stroke(e, u, 0, &seq[..2], true, true).unwrap();
+                    ribbon_split.inject_stroke(e, u, 0, &seq[2..], true, true).unwrap();
+                });
+                let ss = h.tile_rgba(&scalar_single, 0, [0, 0]);
+                let rs = h.tile_rgba(&ribbon_single, 0, [0, 0]);
+                let rp = h.tile_rgba(&ribbon_split, 0, [0, 0]);
+                assert_eq!(rs, rp, "shear={shear}: ribbon across packet cut matches single packet");
+                let max_diff = ss.iter().zip(&rs).flat_map(|(a, b)| (0..4).map(move |k| (a[k] - b[k]).abs())).fold(0.0_f32, f32::max);
+                assert!(max_diff < 1e-4, "shear={shear}: scalar and ribbon must match on mixed compact_radius, max_diff={max_diff}");
+            }
+        }
+    }
+}
+
+#[test]
+fn live_wash_size_splits_spans_above_compact_clamp_and_joins_fixed_size_pressure() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::{DabLive, DabStyle};
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        for (start_d, next_d) in [(64.0_f32, 128.0_f32), (128.0_f32, 64.0_f32)] {
+            let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+            brush.diameter = start_d;
+            let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+            let make = |x: f32, d: f32, p: f32, dx: f32| {
+                let mut dab = crate::tests::test_dab([x, 128.0], [0.04, 0.04, 0.95, 1.0], brush.flow);
+                dab.radii = [d * 0.5, d * 0.5];
+                dab.motion = [dx, 0.0];
+                dab.contact = [p, 0.0, 0.0, 0.0];
+                dab.previous_contact = [0.008, p, 0.0, 0.0];
+                dab.live = DabLive { size_scale: d / start_d, ..Default::default() };
+                dab
+            };
+            let (mut rec, _, _) = super::wet::StrokeRecord::open(&make(64.0, start_d, 1.0, 0.0), &style, pitch);
+            let d0 = rec.advance(&make(64.0, start_d, 1.0, 0.0), &style).unwrap().0;
+            let d1 = rec.advance(&make(65.0, start_d, 1.0, 1.0), &style).unwrap().0;
+            let d2 = rec.advance(&make(66.0, next_d, 1.0, 1.0), &style).unwrap().0;
+            let mut out = Vec::new();
+            rec.admit(d0, &mut out);
+            assert_eq!(out.len(), 1);
+            rec.admit(d1, &mut out);
+            rec.admit(d2, &mut out);
+            rec.release(&mut out);
+            assert_eq!(out.len(), 3, "{pitch:?} {start_d}->{next_d}: unequal sizes above 4-cell clamp must stay separate spans");
+            let cell_px = pitch.cell_pixels() as f32;
+            let half = layer_core::WatercolorTip::Round.half_width(1.0);
+            assert!((out[1].rb - (start_d * 0.5 / cell_px) * half).abs() < 1e-3, "{pitch:?} {start_d}->{next_d}: first span width {}", out[1].rb);
+            assert!((out[2].rb - (next_d * 0.5 / cell_px) * half).abs() < 1e-3, "{pitch:?} {start_d}->{next_d}: second span width {}", out[2].rb);
+            assert!((out[1].words()[22] - 4.0).abs() < 1e-4 && (out[2].words()[22] - 4.0).abs() < 1e-4);
+
+            let (mut fixed_rec, _, _) = super::wet::StrokeRecord::open(&make(64.0, start_d, 0.5, 0.0), &style, pitch);
+            let f0 = fixed_rec.advance(&make(64.0, start_d, 0.5, 0.0), &style).unwrap().0;
+            let f1 = fixed_rec.advance(&make(65.0, start_d, 0.55, 1.0), &style).unwrap().0;
+            let f2 = fixed_rec.advance(&make(66.0, start_d, 0.85, 1.0), &style).unwrap().0;
+            let mut joined = Vec::new();
+            fixed_rec.admit(f0, &mut joined);
+            fixed_rec.admit(f1, &mut joined);
+            fixed_rec.admit(f2, &mut joined);
+            fixed_rec.release(&mut joined);
+            assert_eq!(joined.len(), 2, "{pitch:?} fixed {start_d} under changing pressure must still join one span");
+        }
+    }
 }

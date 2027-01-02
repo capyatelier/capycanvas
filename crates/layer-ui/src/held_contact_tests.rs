@@ -5209,4 +5209,67 @@ fn queued_wash_uses_prepared_brush_and_down_load() {
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke, "wash stroke invalidates previous editable dry line");
     assert_eq!(s.engine.undo_len(), undo_before_wash + 1);
     assert!((s.state.tool_settings.iter().find(|f| f.id == "watercolor_strength").unwrap().value - 0.9).abs() < 1e-4);
+
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    invoke(&mut s, CommandId::ZoomIn);
+    s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: 0.4 }).unwrap();
+    let prepared = s.engine.configured_brush().clone();
+    s.renderer_mut().ready_brush = Some(prepared);
+    settle(&mut s);
+
+    pen_at(&mut s, 1, PenPhase::Down, [100., 120.]);
+    pen_at(&mut s, 2, PenPhase::Up, [140., 120.]);
+    s.frame(20_000_000, 20_000_000).unwrap();
+
+    s.renderer_mut().settling = true;
+    s.renderer_mut().painting_unready = true;
+    s.dispatch(UiAction::SetBrushSize { value: 48.0 }).unwrap();
+    s.renderer_mut().recorded_dabs.clear();
+    s.renderer_mut().canvas_batches.clear();
+    pen_at(&mut s, 10, PenPhase::Down, [120., 200.]);
+    s.dispatch(UiAction::SetBrushSize { value: 96.0 }).unwrap();
+    pen_at(&mut s, 11, PenPhase::Move, [260., 200.]);
+    pen_at(&mut s, 12, PenPhase::Up, [300., 200.]);
+    s.renderer_mut().settling = false;
+    s.renderer_mut().painting_unready = false;
+    settle(&mut s);
+    let dabs = s.renderer_mut().recorded_dabs.clone();
+    assert!(dabs.len() >= 2);
+    let open_style = &s.renderer_mut().canvas_batches.first().unwrap().1;
+    assert!((open_style.diameter - 48.0).abs() < 0.1, "opening style keeps Down Size 48 at non-unit zoom, got {}", open_style.diameter);
+    assert_eq!(dabs.first().unwrap().live.size_scale, 1.0, "first dab uses Down Size 48");
+    assert!((dabs.last().unwrap().live.size_scale - 2.0).abs() < 0.05, "subsequent dab widens 48 -> 96 (2x), got {}", dabs.last().unwrap().live.size_scale);
+
+    s.dispatch(UiAction::SetBrushSize { value: 32.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: 0.5 }).unwrap();
+    pen_at(&mut s, 20, PenPhase::Down, [120., 280.]);
+    s.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: 0.85 }).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 64.0 }).unwrap();
+    pen_at(&mut s, 21, PenPhase::Move, [200., 280.]);
+    pen_at(&mut s, 22, PenPhase::Cancel, [200., 280.]);
+    settle(&mut s);
+    s.renderer_mut().recorded_dabs.clear();
+    pen_at(&mut s, 30, PenPhase::Down, [120., 340.]);
+    pen_at(&mut s, 31, PenPhase::Move, [240., 340.]);
+    pen_at(&mut s, 32, PenPhase::Up, [260., 340.]);
+    settle(&mut s);
+    let reused = s.renderer_mut().recorded_dabs.clone();
+    assert!(!reused.is_empty(), "reusing device after Cancel with Strength held emits dabs");
+    assert_eq!(reused.first().unwrap().live.size_scale, 1.0);
+
+    s.select_brush(DefaultBrushPreset::ClearWater as u32).unwrap();
+    assert!(!s.state.tool_settings.iter().any(|f| f.id == "watercolor_strength"), "ClearWater hides watercolor_strength");
+    s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+    settle(&mut s);
+    s.renderer_mut().recorded_dabs.clear();
+    pen_at(&mut s, 40, PenPhase::Down, [120., 400.]);
+    s.dispatch(UiAction::SetBrushSize { value: 72.0 }).unwrap();
+    pen_at(&mut s, 41, PenPhase::Move, [260., 400.]);
+    pen_at(&mut s, 42, PenPhase::Up, [280., 400.]);
+    settle(&mut s);
+    let cw = s.renderer_mut().recorded_dabs.clone();
+    assert!(cw.len() >= 2 && (cw.last().unwrap().live.size_scale - 3.0).abs() < 0.05, "ClearWater widens 24 -> 72 (3x)");
 }

@@ -2222,7 +2222,8 @@ impl DabGenerator {
         if brush.is_stamp() && self.is_live_silent(seg_start.base_ink, brush) { self.pending_run_start = true; }
         let d_down = brush.resolved_diameter();
         let (d_from, d_to) = (self.local_diameter(seg_start.base_ink, brush), self.local_diameter(current.base_ink, brush));
-        if brush.is_stamp() && (self.spacing_credit.is_some() || self.size_changed || d_from != d_to || d_from != d_down) {
+        let variable_size = brush.is_stamp() || brush.execution == layer_core::BrushExecution::Watercolor;
+        if variable_size && (self.spacing_credit.is_some() || self.size_changed || d_from != d_to || d_from != d_down) {
             self.size_changed = true;
             let mut credit = self.spacing_credit.unwrap_or_else(|| {
                 if self.last_spacing_gap > 0.0 { (1.0 - f64::from(self.distance_until_next) / f64::from(self.last_spacing_gap)).clamp(0.0, 1.0) } else { 0.0 }
@@ -2254,11 +2255,11 @@ impl DabGenerator {
                 traveled += self.place_stamp(interpolate(seg_start, current, traveled / distance, down, self.space), brush, output, &mut damage);
                 emitted += 1;
             }
-            if emitted == 0 && watercolor_due {
-                self.distance_until_next = self.place_stamp(current, brush, output, &mut damage);
-            } else {
-                self.distance_until_next = (traveled - distance).max(0.0);
-            }
+            self.distance_until_next = (traveled - distance).max(0.0);
+        }
+        if emitted == 0 && !self.budget_exceeded && watercolor_due {
+            self.spacing_credit = None;
+            self.distance_until_next = self.place_stamp(current, brush, output, &mut damage);
         }
         if brush.is_stamp() && self.is_live_silent(current.base_ink, brush) { self.pending_run_start = true; }
         self.note_silent_push(current, brush);
@@ -3372,7 +3373,7 @@ impl DabGenerator {
                 connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab, self.contact_link);
             }
             if particle == 0 && run_start { dab.live.run_start = true; }
-            if stamp && self.size_changed {
+            if (stamp || brush.execution == layer_core::BrushExecution::Watercolor) && self.size_changed {
                 let local_d = self.local_diameter(evaluated.pose.base_ink, brush);
                 let down_d = brush.resolved_diameter();
                 if local_d != down_d { dab.live.size_scale = local_d / down_d.max(0.01); }

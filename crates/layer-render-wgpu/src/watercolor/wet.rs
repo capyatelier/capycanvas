@@ -214,6 +214,11 @@ impl StrokeRecord {
         if p <= 0.0 || dab.flow <= 0.0 { return None; }
         let cell_px = self.pitch.cell_pixels() as f32;
         let scale = self.pitch.scale_f32();
+        let r_cells = if dab.live.size_scale == 1.0 {
+            self.r_cells
+        } else {
+            (style.diameter * dab.live.size_scale / (2.0 * cell_px)).max(0.25 / scale)
+        };
         let tip = [dab.center.x / cell_px - 0.5, dab.center.y / cell_px - 0.5];
         let first_pose = self.last_tip.is_none();
         let elapsed = dab.previous_contact[0];
@@ -269,7 +274,7 @@ impl StrokeRecord {
 
         let min_r = 0.25 / scale;
         let dab_r = (dab.radii[0] * dab.radii[1]).sqrt() / cell_px;
-        let r_base = if dab_r > 0.0 { dab_r } else { self.r_cells }.max(min_r);
+        let r_base = if dab_r > 0.0 { dab_r } else { r_cells }.max(min_r);
         let round_radius = r_base * (0.25 + 0.75 * p);
         let rb = r_base * WatercolorTip::Round.half_width(p);
         let lp = rb * (0.85 + 1.1 * elong * (0.6 + 0.6 * p));
@@ -287,7 +292,7 @@ impl StrokeRecord {
         let (sy, cx) = angle.sin_cos();
         let chisel = [cx, sy];
         let normal = [-sy, cx];
-        let r = if dab.radii[0] > 0.0 { dab.radii[0] / cell_px } else { self.r_cells }.max(min_r);
+        let r = if dab.radii[0] > 0.0 { dab.radii[0] / cell_px } else { r_cells }.max(min_r);
         let width = if self.tip_shape == 0 { rb } else { r * style.watercolor_tip.half_width(p) };
         let lean = [tz_c, tz_s];
         let along_normal = lay * (lean[0] * normal[0] + lean[1] * normal[1]);
@@ -380,7 +385,8 @@ impl StrokeRecord {
             chisel: axis,
             reach_cells,
             contact_reach_cells,
-            native_contact: half_width < 1.0 || (self.r_cells < 4.0 && half_width < 3.0),
+            native_contact: half_width < 1.0 || (r_cells < 4.0 && half_width < 3.0),
+            r_cells,
             absorbance,
             pitch: self.pitch,
         };
@@ -460,7 +466,7 @@ impl Span {
             && facing(self.dab.axis, next.axis) && facing(self.dab.chisel, next.chisel)
             && next.release_exposure.is_sign_negative() == self.dab.release_exposure.is_sign_negative()
             && next.absorbance == self.dab.absorbance && next.exchange_rate == self.dab.exchange_rate
-            && next.native_contact == self.dab.native_contact
+            && next.native_contact == self.dab.native_contact && next.r_cells == self.dab.r_cells
             && self.arc + step <= Self::limit(self.narrowest.min(next.rb), self.dab.pitch)
             && self.dab.exposure + next.exposure <= SPAN_EXPOSURE
     }

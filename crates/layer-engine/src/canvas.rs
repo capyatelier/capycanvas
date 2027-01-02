@@ -257,7 +257,7 @@ fn accepts_live_strength(brush: &BrushSnapshot, tool: StrokeTool, mask: bool) ->
 impl ActiveStroke {
     fn accepts_live_ink(&self) -> bool {
         if self.room.watercolor {
-            return self.brush.wet_mix.dilution < 1.0;
+            return true;
         }
         if self.brush.is_stamp() {
             return self.brush.execution == BrushExecution::Dry
@@ -287,22 +287,24 @@ impl ActiveStroke {
     }
     fn resolve_live_ink(&self, raw_ink: StrokeInk) -> Option<StrokeInk> {
         if !self.accepts_live_ink() { return None; }
+        let raw_d = if raw_ink.diameter.is_finite() { raw_ink.diameter * self.ink_scale } else { self.brush.resolved_diameter() };
+        let (lower, upper) = self.brush.size_bounds_for(raw_d);
+        let diameter = raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
         let sanitize = |raw: [f32; 4], fallback: [f32; 4]| {
             if raw.iter().all(|v| v.is_finite()) { [raw[0], raw[1], raw[2], raw[3].clamp(0.0, 1.0)] } else { fallback }
         };
         if self.room.watercolor {
             let down = StrokeInk::from_brush(&self.brush);
+            if self.brush.wet_mix.dilution >= 1.0 { return Some(StrokeInk { diameter, ..down }); }
             let mut flow = if raw_ink.flow.is_finite() { raw_ink.flow.clamp(0.0, 1.0) } else { down.flow };
             if flow != down.flow && flow == layer_core::watercolor_paint_amount(layer_core::watercolor_strength(down.flow)) {
                 flow = down.flow;
             }
-            return Some(StrokeInk { flow, color: sanitize(raw_ink.color, down.color), ..down });
+            return Some(StrokeInk { diameter, flow, color: sanitize(raw_ink.color, down.color), ..down });
         }
-        let raw_d = if raw_ink.diameter.is_finite() { raw_ink.diameter * self.ink_scale } else { self.brush.resolved_diameter() };
-        let (lower, upper) = self.brush.size_bounds_for(raw_d);
         let pigment = self.accepts_live_pigment();
         Some(StrokeInk {
-            diameter: raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER),
+            diameter,
             flow: if !self.wash_on_mask
                 && (!self.brush.is_stamp() || accepts_live_strength(&self.brush, self.tool, matches!(self.target, SourceTarget::Coverage(_))))
                 && raw_ink.flow.is_finite()
@@ -31528,7 +31530,7 @@ mod tests {
         let (same_d, same_s, same_b) = run_stroke(&ink_wash, &[
             (80., 200., 10, None),
             (140., 200., 20, Some(iw_down)),
-            (200., 200., 30, Some(StrokeInk { diameter: 96.0, ..iw_down })),
+            (200., 200., 30, Some(StrokeInk { secondary: blue, ..iw_down })),
             (260., 200., 40, None),
         ], false);
         assert_eq!(plain_d, same_d, "identical/diameter-only wash proposals must match unchanged dabs bit for bit");
@@ -31543,6 +31545,17 @@ mod tests {
             other => format!("{other:?}"),
         }).collect::<Vec<_>>();
         assert_eq!(norm_recs(&plain_b), norm_recs(&same_b), "identical wash proposals must match recording records");
+
+        let (wide_d, wide_s, _) = run_stroke(&ink_wash, &[
+            (80., 200., 10, None),
+            (140., 200., 20, Some(StrokeInk { diameter: 96.0, ..iw_down })),
+            (260., 200., 30, None),
+        ], false);
+        assert!(wide_s.ink_changes.is_some(), "48 -> 96 must record a sparse ink change");
+        assert!((wide_d.last().unwrap().radii[0] * 2.0 - 96.0).abs() < 1.0, "48 -> 96 must widen dabs to 96 px");
+        let mut wide_rep = Vec::new();
+        DabGenerator::generate(&wide_s, srgb, &mut wide_rep);
+        assert_eq!(wide_d, wide_rep, "48 -> 96 replay must match live dabs");
 
         let round_tripped = layer_core::watercolor_paint_amount(layer_core::watercolor_strength(0.20));
         assert_ne!(round_tripped.to_bits(), 0.20_f32.to_bits(), "0.20 override exercises f32 Strength round-trip");
@@ -31601,6 +31614,98 @@ mod tests {
             let mut replay = Vec::new();
             DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), srgb, &mut replay);
             assert_eq!(dabs, replay, "{preset:?} on mask replay must equal live dabs");
+        }
+    }
+
+    #[test]
+    fn watercolor_live_size_spacing_due_visits_full_dilution_and_replay() {
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.1, 0.9, 1.0];
+        let srgb = layer_core::color::RgbSpace::Srgb;
+
+        let mut wash = default_brush(DefaultBrushPreset::WatercolorWash);
+        wash.diameter = 16.0;
+        wash.spacing = 0.25;
+        wash.color_rgba_linear = red;
+        wash.stabilization.strength = 0.0;
+        wash.taper.mode = layer_core::TaperMode::Off;
+        wash.mappings = Arc::from([]);
+
+        let (mut input, mut eng) = engine("wc live size", 512, 512);
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        eng.set_brush(wash.clone()).unwrap();
+        eng.apply_edit(rulers_edit(eng.document(), vec![mirrored_at(256.0)])).unwrap();
+        eng.render_frame().unwrap();
+
+        let down = StrokeInk::from_brush(&wash);
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, ms: u64| PenEvent {
+            sequence: seq,
+            timestamp_ns: ms * 1_000_000,
+            phase,
+            surface_position: Point { x, y },
+            pressure: 1.0,
+            ..event(seq, phase, x)
+        };
+        let events: &[(PenPhase, f32, f32, u64, Option<StrokeInk>)] = &[
+            (PenPhase::Down, 220.0, 250.0, 10, None),
+            (PenPhase::Move, 250.0, 254.0, 20, Some(StrokeInk { diameter: 128.0, flow: 0.9, color: blue, ..down })),
+            (PenPhase::Move, 250.5, 254.0, 26, Some(StrokeInk { diameter: 128.0, flow: 0.9, color: blue, ..down })),
+            (PenPhase::Move, 250.5, 254.0, 32, Some(StrokeInk { diameter: 128.0, flow: down.flow, color: red, ..down })),
+            (PenPhase::Move, 310.0, 264.0, 42, Some(StrokeInk { diameter: 16.0, flow: down.flow, color: red, ..down })),
+            (PenPhase::Up, 330.0, 264.0, 52, None),
+        ];
+        for (i, &(phase, x, y, ms, change)) in events.iter().enumerate() {
+            let ev = mk(i as u64 + 1, phase, x, y, ms);
+            if phase == PenPhase::Down { eng.capture_queued_contact(ev); }
+            input.push(ev).unwrap();
+            if let Some(ink) = change { eng.queue_ink_change(ev, ink); }
+        }
+        eng.render_frame_at(52_000_000).unwrap();
+        let dabs = eng.backend().persistent.clone();
+        assert!(dabs.iter().any(|d| (d.live.size_scale - 8.0).abs() < 0.05 && (d.radii[0] * 2.0 - 128.0).abs() < 1.0), "16 -> 128 must scale to 8x");
+        assert!(dabs.iter().any(|d| d.center.x > 250.0 && (d.center.x - 250.5).abs() < 0.1 && (d.radii[0] * 2.0 - 128.0).abs() < 1.0), "due hit during slow move after travel must place at 128 px");
+        let last = dabs.last().unwrap();
+        assert_eq!(last.live.size_scale, 1.0, "exact return to 16 px keeps unit size_scale");
+        assert_eq!(last.live.strength, -1.0, "exact return to Down amount clears live.strength");
+        assert_eq!(last.live.base_colors(), None, "exact return to Down color clears live.colors");
+
+        let mut replay = Vec::new();
+        DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), srgb, &mut replay);
+        assert_eq!(dabs, replay, "variable-size wash replay must match live dabs");
+
+        let mut interval = frame_steps::WashInterval::default();
+        let wide_dab = Dab { radii: [8.0, 8.0], live: layer_render::DabLive { size_scale: 8.0, ..Default::default() }, previous_contact: [0.02, 0.0, 0.0, 0.0], motion: [300.0, 0.0], ..dabs[0] };
+        assert!(interval.accept(16.0, &vec![wide_dab; 400]), "WashInterval must budget opening diameter * size_scale");
+
+        for preset in [DefaultBrushPreset::ClearWater, DefaultBrushPreset::LiftingBrush] {
+            let mut b = default_brush(preset);
+            b.diameter = 32.0;
+            b.spacing = 0.25;
+            b.stabilization.strength = 0.0;
+            b.taper.mode = layer_core::TaperMode::Off;
+            let bd = StrokeInk::from_brush(&b);
+            let run_full_dil = |change: StrokeInk| {
+                let (mut inp, mut e) = engine("wc full dil size", 512, 512);
+                e.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                e.set_brush(b.clone()).unwrap();
+                let d0 = mk(1, PenPhase::Down, 100.0, 200.0, 10);
+                e.capture_queued_contact(d0);
+                inp.push(d0).unwrap();
+                let m1 = mk(2, PenPhase::Move, 240.0, 200.0, 20);
+                inp.push(m1).unwrap();
+                e.queue_ink_change(m1, change);
+                inp.push(mk(3, PenPhase::Up, 260.0, 200.0, 30)).unwrap();
+                e.render_frame_at(30_000_000).unwrap();
+                e.backend().persistent.clone()
+            };
+            let size_only = run_full_dil(StrokeInk { diameter: 96.0, ..bd });
+            let size_and_pigment = run_full_dil(StrokeInk { diameter: 96.0, flow: 0.9, color: blue, ..bd });
+            assert_eq!(size_only, size_and_pigment, "{preset:?}: Size with or without pigment produces identical dabs");
+            let last_d = size_only.last().unwrap();
+            assert!((last_d.radii[0] * 2.0 - 96.0).abs() < 1.0, "{preset:?}: Size widens full-dilution wash");
+            assert!((last_d.live.size_scale - 3.0).abs() < 0.05, "{preset:?}: size_scale is 3x");
+            assert_eq!(last_d.live.strength, -1.0, "{preset:?}: full dilution excludes Strength");
+            assert_eq!(last_d.live.base_colors(), None, "{preset:?}: full dilution excludes color");
         }
     }
 }

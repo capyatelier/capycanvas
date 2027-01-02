@@ -1981,7 +1981,7 @@ fn dab_contact_pair(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f
     let sweep = vec2<f32>(dab_at(i).motion.w, dab_at(i).abs_col.w);
     let half_width = dab_at(i).geom.x;
     let sample_weight = select(1.0 - smoothstep(1.5, 3.0, half_width), 0.0, midpoint);
-    let compact_tip = 1.0 - smoothstep(3.0, 4.0, brush_records[bslot].phys.x);
+    let compact_tip = 1.0 - smoothstep(3.0, 4.0, dab_at(i).chisel.z);
     let thin_contact = 1.0 - smoothstep(1.5, 2.0, 2.0 * half_width);
     let native_weight = min(sample_weight, max(compact_tip, thin_contact));
     var shape = swept_shape(bslot, i, cell_pos, bump, sweep, half_width, false, midpoint).xy;

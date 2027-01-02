@@ -557,7 +557,7 @@ fn ribbon_precompute_contact(@builtin(global_invocation_id) id: vec3<u32>, @buil
                 tooth_cov = select(0.0, clamp(mix(DRY_EDGE.x, DRY_EDGE.y, shoulder), 0.0, 1.0), load < 0.4);
             }
             if sample_weight > 0.0 {
-                let compact_tip = 1.0 - smoothstep(3.0, 4.0, brush_records[bslot].phys.x);
+                let compact_tip = 1.0 - smoothstep(3.0, 4.0, ribbon_meta.dabs[i].chisel.z);
                 let thin_contact = 1.0 - smoothstep(1.5, 2.0, 2.0 * half_width);
                 let native_weight = min(sample_weight, max(compact_tip, thin_contact));
                 let unselected = brush_selection.info.y == 0u;
