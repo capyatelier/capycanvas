@@ -347,7 +347,7 @@ fn generated_saved_documents_set_every_field() {
     assert_every_field_differs("session UI",&generated,&default,&["/version"]);
     assert_struct_fields("session UI",&generated,&default,SESSION_STRUCTS,&["/version"]);
     for id in brush_ids() {
-        let brush=layer_core::default_brush(preset(id).unwrap());
+        let brush=crate::tools::defaults(preset(id).unwrap());
         let held=|id:&str|id.ends_with("@fixed") && crate::tool_settings::blocked(id,&brush).is_some();
         for control in crate::tool_settings::controls(id,&brush,&english).into_iter().filter(|control|!held(control.id)) {
             for (key,_) in crate::tool_settings::written(control.id,control.value,&brush) {
@@ -387,7 +387,7 @@ fn complete_editing(english:&Localizer)->EditingState {
     let color=editing.colors.foreground;
     let burlap = || crate::SavedBrushTexture::image(layer_core::paper::paper_asset_id("burlap"));
     for id in brush_ids() {
-        let defaults=layer_core::default_brush(preset(id).unwrap());
+        let defaults=crate::tools::defaults(preset(id).unwrap());
         let controls=crate::tool_settings::controls(id,&defaults,english);
         for control in &controls {
             let value=if control.numeric.min as f32==control.value {control.numeric.max}else{control.numeric.min} as f32;

@@ -593,7 +593,8 @@ pub(crate) fn defaults(preset: DefaultBrushPreset) -> BrushSnapshot {
     tool_defaults(preset, layer_core::default_brush(preset))
 }
 fn tool_defaults(preset: DefaultBrushPreset, mut brush: BrushSnapshot) -> BrushSnapshot {
-    brush.stabilization.strength = SMOOTHING;
+    brush.stabilization.strength =
+        if is_retired_preset(preset) || layer_engine::shows_stroke_tail(&brush) { SMOOTHING } else { 0.0 };
     if layer_engine::can_taper(&brush) && !UNTAPERED_PRESETS.contains(&preset) {
         brush.taper.mode = layer_core::TaperMode::Auto;
     }

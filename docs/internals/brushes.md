@@ -88,8 +88,10 @@ samples, including changes made while spraying in place.
 
 ## Stroke smoothing
 
-Smoothing is one control from 0 to 100, initially 10 for every brush
-(`tools::defaults`), without a section heading.
+Smoothing is one control from 0 to 100 (`tools::defaults`), without a section
+heading: initially 0 for library brushes that show no stroke tail (wet-mixing
+stamps, simulated watercolor and stamps scattered clear of the line), and 10 for
+every other brush.
 Slider travel is logarithmic, with 12 at 43% of the track and 30 at 66%.
 Zero bypasses position and pressure smoothing. Each brush keeps its own choices. Selection
 and coverage-mask painting use unsmoothed positions.

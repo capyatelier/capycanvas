@@ -26,7 +26,7 @@ pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, PathSimp
 pub mod prediction_bench;
 pub mod recording;
 
-pub use brush::{DabGenerator, can_sharpen, can_taper, ordered_filter, supports_timed_emission, supports_tip_variation};
+pub use brush::{DabGenerator, can_sharpen, can_taper, ordered_filter, shows_stroke_tail, supports_timed_emission, supports_tip_variation};
 #[cfg(feature = "bench")]
 pub use canvas::CommitRecord;
 pub use canvas::{written_paint, CanvasEngine, ContactSettings, EngineError, EngineMetrics, LiquifyMember, LiquifyTarget, MAX_CONTACT_POINTS, POOLED_ABOVE_PX, ScenePreview, StrokeRefusal, WetCapture, WetCaptureError};

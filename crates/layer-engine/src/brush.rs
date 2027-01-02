@@ -33,7 +33,7 @@ pub(crate) use smoothing::pen_up_settlement_micros;
 pub use corners::can_sharpen;
 pub(crate) use corners::is_corner_dab;
 pub(crate) use corners::sharpens;
-pub use taper::can_taper;
+pub use taper::{can_taper, shows_stroke_tail};
 pub(crate) use taper::{landing_preview, scatters_clear_of_line, tapers, HeldStroke, Release};
 use taper::{ContactRecord, TaperPlan, Transfer};
 

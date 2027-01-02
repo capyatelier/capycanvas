@@ -224,6 +224,12 @@ pub fn can_taper(brush: &BrushSnapshot) -> bool {
     size_mapping(brush).is_some()
 }
 
+pub fn shows_stroke_tail(brush: &BrushSnapshot) -> bool {
+    !(brush.mixes_stamp_paint()
+        || brush.execution == BrushExecution::Watercolor
+        || scatters_clear_of_line(brush))
+}
+
 struct SizeMapping<'a> {
     index: usize,
     pressure: &'a BrushMapping,

@@ -288,24 +288,58 @@ fn stored_taper_overrides_restore_in_either_order() {
 }
 
 #[test]
-fn every_brush_defaults_to_ten_percent_smoothing_that_saves_nothing() {
+fn brushes_without_a_tail_default_to_zero_smoothing_and_others_to_ten_percent() {
+    use DefaultBrushPreset::*;
+    const NO_TAIL: &[DefaultBrushPreset] = &[
+        WetBlender, ColorMixer, OilStick, Bright, TexturedSmear, CanvasSmear, StreakySmear,
+        GouacheFlat, AcrylicRound, Scrub, Spotter, AllaPrima, HogFlat, Mongoose, PaintingKnife,
+        TeaGouacheWash, CoffeeGouacheWash, SoftLayeredGouache, DoubleLoadedAcrylicFlat,
+        BristleDab, OilFineRound, OilGlaze, SplitPickup,
+        WatercolorWash, Mop, WatercolorDetail, WetWatercolor, FlatWash, WatercolorGlaze,
+        DryBrush, Rigger, ClearWater, LiftingBrush, Filbert, Charger, InkWash,
+        CharcoalDust, PastelStipple, Leafield,
+    ];
+    for preset in DefaultBrushPreset::ALL {
+        let expected = if NO_TAIL.contains(&preset) { 0.0 } else { 0.1 };
+        assert_eq!(crate::tools::defaults(preset).stabilization.strength, expected, "{preset:?}");
+        if let Some(stamp) = crate::tools::stamp_defaults(preset) {
+            assert_eq!(stamp.stabilization.strength, expected, "{preset:?} stamp");
+        }
+    }
     let smoothing = |s: &UiSession<Recorder>| s.engine.configured_brush().stabilization.strength;
     for (platform, device) in [(Platform::Gtk, None), (Platform::Android, Some(DeviceClass::Tablet)), (Platform::Android, Some(DeviceClass::Phone))] {
         let mut s = session(platform);
         if let Some(device) = device { s.set_device_class(device); }
+        let mut zero_count = 0usize;
         for choice in crate::brush_catalog() {
             s.select_brush(choice.id).unwrap();
-            assert_eq!(smoothing(&s), 0.1, "{platform:?} {device:?} {}", choice.label);
+            let expected = if NO_TAIL.iter().any(|&p| p as u32 == choice.id) {
+                zero_count += 1;
+                0.0
+            } else {
+                0.1
+            };
+            assert_eq!(smoothing(&s), expected, "{platform:?} {device:?} {}", choice.label);
         }
+        assert_eq!(zero_count, NO_TAIL.len());
         assert!(s.editing_state().tools.overrides.is_empty());
     }
-    let pen = DefaultBrushPreset::GPen as u32;
+    let (pen, spott) = (GPen as u32, Spotter as u32);
     let mut s = session(Platform::Android);
     s.select_brush(pen).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.06 }).unwrap();
     assert_eq!(s.editing_state().tools.overrides[&pen]["smoothing_strength"], 0.06);
+    s.select_brush(spott).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.1 }).unwrap();
+    assert_eq!(s.editing_state().tools.overrides[&spott]["smoothing_strength"], 0.1);
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let restored = crate::EditingState::restore(&saved, s.localization());
+    assert_eq!(restored.tools.overrides[&spott]["smoothing_strength"], 0.1);
+    assert_eq!(restored.tools.brush(spott).unwrap().stabilization.strength, 0.1);
     s.reset_brushes().unwrap();
-    assert_eq!(smoothing(&s), 0.1, "Reset returns to the default");
+    assert_eq!(smoothing(&s), 0.0, "Reset returns Spott to 0");
+    s.select_brush(pen).unwrap();
+    assert_eq!(smoothing(&s), 0.1, "Reset returns G-Pen to 10");
 }
 
 #[test]
