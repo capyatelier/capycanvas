@@ -291,6 +291,7 @@ struct SecondGenerator {
     brush: BrushSnapshot,
     join: layer_core::SecondBrushJoin,
     generator: Box<DabGenerator>,
+    parent_pigment: Option<Arc<StrokePigment>>,
     staged_taper: Vec<Dab>,
     scratch: Vec<Dab>,
 }
@@ -684,8 +685,10 @@ impl DabGenerator {
                 main_size: second.main_size, own_bounds: second.brush.authored_size_range(),
             });
             generator.landing_radius = landing_radius;
+            let parent_pigment = second.join.paints_outside_main()
+                .then(|| Arc::new(prepare_stroke_pigment(self.space, self.stroke_seed, brush)));
             Box::new(SecondGenerator {
-                brush: resolved, join: second.join, generator,
+                brush: resolved, join: second.join, generator, parent_pigment,
                 staged_taper: Vec::new(), scratch: Vec::new(),
             })
         });
@@ -711,7 +714,10 @@ impl DabGenerator {
     }
 
     pub fn stroke_color(&self, brush: &BrushSnapshot) -> [f32; 3] {
-        stroke_color_from_seed(self.space, self.stroke_seed, brush)
+        self.second.as_ref().and_then(|s| s.parent_pigment.as_ref()).map_or_else(
+            || stroke_color_from_seed(self.space, self.stroke_seed, brush),
+            |p| p.color([brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear]),
+        )
     }
 
     pub fn stroke_color_for(space: RgbSpace, stroke_id: StrokeId, brush: &BrushSnapshot) -> [f32; 3] {
@@ -738,7 +744,7 @@ impl DabGenerator {
             let (mut raw, mut scratch2) = (std::mem::take(&mut second.scratch), None);
             raw.clear();
             second.generator.preview_ordered(&mut scratch2, pending, pending_start, ink_changes, predicted, &second.brush, &mut raw);
-            push_second_raw(second, &mut raw, &mut self.second_hits);
+            push_second_raw(self.space, self.color_shift, second, &mut raw, &mut self.second_hits);
             second.scratch = raw;
         }
     }
@@ -1331,12 +1337,9 @@ impl DabGenerator {
     }
 
     fn pose_colors(&self, pose: DynamicPoint, brush: &BrushSnapshot) -> [[f32; 4]; 2] {
-        let raw = pose.base_ink.map_or(
-            [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear],
-            |ink| [ink.color, ink.secondary],
-        );
-        let Some(shifts) = self.color_shift else { return raw; };
-        [0, 1].map(|slot| shifts[slot].map_or(raw[slot], |shift| shift.apply(self.space, raw[slot])))
+        let down = [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear];
+        if self.child_ink.is_some() { return down; }
+        shift_color_pair(self.space, self.color_shift, pose.base_ink.map_or(down, |ink| [ink.color, ink.secondary]))
     }
 
     pub(super) fn base_down_ink(&self, brush: &BrushSnapshot) -> (StrokeInk, [f32; 7]) {
@@ -1689,9 +1692,11 @@ impl DabGenerator {
     ) -> Option<StrokeInk> {
         let new_ink = self.consume_scheduled_timed_ink(entries, rest_sample, ordinal).or_else(|| {
             let cand = self.pending_held_ink.take()?;
-            let changed = if self.child_ink.is_some() {
+            let changed = if let Some(child) = self.child_ink {
+                let prev = current.unwrap_or(child.main_down);
                 self.local_diameter(Some(cand), brush) != self.local_diameter(current, brush)
                     || self.local_flow(Some(cand), brush) != self.local_flow(current, brush)
+                    || (child.join.paints_outside_main() && (cand.color != prev.color || cand.secondary != prev.secondary))
             } else {
                 cand != current.unwrap_or_else(|| self.base_down_ink(brush).0)
             };
@@ -2574,7 +2579,7 @@ impl DabGenerator {
             let mut raw = std::mem::take(&mut second.scratch);
             raw.clear();
             second.generator.finish_contact(&second.brush, &mut raw);
-            push_second_raw(second, &mut raw, &mut self.second_hits);
+            push_second_raw(self.space, self.color_shift, second, &mut raw, &mut self.second_hits);
             second.scratch = raw;
             let (tapered, expands) = (second.generator.taper.is_some(), second.join.paints_outside_main());
             if tapered { damage = damage.union(self.flush_staged_second()); }
@@ -2588,7 +2593,8 @@ impl DabGenerator {
         let mut staged = std::mem::take(&mut second.staged_taper);
         second.generator.shape_final(&second.brush, &mut staged, 0);
         let base = self.second_hits.len();
-        self.second_hits.extend(staged.into_iter().map(Dab::as_second_tip));
+        let (space, shift, pigment) = (self.space, self.color_shift, second.parent_pigment.as_deref());
+        self.second_hits.extend(staged.into_iter().map(|dab| second_hit_from(space, shift, pigment, dab)));
         if second.join.paints_outside_main() { damage_for_dabs(&self.second_hits[base..]) } else { Rect::EMPTY }
     }
 
@@ -2700,7 +2706,7 @@ impl DabGenerator {
         raw.clear();
         f(second, schedule, &mut raw);
         let before = self.second_hits.len();
-        push_second_raw(second, &mut raw, &mut self.second_hits);
+        push_second_raw(self.space, self.color_shift, second, &mut raw, &mut self.second_hits);
         second.scratch = raw;
         if second.join.paints_outside_main() {
             damage_for_dabs(&self.second_hits[before..])
@@ -2718,7 +2724,7 @@ impl DabGenerator {
         let emitted = second.generator.append_rest_with(silence_micros, &second.brush, Some(schedule), &mut raw);
         let before = self.second_hits.len();
         if emitted.is_some() {
-            push_second_raw(second, &mut raw, &mut self.second_hits);
+            push_second_raw(self.space, self.color_shift, second, &mut raw, &mut self.second_hits);
         }
         second.scratch = raw;
         emitted?;
@@ -3203,11 +3209,14 @@ impl DabGenerator {
         let down_colors = [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear];
         let keep_shifted = self.color_shift.is_some_and(|s| s[1].is_some())
             && (brush.active_second_color().is_some() || brush.active_two_ink());
-        let mut live = if self.child_ink.is_none() && (keep_shifted || colors != down_colors) {
-            layer_render::DabLive::default().with_base_colors(Some(colors))
-        } else {
-            Default::default()
+        let live_colors = match self.child_ink {
+            None if keep_shifted || colors != down_colors => Some(colors),
+            Some(c) if c.join.paints_outside_main() => point.base_ink
+                .map(|i| [i.color, i.secondary])
+                .filter(|&p| p != [c.main_down.color, c.main_down.secondary]),
+            _ => None,
         };
+        let mut live = layer_render::DabLive::default().with_base_colors(live_colors);
         if self.child_ink.is_none() {
             if brush.mixes_stamp_paint() && base_flow != brush.flow.clamp(0.0, 1.0) {
                 live.strength = base_flow;
@@ -4280,16 +4289,53 @@ fn pack_native_stamp_grain(
 
 const SECOND_TIP_SEED: u32 = 0x5345_4332;
 
-fn push_second_raw(second: &mut SecondGenerator, raw: &mut Vec<Dab>, hits: &mut Vec<Dab>) {
+fn shift_color_pair(space: RgbSpace, shift: Option<[Option<ColorSlotShift>; 2]>, raw: [[f32; 4]; 2]) -> [[f32; 4]; 2] {
+    let Some(shifts) = shift else { return raw; };
+    [0, 1].map(|slot| shifts[slot].map_or(raw[slot], |shift| shift.apply(space, raw[slot])))
+}
+
+fn second_hit_from(
+    space: RgbSpace, color_shift: Option<[Option<ColorSlotShift>; 2]>, pigment: Option<&StrokePigment>, mut dab: Dab,
+) -> Dab {
+    if let (Some(pigment), Some(pair)) = (pigment, dab.live.base_colors()) {
+        let shifted = shift_color_pair(space, color_shift, pair);
+        let rgb = pigment.color(shifted);
+        dab.color_rgba_linear[..3].copy_from_slice(&rgb);
+        dab.live = dab.live.with_base_colors(Some(shifted));
+    }
+    dab.as_second_tip()
+}
+
+fn push_second_raw(
+    space: RgbSpace, color_shift: Option<[Option<ColorSlotShift>; 2]>, second: &mut SecondGenerator, raw: &mut Vec<Dab>, hits: &mut Vec<Dab>,
+) {
     if second.generator.taper.is_some() {
         second.staged_taper.append(raw);
     } else {
-        hits.extend(raw.drain(..).map(Dab::as_second_tip));
+        let pigment = second.parent_pigment.as_deref();
+        hits.extend(raw.drain(..).map(|dab| second_hit_from(space, color_shift, pigment, dab)));
     }
 }
 
-fn stroke_color_from_seed(space: RgbSpace, stroke_seed: u32, brush: &BrushSnapshot) -> [f32; 3] {
+#[derive(Clone, Debug)]
+struct StrokePigment {
+    space: RgbSpace, stroke_seed: u32, stroke_only: BrushSnapshot, zero: DynamicPoint, values: Registers,
+}
+
+impl StrokePigment {
+    fn color(&self, pair: [[f32; 4]; 2]) -> [f32; 3] {
+        let rgba = if self.stroke_only.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+            resolve_one_sided_color(self.space, pair, &self.stroke_only, self.zero, false, 1.0, 0, self.stroke_seed)
+        } else {
+            resolve_color(self.space, pair, &self.values, 1.0, &self.stroke_only, 0, self.stroke_seed)
+        };
+        [rgba[0], rgba[1], rgba[2]]
+    }
+}
+
+fn prepare_stroke_pigment(space: RgbSpace, stroke_seed: u32, brush: &BrushSnapshot) -> StrokePigment {
     let mut stroke_only = brush.clone();
+    stroke_only.second_brush = None;
     stroke_only.color_dynamics.stamp_hue_jitter = 0.0;
     stroke_only.color_dynamics.stamp_saturation_jitter = 0.0;
     stroke_only.color_dynamics.stamp_lightness_jitter = 0.0;
@@ -4322,18 +4368,18 @@ fn stroke_color_from_seed(space: RgbSpace, stroke_seed: u32, brush: &BrushSnapsh
         stroke_diameters: 0.0,
         base_ink: None,
     };
-    let rgba = if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
-        resolve_one_sided_color(space, [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear], &stroke_only, zero, false, 1.0, 0, stroke_seed)
-    } else {
-        let mut values = Registers::default();
-        if !color_rules.is_empty() {
-            let stroke = DabGenerator { stroke_seed, ..DabGenerator::new(space) };
-            let inputs = stroke.rule_inputs(zero, brush, 0, 0);
-            inputs.apply(brush, &color_rules, &mut values, None);
-        }
-        resolve_color(space, [brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear], &values, 1.0, &stroke_only, 0, stroke_seed)
-    };
-    [rgba[0], rgba[1], rgba[2]]
+    let mut values = Registers::default();
+    if brush.shape.amplitude_law != layer_core::AmplitudeLaw::OneSided && !color_rules.is_empty() {
+        let stroke = DabGenerator { stroke_seed, ..DabGenerator::new(space) };
+        let inputs = stroke.rule_inputs(zero, brush, 0, 0);
+        inputs.apply(brush, &color_rules, &mut values, None);
+    }
+    StrokePigment { space, stroke_seed, stroke_only, zero, values }
+}
+
+fn stroke_color_from_seed(space: RgbSpace, stroke_seed: u32, brush: &BrushSnapshot) -> [f32; 3] {
+    prepare_stroke_pigment(space, stroke_seed, brush)
+        .color([brush.color_rgba_linear, brush.color_dynamics.secondary_color_rgba_linear])
 }
 
 fn stamp_dab_seed(stroke_seed: u32, dab_index: u32, particle_index: u32) -> u32 {
@@ -7320,6 +7366,170 @@ mod tests {
             assert!(out.iter().all(|d| d.is_second_tip()), "timed hold emits only second brush");
             assert!(!out.is_empty(), "timed hold emits second hits");
         }
+
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.2, 0.9, 1.0];
+        let cyan = [0.1, 0.85, 0.9, 1.0];
+        let green = [0.1, 0.8, 0.2, 1.0];
+        let yellow = [0.9, 0.85, 0.1, 1.0];
+
+        let mut spray_child = sec_inner.clone();
+        spray_child.color_rgba_linear = green;
+        spray_child.path.continuous_rate_hz = 50.0;
+        let mut spray_parent = base.clone();
+        spray_parent.shape.follow_direction = 0.0;
+        spray_parent.path.continuous_rate_hz = 0.0;
+        spray_parent.color_rgba_linear = red;
+        spray_parent.color_dynamics.secondary_color_rgba_linear = yellow;
+        spray_parent.color_dynamics.stroke_hue_jitter = 0.2;
+        spray_parent.color_dynamics.stroke_secondary_jitter = 0.35;
+        spray_parent.color_dynamics.stamp_hue_jitter = 0.3;
+        spray_parent.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(spray_child.clone()),
+            join: layer_core::SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 0.5,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: Some(spray_parent.flow),
+        });
+        let down = StrokeInk::from_brush(&spray_parent);
+        let blue_ink = StrokeInk { color: blue, ..down };
+        let cyan_ink = StrokeInk { color: cyan, ..down };
+        let silent_blue = StrokeInk { flow: 0.0, color: blue, ..down };
+        let tip_only = StrokeInk { tip: layer_core::StrokeInkTip::with_hardness(0.2), ..down };
+
+        let const_rgb = |id: u64, pair: [[f32; 4]; 2]| {
+            let mut b = spray_parent.clone();
+            (b.color_rgba_linear, b.color_dynamics.secondary_color_rgba_linear) = (pair[0], pair[1]);
+            DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(id), &b)
+        };
+        let blue_rgb = const_rgb(310, [blue, yellow]);
+        let cyan_rgb = const_rgb(310, [cyan, yellow]);
+
+        let mut g = DabGenerator::new(RgbSpace::Srgb);
+        g.reset_for_stroke(StrokeId(310), &spray_parent);
+        let mut out = Vec::new();
+        g.append(crate::test_support::point(60.0, 60.0, 0.8, 0), &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        out.clear();
+        g.append_rest(160_000, &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        assert!(out.iter().all(|d| d.is_second_tip() && d.live.base_colors().is_none()), "initial 50 Hz child spray stays unmarked");
+
+        g.set_pending_held_ink(Some(blue_ink));
+        out.clear();
+        g.append_rest(185_000, &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        assert!(!out.is_empty() && out.iter().all(|d| d.is_second_tip()));
+        for d in &out {
+            assert_eq!(d.live.base_colors(), Some([blue, yellow]));
+            assert_eq!(&d.color_rgba_linear[..3], &blue_rgb[..]);
+        }
+
+        g.set_pending_held_ink(Some(down));
+        out.clear();
+        g.append_rest(210_000, &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        assert!(!out.is_empty() && out.iter().all(|d| d.is_second_tip() && d.live.base_colors().is_none()), "return to red clears live mark");
+
+        let mut recorded_before = Vec::new();
+        g.drain_recorded_timed(&mut recorded_before);
+        assert_eq!(recorded_before.len(), 2, "blue then red spent 2 child timed entries");
+        assert!(recorded_before.iter().all(|e| e.second));
+
+        g.set_pending_held_ink(Some(blue_ink));
+        g.set_pending_held_ink(Some(down));
+        out.clear();
+        g.append_rest(230_000, &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        let mut between_noop = Vec::new();
+        g.drain_recorded_timed(&mut between_noop);
+        assert!(between_noop.is_empty(), "changes returning before next tick spend no child entry");
+
+        g.set_pending_held_ink(Some(blue_ink));
+        g.set_pending_held_ink(Some(cyan_ink));
+        out.clear();
+        g.append_rest(255_000, &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|d| d.live.base_colors() == Some([cyan, yellow]) && d.color_rgba_linear[..3] == cyan_rgb));
+        let mut between_one = Vec::new();
+        g.drain_recorded_timed(&mut between_one);
+        assert_eq!(between_one.len(), 1, "two changes between ticks spend only the final color entry");
+
+        g.set_pending_held_ink(Some(StrokeInk { tip: tip_only.tip, ..cyan_ink }));
+        out.clear();
+        g.append_rest(280_000, &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        let mut tip_entries = Vec::new();
+        g.drain_recorded_timed(&mut tip_entries);
+        assert!(tip_entries.is_empty(), "tip-only edit spends no child entry");
+
+        g.set_pending_held_ink(Some(silent_blue));
+        out.clear();
+        g.append_rest(305_000, &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        assert!(out.is_empty(), "silent tick emits no child hit");
+
+        g.set_pending_held_ink(Some(blue_ink));
+        out.clear();
+        g.append_rest(330_000, &spray_parent, &mut out);
+        g.drain_second(&mut out);
+        assert!(!out.is_empty() && out[0].live.run_start && out[0].live.base_colors() == Some([blue, yellow]) && out[0].color_rgba_linear[..3] == blue_rgb);
+
+        let mut mir_style = layer_render::DabStyle::for_brush(&spray_parent, layer_core::StrokeTool::Brush);
+        mir_style.symmetry = Some(layer_render::DabSymmetry {
+            guide: layer_core::Symmetry {
+                center: Point { x: 120.0, y: 60.0 },
+                axis: Point { x: 0.0, y: 1.0 },
+                mode: layer_core::SymmetryMode::Mirror,
+                sections: 2,
+            },
+            placed: false,
+        });
+        let mir_hits: Vec<Dab> = mir_style.placements(out[0]).collect();
+        assert_eq!(mir_hits.len(), 2);
+        assert!(mir_hits.iter().all(|d| d.is_second_tip() && d.live.base_colors() == Some([blue, yellow]) && d.color_rgba_linear[..3] == blue_rgb));
+
+        let mut ord_parent = spray_parent.clone();
+        ord_parent.stabilization.filter = layer_core::InputFilter::Ordered;
+        let ord_ctx = layer_core::OrderedStrokeContext::for_view(true, 1.0, 1.0);
+        let mut ord_g = DabGenerator::new(RgbSpace::Srgb);
+        ord_g.reset_for_stroke_with_context(StrokeId(311), &ord_parent, ord_ctx);
+        let ord_pts = [
+            crate::test_support::point(60.0, 60.0, 0.8, 0),
+            crate::test_support::point(120.0, 60.0, 0.8, 30_000),
+            crate::test_support::point(180.0, 60.0, 0.8, 60_000),
+        ];
+        let mut ord_prev = ord_g.preview();
+        let mut ord_out = Vec::new();
+        let mut ord_scratch = None;
+        ord_prev.preview_ordered(&mut ord_scratch, &ord_pts, 0, &[(0, down), (1, blue_ink), (2, blue_ink)], &[], &ord_parent, &mut ord_out);
+        ord_prev.drain_second(&mut ord_out);
+        let ord_sec: Vec<Dab> = ord_out.into_iter().filter(|d| d.is_second_tip()).collect();
+        let ord_blue = const_rgb(311, [blue, yellow]);
+        assert!(ord_sec.iter().any(|d| d.live.base_colors() == Some([blue, yellow]) && d.color_rgba_linear[..3] == ord_blue), "ordered preview converts Normal child pigment");
+
+        let mut tapered_parent = spray_parent.clone();
+        tapered_parent.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [0.4, 0.4], ..Default::default() };
+        let mut tg = DabGenerator::new(RgbSpace::Srgb);
+        tg.reset_for_stroke(StrokeId(312), &tapered_parent);
+        tg.begin_taper(&tapered_parent);
+        let t_pts = [
+            crate::test_support::point(60.0, 60.0, 0.8, 0),
+            crate::test_support::point(120.0, 60.0, 0.8, 30_000),
+            crate::test_support::point(180.0, 60.0, 0.8, 60_000),
+        ];
+        let t_sched = [layer_core::TimedInkChange { rest_sample: 1, point_count: 2, silence_micros: 0, ordinal: 0, elapsed_micros: 20_000, second: true, ink: blue_ink }];
+        tg.set_timed_schedule(Some(Arc::from(t_sched)));
+        let mut replica = crate::live_edit::stage_tapered_stroke(&t_pts, &[], &[(0, down), (2, down)], &[(2, 200_000)], true, &tapered_parent, &mut tg, None).unwrap();
+        let mut t_dabs = Vec::new();
+        replica.release(&tg, &tapered_parent, crate::brush::taper::Release::All, |s| t_dabs.extend_from_slice(s));
+        tg.drain_second(&mut t_dabs);
+        let late_sec: Vec<Dab> = t_dabs.into_iter().filter(|d| d.is_second_tip()).collect();
+        let t_blue = const_rgb(312, [blue, yellow]);
+        assert!(late_sec.iter().any(|d| d.live.base_colors() == Some([blue, yellow]) && d.color_rgba_linear[..3] == t_blue), "late taper drain converts Normal child pigment");
     }
 
     #[test]
@@ -7372,6 +7582,88 @@ mod tests {
                 ];
                 let second_rgb = DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(id), &brush).map(f32::to_bits);
                 assert_eq!(second_rgb, main_rgb, "{law:?} {classic_second_color_mix} stroke {id}");
+            }
+
+            let red = [0.85, 0.14, 0.12, 1.0];
+            let green = [0.12, 0.78, 0.22, 1.0];
+            let blue = [0.12, 0.25, 0.88, 1.0];
+            let mut parent = brush.clone();
+            parent.color_rgba_linear = red;
+            parent.color_dynamics.stamp_hue_jitter = 0.25;
+            parent.color_dynamics.stamp_secondary_jitter = 0.35;
+            if law == Symmetric {
+                parent.mappings = std::sync::Arc::from([layer_core::BrushMapping {
+                    sensor: BrushSensor::StrokeRandom,
+                    target: BrushTarget::Hue,
+                    combine: layer_core::BrushCombine::Add,
+                    input_min: 0.0,
+                    input_max: 1.0,
+                    output_scale: 0.15,
+                    output_bias: -0.05,
+                    curve: layer_core::BrushCurve::LINEAR,
+                    rule: None,
+                }]);
+            }
+            let mut child_preset = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+            child_preset.diameter = 18.0;
+            child_preset.spacing = 0.5;
+            child_preset.color_rgba_linear = green;
+            child_preset.stabilization.strength = 0.0;
+            child_preset.taper = layer_core::BrushTaper::default();
+            child_preset.mappings = std::sync::Arc::from([]);
+            parent.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(child_preset),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 1.0,
+                size_ratio: 0.75,
+                size_offset: 0.0,
+                main_size: None,
+                main_flow: None,
+            });
+            let down = StrokeInk::from_brush(&parent);
+            let blue_ink = StrokeInk { color: blue, ..down };
+            let pts = [
+                crate::test_support::point(40.0, 40.0, 0.8, 0),
+                crate::test_support::point(80.0, 40.0, 0.8, 10_000),
+                crate::test_support::point(120.0, 40.0, 0.8, 20_000),
+                crate::test_support::point(160.0, 40.0, 0.8, 30_000),
+                crate::test_support::point(200.0, 40.0, 0.8, 40_000),
+            ];
+            let mut g_live = DabGenerator::new(RgbSpace::Srgb);
+            g_live.reset_for_stroke(StrokeId(44), &parent);
+            assert_eq!(
+                g_live.stroke_color(&parent).map(f32::to_bits),
+                DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(44), &parent).map(f32::to_bits),
+                "{law:?}: reused parent_pigment matches stroke_color_for"
+            );
+            let mut live_dabs = Vec::new();
+            g_live.append_points_with_ink_checked(&pts, 0, &[(0, down), (1, blue_ink), (2, blue_ink), (3, down), (4, down)], &[], &parent, true, &mut live_dabs, |_, _| true);
+            g_live.finish(&parent, &mut live_dabs);
+            g_live.drain_second(&mut live_dabs);
+
+            let mut g_fixed = DabGenerator::new(RgbSpace::Srgb);
+            g_fixed.reset_for_stroke(StrokeId(44), &parent);
+            let mut fixed_dabs = Vec::new();
+            g_fixed.append_points_with_ink_checked(&pts, 0, &[], &[], &parent, true, &mut fixed_dabs, |_, _| true);
+            g_fixed.finish(&parent, &mut fixed_dabs);
+            g_fixed.drain_second(&mut fixed_dabs);
+
+            let live_sec: Vec<Dab> = live_dabs.into_iter().filter(|d| d.is_second_tip()).collect();
+            let fixed_sec: Vec<Dab> = fixed_dabs.into_iter().filter(|d| d.is_second_tip()).collect();
+            assert_eq!(live_sec.len(), fixed_sec.len());
+            assert!(live_sec.iter().any(|d| d.live.base_colors().is_some()));
+            assert!(live_sec.first().unwrap().live.base_colors().is_none() && live_sec.last().unwrap().live.base_colors().is_none());
+            for (l, f) in live_sec.iter().zip(&fixed_sec) {
+                assert_eq!(l.center, f.center);
+                assert_eq!(l.color_rgba_linear[3].to_bits(), f.color_rgba_linear[3].to_bits());
+                if let Some(pair) = l.live.base_colors() {
+                    let mut const_p = parent.clone();
+                    (const_p.color_rgba_linear, const_p.color_dynamics.secondary_color_rgba_linear) = (pair[0], pair[1]);
+                    let want = DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(44), &const_p).map(f32::to_bits);
+                    assert_eq!([l.color_rgba_linear[0].to_bits(), l.color_rgba_linear[1].to_bits(), l.color_rgba_linear[2].to_bits()], want, "{law:?} {classic_second_color_mix}: marked child RGB matches constant parent");
+                } else {
+                    assert_eq!(l.color_rgba_linear.map(f32::to_bits), f.color_rgba_linear.map(f32::to_bits), "{law:?}: unmarked child hit matches fixed byte-for-byte");
+                }
             }
         }
     }
@@ -7857,6 +8149,107 @@ mod tests {
         g2.drain_second(&mut dabs2);
         assert!(dabs2[0].live.run_start, "primary zero-down start recorded");
         assert!(dabs2[primary_count].live.run_start, "tapered second-tip zero-down start survives staging");
+
+        let red = [0.9, 0.1, 0.1, 0.45];
+        let blue = [0.1, 0.2, 0.9, 0.45];
+        let green = [0.1, 0.85, 0.2, 1.0];
+        let yellow = [0.9, 0.85, 0.1, 1.0];
+        let cyan = [0.1, 0.85, 0.9, 1.0];
+        let long_pts = [
+            crate::test_support::point(20.0, 20.0, 1.0, 0),
+            crate::test_support::point(60.0, 20.0, 1.0, 10_000),
+            crate::test_support::point(100.0, 20.0, 1.0, 20_000),
+            crate::test_support::point(140.0, 20.0, 1.0, 30_000),
+        ];
+
+        for child_taper in [false, true] {
+            let mut paired = make_pair(layer_core::SecondBrushJoin::Normal, Some(0.2), 0.5, 0.0, child_taper);
+            paired.color_rgba_linear = red;
+            paired.color_dynamics.secondary_color_rgba_linear = yellow;
+            paired.color_dynamics.stroke_secondary_jitter = 0.5;
+            paired.second_brush.as_mut().unwrap().brush.color_rgba_linear = green;
+            let down = StrokeInk::from_brush(&paired);
+            let run = |b: &BrushSnapshot, changes: &[(u32, StrokeInk)]| -> Vec<Dab> {
+                let mut g = DabGenerator::new(RgbSpace::Srgb);
+                g.reset_for_stroke(StrokeId(530), b);
+                g.begin_taper(b);
+                let mut out = Vec::new();
+                g.append_points_with_ink_checked(&long_pts, 0, changes, &[], b, true, &mut out, |_, _| true);
+                g.finish(b, &mut out);
+                g.drain_second(&mut out);
+                out
+            };
+
+            let fixed_sec: Vec<Dab> = run(&paired, &[]).into_iter().filter(|d| d.is_second_tip()).collect();
+            let live_sec: Vec<Dab> = run(
+                &paired,
+                &[(0, down), (1, StrokeInk { color: blue, ..down }), (2, StrokeInk { color: blue, ..down }), (3, down)],
+            ).into_iter().filter(|d| d.is_second_tip()).collect();
+            assert_eq!(live_sec.len(), fixed_sec.len());
+            assert!(live_sec.iter().any(|d| d.live.base_colors() == Some([blue, yellow])));
+            assert!(live_sec.last().unwrap().live.base_colors().is_none());
+            for (l, f) in live_sec.iter().zip(&fixed_sec) {
+                assert_eq!(l.center, f.center, "translucent Down preserves child positions (taper={child_taper})");
+                assert_eq!(l.color_rgba_linear[3].to_bits(), f.color_rgba_linear[3].to_bits(), "translucent Down preserves child alpha (taper={child_taper})");
+                assert!((l.color_rgba_linear[3] - 1.0).abs() < 1e-5, "child alpha stays 1.0, not translucent 0.45");
+                if let Some(pair) = l.live.base_colors() {
+                    let mut cp = paired.clone();
+                    (cp.color_rgba_linear, cp.color_dynamics.secondary_color_rgba_linear) = (pair[0], pair[1]);
+                    let want = DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(530), &cp);
+                    assert_eq!(&l.color_rgba_linear[..3], &want[..]);
+                    assert_eq!(pair[0][3], 0.45);
+                } else {
+                    assert_eq!(l.color_rgba_linear, f.color_rgba_linear);
+                }
+            }
+
+            let sec_only: Vec<Dab> = run(
+                &paired,
+                &[(0, down), (1, StrokeInk { secondary: cyan, ..down }), (2, StrokeInk { secondary: cyan, ..down }), (3, down)],
+            ).into_iter().filter(|d| d.is_second_tip()).collect();
+            assert!(sec_only.iter().any(|d| d.live.base_colors() == Some([red, cyan])));
+            assert!(sec_only.last().unwrap().live.base_colors().is_none());
+            for d in sec_only.iter().filter(|d| d.live.base_colors() == Some([red, cyan])) {
+                let mut cp = paired.clone();
+                cp.color_dynamics.secondary_color_rgba_linear = cyan;
+                assert_eq!(&d.color_rgba_linear[..3], &DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(530), &cp)[..]);
+            }
+
+            let mut fixed_sec_b = paired.clone();
+            fixed_sec_b.color_dynamics.secondary_color_source = layer_core::SecondColorSource::Brush;
+            let fs_down = StrokeInk::from_brush(&fixed_sec_b);
+            let fs_sec: Vec<Dab> = run(&fixed_sec_b, &[(0, fs_down), (1, StrokeInk { color: blue, ..fs_down }), (3, fs_down)])
+                .into_iter().filter(|d| d.is_second_tip()).collect();
+            assert!(fs_sec.iter().any(|d| d.live.base_colors() == Some([blue, yellow])));
+        }
+
+        let mut mult = make_pair(layer_core::SecondBrushJoin::Multiply, Some(0.2), 0.5, 0.0, false);
+        mult.color_rgba_linear = red;
+        mult.second_brush.as_mut().unwrap().brush.color_rgba_linear = green;
+        let m_down = StrokeInk::from_brush(&mult);
+        let run_m = |changes: &[(u32, StrokeInk)]| -> Vec<Dab> {
+            let mut g = DabGenerator::new(RgbSpace::Srgb);
+            g.reset_for_stroke(StrokeId(531), &mult);
+            let mut out = Vec::new();
+            g.append_points_with_ink_checked(&long_pts, 0, changes, &[], &mult, true, &mut out, |_, _| true);
+            g.finish(&mult, &mut out);
+            g.drain_second(&mut out);
+            out.into_iter().filter(|d| d.is_second_tip()).collect()
+        };
+        assert_eq!(run_m(&[]), run_m(&[(0, m_down), (1, StrokeInk { color: blue, ..m_down }), (3, m_down)]), "Multiply child stays byte-for-byte identical to fixed");
+
+        let mut zero_child = make_pair(layer_core::SecondBrushJoin::Normal, Some(0.2), 0.5, 0.0, false);
+        zero_child.color_rgba_linear = red;
+        zero_child.second_brush.as_mut().unwrap().strength = 0.0;
+        let z_down = StrokeInk::from_brush(&zero_child);
+        let mut gz = DabGenerator::new(RgbSpace::Srgb);
+        gz.reset_for_stroke(StrokeId(532), &zero_child);
+        let mut z_out = Vec::new();
+        gz.append_points_with_ink_checked(&long_pts, 0, &[(0, z_down), (1, StrokeInk { color: blue, ..z_down }), (3, z_down)], &[], &zero_child, true, &mut z_out, |_, _| true);
+        gz.finish(&zero_child, &mut z_out);
+        gz.drain_second(&mut z_out);
+        assert!(z_out.iter().all(|d| !d.is_second_tip()), "zero child strength emits no child hits");
+        assert!(z_out.iter().any(|d| d.live.base_colors().is_some_and(|c| c[0] == blue)));
     }
 
     #[test]

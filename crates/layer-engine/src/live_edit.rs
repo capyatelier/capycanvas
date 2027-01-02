@@ -2476,4 +2476,211 @@ mod tests {
             assert!(live_edit_dabs_worker_job([prefix, ext.as_slice()].concat()).is_err(), "malformed tip suffix rejected");
         }
     }
+
+    #[test]
+    fn normal_child_timed_only_replay_secondary_edit_size_and_wire_parity() {
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let green = [0.1, 0.8, 0.2, 1.0];
+        let blue = [0.1, 0.2, 0.9, 1.0];
+        let yellow = [0.9, 0.85, 0.1, 1.0];
+        let cyan = [0.1, 0.85, 0.9, 1.0];
+
+        let mut child = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        child.diameter = 16.0;
+        child.spacing = 0.5;
+        child.flow = 0.8;
+        child.color_rgba_linear = green;
+        child.path.continuous_rate_hz = 50.0;
+        child.stabilization.strength = 0.0;
+        child.taper = layer_core::BrushTaper::default();
+        child.mappings = Arc::from([]);
+
+        let mut parent = child.clone();
+        parent.diameter = 24.0;
+        parent.path.continuous_rate_hz = 0.0;
+        parent.color_rgba_linear = red;
+        parent.color_dynamics.secondary_color_source = layer_core::SecondColorSource::Brush;
+        parent.color_dynamics.secondary_color_rgba_linear = yellow;
+        parent.color_dynamics.stroke_secondary_jitter = 0.5;
+        parent.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(child),
+            join: layer_core::SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 0.5,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: Some(0.8),
+        });
+
+        let down = layer_core::StrokeInk::from_brush(&parent);
+        let timed = Arc::from([
+            layer_core::TimedInkChange {
+                rest_sample: 0, point_count: 1, silence_micros: 0, ordinal: 1, elapsed_micros: 40_000,
+                second: true, ink: layer_core::StrokeInk { color: blue, secondary: cyan, ..down },
+            },
+            layer_core::TimedInkChange {
+                rest_sample: 0, point_count: 1, silence_micros: 0, ordinal: 3, elapsed_micros: 80_000,
+                second: true, ink: down,
+            },
+        ]);
+        let points = vec![
+            layer_core::StrokePoint { position: layer_core::Point { x: 60.0, y: 60.0 }, pressure: 0.8, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
+            layer_core::StrokePoint { position: layer_core::Point { x: 60.0, y: 60.0 }, pressure: 0.8, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 240_000 },
+        ];
+        let mut stroke = layer_core::Stroke::new(
+            StrokeId(810),
+            SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            StrokeTool::Brush,
+            parent.clone(),
+            points,
+        ).unwrap();
+        stroke.timed_ink_changes = Some(Arc::clone(&timed));
+
+        let base_map = LiveInkMap {
+            ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8,
+            down_scale: 1.0, req_scale: 1.0, tip_overrides: 0,
+        };
+        let timed_job = LiveEditDabJob {
+            id: 1, target_generation: 1, is_settle: true,
+            stroke: Arc::new(stroke.clone()),
+            live_holds: Arc::from([]),
+            last_ink: Some([red, yellow]),
+            ink_map: Some(base_map),
+            seed_stroke_id: StrokeId(810),
+            brush: parent.clone(),
+            space: layer_core::color::RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        assert_wire_matches_run("normal_child_timed_only_replay", timed_job.clone());
+        let (base_dabs, base_bounds) = timed_job.clone().run().0.unwrap();
+        let base_sec: Vec<Dab> = base_dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert!(base_sec.len() >= 5);
+        assert!(base_sec.iter().any(|d| d.live.base_colors() == Some([blue, cyan])));
+        assert!(base_sec.first().unwrap().live.base_colors().is_none() && base_sec.last().unwrap().live.base_colors().is_none());
+        assert!(!base_bounds.is_empty());
+
+        let doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            256,
+            256,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let backend = crate::canvas::RecordingRenderer::default();
+        let make_editable = |last_ink: Option<[[f32; 4]; 2]>| EditableStroke {
+            target_generation: 1,
+            owner: 1,
+            target: stroke.target,
+            seed_stroke_id: StrokeId(810),
+            stroke: Arc::new(stroke.clone()),
+            live_holds: Arc::from([]),
+            last_ink,
+            down_diameter: parent.diameter,
+            ink_ref: [parent.diameter, parent.flow],
+            ink_scale: 1.0,
+            accepted_brush: None,
+            accepted_secondary: None,
+            accepted_tip_overrides: 0,
+            before: RasterRevision::pending(),
+            last_good_revision: RasterRevision::pending(),
+            selection_version: None,
+            contact: LiveContactMetadata { preset_id: 0, contact_generation: 0, primary_color_linear: red },
+            raw_tool: StrokeTool::Brush,
+            tool_is_pen: true,
+            effective_tilt: false,
+            input_scale: 1.0,
+            current_visible_bounds: Rect::EMPTY,
+            repaint_damage_bounds: Rect::EMPTY,
+        };
+
+        let space = layer_core::color::RgbSpace::Srgb;
+        let mut sec_edited = parent.clone();
+        sec_edited.color_dynamics.secondary_color_rgba_linear = cyan;
+        let editable = make_editable(Some([red, yellow]));
+        let (sec_brush, sec_style, sec_down_ink, sec_map) =
+            resolve_live_brush_and_style(&backend, &doc, &editable, &sec_edited, None, 0).unwrap();
+        let mut style_down = sec_brush.clone();
+        style_down.color_rgba_linear = red;
+        style_down.color_dynamics.secondary_color_rgba_linear = cyan;
+        assert_eq!(sec_style.stroke_color, Some(DabGenerator::stroke_color_for(space, StrokeId(810), &style_down)));
+        assert_eq!(sec_down_ink.1, [red, yellow]);
+        let sec_job = LiveEditDabJob { brush: sec_brush.clone(), ink_map: sec_map, ..timed_job.clone() };
+        assert_wire_matches_run("normal_child_secondary_setting", sec_job.clone());
+        let (sec_dabs, _) = sec_job.run().0.unwrap();
+        let sec_hits: Vec<Dab> = sec_dabs.into_iter().filter(|d| d.is_second_tip()).collect();
+        let marked_sec: Vec<Dab> = sec_hits.iter().copied().filter(|d| d.live.base_colors().is_some()).collect();
+        assert!(!marked_sec.is_empty());
+        assert!(sec_hits.first().unwrap().live.base_colors().is_none() && sec_hits.last().unwrap().live.base_colors().is_none());
+        for d in &marked_sec {
+            let pair = d.live.base_colors().unwrap();
+            assert_eq!(pair[0], blue);
+            assert_ne!(pair[1], cyan, "secondary shift applied once to marked child pair");
+            let mut cp = sec_brush.clone();
+            (cp.color_rgba_linear, cp.color_dynamics.secondary_color_rgba_linear) = (pair[0], pair[1]);
+            assert_eq!(&d.color_rgba_linear[..3], &DabGenerator::stroke_color_for(space, StrokeId(810), &cp)[..]);
+        }
+
+        let mut sized = sec_edited.clone();
+        sized.diameter = 48.0;
+        let (sz_brush, sz_style, sz_down_ink, sz_map) =
+            resolve_live_brush_and_style(&backend, &doc, &editable, &sized, None, 0).unwrap();
+        assert_eq!(sz_style.stroke_color, sec_style.stroke_color);
+        assert_eq!(sz_down_ink.1, [red, yellow]);
+        let sized_job = LiveEditDabJob { brush: sz_brush, ink_map: sz_map, ..timed_job.clone() };
+        assert_wire_matches_run("normal_child_secondary_setting_then_size", sized_job.clone());
+        let (sz_dabs, sz_bounds) = sized_job.run().0.unwrap();
+        let sz_sec: Vec<Dab> = sz_dabs.into_iter().filter(|d| d.is_second_tip()).collect();
+        assert!(sz_bounds.max.x - sz_bounds.min.x > base_bounds.max.x - base_bounds.min.x, "size edit expands Normal child bounds");
+        let sz_marked: Vec<Dab> = sz_sec.iter().copied().filter(|d| d.live.base_colors().is_some()).collect();
+        assert_eq!(sz_marked.len(), marked_sec.len());
+        for (a, b) in sz_marked.iter().zip(&marked_sec) {
+            assert_eq!(a.live.base_colors(), b.live.base_colors(), "marked pair survives Size edit");
+            assert_eq!(&a.color_rgba_linear[..3], &b.color_rgba_linear[..3], "marked RGB survives Size edit");
+            assert!(a.radii[0] > b.radii[0] * 1.5, "Size edit scales Normal child radius");
+        }
+
+        let mut sec_only_stroke = stroke.clone();
+        sec_only_stroke.timed_ink_changes = Some(Arc::from([
+            layer_core::TimedInkChange {
+                rest_sample: 0, point_count: 1, silence_micros: 0, ordinal: 1, elapsed_micros: 40_000,
+                second: true, ink: layer_core::StrokeInk { secondary: cyan, ..down },
+            },
+            layer_core::TimedInkChange {
+                rest_sample: 0, point_count: 1, silence_micros: 0, ordinal: 3, elapsed_micros: 80_000,
+                second: true, ink: down,
+            },
+        ]));
+        let shift_back_editable = EditableStroke {
+            stroke: Arc::new(sec_only_stroke.clone()),
+            ..make_editable(Some([red, cyan]))
+        };
+        let mut back_req = parent.clone();
+        back_req.color_dynamics.secondary_color_rgba_linear = yellow;
+        let (back_brush, back_style, _, back_map) =
+            resolve_live_brush_and_style(&backend, &doc, &shift_back_editable, &back_req, None, 0).unwrap();
+        let down_rgb = DabGenerator::stroke_color_for(space, StrokeId(810), &parent);
+        assert_ne!(back_style.stroke_color.unwrap(), down_rgb, "unmarked hits use rebuilt shifted Down uniform");
+        let back_job = LiveEditDabJob {
+            stroke: Arc::new(sec_only_stroke),
+            brush: back_brush,
+            last_ink: Some([red, cyan]),
+            ink_map: back_map,
+            ..timed_job
+        };
+        assert_wire_matches_run("normal_child_shifted_back_to_down", back_job.clone());
+        let (back_dabs, _) = back_job.run().0.unwrap();
+        let back_sec: Vec<Dab> = back_dabs.into_iter().filter(|d| d.is_second_tip()).collect();
+        let back_marked: Vec<Dab> = back_sec.iter().copied().filter(|d| d.live.base_colors().is_some()).collect();
+        assert_eq!(back_marked.len(), marked_sec.len(), "shifting back onto original Down keeps the mark");
+        assert!(back_sec.first().unwrap().live.base_colors().is_none() && back_sec.last().unwrap().live.base_colors().is_none());
+        for d in &back_marked {
+            let pair = d.live.base_colors().unwrap();
+            assert_eq!(pair[0], red);
+            assert!((0..3).all(|i| (pair[1][i] - yellow[i]).abs() < 1e-4), "shifted secondary equals original Down");
+            let mut cp = parent.clone();
+            (cp.color_rgba_linear, cp.color_dynamics.secondary_color_rgba_linear) = (pair[0], pair[1]);
+            assert_eq!(&d.color_rgba_linear[..3], &DabGenerator::stroke_color_for(space, StrokeId(810), &cp)[..]);
+        }
+        assert_eq!(stroke.brush.color_rgba_linear, red);
+        assert_eq!(stroke.brush.color_dynamics.secondary_color_rgba_linear, yellow);
+    }
 }

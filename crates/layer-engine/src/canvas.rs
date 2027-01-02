@@ -27764,6 +27764,180 @@ mod tests {
     }
 
     #[test]
+    fn normal_child_admission_last_fed_ink_no_primary_and_stamp_head_publication() {
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.2, 0.9, 1.0];
+        let green = [0.1, 0.8, 0.2, 1.0];
+        let red_c = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let blue_c = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, blue).unwrap();
+
+        let mut child = default_brush(DefaultBrushPreset::Paintbrush);
+        child.diameter = 20.0;
+        child.spacing = 0.5;
+        child.flow = 0.8;
+        child.color_rgba_linear = green;
+        child.stabilization.strength = 0.0;
+        child.taper.mode = layer_core::TaperMode::Off;
+        child.mappings = Arc::from([]);
+
+        let mut parent = child.clone();
+        parent.color_rgba_linear = red;
+        parent.second_brush = Some(layer_core::BrushSecond {
+            brush: Box::new(child.clone()),
+            join: layer_core::SecondBrushJoin::Normal,
+            strength: 1.0,
+            size_ratio: 1.0,
+            size_offset: 0.0,
+            main_size: None,
+            main_flow: None,
+        });
+        let style = DabStyle::for_brush(&parent, StrokeTool::Brush);
+        let mk_dab = |x: f32, y: f32, c: [f32; 4], sec: bool| {
+            let mut d = Dab {
+                center: Point { x, y },
+                radii: [12.0, 12.0],
+                rotation: [1.0, 0.0],
+                motion: [1.0, 0.0],
+                texture_sign: [1.0, 1.0],
+                hardness: 1.0,
+                flow: 1.0,
+                dilution: 0.0,
+                color_rgba_linear: c,
+                previous: [0.0; 4],
+                contact: [1.0; 4],
+                previous_contact: [0.0; 4],
+                material: [0.0, 0.0, 1.0, 0.0],
+                live: if c != red {
+                    layer_render::DabLive::default().with_base_colors(Some([c, parent.color_dynamics.secondary_color_rgba_linear]))
+                } else {
+                    Default::default()
+                },
+            };
+            if sec { d = d.as_second_tip(); }
+            d
+        };
+
+        let mut dabs = vec![
+            mk_dab(64.0, 64.0, red, false),
+            mk_dab(320.0, 64.0, blue, true),
+            mk_dab(576.0, 64.0, blue, false),
+        ];
+        let mut room = TileRoom {
+            before: None,
+            plane: layer_core::raster::RasterPlane::Color,
+            layer_planes: 1,
+            pages: [4, 2],
+            free: 2,
+            added: Default::default(),
+            refused: false,
+            watercolor: false,
+        };
+        let mut pending_start = [false; 2];
+        admit_raw_dabs(&mut dabs, 0, &style, [0.0; 2], &mut room, &mut [], &mut pending_start, false);
+        assert!(room.refused && room.free == 0, "admit_raw_dabs counts both red main and blue child then refuses later main");
+        assert_eq!(dabs.len(), 2);
+        assert!(!dabs[0].is_second_tip() && dabs[1].is_second_tip());
+
+        let mut last_fed = None;
+        let mut emitted_primary = 0u64;
+        let mut fed_marks = Vec::new();
+        note_last_fed_ink(&dabs, &style, &parent, [1024, 512], &mut last_fed, &mut emitted_primary, &mut fed_marks);
+        assert_eq!(emitted_primary, 1, "note_last_fed_ink ignores blue Normal child");
+        assert_eq!(last_fed.unwrap()[0], red, "last_fed_ink stays red main, not blue child");
+        assert_eq!(resolved_paint_color(layer_core::color::RgbSpace::Srgb, Some(red_c), red, last_fed), Some(red_c));
+
+        let child_only = vec![mk_dab(320.0, 64.0, blue, true)];
+        let mut none_fed = None;
+        let mut zero_primary = 0u64;
+        let mut zero_marks = Vec::new();
+        note_last_fed_ink(&child_only, &style, &parent, [1024, 512], &mut none_fed, &mut zero_primary, &mut zero_marks);
+        assert_eq!(zero_primary, 0);
+        assert!(none_fed.is_none());
+        assert!(resolved_paint_color(layer_core::color::RgbSpace::Srgb, Some(red_c), red, none_fed).is_none());
+
+        let mut silent_main = parent.clone();
+        silent_main.flow = 0.0;
+        let (mut sin, mut seng) = engine("normal-child-no-primary", 512, 256);
+        seng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        seng.set_paint_color(red_c);
+        seng.set_brush(silent_main.clone()).unwrap();
+        let mk_ev = |seq: u64, phase: PenPhase, x: f32, ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y: 120.0 }, pressure: 0.9,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        for (seq, phase, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 120.0), (3, PenPhase::Up, 180.0)] {
+            let ev = mk_ev(seq, phase, x, seq * 10);
+            sin.push(ev).unwrap();
+            seng.capture_queued_contact(ev);
+        }
+        seng.render_frame_at(60_000_000).unwrap();
+        assert!(seng.backend().persistent.iter().any(|d| d.is_second_tip()) && seng.backend().persistent.iter().all(|d| d.is_second_tip()));
+        assert!(seng.take_used_colors().next().is_none(), "no feeding primary publishes no swatch");
+        assert_eq!(seng.live_edit_accepted_brush().unwrap().color_rgba_linear, red, "no feeding primary keeps Down as edit reference");
+
+        let (mut pin, mut peng) = engine("normal-child-stamp-head-id", 512, 256);
+        peng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        peng.set_paint_color(red_c);
+        peng.set_brush(parent.clone()).unwrap();
+        peng.backend_mut().hold_captures = true;
+        for (seq, phase, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 100.0), (3, PenPhase::Up, 140.0)] {
+            let ev = mk_ev(seq, phase, x, seq * 10);
+            pin.push(ev).unwrap();
+            peng.capture_queued_contact(ev);
+        }
+        peng.render_frame_at(60_000_000).unwrap();
+        let (id1, pub1) = {
+            let head = peng.stamp_journal.head().expect("stroke 1 head");
+            (head.stroke_id, head.publication.clone().expect("stroke 1 publication"))
+        };
+        let color_cfg = peng.document().composition().color;
+        let tile1 = publish_unbacked(&pub1, color_cfg);
+        peng.backend_mut().settling = None;
+        assert!(!peng.publish_ready_stamp_head().unwrap(), "delayed backing does not publish yet");
+        assert!(peng.take_used_colors().next().is_none());
+
+        let mut next_b = parent.clone();
+        next_b.color_rgba_linear = blue;
+        peng.set_paint_color(blue_c);
+        peng.set_brush(next_b).unwrap();
+        let down2 = mk_ev(4, PenPhase::Down, 220.0, 100);
+        pin.push(down2).unwrap();
+        peng.capture_queued_contact(down2);
+        peng.render_frame_at(110_000_000).unwrap();
+        assert!(peng.active_stroke.as_ref().is_some_and(|a| a.id != id1));
+
+        back_tile(&tile1);
+        assert!(peng.publish_ready_stamp_head().unwrap(), "backed stroke 1 publishes while stroke 2 is active");
+        assert_eq!(peng.take_used_colors().collect::<Vec<_>>(), vec![red_c], "publishes stroke 1 swatch by stroke ID");
+        assert_eq!(peng.active_stroke.as_ref().unwrap().before.identity(), pub1.identity(), "newer contact adopts backed predecessor");
+        assert!(peng.recently_published_stamp.is_none(), "active newer contact keeps recently_published_stamp clear");
+
+        let up2 = mk_ev(5, PenPhase::Up, 280.0, 130);
+        pin.push(up2).unwrap();
+        peng.capture_queued_contact(up2);
+        peng.render_frame_at(150_000_000).unwrap();
+        let (id2, pub2) = {
+            let head = peng.stamp_journal.head().expect("stroke 2 head");
+            (head.stroke_id, head.publication.clone().expect("stroke 2 publication"))
+        };
+        assert_ne!(id2, id1);
+        let tile2 = publish_unbacked(&pub2, color_cfg);
+        peng.backend_mut().settling = None;
+        let down3 = mk_ev(6, PenPhase::Down, 340.0, 180);
+        pin.push(down3).unwrap();
+        peng.capture_queued_contact(down3);
+        peng.render_frame_at(190_000_000).unwrap();
+        let id3 = peng.active_stroke.as_ref().expect("stroke 3 active").id;
+        assert_ne!(id3, id2);
+        tile2.publish(Err("stroke 2 backing failed".into())).unwrap();
+        assert!(peng.publish_ready_stamp_head().unwrap(), "failed stroke 2 rejects cleanly while stroke 3 is active");
+        assert!(peng.take_used_colors().next().is_none(), "failed stroke 2 publishes no swatch");
+        assert_eq!(peng.active_stroke.as_ref().unwrap().id, id3, "newer contact stroke 3 stays active");
+    }
+
+    #[test]
     fn liquify_live_size_strength_pressure_substeps_silent_gaps_and_all_zero_noop() {
         let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, pressure: f32, twist: f32, ms: u64| PenEvent {
             device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
