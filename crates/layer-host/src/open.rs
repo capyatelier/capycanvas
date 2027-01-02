@@ -93,10 +93,18 @@ impl OpenEnvironment {
         Ok((order.project(paper.texture, &self.localization, layer_core::MemoryBudget::process())?, paper.warning))
     }
 
-    /// Returns a candidate whose canvas and configured brush are ready to draw.
     pub fn prepare(
         &self,
+        project: Document,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Box<UiSession<Renderer>>, String> {
+        self.prepare_with_source(project, layer_ui::BeginSource::Clean, cancelled)
+    }
+
+    pub fn prepare_with_source(
+        &self,
         mut project: Document,
+        source: layer_ui::BeginSource,
         cancelled: impl Fn() -> bool,
     ) -> Result<Box<UiSession<Renderer>>, String> {
         let check = || {
@@ -147,7 +155,7 @@ impl OpenEnvironment {
             std::thread::sleep(Duration::from_millis(2));
         }
         let mut candidate =
-            UiSession::from_project_localized(Renderer(Some(gpu)), project, None, self.viewport, self.platform, self.localization.clone())?;
+            UiSession::from_project_localized(Renderer(Some(gpu)), project, source, self.viewport, self.platform, self.localization.clone())?;
         loop {
             check()?;
             candidate.renderer_mut().0.as_mut().ok_or("Canvas unavailable")?.poll_startup().map_err(|error|error.to_string())?;
@@ -201,7 +209,7 @@ mod tests {
         let session = UiSession::from_project_localized(
             Renderer(Some(gpu.into())),
             layer_ui::new_drawing(64, 48, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap(),
-            None,
+            layer_ui::BeginSource::Clean,
             [640, 480],
             layer_ui::Platform::Mac,
             localization.clone(),
@@ -264,7 +272,7 @@ mod tests {
         let english=layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
         let budget=layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {total_bytes:Some(8<<30),available_bytes:Some(6<<30),..Default::default()});
         let gpu=WgpuRasterizer::new_native_headless_in(Default::default(),layer_core::DeviceMemoryFacts {budget_bytes:Some(256<<20),..Default::default()},budget).unwrap();
-        let session=UiSession::from_project_localized(Renderer(Some(gpu)),layer_ui::new_drawing(64,48,&english).unwrap(),None,[640,480],layer_ui::Platform::Android,english.clone()).unwrap();
+        let session=UiSession::from_project_localized(Renderer(Some(gpu)),layer_ui::new_drawing(64,48,&english).unwrap(),layer_ui::BeginSource::Clean,[640,480],layer_ui::Platform::Android,english.clone()).unwrap();
         let admission=layer_ui::DocumentSessions::<()>::default().admission(&session.retained_document_tiles());
         let mut environment=OpenEnvironment::capture(&session,admission,RendererOptions::default()).unwrap();
         environment.asset_writer=None;
@@ -288,7 +296,7 @@ mod tests {
         use layer_core::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileBlob,TileKey,TILE_SIZE};
         let english=layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
         let gpu=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let session=UiSession::from_project_localized(Renderer(Some(gpu.into())),layer_ui::new_drawing(64,48,&english).unwrap(),None,[640,480],layer_ui::Platform::Mac,english.clone()).unwrap();
+        let session=UiSession::from_project_localized(Renderer(Some(gpu.into())),layer_ui::new_drawing(64,48,&english).unwrap(),layer_ui::BeginSource::Clean,[640,480],layer_ui::Platform::Mac,english.clone()).unwrap();
         let admission=layer_ui::DocumentSessions::<()>::default().admission(&session.retained_document_tiles());
         let mut environment=OpenEnvironment::capture(&session,admission,RendererOptions::default()).unwrap();
         environment.asset_writer=None;
@@ -316,7 +324,7 @@ mod tests {
         let session = UiSession::from_project_localized(
             Renderer(Some(gpu.into())),
             layer_ui::new_drawing(64, 48, &english).unwrap(),
-            None,
+            layer_ui::BeginSource::Clean,
             [64, 64],
             layer_ui::Platform::Mac,
             english.clone(),

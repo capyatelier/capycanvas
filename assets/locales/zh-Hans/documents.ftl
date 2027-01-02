@@ -10,6 +10,10 @@ documents-text-layer-name = 文字
 documents-selection-name = 选区{ $number }
 documents-copy-name = { $name }副本
 documents-close-confirm = 保存对“{ $name }”的更改吗？
+documents-close-several = 保存对 { $count } 幅作品的更改吗？
+documents-discarded = 已将“{ $name }”移到“最近删除”。
+documents-discarded-count = 已将 { $count } 幅作品移到“最近删除”。
+documents-discard-refused = 无法将“{ $name }”移到“最近删除”，作品仍处于打开状态。{ $detail }
 documents-unsaved-description = 不保存就关闭会丢失更改。
 documents-discard = 放弃更改
 documents-new = 新建绘画
@@ -170,6 +174,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name }（已恢复）
 documents-destination-changed = 已保存的绘图已更改或无法访问。请使用“另存为”保留两个副本。
+documents-save-unprotected = 保存前无法保留备份副本。请释放存储空间，然后重新保存。
+documents-save-open-first = “{ $name }”尚未保存。请打开它并选择“保存”。
 
 documents-drawing-name = 名称
 documents-size-heading = 尺寸

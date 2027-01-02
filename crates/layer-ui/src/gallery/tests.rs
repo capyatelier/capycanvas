@@ -91,113 +91,6 @@ fn naming_validates_cross_platform_rules_and_collisions() {
 }
 
 #[test]
-fn pending_import_schedule_writes_only_on_save_and_leave_and_discards_on_close() {
-    let mut pending = GallerySaveSchedule::for_pending_import(1);
-    assert!(!pending.is_staged_untouched());
-    assert!(pending.is_pending_import_untouched());
-    assert!(!pending.is_dirty(1));
-    assert_eq!(pending.next_due_ms(1), None);
-    assert_eq!(pending.request_write(GallerySaveTrigger::CloseTab, 1, 500_000), GalleryWriteDisposition::Skip);
-    assert_eq!(pending.request_write(GallerySaveTrigger::SwitchTab, 1, 500_000), GalleryWriteDisposition::Skip);
-    assert_eq!(pending.request_write(GallerySaveTrigger::IdlePause, 1, 500_000), GalleryWriteDisposition::Skip);
-    assert_eq!(pending.request_write(GallerySaveTrigger::Background, 1, 500_000), GalleryWriteDisposition::Skip);
-    assert_eq!(pending.request_write(GallerySaveTrigger::Quit, 1, 500_000), GalleryWriteDisposition::Skip);
-    assert_eq!(pending.request_write(GallerySaveTrigger::ManualSave, 1, 100), GalleryWriteDisposition::WriteNow);
-    assert_eq!(pending.leave_action(1, 100), GalleryLeaveAction::KeepTabAndSave);
-
-    pending.note_edit(1, 1000);
-    assert!(pending.is_pending_import_untouched());
-    assert_eq!(pending.request_write(GallerySaveTrigger::CloseTab, 1, 2000), GalleryWriteDisposition::Skip);
-
-    pending.note_edit(2, 10_000);
-    assert!(!pending.is_pending_import_untouched());
-    assert!(pending.is_dirty(2));
-    assert_eq!(pending.next_due_ms(2), Some(10_000 + GALLERY_IDLE_SAVE_MS));
-    assert_eq!(pending.request_write(GallerySaveTrigger::CloseTab, 2, 10_001), GalleryWriteDisposition::WriteNow);
-    assert_eq!(pending.request_write(GallerySaveTrigger::Background, 2, 10_001), GalleryWriteDisposition::WriteNow);
-    assert_eq!(pending.request_write(GallerySaveTrigger::Quit, 2, 10_001), GalleryWriteDisposition::WriteNow);
-
-    let mut raster = GallerySaveSchedule::for_pending_import(1);
-    raster.note_raster_edit(1, 5_000);
-    assert!(!raster.is_pending_import_untouched());
-    assert!(raster.is_dirty(1));
-    assert_eq!(raster.next_due_ms(1), Some(5_000 + GALLERY_IDLE_SAVE_MS));
-    assert_eq!(raster.request_write(GallerySaveTrigger::CloseTab, 1, 5_001), GalleryWriteDisposition::WriteNow);
-
-    let mut saved = GallerySaveSchedule::for_pending_import(1);
-    saved.begin_write(1);
-    assert!(!saved.is_pending_import_untouched());
-    assert_eq!(saved.finish_write(1, GalleryWriteOutcome::Saved, 1, 200), None);
-    assert_eq!(saved.leave_action(1, 300), GalleryLeaveAction::KeepTabClean);
-}
-
-#[test]
-fn save_schedule_coalesces_pauses_and_discards_untouched_blanks_on_leave() {
-    let mut staged = GallerySaveSchedule::for_staged_blank(1);
-    assert!(staged.is_staged_untouched());
-    assert!(!staged.is_dirty(1));
-    assert_eq!(staged.leave_action(1, 500_000), GalleryLeaveAction::DiscardBlankTab);
-    assert_eq!(staged.request_write(GallerySaveTrigger::Quit, 1, 500_000), GalleryWriteDisposition::Skip);
-    assert_eq!(staged.request_write(GallerySaveTrigger::ManualSave, 1, 100), GalleryWriteDisposition::WriteNow);
-
-    let mut manual = GallerySaveSchedule::for_staged_blank(1);
-    assert_eq!(manual.request_write(GallerySaveTrigger::ManualSave, 1, 100), GalleryWriteDisposition::WriteNow);
-    manual.begin_write(1);
-    assert!(!manual.is_staged_untouched());
-    assert_eq!(manual.finish_write(1, GalleryWriteOutcome::Saved, 1, 200), None);
-    assert_eq!(manual.leave_action(1, 300), GalleryLeaveAction::KeepTabClean);
-
-    staged.note_edit(2, 10_000);
-    assert!(!staged.is_staged_untouched());
-    assert!(staged.is_dirty(2));
-    assert_eq!(staged.next_due_ms(2), Some(10_000 + GALLERY_IDLE_SAVE_MS));
-    staged.note_edit(2, 10_000 + GALLERY_IDLE_SAVE_MS / 2);
-    staged.note_edit(2, 10_000 + GALLERY_IDLE_SAVE_MS);
-    assert_eq!(
-        staged.next_due_ms(2),
-        Some(10_000 + GALLERY_IDLE_SAVE_MS),
-        "repeated polls with unchanged checkpoint must not move the idle deadline"
-    );
-    assert_eq!(
-        staged.request_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS - 1),
-        GalleryWriteDisposition::Skip
-    );
-    assert_eq!(
-        staged.request_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS),
-        GalleryWriteDisposition::WriteNow
-    );
-    assert_eq!(staged.leave_action(2, 10_001), GalleryLeaveAction::KeepTabAndSave);
-    assert_eq!(staged.request_write(GallerySaveTrigger::Background, 2, 10_001), GalleryWriteDisposition::WriteNow);
-    assert_eq!(staged.request_write(GallerySaveTrigger::SwitchTab, 2, 10_001), GalleryWriteDisposition::WriteNow);
-
-    staged.begin_write(2);
-    staged.note_edit(3, 15_000);
-    assert_eq!(staged.leave_action(3, 15_500), GalleryLeaveAction::KeepTabWaitInFlight);
-    assert_eq!(staged.pending_trigger(), Some(GallerySaveTrigger::LeaveToGallery));
-    assert_eq!(
-        staged.request_write(GallerySaveTrigger::Quit, 3, 16_000),
-        GalleryWriteDisposition::DeferUntilInFlightFinishes { wait_for_flush: true }
-    );
-    assert_eq!(staged.pending_trigger(), Some(GallerySaveTrigger::Quit));
-    let follow_up = staged.finish_write(2, GalleryWriteOutcome::Saved, 3, 17_000);
-    assert_eq!(follow_up, Some(GallerySaveTrigger::Quit));
-    assert!(follow_up.unwrap().waits_for_flush());
-    assert!(staged.is_dirty(3));
-
-    let mut written_file_checkpoint = 2u64;
-    if follow_up.is_some() {
-        staged.begin_write(3);
-        written_file_checkpoint = 3;
-        assert_eq!(staged.finish_write(3, GalleryWriteOutcome::Saved, 3, 18_000), None);
-    }
-    assert_eq!(written_file_checkpoint, 3);
-    assert!(!staged.is_dirty(3));
-    assert!(!staged.is_in_flight());
-    assert_eq!(staged.next_due_ms(3), None);
-    assert_eq!(staged.leave_action(3, 500_000), GalleryLeaveAction::KeepTabClean);
-}
-
-#[test]
 fn conflict_policy_never_merges_and_restores_deleted_open_drawings() {
     let a = fp(1);
     let b = fp(2);
@@ -206,38 +99,6 @@ fn conflict_policy_never_merges_and_restores_deleted_open_drawings() {
     assert_eq!(resolve_open_conflict(true, Some(&a), &FileObservation::Present(b.clone())), OpenConflictAction::KeepLocalDirty);
     assert_eq!(resolve_open_conflict(true, Some(&a), &FileObservation::Missing), OpenConflictAction::UseOpenTab);
     assert_eq!(resolve_open_conflict(false, Some(&a), &FileObservation::Unreadable), OpenConflictAction::DeferOffline);
-
-    let mut transient = GallerySaveSchedule::for_opened(1);
-    transient.note_edit(2, 1_000);
-    transient.begin_write(2);
-    assert_eq!(transient.finish_write(2, GalleryWriteOutcome::Failed, 2, 3_000), None);
-    assert_eq!(transient.next_due_ms(2), Some(3_000 + GALLERY_IDLE_SAVE_MS));
-    assert_eq!(transient.request_write(GallerySaveTrigger::IdlePause, 2, 3_000 + GALLERY_IDLE_SAVE_MS), GalleryWriteDisposition::WriteNow);
-    assert_eq!(transient.request_write(GallerySaveTrigger::CloseTab, 2, 3_500), GalleryWriteDisposition::WriteNow);
-
-    let mut waiting = GallerySaveSchedule::for_opened(1);
-    waiting.note_edit(2, 1_000);
-    waiting.begin_write(2);
-    assert_eq!(waiting.request_write(GallerySaveTrigger::Quit, 2, 2_500), GalleryWriteDisposition::DeferUntilInFlightFinishes { wait_for_flush: true });
-    assert_eq!(waiting.finish_write(2, GalleryWriteOutcome::Waits, 2, 3_000), None);
-    assert_eq!(waiting.pending_trigger(), None);
-    assert_eq!(waiting.next_due_ms(2), None);
-    assert!(waiting.is_dirty(1));
-    assert_eq!(waiting.request_write(GallerySaveTrigger::IdlePause, 2, 500_000), GalleryWriteDisposition::Skip);
-    assert_eq!(waiting.request_write(GallerySaveTrigger::CloseTab, 2, 500_000), GalleryWriteDisposition::Skip);
-    assert_eq!(waiting.request_write(GallerySaveTrigger::ManualSave, 1, 500_000), GalleryWriteDisposition::WriteNow);
-    waiting.note_edit(1, 3_500);
-    assert!(waiting.is_dirty(1));
-    assert_eq!(waiting.next_due_ms(1), Some(3_500 + GALLERY_IDLE_SAVE_MS));
-    waiting.note_edit(3, 4_000);
-    assert_eq!(waiting.next_due_ms(3), Some(4_000 + GALLERY_IDLE_SAVE_MS));
-
-    let mut edited = GallerySaveSchedule::for_opened(1);
-    edited.note_edit(2, 1_000);
-    edited.begin_write(2);
-    edited.note_edit(3, 2_000);
-    assert_eq!(edited.request_write(GallerySaveTrigger::Quit, 3, 2_500), GalleryWriteDisposition::DeferUntilInFlightFinishes { wait_for_flush: true });
-    assert_eq!(edited.finish_write(2, GalleryWriteOutcome::Waits, 3, 3_000), Some(GallerySaveTrigger::Quit));
 }
 
 #[test]
@@ -409,27 +270,34 @@ fn gallery_command_is_placed_in_every_built_in_workspace_menu_and_shortcut() {
 }
 
 #[test]
-fn gallery_drawings_close_without_prompt_while_external_drawings_still_ask() {
-    use crate::{DocumentRequest, HostRequestKind, LayerAction, session::test_support::{layer, session}};
-    let mut gallery_session = session(Platform::Gtk);
-    gallery_session.set_document_origin(DocumentOrigin::Gallery {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new("Study.capy").unwrap(),
-    }).unwrap();
+fn unsaved_gallery_and_external_drawings_both_ask_before_closing() {
+    use crate::{BeginSource, DocumentRequest, HostRequestKind, LayerAction, Place, UiSession, session::test_support::{Recorder, layer, session}};
+    let place = Place::Gallery {
+        reference: GalleryRef {
+            folder: FolderId::primary(),
+            entry: GalleryEntryId::new("Study.capy").unwrap(),
+        },
+        path: None,
+    };
+    let mut gallery_session = UiSession::from_project(
+        Recorder::default(),
+        session(Platform::Gtk).engine().document().clone(),
+        BeginSource::Bound { place, fingerprint: crate::DestinationFingerprint::read(&b"g"[..]).unwrap() },
+        [500, 400],
+        Platform::Gtk,
+    ).unwrap();
     layer(&mut gallery_session, LayerAction::New { group: false, clipped: false });
     assert!(gallery_session.state().document_file.modified);
-    gallery_session.request_document_close().unwrap();
-    assert!(gallery_session.state().document_file.close_ready);
-    assert!(!gallery_session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::ConfirmClose { .. } })));
+    gallery_session.request_document_close().unwrap(); gallery_session.poll_document_close();
+    assert!(!gallery_session.state().document_file.close_ready);
+    assert!(gallery_session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::ConfirmClose { .. } })));
 
     let mut external_session = session(Platform::Gtk);
     layer(&mut external_session, LayerAction::New { group: false, clipped: false });
-    external_session.request_document_close().unwrap();
+    external_session.request_document_close().unwrap(); external_session.poll_document_close();
     assert!(!external_session.state().document_file.close_ready);
     assert!(external_session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::ConfirmClose { .. } })));
 
-    let untitled_state = external_session.capture_session().unwrap().state;
-    assert!(untitled_state.upgrades_to_gallery());
     let legacy_manifest = br#"{"generation":1,"drawings":[],"active":0,"clean_exit":true,"restoring":[],"blocked":[],"last_screen":"gallery"}"#;
     let parsed = crate::SessionManifest::parse(legacy_manifest).unwrap();
     assert!(parsed.clean_exit);
@@ -562,7 +430,7 @@ fn only_an_empty_recently_deleted_shows_an_empty_state() {
         assert!(view.items.is_empty(), "{route:?} has nothing in it");
         view.empty
     };
-    let mut nothing_open = GalleryState { listed: true, ..Default::default() };
+    let mut nothing_open = GalleryState { listed: true, discarded: Some(Ok(Vec::new())), ..Default::default() };
     let mut open = drawing(FolderId::fallback(), "Open.capy", "Open", None, 600);
     open.open_tab = Some(3);
     let mut drawing_open = GalleryState { drawings: vec![open], active_location: Some(FolderId::primary()), ..nothing_open.clone() };
@@ -570,6 +438,9 @@ fn only_an_empty_recently_deleted_shows_an_empty_state() {
     for state in [&nothing_open, &drawing_open] {
         assert!(!shows_empty_state(state, &GalleryRoute::Root), "the top level shows nothing in the middle");
         assert!(shows_empty_state(state, &GalleryRoute::Trash), "Recently deleted shows its empty view");
+        for discarded in [None, Some(Err("storage".into()))] {
+            assert!(!shows_empty_state(&GalleryState { discarded, ..state.clone() }, &GalleryRoute::Trash), "half a list is never called empty");
+        }
     }
     for state in [&mut nothing_open, &mut drawing_open] {
         state.subdirectories = ["Sketches", "Studies", "Studies/Faces"].map(|path| (FolderId::primary(), path.to_owned())).to_vec();
@@ -785,7 +656,7 @@ fn a_photo_picker_turns_import_into_photos_then_files_and_other_hosts_keep_one_i
         let mobile = GalleryView { capabilities: GalleryCapabilities { photo_picker: true, ..Default::default() }, ..GalleryView::default() };
         assert_eq!(entries(&mobile.import_menu(&loc).sections.concat()), sources, "{language:?}");
         let more = mobile.more_menu(&loc);
-        let submenu = &more.sections[0][0];
+        let submenu = &more.sections[1][0];
         assert_eq!((submenu.label.as_str(), &submenu.action), (&*loc.text(MessageId::GALLERY_IMPORT), &None), "{language:?}");
         assert_eq!(entries(&submenu.sections.concat()), sources, "{language:?}: the phone More menu offers the same choices");
         let empty = mobile.empty_space_menu(Platform::Android, &loc).sections.concat();
@@ -794,7 +665,7 @@ fn a_photo_picker_turns_import_into_photos_then_files_and_other_hosts_keep_one_i
 
         let desktop_import = (loc.text(MessageId::GALLERY_ACTION_IMPORT).to_string(), import(GalleryAction::Import));
         let desktop = GalleryView::default();
-        assert_eq!(entries(&desktop.more_menu(&loc).sections[0]), vec![desktop_import.clone()], "{language:?}");
+        assert_eq!(entries(&desktop.more_menu(&loc).sections[1]), vec![desktop_import.clone()], "{language:?}");
         assert!(entries(&desktop.empty_space_menu(Platform::Gtk, &loc).sections.concat()).contains(&desktop_import), "{language:?}");
     }
 }
@@ -1081,6 +952,7 @@ fn sidebar_lists_locations_nested_folders_add_folder_and_cross_location_trash() 
             ("Ink", None, Some(1), 1, false),
             ("Old sketches", Some("USB drive").and(Some("Not connected")), None, 0, true),
             ("Add folder", None, None, 0, false),
+            ("Unsaved", None, Some(0), 0, false),
             ("Recently deleted", None, Some(2), 0, false),
         ]
     );
@@ -1174,9 +1046,9 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
     let multi = state.view(caps, false, &en);
     let multi_menu = multi.item_context_menu(0, Platform::Gtk, &en).unwrap();
     let m_labels: Vec<&str> = multi_menu.sections.iter().flatten().map(|i| i.label.as_str()).collect();
-    assert_eq!(m_labels, vec!["Move to folder…", "Duplicate", "Export…", "Delete"]);
+    assert_eq!(m_labels, vec!["Save", "Discard Changes", "Move to folder…", "Duplicate", "Export…", "Delete"]);
     assert_eq!(
-        multi_menu.sections[1][0].action,
+        multi_menu.sections[2][0].action,
         Some(UiAction::Gallery { action: GalleryAction::DeleteSelected })
     );
 }
@@ -1227,17 +1099,17 @@ fn selection_context_menu_counts_folders_disables_drawing_only_items_and_uses_de
     let empty_folders = state.view(caps, false, &en);
     assert_eq!((empty_folders.selected_count, empty_folders.selected.is_empty()), (2, true));
     let empty_menu = empty_folders.item_context_menu(0, Platform::Gtk, &en).unwrap();
-    assert_eq!(labels(&empty_menu), vec![("Move to folder…", true), ("Duplicate", true), ("Export…", false), ("Delete", true)]);
-    assert_eq!((&empty_menu.sections[0][1].action, &empty_menu.sections[0][2].action, &empty_menu.sections[1][0].action), (&Some(UiAction::Gallery { action: GalleryAction::DuplicateSelected }), &Some(UiAction::Gallery { action: GalleryAction::ShareSelected }), &Some(UiAction::Gallery { action: GalleryAction::DeleteSelected })));
-    assert_eq!(empty_menu.sections[0][0].sections[0].iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["Work"]);
+    assert_eq!(labels(&empty_menu), vec![("Save", false), ("Discard Changes", false), ("Move to folder…", true), ("Duplicate", true), ("Export…", false), ("Delete", true)]);
+    assert_eq!((&empty_menu.sections[1][1].action, &empty_menu.sections[1][2].action, &empty_menu.sections[2][0].action), (&Some(UiAction::Gallery { action: GalleryAction::DuplicateSelected }), &Some(UiAction::Gallery { action: GalleryAction::ShareSelected }), &Some(UiAction::Gallery { action: GalleryAction::DeleteSelected })));
+    assert_eq!(empty_menu.sections[1][0].sections[0].iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["Work"]);
     state.clear_selection();
     state.selected_folders.insert("EmptyA".into());
     state.selected.insert(state.drawings[0].id.clone());
-    assert_eq!(labels(&state.view(caps, false, &en).item_context_menu(0, Platform::Gtk, &en).unwrap()), vec![("Move to folder…", true), ("Duplicate", true), ("Export…", true), ("Delete", true)]);
+    assert_eq!(labels(&state.view(caps, false, &en).item_context_menu(0, Platform::Gtk, &en).unwrap()), vec![("Save", false), ("Discard Changes", false), ("Move to folder…", true), ("Duplicate", true), ("Export…", true), ("Delete", true)]);
     state.selected_folders.insert("Work".into());
     let share_caps = GalleryCapabilities { share_files: true, ..caps };
-    assert!(!state.view(caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[0][2].enabled);
-    assert!(state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[0][2].enabled);
+    assert!(!state.view(caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[1][2].enabled);
+    assert!(state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[1][2].enabled);
     let pending_id = GalleryRef::pending(primary.clone(), DrawingKey::new(7).unwrap());
     state.clear_selection();
     state.pending_drawings.push(GalleryDrawing { id: pending_id.clone(), on_this_device: true, ..drawing(primary.clone(), ".pending-7", "Draft", None, 500) });
@@ -1255,13 +1127,13 @@ fn selection_context_menu_counts_folders_disables_drawing_only_items_and_uses_de
     ].into_iter().map(|s| (primary.clone(), s.into())));
     state.selected_folders.insert("Tall".into());
     state.selected.insert(state.drawings[0].id.clone());
-    let sub = state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[0][0].sections.clone();
+    let sub = state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[1][0].sections.clone();
     assert!(sub.len() == 2 && sub[0].iter().any(|i| i.label == "D1 / D2 / D3 / D4 / D5") && !sub[0].iter().any(|i| i.label.contains("D6") || i.label.starts_with("Tall")));
     state.route = GalleryRoute::Stack { name: "D1/D2/D3/D4/D5".into() };
     state.clear_selection();
     state.selected_folders.insert("D1/D2/D3/D4/D5/Tall".into());
     state.selected.insert(state.drawings[0].id.clone());
-    assert_eq!(state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[0][0].sections.len(), 1);
+    assert_eq!(state.view(share_caps, false, &en).selection_context_menu(Platform::Gtk, &en).unwrap().sections[1][0].sections.len(), 1);
     state.route = GalleryRoute::Root;
     state.clear_selection();
     state.subdirectories.push((primary.clone(), "Max/2/3/4/5/6/7/8".into()));
@@ -1272,7 +1144,7 @@ fn selection_context_menu_counts_folders_disables_drawing_only_items_and_uses_de
     state.clear_selection();
     state.route = GalleryRoute::Stack { name: "Max/2/3/4/5/6/7/8".into() };
     state.drawings.push(drawing(primary.clone(), "Max/2/3/4/5/6/7/8/Deep.capy", "Deep", Some("Max/2/3/4/5/6/7/8"), 600));
-    assert_eq!(state.view(share_caps, false, &en).item_context_menu(0, Platform::Gtk, &en).unwrap().sections[0][3].sections.len(), 1);
+    assert_eq!(state.view(share_caps, false, &en).item_context_menu(0, Platform::Gtk, &en).unwrap().sections[1][2].sections.len(), 1);
     state.route = GalleryRoute::Root;
     let moved_from = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Work/One.capy").unwrap() };
     let moved_to = GalleryRef { folder: primary, entry: GalleryEntryId::new("EmptyA/Work/One.capy").unwrap() };
@@ -1793,7 +1665,7 @@ fn selected_folders_count_as_tiles_offer_ungroup_and_ungrouping_keeps_the_folder
     assert_eq!(view.selected_count, 1, "a folder counts as one selected tile");
     assert_eq!(view.selected.len(), 2, "bulk actions act on the folder's drawings");
     assert!(view.bulk_actions.iter().any(|a| a.kind == GalleryBulkActionKind::Ungroup && a.label == "Ungroup"));
-    assert!(view.bulk_overflow_menu(&en).sections[0].iter().any(|item| item.label == "Ungroup"));
+    assert!(view.bulk_overflow_menu(false, &en).sections[1].iter().any(|item| item.label == "Ungroup"));
 
     state.route = GalleryRoute::Stack { name: "Work".into() };
     assert_eq!(names(&state), ["P", "Q"]);
@@ -2007,17 +1879,8 @@ fn drop_action_resolves_locations_folders_back_cards_and_rejects_mixed_or_invali
         cover_size: None,
         behind: Vec::new(),
         modified_ms: 10,
-        has_open_tab: false,
+        status: None,
         has_on_this_device: false,
-    });
-    let saving_card = GalleryItem::Saving(GallerySaving {
-        key: DrawingKey::new(1).unwrap(),
-        name: "Saving".into(),
-        stack: Some("Studies".into()),
-        folder: added.clone(),
-        canvas_size: None,
-        modified_ms: 10,
-        on_this_device: false,
     });
 
     let added_sub = GalleryView {
@@ -2054,7 +1917,6 @@ fn drop_action_resolves_locations_folders_back_cards_and_rejects_mixed_or_invali
         added_sub.drop_action(&one_drawing, GalleryDropTarget::Card(&stack_card)),
         Some(GalleryAction::Stack { targets: vec![sketch.clone()], into_stack: Some("Studies/Sub".into()) })
     );
-    assert_eq!(added_sub.drop_action(&one_drawing, GalleryDropTarget::Card(&saving_card)), None);
     assert_eq!(
         added_sub.drop_action(&one_drawing, GalleryDropTarget::Back),
         Some(GalleryAction::Unstack { targets: vec![sketch.clone()] })
@@ -2115,4 +1977,299 @@ fn drop_action_resolves_locations_folders_back_cards_and_rejects_mixed_or_invali
         kind: GallerySidebarKind::Location { folder: Some(added), removable: true },
     };
     assert_eq!(GalleryDropTarget::from_sidebar(&unavailable), None);
+}
+
+fn unsaved_tab(tab: u64, name: &str, uri: Option<&str>) -> UnsavedTab {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut file = crate::DocumentFileState::localized(&en);
+    file.location = uri.map(|uri| crate::DocumentLocation { uri: uri.into(), name: name.into() });
+    file.unsaved_name = uri.is_none().then(|| name.to_owned());
+    file.modified = true;
+    UnsavedTab { saving: false, version: PictureVersion::of_tab(&file), card: GalleryDrawing::in_tab(tab, &file, [640, 480], &en) }
+}
+
+fn gallery_with_open_drawings() -> GalleryState {
+    let home = FolderId::primary();
+    let opened = |path: &str, name: &str, stack: Option<&str>, tab: u64| GalleryDrawing { open_tab: Some(tab), ..drawing(home.clone(), path, name, stack, 100 - tab) };
+    GalleryState {
+        listed: true,
+        drawings: vec![
+            opened("Clean.capy", "Clean", None, 1),
+            opened("Jobs/Work/Sky.capy", "Sky", Some("Jobs/Work"), 2),
+            opened("Jobs/Tree.capy", "Tree", Some("Jobs"), 3),
+            drawing(home.clone(), "Jobs/Closed.capy", "Closed", Some("Jobs"), 40),
+            opened("Ideas/Fox.capy", "Fox", Some("Ideas"), 4),
+            drawing(home.clone(), "Rest/Moon.capy", "Moon", Some("Rest"), 30),
+        ],
+        unsaved_tabs: vec![unsaved_tab(7, "Untitled 7", None), unsaved_tab(2, "Sky", None), unsaved_tab(5, "Sky", Some("/media/card/Trip/Sky.capy"))],
+        ..located(&[(GalleryFolderKind::Documents { folder_name: None }, GalleryAccessState::Ready)], GalleryRoute::Root)
+    }
+}
+
+fn names(view: &GalleryView) -> Vec<&str> { view.items.iter().map(GalleryItem::name).collect() }
+
+fn labels(menu: &ContextMenu) -> Vec<Vec<(&str, bool)>> {
+    menu.sections.iter().map(|items| items.iter().map(|item| (item.label.as_str(), item.enabled)).collect()).collect()
+}
+
+fn gallery_actions(menu: &ContextMenu) -> Vec<GalleryAction> {
+    menu.sections.iter().flatten().filter_map(|item| match &item.action { Some(UiAction::Gallery { action }) => Some(action.clone()), _ => None }).collect()
+}
+
+#[test]
+fn a_card_and_every_folder_around_it_show_its_highest_status() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    let statuses = |state: &GalleryState| {
+        let view = state.view(GalleryCapabilities::default(), false, &en);
+        view.items.iter().map(|item| (item.name().to_owned(), view.status(item))).collect::<BTreeMap<_, _>>()
+    };
+    let expected = |rows: &[(&str, Option<GalleryStatus>)]| rows.iter().map(|(name, status)| ((*name).to_owned(), *status)).collect::<BTreeMap<_, _>>();
+    let (open, unsaved) = (Some(GalleryStatus::Open), Some(GalleryStatus::Unsaved));
+    assert_eq!(statuses(&state), expected(&[("Clean", open), ("Jobs", unsaved), ("Ideas", open), ("Rest", None)]));
+    state.route = GalleryRoute::Stack { name: "Jobs".into() };
+    assert_eq!(statuses(&state), expected(&[("Work", unsaved), ("Tree", open), ("Closed", None)]));
+    state.route = GalleryRoute::Root;
+    state.unsaved_tabs.clear();
+    assert_eq!(statuses(&state)["Jobs"], open, "saving the drawing leaves its folder with an open drawing");
+}
+
+#[test]
+fn unsaved_lists_every_changed_tab_in_tab_order_with_its_count_and_tells_equal_names_apart() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    let entry = |view: &GalleryView| view.sidebar.iter().map(|e| (e.label.clone(), e.count)).rev().take(2).collect::<Vec<_>>();
+    assert_eq!(entry(&state.view(Default::default(), false, &en)), [("Recently deleted".into(), Some(0)), ("Unsaved".into(), Some(3))]);
+    assert!(state.view(Default::default(), false, &en).places.is_empty(), "a folder shows its drawings as before");
+
+    state.enter_unsaved();
+    let view = state.view(Default::default(), false, &en);
+    assert_eq!(names(&view), ["Untitled 7", "Sky", "Sky"]);
+    assert_eq!(view.title(), "Unsaved (3)");
+    assert!(view.items.iter().all(|item| view.status(item) == Some(GalleryStatus::Unsaved)));
+    let place = |index: usize| match &view.items[index] { GalleryItem::Drawing(drawing) => view.places.get(&drawing.id).map(String::as_str), _ => None };
+    assert_eq!([place(0), place(1), place(2)], [None, Some("Jobs / Work"), Some("Trip")]);
+    assert_eq!(view.items[1], GalleryItem::Drawing(state.drawings[1].clone()), "a listed drawing keeps its own card");
+
+    state.unsaved_tabs.clear();
+    let view = state.view(Default::default(), false, &en);
+    assert_eq!((view.title(), view.empty, view.items.len()), ("Unsaved (0)", true, 0));
+    state.listed = false;
+    assert!(!state.view(Default::default(), false, &en).empty, "an unread Gallery doesn't say that nothing is unsaved");
+}
+
+#[test]
+fn a_picture_belongs_to_the_revision_of_a_changed_tab_or_to_the_file() {
+    let state = gallery_with_open_drawings();
+    let (sky, tree) = (&state.drawings[1], &state.drawings[2]);
+    let version = |drawing: &GalleryDrawing| drawing.thumb(&state.unsaved_tabs).map(|thumb| thumb.version);
+    assert_eq!(version(sky), Some(state.unsaved_tabs[1].version));
+    assert_eq!(version(tree), Some(PictureVersion::File { modified_ms: tree.modified_ms, bytes: tree.bytes }));
+    assert_eq!(version(&state.unsaved_tabs[0].card), Some(state.unsaved_tabs[0].version), "a drawing without a file has a picture too");
+    assert_eq!(GalleryDrawing { open_tab: None, ..state.unsaved_tabs[0].card.clone() }.thumb(&state.unsaved_tabs), None);
+    assert_ne!(unsaved_tab(2, "Sky", None).version, state.unsaved_tabs[1].version, "another session with as many changes is another picture");
+    let root = state.view(Default::default(), false, &Localizer::shared(UiLanguage::English));
+    let jobs = root.items.iter().find_map(|item| match item { GalleryItem::Stack(stack) if stack.name == "Jobs" => Some(stack), _ => None }).unwrap();
+    assert!(jobs.cover.iter().chain(jobs.behind.iter().map(|(thumb, _)| thumb)).any(|thumb| Some(thumb.version) == version(sky)), "a folder shows the same picture");
+}
+
+#[test]
+fn an_outside_file_without_a_folder_shows_its_name_and_a_new_drawing_says_it_is_unsaved() {
+    assert_eq!(unsaved_tab(1, "Sky.psd", Some("content://picker/42")).card.stack.as_deref(), Some("Sky.psd"));
+    assert_eq!(unsaved_tab(1, "Untitled", None).card.stack.as_deref(), Some("Unsaved drawing"));
+}
+
+#[test]
+fn an_unsaved_drawing_in_a_folder_that_is_offline_stays_listed() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    state.folders[0].access = GalleryAccessState::Unreachable;
+    state.drawings.clear();
+    state.enter_unsaved();
+    assert_eq!(names(&state.view(Default::default(), false, &en)), ["Untitled 7", "Sky", "Sky"]);
+}
+
+#[test]
+fn leaving_unsaved_returns_to_the_folder_before_it_and_the_gallery_reopens_there() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    let jobs = GalleryRoute::Stack { name: "Jobs".into() };
+    state.route = jobs.clone();
+    state.enter_unsaved();
+    state.enter_unsaved();
+    assert_eq!(state.route, GalleryRoute::Unsaved { back: Box::new(jobs.clone()) });
+    let view = state.view(Default::default(), false, &en);
+    assert_eq!(path_labels(&view), ["Unsaved (3)"]);
+    assert_eq!(view.path_action(0, true), Some(GalleryPathAction::OpenFolderMenu));
+    assert_eq!(state.last_view(), LastView::Gallery { location: None, route: jobs.clone() });
+    state.leave_route();
+    assert_eq!(state.route, jobs);
+    state.leave_route();
+    assert_eq!(state.route, GalleryRoute::Root);
+
+    state.route = GalleryRoute::Stack { name: "Rest".into() };
+    state.enter_unsaved();
+    state.drawings.retain(|drawing| drawing.name != "Moon");
+    state.leave_route();
+    assert_eq!(state.route, GalleryRoute::Root, "a folder that went away meanwhile leaves the nearest one");
+}
+
+#[test]
+fn coming_back_from_an_unsaved_drawing_stays_in_unsaved_until_it_is_saved() {
+    let mut state = gallery_with_open_drawings();
+    let sky = state.drawings[1].id.clone();
+    state.enter_unsaved();
+    state.screen = ScreenMode::Canvas;
+    state.return_to_drawing_folder(&sky);
+    assert!(state.route.is_unsaved());
+    state.unsaved_tabs.clear();
+    state.return_to_drawing_folder(&sky);
+    assert_eq!(state.route, GalleryRoute::Stack { name: "Jobs/Work".into() });
+}
+
+#[test]
+fn unsaved_offers_no_new_import_reorder_or_drop() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    state.enter_unsaved();
+    let view = state.view(Default::default(), false, &en);
+    let save_all = vec![vec![("Save All", true)]];
+    assert_eq!(labels(&view.more_menu(&en)), save_all);
+    assert_eq!(labels(&view.empty_space_menu(Platform::Gtk, &en)), save_all);
+    assert_eq!(labels(&view.current_folder_menu(Platform::Gtk, &en).unwrap()), save_all);
+    assert_eq!(new_folder_action(&state.route, None), None);
+    let sky = view.items[1].key().unwrap();
+    assert!(!state.reorder(std::slice::from_ref(&sky), None));
+    assert_eq!(view.drop_action(&[sky], GalleryDropTarget::Folder { folder: None, name: "Rest" }), None);
+}
+
+#[test]
+fn a_drawing_menu_offers_save_and_discard_only_for_unsaved_changes() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    let menu = |state: &GalleryState, name: &str| {
+        let view = state.view(Default::default(), false, &en);
+        let index = view.items.iter().position(|item| item.name() == name).unwrap();
+        view.item_context_menu(index, Platform::Gtk, &en).unwrap()
+    };
+    assert_eq!(labels(&menu(&state, "Clean"))[0], [("Open", true), ("Save", false), ("Discard Changes", false)]);
+    assert!(!labels(&menu(&state, "Jobs")).concat().iter().any(|(label, _)| ["Save", "Discard Changes"].contains(label)), "a folder's own menu stays as it was");
+    state.route = GalleryRoute::Stack { name: "Jobs/Work".into() };
+    let sky = vec![state.drawings[1].id.clone()];
+    let changed = menu(&state, "Sky");
+    assert_eq!(labels(&changed)[0], [("Open", true), ("Save", true), ("Discard Changes", true)]);
+    assert_eq!(labels(&changed)[1][0], ("Rename", true));
+    assert_eq!(gallery_actions(&changed)[1..3], [GalleryAction::Save { targets: sky.clone() }, GalleryAction::DiscardChanges { targets: sky }]);
+    state.enter_unsaved();
+    assert_eq!(labels(&menu(&state, "Untitled 7")), [[("Open", true), ("Save", true), ("Discard Changes", true)]]);
+}
+
+#[test]
+fn the_discard_question_names_one_drawing_or_counts_them_and_mentions_new_ones() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    let stamp = crate::EditorStamp { editor: 1, checkpoint: 1, paint: None, undo: vec![0], redo: vec![] };
+    let asked = |tabs: &[u64]| tabs.iter().map(|&tab| (tab, stamp.clone())).collect::<Vec<_>>();
+    let ask = |state: &mut GalleryState, tabs: &[u64], never_saved| {
+        state.open_discard_prompt(asked(tabs), "Sky".into(), never_saved);
+        state.view(Default::default(), false, &en).import_file_prompt.unwrap()
+    };
+    let one = ask(&mut state, &[2], false);
+    assert_eq!((one.title.as_str(), one.message.as_str()), ("Discard changes to “Sky”?", ""));
+    assert_eq!((one.confirm_label.as_str(), one.cancel_label.as_str(), one.destructive), ("Discard Changes", "Cancel", true));
+    let several = ask(&mut state, &[2, 7], true);
+    assert_eq!((several.title.as_str(), several.message.as_str()), ("Discard changes to 2 drawings?", "Drawings that have never been saved will close."));
+    let GalleryAction::ConfirmDiscard { id: first } = one.confirm else { panic!() };
+    let GalleryAction::CancelDiscard { id } = several.cancel else { panic!() };
+    assert_eq!((state.take_discard_prompt(first), state.take_discard_prompt(id), state.take_discard_prompt(id)), (None, Some(asked(&[2, 7])), None));
+}
+
+#[test]
+fn a_selection_saves_and_discards_only_its_unsaved_drawings_once_each() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    let [clean, sky] = [0, 1].map(|index| state.drawings[index].id.clone());
+    let folder = |name: &str| GalleryItemKey::Folder { name: name.into() };
+    let head = |state: &GalleryState| {
+        let view = state.view(Default::default(), false, &en);
+        let menus = [view.bulk_overflow_menu(true, &en), view.bulk_overflow_menu(false, &en), view.selection_context_menu(Platform::Gtk, &en).unwrap()];
+        for menu in &menus {
+            assert_eq!(gallery_actions(menu)[..2], [GalleryAction::Save { targets: view.selected_unsaved.clone() }, GalleryAction::DiscardChanges { targets: view.selected_unsaved.clone() }]);
+        }
+        assert_eq!(labels(&menus[0]).len(), 1, "the wide bar's More holds only what the bar has no button for");
+        (view.selected_unsaved.clone(), labels(&menus[1])[0].iter().map(|(_, enabled)| *enabled).collect::<Vec<_>>())
+    };
+    state.start_selecting(GalleryItemKey::Drawing { target: clean });
+    assert_eq!(head(&state), (vec![], vec![false, false]));
+    state.selected_folders.insert("Rest".into());
+    assert_eq!(head(&state).0, [], "a folder without changes adds nothing");
+    state.selected_folders.insert("Jobs".into());
+    state.selected.insert(sky.clone());
+    assert_eq!(head(&state), (vec![sky], vec![true, true]));
+    state.clear_selection();
+    state.start_selecting(folder("Ideas"));
+    assert_eq!(head(&state).0, []);
+
+    let view = state.view(Default::default(), false, &en);
+    assert_eq!(labels(&view.bulk_overflow_menu(false, &en)).concat().iter().map(|(label, _)| *label).collect::<Vec<_>>(), ["Save", "Discard Changes", "Duplicate", "Ungroup", "Select All"]);
+    assert_eq!(labels(&view.selection_context_menu(Platform::Gtk, &en).unwrap()).concat().iter().map(|(label, _)| *label).collect::<Vec<_>>()[..4], ["Save", "Discard Changes", "Move to folder…", "Duplicate"]);
+}
+
+#[test]
+fn save_is_dimmed_while_it_would_do_nothing_and_a_batch_shows_its_progress() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    state.enter_unsaved();
+    let enabled = |state: &mut GalleryState, saving: usize, batch: Option<[usize; 2]>| {
+        for (index, tab) in state.unsaved_tabs.iter_mut().enumerate() { tab.saving = index < saving; }
+        state.save_progress = batch;
+        let view = state.view(Default::default(), false, &en);
+        let rows = |targets: &[GalleryRef]| view.save_items(targets, &en).iter().map(|item| item.enabled).collect::<Vec<_>>();
+        let all: Vec<_> = state.unsaved_drawings().map(|drawing| drawing.id.clone()).collect();
+        (rows(&all[..1]), rows(&all), view.can_save_all())
+    };
+    assert_eq!(enabled(&mut state, 0, None), (vec![true, true], vec![true, true], true));
+    assert_eq!(enabled(&mut state, 1, None), (vec![false, false], vec![true, false], true));
+    assert_eq!(enabled(&mut state, 3, None), (vec![false, false], vec![false, false], false));
+    assert_eq!(enabled(&mut state, 0, Some([1, 3])), (vec![true, true], vec![false, true], false));
+
+    let importing = GalleryImportProgressState { batch_id: 1, completed: 0, total: 2, current_name: "B.png".into(), quiet: false };
+    state.import_progress = Some(importing);
+    let strip = |state: &GalleryState| state.view(Default::default(), false, &en).import_progress.map(|progress| (progress.label, progress.cancel));
+    assert_eq!(strip(&state), Some(("Saving 2 of 3".into(), GalleryAction::CancelSaves)));
+    state.save_progress = None;
+    assert_eq!(strip(&state), Some(("Converting 1 of 2".into(), GalleryAction::CancelImport)));
+}
+
+#[test]
+fn selecting_in_unsaved_keeps_drawings_without_a_file_and_offers_only_save_discard_and_select_all() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    state.enter_unsaved();
+    state.select_mode = true;
+    state.select_all_visible();
+    state.prune_selection();
+    let view = state.view(Default::default(), false, &en);
+    assert_eq!((view.selected_count, view.selected_unsaved.len()), (3, 3));
+    assert!(view.bulk_actions.is_empty());
+    let menu = view.bulk_overflow_menu(false, &en);
+    assert_eq!(labels(&menu), [vec![("Save", true), ("Discard Changes", true)], vec![("Select All", true)]]);
+    assert_eq!(view.item_context_menu(0, Platform::Gtk, &en), Some(menu));
+    state.unsaved_tabs.clear();
+    state.prune_selection();
+    assert!(state.selected.is_empty(), "a saved drawing leaves the selection with the view");
+}
+
+#[test]
+fn the_compact_more_menu_starts_with_unsaved_and_save_all() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    let head = |state: &GalleryState| {
+        let menu = state.view(Default::default(), false, &en).more_menu(&en);
+        (labels(&menu)[0].iter().map(|(label, on)| ((*label).to_owned(), *on)).collect::<Vec<_>>(), gallery_actions(&menu)[..2].to_vec(), menu.sections[1][0].label.clone())
+    };
+    let actions = vec![GalleryAction::EnterUnsaved, GalleryAction::SaveAll];
+    assert_eq!(head(&state), (vec![("Unsaved (3)".into(), true), ("Save All".into(), true)], actions.clone(), "Import…".into()));
+    state.unsaved_tabs.clear();
+    assert_eq!(head(&state), (vec![("Unsaved (0)".into(), true), ("Save All".into(), false)], actions, "Import…".into()));
 }

@@ -23,12 +23,11 @@ fn workspace_host(platform: Platform, preset: WorkspacePreset) -> NativeHost {
     *host.session = UiSession::from_project(
         Renderer::default(),
         layer_ui::new_drawing(width, height, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap(),
-        None,
+        layer_ui::BeginSource::Clean,
         [2400, 1800],
         platform,
     )
     .unwrap();
-    host.session.set_document_replacement(true);
     // Match the settled app's task workspace and working tools. Bare C-ABI
     // creation precedes the coordinator's adoption and omits its menu routes.
     let layout = preset.layout(platform);

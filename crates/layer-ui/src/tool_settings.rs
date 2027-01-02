@@ -4378,7 +4378,7 @@ mod tests {
         let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone();
         let mut doc = s.engine().document().clone();
         doc.set_paper_texture(rough);
-        let s2 = crate::UiSession::from_project(crate::session::test_support::StampRecorder::default(), doc, None, [256, 256], crate::Platform::Gtk).unwrap();
+        let s2 = crate::UiSession::from_project(crate::session::test_support::StampRecorder::default(), doc, crate::BeginSource::Clean, [256, 256], crate::Platform::Gtk).unwrap();
         let pad_key_2 = s2.preview_key_with(crate::toolbar_preview::StampPurpose::Pad, applied.clone(), None);
         let swatch_key_2 = s2.preview_key_with(crate::toolbar_preview::StampPurpose::Swatch(107), applied, None);
         assert_ne!(pad_key_1.2, pad_key_2.2, "pad key must track bound document paper surface");

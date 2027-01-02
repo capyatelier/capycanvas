@@ -2107,7 +2107,22 @@ fn discard_close_releases_claims_without_saving_and_resume_cancels() {
     assert!(stored.claim.is_none());
     assert_eq!(stored.entity, saved.entity);
     f.input(serde_json::json!({"type":"resume"}));
-    assert!(f.controller.view.closed, "a finished close cannot be resumed");
+    assert!(!f.controller.view.closed);
+    f.input(serde_json::json!({"type":"close"}));
+    assert!(f.controller.view.closing && !f.controller.view.closed && f.controller.view.error.is_some(), "an answer that drops the layout counts for one close");
+}
+
+#[test]
+fn a_window_that_stays_open_after_its_workspace_closed_claims_it_again() {
+    let mut f = Fixture::new();
+    let id = f.controller.view.id.clone().unwrap();
+    f.input(serde_json::json!({"type":"close"}));
+    assert!(f.controller.view.closed);
+    assert!(pollster::block_on(f.controller.manager.load(&id)).unwrap().claim.is_none());
+    f.input(serde_json::json!({"type":"resume"}));
+    f.pump();
+    assert!(!f.controller.view.closed && f.controller.manager.lease_valid(f.backend.now.get()));
+    assert!(pollster::block_on(f.controller.manager.load(&id)).unwrap().claim.is_some());
 }
 
 #[test]

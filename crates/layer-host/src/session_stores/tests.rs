@@ -472,12 +472,11 @@ fn restored_stamp_is_committed_at_ui_adoption() {
             else {panic!("stored session must restore")};
         assert!(!fixture.stores.is_current(1, &stamp));
         let mut session = layer_ui::UiSession::from_project(crate::Renderer::default(), restore.document().clone(),
-            None, [256; 2], layer_ui::Platform::Gtk).unwrap();
+            layer_ui::BeginSource::Clean, [256; 2], layer_ui::Platform::Gtk).unwrap();
         let mut window=layer_ui::UiSession::from_project(crate::Renderer::default(),restore.document().clone(),
-            None,[256;2],layer_ui::Platform::Gtk).unwrap();
+            layer_ui::BeginSource::Clean,[256;2],layer_ui::Platform::Gtk).unwrap();
         window.set_viewport([1706.6666,1018.6667],[2560,1528]).unwrap();
-        let observed = restore.state.destination.clone();
-        session.restore_session(*restore, false, observed).unwrap();
+        session.restore_session(*restore, false, false).unwrap();
         session.inherit_restored_window_state(&window).unwrap();
         session.set_viewport([1706.6666,1018.6667],[2560,1528]).unwrap();
         assert!(fixture.stores.0.state.lock().unwrap().drawings[binding.key()].committed.is_some());
@@ -854,6 +853,27 @@ fn imports_captured_before_storage_installation_keep_ram_and_use_one_stable_bind
     assert!(matches!(write.as_mut().poll(&mut context),Poll::Ready(Ok(()))));
     assert_eq!(session.engine().document().memory().storage().unwrap().path(),binding.path());
     assert!(source.tiles.values().all(|tile|tile.resident_bytes()==0));
+}
+#[test]
+fn a_drawing_that_outlives_its_store_gets_one_new_store_for_its_key_and_its_pictures() {
+    use std::{future::Future,task::{Context,Poll,Waker}};
+    let fixture=Fixture::new();
+    let mut document=layer_core::Document::new(PortableId::random(),32,32,layer_core::DocumentNames {paint:"Photo".into(),paper:"Paper".into()});
+    let layer_core::SourceTarget::Paint(paint)=document.working.target.unwrap() else {unreachable!()};
+    let source=layer_core::color::source::rgba8_source([32,32],|x,y|[x as u8,y as u8,127,255]);
+    document.artwork.paint.get_mut(paint).unwrap().base=Some(layer_core::authored::PaintBase::new(source.into()));
+    let session=layer_ui::UiSession::new(Photos(document.composition().color),document,[32,32],layer_ui::Platform::Android).unwrap();
+    let ended=fixture.stores.install_storage(1,&session).unwrap();
+    fixture.stores.release_key(ended.key());assert!(ended.is_ended());
+    let binding=fixture.stores.install_storage(1,&session).unwrap();
+    assert_ne!(binding.key(),ended.key());
+    assert_eq!(fixture.stores.bind(1,None).unwrap().path(),binding.path());
+    assert_eq!(session.engine().document().memory().storage().unwrap().path(),binding.path());
+    let writer=session.image_import_writer().unwrap();
+    let mut write=std::pin::pin!(writer.store_document(session.engine().document()));let mut context=Context::from_waker(Waker::noop());
+    assert!(write.as_mut().poll(&mut context).is_pending());fixture.run();
+    assert!(matches!(write.as_mut().poll(&mut context),Poll::Ready(Ok(()))));
+    assert!(binding.path().exists() && !ended.path().exists());
 }
 #[test]
 fn new_tabs_share_registration_or_bind_directly_without_changing_captured_identity() {
@@ -1358,7 +1378,7 @@ fn compaction_yields_its_queue_position_to_restore_pressure_and_checkpoint() {
     let (capture,stamp,_,_)=capture();let mut pending=Pending::default();
     let request=|work|Request {work,replies:Vec::new()};
     assert!(pending.push(request(Work::Compact)).is_empty());
-    assert!(pending.push(request(Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced:false})).is_empty());
+    assert!(pending.push(request(Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced:false,attempt:None})).is_empty());
     assert!(pending.push(request(Work::Pressure(Vec::new()))).is_empty());
     assert!(pending.push(request(Work::Restore {limits:ProjectLimits::default(),purpose:RestorePurpose::Continue})).is_empty());
     assert!(matches!(pending.take().unwrap().work,Work::Restore {..}));
@@ -1796,9 +1816,8 @@ fn close_keep_and_reopen_skips_on_adopted() {
         Some(Err(err)) => panic!("expected a whole drawing, got Err: {err}"),
         _ => panic!("expected a whole drawing"),
     };
-    let mut ui = layer_ui::UiSession::from_project(crate::Renderer::default(), restore.document().clone(), None, [256; 2], layer_ui::Platform::Gtk).unwrap();
-    let observed = restore.state.destination.clone();
-    ui.restore_session(*restore, false, observed).unwrap();
+    let mut ui = layer_ui::UiSession::from_project(crate::Renderer::default(), restore.document().clone(), layer_ui::BeginSource::Clean, [256; 2], layer_ui::Platform::Gtk).unwrap();
+    ui.restore_session(*restore, false, false).unwrap();
     assert!(!fixture.stores.is_current(2, &stamp), "strict restore must skip on_adopted");
     assert!(fixture.stores.checkpoint_due(2, ui.session_stamp(), false).unwrap());
     let _ = b2;
@@ -1999,4 +2018,66 @@ fn unaliased_photo_and_fork_imports_write_two_batches_before_adoption_then_end_o
         CLOSING_KEY
     );
     drop(pasted_clone);
+}
+
+#[test]
+fn a_waiting_save_is_proven_only_by_a_copy_that_names_its_attempt() {
+    for (next, captured) in [("Newer", true), ("Not captured yet", false)] {
+        let fixture = Fixture::new(); let (capture, stamp, retained, _) = capture();
+        let (frozen, frozen_stamp) = named(&capture, &stamp, "Frozen");
+        let file = DestinationFingerprint::read(&b"frozen"[..]).unwrap();
+        fixture.stores.observe(1, frozen_stamp.clone(), 0, true).unwrap();
+        let running = fixture.stores.pressure(1, retained).unwrap();
+        let binding = fixture.stores.bind(1, None).unwrap();
+        let drawing = layer_ui::session_recovery::SessionDrawing { id: 1, key: binding.key().to_owned() };
+        let mut protect = std::pin::pin!(fixture.stores.freeze_save(1).unwrap().protect(DoubtTarget::Unknown, file.clone(), Capture { drawing, capture: frozen, stamp: frozen_stamp }));
+        let mut context = std::task::Context::from_waker(Waker::noop());
+        assert!(protect.as_mut().poll(&mut context).is_pending());
+
+        let (newer, newer_stamp) = named(&capture, &stamp, next);
+        fixture.stores.observe(1, newer_stamp.clone(), 1, true).unwrap();
+        let ordinary = captured.then(|| fixture.stores.checkpoint(1, newer, newer_stamp, false).unwrap());
+        while !fixture.queue.lock().unwrap().is_empty() { fixture.run(); }
+        assert!(running.try_take().unwrap().is_ok());
+        assert!(ordinary.is_none_or(|reply| matches!(reply.try_take(), Some(Ok(StoreResult::Checkpoint(_))))));
+        let Poll::Ready(proof) = protect.as_mut().poll(&mut context) else { panic!("the save waits after the last job") };
+        assert_eq!(proof.unwrap().is_some(), captured, "{next}");
+
+        let copy = pollster::block_on(binding.with_store(async |store| Ok(store.load(ProjectLimits::default(), &AtomicBool::new(false)).await.unwrap()))).unwrap()
+            .map(|copy| serde_json::from_value::<SessionDocumentState>(copy.metadata.value.clone()).unwrap());
+        let doubt = DestinationDoubt { target: DoubtTarget::Unknown, reason: DoubtReason::Unverified { written: vec![file] } };
+        assert_eq!(copy.map(|state| (state.unsaved_name, state.doubt, state.unpublished)), captured.then(|| (Some(next.to_owned()), Some(doubt), true)));
+    }
+}
+
+#[test]
+fn paste_at_checkpoint_zero_is_not_treated_as_at_save() {
+    let fixture = Fixture::new();
+    let doc = layer_core::Document::new(
+        layer_core::PortableId::random(),
+        64,
+        64,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let mut ui = layer_ui::UiSession::from_project(
+        crate::Renderer::default(),
+        doc,
+        layer_ui::BeginSource::Unowned,
+        [256; 2],
+        layer_ui::Platform::Gtk,
+    )
+    .unwrap();
+    ui.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+    let cap_edited = ui.capture_session().unwrap();
+    let stamp_edited = ui.session_stamp();
+    assert_eq!((stamp_edited.checkpoint, stamp_edited.state.saved_checkpoint, stamp_edited.state.unpublished), (1, 0, true));
+    let _binding = fixture.stores.bind(1, None).unwrap();
+    let reply = fixture.stores.checkpoint(1, cap_edited, stamp_edited, true).unwrap();
+    fixture.run();
+    assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
+
+    ui.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::Undo }).unwrap();
+    let stamp_at_zero = ui.session_stamp();
+    assert_eq!((stamp_at_zero.checkpoint, stamp_at_zero.state.saved_checkpoint, stamp_at_zero.state.unpublished), (0, 0, true));
+    assert!(!fixture.stores.checkpoint_due(1, stamp_at_zero, false).unwrap());
 }

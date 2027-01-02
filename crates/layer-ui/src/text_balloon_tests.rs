@@ -1360,7 +1360,7 @@ fn done_on_balloon_keeps_words_whatever_their_font_waits_for() {
         let fonts = Arc::new(LibraryFonts::new(MENU_FONT_FILE));
         fonts.expect_fonts();
         let document = package_roundtrip(drawn.engine.document());
-        let mut s = launched(UiSession::from_project(Recorder::default(), document, None, [800, 600], Platform::Gtk).unwrap());
+        let mut s = launched(UiSession::from_project(Recorder::default(), document, crate::BeginSource::Clean, [800, 600], Platform::Gtk).unwrap());
         s.install_text_layout(&(Arc::new(Answering(Typesetter::new(fonts.clone()), answer)) as Arc<dyn TextLayout>));
         let (layer, item, ..) = saved_texts(&s).remove(0);
         s.edit_text(layer, item, None).unwrap();
@@ -2227,7 +2227,7 @@ fn balloon_resize_waits_for_pending_font_on_release_and_commits_old_words_if_lay
     assert_eq!(pending.engine.document().scene().vector_layer(layer).unwrap(), &before_obj);
 
     let document = package_roundtrip(seeded.engine.document());
-    let mut failing = launched(UiSession::from_project(Recorder::default(), document, None, [800, 600], Platform::Gtk).unwrap());
+    let mut failing = launched(UiSession::from_project(Recorder::default(), document, crate::BeginSource::Clean, [800, 600], Platform::Gtk).unwrap());
     let failing_layout = Answering(Typesetter::new(FONTS.clone()), |_| Some(layer_text::Outcome::Failed(layer_text::ComposeError::InvalidStory("unavailable"))));
     failing.install_text_layout(&(Arc::new(failing_layout) as Arc<dyn TextLayout>));
     let (f_layer, f_pid, _) = balloon_paths(&failing).remove(0);

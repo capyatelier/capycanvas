@@ -73,6 +73,7 @@ pub(crate) struct Recorder {
     pub(crate) object_weights_failed: bool,
     pub(crate) loaded_object_weights: Vec<std::sync::Arc<[u8]>>,
     pub(crate) region_request_refusal: bool,
+    pub(crate) region_reply_refusal: bool,
     pub(crate) selection_cancels: usize,
     pub(crate) look_requests: Vec<layer_render::LookRequest>,
     pub(crate) look_wish: Option<layer_render::LookRequest>,
@@ -361,6 +362,9 @@ impl CanvasRenderer for Recorder {
         Ok(true)
     }
     fn take_region(&mut self) -> Option<Result<layer_render::RegionOutput, Self::Error>> {
+        if std::mem::take(&mut self.region_reply_refusal) {
+            return Some(Err(BackendError(MEMORY_REFUSAL)));
+        }
         let fails = self.region_fails;
         self.region_output.take().or_else(||self.region_reply.take().map(layer_render::RegionOutput::Mask)).map(|reply| if fails { Err(BackendError("readback failed")) } else { Ok(reply) })
     }

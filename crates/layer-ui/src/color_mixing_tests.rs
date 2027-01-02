@@ -682,6 +682,17 @@ fn parking_a_flowing_wash_waits_for_its_own_capture_once() {
 }
 
 #[test]
+fn a_wash_that_dries_while_a_question_waits_is_no_new_step() {
+    let (mut s, _, mut frame) = watercolor_session(false);
+    let asked = s.editor_stamp();
+    let _switch = s.hold_document_switch().unwrap();
+    for _ in 0..10 { if s.can_park_document() { break; } frame(&mut s); }
+    assert!(!s.engine.is_wet() && s.editor_stamp() != asked && s.editor_stamp().same_steps(&asked));
+    invoke(&mut s, CommandId::AddLayer);
+    assert!(!s.editor_stamp().same_steps(&asked));
+}
+
+#[test]
 fn parking_reports_its_failed_capture_after_the_wash_has_ended() {
     let (mut s, target, _) = watercolor_session(false);
     s.renderer_mut().capture_failure = Some("refused");
@@ -844,12 +855,15 @@ fn an_undo_deferred_behind_a_save_ends_its_wash_when_it_runs() {
     invoke(&mut s, CommandId::Undo);
     for _ in 0..10 { if !s.state.requests.is_empty() { break; } frame(&mut s); }
     let id = s.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })).expect("the save reaches the host").id;
-    s.capture_project_save(id, DocumentLocation { uri: "file:///undo.capy".into(), name: "undo.capy".into() }).unwrap();
-    s.complete_document_request(id, Ok(true)).unwrap();
+    s.capture_project_save(id).unwrap();
     let notice = s.last_notice_id();
     for _ in 0..10 { if s.engine.checkpoint() != checkpoint { break; } frame(&mut s); }
-    assert!(s.engine.checkpoint() != checkpoint && s.last_notice_id() == notice, "the deferred Undo runs once its handoff is backed");
+    assert!(s.engine.checkpoint() != checkpoint && s.last_notice_id() == notice, "the deferred Undo runs once the save is frozen");
     assert!(s.renderer_mut().ended.iter().any(|(ended, _)| *ended == target) && !s.engine.is_wet());
+    assert!(s.complete_document_request(id, Ok(true)).is_err());
+    let location = DocumentLocation { uri: "file:///undo.capy".into(), name: "undo.capy".into() };
+    let fp = crate::DestinationFingerprint::read(&b"undo"[..]).unwrap();
+    s.complete_save(id, Some(crate::Place::Outside(location)), crate::FileOutcome::Verified(fp), None).unwrap();
 }
 
 #[test]

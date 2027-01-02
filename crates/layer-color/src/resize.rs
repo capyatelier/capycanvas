@@ -252,14 +252,20 @@ impl AreaPreview {
         self.next += 1;
         Ok(())
     }
+    pub fn extent(&self) -> [u32; 2] {
+        self.extent
+    }
+    /// The pixels from index `from` in rows that no further sample reaches.
+    pub fn finished(&self, from: usize) -> Vec<[f32; 4]> {
+        let pushed = (u64::from(self.next) * u64::from(self.step)).min(u64::from(self.source[1]));
+        let rows = pushed * u64::from(self.extent[1]) / u64::from(self.source[1]);
+        self.pixels[from..rows as usize * self.row.len()].iter().copied().map(associate).collect()
+    }
     pub fn finish(self) -> Result<([u32; 2], Vec<[f32; 4]>), String> {
         if self.next != self.source[1].div_ceil(self.step) {
             return Err("Incomplete preview capture".into());
         }
-        Ok((
-            self.extent,
-            self.pixels.into_iter().map(associate).collect(),
-        ))
+        Ok((self.extent, self.finished(0)))
     }
 }
 

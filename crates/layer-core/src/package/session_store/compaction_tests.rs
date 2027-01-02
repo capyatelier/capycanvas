@@ -504,7 +504,7 @@ fn pixel_selection_history_survives_compaction_cold_open_and_shares_selection() 
 
 #[test]
 fn compaction_preserves_head_mark() {
-    for mark in [HeadMark::Unneeded, HeadMark::Saved { at_ms: 42, bytes: 99, sha256: "a".repeat(64) }] {
+    for mark in [HeadMark::Unneeded, HeadMark::Saved { at_ms: 42, bytes: 99, sha256: "a".repeat(64) }, HeadMark::Discarded { at_ms: 42 }] {
         let directory = Directory::new();
         let mut store = open_store(&directory.0).wait().unwrap();
         let previous = capture(151);
@@ -514,7 +514,7 @@ fn compaction_preserves_head_mark() {
         let old = sparse_dead_tail(&mut store);
         match &mark {
             HeadMark::Unneeded => store.mark_unneeded().wait().unwrap(),
-            HeadMark::Saved { .. } => {
+            HeadMark::Saved { .. } | HeadMark::Discarded { .. } => {
                 store.checkpoint_marked(&saved, serde_json::json!({"marker": 163}).into(), mark.clone(), &AtomicBool::new(false)).wait().unwrap();
             }
         }

@@ -28,9 +28,8 @@ pub const CLOSE_CONFIRM_DIALOG_NODE_ID: NodeId = NodeId(80_000);
 pub const CLOSE_CONFIRM_CANCEL_NODE_ID: NodeId = NodeId(80_001);
 pub const CLOSE_CONFIRM_DISCARD_NODE_ID: NodeId = NodeId(80_002);
 pub const CLOSE_CONFIRM_SAVE_NODE_ID: NodeId = NodeId(80_003);
-pub const WORKSPACE_CLOSE_DIALOG_NODE_ID: NodeId = NodeId(80_100);
-pub const WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID: NodeId = NodeId(80_101);
-pub const WORKSPACE_CLOSE_DISCARD_NODE_ID: NodeId = NodeId(80_102);
+pub const WINDOW_QUESTION_DIALOG_NODE_ID: NodeId = NodeId(80_100);
+pub fn window_answer_node(serial: u64, proceed: bool) -> NodeId { keyed_node(WINDOW_QUESTION_DIALOG_NODE_ID.0, (serial, proceed)) }
 pub const PAGE_DIALOG_NODE_ID: NodeId = NodeId(80_200);
 pub fn page_dialog_node(layer: usize) -> NodeId { NodeId(PAGE_DIALOG_NODE_ID.0 + layer as u64) }
 pub const PROGRESS_DIALOG_NODE_ID: NodeId = NodeId(80_300);
@@ -60,7 +59,7 @@ mod floating_panel_tests {
     #[test]
     fn floating_panels_have_distinct_dialog_nodes_apart_from_other_dialogs() {
         const ALL: [FloatingPanelId; 2] = [FloatingPanelId::BrushSettings, FloatingPanelId::Calibration];
-        let fixed = [PAGE_DIALOG_NODE_ID, PROGRESS_DIALOG_NODE_ID, WORKSPACE_CLOSE_DIALOG_NODE_ID];
+        let fixed = [PAGE_DIALOG_NODE_ID, PROGRESS_DIALOG_NODE_ID, WINDOW_QUESTION_DIALOG_NODE_ID];
         for (index, panel) in ALL.into_iter().enumerate() {
             assert!(!fixed.contains(&panel.node()));
             assert!(ALL[index + 1..].iter().all(|other| other.node() != panel.node()));

@@ -10,6 +10,10 @@ documents-text-layer-name = ข้อความ
 documents-selection-name = พื้นที่เลือก { $number }
 documents-copy-name = { $name } สำเนา
 documents-close-confirm = บันทึกการเปลี่ยนแปลง “{ $name }” หรือไม่?
+documents-close-several = บันทึกการเปลี่ยนแปลงของ { $count } ภาพวาดหรือไม่
+documents-discarded = ย้าย “{ $name }” ไปที่ “เพิ่งลบ” แล้ว
+documents-discarded-count = ย้าย { $count } ภาพวาดไปที่ “เพิ่งลบ” แล้ว
+documents-discard-refused = ย้าย “{ $name }” ไปที่ “เพิ่งลบ” ไม่ได้ ภาพวาดยังเปิดอยู่ { $detail }
 documents-unsaved-description = การเปลี่ยนแปลงจะสูญหายหากปิดโดยไม่บันทึก
 documents-discard = ทิ้งการเปลี่ยนแปลง
 documents-new = ภาพวาดใหม่
@@ -167,6 +171,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (กู้คืนแล้ว)
 documents-destination-changed = ภาพวาดที่บันทึกไว้เปลี่ยนแปลงหรือไม่พร้อมใช้งาน ใช้บันทึกเป็นเพื่อเก็บทั้งสองสำเนาไว้
+documents-save-unprotected = ไม่สามารถเก็บสำเนาสำรองก่อนบันทึกได้ เพิ่มพื้นที่ว่างในที่เก็บข้อมูลแล้วบันทึกอีกครั้ง
+documents-save-open-first = ยังไม่ได้บันทึก “{ $name }” เปิดแล้วเลือก “บันทึก”
 
 documents-drawing-name = ชื่อ
 documents-size-heading = ขนาด

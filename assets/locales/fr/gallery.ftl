@@ -25,9 +25,16 @@ gallery-stack-item-count = { $count ->
 gallery-files-all = Toutes les images
 gallery-files-drawings = Dessins Capy
 gallery-no-drawings = Aucun dessin
+gallery-unsaved = Non enregistrés
+gallery-unsaved-count = Non enregistrés ({ $count })
+gallery-no-unsaved = Aucun dessin non enregistré
+gallery-save-all = Tout enregistrer
+gallery-save-progress = Enregistrement { $current } sur { $total }
 gallery-recently-deleted = Supprimés récemment
 gallery-recently-deleted-note = Les dessins ici sont supprimés au bout de 30 jours.
+gallery-recently-deleted-unavailable = Les dessins abandonnés ne peuvent pas être affichés pour le moment.
 gallery-badge-open = Ouvert
+gallery-badge-unsaved = Non enregistré
 gallery-badge-on-device = Stockage de l’app
 gallery-badge-cloud = Non téléchargé
 gallery-badge-downloading = Téléchargement…
@@ -88,6 +95,9 @@ gallery-confirm-empty-deleted = { $count ->
    *[other] Supprimer définitivement { $count } dessins ? Cette action est irréversible.
 }
 gallery-confirm-delete-permanently = Supprimer définitivement « { $name } » ? Cette action est irréversible.
+gallery-confirm-discard = Abandonner les modifications de « { $name } » ?
+gallery-confirm-discard-count = Abandonner les modifications de { $count } dessins ?
+gallery-confirm-discard-new = Les dessins qui n’ont jamais été enregistrés seront fermés.
 gallery-a11y-drawing = { $name }, { $width } par { $height }
 gallery-a11y-drawing-open = { $name }, { $width } par { $height }, ouvert
 gallery-a11y-stack = { $count ->

@@ -10,6 +10,10 @@ documents-text-layer-name = Text
 documents-selection-name = Auswahl { $number }
 documents-copy-name = { $name } Kopie
 documents-close-confirm = Änderungen an „{ $name }“ speichern?
+documents-close-several = Änderungen an { $count } Zeichnungen speichern?
+documents-discarded = „{ $name }“ liegt jetzt in „Zuletzt gelöscht“.
+documents-discarded-count = { $count } Zeichnungen liegen jetzt in „Zuletzt gelöscht“.
+documents-discard-refused = „{ $name }“ konnte nicht nach „Zuletzt gelöscht“ verschoben werden und ist noch geöffnet. { $detail }
 documents-unsaved-description = Änderungen gehen beim Schließen ohne Speichern verloren.
 documents-discard = Änderungen verwerfen
 documents-new = Neue Zeichnung
@@ -170,6 +174,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (wiederhergestellt)
 documents-destination-changed = Die gespeicherte Zeichnung wurde geändert oder ist nicht verfügbar. Verwende Speichern unter, um beide Kopien zu behalten.
+documents-save-unprotected = Vor dem Speichern konnte keine Sicherungskopie behalten werden. Gib Speicherplatz frei und speichere dann erneut.
+documents-save-open-first = „{ $name }“ ist noch nicht gespeichert. Öffne die Zeichnung und wähle „Speichern“.
 
 documents-drawing-name = Name
 documents-size-heading = Größe

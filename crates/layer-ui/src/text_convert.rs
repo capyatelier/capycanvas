@@ -17,6 +17,7 @@ pub(super) struct PathsJob { token: Arc<()>, item: ItemId, object: VectorObject 
 pub(super) struct PathsReply { token: Arc<()>, made: Made }
 impl PathsJob {
     pub(super) fn run(self) -> PathsReply { PathsReply { token: self.token, made: self.object.text_to_paths(self.item) } }
+    pub(super) fn stopped(&self) -> PathsReply { PathsReply { token: self.token.clone(), made: Err("Text layout worker stopped") } }
 }
 
 struct Lines { place: Affine64, reach: [f64; 2], writing: WritingMode }

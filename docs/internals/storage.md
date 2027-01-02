@@ -139,7 +139,8 @@ painter sees. Added folders keep theirs in their own `.recently-deleted`, hidden
 on Windows. Older items in a home folder's `.recently-deleted` (`_.recently-deleted`
 in Android's shared Documents) still list; the next delete, restore or delete
 forever moves them to the private folder with their records, and that folder is
-removed once it is empty. Listing moves nothing.
+removed once it is empty. Listing moves nothing. Recently deleted also lists
+discarded drawings, which stay in [session recovery](session-recovery.md).
 
 ## Folders on each platform
 

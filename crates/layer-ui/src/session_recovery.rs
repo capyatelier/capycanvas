@@ -99,6 +99,8 @@ pub struct SessionDocumentState {
     pub unpublished: bool,
     pub recovered: bool,
     pub destination: Option<DestinationFingerprint>,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="deserialize_lenient_doubt")]
+    pub doubt: Option<crate::DestinationDoubt>,
     #[serde(deserialize_with="deserialize_last_export")]
     pub last_export: Option<SessionExport>,
     #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="deserialize_saved_rasters")]
@@ -117,6 +119,10 @@ pub struct SessionDocumentState {
     pub guides_unsnapped: bool,
     #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="deserialize_lenient_guide_choice")]
     pub active_guide: Option<SavedGuideChoice>,
+}
+fn deserialize_lenient_doubt<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<crate::DestinationDoubt>,D::Error> {
+    let value=serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<crate::DestinationDoubt>(value).ok().filter(|doubt|doubt.validate().is_ok()))
 }
 fn deserialize_lenient_guide_choice<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<SavedGuideChoice>,D::Error> {
     let value=serde_json::Value::deserialize(deserializer)?;
@@ -141,17 +147,12 @@ fn deserialize_last_export<'de,D:serde::Deserializer<'de>>(deserializer:D)->Resu
     Option::<SessionExport>::deserialize(deserializer)
 }
 impl SessionDocumentState {
-    pub fn upgrades_to_gallery(&self) -> bool {
-        self.gallery.is_none() && self.location.is_none()
-    }
-    pub fn resolved_origin(&self) -> crate::DocumentOrigin {
-        self.gallery.clone().unwrap_or(crate::DocumentOrigin::External)
-    }
     fn validate(&self)->Result<(),String> {
         if let Some(location)=&self.location {location.validate().map_err(|_|"Invalid session save destination")?;}
         if let Some(gallery)=&self.gallery {gallery.validate()?;}
         if self.unsaved_name.as_ref().is_some_and(|name|name.len()>MAX_UNSAVED_NAME_BYTES || name.chars().any(char::is_control)) {return Err("Invalid session drawing name".into());}
         if let Some(destination)=&self.destination {destination.validate()?;}
+        if let Some(doubt)=&self.doubt {doubt.validate()?;}
         if let Some(last)=&self.last_export {
             last.location.validate().map_err(|_|"Invalid session export destination")?;
             if last.recipe.profile.name.len()>1024 || last.recipe.profile.name.chars().any(char::is_control) {
@@ -184,8 +185,9 @@ impl SessionStamp {
 }
 
 #[derive(Clone, Debug)]
-pub struct SessionCapture {pub editor:EditorCapture,pub state:SessionDocumentState,profiles:Vec<layer_core::color::ColorProfile>}
+pub struct SessionCapture {pub editor:EditorCapture,pub state:SessionDocumentState,profiles:Vec<layer_core::color::ColorProfile>,editor_stamp:crate::EditorStamp}
 impl SessionCapture {
+    pub fn editor_stamp(&self)->&crate::EditorStamp {&self.editor_stamp}
     pub fn artwork(&self)->&ArtworkCapture {self.editor.artwork()}
     pub fn metadata(&self)->Result<SessionMetadata,String> {
         self.state.validate()?;
@@ -258,7 +260,7 @@ impl SessionRestore {
         if working!=self.editor.document().working {self.editor.perform(layer_core::Edit::Working(working)).map_err(error)?;}
         self.view=None;self.last_export=None;self.state.last_export=None;
         (self.state.guides_hidden,self.state.guides_unsnapped,self.state.active_guide)=(false,false,None);
-        self.state.destination=Some(fingerprint);self.state.saved_checkpoint=self.editor.checkpoint();self.state.saved_rasters=None;
+        self.state.destination=Some(fingerprint);self.state.doubt=None;self.state.saved_checkpoint=self.editor.checkpoint();self.state.saved_rasters=None;
         (self.state.unpublished,self.state.recovered,self.state.pending_import,self.state.pending_import_mark_seen)=(false,false,false,false);
         (self.state.location,self.state.gallery,self.state.unsaved_name,self.state.pending_import_source)=(location,Some(origin),unsaved_name,None);
         Ok(())
@@ -270,7 +272,7 @@ impl SessionRestore {
         let named=|stem:&str| {let mut args=crate::FluentArgs::new();args.set("name",stem);localization.format(crate::MessageId::DOCUMENTS_COPY_NAME,&args)};
         let stem=crate::gallery::naming::truncate_utf8(crate::gallery::capy_file_stem(original.title()),MAX_UNSAVED_NAME_BYTES-named("").len());
         state.unsaved_name=Some(named(stem));
-        (state.destination,state.last_export,state.saved_rasters,state.pending_import_source)=(None,None,None,None);
+        (state.destination,state.doubt,state.last_export,state.saved_checkpoint,state.saved_rasters,state.pending_import_source)=(None,None,None,0,Some(0),None);
         (state.unpublished,state.recovered,state.pending_import,state.pending_import_mark_seen)=(true,false,false,false);
         self.last_export=None;self
     }
@@ -289,6 +291,12 @@ impl<R:CanvasRenderer> UiSession<R> {
     pub fn session_stamp(&self)->SessionStamp {
         SessionStamp {artwork:self.engine.document().artwork.id,camera_navigation:self.camera_navigation_revision(),epoch:self.state.document_file.epoch,revision:self.engine.document().revision,
             working_generation:self.engine.document().working.generation,checkpoint:self.engine.checkpoint(),state:self.session_document_state(),wet:self.engine.is_wet()}
+    }
+    pub fn can_capture_session(&self) -> bool {
+        !self.engine.has_active_stroke()
+            && !self.engine.session_capture_pending()
+            && self.wet_waits.closing.is_none()
+            && self.require_session_capture().is_ok()
     }
     pub fn capture_session(&self)->Result<SessionCapture,String> {
         let Self {asset_writer:_,bubble_state:_,color_history:_,zen_peek:_,pressure_calibration:_,pressure_meter_changed:_,engine,state,files:_,screen_headroom:_,histogram_captions:_,histogram:_,effect_analyses:_,
@@ -311,15 +319,14 @@ impl<R:CanvasRenderer> UiSession<R> {
             _=>{},
         }
         let profiles=self.files.last_export.as_ref().and_then(|last|match &last.recipe.profile.profile {layer_core::color::ColorProfile::Icc(bytes)=>Some(layer_core::color::ColorProfile::Icc(bytes.clone())),_=>None}).into_iter().collect();
-        Ok(SessionCapture {editor:engine.capture_session(state.document_file.epoch).map_err(error)?,state:self.session_document_state(),profiles})
+        Ok(SessionCapture {editor:engine.capture_session(state.document_file.epoch).map_err(error)?,state:self.session_document_state(),profiles,editor_stamp:self.editor_stamp()})
     }
-    pub fn restore_session(&mut self,restore:SessionRestore,recovered:bool,observed:Option<DestinationFingerprint>)->Result<UiChange,String> {
+    pub fn restore_session(&mut self,restore:SessionRestore,recovered:bool,gallery_enabled:bool)->Result<UiChange,String> {
         self.require_document_snapshot_idle()?;
         restore.state.validate()?;
         restore.editor.validate_checkpoint(restore.state.saved_checkpoint).map_err(error)?;
         let view=restore.view.map(|view|Ok::<_,String>((view.camera.restore(&self.state.camera)?,view))).transpose()?;
         self.engine.restore_editor(restore.editor).map_err(error)?;
-        self.files.saved_rasters=super::document_files::SavedRasters::restored(restore.state.saved_rasters,self.engine.document(),restore.state.saved_checkpoint,self.engine.checkpoint());
         if let Some((camera,view))=view {
             self.state.camera=camera;
             self.rulers.visible = !view.guides_hidden;
@@ -328,26 +335,23 @@ impl<R:CanvasRenderer> UiSession<R> {
             self.initial_fit=false;
             self.restored_view=Some((view.camera,self.camera_navigation_revision()));
         }
-        self.files.saved_checkpoint=restore.state.saved_checkpoint;
+        let was_recovered = restore.state.recovered;
+        let export_uri = restore.state.last_export.as_ref().map(|last|last.location.uri.clone());
+        let unsaved_name = restore.state.unsaved_name.clone();
+        let work = self.saving_work();
+        self.files.saving = super::saving::Saving::begin(&work, super::saving::BeginSource::Restored(Box::new(restore.state)), gallery_enabled);
         self.files.startup=false;
-        let gallery_saved = matches!(restore.state.gallery, Some(crate::DocumentOrigin::Gallery { .. }));
-        self.files.unpublished=restore.state.unpublished || (!gallery_saved && restore.state.location.is_some()
-            && !restore.state.destination.as_ref().zip(observed.as_ref()).is_some_and(|(expected,actual)|expected==actual));
-        self.files.destination=restore.state.destination;
-        self.files.unverified_writes.clear();
-        self.state.document_file.export_uri=restore.state.last_export.as_ref().map(|last|last.location.uri.clone());
+        self.state.document_file.export_uri=export_uri;
         self.files.last_export=restore.last_export;
-        self.state.document_file.location=restore.state.location;
-        self.state.document_file.origin=restore.state.gallery.unwrap_or(crate::DocumentOrigin::External);
-        self.files.pending_import=restore.state.pending_import && matches!(self.state.document_file.origin, crate::DocumentOrigin::GalleryPending);
-        self.files.pending_import_source=restore.state.pending_import_source.filter(|_| self.state.document_file.origin.is_gallery());
-        self.files.pending_import_mark_seen=restore.state.pending_import_mark_seen && matches!(self.state.document_file.origin, crate::DocumentOrigin::GalleryPending);
         self.files.saved_composite=None;
         self.files.psd_source_name=None;
         self.files.import_report.reset();
         self.clear_all_scene_previews();
-        self.state.document_file.unsaved_name=restore.state.unsaved_name;
-        self.state.document_file.recovered=(restore.state.recovered || recovered) && self.files_modified();
+        self.state.document_file.unsaved_name=unsaved_name;
+        self.files.recovered=false;
+        self.refresh_file_state();
+        self.files.recovered=(was_recovered || recovered) && self.state.document_file.modified;
+        self.state.document_file.recovered=self.files.recovered;
         self.sync_camera();self.refresh_document();self.refresh_commands();
         let change=self.changed(regions::DOCUMENT|regions::COMMANDS|regions::HOST|regions::CAMERA,true);
         if let Some(adoption)=restore.adoption {adoption.apply(&self.session_stamp());}
@@ -357,25 +361,20 @@ impl<R:CanvasRenderer> UiSession<R> {
         let mut current=self.session_stamp();
         current.state.camera=stamp.state.camera.clone();
         (current.state.guides_hidden,current.state.guides_unsnapped,current.state.active_guide)=(stamp.state.guides_hidden,stamp.state.guides_unsnapped,stamp.state.active_guide);
-        self.document_switch_interaction_idle(false, &[]) && self.deferred_edits.is_empty() && current==*stamp && !self.state.document_file.modified
-            && self.state.document_file.location.is_none() && !self.engine.can_undo() && !self.engine.can_redo()
+        self.document_switch_interaction_idle(false, &[]) && self.deferred_edits.is_empty() && current==*stamp
+            && self.state.document_file.status == crate::SaveStatus::CleanNew
+            && !self.engine.can_undo() && !self.engine.can_redo()
     }
     pub fn request_session_close(&mut self)->Result<UiChange,String> {
         let _ = self.discard_trial_internal();
         self.retire_controls_teardown();
         self.require_document_snapshot_idle()?;
-        if self.files.pending.is_some() {return Err("Wait for the current file operation".into());}
+        if self.files.busy() {return Err("Wait for the current file operation".into());}
         self.finish_closing_capture();
         if !self.rendering_suspended {self.wet_waits.closing=self.engine.request_ending_capture(None,&[]).map_err(error)?;}
-        self.state.document_file.close_ready=true;
+        self.set_closing(super::document_files::Closing::Ready(self.editor_stamp()));
         self.refresh_commands();
         Ok(self.changed(regions::DOCUMENT|regions::COMMANDS|regions::HOST,false))
-    }
-    pub fn record_destination_fingerprint(&mut self,location:&DocumentLocation,fingerprint:DestinationFingerprint)->Result<(),String> {
-        fingerprint.validate()?;
-        if self.state.document_file.location.as_ref()!=Some(location) {return Err("The save destination changed".into());}
-        self.files.destination=Some(fingerprint);self.files.unverified_writes.clear();
-        Ok(())
     }
 }
 
@@ -784,59 +783,64 @@ pub(crate) mod tests {
     }
     pub(crate) fn restore(saved:&StoredSession,interrupted:bool)->UiSession<Recorder> {
         let restored=saved.load();
-        let mut session=UiSession::from_project(Recorder::default(),restored.document().clone(),None,[500,400],Platform::Gtk).unwrap();
-        session.frame(0,0).unwrap();let observed=restored.state.destination.clone();session.restore_session(restored,interrupted,observed).unwrap();session
+        let mut session=UiSession::from_project(Recorder::default(),restored.document().clone(),crate::BeginSource::Clean,[500,400],Platform::Gtk).unwrap();
+        session.frame(0,0).unwrap();session.restore_session(restored,interrupted,false).unwrap();session
     }
     fn save(session:&mut UiSession<Recorder>,success:bool) {
         invoke(session,CommandId::SaveDocument);
         let request=session.state().requests.iter().find(|request|matches!(request.kind,HostRequestKind::Document{request:DocumentRequest::Save{..}})).unwrap().id;
-        session.capture_project_save(request,DocumentLocation{uri:"private:painting.capy".into(),name:"Painting.capy".into()}).unwrap();
-        session.complete_document_request(request,Ok(success)).unwrap();
-        if success {let location=session.state.document_file.location.clone().unwrap();session.record_destination_fingerprint(&location,DestinationFingerprint::read(&b"saved master"[..]).unwrap()).unwrap();}
-    }
-    fn restore_observed(saved:&StoredSession,observed:Option<DestinationFingerprint>)->UiSession<Recorder> {
-        let restored=saved.load();
-        let mut session=UiSession::from_project(Recorder::default(),restored.document().clone(),None,[500,400],Platform::Gtk).unwrap();
-        session.frame(0,0).unwrap();session.restore_session(restored,false,observed).unwrap();session
+        let location = DocumentLocation{uri:"private:painting.capy".into(),name:"Painting.capy".into()};
+        session.capture_project_save(request).unwrap();
+        if success {
+            let fp = DestinationFingerprint::read(&b"saved master"[..]).unwrap();
+            session.complete_save(request,Some(crate::Place::Outside(location)),crate::FileOutcome::Verified(fp),None).unwrap();
+        } else {
+            session.complete_save(request,None,crate::FileOutcome::Untouched,None).unwrap();
+        }
     }
     #[test]
-    fn restored_saved_drawing_requires_matching_original_before_clean_close() {
+    fn restored_saved_drawing_requires_verified_baseline_before_clean_close() {
         let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();
         layer(&mut source,LayerAction::New{group:false,clipped:false});source.frame(1,1).unwrap();save(&mut source,true);
-        let saved=source.files.saved_checkpoint;let expected=source.files.destination.clone().unwrap();let stored=checkpoint(&source);
-        let mut intact=restore_observed(&stored,Some(expected.clone()));assert!(!intact.state.document_file.modified);
-        intact.request_document_close().unwrap();assert!(intact.state.document_file.close_ready);assert!(intact.state.requests.is_empty());
+        let saved=source.saved_checkpoint();let expected=source.destination_fingerprint().cloned().unwrap();let stored=checkpoint(&source);
+        let mut intact=restore(&stored,false);assert!(!intact.state.document_file.modified);
         let changed=DestinationFingerprint::read(&b"other master"[..]).unwrap();assert_eq!(changed.bytes,expected.bytes);
-        for observed in [None,Some(changed)] {
-            let mut protected=restore_observed(&stored,observed.clone());assert!(protected.state.document_file.modified);
-            assert_eq!(protected.files.saved_checkpoint,saved);assert_eq!(protected.files.destination,Some(expected.clone()));
-            let obs = observed.clone().map_or(crate::FileObservation::Missing, crate::FileObservation::Present);
-            assert!(!matches!(crate::before_write(&protected.known_destination_fingerprints(), &obs), crate::SaveTargetDecision::Replace(_)));
-            protected.request_document_close().unwrap();let request=protected.state.requests.last().unwrap().id;
-            protected.respond_document_close(request,CloseDecision::Cancel).unwrap();assert!(!protected.state.document_file.close_ready);
-            layer(&mut protected,LayerAction::New{group:false,clipped:false});protected.frame(2,2).unwrap();
-            invoke(&mut protected,CommandId::Undo);protected.frame(3,3).unwrap();assert_eq!(protected.engine.checkpoint(),saved);assert!(protected.state.document_file.modified);
-            save(&mut protected,false);assert!(protected.state.document_file.modified);
-            save(&mut protected,true);assert!(!protected.state.document_file.modified);
+        for obs in [crate::FileObservation::Missing,crate::FileObservation::Present(changed)] {
+            assert!(!matches!(crate::before_write(&intact.known_destination_fingerprints(), &obs), crate::SaveTargetDecision::Replace(_)));
         }
-        source.files.destination=None;let no_expected=restore_observed(&checkpoint(&source),Some(expected));assert!(no_expected.state.document_file.modified);
-        let mut blank=session(Platform::Gtk);blank.frame(0,0).unwrap();assert!(!restore_observed(&checkpoint(&blank),None).state.document_file.modified);
+        intact.request_document_close().unwrap(); intact.poll_document_close();assert!(intact.state.document_file.close_ready);assert!(intact.state.requests.is_empty());
+        let mut legacy_capture = source.capture_session().unwrap();
+        legacy_capture.state.destination = None;
+        let legacy_stored = StoredSession::capture(&legacy_capture, &AtomicBool::new(false)).unwrap();
+        let mut legacy = restore(&legacy_stored, false);
+        assert!(legacy.state.document_file.modified);
+        assert_eq!(legacy.saved_checkpoint(), saved);
+        assert!(legacy.known_destination_fingerprints().is_empty());
+        legacy.request_document_close().unwrap(); legacy.poll_document_close();let request=legacy.state.requests.last().unwrap().id;
+        legacy.respond_document_close(request,CloseDecision::Cancel).unwrap();assert!(!legacy.state.document_file.close_ready);
+        layer(&mut legacy,LayerAction::New{group:false,clipped:false});legacy.frame(2,2).unwrap();
+        invoke(&mut legacy,CommandId::Undo);legacy.frame(3,3).unwrap();assert_eq!(legacy.engine.checkpoint(),saved);assert!(legacy.state.document_file.modified);
+        save(&mut legacy,false);assert!(legacy.state.document_file.modified);
+        save(&mut legacy,true);assert!(!legacy.state.document_file.modified);
+        let mut blank=session(Platform::Gtk);blank.frame(0,0).unwrap();assert!(!restore(&checkpoint(&blank),false).state.document_file.modified);
     }
     #[test]
     fn a_copy_leaves_the_saved_drawing_alone_and_counts_as_unsaved_until_its_own_first_save() {
         let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();save(&mut source,true);
-        let saved=source.files.saved_checkpoint;
+        let saved=source.saved_checkpoint();
         layer(&mut source,LayerAction::New{group:false,clipped:false});source.frame(1,1).unwrap();
+        let loc = source.state.document_file.location.clone().unwrap();
+        source.answer_file(Some(crate::Place::Outside(loc)),crate::FileOutcome::Gone).unwrap();
         let localization=source.localization().clone();
         let restore=checkpoint(&source).load().into_copy(&localization);
-        let mut copy=UiSession::from_project(Recorder::default(),restore.document().clone(),None,[500,400],Platform::Gtk).unwrap();
-        copy.frame(0,0).unwrap();copy.restore_session(restore,false,None).unwrap();
-        assert_eq!((&copy.state.document_file.location,&copy.files.destination,&copy.files.last_export),(&None,&None,&None));
+        let mut copy=UiSession::from_project(Recorder::default(),restore.document().clone(),crate::BeginSource::Clean,[500,400],Platform::Gtk).unwrap();
+        copy.frame(0,0).unwrap();copy.restore_session(restore,false,false).unwrap();
+        assert_eq!((&copy.state.document_file.location,copy.destination_fingerprint(),copy.destination_doubt(),&copy.files.last_export),(&None,None,None,&None));
         assert_eq!(copy.state.document_file.title(),"Painting copy");
         invoke(&mut copy,CommandId::Undo);copy.frame(2,2).unwrap();
         assert_eq!(copy.engine.checkpoint(),saved,"the picture the original was saved with");
         assert!(copy.state.document_file.modified,"the copy itself was never saved");
-        copy.request_document_close().unwrap();assert!(!copy.state.document_file.close_ready);
+        copy.request_document_close().unwrap(); copy.poll_document_close();assert!(!copy.state.document_file.close_ready);
         let request=copy.state.requests.last().unwrap().id;copy.respond_document_close(request,CloseDecision::Cancel).unwrap();
         let again=checkpoint(&copy).load();assert!(again.state.unpublished && again.state.location.is_none(),"a restart keeps it unsaved");
         save(&mut copy,true);assert!(!copy.state.document_file.modified);
@@ -862,35 +866,35 @@ pub(crate) mod tests {
         let mut restore=checkpoint(&source).load();let mut state=serde_json::to_value(&restore.state).unwrap();
         match value {Some(value)=>state["saved_rasters"]=value,None=>{state.as_object_mut().unwrap().remove("saved_rasters");}}
         restore.state=serde_json::from_value(state).expect("an unreadable optional baseline defaults locally");
-        let mut session=UiSession::from_project(Recorder::default(),restore.document().clone(),None,[500,400],Platform::Gtk).unwrap();
-        session.frame(0,0).unwrap();let observed=restore.state.destination.clone();session.restore_session(restore,false,observed).unwrap();session
+        let mut session=UiSession::from_project(Recorder::default(),restore.document().clone(),crate::BeginSource::Clean,[500,400],Platform::Gtk).unwrap();
+        session.frame(0,0).unwrap();session.restore_session(restore,false,false).unwrap();session
     }
     #[test]
     fn an_unreadable_raster_baseline_restores_as_modified() {
         for value in [serde_json::json!("text"),serde_json::json!(-1),serde_json::json!({}),serde_json::json!(1u64<<53),serde_json::json!(0),serde_json::Value::Null] {
             let session=restored_baseline(Some(value.clone()));
-            assert!(session.state.document_file.modified && session.files.saved_rasters.persisted()==Some(0),"{value} restores an unknown baseline as modified");
+            assert!(session.state.document_file.modified && session.files.saving.saved_rasters_persisted()==Some(0),"{value} restores an unknown baseline as modified");
         }
     }
     #[test]
     fn a_missing_raster_baseline_at_the_saved_checkpoint_comes_from_the_restored_roots() {
         let legacy=restored_baseline(None);
         assert!(!legacy.state.document_file.modified,"a missing baseline at the saved checkpoint matches the restored roots");
-        assert!(legacy.files.saved_rasters.persisted().is_some_and(|content|content!=0),"the next recovery records that baseline");
+        assert!(legacy.files.saving.saved_rasters_persisted().is_some_and(|content|content!=0),"the next recovery records that baseline");
     }
     #[test]
     fn restored_export_again_retains_recipe_target_and_saved_checkpoint() {
         let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();save(&mut source,true);
         let remembered=ExportRepeat {recipe:ExportRecipe::web_share(),location:DocumentLocation {uri:"private:export.png".into(),name:"Export.png".into()},psd_report:None};
         source.files.last_export=Some(remembered.clone());
-        let mut restored=restore(&checkpoint(&source),false);let checkpoint=restored.engine.checkpoint();let saved=restored.files.saved_checkpoint;
+        let mut restored=restore(&checkpoint(&source),false);let checkpoint=restored.engine.checkpoint();let saved=restored.saved_checkpoint();
         assert!(!restored.state.document_file.modified);assert_eq!(restored.state.document_file.export_uri.as_deref(),Some("private:export.png"));
         for result in [Ok(false),Err("private export failed".into())] {
             invoke(&mut restored,CommandId::ExportAgain);let request=restored.state.requests.last().unwrap().id;
             let Ok(DocumentRequest::Export {repeat:Some(repeat),..})=restored.document_request(request) else {panic!("missing export repeat")};
             assert_eq!(repeat,&remembered);restored.complete_document_request(request,result).unwrap();
             assert_eq!(restored.files.last_export,Some(remembered.clone()));assert_eq!(restored.engine.checkpoint(),checkpoint);
-            assert_eq!(restored.files.saved_checkpoint,saved);assert!(!restored.state.document_file.modified);
+            assert_eq!(restored.saved_checkpoint(),saved);assert!(!restored.state.document_file.modified);
         }
         let capture=source.capture_session().unwrap();let original=capture.metadata().unwrap().value;
         let mut malformed=capture.clone();malformed.state.last_export.as_mut().unwrap().recipe.jpeg_quality=0;
@@ -941,23 +945,41 @@ pub(crate) mod tests {
     fn pending_manual_save_can_checkpoint_history_without_acknowledging_the_save() {
         let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();
         layer(&mut source,LayerAction::New {group:false,clipped:false});source.frame(1,1).unwrap();save(&mut source,true);
-        let saved=source.files.saved_checkpoint;
+        let saved=source.saved_checkpoint();
         layer(&mut source,LayerAction::New {group:false,clipped:false});source.frame(2,2).unwrap();
         invoke(&mut source,CommandId::SaveDocument);let request=source.state.requests.last().unwrap().id;
-        source.capture_project_save(request,source.state.document_file.location.clone().unwrap()).unwrap();
-        assert!(source.state.document_file.busy);assert!(!source.recovery_document().busy);
+        source.capture_project_save(request).unwrap();
+        assert!(source.document_busy() && !source.state.document_file.busy);assert!(!source.recovery_document().busy);
         let mut expected=source.capture_session().unwrap().artwork().artwork.as_ref().clone();
         expected.outputs.get_mut(expected.default_output).unwrap().context.elapsed=0.;
         let mut restored=restore(&checkpoint(&source),false);assert!(!restored.state.document_file.busy);
-        assert_eq!(restored.engine.document().artwork,expected);assert_eq!(restored.files.saved_checkpoint,saved);
+        assert_eq!(restored.engine.document().artwork,expected);assert_eq!(restored.saved_checkpoint(),saved);
         assert!(restored.state.document_file.modified);invoke(&mut restored,CommandId::Undo);restored.frame(3,3).unwrap();
         assert_eq!(restored.engine.checkpoint(),saved);assert!(!restored.state.document_file.modified);
         let capture=source.capture_session().unwrap();assert!(StoredSession::capture(&capture,&AtomicBool::new(true)).is_err());
-        assert!(!source.recovery_document().busy);assert_eq!(source.files.saved_checkpoint,saved);
+        assert!(!source.recovery_document().busy);assert_eq!(source.saved_checkpoint(),saved);
         source.sdr_gesture=Some(Default::default());assert!(source.recovery_document().busy);assert!(source.capture_session().is_err());source.sdr_gesture=None;
         source.complete_document_request(request,Err("private checkpoint failed".into())).unwrap();
-        assert_eq!(source.files.saved_checkpoint,saved);assert!(source.state.document_file.modified);assert!(!source.recovery_document().busy);
-        invoke(&mut source,CommandId::ExportDocument);assert!(source.state.document_file.busy);assert!(source.recovery_document().busy);
+        assert_eq!(source.saved_checkpoint(),saved);assert!(source.state.document_file.modified);assert!(!source.recovery_document().busy);
+        invoke(&mut source,CommandId::ExportDocument);assert!(source.state.document_file.busy);assert!(!source.recovery_document().busy);
+        let exporting=restore(&checkpoint(&source),false);assert_eq!(exporting.engine.checkpoint(),source.engine.checkpoint());
+    }
+    #[test]
+    fn a_private_copy_during_a_color_change_holds_the_drawing_and_its_undo_from_before() {
+        use crate::{ColorPreparation,ColorWorkflow,DocumentColorOperation};
+        let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();
+        let first=source.engine.checkpoint();
+        layer(&mut source,LayerAction::New {group:false,clipped:false});source.frame(1,1).unwrap();
+        let (layered,color)=(source.engine.checkpoint(),source.engine.document().composition().color);
+        source.request_document(DocumentRequest::ChangeColor {operation:DocumentColorOperation::Assign}).unwrap();
+        let id=source.state.requests.last().unwrap().id;
+        let mut workflow=ColorWorkflow::begin(&source,id).unwrap();
+        let ColorPreparation::Edit(change)=workflow.select(Some(layer_color::DocumentColorChange::Assign(layer_core::color::RgbSpace::DisplayP3)),false).unwrap() else {panic!("an edit")};
+        workflow.candidate=Some(layer_color::prepare_document_color(&workflow.original,change,1024*1024,||false).unwrap().document);
+        assert!(source.state.document_file.busy && !source.recovery_document().busy);
+        let mut restored=restore(&checkpoint(&source),false);
+        assert!(!restored.state.document_file.busy);assert_eq!((restored.engine.checkpoint(),restored.engine.document().composition().color),(layered,color));
+        invoke(&mut restored,CommandId::Undo);restored.frame(2,2).unwrap();assert_eq!(restored.engine.checkpoint(),first);
     }
     #[test]
     fn checkpoints_wait_until_a_raster_edit_is_submitted() {
@@ -978,7 +1000,7 @@ pub(crate) mod tests {
         layer(&mut source,LayerAction::New{group:false,clipped:false});source.frame(2,2).unwrap();
         let stored=checkpoint(&source);
         let ordinary=restore(&stored,false);assert!(!ordinary.state.document_file.recovered);assert!(ordinary.state.document_file.modified);
-        let mut recovered=restore(&stored,true);assert!(recovered.state.document_file.recovered);assert_eq!(recovered.files.saved_checkpoint,saved);
+        let mut recovered=restore(&stored,true);assert!(recovered.state.document_file.recovered);assert_eq!(recovered.saved_checkpoint(),saved);
         assert_eq!(recovered.state.document_file.location,source.state.document_file.location);
         assert_eq!(recovered.engine.document().working,source.engine.document().working);
         invoke(&mut recovered,CommandId::Undo);recovered.frame(3,3).unwrap();assert!(!recovered.state.document_file.modified);
@@ -988,6 +1010,9 @@ pub(crate) mod tests {
         let saved=checkpoint(&recovered);
         let ordinary=restore(&saved,false);assert!(!ordinary.state.document_file.modified);assert!(!ordinary.state.document_file.recovered);
         let mut clean=restore(&saved,true);assert!(!clean.state.document_file.modified);assert!(!clean.state.document_file.recovered);
+        assert!(clean.state.commands.iter().any(|command|command.id==CommandId::SaveDocument && !command.enabled));
+        assert!(clean.state.commands.iter().any(|command|command.id==CommandId::SaveDocumentAs && command.enabled));
+        layer(&mut clean,LayerAction::New{group:false,clipped:false});clean.frame(5,5).unwrap();
         assert!(clean.state.commands.iter().any(|command|command.id==CommandId::SaveDocument && command.enabled));
         save(&mut clean,true);assert!(!clean.state.document_file.modified);assert!(!clean.state.document_file.recovered);
     }
@@ -1058,7 +1083,7 @@ pub(crate) mod tests {
         let mut session=session(Platform::Gtk);layer(&mut session,LayerAction::New{group:false,clipped:false});session.frame(0,0).unwrap();
         session.request_session_close().unwrap();assert!(session.state.document_file.close_ready);assert!(session.state.document_file.modified);assert!(session.state.requests.is_empty());
         session.reset_document_close();assert!(!session.state.document_file.close_ready);
-        session.request_document_close().unwrap();assert!(session.state.requests.iter().any(|request|matches!(request.kind,HostRequestKind::Document{request:DocumentRequest::ConfirmClose{..}})));
+        session.request_document_close().unwrap(); session.poll_document_close();assert!(session.state.requests.iter().any(|request|matches!(request.kind,HostRequestKind::Document{request:DocumentRequest::ConfirmClose{..}})));
     }
     #[test]
     fn cancelling_a_termination_returns_the_document_and_commands_to_republish() {
@@ -1074,13 +1099,6 @@ pub(crate) mod tests {
         let closing=invoke(&mut session,CommandId::CloseDocument);
         assert_ne!(closing.regions&crate::regions::COMMANDS,0);
         assert_ne!(closing.regions&crate::regions::DOCUMENT,0);
-    }
-    #[test]
-    fn replacing_the_drawing_in_place_returns_the_commands_the_close_changed_to_republish() {
-        let mut session=session(Platform::Gtk);layer(&mut session,LayerAction::New{group:false,clipped:false});session.frame(0,0).unwrap();
-        session.set_document_replacement(true);
-        let replacing=invoke(&mut session,CommandId::NewDocument);
-        assert_ne!(replacing.regions&crate::regions::COMMANDS,0);
     }
     #[test]
     fn deferred_changes_publish_with_the_next_change_exactly_once() {
@@ -1366,8 +1384,8 @@ pub(crate) mod tests {
         assert_eq!(recovery.next(&[]),RecoveryStep::Attempt(SessionDrawing{id:1,key:"drawing-a".into()}));
     }
     #[test]
-    fn startup_stamp_distinguishes_new_empty_documents_without_replacement_policy() {
-        let mut original=session(Platform::Gtk);original.frame(0,0).unwrap();original.set_document_replacement(false);
+    fn startup_stamp_distinguishes_new_empty_documents() {
+        let mut original=session(Platform::Gtk);original.frame(0,0).unwrap();
         let stamp=original.session_stamp();assert!(original.can_replace_startup_session(&stamp));
         let mut another=session(Platform::Gtk);another.frame(0,0).unwrap();assert!(!another.can_replace_startup_session(&stamp));
         assert!(!stamp.same_editor(&another.session_stamp()));
@@ -1485,7 +1503,7 @@ pub(crate) mod tests {
         let before=original.session_stamp();
         let mut state=original.session_document_state();state.saved_checkpoint=u64::MAX;
         let candidate=SessionRestore{editor:layer_core::Editor::new(original.engine.document().clone()),state,view:None,last_export:None,adoption:None};
-        assert!(original.restore_session(candidate,true,None).is_err());assert_eq!(original.session_stamp(),before);
+        assert!(original.restore_session(candidate,true,false).is_err());assert_eq!(original.session_stamp(),before);
     }
     #[cfg(not(target_arch="wasm32"))]
     #[test]
@@ -1716,7 +1734,7 @@ pub(crate) mod tests {
 
         save(&mut s, true);
         assert!(!s.is_startup_drawing());
-        let expected_fp = s.files.destination.clone().unwrap();
+        let expected_fp = s.destination_fingerprint().cloned().unwrap();
         assert_eq!(s.saved_for_away(), Some(expected_fp.clone()));
 
         let mut saved_blank = session(Platform::Gtk);
@@ -1736,9 +1754,9 @@ pub(crate) mod tests {
         assert_eq!(restore.state.destination, Some(expected_fp.clone()));
         assert!(!restore.state.unpublished);
         assert_eq!(restore.state.saved_rasters, None);
-        let mut adopted = UiSession::from_project(Recorder::default(), restore.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+        let mut adopted = UiSession::from_project(Recorder::default(), restore.document().clone(), crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap();
         adopted.frame(0, 0).unwrap();
-        adopted.restore_session(restore, false, Some(expected_fp)).unwrap();
+        adopted.restore_session(restore, false, false).unwrap();
         assert!(!adopted.state.document_file.modified);
         assert!(adopted.engine.can_undo());
 
@@ -1808,7 +1826,7 @@ pub(crate) mod tests {
         layer(&mut s, LayerAction::New { group: false, clipped: false });
         s.frame(1, 1).unwrap();
         save(&mut s, true);
-        let expected_fp = s.files.destination.clone().unwrap();
+        let expected_fp = s.destination_fingerprint().cloned().unwrap();
         for cmd in [CommandId::ZoomIn, CommandId::ZoomIn, CommandId::RotateRight, CommandId::FlipHorizontal, CommandId::SnapRulers, CommandId::ShowRulers] {
             invoke(&mut s, cmd);
         }
@@ -1835,10 +1853,10 @@ pub(crate) mod tests {
         let new_loc = DocumentLocation { uri: "file:///tmp/reopened.capy".into(), name: "Reopened.capy".into() };
         let new_origin = DocumentOrigin::Gallery { folder: crate::gallery::FolderId("default".into()), entry: crate::gallery::GalleryEntryId("Reopened.capy".into()) };
         reopen.apply_opened_file(expected_fp.clone(), Some(new_loc), new_origin, None).unwrap();
-        let mut adopted = UiSession::from_project(Recorder::default(), reopen.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+        let mut adopted = UiSession::from_project(Recorder::default(), reopen.document().clone(), crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap();
         adopted.frame(0, 0).unwrap();
         let expected_cam = adopted.state.camera.opening(adopted.engine.document().composition().size, adopted.state.camera.fit);
-        adopted.restore_session(reopen, false, Some(expected_fp)).unwrap();
+        adopted.restore_session(reopen, false, false).unwrap();
         assert_eq!(adopted.state.camera.rotation, 0.0);
         assert_eq!(adopted.state.camera.flipped, [false, false]);
         assert!((adopted.state.camera.zoom - expected_cam.zoom).abs() <= 1e-5 * expected_cam.zoom.max(1.0));
@@ -1859,7 +1877,7 @@ pub(crate) mod tests {
         s.frame(1, 1).unwrap();
         let mask_h = s.engine.document().scene().mask(paint_occ).unwrap().0.source;
         save(&mut s, true);
-        let expected_fp = s.files.destination.clone().unwrap();
+        let expected_fp = s.destination_fingerprint().cloned().unwrap();
         layer(&mut s, LayerAction::ShowMask { id: crate::session::occurrence_token(paint_occ), value: true });
         s.frame(2, 2).unwrap();
         assert_eq!(s.engine.document().working.inspect_mask, Some(paint_occ));
@@ -1875,11 +1893,11 @@ pub(crate) mod tests {
         let loc = DocumentLocation { uri: "file:///tmp/mask.capy".into(), name: "Mask.capy".into() };
         reopen.apply_opened_file(expected_fp.clone(), Some(loc), DocumentOrigin::External, None).unwrap();
         let mut adopted = crate::session::test_support::launched(
-            UiSession::from_project(Recorder::default(), reopen.document().clone(), None, [500, 400], Platform::Gtk).unwrap(),
+            UiSession::from_project(Recorder::default(), reopen.document().clone(), crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap(),
         );
         adopted.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
         adopted.frame(0, 0).unwrap();
-        adopted.restore_session(reopen, false, Some(expected_fp)).unwrap();
+        adopted.restore_session(reopen, false, false).unwrap();
         assert_eq!(adopted.engine.document().working.inspect_mask, None);
         assert_eq!(adopted.engine.document().working.target, Some(SourceTarget::Paint(paint_h)));
 
@@ -1915,7 +1933,7 @@ pub(crate) mod tests {
         let layer_core::OccurrenceContent::Selection(sel_h) = s.engine.document().scene().occurrence(sel_occ).unwrap().content else { panic!() };
         s.frame(1, 1).unwrap();
         save(&mut s, true);
-        let expected_fp = s.files.destination.clone().unwrap();
+        let expected_fp = s.destination_fingerprint().cloned().unwrap();
 
         let bytes = package_bytes(&s.capture_artwork().unwrap());
         let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
@@ -1923,7 +1941,7 @@ pub(crate) mod tests {
             layer_core::package::codec::open(backing, ProjectLimits::default(), &AtomicBool::new(false)).unwrap()
         else { panic!() };
         let plain_doc = Document::from_artwork(artwork).unwrap();
-        let plain = UiSession::from_project(Recorder::default(), plain_doc, None, [500, 400], Platform::Gtk).unwrap();
+        let plain = UiSession::from_project(Recorder::default(), plain_doc, crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap();
 
         layer(&mut s, LayerAction::ShowMask { id: crate::session::occurrence_token(lower_paint), value: true });
         let mut dirty = s.engine.document().working.clone();
@@ -1937,9 +1955,9 @@ pub(crate) mod tests {
         let mut reopen = checkpoint(&s).load();
         let loc = DocumentLocation { uri: "file:///tmp/plain.capy".into(), name: "Plain.capy".into() };
         reopen.apply_opened_file(expected_fp.clone(), Some(loc.clone()), DocumentOrigin::External, None).unwrap();
-        let mut hit = UiSession::from_project(Recorder::default(), reopen.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+        let mut hit = UiSession::from_project(Recorder::default(), reopen.document().clone(), crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap();
         hit.frame(0, 0).unwrap();
-        hit.restore_session(reopen, false, Some(expected_fp.clone())).unwrap();
+        hit.restore_session(reopen, false, false).unwrap();
 
         let occ_id = |doc: &Document, h: Option<layer_core::OccurrenceHandle>| h.and_then(|h| doc.artwork.occurrences.id(h));
         let occ_ids = |doc: &Document, set: &std::collections::BTreeSet<layer_core::OccurrenceHandle>| {
@@ -1998,9 +2016,9 @@ pub(crate) mod tests {
         s.frame(3, 3).unwrap();
         let mut reopen2 = checkpoint(&s).load();
         reopen2.apply_opened_file(expected_fp.clone(), Some(loc), DocumentOrigin::External, None).unwrap();
-        let mut hit2 = UiSession::from_project(Recorder::default(), reopen2.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+        let mut hit2 = UiSession::from_project(Recorder::default(), reopen2.document().clone(), crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap();
         hit2.frame(0, 0).unwrap();
-        hit2.restore_session(reopen2, false, Some(expected_fp)).unwrap();
+        hit2.restore_session(reopen2, false, false).unwrap();
         assert_eq!(hit2.engine.document().working.selection, Some(rectangle([4., 4., 20., 20.])));
         assert_eq!(hit2.engine.document().working.view_origin, [16, -8]);
         assert_eq!(hit2.engine.document().working.inspect_mask, None);
@@ -2029,17 +2047,17 @@ pub(crate) mod tests {
         props.selection_overlays.properties.insert(sel_h, SelectionMaskProperties { opacity: 0.4, ..Default::default() });
         s.layer_edit(layer_core::Edit::Working(props)).unwrap();
         save(&mut s, true);
-        let expected_fp = s.files.destination.clone().unwrap();
+        let expected_fp = s.destination_fingerprint().cloned().unwrap();
 
         let mut reopen = checkpoint(&s).load();
         let loc = DocumentLocation { uri: "file:///tmp/solo.capy".into(), name: "Solo.capy".into() };
         reopen.apply_opened_file(expected_fp.clone(), Some(loc), DocumentOrigin::External, None).unwrap();
         let mut adopted = crate::session::test_support::launched(
-            UiSession::from_project(Recorder::default(), reopen.document().clone(), None, [500, 400], Platform::Gtk).unwrap(),
+            UiSession::from_project(Recorder::default(), reopen.document().clone(), crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap(),
         );
         adopted.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
         adopted.frame(0, 0).unwrap();
-        adopted.restore_session(reopen, false, Some(expected_fp)).unwrap();
+        adopted.restore_session(reopen, false, false).unwrap();
 
         assert!(adopted.engine.document().working.solo_visibility.is_some());
         assert!(!adopted.engine.document().effective_visibility(sel_occ));
@@ -2054,5 +2072,495 @@ pub(crate) mod tests {
         adopted.frame(3, 3).unwrap();
         assert!(adopted.engine.document().working.solo_visibility.is_some());
         assert!(!adopted.engine.document().effective_visibility(sel_occ));
+    }
+
+    #[test]
+    fn destination_doubt_keeps_reason_and_target_across_restart_and_ignores_foreign_target() {
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        layer(&mut s, LayerAction::New { group: false, clipped: false });
+        s.frame(1, 1).unwrap();
+        save(&mut s, true);
+        let bound = s.bound_target().unwrap();
+        let bound_loc = s.state.document_file.location.clone().unwrap();
+        let baseline = s.destination_fingerprint().cloned().unwrap();
+        let foreign_loc = DocumentLocation { uri: "private:other.capy".into(), name: "Other.capy".into() };
+        let foreign_fp = DestinationFingerprint::read(&b"foreign write"[..]).unwrap();
+
+        invoke(&mut s, CommandId::SaveDocumentAs);
+        let req = s.state.requests.last().unwrap().id;
+        s.capture_project_save(req).unwrap();
+        s.complete_save(req, Some(crate::Place::Outside(foreign_loc)), crate::FileOutcome::Unverified(vec![foreign_fp]), None).unwrap();
+        assert!(!s.state.document_file.modified);
+        assert_eq!(s.destination_doubt(), None);
+        assert_eq!(s.known_destination_fingerprints(), vec![baseline.clone()]);
+
+        let attempt_fp = DestinationFingerprint::read(&b"attempted write"[..]).unwrap();
+        invoke(&mut s, CommandId::SaveDocumentAs);
+        let req = s.state.requests.last().unwrap().id;
+        s.capture_project_save(req).unwrap();
+        s.complete_save(req, Some(crate::Place::Outside(bound_loc)), crate::FileOutcome::Unverified(vec![attempt_fp.clone()]), None).unwrap();
+        assert!(s.state.document_file.modified);
+        assert_eq!(s.known_destination_fingerprints(), vec![baseline.clone(), attempt_fp.clone()]);
+
+        let cap = s.capture_session().unwrap();
+        let json = serde_json::to_value(&cap.state).unwrap();
+        assert_eq!(json["unpublished"], serde_json::json!(true));
+        let restored = restore(&checkpoint(&s), false);
+        assert!(restored.state.document_file.modified);
+        assert_eq!(
+            restored.destination_doubt(),
+            Some(crate::DestinationDoubt { target: bound, reason: crate::DoubtReason::Unverified { written: vec![attempt_fp.clone()] } })
+        );
+        assert_eq!(restored.known_destination_fingerprints(), vec![baseline.clone(), attempt_fp]);
+
+        let mut corrupt = cap.state.clone();
+        let mut corrupt_json = serde_json::to_value(&corrupt).unwrap();
+        corrupt_json["doubt"] = serde_json::json!({ "kind": "broken" });
+        corrupt = serde_json::from_value(corrupt_json).unwrap();
+        assert_eq!(corrupt.doubt, None);
+        assert!(corrupt.unpublished);
+
+        let orig_ref = crate::GalleryRef { folder: crate::FolderId::primary(), entry: crate::GalleryEntryId::new("Art.capy").unwrap() };
+        let orig_place = crate::Place::Gallery { reference: orig_ref.clone(), path: None };
+        let mut g = UiSession::from_project(
+            Recorder::default(),
+            s.engine.document().clone(),
+            crate::BeginSource::Bound { place: orig_place.clone(), fingerprint: baseline.clone() },
+            [500, 400],
+            Platform::Gtk,
+        ).unwrap();
+        g.frame(0, 0).unwrap();
+        assert_eq!(g.destination_doubt(), None);
+        let gal_target = crate::DoubtTarget::Gallery(orig_ref.clone());
+        g.answer_file(Some(orig_place.clone()), crate::FileOutcome::Gone).unwrap();
+        assert!(g.state.document_file.modified);
+        assert_eq!(g.known_destination_fingerprints(), vec![baseline]);
+
+        let restored_gone = restore(&checkpoint(&g), false);
+        assert!(restored_gone.state.document_file.modified);
+        assert_eq!(
+            restored_gone.destination_doubt(),
+            Some(crate::DestinationDoubt { target: gal_target, reason: crate::DoubtReason::Gone })
+        );
+
+        let moved_entry = crate::GalleryEntryId::new("Moved.capy").unwrap();
+        let moved_place = crate::Place::Gallery { reference: crate::GalleryRef { folder: orig_ref.folder.clone(), entry: moved_entry.clone() }, path: None };
+        g.answer_file(Some(orig_place), crate::FileOutcome::MovedTo(moved_place)).unwrap();
+        assert_eq!(
+            g.destination_doubt(),
+            Some(crate::DestinationDoubt {
+                target: crate::DoubtTarget::Gallery(crate::GalleryRef { folder: orig_ref.folder, entry: moved_entry }),
+                reason: crate::DoubtReason::Gone,
+            })
+        );
+        let copy = checkpoint(&g).load().into_copy(&Localizer::shared(UiLanguage::English));
+        assert_eq!(copy.state.doubt, None);
+    }
+
+    #[test]
+    fn restored_foreign_doubt_is_dropped_and_keeps_drawing_unsaved_without_replace_permission() {
+        let baseline = DestinationFingerprint::read(&b"saved master"[..]).unwrap();
+        let ref_x = crate::GalleryRef { folder: crate::FolderId::primary(), entry: crate::GalleryEntryId::new("X.capy").unwrap() };
+        let ref_y = crate::GalleryRef { folder: crate::FolderId::primary(), entry: crate::GalleryEntryId::new("Y.capy").unwrap() };
+        let place_x = crate::Place::Gallery { reference: ref_x.clone(), path: None };
+        let place_y = crate::Place::Gallery { reference: ref_y.clone(), path: None };
+        let mut s = UiSession::from_project(
+            Recorder::default(),
+            session(Platform::Gtk).engine.document().clone(),
+            crate::BeginSource::Bound { place: place_x.clone(), fingerprint: baseline.clone() },
+            [500, 400],
+            Platform::Gtk,
+        ).unwrap();
+        s.frame(0, 0).unwrap();
+
+        let attempt_b = DestinationFingerprint::read(&b"foreign attempt B"[..]).unwrap();
+        let mut capture = s.capture_session().unwrap();
+        capture.state.unpublished = false;
+        capture.state.doubt = Some(crate::DestinationDoubt {
+            target: crate::DoubtTarget::Gallery(ref_y),
+            reason: crate::DoubtReason::Unverified { written: vec![attempt_b.clone()] },
+        });
+        let store = StoredSession::capture(&capture, &AtomicBool::new(false)).unwrap();
+
+        let mut restored = restore(&store, false);
+        assert_eq!(restored.destination_doubt(), None);
+        assert!(restored.state.document_file.modified);
+        assert!(restored.known_destination_fingerprints().is_empty());
+
+        restored.answer_file(Some(place_x), crate::FileOutcome::MovedTo(place_y)).unwrap();
+        assert_eq!(restored.destination_doubt(), None);
+        assert!(restored.state.document_file.modified);
+        assert!(restored.known_destination_fingerprints().is_empty());
+
+        let mut ext = session(Platform::Gtk);
+        ext.frame(0, 0).unwrap();
+        layer(&mut ext, LayerAction::New { group: false, clipped: false });
+        ext.frame(1, 1).unwrap();
+        save(&mut ext, true);
+        let mut ext_capture = ext.capture_session().unwrap();
+        ext_capture.state.unpublished = false;
+        ext_capture.state.doubt = Some(crate::DestinationDoubt {
+            target: crate::DoubtTarget::Location {
+                location: DocumentLocation { uri: "private:other.capy".into(), name: "Other.capy".into() },
+            },
+            reason: crate::DoubtReason::Unverified { written: vec![attempt_b] },
+        });
+        let ext_store = StoredSession::capture(&ext_capture, &AtomicBool::new(false)).unwrap();
+        let ext_restored = restore(&ext_store, false);
+        assert_eq!(ext_restored.destination_doubt(), None);
+        assert!(ext_restored.state.document_file.modified);
+        assert!(ext_restored.known_destination_fingerprints().is_empty());
+    }
+
+    #[test]
+    fn cancel_unfinished_clears_held_contacts_and_keeps_ordered_work() {
+        let mut s = session(Platform::Gtk);
+        let fonts = Arc::new(crate::font_files::LibraryFonts::new(crate::fonts::tests::MENU_FONT_FILE));
+        s.install_text_layout(&(Arc::new(crate::Typesetter::new(fonts)) as Arc<dyn crate::TextLayout>));
+        s.frame(0, 0).unwrap();
+        let before = s.engine.checkpoint();
+        s.dispatch(UiAction::Invoke { command: CommandId::NewText }).unwrap();
+        s.dispatch(UiAction::Text { action: crate::TextAction::Write { write: crate::TextWrite::text("Hi") } }).unwrap();
+        while let Some(job) = s.take_text_layout() { s.finish_text_layout(job.run()).unwrap(); }
+        s.frame(1, 1).unwrap();
+        let id = s.typing.visit_id().unwrap();
+        assert!(s.text_pinch_begin(id, false));
+        assert!(s.require_session_capture().is_err(), "text pinch blocks capture");
+        s.cancel_unfinished().unwrap();
+        assert!(s.require_session_capture().is_ok(), "cancel_unfinished clears text pinch");
+        assert_ne!(s.engine.checkpoint(), before, "typed words are kept");
+
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        layer(&mut s, LayerAction::NewVector);
+        let vlayer = s.engine.document().working.occurrence.unwrap();
+        let obj = s.engine.document().scene().vector_layer(vlayer).unwrap().clone();
+        s.vector_taps.provisional_anchor = Some((vlayer, obj.clone(), obj.clone()));
+        assert!(s.require_session_capture().is_err(), "provisional anchor blocks capture");
+        s.cancel_unfinished().unwrap();
+        assert!(s.require_session_capture().is_ok(), "cancel_unfinished clears provisional anchor");
+
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Effect { action: crate::EffectAction::Insert { effect: "levels".into() } }).unwrap();
+        s.frame(1, 1).unwrap();
+        let lv = crate::occurrence_token(s.engine.document().working.occurrence.unwrap());
+        let ep = s.state.layer_properties.epoch;
+        s.dispatch(UiAction::Effect { action: crate::EffectAction::AutoLevels { layer: lv, epoch: ep } }).unwrap();
+        assert!(s.require_session_capture().is_err(), "auto levels blocks capture");
+        s.cancel_unfinished().unwrap();
+        assert!(s.require_session_capture().is_err(), "cancel_unfinished keeps ordered auto levels");
+    }
+
+    #[test]
+    fn blur_keeps_ordered_transform_apply_and_tapped_fill() {
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        let stroke = |s: &mut UiSession<Recorder>| {
+            for (phase, pos, t) in [(PenPhase::Down, [40., 40.], 1_000_000), (PenPhase::Move, [80., 40.], 2_000_000), (PenPhase::Up, [80., 40.], 3_000_000)] {
+                s.pen(PenEvent {
+                    device_id: 1, sequence: 1, timestamp_ns: t, view_revision: s.state.camera.revision,
+                    surface_position: layer_core::Point { x: pos[0], y: pos[1] }, pressure: 1., tilt_radians: [0.; 2],
+                    twist_radians: 0., distance: 0., phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                });
+            }
+            s.frame(10_000_000, 10_000_000).unwrap();
+        };
+        stroke(&mut s);
+        let steps = s.engine.undo_len();
+        s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+        s.frame(20_000_000, 20_000_000).unwrap();
+        if s.content_bounds.busy() {
+            s.engine.backend_mut().bounds_reply = Some(Ok(
+                layer_core::Rect { min: layer_core::Point { x: 0., y: 0. }, max: layer_core::Point { x: 64., y: 64. } },
+            ));
+            s.frame(30_000_000, 30_000_000).unwrap();
+        }
+        s.dispatch(UiAction::Invoke { command: CommandId::TransformRotateRight }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform }).unwrap();
+        s.frame(40_000_000, 40_000_000).unwrap();
+        assert!(s.content_bounds.baking(), "transform bake under way");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.content_bounds.baking() && s.operation.active(), "Blur keeps an applied transform bake");
+        let plan = match s.engine.backend().snapshot_requests.last().unwrap() {
+            layer_render::SnapshotRequest::TransformPixels(plan) => plan.clone(),
+            other => panic!("expected TransformPixels, got {other:?}"),
+        };
+        s.engine.backend_mut().snapshot_reply = Some(Ok(layer_render::SnapshotResult::TransformPixels(plan.output)));
+        s.frame(50_000_000, 50_000_000).unwrap();
+        assert!(!s.operation.active() && s.engine.undo_len() == steps + 1, "applied transform commits after Blur");
+
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([800., 600.], [800, 600]).unwrap();
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+        let steps = s.engine.undo_len();
+        let tap = |s: &mut UiSession<Recorder>, seq, phase, t| {
+            s.pen(PenEvent {
+                device_id: 1, sequence: seq, timestamp_ns: t, view_revision: s.state.camera.revision,
+                surface_position: layer_core::Point { x: 400., y: 300. }, pressure: 1., tilt_radians: [0.; 2],
+                twist_radians: 0., distance: 0., phase, tool: layer_engine::ToolKind::Mouse, flags: layer_engine::SampleFlags::PRIMARY,
+            });
+        };
+        tap(&mut s, 1, PenPhase::Down, 1_000_000);
+        tap(&mut s, 1, PenPhase::Up, 2_000_000);
+        s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(s.region_tools.publishing_edit() && !s.region_tools.has_live_contact(), "tapped fill waiting for region");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.region_tools.publishing_edit(), "Blur keeps a tapped and released fill");
+        let req = s.renderer_mut().region_requests.last().unwrap().clone();
+        let pixels = Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff0000ff]).unwrap());
+        s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+            next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+            tonal_sample: None, placement: layer_core::Affine::IDENTITY, request_id: req.request_id, pixels: pixels.clone(),
+        });
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.engine.undo_len() == steps + 1, "tapped fill commits after Blur");
+
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([800., 600.], [800, 600]).unwrap();
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+        tap(&mut s, 2, PenPhase::Down, 30_000_000);
+        s.frame(40_000_000, 40_000_000).unwrap();
+        assert!(s.region_tools.has_live_contact(), "held fill has live contact");
+        s.input(UiInput::Blur).unwrap();
+        assert!(!s.owes_edit() && !s.region_tools.publishing_edit(), "Blur cancels a fill still held down");
+
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        stroke(&mut s);
+        let steps = s.engine.undo_len();
+        s.dispatch(UiAction::Invoke { command: CommandId::ConvertToObject }).unwrap();
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.conversion_busy(), "conversion under way");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.conversion_busy(), "Blur keeps an ordered conversion");
+        let img = layer_core::color::source::rgba8_source([4, 3], |_, _| [200, 10, 10, 255]);
+        s.engine.backend_mut().snapshot_reply = Some(Ok(layer_render::SnapshotResult::Image(Some((img, [0, 0])))));
+        s.frame(30_000_000, 30_000_000).unwrap();
+        assert!(!s.conversion_busy() && s.engine.undo_len() == steps + 1, "conversion commits after Blur");
+
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Effect { action: crate::EffectAction::Insert { effect: "levels".into() } }).unwrap();
+        s.reveal_panel(crate::Panel::Properties).unwrap();
+        s.frame(10_000_000, 10_000_000).unwrap();
+        let steps = s.engine.undo_len();
+        let lv = crate::occurrence_token(s.engine.document().working.occurrence.unwrap());
+        let ep = s.state.layer_properties.epoch;
+        s.dispatch(UiAction::Effect { action: crate::EffectAction::AutoLevels { layer: lv, epoch: ep } }).unwrap();
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.auto_levels.is_some(), "auto levels under way");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.auto_levels.is_some(), "Blur keeps ordered Auto Levels");
+        let mut bins = std::array::from_fn(|_| vec![0; 4096]);
+        for ch in &mut bins { ch[1024] = 500; ch[3072] = 500; }
+        let stats = layer_core::levels::LevelsStatistics { minimum: [0.; 3], maximum: [1.; 3], bins, pixels: 1000 };
+        s.engine.backend_mut().snapshot_reply = Some(Ok(layer_render::SnapshotResult::LevelsStatistics(stats)));
+        s.frame(30_000_000, 30_000_000).unwrap();
+        assert!(s.auto_levels.is_none() && s.engine.undo_len() == steps + 1, "Auto Levels commits after Blur");
+
+        let mut s = session(Platform::Gtk);
+        let fonts = Arc::new(crate::font_files::LibraryFonts::new(crate::fonts::tests::MENU_FONT_FILE));
+        s.install_text_layout(&(Arc::new(crate::Typesetter::new(fonts.clone())) as Arc<dyn crate::TextLayout>));
+        let lay_out = |s: &mut UiSession<Recorder>| {
+            while let Some(job) = s.take_text_layout() {
+                let reply = job.run();
+                let waits = reply.waits_for_fonts();
+                s.finish_text_layout(reply).unwrap();
+                if waits { crate::fonts::tests::fetch_all(&fonts); s.fonts_arrived(); }
+            }
+        };
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::NewText }).unwrap();
+        lay_out(&mut s);
+        s.dispatch(UiAction::Text { action: crate::TextAction::Write { write: crate::TextWrite::text("Hi") } }).unwrap();
+        lay_out(&mut s);
+        s.dispatch(UiAction::Text { action: crate::TextAction::Done }).unwrap();
+        lay_out(&mut s);
+        s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+        s.frame(10_000_000, 10_000_000).unwrap();
+        let steps = s.engine.undo_len();
+        s.dispatch(UiAction::Invoke { command: CommandId::ConvertToPaths }).unwrap();
+        let job = s.take_text_layout().expect("convert to paths job");
+        assert!(s.typing.to_paths.is_some(), "convert to paths under way");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.typing.to_paths.is_some(), "Blur keeps ordered Convert to Paths");
+        s.finish_text_layout(job.run()).unwrap();
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.typing.to_paths.is_none() && s.engine.undo_len() == steps + 1, "Convert to Paths commits after Blur");
+
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([800., 600.], [800, 600]).unwrap();
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::PaintUnfilled }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::SelectionEditing }).unwrap();
+        let steps = s.engine.undo_len();
+        for (phase, pos, t) in [(PenPhase::Down, [100., 100.], 1_000_000), (PenPhase::Move, [180., 100.], 2_000_000), (PenPhase::Up, [220., 120.], 3_000_000)] {
+            s.pen(PenEvent {
+                device_id: 1, sequence: 1, timestamp_ns: t, view_revision: s.state.camera.revision,
+                surface_position: layer_core::Point { x: pos[0], y: pos[1] }, pressure: 1., tilt_radians: [0.; 2],
+                twist_radians: 0., distance: 0., phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+            });
+        }
+        s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(s.painted_selections.busy() && !s.painted_selections.has_contact(), "ended paint unfilled waiting for footprint");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.painted_selections.busy(), "Blur keeps ended paint unfilled footprint");
+        let id = s.engine.backend().selection_updates.last().unwrap().id;
+        s.renderer_mut().selection_reply = Some(layer_render::SelectionPaintResult { changed: true, request_id: id, pixels: pixels.clone() });
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.region_tools.publishing_edit(), "paint unfilled waiting for region");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.region_tools.publishing_edit(), "Blur keeps paint unfilled region work");
+        let req = s.renderer_mut().region_requests.last().unwrap().clone();
+        s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+            next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+            tonal_sample: None, placement: layer_core::Affine::IDENTITY, request_id: req.request_id, pixels: pixels.clone(),
+        });
+        s.frame(30_000_000, 30_000_000).unwrap();
+        s.frame(40_000_000, 40_000_000).unwrap();
+        assert!(s.engine.undo_len() == steps + 1, "ended paint unfilled commits after Blur");
+
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::TonalSelect }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::NewSelectionLayer }).unwrap();
+        let steps = s.engine.undo_len();
+        s.dispatch(UiAction::Tonal { action: crate::TonalAction::Preset { index: 0 } }).unwrap();
+        s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(s.owes_edit(), "tonal preset on saved layer owes edit");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.tonal_tools.draft.is_some() && s.region_tools.requesting(), "Blur keeps tonal preset on saved layer");
+        let req = s.renderer_mut().region_requests.last().unwrap().clone();
+        s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+            next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+            tonal_sample: None, placement: layer_core::Affine::IDENTITY, request_id: req.request_id, pixels: pixels.clone(),
+        });
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert_eq!(s.engine.undo_len(), steps + 1, "tonal preset on saved layer commits after Blur");
+
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::SaveSelectionLayer }).unwrap();
+        let steps = s.engine.undo_len();
+        s.dispatch(UiAction::Invoke { command: CommandId::GrowSelection }).unwrap();
+        let id = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
+        s.frame(10_000_000, 10_000_000).unwrap();
+        s.dispatch(UiAction::Selection { action: crate::SelectionAction::ApplyResize { id } }).unwrap();
+        assert!(s.owes_edit(), "applied grow on saved layer owes edit");
+        let cancels = s.renderer_mut().region_cancels;
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.renderer_mut().region_cancels == cancels, "Blur keeps applied grow on saved layer");
+        let req = s.renderer_mut().region_requests.last().unwrap().clone();
+        s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+            next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+            tonal_sample: None, placement: layer_core::Affine::IDENTITY, request_id: req.request_id, pixels,
+        });
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.selection_masks.refine.is_none() && s.engine.undo_len() == steps + 1, "applied grow on saved layer commits after Blur");
+
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::SaveSelectionLayer }).unwrap();
+        let steps = s.engine.undo_len();
+        s.dispatch(UiAction::Invoke { command: CommandId::GrowSelection }).unwrap();
+        s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(!s.owes_edit(), "unapplied grow preview does not owe edit");
+        let cancels = s.renderer_mut().region_cancels;
+        s.input(UiInput::Blur).unwrap();
+        assert!(!s.owes_edit() && s.renderer_mut().region_cancels > cancels && s.engine.undo_len() == steps, "Blur abandons unapplied grow preview");
+
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([800., 600.], [800, 600]).unwrap();
+        s.frame(0, 0).unwrap();
+        let before_color = s.state.colors.definition();
+        let picked_linear = [0.8_f32, 0.25, 0.15, 1.];
+        let picked = layer_core::color::RgbColor::from_linear(s.engine.document().composition().color.space, picked_linear).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::Eyedropper }).unwrap();
+        s.input(UiInput::Pointer { id: 9, phase: ContactPhase::Down, kind: PointerKind::Mouse, button: PointerButton::Primary, position: [400., 300.], time_ns: 1_000_000 }).unwrap();
+        s.input(UiInput::Pointer { id: 9, phase: ContactPhase::Up, kind: PointerKind::Mouse, button: PointerButton::Primary, position: [400., 300.], time_ns: 2_000_000 }).unwrap();
+        s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(s.eyedropper.picking.finishing && s.owes_edit(), "released eyedropper pick owes edit");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.owes_edit() && s.eyedropper.picking.finishing && s.eyedropper.busy(), "Blur keeps a released eyedropper pick");
+        let req = *s.renderer_mut().sample_requests.last().unwrap();
+        s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: req.request_id, rgba: picked_linear, layer: None });
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert_ne!(s.state.colors.definition(), before_color);
+        assert_eq!(s.state.colors.definition(), picked, "released eyedropper pick commits color after Blur");
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint, "eyedropper returns to previous tool");
+
+        s.dispatch(UiAction::Invoke { command: CommandId::Eyedropper }).unwrap();
+        s.input(UiInput::Pointer { id: 10, phase: ContactPhase::Down, kind: PointerKind::Mouse, button: PointerButton::Primary, position: [400., 300.], time_ns: 30_000_000 }).unwrap();
+        s.frame(40_000_000, 40_000_000).unwrap();
+        assert!(!s.eyedropper.picking.finishing, "held eyedropper is not finishing");
+        s.input(UiInput::Blur).unwrap();
+        assert!(s.eyedropper.picking.previous.is_none() && s.layer_interaction.tool == LayerCanvasTool::Paint, "Blur cancels held eyedropper pick");
+        let stale = *s.renderer_mut().sample_requests.last().unwrap();
+        s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: stale.request_id, rgba: [0.1, 0.9, 0.1, 1.], layer: None });
+        s.frame(50_000_000, 50_000_000).unwrap();
+        assert_eq!(s.state.colors.definition(), picked, "stale reply from cancelled held pick is ignored");
+    }
+
+    #[test]
+    fn a_lifted_selection_stroke_behind_a_second_one_owes_edit_and_survives_blur_and_contact_cancel() {
+        let first_pixels = Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff0000ff]).unwrap());
+        let second_pixels = Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0x00ff00ff]).unwrap());
+        let first_sel = layer_core::Selection::pixels(Arc::clone(&first_pixels));
+        let second_sel = layer_core::Selection::pixels(Arc::clone(&second_pixels));
+        for direct_cancel in [false, true] {
+            let mut s = session(Platform::Gtk);
+            s.set_viewport([800., 600.], [800, 600]).unwrap();
+            s.frame(0, 0).unwrap();
+            s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
+            let steps = s.engine.undo_len();
+            let pen = |s: &mut UiSession<Recorder>, phase, pos: [f32; 2], t| {
+                s.pen(PenEvent {
+                    device_id: 1, sequence: 1, timestamp_ns: t, view_revision: s.state.camera.revision,
+                    surface_position: layer_core::Point { x: pos[0], y: pos[1] }, pressure: 1., tilt_radians: [0.; 2],
+                    twist_radians: 0., distance: 0., phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+                });
+            };
+            pen(&mut s, PenPhase::Down, [120., 120.], 1_000_000);
+            pen(&mut s, PenPhase::Move, [180., 120.], 2_000_000);
+            pen(&mut s, PenPhase::Up, [200., 120.], 3_000_000);
+            s.frame(10_000_000, 10_000_000).unwrap();
+            assert!(s.owes_edit() && !s.painted_selections.has_contact());
+            pen(&mut s, PenPhase::Down, [120., 220.], 11_000_000);
+            pen(&mut s, PenPhase::Move, [180., 220.], 12_000_000);
+            s.frame(20_000_000, 20_000_000).unwrap();
+            assert!(s.painted_selections.has_contact(), "second stroke is live");
+            assert!(s.owes_edit(), "lifted first stroke behind second stroke owes edit");
+            if direct_cancel {
+                assert!(s.cancel_layer_contact().unwrap(), "direct contact cancel drops only the live second stroke");
+            } else {
+                s.input(UiInput::Blur).unwrap();
+            }
+            assert!(!s.painted_selections.has_contact() && s.owes_edit(), "first stroke survives while second contact ends");
+            let id1 = s.engine.backend().selection_updates.iter().rev().find(|u| u.finish).unwrap().id;
+            s.renderer_mut().selection_reply = Some(layer_render::SelectionPaintResult { changed: true, request_id: id1, pixels: Arc::clone(&first_pixels) });
+            s.frame(30_000_000, 30_000_000).unwrap();
+            assert_eq!(s.engine.undo_len(), steps + 1);
+            assert_eq!(s.engine.document().working.selection.as_ref(), Some(&first_sel));
+            if direct_cancel {
+                assert!(!s.painted_selections.busy() && !s.owes_edit());
+            } else {
+                assert!(s.painted_selections.has_ended() && s.owes_edit());
+                let id2 = s.engine.backend().selection_updates.iter().rev().find(|u| u.finish).unwrap().id;
+                assert_ne!(id2, id1);
+                s.renderer_mut().selection_reply = Some(layer_render::SelectionPaintResult { changed: true, request_id: id2, pixels: Arc::clone(&second_pixels) });
+                s.frame(40_000_000, 40_000_000).unwrap();
+                assert!(!s.painted_selections.busy() && !s.owes_edit());
+                assert_eq!(s.engine.undo_len(), steps + 2);
+                assert_eq!(s.engine.document().working.selection.as_ref(), Some(&second_sel));
+                invoke(&mut s, CommandId::Undo);
+                assert_eq!(s.engine.document().working.selection.as_ref(), Some(&first_sel));
+            }
+        }
     }
 }

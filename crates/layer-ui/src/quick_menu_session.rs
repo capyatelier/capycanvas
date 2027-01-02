@@ -1288,12 +1288,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<u32, String> {
         let regions = self.sync_open_quick_menu() | regions::SETTINGS | regions::HOST | regions::COMMANDS;
         if let Some((message, name, undo)) = undo_notice {
-            self.quick_menu.next_undo_id = self.quick_menu.next_undo_id.wrapping_add(1).max(1);
-            let undo_id = self.quick_menu.next_undo_id;
-            self.quick_menu.undo = Some((undo_id, undo));
-            self.notify_quick_menu_removed(message, name, undo_id);
+            self.notify_quick_menu_removed(message, name, undo);
         } else {
-            self.quick_menu.undo = None;
             self.retire_quick_menu_notice();
         }
         self.state.preferences.refresh_capture(&self.state.settings, self.state.platform, &self.state.localization);
@@ -1349,14 +1345,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    pub(super) fn undo_quick_menu_removal(&mut self, undo_id: u64) -> Result<UiChange, String> {
-        let Some((id, undo)) = self.quick_menu.undo.take() else {
-            return Ok(self.changed(0, false));
-        };
-        if id != undo_id {
-            self.quick_menu.undo = Some((id, undo));
-            return Ok(self.changed(0, false));
-        }
+    pub(super) fn undo_quick_menu_removal(&mut self, undo: QuickMenuUndo) -> Result<UiChange, String> {
         let platform = self.state.platform;
         let l = self.state.localization.clone();
         let mut reopen = undo.reopen;

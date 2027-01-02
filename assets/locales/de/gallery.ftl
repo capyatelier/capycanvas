@@ -22,9 +22,16 @@ gallery-stack-item-count = { $count ->
 gallery-files-all = Alle Bilder
 gallery-files-drawings = Capy-Zeichnungen
 gallery-no-drawings = Keine Zeichnungen
+gallery-unsaved = Nicht gespeichert
+gallery-unsaved-count = Nicht gespeichert ({ $count })
+gallery-no-unsaved = Keine ungespeicherten Zeichnungen
+gallery-save-all = Alle speichern
+gallery-save-progress = Speichere { $current } von { $total }
 gallery-recently-deleted = Zuletzt gelöscht
 gallery-recently-deleted-note = Zeichnungen hier werden nach 30 Tagen entfernt.
+gallery-recently-deleted-unavailable = Verworfene Zeichnungen können gerade nicht angezeigt werden.
 gallery-badge-open = Geöffnet
+gallery-badge-unsaved = Nicht gespeichert
 gallery-badge-on-device = App-Speicher
 gallery-badge-cloud = Nicht geladen
 gallery-badge-downloading = Wird geladen…
@@ -85,6 +92,9 @@ gallery-confirm-empty-deleted = { $count ->
    *[other] { $count } Zeichnungen endgültig löschen? Dies kann nicht rückgängig gemacht werden.
 }
 gallery-confirm-delete-permanently = „{ $name }“ endgültig löschen? Dies kann nicht rückgängig gemacht werden.
+gallery-confirm-discard = Änderungen an „{ $name }“ verwerfen?
+gallery-confirm-discard-count = Änderungen an { $count } Zeichnungen verwerfen?
+gallery-confirm-discard-new = Zeichnungen, die noch nie gespeichert wurden, werden geschlossen.
 gallery-a11y-drawing = { $name }, { $width } mal { $height }
 gallery-a11y-drawing-open = { $name }, { $width } mal { $height }, geöffnet
 gallery-a11y-stack = { $count ->

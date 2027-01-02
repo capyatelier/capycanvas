@@ -286,6 +286,9 @@ pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit
             let rect = ctx.rect_of(hit)?;
             Some(MenuSource::Published(AppPopupKey::CanvasBarMenu { context: *context, id: *id }).open(rect, Some((hit.mount, part.node()))))
         }
+        OverlayPart::NoticeAction { notice_id: 0, action_id: layer_ui::NoticeActionId::Cancel, enabled: true } => {
+            ctx.state().save_notice.shown().filter(|j| j.cancellable).map(|j| AppIntent::Session(SessionCommand::CancelRequest(j.job)))
+        }
         OverlayPart::NoticeAction { notice_id, action_id, enabled: true } if snap.host.notice.as_ref()
             .is_some_and(|n| n.id == *notice_id && n.actions.iter().any(|a| a.id == *action_id && a.enabled)) =>
             Some(AppIntent::from(UiAction::Notice { id: *notice_id, accept: true, action: Some(*action_id) })),
@@ -293,7 +296,7 @@ pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit
         OverlayPart::CopyError => Some(AppIntent::Copy { text: snap.host.host_error.clone()?, target: crate::panels::CopyTarget::HostError }),
         OverlayPart::ColorStrip if snap.brush.color_picker.editor => Some(AppIntent::from(UiAction::ColorPicker { action: layer_ui::ColorPickerAction::Toggle })),
         OverlayPart::ImportCompareBack => snap.import_compare.as_deref().map(|bar| AppIntent::from(UiAction::ImportReport { action: layer_ui::ImportReportAction::StopCompare { id: bar.id } })),
-        OverlayPart::GalleryImportCancel if snap.gallery.import_progress.is_some() => Some(AppIntent::from(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelImport })),
+        OverlayPart::GalleryImportCancel => snap.gallery.import_progress.as_ref().map(|progress| AppIntent::from(UiAction::Gallery { action: progress.cancel.clone() })),
         OverlayPart::WorkspaceStatusAction { action } => {
             let view = snap.workspace_manager.as_ref()?;
             let status = view.status.as_ref()?;
@@ -320,7 +323,7 @@ pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit
 }
 
 pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
-    ctx.state().workspace_close_recovery_open || ctx.state().session_recovery.is_some() || ctx.frame().snapshot.is_some_and(|s| {
+    ctx.state().window_question.is_some() || ctx.state().session_recovery.is_some() || ctx.frame().snapshot.is_some_and(|s| {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some() || modal_open(s)
     }) || notice_in_popups(ctx) || error_in_popups(ctx) || workspace_status_in_popups(ctx)
         || ctx.state().phone.sheet.retiring_kind().is_some_and(|kind| {
@@ -419,7 +422,7 @@ pub(crate) fn build_phone_scrim(inputs: &mut crate::scene::BuildInputs<'_, '_>, 
 pub(crate) fn popups_retained_phone_sheet_kind(ctx: &CapyCtx<'_>) -> Option<layer_ui::PhoneSheetKind> {
     let _phone = ctx.frame().resolved.and_then(|r| r.phone.as_ref())?;
     let state = ctx.state();
-    if state.workspace_close_recovery_open || state.session_recovery.is_some() {
+    if state.window_question.is_some() || state.session_recovery.is_some() {
         return None;
     }
     if let Some(snap) = ctx.frame().snapshot
@@ -571,7 +574,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     });
     let search = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.command_search.clone()));
     let pending = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests).map(|(id, heading)| (id, heading.to_owned())));
-    let recovery = inputs.read(|ctx| ctx.state().workspace_close_recovery_open);
+    let window_question = inputs.read(|ctx| ctx.state().window_question.clone());
     let session_recovery = inputs.read(|ctx| ctx.state().session_recovery.clone());
     let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, ctx.frame().dialog_visible, DialogRole::Alert));
     let editor = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, ctx.frame().dialog_visible, DialogRole::Editor));
@@ -603,7 +606,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         None => Vec::new(),
     };
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
-    let prompt = AlertPrompt::top(pending, recovery, session_recovery);
+    let prompt = AlertPrompt::top(pending, window_question, session_recovery);
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
     let notice = screen_notice.as_ref().map(|notice| NoticeToast { notice, placement: notice_placement, transform: notice_transform });
     let error = screen_error.as_ref().map(|message| (ErrorBanner { message, copied }, notice_placement));
@@ -905,15 +908,14 @@ fn single_pane_in(ctx: &CapyEventCtx<'_>) -> bool {
 }
 
 fn alert_prompt(state: &HostState) -> Option<AlertPrompt> {
-    AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned())), state.workspace_close_recovery_open, state.session_recovery.clone())
+    AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned())), state.window_question.clone(), state.session_recovery.clone())
 }
 
 fn alert_update(state: &HostState, part: Option<OverlayPart>) -> Update<AppIntent> {
     let command = match part {
         Some(OverlayPart::CloseConfirmAction { id, decision }) if state.pending_close_confirm().is_some_and(|(pending, _)| pending == id) =>
             SessionCommand::CloseConfirm(id, decision),
-        Some(OverlayPart::WorkspaceCloseRecoveryAction { discard }) if state.workspace_close_recovery_open =>
-            SessionCommand::WorkspaceCloseRecovery(discard),
+        Some(OverlayPart::WindowAnswer { serial, proceed }) if state.window_question.is_some() => SessionCommand::WindowAnswer(serial, proceed),
         Some(OverlayPart::SessionRecoveryAction { serial, choice }) if state.session_recovery.is_some() => SessionCommand::SessionRecovery(serial, choice),
         _ => return Update::consumed(),
     };
@@ -1397,7 +1399,7 @@ fn build_phone_popup(
         let mut parts = base(out, view.notice.take(), view.workspace.take(), std::mem::take(&mut view.pages), missing);
         let dialog = match &prompt {
             AlertPrompt::CloseConfirm { .. } => layer_ui_kit::components::header::ids::CLOSE_CONFIRM_DIALOG_NODE_ID,
-            AlertPrompt::WorkspaceCloseRecovery => layer_ui_kit::components::header::ids::WORKSPACE_CLOSE_DIALOG_NODE_ID,
+            AlertPrompt::Window(_) => layer_ui_kit::components::header::ids::WINDOW_QUESTION_DIALOG_NODE_ID,
             AlertPrompt::SessionRecovery(_) => layer_ui_kit::components::header::ids::SESSION_RECOVERY_DIALOG_NODE_ID,
         };
         phone_alert_motion(out, phone, theme, dialog, (view.transforms)(dialog), |out| {
@@ -2038,7 +2040,7 @@ mod tests {
         let mut session = UiSession::from_project_localized(
             DummyRenderer::default(),
             doc,
-            None,
+            layer_ui::BeginSource::Clean,
             [1400, 900],
             Platform::Gtk,
             base.localization().clone(),
@@ -2335,7 +2337,7 @@ mod tests {
         let mut session = UiSession::from_project_localized(
             DummyRenderer::default(),
             doc,
-            None,
+            layer_ui::BeginSource::Clean,
             [1400, 900],
             Platform::Gtk,
             base.localization().clone(),
@@ -2618,7 +2620,7 @@ mod tests {
             let edit = doc.vector_object_edit(layer, VectorObject::from_records(records)).unwrap();
             doc.apply(edit).unwrap();
             let mut session = UiSession::from_project_localized(
-                DummyRenderer::default(), doc, None, viewport, Platform::Gtk, base.localization().clone(),
+                DummyRenderer::default(), doc, layer_ui::BeginSource::Clean, viewport, Platform::Gtk, base.localization().clone(),
             ).unwrap();
             let _ = session.inherit_window_state(&base);
             session.set_viewport([viewport[0] as f32, viewport[1] as f32], viewport).unwrap();

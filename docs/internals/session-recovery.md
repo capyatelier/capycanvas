@@ -2,12 +2,19 @@
 
 [Technical documentation](../README.md)
 
-Restart restores open drawings without a recovery prompt. Quitting retains clean,
-modified and untitled drawings in every open window, and so does closing the last
-window. Closing a window while another stays open closes its drawings one by one,
+Restart restores open drawings without a recovery prompt. Closing the last window
+asks once about all unsaved drawings: Save All, or Cancel, which keeps the window
+open. It closes only when nothing is unsaved, whatever private storage does. When
+the system ends the session, nobody is asked: an open crop, placement or half-drawn
+selection ends as with Cancel, and the private copies keep all finished work unless
+private storage refuses. The drawings that were open come back either way. Closing a window
+while another stays open closes its drawings one by one,
 as closing their tabs would; Cancel stops and leaves the window open
 (`WindowClose::with_other_windows`). Explicitly closing a drawing still uses
-Save/Discard/Cancel and removes it from the next session. A drawing closed as saved
+Save/Discard/Cancel and removes it from the next session. Discarded work moves to
+Recently deleted with its steps, as does a drawing without a file whose changes are
+all undone; the tab stays until that copy is stored. Only where a window has no private
+storage at all does Discard close the drawing without a copy. A drawing closed as saved
 keeps its undo and redo steps for the next time its file is opened. A successful
 manual save changes the saved checkpoint; it does not remove the drawing from the
 session.
@@ -286,15 +293,16 @@ Before removing membership, publish a retirement intent. The intent leaves an
 indexed drawing usable, including after a cancelled or failed close. Once the
 authoritative manifest excludes its key, cleanup makes retirement terminal, even
 if the process stopped between membership removal and resource cleanup. Explicit
-discard can prepare this intent without decoding a damaged checkpoint. On the web,
+discard marks the store as discarded instead, without decoding a damaged
+checkpoint; if the mark can't be written, the drawing stays in the session. On the web,
 opening the drawing again withdraws the intent, and the released import leaves a
 drawing alone that its window doesn't list. The intent
 and terminal markers count by presence, whatever they contain, so a close
 interrupted while writing its marker still completes. Discarding a directory that
 is not a valid store leaves it untouched and still removes the drawing.
-Cleanup only removes unindexed stores with that intent, proven retired, or with
-neither a published head nor a generation; an unexplained head or generation is
-preserved. After the window's own folder it goes through the folders that no open
+Cleanup only removes unindexed stores with that intent, proven retired, with
+neither a published head nor a generation, or marked as discarded longer ago than
+the Trash keeps files; an unexplained head or generation is preserved. After the window's own folder it goes through the folders that no open
 window holds, each under that window's lock. Only a typed file-not-found
 error establishes absence. Cleanup never reports an error: it skips a store it
 can't claim, read or retire and leaves it for the next sweep. Lock files remain
@@ -326,7 +334,8 @@ write. A waiting flush repeats until its current stamp is durable, or reports
 failure at its deadline; autosave schedules the remaining edits independently.
 
 Orderly exit waits asynchronously for accepted edits to become durable before
-marking a clean exit. Storage failure keeps the window open. Backgrounding requests
+marking a clean exit. That comes last, after the workspace has closed, and a storage
+failure doesn't keep the window open. Backgrounding requests
 a flush but abrupt termination always depends on the last completed publication.
 Browser unload cannot guarantee an asynchronous flush: while a changed drawing's
 latest state or latest save is not yet in its recovery copy, the owner reports unsaved
@@ -380,15 +389,15 @@ marked. A recovery job handles only the closes that were made before it was queu
 so an older checkpoint can't list a closed drawing again.
 
 Save destinations include an expected fingerprint of the bytes opened or last
-successfully saved. Restoration checks the original on a worker before adoption.
-A clean drawing stays clean only when its original matches; a missing, changed,
-inaccessible or unverifiable original requires a save or explicit discard before
-closing. The saved checkpoint and history remain intact, and undo cannot clear
-this protection. Restart itself does not require a dialog.
-Before replacement the host verifies the destination again.
-A missing, changed or inaccessible original requires Save As while preserving the
-private drawing. Provider permissions remain host-owned; a stored URI alone does
-not establish write access. Fingerprints detect changes, but cannot make an
+successfully saved. Restoration doesn't look at the file: a drawing comes back
+saved or unsaved as its copy says. The next Save looks at the file before it
+writes. It replaces only bytes it knows, and saves beside a file that another
+program changed. If the file is missing or nothing can be created beside it, an
+outside file asks where to save. A Gallery drawing whose file is missing is saved
+as a new file where that file was, or at the top of its location if the folder has
+gone too. If the location can't be reached, the Save fails and the drawing keeps
+its file and stays unsaved. Provider permissions remain host-owned; a stored URI alone
+does not establish write access. Fingerprints detect changes, but cannot make an
 external application's concurrent write atomic with our provider transaction.
 Android providers may truncate a destination while copying a completed save.
 A manual save therefore makes the private editing checkpoint durable before

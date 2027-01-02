@@ -34,18 +34,21 @@ fn save_as_reads_save_a_copy_in_the_file_menu_and_search_while_the_drawing_is_in
         search_action(s, CommandSearchAction::Close);
         [menu, search]
     };
-    let mut s = session(Platform::Gtk);
-    s.set_document_origin(DocumentOrigin::External).unwrap();
-    assert_eq!(labels(&mut s), ["Save As…"; 2]);
-    for origin in [DocumentOrigin::GalleryPending, DocumentOrigin::Gallery {
-        folder: crate::gallery::FolderId::primary(),
-        entry: crate::gallery::GalleryEntryId::new("Study.capy").unwrap(),
-    }] {
-        s.set_document_origin(origin).unwrap();
-        assert_eq!(labels(&mut s), ["Save a Copy…"; 2]);
-    }
-    s.set_document_origin(DocumentOrigin::External).unwrap();
-    assert_eq!(labels(&mut s), ["Save As…"; 2]);
+    let doc = session(Platform::Gtk).engine.document().clone();
+    let en = Localizer::shared(UiLanguage::English);
+    let mut external = UiSession::from_project_localized_boxed(Recorder::default(), doc.clone(), crate::BeginSource::Clean, false, [800, 600], Platform::Gtk, en.clone()).unwrap();
+    assert_eq!(labels(&mut external), ["Save As…"; 2]);
+    let mut pending = UiSession::from_project_localized_boxed(Recorder::default(), doc.clone(), crate::BeginSource::Clean, true, [800, 600], Platform::Gtk, en.clone()).unwrap();
+    assert_eq!(labels(&mut pending), ["Save a Copy…"; 2]);
+    let place = crate::Place::Gallery {
+        reference: crate::gallery::GalleryRef {
+            folder: crate::gallery::FolderId::primary(),
+            entry: crate::gallery::GalleryEntryId::new("Study.capy").unwrap(),
+        },
+        path: None,
+    };
+    let mut bound = UiSession::from_project_localized_boxed(Recorder::default(), doc, crate::BeginSource::Bound { place, fingerprint: crate::DestinationFingerprint::read(&b"b"[..]).unwrap() }, true, [800, 600], Platform::Gtk, en).unwrap();
+    assert_eq!(labels(&mut bound), ["Save a Copy…"; 2]);
 }
 
 #[test]

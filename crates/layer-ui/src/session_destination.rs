@@ -97,20 +97,81 @@ impl DestinationFingerprint {
         Ok(Self { bytes, sha256: format!("{:x}", hash.finalize()) })
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DoubtTarget {
+    Location { location: DocumentLocation },
+    Gallery(crate::gallery::GalleryRef),
+    Unknown,
+}
+impl DoubtTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Location { location } => location.validate().map_err(|_| "Invalid doubt target".into()),
+            Self::Gallery(reference) => {
+                reference.folder.validate()?;
+                reference.entry.validate()
+            }
+            Self::Unknown => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DoubtReason {
+    Gone,
+    Unverified { written: Vec<DestinationFingerprint> },
+}
+
+pub const MAX_UNVERIFIED_FINGERPRINTS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationDoubt {
+    pub target: DoubtTarget,
+    pub reason: DoubtReason,
+}
+impl DestinationDoubt {
+    pub fn validate(&self) -> Result<(), String> {
+        self.target.validate()?;
+        if let DoubtReason::Unverified { written } = &self.reason {
+            if written.is_empty() || written.len() > MAX_UNVERIFIED_FINGERPRINTS {
+                return Err("Invalid unverified fingerprints".into());
+            }
+            for fingerprint in written { fingerprint.validate()?; }
+        }
+        Ok(())
+    }
+}
+
+fn bound_target(origin: &DocumentOrigin, location: Option<&DocumentLocation>) -> Option<DoubtTarget> {
+    if let Some(reference) = origin.gallery_ref() {
+        Some(DoubtTarget::Gallery(reference))
+    } else if matches!(origin, DocumentOrigin::External) {
+        location.cloned().map(|location| DoubtTarget::Location { location })
+    } else {
+        None
+    }
+}
+impl crate::SessionDocumentState {
+    pub fn is_own_or_first_target(&self, target: &DoubtTarget) -> bool {
+        bound_target(self.gallery.as_ref().unwrap_or(&DocumentOrigin::External), self.location.as_ref())
+            .or_else(|| self.doubt.as_ref().map(|doubt| doubt.target.clone())).is_none_or(|own| own == *target)
+    }
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
+    pub fn bound_target(&self) -> Option<DoubtTarget> {
+        self.files.saving.bound_target()
+    }
+    pub fn destination_doubt(&self) -> Option<DestinationDoubt> {
+        self.files.saving.saved_doubt()
+    }
     pub fn known_destination_fingerprints(&self) -> Vec<DestinationFingerprint> {
-        self.files.destination.iter().chain(&self.files.unverified_writes).cloned().collect()
+        self.files.saving.known_fingerprints()
     }
     pub fn save_expected(&self) -> Option<(DocumentLocation, Expected)> {
         self.state.document_file.location.as_ref().map(|loc| (loc.clone(), Expected::Known(self.known_destination_fingerprints())))
-    }
-    pub fn record_unverified_destination_write(&mut self, written: Vec<DestinationFingerprint>) -> Result<UiChange, String> {
-        for fingerprint in &written { fingerprint.validate()?; }
-        self.files.unverified_writes = written;
-        self.refresh_file_state();
-        self.refresh_document();
-        self.refresh_commands();
-        Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
     }
 }
 

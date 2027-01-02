@@ -22,7 +22,7 @@ export function createPortTransport(port,wake=()=>{},onFailure=()=>{},offerParen
 
 export function createStoreWorker(wake) {
   const worker=new Worker(new URL('./store-worker.js',import.meta.url),{type:'module'});
-  const pending=new Map(),claims=new Map(),connections=new Map();
+  const pending=new Map(),claims=new Map(),connections=new Map(),turns=new Map();
   let next=0,failed,galleryChannel;
   function notifyGalleryChanged() {
     if(typeof BroadcastChannel!=='function')return;
@@ -90,7 +90,17 @@ export function createStoreWorker(wake) {
     })();
     await held.retired;
   }
-  const transport=request=>request.operation==='claim'?claim(request.metadata.name,request.metadata.legacy,request.metadata.wait):
+  function takeTurn(turn) {
+    return new Promise((resolve,reject)=>{
+      const waiting=new AbortController();
+      const held=new Promise(done=>turns.set(turn,()=>{waiting.abort();done();}));
+      navigator.locks.request('capy-write-turn',{signal:waiting.signal},()=>{resolve();return held;}).catch(reject);
+    });
+  }
+  async function endTurn(turn){turns.get(turn)?.();turns.delete(turn);}
+  const transport=request=>request.operation==='take-turn'?takeTurn(request.metadata.turn):
+    request.operation==='end-turn'?endTurn(request.metadata.turn):
+    request.operation==='claim'?claim(request.metadata.name,request.metadata.legacy,request.metadata.wait):
     request.operation==='release'?release(request.metadata.name,request.metadata.legacy):
     GALLERY_MUTATIONS.has(request.operation)?runGalleryMutation(request):send(request);
   transport.connect=onFailure=> {

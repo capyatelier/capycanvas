@@ -6582,7 +6582,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
     assert!(tab(&mut host, false, 2).consumed);
     let opener = host.focused_a11y_node().expect("mounted keyboard opener");
 
-    session.request_document_close().unwrap();
+    session.request_document_close().unwrap(); session.poll_document_close();
     let (req_id, _) =
         layer_ui::pending_close_confirm(&session.state().requests).expect("confirm close request");
     let snap = snap_from(&mut session, Some(&initial), 2);
@@ -6685,58 +6685,118 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
     host.build_scene(viewport, 1.0, Some(true), 5_500_000);
     assert_eq!(host.focused_a11y_node(), Some(opener));
 
-    assert!(host.set_workspace_close_recovery(true));
+    assert!(host.set_window_question(Some(crate::tests::workspace_question())));
     let _ = host.build_scene(viewport, 1.0, Some(true), 6_000_000);
     let keep_rect = host
-        .target_arr(TargetQuery::WorkspaceClose { discard: false })
+        .target_arr(TargetQuery::WindowQuestion { proceed: false })
         .expect("workspace-close:keep-open");
     let discard_ws_rect = host
-        .target_arr(TargetQuery::WorkspaceClose { discard: true })
+        .target_arr(TargetQuery::WindowQuestion { proceed: true })
         .expect("workspace-close:discard");
     let keep_out = host.pointer_click(center(keep_rect),
         viewport,
         6_100_000,
     );
-    assert!(matches!(keep_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false))]));
+    assert!(matches!(keep_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WindowAnswer(_, false))]));
     let discard_ws_out = host.pointer_click(center(discard_ws_rect),
         viewport,
         6_200_000,
     );
-    assert!(matches!(discard_ws_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(true))]));
+    assert!(matches!(discard_ws_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WindowAnswer(_, true))]));
 
     let recovery_tree = host.build_accessibility_tree();
     assert_eq!(
         recovery_tree.focus,
-        crate::a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID
+        crate::a11y::window_answer_node(7, false)
     );
     let recovery_nodes: std::collections::HashMap<_, _> =
         recovery_tree.nodes.into_iter().collect();
     assert_eq!(
-        recovery_nodes[&crate::a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID].role(),
+        recovery_nodes[&crate::a11y::WINDOW_QUESTION_DIALOG_NODE_ID].role(),
         accesskit::Role::AlertDialog
     );
     for (node_id, expected) in [
-        (crate::a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID, false),
-        (crate::a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID, true),
+        (crate::a11y::window_answer_node(7, false), false),
+        (crate::a11y::window_answer_node(7, true), true),
     ] {
         assert_eq!(recovery_nodes[&node_id].role(), accesskit::Role::Button);
         let a11y_out = a11y_click(&mut host, node_id, 6_300_000);
-        assert!(matches!(a11y_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(d))] if *d == expected));
+        assert!(matches!(a11y_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WindowAnswer(_, d))] if *d == expected));
     }
     for (time, backwards, expected) in [
-        (6_400_000, true, crate::a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID),
-        (6_420_000, false, crate::a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID),
-        (6_440_000, false, crate::a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID),
+        (6_400_000, true, crate::a11y::window_answer_node(7, true)),
+        (6_420_000, false, crate::a11y::window_answer_node(7, false)),
+        (6_440_000, false, crate::a11y::window_answer_node(7, true)),
     ] {
         let out = tab(&mut host, backwards, time);
         assert!(out.consumed && out.ops.is_empty());
         assert_eq!(host.build_accessibility_tree().focus, expected);
     }
     assert!(matches!(enter(&mut host, 6_500_000).ops.as_slice(),
-        [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(true))]));
-    assert!(host.set_workspace_close_recovery(false));
+        [AppOutputOp::Action(SessionCommand::WindowAnswer(_, true))]));
+    assert!(host.set_window_question(None));
     host.build_scene(viewport, 1.0, Some(true), 6_600_000);
     assert_eq!(host.focused_a11y_node(), Some(opener));
+}
+
+fn window_question(asks: layer_ui_kit::components::header::overlays::WindowAsk) -> Arc<layer_ui_kit::components::header::overlays::WindowQuestion> {
+    Arc::new(layer_ui_kit::components::header::overlays::WindowQuestion { serial: 7, asks })
+}
+
+pub(crate) fn workspace_question() -> Arc<layer_ui_kit::components::header::overlays::WindowQuestion> {
+    window_question(layer_ui_kit::components::header::overlays::WindowAsk::Workspace)
+}
+
+#[test]
+fn a_closing_window_offers_cancel_and_save_first_and_never_discard() {
+    use layer_ui_kit::components::header::overlays::WindowAsk;
+    let mut h = A11yHarness::windows();
+    for (several, save) in [(false, "Save"), (true, "Save All")] {
+        let heading = "Save changes to your drawings?".to_owned();
+        assert!(h.host.set_window_question(Some(window_question(WindowAsk::Save { heading: heading.clone(), several }))));
+        let t = h.tick();
+        h.host.build_scene(h.viewport, 1.0, Some(true), t);
+        let tree = h.host.build_accessibility_tree();
+        assert_eq!(tree.focus, crate::a11y::window_answer_node(7, true));
+        let nodes: std::collections::HashMap<_, _> = tree.nodes.into_iter().collect();
+        let dialog = &nodes[&crate::a11y::WINDOW_QUESTION_DIALOG_NODE_ID];
+        assert_eq!((dialog.label(), dialog.description()), (Some(heading.as_str()), None));
+        let buttons: Vec<_> = dialog.children().iter().filter(|id| nodes[id].role() == accesskit::Role::Button).map(|id| (nodes[id].label().unwrap(), *id)).collect();
+        assert_eq!(buttons, [("Cancel", crate::a11y::window_answer_node(7, false)), (save, crate::a11y::window_answer_node(7, true))]);
+        for (_, id) in buttons {
+            let t = h.tick();
+            let proceeds = id == crate::a11y::window_answer_node(7, true);
+            assert!(matches!(a11y_click(&mut h.host, id, t).ops.as_slice(), [AppOutputOp::Action(SessionCommand::WindowAnswer(7, proceed))] if *proceed == proceeds));
+        }
+    }
+}
+
+#[test]
+fn a_click_meant_for_an_earlier_window_question_answers_no_later_one() {
+    use layer_ui_kit::components::header::overlays::{WindowAsk, WindowQuestion};
+    let mut h = A11yHarness::windows();
+    let show = |h: &mut A11yHarness, serial, asks| {
+        assert!(h.host.set_window_question(Some(Arc::new(WindowQuestion { serial, asks }))));
+        let t = h.tick();
+        h.host.build_scene(h.viewport, 1.0, Some(true), t);
+    };
+    show(&mut h, 1, WindowAsk::Save { heading: "Save changes?".into(), several: false });
+    let t = h.tick();
+    let first = a11y_click(&mut h.host, crate::a11y::window_answer_node(1, true), t).ops;
+    assert!(matches!(first.as_slice(), [AppOutputOp::Action(SessionCommand::WindowAnswer(1, true))]));
+    let mid = |r: [f32; 4]| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+    let proceed_1 = h.host.target_arr(TargetQuery::WindowQuestion { proceed: true }).unwrap();
+    let t = h.tick();
+    let _ = h.host.pointer_event(ContactPhase::Down, PointerButton::Primary, mid(proceed_1), h.viewport, t);
+
+    show(&mut h, 2, WindowAsk::Workspace);
+    let t = h.tick();
+    let late_a11y = a11y_click(&mut h.host, crate::a11y::window_answer_node(1, true), t).ops;
+    assert!(late_a11y.is_empty(), "the late click does nothing: {late_a11y:?}");
+    let proceed_2 = h.host.target_arr(TargetQuery::WindowQuestion { proceed: true }).unwrap();
+    let t = h.tick();
+    let late_up = h.host.pointer_event(ContactPhase::Up, PointerButton::Primary, mid(proceed_2), h.viewport, t).ops;
+    assert!(late_up.is_empty(), "releasing a press from an earlier question does nothing: {late_up:?}");
 }
 
 fn refused_drawing(copy: Option<layer_core::package::session_store::CopyOffer>) -> Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt> {
@@ -7729,11 +7789,11 @@ fn modal_escape_preserves_capture_until_the_next_escape() {
     let r = h.host.target_rect(TargetQuery::WindowControl(ctk::WindowControlButton::Close)).unwrap();
     let pos = [r.x + r.width * 0.5, r.y + r.height * 0.5];
     assert!(h.pointer(ContactPhase::Down, pos).consumed && h.host.has_pointer_capture());
-    h.host.set_workspace_close_recovery(true);
+    h.host.set_window_question(Some(crate::tests::workspace_question()));
     let modal = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    assert!(matches!(modal.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false))]));
+    assert!(matches!(modal.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WindowAnswer(_, false))]));
     assert!(h.host.has_pointer_capture());
-    h.host.set_workspace_close_recovery(false);
+    h.host.set_window_question(None);
     assert!(h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default()).consumed && !h.host.has_pointer_capture());
     assert!(h.pointer(ContactPhase::Up, pos).ops.iter().all(|op| !matches!(op, AppOutputOp::WindowCommand(_))));
     let next = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
@@ -8068,16 +8128,16 @@ fn modal_surfaces_restore_the_keyboard_opener_and_keep_card_presses() {
     assert!(h.snap.command_search.is_none());
     assert_eq!(h.host.focused_a11y_node(), Some(opener));
 
-    h.host.set_workspace_close_recovery(true);
+    h.host.set_window_question(Some(crate::tests::workspace_question()));
     let t = h.tick();
     h.host.build_scene(h.viewport, 1.0, Some(true), t);
-    let keep = h.host.target_rect(TargetQuery::WorkspaceClose { discard: false }).unwrap();
+    let keep = h.host.target_rect(TargetQuery::WindowQuestion { proceed: false }).unwrap();
     let card = h.pointer(ContactPhase::Down, [keep.x + 2.0, keep.y - 4.0]);
     let released = h.pointer(ContactPhase::Up, [keep.x + 2.0, keep.y - 4.0]);
     assert!(card.consumed && card.ops.is_empty() && released.ops.is_empty(), "a press inside the card belongs to the card");
     let _ = h.pointer(ContactPhase::Down, [2.0, h.viewport[1] - 2.0]);
     assert!(matches!(h.pointer(ContactPhase::Up, [2.0, h.viewport[1] - 2.0]).ops.as_slice(),
-        [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false))]));
+        [AppOutputOp::Action(SessionCommand::WindowAnswer(_, false))]));
 }
 
 #[test]
@@ -8457,7 +8517,7 @@ fn declared_workspace_and_overlay_a11y_preserves_order_and_drag_translation() {
         actions: Vec::new(),
     });
     h.with_snapshot(Arc::new(snap));
-    assert!(h.host.set_workspace_close_recovery(true));
+    assert!(h.host.set_window_question(Some(crate::tests::workspace_question())));
     let file_menu_id = h.tree().req("application-menu-file").0;
     let _ = h.click(file_menu_id);
     let _ = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
@@ -8494,7 +8554,7 @@ fn declared_workspace_and_overlay_a11y_preserves_order_and_drag_translation() {
         .expect("popup-menu");
     let recovery_pos = root_children
         .iter()
-        .position(|id| *id == crate::a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID)
+        .position(|id| *id == crate::a11y::WINDOW_QUESTION_DIALOG_NODE_ID)
         .expect("workspace-close-dialog");
     assert!(menu_pos < recovery_pos);
 }
@@ -8708,7 +8768,7 @@ fn sentinel_theme_swap_leaks_zero_layer_ui_palette_colors() {
         check_list("menu-popup", &popup_tx.display_list);
     }
 
-    host.set_workspace_close_recovery(true);
+    host.set_window_question(Some(crate::tests::workspace_question()));
     let dialog_built = host.build_scene_with_theme(viewport, 1.0, sentinel, 20_000_000);
     check_list("recovery-dialog", &dialog_built.scene.display_list);
 }
@@ -14210,6 +14270,94 @@ fn a_quick_job_never_dims_the_app_and_a_slower_one_stays_up_long_enough_to_read(
     assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
     host.update_snapshot(idle.clone(), shown_at + 60 * ms);
     assert!(!open(&mut host, shown_at + 60 * ms), "Cancel closes the window as soon as the job stops");
+}
+
+#[test]
+fn a_frozen_save_shows_a_persistent_cancel_notice_without_blocking_and_yields_to_progress() {
+    use layer_ui::{Notice, NoticeActionId};
+    use layer_ui_kit::components::header::ids::{CANVAS_NOTICE_NODE_ID, PROGRESS_DIALOG_NODE_ID};
+    let (ms, viewport) = (1_000_000, [1200.0, 900.0]);
+    let (delay, held) = (layer_ui::snapshot::JOB_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.set_reduced_motion(true);
+    let idle = snap_from(&mut session, None, 1);
+    let save_job = Arc::new(layer_ui::snapshot::RequestProgress { job: 11, title: "Saving…".into(), cancellable: true });
+    let mut saving = (*idle).clone();
+    saving.save_progress = Some(save_job.clone());
+    let saving = Arc::new(saving);
+    let notice_shown = |host: &mut WorkspaceHost, t: u64| {
+        host.build_scene(viewport, 1.0, Some(true), t);
+        let nodes = host.build_accessibility_tree().nodes;
+        assert!(nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID));
+        assert!(!crate::overlays::modal_open(host.snapshot().unwrap()));
+        nodes.iter().any(|(id, _)| *id == CANVAS_NOTICE_NODE_ID)
+    };
+    host.update_snapshot(idle.clone(), 0);
+
+    host.update_snapshot(saving.clone(), 10 * ms);
+    assert!(!notice_shown(&mut host, 10 * ms));
+    host.update_snapshot(idle.clone(), 10 * ms + delay - ms);
+    host.tick_timers(10 * ms + delay);
+    assert!(!notice_shown(&mut host, 10 * ms + delay), "a quick save never shows a notice");
+
+    let shown_at = 3_000 * ms;
+    host.update_snapshot(saving.clone(), shown_at - delay);
+    assert!(host.tick_timers(shown_at).needs_rebuild);
+    assert!(notice_shown(&mut host, shown_at));
+    assert_eq!(host.snapshot().unwrap().host.notice.as_ref().map(|n| n.text.as_str()), Some("Saving…"));
+
+    let much_later = shown_at + 60_000 * ms;
+    let tick = host.tick_timers(much_later);
+    assert!(!tick.ui_actions().any(|a| matches!(a, UiAction::Notice { .. })), "the save notice never times out");
+    assert!(notice_shown(&mut host, much_later), "the save notice stays until the answer comes");
+
+    let mut with_real_notice = (*saving).clone();
+    Arc::make_mut(&mut with_real_notice.host).notice = Some(Notice { id: 9, name: "Notice".into(), text: "Layer is locked".into(), actions: Vec::new() });
+    host.update_snapshot(Arc::new(with_real_notice), much_later + 10 * ms);
+    assert_eq!(host.snapshot().unwrap().host.notice.as_ref().map(|n| (n.id, n.text.as_str())), Some((9, "Layer is locked")));
+    host.update_snapshot(saving.clone(), much_later + 20 * ms);
+    assert_eq!(host.snapshot().unwrap().host.notice.as_ref().map(|n| (n.id, n.text.as_str())), Some((0, "Saving…")));
+
+    let mut with_foreground = (*saving).clone();
+    with_foreground.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 12, title: "Opening…".into(), cancellable: true }));
+    host.update_snapshot(Arc::new(with_foreground), much_later + 30 * ms);
+    assert!(host.tick_timers(much_later + 30 * ms + delay).needs_rebuild);
+    host.build_scene(viewport, 1.0, Some(true), much_later + 30 * ms + delay);
+    assert!(crate::overlays::modal_open(host.snapshot().unwrap()));
+    assert!(host.snapshot().unwrap().host.notice.is_none(), "foreground progress hides the save notice");
+    host.update_snapshot(saving.clone(), much_later + 30 * ms + delay + held);
+    host.tick_timers(much_later + 30 * ms + delay + held);
+    assert!(notice_shown(&mut host, much_later + 30 * ms + delay + held));
+
+    let cancel_node = crate::overlays::OverlayPart::NoticeAction { notice_id: 0, action_id: NoticeActionId::Cancel, enabled: true }.node().unwrap();
+    let cancel_pt = node_center(&mut host, cancel_node);
+    let clicked = host.pointer_click(cancel_pt, viewport, much_later + 30 * ms + delay + held + 50 * ms);
+    assert!(matches!(clicked.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(11))]));
+    host.update_snapshot(idle.clone(), much_later + 30 * ms + delay + held + 60 * ms);
+    assert!(!notice_shown(&mut host, much_later + 30 * ms + delay + held + 60 * ms));
+
+    let t2 = much_later + 5_000 * ms;
+    host.update_snapshot(saving.clone(), t2 - delay);
+    assert!(host.tick_timers(t2).needs_rebuild);
+    assert!(notice_shown(&mut host, t2));
+    let mut other_tab = (*idle).clone();
+    Arc::make_mut(&mut other_tab.document).document_file.drawing = idle.document.document_file.drawing + 1;
+    host.update_snapshot(Arc::new(other_tab), t2 + 10 * ms);
+    assert!(!notice_shown(&mut host, t2 + 10 * ms), "switching to another drawing clears the save notice immediately");
+
+    let t3 = t2 + 5_000 * ms;
+    host.update_snapshot(saving.clone(), t3);
+    let mut staggered = (*saving).clone();
+    staggered.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 13, title: "Opening…".into(), cancellable: true }));
+    host.update_snapshot(Arc::new(staggered), t3 + delay / 2);
+    assert!(host.tick_timers(t3 + delay).needs_rebuild);
+    assert!(notice_shown(&mut host, t3 + delay), "the save timer opens only the save notice while foreground progress is still pending");
+    assert!(host.tick_timers(t3 + delay / 2 + delay).needs_rebuild);
+    host.build_scene(viewport, 1.0, Some(true), t3 + delay / 2 + delay);
+    assert!(crate::overlays::modal_open(host.snapshot().unwrap()));
+    assert!(host.snapshot().unwrap().host.notice.is_none(), "foreground progress opens on its own timer and hides the save notice");
 }
 
 fn surface_motion(host: &WorkspaceHost, built: &crate::BuiltScene, target: &crate::property_nodes::PropertyTarget) -> Option<(f32, f32, [f32; 2])> {

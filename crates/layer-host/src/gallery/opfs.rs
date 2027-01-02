@@ -208,7 +208,7 @@ mod wasm {
 
         async fn write_raw(&self, folder: &FolderId, dir_key: Option<&str>, path: &str, bytes: &[u8], over: Over<'_>) -> Result<RawWriteReply, GalleryBackendError> {
             let mut meta = json!({ "path": path, "no_replace": matches!(over, Over::Nothing) });
-            if let Over::Exactly(seen) = over {
+            if let Over::Exactly(seen, _) = over {
                 meta["expected"] = json!(seen);
             }
             if let Some(key) = dir_key {
@@ -576,8 +576,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
     use std::task::{Context, Poll, Waker};
+    use futures_util::future::{join, join3};
 
     struct YieldOnce(bool);
     impl Future for YieldOnce {
@@ -830,74 +831,6 @@ mod tests {
         }
     }
 
-    fn drive_pair<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(fa: FA, fb: FB) -> (A, B) {
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut fa = std::pin::pin!(fa);
-        let mut fb = std::pin::pin!(fb);
-        let mut out_a = None;
-        let mut out_b = None;
-        for _ in 0..256 {
-            if out_a.is_none()
-                && let Poll::Ready(v) = fa.as_mut().poll(&mut cx)
-            {
-                out_a = Some(v);
-            }
-            if out_b.is_none()
-                && let Poll::Ready(v) = fb.as_mut().poll(&mut cx)
-            {
-                out_b = Some(v);
-            }
-            match (out_a, out_b) {
-                (Some(a), Some(b)) => return (a, b),
-                (a, b) => {
-                    out_a = a;
-                    out_b = b;
-                }
-            }
-        }
-        panic!("interleaved futures did not settle");
-    }
-
-    fn drive_triple<A, B, C, FA: Future<Output = A>, FB: Future<Output = B>, FC: Future<Output = C>>(
-        fa: FA,
-        fb: FB,
-        fc: FC,
-    ) -> (A, B, C) {
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut fa = std::pin::pin!(fa);
-        let mut fb = std::pin::pin!(fb);
-        let mut fc = std::pin::pin!(fc);
-        let mut out_a = None;
-        let mut out_b = None;
-        let mut out_c = None;
-        for _ in 0..512 {
-            if out_a.is_none()
-                && let Poll::Ready(v) = fa.as_mut().poll(&mut cx)
-            {
-                out_a = Some(v);
-            }
-            if out_b.is_none()
-                && let Poll::Ready(v) = fb.as_mut().poll(&mut cx)
-            {
-                out_b = Some(v);
-            }
-            if out_c.is_none()
-                && let Poll::Ready(v) = fc.as_mut().poll(&mut cx)
-            {
-                out_c = Some(v);
-            }
-            match (out_a, out_b, out_c) {
-                (Some(a), Some(b), Some(c)) => return (a, b, c),
-                (a, b, c) => {
-                    out_a = a;
-                    out_b = b;
-                    out_c = c;
-                }
-            }
-        }
-        panic!("interleaved triple futures did not settle");
-    }
-
     #[test]
     fn safari_eviction_risk_only_flags_unpersisted_non_standalone_safari() {
         let safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
@@ -989,66 +922,71 @@ mod tests {
         };
         let initial = pollster::block_on(backend.write_package(
             &seed_ref,
-            &layer_ui::Expected::New,
+            super::super::WriteTo::New,
             "Web",
+            &AtomicBool::new(false),
             Box::new(|w| w.write_all(b"initial-v1").map_err(|e| e.to_string())),
         ))
         .unwrap();
 
-        let existing = layer_ui::Expected::Known(vec![initial.fingerprint.clone()]);
-        let (refresh_res, tab_a_res, tab_b_res) = drive_triple(
+        let known = [initial.fingerprint.clone()];
+        let (guard_a, guard_b) = (super::super::ReadyGuard::new(Ok(super::super::WritePermit::without_storage())), super::super::ReadyGuard::new(Ok(super::super::WritePermit::without_storage())));
+        let (refresh_res, tab_a_res, tab_b_res) = pollster::block_on(join3(
             backend.list(2_000),
             backend.write_package(
                 &seed_ref,
-                &existing,
+                super::super::WriteTo::Over { known: &known, guard: &guard_a },
                 "Web",
+                &AtomicBool::new(false),
                 Box::new(|w| w.write_all(b"tab-a-stroke").map_err(|e| e.to_string())),
             ),
             backend.write_package(
                 &seed_ref,
-                &existing,
+                super::super::WriteTo::Over { known: &known, guard: &guard_b },
                 "Web",
+                &AtomicBool::new(false),
                 Box::new(|w| w.write_all(b"tab-b-stroke").map_err(|e| e.to_string())),
             ),
-        );
+        ));
         refresh_res.unwrap();
-        let saved_a = tab_a_res.unwrap();
-        let saved_b = tab_b_res.unwrap();
-        assert_eq!(saved_a.id, seed_ref);
-        assert_eq!(saved_a.conflict_copy, None);
-        assert_eq!(saved_b.conflict_copy.as_deref(), Some("Seed A (Web)"));
-        assert_eq!(saved_b.id.entry.0, "Seed A (Web).capy");
+        let mut saved = [(tab_a_res.unwrap(), b"tab-a-stroke"), (tab_b_res.unwrap(), b"tab-b-stroke")];
+        saved.sort_by_key(|(saved, _)| saved.conflict_copy.is_some());
+        let [(first, kept), (second, beside)] = saved;
+        assert_eq!(first.id, seed_ref);
+        assert_eq!(first.conflict_copy, None);
+        assert_eq!(second.conflict_copy.as_deref(), Some("Seed A (Web)"));
+        assert_eq!(second.id.entry.0, "Seed A (Web).capy");
 
         let listing = pollster::block_on(backend.list(3_000)).unwrap();
         assert_eq!(listing.entries.len(), 2);
         let state = backend.store().state.lock().unwrap();
-        assert_eq!(state.files.get("Seed A.capy").unwrap().0, b"tab-a-stroke");
-        assert_eq!(state.files.get("Seed A (Web).capy").unwrap().0, b"tab-b-stroke");
+        assert_eq!(state.files.get("Seed A.capy").unwrap().0, kept);
+        assert_eq!(state.files.get("Seed A (Web).capy").unwrap().0, beside);
         drop(state);
 
-        let (trash_res, list_during_trash) = drive_pair(
+        let (trash_res, list_during_trash) = pollster::block_on(join(
             backend.move_to_trash(std::slice::from_ref(&seed_ref), 4_000),
             backend.list(4_000),
-        );
+        ));
         list_during_trash.unwrap();
-        let trashed = trash_res.into_result().unwrap();
+        let trashed = trash_res.moved();
         assert_eq!(trashed.len(), 1);
         let trashed_ref = trashed[0].1.clone();
 
-        let (restore_res, list_during_restore) = drive_pair(
+        let (restore_res, list_during_restore) = pollster::block_on(join(
             backend.restore_from_trash(std::slice::from_ref(&trashed_ref)),
             backend.list(5_000),
-        );
+        ));
         list_during_restore.unwrap();
-        let restored = restore_res.into_result().unwrap();
+        let restored = restore_res.moved();
         assert_eq!(restored[0].1, seed_ref);
 
         let after_restore = pollster::block_on(backend.list(6_000)).unwrap();
         assert_eq!(after_restore.entries.len(), 2);
         assert!(after_restore.entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
         let state = backend.store().state.lock().unwrap();
-        assert_eq!(state.files.get("Seed A.capy").unwrap().0, b"tab-a-stroke");
-        assert_eq!(state.files.get("Seed A (Web).capy").unwrap().0, b"tab-b-stroke");
+        assert_eq!(state.files.get("Seed A.capy").unwrap().0, kept);
+        assert_eq!(state.files.get("Seed A (Web).capy").unwrap().0, beside);
     }
 
     #[test]
@@ -1091,7 +1029,6 @@ mod tests {
         use layer_core::package::codec::PreparedPackage;
         use layer_core::{Document, DocumentNames, Editor, PortableId};
         use layer_ui::FingerprintWriter;
-        use std::sync::atomic::AtomicBool;
 
         let backend = FolderGallery::with_memory_cache(AsyncMockOpfsStore::new());
         let mut doc = Document::new(

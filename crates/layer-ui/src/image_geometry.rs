@@ -85,6 +85,10 @@ impl ContentBounds {
         self.wet.as_ref().is_some_and(|(purpose, ..)| matches!(purpose, ContentUse::Align(_)))
     }
     pub(super) fn baking(&self) -> bool { self.bake.is_some() || self.remap.is_some() }
+    pub(super) fn owes_edit(&self) -> bool {
+        let purpose = self.wet.as_ref().map(|(purpose, ..)| *purpose).or_else(|| self.job.as_ref().map(|job| job.purpose));
+        matches!(purpose, Some(ContentUse::Trim | ContentUse::RevealAll | ContentUse::Move | ContentUse::Align(_)))
+    }
     pub(super) fn opening_transform(&self) -> bool {
         self.wet.as_ref().is_some_and(|(purpose, ..)| *purpose == ContentUse::Transform)
             || self.job.as_ref().is_some_and(|job| job.purpose == ContentUse::Transform)

@@ -229,7 +229,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// parking. Failed renderers remain navigable/saveable/closeable.
     pub(super) fn document_switch_interaction_idle(&self, suspended: bool, retired: &[u32])->bool {
         (suspended || self.workspace_gestures_idle() && !self.painted_selections.busy() && self.document_interaction_idle_reason_for_switch(false,true).is_none()) && !self.workspace_transition && !self.state.customization.header_editing
-            && self.state.requests.iter().all(|request| retired.contains(&request.id)) && self.files.pending.as_ref().is_none_or(|(id, _)| retired.contains(id))
+            && self.state.requests.iter().all(|request| retired.contains(&request.id) || matches!(request.kind, HostRequestKind::Document { .. })) && self.files.pending.is_none_or(|id| retired.contains(&id))
     }
     pub fn can_switch_document(&self) -> bool {
         self.document_switch_interaction_idle(self.rendering_suspended, &[])
@@ -259,8 +259,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         !self.rendering_suspended && (self.holding_input() && self.files.pending.is_none()
             || self.engine.has_pending_input() || self.engine.has_active_stroke() || self.engine.raster_backing_pending())
     }
+    pub fn owes_edit(&self) -> bool {
+        !self.rendering_suspended && (!self.deferred_edits.is_empty() || self.typing.to_paths.is_some() || self.content_bounds.owes_edit() || self.applying_mode() || self.paper_arrives()
+            || self.eyedropper.owes_color() || self.conversion_busy() || self.auto_levels.is_some()
+            || self.region_tools.owes_edit()
+            || self.selection_masks.refine.as_ref().is_some_and(|draft| draft.applying)
+            || self.painted_selections.has_ended())
+    }
     pub fn painted_for_switch(&self, include_checking: bool) -> bool {
-        !self.finishing_paint() && !self.waiting_on_brush_write(include_checking) && (self.rendering_suspended || self.parking_capture_fresh())
+        !self.finishing_paint() && !self.owes_edit() && !self.waiting_on_brush_write(include_checking) && (self.rendering_suspended || self.parking_capture_fresh())
     }
     pub fn can_close_session(&self) -> bool {
         self.parkable(&[], true)
@@ -338,6 +345,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn leave_window(&mut self) {
         if self.park_document().is_err() { self.storage_activity = CompactionActivity::new(); }
+        self.set_closing(Closing::No);
     }
 
     pub fn retained_document_tiles(&self) -> layer_core::raster_storage::RetainedTiles {
@@ -606,10 +614,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         ))
     }
 
-    pub(super) fn recover_failed_edits(&mut self, interrupted: bool, failure: Option<&str>) -> Result<bool, String> {
+    pub fn recover_failed_edits(&mut self, interrupted: bool, failure: Option<&str>) -> Result<bool, String> {
         let recovered = self.engine.recover_failed_rasters().map_err(error);
         self.refresh_document();
-        self.poll_document_close();
         self.refresh_commands();
         let memory = self.engine.document().memory();
         let damaged = failure.map_or_else(|| memory.package_failure().is_some(), |failure| memory.package_damage_caused(failure));
@@ -1176,6 +1183,7 @@ mod tests {
         let mut session = UiSession::blank(Recorder::default(), [800, 600], Platform::Android).unwrap();
         session.frame(0, 0).unwrap();
         session.dispatch(UiAction::Invoke { command: CommandId::CloseDocument }).unwrap();
+        session.poll_document_close();
         assert!(session.state().document_file.close_ready);
         session.park_document().unwrap();
         let document = session.engine().document().clone();
@@ -1372,7 +1380,7 @@ mod tests {
             assert!(first.image.same_owner(&source.base.as_ref().unwrap().image));
         };
         for failed in [false, true] {
-            let mut parked = UiSession::from_project(renderer(), document.clone(), None, [500, 400], Platform::Gtk).unwrap();
+            let mut parked = UiSession::from_project(renderer(), document.clone(), crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap();
             parked.frame(0, 0).unwrap();
             let edit = parked.engine.document().set_image_object_affine_edit(object, changed_affine).unwrap();
             parked.engine.apply_edit(edit).unwrap();
@@ -1388,9 +1396,9 @@ mod tests {
             pollster::block_on(parked.capture_session().unwrap().checkpoint(&mut store, &cancel)).unwrap();
             let restored = SessionRestore::from_core(pollster::block_on(store.load(ProjectLimits::default(), &cancel)).unwrap().unwrap()).unwrap();
             check(restored.document(), &original);
-            let mut recovered = UiSession::from_project(renderer(), restored.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+            let mut recovered = UiSession::from_project(renderer(), restored.document().clone(), crate::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap();
             recovered.frame(0, 0).unwrap();
-            recovered.restore_session(restored, false, None).unwrap();
+            recovered.restore_session(restored, false, false).unwrap();
             invoke(&mut recovered, CommandId::Redo);
             check(recovered.engine.document(), &changed);
             invoke(&mut recovered, CommandId::Undo);
@@ -1430,7 +1438,7 @@ mod tests {
         assert!(s.capture_artwork().is_ok());
         assert!(!s.command(CommandId::Redo).enabled);
         invoke(&mut s, CommandId::SaveDocument);
-        let request = s.files.pending.as_ref().unwrap().0;
+        let request = s.files.pending.unwrap();
         let (_, change) = s.replace_renderer(sources()).unwrap();
         assert!(change.canvas_wake);
         assert!(!s.rendering_suspended());
@@ -1438,7 +1446,7 @@ mod tests {
         assert_eq!(s.engine.checkpoint(), checkpoint);
         assert_eq!(s.capture_workspace().unwrap(), workspace);
         assert_eq!(s.state.camera, camera);
-        assert_eq!(s.files.pending.as_ref().unwrap().0, request);
+        assert_eq!(s.files.pending, Some(request));
         s.complete_document_request(request, Ok(false)).unwrap();
         invoke(&mut s, CommandId::Redo);
         s.frame(2, 2).unwrap();
@@ -1553,10 +1561,10 @@ mod tests {
         };
         let mut s = UiSession::new(Recorder::default(), make_doc(), [128, 128], Platform::Gtk).unwrap();
         s.frame(0, 0).unwrap();
-        s.request_document_close().unwrap();
+        s.request_document_close().unwrap(); s.poll_document_close();
         assert!(s.state().document_file.close_ready);
 
-        s.discard_closed_document(make_doc());
+        s.discard_closed_document(make_doc(), crate::BeginSource::Clean, false);
         assert!(!s.rendering_suspended());
         assert!(!s.drawing_switch_pending);
         s.dispatch(UiAction::GallerySidebar { open: false }).unwrap();
@@ -1567,7 +1575,7 @@ mod tests {
 
         s.suspend_renderer().unwrap();
         assert!(s.rendering_suspended());
-        s.discard_closed_document(make_doc());
+        s.discard_closed_document(make_doc(), crate::BeginSource::Clean, false);
         assert!(s.rendering_suspended());
         assert!(!s.drawing_switch_pending);
     }

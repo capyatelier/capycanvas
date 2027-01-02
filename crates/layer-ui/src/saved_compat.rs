@@ -46,6 +46,10 @@ fn generate(directory:&Path)->SessionDocumentState {
         capture.state.camera.zoom_locked=true;capture.state.camera.rotation_locked=true;
         capture.state.unsaved_name=Some("Coverage drawing".into());capture.state.unpublished=true;capture.state.recovered=true;
         capture.state.gallery=Some(crate::DocumentOrigin::Gallery {folder:crate::FolderId::primary(),entry:crate::GalleryEntryId::new("Coverage.capy").unwrap()});
+        capture.state.doubt=Some(crate::DestinationDoubt {
+            target:crate::DoubtTarget::Gallery(crate::GalleryRef {folder:crate::FolderId::primary(),entry:crate::GalleryEntryId::new("Coverage.capy").unwrap()}),
+            reason:crate::DoubtReason::Unverified {written:vec![DestinationFingerprint::read(&b"coverage write"[..]).unwrap()]},
+        });
         capture.state.pending_import=true;
         capture.state.pending_import_source=Some("Coverage.psd".into());
         capture.state.pending_import_mark_seen=true;
@@ -200,10 +204,10 @@ fn check_inputs(directory:&Path,check:impl Fn(&str,Value)) {
         let metadata=serde_json::to_value(&restored.state).unwrap();
         let modified=restored.state.unpublished || restored.editor.checkpoint()!=restored.state.saved_checkpoint
             || (restored.state.location.is_some() && restored.state.destination.is_none());
-        let mut target=UiSession::from_project(Recorder::default(),restored.document().clone(),None,[500,400],Platform::Gtk).unwrap();
-        target.frame(0,0).unwrap();let observed=restored.state.destination.clone();target.restore_session(restored,false,observed).unwrap();
+        let mut target=UiSession::from_project(Recorder::default(),restored.document().clone(),crate::BeginSource::Clean,[500,400],Platform::Gtk).unwrap();
+        target.frame(0,0).unwrap();target.restore_session(restored,false,false).unwrap();
         assert_eq!(target.state.document_file.modified,modified);assert!(target.engine.can_undo());
-        let mut actual=json!({"metadata":metadata,"camera":target.session_document_state().camera,"checkpoint":target.engine.checkpoint(),"saved":target.files.saved_checkpoint});
+        let mut actual=json!({"metadata":metadata,"camera":target.session_document_state().camera,"checkpoint":target.engine.checkpoint(),"saved":target.saved_checkpoint()});
         if let Some(profile)=profile {actual["export_profile_sha256"]=profile.into();}
         check(name,actual);
         drop(target);drop(store);std::fs::remove_dir_all(temporary).unwrap();

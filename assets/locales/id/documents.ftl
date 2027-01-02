@@ -19,6 +19,10 @@ documents-selection-name = Seleksi { $number }
 documents-copy-name = Salinan { $name }
 
 documents-close-confirm = Simpan perubahan pada “{ $name }”?
+documents-close-several = Simpan perubahan pada { $count } gambar?
+documents-discarded = “{ $name }” dipindahkan ke Baru saja dihapus.
+documents-discarded-count = { $count } gambar dipindahkan ke Baru saja dihapus.
+documents-discard-refused = “{ $name }” tidak dapat dipindahkan ke Baru saja dihapus dan masih terbuka. { $detail }
 
 documents-unsaved-description = Perubahan akan hilang jika ditutup tanpa disimpan.
 
@@ -316,6 +320,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (dipulihkan)
 documents-destination-changed = Gambar tersimpan berubah atau tidak tersedia. Gunakan Simpan Sebagai untuk menyimpan kedua salinan.
+documents-save-unprotected = Tidak dapat menyimpan salinan cadangan sebelum menyimpan. Kosongkan ruang penyimpanan, lalu simpan lagi.
+documents-save-open-first = “{ $name }” belum disimpan. Buka lalu pilih Simpan.
 
 documents-drawing-name = Nama
 documents-size-heading = Ukuran

@@ -10,6 +10,10 @@ documents-text-layer-name = Texte
 documents-selection-name = Sélection { $number }
 documents-copy-name = Copie de { $name }
 documents-close-confirm = Enregistrer les modifications de « { $name } » ?
+documents-close-several = Enregistrer les modifications de { $count } dessins ?
+documents-discarded = « { $name } » a été déplacé dans Supprimés récemment.
+documents-discarded-count = { $count } dessins ont été déplacés dans Supprimés récemment.
+documents-discard-refused = Impossible de déplacer « { $name } » dans Supprimés récemment. Le dessin reste ouvert. { $detail }
 documents-unsaved-description = Les modifications seront perdues si vous fermez sans enregistrer.
 documents-discard = Abandonner les modifications
 documents-new = Nouveau dessin
@@ -170,6 +174,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (récupéré)
 documents-destination-changed = Le dessin enregistré a changé ou est indisponible. Utilisez Enregistrer sous pour conserver les deux copies.
+documents-save-unprotected = Impossible de conserver une copie de secours avant l’enregistrement. Libérez de l’espace de stockage, puis enregistrez à nouveau.
+documents-save-open-first = « { $name } » n’est pas encore enregistré. Ouvrez-le et choisissez Enregistrer.
 
 documents-drawing-name = Nom
 documents-size-heading = Taille

@@ -1,5 +1,6 @@
-use layer_core::{PortableId,ProjectLimits,package::session_store::{CompactionActivity,CopyOffer,CopyPriority,DrawingStore,Refusal,StoreOpener},raster_storage::RetainedTiles};
-use layer_ui::{SessionCapture,SessionStamp};
+use layer_core::{PortableId,ProjectLimits,package::{session::{EditorCapture,SessionMetadata},session_store::{CompactionActivity,CopyOffer,CopyPriority,DiscardMark,DrawingStore,HeadMark,Refusal,StoreOpener}},raster_storage::RetainedTiles};
+use crate::recovery::Capture;
+use layer_ui::{DestinationDoubt,DestinationFingerprint,DoubtReason,DoubtTarget,MAX_UNVERIFIED_FINGERPRINTS,SessionCapture,SessionDocumentState,SessionStamp};
 #[cfg(not(target_arch="wasm32"))]
 use futures_util::FutureExt;
 use std::{collections::{BTreeMap,VecDeque},path::PathBuf,sync::{Arc,Mutex,atomic::AtomicBool},task::{Poll,Waker}};
@@ -47,9 +48,44 @@ impl std::future::Future for StoreReply {
 #[derive(Clone)]
 pub struct KeepCapture {pub capture:Arc<SessionCapture>,pub file:layer_ui::DestinationFingerprint,pub at_ms:u64}
 struct PutAway {id:u64,key:String,keep:KeepCapture}
-pub enum CloseEnd<K=KeepCapture> {Keep(Box<K>),Unneeded,Release}
+pub enum CloseEnd<K=KeepCapture> {Keep(Box<K>),Discard {capture:Option<Box<SessionCapture>>,at_ms:u64},Unneeded,Release}
 enum RestorePurpose {Continue,Reopen,Copy(CopyOffer)}
-enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore {limits:ProjectLimits,purpose:RestorePurpose},Close(CloseEnd)}
+#[derive(Clone)]
+struct Attempt {target:DoubtTarget,file:DestinationFingerprint}
+impl Attempt {
+    fn record(&self,state:&mut SessionDocumentState) {
+        state.unpublished=true;
+        if !state.is_own_or_first_target(&self.target) {return;}
+        let mut written=match state.doubt.take() {Some(DestinationDoubt {reason:DoubtReason::Unverified {written},..})=>written,_=>Vec::new()};
+        written.retain(|earlier|*earlier!=self.file);written.push(self.file.clone());
+        written.drain(..written.len().saturating_sub(MAX_UNVERIFIED_FINGERPRINTS));
+        state.doubt=Some(DestinationDoubt {target:self.target.clone(),reason:DoubtReason::Unverified {written}});
+    }
+}
+pub struct SaveHold {stores:SessionStores,key:String}
+impl SaveHold {
+    pub(crate) async fn protect(self,target:DoubtTarget,file:DestinationFingerprint,newest:Capture)->Result<Option<SaveProof>,String> {
+        let Capture {drawing,capture,stamp}=newest;
+        if self.key!=drawing.key {return Err("A save is protected only by its own drawing".into());}
+        let attempt=Attempt {target,file:file.clone()};
+        match self.stores.request_key(&self.key,Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced:false,attempt:Some(attempt)})?.await? {
+            StoreResult::Checkpoint(_)=>Ok(Some(SaveProof {hold:self,file})),
+            StoreResult::Superseded=>Ok(None),
+            _=>Err("A save is protected only with the newest work".into()),
+        }
+    }
+    fn update(&self,update:impl FnOnce(&mut Drawing)) {
+        if let Some(drawing)=self.stores.0.state.lock().unwrap().drawings.get_mut(&self.key) {update(drawing);}
+    }
+}
+impl Drop for SaveHold {fn drop(&mut self) {self.update(|drawing|drawing.saving=false);}}
+pub struct SaveProof {hold:SaveHold,file:DestinationFingerprint}
+impl SaveProof {
+    pub fn file(&self)->&DestinationFingerprint {&self.file}
+    pub fn permit(&self)->crate::gallery::WritePermit {crate::gallery::WritePermit::for_file(self.file.clone())}
+    pub fn answer(self) {self.hold.update(|drawing|(drawing.observed,drawing.answered)=(None,true));}
+}
+enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool,attempt:Option<Attempt>},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore {limits:ProjectLimits,purpose:RestorePurpose},Close(CloseEnd)}
 struct Request {work:Work,replies:Vec<StoreReply>}
 impl Request {
     fn finish(self,result:Result<StoreResult,String>) {
@@ -70,9 +106,9 @@ impl Pending {
     fn take(&mut self)->Option<Request> {self.restores.pop_front().or_else(||self.pressure.take()).or_else(||self.checkpoint.take()).or_else(||self.mark.take()).or_else(||self.compaction.take())}
     fn push(&mut self,mut request:Request)->Vec<Request> {
         match &mut request.work {
-            Work::Checkpoint {forced,..}=>{
+            Work::Checkpoint {forced,attempt,..}=>{
                 if let Some(previous)=self.checkpoint.take() {
-                    if let Work::Checkpoint {forced:old,..}=previous.work {*forced|=old;}
+                    if let Work::Checkpoint {forced:old,attempt:earlier,..}=previous.work {*forced|=old;*attempt=attempt.take().or(earlier);}
                     request.replies.extend(previous.replies);
                 }
                 self.checkpoint=Some(request);
@@ -97,7 +133,7 @@ use layer_core::package::storage_budget::StorageRefusal;
 type PendingPackage=(Arc<RetainedTiles>,Result<Option<layer_core::package::session_store::PackageCopy>,String>);
 struct Drawing {
     memory:Option<layer_core::DocumentMemory>,package:Option<PendingPackage>,package_replies:Vec<StoreReply>,binding:DrawingStore,owned:bool,observed:Option<SessionStamp>,committed:Option<SessionStamp>,committed_at:Option<u64>,due:Option<u64>,deferred_since:Option<u64>,
-    storage_error:Option<StorageRefusal>,next_storage_sample:u64,next_compaction:u64,sequence:u64,running:bool,inflight:Option<SessionStamp>,closing:bool,pending:Pending,
+    storage_error:Option<StorageRefusal>,next_storage_sample:u64,next_compaction:u64,sequence:u64,running:bool,inflight:Option<SessionStamp>,closing:bool,pending:Pending,attempts:Vec<Attempt>,saving:bool,answered:bool,
 }
 struct RemovedDrawing {
     _ended:Option<layer_core::package::session_store::EndedWriter>,
@@ -136,6 +172,7 @@ struct Inner {
 }
 const LEASED_KEY:&str="A window's drawings get their stores from the window";
 const CLOSING_KEY:&str=layer_core::package::session_store::CLOSING_DRAWING;
+const SAVING_KEY:&str="This drawing is being saved";
 struct LeasedOpener {opener:Arc<dyn StoreOpener>,lease:std::sync::OnceLock<Arc<dyn Send+Sync>>}
 impl StoreOpener for LeasedOpener {
     fn storage_facts<'a>(&'a self,path:&'a std::path::Path)->layer_core::package::store_io::FileFuture<'a,layer_core::package::storage_budget::StorageFacts> {self.opener.storage_facts(path)}
@@ -391,10 +428,10 @@ impl SessionStores {
         let state=self.0.state.lock().unwrap();state.aliases.get(&id).and_then(|key|state.drawings.get(key)).is_some_and(|drawing|drawing.save_unrecorded(stamp))
     }
     pub fn checkpoint(&self,id:u64,capture:SessionCapture,stamp:SessionStamp,forced:bool)->Result<StoreReply,String> {
-        self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced})
+        self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced,attempt:None})
     }
     pub fn checkpoint_bound(&self,binding:&DrawingStore,capture:SessionCapture,stamp:SessionStamp,forced:bool)->Result<StoreReply,String> {
-        self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced})
+        self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced,attempt:None})
     }
     pub fn pressure_bound(&self,binding:&DrawingStore,tiles:RetainedTiles)->Result<StoreReply,String> {
         self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Pressure(vec![tiles]))
@@ -413,7 +450,21 @@ impl SessionStores {
     pub fn restore(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,purpose:RestorePurpose::Continue})}
     pub fn reopen(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,purpose:RestorePurpose::Reopen})}
     pub fn copy(&self,id:u64,limits:ProjectLimits,agreed:CopyOffer)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,purpose:RestorePurpose::Copy(agreed)})}
+    pub fn freeze_save(&self,id:u64)->Result<SaveHold,String> {
+        self.bind(id,None)?;
+        let mut state=self.0.state.lock().unwrap();let key=state.aliases[&id].clone();let drawing=state.drawings.get_mut(&key).unwrap();
+        if drawing.closing {return Err(CLOSING_KEY.into());}
+        if std::mem::replace(&mut drawing.saving,true) {return Err(SAVING_KEY.into());}
+        Ok(SaveHold {stores:self.clone(),key})
+    }
     pub fn close_copy(&self,key:&str,end:CloseEnd)->Result<StoreReply,String> {self.request_copy(key,Work::Close(end))}
+    pub(crate) fn keep_open(&self,key:&str) {
+        let removed={let mut state=self.0.state.lock().unwrap();if let Some(drawing)=state.drawings.get_mut(key) {drawing.closing=false;}state.forget(key)};
+        drop(removed);
+    }
+    pub(crate) async fn write_new(&self,key:&str,capture:&EditorCapture,metadata:SessionMetadata)->Result<(),String> {
+        DrawingStore::with_opener(&self.0.root,Some(key),self.0.opener.clone())?.with_store(async |store|store.checkpoint_whole(capture,metadata,&AtomicBool::new(false)).await.map(|_|())).await
+    }
     fn request_copy(&self,key:&str,work:Work)->Result<StoreReply,String> {
         layer_core::package::session_store::check_store_key(key)?;
         self.request_binding(key,BindingTarget::ByKey,work)
@@ -458,6 +509,7 @@ impl SessionStores {
             }
         }
         let drawing=state.drawings.get_mut(key).ok_or("Drawing store is not registered")?;
+        if drawing.saving && matches!(request.work,Work::Close(..)) {return Err(SAVING_KEY.into());}
         if drawing.closing {
             return match request.work {
                 Work::Checkpoint {..}|Work::Pressure(_)|Work::Package {..}|Work::Compact|Work::SampleStorage=>{
@@ -563,10 +615,10 @@ fn same_checkpoint(a:&SessionStamp,b:&SessionStamp)->bool {
 fn same_save(a:&SessionStamp,b:&SessionStamp)->bool {
     let (a,b)=(&a.state,&b.state);
     (a.saved_checkpoint,a.saved_rasters,a.unpublished,a.recovered)==(b.saved_checkpoint,b.saved_rasters,b.unpublished,b.recovered)
-        && (&a.location,&a.destination,&a.gallery)==(&b.location,&b.destination,&b.gallery)
+        && (&a.location,&a.destination,&a.doubt,&a.gallery)==(&b.location,&b.destination,&b.doubt,&b.gallery)
 }
 impl Drawing {
-    fn new(binding:DrawingStore)->Self {Self {memory:None,package:None,package_replies:Vec::new(),binding,owned:false,observed:None,committed:None,committed_at:None,due:None,deferred_since:None,storage_error:None,next_storage_sample:0,next_compaction:0,sequence:0,running:false,inflight:None,closing:false,pending:Pending::default()}}
+    fn new(binding:DrawingStore)->Self {Self {memory:None,package:None,package_replies:Vec::new(),binding,owned:false,observed:None,committed:None,committed_at:None,due:None,deferred_since:None,storage_error:None,next_storage_sample:0,next_compaction:0,sequence:0,running:false,inflight:None,closing:false,pending:Pending::default(),attempts:Vec::new(),saving:false,answered:false}}
     fn finish_package(&mut self,result:Result<(),String>) {for reply in self.package_replies.drain(..) {reply.finish(result.clone().map(|_|StoreResult::Durable(0)));}}
     fn fail_package(&mut self,inventory:&Arc<RetainedTiles>,error:&str) {
         self.finish_package(Err(error.into()));
@@ -574,12 +626,12 @@ impl Drawing {
     }
     fn release_package_wait(&mut self) {self.deferred_since=None;if let Some(memory)=&self.memory {memory.release_package_wait();}self.finish_package(Ok(()));}
     fn save_unrecorded(&self,stamp:&SessionStamp)->bool {
-        let at_save=|stamp:&SessionStamp|stamp.checkpoint==stamp.state.saved_checkpoint;
-        self.committed.as_ref().is_some_and(|committed|!same_save(committed,stamp)
+        let at_save=|stamp:&SessionStamp|!stamp.state.unpublished && stamp.checkpoint==stamp.state.saved_checkpoint;
+        self.answered || self.committed.as_ref().is_some_and(|committed|!same_save(committed,stamp)
             || at_save(stamp) && [Some(committed),self.inflight.as_ref()].into_iter().flatten().any(|copy|!at_save(copy)))
     }
     fn current(&self,stamp:&SessionStamp)->bool {
-        self.committed.as_ref().is_some_and(|current|same_checkpoint(current,stamp)) && self.inflight.as_ref().is_none_or(|current|same_checkpoint(current,stamp))
+        !self.answered && self.committed.as_ref().is_some_and(|current|same_checkpoint(current,stamp)) && self.inflight.as_ref().is_none_or(|current|same_checkpoint(current,stamp))
             && self.pending.checkpoint.as_ref().is_none_or(|request|matches!(&request.work,Work::Checkpoint {stamp:current,..} if same_checkpoint(current,stamp)))
     }
 }
@@ -606,6 +658,17 @@ impl DrawingWork {
                 .is_some_and(|drawing|drawing.observed.as_ref().is_none_or(|observed|same_checkpoint(observed,stamp))),
             _=>true,
         };
+        let mut settles=false;
+        if let Work::Checkpoint {capture,stamp,attempt,..}=&mut self.request.as_mut().unwrap().work
+            && let Some(drawing)=self.stores.0.state.lock().unwrap().drawings.get_mut(&self.key) {
+            settles=drawing.answered && drawing.observed.as_ref().is_some_and(|observed|same_checkpoint(observed,stamp));
+            if current && attempt.is_some() {drawing.committed=None;}
+            for attempt in drawing.attempts.iter().filter(|_|!settles).chain(attempt.as_ref()) {attempt.record(&mut capture.state);}
+        }else if let Work::Close(CloseEnd::Discard {capture,..})=&mut self.request.as_mut().unwrap().work
+            && let Some(drawing)=self.stores.0.state.lock().unwrap().drawings.get_mut(&self.key) {
+            drawing.committed=None;
+            if let Some(capture)=capture {for attempt in drawing.attempts.iter().filter(|_|!drawing.answered) {attempt.record(&mut capture.state);}}
+        }
         let blocked={let state=self.stores.0.state.lock().unwrap();state.drawings.get(&self.key).and_then(|drawing|drawing.storage_error.clone())};
         let mut activity=self.stores.0.activity.clone();
         activity.set_busy(!matches!(self.request.as_ref().unwrap().work,Work::Package {..}|Work::Compact|Work::SampleStorage));
@@ -624,15 +687,18 @@ impl DrawingWork {
                     Work::Close(CloseEnd::Release)=>Ok(StoreResult::MarkedUnneeded),
                     Work::Close(CloseEnd::Unneeded)=>Ok(binding.with_retirement_store(async |store|store.mark_unneeded().await.map(|()|StoreResult::MarkedUnneeded)).await?.unwrap_or(StoreResult::MarkedUnneeded)),
                     Work::Close(CloseEnd::Keep(keep))=>{
-                        let mark=layer_core::package::session_store::HeadMark::Saved {at_ms:keep.at_ms,bytes:keep.file.bytes,sha256:keep.file.sha256.clone()};
+                        let mark=HeadMark::Saved {at_ms:keep.at_ms,bytes:keep.file.bytes,sha256:keep.file.sha256.clone()};
                         binding.with_store(async |store|keep.capture.checkpoint_marked(store,mark,&cancelled).await.map(|_|StoreResult::MarkedUnneeded)).await
                     }
+                    Work::Close(CloseEnd::Discard {capture:Some(capture),at_ms})=>binding.with_store(async |store|capture.checkpoint_marked(store,HeadMark::Discarded {at_ms:*at_ms},&cancelled).await.map(|_|StoreResult::MarkedUnneeded)).await,
+                    Work::Close(CloseEnd::Discard {capture:None,at_ms})=>binding.with_retirement_store(async |store|store.mark_discarded(*at_ms).await).await?.map(|(DiscardMark::Written|DiscardMark::NoHead)|StoreResult::MarkedUnneeded).ok_or_else(||"The drawing's copy is missing".into()),
                     Work::Package {inventory,copy,priority}=>binding.with_store(async |store| {
                         let mut copy=match copy.take() {Some(copy)=>copy,None=>layer_core::package::session_store::PackageCopy::new(inventory).await?};
                         let before=copy.remaining();store.copy_package_step(&mut copy,&cancelled,*priority,&activity).await?;
                         let progress=before!=copy.remaining();
                         Ok(StoreResult::PackageCopy {inventory:inventory.clone(),copy:(!copy.complete()).then_some(copy),progress})
                     }).await,
+                    Work::Checkpoint {capture,attempt:Some(_),..}=>binding.with_store(async |store|store.checkpoint_protected(&capture.editor,capture.metadata()?,&cancelled).await.map(StoreResult::Checkpoint)).await,
                     Work::Checkpoint {capture,..}=>binding.with_store(async |store|capture.checkpoint(store,&cancelled).await.map(StoreResult::Checkpoint)).await,
                     Work::Pressure(tiles)=>binding.with_store(async |store| {
                         let mut bytes=0usize;
@@ -693,7 +759,11 @@ impl DrawingWork {
                     Err(_) if refusal.is_some()=>{
                         drawing.storage_error=refusal;drawing.next_storage_sample=(self.stores.0.clock)().saturating_add(SessionStores::checkpoint_interval_ms());
                     },
-                    Ok(StoreResult::StorageReady(true))=>{drawing.storage_error=None;},_=>{},
+                    Ok(StoreResult::StorageReady(true))=>{drawing.storage_error=None;},
+                    Ok(StoreResult::Checkpoint(_))=>{
+                        if settles {drawing.attempts.clear();drawing.answered=false;}
+                        if let Work::Checkpoint {attempt:Some(attempt),..}=&self.request.as_ref().unwrap().work {drawing.attempts.push(attempt.clone());}
+                    },_=>{},
                 }
             }
         }

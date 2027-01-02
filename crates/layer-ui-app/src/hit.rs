@@ -36,7 +36,7 @@ pub enum TargetQuery {
     WindowControl(WindowControlButton),
     HeaderDrag,
     CloseConfirm(CloseDecision),
-    WorkspaceClose { discard: bool },
+    WindowQuestion { proceed: bool },
     CommandSearch,
     CanvasViewInfo,
     Zen,

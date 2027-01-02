@@ -1760,7 +1760,7 @@ fn finger_object_rules_three_through_six() {
     let close_path = surface_at(&close_sc.s, close_sc.path_at);
     finger_tap(&mut close_sc.s, 20, [close_path.x, close_path.y], 5300);
     assert!(close_sc.s.finger_object_held());
-    let _ = close_sc.s.discard_closed_document(Document::new(layer_core::authored::PortableId::random(), 200, 150, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }));
+    let _ = close_sc.s.discard_closed_document(Document::new(layer_core::authored::PortableId::random(), 200, 150, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }), crate::BeginSource::Clean, false);
     assert!(!close_sc.s.finger_object_held() && close_sc.s.layer_interaction.tool == LayerCanvasTool::Paint);
 
     let mut top_sc = object_scene();

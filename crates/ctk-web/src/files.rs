@@ -115,10 +115,10 @@ impl PlatformFile for WebFile {
     fn entry(&self) -> Option<FileHandle> {
         self.handle.map(|handle| FileHandle::new(Self { name: self.name.clone(), uri: self.uri.clone(), size: None, bytes: Arc::default(), file: None, blob_id: None, handle: Some(handle) }))
     }
-    fn request_write_access(&self, done: Completion<()>) {
+    fn request_write_access(&self, ask: bool, done: Completion<()>) {
         let Some(handle) = self.handle.and_then(get_handle) else { return done(Err(ServiceError::Unsupported)); };
         wasm_bindgen_futures::spawn_local(async move {
-            done(match request_readwrite(&handle).await {
+            done(match request_readwrite(&handle, ask).await {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(ServiceError::Denied),
                 Err(error) => Err(service_error(error)),
@@ -419,14 +419,14 @@ async fn request_dir_permission(key: &str) -> Result<bool, JsValue> {
     let Some(handle) = load_dir_handle(key).await? else {
         return Ok(false);
     };
-    request_readwrite(&handle).await
+    request_readwrite(&handle, true).await
 }
 
-async fn request_readwrite(handle: &JsValue) -> Result<bool, JsValue> {
+async fn request_readwrite(handle: &JsValue, ask: bool) -> Result<bool, JsValue> {
     let opts = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&opts, &"mode".into(), &"readwrite".into());
     let granted = |state: JsValue| state.as_string().as_deref() == Some("granted");
-    Ok(granted(call(handle, "queryPermission", &[&opts]).await?) || granted(call(handle, "requestPermission", &[&opts]).await?))
+    Ok(granted(call(handle, "queryPermission", &[&opts]).await?) || ask && granted(call(handle, "requestPermission", &[&opts]).await?))
 }
 
 async fn pick(request: FileChooserRequest) -> Result<FileChoice, ServiceError> {

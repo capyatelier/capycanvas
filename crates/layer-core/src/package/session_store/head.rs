@@ -21,6 +21,9 @@ fn decode(bytes:&[u8],slot:usize)->Result<PublishedHead,String> {
     if sequence==0 || sequence%2!=slot as u64 || length>SLOT_BYTES-HEADER_BYTES || checksum(bytes)!=expected {return Err("Drawing head slot checksum failed".into());}
     Ok(PublishedHead {sequence,head:parse_head(&bytes[HEADER_BYTES..HEADER_BYTES+length])?,paired:false})
 }
+pub(super) fn generations(slots:[Option<&[u8]>;2])->Option<Vec<super::Generation>> {
+    slots.into_iter().enumerate().filter_map(|(slot,bytes)|Some(decode(bytes?,slot).ok().map(|published|published.head.current))).collect()
+}
 fn encode(sequence:u64,head:&Head)->Result<Vec<u8>,String> {
     let body=serde_json::to_vec(head).map_err(|error|error.to_string())?;
     if body.len()>SLOT_BYTES-HEADER_BYTES {return Err("Drawing head exceeds its slot".into());}

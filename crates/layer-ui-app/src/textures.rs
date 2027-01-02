@@ -28,6 +28,13 @@ pub struct FontPictureDemand {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FontPictureTexture { pub sample: u64, pub texture: u64, pub size: [f32; 2] }
 
+pub fn gallery_thumb_stamp(version: layer_ui::gallery::PictureVersion) -> u64 {
+    match version {
+        layer_ui::gallery::PictureVersion::File { modified_ms, bytes } => ctk::hash_key((modified_ms, bytes)),
+        layer_ui::gallery::PictureVersion::Tab { drawing, revision } => ctk::hash_key(("tab", drawing, revision)),
+    }
+}
+
 pub fn gallery_thumb_key(reference: &layer_ui::gallery::GalleryRef) -> u64 {
     ctk::hash_key(("gallery-thumb", reference.folder.0.as_str(), reference.entry.0.as_str()))
 }

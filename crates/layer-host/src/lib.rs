@@ -538,7 +538,7 @@ impl NativeHost {
         if self.startup.canvas_ready && (has_presented || !presentable) {
             let previous=self.session.state().revision;
             self.session.set_display_period(self.display_period);
-            let change=self.session.frame(now,presentation)?;
+            let change=self.session.frame(now,presentation)?.merged(self.session.poll_document_close());
             if let Some(id) = change.cancel_finger && self.last_pen.is_some_and(|p| p.tool == ToolKind::Finger && p.device_id == id) {
                 self.last_pen = None;
             }
@@ -554,7 +554,7 @@ impl NativeHost {
             self.header_drag = None;
         }
         let previous = self.session.state().revision;
-        let change = dispatch(&mut self.session,action)?;
+        let change = dispatch(&mut self.session,action)?.merged(self.session.poll_document_close());
         self.apply_change(previous, change);
         Ok(())
     }
@@ -1534,7 +1534,7 @@ mod tests {
         let reference = GpuReference::new();
         let gpu = GpuContext::of(&reference).rasterizer(Default::default(), &RendererOptions::default(), true).unwrap();
         let mut host = NativeHost::new(platform).unwrap();
-        *host.session = UiSession::from_project(Renderer(Some(gpu)), document, None, [640, 480], platform).unwrap();
+        *host.session = UiSession::from_project(Renderer(Some(gpu)), document, layer_ui::BeginSource::Clean, [640, 480], platform).unwrap();
         host.startup = Default::default();
         host.resize(640, 480, 1.).unwrap();
         (reference, crate::test_storage::StoredHost::new(host))
@@ -1840,7 +1840,7 @@ mod tests {
         let gpu = layer_render_wgpu::WgpuRasterizer::new_native_headless_in(document.composition().color,
             layer_core::DeviceMemoryFacts { budget_bytes: Some(256 << 20), ..Default::default() }, budget).unwrap();
         let mut native = NativeHost::new(layer_ui::Platform::Android).unwrap();
-        *native.session = UiSession::from_project(Renderer(Some(gpu)), document, None, [640, 480], layer_ui::Platform::Android).unwrap();
+        *native.session = UiSession::from_project(Renderer(Some(gpu)), document, layer_ui::BeginSource::Clean, [640, 480], layer_ui::Platform::Android).unwrap();
         native.startup = Default::default();
         native.resize(640, 480, 1.).unwrap();
         let mut host = crate::test_storage::StoredHost::new(native);
@@ -1894,7 +1894,7 @@ mod tests {
         let gpu = layer_render_wgpu::WgpuRasterizer::new_native_headless_in(document.composition().color, roomy, budget.clone()).unwrap();
         let device = gpu.renderer_factory().memory_device();
         let mut native = NativeHost::new(layer_ui::Platform::Windows).unwrap();
-        *native.session = UiSession::from_project(Renderer(Some(gpu)), document, None, [640, 480], layer_ui::Platform::Windows).unwrap();
+        *native.session = UiSession::from_project(Renderer(Some(gpu)), document, layer_ui::BeginSource::Clean, [640, 480], layer_ui::Platform::Windows).unwrap();
         native.startup = Default::default();
         native.resize(640, 480, 1.).unwrap();
         let mut host = crate::test_storage::StoredHost::new(native);
@@ -1982,7 +1982,7 @@ mod tests {
             tiles: (0..columns * rows).map(|index| (TileKey { plane: RasterPlane::Color, coordinate: [index % columns, index / columns] }, tile.clone())).collect() });
         let gpu = layer_render_wgpu::WgpuRasterizer::new_native_headless_in(document.composition().color, layer_core::DeviceMemoryFacts { unified: true, ..Default::default() }, budget).unwrap();
         let mut native = NativeHost::new(layer_ui::Platform::Android).unwrap();
-        *native.session = UiSession::from_project(Renderer(Some(gpu)), document, None, [1590, 1060], layer_ui::Platform::Android).unwrap();
+        *native.session = UiSession::from_project(Renderer(Some(gpu)), document, layer_ui::BeginSource::Clean, [1590, 1060], layer_ui::Platform::Android).unwrap();
         native.startup = Default::default();
         native.resize(1590, 1060, 1.).unwrap();
         let mut host = crate::test_storage::StoredHost::new(native);
@@ -3488,7 +3488,7 @@ mod tests {
         let reference=GpuReference::new();
         let gpu=GpuContext::of(&reference).rasterizer(Default::default(),&RendererOptions::default(),true).unwrap();
         let mut host=NativeHost::new(layer_ui::Platform::Android).unwrap();
-        *host.session=UiSession::from_project(Renderer(Some(gpu)),document,None,[640,480],layer_ui::Platform::Android).unwrap();
+        *host.session=UiSession::from_project(Renderer(Some(gpu)),document,layer_ui::BeginSource::Clean,[640,480],layer_ui::Platform::Android).unwrap();
         let id=layer_ui::occurrence_token(layer);
         let before=host.session.engine().document().working.clone();
         let menu=host.query(json!({"type":"layer_menu","id":id,"mask":false})).unwrap();
@@ -4649,7 +4649,7 @@ mod tests {
         host.pointer_event(event, PointerButton::Primary).unwrap();
         assert!(!host.session.holding_input());
         host.session.require_document_idle().unwrap();
-        host.session.request_document_close().unwrap();
+        host.session.request_document_close().unwrap(); host.session.poll_document_close();
         assert!(host.session.state().document_file.close_ready);
         event.view_revision = host.session.state().camera.revision;
         host.pointer_event(event, PointerButton::Primary).unwrap();
@@ -4667,7 +4667,7 @@ mod tests {
         *host.session = UiSession::from_project(
             Renderer(Some(gpu.into())),
             layer_ui::new_drawing(64, 48, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap(),
-            None,
+            layer_ui::BeginSource::Clean,
             [64, 48],
             layer_ui::Platform::Mac,
         )
@@ -5052,7 +5052,7 @@ mod tests {
         doc.apply(edit).unwrap();
         let gpu = layer_render_wgpu::WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let viewport = [128, 128];
-        let mut session = UiSession::from_project(Renderer(Some(Box::new(gpu))), doc, None, viewport, layer_ui::Platform::Windows).unwrap();
+        let mut session = UiSession::from_project(Renderer(Some(Box::new(gpu))), doc, layer_ui::BeginSource::Clean, viewport, layer_ui::Platform::Windows).unwrap();
         session.renderer_mut().0.as_mut().unwrap().finish_startup_catalog();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let step_to = |session: &mut UiSession<Renderer>, now_ns: u64, ready: &dyn Fn(&UiSession<Renderer>) -> bool| {

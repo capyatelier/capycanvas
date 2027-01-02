@@ -25,7 +25,7 @@ const RENAMED: &str = "renamed";
 const DESKTOP_SHARDS: usize = 4;
 const QUIET: Duration = Duration::from_millis(250);
 const UNQUIET_FRAMES: usize = 300;
-const UNSAFE_TO_PRESS: [&str; 4] = ["WindowControl", "HeaderDragRegion", "CloseConfirm", "WorkspaceClose"];
+const UNSAFE_TO_PRESS: [&str; 4] = ["WindowControl", "HeaderDragRegion", "CloseConfirm", "WindowQuestion"];
 
 pub struct HitMap {
     pub cols: usize,

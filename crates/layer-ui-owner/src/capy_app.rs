@@ -154,7 +154,7 @@ pub enum CapyUiEvent {
     SystemStatus(SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
     GesturePolicy(ctk::GesturePolicy),
-    WorkspaceCloseRecovery(bool),
+    WindowQuestion(Option<Arc<layer_ui_kit::components::header::overlays::WindowQuestion>>),
     SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
     ShowDrawings,
     MenuAction(UiAction),
@@ -861,7 +861,7 @@ impl ActionSink<CapyAction> for CapyActionSink {
     }
 
     fn on_request_close(&self) {
-        self.owner.send(OwnerMsg::WindowCloseRequested);
+        self.owner.send(OwnerMsg::RequestClose);
     }
 }
 
@@ -1135,7 +1135,7 @@ impl ContentEventSink for CapyContentSink {
                 self.owner.send(OwnerMsg::CanvasGeometry { layout });
             }
             RoutedContentEvent::RequestClose(ctk_runtime::router::CloseKind::Request) => {
-                self.owner.send(OwnerMsg::WindowCloseRequested);
+                self.owner.send(OwnerMsg::RequestClose);
             }
             RoutedContentEvent::RequestClose(ctk_runtime::router::CloseKind::Shutdown) => {
                 self.owner.send(OwnerMsg::SessionShutdown);
@@ -1295,7 +1295,7 @@ impl CapyCtkApp {
             SessionCommand::CrashReport => OwnerMsg::CrashReport,
             SessionCommand::RestartCanvas => OwnerMsg::RestartCanvas,
             SessionCommand::CloseConfirm(id, decision) => OwnerMsg::RespondDocumentClose { id, decision, reply: None },
-            SessionCommand::WorkspaceCloseRecovery(discard) => OwnerMsg::RespondWorkspaceCloseRecovery { discard },
+            SessionCommand::WindowAnswer(serial, proceed) => OwnerMsg::RespondWindowClose { serial, proceed },
             SessionCommand::SessionRecovery(serial, choice) => OwnerMsg::RespondSessionRecovery { serial, choice },
             SessionCommand::CancelRequest(id) => OwnerMsg::CancelRequest(id),
             SessionCommand::Chrome { event, facts, viewport } => OwnerMsg::Chrome { event, facts, viewport },
@@ -1722,8 +1722,8 @@ impl CtkApp for CapyCtkApp {
                         self.host.set_gesture_policy(policy);
                         AppDirty::default()
                     }
-                    CapyUiEvent::WorkspaceCloseRecovery(open) => {
-                        let changed = self.host.set_workspace_close_recovery(open);
+                    CapyUiEvent::WindowQuestion(question) => {
+                        let changed = self.host.set_window_question(question);
                         AppDirty { rebuild: changed, a11y: changed }
                     }
                     CapyUiEvent::SessionRecovery(prompt) => {
@@ -4146,13 +4146,13 @@ mod tests {
         let _ = session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
         assert!(session.state().document_file.modified);
 
-        let _ = session.request_document_close().unwrap();
+        let _ = session.request_document_close().unwrap(); session.poll_document_close();
         assert!(!session.state().document_file.close_ready);
         let (confirm_id, _) = layer_ui::pending_close_confirm(&session.state().requests).unwrap();
         let _ = session.respond_document_close(confirm_id, CloseDecision::Cancel).unwrap();
         assert!(!session.state().document_file.close_ready);
 
-        let _ = session.request_document_close().unwrap();
+        let _ = session.request_document_close().unwrap(); session.poll_document_close();
         let (confirm_id, _) = layer_ui::pending_close_confirm(&session.state().requests).unwrap();
         let _ = session.respond_document_close(confirm_id, CloseDecision::Save).unwrap();
         let save_id = session.state().requests.iter().find_map(|r| match &r.kind {
@@ -4162,28 +4162,26 @@ mod tests {
         let _ = session.complete_document_request(save_id, Err("disk full".into())).unwrap();
         assert!(!session.state().document_file.close_ready);
 
-        let _ = session.request_document_close().unwrap();
+        let _ = session.request_document_close().unwrap(); session.poll_document_close();
         let (confirm_id, _) = layer_ui::pending_close_confirm(&session.state().requests).unwrap();
         let _ = session.respond_document_close(confirm_id, CloseDecision::Save).unwrap();
         let save_id = session.state().requests.iter().find_map(|r| match &r.kind {
             layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } } => Some(r.id),
             _ => None,
         }).unwrap();
-        let _ = session
-            .capture_project_save(
-                save_id,
-                layer_ui::DocumentLocation {
-                    uri: "file:///tmp/pc2-test.capy".into(),
-                    name: "pc2-test.capy".into(),
-                },
-            )
-            .unwrap();
-        let _ = session.complete_document_request(save_id, Ok(true)).unwrap();
+        let loc = layer_ui::DocumentLocation {
+            uri: "file:///tmp/pc2-test.capy".into(),
+            name: "pc2-test.capy".into(),
+        };
+        let _ = session.capture_project_save(save_id).unwrap();
+        let fp = layer_ui::DestinationFingerprint::read(&b"pc2-test"[..]).unwrap();
+        let _ = session.complete_save(save_id, Some(layer_ui::Place::Outside(loc)), layer_ui::FileOutcome::Verified(fp), None).unwrap();
+        session.poll_document_close();
         assert!(session.state().document_file.close_ready);
         session.reset_document_close();
 
         let _ = session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
-        let _ = session.request_document_close().unwrap();
+        let _ = session.request_document_close().unwrap(); session.poll_document_close();
         let (confirm_id, _) = layer_ui::pending_close_confirm(&session.state().requests).unwrap();
         let _ = session.respond_document_close(confirm_id, CloseDecision::Discard).unwrap();
         assert!(session.state().document_file.close_ready);

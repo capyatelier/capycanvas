@@ -331,7 +331,14 @@
         let capture=editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap();
         let directory=Directory::new();let cancel=AtomicBool::new(false);
         let mut store=SessionStore::open(&directory.0).wait().unwrap();
-        let generation=store.checkpoint_within(&capture,json!({}).into(),bound,super::super::json::MAX_JSON_NODES,None,&cancel).wait().unwrap();
+        let mut write=|both,all_steps|store.checkpoint_within(&capture,json!({}).into(),(bound,super::super::json::MAX_JSON_NODES),None,(both,all_steps),&cancel).wait();
+        assert_eq!(write(true,true),Err(STEPS_CUT.into()));
+        let generation=write(false,false).unwrap();
+        assert_eq!(write(true,true),Err(STEPS_CUT.into()));
+        let protected=write(true,false).unwrap();
+        assert_eq!(store.generation(),Some(protected));
+        let heads: Vec<_> = fs::read_dir(&directory.0).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("head")).collect();
+        assert_eq!(heads.len(), 2, "protected checkpoint writes both heads even when steps are trimmed");
         assert!(fs::metadata(store.generation_path(generation)).unwrap().len()<=bound);
         drop(store);
         let mut restored=SessionStore::open(&directory.0).wait().unwrap().load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;
@@ -1867,7 +1874,7 @@
         let capture=original.capture_session(original.capture(1,Default::default()).unwrap()).unwrap();
         let directory=Directory::new();let cancel=AtomicBool::new(false);
         let mut store=SessionStore::open(&directory.0).wait().unwrap();
-        let generation=store.checkpoint_within(&capture,json!({}).into(),ProjectLimits::default().metadata_bytes,node_bound,None,&cancel).wait().unwrap();
+        let generation=store.checkpoint_within(&capture,json!({}).into(),(ProjectLimits::default().metadata_bytes,node_bound),None,(false,false),&cancel).wait().unwrap();
         assert!(crate::json_bytes_metrics(&fs::read(store.generation_path(generation)).unwrap()).nodes<=node_bound);
         drop(store);
         let mut restored=SessionStore::open(&directory.0).wait().unwrap().load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor;

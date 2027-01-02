@@ -42,7 +42,7 @@ impl Notice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo, ShowBrushes, ShowLayers, ExportPsd }
+pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo, ShowBrushes, ShowLayers, ExportPsd, Cancel }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NoticeAction {
@@ -72,6 +72,7 @@ enum NoticeCopy {
     BrushTypeDropped { label: MessageId, dropped: Vec<std::sync::Arc<str>> },
     PsdImportedClean { name: String },
     PsdFirstSaved { location: String },
+    Discarded { name: String, count: usize },
     CanvasBarHidden { path: BarRestorePath },
     QuickMenuRemoved { message: MessageId, name: String },
 }
@@ -143,6 +144,12 @@ impl NoticeCopy {
                 args.set("location", location.as_str());
                 return localization.format(MessageId::DOCUMENTS_PSD_FIRST_SAVE_NOTICE, &args);
             }
+            Self::Discarded { name, count } => {
+                let mut args = FluentArgs::new();
+                args.set("name", name.as_str());
+                args.set("count", *count);
+                return localization.format(if *count == 1 { MessageId::DOCUMENTS_DISCARDED } else { MessageId::DOCUMENTS_DISCARDED_COUNT }, &args);
+            }
             Self::CanvasBarHidden { path } => {
                 let bar_name = localization.text(MessageId::WORKSPACE_BAR_CANVAS_ACTION);
                 let view = localization.text(MessageId::MENU_VIEW);
@@ -203,6 +210,7 @@ impl NoticeCopy {
             (_, NoticeActionId::ShowBrushes) => localization.text(MessageId::WORKSPACE_ACTION_SHOW).to_string(),
             (_, NoticeActionId::ShowLayers) => Panel::Layers.localized_label(localization).to_string(),
             (_, NoticeActionId::ExportPsd) => localization.text(MessageId::DOCUMENTS_EXPORT_PSD_ACTION).to_string(),
+            (_, NoticeActionId::Cancel) => localization.text(MessageId::COMMON_CANCEL).to_string(),
         }
     }
 }
@@ -216,7 +224,7 @@ pub(super) enum NoticeRun {
     PaintLayerUnder,
     UndoBrushWindow(u64),
     UndoWorkspace { workspace: Option<String>, generation: Option<u64> },
-    UndoQuickMenu(u64),
+    UndoQuickMenu(Box<QuickMenuUndo>),
     ExportPsd(String),
 }
 
@@ -424,6 +432,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.notices.copy = Some(copy);
     }
 
+    pub fn raise_discarded_notice(&mut self, discarded: Vec<(String, crate::gallery::GalleryRef)>) {
+        let Some((name, _)) = discarded.first() else { return };
+        let copy = NoticeCopy::Discarded { name: name.clone(), count: discarded.len() };
+        let text = copy.text(self.localization(), &self.tools);
+        let restore = UiAction::Gallery { action: crate::gallery::GalleryAction::Restore { targets: discarded.into_iter().map(|(_, copy)| copy).collect() } };
+        let undo = self.notice_choice(&copy, NoticeActionId::Undo, NoticeRun::Dispatch(Box::new(restore)), None);
+        self.raise_notice(text, vec![undo]);
+        self.notices.copy = Some(copy);
+        self.notices.window = true;
+    }
+
     pub fn raise_request_failure(&mut self, error: String) {
         match refusal_message(&error) {
             Some(message) => self.raise_message_notice(message),
@@ -591,10 +610,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.notices.copy = Some(copy);
     }
 
-    pub(super) fn notify_quick_menu_removed(&mut self, message: MessageId, name: String, undo_id: u64) {
+    pub(super) fn notify_quick_menu_removed(&mut self, message: MessageId, name: String, undo: QuickMenuUndo) {
         let copy = NoticeCopy::QuickMenuRemoved { message, name };
         let text = copy.text(self.localization(), &self.tools);
-        let undo = self.notice_choice(&copy, NoticeActionId::Undo, NoticeRun::UndoQuickMenu(undo_id), None);
+        let undo = self.notice_choice(&copy, NoticeActionId::Undo, NoticeRun::UndoQuickMenu(Box::new(undo)), None);
         self.raise_notice(text, vec![undo]);
         self.notices.copy = Some(copy);
         self.notices.window = true;
@@ -706,17 +725,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.notice = previous.notices.window.then(||previous.state.notice.clone()).flatten();
             self.notices.held = previous.notices.window.then(||previous.notices.held.clone()).flatten();
             self.notices.copy = previous.notices.window.then(||previous.notices.copy.clone()).flatten();
-            self.notices.actions = if previous.notices.window {
-                previous
-                    .notices
-                    .actions
-                    .iter()
-                    .filter(|(_, run)| matches!(run, NoticeRun::UndoBrushWindow(_)))
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            self.notices.actions = if previous.notices.window { previous.notices.actions.clone() } else { Vec::new() };
             self.notices.window = previous.notices.window;
             self.notices.changed = true;
         }
@@ -782,9 +791,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).map_err(GateError::Failed)
                 }
             }
-            NoticeRun::UndoQuickMenu(undo_id) => {
-                self.undo_quick_menu_removal(undo_id).map_err(GateError::Failed)
-            }
+            NoticeRun::UndoQuickMenu(undo) => self.undo_quick_menu_removal(*undo).map_err(GateError::Failed),
             NoticeRun::ExportPsd(suggested_name) => self.request_psd_export(suggested_name).map(|()| self.changed(regions::DOCUMENT | regions::HOST, false)).map_err(GateError::Failed),
         };
         match result {

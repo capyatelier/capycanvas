@@ -69,8 +69,11 @@ fn rotating_a_non_square_image_right_turns_every_pixel_in_one_step() {
 fn trim_shrinks_to_the_visible_pixels_and_reveal_all_brings_hidden_pixels_back() {
     let mut s = content_session([1000, 800]);
     assert!(s.command(CommandId::Trim).enabled);
+    assert!(s.painted_for_switch(true));
     invoke(&mut s, CommandId::Trim);
+    assert!(!s.painted_for_switch(true), "the drawing is not left before the chosen Trim");
     reply_bounds(&mut s, [0., 0., 542., 456.]);
+    assert!(s.painted_for_switch(true));
     assert_eq!(size_of(&s), [542, 456], "from the pixel at 0,0 to the right and bottom edges");
     invoke(&mut s, CommandId::Undo);
     let paint = s.engine.document().working.occurrence.unwrap();

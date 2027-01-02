@@ -240,6 +240,14 @@ impl TextLayoutJob {
             LayoutWork::Unset(layers) => LaidOut::Unset(set_texts(&*self.layout, layers)),
         })
     }
+
+    pub fn stopped(&self) -> Option<TextLayoutReply> {
+        Some(TextLayoutReply(match &self.work {
+            LayoutWork::Edit(job) => LaidOut::Edit(job.stopped()),
+            LayoutWork::Paths(job) => LaidOut::Paths(job.stopped()),
+            LayoutWork::Typed(_) | LayoutWork::ReadingPreview(_) | LayoutWork::Unset(_) => return None,
+        }))
+    }
 }
 
 pub(super) fn settled_placement(placement: Affine64, first_baseline: Option<[f64; 2]>, grown: Option<&AutoBlockAdjustment>, map: &EditMap) -> Affine64 {
@@ -512,6 +520,7 @@ pub(super) struct TextTyping {
 }
 impl TextTyping {
     pub(super) fn open(&self) -> bool { self.visit.is_some() }
+    pub(super) fn visit_id(&self) -> Option<u32> { self.visit.as_ref().map(|v| v.id) }
     pub(super) fn pinching(&self) -> bool { self.pinch.is_some() }
     pub(super) fn press_pending(&self) -> bool { matches!(self.press, Some(canvas::Press::Pending { .. })) }
     pub(super) fn dragging(&self) -> bool {
@@ -1371,7 +1380,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             text_redo: self.text_history_ready(true).unwrap_or(false),
             engine_undo: self.engine.can_undo(),
             engine_redo: self.engine.can_redo(),
-            modified: self.files_modified(),
+            modified: self.live_save_status().unsaved(),
             name,
         })
     }

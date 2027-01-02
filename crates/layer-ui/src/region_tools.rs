@@ -105,6 +105,14 @@ enum Purpose {
     EdgeStrip { ask: snapped_lines::EdgeAsk, source: layer_render::RegionSource },
     RefineEdge,
 }
+impl Purpose {
+    fn owes_edit(&self) -> bool {
+        match self {
+            Self::FlatAreas | Self::Trace { .. } | Self::Region { .. } | Self::Transform | Self::Tonal => true,
+            Self::Refine | Self::RefineEdge | Self::EdgeStrip { .. } => false,
+        }
+    }
+}
 impl Default for RegionTools {
     fn default() -> Self {
         Self {
@@ -269,6 +277,11 @@ impl RegionTools {
     }
     pub fn publishing_edit(&self) -> bool {
         self.trace.is_some() || self.gesture.is_some() || self.lines.waiting() || self.target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Region { .. }|Purpose::Trace {..}|Purpose::FlatAreas))
+    }
+    pub(super) fn owes_edit(&self) -> bool {
+        !self.has_live_contact()
+            && (self.trace.is_some() || self.gesture.is_some() || self.lines.waiting()
+                || self.target.as_ref().is_some_and(|t| t.purpose.owes_edit()))
     }
     pub fn reading_edges(&self) -> bool {
         self.target.as_ref().is_some_and(Target::reads_edges)
@@ -977,6 +990,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Err(cause) => {
                     if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Transform)) { self.discard_mode_actions(); }
                     if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::RefineEdge)) { self.edge_job_failed(); }
+                    if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Refine)) { let _ = self.cancel_refine(); }
                     let dropped = self.region_tools.lines.refused(target.as_ref().is_some_and(Target::reads_edges));
                     if target.is_some() {self.abandon_region();}
                     if dropped { self.selection_stroke_left_nothing(); }
@@ -1060,6 +1074,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(false) => {}
                 Err(cause) => {
                     if self.region_tools.applying_transform() { self.discard_mode_actions(); }
+                    if self.region_tools.refining() { let _ = self.cancel_refine(); }
                     let dropped = self.region_tools.lines.refused(self.region_tools.reading_edges());
                     self.abandon_region();
                     if dropped { self.selection_stroke_left_nothing(); }

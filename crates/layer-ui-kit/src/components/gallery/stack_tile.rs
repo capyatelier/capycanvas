@@ -150,8 +150,8 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
             };
             paint_pill(ctx, tokens, rect, fill, fg, label);
         };
-        if stack.has_open {
-            place_badge(ctx, content.open_badge, tokens.open_pill_fill, tokens.open_pill_text);
+        if let Some((label, fill, text)) = content.status_pill(tokens, stack.status) {
+            place_badge(ctx, label, fill, text);
         }
         if stack.in_fallback {
             place_badge(ctx, content.device_badge, tokens.device_pill_fill, tokens.device_pill_text);

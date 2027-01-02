@@ -50,9 +50,10 @@ once, that leaving warns only while a stroke is not yet in the recovery copy, an
 a listed drawing whose published checkpoint is gone reopens without a notice;
 `node apps/layer-web-gpu/smoke/recovery-smoke.mjs` seeds two closed windows of
 released 1.0.15 recovery copies and checks that one tab adopts and restores both, a
-second tab adopts none, both restore again after a relaunch, and a drawing closed
-alone or beside other tabs stays closed and is swept (`--site=DIR` reuses a built site);
-`node apps/layer-web-gpu/smoke/gallery-save-smoke.mjs` checks that leaving a new drawing for the gallery publishes it to browser storage after its stroke has moved into the recovery copy;
+second tab adopts none, both restore again after a relaunch, a saved drawing closes
+without a question and keeps its undo, an unsaved one asks and its discarded work is kept,
+and neither comes back (`--site=DIR` reuses a built site);
+`node apps/layer-web-gpu/smoke/gallery-save-smoke.mjs` checks that leaving a new drawing for the gallery writes no file, that each of two tabs lists and saves only its own unsaved drawing, that a saved one has its name and undo after a reload, and that saving makes a removed file again;
 `node apps/layer-web-gpu/smoke/gallery-open-smoke.mjs` (`--site=DIR` reuses a built site) opens a starter painting cold and warm and checks that every frame after the preview lands stays within a few levels of the canvas, so the hand-over shows no wash;
 `node apps/layer-web-gpu/smoke/launch-view-smoke.mjs` (`--site=DIR` reuses a built site) checks that the canvas and the gallery are saved as the last view, that reloading from the gallery paints the splash in the gallery colours and shows no canvas frame, and that reloading from a drawing reopens it;
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed

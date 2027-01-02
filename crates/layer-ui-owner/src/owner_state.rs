@@ -1,7 +1,7 @@
 pub use ctk_runtime::state::GesturePhase;
-use layer_engine::PenEvent;
+use layer_engine::{PenEvent, PenPhase};
 use layer_ui::proof_panel::ProofAction;
-use layer_ui::{ContactPhase, PenDeviceInfo, PointerButton, UiAction, UiSnapshot};
+use layer_ui::{ContactPhase, PenDeviceInfo, PointerButton, UiAction, UiSnapshot, WorkspaceAdmission};
 use ctk_runtime::platform::JobLane;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -165,6 +165,54 @@ impl CanvasPanMomentum {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admission { Through, Waits, Dropped }
+
+pub(crate) fn contact_goes_on(phase: ContactPhase, stroke_under_way: bool) -> bool {
+    phase.admitted_while_workspace_busy() || stroke_under_way && phase == ContactPhase::Move
+}
+
+impl OwnerMsg {
+    pub(crate) fn admission_while_closing(&self, stroke_under_way: bool) -> Admission {
+        use Admission::{Dropped, Through, Waits};
+        let when = |goes_on: bool| if goes_on { Through } else { Dropped };
+        match self {
+            Self::OpenPath(..) | Self::OpenFiles(_) | Self::FileDrop { .. } | Self::ClassifiedFiles { .. } => Waits,
+            Self::Contact { batch, .. } | Self::PenSurfaceContact { batch, .. } => {
+                let has = |phases: &[PenPhase]| batch.samples().iter().any(|sample| phases.contains(&sample.phase));
+                when(!has(&[PenPhase::Down]) && (stroke_under_way || has(&[PenPhase::Up, PenPhase::Cancel])))
+            }
+            Self::Touch(contacts) => when(!contacts.is_empty()),
+            Self::Pointer { phase, .. } | Self::TrackpadTouch { phase, .. } => when(contact_goes_on(*phase, stroke_under_way)),
+            Self::Pinch { phase, .. } => when(matches!(phase, GesturePhase::End | GesturePhase::Cancel)),
+            Self::Key { pressed, .. } => when(!pressed),
+            Self::PenButton { held, .. } => when(held.is_none()),
+            Self::Dispatch(action, _) | Self::DispatchAsync { action, .. } => when(action.admitted_while_workspace_busy()
+                && !matches!(action, UiAction::Invoke { command: layer_ui::CommandId::ApplyTransform | layer_ui::CommandId::CancelTransform })
+                || matches!(action, UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelSaves })),
+            Self::DispatchProofAsync { .. } | Self::Scroll(_) | Self::PencilGesture { .. } | Self::SwitchWorkspace(..) | Self::ShowDrawings
+            | Self::SelectDrawingTab(_) | Self::CloseDrawingTab(_) | Self::ReorderDrawingTab { .. } | Self::DrawingTabOrderHistory { .. }
+            | Self::StrokeRecording | Self::CrashReport | Self::RestartCanvas => Dropped,
+            Self::HostCompleted(_) | Self::SystemStatusVisible(_) | Self::SystemStatusSampled(_) | Self::WindowControlOrder(_) | Self::SystemSettings(_)
+            | Self::LanguagePrepared(..) | Self::PointerHover(_) | Self::StopScroll | Self::ContentFocusSettled | Self::CanvasGeometry { .. }
+            | Self::LiveEditDabsReady { .. } | Self::ProofPrepared(_) | Self::ProofUploaded { .. } | Self::RequestThumbnails { .. } | Self::RequestGalleryThumbs(_)
+            | Self::Gallery(_) | Self::GalleryWatched | Self::WindowActivated | Self::GalleryArtworkCaptured { .. } | Self::ReleaseGalleryTexturesBefore(_)
+            | Self::LayerThumbnailReady { .. } | Self::RequestBrushSwatches(_) | Self::SetBrushPreview(_) | Self::SetBrushPad(_) | Self::BrushPixelsReady(_)
+            | Self::RequestTileImages(_) | Self::TileImageReady(_) | Self::SetFilterPreviewDemand(_) | Self::DecodedFilterPreviews { .. } | Self::SetWaveform(_)
+            | Self::SetNavigator(_) | Self::TextLaidOut(_) | Self::SetFontPictureDemand(_) | Self::FontPicturesReady { .. } | Self::FontFileArrived
+            | Self::LatePictureRead(_) | Self::LateFontRead(..) | Self::OwnFontsRead | Self::DeviceFontsRead | Self::WaveformPrepared { .. } | Self::WorkspaceTick
+            | Self::OpenedPath(_) | Self::Query(_) | Self::LocalWork(_) | Self::RequestClose | Self::SessionShutdown | Self::RespondDocumentClose { .. }
+            | Self::RespondWindowClose { .. } | Self::RespondSessionRecovery { .. } | Self::Recovery(_) | Self::ProtectSave(_) | Self::SavedFileGone(_) | Self::CancelRequest(_) | Self::Chrome { .. }
+            | Self::ReleaseKeys | Self::PencilSettings(_) | Self::Blur | Self::EndHeldPens | Self::StrokeRecordingStaged(_) | Self::StrokeRecordingDelivered(_)
+            | Self::CrashReportDelivered(_) | Self::Platform(_) | Self::Shutdown => Through,
+            #[cfg(any(test, feature = "bench"))]
+            Self::BenchArm { .. } | Self::BenchDrain(_) | Self::BenchQuit | Self::BenchResetBrushes(_) | Self::OpenProject(..) => Through,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::InjectStallMs(_) | Self::CaptureCanvas(_) => Through,
+        }
+    }
+}
+
 pub enum OwnerMsg {
     HostCompleted(crate::owner::HostCompletion),
     SystemStatusVisible(bool),
@@ -237,8 +285,6 @@ pub enum OwnerMsg {
     GalleryArtworkCaptured {
         flight_serial: u64,
         key: layer_ui::gallery::DrawingKey,
-        tab_id: u64,
-        document_id: layer_core::PortableId,
         texture: Option<wgpu::Texture>,
     },
     ReleaseGalleryTexturesBefore(u64),
@@ -272,21 +318,23 @@ pub enum OwnerMsg {
     Query(mpsc::Sender<OwnerQuery>),
     LocalWork(Box<dyn FnOnce() + Send>),
     RequestClose,
-    WindowCloseRequested,
     SessionShutdown,
     RespondDocumentClose {
         id: u32,
         decision: layer_ui::CloseDecision,
         reply: Option<mpsc::Sender<Result<(), String>>>,
     },
-    RespondWorkspaceCloseRecovery {
-        discard: bool,
+    RespondWindowClose {
+        serial: u64,
+        proceed: bool,
     },
     RespondSessionRecovery {
         serial: u64,
         choice: layer_ui::RestoreChoice,
     },
     Recovery(crate::owner::RecoveryReply),
+    ProtectSave(crate::owner::SaveAsk),
+    SavedFileGone(crate::owner::SaveGone),
     CancelRequest(u64),
     Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
     Key {
@@ -502,6 +550,46 @@ pub(crate) fn scroll_canvas<R: layer_render::CanvasRenderer>(
     session: &mut layer_ui::UiSession<R>, scroll: ctk_runtime::router::ContentScroll, scale: f32,
 ) -> Result<layer_ui::UiChange, String> {
     CanvasPanMomentum::default().scroll(session, scroll, scale, scroll.time_ns)
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::{Admission::{self, Dropped, Through, Waits}, *};
+    use layer_ui::CommandId;
+
+    #[test]
+    fn a_closing_window_takes_endings_and_answers_keeps_files_and_drops_the_rest() {
+        let action = |action| OwnerMsg::DispatchAsync { action, seq: 1, accepted_ns: 1, surface: None };
+        let invoke = |command| action(UiAction::Invoke { command });
+        let pointer = |phase| OwnerMsg::Pointer {
+            id: 1, phase, button: PointerButton::Primary, position_physical: [0.0; 2], time: ctk_runtime::router::InputTimestamp::same(1), dismiss_surfaces: Arc::default(),
+        };
+        let pinch = |phase| OwnerMsg::Pinch { phase, origin_physical: [0.0; 2], delta_physical: [0.0; 2], scale: 1.0, rotation: 0.0, time_ns: 1, explicit_end: true };
+        let tab = || "1".to_owned();
+        for (name, message, idle, during_a_stroke) in [
+            ("close again", OwnerMsg::RequestClose, Through, Through),
+            ("the answer", OwnerMsg::RespondWindowClose { serial: 1, proceed: true }, Through, Through),
+            ("Cancel of Save All", action(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelSaves }), Through, Through),
+            ("Save All from the Gallery", action(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::SaveAll }), Dropped, Dropped),
+            ("end of the session", OwnerMsg::SessionShutdown, Through, Through),
+            ("Cancel of a running job", OwnerMsg::CancelRequest(1), Through, Through),
+            ("keys let go", OwnerMsg::ReleaseKeys, Through, Through),
+            ("Move", pointer(ContactPhase::Move), Dropped, Through),
+            ("Up", pointer(ContactPhase::Up), Through, Through),
+            ("Down", pointer(ContactPhase::Down), Dropped, Dropped),
+            ("pinch goes on", pinch(GesturePhase::Update), Dropped, Dropped),
+            ("pinch ends", pinch(GesturePhase::End), Through, Through),
+            ("file", OwnerMsg::OpenFiles(Vec::new()), Waits, Waits),
+            ("another tab", OwnerMsg::SelectDrawingTab(tab()), Dropped, Dropped),
+            ("close a tab", OwnerMsg::CloseDrawingTab(tab()), Dropped, Dropped),
+            ("restart the canvas", OwnerMsg::RestartCanvas, Dropped, Dropped),
+            ("new layer", invoke(CommandId::AddLayer), Dropped, Dropped),
+            ("Apply", invoke(CommandId::ApplyTransform), Dropped, Dropped),
+        ] {
+            let admitted: [Admission; 2] = [false, true].map(|stroke| message.admission_while_closing(stroke));
+            assert_eq!(admitted, [idle, during_a_stroke], "{name}");
+        }
+    }
 }
 
 #[cfg(test)]

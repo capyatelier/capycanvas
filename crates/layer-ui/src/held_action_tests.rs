@@ -1147,7 +1147,7 @@ fn straight_line_from_last_stroke_previews_chains_tracks_history_and_cancels() {
             1000,
             layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
         );
-        s.discard_closed_document(fresh);
+        s.discard_closed_document(fresh, crate::BeginSource::Clean, false);
         assert_eq!(s.last_stroke_end(), None, "{platform:?}: new drawing clears last stroke end");
         send_contact(&mut s, &mut seq, &mut t, Mouse, &[(PenPhase::Hover, [200., 200.], 0.)]);
         assert!(preview_segments(&s).is_empty(), "{platform:?}: new drawing has no hover preview before a stroke");

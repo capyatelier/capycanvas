@@ -4,8 +4,7 @@ use std::sync::Arc;
 use accesskit::{Action, ActionRequest};
 use layer_ui::GalleryKey;
 use ctk::text_edit::{
-    ImeEvent, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_KP_ENTER, KEYSYM_PAGE_DOWN,
-    KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_SPACE, KeyPress,
+    ImeEvent, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN, KEYSYM_SPACE, KeyPress,
 };
 use ctk::widget::ScrollbarTrack;
 use ctk::{
@@ -17,7 +16,7 @@ use ctk_scene::Rect;
 use layer_ui::gallery::{
     DrawingKey, FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryDropTarget,
     GalleryItem, GalleryItemKey, GalleryPathAction, GalleryRef, GalleryRoute, GallerySidebarKind,
-    GalleryThumb, GalleryView, RenameTarget, ScreenMode, format_dimensions, stack_within,
+    GalleryStatus, GalleryThumb, GalleryView, RenameTarget, ScreenMode, format_dimensions, stack_within,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, Platform, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
@@ -38,7 +37,7 @@ use crate::popup::{AppPopupKey, MenuSource};
 use crate::retained::CapyPaintCtx;
 use crate::scene::BuildInputs;
 use crate::targets::MountedParts;
-use crate::textures::gallery_thumb_key;
+use crate::textures::{gallery_thumb_key, gallery_thumb_stamp};
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +65,7 @@ impl GalleryKeyCache {
                 && let Some(card_id) = match item {
                     GalleryItem::Drawing(d) => gallery.key_for(&d.id).map(|k| GalleryCardId::for_drawing(scope, k)),
                     GalleryItem::Stack(s) => Some(GalleryCardId::for_stack(scope, &s.path)),
-                    GalleryItem::Saving(_) | GalleryItem::Importable(_) => None,
+                    GalleryItem::Importable(_) => None,
                 }
             {
                 keys.push(card_id);
@@ -128,7 +127,7 @@ impl Default for GalleryScreenComponent {
 fn tile_pickup(gallery: &GalleryView, part: GalleryPart) -> Option<Pickup> {
     let GalleryPart::Item(card_id) = part else { return None };
     let index = card_id.find_actionable(gallery)?;
-    let moves = !matches!(gallery.route, GalleryRoute::Trash) && gallery.items.get(index).and_then(GalleryItem::key).is_some();
+    let moves = !matches!(gallery.route, GalleryRoute::Unsaved { .. } | GalleryRoute::Trash) && gallery.items.get(index).and_then(GalleryItem::key).is_some();
     moves.then_some(if gallery.select_mode { Pickup::Immediate } else { Pickup::Hold })
 }
 
@@ -188,14 +187,14 @@ fn sidebar_key(kind: &GallerySidebarKind) -> Option<(Option<FolderId>, String)> 
     match kind {
         GallerySidebarKind::Location { folder, .. } => Some((folder.clone(), String::new())),
         GallerySidebarKind::Folder { folder, name } => Some((folder.clone(), name.clone())),
-        GallerySidebarKind::AddFolder | GallerySidebarKind::Trash => None,
+        GallerySidebarKind::AddFolder | GallerySidebarKind::Unsaved | GallerySidebarKind::Trash => None,
     }
 }
 
 pub(crate) fn sidebar_disclosures(gallery: &GalleryView, expanded: &SidebarExpansion) -> Vec<Option<bool>> {
     let shown = match &gallery.route {
         GalleryRoute::Stack { name } => Some(name.as_str()),
-        GalleryRoute::Root | GalleryRoute::Trash => None,
+        GalleryRoute::Root | GalleryRoute::Unsaved { .. } | GalleryRoute::Trash => None,
     };
     gallery
         .sidebar
@@ -224,7 +223,7 @@ fn hold_selects(gallery: &GalleryView, part: GalleryPart) -> Option<GalleryItemK
     match gallery.items.get(index)? {
         GalleryItem::Drawing(d) => Some(GalleryItemKey::Drawing { target: d.id.clone() }),
         GalleryItem::Stack(s) => Some(GalleryItemKey::Folder { name: s.path.clone() }),
-        GalleryItem::Saving(_) | GalleryItem::Importable(_) => None,
+        GalleryItem::Importable(_) => None,
     }
 }
 
@@ -331,7 +330,7 @@ pub(crate) struct ActiveGalleryFlight {
     pub(crate) serial: Option<u64>, pub(crate) dispatch_seq: Option<u64>,
     pub(crate) direction: layer_ui::gallery::GalleryFlightDirection, pub(crate) phase: layer_ui::gallery::GalleryFlightPhase,
     pub(crate) target: layer_ui::gallery::GalleryFlightTarget, pub(crate) settled: bool,
-    pub(crate) whole: Option<u64>, pub(crate) capture_pending: bool, pub(crate) clean_fallback: bool, pub(crate) reduced: bool,
+    pub(crate) whole: Option<u64>, pub(crate) capture_pending: bool, pub(crate) reduced: bool,
     pub(crate) canvas_size: Option<[u32; 2]>, pub(crate) paper_color: Option<[f32; 4]>,
     pub(crate) canvas_bounds: layer_ui_kit::components::gallery::CanvasHeroBounds,
     pub(crate) doc_aspect: Option<f32>, pub(crate) retain_gen: u64,
@@ -346,7 +345,7 @@ impl ActiveGalleryFlight {
     ) -> Self {
         Self {
             serial: None, dispatch_seq: None, direction, phase, target, settled: false, whole: None,
-            capture_pending: false, clean_fallback: false, reduced: false, canvas_size: None, paper_color: None, canvas_bounds, doc_aspect: None, retain_gen: 0,
+            capture_pending: false, reduced: false, canvas_size: None, paper_color: None, canvas_bounds, doc_aspect: None, retain_gen: 0,
         }
     }
 
@@ -360,31 +359,26 @@ impl ActiveGalleryFlight {
     }
 }
 
-fn tile_picture(state: &HostState, gallery: &GalleryView, id: &GalleryRef, stamp: (u64, u64), size: Option<[u32; 2]>, track: bool) -> (Option<u64>, Option<[u32; 2]>, Option<GalleryThumb>) {
-    let thumb = (!id.is_pending()).then(|| {
+fn tile_picture(state: &HostState, gallery: &GalleryView, id: &GalleryRef, thumb: Option<&GalleryThumb>, size: Option<[u32; 2]>, track: bool) -> (Option<u64>, Option<[u32; 2]>, Option<GalleryThumb>) {
+    let loaded = thumb.and_then(|thumb| {
         let tk = gallery_thumb_key(id);
         let entry = if track { state.gallery_thumbs.get(&tk) } else { state.gallery_thumbs.peek(&tk) };
-        entry.filter(|(s, ..)| *s == hash_key(stamp))
-    }).flatten();
-    let key = gallery.key_for(id);
-    let (live, borrowed, thumb_tex) = (key.and_then(|k| gallery.live_texture(k)), key.and_then(|k| gallery.borrowed_whole(k)), thumb.map(|(_, tex, _)| *tex));
-    let pinned = (live.is_none() && (thumb_tex.is_some() || borrowed.is_none()) && !id.is_pending()).then(|| GalleryThumb { id: id.clone(), modified_ms: stamp.0, bytes: stamp.1 });
-    (live.or(thumb_tex).or(borrowed), size.or_else(|| thumb.map(|(_, _, sz)| *sz)), pinned)
+        entry.filter(|(s, ..)| *s == gallery_thumb_stamp(thumb.version))
+    });
+    let left = gallery.key_for(id).and_then(|k| gallery.left_picture(k));
+    (left.or(loaded.map(|(_, tex, _)| *tex)), size.or_else(|| loaded.map(|(_, _, sz)| *sz)), thumb.filter(|_| left.is_none()).cloned())
 }
 
-fn picture(state: &HostState, gallery: &GalleryView, id: &GalleryRef, stamp: (u64, u64), size: Option<[u32; 2]>) -> GalleryStackPicture {
-    let (texture, sz, _) = tile_picture(state, gallery, id, stamp, size, true);
+fn picture(state: &HostState, gallery: &GalleryView, id: &GalleryRef, thumb: Option<&GalleryThumb>, size: Option<[u32; 2]>) -> GalleryStackPicture {
+    let (texture, sz, _) = tile_picture(state, gallery, id, thumb, size, true);
     GalleryStackPicture { texture, aspect: sz.and_then(aspect_of) }
 }
 
 pub(crate) fn item_picture(state: &HostState, gallery: &GalleryView, key: DrawingKey, track: bool) -> (Option<u64>, Option<[u32; 2]>, Option<GalleryThumb>) {
     gallery.items.iter().find_map(|item| {
         let (id, size) = item.picture()?;
-        (gallery.key_for(id) == Some(key)).then(|| {
-            let bytes = match item { GalleryItem::Drawing(d) => d.bytes, GalleryItem::Importable(f) => f.bytes, _ => 0 };
-            tile_picture(state, gallery, id, (item.modified_ms(), bytes), size, track)
-        })
-    }).unwrap_or_else(|| (gallery.live_texture(key).or_else(|| gallery.borrowed_whole(key)), None, None))
+        (gallery.key_for(id) == Some(key)).then(|| tile_picture(state, gallery, id, item.thumb(&gallery.unsaved_tabs).as_ref(), size, track))
+    }).unwrap_or_else(|| (gallery.left_picture(key), None, None))
 }
 
 pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_seq: u64, now_ns: u64, press_scale: f32) {
@@ -420,27 +414,28 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_se
     state.pending_full_redraw = true;
 }
 
-fn item_a11y_label(item: &GalleryItem, detail: &str, loc: &Localizer) -> String {
+fn item_a11y_label(item: &GalleryItem, status: Option<GalleryStatus>, detail: &str, loc: &Localizer) -> String {
+    let status = status.map(|status| loc.text(match status {
+        GalleryStatus::Open => MessageId::GALLERY_BADGE_OPEN,
+        GalleryStatus::Unsaved => MessageId::GALLERY_BADGE_UNSAVED,
+    }).to_string());
     match item {
         GalleryItem::Drawing(drawing) => {
             let mut parts = vec![drawing.name.clone()];
             if !detail.is_empty() {
                 parts.push(detail.to_owned());
             }
-            if drawing.open_tab.is_some() {
-                parts.push(loc.text(MessageId::GALLERY_BADGE_OPEN).to_string());
-            }
+            parts.extend(status);
             if drawing.on_this_device {
                 parts.push(loc.text(MessageId::GALLERY_BADGE_ON_DEVICE).to_string());
             }
             parts.join(", ")
         }
-        GalleryItem::Saving(saving) => saving.name.clone(),
         GalleryItem::Stack(stack) => {
             if detail.is_empty() {
                 stack.name.clone()
             } else {
-                format!("{}, {detail}", stack.name)
+                [format!("{}, {detail}", stack.name)].into_iter().chain(status).collect::<Vec<_>>().join(", ")
             }
         }
         GalleryItem::Importable(_) => layer_ui::gallery::gallery_item_a11y_label(item, loc),
@@ -459,7 +454,7 @@ fn rename_index_for(gallery: &GalleryView) -> Option<usize> {
 fn find_drawing_ref(gallery: &GalleryView, index: usize) -> Option<&GalleryRef> {
     match gallery.items.get(index)? {
         GalleryItem::Drawing(d) => Some(&d.id),
-        GalleryItem::Saving(_) | GalleryItem::Stack(_) | GalleryItem::Importable(_) => None,
+        GalleryItem::Stack(_) | GalleryItem::Importable(_) => None,
     }
 }
 
@@ -562,12 +557,13 @@ impl GalleryScreenComponent {
                     GalleryItem::Drawing(d) if d.importing => {
                         loc.text(MessageId::GALLERY_IMPORT_TILE_PENDING).to_string()
                     }
-                    GalleryItem::Drawing(d) => d.canvas_size.map(format_dimensions).unwrap_or_default(),
-                    GalleryItem::Saving(s) => s.canvas_size.map(format_dimensions).unwrap_or_default(),
+                    GalleryItem::Drawing(d) => {
+                        gallery.places.get(&d.id).cloned().into_iter().chain(d.canvas_size.map(format_dimensions)).collect::<Vec<_>>().join(" · ")
+                    }
                     GalleryItem::Stack(s) => gallery.files.folder_count(s, loc),
                     GalleryItem::Importable(file) => file.badge(),
                 };
-                let a11y = item_a11y_label(item, &detail, loc);
+                let a11y = item_a11y_label(item, gallery.status(item), &detail, loc);
                 (detail, a11y)
             })
             .collect();
@@ -585,10 +581,10 @@ impl GalleryScreenComponent {
                         title: &d.name,
                         detail,
                         a11y_label: a11y,
-                        preview_texture: picture(state, gallery, &d.id, (d.modified_ms, d.bytes), d.canvas_size).texture,
+                        preview_texture: picture(state, gallery, &d.id, item.thumb(&gallery.unsaved_tabs).as_ref(), d.canvas_size).texture,
                         paper_color: key.and_then(|k| gallery.paper_color(k)),
                         aspect_ratio: d.canvas_size.and_then(aspect_of),
-                        open: d.open_tab.is_some(),
+                        status: gallery.status(item),
                         in_fallback: d.on_this_device,
                         cloud: d.cloud,
                         selected: gallery.selected.contains(&d.id),
@@ -596,11 +592,6 @@ impl GalleryScreenComponent {
                         importing: d.importing,
                     })
                 }
-                GalleryItem::Saving(s) => GalleryItemSpec::Saving(GalleryDrawingSpec {
-                    id: Some(GalleryCardId::for_drawing(scope, s.key)), title: &s.name, detail, a11y_label: "", preview_texture: gallery.borrowed_whole(s.key),
-                    paper_color: gallery.paper_color(s.key), aspect_ratio: s.canvas_size.and_then(aspect_of),
-                    open: false, in_fallback: s.on_this_device, cloud: layer_ui::gallery::CloudState::Local, selected: false, has_import_notes: false, importing: false,
-                }),
                 GalleryItem::Stack(s) => {
                     GalleryItemSpec::Stack(GalleryStackSpec {
                         id: GalleryCardId::for_stack(scope, &s.path),
@@ -608,17 +599,17 @@ impl GalleryScreenComponent {
                         detail,
                         a11y_label: a11y,
                         path: &s.path,
-                        cover: s.cover.as_ref().map(|t| picture(state, gallery, &t.id, (t.modified_ms, t.bytes), s.cover_size)),
+                        cover: s.cover.as_ref().map(|t| picture(state, gallery, &t.id, Some(t), s.cover_size)),
                         behind: std::array::from_fn(|depth| {
-                            s.behind.get(depth).map(|(t, size)| picture(state, gallery, &t.id, (t.modified_ms, t.bytes), *size))
+                            s.behind.get(depth).map(|(t, size)| picture(state, gallery, &t.id, Some(t), *size))
                         }),
-                        has_open: s.has_open_tab,
+                        status: s.status,
                         in_fallback: s.has_on_this_device,
                         selected: gallery.selected_folders.contains(&s.path),
                     })
                 }
                 GalleryItem::Importable(file) => {
-                    let preview = picture(state, gallery, &file.id, (file.modified_ms, file.bytes), file.preview_size);
+                    let preview = picture(state, gallery, &file.id, file.thumb().as_ref(), file.preview_size);
                     GalleryItemSpec::Importable(GalleryImportableSpec {
                         id: gallery.key_for(&file.id).map(|k| GalleryCardId::for_drawing(scope, k)),
                         title: file.file_name(),
@@ -633,6 +624,8 @@ impl GalleryScreenComponent {
             .collect();
 
         let is_trash = matches!(gallery.route, GalleryRoute::Trash);
+        let is_unsaved = gallery.route.is_unsaved();
+        let in_folder = !is_trash && !is_unsaved;
         let new_label = loc.text(MessageId::GALLERY_NEW_DRAWING);
         let import_label = loc.text(MessageId::GALLERY_IMPORT);
         let select_label = loc.text(MessageId::GALLERY_SELECT);
@@ -650,11 +643,13 @@ impl GalleryScreenComponent {
         let dismiss_label = loc.text(MessageId::COMMON_CLOSE);
         let rename_label = loc.text(MessageId::GALLERY_ACTION_RENAME);
         let open_badge = loc.text(MessageId::GALLERY_BADGE_OPEN);
+        let unsaved_badge = loc.text(MessageId::GALLERY_BADGE_UNSAVED);
+        let save_all_label = loc.text(MessageId::GALLERY_SAVE_ALL);
         let device_badge = loc.text(MessageId::GALLERY_BADGE_ON_DEVICE);
         let cloud_badge = loc.text(MessageId::GALLERY_BADGE_CLOUD);
         let downloading_badge = loc.text(MessageId::GALLERY_BADGE_DOWNLOADING);
         let import_notes_badge = loc.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOTES_LABEL);
-        let no_drawings_label = loc.text(MessageId::GALLERY_NO_DRAWINGS);
+        let no_drawings_label = loc.text(if is_unsaved { MessageId::GALLERY_NO_UNSAVED } else { MessageId::GALLERY_NO_DRAWINGS });
         let wc_labels = window_control_labels(loc);
         let back_label = loc.text(MessageId::COMMON_BACK);
         let more_label = loc.text(MessageId::COMMON_MORE);
@@ -760,6 +755,7 @@ impl GalleryScreenComponent {
                 depth: entry.depth,
                 expanded: *expanded,
                 is_add: matches!(entry.kind, GallerySidebarKind::AddFolder),
+                is_unsaved: matches!(entry.kind, GallerySidebarKind::Unsaved),
                 is_trash: matches!(entry.kind, GallerySidebarKind::Trash),
                 reconnect_label: reconnect_sidebar_label.as_ref(),
             })
@@ -790,10 +786,10 @@ impl GalleryScreenComponent {
             is_trash,
             trash_note: gallery.trash_note.as_deref(),
             empty_trash_label: is_trash.then_some(empty_trash_label.as_ref()),
-            empty_trash_enabled: is_trash && !gallery.items.is_empty(),
+            empty_trash_enabled: is_trash && gallery.trash_complete && !gallery.items.is_empty(),
             select_mode: gallery.select_mode,
             select_label: select_label.as_ref(),
-            files_label: (!phone).then_some(files_label.as_str()),
+            files_label: (!phone && !is_unsaved).then_some(files_label.as_str()),
             done_label: done_label.as_ref(),
             select_all_label: select_all_label.as_ref(),
             selection_count_label: selection_count_label.as_deref(),
@@ -810,10 +806,11 @@ impl GalleryScreenComponent {
             can_duplicate_selection,
             can_stack_selection,
             can_move_selection,
-            can_import: !is_trash,
+            can_import: in_folder,
             import_menu: gallery.capabilities.photo_picker,
-            can_create: !is_trash,
-            can_select: !is_trash && !gallery.items.is_empty(),
+            can_create: in_folder,
+            can_select: is_unsaved || (in_folder && !gallery.items.is_empty()),
+            save_all: is_unsaved.then_some((save_all_label.as_ref(), gallery.can_save_all())),
             banner,
             import_progress,
             empty_note: gallery.empty.then_some(no_drawings_label.as_ref()),
@@ -841,6 +838,7 @@ impl GalleryScreenComponent {
             a11y_grid_label: gallery.title(),
             a11y_busy: state.launch.covers() || state.screen_switch.is_animating() || state.pending_open().is_some(),
             open_badge: open_badge.as_ref(),
+            unsaved_badge: unsaved_badge.as_ref(),
             device_badge: device_badge.as_ref(),
             cloud_badge: cloud_badge.as_ref(),
             downloading_badge: downloading_badge.as_ref(),
@@ -875,24 +873,19 @@ impl GalleryScreenComponent {
             let nearby = !mounted.visible_range.contains(&index);
             let index = arrangement.map_or(index, |arrangement| arrangement.item_at(index));
             match gallery.items.get(index) {
-                Some(GalleryItem::Drawing(d)) if !d.id.is_pending() && !d.importing => {
-                    wanted.push((nearby, false, GalleryThumb { id: d.id.clone(), modified_ms: d.modified_ms, bytes: d.bytes }));
-                }
-                Some(GalleryItem::Importable(file)) => {
-                    wanted.push((nearby, false, GalleryThumb { id: file.id.clone(), modified_ms: file.modified_ms, bytes: file.bytes }));
-                }
                 Some(GalleryItem::Stack(s)) => {
                     wanted.extend(s.cover.iter().map(|thumb| (nearby, false, thumb.clone())));
                     wanted.extend(s.behind.iter().map(|(thumb, _)| (nearby, true, thumb.clone())));
                 }
-                _ => {}
+                item => wanted.extend(item.and_then(|item| item.thumb(&gallery.unsaved_tabs)).map(|thumb| (nearby, false, thumb))),
             }
         }
+        let flying = state.screen_switch.is_animating();
         wanted.sort_by_key(|&(nearby, behind, _)| (nearby, behind));
         let visible = wanted.partition_point(|&(nearby, ..)| !nearby);
         self.output = PanelRenderOutput {
             gallery_thumbs: wanted.into_iter()
-                .filter(|(_, _, thumb)| gallery.key_for(&thumb.id).and_then(|k| gallery.live_texture(k)).is_none())
+                .filter(|(_, _, thumb)| thumb.version.file().is_some() || !flying && gallery.key_for(&thumb.id).and_then(|k| gallery.left_picture(k)).is_none())
                 .take(visible.max(layer_ui::gallery::THUMB_PREFETCH_LIMIT))
                 .map(|(_, _, thumb)| thumb).collect(),
             ..PanelRenderOutput::default()
@@ -1021,7 +1014,7 @@ impl GalleryScreenComponent {
             let moving: Vec<GalleryCardId> = self.moving_with(gallery, index).into_iter().filter_map(|i| match &gallery.items[i] {
                 GalleryItem::Drawing(d) => gallery.key_for(&d.id).map(|k| GalleryCardId::for_drawing(scope, k)),
                 GalleryItem::Stack(s) => Some(GalleryCardId::for_stack(scope, &s.path)),
-                GalleryItem::Saving(_) | GalleryItem::Importable(_) => None,
+                GalleryItem::Importable(_) => None,
             }).collect();
             let dy = self.layout.map_or(0.0, |(_, built)| built - ctx.state().gallery_scroll.offset_y());
             let cell = self.item_rects.iter().find(|(placed, ..)| *placed == source).map_or(grab, |(_, cell, _)| cell.translate(0.0, dy));
@@ -1124,6 +1117,7 @@ impl GalleryScreenComponent {
                         }));
                         out
                     }
+                    Some((GallerySidebarKind::Unsaved, _)) => action_update(GalleryAction::EnterUnsaved),
                     _ => Update::consumed(),
                 }
             }
@@ -1158,7 +1152,7 @@ impl GalleryScreenComponent {
                             None => Update::consumed(),
                         }
                     }
-                    None => Update::consumed(),
+                    Some(GalleryPathAction::Navigate { route: GalleryRoute::Unsaved { .. }, .. }) | None => Update::consumed(),
                 }
             }
             GalleryPart::More => {
@@ -1168,14 +1162,17 @@ impl GalleryScreenComponent {
                 self.open_bar_menu(part, AppPopupKey::GalleryFiles, gallery.files_menu(&snap.settings.localization))
             }
             GalleryPart::BulkMore => {
-                self.open_bar_menu(part, AppPopupKey::GalleryBulkMore, gallery.bulk_overflow_menu(&snap.settings.localization))
+                let wide = self.bar_parts.iter().any(|&(part, _)| part == GalleryPart::BulkDuplicate);
+                self.open_bar_menu(part, AppPopupKey::GalleryBulkMore, gallery.bulk_overflow_menu(wide, &snap.settings.localization))
             }
             GalleryPart::NewDrawing => action_update(GalleryAction::CreateNew),
             GalleryPart::Import if gallery.capabilities.photo_picker => {
                 self.open_bar_menu(part, AppPopupKey::GalleryImport, gallery.import_menu(&snap.settings.localization))
             }
             GalleryPart::Import => action_update(GalleryAction::Import),
+            GalleryPart::SelectToggle | GalleryPart::SaveAll if gallery.items.is_empty() && !gallery.select_mode => Update::consumed(),
             GalleryPart::SelectToggle => action_update(GalleryAction::ToggleSelectMode),
+            GalleryPart::SaveAll => action_update(GalleryAction::SaveAll),
             GalleryPart::SelectAll => action_update(GalleryAction::SelectAll),
             GalleryPart::BulkShare if gallery.bulk_enabled(GalleryBulkActionKind::Share) => action_update(GalleryAction::ShareSelected),
             GalleryPart::BulkDuplicate if gallery.bulk_enabled(GalleryBulkActionKind::Duplicate) => action_update(GalleryAction::DuplicateSelected),
@@ -1191,10 +1188,10 @@ impl GalleryScreenComponent {
             GalleryPart::BannerPrimary => self.dispatch_banner_action(gallery, 0),
             GalleryPart::BannerSecondary => self.dispatch_banner_action(gallery, 1),
             GalleryPart::BannerDismiss => action_update(GalleryAction::DismissNotice),
-            GalleryPart::ImportCancel => action_update(GalleryAction::CancelImport),
+            GalleryPart::ImportCancel => gallery.import_progress.as_ref().map_or_else(Update::consumed, |progress| action_update(progress.cancel.clone())),
             GalleryPart::ItemTitle(id) => {
                 let Some(index) = id.find_actionable(gallery) else { return Update::consumed() };
-                if gallery.select_mode || matches!(gallery.route, GalleryRoute::Trash) {
+                if gallery.select_mode || matches!(gallery.route, GalleryRoute::Unsaved { .. } | GalleryRoute::Trash) {
                     return self.activate_item(gallery, index).with_focus(GalleryPart::Item(id).node());
                 }
                 match gallery.items.get(index) {
@@ -1260,7 +1257,6 @@ impl GalleryScreenComponent {
                     action_update(GalleryAction::OpenDrawing { target: d.id.clone() })
                 }
             }
-            GalleryItem::Saving(_) => Update::ignored(),
             GalleryItem::Stack(s) => {
                 if gallery.select_mode {
                     action_update(GalleryAction::ToggleSelectFolder { name: s.path.clone() })
@@ -1402,20 +1398,7 @@ impl GalleryScreenComponent {
             return Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_rebuild();
         }
         let current = self.focused_item_index(ctx, gallery);
-        let ok = |idx: &usize| !matches!(gallery.items.get(*idx), Some(GalleryItem::Saving(_)));
-        let next = grid_nav(current.unwrap_or(0), gallery.items.len(), self.grid_cols, rtl, key).and_then(|mut cur| {
-            if ok(&cur) { return Some(cur); }
-            match key.keysym {
-                KEYSYM_HOME | KEYSYM_PAGE_UP => (cur..gallery.items.len()).find(ok),
-                KEYSYM_END | KEYSYM_PAGE_DOWN => (0..=cur).rev().find(ok),
-                _ => loop {
-                    let nxt = grid_nav(cur, gallery.items.len(), self.grid_cols, rtl, key)?;
-                    if nxt == cur { return None; }
-                    cur = nxt;
-                    if ok(&cur) { return Some(cur); }
-                },
-            }
-        });
+        let next = grid_nav(current.unwrap_or(0), gallery.items.len(), self.grid_cols, rtl, key);
         if let Some(next) = next
             && let Some(id) = GalleryCardId::for_actionable_item(gallery, &gallery.items[next])
         {
@@ -1442,6 +1425,7 @@ impl GalleryScreenComponent {
                     self.activate_item(gallery, index)
                 }
             }
+            (_, Some(GalleryKey::Rename | GalleryKey::Delete)) if gallery.route.is_unsaved() => Update::ignored(),
             (_, Some(GalleryKey::Rename)) if !matches!(gallery.route, GalleryRoute::Trash) => match gallery.items.get(index) {
                 Some(GalleryItem::Drawing(d)) => action_update(GalleryAction::BeginRename {
                     target: RenameTarget::Drawing(d.id.clone()),
@@ -1586,6 +1570,7 @@ fn sidebar_context_menu(snap: &layer_ui::UiSnapshot, node: accesskit::NodeId) ->
     match &entry.kind {
         GallerySidebarKind::Location { folder, removable } => Some(snap.gallery.location_context_menu(entry.label.clone(), folder.clone(), *removable, platform, loc)),
         GallerySidebarKind::Folder { folder, name } if *folder == snap.gallery.active_location => snap.gallery.folder_menu(name, platform, loc),
+        GallerySidebarKind::Unsaved => Some(snap.gallery.unsaved_menu(loc)),
         _ => None,
     }
 }
@@ -1637,7 +1622,7 @@ mod tests {
 
     use crate::tests::{apply_host_measurements, snap_from, test_opened_drawing, test_session_with_preset};
     use crate::{AppOutputOp, SessionCommand, WorkspaceHost};
-    use layer_ui_kit::components::gallery::{GalleryCardId, GalleryPart, gallery_crumb_id};
+    use layer_ui_kit::components::gallery::{GalleryCardId, GalleryPart, gallery_crumb_id, gallery_sidebar_id};
 
     fn key(keysym: u32) -> KeyPress {
         KeyPress {
@@ -1828,7 +1813,7 @@ mod tests {
                     cover_size: None,
                     behind: Vec::new(),
                     modified_ms: 1_700_000_000_000,
-                    has_open_tab: false,
+                    status: None,
                     has_on_this_device: false,
                 }),
             ],
@@ -3630,7 +3615,7 @@ mod tests {
             "frame 0 whole drawing must lie where the canvas shows it: img={frame0_img:?}"
         );
 
-        view.live_textures.insert(test_drawing_key(&alpha), live_tile_slot);
+        view.left_picture = Some((test_drawing_key(&alpha), live_tile_slot));
         let mid_ns = close_start + 180_000_000;
         host.update_snapshot(gallery_snapshot(&base, view), mid_ns);
         let mid = host.build_scene(viewport, 1.0, Some(true), mid_ns);
@@ -3931,6 +3916,7 @@ mod tests {
             message: "This converts the file to Capy Canvas format. The original file won’t change.".into(),
             confirm_label: "Import".into(),
             cancel_label: "Cancel".into(),
+            destructive: false,
         };
         owner_answers(host, base, GalleryView { import_file_prompt: Some(prompt), ..gallery.clone() }, now_ns);
         let _ = host.build_scene(viewport, scale, Some(true), now_ns);
@@ -4230,7 +4216,7 @@ mod tests {
             cover_size: Some([1920, 1080]),
             behind: Vec::new(),
             modified_ms: 1_700_000_000_000,
-            has_open_tab: false,
+            status: None,
             has_on_this_device: false,
         })
     }
@@ -5405,9 +5391,9 @@ mod tests {
         if let Some(slot) = folder_at {
             items[slot] = GalleryItem::Stack(GalleryStack {
                 name: "Studies".into(), path: "Studies".into(), count: 2,
-                cover: Some(layer_ui::gallery::GalleryThumb { id: sample_ref("FolderCover"), modified_ms: 1_700_000_000_000, bytes: 4096 }),
+                cover: Some(layer_ui::gallery::GalleryThumb { id: sample_ref("FolderCover"), version: layer_ui::gallery::PictureVersion::File { modified_ms: 1_700_000_000_000, bytes: 4096 } }),
                 cover_size: Some([1200, 1200]), behind: Vec::new(), modified_ms: 1_700_000_000_000,
-                has_open_tab: false, has_on_this_device: false,
+                status: None, has_on_this_device: false,
             });
         }
         let (mut selected, mut selected_folders) = (BTreeSet::new(), BTreeSet::new());
@@ -5963,6 +5949,15 @@ mod tests {
     const COMPACT_BAR: [f32; 2] = [800.0, 1280.0];
 
     fn bar_view(selection: Option<&[GalleryItemKey]>) -> GalleryView {
+        shown(&bar_state(selection))
+    }
+
+    fn shown(state: &layer_ui::gallery::GalleryState) -> GalleryView {
+        let capabilities = layer_ui::gallery::GalleryCapabilities { photo_picker: true, ..Default::default() };
+        state.view(capabilities, false, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English))
+    }
+
+    fn bar_state(selection: Option<&[GalleryItemKey]>) -> layer_ui::gallery::GalleryState {
         use layer_ui::gallery::{FolderRole, GalleryAccessState, GalleryFolder, GalleryFolderKind, GalleryState};
         let drawing = |folder: FolderId, path: &str, stack: Option<&str>| {
             let GalleryItem::Drawing(base) = sample_drawing("Base", false, folder == FolderId::fallback()) else { unreachable!() };
@@ -5987,8 +5982,145 @@ mod tests {
                 GalleryItemKey::Folder { name } => state.toggle_select_folder(name.clone()),
             }
         }
-        let capabilities = layer_ui::gallery::GalleryCapabilities { photo_picker: true, ..Default::default() };
-        state.view(capabilities, false, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English))
+        state
+    }
+
+    fn unsaved_state() -> layer_ui::gallery::GalleryState {
+        let mut state = bar_state(None);
+        state.listed = true;
+        state.drawings[1].open_tab = Some(3);
+        state.drawings[2].open_tab = Some(4);
+        let en = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let mut file = layer_ui::DocumentFileState::localized(&en);
+        file.modified = true;
+        let tab = |id, size| layer_ui::gallery::UnsavedTab { saving: false, version: layer_ui::gallery::PictureVersion::of_tab(&file), card: GalleryDrawing::in_tab(id, &file, size, &en) };
+        state.unsaved_tabs = vec![tab(3, [800, 600]), tab(9, [640, 480])];
+        state
+    }
+
+    fn spoken_cards(host: &mut WorkspaceHost, viewport: [f32; 2]) -> Vec<String> {
+        host.set_accessibility_active(true);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_500_000_000);
+        host.build_accessibility_tree().nodes.into_iter().filter(|(_, node)| node.role() == Role::Cell).map(|(_, node)| node.label().unwrap_or_default().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_card_and_a_folder_speak_one_status() {
+        let mut state = unsaved_state();
+        assert_eq!(
+            spoken_cards(&mut gallery_host(WIDE_BAR, shown(&state)), WIDE_BAR),
+            ["A.capy, 1,920 × 1,080", "Local.capy, 1,920 × 1,080, Open, App storage", "Work, 1 item, Unsaved", "Empty, 0 items"],
+        );
+        state.drawings[1].name = "Untitled 9".into();
+        state.enter_unsaved();
+        assert_eq!(
+            spoken_cards(&mut gallery_host(WIDE_BAR, shown(&state)), WIDE_BAR),
+            ["Untitled 9, Work · 1,920 × 1,080, Unsaved", "Untitled 9, Unsaved drawing · 640 × 480, Unsaved"],
+        );
+    }
+
+    #[test]
+    fn an_unsaved_card_and_its_folder_ask_for_the_tabs_picture_and_never_paint_the_files() {
+        let (mut state, old, current) = (unsaved_state(), 7001, 7002);
+        let sky = state.drawings[1].clone();
+        let (file, tab) = (sky.thumb(&[]).unwrap(), sky.thumb(&state.unsaved_tabs).unwrap());
+        assert_ne!(file.version, tab.version);
+        for unsaved in [false, true] {
+            if unsaved { state.enter_unsaved(); }
+            let mut host = gallery_host(WIDE_BAR, shown(&state));
+            let mut show = |thumb: &layer_ui::gallery::GalleryThumb, texture| {
+                host.set_gallery_thumb(crate::gallery_thumb_key(&thumb.id), crate::gallery_thumb_stamp(thumb.version), texture, [64, 48]);
+                let built = host.build_scene(WIDE_BAR, 1.0, Some(false), 1_500_000_000);
+                let painted = built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == texture));
+                (painted, built.panels.gallery_thumbs.contains(&tab), built.panels.gallery_thumbs.contains(&file))
+            };
+            assert_eq!(show(&file, old), (false, true, false));
+            assert_eq!(show(&tab, current), (true, true, false));
+        }
+    }
+
+    #[test]
+    fn unsaved_opens_from_the_sidebar_and_from_more_and_saves_all_from_its_bar() {
+        use layer_ui::gallery::GallerySidebarKind;
+        let mut state = unsaved_state();
+        let click = |host: &mut WorkspaceHost, part, viewport| gallery_actions(&host.pointer_click(rect_center(gallery_part_rect(host, part)), viewport, 2_000_000_000).ops);
+        let mut host = gallery_host(WIDE_BAR, shown(&state));
+        assert_eq!(click(&mut host, GalleryPart::SidebarEntry(gallery_sidebar_id(&GallerySidebarKind::Unsaved)), WIDE_BAR), [GalleryAction::EnterUnsaved]);
+
+        let mut host = gallery_host(COMPACT_BAR, shown(&state));
+        assert!(click(&mut host, GalleryPart::More, COMPACT_BAR).is_empty());
+        let items: Vec<_> = host.active_menu_popup().expect("More opens its menu").items.iter().map(|item| (item.label.to_string(), item.enabled)).take(2).collect();
+        assert_eq!(items, [("Unsaved (2)".to_owned(), true), ("Save All".to_owned(), true)]);
+
+        state.enter_unsaved();
+        assert_eq!(click(&mut gallery_host(WIDE_BAR, shown(&state)), GalleryPart::SaveAll, WIDE_BAR), [GalleryAction::SaveAll]);
+        state.unsaved_tabs.clear();
+        let mut empty = gallery_host(WIDE_BAR, shown(&state));
+        let dimmed: std::collections::BTreeSet<_> = bar_buttons(&mut empty, WIDE_BAR).iter().filter(|(_, node)| node.is_disabled()).map(|(_, node)| node.label().unwrap().to_owned()).collect();
+        assert_eq!(dimmed, ["Save All", "Select"].map(String::from).into());
+        assert!(click(&mut empty, GalleryPart::SaveAll, WIDE_BAR).is_empty(), "nothing to save");
+        assert!(click(&mut empty, GalleryPart::SelectToggle, WIDE_BAR).is_empty(), "nothing to select");
+    }
+
+    #[test]
+    fn keys_in_unsaved_open_select_and_go_back_but_never_delete_or_rename() {
+        let mut state = unsaved_state();
+        state.enter_unsaved();
+        let first = state.drawings[1].id.clone();
+        let mut host = gallery_host(WIDE_BAR, shown(&state));
+        let base = host.snapshot().unwrap().clone();
+        let press = |host: &mut WorkspaceHost, keysym: u32| gallery_actions(&host.key_event(&key(keysym), 2_000_000_000).ops);
+        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 2_000_000_000).consumed);
+        assert_eq!((press(&mut host, KEYSYM_DELETE), press(&mut host, KEYSYM_F2)), (vec![], vec![]));
+        let all = KeyPress { keysym: 0x61, utf8: String::new(), modifiers: KeyModifiers { ctrl: true, ..KeyModifiers::default() } };
+        assert_eq!(gallery_actions(&host.key_event(&all, 2_000_000_000).ops), [GalleryAction::SelectAll]);
+        assert_eq!(press(&mut host, KEYSYM_ESCAPE), [GalleryAction::LeaveStack]);
+        let title = item_title_part(&host, 0);
+        let opened = gallery_actions(&host.pointer_click(rect_center(gallery_part_rect(&host, title)), WIDE_BAR, 2_000_000_000).ops);
+        assert_eq!(opened, [GalleryAction::OpenDrawing { target: first.clone() }], "a name opens its drawing");
+        state.select_mode = true;
+        owner_answers(&mut host, &base, shown(&state), 2_100_000_000);
+        assert_eq!(press(&mut host, KEYSYM_SPACE), [GalleryAction::ToggleSelect { target: first }]);
+        assert_eq!(press(&mut host, KEYSYM_ESCAPE), [GalleryAction::ToggleSelectMode], "Escape ends the selection before it leaves Unsaved");
+    }
+
+    #[test]
+    fn a_phone_leaves_unsaved_with_its_back_button_and_with_the_system_back() {
+        let viewport = [390.0, 844.0];
+        let mut state = unsaved_state();
+        state.enter_unsaved();
+        let mut session = test_session_with_preset(Platform::Android, [390, 844], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 2.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        host.update_snapshot(gallery_snapshot(&base, shown(&state)), 0);
+        let _ = host.build_scene(viewport, 2.0, Some(false), 1_000_000_000);
+        let back = rect_center(gallery_part_rect(&host, GalleryPart::Back));
+        assert_eq!(gallery_actions(&host.pointer_click(back, viewport, 2_000_000_000).ops), [GalleryAction::LeaveStack]);
+        assert_eq!(gallery_actions(&host.handle_back_gesture(crate::BackGesture::Committed, 2_100_000_000).ops), [GalleryAction::LeaveStack]);
+    }
+
+    #[test]
+    fn unsaved_keeps_the_scroll_of_the_folder_behind_it_also_when_a_folder_is_picked_directly() {
+        let viewport = [1200.0, 800.0];
+        let scroll = layer_ui_kit::components::gallery::gallery_scroll_key();
+        let root = GalleryView { select_mode: false, ..selecting(80) };
+        let unsaved = GalleryView { route: GalleryRoute::Unsaved { back: Box::new(GalleryRoute::Root) }, ..root.clone() };
+        let child = GalleryView { route: GalleryRoute::Stack { name: "Studies".into() }, select_mode: false, ..selecting(1) };
+        for picked in [None, Some(child)] {
+            let mut host = gallery_host(viewport, root.clone());
+            let base = host.snapshot().unwrap().clone();
+            host.sync_scroll_offset(scroll, 300.0);
+            for (step, view) in [Some(unsaved.clone()), picked, Some(root.clone())].into_iter().flatten().enumerate() {
+                let now = 2_000_000_000 + step as u64 * 500_000_000;
+                owner_answers(&mut host, &base, view, now);
+                let _ = host.build_scene(viewport, 1.0, Some(false), now + 400_000_000);
+                if step == 0 {
+                    assert_eq!(host.scroll_offset(scroll), 0.0, "Unsaved starts at its top");
+                    host.sync_scroll_offset(scroll, 120.0);
+                }
+            }
+            assert_eq!(host.scroll_offset(scroll), 300.0);
+        }
     }
 
     fn bar_buttons(host: &mut WorkspaceHost, viewport: [f32; 2]) -> Vec<(accesskit::NodeId, accesskit::Node)> {
@@ -6025,6 +6157,22 @@ mod tests {
         assert_eq!(silent, Vec::<String>::new());
         for button in ctk::WindowControlButton::ALL {
             assert!(commands.contains(&button.command()), "{button:?} in {commands:?}");
+        }
+    }
+
+    #[test]
+    fn cancel_in_the_progress_strip_stops_what_the_strip_shows() {
+        use crate::tests::OutcomeActions;
+        let progress = layer_ui::gallery::GalleryImportProgressState { batch_id: 1, completed: 1, total: 3, current_name: "B.png".into(), quiet: false };
+        for cancel in [GalleryAction::CancelImport, GalleryAction::CancelSaves] {
+            let mut strip = progress.view(&layer_ui::Localizer::shared(layer_ui::UiLanguage::English));
+            strip.cancel = cancel.clone();
+            let mut host = gallery_host(WIDE_BAR, GalleryView { import_progress: Some(strip), ..bar_view(None) });
+            host.set_accessibility_active(true);
+            let _ = host.build_scene(WIDE_BAR, 1.0, Some(false), 1_500_000_000);
+            let (target_node, _) = host.build_accessibility_tree().nodes.into_iter().find(|(_, node)| node.author_id() == Some("gallery-import-cancel")).unwrap();
+            let request = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node, data: None };
+            assert_eq!(host.apply_accessibility_action(request, 3).into_ui_actions().collect::<Vec<_>>(), [UiAction::Gallery { action: cancel }]);
         }
     }
 
@@ -6103,7 +6251,7 @@ mod tests {
             (&browsing, GalleryPart::Files, WIDE_BAR, COMPACT_BAR, false),
             (&browsing, GalleryPart::Import, WIDE_BAR, COMPACT_BAR, false),
             (&browsing, GalleryPart::More, COMPACT_BAR, WIDE_BAR, false),
-            (&selecting, GalleryPart::BulkMore, COMPACT_BAR, WIDE_BAR, false),
+            (&selecting, GalleryPart::BulkMore, COMPACT_BAR, WIDE_BAR, true),
             (&browsing, GalleryPart::Files, WIDE_BAR, [1500.0, 900.0], true),
             (&browsing, GalleryPart::More, COMPACT_BAR, [780.0, 1280.0], true),
         ] {
@@ -7882,7 +8030,7 @@ mod tests {
             "open Illustrator snapshot must offer EditBrush on ToolPanel"
         );
 
-        let close_change = session.request_document_close().unwrap();
+        let close_change = session.request_document_close().unwrap().merged(session.poll_document_close());
         let mut closing_snap = open_base.publish_session(&mut session, close_change, 2);
         closing_snap.launch = layer_ui::LaunchView::SETTLED;
         closing_snap.gallery = Arc::new(GalleryView {
@@ -7931,83 +8079,6 @@ mod tests {
             settled.controls.find_action(layer_ui::ControlSurface::ToolPanel, &edit_brush).is_some(),
             "settling the closing flight restores the latest snapshot and its live control offers"
         );
-    }
-
-    #[test]
-    fn failing_last_close_sheet_during_active_drag_rebases_without_panicking() {
-        let viewport = [1200.0_f32, 800.0_f32];
-        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
-            key: DrawingKey::new(901).unwrap(),
-            name: "Closing".into(),
-            stack: None,
-            folder: FolderId::primary(),
-            canvas_size: Some([600, 400]),
-            modified_ms: 9_000_000,
-            on_this_device: false,
-        });
-        let drawing_d = sample_drawing("SavedD", false, false);
-        let initial = GalleryView {
-            screen: ScreenMode::Gallery,
-            select_mode: true,
-            items: vec![saving_s, drawing_d.clone()],
-            ..GalleryView::default()
-        };
-        let mut host = gallery_host(viewport, initial);
-        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
-        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-
-        let slot1 = gallery_part_rect(&host, item_part(&host, 1));
-        let start = rect_center(slot1);
-        let left_slot = [(slot1.x - slot1.width * 0.5).max(16.0), start[1]];
-        let mut contact = Contact::new(ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, viewport);
-        contact.send(&mut host, ctk::PointerPhase::Down, start);
-        contact.send(&mut host, ctk::PointerPhase::Move, [start[0] - 20.0, start[1]]);
-        contact.send(&mut host, ctk::PointerPhase::Move, left_slot);
-
-        let after_fail = GalleryView {
-            screen: ScreenMode::Gallery,
-            select_mode: true,
-            items: vec![drawing_d],
-            ..GalleryView::default()
-        };
-        host.update_snapshot(gallery_snapshot(&base, after_fail), contact.now + 16_000_000);
-        let _ = host.build_scene(viewport, 1.0, Some(true), contact.now + 16_000_000);
-        contact.send(&mut host, ctk::PointerPhase::Move, [left_slot[0] + 8.0, left_slot[1]]);
-        contact.send(&mut host, ctk::PointerPhase::Up, [left_slot[0] + 8.0, left_slot[1]]);
-        assert!(contact.actions.is_empty(), "single remaining drawing drops cleanly with no bogus reorder");
-    }
-
-    #[test]
-    fn home_and_arrows_skip_leading_saving_sheet_to_focus_first_drawing() {
-        let viewport = [1200.0_f32, 800.0_f32];
-        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
-            key: DrawingKey::new(902).unwrap(),
-            name: "SavingS".into(),
-            stack: None,
-            folder: FolderId::primary(),
-            canvas_size: Some([600, 400]),
-            modified_ms: 9_000_000,
-            on_this_device: false,
-        });
-        let view = GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        };
-        let mut host = gallery_host(viewport, view);
-        let mut now_ns = 1_000_000_000u64;
-        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
-
-        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_END), now_ns).consumed);
-        assert_eq!(host.focused_a11y_node(), Some(item_part(&host, 2).node()), "End focuses Beta");
-        now_ns += 16_000_000;
-        let home = host.key_event(&key(ctk::text_edit::KEYSYM_HOME), now_ns);
-        assert!(home.consumed, "Home with a leading Saving sheet must move focus to first real card");
-        assert_eq!(host.focused_a11y_node(), Some(item_part(&host, 1).node()), "Home must skip leading Saving sheet to focus Alpha");
-        now_ns += 16_000_000;
-        let left = host.key_event(&key(KEYSYM_LEFT), now_ns);
-        assert!(!left.consumed, "Left from first real card must not enter inert Saving sheet");
-        assert_eq!(host.focused_a11y_node(), Some(item_part(&host, 1).node()), "focus must remain on Alpha");
     }
 
     #[test]
@@ -8129,71 +8200,6 @@ mod tests {
     }
 
     #[test]
-    fn delete_after_failed_saving_sheet_acts_on_focused_drawing_never_neighbour() {
-        let viewport = [1200.0_f32, 800.0_f32];
-        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
-        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
-            key: DrawingKey::new(903).unwrap(),
-            name: "SavingS".into(),
-            stack: None,
-            folder: FolderId::primary(),
-            canvas_size: Some([600, 400]),
-            modified_ms: 9_000_000,
-            on_this_device: false,
-        });
-        let alpha = sample_ref("Alpha");
-        let beta = sample_ref("Beta");
-        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
-
-        let mut host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        let alpha_rect_before = gallery_part_rect(&host, item_part(&host, 1));
-        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_000_000_000).consumed);
-        assert_eq!(host.focused_a11y_node(), Some(item_part(&host, 1).node()));
-
-        host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        }), 1_016_000_000);
-        let del = host.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_032_000_000);
-        assert_eq!(
-            gallery_actions(&del.ops),
-            vec![GalleryAction::Delete { targets: vec![alpha.clone()] }],
-            "Delete after failing Saving sheet must trash focused Alpha, never shifted neighbour Beta"
-        );
-
-        let tap = host.pointer_click(rect_center(alpha_rect_before), viewport, 1_048_000_000);
-        assert_eq!(
-            gallery_actions(&tap.ops),
-            vec![GalleryAction::OpenDrawing { target: alpha.clone() }],
-            "mounted click on Alpha's previous slot before rebuild must resolve to Alpha, never Beta"
-        );
-
-        let mut host2 = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        assert!(host2.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_000_000_000).consumed);
-        host2.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        }), 1_016_000_000);
-        let del2 = host2.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_032_000_000);
-        assert!(
-            gallery_actions(&del2.ops).is_empty(),
-            "Delete after focused Alpha vanishes must delete nothing, never neighbour Beta ({beta:?}): {:?}",
-            del2.ops
-        );
-    }
-
-    #[test]
     fn late_matching_thumbnail_fills_pinned_empty_hero_before_and_through_adoption() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
@@ -8255,385 +8261,6 @@ mod tests {
         assert!(
             held.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == alpha_thumb)),
             "held hero must paint the late matching thumbnail"
-        );
-    }
-
-    #[test]
-    fn menu_and_modal_restore_keep_focused_card_across_saving_removal_and_close_stale_menu() {
-        let viewport = [1200.0_f32, 800.0_f32];
-        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
-        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
-            key: DrawingKey::new(911).unwrap(),
-            name: "SavingS".into(),
-            stack: None,
-            folder: FolderId::primary(),
-            canvas_size: Some([600, 400]),
-            modified_ms: 9_000_000,
-            on_this_device: false,
-        });
-        let alpha = sample_ref("Alpha");
-        let beta = sample_ref("Beta");
-        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
-
-        let mut host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        let alpha_rect = gallery_part_rect(&host, item_part(&host, 1));
-        let opened = host.secondary_click_for_scene(
-            ctk::SecondaryClickEvent {
-                source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
-                pos: rect_center(alpha_rect),
-                modifiers: ctk::KeyModifiers::default(),
-                now_ns: 1_000_000_000,
-            },
-            0,
-            None,
-        );
-        assert!(opened.consumed && host.active_menu_popup().is_some(), "right-clicking Alpha opens its context menu");
-        let _ = host.build_scene(viewport, 1.0, Some(true), 1_008_000_000);
-
-        host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        }), 1_016_000_000);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 1_016_000_000);
-        assert!(host.active_menu_popup().is_some(), "Alpha menu remains open when unrelated Saving sheet disappears");
-        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), 1_032_000_000).consumed);
-        assert!(host.active_menu_popup().is_none(), "Escape closes Alpha menu and restores focus to Alpha");
-        let _ = host.build_scene(viewport, 1.0, Some(true), 1_040_000_000);
-        let del = host.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_048_000_000);
-        assert_eq!(
-            gallery_actions(&del.ops),
-            vec![GalleryAction::Delete { targets: vec![alpha.clone()] }],
-            "Delete after menu Escape restore must trash Alpha, never Beta ({beta:?})"
-        );
-
-        let mut modal_host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        assert!(modal_host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_000_000_000).consumed);
-        let _ = modal_host.build_scene(viewport, 1.0, Some(true), 1_008_000_000);
-        let prompt = layer_ui::gallery::GalleryImportFilePromptView {
-            dialog: layer_ui::DialogIntent::alert(),
-            confirm: GalleryAction::ConfirmImportFile { id: 42, target: sample_ref("Photo.png") },
-            cancel: GalleryAction::CancelImportFile { id: 42 },
-            title: "Import Photo.png".into(),
-            message: "Import this file?".into(),
-            confirm_label: "Import".into(),
-            cancel_label: "Cancel".into(),
-        };
-        modal_host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            import_file_prompt: Some(prompt),
-            ..GalleryView::default()
-        }), 1_016_000_000);
-        let _ = modal_host.build_scene(viewport, 1.0, Some(true), 1_016_000_000);
-        modal_host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            import_file_prompt: None,
-            ..GalleryView::default()
-        }), 1_032_000_000);
-        let _ = modal_host.build_scene(viewport, 1.0, Some(true), 1_032_000_000);
-        let del_modal = modal_host.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_048_000_000);
-        assert_eq!(
-            gallery_actions(&del_modal.ops),
-            vec![GalleryAction::Delete { targets: vec![alpha.clone()] }],
-            "Delete after modal focus restore across Saving removal must trash Alpha, never Beta"
-        );
-
-        let mut stale_host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        let alpha_key = stale_host.snapshot().unwrap().gallery.key_for(&alpha).expect("Alpha key");
-        let beta_key = stale_host.snapshot().unwrap().gallery.key_for(&beta).expect("Beta key");
-        let rect = gallery_part_rect(&stale_host, item_part(&stale_host, 1));
-        assert!(stale_host.secondary_click_for_scene(
-            ctk::SecondaryClickEvent {
-                source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
-                pos: rect_center(rect),
-                modifiers: ctk::KeyModifiers::default(),
-                now_ns: 1_000_000_000,
-            },
-            0,
-            None,
-        ).consumed);
-        let _ = stale_host.build_scene(viewport, 1.0, Some(true), 1_008_000_000);
-        assert!(stale_host.active_menu_popup().is_some());
-        let renamed_ref = sample_ref("AlphaRenamed");
-        stale_host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("AlphaRenamed", false, false), sample_drawing("Beta", false, false)],
-            ref_keys: Arc::new([(renamed_ref, alpha_key), (beta, beta_key)].into()),
-            ..GalleryView::default()
-        }), 1_024_000_000);
-        let _ = stale_host.build_scene(viewport, 1.0, Some(true), 1_024_000_000);
-        assert!(stale_host.active_menu_popup().is_none(), "frozen item menu must close when its action target changes");
-    }
-
-    #[test]
-    fn a11y_focus_and_click_target_card_not_slot_after_saving_removal_before_rebuild() {
-        let viewport = [1200.0_f32, 800.0_f32];
-        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
-        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
-            key: DrawingKey::new(912).unwrap(),
-            name: "SavingS".into(),
-            stack: None,
-            folder: FolderId::primary(),
-            canvas_size: Some([600, 400]),
-            modified_ms: 9_000_000,
-            on_this_device: false,
-        });
-        let alpha = sample_ref("Alpha");
-        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
-
-        let mut host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        host.set_accessibility_active(true);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-        let _ = host.build_accessibility_tree();
-        let alpha_node = item_part(&host, 1).node();
-
-        host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        }), 1_016_000_000);
-        let focus = host.apply_accessibility_action(
-            accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: alpha_node, data: None },
-            1_024_000_000,
-        );
-        assert!(focus.consumed);
-        let del = host.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_032_000_000);
-        assert_eq!(
-            gallery_actions(&del.ops),
-            vec![GalleryAction::Delete { targets: vec![alpha.clone()] }],
-            "a11y Focus for Alpha's presented node before rebuild must trash Alpha, never Beta"
-        );
-        let click = host.apply_accessibility_action(
-            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: alpha_node, data: None },
-            1_040_000_000,
-        );
-        assert_eq!(
-            gallery_actions(&click.ops),
-            vec![GalleryAction::OpenDrawing { target: alpha }],
-            "a11y Click for Alpha's presented node before rebuild must open Alpha, never Beta"
-        );
-
-        let mut host2 = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        host2.set_accessibility_active(true);
-        let _ = host2.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-        let _ = host2.build_accessibility_tree();
-        let vanished_alpha_node = item_part(&host2, 1).node();
-        host2.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        }), 1_016_000_000);
-        let _ = host2.apply_accessibility_action(
-            accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: vanished_alpha_node, data: None },
-            1_024_000_000,
-        );
-        let del2 = host2.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_032_000_000);
-        assert!(gallery_actions(&del2.ops).is_empty(), "a11y Focus on vanished Alpha must never delete Beta");
-        let click2 = host2.apply_accessibility_action(
-            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: vanished_alpha_node, data: None },
-            1_040_000_000,
-        );
-        assert!(gallery_actions(&click2.ops).is_empty(), "a11y Click on vanished Alpha must never open Beta");
-    }
-
-    #[test]
-    fn captured_press_hold_and_pickup_cancel_or_follow_card_when_saving_removes_before_release() {
-        let viewport = [1200.0_f32, 800.0_f32];
-        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
-        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
-            key: DrawingKey::new(913).unwrap(),
-            name: "SavingS".into(),
-            stack: None,
-            folder: FolderId::primary(),
-            canvas_size: Some([600, 400]),
-            modified_ms: 9_000_000,
-            on_this_device: false,
-        });
-        let alpha = sample_ref("Alpha");
-        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
-
-        let mut tap_host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        let slot1_center = rect_center(gallery_part_rect(&tap_host, item_part(&tap_host, 1)));
-        tap_host.record_submitted_scene(1);
-        tap_host.ack_scene_presented(1);
-        let down = tap_host.dispatch_pointer_for_scene(
-            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, slot1_center, viewport, 1_000_000_000),
-            1,
-            None,
-        );
-        assert!(down.consumed);
-        tap_host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        }), 1_016_000_000);
-        let _ = tap_host.build_scene(viewport, 1.0, Some(true), 1_016_000_000);
-        tap_host.record_submitted_scene(2);
-        tap_host.ack_scene_presented(2);
-        let up = tap_host.dispatch_pointer_for_scene(
-            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, slot1_center, viewport, 1_032_000_000),
-            2,
-            None,
-        );
-        assert!(gallery_actions(&up.ops).is_empty(), "releasing captured press over shifted Beta must cancel and never open Beta");
-
-        let mut hold_host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        let hold_center = rect_center(gallery_part_rect(&hold_host, item_part(&hold_host, 1)));
-        hold_host.record_submitted_scene(1);
-        hold_host.ack_scene_presented(1);
-        let _ = hold_host.dispatch_pointer_for_scene(
-            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, hold_center, viewport, 2_000_000_000),
-            1,
-            None,
-        );
-        hold_host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        }), 2_016_000_000);
-        let _ = hold_host.build_scene(viewport, 1.0, Some(true), 2_016_000_000);
-        let due = hold_host.next_timer_ns().expect("hold deadline");
-        let held = hold_host.tick_timers(due);
-        assert_eq!(
-            gallery_actions(&held.ops),
-            vec![GalleryAction::StartSelecting { item: GalleryItemKey::Drawing { target: alpha } }],
-            "captured hold after Saving removal must select Alpha, never shifted Beta"
-        );
-
-        let mut pickup_host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            select_mode: true,
-            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
-            ..GalleryView::default()
-        });
-        let pickup_rect = gallery_part_rect(&pickup_host, item_part(&pickup_host, 1));
-        let pickup_center = rect_center(pickup_rect);
-        let slot0_x = (pickup_rect.x - pickup_rect.width * 0.5).max(16.0);
-        pickup_host.record_submitted_scene(1);
-        pickup_host.ack_scene_presented(1);
-        let _ = pickup_host.dispatch_pointer_for_scene(
-            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, pickup_center, viewport, 3_000_000_000),
-            1,
-            None,
-        );
-        pickup_host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            select_mode: true,
-            items: vec![sample_drawing("Beta", false, false), sample_drawing("Gamma", false, false)],
-            ..GalleryView::default()
-        }), 3_016_000_000);
-        let _ = pickup_host.build_scene(viewport, 1.0, Some(true), 3_016_000_000);
-        pickup_host.record_submitted_scene(2);
-        pickup_host.ack_scene_presented(2);
-        let mv = pickup_host.dispatch_pointer_for_scene(
-            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [slot0_x, pickup_center[1]], viewport, 3_032_000_000),
-            2,
-            None,
-        );
-        let drop = pickup_host.dispatch_pointer_for_scene(
-            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, [slot0_x, pickup_center[1]], viewport, 3_048_000_000),
-            2,
-            None,
-        );
-        assert!(
-            gallery_actions(&mv.ops).is_empty() && gallery_actions(&drop.ops).is_empty(),
-            "select-mode pickup after captured Alpha vanishes must never pick up or reorder shifted Beta"
-        );
-    }
-
-    #[test]
-    fn drag_reflow_follows_card_identity_when_saving_sheet_fails_mid_drag() {
-        let viewport = [1200.0_f32, 800.0_f32];
-        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
-        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
-            key: DrawingKey::new(914).unwrap(),
-            name: "SavingS".into(),
-            stack: None,
-            folder: FolderId::primary(),
-            canvas_size: Some([600, 400]),
-            modified_ms: 9_000_000,
-            on_this_device: false,
-        });
-        let drawing_a = sample_drawing("Alpha", false, false);
-        let drawing_b = sample_drawing("Beta", false, false);
-        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
-
-        let settled_ab = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            select_mode: true,
-            items: vec![drawing_a.clone(), drawing_b.clone()],
-            ..GalleryView::default()
-        });
-        let slot0_x = gallery_part_rect(&settled_ab, item_part(&settled_ab, 0)).x;
-
-        let mut host = gallery_host(viewport, GalleryView {
-            screen: ScreenMode::Gallery,
-            select_mode: true,
-            items: vec![saving_s, drawing_a.clone(), drawing_b.clone()],
-            ..GalleryView::default()
-        });
-        let a_x_before = gallery_part_rect(&host, item_part(&host, 1)).x;
-        let b_center = rect_center(gallery_part_rect(&host, item_part(&host, 2)));
-        assert!(a_x_before > slot0_x + 80.0, "Alpha starts at slot 1 right of slot 0");
-
-        let mut now_ns = 2_000_000_000u64;
-        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, b_center, viewport, now_ns));
-        now_ns += 16_000_000;
-        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [b_center[0] + 18.0, b_center[1]], viewport, now_ns));
-        let _ = host.build_scene(viewport, 1.0, Some(false), now_ns);
-        assert!(
-            (gallery_part_rect(&host, item_part(&host, 1)).x - a_x_before).abs() < 1.0,
-            "during B's drag Alpha stays at slot 1 while Saving S keeps fixed slot 0"
-        );
-
-        now_ns += 16_000_000;
-        host.update_snapshot(gallery_snapshot(&base, GalleryView {
-            screen: ScreenMode::Gallery,
-            select_mode: true,
-            items: vec![drawing_a, drawing_b],
-            ..GalleryView::default()
-        }), now_ns);
-        let _ = host.build_scene(viewport, 1.0, Some(false), now_ns);
-        let a_after_fail_x = gallery_part_rect(&host, item_part(&host, 0)).x;
-        let _ = host.build_scene(viewport, 1.0, Some(false), now_ns + 16_000_000);
-        let a_mid_x = gallery_part_rect(&host, item_part(&host, 0)).x;
-        assert!(
-            (a_after_fail_x - slot0_x).abs() < 1.0 && (a_mid_x - slot0_x).abs() < 1.0,
-            "Alpha must stay at slot 0 ({slot0_x}) instead of animating from Saving S's former slot: first={a_after_fail_x} mid={a_mid_x}"
         );
     }
 
@@ -9123,7 +8750,7 @@ mod tests {
         Arc::make_mut(&mut captured.gallery).flight = Some(GalleryFlight { whole: Some(fresh_tex), ..GalleryFlight::new(5, None, Dir::Close, Target::Card(k1), Phase::Adopted) });
         now_ns += 16_000_000;
         host.update_snapshot(Arc::new(captured), now_ns);
-        assert_eq!(host.snapshot().unwrap().gallery.borrowed_whole(k1), Some(fresh_tex), "settled host must accept fresh capture on consumed close");
+        assert_eq!(host.snapshot().unwrap().gallery.flight.as_ref().and_then(|flight| flight.whole), Some(fresh_tex), "settled host must accept fresh capture on consumed close");
         assert!(host.is_gallery_settled(), "accepting fresh capture must not replay travel");
 
         let mut invalidated = snap;
@@ -9132,7 +8759,7 @@ mod tests {
         g.flight = Some(GalleryFlight::new(5, None, Dir::Close, Target::Card(k1), Phase::Adopted));
         now_ns += 16_000_000;
         host.update_snapshot(Arc::new(invalidated), now_ns);
-        assert_eq!(host.snapshot().unwrap().gallery.borrowed_whole(k1), None, "settled host must drop invalidated texture on consumed close");
+        assert_eq!(host.snapshot().unwrap().gallery.flight.as_ref().and_then(|flight| flight.whole), None, "settled host must drop invalidated texture on consumed close");
         assert!(host.is_gallery_settled(), "invalidating consumed close must not replay travel");
     }
 
@@ -10255,7 +9882,7 @@ mod tests {
             cover_size: None,
             behind: Vec::new(),
             modified_ms: 1_700_000_000_000,
-            has_open_tab: false,
+            status: None,
             has_on_this_device: false,
         });
         let mixed_view = GalleryView {
@@ -10437,69 +10064,6 @@ mod tests {
                 "dropping in open space after last card ({after_last:?}) must move to the end"
             );
         }
-    }
-
-    #[test]
-    fn releasing_a_card_at_its_own_place_beside_a_saving_card_does_not_stack_it_with_its_neighbour() {
-        let viewport = [1200.0_f32, 800.0_f32];
-        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
-            key: DrawingKey::new(915).unwrap(),
-            name: "SavingS".into(),
-            stack: None,
-            folder: FolderId::primary(),
-            canvas_size: Some([1920, 1080]),
-            modified_ms: 9_000_000,
-            on_this_device: false,
-        });
-        let view = GalleryView {
-            screen: ScreenMode::Gallery,
-            select_mode: true,
-            items: vec![
-                saving_s,
-                sample_drawing("Alpha", false, false),
-                sample_drawing("Beta", false, false),
-            ],
-            ..GalleryView::default()
-        };
-        let mut host = gallery_host(viewport, view.clone());
-        let alpha_rect = gallery_part_rect(&host, item_part(&host, 1));
-        let beta_rect = gallery_part_rect(&host, item_part(&host, 2));
-        let alpha_center = rect_center(alpha_rect);
-        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
-        let mut t = 2_000_000_000u64;
-        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, alpha_center, viewport, t));
-        t += 16_000_000;
-        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [alpha_center[0] + 18.0, alpha_center[1]], viewport, t));
-        let _ = host.build_scene(viewport, 1.0, Some(false), t);
-        assert_eq!(gallery_part_rect(&host, item_part(&host, 2)), beta_rect, "Beta must stay in slot 2 while SavingS stays pinned at slot 0");
-        t += 16_000_000;
-        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, alpha_center, viewport, t));
-        let _ = host.build_scene(viewport, 1.0, Some(false), t);
-        t += 16_000_000;
-        let up = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, alpha_center, viewport, t));
-        assert!(
-            gallery_actions(&up.ops).is_empty(),
-            "releasing Alpha at its own original place must not stack it with Beta: {:?}",
-            gallery_actions(&up.ops)
-        );
-
-        let mut stack_host = gallery_host(viewport, view);
-        let alpha_center = rect_center(gallery_part_rect(&stack_host, item_part(&stack_host, 1)));
-        let beta_center = rect_center(gallery_part_rect(&stack_host, item_part(&stack_host, 2)));
-        let mut t = 2_000_000_000u64;
-        let _ = stack_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, alpha_center, viewport, t));
-        t += 16_000_000;
-        let _ = stack_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [alpha_center[0] + 18.0, alpha_center[1]], viewport, t));
-        let _ = stack_host.build_scene(viewport, 1.0, Some(false), t);
-        t += 16_000_000;
-        let _ = stack_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, beta_center, viewport, t));
-        let _ = stack_host.build_scene(viewport, 1.0, Some(false), t);
-        t += 16_000_000;
-        let up = stack_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, beta_center, viewport, t));
-        assert_eq!(
-            gallery_actions(&up.ops),
-            vec![GalleryAction::Stack { targets: vec![sample_ref("Beta"), sample_ref("Alpha")], into_stack: None }]
-        );
     }
 
     #[test]

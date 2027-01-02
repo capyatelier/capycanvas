@@ -4,12 +4,6 @@ use layer_ui::{ColorFeatureError, ExportDialogPreview, ExportRecipe};
 
 pub type Pixels = ([u32; 2], Vec<u8>);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CaptureDelivery {
-    pub clipped: u64,
-    pub durability_warning: Option<String>,
-}
-
 pub struct Comparison {
     pub before: Option<Pixels>,
     pub after: Pixels,
@@ -59,19 +53,6 @@ pub async fn compare_color(gpu: SnapshotGpu, original: layer_core::Document, con
     Ok((prepared.document, clipped, [before, after]))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn deliver(gpu: SnapshotGpu, capture: ArtworkCapture, recipe: ExportRecipe, path: std::path::PathBuf, control: CaptureControl,
-    publish: impl FnOnce() -> Result<(), String>,
-) -> Result<CaptureDelivery, ColorFeatureError> {
-    crate::export::write_capture(&gpu, capture, &recipe, &path, control, publish)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn deliver_bytes(gpu: SnapshotGpu, capture: ArtworkCapture, recipe: ExportRecipe, control: CaptureControl,
-) -> Result<(Vec<u8>, u64), ColorFeatureError> {
-    crate::export::write_capture_to_bytes(&gpu, capture, &recipe, control)
-}
-
 #[cfg(target_arch = "wasm32")]
 pub async fn compare(_gpu: SnapshotGpu, _capture: ArtworkCapture, _recipe: ExportRecipe, _control: CaptureControl, _shown: Option<Option<bool>>,
 ) -> Result<Comparison, ColorFeatureError> {
@@ -90,13 +71,6 @@ pub async fn compare_color(_gpu: SnapshotGpu, _original: layer_core::Document, _
     _plan: layer_ui::ColorPreparation, _control: CaptureControl,
 ) -> Result<(layer_core::Document, bool, [Pixels; 2]), String> {
     Err("Color changes in the browser need their worker".into())
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn deliver(_gpu: SnapshotGpu, _capture: ArtworkCapture, _recipe: ExportRecipe, _path: std::path::PathBuf, _control: CaptureControl,
-    _publish: impl FnOnce() -> Result<(), String>,
-) -> Result<CaptureDelivery, ColorFeatureError> {
-    Err("Exporting in the browser needs its worker".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

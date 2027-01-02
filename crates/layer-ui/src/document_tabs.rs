@@ -1,5 +1,5 @@
 //! Drawing identities/order are independent of native tab widgets and renderers.
-pub(crate) fn drawing_after_close(order: impl IntoIterator<Item = u64>, selected: u64) -> Option<u64> {
+pub fn drawing_after_close(order: impl IntoIterator<Item = u64>, selected: u64) -> Option<u64> {
     let mut order = order.into_iter();
     let mut previous = None;
     while let Some(id) = order.next() {

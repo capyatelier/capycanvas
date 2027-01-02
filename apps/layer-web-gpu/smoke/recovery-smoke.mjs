@@ -123,6 +123,8 @@ try {
   }, () => false)`;
   await until(adopted(drawings), 'one tab adopts both closed windows and restores their drawings');
   const windowsHeld = count => until(`navigator.locks.query().then(({held}) => new Set(held.filter(lock => lock.name.startsWith('capy-session-store:windows/')).map(lock => lock.clientId)).size === ${count})`, `${count} tabs hold a window`);
+  const startEnded = count => until(`navigator.locks.query().then(({held, pending}) => ![...held, ...pending].some(({name}) => name === 'capy-session-store:.away')
+    && held.filter(({name}) => name.startsWith('capy-session-store:windows/')).length === ${count})`, `${count} tabs have ended their start`);
   const openTab = async () => {
     const {targetId} = await cdp.call('Target.createTarget', {url: 'about:blank'}, null);
     const session = (await cdp.call('Target.attachToTarget', {targetId, flatten: true}, null)).sessionId;
@@ -154,14 +156,14 @@ try {
   };
   const stored = `Promise.all([sessionStoreFixture.windows(), ...${drawings}.map(async key => [key, await sessionStoreFixture.files(key), await sessionStoreFixture.index('drawings/' + key)])]).then(([windows, ...copies]) => copies.map(([key, files, head]) => {
     const listed = windows.some(({manifest}) => manifest?.drawings.some(drawing => drawing.key === key));
-    return [listed && 'listed', head?.mark && 'marked', Object.keys(files).join() === '.retired' ? 'swept' : 'kept'].filter(Boolean).join(' ');
+    return [listed && 'listed', head?.mark?.kind, Object.keys(files).join() === '.retired' ? 'swept' : 'kept'].filter(Boolean).join(' ');
   }).sort().join())`;
   const reaches = async (expected, step) => {
     await until(`${stored}.then(value => value === '${expected}', () => false)`, step, 30000).catch(() => {});
     assert.equal(await cdp.evaluate(stored), expected, step);
   };
-  const discard = async (...controls) => {
-    for (const pattern of [...controls, /^Discard Changes$/]) await pressAt(cdp, await until(control(pattern), `the canvas offers ${pattern}`));
+  const press = async (...controls) => {
+    for (const pattern of controls) await pressAt(cdp, await until(control(pattern), `the canvas offers ${pattern}`));
   };
   const second = await openTab();
   await new Promise(resolve => setTimeout(resolve, 5000));
@@ -170,28 +172,31 @@ try {
   await restores(drawings, 'both drawings are restored again after a relaunch');
 
   for (const type of ['rawKeyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', {type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
-  await discard(/^Photo$/, /^Close Upgrade drawing/);
-  await reaches('listed kept,swept', 'a drawing closed in the only tab is swept');
+  await press(/^Photo$/, /^Close Upgrade drawing/);
+  await reaches('listed kept,saved kept', 'a saved drawing closes without a question and keeps its undo');
   const [open] = await cdp.evaluate(`sessionStoreFixture.windows().then(windows => windows.flatMap(({manifest}) => manifest?.drawings ?? []).map(drawing => drawing.key))`);
   await restores(JSON.stringify([open]), 'the drawing left open is restored');
-  await reaches('listed kept,swept', 'the closed drawing stays closed');
+  await reaches('listed kept,saved kept', 'the closed drawing stays closed');
 
   const others = [await openTab(), await openTab()];
   await windowsHeld(3);
   await cdp.evaluate(`Promise.all([navigator.locks.query(), sessionStoreFixture.windows()]).then(([{held}, windows]) => Promise.all(held.map(({name}) => name.replace('capy-session-store:', ''))
     .filter(path => path.startsWith('windows/') && !windows.some(({key}) => path === 'windows/' + key))
     .map(path => sessionStoreFixture.publish(path, {generation: 1, drawings: [], active: 0, clean_exit: false, restoring: [], blocked: []}))))`);
-  await discard(/^File$/, /^Close$/);
-  await reaches('marked kept,swept', 'a drawing closed beside tabs that have a list is marked');
+  await press(/^Undo/);
+  await until(control(/^• Upgrade drawing/), 'undoing a step makes the saved drawing unsaved');
+  await press(/^File$/, /^Close$/, /^Discard Changes$/);
+  await reaches('discarded kept,saved kept', 'an unsaved drawing asks, and its discarded work goes to Recently deleted');
   await navigate('/seed.html');
   for (const targetId of others) await cdp.call('Target.closeTarget', {targetId}, null);
   await windowsHeld(0);
   await relaunch();
-  await reaches('swept,swept', 'the next start sweeps the drawing instead of importing it again');
+  await startEnded(1);
+  await reaches('discarded kept,saved kept', 'the next start keeps the work of both closed drawings');
+  assert.deepEqual(await cdp.evaluate(`sessionStoreFixture.index('imports').then(index => ${JSON.stringify(sources)}.map(key => index.current.metadata.records[key].drawing))`),
+    records.map(record => record.drawing), 'and imports neither of them again');
   assert.deepEqual(await cdp.evaluate(`${released}.list()`), [...sources].sort(), 'the released recovery copies are still there');
 
-  const startEnded = count => until(`navigator.locks.query().then(({held, pending}) => ![...held, ...pending].some(({name}) => name === 'capy-session-store:.away')
-    && held.filter(({name}) => name.startsWith('capy-session-store:windows/')).length === ${count})`, `${count} tabs have ended their start`);
   const only = keys => ({generation: 90, drawings: keys.map((key, index) => ({id: index + 1, key})), active: keys.length && 1, clean_exit: false, restoring: [], blocked: []});
   const stores = async (step, written) => {
     console.log(step);
@@ -371,7 +376,7 @@ try {
   await cdp.call('Target.closeTarget', {targetId: holder}, null);
   await refusal.check();
   assert.deepEqual(cdp.errors, []);
-  console.log('Recovery smoke: one tab adopts two closed windows of released 1.0.15 recovery copies, a second tab adopts nothing, both drawings restore again after a relaunch, and a drawing closed alone or beside other tabs stays closed and is swept, and starts that were interrupted, refused, held up or run together never lose a drawing or list it twice');
+  console.log('Recovery smoke: one tab adopts two closed windows of released 1.0.15 recovery copies, a second tab adopts nothing, both drawings restore again after a relaunch, a saved drawing closes with its undo, an unsaved one asks and its discarded work is kept, neither comes back, and starts that were interrupted, refused, held up or run together never lose a drawing or list it twice');
 } finally {
   await cdp.close();
   server.close();

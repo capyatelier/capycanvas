@@ -1,4 +1,4 @@
-use super::GalleryRef;
+use super::{GalleryAction, GalleryRef};
 use crate::{DialogIntent, DialogPrimary, FluentArgs, Localizer, MessageId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -155,20 +155,7 @@ pub struct GalleryImportProgressState {
 
 impl GalleryImportProgressState {
     pub fn view(&self, localization: &Localizer) -> GalleryImportProgressView {
-        let total = self.total.max(1);
-        let current = self.completed.saturating_add(1).min(total);
-        let mut args = FluentArgs::new();
-        args.set("current", current);
-        args.set("total", total);
-        let label = localization.format(MessageId::GALLERY_IMPORT_PROGRESS, &args);
-        let fraction = (self.completed as f32 / total as f32).clamp(0.0, 1.0);
-        GalleryImportProgressView {
-            label,
-            cancel_label: localization.text(MessageId::COMMON_CANCEL),
-            fraction,
-            current,
-            total,
-        }
+        GalleryImportProgressView::new(MessageId::GALLERY_IMPORT_PROGRESS, GalleryAction::CancelImport, self.completed, self.total, localization)
     }
 }
 
@@ -176,9 +163,32 @@ impl GalleryImportProgressState {
 pub struct GalleryImportProgressView {
     pub label: String,
     pub cancel_label: Arc<str>,
+    pub cancel: GalleryAction,
     pub fraction: f32,
     pub current: usize,
     pub total: usize,
+}
+
+impl GalleryImportProgressView {
+    pub fn of_saves([completed, total]: [usize; 2], localization: &Localizer) -> Self {
+        Self::new(MessageId::GALLERY_SAVE_PROGRESS, GalleryAction::CancelSaves, completed, total, localization)
+    }
+
+    pub(super) fn new(message: MessageId, cancel: GalleryAction, completed: usize, total: usize, localization: &Localizer) -> Self {
+        let total = total.max(1);
+        let current = completed.saturating_add(1).min(total);
+        let mut args = FluentArgs::new();
+        args.set("current", current);
+        args.set("total", total);
+        Self {
+            label: localization.format(message, &args),
+            cancel_label: localization.text(MessageId::COMMON_CANCEL),
+            cancel,
+            fraction: (completed as f32 / total as f32).clamp(0.0, 1.0),
+            current,
+            total,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

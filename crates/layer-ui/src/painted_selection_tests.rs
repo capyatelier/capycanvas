@@ -898,7 +898,7 @@ mod painted_selection_checks {
             128,
             layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
         );
-        s.discard_closed_document(new_doc);
+        s.discard_closed_document(new_doc, crate::BeginSource::Clean, false);
         assert!(!s.region_tools.busy());
         assert!(!s.painted_selections.busy());
         assert!(s.engine.document().working.selection.is_none());
@@ -1805,7 +1805,7 @@ mod painted_selection_checks {
             1200,
             layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
         );
-        s.discard_closed_document(doc);
+        s.discard_closed_document(doc, crate::BeginSource::Clean, false);
         s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 48. }).unwrap();
         s.frame(1, 1).unwrap();
         s
@@ -2528,7 +2528,7 @@ mod painted_selection_checks {
             64,
             layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
         );
-        s.discard_closed_document(replacement);
+        s.discard_closed_document(replacement, crate::BeginSource::Clean, false);
         assert_eq!(
             s.painted_selections.retained_mark_bytes(),
             0,

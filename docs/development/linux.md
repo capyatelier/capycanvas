@@ -67,8 +67,9 @@ thread.
 
 ## Session restart
 
-Quitting keeps every open drawing without a save prompt, and the next launch
-restores them, as [session recovery](../internals/session-recovery.md) describes.
+Quitting asks once to save the unsaved drawings, and the next launch restores
+every drawing that was open, as
+[session recovery](../internals/session-recovery.md) describes.
 Saved sessions live in `$XDG_STATE_HOME/capycanvas/sessions` for a packaged build
 and `capycanvas-devel` for any other build; the [storage guide](../internals/storage.md)
 lists every folder.

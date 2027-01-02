@@ -136,6 +136,18 @@ impl Drop for Lease {
         }
     }
 }
+pub struct WriteTurn(u32);
+impl WriteTurn {
+    pub async fn take()->Result<Self,StoreError> {
+        thread_local! {static NEXT:std::cell::Cell<u32>=const {std::cell::Cell::new(0)};}
+        let turn=Self(NEXT.replace(NEXT.get().wrapping_add(1)));
+        call("take-turn",serde_json::json!({"turn":turn.0}),None).await?;
+        Ok(turn)
+    }
+}
+impl Drop for WriteTurn {
+    fn drop(&mut self) {let _=begin_call("end-turn",serde_json::json!({"turn":self.0}),None);}
+}
 pub const DRAWING_IN_USE:&str="Recovery drawing is already open";
 pub fn wake() {if let Some(wake)=WAKE.with_borrow(Clone::clone) {let _=wake.call0(&JsValue::NULL);}}
 async fn lease(name:&str,legacy:Option<&'static str>,wait:Option<u32>)->Result<Option<Arc<Lease>>,String> {
@@ -184,6 +196,15 @@ pub async fn read_heads(skip:&std::collections::BTreeSet<String>)->Result<Vec<(S
         out.push((key,layer_core::package::session_store::decode_store_hint(flag("empty_retired"),flag("retiring"),h0.as_deref(),h1.as_deref(),leg.as_deref())));
     }
     Ok(out)
+}
+pub async fn read_metadata(name:&str,limit:u64)->Result<layer_core::package::session_store::MetadataSnapshot,String> {
+    let found=call("read_metadata",serde_json::json!({"name":name,"slot_bytes":layer_core::package::session_store::HEAD_SLOT_BYTES,"generation_bytes":limit}),None).await?;
+    let field=|value:&JsValue,name:&str|js_sys::Reflect::get(value,&js(name)).map_err(error);
+    let bytes=|value:JsValue|value.dyn_into::<js_sys::Uint8Array>().map(|bytes|bytes.to_vec()).map_err(error);
+    let slot=|name|field(&found,name).and_then(|value|if value.is_null() {Ok(None)}else {bytes(value).map(Some)});
+    let generations=field(&found,"generations")?.dyn_into::<js_sys::Array>().map_err(error)?.iter()
+        .map(|entry|Ok((field(&entry,"name")?.as_string().ok_or("Invalid session list name")?,bytes(field(&entry,"bytes")?)?))).collect::<Result<_,String>>()?;
+    Ok(layer_core::package::session_store::MetadataSnapshot {slots:[slot("head0")?,slot("head1")?],set_aside:field(&found,"set_aside")?.is_truthy(),generations})
 }
 fn browser_storage_facts()->FileFuture<'static,layer_core::package::storage_budget::StorageFacts> {
     Box::pin(async move {

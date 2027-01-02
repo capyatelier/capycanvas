@@ -39,13 +39,14 @@ pub struct GallerySidebarItemSpec<'a> {
     pub depth: usize,
     pub expanded: Option<bool>,
     pub is_add: bool,
+    pub is_unsaved: bool,
     pub is_trash: bool,
     pub reconnect_label: &'a str,
 }
 
 impl GallerySidebarItemSpec<'_> {
     fn pinned(&self) -> bool {
-        self.is_add || self.is_trash
+        self.is_add || self.is_unsaved || self.is_trash
     }
 
     fn height(&self) -> f32 {
@@ -138,14 +139,14 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
     }
 
     let scrollbar_track = ctx.with_clip(panel, Radii::ZERO, |ctx| {
-        let trash: Vec<_> = content.sidebar_items.iter().enumerate().filter(|(_, item)| item.is_trash).collect();
+        let below: Vec<_> = content.sidebar_items.iter().enumerate().filter(|(_, item)| item.pinned() && !item.is_add).collect();
         let add = content.sidebar_items.iter().enumerate().find(|(_, item)| item.is_add);
-        let trash_h = if trash.is_empty() {
+        let below_h = if below.is_empty() {
             0.0
         } else {
-            rule + SIDEBAR_PAD_Y * 2.0 + trash.iter().map(|(_, item)| item.height() + ROW_GAP).sum::<f32>() - ROW_GAP
+            rule + SIDEBAR_PAD_Y * 2.0 + below.iter().map(|(_, item)| item.height() + ROW_GAP).sum::<f32>() - ROW_GAP
         };
-        let list = Rect::new(settled.x, settled.y, settled.width, (settled.height - trash_h).max(0.0));
+        let list = Rect::new(settled.x, settled.y, settled.width, (settled.height - below_h).max(0.0));
         let inner_x = settled.x + SIDEBAR_PAD_X;
         let inner_w = (settled.width - SIDEBAR_PAD_X * 2.0).max(0.0);
         let rows = tree_rows(content.sidebar_items);
@@ -215,12 +216,12 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
             parts.extend(paint_row(ctx, controls, theme, tokens, content, index, item, row, children));
         }
 
-        if !trash.is_empty() {
+        if !below.is_empty() {
             if content.phone {
                 paint_separator(ctx, theme, Rect::new(inner_x, list.max_y(), inner_w, rule), CapySeparator::Border);
             }
             let mut y = list.max_y() + rule + SIDEBAR_PAD_Y;
-            for (index, item) in trash {
+            for (index, item) in below {
                 let row = Rect::new(inner_x, y, inner_w, item.height());
                 parts.extend(paint_row(ctx, controls, theme, tokens, content, index, item, row, children));
                 y = row.max_y() + ROW_GAP;
@@ -291,6 +292,8 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     } else {
         let name = if item.is_trash {
             "user-trash-symbolic"
+        } else if item.is_unsaved {
+            "layer-save-document-symbolic"
         } else if item.depth > 0 {
             "folder-symbolic"
         } else {

@@ -24,9 +24,16 @@ gallery-stack-item-count = { $count ->
 gallery-files-all = Все изображения
 gallery-files-drawings = Рисунки { common-app-name }
 gallery-no-drawings = Нет рисунков
+gallery-unsaved = Несохранённые
+gallery-unsaved-count = Несохранённые ({ $count })
+gallery-no-unsaved = Нет несохранённых рисунков
+gallery-save-all = Сохранить все
+gallery-save-progress = Сохранение { $current } из { $total }
 gallery-recently-deleted = Недавно удалённые
 gallery-recently-deleted-note = Рисунки отсюда удаляются через 30 дней.
+gallery-recently-deleted-unavailable = Отброшенные рисунки сейчас нельзя показать.
 gallery-badge-open = Открыт
+gallery-badge-unsaved = Не сохранён
 gallery-badge-on-device = Хранилище приложения
 gallery-badge-cloud = Не загружен
 gallery-badge-downloading = Загрузка…
@@ -88,6 +95,13 @@ gallery-confirm-empty-deleted = { $count ->
    *[many] Удалить навсегда { $count } рисунков? Это действие нельзя отменить.
 }
 gallery-confirm-delete-permanently = Удалить «{ $name }» навсегда? Это действие нельзя отменить.
+gallery-confirm-discard = Отбросить изменения в «{ $name }»?
+gallery-confirm-discard-count = { $count ->
+    [one] Отбросить изменения в { $count } рисунке?
+    [few] Отбросить изменения в { $count } рисунках?
+   *[many] Отбросить изменения в { $count } рисунках?
+}
+gallery-confirm-discard-new = Рисунки, которые ни разу не сохранялись, закроются.
 gallery-a11y-drawing = { $name }, { $width } на { $height }
 gallery-a11y-drawing-open = { $name }, { $width } на { $height }, открыт
 gallery-a11y-stack = { $count ->

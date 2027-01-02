@@ -357,6 +357,7 @@ pub(crate) struct SessionDraft {
     pub(crate) inventory:ResourceInventory,
     pub(crate) opaque:Vec<Arc<crate::authored::OpaqueResource>>,
     pub(crate) trusted_programs:super::TrustedPrograms,
+    pub(crate) whole:bool,
 }
 impl SessionDraft {
     pub(crate) fn capture(capture:&EditorCapture,metadata:SessionMetadata,bound:u64,node_bound:usize,cancel:&AtomicBool)->Result<Self,String> {
@@ -370,6 +371,7 @@ impl SessionDraft {
                 if fitted==history.len() {break;}
                 history.truncate(fitted);
             }
+            draft.whole=false;
         }
         Ok(draft)
     }
@@ -402,7 +404,7 @@ impl SessionDraft {
         }
         let opaque:Vec<_>=encoder.inventory.with_opaque(current.artwork.extensions.resources.values().cloned())?.into_iter().filter(|r|!encoder.inventory.entries.contains_key(&r.id)).collect();
         let StateEncoder {inventory,records,index_chunks,selections,..}=encoder;record.objects=records;record.index_chunks=index_chunks;record.selections=selections;
-        Ok((Self {record,inventory,opaque,trusted_programs:capture.trusted_programs()?},fitted))
+        Ok((Self {record,inventory,opaque,trusted_programs:capture.trusted_programs()?,whole:true},fitted))
     }
     pub(crate) fn spatial_order(&self)->BTreeMap<PortableId,(usize,u32,u32)> {
         let mut order=BTreeMap::new();

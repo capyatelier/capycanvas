@@ -1208,6 +1208,21 @@ mod tests {
         );
     }
     #[test]
+    fn failed_pixels_are_unpublished_but_no_longer_arriving() {
+        use crate::{Document, Edit, Editor};
+        for undone in [false, true] {
+            let mut editor = Editor::new(Document::new(crate::authored::PortableId::random(), 256, 256, crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }));
+            let target = editor.document().working.target.unwrap();
+            let revision = RasterRevision::pending();
+            editor.perform(Edit::SetRaster { target, revision: revision.clone() }).unwrap();
+            if undone { editor.undo().unwrap(); }
+            assert_eq!((editor.has_unpublished_rasters(), editor.has_arriving_rasters()), (true, true), "undone={undone}");
+            revision.fail(RasterFailure::Failed("Raster mapping timed out".into())).unwrap();
+            assert_eq!((editor.has_unpublished_rasters(), editor.has_arriving_rasters()), (true, false), "undone={undone}");
+        }
+    }
+
+    #[test]
     fn a_failed_amend_is_withdrawn_to_the_revision_it_replaced() {
         use crate::{Document, Edit, Editor};
         let mut editor = Editor::new(Document::new(crate::authored::PortableId::random(), 256, 256, crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }));

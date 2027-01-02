@@ -932,8 +932,6 @@ pub(crate) struct QuickMenuRuntime {
     pub held_opener: Option<(HeldQuickMenuOpener, u32)>,
     pub tap_midpoint: Option<[f32; 2]>,
     pub tap_count: usize,
-    pub undo: Option<(u64, QuickMenuUndo)>,
-    pub next_undo_id: u64,
     pub interaction: Option<QuickMenuInteraction>,
 }
 

@@ -17,6 +17,18 @@ pub(crate) fn wake_on_cancel(flag: &AtomicBool, wake: &Arc<dyn Fn() + Send + Syn
     waiting.push((address(flag), Arc::downgrade(wake)));
 }
 
+pub async fn unless_cancelled<T>(flag: &AtomicBool, wait: impl Future<Output = T>) -> Option<T> {
+    let (mut wait, mut registered) = (std::pin::pin!(wait), None);
+    std::future::poll_fn(|context| {
+        let waker = context.waker().clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake_by_ref());
+        wake_on_cancel(flag, &wake);
+        registered = Some(wake);
+        if flag.load(Ordering::Acquire) { return std::task::Poll::Ready(None); }
+        wait.as_mut().poll(context).map(Some)
+    }).await
+}
+
 pub struct Cancellable<T, F: Fn() -> bool> {
     pub inner: T,
     pub cancelled: F,

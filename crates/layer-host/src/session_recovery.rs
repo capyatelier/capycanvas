@@ -1,4 +1,4 @@
-use crate::recovery::{ClaimedWindow, ListCheck, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, RecoveryWindow, SessionLayout, SweepHost, SweepOutcome, UnclaimedHeads, WindowHost, sweep_copy};
+use crate::recovery::{ClaimedWindow, ListCheck, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, RecoveryWindow, SessionLayout, SweepHost, SweepOutcome, UnclaimedHeads, WindowHost, claim_marked, sweep_copy};
 use crate::session_stores::SessionStores;
 use layer_core::authored::PortableId;
 use layer_core::package::{session_store::{AtomicReplaceError, OwnerLock, SessionStore, StoreHint, SweepClaim, check_store_key, claim_sweep_path, create_directory, holds_checkpoint,
@@ -295,7 +295,7 @@ fn set_aside_window(root: &NativeRoot, window: &Path, list: &Path, keep: &BTreeS
             to_unretire.push(entry.path());
             continue;
         }
-        if listed_file(&entry.path().join(".retired"))? || matches!(store_hint(&entry.path())?, StoreHint::Saved { .. } | StoreHint::Unneeded) { continue; }
+        if listed_file(&entry.path().join(".retired"))? || matches!(store_hint(&entry.path())?, StoreHint::Saved { .. } | StoreHint::Discarded { .. } | StoreHint::Unneeded) { continue; }
         to_move.push(entry.path());
     }
     for path in to_unretire {
@@ -573,6 +573,12 @@ impl<S: SessionStorage + Send> WindowHost for NativeHost<S> where S::Lease: Send
         Box::pin(async move {
             let Some(lease) = self.storage.claim_unclaimed(window)? else { return Ok(SweepOutcome::Busy) };
             sweep_copy(&LeasedWindow(&self.storage, &lease), key, &BTreeSet::new()).await
+        })
+    }
+    fn claim_unclaimed<'a>(&'a self, window: &'a str, key: &'a str, mark: &'a StoreHint) -> Pending<'a, Result<Option<SessionStore>, String>> {
+        Box::pin(async move {
+            let Some(lease) = self.storage.claim_unclaimed(window)? else { return Ok(None) };
+            claim_marked(&LeasedWindow(&self.storage, &lease), key, mark).await
         })
     }
     fn discard_set_aside<'a>(&'a self, list: &'a Path) -> Pending<'a, Result<(), String>> { ready(self.storage.discard_set_aside(list)) }

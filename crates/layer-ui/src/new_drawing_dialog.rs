@@ -545,10 +545,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 settings: Box::new(self.state.settings.clone()),
             })?;
         }
-        let opening = self.request_document_open(false)?;
+        self.request_document(DocumentRequest::New)?;
         self.state.revision += 1;
         Ok(UiChange {
-            regions: regions::DOCUMENT | regions::HOST | opening.regions | if saved { regions::SETTINGS | regions::COMMANDS } else { 0 },
+            regions: regions::DOCUMENT | regions::HOST | if saved { regions::SETTINGS | regions::COMMANDS } else { 0 },
             revision: self.state.revision,
             ..Default::default()
         })
@@ -820,7 +820,7 @@ mod tests {
         assert_eq!((project.artwork.id, project.composition().size), (order.artwork, [1200, 1800]));
         let request = s.state.requests.iter().find(|request| matches!(request.kind, HostRequestKind::Document { request: DocumentRequest::New })).unwrap().id;
         s.complete_document_request(request, Ok(true)).unwrap();
-        let mut next = UiSession::from_project(crate::session::test_support::Recorder::default(), project, None, [64, 64], Platform::Gtk).unwrap();
+        let mut next = UiSession::from_project(crate::session::test_support::Recorder::default(), project, crate::BeginSource::Clean, [64, 64], Platform::Gtk).unwrap();
         next.inherit_new_drawing_name(&s);
         assert_eq!(next.state.document_file.unsaved_name.as_deref(), Some("Harbor study"));
         let mut other = session(Platform::Gtk);

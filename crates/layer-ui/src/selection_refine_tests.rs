@@ -448,4 +448,37 @@ mod selection_refine_checks {
             assert!(!s.engine.can_redo());
         }
     }
+
+    #[test]
+    fn a_memory_refused_refinement_closes_without_retrying_and_keeps_its_notice() {
+        for on_reply in [false, true] {
+            let mut s = session(Platform::Gtk);
+            select(&mut s, rectangle());
+            let original = s.engine.document().working.selection.clone();
+            for attempt in 0..2 {
+                invoke(&mut s, CommandId::GrowSelection);
+                let id = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
+                if attempt == 1 {
+                    selection_action(&mut s, SelectionAction::ApplyResize { id });
+                }
+                let base = attempt * 10;
+                if on_reply {
+                    s.frame(base + 1, base + 1).unwrap();
+                    s.renderer_mut().region_reply_refusal = true;
+                    s.frame(base + 2, base + 2).unwrap();
+                } else {
+                    s.renderer_mut().region_request_refusal = true;
+                    s.frame(base + 1, base + 1).unwrap();
+                }
+                assert!(s.selection_masks.refine.is_none(), "on_reply={on_reply} attempt {attempt}: refused grow closes");
+                assert!(s.state.layer_tools.selection_resize.is_none(), "on_reply={on_reply} attempt {attempt}: dialog clears");
+                assert!(!s.owes_edit(), "on_reply={on_reply} attempt {attempt}: does not owe an edit after refusal");
+                assert!(s.state.notice.is_some(), "on_reply={on_reply} attempt {attempt}: memory notice stays");
+                let requests = s.renderer_mut().region_requests.len();
+                for tick in 3..7 { s.frame(base + tick, base + tick).unwrap(); }
+                assert_eq!(s.renderer_mut().region_requests.len(), requests, "on_reply={on_reply} attempt {attempt}: never retries after refusal");
+                assert_eq!(s.engine.document().working.selection, original);
+            }
+        }
+    }
 }

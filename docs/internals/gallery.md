@@ -207,6 +207,14 @@ so 68 neighbors get a texture as well, and the pictures beyond them go only to
 disk. When textures have to go, those that were never on screen go first,
 starting with the farthest, and then those seen longest ago.
 
+### Drawings with unsaved changes
+
+Such a drawing shows what its tab holds, not its file. The picture is rendered
+from the artwork and belongs to one revision of it, so the next change asks for
+a new one. Pictures are rendered one at a time, once the requested files are
+loaded and the Gallery has finished opening. They never go to the disk cache.
+The drawing just left shows the picture of its flight instead.
+
 ## Deleting and moving files
 
 Delete moves a drawing into a trash folder, where it stays for 30 days. A JSON
@@ -238,8 +246,8 @@ differ.
 
 A duplicate copies the members of the `.capy` file byte for byte. Only the
 manifest gets a new document id, and a signature is left out because it no
-longer matches. Live pictures and transitions follow that id, so two drawings
-with the same one would be confused.
+longer matches. Transitions follow that id, so two drawings with the same one
+would be confused.
 
 A folder can't store the order an artist gives its tiles. That is kept in the
 app's own state as a list of names for each folder. Files the list doesn't know

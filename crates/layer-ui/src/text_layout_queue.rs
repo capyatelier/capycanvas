@@ -167,6 +167,7 @@ impl TextToLayOut {
 }
 
 impl EditLayoutJob {
+    pub(super) fn stopped(&self) -> EditLayoutReply { EditLayoutReply { token: self.token.clone(), revision: self.revision, balloon_edit: None, outcome: EditLayoutOutcome::Failed } }
     pub(super) fn run(self, layout: &dyn TextLayout) -> EditLayoutReply {
         let Self { token, texts, revision, balloon_edit, replaced } = self;
         let moved = matches!(balloon_edit, Some(BalloonPendingEdit::Moved(_)));
@@ -922,7 +923,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !self.state.layers.is_empty()
                     && !self.selection_masks.quick()
                     && self.brush_settings.is_none()
-                    && self.state.document_file.modified == self.files_modified()
+                    && self.state.document_file.modified == self.live_save_status().unsaved()
                 {
                     self.bump_layer_preview_revision(layer);
                     if self.text_properties() != self.typing.shown_properties {

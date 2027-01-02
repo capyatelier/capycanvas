@@ -72,7 +72,7 @@ impl AssetWriter {
         let binding=(resolver.resolve)(target.clone())?;
         *target=Some(binding.store.clone());Ok(Some(binding))
     }
-    pub fn binding(&self)->Option<DrawingStore> {self.target.lock().unwrap().clone()}
+    pub fn binding(&self)->Option<DrawingStore> {self.target.lock().unwrap().clone().filter(|store|!store.is_ended())}
     pub fn fork(&self)->Result<Self,String> {self.registration()?;Ok(Self {scope:self.scope,target:Default::default()})}
     pub fn for_binding(&self,binding:DrawingStore)->Result<Self,String> {
         let writer=self.fork()?;writer.bind(binding)?;Ok(writer)
@@ -92,7 +92,7 @@ impl AssetWriter {
         if let Some(binding)=document.memory().storage() {writer.bind(binding)?;}Ok(writer)
     }
     pub(crate) fn install(&self,resolver:AssetResolver,preferred:Option<DrawingStore>,fallback:DrawingStore)->Result<DrawingStore,String> {
-        let mut target=self.target.lock().unwrap();
+        let mut target=self.target.lock().unwrap();target.take_if(|store|store.is_ended());
         if preferred.as_ref().zip(target.as_ref()).is_some_and(|(a,b)|a.path()!=b.path()) {return Err("Drawing storage identity changed".into());}
         let binding=preferred.or_else(||target.clone()).unwrap_or(fallback);
         if binding.path().parent()!=Some(resolver.root.as_path()) {return Err("Drawing store belongs to another session root".into());}

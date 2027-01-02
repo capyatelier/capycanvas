@@ -80,9 +80,15 @@ const ON_DEVICE_PROVIDERS: [&str; 3] = [
     "com.android.providers.media.documents",
 ];
 
+fn provider(uri: &str) -> Option<&str> { uri.strip_prefix("content://")?.split('/').next() }
+
 fn on_device_provider(tree_uri: &str) -> bool {
-    let authority = tree_uri.strip_prefix("content://").and_then(|rest| rest.split('/').next());
-    authority.is_some_and(|authority| ON_DEVICE_PROVIDERS.contains(&authority))
+    provider(tree_uri).is_some_and(|provider| ON_DEVICE_PROVIDERS.contains(&provider))
+}
+
+fn document(uri: &str) -> Option<(&str, &str)> {
+    let (path, id) = uri.rsplit_once('/')?;
+    path.ends_with("/document").then_some((provider(uri)?, id))
 }
 
 fn to_bridge_rel(rel_path: &str, tree_uri: Option<&str>) -> String {
@@ -184,6 +190,7 @@ pub struct SafStore<B: AndroidGalleryBridge + 'static> {
     mediastore_folders: Mutex<Option<Vec<String>>>,
     index: Mutex<HashMap<FolderId, HashMap<String, IndexedEntry>>>,
     scan_cache: Mutex<HashMap<FolderId, Listing<AndroidRawEntry>>>,
+    trash: Mutex<HashMap<FolderId, Option<String>>>,
     write_lock: Mutex<()>,
     stamp: AtomicU64,
     temp_seq: AtomicU64,
@@ -206,6 +213,7 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             mediastore_folders: Mutex::new(None),
             index: Mutex::new(HashMap::new()),
             scan_cache: Mutex::new(HashMap::new()),
+            trash: Mutex::new(HashMap::new()),
             write_lock: Mutex::new(()),
             stamp: AtomicU64::new(1),
             temp_seq: AtomicU64::new(1),
@@ -302,7 +310,11 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
     }
 
     fn list_bridge_entries(&self, folder: &FolderId, folder_name: &str, tree_uri: Option<&str>) -> Result<Listing<AndroidRawEntry>, GalleryBackendError> {
-        Ok(self.bridge.list(folder_name, tree_uri)?.map(|raw| self.index_entries(folder, tree_uri, raw)))
+        let listing = self.bridge.list(folder_name, tree_uri)?;
+        if let Ok(trash) = listing.clone().find(|entry| entry.directory && entry.rel_path == GALLERY_TRASH_DIR) {
+            self.trash.lock().unwrap().insert(folder.clone(), trash.map(|entry| entry.uri));
+        }
+        Ok(listing.map(|raw| self.index_entries(folder, tree_uri, raw)))
     }
 
     fn index_entries(&self, folder: &FolderId, tree_uri: Option<&str>, raw: Vec<AndroidRawEntry>) -> Vec<AndroidRawEntry> {
@@ -536,6 +548,19 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
     fn fetches_whole_file_on_open(&self, folder: &FolderId) -> bool {
         self.added.read().unwrap().iter().any(|added| &added.id == folder && !on_device_provider(&added.tree_uri))
     }
+    fn in_recently_deleted<'a>(&'a self, uri: &'a str) -> GalleryFuture<'a, bool> {
+        let Some(kept) = document(uri) else { return ready(false) };
+        let added = self.added.read().unwrap().clone();
+        ready(added.iter().filter(|folder| provider(&folder.tree_uri) == Some(kept.0)).any(|folder| {
+            let holds = |files: Listing<AndroidRawEntry>, dir| files.has(|file| split_rel(&file.rel_path).0 == dir && document(&file.uri) == Some(kept));
+            let trash = self.trash.lock().unwrap().get(&folder.id).cloned();
+            match trash.map(|trash| trash.map(|trash| self.bridge.list(&folder.label, Some(&trash)))) {
+                Some(None) => false,
+                Some(Some(Ok(files))) => holds(files, ""),
+                None | Some(Some(Err(_))) => self.list_bridge_entries(&folder.id, &folder.label, Some(&folder.tree_uri)).is_ok_and(|files| holds(files, GALLERY_TRASH_DIR)),
+            }
+        }))
+    }
     fn local_watch_roots(&self) -> Vec<PathBuf> { self.fallback.local_watch_roots() }
     fn local_path(&self, folder: &FolderId, rel_path: &str) -> Option<PathBuf> {
         Self::is_fallback(folder).then(|| self.fallback.local_path(folder, rel_path)).flatten()
@@ -554,6 +579,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         *self.added.write().unwrap() = next;
         self.index.lock().unwrap().clear();
         self.scan_cache.lock().unwrap().clear();
+        self.trash.lock().unwrap().clear();
         self.notify_external_change();
         Vec::new()
     }
@@ -733,10 +759,11 @@ impl<B: AndroidGalleryBridge + 'static> AndroidGalleryBackend<B> {
 pub(super) mod tests {
     use super::*;
     use crate::gallery::{GalleryBackend, ImageThumbSource};
+    use crate::gallery::tests::moves;
     use layer_ui::gallery::{GalleryEntryId, GalleryRef};
     use crate::storage::StorageRoots;
     use layer_core::PortableId;
-    use layer_ui::{Expected, gallery::GALLERY_TRASH_RETENTION_MS};
+    use layer_ui::gallery::GALLERY_TRASH_RETENTION_MS;
     use std::sync::atomic::AtomicBool;
 
     pub(in crate::gallery) struct MockAndroidBridge {
@@ -868,9 +895,9 @@ pub(super) mod tests {
         let delete: Remove = |gallery, folder| {
             let listed = pollster::block_on(gallery.list(1_000)).unwrap();
             let drawings: Vec<_> = listed.entries.into_iter().map(|entry| entry.drawing).filter(|d| d.deleted_ms.is_none()).map(|d| d.id).collect();
-            pollster::block_on(gallery.delete_folders(&[(folder.clone(), "Studies".into())], &drawings, 1_000)).into_result()
+            moves(gallery.delete_folders(&[(folder.clone(), "Studies".into())], &drawings, 1_000))
         };
-        let ungroup: Remove = |gallery, folder| pollster::block_on(gallery.ungroup_folder(folder, "Studies")).into_result();
+        let ungroup: Remove = |gallery, folder| moves(gallery.ungroup_folder(folder, "Studies"));
         for (name, remove, moved_to) in [("delete", delete, ".recently-deleted"), ("ungroup", ungroup, "")] {
             let (root, bridge, store, folder) = an_added_folder(name);
             let gallery = FolderGallery::with_memory_cache(store);
@@ -901,7 +928,7 @@ pub(super) mod tests {
         let gallery = FolderGallery::with_memory_cache(store);
         fs::create_dir_all(bridge.saf_dir.join("Studies")).unwrap();
         fs::write(bridge.saf_dir.join("Studies/Sea.capy"), b"not listed yet").unwrap();
-        let rename = || pollster::block_on(gallery.rename_stack(Some(&folder), "Studies", "Seaside")).into_result();
+        let rename = || moves(gallery.rename_stack(Some(&folder), "Studies", "Seaside"));
         *bridge.still_loading.lock().unwrap() = Some("Studies/Sea.capy");
         assert!(matches!(rename(), Err(GalleryBackendError::Unreachable(_))));
         assert!(bridge.saf_dir.join("Studies/Sea.capy").exists());
@@ -921,17 +948,17 @@ pub(super) mod tests {
         let drawing = |rel: &str| GalleryRef { folder: folder.clone(), entry: GalleryEntryId::new(rel).unwrap() };
         let trash = |file: &str| bridge.saf_dir.join(GALLERY_TRASH_DIR).join(file).exists();
 
-        let trashed = pollster::block_on(gallery.move_to_trash(&[drawing("Sea.capy"), drawing("Page.capy")], 1_000)).into_result().unwrap();
+        let trashed = moves(gallery.move_to_trash(&[drawing("Sea.capy"), drawing("Page.capy")], 1_000)).unwrap();
         assert!(trash("Sea.capy") && trash("Page.capy"));
-        pollster::block_on(gallery.delete_permanently(&[trashed[0].1.clone()])).unwrap();
+        moves(gallery.delete_permanently(&[trashed[0].1.clone()])).unwrap();
         assert!(!trash("Sea.capy") && trash("Page.capy"));
-        pollster::block_on(gallery.empty_trash()).unwrap();
+        moves(gallery.empty_trash()).unwrap();
         assert!(!trash("Page.capy"));
 
         for refused in [
-            pollster::block_on(gallery.delete_folders(&[(folder.clone(), "Studies".into())], &[drawing("Studies/Harbour.capy")], 1_000)).into_result(),
-            pollster::block_on(gallery.ungroup_folder(&folder, "Studies")).into_result(),
-            pollster::block_on(gallery.rename_stack(Some(&folder), "Studies", "Seaside")).into_result(),
+            moves(gallery.delete_folders(&[(folder.clone(), "Studies".into())], &[drawing("Studies/Harbour.capy")], 1_000)),
+            moves(gallery.ungroup_folder(&folder, "Studies")),
+            moves(gallery.rename_stack(Some(&folder), "Studies", "Seaside")),
         ] {
             assert!(matches!(refused, Err(GalleryBackendError::Unreachable(_))), "{refused:?}");
             assert!(bridge.saf_dir.join("Studies/Harbour.capy").exists());
@@ -946,14 +973,14 @@ pub(super) mod tests {
         fs::create_dir_all(bridge.saf_dir.join("Studies")).unwrap();
         for file in ["Studies/Harbour.capy", "Sea.capy"] { fs::write(bridge.saf_dir.join(file), b"drawing").unwrap(); }
         let drawing = |rel: &str| GalleryRef { folder: folder.clone(), entry: GalleryEntryId::new(rel).unwrap() };
-        pollster::block_on(gallery.move_to_trash(&[drawing("Studies/Harbour.capy")], 1_000)).into_result().unwrap();
+        moves(gallery.move_to_trash(&[drawing("Studies/Harbour.capy")], 1_000)).unwrap();
         for meta in fs::read_dir(root.join("app")).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("gallery-trash-meta")) {
             fs::remove_file(meta.path()).unwrap();
         }
         gallery.store().index.lock().unwrap().clear();
 
         *bridge.still_loading.lock().unwrap() = Some(".recently-deleted/.meta.json");
-        assert!(pollster::block_on(gallery.move_to_trash(&[drawing("Sea.capy")], 2_000)).into_result().is_err());
+        assert!(moves(gallery.move_to_trash(&[drawing("Sea.capy")], 2_000)).is_err());
         *bridge.still_loading.lock().unwrap() = None;
         let listed = pollster::block_on(gallery.list(3_000)).unwrap();
         let deleted: Vec<_> = listed.entries.iter().filter_map(|e| Some((e.drawing.id.entry.0.as_str(), e.drawing.deleted_ms?, e.drawing.original_stack.as_deref()))).collect();
@@ -966,8 +993,9 @@ pub(super) mod tests {
         let (root, bridge, store, folder) = an_added_folder("incomplete");
         let save = || {
             let staged = store.stage_temp(&mut |out| out.write_all(b"the next version").map_err(|e| e.to_string()));
-            let known = Expected::Known(vec![DestinationFingerprint::read(&b"as it was"[..]).unwrap()]);
-            pollster::block_on(super::super::save_staged(&store, &folder, "Harbour.capy", &known, "Tablet", staged))
+            let known = [DestinationFingerprint::read(&b"as it was"[..]).unwrap()];
+            let guard = super::super::ReadyGuard::new(Ok(super::super::WritePermit::without_storage()));
+            pollster::block_on(super::super::save_staged(&store, &folder, "Harbour.capy", super::super::WriteTo::Over { known: &known, guard: &guard }, "Tablet", &AtomicBool::new(false), staged))
         };
         for (still_loading, remarks) in [(true, false), (false, true), (false, false)] {
             *bridge.still_loading.lock().unwrap() = still_loading.then_some("");
@@ -1017,14 +1045,14 @@ pub(super) mod tests {
         let print = |bytes: &[u8]| DestinationFingerprint::read(bytes).unwrap();
         let save = |known: &[DestinationFingerprint], bytes: &'static [u8]| {
             let staged = store.stage_temp(&mut |out| out.write_all(bytes).map_err(|e| e.to_string()));
-            pollster::block_on(super::super::save_staged(&store, &folder, "Harbour.capy", &Expected::Known(known.to_vec()), "Tablet", staged))
+            pollster::block_on(super::super::save_staged(&store, &folder, "Harbour.capy", super::super::WriteTo::Over { known, guard: &super::super::ReadyGuard::new(Ok(super::super::WritePermit::without_storage())) }, "Tablet", &AtomicBool::new(false), staged))
         };
         let full = GalleryBackendError::DiskFull { name: "Harbour.capy".into(), detail: "No space left".into() };
 
         fs::write(&file, b"the first version").unwrap();
         *bridge.break_next_write.lock().unwrap() = Some((7, full.clone()));
         let broken = save(&[print(b"the first version")], b"the second version").unwrap_err();
-        assert_eq!(broken, GalleryBackendError::Unverified { written: vec![print(b"the second version"), print(b"the sec")], cause: Box::new(full.clone()) });
+        assert_eq!(broken, GalleryBackendError::Unverified { target: "Harbour.capy".into(), written: vec![print(b"the second version"), print(b"the sec")], cause: Box::new(full.clone()) });
         assert_eq!((broken.access_state(), broken.to_string()), (full.access_state(), full.to_string()));
         let GalleryBackendError::Unverified { written, .. } = broken else { unreachable!() };
         assert_eq!(save(&written, b"the third version").unwrap().0, "Harbour.capy");
@@ -1172,7 +1200,7 @@ pub(super) mod tests {
             out
         };
         let pkg_copy = pkg_bytes.clone();
-        pollster::block_on(backend.write_package(&created, &layer_ui::Expected::New, "Tablet", Box::new(move |w| w.write_all(&pkg_copy).map_err(|e| e.to_string())))).unwrap();
+        pollster::block_on(backend.write_package(&created, super::super::WriteTo::New, "Tablet", &AtomicBool::new(false), Box::new(move |w| w.write_all(&pkg_copy).map_err(|e| e.to_string())))).unwrap();
         assert_eq!(pollster::block_on(backend.list(2_000)).unwrap().folders[0].access, GalleryAccessState::Ready);
 
         let duplicated = pollster::block_on(backend.duplicate_drawing(&created, &FolderId::primary())).unwrap();
@@ -1183,12 +1211,12 @@ pub(super) mod tests {
         assert_ne!(fs::read(bridge.mediastore_dir.join(&duplicated.entry.0)).unwrap(), pkg_bytes);
 
         let fb_id = pollster::block_on(backend.create_unique_entry(&FolderId::fallback(), None, "Offline")).unwrap();
-        pollster::block_on(backend.write_package(&fb_id, &layer_ui::Expected::New, "Tablet", Box::new(|w| w.write_all(b"fb").map_err(|e| e.to_string())))).unwrap();
-        let moved = pollster::block_on(backend.move_to_primary(std::slice::from_ref(&fb_id))).into_result().unwrap();
+        pollster::block_on(backend.write_package(&fb_id, super::super::WriteTo::New, "Tablet", &AtomicBool::new(false), Box::new(|w| w.write_all(b"fb").map_err(|e| e.to_string())))).unwrap();
+        let moved = moves(backend.move_to_primary(std::slice::from_ref(&fb_id))).unwrap();
         assert_eq!(moved[0].1.folder, FolderId::primary());
         assert_eq!(fs::read(bridge.mediastore_dir.join("Offline.capy")).unwrap(), b"fb");
 
-        pollster::block_on(backend.move_to_trash(std::slice::from_ref(&created), 10_000)).into_result().unwrap();
+        moves(backend.move_to_trash(std::slice::from_ref(&created), 10_000)).unwrap();
         assert!(pollster::block_on(backend.list(10_000 + GALLERY_TRASH_RETENTION_MS + 1)).unwrap().entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
 
         let _ = fs::remove_dir_all(&root);
@@ -1226,8 +1254,9 @@ pub(super) mod tests {
         let id = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Sketch")).unwrap();
         let saved = pollster::block_on(backend.write_package(
             &id,
-            &layer_ui::Expected::New,
+            super::super::WriteTo::New,
             "Tablet",
+            &AtomicBool::new(false),
             Box::new(|w| w.write_all(b"v1-original").map_err(|e| e.to_string())),
         )).unwrap();
 
@@ -1236,8 +1265,9 @@ pub(super) mod tests {
         let injected_flag = Arc::clone(&injected);
         let result = pollster::block_on(backend.write_package(
             &id,
-            &layer_ui::Expected::Known(vec![saved.fingerprint.clone()]),
+            super::super::WriteTo::Over { known: std::slice::from_ref(&saved.fingerprint), guard: &super::super::ReadyGuard::new(Ok(super::super::WritePermit::without_storage())) },
             "Tablet",
+            &AtomicBool::new(false),
             Box::new(move |w| {
                 if !injected_flag.swap(true, Ordering::AcqRel) {
                     fs::write(&raced_path, b"v2-concurrent-writer").unwrap();
@@ -1350,8 +1380,9 @@ pub(super) mod tests {
         let entry = pollster::block_on(backend.create_unique_entry(&added_id, Some("Portraits"), "Head")).unwrap();
         pollster::block_on(backend.write_package(
             &entry,
-            &layer_ui::Expected::New,
+            super::super::WriteTo::New,
             "Tablet",
+            &AtomicBool::new(false),
             Box::new(|w| w.write_all(b"saf-added-bytes").map_err(|e| e.to_string())),
         )).unwrap();
 
@@ -1450,8 +1481,9 @@ pub(super) mod tests {
         let page = pollster::block_on(backend.create_unique_entry(&added, Some("Chapter 1"), "Page")).unwrap();
         pollster::block_on(backend.write_package(
             &page,
-            &layer_ui::Expected::New,
+            super::super::WriteTo::New,
             "Tablet",
+            &AtomicBool::new(false),
             Box::new(|w| w.write_all(b"page-bytes").map_err(|e| e.to_string())),
         )).unwrap();
 
@@ -1459,12 +1491,12 @@ pub(super) mod tests {
         assert!(matches!(err, GalleryBackendError::Io(_)));
         assert_eq!(fs::read(&ref_jpg).unwrap(), b"precious-user-reference-image");
 
-        let moved = pollster::block_on(backend.unstack(std::slice::from_ref(&page))).into_result().unwrap();
+        let moved = moves(backend.unstack(std::slice::from_ref(&page))).unwrap();
         assert_eq!(moved[0].1.entry.0, "Page.capy");
         assert_eq!(fs::read(&ref_jpg).unwrap(), b"precious-user-reference-image");
 
-        let restacked = pollster::block_on(backend.move_to_stack(&[moved[0].1.clone()], &[], "Chapter 1")).into_result().unwrap();
-        let _ = pollster::block_on(backend.move_to_trash(&[restacked[0].1.clone()], 5_000)).into_result().unwrap();
+        let restacked = moves(backend.move_to_stack(&[moved[0].1.clone()], &[], "Chapter 1")).unwrap();
+        let _ = moves(backend.move_to_trash(&[restacked[0].1.clone()], 5_000)).unwrap();
         assert_eq!(fs::read(&ref_jpg).unwrap(), b"precious-user-reference-image");
 
         let _ = fs::remove_dir_all(&root);
@@ -1544,8 +1576,9 @@ pub(super) mod tests {
         let req_target = pollster::block_on(suffix_backend.create_unique_entry(&added, Some("Studies"), "Sketch")).unwrap();
         let saved = pollster::block_on(suffix_backend.write_package(
             &req_target,
-            &layer_ui::Expected::New,
+            super::super::WriteTo::New,
             "Tablet",
+            &AtomicBool::new(false),
             Box::new(|w| w.write_all(b"real-suffixed-bytes").map_err(|e| e.to_string())),
         )).unwrap();
         assert_eq!(saved.id.entry.0, "Studies/Sketch (1).capy");
@@ -1560,8 +1593,9 @@ pub(super) mod tests {
         fs::write(saf_dir.join(".tmp-999-1.capy"), b"staged-replacement").unwrap();
         let checked_update = pollster::block_on(suffix_backend.write_package(
             &saved.id,
-            &layer_ui::Expected::Known(vec![saved.fingerprint.clone()]),
+            super::super::WriteTo::Over { known: std::slice::from_ref(&saved.fingerprint), guard: &super::super::ReadyGuard::new(Ok(super::super::WritePermit::without_storage())) },
             "Tablet",
+            &AtomicBool::new(false),
             Box::new(|w| w.write_all(b"updated-suffixed-bytes").map_err(|e| e.to_string())),
         )).unwrap();
         assert_eq!(checked_update.id, saved.id);
@@ -1651,11 +1685,11 @@ pub(super) mod tests {
         };
         let original = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Untitled 1")).unwrap();
         let bytes_copy = pkg_bytes.clone();
-        pollster::block_on(backend.write_package(&original, &layer_ui::Expected::New, "Tablet", Box::new(move |w| w.write_all(&bytes_copy).map_err(|e| e.to_string())))).unwrap();
+        pollster::block_on(backend.write_package(&original, super::super::WriteTo::New, "Tablet", &AtomicBool::new(false), Box::new(move |w| w.write_all(&bytes_copy).map_err(|e| e.to_string())))).unwrap();
         let duplicate = pollster::block_on(backend.duplicate_drawing(&original, &FolderId::primary())).unwrap();
         let dup_bytes = fs::read(shared.join(&duplicate.entry.0)).unwrap();
 
-        let trashed = pollster::block_on(backend.move_to_trash(std::slice::from_ref(&duplicate), 10_000)).into_result().unwrap();
+        let trashed = moves(backend.move_to_trash(std::slice::from_ref(&duplicate), 10_000)).unwrap();
         assert_eq!(trashed[0].1.entry.0, format!("{GALLERY_TRASH_DIR}/{}", duplicate.entry.0));
 
         let listed = pollster::block_on(backend.list(10_500)).unwrap();
@@ -1664,15 +1698,15 @@ pub(super) mod tests {
         assert_eq!(trash_entries.len(), 1);
         assert_eq!(trash_entries[0].drawing.id, trashed[0].1);
 
-        let restored = pollster::block_on(backend.restore_from_trash(&[trashed[0].1.clone()])).into_result().unwrap();
+        let restored = moves(backend.restore_from_trash(&[trashed[0].1.clone()])).unwrap();
         assert_eq!(restored[0].1.entry.0, duplicate.entry.0);
         assert_eq!(fs::read(shared.join(&restored[0].1.entry.0)).unwrap(), dup_bytes);
         let after_restore = pollster::block_on(backend.list(11_000)).unwrap();
         assert!(after_restore.entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
         assert_eq!(after_restore.entries.len(), 2);
 
-        pollster::block_on(backend.move_to_trash(std::slice::from_ref(&duplicate), 13_000)).into_result().unwrap();
-        pollster::block_on(backend.empty_trash()).unwrap();
+        moves(backend.move_to_trash(std::slice::from_ref(&duplicate), 13_000)).unwrap();
+        moves(backend.empty_trash()).unwrap();
         let after_empty = pollster::block_on(backend.list(13_500)).unwrap();
         assert!(after_empty.entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
         assert_eq!(after_empty.entries.len(), 1);
@@ -1762,17 +1796,17 @@ pub(super) mod tests {
         let after_restart = pollster::block_on(restarted.list(2_000)).unwrap();
         assert_eq!(after_restart.subfolders, vec![(FolderId::primary(), "New folder".to_owned())]);
 
-        pollster::block_on(restarted.rename_stack(None, "New folder", "Studies")).into_result().unwrap();
+        moves(restarted.rename_stack(None, "New folder", "Studies")).unwrap();
         let after_rename = pollster::block_on(restarted.list(3_000)).unwrap();
         assert_eq!(after_rename.subfolders, vec![(FolderId::primary(), "Studies".to_owned())]);
 
         let drawing = pollster::block_on(restarted.create_unique_entry(&FolderId::primary(), Some("Studies"), "Page 1")).unwrap();
-        pollster::block_on(restarted.write_package(&drawing, &layer_ui::Expected::New, "Tablet", Box::new(|w| w.write_all(b"page-1").map_err(|e| e.to_string())))).unwrap();
+        pollster::block_on(restarted.write_package(&drawing, super::super::WriteTo::New, "Tablet", &AtomicBool::new(false), Box::new(|w| w.write_all(b"page-1").map_err(|e| e.to_string())))).unwrap();
         let populated = pollster::block_on(restarted.list(4_000)).unwrap();
         assert_eq!(populated.subfolders, vec![(FolderId::primary(), "Studies".to_owned())]);
         assert_eq!(populated.entries.len(), 1);
 
-        pollster::block_on(restarted.move_to_trash(std::slice::from_ref(&drawing), 5_000)).into_result().unwrap();
+        moves(restarted.move_to_trash(std::slice::from_ref(&drawing), 5_000)).unwrap();
         let after_trash = pollster::block_on(restarted.list(5_500)).unwrap();
         assert_eq!(after_trash.subfolders, vec![(FolderId::primary(), "Studies".to_owned())]);
         let restarted_after_trash = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
@@ -1789,7 +1823,7 @@ pub(super) mod tests {
         let legacy = layer_ui::gallery::GalleryRef { folder: FolderId::primary(), entry: layer_ui::gallery::GalleryEntryId::new("Legacy/Old.capy").unwrap() };
         let before_trash = pollster::block_on(restarted_after_trash.list(5_800)).unwrap();
         assert_eq!(before_trash.subfolders, vec![(FolderId::primary(), "Legacy".to_owned())]);
-        pollster::block_on(restarted_after_trash.move_to_trash(std::slice::from_ref(&legacy), 5_900)).into_result().unwrap();
+        moves(restarted_after_trash.move_to_trash(std::slice::from_ref(&legacy), 5_900)).unwrap();
         let after_legacy = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
         assert_eq!(pollster::block_on(after_legacy.list(5_950)).unwrap().subfolders, vec![(FolderId::primary(), "Legacy".to_owned())]);
 

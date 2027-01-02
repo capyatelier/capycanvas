@@ -140,6 +140,7 @@ impl Eyedropper {
         self.cancel();
         self.pending = false;
     }
+    pub(crate) fn owes_color(&self) -> bool { self.picking.finishing || self.busy() && !self.preview_only }
     pub fn busy(&self) -> bool {
         self.pending || self.queued.is_some() || self.calibration.as_ref().is_some_and(|calibration| calibration.request.is_some())
     }

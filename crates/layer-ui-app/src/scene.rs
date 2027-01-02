@@ -1371,15 +1371,14 @@ pub(crate) fn update_snapshot(
             let kept = prev.filter(|_| picture_chosen);
             let departing = (!open).then(|| state.snapshot.clone().filter(|_| state.closing_document.is_some())).flatten();
             let source = departing.as_deref().unwrap_or(&next);
-            let clean_fallback = !open && !state.snapshot.as_deref().unwrap_or(&next).document.document_file.modified && !source.document.document_file.modified;
             let (whole, pinned_thumb, retain_gen) = if live_fade { (None, None, 0) }
                 else if let Some(p) = kept { (p.whole, state.gallery_flight_thumb.clone(), p.retain_gen) }
-                else if preserve && (open || same_close) && (open || (f.whole.is_none() && (cont || clean_fallback))) && let Some(p) = prev.filter(|p| p.whole.is_some()) {
+                else if preserve && (open || same_close) && (open || (f.whole.is_none() && cont)) && let Some(p) = prev.filter(|p| p.whole.is_some()) {
                     (p.whole, state.gallery_flight_thumb.clone(), p.retain_gen)
                 } else {
                     let (whole, mut pinned) = if let Some(w) = f.whole { (Some(w), None) }
                         else if open && cont && state.gallery_flight_thumb.is_some() { (None, state.gallery_flight_thumb.clone()) }
-                        else if let Some(k) = key_val { if open { let (t, _, p) = crate::gallery::item_picture(state, &next.gallery, k, false); (t, p) } else { resolve_close_fallback(state, &next.gallery, k, clean_fallback) } }
+                        else if let Some(k) = key_val { let (t, _, p) = crate::gallery::item_picture(state, &next.gallery, k, false); (t, p) }
                         else { (None, None) };
                     if same_close && cont && pinned.is_none() && whole.is_none() { pinned = state.gallery_flight_thumb.clone(); }
                     let rg = crate::gallery::ActiveGalleryFlight::retain_gen_for(whole.is_some(), pinned.is_some(), next.gallery.texture_gen);
@@ -1395,7 +1394,7 @@ pub(crate) fn update_snapshot(
                 .or_else(|| prev_cont.and_then(|p| p.doc_aspect));
             state.gallery_flight_thumb = pinned_thumb;
             state.gallery_flight = Some(crate::gallery::ActiveGalleryFlight {
-                serial: Some(f.serial), dispatch_seq: f.dispatch_seq, whole, capture_pending, clean_fallback,
+                serial: Some(f.serial), dispatch_seq: f.dispatch_seq, whole, capture_pending,
                 canvas_size: kept.and_then(|p| p.canvas_size).or(f.canvas_size).or_else(|| prev_cont.and_then(|p| p.canvas_size)),
                 paper_color: kept.and_then(|p| p.paper_color).or(f.paper_color).or_else(|| prev_cont.and_then(|p| p.paper_color)), doc_aspect, retain_gen,
                 ..crate::gallery::ActiveGalleryFlight::new(f.direction, Phase::Adopted, f.target, bounds)
@@ -1480,10 +1479,10 @@ pub(crate) fn update_snapshot(
                             (a.whole, state.gallery_flight_thumb, redraw) = (Some(tex), None, true);
                             a.retain_gen = next.gallery.texture_gen;
                         }
-                        if a.capture_pending && !f.capture_pending { (a.capture_pending, hero_ready, redraw) = (false, true, true); if a.whole.is_none() && a.clean_fallback { resolve_empty = a.key(); } }
+                        if a.capture_pending && !f.capture_pending { (a.capture_pending, hero_ready, redraw) = (false, true, true); if a.whole.is_none() { resolve_empty = a.key(); } }
                     }
                     if let Some(k) = resolve_empty {
-                        let (tex, thumb) = resolve_close_fallback(state, &next.gallery, k, true);
+                        let (tex, _, thumb) = crate::gallery::item_picture(state, &next.gallery, k, false);
                         if thumb.is_some() { state.gallery_flight_thumb = thumb; }
                         if let Some(a) = state.gallery_flight.as_mut() { if tex.is_some() { a.whole = tex; } a.retain_gen = crate::gallery::ActiveGalleryFlight::retain_gen_for(a.whole.is_some(), state.gallery_flight_thumb.is_some(), next.gallery.texture_gen); }
                     }
@@ -2262,15 +2261,6 @@ pub(crate) fn build_scene_inner(
     }
 }
 
-fn resolve_close_fallback(state: &HostState, gallery: &layer_ui::gallery::GalleryView, key: layer_ui::gallery::DrawingKey, clean: bool) -> (Option<u64>, Option<layer_ui::gallery::GalleryThumb>) {
-    if let Some(live) = gallery.live_texture(key) { return (Some(live), None); }
-    if clean {
-        let (tex, _, thumb) = crate::gallery::item_picture(state, gallery, key, false);
-        if tex.is_some() || thumb.is_some() { return (tex, thumb); }
-    }
-    (gallery.borrowed_whole(key), None)
-}
-
 pub(crate) fn active_document_size(state: &HostState, snap: Option<&UiSnapshot>) -> Option<[u32; 2]> {
     let size = match state.pending_open() {
         Some(open) => open.canvas_size,
@@ -2279,8 +2269,7 @@ pub(crate) fn active_document_size(state: &HostState, snap: Option<&UiSnapshot>)
             s.gallery.active_canvas_size
                 .or_else(|| s.gallery.flight.as_ref().and_then(|f| f.canvas_size))
                 .or_else(|| {
-                    let item = s.gallery.items.get(hero_item_index(&s.gallery, s.gallery.active_key()?.get())?)?;
-                    match item { layer_ui::gallery::GalleryItem::Saving(sv) => sv.canvas_size, _ => item.picture()?.1 }
+                    s.gallery.items.get(hero_item_index(&s.gallery, s.gallery.active_key()?.get())?)?.picture()?.1
                 })
         }
     };
@@ -2333,6 +2322,7 @@ fn navigate_gallery(state: &mut HostState, next: &UiSnapshot) {
         match route {
             GalleryRoute::Root => Some(""),
             GalleryRoute::Stack { name } => Some(name),
+            GalleryRoute::Unsaved { back } => path(back),
             GalleryRoute::Trash => None,
         }
     }
@@ -2347,7 +2337,7 @@ fn navigate_gallery(state: &mut HostState, next: &UiSnapshot) {
         offset = saved.unwrap_or_default();
         let ancestor = |folder: &str| folder.is_empty() || stack_within(to, folder);
         history.retain(|folder, _| ancestor(folder));
-        if ancestor(from) {
+        if ancestor(from) && !prev.route.is_unsaved() {
             history.insert(from.to_owned(), state.gallery_scroll.offset_y());
         } else if let Some(index) = view.items.iter().position(|item| matches!(item, GalleryItem::Stack(s) if stack_within(from, &s.path))) {
             let spec = gallery_layout(state, next, state.layout.resolved.as_deref(), state.last_viewport, view.items.len());
@@ -2383,10 +2373,7 @@ pub(crate) fn gallery_tile_paper_rect(
     let snap = snap?;
     let slot_index = hero_item_index(&snap.gallery, hero_key).or(fallback_slot_zero.then_some(0))?;
     let spec = gallery_layout(state, snap, resolved, viewport, snap.gallery.items.len().max(slot_index + 1));
-    let slot_size = snap.gallery.items.get(slot_index).and_then(|item| match item {
-        layer_ui::gallery::GalleryItem::Saving(s) => s.canvas_size,
-        _ => item.picture()?.1,
-    }).filter(|&[w, h]| w > 0 && h > 0);
+    let slot_size = snap.gallery.items.get(slot_index).and_then(|item| item.picture()?.1).filter(|&[w, h]| w > 0 && h > 0);
     let aspect = active_document_size(state, Some(snap)).or(slot_size).map(|[w, h]| w as f32 / h as f32);
     let rect = spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect);
     (!fallback_slot_zero && !spec.scroll_viewport.is_empty() && rect.intersect(spec.scroll_viewport).is_empty()).then_some(()).map_or(Some(rect), |_| None)

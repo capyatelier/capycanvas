@@ -1442,15 +1442,15 @@ mod text_letters_tests {
             .find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } }))
             .expect("save request issued")
             .id;
-        let saved = s
-            .capture_project_save(save_id, DocumentLocation { uri: "file:///text.capy".into(), name: "text.capy".into() })
-            .unwrap();
+        let saved = s.capture_project_save(save_id).unwrap();
         let layer_core::authored::OccurrenceContent::Vector(vec_handle) = saved.artwork.occurrences.get(layer).unwrap().content else { panic!("vector") };
         let saved_obj = saved.artwork.vectors.get(vec_handle).unwrap();
         let Record::Text(saved_text) = saved_obj.record(saved_obj.find(item).unwrap()).unwrap() else { panic!("text") };
         let TextState::Editable { story: saved_story, .. } = saved_text.state() else { panic!("editable") };
         assert_eq!(crate::session::text_letters::char_style_at(saved_story, 0).size, Some(64.0), "save writes clean document without uncommitted preview");
-        s.complete_document_request(save_id, Ok(true)).unwrap();
+        let fp = crate::DestinationFingerprint::read(&b"text"[..]).unwrap();
+        let location = DocumentLocation { uri: "file:///text.capy".into(), name: "text.capy".into() };
+        s.complete_save(save_id, Some(crate::Place::Outside(location)), crate::FileOutcome::Verified(fp), None).unwrap();
         assert!(!s.state.document_file.modified, "document is clean right after save");
         assert!(s.text_edits.has_pending(), "save does not drop waiting edit");
 

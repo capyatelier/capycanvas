@@ -186,6 +186,7 @@ impl PaintedSelections {
     pub fn clear_marks(&mut self) { self.marks.clear(); }
     pub fn busy(&self) -> bool { !self.gestures.is_empty() }
     pub fn has_contact(&self) -> bool { self.gestures.back().is_some_and(|g| !g.ended) }
+    pub fn has_ended(&self) -> bool { self.gestures.iter().any(|g| g.ended) }
     pub fn has_snap(&self) -> bool { self.gestures.iter().any(|g| g.snap.is_some()) }
     pub fn snap_lifted(&self) -> bool { self.gestures.iter().any(|g| g.ended && g.snap.is_some()) }
     pub fn marks_for(&self, version: layer_core::raster::ContentVersion) -> Option<Vec<Arc<painted_looks::PaintedStroke>>> {
@@ -703,7 +704,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn snap_waited_on(&self) -> bool {
         self.painted_selections.gestures.len() > 1
             || self.deferred_edits.iter().any(|edit| !self.deferred_edit_retired(edit))
-            || self.files.close_after
+            || self.is_closing_document()
             || self.files.pending.is_some()
             || self.switch_contacts.request.strong_count() > 0
             || self.drawing_switch_pending

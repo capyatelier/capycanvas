@@ -3,7 +3,7 @@ pub mod legacy_import;
 
 use crate::recovery::{ClaimedWindow, ListCheck, Notice, Opening, Pending, PublishKind, RecoveryWindow, SessionThread, SweepHost, WindowHost};
 use crate::session_stores::SessionStores;
-use layer_core::{PortableId, package::{session_store::{MetadataStore, SessionStore, StoreHint, SweepClaim, check_store_key, holds_checkpoint_io}, store_io::FileTransport}};
+use layer_core::{PortableId, package::{session_store::{MetadataSnapshot, MetadataStore, SessionStore, StoreHint, SweepClaim, check_store_key, holds_checkpoint_io}, store_io::FileTransport}};
 use layer_ui::session_recovery::{MAX_MANIFEST_BYTES, SessionDrawing, SessionManifest, away::AwayList, import::merge_window};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -30,6 +30,7 @@ pub trait WebStoreHost: SessionThread + Clone + 'static {
     fn list_directories<'a>(&'a self, name: &'a str) -> Pending<'a, Result<Vec<String>, String>>;
     fn read_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>>;
     fn claim_window<'a>(&'a self, key: &'a str, transient: Option<Arc<AtomicBool>>) -> Pending<'a, Result<Option<Arc<dyn FileTransport>>, String>>;
+    fn read_window<'a>(&'a self, key: &'a str) -> Pending<'a, Result<MetadataSnapshot, String>>;
     fn claim_drawing<'a>(&'a self, key: &'a str) -> Pending<'a, Result<Option<DrawingGuard>, String>>;
     fn claim_lists_gate<'a>(&'a self) -> Pending<'a, Result<Option<Arc<dyn FileTransport>>, String>>;
 }
@@ -43,6 +44,9 @@ impl WebStoreHost for BrowserWebStore {
     fn read_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> { Box::pin(transport::read_heads(skip)) }
     fn claim_window<'a>(&'a self, key: &'a str, transient: Option<Arc<AtomicBool>>) -> Pending<'a, Result<Option<Arc<dyn FileTransport>>, String>> {
         Box::pin(async move { transport::observed_transport(&format!("windows/{key}"), transient).await })
+    }
+    fn read_window<'a>(&'a self, key: &'a str) -> Pending<'a, Result<MetadataSnapshot, String>> {
+        Box::pin(async move { transport::read_metadata(&format!("windows/{key}"), WINDOW_BYTES).await })
     }
     fn claim_drawing<'a>(&'a self, key: &'a str) -> Pending<'a, Result<Option<DrawingGuard>, String>> {
         Box::pin(async move { Ok(transport::transport_with_lease(&format!("drawings/{key}")).await?.map(|(io, lease)| DrawingGuard { io, lease })) })
@@ -190,7 +194,15 @@ async fn confirmed_lists<W: WebStoreHost>(web: &W, away_io: &Arc<dyn FileTranspo
     let mut names = AwayList::read(&away).await?.names(None)?;
     for other in web.list_directories("windows").await? {
         if other == own_window { continue; }
-        let Some(win_io) = web.claim_window(&other, None).await? else { if strict { return Ok(ListCheck::Busy); } else { continue; } };
+        let Some(win_io) = web.claim_window(&other, None).await? else {
+            if strict {
+                let window = web.read_window(&other).await?;
+                let lists = window.contents().and_then(|lists| lists.into_iter().map(|list| SessionManifest::parse(list).ok()).collect::<Option<Vec<_>>>());
+                let Some(lists) = lists else { return Ok(ListCheck::Busy) };
+                names.extend(lists.into_iter().flat_map(|list| list.drawings).map(|drawing| drawing.key));
+            }
+            continue;
+        };
         let store = MetadataStore::new(win_io, WINDOW_BYTES);
         if store.is_set_aside().await? { if strict { return Ok(ListCheck::Blocked); } else { continue; } }
         store.confirm().await?;

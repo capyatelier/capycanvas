@@ -1,7 +1,6 @@
 pub mod conflicts;
 pub mod import_batch;
 pub mod naming;
-pub mod schedule;
 pub mod starter;
 pub mod trash;
 
@@ -22,10 +21,6 @@ pub use naming::{
     default_stack_name, is_forbidden_char, is_listed_folder, is_reserved_windows_name, next_untitled_name,
     next_untitled_number, sanitize_name, stack_join, stack_leaf, stack_parent, stack_rebase, stack_within,
     unique_name, validate_drawing_name, validate_name, validate_stack_name, validate_stack_path,
-};
-pub use schedule::{
-    GALLERY_IDLE_SAVE_MS, GalleryLeaveAction, GallerySaveSchedule, GallerySaveTrigger,
-    GalleryWriteDisposition, GalleryWriteOutcome,
 };
 pub use starter::{STARTER_DRAWINGS, StarterDrawing};
 pub use trash::{
@@ -165,6 +160,18 @@ impl GalleryRef {
 
     pub fn is_pending(&self) -> bool {
         self.entry.0.starts_with(".pending-")
+    }
+
+    pub fn discarded(key: &str, at_ms: u64) -> Self {
+        Self { folder: FolderId::primary(), entry: GalleryEntryId(format!(".discarded-{at_ms}-{key}")) }
+    }
+
+    pub fn is_discarded(&self) -> bool {
+        self.entry.0.starts_with(".discarded-")
+    }
+
+    pub fn has_file(&self) -> bool {
+        !self.is_pending() && !self.is_discarded()
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -307,7 +314,7 @@ impl<'a> GalleryDropTarget<'a> {
         match &entry.kind {
             GallerySidebarKind::Location { folder, .. } => Some(Self::Location(folder.as_ref())),
             GallerySidebarKind::Folder { folder, name } => Some(Self::Folder { folder: folder.as_ref(), name }),
-            GallerySidebarKind::AddFolder | GallerySidebarKind::Trash => None,
+            GallerySidebarKind::AddFolder | GallerySidebarKind::Unsaved | GallerySidebarKind::Trash => None,
         }
     }
 }
@@ -318,6 +325,7 @@ pub enum GallerySidebarKind {
     Location { folder: Option<FolderId>, removable: bool },
     Folder { folder: Option<FolderId>, name: String },
     AddFolder,
+    Unsaved,
     Trash,
 }
 
@@ -395,7 +403,14 @@ pub enum GalleryRoute {
     #[default]
     Root,
     Stack { name: String },
+    Unsaved { back: Box<GalleryRoute> },
     Trash,
+}
+
+impl GalleryRoute {
+    pub fn is_unsaved(&self) -> bool {
+        matches!(self, Self::Unsaved { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -465,6 +480,12 @@ impl LastView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum GalleryStatus {
+    Open,
+    Unsaved,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryDrawing {
     pub id: GalleryRef,
@@ -486,12 +507,82 @@ pub struct GalleryDrawing {
     pub importing: bool,
 }
 
+impl GalleryDrawing {
+    pub fn discarded(key: &str, at_ms: u64, name: String, canvas_size: Option<[u32; 2]>, bytes: u64) -> Self {
+        Self {
+            id: GalleryRef::discarded(key, at_ms), name, canvas_size, bytes,
+            modified_ms: at_ms, deleted_ms: Some(at_ms), on_this_device: true,
+            stack: None, cloud: CloudState::Local, open_tab: None, original_stack: None,
+            has_import_report: false, has_import_notes: false, importing: false,
+        }
+    }
+
+    pub fn tab_ref(tab: u64) -> GalleryRef {
+        GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId(format!(".pending-tab-{tab}.capy")) }
+    }
+
+    pub fn in_tab(tab: u64, file: &crate::DocumentFileState, canvas_size: [u32; 2], localization: &Localizer) -> Self {
+        let label = crate::DocumentTabLabel::new(tab, file, localization);
+        let place = file.location.as_ref().map_or(label.location, |at| {
+            at.local_path().and_then(|path| Some(path.parent()?.file_name()?.to_string_lossy().into_owned())).unwrap_or_else(|| at.name.clone())
+        });
+        Self {
+            id: Self::tab_ref(tab),
+            name: label.title,
+            stack: Some(place),
+            canvas_size: Some(canvas_size),
+            modified_ms: 0,
+            bytes: 0,
+            cloud: CloudState::Local,
+            on_this_device: false,
+            open_tab: Some(tab),
+            deleted_ms: None,
+            original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: false,
+        }
+    }
+
+    fn status(&self, unsaved_tabs: &[UnsavedTab]) -> Option<GalleryStatus> {
+        self.open_tab.map(|_| if self.unsaved_version(unsaved_tabs).is_some() { GalleryStatus::Unsaved } else { GalleryStatus::Open })
+    }
+
+    fn unsaved_version(&self, unsaved_tabs: &[UnsavedTab]) -> Option<PictureVersion> {
+        self.open_tab.and_then(|open| unsaved_tabs.iter().find(|tab| tab.card.open_tab == Some(open))).map(|tab| tab.version)
+    }
+
+    pub fn picture_version(&self, unsaved_tabs: &[UnsavedTab]) -> Option<PictureVersion> {
+        let file = || (self.id.has_file() && !self.importing).then_some(PictureVersion::File { modified_ms: self.modified_ms, bytes: self.bytes });
+        self.unsaved_version(unsaved_tabs).or_else(file)
+    }
+
+    pub fn thumb(&self, unsaved_tabs: &[UnsavedTab]) -> Option<GalleryThumb> { TileMember::Drawing(self).thumb(unsaved_tabs) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsavedTab {
+    pub card: GalleryDrawing,
+    pub saving: bool,
+    pub version: PictureVersion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PictureVersion {
+    File { modified_ms: u64, bytes: u64 },
+    Tab { drawing: u64, revision: u64 },
+}
+
+impl PictureVersion {
+    pub fn of_tab(file: &crate::DocumentFileState) -> Self { Self::Tab { drawing: file.drawing, revision: file.revision } }
+    pub fn file(self) -> Option<(u64, u64)> { if let Self::File { modified_ms, bytes } = self { Some((modified_ms, bytes)) } else { None } }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryThumb {
     #[serde(flatten)]
     pub id: GalleryRef,
-    pub modified_ms: u64,
-    pub bytes: u64,
+    pub version: PictureVersion,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,7 +596,7 @@ pub struct GalleryStack {
     #[serde(default)]
     pub behind: Vec<(GalleryThumb, Option<[u32; 2]>)>,
     pub modified_ms: u64,
-    pub has_open_tab: bool,
+    pub status: Option<GalleryStatus>,
     pub has_on_this_device: bool,
 }
 
@@ -541,15 +632,15 @@ impl<'a> TileMember<'a> {
         }
     }
 
-    fn bytes(self) -> u64 {
+    fn picture_version(self, unsaved_tabs: &[UnsavedTab]) -> Option<PictureVersion> {
         match self {
-            Self::Drawing(drawing) => drawing.bytes,
-            Self::File(file) => file.bytes,
+            Self::Drawing(drawing) => drawing.picture_version(unsaved_tabs),
+            Self::File(file) => Some(PictureVersion::File { modified_ms: file.modified_ms, bytes: file.bytes }),
         }
     }
 
-    fn thumb(self) -> GalleryThumb {
-        GalleryThumb { id: self.id().clone(), modified_ms: self.modified_ms(), bytes: self.bytes() }
+    fn thumb(self, unsaved_tabs: &[UnsavedTab]) -> Option<GalleryThumb> {
+        Some(GalleryThumb { id: self.id().clone(), version: self.picture_version(unsaved_tabs)? })
     }
 
     fn name(self) -> &'a str {
@@ -582,6 +673,8 @@ impl<'a> TileMember<'a> {
 }
 
 impl GalleryImportable {
+    pub fn thumb(&self) -> Option<GalleryThumb> { TileMember::File(self).thumb(&[]) }
+
     pub fn file_name(&self) -> &str {
         self.id.entry.file_name()
     }
@@ -602,17 +695,9 @@ impl GalleryImportable {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct GallerySaving {
-    #[serde(skip)] pub key: DrawingKey,
-    pub name: String, pub stack: Option<String>, pub folder: FolderId,
-    pub canvas_size: Option<[u32; 2]>, pub modified_ms: u64, pub on_this_device: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GalleryItem {
     Drawing(GalleryDrawing),
-    Saving(GallerySaving),
     Stack(GalleryStack),
     Importable(GalleryImportable),
 }
@@ -622,14 +707,13 @@ impl GalleryItem {
         match self {
             Self::Drawing(drawing) => Some(GalleryItemKey::Drawing { target: drawing.id.clone() }),
             Self::Stack(stack) => Some(GalleryItemKey::Folder { name: stack.path.clone() }),
-            Self::Saving(_) | Self::Importable(_) => None,
+            Self::Importable(_) => None,
         }
     }
 
     pub fn modified_ms(&self) -> u64 {
         match self {
             Self::Drawing(drawing) => drawing.modified_ms,
-            Self::Saving(saving) => saving.modified_ms,
             Self::Stack(stack) => stack.modified_ms,
             Self::Importable(file) => file.modified_ms,
         }
@@ -638,7 +722,6 @@ impl GalleryItem {
     pub fn name(&self) -> &str {
         match self {
             Self::Drawing(drawing) => &drawing.name,
-            Self::Saving(saving) => &saving.name,
             Self::Stack(stack) => &stack.name,
             Self::Importable(file) => file.file_name(),
         }
@@ -648,7 +731,15 @@ impl GalleryItem {
         match self {
             Self::Drawing(drawing) => Some((&drawing.id, drawing.canvas_size)),
             Self::Importable(file) => Some((&file.id, file.preview_size)),
-            Self::Saving(_) | Self::Stack(_) => None,
+            Self::Stack(_) => None,
+        }
+    }
+
+    pub fn thumb(&self, unsaved_tabs: &[UnsavedTab]) -> Option<GalleryThumb> {
+        match self {
+            Self::Drawing(drawing) => drawing.thumb(unsaved_tabs),
+            Self::Importable(file) => file.thumb(),
+            Self::Stack(_) => None,
         }
     }
 }
@@ -657,7 +748,7 @@ pub fn new_folder_action(route: &GalleryRoute, location: Option<FolderId>) -> Op
     let parent = match route {
         GalleryRoute::Stack { name } => Some(name.clone()),
         GalleryRoute::Root => None,
-        GalleryRoute::Trash => return None,
+        GalleryRoute::Unsaved { .. } | GalleryRoute::Trash => return None,
     };
     parent
         .as_deref()
@@ -674,6 +765,15 @@ pub struct GalleryImportFilePromptView {
     pub message: String,
     pub confirm_label: String,
     pub cancel_label: String,
+    pub destructive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GalleryDiscardPrompt {
+    pub id: u64,
+    pub tabs: Vec<(u64, crate::EditorStamp)>,
+    pub name: String,
+    pub never_saved: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -766,9 +866,9 @@ impl GalleryItemKey {
 pub enum GalleryAction {
     OpenScreen,
     ReturnToCanvas,
-    SaveActive,
     OpenDrawing { target: GalleryRef },
     EnterStack { name: String },
+    EnterUnsaved,
     EnterTrash,
     LeaveStack,
     SelectLocation { folder: Option<FolderId> },
@@ -833,6 +933,12 @@ pub enum GalleryAction {
         #[serde(default)]
         id: u64,
     },
+    Save { targets: Vec<GalleryRef> },
+    SaveAll,
+    CancelSaves,
+    DiscardChanges { targets: Vec<GalleryRef> },
+    ConfirmDiscard { id: u64 },
+    CancelDiscard { id: u64 },
     Duplicate { targets: Vec<GalleryRef> },
     DuplicateSelected,
     Stack { targets: Vec<GalleryRef>, into_stack: Option<String> },
@@ -885,10 +991,14 @@ pub struct GalleryState {
     #[serde(default)]
     pub subdirectories: Vec<(FolderId, String)>,
     pub drawings: Vec<GalleryDrawing>,
+    #[serde(skip)]
+    pub discarded: Option<Result<Vec<GalleryDrawing>, String>>,
     #[serde(default)]
     pub importables: Vec<GalleryImportable>,
     #[serde(default)]
     pub pending_drawings: Vec<GalleryDrawing>,
+    #[serde(skip)]
+    pub unsaved_tabs: Vec<UnsavedTab>,
     #[serde(default)]
     pub listed: bool,
     #[serde(default)]
@@ -901,6 +1011,8 @@ pub struct GalleryState {
     pub safari_notice_dismissed: bool,
     pub banner: Option<GalleryAccessState>,
     #[serde(skip)]
+    pub save_progress: Option<[usize; 2]>,
+    #[serde(skip)]
     pub import_progress: Option<GalleryImportProgressState>,
     #[serde(skip)]
     pub import_summary: Option<GalleryImportSummaryState>,
@@ -908,6 +1020,8 @@ pub struct GalleryState {
     pub import_file_prompt: Option<GalleryRef>,
     #[serde(skip)]
     pub copy_file_prompt: Option<String>,
+    #[serde(skip)]
+    pub discard_prompt: Option<GalleryDiscardPrompt>,
     #[serde(skip)]
     pub next_rename_id: u64,
     #[serde(skip)]
@@ -919,9 +1033,7 @@ pub struct GalleryState {
     #[serde(skip)]
     pub order: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
-    pub unavailable_thumbs: BTreeMap<GalleryRef, (u64, u64)>,
-    #[serde(skip)]
-    pub sort_ranks: BTreeMap<GalleryRef, u64>,
+    pub unavailable_thumbs: BTreeMap<GalleryRef, PictureVersion>,
     pub files: GalleryFiles,
 }
 
@@ -933,11 +1045,16 @@ pub struct GalleryView {
     pub path: Vec<GalleryPathSegment>,
     pub sidebar: Vec<GallerySidebarEntry>,
     pub items: Vec<GalleryItem>,
+    pub places: BTreeMap<GalleryRef, String>,
+    pub unsaved_tabs: Vec<UnsavedTab>,
     pub empty: bool,
     pub select_mode: bool,
     pub selected: BTreeSet<GalleryRef>,
     pub selected_folders: BTreeSet<String>,
     pub selected_count: usize,
+    pub selected_unsaved: Vec<GalleryRef>,
+    pub saving: Vec<GalleryRef>,
+    pub saving_several: bool,
     pub bulk_actions: Vec<GalleryBulkAction>,
     pub rename: Option<GalleryRenameDraft>,
     pub banner: Option<GalleryBannerView>,
@@ -946,6 +1063,7 @@ pub struct GalleryView {
     pub import_file_prompt: Option<GalleryImportFilePromptView>,
     pub can_return_to_canvas: bool,
     pub trash_note: Option<String>,
+    pub trash_complete: bool,
     pub capabilities: GalleryCapabilities,
     pub move_to_primary_label: Option<String>,
     pub active_drawing: Option<GalleryRef>,
@@ -953,7 +1071,7 @@ pub struct GalleryView {
     pub active_paper_color: Option<[f32; 4]>,
     pub opening: Option<GalleryRef>,
     #[serde(skip)] pub ref_keys: Arc<BTreeMap<GalleryRef, DrawingKey>>,
-    #[serde(skip)] pub live_textures: BTreeMap<DrawingKey, u64>,
+    #[serde(skip)] pub left_picture: Option<(DrawingKey, u64)>,
     #[serde(skip)] pub paper_colors: BTreeMap<DrawingKey, [f32; 4]>,
     #[serde(skip)] pub parked_views: BTreeMap<DrawingKey, crate::SessionCamera>,
     #[serde(skip)] pub flight: Option<GalleryFlight>,
@@ -967,18 +1085,21 @@ impl GalleryView {
     pub fn item_key(&self, item: &GalleryItem) -> Option<DrawingKey> {
         match item {
             GalleryItem::Drawing(d) => self.key_for(&d.id),
-            GalleryItem::Saving(s) => Some(s.key),
             GalleryItem::Importable(f) => self.key_for(&f.id),
             GalleryItem::Stack(_) => None,
         }
     }
-    pub fn live_texture(&self, key: DrawingKey) -> Option<u64> { self.live_textures.get(&key).copied() }
+    pub fn status(&self, item: &GalleryItem) -> Option<GalleryStatus> {
+        match item {
+            GalleryItem::Drawing(drawing) => drawing.status(&self.unsaved_tabs),
+            GalleryItem::Stack(folder) => folder.status,
+            GalleryItem::Importable(_) => None,
+        }
+    }
+    pub fn left_picture(&self, key: DrawingKey) -> Option<u64> { self.left_picture.filter(|&(left, _)| left == key).map(|(_, texture)| texture) }
     pub fn paper_color(&self, key: DrawingKey) -> Option<[f32; 4]> { self.paper_colors.get(&key).copied() }
     pub fn opening_camera(&self, key: DrawingKey, window: &crate::Camera, document: [u32; 2], fit: crate::Fit) -> crate::Camera {
         self.parked_views.get(&key).and_then(|view| view.restore(window).ok()).unwrap_or_else(|| window.opening(document, fit))
-    }
-    pub fn borrowed_whole(&self, key: DrawingKey) -> Option<u64> {
-        self.flight.as_ref().filter(|f| f.direction == GalleryFlightDirection::Close && f.target.key() == Some(key)).and_then(|f| f.whole)
     }
 
     pub fn title(&self) -> &str {
@@ -986,10 +1107,32 @@ impl GalleryView {
     }
 
     pub fn more_menu(&self, localization: &Localizer) -> ContextMenu {
+        if self.route.is_unsaved() {
+            return self.unsaved_menu(localization);
+        }
+        let unsaved = gallery_command(unsaved_title(self.unsaved_tabs.len(), localization), true, GalleryAction::EnterUnsaved);
         ContextMenu {
             title: localization.text(MessageId::COMMON_MORE).to_string(),
-            sections: vec![vec![self.import_item(localization)], self.files_items(localization)],
+            sections: vec![vec![unsaved, self.save_all_item(localization)], vec![self.import_item(localization)], self.files_items(localization)],
         }
+    }
+
+    pub fn unsaved_menu(&self, localization: &Localizer) -> ContextMenu {
+        ContextMenu { title: localization.text(MessageId::GALLERY_UNSAVED).to_string(), sections: vec![vec![self.save_all_item(localization)]] }
+    }
+
+    pub fn can_save_all(&self) -> bool { !self.saving_several && self.saving.len() < self.unsaved_tabs.len() }
+
+    fn save_all_item(&self, localization: &Localizer) -> ContextMenuItem {
+        gallery_command(localization.text(MessageId::GALLERY_SAVE_ALL), self.can_save_all(), GalleryAction::SaveAll)
+    }
+
+    fn save_items(&self, unsaved: &[GalleryRef], localization: &Localizer) -> Vec<ContextMenuItem> {
+        let saving = unsaved.iter().filter(|drawing| self.saving.contains(drawing)).count();
+        vec![
+            gallery_command(localization.text(MessageId::COMMAND_SAVE_DOCUMENT), saving < unsaved.len() && (unsaved.len() == 1 || !self.saving_several), GalleryAction::Save { targets: unsaved.to_vec() }),
+            gallery_command(localization.text(MessageId::DOCUMENTS_DISCARD), saving == 0 && !unsaved.is_empty(), GalleryAction::DiscardChanges { targets: unsaved.to_vec() }),
+        ]
     }
 
     pub fn import_menu(&self, localization: &Localizer) -> ContextMenu {
@@ -1034,8 +1177,9 @@ impl GalleryView {
             .collect()
     }
 
-    pub fn bulk_overflow_menu(&self, localization: &Localizer) -> ContextMenu {
-        let primary = self.bulk_actions.iter().filter_map(|bulk| {
+    pub fn bulk_overflow_menu(&self, wide: bool, localization: &Localizer) -> ContextMenu {
+        let save = self.save_items(&self.selected_unsaved, localization);
+        let primary: Vec<_> = self.bulk_actions.iter().filter_map(|bulk| {
             let action = match bulk.kind {
                 GalleryBulkActionKind::Duplicate => GalleryAction::DuplicateSelected,
                 GalleryBulkActionKind::MoveToPrimary => GalleryAction::MoveSelectedToPrimary,
@@ -1056,7 +1200,7 @@ impl GalleryView {
         }];
         ContextMenu {
             title: localization.text(MessageId::COMMON_MORE).to_string(),
-            sections: vec![primary, select_all],
+            sections: if wide { vec![save] } else { [save, primary, select_all].into_iter().filter(|items| !items.is_empty()).collect() },
         }
     }
 
@@ -1082,7 +1226,7 @@ impl GalleryView {
     }
 
     pub fn drop_action(&self, items: &[GalleryItemKey], target: GalleryDropTarget<'_>) -> Option<GalleryAction> {
-        if matches!(self.route, GalleryRoute::Trash) || items.is_empty() {
+        if matches!(self.route, GalleryRoute::Unsaved { .. } | GalleryRoute::Trash) || items.is_empty() {
             return None;
         }
         let targets: Vec<GalleryRef> = items
@@ -1096,7 +1240,7 @@ impl GalleryView {
             GalleryDropTarget::Location(None) => match (&self.active_location, &self.route) {
                 (Some(_), _) => Some(GalleryAction::MoveToLocation { targets, folder: FolderId::primary() }),
                 (None, GalleryRoute::Stack { .. }) => Some(GalleryAction::Stack { targets, into_stack: Some(String::new()) }),
-                (None, GalleryRoute::Root | GalleryRoute::Trash) => None,
+                (None, _) => None,
             },
             GalleryDropTarget::Location(Some(folder)) => {
                 (self.active_location.as_ref() != Some(folder) || !matches!(self.route, GalleryRoute::Root))
@@ -1127,6 +1271,9 @@ impl GalleryView {
         if matches!(self.route, GalleryRoute::Trash) {
             return self.trash_context_menu(localization);
         }
+        if self.route.is_unsaved() {
+            return self.unsaved_menu(localization);
+        }
         let cmd = |label: String, action: GalleryAction| {
             ContextMenuItem::command(label, UiAction::Gallery { action })
         };
@@ -1153,6 +1300,7 @@ impl GalleryView {
     pub fn current_folder_menu(&self, platform: Platform, localization: &Localizer) -> Option<ContextMenu> {
         match &self.route {
             GalleryRoute::Stack { name } => self.folder_menu(name, platform, localization),
+            GalleryRoute::Unsaved { .. } => Some(self.unsaved_menu(localization)),
             GalleryRoute::Trash => Some(self.trash_context_menu(localization)),
             GalleryRoute::Root => Some(self.location_context_menu(
                 self.title().to_owned(),
@@ -1250,6 +1398,7 @@ impl GalleryView {
         Some(ContextMenu {
             title: self.title().to_owned(),
             sections: vec![
+                self.save_items(&self.selected_unsaved, localization),
                 vec![
                     move_item,
                     cmd(localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(), GalleryAction::DuplicateSelected, self.bulk_enabled(GalleryBulkActionKind::Duplicate)),
@@ -1266,7 +1415,7 @@ impl GalleryView {
         ContextMenu {
             title: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
             sections: vec![vec![ContextMenuItem {
-                enabled: has_items,
+                enabled: has_items && self.trash_complete,
                 ..ContextMenuItem::command(
                     localization.text(MessageId::GALLERY_ACTION_EMPTY_DELETED).to_string(),
                     UiAction::Gallery { action: GalleryAction::EmptyTrash },
@@ -1292,12 +1441,9 @@ impl GalleryView {
         localization: &Localizer,
     ) -> Option<ContextMenu> {
         if self.select_mode && self.selected_count > 1 {
-            return self.selection_context_menu(platform, localization);
+            return if self.route.is_unsaved() { Some(self.bulk_overflow_menu(false, localization)) } else { self.selection_context_menu(platform, localization) };
         }
         let item = self.items.get(index)?;
-        if matches!(item, GalleryItem::Saving(_)) {
-            return None;
-        }
         let folders = self.available_folder_names();
         let mut menu = build_item_context_menu(
             item,
@@ -1308,13 +1454,20 @@ impl GalleryView {
             self.active_location.as_ref(),
             localization,
         );
+        if let GalleryItem::Drawing(drawing) = item && drawing.deleted_ms.is_none() {
+            let unsaved = (self.status(item) == Some(GalleryStatus::Unsaved)).then(|| drawing.id.clone());
+            menu.sections[0].extend(self.save_items(unsaved.as_slice(), localization));
+        }
         if self.select_mode
             && let GalleryItem::Stack(stack) = item
             && self.selected_folders.contains(&stack.path)
             && let Some(selection) = self.selection_context_menu(platform, localization)
-            && let Some(bulk) = selection.sections.into_iter().next()
+            && let Some(bulk) = selection.sections.into_iter().nth(1)
         {
             menu.sections.insert(1, bulk);
+        }
+        if self.route.is_unsaved() {
+            menu.sections.truncate(1);
         }
         Some(menu)
     }
@@ -1379,6 +1532,16 @@ pub fn new_drawing_menu(
     }
 }
 
+fn gallery_command(label: impl AsRef<str>, enabled: bool, action: GalleryAction) -> ContextMenuItem {
+    ContextMenuItem { enabled, ..ContextMenuItem::command(label.as_ref().to_owned(), UiAction::Gallery { action }) }
+}
+
+fn unsaved_title(count: usize, localization: &Localizer) -> String {
+    let mut args = FluentArgs::new();
+    args.set("count", count);
+    localization.format(MessageId::GALLERY_UNSAVED_COUNT, &args)
+}
+
 pub fn show_in_files_label(platform: Platform, localization: &Localizer) -> std::sync::Arc<str> {
     localization.text(match platform {
         Platform::Mac => MessageId::GALLERY_ACTION_SHOW_IN_FINDER,
@@ -1424,7 +1587,6 @@ pub fn gallery_item_a11y_label(item: &GalleryItem, localization: &Localizer) -> 
             }
             None => drawing.name.clone(),
         },
-        GalleryItem::Saving(saving) => saving.name.clone(),
         GalleryItem::Stack(stack) => {
             let mut args = FluentArgs::new();
             args.set("name", stack.name.as_str());
@@ -1445,9 +1607,13 @@ impl GalleryState {
             ScreenMode::Canvas => LastView::Canvas,
             ScreenMode::Gallery => LastView::Gallery {
                 location: self.active_location.clone(),
-                route: self.route.clone(),
+                route: self.folder_route().clone(),
             },
         }
+    }
+
+    fn folder_route(&self) -> &GalleryRoute {
+        if let GalleryRoute::Unsaved { back } = &self.route { back } else { &self.route }
     }
 
     pub fn open_last_view(&mut self, view: &LastView) {
@@ -1513,7 +1679,7 @@ impl GalleryState {
 
     pub fn path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
         let mut path = match self.route {
-            GalleryRoute::Trash => Vec::new(),
+            GalleryRoute::Unsaved { .. } | GalleryRoute::Trash => Vec::new(),
             _ => self.root_path(localization),
         };
         match &self.route {
@@ -1528,6 +1694,7 @@ impl GalleryState {
                     });
                 }
             }
+            GalleryRoute::Unsaved { .. } => path.push(GalleryPathSegment { label: unsaved_title(self.unsaved_tabs.len(), localization), link: None }),
             GalleryRoute::Trash => path.push(GalleryPathSegment {
                 label: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
                 link: None,
@@ -1605,6 +1772,15 @@ impl GalleryState {
                 kind: GallerySidebarKind::AddFolder,
             });
         }
+        entries.push(GallerySidebarEntry {
+            label: localization.text(MessageId::GALLERY_UNSAVED).to_string(),
+            subtitle: None,
+            count: Some(self.unsaved_tabs.len()),
+            active: self.route.is_unsaved(),
+            unavailable: false,
+            depth: 0,
+            kind: GallerySidebarKind::Unsaved,
+        });
         entries.push(GallerySidebarEntry {
             label: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
             subtitle: None,
@@ -1693,7 +1869,24 @@ impl GalleryState {
                     .iter()
                     .any(|saved| saved.deleted_ms.is_none() && saved.open_tab == Some(tab_id))
             }) && !self.drawings.iter().any(|saved| saved.id == pending.id)
-        }))
+        })).chain(self.discarded.iter().flatten().flatten())
+    }
+
+    pub fn trash_complete(&self) -> bool {
+        self.listed && matches!(self.discarded, Some(Ok(_)))
+    }
+
+    pub fn unsaved_drawings(&self) -> impl Iterator<Item = &GalleryDrawing> {
+        self.unsaved_tabs.iter().map(|tab| {
+            self.effective_drawings().find(|card| card.deleted_ms.is_none() && card.open_tab == tab.card.open_tab).unwrap_or(&tab.card)
+        })
+    }
+
+    fn place(&self, drawing: &GalleryDrawing, localization: &Localizer) -> Option<String> {
+        drawing.stack.as_deref().map(|path| path.replace('/', " / ")).or_else(|| {
+            let folder = self.folders.iter().find(|folder| folder.id == drawing.id.folder)?;
+            folder.kind.root_path(localization).pop().map(|segment| segment.label)
+        })
     }
 
     pub fn has_non_trashed_drawings(&self) -> bool {
@@ -1701,7 +1894,7 @@ impl GalleryState {
     }
 
     pub fn trash_count(&self) -> usize {
-        self.drawings.iter().filter(|drawing| drawing.deleted_ms.is_some()).count()
+        self.effective_drawings().filter(|drawing| drawing.deleted_ms.is_some()).count()
     }
 
     fn importables_in(&self, stack: Option<&str>) -> Vec<GalleryItem> {
@@ -1751,6 +1944,15 @@ impl GalleryState {
         self.copy_file_prompt.take()
     }
 
+    pub fn open_discard_prompt(&mut self, tabs: Vec<(u64, crate::EditorStamp)>, name: String, never_saved: bool) {
+        self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
+        self.discard_prompt = Some(GalleryDiscardPrompt { id: self.next_prompt_id, tabs, name, never_saved });
+    }
+
+    pub fn take_discard_prompt(&mut self, id: u64) -> Option<Vec<(u64, crate::EditorStamp)>> {
+        self.discard_prompt.take_if(|prompt| prompt.id == id).map(|prompt| prompt.tabs)
+    }
+
     pub fn import_file_prompt_view(&self, localization: &Localizer) -> Option<GalleryImportFilePromptView> {
         let cancel_label = localization.text(MessageId::COMMON_CANCEL).to_string();
         if let Some(name) = &self.copy_file_prompt {
@@ -1762,6 +1964,23 @@ impl GalleryState {
                 message: name.clone(),
                 confirm_label: localization.text(MessageId::COMMON_CHOOSE_FILE).to_string(),
                 cancel_label,
+                destructive: false,
+            });
+        }
+        if let Some(prompt) = &self.discard_prompt {
+            let mut args = FluentArgs::new();
+            args.set("name", prompt.name.as_str());
+            args.set("count", prompt.tabs.len());
+            let title = if prompt.tabs.len() == 1 { MessageId::GALLERY_CONFIRM_DISCARD } else { MessageId::GALLERY_CONFIRM_DISCARD_COUNT };
+            return Some(GalleryImportFilePromptView {
+                dialog: crate::DialogIntent::alert(),
+                confirm: GalleryAction::ConfirmDiscard { id: prompt.id },
+                cancel: GalleryAction::CancelDiscard { id: prompt.id },
+                title: localization.format(title, &args),
+                message: if prompt.never_saved { localization.text(MessageId::GALLERY_CONFIRM_DISCARD_NEW).to_string() } else { String::new() },
+                confirm_label: localization.text(MessageId::DOCUMENTS_DISCARD).to_string(),
+                cancel_label,
+                destructive: true,
             });
         }
         let target = self.import_file_prompt.as_ref()?;
@@ -1779,6 +1998,7 @@ impl GalleryState {
             message: localization.text(MessageId::GALLERY_IMPORT_FILE_BODY).to_string(),
             confirm_label: localization.text(MessageId::COMMON_IMPORT).to_string(),
             cancel_label,
+            destructive: false,
         })
     }
 
@@ -1828,12 +2048,12 @@ impl GalleryState {
     pub fn shown_stack(&self) -> Option<&str> {
         match &self.route {
             GalleryRoute::Stack { name } => Some(name),
-            GalleryRoute::Root | GalleryRoute::Trash => None,
+            GalleryRoute::Root | GalleryRoute::Unsaved { .. } | GalleryRoute::Trash => None,
         }
     }
 
     fn order_scope(&self) -> Option<String> {
-        (!matches!(self.route, GalleryRoute::Trash)).then(|| self.order_scope_at(self.shown_stack()))
+        (!matches!(self.route, GalleryRoute::Unsaved { .. } | GalleryRoute::Trash)).then(|| self.order_scope_at(self.shown_stack()))
     }
 
     fn order_scope_at(&self, at: Option<&str>) -> String {
@@ -1897,16 +2117,14 @@ impl GalleryState {
         self.order != before
     }
 
-    pub fn visible_items(&self) -> Vec<GalleryItem> { self.visible_items_with_saving(&[]) }
-
-    pub fn visible_items_with_saving(&self, saving: &[GallerySaving]) -> Vec<GalleryItem> {
+    pub fn visible_items(&self) -> Vec<GalleryItem> {
         match &self.route {
-            GalleryRoute::Root => self.items_at(None, saving),
-            GalleryRoute::Stack { name } => self.items_at(Some(name), saving),
+            GalleryRoute::Root => self.items_at(None),
+            GalleryRoute::Stack { name } => self.items_at(Some(name)),
+            GalleryRoute::Unsaved { .. } => self.unsaved_drawings().cloned().map(GalleryItem::Drawing).collect(),
             GalleryRoute::Trash => {
                 let mut trashed: Vec<_> = self
-                    .drawings
-                    .iter()
+                    .effective_drawings()
                     .filter(|d| d.deleted_ms.is_some())
                     .cloned()
                     .collect();
@@ -1922,49 +2140,40 @@ impl GalleryState {
         }
     }
 
-    pub fn sort_ms_for(&self, id: &GalleryRef, modified_ms: u64) -> u64 {
-        self.sort_ranks.get(id).copied().unwrap_or(0).max(modified_ms)
-    }
-
-    fn items_at(&self, at: Option<&str>, saving: &[GallerySaving]) -> Vec<GalleryItem> {
+    fn items_at(&self, at: Option<&str>) -> Vec<GalleryItem> {
         let location = self.active_location.as_ref();
         let mut members = self.folder_members(location);
         let mut items: Vec<GalleryItem> =
             self.tile_drawings(location).filter(|d| d.stack.as_deref() == at).cloned().map(GalleryItem::Drawing).collect();
-        items.extend(saving.iter().filter(|s| self.folder_in_location(&s.folder, location) && s.stack.as_deref() == at).cloned().map(GalleryItem::Saving));
         items.extend(self.folder_paths_in(location).into_iter().filter(|path| stack_parent(path) == at).map(|path| {
             let inside = members.remove(path.as_str()).unwrap_or_default();
             GalleryItem::Stack(self.folder_tile(path, inside))
         }));
-        let rank = |item: &GalleryItem| match item { GalleryItem::Drawing(d) => self.sort_ms_for(&d.id, d.modified_ms), _ => item.modified_ms() };
-        items.sort_by(|a, b| rank(b).cmp(&rank(a)).then_with(|| a.name().cmp(b.name())).then_with(|| a.key().cmp(&b.key()))
-            .then_with(|| match (a, b) { (GalleryItem::Saving(sa), GalleryItem::Saving(sb)) => sa.key.cmp(&sb.key), _ => std::cmp::Ordering::Equal }));
+        items.sort_by(|a, b| b.modified_ms().cmp(&a.modified_ms()).then_with(|| a.name().cmp(b.name())).then_with(|| a.key().cmp(&b.key())));
         let mut items = self.arrange_in(Some(&self.order_scope_at(at)), items);
         items.extend(self.importables_in(at));
         items
     }
 
     fn folder_tile(&self, path: String, mut members: Vec<TileMember<'_>>) -> GalleryStack {
-        let rank = |m: TileMember<'_>| match m { TileMember::Drawing(d) => self.sort_ms_for(&d.id, d.modified_ms), TileMember::File(f) => f.modified_ms };
-        members.sort_by(|a, b| rank(*b).cmp(&rank(*a)).then_with(|| a.name().cmp(b.name())).then_with(|| a.id().cmp(b.id())));
+        members.sort_by(|a, b| b.modified_ms().cmp(&a.modified_ms()).then_with(|| a.name().cmp(b.name())).then_with(|| a.id().cmp(b.id())));
         let pictures = members.iter().copied().filter(|member| {
-            !member.id().is_pending() && !member.drawing().is_some_and(|d| d.importing)
-                && self.unavailable_thumbs.get(member.id()).is_none_or(|&version| version != (member.modified_ms(), member.bytes()))
+            member.picture_version(&self.unsaved_tabs).is_some_and(|version| self.unavailable_thumbs.get(member.id()) != Some(&version))
         });
         let cover = pictures.clone().find(|member| member.stack() == Some(path.as_str())).or_else(|| pictures.clone().next());
         let drawings = || members.iter().filter_map(|member| member.drawing());
         GalleryStack {
             name: stack_leaf(&path).to_owned(),
             count: members.len(),
-            cover: cover.map(TileMember::thumb),
+            cover: cover.and_then(|cover| cover.thumb(&self.unsaved_tabs)),
             cover_size: cover.and_then(TileMember::size),
             behind: pictures
                 .filter(|member| cover.is_none_or(|cover| cover.id() != member.id()))
                 .take(STACK_CARDS - 1)
-                .map(|member| (member.thumb(), member.size()))
+                .filter_map(|member| Some((member.thumb(&self.unsaved_tabs)?, member.size())))
                 .collect(),
-            modified_ms: members.first().map_or(0, |member| rank(*member)),
-            has_open_tab: drawings().any(|d| d.open_tab.is_some()),
+            modified_ms: members.first().map_or(0, |member| member.modified_ms()),
+            status: drawings().filter_map(|drawing| drawing.status(&self.unsaved_tabs)).max(),
             has_on_this_device: drawings().any(|d| d.on_this_device),
             path,
         }
@@ -2097,7 +2306,7 @@ impl GalleryState {
         let mut next: Vec<GalleryItemKey> = self.visible_items().iter().filter_map(GalleryItem::key).collect();
         let Some(at) = next.iter().position(|key| *key == folder) else { return false };
         let contents = self.order_scope_at(Some(name));
-        let members: Vec<GalleryItemKey> = self.items_at(Some(name), &[]).iter().filter_map(GalleryItem::key).collect();
+        let members: Vec<GalleryItemKey> = self.items_at(Some(name)).iter().filter_map(GalleryItem::key).collect();
         next.splice(at..=at, members);
         self.order.remove(&contents);
         self.order = std::mem::take(&mut self.order)
@@ -2124,7 +2333,7 @@ impl GalleryState {
                 GalleryItem::Stack(stack) => {
                     self.selected_folders.insert(stack.path);
                 }
-                GalleryItem::Saving(_) | GalleryItem::Importable(_) => {}
+                GalleryItem::Importable(_) => {}
             }
         }
     }
@@ -2132,6 +2341,12 @@ impl GalleryState {
     pub fn clear_selection(&mut self) {
         self.selected.clear();
         self.selected_folders.clear();
+    }
+
+    pub fn keep_selected(&mut self, tabs: &[u64]) {
+        let kept: BTreeSet<GalleryRef> = self.unsaved_drawings().filter(|drawing| drawing.open_tab.is_some_and(|tab| tabs.contains(&tab))).map(|drawing| drawing.id.clone()).collect();
+        self.selected.retain(|id| kept.contains(id));
+        if tabs.is_empty() { self.selected_folders.clear(); self.select_mode = false; }
     }
 
     pub fn show_location(&mut self, location: Option<FolderId>) {
@@ -2142,9 +2357,13 @@ impl GalleryState {
         self.clear_selection();
     }
 
-    pub fn prune_selection(&mut self) {
-        let live: BTreeSet<GalleryRef> = self.effective_drawings().map(|d| d.id.clone()).collect();
+    pub fn prune_selected_drawings(&mut self) {
+        let live: BTreeSet<GalleryRef> = self.effective_drawings().filter(|_| !self.route.is_unsaved()).chain(self.unsaved_drawings()).map(|d| d.id.clone()).collect();
         self.selected.retain(|id| live.contains(id));
+    }
+
+    pub fn prune_selection(&mut self) {
+        self.prune_selected_drawings();
         let folders: BTreeSet<String> = self.existing_stack_names().into_iter().collect();
         self.selected_folders.retain(|name| folders.contains(name));
         if self.active_location.as_ref().is_some_and(|id| !self.folders.iter().any(|folder| &folder.id == id)) {
@@ -2154,7 +2373,8 @@ impl GalleryState {
     }
 
     pub fn return_to_drawing_folder(&mut self, drawing: &GalleryRef) {
-        if self.screen != ScreenMode::Canvas || !self.folders.iter().any(|folder| folder.id == drawing.folder) {
+        let stays = self.route.is_unsaved() && self.unsaved_drawings().any(|unsaved| unsaved.id == *drawing);
+        if stays || self.screen != ScreenMode::Canvas || !self.folders.iter().any(|folder| folder.id == drawing.folder) {
             return;
         }
         if !self.folder_in_location(&drawing.folder, self.active_location.as_ref()) {
@@ -2162,6 +2382,25 @@ impl GalleryState {
         }
         self.route = stack_parent(&drawing.entry.0).map_or(GalleryRoute::Root, |stack| GalleryRoute::Stack { name: stack.to_owned() });
         self.leave_missing_stack();
+    }
+
+    pub fn enter_unsaved(&mut self) {
+        if !self.route.is_unsaved() {
+            self.route = GalleryRoute::Unsaved { back: Box::new(std::mem::take(&mut self.route)) };
+        }
+    }
+
+    pub fn leave_route(&mut self) {
+        let parent = || self.shown_stack().and_then(stack_parent).map_or(GalleryRoute::Root, |parent| GalleryRoute::Stack { name: parent.to_owned() });
+        self.route = if self.route.is_unsaved() { self.folder_route().clone() } else { parent() };
+        self.leave_missing_stack();
+    }
+
+    pub fn lacks_folder(&self, location: Option<&FolderId>, path: &str) -> bool {
+        let mut roots = self.folders.iter().filter(|folder| self.folder_in_location(&folder.id, location)).peekable();
+        roots.peek().is_some()
+            && roots.all(|root| root.access == GalleryAccessState::Ready)
+            && !self.subdirectories.iter().any(|(root, listed)| listed == path && self.folder_in_location(root, location))
     }
 
     pub fn leave_missing_stack(&mut self) {
@@ -2341,25 +2580,27 @@ impl GalleryState {
     }
 
     pub fn view(&self, capabilities: GalleryCapabilities, can_return_to_canvas: bool, localization: &Localizer) -> GalleryView {
-        self.view_with_saving(capabilities, can_return_to_canvas, &[], localization)
-    }
-
-    pub fn view_with_saving(
-        &self,
-        capabilities: GalleryCapabilities,
-        can_return_to_canvas: bool,
-        saving: &[GallerySaving],
-        localization: &Localizer,
-    ) -> GalleryView {
-        let items = self.visible_items_with_saving(saving);
+        let items = self.visible_items();
         let trash_note = matches!(self.route, GalleryRoute::Trash)
-            .then(|| localization.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE).to_string());
-        let empty = self.listed && items.is_empty() && matches!(self.route, GalleryRoute::Trash);
-        let import_progress = self
-            .import_progress
-            .as_ref()
-            .filter(|progress| !progress.quiet)
-            .map(|progress| progress.view(localization));
+            .then(|| localization.text(if matches!(self.discarded, Some(Err(_))) {
+                MessageId::GALLERY_RECENTLY_DELETED_UNAVAILABLE
+            } else {
+                MessageId::GALLERY_RECENTLY_DELETED_NOTE
+            }).to_string());
+        let empty = items.is_empty() && match self.route {
+            GalleryRoute::Unsaved { .. } => self.listed,
+            GalleryRoute::Trash => self.trash_complete(),
+            _ => false,
+        };
+        let selected = self.selected_refs();
+        let selected_unsaved = self.unsaved_drawings().map(|drawing| drawing.id.clone()).filter(|id| selected.contains(id)).collect();
+        let places = self.unsaved_drawings()
+            .filter(|drawing| self.route.is_unsaved() && self.unsaved_drawings().filter(|other| other.name == drawing.name).count() > 1)
+            .filter_map(|drawing| Some((drawing.id.clone(), self.place(drawing, localization)?)))
+            .collect();
+        let saving = self.unsaved_tabs.iter().zip(self.unsaved_drawings()).filter(|(tab, _)| tab.saving).map(|(_, drawing)| drawing.id.clone()).collect();
+        let save_progress = self.save_progress.map(|progress| GalleryImportProgressView::of_saves(progress, localization));
+        let import_progress = save_progress.or_else(|| Some(self.import_progress.as_ref().filter(|progress| !progress.quiet)?.view(localization)));
         let import_summary = self
             .import_summary
             .as_ref()
@@ -2371,12 +2612,17 @@ impl GalleryState {
             path: self.path(localization),
             sidebar: self.sidebar(capabilities, localization),
             items,
+            places,
+            unsaved_tabs: self.unsaved_tabs.clone(),
             empty,
             select_mode: self.select_mode,
-            selected: self.selected_refs(),
+            selected,
             selected_folders: self.selected_folders.clone(),
             selected_count: self.selected_tiles(),
-            bulk_actions: self.selection_actions(capabilities, localization),
+            selected_unsaved,
+            saving,
+            saving_several: self.save_progress.is_some(),
+            bulk_actions: if self.route.is_unsaved() { Vec::new() } else { self.selection_actions(capabilities, localization) },
             rename: self.rename.clone(),
             banner: self.banner_view(localization),
             import_progress,
@@ -2384,6 +2630,7 @@ impl GalleryState {
             import_file_prompt: self.import_file_prompt_view(localization),
             can_return_to_canvas,
             trash_note,
+            trash_complete: self.trash_complete(),
             capabilities,
             move_to_primary_label: self.move_to_primary_label(localization),
             active_drawing: None,
@@ -2391,7 +2638,7 @@ impl GalleryState {
             active_paper_color: None,
             opening: None,
             ref_keys: Arc::new(BTreeMap::new()),
-            live_textures: BTreeMap::new(),
+            left_picture: None,
             paper_colors: BTreeMap::new(),
             parked_views: BTreeMap::new(),
             flight: None,
@@ -2451,7 +2698,6 @@ fn build_item_context_menu(
         ContextMenuItem::command(label, UiAction::Gallery { action })
     };
     match item {
-        GalleryItem::Saving(saving) => ContextMenu { title: saving.name.clone(), sections: Vec::new() },
         GalleryItem::Importable(file) => ContextMenu {
             title: file.file_name().to_owned(),
             sections: vec![vec![cmd(
@@ -2511,6 +2757,7 @@ fn build_item_context_menu(
                     GalleryAction::OpenImportReport { target: drawing.id.clone() },
                 ));
             }
+            let organize = primary.split_off(1);
             let mut delivery = vec![cmd(
                 localization
                     .text(if capabilities.share_files {
@@ -2531,6 +2778,7 @@ fn build_item_context_menu(
                 title: drawing.name.clone(),
                 sections: vec![
                     primary,
+                    organize,
                     delivery,
                     vec![cmd(
                         localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),

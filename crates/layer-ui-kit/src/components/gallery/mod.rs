@@ -20,7 +20,7 @@ use ctk::{
     WindowControlButton, WindowControlLabels, WindowControlOrder, hash_key,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
-use layer_ui::gallery::{CloudState, DrawingKey, GalleryItem, GallerySidebarKind, GalleryView, SIDEBAR_WIDTH};
+use layer_ui::gallery::{CloudState, DrawingKey, GalleryItem, GallerySidebarKind, GalleryStatus, GalleryView, SIDEBAR_WIDTH};
 
 use crate::components::breadcrumb::Crumb;
 use crate::components::header::{mounted::part_node, mounted::HeaderPart};
@@ -62,7 +62,7 @@ impl GalleryCardId {
         match item { GalleryItem::Stack(s) => Some(Self::for_stack(scope, &s.path)), _ => gallery.item_key(item).map(|k| Self::for_drawing(scope, k)) }
     }
     pub fn for_actionable_item(gallery: &GalleryView, item: &GalleryItem) -> Option<Self> {
-        (!matches!(item, GalleryItem::Saving(_))).then(|| Self::for_item(gallery, item)).flatten()
+        Self::for_item(gallery, item)
     }
     pub fn find_actionable(self, gallery: &GalleryView) -> Option<usize> {
         gallery.items.iter().position(|item| Self::for_actionable_item(gallery, item) == Some(self))
@@ -89,6 +89,7 @@ pub enum GalleryPart {
     Files,
     Back,
     NewDrawing,
+    SaveAll,
     Import,
     SelectToggle,
     SelectAll,
@@ -162,7 +163,7 @@ pub struct GalleryDrawingSpec<'a> {
     pub preview_texture: Option<u64>,
     pub paper_color: Option<[f32; 4]>,
     pub aspect_ratio: Option<f32>,
-    pub open: bool,
+    pub status: Option<GalleryStatus>,
     pub in_fallback: bool,
     pub cloud: CloudState,
     pub selected: bool,
@@ -184,7 +185,7 @@ pub struct GalleryStackSpec<'a> {
     pub path: &'a str,
     pub cover: Option<GalleryStackPicture>,
     pub behind: [Option<GalleryStackPicture>; 2],
-    pub has_open: bool,
+    pub status: Option<GalleryStatus>,
     pub in_fallback: bool,
     pub selected: bool,
 }
@@ -206,13 +207,12 @@ pub struct GalleryImportableSpec<'a> {
 
 pub enum GalleryItemSpec<'a> {
     Drawing(GalleryDrawingSpec<'a>),
-    Saving(GalleryDrawingSpec<'a>),
     Stack(GalleryStackSpec<'a>),
     Importable(GalleryImportableSpec<'a>),
 }
 
 impl GalleryItemSpec<'_> {
-    pub fn id(&self) -> Option<GalleryCardId> { match self { Self::Drawing(d) | Self::Saving(d) => d.id, Self::Stack(s) => Some(s.id), Self::Importable(f) => f.id } }
+    pub fn id(&self) -> Option<GalleryCardId> { match self { Self::Drawing(d) => d.id, Self::Stack(s) => Some(s.id), Self::Importable(f) => f.id } }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -297,6 +297,7 @@ pub struct GalleryScreenContent<'a> {
     pub import_menu: bool,
     pub can_create: bool,
     pub can_select: bool,
+    pub save_all: Option<(&'a str, bool)>,
     pub banner: Option<GalleryBannerSpec<'a>>,
     pub import_progress: Option<GalleryImportProgressSpec<'a>>,
     pub empty_note: Option<&'a str>,
@@ -320,6 +321,7 @@ pub struct GalleryScreenContent<'a> {
     pub a11y_grid_label: &'a str,
     pub a11y_busy: bool,
     pub open_badge: &'a str,
+    pub unsaved_badge: &'a str,
     pub device_badge: &'a str,
     pub cloud_badge: &'a str,
     pub downloading_badge: &'a str,
@@ -329,6 +331,13 @@ pub struct GalleryScreenContent<'a> {
 impl GalleryScreenContent<'_> {
     pub fn chrome_shown(&self) -> f32 {
         if self.select_mode { 1.0 } else { self.chrome_progress.clamp(0.0, 1.0) }
+    }
+
+    fn status_pill(&self, tokens: &GalleryTokens, status: Option<GalleryStatus>) -> Option<(&str, ctk_scene::Color, ctk_scene::Color)> {
+        Some(match status? {
+            GalleryStatus::Unsaved => (self.unsaved_badge, tokens.open_pill_fill, tokens.open_pill_text),
+            GalleryStatus::Open => (self.open_badge, tokens.device_pill_fill, tokens.device_pill_text),
+        })
     }
 }
 
@@ -774,9 +783,8 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         let paint_item = |ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut GalleryMount<O>, index: usize, cell: Rect, grid_children: &mut Vec<NodeId>, rename_rect: &mut Option<Rect>| {
             let drop_active = content.drop_target == Some(index);
             match &content.items[index] {
-                GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => {
-                    let interactive = matches!(&content.items[index], GalleryItemSpec::Drawing(_));
-                    let rename = interactive.then(|| content.rename.as_ref().filter(|r| r.index == index)).flatten();
+                GalleryItemSpec::Drawing(drawing) => {
+                    let rename = content.rename.as_ref().filter(|r| r.index == index);
                     let edited = tile::paint_drawing_tile(
                         ctx,
                         controls,
@@ -788,8 +796,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                         drawing,
                         rename,
                         content,
-                        interactive && drop_active,
-                        interactive,
+                        drop_active,
                         grid_children,
                     );
                     if let Some(rect) = edited {
@@ -1034,7 +1041,7 @@ fn ghost_card_info(
     item: &GalleryItemSpec<'_>,
 ) -> (Rect, ctk_scene::Color, Option<(u64, Option<f32>)>) {
     match item {
-        GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => (
+        GalleryItemSpec::Drawing(drawing) => (
             spec.drawing_rect_for_cell(cell, drawing.aspect_ratio),
             match drawing.preview_texture {
                 Some(_) => tokens.preview_placeholder,

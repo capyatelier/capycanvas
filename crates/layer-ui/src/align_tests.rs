@@ -433,6 +433,7 @@ fn align_layers_queues_quick_commands_forgets_after_drain_and_drops_on_interrupt
 
     s.dispatch(UiAction::Invoke { command: CommandId::AlignLeft }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::AlignTop }).unwrap();
+    assert!(!s.painted_for_switch(true), "the drawing is not left before its layers are aligned");
     let _ = add_named_paint(&mut s, "EditDuringMeasure");
     s.engine.backend_mut().bounds_reply = Some(Ok(rect(0., 0., 40., 20.)));
     s.frame(11, 11).unwrap();

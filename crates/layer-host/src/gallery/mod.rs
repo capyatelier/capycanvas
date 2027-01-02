@@ -6,6 +6,7 @@ mod listing;
 pub mod native;
 pub mod opfs;
 pub mod thumb_cache;
+mod write_turn;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -16,6 +17,7 @@ pub use android::{
     android_shared_folder_name,
 };
 pub use folder::{FolderGallery, save_staged};
+pub use write_turn::{OwnFile, ReadyGuard, Replacing, SaveGuard, WritePermit, WriteTo, begin_replacing, look_at_own_file};
 pub use listing::Listing;
 #[cfg(not(target_arch = "wasm32"))]
 use folder::save_checked;
@@ -38,14 +40,14 @@ use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryDrawing, GalleryImportable,
     GalleryFolder, GalleryFolderKind, GalleryRef,
 };
-use layer_ui::{DestinationFingerprint, Expected, icloud_placeholder_stem};
+use layer_ui::{DestinationFingerprint, icloud_placeholder_stem};
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Seek, SeekFrom};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub type GalleryFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
@@ -109,7 +111,7 @@ pub enum GalleryBackendError {
     NotFound(String),
     AlreadyExists(String),
     CannotCreateBeside(String),
-    Unverified { written: Vec<DestinationFingerprint>, cause: Box<GalleryBackendError> },
+    Unverified { target: String, written: Vec<DestinationFingerprint>, cause: Box<GalleryBackendError> },
     HoldsOtherFiles(String),
     Invalid(String),
     Io(String),
@@ -127,6 +129,50 @@ impl GalleryBackendError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    Moved(GalleryRef),
+    Removed,
+    Doubled { to: GalleryRef, old_seen: bool, error: GalleryBackendError },
+    Failed(GalleryBackendError),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GalleryChange {
+    pub files: Vec<(GalleryRef, FileChange)>,
+    pub folders: Vec<(String, String)>,
+    pub copies: Vec<GalleryRef>,
+    pub error: Option<GalleryBackendError>,
+}
+
+impl GalleryChange {
+    pub fn refused(files: &[GalleryRef], error: GalleryBackendError) -> Self {
+        Self { files: files.iter().map(|id| (id.clone(), FileChange::Failed(error.clone()))).collect(), error: Some(error), ..Self::default() }
+    }
+    pub fn absorb(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.folders.extend(other.folders);
+        self.copies.extend(other.copies);
+        self.error = self.error.take().or(other.error);
+    }
+    pub fn moved(&self) -> Vec<(GalleryRef, GalleryRef)> {
+        self.files.iter().filter_map(|(id, change)| match change {
+            FileChange::Moved(to) => Some((id.clone(), to.clone())),
+            _ => None,
+        }).collect()
+    }
+    pub fn first_error(&self) -> Option<&GalleryBackendError> {
+        self.error.as_ref().or_else(|| self.files.iter().find_map(|(_, change)| match change {
+            FileChange::Failed(error) | FileChange::Doubled { error, .. } => Some(error),
+            FileChange::Moved(_) | FileChange::Removed => None,
+        }))
+    }
+}
+
+impl From<GalleryBackendError> for GalleryChange {
+    fn from(error: GalleryBackendError) -> Self { Self { error: Some(error), ..Self::default() } }
+}
+
 impl std::fmt::Display for GalleryBackendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -142,30 +188,6 @@ impl std::fmt::Display for GalleryBackendError {
 
 impl From<GalleryBackendError> for String {
     fn from(error: GalleryBackendError) -> Self { error.to_string() }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GalleryMoves {
-    pub files: Vec<(GalleryRef, GalleryRef)>,
-    pub folders: Vec<(String, String)>,
-    pub error: Option<GalleryBackendError>,
-}
-
-impl GalleryMoves {
-    pub fn err(error: GalleryBackendError) -> Self { Self { error: Some(error), ..Self::default() } }
-    pub fn extend(&mut self, other: Self) -> Result<(), GalleryBackendError> {
-        self.files.extend(other.files);
-        self.folders.extend(other.folders);
-        other.error.map_or(Ok(()), Err)
-    }
-    #[cfg(test)]
-    pub(super) fn into_result(self) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
-        self.error.map_or(Ok(self.files), Err)
-    }
-}
-
-impl From<Result<(), GalleryBackendError>> for GalleryMoves {
-    fn from(res: Result<(), GalleryBackendError>) -> Self { Self { error: res.err(), ..Self::default() } }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -492,7 +514,7 @@ impl ImageThumbSource {
         decode: crate::photo_reader::PreviewDecoder,
         fonts: Option<&dyn layer_text::FontSource>,
     ) -> Option<layer_core::package::preview::Preview> {
-        let (limits, cancelled) = (layer_ui::photo_decode_limits(), std::sync::atomic::AtomicBool::new(false));
+        let (limits, cancelled) = (layer_ui::photo_decode_limits(), AtomicBool::new(false));
         match self {
             Self::Encoded(StoreRead::File { mut file, .. }) => crate::photo_reader::thumbnail(&mut file, decode, limits, &cancelled, fonts).ok(),
             Self::Encoded(StoreRead::Bytes(encoded)) => crate::photo_reader::thumbnail(&mut std::io::Cursor::new(encoded), decode, limits, &cancelled, fonts).ok(),
@@ -611,14 +633,14 @@ impl LocalFiles {
             .observe_sync(&FolderId::primary(), name, limit)
     }
 
-    pub async fn save(&self, path: &Path, expected: &Expected, device_name: &str, write: WriteFn<'_>) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
+    pub async fn save(&self, path: &Path, write_to: WriteTo<'_>, device_name: &str, cancelled: &AtomicBool, write: WriteFn<'_>) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
         let parent = path.parent().filter(|p| path.is_absolute() && !p.as_os_str().is_empty())
             .ok_or_else(|| GalleryBackendError::Invalid("Choose a destination folder".into()))?;
         let name = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty())
             .ok_or_else(|| GalleryBackendError::Invalid("Invalid destination file name".into()))?;
         let store = FsStore::for_local_dir(parent.to_path_buf(), self.probe.clone(), self.starter.clone());
         let folder = FolderId::primary();
-        let res = save_checked(&store, &folder, name, expected, device_name, write).await;
+        let res = save_checked(&store, &folder, name, write_to, device_name, cancelled, write).await;
         if matches!(res, Err(GalleryBackendError::Unreachable(_))) && matches!(store.probe_cloud(&folder, name).await, CloudState::Evicted) {
             let _ = store.start_download(&folder, name).await;
         }
@@ -629,7 +651,7 @@ impl LocalFiles {
 #[cfg(target_arch = "wasm32")]
 impl LocalFiles {
     pub fn observe(&self, _: &Path, _: Option<u64>) -> FileObservation { FileObservation::Unreadable }
-    pub async fn save(&self, _: &Path, _: &Expected, _: &str, _: WriteFn<'_>) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
+    pub async fn save(&self, _: &Path, _: WriteTo<'_>, _: &str, _: &AtomicBool, _: WriteFn<'_>) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
         Err(GalleryBackendError::Unreachable("Local files are unavailable on Web".into()))
     }
 }
@@ -696,12 +718,18 @@ impl StagedStoreWrite {
     pub fn stage_bytes(name: Option<&str>, bytes: &[u8]) -> Result<Self, String> {
         Self::stage(name, |w| w.write_all(bytes).map_err(|e| e.to_string()))
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stage_seek(name: &str, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>) -> Result<Self, String> {
+        let file = layer_core::atomic_file::StagedFile::write_named_in_temp(name, write).map_err(|e| e.to_string())?;
+        let fp = DestinationFingerprint::read(std::fs::File::open(file.path()).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        Ok(Self::File(file, fp))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Over<'a> {
     Nothing,
-    Exactly(&'a DestinationFingerprint),
+    Exactly(&'a DestinationFingerprint, &'a WritePermit),
     Anything,
 }
 
@@ -752,6 +780,7 @@ pub trait GalleryStore: SaveStore {
     fn notify_external_change(&self) {}
     fn probe_cloud<'a>(&'a self, _folder: &'a FolderId, _rel_path: &'a str) -> GalleryFuture<'a, CloudState> { ready(CloudState::Local) }
     fn fetches_whole_file_on_open(&self, _folder: &FolderId) -> bool { false }
+    fn in_recently_deleted<'a>(&'a self, _uri: &'a str) -> GalleryFuture<'a, bool> { ready(false) }
     fn local_path(&self, _folder: &FolderId, _rel_path: &str) -> Option<PathBuf> { None }
     fn start_download<'a>(&'a self, _folder: &'a FolderId, _rel_path: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn local_watch_roots(&self) -> Vec<PathBuf> { Vec::new() }
@@ -807,42 +836,44 @@ pub trait GalleryBackend: GalleryThread {
         self.open_file(id)
     }
     fn observe_file<'a>(&'a self, id: &'a GalleryRef, limit: Option<u64>) -> GalleryFuture<'a, FileObservation>;
-    fn write_package<'a>(&'a self, target: &'a GalleryRef, expected: &'a Expected, device_name: &'a str, write: PackageWriter) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>>;
+    fn write_package<'a>(&'a self, target: &'a GalleryRef, write_to: WriteTo<'a>, device_name: &'a str, cancelled: &'a AtomicBool, write: PackageWriter) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>>;
     fn local_files(&self) -> LocalFiles { LocalFiles::default() }
+    fn has_folder<'a>(&'a self, _folder: &'a FolderId, _path: &'a str) -> GalleryFuture<'a, bool> { ready(true) }
     fn create_unique_entry<'a>(&'a self, folder: &'a FolderId, stack: Option<&'a str>, desired_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
-    fn rename_drawing<'a>(&'a self, id: &'a GalleryRef, new_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
-    fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_name: &'a str, new_name: &'a str) -> GalleryFuture<'a, GalleryMoves>;
+    fn rename_drawing<'a>(&'a self, id: &'a GalleryRef, new_name: &'a str) -> GalleryFuture<'a, GalleryChange>;
+    fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_name: &'a str, new_name: &'a str) -> GalleryFuture<'a, GalleryChange>;
     fn duplicate_drawing<'a>(&'a self, id: &'a GalleryRef, dest_folder: &'a FolderId) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
-    fn duplicate_folder<'a>(&'a self, _sources: &'a [(FolderId, String)], _dest_folder: &'a FolderId, _dest_path: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
-        ready(Err(GalleryBackendError::Invalid("Folder duplication is unavailable".into())))
+    fn duplicate_folder<'a>(&'a self, _sources: &'a [(FolderId, String)], _dest_folder: &'a FolderId, _dest_path: &'a str) -> GalleryFuture<'a, GalleryChange> {
+        ready(GalleryBackendError::Invalid("Folder duplication is unavailable".into()).into())
     }
-    fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], folders: &'a [(FolderId, String, String)], stack_name: &'a str) -> GalleryFuture<'a, GalleryMoves>;
-    fn unstack<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves>;
-    fn move_to_trash<'a>(&'a self, ids: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryMoves>;
-    fn restore_from_trash<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves>;
-    fn delete_permanently<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
-    fn empty_trash(&self) -> GalleryFuture<'_, Result<(), GalleryBackendError>>;
-    fn move_to_primary<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryMoves>;
+    fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], folders: &'a [(FolderId, String, String)], stack_name: &'a str) -> GalleryFuture<'a, GalleryChange>;
+    fn unstack<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryChange>;
+    fn move_to_trash<'a>(&'a self, ids: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryChange>;
+    fn restore_from_trash<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryChange>;
+    fn delete_permanently<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryChange>;
+    fn empty_trash(&self) -> GalleryFuture<'_, GalleryChange>;
+    fn move_to_primary<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, GalleryChange>;
     fn create_folder<'a>(&'a self, _folder: &'a FolderId, _parent: Option<&'a str>, _name: &'a str) -> GalleryFuture<'a, Result<String, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder creation is unavailable".into())))
     }
-    fn delete_folders<'a>(&'a self, dirs: &'a [(FolderId, String)], drawings: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryMoves> {
+    fn delete_folders<'a>(&'a self, dirs: &'a [(FolderId, String)], drawings: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, GalleryChange> {
         if dirs.is_empty() {
             return self.move_to_trash(drawings, now_ms);
         }
-        ready(GalleryMoves::err(GalleryBackendError::Invalid("Folder removal is unavailable".into())))
+        ready(GalleryChange::refused(drawings, GalleryBackendError::Invalid("Folder removal is unavailable".into())))
     }
-    fn ungroup_folder<'a>(&'a self, _folder: &'a FolderId, _path: &'a str) -> GalleryFuture<'a, GalleryMoves> {
-        ready(GalleryMoves::err(GalleryBackendError::Invalid("Ungroup is unavailable".into())))
+    fn ungroup_folder<'a>(&'a self, _folder: &'a FolderId, _path: &'a str) -> GalleryFuture<'a, GalleryChange> {
+        ready(GalleryBackendError::Invalid("Ungroup is unavailable".into()).into())
     }
-    fn move_to_location<'a>(&'a self, _ids: &'a [GalleryRef], _dest_folder: &'a FolderId, _dest_stack: Option<&'a str>) -> GalleryFuture<'a, GalleryMoves> {
-        ready(GalleryMoves::err(GalleryBackendError::Invalid("Folder move is unavailable".into())))
+    fn move_to_location<'a>(&'a self, ids: &'a [GalleryRef], _dest_folder: &'a FolderId, _dest_stack: Option<&'a str>) -> GalleryFuture<'a, GalleryChange> {
+        ready(GalleryChange::refused(ids, GalleryBackendError::Invalid("Folder move is unavailable".into())))
     }
     fn import_file<'a>(&'a self, folder: &'a FolderId, source_path: &'a Path, desired_name: &'a str, stack: Option<&'a str>) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn start_download<'a>(&'a self, _id: &'a GalleryRef) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn local_watch_roots(&self) -> Vec<PathBuf> { Vec::new() }
     fn set_added_folders(&self, _folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> { Vec::new() }
     fn is_primary_folder_token(&self, _token: &str) -> bool { false }
+    fn in_recently_deleted<'a>(&'a self, _uri: &'a str) -> GalleryFuture<'a, bool> { ready(false) }
 
     fn stage_dir<'a>(
         &'a self,

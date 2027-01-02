@@ -560,7 +560,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn request_paste(&mut self, mode: PasteMode) -> Result<(), String> {
         let mode = if mode == PasteMode::Paste && self.files.startup
-            && self.state.document_file.location.is_none() && !self.state.document_file.modified
+            && self.state.document_file.status == crate::SaveStatus::CleanNew
             && !self.engine.can_undo() && !self.engine.can_redo() && self.engine.document().working.selection.is_none()
         { PasteMode::NewImage } else { mode };
         if mode == PasteMode::Into

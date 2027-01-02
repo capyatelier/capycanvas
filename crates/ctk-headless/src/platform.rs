@@ -1077,6 +1077,9 @@ impl ShellBridge {
             HeadlessEvent::CloseWindow => {
                 self.request_close();
             }
+            HeadlessEvent::EndSession => if let Some(sink) = &self.content_sink {
+                sink.on_content_event(RoutedContentEvent::RequestClose(ctk_runtime::router::CloseKind::Shutdown));
+            },
         }
     }
 }

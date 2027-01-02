@@ -156,7 +156,8 @@ fn portable_proof_workflow_preserves_original_before_history_and_rejects_stale_j
         let bytes = layer_color::profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3)).unwrap();
         let original = ProofRecipe::new("Embedded P3".into(), ColorProfile::Icc(bytes.clone().into()));
         s.set_proof_recipe(Some(original.clone())).unwrap();
-        s.files.saved_checkpoint = s.engine.checkpoint();
+        let work = s.saving_work();
+        s.files.saving = crate::session::saving::Saving::begin(&work, crate::BeginSource::Clean, false);
         s.refresh_file_state();
         s.dispatch(UiAction::Invoke { command: CommandId::SoftProofSetup }).unwrap();
         let id = s.state.requests.last().unwrap().id;
@@ -252,7 +253,8 @@ fn proof_recipe_history_is_separate_from_comparison_and_delivery() {
     assert!(s.state.document_file.modified);
     let mut expected = original.clone(); expected.artwork.outputs = s.engine.document().artwork.outputs.clone();
     assert_live_artwork_eq(s.engine.document(), &expected);
-    s.files.saved_checkpoint = s.engine.checkpoint();
+    let work = s.saving_work();
+    s.files.saving = crate::session::saving::Saving::begin(&work, crate::BeginSource::Clean, false);
     s.refresh_file_state();
     let saved = s.engine.document().clone();
     for command in [CommandId::SoftProof, CommandId::GamutWarning, CommandId::SoftProof, CommandId::GamutWarning] {

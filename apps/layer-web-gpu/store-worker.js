@@ -32,6 +32,10 @@ async function directory(name,create=false) {
   for(const part of parts(name,true))current=await current.getDirectoryHandle(part,{create});
   return current;
 }
+async function readSmall(dir,name,max) {
+  try {const file=await (await dir.getFileHandle(name)).getFile();return file.size>max?new Uint8Array(max+1):new Uint8Array(await file.arrayBuffer());}
+  catch(error){if(error.name==='NotFoundError')return null;if(error.name==='TypeMismatchError')return new Uint8Array(0);throw error;}
+}
 async function parent(name,create=false) {
   const names=parts(name),leaf=names.pop();
   return [await directory(names.join('/'),create),leaf];
@@ -289,11 +293,10 @@ async function execute(request,owner,accepted) {
     case 'gallery-probe-dir': {
       const handle=await destinations.read(meta.dir_key);
       if(!handle||handle.kind!=='directory')return {access:'unreachable'};
-      if(typeof handle.queryPermission!=='function')return {access:'ready'};
-      const rw=await handle.queryPermission({mode:'readwrite'});
-      if(rw==='granted')return {access:'ready'};
-      const ro=await handle.queryPermission({mode:'read'});
-      return {access:ro==='granted'?'readonly':'unreachable'};
+      const granted=async mode=>typeof handle.queryPermission!=='function'||await handle.queryPermission({mode})==='granted';
+      const access=await granted('readwrite')?'ready':await granted('read')?'readonly':'unreachable';
+      if(access!=='unreachable')await handle.entries().next();
+      return {access};
     }
     case 'gallery-list': {
       const base=await galleryDir('',!meta.dir_key,meta.dir_key??null),entries=[];
@@ -426,19 +429,26 @@ async function execute(request,owner,accepted) {
       let dir; try {dir=await directory('drawings',false);} catch(e){if(e.name==='NotFoundError')return {entries:[]};throw e;}
       const skip=new Set(Array.isArray(meta.skip)?meta.skip:[]),dirs=[];
       for await(const [key,entry] of dir.entries()) if(entry.kind==='directory'&&!skip.has(key)) dirs.push([key,entry]);
-      const readFile=async(sub,name,max)=>{try{const f=await (await sub.getFileHandle(name)).getFile();return f.size>max?new Uint8Array(max+1):new Uint8Array(await f.arrayBuffer());}
-        catch(e){if(e.name==='NotFoundError')return null;if(e.name==='TypeMismatchError')return new Uint8Array(0);throw e;}};
       const has=async(sub,name)=>{try{await sub.getFileHandle(name);return true;}catch(e){if(e.name==='NotFoundError'||e.name==='TypeMismatchError')return false;throw e;}};
       const entries=new Array(dirs.length);let next=0;
       const run=async()=>{while(next<dirs.length){const i=next++,[key,sub]=dirs[i];try{
         if(await has(sub,'.retired')){let empty=true;for await(const [n] of sub.entries()) if(n!=='.retired'&&n!=='.lock'){empty=false;break;}
           entries[i]={key,empty_retired:empty,retiring:!empty,head0:null,head1:null,legacy:null};continue;}
         if(await has(sub,'.retiring')){entries[i]={key,empty_retired:false,retiring:true,head0:null,head1:null,legacy:null};continue;}
-        const head0=await readFile(sub,'head.0',meta.slot_bytes),head1=await readFile(sub,'head.1',meta.slot_bytes);
-        entries[i]={key,empty_retired:false,retiring:false,head0,head1,legacy:head0===null||head1===null?await readFile(sub,'head.json',meta.legacy_bytes):null};
+        const head0=await readSmall(sub,'head.0',meta.slot_bytes),head1=await readSmall(sub,'head.1',meta.slot_bytes);
+        entries[i]={key,empty_retired:false,retiring:false,head0,head1,legacy:head0===null||head1===null?await readSmall(sub,'head.json',meta.legacy_bytes):null};
       }catch{}}};
       await Promise.all(Array.from({length:Math.min(THUMB_LIST_CONCURRENCY,dirs.length)},run));
       return {entries:entries.filter(Boolean)};
+    }
+    case 'read_metadata': {
+      const dir=await directory(meta.name),head0=await readSmall(dir,'head.0',meta.slot_bytes),head1=await readSmall(dir,'head.1',meta.slot_bytes);
+      const set_aside=await readSmall(dir,'.damaged',0)!==null,generations=[];
+      if(head0||head1) {
+        const folder=await dir.getDirectoryHandle('generations');
+        for await(const [name] of folder.entries())generations.push({name,bytes:await readSmall(folder,name,meta.generation_bytes)??new Uint8Array(0)});
+      }
+      return {head0,head1,set_aside,generations};
     }
     default: throw Error('Unknown drawing store operation');
   }
@@ -470,7 +480,7 @@ async function drain() {
 function enqueue(data,port,owner) {
   try {
     const operation=data.request?.operation,accepted=sources.accept(data.request,owner);
-    const priority=operation==='read_source'||operation==='read_at'||operation==='read_heads'||operation==='len'||operation==='gallery-list'||operation==='gallery-read'||operation==='gallery-file'||operation==='thumb-list'||operation==='thumb-read'||operation?.startsWith('legacy-')||(operation==='open'&&data.request.metadata?.access==='read');
+    const priority=operation==='read_source'||operation==='read_at'||operation==='read_heads'||operation==='read_metadata'||operation==='len'||operation==='gallery-list'||operation==='gallery-read'||operation==='gallery-file'||operation==='thumb-list'||operation==='thumb-read'||operation?.startsWith('legacy-')||(operation==='open'&&data.request.metadata?.access==='read');
     (priority?reads:writes).push({...data,port,owner,accepted});schedule();
   }catch(error){reply({...data,port},undefined,error);}
 }

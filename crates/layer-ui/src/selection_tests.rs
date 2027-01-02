@@ -234,8 +234,9 @@ mod selection_tools_checks {
         assert_eq!(s.engine.document().working.selection, selection);
         click(&mut s, [40., 40.]);
         click(&mut s, [100., 40.]);
+        assert!(s.waits_for_painter().is_some(), "closing the window would lose the placed points");
         s.input(UiInput::Blur).unwrap();
-        assert!(s.layer_interaction.path.is_empty());
+        assert!(s.layer_interaction.path.is_empty() && s.waits_for_painter().is_none());
         assert_eq!(s.engine.document().working.selection, selection);
         click(&mut s, [60., 60.]);
         click(&mut s, [200., 60.]);

@@ -68,7 +68,7 @@ impl<R:layer_render::CanvasRenderer> crate::UiSession<R> {
     pub fn recovery_document(&self)->RecoveryDocument {
         let session=self.session_stamp();
         RecoveryDocument {epoch:self.state().document_file.epoch,revision:session.revision,
-            modified:self.state().document_file.modified,busy:self.recovery_file_busy() || self.require_session_capture().is_err() || self.engine().session_capture_pending()
+            modified:self.state().document_file.modified,busy:self.require_session_capture().is_err() || self.engine().session_capture_pending()
                 || self.engine().wet_refresh_pending(),session}
     }
     pub fn recovery_settled(&self)->bool {

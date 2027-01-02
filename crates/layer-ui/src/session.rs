@@ -273,6 +273,8 @@ mod command_catalog;
 pub use command_catalog::{COMMAND_SEARCH_RESULT_LIMIT, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
 #[path = "document_files.rs"]
 mod document_files;
+#[path = "saving.rs"]
+pub mod saving;
 #[path = "session_recovery.rs"]
 pub mod session_recovery;
 #[path = "session_destination.rs"]
@@ -1021,7 +1023,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             notices: Default::default(),
         });
         session.state.color_library.ensure_starters_localized(&session.state.localization);
-        session.files.saved_rasters = document_files::SavedRasters::of(&session.engine.document().artwork);
+        let work = session.saving_work();
+        session.files.saving = saving::Saving::begin(&work, saving::BeginSource::Clean, false);
+        session.refresh_file_state();
         session.refresh_feedback_config();
         let preset = session.state.brush.preset;
         match session.mutate_session(|m| { m.tools.remember(preset); }) {
@@ -2338,10 +2342,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch);
                 let (cancelled_non_touch_pen, pen_change) = self.end_held_pens()?;
                 reply.change = reply.change.merged(pen_change);
-                if self.cancel_picker() {
-                    reply.change = self.changed(regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW, true);
+                if !self.eyedropper.picking.finishing || self.eyedropper.calibration.is_some() {
+                    if self.cancel_picker() {
+                        reply.change = self.changed(regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW, true);
+                    }
+                    self.eyedropper.cancel();
                 }
-                self.eyedropper.cancel();
                 let straight_line_cancelled = self.cancel_straight_line(false);
                 if !finger_contact && !self.stroke_contact_active() {
                     let retired = self.retire_controls_str(control_offers::RetireEnd::Cancel, |s, e| {
@@ -3609,14 +3615,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                         else { self.can_edit_original(active.unwrap_or_default()) }
             }
             CommandId::RasterizeLayer | CommandId::ConvertToObject => self.conversion_refusal(id).is_none(),
-            CommandId::ExportAgain => self.files.last_export.is_some() && self.require_action_idle().is_ok() && !self.state.document_file.busy,
+            CommandId::ExportAgain => self.files.last_export.is_some() && self.require_action_idle().is_ok() && !self.document_busy(),
             CommandId::ImportReport => {
                 (self.engine.document().import_report().is_some()
                     || self.files.saved_composite.is_some())
                     && self.require_action_idle().is_ok()
                     && !self.state.document_file.busy
             }
-            CommandId::AssignProfile | CommandId::ConvertColorSpace | CommandId::ChangeBitDepth | CommandId::ImportImage | CommandId::PasteAsNewImage | CommandId::DocumentProperties | CommandId::NewDocument | CommandId::OpenDocument | CommandId::ExportDocument => {
+            CommandId::ExportDocument => self.require_action_idle().is_ok() && !self.document_busy(),
+            CommandId::NewDocument | CommandId::OpenDocument | CommandId::AssignProfile | CommandId::ConvertColorSpace | CommandId::ChangeBitDepth | CommandId::ImportImage | CommandId::PasteAsNewImage | CommandId::DocumentProperties => {
                 self.require_action_idle().is_ok() && !self.state.document_file.busy
             }
             CommandId::PasteImage | CommandId::PasteInPlace | CommandId::PasteAtView | CommandId::PasteAtCursor => {
@@ -3628,8 +3635,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Copy | CommandId::Cut | CommandId::CopyMerged | CommandId::CopyPixels => {
                 self.require_action_idle().is_ok() && !self.state.document_file.busy && self.copy_refusal(id).is_none()
             }
-            CommandId::SaveDocument | CommandId::SaveDocumentAs => {
-                (self.require_raster_snapshot().is_ok() || self.can_snapshot_after_mode()) && !self.state.document_file.busy
+            CommandId::SaveDocument => {
+                (self.require_raster_snapshot().is_ok() || self.can_snapshot_after_mode())
+                    && !self.document_busy()
+                    && self.state.document_file.status.can_plain_save()
+            }
+            CommandId::SaveDocumentAs => {
+                (self.require_raster_snapshot().is_ok() || self.can_snapshot_after_mode()) && !self.document_busy()
             }
             CommandId::CloseDocument => (self.require_document_snapshot_idle().is_ok() || self.can_snapshot_after_mode()) && !self.opening_drawing(),
             CommandId::ScaleRotate => {
@@ -7750,7 +7762,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.files.pending_modified_change = false;
             changed |= regions::DOCUMENT;
         }
-        changed |= self.poll_document_close();
         if self.tonal_tools.draft.as_ref().is_some_and(|d| d.revision!=self.engine.document().revision) {self.cancel_tonal();}
         self.advance_refine(now_ns)?;
         changed |= self.advance_frequency_separation();
@@ -8100,14 +8111,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((HOST, false))
             }
             CommandId::NewDocument | CommandId::OpenDocument => {
-                let opening = self.request_document_open(command == CommandId::OpenDocument)?;
-                Ok((DOCUMENT | HOST | opening.regions, opening.canvas_wake))
-            }
-            CommandId::SaveDocument if self.state.document_file.origin.is_gallery() => {
-                let kept = self.finish_open_word(false);
-                if self.typing.open() { self.settle_text()?; }
-                self.request(HostRequestKind::Gallery { action: GalleryAction::SaveActive, dispatch_seq: self.active_dispatch_seq })?;
-                Ok((HOST | if kept { DOCUMENT } else { 0 }, kept))
+                self.request_document(if command == CommandId::OpenDocument { DocumentRequest::Open } else { DocumentRequest::New })?;
+                Ok((DOCUMENT | HOST, false))
             }
             CommandId::SaveDocument | CommandId::SaveDocumentAs => {
                 let kept = self.finish_open_word(false);
@@ -11583,7 +11588,7 @@ mod tests {
         assert!(first.set_localization(english.clone()));
         assert!(Arc::ptr_eq(first.localization(), &english));
         assert!(Arc::ptr_eq(second.localization(), &korean));
-        let reopened = UiSession::from_project_localized(Recorder::default(), NewDocumentOptions::default().project(first.localization()).unwrap(), None, [256, 256], Platform::Gtk, first.localization().clone()).unwrap();
+        let reopened = UiSession::from_project_localized(Recorder::default(), NewDocumentOptions::default().project(first.localization()).unwrap(), crate::BeginSource::Clean, [256, 256], Platform::Gtk, first.localization().clone()).unwrap();
         assert!(Arc::ptr_eq(reopened.localization(), first.localization()));
         assert_eq!(reopened.localization().language(), UiLanguage::English);
     }
@@ -12171,9 +12176,9 @@ mod tests {
         let (_,edit)=objects.create_object_layer_edit("Photo",layer_core::ImageObject::new(image),None,0).unwrap();objects.apply(edit).unwrap();
         assert!(objects.artwork.paint.is_empty());
         for document in [document,objects] {
-            let result = UiSession::from_project(Recorder::default(), document.clone(), None, [256, 256], Platform::Gtk);
+            let result = UiSession::from_project(Recorder::default(), document.clone(), crate::BeginSource::Clean, [256, 256], Platform::Gtk);
             assert!(matches!(result, Err(message) if message.contains("does not support tiled photo")));
-            let mut session=UiSession::from_project(Recorder {tiled_sources:true,..Default::default()},document,None,[256,256],Platform::Gtk).unwrap();
+            let mut session=UiSession::from_project(Recorder {tiled_sources:true,..Default::default()},document,crate::BeginSource::Clean,[256,256],Platform::Gtk).unwrap();
             session.dispatch(UiAction::Invoke {command:CommandId::AddLayer}).unwrap();let accepted=session.engine.document().clone();
             session.engine.undo().unwrap();let before=session.engine.document().clone();let checkpoint=session.engine.checkpoint();
             let history=(session.engine.can_undo(),session.engine.can_redo());assert!(history.1);
@@ -13436,30 +13441,21 @@ mod tests {
         let retained = |artwork: &layer_core::Artwork| artwork.paint.get(artwork.paint.resolve(identity).unwrap()).unwrap().base.as_ref().unwrap().image.storage().clone();
         assert!(s.state.document_file.modified);
         invoke(&mut s, CommandId::SaveDocument);
-        let id = s.files.pending.as_ref().unwrap().0;
+        let id = s.files.pending.unwrap();
         assert!(s.complete_document_request(id, Ok(true)).is_err());
         let location = DocumentLocation {
             uri: "file:///drawing.capy".into(),
             name: "drawing.capy".into(),
         };
-        assert!(s.retarget_project_save(id, location.clone()).is_err());
-        let first = DocumentLocation {
-            uri: "file:///first.capy".into(),
-            name: "first.capy".into(),
-        };
-        let project = s.capture_project_save(id, first).unwrap();
+        let project = s.capture_project_save(id).unwrap();
         assert!(std::sync::Arc::ptr_eq(
             &retained(&project.artwork),
             &retained(&s.engine.document().artwork)
         ));
-        assert!(s.capture_project_save(id, location.clone()).is_err());
-        let invalid = DocumentLocation { uri: String::new(), ..location.clone() };
-        assert!(s.retarget_project_save(id, invalid).is_err());
-        assert!(s.retarget_project_save(id + 1, location.clone()).is_err());
-        s.retarget_project_save(id, location.clone()).unwrap();
-        // The writer holds its snapshot while drawing/editing continues.
+        assert!(s.capture_project_save(id).is_err());
         invoke(&mut s, CommandId::AddLayer);
-        s.complete_document_request(id, Ok(true)).unwrap();
+        let fp = crate::DestinationFingerprint::read(&b"drawing"[..]).unwrap();
+        s.complete_save(id, Some(crate::Place::Outside(location.clone())), crate::FileOutcome::Verified(fp), None).unwrap();
         assert_eq!(s.state.document_file.location, Some(location));
         assert_eq!(s.state.tabs[0].title, "drawing.capy");
         assert!(s.state.document_file.modified);
@@ -13472,7 +13468,9 @@ mod tests {
         let reopened = UiSession::from_project(
             Recorder { tiled_sources: true, ..Default::default() },
             decoded,
-            s.state.document_file.location.clone(),
+            s.state.document_file.location.clone().map_or(crate::BeginSource::Clean, |loc| {
+                crate::BeginSource::Bound { place: crate::Place::Outside(loc), fingerprint: crate::DestinationFingerprint::read(stream.as_slice()).unwrap() }
+            }),
             [800, 600],
             Platform::Gtk,
         )
@@ -13484,18 +13482,16 @@ mod tests {
     }
 
     #[test]
-    fn prepared_drawings_validate_their_location_and_reject_edited_relocation() {
+    fn prepared_drawings_validate_their_location() {
         let project = crate::new_drawing(64, 48, &Localizer::shared(UiLanguage::English)).unwrap();
-        let mut s = UiSession::from_project(Recorder::default(), project, None, [800, 600], Platform::Gtk).unwrap();
         let location = |uri: &str, name: &str| DocumentLocation { uri: uri.into(), name: name.into() };
+        let fp = crate::DestinationFingerprint::read(&b"a"[..]).unwrap();
         for (uri, name) in [("", "a.capy"), ("file:///a.capy", ""), ("file:///a\0.capy", "a.capy"), ("file:///a.capy", "a\n")] {
-            assert!(s.initialize_document_location(Some(location(uri, name))).is_err());
+            assert!(UiSession::from_project(Recorder::default(), project.clone(), crate::BeginSource::Bound { place: crate::Place::Outside(location(uri, name)), fingerprint: fp.clone() }, [800, 600], Platform::Gtk).is_err());
         }
-        s.initialize_document_location(Some(location("file:///a.capy", "a.capy"))).unwrap();
+        let s = UiSession::from_project(Recorder::default(), project, crate::BeginSource::Bound { place: crate::Place::Outside(location("file:///a.capy", "a.capy")), fingerprint: fp }, [800, 600], Platform::Gtk).unwrap();
         assert_eq!(s.state.document_file.title(), "a.capy");
         assert!(!s.state.document_file.modified);
-        invoke(&mut s, CommandId::AddLayer);
-        assert!(s.initialize_document_location(None).is_err());
     }
 
     #[test]
@@ -13598,21 +13594,15 @@ mod tests {
         assert!(s.request_document_close().is_err());
         invoke(&mut s, CommandId::SaveDocument);
         let id = s.state.requests.last().unwrap().id;
-        let snapshot = s
-            .capture_project_save(
-                id,
-                DocumentLocation {
-                    uri: "file:///tmp/active.capy".into(),
-                    name: "active.capy".into(),
-                },
-            )
-            .unwrap();
+        let snapshot = s.capture_project_save(id).unwrap();
         assert_eq!(snapshot.artwork.paint.get(paint).unwrap().raster.identity(), initial);
         let recovery = s.capture_artwork().unwrap();
         let worker = std::thread::spawn(move || {
             reopen_capture(&recovery)
         });
-        s.complete_document_request(id, Ok(true)).unwrap();
+        let fp = crate::DestinationFingerprint::read(&b"active"[..]).unwrap();
+        let loc = DocumentLocation { uri: "file:///tmp/active.capy".into(), name: "active.capy".into() };
+        s.complete_save(id, Some(crate::Place::Outside(loc)), crate::FileOutcome::Verified(fp), None).unwrap();
         assert!(
             s.state.document_file.modified,
             "save must not acknowledge active samples"
@@ -13632,61 +13622,11 @@ mod tests {
     }
 
     #[test]
-    fn in_place_new_and_open_share_unsaved_and_save_completion_policy() {
-        let mut s = session(Platform::Gtk);
-        s.set_document_replacement(true);
-        invoke(&mut s, CommandId::AddLayer);
-        invoke(&mut s, CommandId::NewDocument);
-        let id = s.files.pending.as_ref().unwrap().0;
-        s.respond_document_close(id, CloseDecision::Cancel).unwrap();
-        assert!(s.files.pending.is_none());
-        assert!(s.state.document_file.modified);
-        invoke(&mut s, CommandId::OpenDocument);
-        let id = s.files.pending.as_ref().unwrap().0;
-        s.respond_document_close(id, CloseDecision::Save).unwrap();
-        let id = s.files.pending.as_ref().unwrap().0;
-        s.capture_project_save(
-            id,
-            DocumentLocation {
-                uri: "file:///fixture.capy".into(),
-                name: "fixture.capy".into(),
-            },
-        )
-        .unwrap();
-        s.complete_document_request(id, Ok(true)).unwrap();
-        assert!(!s.state.document_file.modified);
-        assert!(!s.state.document_file.close_ready);
-        assert!(matches!(
-            s.state.requests.last().unwrap().kind,
-            HostRequestKind::Document {
-                request: DocumentRequest::Open
-            }
-        ));
-        let id = s.files.pending.as_ref().unwrap().0;
-        s.complete_document_request(id, Ok(false)).unwrap();
-        invoke(&mut s, CommandId::AddLayer);
-        invoke(&mut s, CommandId::NewDocument);
-        let id = s.files.pending.as_ref().unwrap().0;
-        s.respond_document_close(id, CloseDecision::Discard)
-            .unwrap();
-        assert!(
-            s.state.document_file.modified,
-            "The host has not replaced the document yet"
-        );
-        assert!(matches!(
-            s.state.requests.last().unwrap().kind,
-            HostRequestKind::Document {
-                request: DocumentRequest::New
-            }
-        ));
-    }
-
-    #[test]
     fn closing_while_another_drawing_opens_keeps_both_drawings() {
         for opening in [false, true] {
             let mut s = session(Platform::Web);
-            s.request_document_open(opening).unwrap();
-            let id = s.files.pending.as_ref().unwrap().0;
+            s.request_document(if opening { DocumentRequest::Open } else { DocumentRequest::New }).unwrap();
+            let id = s.files.pending.unwrap();
             s.refresh_commands();
             assert!(!s.command(CommandId::CloseDocument).enabled);
             assert!(s.request_document_close().is_err());
@@ -13694,7 +13634,7 @@ mod tests {
             assert!(!s.state.document_file.close_ready, "the opened drawing never closes the one that requested it");
             s.refresh_commands();
             assert!(s.command(CommandId::CloseDocument).enabled);
-            s.request_document_close().unwrap();
+            s.request_document_close().unwrap(); s.poll_document_close();
             assert!(s.state.document_file.close_ready);
         }
     }
@@ -13708,29 +13648,31 @@ mod tests {
             name: "drawing.capy".into(),
         };
         for outcome in [Ok(false), Err("Disk full".into())] {
-            s.request_document_close().unwrap();
-            let id = s.files.pending.as_ref().unwrap().0;
+            s.request_document_close().unwrap(); s.poll_document_close();
+            let id = s.files.pending.unwrap();
             s.respond_document_close(id, CloseDecision::Save).unwrap();
-            let id = s.files.pending.as_ref().unwrap().0;
-            s.capture_project_save(id, location.clone()).unwrap();
+            let id = s.files.pending.unwrap();
+            s.capture_project_save(id).unwrap();
             s.complete_document_request(id, outcome).unwrap();
             assert!(s.state.document_file.modified);
             assert!(!s.state.document_file.close_ready);
             assert!(!s.state.document_file.busy);
         }
-        s.request_document_close().unwrap();
-        let id = s.files.pending.as_ref().unwrap().0;
+        s.request_document_close().unwrap(); s.poll_document_close();
+        let id = s.files.pending.unwrap();
         s.respond_document_close(id, CloseDecision::Cancel).unwrap();
         assert!(!s.state.document_file.close_ready);
         invoke(&mut s, CommandId::SaveDocument);
-        let id = s.files.pending.as_ref().unwrap().0;
-        s.capture_project_save(id, location.clone()).unwrap();
-        s.request_document_close().unwrap(); // do not interrupt the write
+        let id = s.files.pending.unwrap();
+        s.capture_project_save(id).unwrap();
+        s.request_document_close().unwrap(); s.poll_document_close();
         invoke(&mut s, CommandId::AddLayer);
-        s.complete_document_request(id, Ok(true)).unwrap();
+        let fp = crate::DestinationFingerprint::read(&b"drawing-1"[..]).unwrap();
+        s.complete_save(id, Some(crate::Place::Outside(location.clone())), crate::FileOutcome::Verified(fp), None).unwrap();
+        s.poll_document_close();
         assert!(s.state.document_file.modified);
         assert!(!s.state.document_file.close_ready);
-        let id = s.files.pending.as_ref().unwrap().0;
+        let id = s.files.pending.unwrap();
         assert!(matches!(
             s.state.requests.last().unwrap().kind,
             HostRequestKind::Document {
@@ -13738,9 +13680,11 @@ mod tests {
             }
         ));
         s.respond_document_close(id, CloseDecision::Save).unwrap();
-        let id = s.files.pending.as_ref().unwrap().0;
-        s.capture_project_save(id, location).unwrap();
-        s.complete_document_request(id, Ok(true)).unwrap();
+        let id = s.files.pending.unwrap();
+        s.capture_project_save(id).unwrap();
+        let fp2 = crate::DestinationFingerprint::read(&b"drawing-2"[..]).unwrap();
+        s.complete_save(id, Some(crate::Place::Outside(location)), crate::FileOutcome::Verified(fp2), None).unwrap();
+        s.poll_document_close();
         assert!(s.state.document_file.close_ready);
         assert!(!s.state.document_file.modified);
     }
@@ -13787,7 +13731,7 @@ mod tests {
             CommandId::ExportDocument,
         ] {
             invoke(&mut s, command);
-            let id = s.files.pending.as_ref().unwrap().0;
+            let id = s.files.pending.unwrap();
             assert!(s.request_save(false).is_err());
             assert!(
                 s.dispatch(UiAction::CompleteRequest { id, error: None })
@@ -13798,8 +13742,8 @@ mod tests {
             assert!(s.state.document_file.modified);
             assert!(s.complete_document_request(id, Ok(true)).is_err());
         }
-        s.request_document_close().unwrap();
-        let id = s.files.pending.as_ref().unwrap().0;
+        s.request_document_close().unwrap(); s.poll_document_close();
+        let id = s.files.pending.unwrap();
         s.respond_document_close(id, CloseDecision::Discard)
             .unwrap();
         assert!(s.state.document_file.close_ready);
@@ -13815,24 +13759,24 @@ mod tests {
         invoke(&mut s, CommandId::AddLayer);
         invoke(&mut s, CommandId::SaveDocument);
         let id = s.state.requests.last().unwrap().id;
-        s.capture_project_save(
-            id,
-            DocumentLocation {
-                uri: "file:///live.capy".into(),
-                name: "live.capy".into(),
-            },
-        )
-        .unwrap();
-        s.request_document_close().unwrap();
+        let live_loc = DocumentLocation {
+            uri: "file:///live.capy".into(),
+            name: "live.capy".into(),
+        };
+        s.capture_project_save(id).unwrap();
+        s.request_document_close().unwrap(); s.poll_document_close();
         s.pen(event(&s, 1, PenPhase::Down, 1.));
         s.frame(10_000_000, 18_000_000).unwrap();
         let saved = s.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })).unwrap().id;
         s.dispatch(UiAction::CompleteRequest { id: saved, error: None }).unwrap();
-        s.complete_document_request(id, Ok(true)).unwrap();
+        let fp = crate::DestinationFingerprint::read(&b"live"[..]).unwrap();
+        s.complete_save(id, Some(crate::Place::Outside(live_loc)), crate::FileOutcome::Verified(fp), None).unwrap();
+        s.poll_document_close();
         assert!(!s.state.document_file.close_ready);
         assert!(s.state.requests.is_empty());
         s.pen(event(&s, 2, PenPhase::Up, 1.));
         s.frame(20_000_000, 28_000_000).unwrap();
+        s.poll_document_close();
         assert!(s.state.document_file.modified);
         assert!(matches!(
             s.state.requests.last().unwrap().kind,
@@ -16130,7 +16074,7 @@ mod tests {
         let mut s = UiSession::from_project(
             Recorder::default(),
             new_drawing(64, 64, &Localizer::shared(UiLanguage::English)).unwrap(),
-            None,
+            crate::BeginSource::Clean,
             [128, 128],
             Platform::Gtk,
         )
@@ -22926,7 +22870,7 @@ mod tests {
                         let mut s = UiSession::from_project(
                             Recorder::default(),
                             new_drawing(1024, 768, &Localizer::shared(UiLanguage::English)).unwrap(),
-                            None,
+                            crate::BeginSource::Clean,
                             window.state.camera.viewport,
                             Platform::Gtk,
                         )

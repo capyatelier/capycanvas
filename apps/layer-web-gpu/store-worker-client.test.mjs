@@ -140,6 +140,24 @@ test('a claim that may wait gets the lock once its holder lets go and gives up a
   assert.equal(f.waiting.size,0);assert.equal(f.locks.size,1);
 }));
 
+test('one page writes at a time and a wait that is given up lets the next one go',{timeout:5000},async()=>{
+  const originalWorker=globalThis.Worker;globalThis.Worker=class {postMessage(){assert.fail('A turn needs no worker');}};
+  const held=async()=>(await navigator.locks.query()).held.length;let went=false;
+  try {
+    const [one,two]=[createStoreWorker(()=>{}),createStoreWorker(()=>{})],turn=n=>({turn:n});
+    await one(request('take-turn',turn(0)));
+    const given=two(request('take-turn',turn(0))),next=two(request('take-turn',turn(1)));
+    const gone=assert.rejects(given,{name:'AbortError'});next.then(()=>{went=true;});
+    await two(request('end-turn',turn(0)));await gone;
+    assert.deepEqual([await held(),went],[1,false],'a running write keeps its turn');
+    await one(request('end-turn',turn(0)));await next;
+    assert.equal(await held(),1);
+    await two(request('end-turn',turn(1)));await two(request('end-turn',turn(1)));
+    await navigator.locks.request('capy-write-turn',()=>{});
+    assert.equal(await held(),0);
+  } finally {globalThis.Worker=originalWorker;}
+});
+
 test('released drawing and window claims preserve the released lock names and need no OPFS close',()=>withFixture(async f=>{
   for(const legacy of ['drawing','window'])assert.equal(await f.run(request('claim',{name:'released',legacy})),'released');
   assert.deepEqual([...f.locks.keys()],['capy-session:drawing:released','capy-session:window:released']);
@@ -667,6 +685,11 @@ test('added directory handle supports probe permission states, write, rename, mk
   const blockedWrite=await run('gallery-write',{dir_key:'dir:comics',path:'Blocked.capy',no_replace:true},[bytes]);
   assert.equal(blockedWrite.errorName,'NotAllowedError');
   assert.equal((await run('gallery-probe-dir',{dir_key:'dir:missing'})).result.access,'unreachable');
+  permRw=permRo='granted';
+  const entries=extraDir.entries;
+  extraDir.entries=async function*(){throw Object.assign(Error('Gone'),{name:'NotFoundError'});};
+  assert.notEqual((await run('gallery-probe-dir',{dir_key:'dir:comics'})).result?.access,'ready','a folder that was unplugged or removed can’t be reached');
+  extraDir.entries=entries;
 
   assert.equal((await run('forget-handle',{uri:'dir:comics'})).error,undefined);
   assert.equal((await run('read-handle',{uri:'dir:comics'})).result,undefined);
@@ -1040,4 +1063,32 @@ test('worker read_heads skips unreadable folder without stopping other folders',
   assert.equal(byKey.has('broken'),false,'unreadable folder is omitted');
   assert.deepEqual(Array.from(byKey.get('good1').head0),[1,2]);
   assert.deepEqual(Array.from(byKey.get('good2').head1),[5,6]);
+});
+
+test('worker read_metadata returns both slots and every generation of a list another tab holds',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot();
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+    self:{location:{origin:'https://lists.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Array,Number,Date,Math,Error,Object,Set,Map,Boolean,
+    createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function read(name){
+    scope.self.onmessage({data:{id:replies.length+1,request:request('read_metadata',{name,slot_bytes:4,generation_bytes:3})}});
+    await tasks.shift()();
+    return replies.at(-1);
+  }
+  const writeFile=async(dir,name,bytes)=>{const file=await dir.getFileHandle(name,{create:true}),handle=await file.createSyncAccessHandle();handle.write(bytes,{at:0});handle.close();};
+  const windows=await (await opfs.getDirectoryHandle('capy-session-store',{create:true})).getDirectoryHandle('windows',{create:true});
+  const plain=value=>JSON.parse(JSON.stringify(value,(_,entry)=>ArrayBuffer.isView(entry)?Array.from(entry):entry));
+
+  await windows.getDirectoryHandle('new',{create:true});
+  assert.deepEqual(plain((await read('windows/new')).result),{head0:null,head1:null,set_aside:false,generations:[]});
+
+  const busy=await windows.getDirectoryHandle('busy',{create:true}),generations=await busy.getDirectoryHandle('generations',{create:true});
+  await writeFile(busy,'head.0',Uint8Array.of(1,2,3,4));await writeFile(busy,'head.1',Uint8Array.of(5,6,7,8,9,10));
+  await writeFile(generations,'a.json',Uint8Array.of(1,2));await writeFile(generations,'b.json',Uint8Array.of(1,2,3,4,5));
+  assert.deepEqual(plain((await read('windows/busy')).result),{head0:[1,2,3,4],head1:[0,0,0,0,0],set_aside:false,
+    generations:[{name:'a.json',bytes:[1,2]},{name:'b.json',bytes:[0,0,0,0]}]});
+  await writeFile(busy,'.damaged',new Uint8Array(0));
+  assert.equal((await read('windows/busy')).result.set_aside,true);
+  assert.notEqual((await read('windows/gone')).error,undefined);
 });

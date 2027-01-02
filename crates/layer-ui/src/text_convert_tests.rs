@@ -162,7 +162,9 @@ fn paths_are_made_beside_the_interface_and_land_as_one_step() {
     invoke(&mut s, CommandId::ConvertToPaths);
     let job = s.take_text_layout().expect("the paths are made elsewhere");
     assert!(s.engine.document().artwork == before);
+    assert!(!s.painted_for_switch(true), "the drawing is not left before its text is paths");
     invoke(&mut s, CommandId::Undo);
+    assert!(s.painted_for_switch(true));
     s.finish_text_layout(job.run()).unwrap();
     assert!(s.engine.document().artwork == before && s.engine.undo_len() == steps, "Undo stops what has not landed yet");
     invoke(&mut s, CommandId::ConvertToPaths);

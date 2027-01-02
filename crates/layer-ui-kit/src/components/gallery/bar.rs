@@ -181,6 +181,9 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
         }
         return actions;
     }
+    if content.select_mode && content.save_all.is_some() {
+        return compact_actions(content, false);
+    }
     if content.select_mode {
         if let Some(share_label) = content.share_label {
             actions.push(ActionChip {
@@ -262,6 +265,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             enabled: !content.items.is_empty(),
             menu: false,
         });
+        actions.extend(compact_actions(content, false).into_iter().filter(|chip| chip.part == GalleryPart::BulkMore));
         actions.push(ActionChip {
             part: GalleryPart::SelectToggle,
             author_id: "gallery-select-done",
@@ -295,7 +299,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             a11y_label: content.select_label,
             icon: None,
             class: CapyButton::Secondary,
-            enabled: true,
+            enabled: !content.items.is_empty(),
             menu: false,
         });
     }
@@ -323,6 +327,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             menu: false,
         });
     }
+    actions.extend(save_all_chip(content));
     actions
 }
 
@@ -339,7 +344,20 @@ fn new_tile<'a>(content: &'a GalleryScreenContent<'a>) -> ActionChip<'a> {
     }
 }
 
-fn compact_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>> {
+fn save_all_chip<'a>(content: &'a GalleryScreenContent<'a>) -> Option<ActionChip<'a>> {
+    content.save_all.map(|(label, enabled)| ActionChip {
+        part: GalleryPart::SaveAll,
+        author_id: "gallery-save-all",
+        label,
+        a11y_label: label,
+        icon: None,
+        class: CapyButton::Suggested,
+        enabled,
+        menu: false,
+    })
+}
+
+fn compact_actions<'a>(content: &'a GalleryScreenContent<'a>, shows_save_all: bool) -> Vec<ActionChip<'a>> {
     if content.is_trash {
         return bar_actions(content);
     }
@@ -353,11 +371,11 @@ fn compact_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<
                 a11y_label: content.select_label,
                 icon: Some("selection-checked-symbolic"),
                 class: CapyButton::Ghost,
-                enabled: true,
+                enabled: !content.items.is_empty(),
                 menu: false,
             });
         }
-        if content.can_import {
+        if content.can_import || (content.save_all.is_some() && !shows_save_all) {
             actions.push(ActionChip {
                 part: GalleryPart::More,
                 author_id: "gallery-more",
@@ -369,6 +387,7 @@ fn compact_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<
                 menu: true,
             });
         }
+        actions.extend(save_all_chip(content).filter(|_| shows_save_all));
         if content.can_create {
             actions.push(new_tile(content));
         }
@@ -428,6 +447,9 @@ fn compact_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<
         enabled: true,
         menu: false,
     });
+    if content.save_all.is_some() {
+        actions.retain(|chip| matches!(chip.part, GalleryPart::BulkMore | GalleryPart::SelectToggle));
+    }
     actions
 }
 
@@ -611,8 +633,8 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
                     None => breadcrumb_min_width(&widths, ellipsis),
                 };
                 let mut place = |actions| row.take_actions(ctx, theme, actions, [tile, gm::BAR_BUTTON_HEIGHT], gm::BAR_GAP);
-                let wide = place(bar_actions(content));
-                let (row, actions) = if needed <= wide.0.free() { wide } else { place(compact_actions(content)) };
+                let fitting = [bar_actions(content), compact_actions(content, true)].into_iter().map(&mut place).find(|placed| needed <= placed.0.free());
+                let (row, actions) = fitting.unwrap_or_else(|| place(compact_actions(content, false)));
                 let mut chrome = paint_actions(ctx, controls, theme, &actions, children);
                 if let Some(heading) = content.selection_count_label {
                     paint_heading(ctx, tokens, &row, row.lead, row.free(), heading);
@@ -806,13 +828,18 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
         parts.push((GalleryPart::Back, lead));
     }
 
+    let crumbs = theme.breadcrumb_tokens();
+    let title = content.path.last().map_or("", |crumb| crumb.label);
+    let text_w = ctx.measure_text(title, crumbs.current, None).width.ceil();
     let browsing = !content.select_mode && !content.is_trash;
     if browsing || !spec.phone_portrait {
         if !browsing && !content.nested {
             row.inset_trail((target - tile) * 0.5);
         }
         let gap = if browsing { gm::PHONE_BAR_GAP } else { gm::BAR_GAP };
-        let (rest, actions) = row.take_actions(ctx, theme, compact_actions(content), [target; 2], gap);
+        let mut place = |save_all| row.take_actions(ctx, theme, compact_actions(content, save_all), [target; 2], gap);
+        let shown = place(true);
+        let (rest, actions) = if gm::PHONE_TITLE_PAD_X * 2.0 + text_w <= shown.0.free() { shown } else { place(false) };
         row = rest;
         parts.extend(paint_actions(ctx, controls, theme, &actions, children));
     }
@@ -828,9 +855,6 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
         paint_heading(ctx, tokens, &row, start + if row.rtl { -gm::PHONE_TITLE_PAD_X } else { gm::PHONE_TITLE_PAD_X }, available - gm::PHONE_TITLE_PAD_X, heading);
         return parts;
     }
-    let crumbs = theme.breadcrumb_tokens();
-    let title = content.path.last().map_or("", |crumb| crumb.label);
-    let text_w = ctx.measure_text(title, crumbs.current, None).width.ceil();
     let width = (gm::PHONE_TITLE_PAD_X * 2.0 + text_w).min(available);
     let title_rect = (width > 0.0).then(|| {
         let x = if row.rtl { start - width } else { start };
@@ -894,7 +918,7 @@ pub(crate) fn paint_bottom_bar<O: Copy + Eq + std::hash::Hash>(
     ctx.declare(Rect::new(bar.x, bar.y, bar.width, 1.0))
         .fill(tokens.bar_border)
         .finish();
-    let actions = compact_actions(content);
+    let actions = compact_actions(content, true);
     if actions.is_empty() {
         return Vec::new();
     }

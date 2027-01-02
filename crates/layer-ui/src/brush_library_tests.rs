@@ -2533,6 +2533,14 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     show_again(&mut closed);
     assert_eq!(library_view(&closed).active_set(), Some(closed_set));
 
+    closed.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+    for command in [CommandId::Undo, CommandId::Redo] { closed.dispatch(UiAction::Invoke { command }).unwrap(); }
+    let mut next = session(Platform::Gtk);
+    next.inherit_window_state(&closed).unwrap();
+    let id = next.state.notice.as_ref().unwrap().id;
+    next.dispatch(UiAction::Notice { id, accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
+    assert_eq!(library_view(&next).active_set(), Some(closed_set), "Show opens the brushes from the next drawing too");
+
     let mut phone = session(Platform::Android);
     phone.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Android)).unwrap();
     phone.state.phone.preset = WorkspacePreset::Illustrator;

@@ -252,6 +252,49 @@ fn package_previews_preserve_capture_color_alpha_sdr_and_source_only_fallback() 
     }
 }
 
+#[test]
+fn a_picture_converted_row_by_row_has_the_bytes_of_the_whole_picture() {
+    for (space, depth) in [(RgbSpace::Srgb, SampleDepth::U8), (RgbSpace::ProPhoto, SampleDepth::U16), (RgbSpace::DisplayP3, SampleDepth::F32)] {
+        let extent = [1500, 1170];
+        let mut document = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames {paint:"Photo".into(),paper:"Paper".into()});
+        document.artwork.compositions.get_mut(document.artwork.root).unwrap().color = DocumentColor {space,depth};
+        hide_paper(&mut document);
+        let bright = if depth.is_float() {6.} else {1.};
+        let source = crate::test_support::depth_source(extent, depth, space, 64 << 20,
+            |x, y| [(x % 97) as f32 / 96. * bright, y as f32 / 1169., ((x + y) % 71) as f32 / 70., (x / 3 % 256) as f32 / 255.]);
+        paint_mut(&mut document).base = Some(layer_core::authored::PaintBase::new(source.into()));
+        refresh(&mut document);
+        let checkpoint = CaptureCheckpoint {document:document.artwork.id,owner:document.owner,session_generation:0,artwork_generation:0,working_generation:0,edit_checkpoint:0};
+        let saved = document.artwork.capture(checkpoint).unwrap();
+        let mut renderer = gpu().capture(saved.clone(), Default::default()).unwrap();
+        let (mut pixels, mut rows) = (Vec::new(), Vec::new());
+        let size = pollster::block_on(renderer.area_preview(|| Ok(()), |reduced| {
+            pixels.extend(reduced.finished(pixels.len()));
+            rows.push(pixels.len() / reduced.extent()[0] as usize);
+            Ok(())
+        })).unwrap();
+        assert_eq!((size, rows), ([512, 399], vec![87, 174, 261, 349, 399]), "each row of pages completes its own part");
+        let converted = match renderer.sdr_rendition {
+            Some(rendition) => {
+                let (mapper, guide) = (rendition.mapper(space, RgbSpace::Srgb), renderer.local_tone_guide().unwrap());
+                for (index, pixel) in pixels.iter_mut().enumerate() {
+                    let position = [index as u32 % size[0], index as u32 / size[0]];
+                    *pixel = mapper.map_local_premultiplied(*pixel, std::array::from_fn(|i| (position[i] as f32 + 0.5) * extent[i] as f32 / size[i] as f32), &guide);
+                }
+                RgbSpace::Srgb
+            }
+            None => space,
+        };
+        assert_eq!(converted != space, depth.is_float());
+        let whole = SnapshotPreview {extent:size,space:converted,pixels}.srgb_bytes().unwrap();
+        let (picture_size, picture) = pollster::block_on(gpu().picture_async(&saved, &AtomicBool::new(false))).unwrap();
+        assert_eq!(picture_size, size);
+        assert!(picture == whole, "{space:?} {depth:?}");
+        let preview = gpu().package_preview(&saved, &AtomicBool::new(false)).unwrap().preview;
+        assert!(preview.pixels()[..] == whole[..] && preview.size() == size);
+    }
+}
+
 fn layered_pixel(layer: u32, [x, y]: [u32; 2]) -> [u8; 4] {
     let on = |v: u32| if v.is_multiple_of(2) { 0 } else { 255 };
     [on(x + layer), on(y + layer), on(x + y + layer / 2), if layer == 0 { 255 } else { (40 + (layer * 7 + x * 3 + y * 5) % 60) as u8 }]

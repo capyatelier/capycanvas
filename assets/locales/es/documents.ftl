@@ -10,6 +10,10 @@ documents-text-layer-name = Texto
 documents-selection-name = Selección { $number }
 documents-copy-name = { $name } copia
 documents-close-confirm = ¿Guardar los cambios de «{ $name }»?
+documents-close-several = ¿Guardar los cambios de { $count } dibujos?
+documents-discarded = «{ $name }» se ha movido a Eliminados recientemente.
+documents-discarded-count = { $count } dibujos se han movido a Eliminados recientemente.
+documents-discard-refused = No se ha podido mover «{ $name }» a Eliminados recientemente y sigue abierto. { $detail }
 documents-unsaved-description = Los cambios se perderán si cierras sin guardar.
 documents-discard = Descartar cambios
 documents-new = Dibujo nuevo
@@ -170,6 +174,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (recuperado)
 documents-destination-changed = El dibujo guardado cambió o no está disponible. Usa Guardar como para conservar ambas copias.
+documents-save-unprotected = No se pudo guardar una copia de respaldo antes de guardar. Libera espacio de almacenamiento y vuelve a guardar.
+documents-save-open-first = «{ $name }» aún no se ha guardado. Ábrelo y elige Guardar.
 
 documents-drawing-name = Nombre
 documents-size-heading = Tamaño

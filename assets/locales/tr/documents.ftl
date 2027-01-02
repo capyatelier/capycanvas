@@ -10,6 +10,10 @@ documents-text-layer-name = Metin
 documents-selection-name = Seçim { $number }
 documents-copy-name = { $name } kopyası
 documents-close-confirm = “{ $name }” değişiklikleri kaydedilsin mi?
+documents-close-several = { $count } çizimdeki değişiklikler kaydedilsin mi?
+documents-discarded = “{ $name }” Son silinenler bölümüne taşındı.
+documents-discarded-count = { $count } çizim Son silinenler bölümüne taşındı.
+documents-discard-refused = “{ $name }” Son silinenler bölümüne taşınamadı ve hâlâ açık. { $detail }
 documents-unsaved-description = Kaydetmeden kapatırsanız değişiklikler kaybolur.
 documents-discard = Değişiklikleri at
 documents-new = Yeni çizim
@@ -170,6 +174,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (kurtarıldı)
 documents-destination-changed = Kaydedilen çizim değişti veya kullanılamıyor. İki kopyayı da saklamak için Farklı Kaydet seçeneğini kullanın.
+documents-save-unprotected = Kaydetmeden önce yedek kopya saklanamadı. Depolama alanında yer açın, ardından yeniden kaydedin.
+documents-save-open-first = “{ $name }” henüz kaydedilmedi. Açıp Kaydet’i seçin.
 
 documents-drawing-name = Ad
 documents-size-heading = Boyut

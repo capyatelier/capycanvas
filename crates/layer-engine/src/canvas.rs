@@ -829,6 +829,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             })
     }
 
+    pub fn has_arriving_rasters(&self) -> bool { self.editor.has_arriving_rasters() }
+
+    pub fn has_unpublished_rasters(&self) -> bool { self.editor.has_unpublished_rasters() }
+
     pub fn session_capture_pending(&self) -> bool {
         self.editor.has_unpublished_rasters()
             || self.live_edit.settle_pending()
@@ -1065,6 +1069,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     pub fn redo_len(&self) -> usize {
         self.editor.redo_len()
+    }
+
+    pub fn history_checkpoints(&self) -> (Vec<u64>, Vec<u64>) {
+        self.editor.history_checkpoints()
     }
 
     pub fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {

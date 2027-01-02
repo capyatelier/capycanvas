@@ -9,7 +9,7 @@ pub mod atomic_file;
 #[cfg(unix)]
 pub use atomic_file::atomic_write_checked;
 mod cancellable;
-pub use cancellable::{Cancellable, cancel};
+pub use cancellable::{Cancellable, cancel, unless_cancelled};
 pub mod temp_files;
 pub mod dates;
 pub mod run_log;
@@ -4391,16 +4391,25 @@ impl Editor {
     pub fn redo_len(&self) -> usize {
         self.redo.len()
     }
+    pub fn history_checkpoints(&self) -> (Vec<u64>, Vec<u64>) {
+        (
+            self.undo.iter().map(|entry| entry.checkpoint).collect(),
+            self.redo.iter().map(|entry| entry.checkpoint).collect(),
+        )
+    }
     pub fn has_unpublished_rasters(&self) -> bool {
+        self.any_raster(|root| !root.try_data().is_some_and(|d| d.is_ok()))
+    }
+    pub fn has_arriving_rasters(&self) -> bool {
+        self.any_raster(|root| root.try_data().is_none())
+    }
+    fn any_raster(&self, matches: impl Fn(&raster::RasterRevision) -> bool) -> bool {
         let mut roots = RootInventory::default();
         roots.document(&self.document);
-        if roots.rasters.iter().any(|root| !root.try_data().is_some_and(|d| d.is_ok())) {
-            return true;
-        }
-        self.undo.iter().chain(self.redo.iter()).any(|entry| {
+        roots.rasters.iter().any(|root| matches(root)) || self.undo.iter().chain(self.redo.iter()).any(|entry| {
             let mut roots = Vec::new();
             entry.edit.raster_roots(&mut roots);
-            roots.iter().any(|root| !root.try_data().is_some_and(|d| d.is_ok()))
+            roots.iter().any(|root| matches(root))
         })
     }
     pub fn next_history_edit(&self, redo: bool) -> Option<&Edit> {

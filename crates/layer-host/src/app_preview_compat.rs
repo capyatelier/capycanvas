@@ -1,6 +1,6 @@
 use crate::tests::{frame_step, gpu_host};
 use layer_core::package::codec::PreparedPackage;
-use layer_ui::{CommandId, DocumentLocation, DocumentRequest, HostRequestKind, Platform, UiAction};
+use layer_ui::{CommandId, DocumentRequest, HostRequestKind, Platform, UiAction};
 use std::sync::atomic::AtomicBool;
 
 #[test]
@@ -24,8 +24,7 @@ fn write_app_preview_fixture() {
         HostRequestKind::Document { request: DocumentRequest::Save { .. } } => Some(request.id),
         _ => None,
     }).unwrap();
-    let location = DocumentLocation { uri: "app-preview.capy".into(), name: "app-preview.capy".into() };
-    let capture = host.session.capture_project_save(request, location).unwrap();
+    let capture = host.session.capture_project_save(request).unwrap();
     let cancelled = AtomicBool::new(false);
     let preview = crate::tasks::gpu(&host.session).unwrap().snapshot_gpu().package_preview(&capture, &cancelled);
     let package = PreparedPackage::prepare(&capture, preview, &cancelled).unwrap();

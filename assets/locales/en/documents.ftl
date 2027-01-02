@@ -10,6 +10,10 @@ documents-text-layer-name = Text
 documents-selection-name = Selection { $number }
 documents-copy-name = { $name } copy
 documents-close-confirm = Save changes to “{ $name }”?
+documents-close-several = Save changes to { $count } drawings?
+documents-discarded = Moved “{ $name }” to Recently deleted.
+documents-discarded-count = Moved { $count } drawings to Recently deleted.
+documents-discard-refused = Couldn’t move “{ $name }” to Recently deleted, so it’s still open. { $detail }
 documents-unsaved-description = Changes will be lost if you close without saving.
 documents-discard = Discard Changes
 documents-new = New drawing
@@ -170,6 +174,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (recovered)
 documents-destination-changed = The saved drawing changed or is unavailable. Use Save As to keep both copies.
+documents-save-unprotected = Couldn’t keep a backup copy before saving. Free up storage space, then save again.
+documents-save-open-first = “{ $name }” isn’t saved yet. Open it and choose Save.
 
 documents-drawing-name = Name
 documents-size-heading = Size

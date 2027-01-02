@@ -590,7 +590,8 @@ object CtkGalleryStorage {
     private fun listSaf(context: Context, treeUri: Uri, watches: MutableList<AutoCloseable>): List<String> {
         val out = ArrayList<String>()
         val queue = ArrayDeque<Triple<String, String, Int>>()
-        queue.add(Triple("", DocumentsContract.getTreeDocumentId(treeUri), 0))
+        val start = if (DocumentsContract.isDocumentUri(context, treeUri)) DocumentsContract.getDocumentId(treeUri) else DocumentsContract.getTreeDocumentId(treeUri)
+        queue.add(Triple("", start, 0))
         var walked = 0
         var answer = SafAnswer.WHOLE
         while (queue.isNotEmpty()) {

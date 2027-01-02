@@ -276,9 +276,8 @@ fn released_windows_restore_into_a_session_through_every_host_layout() {
                 let (ticket, restored) = attempt(&mut window, &[]);
                 let restored = restored.unwrap();
                 assert_eq!(restored.recovered, !clean_exit, "{case} carries the claimed window's exit");
-                let mut session = UiSession::from_project(crate::Renderer::default(), restored.restore.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
-                let observed = restored.restore.state.destination.clone();
-                session.restore_session(*restored.restore, restored.recovered, observed).unwrap();
+                let mut session = UiSession::from_project(crate::Renderer::default(), restored.restore.document().clone(), layer_ui::BeginSource::Clean, [500, 400], Platform::Gtk).unwrap();
+                session.restore_session(*restored.restore, restored.recovered, false).unwrap();
                 window.end(&ticket, Ok(1)).unwrap();
                 let stamp = session.session_stamp();
                 assert_eq!(serde_json::to_value(&stamp.state.camera).unwrap(), expected["camera"], "{case}");
@@ -581,8 +580,8 @@ fn store_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 fn layered(layers: usize, session: Option<SessionRestore>) -> UiSession<crate::Renderer> {
     let document = session.as_ref().map_or_else(|| layer_core::Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }), |restore| restore.document().clone());
-    let mut drawing = UiSession::from_project(crate::Renderer::default(), document, None, [256; 2], Platform::Gtk).unwrap();
-    if let Some(restore) = session { drawing.restore_session(restore, false, None).unwrap(); }
+    let mut drawing = UiSession::from_project(crate::Renderer::default(), document, layer_ui::BeginSource::Clean, [256; 2], Platform::Gtk).unwrap();
+    if let Some(restore) = session { drawing.restore_session(restore, false, false).unwrap(); }
     for _ in 0..layers { drawing.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap(); }
     drawing
 }
@@ -2443,6 +2442,22 @@ fn unlisted_keep_reserves_sixty_four_slots_and_settle_retries_without_blocking_c
 }
 
 #[test]
+fn trimmed_keep_retains_hold() {
+    let sessions = scratch("trimmed-keep");
+    let fp = DestinationFingerprint::read(&b"many-steps"[..]).unwrap();
+    let (mut cap, _) = capture_with_step(None, None, &fp);
+    cap.state.pending_import_source = Some("x".repeat(63 * 1024 * 1024));
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let drawing = allocated(&window, 1);
+    let keep = KeepCapture { capture: Arc::new(cap), file: fp.clone(), at_ms: 10 };
+    assert!(window.close_keep(&drawing.key, drawing.id, keep).is_err(), "a copy without all steps is not marked saved");
+    assert_eq!(window.stores().put_aways(0).len(), 1, "the steps stay held until a whole copy exists");
+    assert!(window.reopen(ReopenQuery { file: fp, location: None, origin: None, gallery_entries: BTreeSet::new() }).is_none());
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
 fn keep_marked_with_refused_list_warns_and_immediate_reopen_confirms_list_first() {
     let sessions = scratch("keep-w-refused");
     let fp = DestinationFingerprint::read(&b"w-refused-bytes"[..]).unwrap();
@@ -2726,9 +2741,8 @@ fn writer_ends_on_put_away_so_reopen_succeeds_twice_while_document_clone_is_held
     let (ticket1, restored1) = window.reopen(query.clone()).expect("first reopen must succeed while first document clone is held");
     assert_eq!(ticket1.key(), key);
     assert!(restored1.editor.can_undo());
-    let mut session2 = UiSession::from_project(crate::Renderer::default(), restored1.document().clone(), None, [256; 2], Platform::Gtk).unwrap();
-    let observed1 = restored1.state.destination.clone();
-    session2.restore_session(*restored1, false, observed1).unwrap();
+    let mut session2 = UiSession::from_project(crate::Renderer::default(), restored1.document().clone(), layer_ui::BeginSource::Clean, [256; 2], Platform::Gtk).unwrap();
+    session2.restore_session(*restored1, false, false).unwrap();
     window.end(&ticket1, Ok(2)).unwrap();
     window.stores().install_storage(2, &session2).unwrap();
     assert_eq!(
@@ -3004,4 +3018,250 @@ fn a_copy_that_lost_its_head_is_deleted_only_after_an_explicit_discard() {
         assert!(destroyed(&headless), "{layout:?}: the discarded copy goes");
         std::fs::remove_dir_all(sessions).unwrap();
     }
+}
+
+#[test]
+fn a_protected_save_is_in_both_head_slots_and_the_list_of_a_real_folder() {
+    for layout in PER_WINDOW {
+        let sessions = scratch("protected-save");
+        let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        let file = DestinationFingerprint::read(&b"harbour"[..]).unwrap();
+        let target = layer_ui::DoubtTarget::Location { location: DocumentLocation { uri: "file:///pictures/Harbour.capy".into(), name: "Harbour.capy".into() } };
+        let (capture, stamp) = capture_with_step(None, None, &file);
+        let drawing = SessionDrawing { id: 1, key: window.stores().bind(1, None).unwrap().key().to_owned() };
+        let hold = window.stores().freeze_save(1).unwrap();
+        let proof = pollster::block_on(RecoverySession::protect(&mut window.0, hold, target.clone(), file.clone(), Capture { drawing: drawing.clone(), capture, stamp })).unwrap();
+        let window_key = window.key().to_owned();
+        drop((proof, window));
+
+        let packed = sessions.join("packed");
+        let listed = SessionManifest::read(&layout.manifest_path(&packed, &window_key)).unwrap().unwrap();
+        assert_eq!(listed.drawings, std::slice::from_ref(&drawing), "{layout:?}");
+        let store = layout.stores_path(&packed, &window_key).join(&drawing.key);
+        for lost in ["head.0", "head.1"] {
+            let slot = std::fs::read(store.join(lost)).unwrap();
+            std::fs::remove_file(store.join(lost)).unwrap();
+            let copy = pollster::block_on(pollster::block_on(SessionStore::open(&store)).unwrap().load(ProjectLimits::default(), &AtomicBool::new(false))).unwrap().unwrap();
+            let state = layer_ui::SessionRestore::from_core(copy).unwrap().state;
+            let written = layer_ui::DoubtReason::Unverified { written: vec![file.clone()] };
+            assert_eq!(state.doubt, Some(layer_ui::DestinationDoubt { target: target.clone(), reason: written }), "{layout:?} without {lost}");
+            std::fs::write(store.join(lost), slot).unwrap();
+        }
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+fn discarded_copy(store: &Path, at_ms: u64) {
+    stored_copy(store);
+    pollster::block_on(pollster::block_on(SessionStore::open(store)).unwrap().mark_discarded(at_ms)).unwrap();
+}
+
+fn hint(store: &Path) -> StoreHint { layer_core::package::session_store::store_hint(store).unwrap() }
+
+#[test]
+fn deleted_drawings_in_closed_windows_are_listed_restored_and_expire() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let localizer = layer_ui::Localizer::new(layer_ui::UiLanguage::English);
+    for layout in PER_WINDOW {
+        let sessions = scratch("deleted-elsewhere");
+        let packed = sessions.join("packed");
+        listed_store(&sessions, layout, "a-own", &[(1, "first")]);
+        place(&sessions, layout, "damaged", b"{not json", &[]);
+        let copies = ["closed", "open", "damaged", "unreadable"].map(|window| {
+            std::fs::create_dir_all(layout.stores_path(&packed, window)).unwrap();
+            layout.stores_path(&packed, window).join(format!("{window}-work"))
+        });
+        for copy in &copies { discarded_copy(copy, now); }
+        let expired = copies[0].with_file_name("expired");
+        discarded_copy(&expired, 0);
+        std::fs::create_dir_all(copies[3].join("packs")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("elsewhere", copies[3].join("packs/odd")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(copies[3].join("packs/odd")).unwrap();
+        let open_elsewhere = OwnerLock::claim(&layout.lock_path(&packed, "open")).unwrap().unwrap();
+
+        let (mut window, _) = pollster::block_on(crate::recovery::open(&sessions, layout)).unwrap().unwrap();
+        pollster::block_on(window.checkpoint(Vec::new(), 0, false, Vec::new())).unwrap();
+        assert!(destroyed(&expired), "{layout:?}");
+        let mut found = pollster::block_on(window.discarded()).unwrap();
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(found.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(), ["closed-work", "damaged-work"], "{layout:?}: one that can't be read hides no other");
+        assert!(matches!(hint(&copies[3]), StoreHint::Discarded { .. }), "{layout:?}");
+        assert!(found.iter().all(|entry| entry.at_ms == now && entry.size.is_some() && entry.bytes > 0), "{layout:?}: {found:?}");
+
+        let copy = pollster::block_on(window.restore_discarded(&found[0], 7, None, &localizer)).unwrap();
+        assert!(destroyed(&copies[0]) && window.saved_keys().contains(&copy.key), "{layout:?}");
+        let ticket = pollster::block_on(window.begin(&copy.key)).unwrap();
+        assert!(pollster::block_on(window.restore(&ticket)).unwrap().is_some(), "{layout:?}");
+        pollster::block_on(window.delete_discarded(&found[1])).unwrap();
+        assert!(destroyed(&copies[2]) && matches!(hint(&copies[1]), StoreHint::Discarded { .. }), "{layout:?}");
+        assert!(pollster::block_on(window.discarded()).unwrap().is_empty(), "{layout:?}");
+        drop((window, open_elsewhere));
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
+fn a_damaged_drawing_is_marked_in_place_or_leaves_the_list_unmarked() {
+    for layout in LAYOUTS {
+        for broken_head in [false, true] {
+            let sessions = scratch("deleted-damaged");
+            let store = listed_store(&sessions, layout, "own", &[(1, "first")]).remove(0);
+            if broken_head {
+                std::fs::write(store.join("head.1"), b"broken").unwrap();
+            } else {
+                for generation in std::fs::read_dir(store.join("generations")).unwrap() { std::fs::write(generation.unwrap().path(), b"broken").unwrap(); }
+            }
+            let before = std::fs::read(store.join("head.1")).unwrap();
+            let (mut window, _) = pollster::block_on(crate::recovery::open(&sessions, layout)).unwrap().unwrap();
+            let ticket = pollster::block_on(window.begin("first")).unwrap();
+            let refusal = pollster::block_on(window.restore(&ticket)).err().unwrap();
+            pollster::block_on(window.end(&ticket, Err(refusal))).unwrap();
+            pollster::block_on(window.discard(SessionDrawing { id: 1, key: "first".into() }, None, u64::MAX)).unwrap();
+            assert!(window.saved_keys().is_empty(), "{layout:?}");
+            let found = pollster::block_on(window.discarded()).unwrap();
+            if broken_head {
+                assert!(found.is_empty() && std::fs::read(store.join("head.1")).unwrap() == before, "{layout:?}");
+            } else {
+                assert_eq!(found.iter().map(|entry| (entry.key.as_str(), entry.size)).collect::<Vec<_>>(), [("first", None)], "{layout:?}");
+                assert!(pollster::block_on(window.restore_discarded(&found[0], 7, None, &layer_ui::Localizer::new(layer_ui::UiLanguage::English))).is_err(), "{layout:?}");
+                assert_eq!(pollster::block_on(window.discarded()).unwrap(), found, "{layout:?}");
+            }
+            drop(window);
+            std::fs::remove_dir_all(sessions).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_damaged_copy_leaves_the_list_unmarked_only_when_both_its_heads_were_read() {
+    use std::os::unix::fs::PermissionsExt;
+    for (layout, readable) in PER_WINDOW.into_iter().flat_map(|layout| [(layout, true), (layout, false)]) {
+        let sessions = scratch("discard-without-head");
+        let manifest = SessionManifest::default().reconcile(vec![SessionDrawing { id: 1, key: "broken".into() }], 1, false).unwrap();
+        place(&sessions, layout, "window", &serde_json::to_vec(&manifest).unwrap(), &[("broken", &compat("1.1.0").join("drawing-a"))]);
+        let store = layout.stores_path(&sessions.join("packed"), "window").join("broken");
+        for slot in ["head.0", "head.1"] { std::fs::write(store.join(slot), b"not a head").unwrap(); }
+        let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        let (ticket, restored) = attempt(&mut window, &[]);
+        window.end(&ticket, Err(restored.err().unwrap())).unwrap();
+        let before = store_files(&store);
+        let mode = |mode| std::fs::set_permissions(store.join("head.0"), std::fs::Permissions::from_mode(mode)).unwrap();
+        if !readable { mode(0o000); }
+        let broken = SessionDrawing { id: 0, key: "broken".into() };
+        let discarded = pollster::block_on(RecoverySession::discard(&mut window.0, broken, None, 1_000));
+        let asked = matches!(window.next(&[]), RecoveryStep::Choose(choices) if choices[0].0.key == "broken");
+        assert_eq!((discarded.is_ok(), asked, listed(&window).is_empty()), (readable, !readable, readable), "{layout:?}: {discarded:?}");
+        assert!(pollster::block_on(RecoverySession::discarded(&mut window.0)).unwrap().is_empty(), "{layout:?}");
+        mode(0o644);
+        pollster::block_on(window.0.sweep(true));
+        assert_eq!(store_files(&store), before, "{layout:?}: the folder stays as it was, also after a sweep");
+        drop(window);
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
+fn a_discard_is_in_both_head_slots_and_out_of_the_list_of_a_real_folder() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    for layout in PER_WINDOW {
+        let sessions = scratch("discarded-slots");
+        let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        let (packed, window_key) = (sessions.join("packed"), window.key().to_owned());
+        let list = || SessionManifest::read(&layout.manifest_path(&packed, &window_key)).unwrap().unwrap().drawings;
+        let (capture, _) = capture_with_step(None, None, &DestinationFingerprint::read(&b"harbour"[..]).unwrap());
+        let drawing = SessionDrawing { id: 1, key: window.stores().bind(1, None).unwrap().key().to_owned() };
+        pollster::block_on(RecoverySession::discard(&mut window.0, drawing.clone(), Some(capture), now)).unwrap();
+        assert!(list().is_empty(), "{layout:?}");
+        let store = layout.stores_path(&packed, &window_key).join(&drawing.key);
+        let slots = ["head.0", "head.1"].map(|slot| std::fs::read(store.join(slot)).unwrap());
+        for (first, second) in [(Some(&slots[0][..]), None), (None, Some(&slots[1][..]))] {
+            let mark = layer_core::package::session_store::decode_store_hint(false, false, first, second, None);
+            assert!(matches!(mark, StoreHint::Discarded { at_ms, .. } if at_ms == now), "{layout:?}, first slot {}: {mark:?}", first.is_some());
+        }
+        let entry = pollster::block_on(RecoverySession::discarded(&mut window.0)).unwrap().remove(0);
+        let copy = pollster::block_on(RecoverySession::restore_discarded(&mut window.0, &entry, 2, None, &layer_ui::Localizer::new(layer_ui::UiLanguage::English))).unwrap();
+        assert_eq!(list(), [copy], "{layout:?}");
+        assert!(destroyed(&store), "{layout:?}");
+        drop(window);
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_capture_write_does_not_stop_other_drawings() {
+    let layout = SessionLayout::WINDOWS;
+    let new_session = || {
+        let document = layer_core::Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        UiSession::new(crate::Renderer::default(), document, [256; 2], Platform::Gtk).unwrap()
+    };
+    let capture_of = |drawing: &SessionDrawing, session: &UiSession<crate::Renderer>| {
+        Capture { drawing: drawing.clone(), capture: session.capture_session().unwrap(), stamp: session.session_stamp() }
+    };
+    let read_revision = |path: &Path| {
+        let mut store = pollster::block_on(SessionStore::open(path)).unwrap();
+        let open = pollster::block_on(store.load_checked(ProjectLimits::for_import(), &AtomicBool::new(false), MemoryBudget::process(), SessionRestore::validate_core))
+            .unwrap().expect("stored checkpoint");
+        (open.editor.document().revision, open.editor.document().artwork.paint.iter().count())
+    };
+
+    for clean_exit in [false, true] {
+        let sessions = scratch("write-captures-partial");
+        let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        let window_key = window.key().to_owned();
+        let stores_dir = layout.stores_path(&sessions.join("packed"), &window_key);
+        let live: Vec<_> = (1..=3).map(|id| allocated(&window, id)).collect();
+        let mut drawings: Vec<_> = (0..3).map(|_| new_session()).collect();
+        let initial: Vec<_> = live.iter().zip(&drawings).map(|(d, s)| capture_of(d, s)).collect();
+        window.checkpoint(live.clone(), 1, false, initial).unwrap();
+
+        for session in &mut drawings {
+            session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+        }
+        let expected: Vec<_> = drawings.iter().map(|s| (s.engine().document().revision, s.engine().document().artwork.paint.iter().count())).collect();
+        let fresh: Vec<_> = live.iter().zip(&drawings).map(|(d, s)| capture_of(d, s)).collect();
+
+        let broken = stores_dir.join(&live[1].key).join("generations");
+        std::fs::remove_dir_all(&broken).unwrap();
+        std::fs::write(&broken, b"not a directory").unwrap();
+
+        let result = window.checkpoint(live.clone(), 1, clean_exit, fresh);
+        assert!(result.is_err(), "clean_exit={clean_exit}: middle drawing failure is returned");
+        assert!(!saved_list(&sessions, layout, &window_key).clean_exit, "clean_exit={clean_exit}: no clean exit on write error");
+        assert!(window.stores().is_current(1, &drawings[0].session_stamp()));
+        assert!(!window.stores().is_current(2, &drawings[1].session_stamp()));
+        assert!(window.stores().is_current(3, &drawings[2].session_stamp()));
+        drop(window);
+
+        assert_eq!(read_revision(&stores_dir.join(&live[0].key)), expected[0], "clean_exit={clean_exit}: first drawing updated");
+        assert_eq!(read_revision(&stores_dir.join(&live[2].key)), expected[2], "clean_exit={clean_exit}: third drawing updated past middle failure");
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+
+    let sessions = scratch("write-captures-unbound");
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+    let window_key = window.key().to_owned();
+    let stores_dir = layout.stores_path(&sessions.join("packed"), &window_key);
+    let live: Vec<_> = (1..=3).map(|id| allocated(&window, id)).collect();
+    let mut drawings: Vec<_> = (0..3).map(|_| new_session()).collect();
+    let initial: Vec<_> = live.iter().zip(&drawings).map(|(d, s)| capture_of(d, s)).collect();
+    window.checkpoint(live.clone(), 1, false, initial).unwrap();
+
+    for session in &mut drawings {
+        session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+    }
+    let expected: Vec<_> = drawings.iter().map(|s| (s.engine().document().revision, s.engine().document().artwork.paint.iter().count())).collect();
+    let fresh: Vec<_> = live.iter().zip(&drawings).map(|(d, s)| capture_of(d, s)).collect();
+    window.stores().release_binding(2);
+
+    let result = pollster::block_on(crate::recovery::CopyOps::write_captures(window.stores(), &live, fresh, true));
+    assert!(result.is_err(), "missing middle binding is returned");
+    assert!(window.stores().is_current(1, &drawings[0].session_stamp()));
+    assert!(window.stores().is_current(3, &drawings[2].session_stamp()));
+    drop(window);
+    assert_eq!(read_revision(&stores_dir.join(&live[0].key)), expected[0]);
+    assert_eq!(read_revision(&stores_dir.join(&live[2].key)), expected[2]);
+    std::fs::remove_dir_all(sessions).unwrap();
 }

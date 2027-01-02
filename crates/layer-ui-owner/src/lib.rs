@@ -1,4 +1,5 @@
 #![cfg_attr(test, allow(unused_must_use))]
+#![recursion_limit = "256"]
 pub mod app;
 pub mod capy_app;
 pub mod owner;
@@ -19,7 +20,9 @@ mod stroke_recording;
 mod system_status;
 mod brush_textures;
 
-pub use app::{CanvasHostInit, ForwardedOpens, GpuApp, LaunchArgs, MenuActionSender, launch_args};
+pub use app::{CanvasHostInit, GpuApp, LaunchArgs, MenuActionSender, launch_args};
+#[cfg(not(target_arch = "wasm32"))]
+pub use app::ForwardedOpens;
 #[cfg(any(test, feature = "bench"))]
 pub use app::BenchArgs;
 pub use layer_ui_kit::components::header::SystemStatus;

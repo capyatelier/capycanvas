@@ -248,7 +248,7 @@ pub trait PlatformFile: Send + Sync + 'static {
     }
     fn ensure_readable(&self, done: Completion<()>) { done(Ok(())); }
     fn entry(&self) -> Option<FileHandle> { None }
-    fn request_write_access(&self, done: Completion<()>) { done(Err(ServiceError::Unsupported)); }
+    fn request_write_access(&self, _ask: bool, done: Completion<()>) { done(Err(ServiceError::Unsupported)); }
     fn current(&self, done: Completion<FileHandle>) { done(Err(ServiceError::Unsupported)); }
     fn read_range(&self, offset: u64, max_bytes: usize, done: Completion<Vec<u8>>) {
         let result = self
@@ -351,9 +351,9 @@ impl FileHandle {
         self.0.ensure_readable(done);
         future
     }
-    pub fn request_write_access(&self) -> CommitFuture {
+    pub fn request_write_access(&self, ask: bool) -> CommitFuture {
         let (future, done) = ServiceFuture::pair();
-        self.0.request_write_access(done);
+        self.0.request_write_access(ask, done);
         future
     }
     pub fn current(&self) -> ServiceFuture<FileHandle> {

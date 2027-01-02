@@ -22,9 +22,16 @@ gallery-stack-item-count = { $count ->
 gallery-files-all = All images
 gallery-files-drawings = Capy drawings
 gallery-no-drawings = No drawings
+gallery-unsaved = Unsaved
+gallery-unsaved-count = Unsaved ({ $count })
+gallery-no-unsaved = No unsaved drawings
+gallery-save-all = Save All
+gallery-save-progress = Saving { $current } of { $total }
 gallery-recently-deleted = Recently deleted
 gallery-recently-deleted-note = Drawings here are removed after 30 days.
+gallery-recently-deleted-unavailable = Drawings you discarded can’t be shown right now.
 gallery-badge-open = Open
+gallery-badge-unsaved = Unsaved
 gallery-badge-on-device = App storage
 gallery-badge-cloud = Not downloaded
 gallery-badge-downloading = Downloading…
@@ -85,6 +92,9 @@ gallery-confirm-empty-deleted = { $count ->
    *[other] Permanently delete { $count } drawings? This can’t be undone.
 }
 gallery-confirm-delete-permanently = Permanently delete “{ $name }”? This can’t be undone.
+gallery-confirm-discard = Discard changes to “{ $name }”?
+gallery-confirm-discard-count = Discard changes to { $count } drawings?
+gallery-confirm-discard-new = Drawings that have never been saved will close.
 gallery-a11y-drawing = { $name }, { $width } by { $height }
 gallery-a11y-drawing-open = { $name }, { $width } by { $height }, open
 gallery-a11y-stack = { $count ->

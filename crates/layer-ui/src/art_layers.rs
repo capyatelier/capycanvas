@@ -836,7 +836,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         working.solo_visibility = sweep.solo;
         self.engine.preview_edit(Edit::Batch(edits)).map_err(error)
     }
-    fn cancel_visibility_sweep(&mut self) -> Result<bool, String> {
+    pub(super) fn cancel_visibility_sweep(&mut self) -> Result<bool, String> {
         let Some(sweep) = self.layer_interaction.visibility_sweep.take() else { return Ok(false); };
         self.restore_visibility_sweep(sweep)?;
         Ok(true)
@@ -2577,6 +2577,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Cancel the contact in progress. An open transform or placement session
     /// survives; only its current handle drag is rolled back.
     pub(super) fn cancel_layer_contact(&mut self) -> Result<bool, String> {
+        if !self.live_pen_contact() && !self.finger.has_contact() && self.finger.raw.is_none() && self.owes_edit() {
+            return Ok(false);
+        }
         if self.objects.placing() {
             return if self.objects.dragging() { self.finish_object_gesture(false) } else { Ok(false) };
         }

@@ -10,6 +10,10 @@ documents-text-layer-name = Chữ
 documents-selection-name = Vùng chọn { $number }
 documents-copy-name = Bản sao { $name }
 documents-close-confirm = Lưu thay đổi của “{ $name }”?
+documents-close-several = Lưu thay đổi của { $count } bản vẽ?
+documents-discarded = Đã chuyển “{ $name }” vào Đã xóa gần đây.
+documents-discarded-count = Đã chuyển { $count } bản vẽ vào Đã xóa gần đây.
+documents-discard-refused = Không thể chuyển “{ $name }” vào Đã xóa gần đây nên bản vẽ vẫn đang mở. { $detail }
 documents-unsaved-description = Các thay đổi sẽ bị mất nếu đóng mà không lưu.
 documents-discard = Bỏ thay đổi
 documents-new = Bản vẽ mới
@@ -170,6 +174,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (đã khôi phục)
 documents-destination-changed = Bản vẽ đã lưu đã thay đổi hoặc không khả dụng. Dùng Lưu thành để giữ cả hai bản sao.
+documents-save-unprotected = Không thể giữ bản sao dự phòng trước khi lưu. Hãy giải phóng dung lượng lưu trữ rồi lưu lại.
+documents-save-open-first = “{ $name }” chưa được lưu. Hãy mở bản vẽ và chọn Lưu.
 
 documents-drawing-name = Tên
 documents-size-heading = Kích thước

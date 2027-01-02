@@ -1113,17 +1113,19 @@ impl SnapshotPreview {
     }
     /// Straight-alpha UI bytes; the host must tag the image with `space`.
     pub fn encoded_bytes(&self, space: layer_core::color::RgbSpace) -> Result<Vec<u8>, String> {
-        let target = SourceInterpretation {
-            channels: SourceChannels::Rgba,
-            depth: layer_core::color::SampleDepth::U8,
-            profile: layer_core::color::ColorProfile::Builtin(space),
-            profile_assumed: false,
-        };
-        let encoder = layer_color::WorkingEncoder::new(self.space, &target, Default::default())?;
         let mut bytes = vec![0; self.pixels.len() * 4];
-        encoder.encode_premultiplied(&self.pixels, &mut bytes, None, [0, 0])?;
+        preview_encoder(self.space, space)?.encode_premultiplied(&self.pixels, &mut bytes, None, [0, 0])?;
         Ok(bytes)
     }
+}
+
+fn preview_encoder(from: layer_core::color::RgbSpace, to: layer_core::color::RgbSpace) -> Result<layer_color::WorkingEncoder, String> {
+    layer_color::WorkingEncoder::new(from, &SourceInterpretation {
+        channels: SourceChannels::Rgba,
+        depth: layer_core::color::SampleDepth::U8,
+        profile: layer_core::color::ColorProfile::Builtin(to),
+        profile_assumed: false,
+    }, Default::default())
 }
 
 mod bounds;

@@ -9,6 +9,10 @@ documents-text-layer-name = テキスト
 documents-selection-name = 選択範囲 { $number }
 documents-copy-name = { $name }のコピー
 documents-close-confirm = 「{ $name }」の変更を保存しますか？
+documents-close-several = { $count } 点の作品の変更を保存しますか？
+documents-discarded = 「{ $name }」を「最近削除した項目」に移動しました。
+documents-discarded-count = { $count } 点の作品を「最近削除した項目」に移動しました。
+documents-discard-refused = 「{ $name }」を「最近削除した項目」に移動できませんでした。作品は開いたままです。{ $detail }
 documents-unsaved-description = 保存せずに閉じると、変更は失われます。
 documents-discard = 変更を破棄
 documents-new = 新規作品
@@ -171,6 +175,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name }（復元済み）
 documents-destination-changed = 保存先の絵が変更されたか、利用できません。両方のコピーを残すには「名前を付けて保存」を使ってください。
+documents-save-unprotected = 保存前にバックアップを保持できませんでした。空き容量を増やしてから、もう一度保存してください。
+documents-save-open-first = 「{ $name }」はまだ保存されていません。開いて「保存」を選んでください。
 
 documents-drawing-name = 名前
 documents-size-heading = サイズ

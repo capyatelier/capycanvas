@@ -7,7 +7,6 @@ use layer_ui_kit::components::header::ids::{
     CLOSE_CONFIRM_CANCEL_NODE_ID, CLOSE_CONFIRM_DISCARD_NODE_ID, CLOSE_CONFIRM_SAVE_NODE_ID,
     ROOT_NODE_ID, WINDOW_CLOSE_NODE_ID, ZEN_NODE_ID,
 };
-use ctk::WindowControlButton;
 use layer_ui_app::{LAYERS_LIST_NODE_ID, TargetQuery};
 use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig, HeadlessInputDriver};
 use layer_ui_driver::protocol::{DriverInput, JourneySession};
@@ -1228,7 +1227,7 @@ fn scripted_pen_stroke_commits_on_canvas_across_panel_without_ui_presents() {
 }
 
 #[test]
-fn closing_right_after_opening_the_gallery_finishes_saving_the_painted_drawing_first() {
+fn closing_right_after_opening_the_gallery_asks_about_the_painted_drawing_and_save_writes_its_stroke() {
     use ctk_headless::{PenPhase, PenTool};
     let timeout = Duration::from_secs(10);
     let directory = unique_workspaces_dir("gallery-close");
@@ -1248,10 +1247,76 @@ fn closing_right_after_opening_the_gallery_finishes_saving_the_painted_drawing_f
     assert!(headless.wait_until(timeout, || app.query_owner().is_ok_and(|q| q.document_revision != revision && !q.pending_document_edits)));
     app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
     headless.wait_gallery_ready(timeout).unwrap();
+    let saved = || -> Vec<_> {
+        std::fs::read_dir(&gallery_dir).into_iter().flatten().map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "capy")).collect()
+    };
+    let close_and_answer = |proceed| {
+        headless.inject(HeadlessEvent::CloseWindow);
+        headless.sync_shell();
+        press_shown(&headless, TargetQuery::WindowQuestion { proceed });
+    };
+    close_and_answer(false);
+    assert!(headless.wait_until(timeout, || { headless.advance_frame(); app.target_rect(TargetQuery::WindowQuestion { proceed: false }).is_none() }));
+    assert!(app.is_open(), "Cancel keeps the window open");
+    assert_eq!((snapshot(&headless).gallery.unsaved_tabs.len(), saved().len()), (1, 0), "the drawing is still there, unsaved");
+    close_and_answer(true);
+    assert!(headless.wait_until(timeout, || !app.is_open()), "the window closes once the drawing is saved");
     headless.close();
-    let saved = std::fs::read_dir(&gallery_dir).into_iter().flatten().map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "capy")).count();
-    assert_eq!(saved, 1, "the painted drawing is saved to the gallery before close returns");
+    let [file] = &saved()[..] else { panic!("one file: {:?}", saved()) };
+    let backing = layer_core::package::ImmutableBacking::new(std::sync::Arc::new(std::sync::Arc::from(std::fs::read(file).unwrap()))).unwrap();
+    let opened = layer_core::package::codec::open(backing, Default::default(), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } = opened else { panic!("the saved drawing opens") };
+    assert!(artwork.paint.iter().any(|(_, _, paint)| !paint.raster.is_empty()), "the file holds the stroke");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_stroke_shows_on_its_unsaved_card_after_a_tab_switch_and_after_a_restart() {
+    use layer_ui::gallery::{GalleryAction, ScreenMode};
+    let timeout = Duration::from_secs(30);
+    let directory = unique_workspaces_dir("unsaved-pictures");
+    let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+    let config = || HeadlessAppConfig::default()
+        .with_workspaces_dir(roots.workspaces()).with_settings_path(roots.settings()).with_storage_roots(roots.clone());
+    let red_on_first_card_then_close = |headless: HeadlessApp, when: &str| {
+        for action in [GalleryAction::OpenScreen, GalleryAction::EnterUnsaved] { headless.app().dispatch(UiAction::Gallery { action }).unwrap(); }
+        let red = headless.wait_until(timeout, || {
+            headless.advance_frame();
+            headless.app().sync_ui();
+            if !snapshot(&headless).gallery.route.is_unsaved() { return false; }
+            let (Some(card), Some(([width, _], bgra))) = (headless.app().target_rect(TargetQuery::GalleryItem(0)), headless.readback_main_bgra8()) else { return false };
+            let [x, y, w, h] = card.map(|v| v as usize);
+            (y..y + h).flat_map(|row| (x..x + w).map(move |column| (row * width as usize + column) * 4))
+                .filter(|&at| matches!(bgra[at..at + 3], [b, g, r] if r > 180 && g < 80 && b < 80)).count() > 400
+        });
+        let gallery = &snapshot(&headless).gallery;
+        assert!(red, "{when}: {:?} {:?} {:?}", gallery.route, gallery.unsaved_tabs, gallery.items);
+        headless.inject(HeadlessEvent::EndSession);
+        headless.sync_shell();
+        assert!(headless.wait_until(timeout, || !headless.app().is_open()), "{when}: the window closes");
+        headless.close();
+    };
+
+    let headless = HeadlessApp::launch(config()).unwrap();
+    headless.open_new_drawing_from_gallery(timeout).unwrap();
+    let app = headless.app();
+    let ready = headless.wait_settled(timeout).unwrap();
+    app.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    app.dispatch(UiAction::SetBrushSize { value: 160. }).unwrap();
+    let [x, y, width, height] = ready.work_area_logical.map(|v| v as f32);
+    headless.pen_stroke(&std::array::from_fn::<_, 24, _>(|step| ([x + width * (0.3 + 0.4 * step as f32 / 23.), y + height * 0.5], 0.9)), 8);
+    assert!(headless.wait_until(timeout, || app.query_owner().is_ok_and(|q| q.document_revision != ready.document_revision && !q.pending_document_edits)));
+    app.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } }).unwrap();
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_frame();
+        snapshot(&headless).gallery.screen == ScreenMode::Canvas && snapshot(&headless).document.tabs.iter().position(|tab| tab.active) == Some(1)
+    }));
+    red_on_first_card_then_close(headless, "in a parked tab");
+
+    let reopened = HeadlessApp::launch(config()).unwrap();
+    reopened.wait_gallery_ready(timeout).unwrap();
+    red_on_first_card_then_close(reopened, "after a restart");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1386,7 +1451,7 @@ fn unique_workspaces_dir(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
+fn the_end_of_the_session_keeps_drawings_without_prompt_and_persists_workspace() {
     let directory = unique_workspaces_dir("close-keep-drawings");
     let roots = layer_ui_owner::StorageRoots::within(&directory);
     let config = || HeadlessAppConfig::default()
@@ -1446,16 +1511,12 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
         "edits did not reach snapshot"
     );
 
-    let close_rect = headless
-        .app()
-        .target_rect(TargetQuery::WindowControl(WindowControlButton::Close))
-        .expect("window:close target");
-    headless.pointer_click(rect_center(close_rect));
+    headless.inject(HeadlessEvent::EndSession);
     headless.sync_shell();
 
     assert!(
         headless.wait_until(Duration::from_secs(15), || !headless.app().is_open()),
-        "window close must keep drawings without prompt and close after workspace write"
+        "end of session must keep drawings without prompt and close after workspace write"
     );
     let closed_snap = headless
         .app()
@@ -1467,7 +1528,6 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
         .as_ref()
         .expect("snapshot after close")
         .clone();
-    assert!(closed_snap.document.document_file.close_ready);
     assert!(pending_close_confirm(&closed_snap.host.requests).is_none());
     headless.close();
 
@@ -1500,9 +1560,10 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
         target_node: WINDOW_CLOSE_NODE_ID,
         data: None,
     }));
+    press_shown(&reopened, TargetQuery::WindowQuestion { proceed: true });
     assert!(
         reopened.wait_until(Duration::from_secs(15), || !reopened.app().is_open()),
-        "AccessKit window close did not finish shared session close"
+        "AccessKit window close did not finish after Save"
     );
     reopened.close();
     let _ = std::fs::remove_dir_all(&directory);
@@ -2368,7 +2429,7 @@ fn opening_an_untagged_photo_asks_for_its_profile_when_settings_ask() {
 }
 
 #[test]
-fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
+fn per_drawing_close_keeps_window_open_and_a_window_close_asks_in_place_of_its_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
     let headless = HeadlessApp::launch(
         HeadlessAppConfig::default()
@@ -2538,21 +2599,18 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
 
     headless.inject(HeadlessEvent::CloseWindow);
     headless.sync_shell();
-    assert!(
-        headless.app().is_open(),
-        "window close during active prompt must wait until prompt resolves"
-    );
+    press_shown(&headless, TargetQuery::WindowQuestion { proceed: false });
+    assert!(headless.wait_until(Duration::from_secs(10), || {
+        [TargetQuery::WindowQuestion { proceed: false }, TargetQuery::CloseConfirm(CloseDecision::Cancel)].iter().all(|&button| headless.app().target_rect(button).is_none())
+    }), "the window asks in place of the drawing, and Cancel ends both questions");
+    assert!(headless.app().is_open() && snapshot(&headless).document.document_file.modified);
 
-    let discard_rect = headless
-        .app()
-        .target_rect(TargetQuery::CloseConfirm(CloseDecision::Discard))
-        .expect("close-confirm:discard");
-    headless.pointer_click(rect_center(discard_rect));
+    headless.app().dispatch(UiAction::Invoke { command: CommandId::CloseDocument }).unwrap();
+    press_shown(&headless, TargetQuery::CloseConfirm(CloseDecision::Discard));
+    assert!(headless.wait_until(Duration::from_secs(15), || !snapshot(&headless).document.document_file.modified));
+    headless.inject(HeadlessEvent::CloseWindow);
     headless.sync_shell();
-    assert!(
-        headless.wait_until(Duration::from_secs(15), || !headless.app().is_open()),
-        "queued window close did not execute once the prompt resolved"
-    );
+    assert!(headless.wait_until(Duration::from_secs(15), || !headless.app().is_open()), "without unsaved work the window closes at once");
 
     headless.close();
     let _ = std::fs::remove_dir_all(&workspaces_dir);
@@ -3446,6 +3504,16 @@ fn a_column_dragged_open_blurs_the_canvas_beneath_its_glass_while_held() {
         "the opening column's glass must cover the canvas with its blurred backdrop while the contact is held: min_diff {}", min_glass_diff());
     touch(&headless, 0, ctk_headless::InputPhase::Up, [from[0] + toward * 144.0, from[1]]);
     headless.close();
+}
+
+fn press_shown(headless: &HeadlessApp, button: TargetQuery) {
+    let app = headless.app();
+    assert!(headless.wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        app.target_rect(button).is_some_and(|rect| app.shared.ui.presented_hits().regions.opaque_at(rect_center(rect)))
+    }), "{button:?} is shown");
+    headless.pointer_click(rect_center(app.target_rect(button).unwrap()));
+    headless.sync_shell();
 }
 
 fn snapshot(headless: &HeadlessApp) -> std::sync::Arc<layer_ui::UiSnapshot> {
@@ -9397,7 +9465,32 @@ fn outside_file_leave_fades_gallery_over_live_canvas_through_mid_fade_resize_wit
             && app.target_rect(TargetQuery::GalleryItem(0)).is_some()
     }));
 
+    let gallery_count_before_png = snapshot(&headless).gallery.items.len();
     headless.services().answer(FileChoice::Selected(vec![FileHandle::local(&outside_path)]));
+    app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_ms(17);
+        headless.sync_shell();
+        app.sync_ui();
+        let s = snapshot(&headless);
+        s.gallery.screen == ScreenMode::Canvas && !s.document.document_file.busy
+    }));
+    let after_png = snapshot(&headless);
+    assert_eq!(after_png.document.document_file.origin, layer_ui::DocumentOrigin::GalleryPending);
+    assert_eq!(after_png.gallery.items.len(), gallery_count_before_png);
+    let outside_capy = directory.join("OutsidePattern.capy");
+    headless.services().answer(FileChoice::Selected(vec![FileHandle::local(&outside_capy)]));
+    app.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs }).unwrap();
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_ms(17);
+        headless.sync_shell();
+        app.sync_ui();
+        let s = snapshot(&headless);
+        outside_capy.is_file()
+            && !s.document.document_file.busy
+            && s.document.document_file.status != layer_ui::SaveStatus::Saving
+    }));
+    headless.services().answer(FileChoice::Selected(vec![FileHandle::local(&outside_capy)]));
     app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
     assert!(headless.wait_until(timeout, || {
         headless.advance_ms(17);
@@ -9406,6 +9499,7 @@ fn outside_file_leave_fades_gallery_over_live_canvas_through_mid_fade_resize_wit
         let s = snapshot(&headless);
         s.gallery.screen == ScreenMode::Canvas
             && s.document.document_file.origin == layer_ui::DocumentOrigin::External
+            && s.document.document_file.location.is_some()
             && !s.document.document_file.busy
     }));
     headless.wait_ready(timeout).unwrap();

@@ -18,7 +18,7 @@ pub(super) enum ClipResult {
 }
 
 pub(super) enum SvgPasted {
-    Items(Vec<PlacedItem>, Option<String>),
+    Items(Vec<PlacedItem>),
     Raster(PreparedImages),
 }
 
@@ -295,7 +295,7 @@ impl HostRequests {
             DocumentRequest::Paste { mode: PasteMode::NewImage } => {
                 let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
                 self.load(OpenOrigin::Request(OpenBatch::single(id)), None,
-                    move |_, _| layer_ui::clipboard_document(images, policy, &localization).map(|document| super::Opened::Drawing(Box::new(super::OpenedDrawing::plain(document, None, None)))));
+                    move |_, _| layer_ui::clipboard_document(images, policy, &localization).map(|document| super::Opened::Drawing(Box::new(super::OpenedDrawing::unowned(document)))));
                 Ok(None)
             }
             DocumentRequest::Paste { .. } => {
@@ -362,35 +362,21 @@ impl HostRequests {
             ClipResult::SvgImported(pasted, context) => {
                 match pasted? {
                     SvgPasted::Raster(images) => self.apply_imported_images(session, id, mode, images, &context),
-                    SvgPasted::Items(items, first_svg_name) => match session.document_request(id.request)? {
+                    SvgPasted::Items(items) => match session.document_request(id.request)? {
                         DocumentRequest::Paste { mode: PasteMode::NewImage } => {
                             if items.is_empty() {
                                 return Err(unsupported_clipboard(session.localization()));
                             }
-                            let single_svg = items.len() == 1
-                                && matches!(items.first(), Some(PlacedItem::Svg(_)));
                             let (policy, localization) = (
                                 session.state().settings.photo_open,
                                 session.localization().clone(),
                             );
-                            let source_name = first_svg_name.unwrap_or_default();
                             self.load(OpenOrigin::Request(OpenBatch::single(id)), None, move |_, _| {
                                 let document =
                                     layer_ui::clipboard_placed_document(items, policy, &localization)?;
-                                Ok(super::Opened::Drawing(Box::new(if single_svg {
-                                    super::OpenedDrawing {
-                                        project: document,
-                                        location: None,
-                                        fingerprint: None,
-                                        psd: Some(super::OpenedPsd {
-                                            source_name,
-                                            saved_composite: None,
-                                        }),
-                                        source: Some(layer_ui::ImportSource::Svg),
-                                    }
-                                } else {
-                                    super::OpenedDrawing::plain(document, None, None)
-                                })))
+                                Ok(super::Opened::Drawing(Box::new(
+                                    super::OpenedDrawing::unowned(document),
+                                )))
                             });
                             Ok(None)
                         }
@@ -460,7 +446,7 @@ impl HostRequests {
         };
         if mode == PasteMode::NewImage {
             let localization = session.localization().clone();
-            self.load(OpenOrigin::Request(OpenBatch::single(id)), None, move |_, _| clip.document(&localization).map(|document| super::Opened::Drawing(Box::new(super::OpenedDrawing::plain(document, None, None)))));
+            self.load(OpenOrigin::Request(OpenBatch::single(id)), None, move |_, _| clip.document(&localization).map(|document| super::Opened::Drawing(Box::new(super::OpenedDrawing::unowned(document)))));
             return Ok(None);
         }
         let color = session.engine().document().composition().color;
@@ -578,7 +564,6 @@ async fn decode_mixed_inputs_async(
     }
     let mut items: Vec<PlacedItem> = Vec::with_capacity(inputs.len());
     let mut raster_sources: Vec<(String, layer_core::color::source::SourceImage)> = Vec::new();
-    let mut first_svg_name: Option<String> = None;
 
     for input in inputs {
         if cancelled.load(Ordering::Acquire) {
@@ -612,7 +597,6 @@ async fn decode_mixed_inputs_async(
                     let file_name = format!("{name}.svg");
                     match decode_svg_document(&bytes, &file_name, convert_color.then_some((target_color, max_convert_bytes)), &limits, fonts, cancelled).await {
                         Ok(doc) => {
-                            first_svg_name.get_or_insert(file_name);
                             items.push(PlacedItem::Svg(Box::new(doc)));
                         }
                         Err(_) if !cancelled.load(Ordering::Acquire) && fallback_png.is_some() => {
@@ -656,7 +640,6 @@ async fn decode_mixed_inputs_async(
                         raster_sources.push((stem, (*src).clone()));
                     } else {
                         let doc = decode_svg_document(&bytes, &file_name, convert_color.then_some((target_color, max_convert_bytes)), &limits, fonts, cancelled).await?;
-                        first_svg_name.get_or_insert(file_name);
                         items.push(PlacedItem::Svg(Box::new(doc)));
                     }
                 } else {
@@ -699,7 +682,7 @@ async fn decode_mixed_inputs_async(
     if as_raster {
         Ok(SvgPasted::Raster(PreparedImages::from(raster_sources)))
     } else {
-        Ok(SvgPasted::Items(items, first_svg_name))
+        Ok(SvgPasted::Items(items))
     }
 }
 
@@ -794,7 +777,7 @@ mod tests {
         ))
         .unwrap();
         match mixed {
-            SvgPasted::Items(items, _) => {
+            SvgPasted::Items(items) => {
                 assert_eq!(items.len(), 3);
                 assert!(matches!(&items[0], PlacedItem::Image(name, _) if name == "01_photo"));
                 assert!(matches!(&items[1], PlacedItem::Svg(doc) if doc.artwork.vectors.iter().count() == 1));
@@ -822,7 +805,7 @@ mod tests {
         ))
         .unwrap();
         match fallback {
-            SvgPasted::Items(items, _) => {
+            SvgPasted::Items(items) => {
                 assert_eq!(items.len(), 1);
                 assert!(matches!(&items[0], PlacedItem::Image(name, src) if name == "貼り付けた画像" && src.extent == [12, 10]));
             }

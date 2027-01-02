@@ -1186,7 +1186,7 @@ mod tests {
             UiSession::from_project_localized(
                 crate::session::test_support::Recorder::default(),
                 imported.project,
-                None,
+                crate::BeginSource::Clean,
                 [1280, 800],
                 Platform::Gtk,
                 en,

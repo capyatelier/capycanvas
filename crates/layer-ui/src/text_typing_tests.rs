@@ -13,7 +13,7 @@ fn typing_session_with(fonts: &Arc<LibraryFonts>) -> UiSession<Recorder> {
 fn reopened(s: &UiSession<Recorder>) -> UiSession<Recorder> { reopened_with(s, &FONTS) }
 fn reopened_with(s: &UiSession<Recorder>, fonts: &Arc<LibraryFonts>) -> UiSession<Recorder> {
     let document = package_roundtrip(s.engine.document());
-    let mut opened = launched(UiSession::from_project(Recorder::default(), document, None, [800, 600], Platform::Gtk).unwrap());
+    let mut opened = launched(UiSession::from_project(Recorder::default(), document, crate::BeginSource::Clean, [800, 600], Platform::Gtk).unwrap());
     opened.install_text_layout(&(Arc::new(Typesetter::new(fonts.clone())) as Arc<dyn TextLayout>));
     opened
 }
@@ -1720,8 +1720,10 @@ fn steady_state_text_layout_matches_full_refresh_at_every_step() {
 
     s.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
     let saving = s.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })).unwrap().id;
-    s.capture_project_save(saving, DocumentLocation { uri: "file:///typed.capy".into(), name: "typed.capy".into() }).unwrap();
-    s.complete_document_request(saving, Ok(true)).unwrap();
+    s.capture_project_save(saving).unwrap();
+    let fp = crate::DestinationFingerprint::read(&b"typed"[..]).unwrap();
+    let location = DocumentLocation { uri: "file:///typed.capy".into(), name: "typed.capy".into() };
+    s.complete_save(saving, Some(crate::Place::Outside(location)), crate::FileOutcome::Verified(fp), None).unwrap();
     assert!(!s.state.document_file.modified);
     assert_matches_full(&mut s, "after_save");
 
@@ -2417,7 +2419,7 @@ fn window_blur_background_and_save_finish_open_word_as_ordinary_text() {
     let view = s.state.text_typing.as_ref().unwrap();
     assert!(!view.composing && view.reset_seq == 1);
     assert_eq!(saved_texts(&s)[0].2.text.as_ref(), "日本語かく", "Ctrl+S saves with the open word finished in the drawing");
-    if let Some((id, _)) = s.files.pending {
+    if let Some(id) = s.files.pending {
         let _ = s.complete_document_request(id, Ok(false));
     }
 

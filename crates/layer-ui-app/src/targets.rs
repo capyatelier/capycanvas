@@ -511,9 +511,7 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::WindowControl(b) => fh(&|hp| matches!(hp, HP::WindowControl(x) if *x == b)),
         Q::HeaderDrag => fh(&|hp| matches!(hp, HP::DragRegion { documents: false })),
         Q::CloseConfirm(d) => fo(&|op| matches!(op, OP::CloseConfirmAction { decision, .. } if *decision == d)),
-        Q::WorkspaceClose { discard: d } => {
-            fo(&|op| matches!(op, OP::WorkspaceCloseRecoveryAction { discard } if *discard == d))
-        }
+        Q::WindowQuestion { proceed: p } => fo(&|op| matches!(op, OP::WindowAnswer { proceed, .. } if *proceed == p)),
         Q::CommandSearch => fo(&|op| matches!(op, OP::CommandSearchInput)),
         Q::CanvasViewInfo => fw(&|w| matches!(w, WP::CanvasViewInfo)),
         Q::Zen => fh(&|hp| matches!(hp, HP::ZenButton)),

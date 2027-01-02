@@ -35,7 +35,7 @@ pub(crate) struct ProofWork {
     saved: Option<ProofRecipe>,
     draft: PrintProofSettings,
     view: ProofView,
-    active: Option<(u64, Arc<AtomicBool>)>,
+    active: Option<(u64, Arc<AtomicBool>, bool)>,
     queued: Option<Job>,
     serial: u64,
     uploaded: Option<(u64, Option<Arc<layer_color::ProofLut>>, bool, bool)>,
@@ -52,7 +52,7 @@ impl ProofWork {
     }
 
     fn cancel(&mut self) {
-        if let Some((_, cancelled)) = &self.active { cancelled.store(true, Ordering::Release); }
+        if let Some((_, cancelled, _)) = &self.active { cancelled.store(true, Ordering::Release); }
         self.queued = None;
     }
 
@@ -106,6 +106,10 @@ impl ProofWork {
         }
     }
 
+    pub(crate) fn owes_edit(&self) -> bool {
+        self.queued.as_ref().is_some_and(|job| job.edit) || self.active.as_ref().is_some_and(|(_, cancelled, edit)| *edit && !cancelled.load(Ordering::Acquire))
+    }
+
     fn queue(&mut self, job: Job) {
         self.cancel();
         self.queued = Some(job);
@@ -121,10 +125,10 @@ impl ProofWork {
         let worker_cancelled = cancelled.clone();
         let sender = self.sender.clone();
         let library = self.library.clone();
+        self.active = Some((ticket, cancelled, job.edit));
         match &self.worker {
             Ok(lane) => match layer_ui::proof_workflow::encode_proof_worker_request(job.preparation.space(), &job.preparation.recipe) {
                 Ok(request) => {
-                    self.active = Some((ticket, cancelled));
                     let (space, decode_cancelled) = (job.preparation.space(), worker_cancelled.clone());
                     lane.request(move || worker_cancelled.load(Ordering::Acquire), layer_ui::proof_workflow::proof_lut_worker_job, request, move |outcome| {
                         let result = match outcome {
@@ -138,12 +142,9 @@ impl ProofWork {
                         deliver_prepared(&sender, ticket, job, result);
                     });
                 }
-                Err(error) => { self.active = Some((ticket, cancelled)); deliver_prepared(&sender, ticket, job, Err(error)); }
+                Err(error) => deliver_prepared(&sender, ticket, job, Err(error)),
             },
-            Err(error) => {
-                self.active = Some((ticket, cancelled));
-                deliver_prepared(&sender, ticket, job, Err(ColorFeatureError::Diagnostic(error.clone())));
-            }
+            Err(error) => deliver_prepared(&sender, ticket, job, Err(ColorFeatureError::Diagnostic(error.clone()))),
         }
     }
 
@@ -151,9 +152,9 @@ impl ProofWork {
         &mut self, session: &mut UiSession<R>, current_owner: u64, receipt: crate::owner_state::PreparedProof,
     ) -> Result<UiChange, ColorFeatureError> {
         let crate::owner_state::PreparedProof { ticket, owner, edit, preparation, result } = receipt;
-        let Some((active, cancelled)) = self.active.take() else { return Ok(UiChange::default()); };
+        let Some((active, cancelled, edits)) = self.active.take() else { return Ok(UiChange::default()); };
         if active != ticket {
-            self.active = Some((active, cancelled));
+            self.active = Some((active, cancelled, edits));
             return Ok(UiChange::default());
         }
         let live = self.owner == Some(current_owner) && self.epoch == session.state().document_file.epoch

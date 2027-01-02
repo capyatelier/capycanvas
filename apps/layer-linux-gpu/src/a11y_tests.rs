@@ -70,7 +70,7 @@ fn build_l1_host() -> (WorkspaceHost, u64) {
     let mut session = UiSession::from_project_localized(
         DummyRenderer { color: doc_color },
         project,
-        None,
+        layer_ui::BeginSource::Clean,
         [1600, 1000],
         Platform::Gtk,
         loc,

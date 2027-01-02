@@ -18,7 +18,7 @@ pub(super) struct Request {
     brush: BrushSnapshot,
     view: ViewState,
     cancelled: Arc<AtomicBool>,
-    reply: mpsc::Sender<Result<(), String>>,
+    pub(super) reply: mpsc::Sender<Result<(), String>>,
 }
 pub(super) struct Pending {
     id: u64,

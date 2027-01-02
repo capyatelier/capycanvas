@@ -603,7 +603,7 @@ mod snapped_line_checks {
             if closed { close(&mut s, CommandId::PolygonSelect); } else { click(&mut s, on_disc(0., 0.)); }
             s.discard_closed_document(layer_core::Document::new(
                 layer_core::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
-            ));
+            ), crate::BeginSource::Clean, false);
             land_all(&mut s);
             assert!(no_lines(&s) && s.layer_interaction.path.is_empty() && !selected(&s), "closed {closed}");
         }
@@ -1366,7 +1366,7 @@ mod snapped_line_checks {
         big.discard_closed_document(layer_core::Document::new(
             layer_core::PortableId::random(), 6000, 6000,
             layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
-        ));
+        ), crate::BeginSource::Clean, false);
         invoke(&mut big, CommandId::Lasso);
         invoke(&mut big, CommandId::SelectionSnap);
         big.set_viewport([6000., 6000.], [6000, 6000]).unwrap();
@@ -1599,7 +1599,7 @@ mod snapped_line_checks {
         s.discard_closed_document(layer_core::Document::new(
             layer_core::PortableId::random(), 6144, 6144,
             layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
-        ));
+        ), crate::BeginSource::Clean, false);
         invoke(&mut s, CommandId::PolygonSelect);
         invoke(&mut s, CommandId::SelectionSnap);
         s.dispatch(UiAction::SetToolSetting { id: "selection_snap_distance".into(), value: 28. }).unwrap();

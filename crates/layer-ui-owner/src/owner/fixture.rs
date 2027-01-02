@@ -168,6 +168,47 @@ impl DetachedWorkerPool {
         renderer
     }
 
+    fn publish_backing(&self) {
+        self.publishes_backing.store(true, Ordering::Release);
+        for worker in self.workers.lock().unwrap().iter_mut() { worker.publish_backing(); }
+    }
+
+    fn hold_snapshots(&self) {
+        for worker in self.workers.lock().unwrap().iter_mut() { worker.hold_snapshots(); }
+    }
+
+    fn answer_snapshots(&self, answer: &impl Fn(&layer_render::SnapshotRequest) -> Result<layer_render::SnapshotResult, String>) -> usize {
+        self.workers.lock().unwrap().iter_mut().map(|worker| worker.answer_snapshots(answer)).sum()
+    }
+
+    fn hold_regions(&self) {
+        for worker in self.workers.lock().unwrap().iter_mut() { worker.hold_regions(); }
+    }
+
+    fn answer_regions(&self, answer: &impl Fn(&layer_render::RegionTask) -> Result<layer_render::RegionOutput, String>) -> usize {
+        self.workers.lock().unwrap().iter_mut().map(|worker| worker.answer_regions(answer)).sum()
+    }
+
+    fn hold_selection_paint(&self) {
+        for worker in self.workers.lock().unwrap().iter_mut() { worker.hold_selection_paint(); }
+    }
+
+    fn answer_selection_paint(&self, answer: &impl Fn(&layer_render::SelectionPaint) -> Option<Result<layer_render::SelectionPaintResult, String>>) -> usize {
+        self.workers.lock().unwrap().iter_mut().map(|worker| worker.answer_selection_paint(answer)).sum()
+    }
+
+    fn install_snapshot_gpu(&self, gpu: &layer_render_wgpu::snapshot::SnapshotGpu) {
+        for worker in self.workers.lock().unwrap().iter_mut() { worker.install_snapshot_gpu(gpu.clone()); }
+    }
+
+    fn hold_color_prepare(&self) {
+        for worker in self.workers.lock().unwrap().iter_mut() { worker.hold_color_prepare(); }
+    }
+
+    fn answer_color_prepare(&self, result: &Result<(), String>) -> usize {
+        self.workers.lock().unwrap().iter_mut().map(|worker| worker.answer_color_prepare(result.clone())).sum()
+    }
+
     fn hold_backing(&self, held: bool) {
         self.publishes_backing.store(true, Ordering::Release);
         for worker in self.workers.lock().unwrap().iter_mut() { worker.hold_backing(held); }
@@ -430,6 +471,7 @@ struct FixtureServices(
     Arc<StorageGate>,
     Option<layer_ui::Platform>,
     Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
+    bool,
     layer_host::photo_reader::Decoder,
     layer_host::photo_reader::LayeredDecoder,
     layer_host::photo_reader::PreviewDecoder,
@@ -468,23 +510,26 @@ impl HostServices for FixtureServices {
         &self,
         roots: Option<&layer_host::StorageRoots>,
     ) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
+        if self.4 {
+            return None;
+        }
         self.3.clone().or_else(|| roots.and_then(crate::capy_app::default_gallery_backend))
     }
 
     fn photo_decoder(&self) -> layer_host::photo_reader::Decoder {
-        self.4
-    }
-
-    fn photo_layers_decoder(&self) -> layer_host::photo_reader::LayeredDecoder {
         self.5
     }
 
-    fn photo_preview_decoder(&self) -> layer_host::photo_reader::PreviewDecoder {
+    fn photo_layers_decoder(&self) -> layer_host::photo_reader::LayeredDecoder {
         self.6
     }
 
-    fn starter_drawings(&self) -> &'static [layer_ui::gallery::StarterDrawing] {
+    fn photo_preview_decoder(&self) -> layer_host::photo_reader::PreviewDecoder {
         self.7
+    }
+
+    fn starter_drawings(&self) -> &'static [layer_ui::gallery::StarterDrawing] {
+        self.8
     }
 }
 
@@ -508,6 +553,7 @@ pub(super) struct OwnerFixture {
 #[derive(Default)]
 struct StartOptions {
     gallery: Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
+    no_gallery: bool,
     detached_spawns: bool,
     runtime_clock: Option<Arc<dyn ctk_runtime::platform::RuntimeClock>>,
     held_lanes: Vec<String>,
@@ -610,11 +656,20 @@ impl OwnerFixture {
     }
 
     pub(super) fn released_detached(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
-        Self::released_detached_with(platform, storage, Arc::new(ctk_runtime::services::UnsupportedServices::default()))
+        Self::start_with([1194, 834], Some(storage), Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(platform), None, StartOptions { detached_spawns: true, ..Default::default() })
     }
 
-    pub(super) fn released_detached_with(platform: layer_ui::Platform, storage: layer_host::StorageRoots, services: Arc<dyn PlatformServices>) -> Self {
-        Self::start_with([1194, 834], Some(storage), services, Some(platform), None, StartOptions { detached_spawns: true, ..Default::default() })
+    pub(super) fn released_detached_outside(platform: layer_ui::Platform, storage: layer_host::StorageRoots, services: Arc<dyn PlatformServices>) -> Self {
+        Self::start_with([1194, 834], Some(storage), services, Some(platform), None, StartOptions { detached_spawns: true, no_gallery: true, ..Default::default() })
+    }
+
+    pub(super) fn released_detached_outside_holding(platform: layer_ui::Platform, storage: layer_host::StorageRoots, services: Arc<dyn PlatformServices>, held_lanes: &[&str]) -> Self {
+        let held_lanes = held_lanes.iter().map(|name| (*name).to_owned()).collect();
+        Self::start_with([1194, 834], Some(storage), services, Some(platform), None, StartOptions { detached_spawns: true, no_gallery: true, held_lanes, ..Default::default() })
+    }
+
+    pub(super) fn with_platform_outside(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn PlatformServices>) -> Self {
+        Self::start_with(initial_logical, storage, platform, None, None, StartOptions { no_gallery: true, ..Default::default() })
     }
 
     pub(super) fn released_detached_holding(platform: layer_ui::Platform, storage: layer_host::StorageRoots, held_lanes: &[&str]) -> Self {
@@ -738,6 +793,52 @@ impl OwnerFixture {
         Self::start_with(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), None, None, StartOptions { runtime_clock: Some(runtime_clock), ..Default::default() })
     }
 
+    pub(super) fn publish_backing(&mut self) {
+        self.worker.publish_backing();
+        if let Some(pool) = &self.detached_pool { pool.publish_backing(); }
+    }
+
+    pub(super) fn hold_snapshots(&mut self) {
+        self.worker.hold_snapshots();
+        if let Some(pool) = &self.detached_pool { pool.hold_snapshots(); }
+    }
+
+    pub(super) fn answer_snapshots(&mut self, answer: impl Fn(&layer_render::SnapshotRequest) -> Result<layer_render::SnapshotResult, String>) -> usize {
+        self.worker.answer_snapshots(&answer) + self.detached_pool.as_ref().map_or(0, |pool| pool.answer_snapshots(&answer))
+    }
+
+    pub(super) fn hold_regions(&mut self) {
+        self.worker.hold_regions();
+        if let Some(pool) = &self.detached_pool { pool.hold_regions(); }
+    }
+
+    pub(super) fn answer_regions(&mut self, answer: impl Fn(&layer_render::RegionTask) -> Result<layer_render::RegionOutput, String>) -> usize {
+        self.worker.answer_regions(&answer) + self.detached_pool.as_ref().map_or(0, |pool| pool.answer_regions(&answer))
+    }
+
+    pub(super) fn hold_selection_paint(&mut self) {
+        self.worker.hold_selection_paint();
+        if let Some(pool) = &self.detached_pool { pool.hold_selection_paint(); }
+    }
+
+    pub(super) fn answer_selection_paint(&mut self, answer: impl Fn(&layer_render::SelectionPaint) -> Option<Result<layer_render::SelectionPaintResult, String>>) -> usize {
+        self.worker.answer_selection_paint(&answer) + self.detached_pool.as_ref().map_or(0, |pool| pool.answer_selection_paint(&answer))
+    }
+
+    pub(super) fn install_snapshot_gpu(&mut self, gpu: layer_render_wgpu::snapshot::SnapshotGpu) {
+        self.worker.install_snapshot_gpu(gpu.clone());
+        if let Some(pool) = &self.detached_pool { pool.install_snapshot_gpu(&gpu); }
+    }
+
+    pub(super) fn hold_color_prepare(&mut self) {
+        self.worker.hold_color_prepare();
+        if let Some(pool) = &self.detached_pool { pool.hold_color_prepare(); }
+    }
+
+    pub(super) fn answer_color_prepare(&mut self, result: Result<(), String>) -> usize {
+        self.worker.answer_color_prepare(result.clone()) + self.detached_pool.as_ref().map_or(0, |pool| pool.answer_color_prepare(&result))
+    }
+
     pub(super) fn hold_backing(&mut self, held: bool) {
         self.worker.hold_backing(held);
         if let Some(pool) = &self.detached_pool { pool.hold_backing(held); }
@@ -788,7 +889,7 @@ impl OwnerFixture {
         browser: Option<Arc<BrowserJobs>>,
         options: StartOptions,
     ) -> Self {
-        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes, unconfigured, fail_workers, form_factor } = options;
+        let StartOptions { gallery, no_gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes, unconfigured, fail_workers, form_factor } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
@@ -814,6 +915,7 @@ impl OwnerFixture {
             Arc::clone(&gate),
             platform,
             gallery,
+            no_gallery,
             photo_decoder.unwrap_or(layer_host::photo_reader::local),
             photo_layers_decoder.unwrap_or(layer_host::photo_reader::local_layers),
             photo_preview_decoder.unwrap_or(layer_host::photo_reader::local_preview),
@@ -1138,7 +1240,7 @@ impl OwnerFixture {
     }
 
     pub(super) fn closing(&self) -> bool {
-        self.body.app().rt.close_state != WindowCloseState::Open
+        self.body.app().rt.window_ends()
     }
 
     pub(super) fn publish_system_settings(&self, settings: SystemSettings) {

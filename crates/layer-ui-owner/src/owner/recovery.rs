@@ -1,27 +1,40 @@
-use super::{OwnerRuntime, OwnerSender, SwapPublish, WindowCloseState, wall_now_ms};
+use super::{Ending, OwnerRuntime, OwnerSender, SwapPublish, WindowCloseState, wall_now_ms};
 use crate::capy_app::CapyUiEvent;
 use crate::owner_state::OwnerMsg;
 use ctk_runtime::platform::{JobLane, Outcome};
 use ctk_runtime::services::FileHandle;
 use ctk_runtime::state::{Delivery, ShellCmd, UiMsg};
-use layer_host::recovery::{Capture, Notice, RecoverySession, ReopenQuery, Reopened, Restored, SessionLayout};
-use layer_host::session_stores::{KeepCapture, SessionStores};
-use layer_ui::gallery::DocumentOrigin;
+use layer_host::recovery::{Capture, Discarded, Notice, RecoverySession, ReopenQuery, Reopened, Restored, SessionLayout};
+use layer_host::session_stores::{KeepCapture, SaveHold, SaveProof, SessionStores};
+use layer_ui::gallery::{DocumentOrigin, GalleryDrawing, GalleryRef};
 use layer_core::package::session_store::Refusal;
 use layer_ui::session_recovery::{MAX_SESSION_DRAWINGS, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing};
-use layer_ui::{DestinationFingerprint, DocumentLocation, SessionRestore};
+use layer_canvas_host::render_thread::RenderWorker;
+use layer_ui::{BeginSource, EditorStamp, LeaveProof, MessageId, Place, SessionRestore, UiSession};
 use layer_ui_kit::components::header::overlays::{RecoveryOffer, RecoveryPrompt};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}};
 
-type RestoreOutcome = Result<Option<(Box<Restored>, Option<DestinationFingerprint>)>, Refusal>;
+const NOT_READY: &str = "Session recovery is not ready";
+
+type RestoreOutcome = Result<Option<Box<Restored>>, Refusal>;
 
 pub(crate) enum PendingOpen { Path(Box<super::OpenedPath>), Gallery(Box<super::gallery::PendingGalleryOpen>) }
 
-pub(super) struct PreparedPutAway { tab_id: u64, capture: Arc<layer_ui::SessionCapture>, file: DestinationFingerprint, at_ms: u64 }
+pub(super) enum Departure { Nothing, SavedOnly, Kept(KeepCapture), Discarded(EditorStamp) }
 
-pub(super) struct PreparedHeldRecovery { tab_id: u64, key: String, capture: layer_ui::SessionCapture, stamp: layer_ui::SessionStamp }
+impl Departure {
+    pub(super) fn take(self, tab: u64, session: &mut UiSession<RenderWorker>, recovery: Option<&mut OwnerRecovery>) -> Result<(), String> {
+        match self {
+            Self::Kept(keep) => return recovery.ok_or("Session recovery stopped")?.put_away(tab, keep, session),
+            Self::Nothing => session.leave(LeaveProof::NothingOwed)?,
+            Self::SavedOnly => session.leave(LeaveProof::SavedOnly)?,
+            Self::Discarded(stamp) => session.leave(LeaveProof::Discarded(stamp))?,
+        }
+        recovery.map_or(Ok(()), |recovery| recovery.close_copy(tab))
+    }
+}
 
 struct ReopenGuard(Arc<AtomicUsize>);
 impl ReopenGuard {
@@ -38,18 +51,23 @@ enum AfterEnd { Next(Vec<String>), Done }
 
 enum Job {
     Next(Vec<String>),
-    Attempt(String, Vec<String>),
+    Attempt { key: String, live: Vec<String>, shows: bool },
     Copy(String, Vec<String>),
     End { ticket: RestoreTicket, result: Result<u64, Refusal>, after: AfterEnd },
     EndUnsaved { ticket: RestoreTicket, after: AfterEnd },
     Choose(String, RestoreChoice, Vec<String>),
     DiscardSetAside(PathBuf),
+    Discard { drawing: SessionDrawing, capture: Box<layer_ui::SessionCapture>, at_ms: u64 },
+    ListDiscarded,
+    RestoreDiscarded { copy: GalleryRef, id: u64, open: Vec<Option<String>>, localization: Arc<layer_ui::Localizer>, shows: bool },
+    DeleteDiscarded(Vec<GalleryRef>),
     Checkpoint {
         live: Vec<SessionDrawing>,
         active: u64,
         clean_exit: bool,
         captures: Vec<Capture>,
     },
+    Protect { id: super::requests::RequestId, hold: SaveHold, target: layer_ui::DoubtTarget, file: layer_ui::DestinationFingerprint, capture: Box<Capture> },
     Close { binding: u64, key: String },
     Settle(String),
 }
@@ -64,11 +82,15 @@ pub(crate) enum Done {
         saved_keys: Vec<String>,
     },
     Step(RecoveryStep, Vec<String>),
-    Restored(RestoreTicket, RestoreOutcome),
+    Restored { ticket: RestoreTicket, restored: RestoreOutcome, shows: bool },
     Copied { key: String, restore: Box<SessionRestore>, listed: Vec<String> },
     Checkpointed { clean_exit: bool, result: Result<(), String> },
+    Protected { id: super::requests::RequestId, result: Result<Option<SaveProof>, String> },
     Reopened(PendingOpen, Option<Reopened>, Option<String>),
     Finished(Result<(), String>),
+    Discarded { tab: u64, result: Result<GalleryRef, String> },
+    ListedDiscarded(Result<Vec<Discarded>, String>),
+    DiscardedChanged(Result<(), String>),
     Lost { error: String, window_lost: bool },
 }
 
@@ -77,18 +99,11 @@ enum LaneReply { Done(Done), Reopened(Option<Reopened>), Missing }
 
 pub struct RecoveryReply(pub(crate) Done);
 impl RecoveryReply {
-    pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, Done::Restored(..) | Done::Copied { .. }) }
+    pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, Done::Restored { .. } | Done::Copied { .. }) }
     pub(super) fn leaves_drawing(&self) -> bool { self.opens_drawing() || matches!(self.0, Done::Reopened(..)) }
 }
 
 enum Prompt { Drawing(String), SetAside(PathBuf) }
-
-struct HeldRecovery {
-    id: u64,
-    key: String,
-    capture: layer_ui::SessionCapture,
-    stamp: layer_ui::SessionStamp,
-}
 
 pub(super) struct OwnerRecovery {
     lane: JobLane,
@@ -97,23 +112,25 @@ pub(super) struct OwnerRecovery {
     owner: OwnerSender,
     stores: Option<SessionStores>,
     jobs: usize,
-    restoring: bool,
+    pub(super) restoring: bool,
     prompt: Option<(u64, Prompt)>,
     serial: u64,
     set_aside: VecDeque<Notice>,
     installed: BTreeSet<u64>,
-    held: BTreeMap<u64, HeldRecovery>,
+    discarding: BTreeMap<u64, EditorStamp>,
+    discarded: Vec<(String, GalleryRef)>,
+    refused: Vec<(u64, String)>,
     next_held_id: u64,
     last_put_away: u64,
     next_checkpoint: u64,
-    closing: bool,
+    closing: Option<Vec<layer_ui::SessionStamp>>,
     last_error: Option<String>,
     active_key: Option<String>,
     saved_keys: Vec<String>,
     active_recovered_tab: Option<u64>,
     launch_notified: bool,
     adopted: Option<u64>,
-    waiting: Option<RecoveryReply>,
+    waiting: VecDeque<RecoveryReply>,
     opens: Vec<FileHandle>,
 }
 
@@ -125,6 +142,10 @@ impl OwnerRecovery {
 
     pub(super) fn is_idle(&self) -> bool {
         !self.restoring && self.jobs == 0
+    }
+
+    pub(super) fn replace_stores(&mut self, stores: SessionStores) {
+        self.stores = Some(stores);
     }
 
     pub(super) fn is_current(&self, id: u64, stamp: &layer_ui::SessionStamp) -> bool {
@@ -166,9 +187,17 @@ impl OwnerRecovery {
         !is_empty(&self.window)
     }
 
-    pub(super) fn has_waiting(&self) -> bool {
-        self.waiting.is_some()
+    pub(super) fn waiting(&self) -> usize {
+        self.waiting.len()
     }
+}
+
+fn discarded_ref(entry: &Discarded) -> GalleryRef { GalleryRef::discarded(&entry.key, entry.at_ms) }
+
+fn check_room(listed: &[String], open: &[Option<String>]) -> Result<(), String> {
+    let unlisted = open.iter().filter(|key| key.as_ref().is_none_or(|key| !listed.contains(key))).count();
+    if listed.len() + unlisted >= MAX_SESSION_DRAWINGS { return Err("Too many session drawings".into()); }
+    Ok(())
 }
 
 async fn work(window: &mut dyn RecoverySession, job: Job) -> Done {
@@ -178,13 +207,10 @@ async fn work(window: &mut dyn RecoverySession, job: Job) -> Done {
     };
     match job {
         Job::Next(live) => step(window, &live, None),
-        Job::Attempt(key, live) => match window.begin(&key).await {
+        Job::Attempt { key, live, shows } => match window.begin(&key).await {
             Ok(ticket) => {
-                let restored = window.restore(&ticket).await.map(|restored| restored.map(|restored| {
-                    let observed = observe_restored_destination(&restored.restore.state);
-                    (Box::new(restored), observed)
-                }));
-                Done::Restored(ticket, restored)
+                let restored = window.restore(&ticket).await.map(|restored| restored.map(Box::new));
+                Done::Restored { ticket, restored, shows }
             }
             Err(error) => step(window, &live, Some(error)),
         },
@@ -201,12 +227,41 @@ async fn work(window: &mut dyn RecoverySession, job: Job) -> Done {
             match after { AfterEnd::Next(live) => step(window, &live, ended.err()), AfterEnd::Done => Done::Finished(ended) }
         }
         Job::Choose(key, choice, live) => {
-            let chosen = window.choose(&key, choice).await.err();
-            step(window, &live, chosen)
+            let chosen = match choice {
+                RestoreChoice::Discard => window.discard(SessionDrawing { id: 0, key: key.clone() }, None, wall_now_ms()).await,
+                _ => window.choose(&key, choice).await,
+            };
+            if choice == RestoreChoice::Retry && chosen.is_ok() { return Box::pin(work(window, Job::Attempt { key, live, shows: true })).await; }
+            step(window, &live, chosen.err())
         }
         Job::DiscardSetAside(path) => Done::Finished(window.discard_set_aside(&path).await),
+        Job::Discard { drawing, capture, at_ms } => {
+            let (tab, discarded) = (drawing.id, GalleryRef::discarded(&drawing.key, at_ms));
+            Done::Discarded { tab, result: window.discard(drawing, Some(*capture), at_ms).await.map(|()| discarded) }
+        }
+        Job::ListDiscarded => Done::ListedDiscarded(window.discarded().await),
+        Job::RestoreDiscarded { copy, id, open, localization, shows } => {
+            let restored = async {
+                check_room(&window.saved_keys(), &open)?;
+                let Some(entry) = window.discarded().await?.into_iter().find(|entry| discarded_ref(entry) == copy) else { return Ok(None) };
+                window.restore_discarded(&entry, id, None, &localization).await.map(Some).map_err(|refusal| refusal.cause)
+            }.await;
+            match restored {
+                Ok(Some(drawing)) => Box::pin(work(window, Job::Attempt { key: drawing.key, live: open.into_iter().flatten().collect(), shows })).await,
+                unchanged => Done::DiscardedChanged(unchanged.map(|_| ())),
+            }
+        }
+        Job::DeleteDiscarded(copies) => Done::DiscardedChanged(async {
+            for entry in window.discarded().await? {
+                if copies.contains(&discarded_ref(&entry)) { window.delete_discarded(&entry).await?; }
+            }
+            Ok(())
+        }.await),
         Job::Checkpoint { live, active, clean_exit, captures } => {
             Done::Checkpointed { clean_exit, result: window.checkpoint(live, active, clean_exit, captures).await }
+        }
+        Job::Protect { id, hold, target, file, capture } => {
+            Done::Protected { id, result: window.protect(hold, target, file, *capture).await }
         }
         Job::Close { binding, key } => {
             let closed = window.close(&key).await;
@@ -214,15 +269,6 @@ async fn work(window: &mut dyn RecoverySession, job: Job) -> Done {
             Done::Finished(closed)
         }
         Job::Settle(key) => Done::Finished(window.settle(Some(&key)).await.and_then(|warning| warning.map_or(Ok(()), Err))),
-    }
-}
-
-fn observe_restored_destination(state: &layer_ui::SessionDocumentState) -> Option<DestinationFingerprint> {
-    let path = state.location.as_ref()?.local_path()?;
-    let expected = state.destination.as_ref()?;
-    match layer_host::gallery::LocalFiles::default().observe(&path, Some(expected.bytes.saturating_add(1))) {
-        layer_ui::FileObservation::Present(fp) => Some(fp),
-        _ => None,
     }
 }
 
@@ -271,9 +317,9 @@ impl OwnerRecovery {
             sender.send(OwnerMsg::Recovery(RecoveryReply(done)));
         });
         Self {
-            lane, window, pending_reopens, owner, stores: None, jobs: 1, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
-            held: BTreeMap::new(), next_held_id: layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, last_put_away: u64::MAX, next_checkpoint: now_ns.saturating_add(interval_ns()), closing: false, last_error: None,
-            active_key: None, saved_keys: Vec::new(), active_recovered_tab: None, launch_notified: false, adopted: None, waiting: None, opens: Vec::new(),
+            lane, window, pending_reopens, owner, stores: None, jobs: 1, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(), discarding: BTreeMap::new(), discarded: Vec::new(), refused: Vec::new(),
+            next_held_id: layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, last_put_away: u64::MAX, next_checkpoint: now_ns.saturating_add(interval_ns()), closing: None, last_error: None,
+            active_key: None, saved_keys: Vec::new(), active_recovered_tab: None, launch_notified: false, adopted: None, waiting: VecDeque::new(), opens: Vec::new(),
         }
     }
 
@@ -288,6 +334,7 @@ impl OwnerRecovery {
         let reopen_guard = matches!(job, LaneJob::Reopen { .. }).then(|| ReopenGuard::new(self.pending_reopens.clone()));
         let (cutoff, window, owner) = (self.last_put_away, self.window.clone(), self.owner.clone());
         let check = window.clone();
+        let discards = match &job { LaneJob::Work(Job::Discard { drawing, .. }) => Some(drawing.id), _ => None };
         self.lane.request_async(|| false, move || async move {
             let _reopen_guard = reopen_guard;
             if let LaneJob::Reopen { active: Some((cur, id)), .. } = &job && cur.load(Ordering::Acquire) != *id { return LaneReply::Reopened(None); }
@@ -310,7 +357,10 @@ impl OwnerRecovery {
                 (Some(open), other) => Done::Reopened(open, None, is_empty(&check).then(|| err(other))),
                 (None, Outcome::Done(LaneReply::Done(done))) => done,
                 (None, Outcome::Done(_)) => Done::Lost { error: "Session recovery stopped".into(), window_lost: true },
-                (None, other) => Done::Lost { error: err(other), window_lost: is_empty(&check) },
+                (None, other) => match (discards, is_empty(&check)) {
+                    (Some(tab), false) => Done::Discarded { tab, result: Err(err(other)) },
+                    (_, window_lost) => Done::Lost { error: err(other), window_lost },
+                },
             };
             owner.send(OwnerMsg::Recovery(RecoveryReply(done)));
         });
@@ -318,19 +368,45 @@ impl OwnerRecovery {
 
     fn send(&mut self, job: Job) { self.submit(LaneJob::Work(job), None); }
 
-    pub(super) fn commit_put_away(&mut self, prepared: PreparedPutAway) -> Result<(), String> {
+    fn key(&self, id: u64) -> Option<String> {
+        self.stores.as_ref()?.bindings().into_iter().find(|(bound, _)| *bound == id).map(|(_, store)| store.key().to_owned())
+    }
+
+    fn bound(&mut self, id: u64, session: &UiSession<RenderWorker>) -> Result<String, String> {
+        let stores = self.stores.as_ref().ok_or(NOT_READY)?;
+        if !self.installed.contains(&id) {
+            stores.install_storage(id, session)?;
+            self.installed.insert(id);
+        }
+        Ok(stores.bind(id, None)?.key().to_owned())
+    }
+
+    fn unavailable(&self) -> bool { self.stores.is_none() && !self.restoring }
+    pub(super) fn opening(&self) -> bool { self.stores.is_none() && self.restoring }
+
+    fn close_copy(&mut self, id: u64) -> Result<(), String> {
+        if let Some((stores, key)) = self.stores.clone().zip(self.key(id)) {
+            let binding = self.alloc_held_id();
+            stores.transfer_binding(id, binding)?;
+            self.send(Job::Close { binding, key });
+        }
+        self.installed.remove(&id);
+        Ok(())
+    }
+
+    fn put_away(&mut self, id: u64, keep: KeepCapture, session: &mut UiSession<RenderWorker>) -> Result<(), String> {
         let stores = self.stores.clone().ok_or("Session recovery is not ready")?;
+        session.leave(LeaveProof::Kept(keep.capture.editor_stamp().clone()))?;
         let held_id = self.alloc_held_id();
-        let keep = KeepCapture { capture: prepared.capture, file: prepared.file, at_ms: prepared.at_ms };
-        let key = stores.put_away(prepared.tab_id, held_id, keep)?;
-        self.installed.remove(&prepared.tab_id);
+        let key = stores.put_away(id, held_id, keep)?;
+        self.installed.remove(&id);
         self.last_put_away = held_id;
         self.send(Job::Settle(key));
         Ok(())
     }
 
     pub(super) fn checkpoint_due(&self) -> Option<u64> {
-        (self.stores.is_some() && self.jobs == 0 && !self.restoring && !self.closing).then_some(self.next_checkpoint)
+        (self.stores.is_some() && self.jobs == 0 && !self.restoring && self.closing.is_none()).then_some(self.next_checkpoint)
     }
 
     pub(super) fn checkpointed(&self, now_ns: u64) -> bool {
@@ -352,13 +428,11 @@ impl OwnerRuntime {
     }
 
     fn recovery_placeholder(&self) -> Option<u64> {
-        (self.drawing_tabs.startup_replaceable && self.drawing_tabs.order().len() == 1 && self.session.is_startup_drawing())
-            .then(|| self.drawing_tabs.selected())
+        self.drawing_tabs.replaceable(&self.session).then(|| self.drawing_tabs.selected())
     }
 
     fn recovery_key(&self, id: u64) -> Option<String> {
-        let stores = self.recovery.as_ref()?.stores.as_ref()?;
-        stores.bindings().into_iter().find(|(bound, _)| *bound == id).map(|(_, store)| store.key().to_owned())
+        self.recovery.as_ref()?.key(id)
     }
 
     fn restored_tab_after(&self, key: &str) -> Option<u64> {
@@ -368,17 +442,16 @@ impl OwnerRuntime {
         self.drawing_tabs.order().iter().copied().find(|&id| self.recovery_key(id).and_then(|key| index(&key)) > position)
     }
 
+    fn open_keys(&self) -> Vec<Option<String>> {
+        let placeholder = self.recovery_placeholder();
+        self.drawing_tabs.order().iter().filter(|&&id| Some(id) != placeholder).map(|&id| self.recovery_key(id)).collect()
+    }
+
     pub(super) fn recovery_live_keys(&self) -> Vec<String> {
         self.drawing_tabs
             .order()
             .iter()
             .filter_map(|&id| self.recovery_key(id))
-            .chain(
-                self.recovery
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|recovery| recovery.held.values().map(|held| held.key.clone())),
-            )
             .collect()
     }
 
@@ -387,16 +460,6 @@ impl OwnerRuntime {
         if recovery.last_error.as_ref() == Some(&error) { return; }
         recovery.last_error = Some(error.clone());
         self.surface_host_error(error);
-    }
-
-    pub(super) fn surface_close_recovery_error(&mut self, error: Option<String>) {
-        let cause = error
-            .or_else(|| self.recovery.as_ref().and_then(|recovery| recovery.last_error.clone()))
-            .unwrap_or_else(|| layer_ui::document_recovery_unavailable(&self.localization, "Session recovery is not ready"));
-        if let Some(recovery) = self.recovery.as_mut() {
-            recovery.last_error = Some(cause.clone());
-        }
-        self.surface_host_error(cause);
     }
 
     fn set_recovery_prompt(&mut self, offer: Option<(Prompt, RecoveryOffer)>) {
@@ -418,13 +481,13 @@ impl OwnerRuntime {
         }
     }
 
-    fn restoring_waits(&self) -> bool { self.close_state == WindowCloseState::Open && self.has_pending_document_request() }
+    fn restoring_waits(&self) -> bool { !self.window_ends() && self.session.has_pending_document_request() }
 
     pub(super) fn resume_restoring(&mut self) {
         if self.restoring_waits() { return; }
         let open = self.close_state == WindowCloseState::Open;
         let Some(recovery) = self.recovery.as_mut() else { return };
-        if let Some(reply) = recovery.waiting.take() {
+        if let Some(reply) = recovery.waiting.pop_front() {
             recovery.owner.send(OwnerMsg::Recovery(reply));
         } else if open && recovery.restoring && recovery.jobs == 0 && recovery.prompt.is_none() && recovery.stores.is_some() {
             let live = self.recovery_live_keys();
@@ -433,9 +496,9 @@ impl OwnerRuntime {
     }
 
     pub(super) fn on_recovery(&mut self, reply: RecoveryReply) {
-        let waits = reply.opens_drawing() && self.restoring_waits();
+        let (waits, ends) = (reply.opens_drawing() && self.restoring_waits(), self.window_ends());
         let Some(recovery) = self.recovery.as_mut() else { return };
-        if waits { recovery.waiting = Some(reply); return; }
+        if waits { recovery.waiting.push_back(reply); return; }
         recovery.jobs -= 1;
         match reply.0 {
             Done::Opened { stores, set_aside, unreadable, refused, active_key, saved_keys } => {
@@ -464,12 +527,14 @@ impl OwnerRuntime {
                 for warning in warnings { eprintln!("capy-owner recovery: {warning}"); }
                 self.advance_recovery(step);
             }
-            Done::Restored(ticket, restored) => {
+            Done::Restored { ticket, restored, shows } => {
+                let restoring = recovery.restoring;
                 let live = self.recovery_live_keys();
                 let job = match restored {
                     Ok(None) => Job::EndUnsaved { ticket, after: AfterEnd::Next(live) },
-                    Ok(Some((restored, observed))) if self.close_state == WindowCloseState::Open => {
-                        let result = self.adopt_recovered(*restored, observed);
+                    Ok(Some(restored)) if !ends => {
+                        let result = self.adopt_recovered(*restored, shows);
+                        if let Ok(tab) = result && shows && !restoring { self.show_adopted_gallery_tab(tab); }
                         let live = if result.is_ok() { self.recovery_live_keys() } else { live };
                         Job::End { ticket, result: result.map_err(Refusal::from), after: AfterEnd::Next(live) }
                     }
@@ -490,10 +555,10 @@ impl OwnerRuntime {
             Done::Copied { .. } => {}
             Done::Checkpointed { clean_exit, result } => {
                 if clean_exit {
-                    recovery.closing = false;
+                    let copied = recovery.closing.take();
                     let error = result.err();
-                    if self.close_state == WindowCloseState::AwaitingRecoveryCheckpoint {
-                        self.close_after_capture(error);
+                    if self.close_state == WindowCloseState::Ends(Ending::Checkpoint) {
+                        self.end_with_checkpoint(error, copied);
                     } else if let Some(error) = error {
                         eprintln!("capy-owner recovery: {error}");
                     }
@@ -501,29 +566,66 @@ impl OwnerRuntime {
                     self.surface_recovery_error(error);
                 }
             }
+            Done::Protected { id, result } => match result {
+                Ok(Some(proof)) => {
+                    if !self.requests.install_save_proof(id, proof) {
+                        self.checkpoint_recovery_soon();
+                    }
+                }
+                Ok(None) => {
+                    if let Some(ask) = self.requests.saves.get_mut(&id).and_then(|save| save.ask.as_mut()) {
+                        ask.sent = false;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("capy-owner recovery: {error}");
+                    self.reply_protect(id, Err(self.save_unprotected()));
+                }
+            },
             Done::Reopened(open, reopened, lost) => {
                 let lost = lost.filter(|_| recovery.stores.is_some());
-                if lost.is_some() { recovery.stores = None; (recovery.restoring, recovery.closing) = (false, false); }
-                let reopened = reopened.filter(|r| if self.close_state == WindowCloseState::Open && !self.window_close_queued { true } else { self.cancel_reopened(r.ticket.clone()); false });
+                if lost.is_some() { recovery.stores = None; (recovery.restoring, recovery.closing) = (false, None); }
+                let reopened = reopened.filter(|r| if ends { self.cancel_reopened(r.ticket.clone()); false } else { true });
                 self.deliver_pending_open(open, reopened);
                 if let Some(error) = lost { self.on_recovery_lost(layer_ui::document_recovery_unavailable(&self.localization, &error), false); }
             }
             Done::Finished(result) => if let Err(error) = result { self.surface_recovery_error(error); },
+            Done::Discarded { tab, result } => self.finish_discard(tab, result),
+            Done::ListedDiscarded(listed) => self.show_discarded(listed),
+            Done::DiscardedChanged(result) => if let Err(error) = result { self.surface_host_error(error); },
             Done::Lost { error, window_lost } => self.on_recovery_lost(error, window_lost),
         }
-        if self.close_state == WindowCloseState::AwaitingSessionCapture { self.advance_window_close(); }
+        self.poll_protect_asks();
     }
 
     fn on_recovery_lost(&mut self, error: String, window_lost: bool) {
         let silent = window_lost && self.recovery.as_ref().is_none_or(|r| r.stores.is_none());
         if let Some(recovery) = self.recovery.as_mut() {
             if window_lost { recovery.stores = None; }
-            (recovery.restoring, recovery.closing) = (false, false);
+            (recovery.restoring, recovery.closing) = (false, None);
         }
-        if !silent { self.surface_recovery_error(if window_lost { layer_ui::document_recovery_unavailable(&self.localization, &error) } else { error }); }
+        if !silent { self.surface_recovery_error(if window_lost { layer_ui::document_recovery_unavailable(&self.localization, &error) } else { error.clone() }); }
         self.finish_gallery_recovery_launch();
-        if self.close_state == WindowCloseState::AwaitingRecoveryCheckpoint {
-            self.close_after_capture(self.recovery.as_ref().and_then(|r| r.last_error.clone()));
+        if self.close_state == WindowCloseState::Ends(Ending::Checkpoint) {
+            self.end_with_checkpoint(self.recovery.as_ref().and_then(|r| r.last_error.clone()), None);
+        }
+        if self.recovery.as_ref().is_some_and(|recovery| recovery.stores.is_none()) {
+            for tab in self.drawing_tabs.order().to_vec() { self.finish_discard(tab, Err(error.clone())); }
+            self.list_discarded();
+        }
+        let unavailable = self.recovery.as_ref().is_none_or(OwnerRecovery::unavailable);
+        let refused = self.save_unprotected();
+        for save in self.requests.saves.values_mut() {
+            if save.ask.as_ref().is_some_and(|ask| ask.sent)
+                && let Some(ask) = save.ask.take()
+            {
+                let reply = if unavailable {
+                    Ok(layer_host::gallery::WritePermit::without_storage())
+                } else {
+                    Err(refused.clone())
+                };
+                let _ = ask.reply.send(reply);
+            }
         }
     }
 
@@ -532,7 +634,7 @@ impl OwnerRuntime {
         let open = self.close_state == WindowCloseState::Open;
         let Some(recovery) = self.recovery.as_mut() else { return };
         match step {
-            RecoveryStep::Attempt(drawing) if open => { recovery.send(Job::Attempt(drawing.key, live)); }
+            RecoveryStep::Attempt(drawing) if open => { recovery.send(Job::Attempt { key: drawing.key, live, shows: true }); }
             RecoveryStep::Choose(mut choices) if open && !choices.is_empty() => {
                 let (drawing, cause) = choices.remove(0);
                 self.set_recovery_prompt(Some((Prompt::Drawing(drawing.key), RecoveryOffer::Drawing(cause))));
@@ -543,6 +645,7 @@ impl OwnerRuntime {
                 recovery.restoring = false;
                 self.finish_gallery_recovery_launch();
                 self.show_next_set_aside();
+                self.list_discarded();
             }
         }
     }
@@ -559,7 +662,7 @@ impl OwnerRuntime {
         if self.gallery.launch_pending()
             && let Some(target) = target_tab
             && target != self.drawing_tabs.selected()
-            && let Err(error) = self.select_drawing_tab_without_flush(&target.to_string())
+            && let Err(error) = self.select_drawing_tab(&target.to_string())
         {
             eprintln!("capy-owner recovery: {error}");
         }
@@ -589,74 +692,72 @@ impl OwnerRuntime {
         self.show_next_set_aside();
     }
 
+    pub(super) fn room_beside(&self, listed: &[String]) -> Result<(), String> { check_room(listed, &self.open_keys()) }
+
     fn adopt_copy(&mut self, key: &str, restore: SessionRestore, listed: &[String]) -> Result<u64, String> {
-        let placeholder = self.recovery_placeholder();
-        let unlisted = self.recovery_live_keys().iter().filter(|key| !listed.contains(key)).count()
-            + self.drawing_tabs.order().iter().filter(|&&id| Some(id) != placeholder && self.recovery_key(id).is_none()).count();
-        if listed.len() + unlisted >= MAX_SESSION_DRAWINGS { return Err("Too many session drawings".into()); }
+        self.room_beside(listed)?;
         let drawing = SessionDrawing { id: 0, key: key.to_owned() };
-        self.adopt_recovered(Restored { drawing, restore: Box::new(restore.into_copy(&self.localization)), recovered: false }, None)
+        self.adopt_recovered(Restored { drawing, restore: Box::new(restore.into_copy(&self.localization)), recovered: false }, true)
     }
 
-    fn adopt_recovered(&mut self, restored: Restored, observed: Option<DestinationFingerprint>) -> Result<u64, String> {
+    fn adopt_recovered(&mut self, restored: Restored, shows: bool) -> Result<u64, String> {
         let Restored { drawing, restore, recovered } = restored;
         let project = restore.document().clone();
         let gallery_enabled = self.gallery.is_enabled();
-        let session = self.build_session_for_project(project, None, |session, current| {
-            let restored = session.restore_session(*restore, recovered, observed)?;
+        let session = self.build_session_for_project(project, BeginSource::Clean, |session, current| {
+            let restored = session.restore_session(*restore, recovered, gallery_enabled)?;
             session.defer_publication(restored);
-            if gallery_enabled
-                && session.state().document_file.location.is_none()
-                && !session.state().document_file.origin.is_gallery()
-            {
-                let upgraded = session.set_document_origin(DocumentOrigin::GalleryPending)?;
-                session.defer_publication(upgraded);
-            }
             let inherited = session.inherit_restored_window_state(current)?;
             session.defer_publication(inherited);
             Ok(())
         })?;
         let before = self.restored_tab_after(&drawing.key);
         let front = self.recovery_placeholder().is_none().then(|| self.drawing_tabs.selected())
-            .filter(|front| self.recovery.as_ref().is_some_and(|recovery| !recovery.launch_notified && recovery.adopted != Some(*front)));
-        self.drawing_tabs.adopt_session(&mut self.session, session, false, before);
-        let live = self.drawing_tabs.selected();
+            .filter(|front| !shows || self.recovery.as_ref().is_some_and(|recovery| !recovery.launch_notified && recovery.adopted != Some(*front)));
+        let live = self.adopt_built_session(session, before);
         self.register_adopted_gallery_tab(live);
         self.finish_active_session_swap(SwapPublish::Canvas);
         if let Some(recovery) = self.recovery.as_mut() {
             if recovery.active_key.as_deref() == Some(drawing.key.as_str()) { recovery.active_recovered_tab = Some(live); }
-            if let Some(stores) = recovery.stores.clone() {
-                match stores.install_storage(live, &self.session) { Ok(_) => { recovery.installed.insert(live); } Err(e) => eprintln!("capy-owner recovery: {e}") }
-            }
+            if let Err(error) = recovery.bound(live, &self.session) { eprintln!("capy-owner recovery: {error}"); }
             recovery.adopted = Some(live);
         }
-        if let Some(front) = front && let Err(error) = self.select_drawing_tab_without_flush(&front.to_string()) { self.surface_host_error(error); }
+        if let Some(front) = front && let Err(error) = self.select_drawing_tab(&front.to_string()) { self.surface_host_error(error); }
         Ok(live)
     }
 
-    pub(super) fn adopt_opened_project(&mut self, project: layer_core::Document, reopened: Option<Reopened>, fingerprint: Option<DestinationFingerprint>, location: Option<DocumentLocation>, origin: DocumentOrigin, publish: SwapPublish) -> Result<([u32; 2], u64), String> {
-        if let Some((mut reopened, fp)) = reopened.and_then(|r| match fingerprint { Some(fp) => Some((r, fp)), None => { self.cancel_reopened(r.ticket); None } }) {
-            reopened.restore.apply_opened_file(fp.clone(), location, origin, None)
+    pub(super) fn adopt_opened_project(&mut self, project: layer_core::Document, reopened: Option<Reopened>, source: BeginSource, publish: SwapPublish) -> Result<([u32; 2], u64), String> {
+        let bound = match &source {
+            BeginSource::Bound { place, fingerprint } => Some((place.clone(), fingerprint.clone())),
+            _ => None,
+        };
+        if let Some((mut reopened, (place, fp))) = reopened.and_then(|r| match bound { Some(b) => Some((r, b)), None => { self.cancel_reopened(r.ticket); None } }) {
+            let (location, origin) = match place {
+                Place::Outside(loc) => (Some(loc), DocumentOrigin::External),
+                Place::Gallery { reference, path } => (path, DocumentOrigin::Gallery { folder: reference.folder, entry: reference.entry }),
+            };
+            reopened.restore.apply_opened_file(fp, location, origin, None)
                 .inspect_err(|_| self.cancel_reopened(reopened.ticket.clone()))?;
             let doc = reopened.restore.document().clone();
             let size = doc.composition().size;
-            let session = self.build_session_for_project(doc, None, |s, cur| {
-                let restored = s.restore_session(*reopened.restore, false, Some(fp))?;
+            let gallery_enabled = self.gallery.is_enabled();
+            let session = self.build_session_for_project(doc, BeginSource::Clean, |s, cur| {
+                let restored = s.restore_session(*reopened.restore, false, gallery_enabled)?;
                 s.defer_publication(restored);
                 let inherited = s.inherit_window_and_tools(cur)?;
                 s.defer_publication(inherited);
                 Ok(())
             }).inspect_err(|_| self.cancel_reopened(reopened.ticket.clone()))?;
-            let live = self.adopt_built_session(session, false);
+            let live = self.adopt_built_session(session, None);
             if let Some(recovery) = self.recovery.as_mut() {
-                if let Some(stores) = recovery.stores.clone() && stores.install_storage(live, &self.session).is_ok() { recovery.installed.insert(live); }
+                let _ = recovery.bound(live, &self.session);
                 recovery.send(Job::End { ticket: reopened.ticket, result: Ok(live), after: AfterEnd::Done });
             }
             self.finish_active_session_swap(publish);
             self.checkpoint_recovery_soon();
             return Ok((size, live));
         }
-        Ok((self.adopt_project(project, location, false, publish)?, self.drawing_tabs.selected()))
+        Ok((self.adopt_project(project, source, false, publish)?, self.drawing_tabs.selected()))
     }
 
     fn recovery_captures(&mut self, clean_exit: bool) -> Result<(Vec<SessionDrawing>, u64, Vec<Capture>), String> {
@@ -666,41 +767,43 @@ impl OwnerRuntime {
         let recovery = self.recovery.as_mut().ok_or("Session recovery stopped")?;
         let stores = recovery.stores.clone().ok_or("Session recovery is not ready")?;
         let (mut live, mut captures) = (Vec::new(), Vec::new());
+        let record_error = |recovery: &mut OwnerRecovery, error: String| {
+            eprintln!("capy-owner recovery: {error}");
+            if clean_exit && recovery.last_error.is_none() { recovery.last_error = Some(error); }
+        };
         for id in order {
             if Some(id) == placeholder { continue; }
             let Some(session) = self.drawing_tabs.session_for(&self.session, id) else { continue };
-            if recovery.installed.insert(id) && let Err(error) = stores.install_storage(id, session) {
-                recovery.installed.remove(&id);
-                eprintln!("capy-owner recovery: {error}");
-                if clean_exit && recovery.last_error.is_none() { recovery.last_error = Some(error); }
-                continue;
-            }
-            let drawing = SessionDrawing { id, key: stores.bind(id, None)?.key().to_owned() };
+            let key = match recovery.bound(id, session) {
+                Ok(key) => key,
+                Err(error) => { record_error(recovery, error); continue; }
+            };
+            let drawing = SessionDrawing { id, key };
             let stamp = session.session_stamp();
             let due = match stores.checkpoint_due(id, stamp.clone(), clean_exit || self.backgrounded) {
-                Err(_) if !clean_exit => false,
-                due => due?,
-            };
-            if !session.recovery_document().busy && (due || (clean_exit && stores.is_current(id, &stamp))) {
-                match session.capture_session() {
-                    Ok(capture) => captures.push(Capture { drawing: drawing.clone(), capture, stamp }),
-                    Err(error) => {
-                        eprintln!("capy-owner recovery: {error}");
-                        if clean_exit && recovery.last_error.is_none() { recovery.last_error = Some(error); }
-                    }
+                Ok(due) => Some(due),
+                Err(error) => {
+                    if clean_exit { record_error(recovery, error); }
+                    None
                 }
-            }
-            live.push(drawing);
-        }
-        for held in recovery.held.values() {
-            let drawing = SessionDrawing { id: held.id, key: held.key.clone() };
-            let current = stores.is_current(held.id, &held.stamp);
-            if !current || clean_exit {
-                captures.push(Capture {
-                    drawing: drawing.clone(),
-                    capture: held.capture.clone(),
-                    stamp: held.stamp.clone(),
-                });
+            };
+            if let Some(due) = due
+                && !session.recovery_document().busy
+                && (due || (clean_exit && stores.is_current(id, &stamp)))
+            {
+                match session.capture_session() {
+                    Ok(capture) => {
+                        let captured = Capture { drawing: drawing.clone(), capture, stamp };
+                        let owner = session.engine().document().owner;
+                        for (save_id, save) in &mut self.requests.saves {
+                            if save_id.tab == id && save_id.drawing == owner {
+                                save.newest = Some(captured.clone());
+                            }
+                        }
+                        captures.push(captured);
+                    }
+                    Err(error) => record_error(recovery, error),
+                }
             }
             live.push(drawing);
         }
@@ -712,8 +815,90 @@ impl OwnerRuntime {
         Ok((live, active, captures))
     }
 
+    fn save_unprotected(&self) -> String {
+        self.localization.text(MessageId::DOCUMENTS_SAVE_UNPROTECTED).to_string()
+    }
+
+    fn reply_protect(&mut self, id: super::requests::RequestId, res: Result<layer_host::gallery::WritePermit, String>) {
+        if let Some(ask) = self.requests.saves.get_mut(&id).and_then(|save| save.ask.take()) {
+            let _ = ask.reply.send(res);
+        }
+    }
+
+    pub(super) fn protect_save(&mut self, ask: super::requests::SaveAsk) {
+        if let Some(save) = self.requests.saves.get_mut(&ask.id) {
+            save.ask = Some(ask);
+            self.poll_protect_asks();
+        }
+    }
+
+    fn capture_for_save(recovery: &mut OwnerRecovery, tab: u64, session: &UiSession<RenderWorker>) -> Result<Capture, String> {
+        let key = recovery.bound(tab, session)?;
+        let stamp = session.session_stamp();
+        Ok(Capture { drawing: SessionDrawing { id: tab, key }, capture: session.capture_session()?, stamp })
+    }
+
+    pub(super) fn poll_protect_asks(&mut self) {
+        let unavailable = self.recovery.as_ref().is_none_or(OwnerRecovery::unavailable);
+        let ids: Vec<_> = self.requests.saves.iter()
+            .filter_map(|(&id, save)| (save.newest.is_none() || save.ask.as_ref().is_some_and(|ask| !ask.sent)).then_some(id))
+            .collect();
+        for id in ids {
+            let waiting = self.requests.saves.get(&id).is_some_and(|save| save.ask.as_ref().is_some_and(|ask| !ask.sent));
+            if waiting && unavailable {
+                self.reply_protect(id, Ok(layer_host::gallery::WritePermit::without_storage()));
+                continue;
+            }
+            let Some(stores) = self.recovery.as_ref().and_then(|recovery| recovery.stores.clone()) else { continue };
+            let Some(session) = self.drawing_tabs.session_for(&self.session, id.tab)
+                .filter(|session| session.engine().document().owner == id.drawing)
+            else {
+                if let Some(save) = self.requests.saves.get_mut(&id) { save.ask = None; }
+                continue;
+            };
+            let Some(recovery) = self.recovery.as_mut() else { continue };
+            let capture = if session.can_capture_session() {
+                match Self::capture_for_save(recovery, id.tab, session) {
+                    Ok(capture) => {
+                        if let Some(save) = self.requests.saves.get_mut(&id) { save.newest = Some(capture.clone()); }
+                        Ok(capture)
+                    }
+                    Err(error) if waiting => Err(error),
+                    Err(_) => continue,
+                }
+            } else if waiting && let Some(saved) = self.requests.saves.get(&id).and_then(|save| save.newest.clone()) {
+                Ok(saved)
+            } else {
+                continue;
+            };
+            if !waiting { continue; }
+            let started = capture.and_then(|capture| {
+                stores.checkpoint_due(id.tab, capture.stamp.clone(), true)?;
+                Ok((stores.freeze_save(id.tab)?, capture))
+            });
+            match started {
+                Ok((hold, capture)) => {
+                    if let Some(ask) = self.requests.saves.get_mut(&id).and_then(|save| save.ask.as_mut()) {
+                        ask.sent = true;
+                        recovery.send(Job::Protect {
+                            id,
+                            hold,
+                            target: ask.target.clone(),
+                            file: ask.file.clone(),
+                            capture: Box::new(capture),
+                        });
+                    }
+                }
+                Err(error) => {
+                    eprintln!("capy-owner recovery: {error}");
+                    self.reply_protect(id, Err(self.save_unprotected()));
+                }
+            }
+        }
+    }
+
     pub(super) fn checkpoint_recovery(&mut self) {
-        if self.close_state != WindowCloseState::Open || self.session.engine().has_active_stroke() { return; }
+        if matches!(self.close_state, WindowCloseState::Ends(Ending::Checkpoint) | WindowCloseState::Closed) || self.session.engine().has_active_stroke() { return; }
         let now_ns = self.now_ns();
         let Some(recovery) = self.recovery.as_mut() else { return };
         recovery.next_checkpoint = now_ns.saturating_add(interval_ns());
@@ -760,10 +945,6 @@ impl OwnerRuntime {
                 session.state().document_file.modified && (session.engine().has_stroke_outside_history()
                     || stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp())))
             })
-        }) || self.recovery.as_ref().is_some_and(|recovery| {
-            recovery.held.values().any(|held| {
-                stores.is_none_or(|stores| !stores.is_current(held.id, &held.stamp))
-            })
         })
     }
 
@@ -783,35 +964,178 @@ impl OwnerRuntime {
             self.set_recovery_prompt(None);
         }
         let (live, active, captures) = self.recovery_captures(true).map_err(Some)?;
+        let copied = self.session_stamps();
         let Some(recovery) = self.recovery.as_mut() else { return Err(None); };
         recovery.send(Job::Checkpoint { live, active, clean_exit: true, captures });
-        recovery.closing = true;
+        recovery.closing = Some(copied);
         Ok(())
     }
 
-    fn capture_for_hold(&mut self, id: u64) -> Result<Option<(String, layer_ui::SessionCapture, layer_ui::SessionStamp)>, String> {
+    fn capture_for_hold(&mut self, id: u64) -> Result<Option<layer_ui::SessionCapture>, String> {
         let Some(session) = self.drawing_tabs.session_for(&self.session, id) else { return Ok(None); };
         let Some(recovery) = self.recovery.as_mut() else { return Ok(None); };
-        let Some(stores) = recovery.stores.clone() else { return Ok(None); };
-        if recovery.installed.insert(id) && let Err(error) = stores.install_storage(id, session) {
-            recovery.installed.remove(&id);
-            return Err(error);
-        }
-        Ok(Some((stores.bind(id, None)?.key().to_owned(), session.capture_session()?, session.session_stamp())))
+        if recovery.stores.is_none() { return Ok(None); }
+        recovery.bound(id, session)?;
+        session.capture_session().map(Some)
     }
 
     #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Shared single-threaded Wasm ownership preserves the native Arc contract"))]
-    pub(super) fn prepare_put_away(&mut self, id: u64) -> Result<Option<PreparedPutAway>, String> {
-        let Some(session) = self.drawing_tabs.session_for_mut(&mut self.session, id) else { return Ok(None); };
-        let Some(file) = session.saved_for_away() else { return Ok(None); };
-        let Some((_, capture, _)) = self.capture_for_hold(id)? else { return Ok(None); };
-        Ok(Some(PreparedPutAway { tab_id: id, capture: Arc::new(capture), file, at_ms: wall_now_ms() }))
+    pub(super) fn prepare_leave(&mut self, tab: u64) -> Result<Departure, String> {
+        let file = self.drawing_tabs.session_for_mut(&mut self.session, tab).and_then(|session| session.saved_for_away());
+        if let Some(file) = file && let Some(capture) = self.capture_for_hold(tab)? {
+            return Ok(Departure::Kept(KeepCapture { capture: Arc::new(capture), file, at_ms: wall_now_ms() }));
+        }
+        let session = self.drawing_tabs.session_for_mut(&mut self.session, tab).ok_or("Drawing tab closed")?;
+        if session.ready_to_close().is_some() && self.recovery.as_ref().is_none_or(OwnerRecovery::unavailable) { return Ok(Departure::SavedOnly); }
+        session.leave(LeaveProof::NothingOwed).map(|()| Departure::Nothing)
     }
 
-    pub(super) fn commit_put_away(&mut self, prepared: PreparedPutAway) -> Result<(), String> { self.recovery.as_mut().ok_or("Session recovery stopped")?.commit_put_away(prepared) }
+    pub(super) fn take_leave(&mut self, tab: u64, departure: Departure) -> Result<(), String> {
+        let session = self.drawing_tabs.session_for_mut(&mut self.session, tab).ok_or("Drawing tab closed")?;
+        departure.take(tab, session, self.recovery.as_mut())
+    }
+
+    pub(super) fn discarding(&self, tab: u64) -> bool { self.recovery.as_ref().is_some_and(|recovery| recovery.discarding.contains_key(&tab)) }
+
+    pub(super) fn needs_discard(&self, tab: u64) -> bool {
+        self.drawing_tabs.session_for(&self.session, tab).is_some_and(|session| {
+            let status = session.save_status();
+            status.unsaved() || status == layer_ui::SaveStatus::CleanNew && session.editor_stamp().has_steps()
+        })
+    }
+
+    pub(super) fn discard_tabs(&mut self, asked: &[(u64, EditorStamp)]) -> Result<(), String> {
+        let selected = self.drawing_tabs.selected();
+        let mut tabs: Vec<_> = asked.iter().filter(|(tab, _)| !self.discarding(*tab)).filter_map(|(tab, stamp)| {
+            let now = self.drawing_tabs.session_for(&self.session, *tab)?.editor_stamp();
+            now.same_steps(stamp).then_some((*tab, now))
+        }).collect();
+        tabs.sort_by_key(|(tab, _)| *tab == selected);
+        let Some(&(first, _)) = tabs.first() else { return Ok(()) };
+        let stored = match self.recovery.as_mut().filter(|recovery| !recovery.unavailable()) {
+            Some(recovery) if recovery.stores.is_none() => return Err(self.discard_refusal(first, NOT_READY)),
+            Some(recovery) => { recovery.discarding.extend(tabs.iter().cloned()); true }
+            None => false,
+        };
+        if stored && self.discarding(selected) && let Err(error) = self.step_off(selected) {
+            for (tab, _) in &tabs { self.stop_discarding(*tab); }
+            return Err(error);
+        }
+        let mut refused = Vec::new();
+        for (tab, stamp) in tabs {
+            let sent = if stored { self.send_discard(tab) } else { self.finish_leave(tab, Departure::Discarded(stamp), true, SwapPublish::Canvas) };
+            if let Err(error) = sent {
+                refused.push((tab, self.discard_refusal(tab, &error)));
+                self.stop_discarding(tab);
+                self.reset_close(tab);
+            }
+        }
+        match self.recovery.as_mut().filter(|recovery| !recovery.discarding.is_empty()) {
+            Some(recovery) => recovery.refused.extend(refused),
+            None => if let Some((_, error)) = refused.into_iter().next() { return Err(error); },
+        }
+        Ok(())
+    }
+
+    fn step_off(&mut self, selected: u64) -> Result<(), String> {
+        let order = self.drawing_tabs.order();
+        let stays = order.iter().copied().filter(|&tab| tab == selected || !self.discarding(tab));
+        if let Some(next) = layer_ui::drawing_after_close(stays, selected) { return self.select_drawing_tab(&next.to_string()); }
+        if order.len() > 1 || self.closes_to_gallery() { self.hold_switch(); return Ok(()); }
+        let blank = layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone());
+        self.adopt_project(blank, BeginSource::Clean, true, SwapPublish::Canvas).map(drop)
+    }
+
+    fn stop_discarding(&mut self, tab: u64) -> Option<EditorStamp> { self.recovery.as_mut()?.discarding.remove(&tab) }
+
+    fn send_discard(&mut self, tab: u64) -> Result<(), String> {
+        let capture = self.capture_for_hold(tab)?.ok_or(NOT_READY)?;
+        let recovery = self.recovery.as_mut().ok_or(NOT_READY)?;
+        let key = recovery.key(tab).ok_or(NOT_READY)?;
+        recovery.discarding.insert(tab, capture.editor_stamp().clone());
+        recovery.send(Job::Discard { drawing: SessionDrawing { id: tab, key }, capture: Box::new(capture), at_ms: wall_now_ms() });
+        Ok(())
+    }
+
+    fn finish_discard(&mut self, tab: u64, result: Result<GalleryRef, String>) {
+        let Some(stamp) = self.stop_discarding(tab) else { return };
+        let name = self.drawing_title(tab);
+        let left = result.and_then(|discarded| {
+            self.finish_leave(tab, Departure::Discarded(stamp), true, SwapPublish::Canvas)
+                .map_err(|_| layer_ui::DocumentTransportRefusal::SnapshotChanged.message(&self.localization).to_string())?;
+            Ok((name, discarded))
+        }).map_err(|cause| ((tab, self.discard_refusal(tab, &cause)), cause));
+        if left.is_err() {
+            self.reset_close(tab);
+            if let Some((recovery, session)) = self.recovery.as_mut().zip(self.drawing_tabs.session_for(&self.session, tab)) {
+                recovery.installed.remove(&tab);
+                if let Err(error) = recovery.bound(tab, session) { eprintln!("capy-owner recovery: {error}"); }
+            }
+        }
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        match left {
+            Ok(copy) => recovery.discarded.push(copy),
+            Err((refusal, cause)) => { recovery.refused.push(refusal); recovery.last_error = Some(cause); }
+        }
+        if recovery.discarding.is_empty() {
+            let (discarded, refused) = (std::mem::take(&mut recovery.discarded), std::mem::take(&mut recovery.refused));
+            self.gallery.state.keep_selected(&refused.iter().map(|(tab, _)| *tab).collect::<Vec<_>>());
+            self.session.raise_discarded_notice(discarded);
+            if let Some((_, error)) = refused.into_iter().next() { self.surface_host_error(error); }
+            self.list_discarded();
+        }
+        self.publish_gallery_snapshot();
+        self.drain_queued_requests();
+    }
+
+    pub(super) fn drawing_title(&self, tab: u64) -> String {
+        self.drawing_tabs.session_for(&self.session, tab).map(|session| session.state().document_file.title().to_owned()).unwrap_or_default()
+    }
+
+    fn discard_refusal(&self, tab: u64, detail: &str) -> String {
+        let mut args = layer_ui::FluentArgs::new();
+        args.set("name", self.drawing_title(tab));
+        args.set("detail", detail);
+        self.localization.format(MessageId::DOCUMENTS_DISCARD_REFUSED, &args)
+    }
+
+    pub(super) fn list_discarded(&mut self) {
+        if !self.gallery.is_enabled() { return; }
+        if let Some(recovery) = self.recovery.as_mut().filter(|recovery| recovery.stores.is_some()) {
+            recovery.send(Job::ListDiscarded);
+        } else if self.recovery.as_ref().is_none_or(OwnerRecovery::unavailable) {
+            self.show_discarded(Err(NOT_READY.into()));
+        }
+    }
+
+    fn show_discarded(&mut self, listed: Result<Vec<Discarded>, String>) {
+        self.gallery.state.discarded = Some(listed.map(|found| found.into_iter().map(|entry| {
+            let name = entry.name.unwrap_or_else(|| self.localization.text(MessageId::DOCUMENTS_UNTITLED).to_string());
+            GalleryDrawing::discarded(&entry.key, entry.at_ms, name, entry.size, entry.bytes)
+        }).collect()));
+        if self.gallery.state.listed { self.gallery.state.prune_selected_drawings(); }
+        self.publish_gallery_snapshot();
+    }
+
+    pub(super) fn restore_discarded(&mut self, copies: Vec<GalleryRef>) {
+        let (open, localization) = (self.open_keys(), self.localization.clone());
+        let Some(recovery) = self.recovery.as_mut().filter(|recovery| recovery.stores.is_some() && !copies.is_empty()) else { return };
+        let shows = copies.len() == 1;
+        for copy in copies {
+            let id = recovery.alloc_held_id();
+            recovery.send(Job::RestoreDiscarded { copy, id, open: open.clone(), localization: localization.clone(), shows });
+        }
+        self.list_discarded();
+    }
+
+    pub(super) fn delete_discarded(&mut self, copies: Vec<GalleryRef>) {
+        let Some(recovery) = self.recovery.as_mut().filter(|recovery| recovery.stores.is_some() && !copies.is_empty()) else { return };
+        recovery.send(Job::DeleteDiscarded(copies));
+        self.list_discarded();
+    }
 
     pub(super) fn stop_for_reopen(&mut self, query: Option<ReopenQuery>, open: PendingOpen, active: Option<(Arc<AtomicU64>, u64)>) {
-        if let Some(query) = query && self.close_state == WindowCloseState::Open && !self.window_close_queued
+        if let Some(query) = query && !self.window_ends()
             && let Some(recovery) = self.recovery.as_mut() {
             recovery.submit(LaneJob::Reopen { query, active }, Some(open));
         } else {
@@ -827,86 +1151,6 @@ impl OwnerRuntime {
         match open {
             PendingOpen::Path(opened) => self.finish_opened_path(*opened, reopened),
             PendingOpen::Gallery(pending) => self.finish_gallery_open(*pending, reopened),
-        }
-    }
-
-    pub(super) fn prepare_closing_recovery(&mut self, id: u64) -> Option<PreparedHeldRecovery> {
-        let (key, capture, stamp) = self.capture_for_hold(id).ok()??;
-        Some(PreparedHeldRecovery { tab_id: id, key, capture, stamp })
-    }
-
-    pub(super) fn commit_closing_recovery(&mut self, prepared: PreparedHeldRecovery) -> Option<u64> {
-        let recovery = self.recovery.as_mut()?;
-        let held_id = recovery.alloc_held_id();
-        recovery.stores.as_ref()?.transfer_binding(prepared.tab_id, held_id).ok()?;
-        recovery.installed.remove(&prepared.tab_id);
-        recovery.held.insert(held_id, HeldRecovery { id: held_id, key: prepared.key, capture: prepared.capture, stamp: prepared.stamp });
-        Some(held_id)
-    }
-
-    pub(super) fn update_held_recovery_gallery_save(
-        &mut self,
-        held_id: u64,
-        origin: layer_ui::gallery::DocumentOrigin,
-        location: Option<layer_ui::DocumentLocation>,
-        fingerprint: DestinationFingerprint,
-        saved_cp: u64,
-    ) {
-        let Some(held) = self.recovery.as_mut().and_then(|recovery| recovery.held.get_mut(&held_id)) else {
-            return;
-        };
-        let checkpoint = held.stamp.checkpoint;
-        for state in [&mut held.capture.state, &mut held.stamp.state] {
-            state.gallery = Some(origin.clone());
-            if let Some(location) = &location {
-                state.location = Some(location.clone());
-                state.unsaved_name = None;
-            }
-            state.destination = Some(fingerprint.clone());
-            state.unpublished = false;
-            state.recovered = false;
-            if saved_cp != checkpoint {
-                state.saved_checkpoint = saved_cp;
-            } else {
-                state.saved_rasters = Some(0);
-            }
-        }
-        self.checkpoint_recovery_soon();
-    }
-
-    pub(super) fn release_held_recovery(&mut self, held_id: u64) {
-        let Some(recovery) = self.recovery.as_mut() else { return };
-        let Some(held) = recovery.held.remove(&held_id) else { return };
-        drop(held.capture);
-        recovery.send(Job::Close { binding: held_id, key: held.key });
-    }
-
-    #[cfg(test)]
-    pub(super) fn held_recovery_current(&self) -> bool {
-        let Some(recovery) = self.recovery.as_ref() else { return false };
-        let Some(stores) = recovery.stores.as_ref() else { return false };
-        !recovery.held.is_empty()
-            && recovery.is_idle()
-            && recovery
-                .held
-                .values()
-                .all(|held| stores.is_current(held.id, &held.stamp))
-    }
-
-    #[cfg(test)]
-    pub(super) fn held_recovery_count(&self) -> usize {
-        self.recovery.as_ref().map_or(0, |recovery| recovery.held.len())
-    }
-
-    pub(super) fn take_recovered_tab(&mut self, id: u64) {
-        let key = self.recovery_key(id);
-        let Some(recovery) = self.recovery.as_mut() else { return };
-        recovery.installed.remove(&id);
-        let (Some(stores), Some(key)) = (recovery.stores.clone(), key) else { return };
-        let binding = recovery.alloc_held_id();
-        match stores.transfer_binding(id, binding) {
-            Ok(()) => recovery.send(Job::Close { binding, key }),
-            Err(error) => eprintln!("capy-owner recovery close {key}: {error}"),
         }
     }
 }

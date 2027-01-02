@@ -2453,6 +2453,26 @@ fn restore_essentials_resets_modified_menu_keeps_others_takes_only_free_openers_
 }
 
 #[test]
+fn undo_brings_back_the_tab_its_notice_names_from_any_drawing_of_the_window() {
+    let (mut first, mut second) = (session(Platform::Gtk), session(Platform::Gtk));
+    let panels = |s: &UiSession<Recorder>| s.state.settings.effective_quick_menus()[0].tabs.iter().map(|tab| tab.panel()).collect::<Vec<_>>();
+    let remove = |s: &mut UiSession<Recorder>, panel| {
+        s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RemoveTab { menu: STARTER_QUICK_MENU_ID, panel } }).unwrap();
+    };
+    remove(&mut first, Panel::Palettes);
+    second.inherit_window_state(&first).unwrap();
+    let kept = panels(&second);
+    remove(&mut second, Panel::Brushes);
+    first.inherit_window_state(&second).unwrap();
+    assert!(!panels(&first).contains(&Panel::Brushes));
+    let id = first.state.notice.as_ref().unwrap().id;
+    first.dispatch(UiAction::Notice { id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert_eq!(panels(&first), kept);
+    second.inherit_window_state(&first).unwrap();
+    assert!(second.state.notice.is_none() && panels(&second) == kept);
+}
+
+#[test]
 fn quick_menu_picker_navigation_routes_and_back_creates_nothing() {
     let mut s = session(Platform::Gtk);
     invoke(&mut s, CommandId::QuickMenus);

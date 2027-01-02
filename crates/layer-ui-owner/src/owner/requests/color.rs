@@ -13,16 +13,16 @@ pub(super) enum ColorResult {
 
 type Compared = (Document, bool, [Pixels; 2]);
 
-enum Adoption {
+pub(super) enum Adoption {
     Preparing,
     Discarding(mpsc::Receiver<()>, Result<bool, String>),
 }
 
 pub(super) struct ColorEdit {
-    workflow: Box<ColorWorkflow>,
-    device: layer_core::MemoryDevice,
-    job: Option<(u64, CaptureControl)>,
-    adoption: Option<Adoption>,
+    pub(super) workflow: Box<ColorWorkflow>,
+    pub(super) device: layer_core::MemoryDevice,
+    pub(super) job: Option<(u64, CaptureControl)>,
+    pub(super) adoption: Option<Adoption>,
 }
 
 impl ColorEdit {
@@ -115,13 +115,13 @@ impl HostRequests {
         Ok(selected.then_some(change))
     }
 
-    fn apply_color(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
+    pub(super) fn apply_color(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
         let edit = self.colors.get_mut(&id).ok_or("No color change is open")?;
         if edit.workflow.is_copy() {
             let project = edit.workflow.copy_project(false)?.clone();
             self.forget_color(&id);
             self.running.insert(id, CaptureControl::default());
-            self.load(OpenOrigin::Request(OpenBatch::single(id)), None, move |_, _| Ok(Opened::Drawing(Box::new(super::OpenedDrawing::plain(project, None, None)))));
+            self.load(OpenOrigin::Request(OpenBatch::single(id)), None, move |_, _| Ok(Opened::Drawing(Box::new(super::OpenedDrawing::unowned(project)))));
             return Ok(0);
         }
         let workflow = &edit.workflow;
@@ -139,6 +139,10 @@ impl HostRequests {
 
     pub(in crate::owner) fn adopting_color(&self) -> bool {
         self.colors.values().any(|edit| edit.adoption.is_some())
+    }
+
+    pub(in crate::owner) fn adopting_color_for(&self, tab: u64) -> bool {
+        self.colors.iter().any(|(id, edit)| id.tab == tab && (edit.adoption.is_some() || edit.workflow.is_history()))
     }
 
     pub(in crate::owner) fn poll_colors(&mut self, tabs: &mut Tabs, active: &mut Session) -> Result<Option<UiChange>, String> {

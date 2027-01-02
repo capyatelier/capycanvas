@@ -71,7 +71,7 @@ pub use phone::{
     phone_grid_cell_position, phone_grid_shape, phone_pager_eligible, phone_pager_neighbors,
     phone_window,
 };
-pub use document_tabs::{DocumentTabDrag, DocumentTabHit, DocumentTabSlide, DocumentTabs};
+pub use document_tabs::{DocumentTabDrag, DocumentTabHit, DocumentTabSlide, DocumentTabs, drawing_after_close};
 mod document_sessions;
 pub use document_sessions::{DocumentSessionError, DocumentTransportRefusal, document_storage_retained, document_recovery_unavailable, DocumentAdmission, DocumentBudget, DocumentSessions, DocumentTabLabel, DrawingSelector, ParkedDocument, RetainedClipboard, TrimWait, StoragePressure};
 mod document_creation;
@@ -112,9 +112,14 @@ pub use import_policy::{AssetWriteFuture,AssetWriteFn,DropFileKind,FileDropHint,
 pub mod recovery;
 pub use session::layer_gestures::LayerGesture;
 pub use session::session_recovery;
+pub use session::saving::{
+    AnswerEffect, BeginSource, Doubt, EditorStamp, FileOutcome, LeaveProof, Place, SaveKey,
+    SavePurpose, SaveStatus,
+};
 pub use session::session_destination::{
-    Expected, FileObservation, FingerprintWriter, SaveTargetDecision, before_write,
-    icloud_placeholder_path, icloud_placeholder_stem, observe_limit, verified_write,
+    DestinationDoubt, DoubtReason, DoubtTarget, Expected, FileObservation, FingerprintWriter,
+    MAX_UNVERIFIED_FINGERPRINTS, SaveTargetDecision, before_write, icloud_placeholder_path,
+    icloud_placeholder_stem, observe_limit, verified_write,
 };
 pub use session_recovery::{SavedGuideChoice,SessionCapture,SessionRestore,SessionDocumentState,SessionStamp,SessionCamera,SessionManifest,SessionDrawing,SessionRestoreAttempt,SessionRecovery,RecoveryStep,RestoreChoice,RestoreCause,RestoreTicket,DestinationFingerprint,CHECKPOINT_INTERVAL_MS,MAX_SESSION_DRAWING_ID};
 mod workspace_update;
@@ -282,7 +287,7 @@ pub use session::{
     AdjustmentChoice, ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS, clipboard_document, clipboard_placed_document, ClipboardCapture, CloseDecision,
     LARGE_CLIP_PIXELS, PasteMode, PixelClip, PlacedItem, clipboard_color_changes,
     DEFAULT_DOCUMENT_EXTENT,
-    ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, GallerySaveToken, pending_close_confirm,
+    ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, pending_close_confirm,
     FilterPickerAction, FilterPickerState, FilterScope, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
     MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, FontRowView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CURVE_PICK_RADIUS_FINGER, CURVE_PICK_RADIUS_PRECISE, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, curve_pick_radius, new_drawing, new_document_spec,
 };
@@ -2498,15 +2503,19 @@ impl UiAction {
         }
     }
 
-    pub fn leaves_drawing(&self) -> bool {
+    fn innermost(&self) -> &Self {
         match self.unscoped() {
-            Self::Invoke { command: CommandId::CloseDocument }
-            | Self::Gallery { action: gallery::GalleryAction::OpenScreen | gallery::GalleryAction::OpenDrawing { .. }
-                | gallery::GalleryAction::OpenImportReport { .. } | gallery::GalleryAction::ImportSummaryOpenDrawing { .. } } => true,
-            Self::Control { input } => input.inner_action().is_some_and(Self::leaves_drawing),
-            Self::Phone { action: PhoneAction::MenuActivate { action, .. } } => action.leaves_drawing(),
-            _ => false,
+            Self::Control { input } => input.inner_action().map_or(self, Self::innermost),
+            Self::Phone { action: PhoneAction::MenuActivate { action, .. } } => action.innermost(),
+            action => action,
         }
+    }
+
+    pub fn closes_drawing(&self) -> bool { matches!(self.innermost(), Self::Invoke { command: CommandId::CloseDocument }) }
+
+    pub fn leaves_drawing(&self) -> bool {
+        self.closes_drawing() || matches!(self.innermost(), Self::Gallery { action: gallery::GalleryAction::OpenScreen | gallery::GalleryAction::OpenDrawing { .. }
+            | gallery::GalleryAction::OpenImportReport { .. } | gallery::GalleryAction::ImportSummaryOpenDrawing { .. }| gallery::GalleryAction::ConfirmDiscard { .. } })
     }
 
     pub fn same_control(&self, offered: &Self) -> bool {

@@ -2,6 +2,17 @@ use super::*;
 use crate::package::store_io::{FileAccess,FileTransport};
 
 pub struct MetadataStore {io:Arc<dyn FileTransport>,limit:u64,confirmed:AtomicU64}
+#[derive(Default)]
+pub struct MetadataSnapshot {pub slots:[Option<Vec<u8>>;2],pub set_aside:bool,pub generations:BTreeMap<String,Vec<u8>>}
+impl MetadataSnapshot {
+    pub fn contents(&self)->Option<Vec<&[u8]>> {
+        if self.set_aside {return None;}
+        head::generations([self.slots[0].as_deref(),self.slots[1].as_deref()])?.into_iter().map(|generation| {
+            let bytes=self.generations.get(&format!("{}.json",generation.id))?;
+            (Generation::new(generation.id,bytes)==generation).then_some(bytes.as_slice())
+        }).collect()
+    }
+}
 impl MetadataStore {
     pub fn new(io:Arc<dyn FileTransport>,limit:u64)->Self {Self {io,limit,confirmed:AtomicU64::new(0)}}
     async fn published(&self)->Result<Option<head::PublishedHead>,String> {

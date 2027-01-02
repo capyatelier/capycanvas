@@ -121,10 +121,9 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     rename: Option<&GalleryRenameSpec<'_>>,
     content: &GalleryScreenContent<'_>,
     drop_active: bool,
-    interactive: bool,
     grid_children: &mut Vec<NodeId>,
 ) -> Option<Rect> {
-    let id = interactive.then_some(drawing.id).flatten();
+    let id = drawing.id;
     let part = id.map(GalleryPart::Item);
     let node_id = part.map(|part| part.node());
     let hit = part.map(|part| controls.hit(part));
@@ -159,9 +158,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             if drawing.preview_texture.is_none() {
                 ctx.declare(preview).radii(radii).border(tokens.tile_edge).finish();
             }
-            if interactive {
-                paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
-            }
+            paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
         }
 
         let mut badge_x = if content.rtl {
@@ -184,8 +181,8 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             paint_pill(ctx, tokens, rect, fill, fg, label);
         };
 
-        if interactive && drawing.open {
-            place_badge(ctx, content.open_badge, tokens.open_pill_fill, tokens.open_pill_text);
+        if let Some((label, fill, text)) = content.status_pill(tokens, drawing.status) {
+            place_badge(ctx, label, fill, text);
         }
         if drawing.in_fallback {
             place_badge(ctx, content.device_badge, tokens.device_pill_fill, tokens.device_pill_text);
@@ -250,7 +247,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             }
         }
 
-        if interactive && content.select_mode {
+        if content.select_mode {
             let check_x = if content.rtl {
                 preview.x + gm::PILL_INSET
             } else {

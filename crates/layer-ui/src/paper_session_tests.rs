@@ -546,8 +546,8 @@ fn recovery_keeps_its_authored_paper_when_the_initial_default_was_prepared_from_
     assert_eq!(initial.new_drawing_paper(),Some(texture));
     assert!(!initial.engine.can_undo());assert!(!initial.engine.can_redo());assert!(!initial.state.document_file.modified);
     let recovery=saved.load();
-    let mut restored=UiSession::from_project_localized(Recorder::default(),recovery.document().clone(),None,[1000,1000],Platform::Mac,source.localization().clone()).unwrap();
-    restored.frame(0,0).unwrap();restored.restore_session(recovery,false,None).unwrap();
+    let mut restored=UiSession::from_project_localized(Recorder::default(),recovery.document().clone(),crate::BeginSource::Clean,[1000,1000],Platform::Mac,source.localization().clone()).unwrap();
+    restored.frame(0,0).unwrap();restored.restore_session(recovery,false,false).unwrap();
     restored.inherit_window_state(&initial).unwrap();
     restored.set_paper_library(vec![PaperEntry {id:id.clone(),name:"Cotton".into(),bytes:64,preview:vec![10;96 * 96].into()}]).unwrap();
     restored.paper_loaded(&id,remembered,None).unwrap();
@@ -650,11 +650,11 @@ fn opened_and_recovered_paper_uses_destination_owners_before_inherited_cache() {
             let expected=authored.engine.document().clone();
             let saved=(mode!=0).then(||crate::session_recovery::tests::checkpoint(&authored));
             let mut opened=if mode==0 {
-                UiSession::from_project(Recorder::default(),package_roundtrip(&expected),None,[1000,1000],platform).unwrap()
+                UiSession::from_project(Recorder::default(),package_roundtrip(&expected),crate::BeginSource::Clean,[1000,1000],platform).unwrap()
             } else {
                 let recovery=saved.as_ref().unwrap().load();
-                let mut recovered=UiSession::from_project_localized(Recorder::default(),recovery.document().clone(),None,[1000,1000],platform,authored.localization().clone()).unwrap();
-                recovered.frame(0,0).unwrap();recovered.restore_session(recovery,false,None).unwrap();recovered
+                let mut recovered=UiSession::from_project_localized(Recorder::default(),recovery.document().clone(),crate::BeginSource::Clean,[1000,1000],platform,authored.localization().clone()).unwrap();
+                recovered.frame(0,0).unwrap();recovered.restore_session(recovery,false,false).unwrap();recovered
             };
             let decoded=layer_core::paper::decode_png(&layer_core::paper::encode_png(&source).unwrap()).unwrap();
             let texture=layer_core::TextureSource::Image(layer_core::Image::with_id(paper_image_id(&id).unwrap(),Arc::new(decoded)));

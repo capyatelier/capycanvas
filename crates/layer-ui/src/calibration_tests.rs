@@ -193,8 +193,8 @@ fn calibration_save_waits_for_atomic_correction_then_captures_corrected_values()
     calibration_reply(&mut s, Ok(layer_core::ArtworkSample::Color([0.125, 0.25, 0.5, 1.])));
     assert!(s.command(CommandId::SaveDocument).enabled);
     invoke(&mut s, CommandId::SaveDocument);
-    let id = s.files.pending.as_ref().unwrap().0;
-    let project = s.capture_project_save(id, DocumentLocation { uri: "file:///private-query.capy".into(), name: "private-query.capy".into() }).unwrap();
+    let id = s.files.pending.unwrap();
+    let project = s.capture_project_save(id).unwrap();
     let captured_document=layer_core::Document::from_artwork(project.artwork.as_ref().clone()).unwrap();
     let captured=captured_document.scene();
     let live=s.engine.document().scene();

@@ -144,4 +144,5 @@ pub enum HeadlessEvent {
     Platform(ctk_runtime::lifecycle::PlatformEvent),
     Drop(ctk_runtime::services::DropInput),
     CloseWindow,
+    EndSession,
 }

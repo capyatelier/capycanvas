@@ -1112,11 +1112,12 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 self.close_after_task = true;
             }
             WorkspaceInput::Resume => {
-                if self.view.closed || (self.terminating && self.task.is_some()) {
+                if self.terminating && self.task.is_some() {
                     return Ok(change);
                 }
                 if self.terminating {
                     self.terminating = false;
+                    self.view.closed = false;
                     self.discard = false;
                     merge(&mut change, session.reset_document_close());
                 }

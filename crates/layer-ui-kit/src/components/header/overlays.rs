@@ -48,7 +48,7 @@ pub enum OverlayPart<A, I = ()> {
     WorkspaceStatusAction { action: layer_ui::ManagerAction },
     DialogScrim, DialogCard, EdgeSheetBody,
     CloseConfirmAction { id: u32, decision: CloseDecision },
-    WorkspaceCloseRecoveryAction { discard: bool },
+    WindowAnswer { serial: u64, proceed: bool },
     SessionRecoveryAction { serial: u64, choice: RestoreChoice },
     CommandSearchInput, CommandSearchClose,
     CommandSearchResult(String),
@@ -92,7 +92,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
                 CloseDecision::Discard => a11y::CLOSE_CONFIRM_DISCARD_NODE_ID,
                 CloseDecision::Save => a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
             }),
-            Self::WorkspaceCloseRecoveryAction { discard } => Some(if *discard { a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID } else { a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID }),
+            Self::WindowAnswer { serial, proceed } => Some(a11y::window_answer_node(*serial, *proceed)),
             Self::SessionRecoveryAction { choice, .. } => Some(a11y::session_recovery_node(*choice)),
             Self::CommandSearchResult(_) => Some(ctk::a11y::keyed_node(a11y::COMMAND_RESULT_BASE, self.part_key())),
             Self::CommandSearchClose => Some(a11y::COMMAND_SEARCH_CLOSE_NODE_ID),
@@ -112,7 +112,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::CloseConfirmAction { id, decision } => hash_key((3u8, *id, std::mem::discriminant(decision))),
             Self::DialogCard => hash_key(4u8),
             Self::EdgeSheetBody => hash_key(23u8),
-            Self::WorkspaceCloseRecoveryAction { discard } => hash_key((5u8, *discard)),
+            Self::WindowAnswer { serial, proceed } => hash_key((5u8, *serial, *proceed)),
             Self::SessionRecoveryAction { serial, choice } => hash_key((18u8, *serial, std::mem::discriminant(choice))),
             Self::CommandSearchInput => hash_key(7u8),
             Self::CommandSearchClose => hash_key(8u8),
@@ -434,25 +434,29 @@ pub enum RecoveryOffer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryPrompt { pub serial: u64, pub offer: RecoveryOffer }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowAsk { Save { heading: String, several: bool }, Workspace }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowQuestion { pub serial: u64, pub asks: WindowAsk }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlertPrompt {
     CloseConfirm { id: u32, heading: String },
-    WorkspaceCloseRecovery,
+    Window(std::sync::Arc<WindowQuestion>),
     SessionRecovery(std::sync::Arc<RecoveryPrompt>),
 }
 
 impl AlertPrompt {
-    pub fn top(pending: Option<(u32, String)>, recovery: bool, session: Option<std::sync::Arc<RecoveryPrompt>>) -> Option<Self> {
-        if recovery { return Some(Self::WorkspaceCloseRecovery); }
-        pending.map(|(id, heading)| Self::CloseConfirm { id, heading }).or_else(|| session.map(Self::SessionRecovery))
+    pub fn top(pending: Option<(u32, String)>, window: Option<std::sync::Arc<WindowQuestion>>, session: Option<std::sync::Arc<RecoveryPrompt>>) -> Option<Self> {
+        window.map(Self::Window).or_else(|| pending.map(|(id, heading)| Self::CloseConfirm { id, heading })).or_else(|| session.map(Self::SessionRecovery))
     }
 
     pub fn responses<A, I>(&self) -> Vec<OverlayPart<A, I>> {
         match self {
             Self::CloseConfirm { id, .. } => [CloseDecision::Cancel, CloseDecision::Discard, CloseDecision::Save]
                 .map(|decision| OverlayPart::CloseConfirmAction { id: *id, decision }).into(),
-            Self::WorkspaceCloseRecovery => [false, true]
-                .map(|discard| OverlayPart::WorkspaceCloseRecoveryAction { discard }).into(),
+            Self::Window(question) => [false, true].map(|proceed| OverlayPart::WindowAnswer { serial: question.serial, proceed }).into(),
             Self::SessionRecovery(prompt) => match &prompt.offer {
                 RecoveryOffer::Drawing(cause) if cause.copy().is_some() => vec![RestoreChoice::Later, RestoreChoice::Discard, RestoreChoice::Retry, RestoreChoice::Copy],
                 RecoveryOffer::Drawing(_) => vec![RestoreChoice::Later, RestoreChoice::Discard, RestoreChoice::Retry],
@@ -464,7 +468,7 @@ impl AlertPrompt {
     fn default_response(&self) -> usize {
         match self {
             Self::CloseConfirm { .. } => 2,
-            Self::WorkspaceCloseRecovery => 0,
+            Self::Window(question) => usize::from(question.asks != WindowAsk::Workspace),
             Self::SessionRecovery(prompt) => match &prompt.offer { RecoveryOffer::Drawing(cause) => if cause.copy().is_some() { 3 } else { 2 }, RecoveryOffer::SetAside => 0 },
         }
     }
@@ -2131,17 +2135,15 @@ fn resolve_alert_prompt(prompt: &AlertPrompt, loc: &Localizer) -> (String, Strin
                 ],
             )
         }
-        AlertPrompt::WorkspaceCloseRecovery => {
+        AlertPrompt::Window(question) => {
             let copy = layer_ui::bootstrap_view(loc);
-            (
-                copy.recovery.workspace_not_saved.to_string(),
-                copy.recovery.close_save_failed.to_string(),
-                a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID,
-                vec![
-                    (copy.common.keep_open.to_string(), CapyButton::Standard),
-                    (copy.recovery.close_without_saving.to_string(), CapyButton::Destructive),
-                ],
-            )
+            let (heading, detail, cancel, proceed) = match &question.asks {
+                WindowAsk::Save { heading, several } => (heading.clone(), String::new(), loc.text(MessageId::COMMON_CANCEL),
+                    (loc.text(if *several { MessageId::GALLERY_SAVE_ALL } else { MessageId::COMMON_SAVE }), CapyButton::Accent)),
+                WindowAsk::Workspace => (copy.recovery.workspace_not_saved.to_string(), copy.recovery.close_save_failed.to_string(), copy.common.keep_open,
+                    (copy.recovery.close_without_saving, CapyButton::Destructive)),
+            };
+            (heading, detail, a11y::WINDOW_QUESTION_DIALOG_NODE_ID, vec![(cancel.to_string(), CapyButton::Standard), (proceed.0.to_string(), proceed.1)])
         }
         AlertPrompt::SessionRecovery(session) => {
             let copy = layer_ui::bootstrap_view(loc);

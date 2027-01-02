@@ -18,15 +18,19 @@ impl Generation {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HeadMark { Unneeded, Saved { at_ms: u64, bytes: u64, sha256: String } }
+pub enum HeadMark { Unneeded, Saved { at_ms: u64, bytes: u64, sha256: String }, Discarded { at_ms: u64 } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StoreHint { Deletable, Unneeded, Saved { generation: PortableId, at_ms: u64, bytes: u64, sha256: String }, Keep }
+pub enum StoreHint { Deletable, Unneeded, Saved { generation: PortableId, at_ms: u64, bytes: u64, sha256: String }, Discarded { generation: PortableId, at_ms: u64 }, Keep }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscardMark { Written, NoHead }
 
 fn hint_from_head(head: Option<Head>) -> StoreHint {
     match head {
         None => StoreHint::Deletable,
         Some(Head { current, mark: Some(HeadMark::Saved { at_ms, bytes, sha256 }), .. }) => StoreHint::Saved { generation: current.id, at_ms, bytes, sha256 },
+        Some(Head { current, mark: Some(HeadMark::Discarded { at_ms }), .. }) => StoreHint::Discarded { generation: current.id, at_ms },
         Some(Head { mark: Some(HeadMark::Unneeded), .. }) => StoreHint::Unneeded,
         Some(_) => StoreHint::Keep,
     }
@@ -117,12 +121,14 @@ pub fn atomic_replace(_path: &Path, _bytes: &[u8]) -> Result<(), String> {
 
 pub(super) const PACK_BYTES: u64 = 64 * 1024 * 1024;
 const PACK_CUT: &str = "Recovery pack is shorter than its committed extent";
+fn checkpoint_bounds()->(u64,usize) {(ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES)}
+const STEPS_CUT: &str = "The drawing has more steps than its copy can hold";
 const GENERATION_ENVELOPE_BYTES: u64 = 1024 * 1024;
 const GENERATION_ENVELOPE_NODES: usize = 65_536;
 mod head;
 mod io;
 mod metadata;
-pub use metadata::MetadataStore;
+pub use metadata::{MetadataSnapshot,MetadataStore};
 #[derive(Clone,Debug)]
 pub enum ImportFailure {Invalid(String),Unsupported(String),MemoryBudgetExceeded,Changed,Io(String)}
 impl ImportFailure {
@@ -391,7 +397,7 @@ impl CheckpointKey {
         Self {checkpoint:capture.captured_checkpoint,context,next:capture.next_checkpoint,stroke:capture.document.next_stroke_id,undo:capture.undo.iter().map(|(_,id)|*id).collect(),redo:capture.redo.iter().map(|(_,id)|*id).collect()}
     }
 }
-struct PublishedCapture {key:CheckpointKey,profiles:Vec<crate::color::ColorProfile>,metadata:serde_json::Value,generation:PortableId}
+struct PublishedCapture {key:CheckpointKey,profiles:Vec<crate::color::ColorProfile>,metadata:serde_json::Value,generation:PortableId,whole:bool}
 pub struct SessionStore {
     path: PathBuf,
     _owner: Arc<StoreOwner>,
@@ -467,6 +473,7 @@ impl SessionStore {
         let Some((owner,writer))=claim_store_with(&path,||Ok(Some((transport,lease))))? else {return Ok(SweepClaim::Busy);};
         Ok(SweepClaim::Claimed(Self::for_retirement(path,owner,writer)))
     }
+    pub async fn hint(&self)->Result<StoreHint,String> {store_hint_io(&*self._owner.io).await}
     pub async fn is_deletable(&self)->Result<bool,String> {is_deletable_io(&*self._owner.io).await}
     pub async fn destroy(mut self)->Result<(),String> {self.retire().await}
     pub async fn open_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>,reads:ReadCache)->Result<Self,String> {
@@ -490,34 +497,43 @@ impl SessionStore {
     pub fn mark(&self) -> Option<&HeadMark> { self.head.as_ref().and_then(|head| head.mark.as_ref()) }
     pub fn loaded_generation(&self) -> Option<PortableId> { self.loaded.as_ref().map(|loaded| loaded.id) }
     pub async fn checkpoint(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,cancelled:&AtomicBool)->Result<PortableId,String> {
-        self.checkpoint_within(capture,metadata,ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES,None,cancelled).await
+        self.checkpoint_within(capture,metadata,checkpoint_bounds(),None,(false,false),cancelled).await
+    }
+    pub async fn checkpoint_protected(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,cancelled:&AtomicBool)->Result<PortableId,String> {
+        self.checkpoint_within(capture,metadata,checkpoint_bounds(),None,(true,false),cancelled).await
     }
     pub async fn checkpoint_marked(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,mark:HeadMark,cancelled:&AtomicBool)->Result<PortableId,String> {
-        self.checkpoint_within(capture,metadata,ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES,Some(mark),cancelled).await
+        self.checkpoint_within(capture,metadata,checkpoint_bounds(),Some(mark),(true,true),cancelled).await
     }
-    async fn checkpoint_within(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,bound:u64,node_bound:usize,mark:Option<HeadMark>,cancelled:&AtomicBool)->Result<PortableId,String> {
+    pub async fn checkpoint_whole(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,cancelled:&AtomicBool)->Result<PortableId,String> {
+        self.checkpoint_within(capture,metadata,checkpoint_bounds(),None,(true,true),cancelled).await
+    }
+    async fn checkpoint_within(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,(bound,node_bound):(u64,usize),mark:Option<HeadMark>,(both,all_steps):(bool,bool),cancelled:&AtomicBool)->Result<PortableId,String> {
         let memory=capture.artwork().memory.as_ref().map(|memory|memory.weak());
         let key=CheckpointKey::of(capture);let profiles=metadata.profiles.clone();let meta_value=metadata.value.clone();
         let result=async {
         capture.validate_identity()?;let tiles=capture.retained_tiles();tiles.check_integrity()?;self.refresh_head().await?;
         if let Some(published)=&self.published_capture && published.key==key && self.loaded_generation()==Some(published.generation) && self.generation()==Some(published.generation)
             && same_profiles(&published.profiles,&metadata.profiles) {
+            let fits=published.whole;
+            if all_steps && !fits {return Err(STEPS_CUT.into());}
             if let Some(mark)=mark.clone() && !self.unflushed && published.metadata==meta_value {
                 let current=self.head.clone().unwrap();
                 let id=current.current.id;
                 let marked=Head {mark:Some(mark),..current.clone()};
                 self.publish_head(self.sequence,Some(current),marked,true).await?;
-                return Ok(id);
+                return Ok((id,fits));
             }
             let generation=self.head.as_ref().unwrap().current.clone();
             let bytes=self.generation_metadata(&generation,ProjectLimits::default().metadata_bytes).await?;
             let metadata=update_session_metadata(&bytes,&metadata.value)?;
             let roots=self.generation_roots.get(&generation.id).ok_or("Missing published generation roots")?.1.clone();
             let programs=self.programs.get(&generation.id).cloned().unwrap_or_default();
-            tiles.check_integrity()?;return self.publish_packed(metadata,roots,&programs,mark,cancelled).await;
+            tiles.check_integrity()?;return self.publish_packed(metadata,roots,&programs,mark,both,cancelled).await.map(|generation|(generation,fits));
         }
         for blob in capture.retained_tiles().await_blobs().await? {if blob.compressed.needs_preparation() {blob.read_compressed().await?;}}
         let draft=super::session::SessionDraft::capture(capture,metadata,bound.saturating_sub(GENERATION_ENVELOPE_BYTES),node_bound.saturating_sub(GENERATION_ENVELOPE_NODES),cancelled)?;
+        let fits=draft.whole;if all_steps && !fits {return Err(STEPS_CUT.into());}
         let mut inputs=draft.inventory.entries.values().map(|entry|StoreInput::entry(entry,cancelled)).collect::<Result<Vec<_>,_>>()?;
         for opaque in &draft.opaque {inputs.push(StoreInput::opaque(opaque.clone())?);}
         let order=draft.spatial_order();
@@ -529,12 +545,12 @@ impl SessionStore {
         let metadata=draft.packed_metadata(&records,&extents)?;
         let roots=GenerationRoots {identities:stored.ids.iter().copied().collect(),packs:extents.into_keys().collect(),..Default::default()};
         tiles.check_integrity()?;
-        let generation=self.publish_packed(metadata,roots,&programs,mark,cancelled).await?;
-        stored.commit()?;Ok(generation)
+        let generation=self.publish_packed(metadata,roots,&programs,mark,both,cancelled).await?;
+        stored.commit()?;Ok((generation,fits))
         }.await;
-        if let Ok(generation)=result {self.published_capture=Some(PublishedCapture {key,profiles,metadata:meta_value,generation});}
+        if let Ok((generation,whole))=result {self.published_capture=Some(PublishedCapture {key,profiles,metadata:meta_value,generation,whole});}
         if let Some(owner)=memory.and_then(|owner|owner.upgrade()) {owner.refresh();}
-        result
+        result.map(|(generation,_)|generation)
     }
 
     fn resource_values(&self,ids:&[PortableId])->Result<Vec<serde_json::Value>,String> {
@@ -551,11 +567,11 @@ impl SessionStore {
             }
         }Ok(extents)
     }
-    async fn publish_packed(&mut self,metadata:Vec<u8>,roots:GenerationRoots,programs:&super::TrustedPrograms,mark:Option<HeadMark>,cancelled:&AtomicBool)->Result<PortableId,String> {
+    async fn publish_packed(&mut self,metadata:Vec<u8>,roots:GenerationRoots,programs:&super::TrustedPrograms,mark:Option<HeadMark>,both:bool,cancelled:&AtomicBool)->Result<PortableId,String> {
         check_cancelled(cancelled)?;self.validate_layout().await?;self.refresh_head().await?;
         if io::marker(&*self._owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
         super::admit_json(&metadata,ProjectLimits::default().metadata_bytes.min(usize::MAX as u64) as usize).map_err(|error|error.to_string())?;
-        let slots=if mark.is_some() {2}else {1};
+        let paired=both || mark.is_some();let slots=if paired {2}else {1};
         let mut reservation=super::storage_budget::reserve(&*self._owner.io,metadata.len() as u64+slots*head::SLOT_BYTES as u64).await?;
         let generation=PortableId::random();
         let created=io::create(&*self._owner.io,&format!("generations/{generation}.json"),&metadata,cancelled).await;
@@ -563,7 +579,6 @@ impl SessionStore {
         let reference=Generation::new(generation,&metadata);
         let head=Head {current:reference.clone(),previous:self.loaded.clone().or_else(||self.head.as_ref().map(|head|head.current.clone())),mark};
         check_cancelled(cancelled)?;
-        let paired=head.mark.is_some();
         let published=self.publish_head(self.sequence,self.head.clone(),head.clone(),paired).await;
         reservation.written(slots*head::SLOT_BYTES as u64)?;
         if self.head.as_ref()==Some(&head) {
@@ -803,7 +818,7 @@ impl SessionStore {
         metadata["resources"]=serde_json::to_value(self.resource_values(&stored.ids).map_err(ImportFailure::Invalid)?).map_err(|error|ImportFailure::Invalid(error.to_string()))?;
         let metadata=serde_json::to_vec(&PackedGeneration {format:"capy.session.packed".into(),version:2,session:metadata,extents:extents.clone()}).map_err(|error|ImportFailure::Invalid(error.to_string()))?;
         let roots=GenerationRoots {identities:stored.ids.iter().copied().collect(),packs:extents.into_keys().collect(),..Default::default()};
-        let generation=self.publish_packed(metadata,roots,&super::TrustedPrograms::default(),None,cancelled).await.map_err(ImportFailure::Io)?;
+        let generation=self.publish_packed(metadata,roots,&super::TrustedPrograms::default(),None,false,cancelled).await.map_err(ImportFailure::Io)?;
         stored.commit().map_err(ImportFailure::Io)?;Ok(generation)
     }
     fn recover_append(&mut self,extents:&BTreeMap<PortableId,u64>) {
@@ -958,19 +973,41 @@ impl SessionStore {
         for name in [".retiring","head.0","head.1","head.json"] {super::storage_budget::remove(&*self._owner.io,name).await?;}
         self.head=None;self.loaded=None;self.programs.clear();self.compaction=None;self.compaction_fallback=None;self.compaction_refusal=None;self.unflushed=false;self.collect_garbage().await
     }
+    async fn mark_head(&mut self,mark:HeadMark)->Result<Option<head::HeadRead>,String> {
+        self.validate_layout().await?;
+        let (head,seq)=match head::read_or_legacy_checked(&*self._owner.io).await? {head::HeadRead::Ready(Some(head),seq)=>(head,seq),unreadable=>return Ok(Some(unreadable))};
+        let base=if self.head.is_some() {self.sequence}
+            else if seq>0 && head::flush(&*self._owner.io,seq).await.is_err() {seq-1}
+            else {seq};
+        let marked=Head {mark:Some(mark),..head.clone()};
+        self.publish_head(base,Some(head),marked,true).await?;Ok(None)
+    }
+    pub async fn mark_discarded(&mut self,at_ms:u64)->Result<DiscardMark,String> {
+        if io::marker(&*self._owner.io,".retired").await? {return Ok(DiscardMark::NoHead);}
+        if self.mark_head(HeadMark::Discarded {at_ms}).await?.is_none() {return Ok(DiscardMark::Written);}
+        self.withdraw_retirement().await?;Ok(DiscardMark::NoHead)
+    }
+    pub async fn describe(&mut self)->Result<(serde_json::Value,Option<[u32;2]>),String> {
+        self.refresh_head().await?;
+        let head=self.head.as_ref().ok_or("Recovery generation is missing")?;let limits=ProjectLimits::default();
+        let bytes=self.generation_metadata(&head.current,limits.metadata_bytes).await.map_err(|error|error.message())?;
+        let mut session=StoredGeneration::parse(&bytes,limits).map_err(|error|error.message())?.session;
+        let size=session["objects"].as_array().into_iter().flatten().map(|object|&object["record"]).find(|record|record["id"]==session["root"]["ref"])
+            .and_then(|record|serde_json::from_value(record["data"]["size"].clone()).ok());
+        Ok((session["metadata"].take(),size))
+    }
+    pub async fn stored_bytes(&self)->Result<u64,String> {
+        let mut bytes=0;
+        for folder in ["generations","packs","resources"] {
+            for entry in self._owner.io.list(folder).await? {bytes+=self._owner.io.open(&format!("{folder}/{}",entry.name),super::store_io::FileAccess::Read).await?.len().await?;}
+        }Ok(bytes)
+    }
     pub async fn mark_unneeded(&mut self)->Result<(),String> {
         if io::marker(&*self._owner.io,".retired").await? {return Ok(());}
-        self.validate_layout().await?;
-        match head::read_or_legacy_checked(&*self._owner.io).await? {
-            head::HeadRead::Ready(Some(head),seq)=>{
-                let base=if self.head.is_some() {self.sequence}
-                    else if seq>0 && head::flush(&*self._owner.io,seq).await.is_err() {seq-1}
-                    else {seq};
-                let marked=Head {mark:Some(HeadMark::Unneeded),..head.clone()};
-                self.publish_head(base,Some(head),marked,true).await?;Ok(())
-            }
-            head::HeadRead::Ready(None,_) if !holds_generation(&*self._owner.io).await?=>Ok(()),
-            head::HeadRead::Ready(None,_)|head::HeadRead::Corrupt(_)=>{
+        match self.mark_head(HeadMark::Unneeded).await? {
+            None=>Ok(()),
+            Some(head::HeadRead::Ready(..)) if !holds_generation(&*self._owner.io).await?=>Ok(()),
+            Some(_)=>{
                 if !io::marker(&*self._owner.io,".retiring").await? {io::create(&*self._owner.io,".retiring",b"retiring\n",&AtomicBool::new(false)).await?;}
                 Ok(())
             }

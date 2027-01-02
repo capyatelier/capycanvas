@@ -27,8 +27,9 @@ impl TextWork {
             self.platform.write_clipboard(ClipboardSource::Clipboard, DataPayload::text(text.to_string()), Box::new(|_| {}));
         }
         if !self.running && let Some(job) = session.take_text_layout() {
-            let owner = self.owner.clone();
+            let (owner, stopped) = (self.owner.clone(), job.stopped());
             self.running = self.lane.run(move || { owner.send(OwnerMsg::TextLaidOut(Box::new(job.run()))); });
+            if !self.running && let Some(stopped) = stopped { self.owner.send(OwnerMsg::TextLaidOut(Box::new(stopped))); }
         }
     }
 }

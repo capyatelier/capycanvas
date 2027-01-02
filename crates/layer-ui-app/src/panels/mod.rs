@@ -46,7 +46,7 @@ pub enum SessionCommand {
     ReorderDrawingTab { id: String, before_id: Option<String> },
     DrawingTabOrderHistory { redo: bool },
     StrokeRecording, CrashReport, RestartCanvas,
-    CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool), SessionRecovery(u64, layer_ui::RestoreChoice), CancelRequest(u64),
+    CloseConfirm(u32, CloseDecision), WindowAnswer(u64, bool), SessionRecovery(u64, layer_ui::RestoreChoice), CancelRequest(u64),
     Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
 }
 
@@ -64,6 +64,7 @@ pub(crate) enum AppIntent {
     CopyEnded,
     BrushLoadingDue,
     JobNoticeDue,
+    SaveNoticeDue,
     NoticeDue,
     OpenMenu { source: crate::popup::MenuSource, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     ShowTooltip { target: ctk::LocalHit, content: ctk::TooltipContent, anchor: Rect },

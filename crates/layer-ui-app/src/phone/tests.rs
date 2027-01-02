@@ -584,9 +584,9 @@ fn phone_sheets_exclusivity_filter_footer_paint_more_and_insert_tools_preview() 
     let picker_id = h.snap.tool_picker.as_ref().unwrap().id;
     h.apply([UiAction::Customize { action: CustomizationAction::CancelTools { id: picker_id } }]);
 
-    h.host.set_workspace_close_recovery(true);
+    h.host.set_window_question(Some(crate::tests::workspace_question()));
     let _ = h.frame();
-    let keep = h.host.target_rect(crate::TargetQuery::WorkspaceClose { discard: false }).expect("phone alert button");
+    let keep = h.host.target_rect(crate::TargetQuery::WindowQuestion { proceed: false }).expect("phone alert button");
     assert!(keep.y > 400.0);
     assert!(h.host.latest_layout().hits.iter().all(|(_, hit)| h.host.latest_layout().parts.form_part(*hit).is_none_or(|p| p.item != crate::dialogs::DialogItem::SheetGrip)));
 }
@@ -2343,18 +2343,18 @@ fn steer9_back_dismissing_overlay_cancels_active_gallery_scrub() {
     let _ = h.host.handle_back_gesture(BackGesture::Progress(0.5), h.now + 26 * MS);
     assert!(h.host.screen_switch().is_scrubbing(), "editor Back scrub active at 0.5");
 
-    h.host.set_workspace_close_recovery(true);
+    h.host.set_window_question(Some(crate::tests::workspace_question()));
     let _ = h.frame();
     let dismissed = h.host.handle_back_gesture(BackGesture::Committed, h.now + 40 * MS);
     assert!(dismissed.consumed, "Back dismisses workspace close recovery prompt");
     assert!(
-        dismissed.ops.iter().any(|op| matches!(op, AppOutputOp::Action(crate::panels::SessionCommand::WorkspaceCloseRecovery(false)))),
+        dismissed.ops.iter().any(|op| matches!(op, AppOutputOp::Action(crate::panels::SessionCommand::WindowAnswer(_, false)))),
         "Back cancels recovery prompt: {:?}",
         dismissed.ops
     );
     assert!(!h.host.screen_switch().is_scrubbing(), "dismissing overlay cancels active Back scrub");
 
-    h.host.set_workspace_close_recovery(false);
+    h.host.set_window_question(None);
     h.now += 1_000 * MS;
     let _ = h.frame();
     assert!(!h.host.screen_switch().is_scrubbing(), "scrub remains cleared after advancing frames");
@@ -21255,25 +21255,25 @@ fn floating_alert_progress_and_command_search_stay_above_keyboard() {
     use crate::panels::SessionCommand;
 
     let mut alert_land = PhoneHarness::new(Platform::Ios, [1210.0, 834.0], 1.0, WorkspacePreset::Painter);
-    alert_land.host.set_workspace_close_recovery(true);
+    alert_land.host.set_window_question(Some(crate::tests::workspace_question()));
     let _ = alert_land.frame();
     alert_land.set_insets(keyboard_insets(428.0, 24.0, 20.0));
     let card = dialog_card_rect(&alert_land);
-    let keep = overlay_part_rect(&alert_land, |p| *p == OverlayPart::WorkspaceCloseRecoveryAction { discard: false }).expect("Keep open button");
-    let discard = overlay_part_rect(&alert_land, |p| *p == OverlayPart::WorkspaceCloseRecoveryAction { discard: true }).expect("Discard button");
+    let keep = overlay_part_rect(&alert_land, |p| matches!(p, OverlayPart::WindowAnswer { proceed: false, .. })).expect("Keep open button");
+    let discard = overlay_part_rect(&alert_land, |p| matches!(p, OverlayPart::WindowAnswer { proceed: true, .. })).expect("Discard button");
     assert!(card.y >= 24.0 - 0.5 && card.max_y() <= 834.0 - 428.0 - 12.0 + 0.5, "landscape alert above keyboard: {card:?}");
     assert!(keep.max_y() <= 834.0 - 428.0 - 12.0 + 0.5 && discard.max_y() <= 834.0 - 428.0 - 12.0 + 0.5);
     let _ = alert_land.touch(1, PointerPhase::Down, PhoneHarness::center(keep), 2);
     let up = alert_land.touch(1, PointerPhase::Up, PhoneHarness::center(keep), 20);
-    assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false)))), "alert button hit reached command: {:?}", up.ops);
+    assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::WindowAnswer(_, false)))), "alert button hit reached command: {:?}", up.ops);
 
     let mut alert_port = PhoneHarness::new(Platform::Ios, [834.0, 1210.0], 1.0, WorkspacePreset::Painter);
-    alert_port.host.set_workspace_close_recovery(true);
+    alert_port.host.set_window_question(Some(crate::tests::workspace_question()));
     let _ = alert_port.frame();
     let alert_before = dialog_card_rect(&alert_port);
     alert_port.set_insets(keyboard_insets(408.0, 24.0, 20.0));
     assert_eq!(dialog_card_rect(&alert_port), alert_before, "portrait alert with 408px keyboard must not move");
-    let keep_p = overlay_part_rect(&alert_port, |p| *p == OverlayPart::WorkspaceCloseRecoveryAction { discard: false }).expect("portrait Keep open");
+    let keep_p = overlay_part_rect(&alert_port, |p| matches!(p, OverlayPart::WindowAnswer { proceed: false, .. })).expect("portrait Keep open");
     assert!(keep_p.max_y() <= 1210.0 - 408.0 - 12.0 + 0.5);
 
     let show_progress = |h: &mut PhoneHarness| {
@@ -21406,12 +21406,12 @@ fn no_keyboard_dialog_placement_matches_exact_baseline_across_platforms_and_rtl(
         assert_eq!(dialog_card_rect(&s_safe), card_zero, "{label}: command search unchanged without keyboard");
 
         let mut a_zero = PhoneHarness::new(Platform::Ios, viewport, 1.0, WorkspacePreset::Painter);
-        a_zero.host.set_workspace_close_recovery(true);
+        a_zero.host.set_window_question(Some(crate::tests::workspace_question()));
         let _ = a_zero.frame();
         let acard_zero = dialog_card_rect(&a_zero);
         let mut a_safe = PhoneHarness::new(Platform::Ios, viewport, 1.0, WorkspacePreset::Painter);
         a_safe.set_insets(insets);
-        a_safe.host.set_workspace_close_recovery(true);
+        a_safe.host.set_window_question(Some(crate::tests::workspace_question()));
         let _ = a_safe.frame();
         assert_eq!(dialog_card_rect(&a_safe), acard_zero, "{label}: alert unchanged without keyboard");
     }

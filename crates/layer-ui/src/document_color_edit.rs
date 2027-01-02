@@ -100,7 +100,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_commands();
         Ok(self.changed(regions::COMMANDS | regions::BRUSH, true))
     }
-    fn finish_sdr_gesture(&mut self, cancel: bool, recipe: Option<layer_core::color::hdr::SdrRendition>) -> Result<bool, String> {
+    pub(super) fn finish_sdr_gesture(&mut self, cancel: bool, recipe: Option<layer_core::color::hdr::SdrRendition>) -> Result<bool, String> {
         let Some(gesture) = self.sdr_gesture.take() else { return Ok(false) };
         let target = recipe.unwrap_or_else(|| self.engine.document().output().sdr);
         self.engine.preview_edit(self.sdr_rendition_edit(gesture.original)?).map_err(error)?;

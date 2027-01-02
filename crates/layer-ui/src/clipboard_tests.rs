@@ -1186,15 +1186,15 @@ mod clipboard_checks {
         assert_eq!(opened.bottom_paper(), None);
         assert!(opened.artwork.paint.iter().all(|(_, _, paint)| paint.base.is_none()));
         for platform in Platform::ALL {
-            let mut pasted = UiSession::from_project(Recorder::default(), opened.clone(), None, [800, 600], platform).unwrap();
+            let mut pasted = UiSession::from_project(Recorder::default(), opened.clone(), crate::BeginSource::Unowned, [800, 600], platform).unwrap();
             assert!(pasted.state.document_file.modified, "copied authored layers need their own save on {platform:?}");
             assert!(!pasted.engine.can_undo());
-            pasted.request_document_close().unwrap();
+            pasted.request_document_close().unwrap(); pasted.poll_document_close();
             let (id, request) = pending(&pasted);
             assert!(matches!(request, DocumentRequest::ConfirmClose { .. }));
             pasted.respond_document_close(id, CloseDecision::Cancel).unwrap();
-            pasted.initialize_document_location(Some(DocumentLocation { uri: "private:copied-layers".into(), name: "Copied.capy".into() })).unwrap();
-            assert!(!pasted.state.document_file.modified);
+            let bound = UiSession::from_project(Recorder::default(), opened.clone(), crate::BeginSource::Bound { place: crate::Place::Outside(DocumentLocation { uri: "private:copied-layers".into(), name: "Copied.capy".into() }), fingerprint: crate::DestinationFingerprint::read(&b"copied"[..]).unwrap() }, [800, 600], platform).unwrap();
+            assert!(!bound.state.document_file.modified);
         }
     }
 
@@ -1997,7 +1997,7 @@ mod clipboard_checks {
         let mut s = launched(UiSession::from_project(
             Recorder { tiled_sources: true, ..Default::default() },
             document,
-            None,
+            crate::BeginSource::Clean,
             [800, 600],
             Platform::Gtk,
         ).unwrap());
@@ -2107,7 +2107,7 @@ mod clipboard_checks {
         let mut s = launched(UiSession::from_project(
             Recorder { tiled_sources: true, ..Default::default() },
             doc,
-            None,
+            crate::BeginSource::Clean,
             [800, 600],
             Platform::Gtk,
         ).unwrap());

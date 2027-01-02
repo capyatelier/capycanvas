@@ -302,7 +302,7 @@ mod tests {
         let read = reopen(&captured);
         let paint = read.artwork.occurrences.resolve(paint_id).unwrap();
         let imported = read.artwork.occurrences.resolve(imported_id).unwrap();
-        let reopened = UiSession::from_project_localized(Recorder { tiled_sources: true, ..Default::default() }, read, None, [256, 256], Platform::Gtk, english()).unwrap();
+        let reopened = UiSession::from_project_localized(Recorder { tiled_sources: true, ..Default::default() }, read, crate::BeginSource::Clean, [256, 256], Platform::Gtk, english()).unwrap();
         assert_eq!(reopened.engine().document().artwork.id, captured.artwork.id);
         assert_eq!(reopened.engine().document().scene().occurrence(paint).unwrap().name.as_ref(), literal);
         assert_eq!(reopened.engine().document().scene().occurrence(imported).unwrap().name.as_ref(), imported_name);

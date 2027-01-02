@@ -9,6 +9,10 @@ documents-text-layer-name = 텍스트
 documents-selection-name = 선택 영역 { $number }
 documents-copy-name = { $name } 복사본
 documents-close-confirm = “{ $name }”의 변경 내용을 저장할까요?
+documents-close-several = 작품 { $count }개의 변경 내용을 저장할까요?
+documents-discarded = “{ $name }” 작품을 최근 삭제된 항목으로 옮겼습니다.
+documents-discarded-count = 작품 { $count }개를 최근 삭제된 항목으로 옮겼습니다.
+documents-discard-refused = “{ $name }” 작품을 최근 삭제된 항목으로 옮길 수 없어 아직 열려 있습니다. { $detail }
 documents-unsaved-description = 저장하지 않고 닫으면 변경 내용이 사라집니다.
 documents-discard = 변경 내용 버리기
 documents-new = 새 그림
@@ -171,6 +175,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (복구됨)
 documents-destination-changed = 저장된 그림이 변경되었거나 사용할 수 없습니다. 두 사본을 모두 보관하려면 다른 이름으로 저장하세요.
+documents-save-unprotected = 저장하기 전에 백업 사본을 유지할 수 없습니다. 저장 공간을 확보한 후 다시 저장하세요.
+documents-save-open-first = “{ $name }” 작품이 아직 저장되지 않았습니다. 열어서 저장을 선택하세요.
 
 documents-drawing-name = 이름
 documents-size-heading = 크기

@@ -299,6 +299,7 @@ impl GpuApp {
         send_open_files(&self.owner, files);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn run_until_closed(self, opens: Option<&ForwardedOpens>) {
         if let Some(opens) = opens {
             opens.bind(&self.owner);
@@ -463,28 +464,34 @@ impl GpuApp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct ForwardedState {
-    owner: Option<OwnerSender>,
+    forward: Option<Box<dyn Fn(Vec<FileHandle>) + Send>>,
     waiting: Vec<FileHandle>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct ForwardedOpens(Arc<Mutex<ForwardedState>>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ForwardedOpens {
     pub fn open<F: Into<FileHandle>>(&self, files: Vec<F>) {
         let mut state = self.0.lock().unwrap();
-        match &state.owner {
-            Some(owner) => send_open_files(owner, files),
-            None => state.waiting.extend(files.into_iter().map(Into::into)),
+        let files = files.into_iter().map(Into::into);
+        match &state.forward {
+            Some(forward) => forward(files.collect()),
+            None => state.waiting.extend(files),
         }
     }
 
     fn bind(&self, owner: &OwnerSender) {
+        let owner = owner.clone();
+        let forward = move |files: Vec<FileHandle>| send_open_files(&owner, files);
         let mut state = self.0.lock().unwrap();
-        send_open_files(owner, std::mem::take(&mut state.waiting));
-        state.owner = Some(owner.clone());
+        forward(std::mem::take(&mut state.waiting));
+        state.forward = Some(Box::new(forward));
     }
 }
 

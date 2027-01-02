@@ -344,6 +344,9 @@ fn a_paper_that_loads_during_a_stroke_applies_after_it() {
     let id = "01".repeat(32);
     s.papers.pending = Some(crate::paper_library::PendingPaper { id: id.clone(), layer: paper, epoch: s.state.document_file.epoch, trial_serial: None, image: None });
     assert!(s.frame_demand() == layer_render::FrameDemand::Wait, "Waiting for the Paper image does not poll frames");
+    assert!(s.painted_for_switch(true), "a paper that could not be read holds nothing back");
+    let load = s.request(HostRequestKind::Paper { request: crate::paper_library::PaperRequest::Load { id: id.clone() } });
+    assert!(load.is_ok() && !s.painted_for_switch(true), "the drawing is not left before its chosen paper");
     s.pen(event(&s, 1, PenPhase::Down, 0.5));
     s.frame(2, 2).unwrap();
     s.paper_loaded(&id, paper_source(), None).unwrap();
@@ -420,6 +423,7 @@ fn a_paste_lands_before_the_undo_queued_behind_its_request() {
     let id = s.state.requests.iter().find_map(|request| matches!(request.kind, HostRequestKind::Document { .. }).then_some(request.id)).unwrap();
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.deferred_edits.len(), 1, "Undo waits behind the Paste request");
+    assert!(!s.finishing_paint() && !s.painted_for_switch(true), "the drawing is not left before its queued commands");
     let source = Arc::new(Arc::unwrap_or_clone(layer_core::color::source::rgba8_source([8, 8], |_, _| [90, 120, 200, 255])));
     let clip = PixelClip { nonce: "clip".into(), name: "Ink".into(), source, policy: layer_core::PaintBasePolicy::WorkingPixels,
         origin: [0, 0], color: s.engine.document().composition().color, blend: layer_core::BlendSpace::Linear,
@@ -993,8 +997,8 @@ fn provisional_display_predicts_pure_undo_redo_and_hides_pending_on_mixed_queue(
 fn async_stamp_publication_between_frames_refreshes_document_and_advances_state_revision() {
     use layer_core::raster::{RasterData, RasterPlane, RasterTile, TILE_SIZE, TileBlob, TileKey};
 
-    let mut s = session(Platform::Android);
-    s.files.unpublished = true;
+    let doc = session(Platform::Android).engine.document().clone();
+    let mut s = UiSession::from_project(Recorder::default(), doc, crate::BeginSource::Unowned, [1000, 1000], Platform::Android).unwrap();
     s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     s.frame(1_000_000, 1_000_000).unwrap();
 
@@ -2019,18 +2023,15 @@ fn queued_save_as_between_strokes_saves_first_stroke_only_and_draws_second_after
 
     let after_a_root = s.engine.document().target_raster(target).unwrap().identity();
     assert_ne!(after_a_root, empty_root);
-    let project = s
-        .capture_project_save(
-            ids[0],
-            DocumentLocation { uri: "file:///after-a.capy".into(), name: "after-a.capy".into() },
-        )
-        .unwrap();
+    let project = s.capture_project_save(ids[0]).unwrap();
     let saved_root = project.artwork.paint.get(paint).unwrap().raster.identity();
     assert_eq!(saved_root, after_a_root, "saved project must hold stroke A and not stroke B");
     assert_eq!(project.checkpoint.edit_checkpoint, s.engine.checkpoint());
     let dabs_before_b = s.renderer_mut().recorded_dabs.len();
 
-    s.complete_document_request(ids[0], Ok(true)).unwrap();
+    let fp = crate::DestinationFingerprint::read(&b"after-a"[..]).unwrap();
+    let location = DocumentLocation { uri: "file:///after-a.capy".into(), name: "after-a.capy".into() };
+    s.complete_save(ids[0], Some(crate::Place::Outside(location)), crate::FileOutcome::Verified(fp), None).unwrap();
     settle(&mut s);
     assert!(s.deferred_edits.is_empty());
     assert_eq!(s.engine.metrics().committed_strokes, 2, "stroke B must draw and commit after Save As completes");
@@ -4694,15 +4695,12 @@ fn pending_stamp_copy_save_close_and_ineligible_brush_wait_for_host_copy() {
         settle(&mut s);
         let ids = save_ids(&s);
         assert_eq!(ids.len(), 1, "pooled={pooled}");
-        let project = s
-            .capture_project_save(
-                ids[0],
-                DocumentLocation { uri: "file:///s1-only.capy".into(), name: "s1-only.capy".into() },
-            )
-            .unwrap();
+        let project = s.capture_project_save(ids[0]).unwrap();
         assert_eq!(project.artwork.paint.get(paint_a).unwrap().raster.identity(), pub1.identity());
         assert_eq!(project.artwork.paint.get(paint_b).unwrap().raster.identity(), s0_b);
-        s.complete_document_request(ids[0], Ok(true)).unwrap();
+        let fp = crate::DestinationFingerprint::read(&b"stamp-copy"[..]).unwrap();
+        let location = DocumentLocation { uri: "file:///stamp-copy.capy".into(), name: "stamp-copy.capy".into() };
+        s.complete_save(ids[0], Some(crate::Place::Outside(location)), crate::FileOutcome::Verified(fp), None).unwrap();
         settle(&mut s);
         assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), s0_b);
         for closing in [false, true] {
@@ -4739,6 +4737,7 @@ fn pending_stamp_copy_save_close_and_ineligible_brush_wait_for_host_copy() {
             }
             let (_, pub2_2, tile2_2) = publish_unbacked_held(&mut s2);
             s2.frame(240_000_000, 240_000_000).unwrap();
+            s2.poll_document_close();
             assert!(
                 save_ids(&s2).is_empty() && close_ids(&s2).is_empty() && !s2.state.document_file.close_ready,
                 "pooled={pooled} closing={closing}: must still wait for S2 host copy"
@@ -4748,18 +4747,14 @@ fn pending_stamp_copy_save_close_and_ineligible_brush_wait_for_host_copy() {
             s2.renderer_mut().hold_captures = false;
             settle(&mut s2);
             if closing {
+                s2.poll_document_close();
                 assert_eq!(close_ids(&s2).len(), 1, "pooled={pooled}: close prompt fires after both strokes back");
                 assert_eq!(s2.engine.document().target_raster(target_a2).unwrap().identity(), pub1_2.identity());
                 assert_eq!(s2.engine.document().target_raster(target_b2).unwrap().identity(), pub2_2.identity());
             } else {
                 let ids = save_ids(&s2);
                 assert_eq!(ids.len(), 1, "pooled={pooled}: save fires after both strokes back");
-                let project = s2
-                    .capture_project_save(
-                        ids[0],
-                        DocumentLocation { uri: "file:///both.capy".into(), name: "both.capy".into() },
-                    )
-                    .unwrap();
+                let project = s2.capture_project_save(ids[0]).unwrap();
                 assert_eq!(project.artwork.paint.get(paint_a2).unwrap().raster.identity(), pub1_2.identity());
                 assert_eq!(project.artwork.paint.get(paint_b2).unwrap().raster.identity(), pub2_2.identity());
             }

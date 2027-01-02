@@ -46,9 +46,10 @@ fn back(frame: &Frame) {
 }
 
 fn painted(target: SourceTarget, color: layer_core::color::DocumentColor) -> RasterData {
-    let plane = if matches!(target, SourceTarget::Coverage(_)) { RasterPlane::Mask } else { RasterPlane::Color };
+    let plane = if target.is_coverage() { RasterPlane::Mask } else { RasterPlane::Color };
     let descriptor = plane.descriptor(color);
-    let pixels = vec![0xff; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
+    let fill = if descriptor.sample == layer_core::color::SampleType::Float { 0 } else { 0xff };
+    let pixels = vec![fill; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
     let tile = RasterTile::backed(TileBlob::encode(descriptor, &pixels).unwrap());
     RasterData { tiles: [(TileKey { plane, coordinate: [0; 2] }, tile)].into_iter().collect(), watercolor: None }
 }

@@ -33,7 +33,6 @@ impl<F: FnMut(&mut PaintCtx<'_, LocalHit, u8>)> Component for Probe<F> {
 #[derive(Clone, Copy, PartialEq)]
 enum Grid {
     Drawings,
-    Saving,
     Tiles,
     EmptyTrash,
 }
@@ -54,7 +53,7 @@ fn folder(detail: &'static str, path: &'static str, cover: Option<GalleryStackPi
         path,
         cover,
         behind,
-        has_open: false,
+        status: None,
         in_fallback: false,
         selected: false,
     }
@@ -91,6 +90,8 @@ struct Bar {
     import_label: &'static str,
     files_label: Option<&'static str>,
     language: Option<layer_ui::UiLanguage>,
+    save_all: Option<bool>,
+    status: Option<GalleryStatus>,
 }
 
 impl Bar {
@@ -118,6 +119,8 @@ impl Bar {
             import_label: "Import",
             files_label: None,
             language: None,
+            save_all: None,
+            status: None,
         }
     }
 
@@ -146,7 +149,7 @@ impl Bar {
         });
         use layer_ui::MessageId as Id;
         let loc = self.language.map(layer_ui::Localizer::shared);
-        let [select, done, select_all, count, share, duplicate, stack, move_to, ungroup, delete, new, import, files, empty_trash] = [
+        let [select, done, select_all, count, share, duplicate, stack, move_to, ungroup, delete, new, import, files, empty_trash, save_all] = [
             (Id::GALLERY_SELECT, "Select"),
             (Id::GALLERY_SELECT_DONE, "Done"),
             (Id::GALLERY_SELECT_ALL, "Select All"),
@@ -161,6 +164,7 @@ impl Bar {
             (Id::GALLERY_IMPORT, self.import_label),
             (Id::GALLERY_FILES_ALL, self.files_label.unwrap_or_default()),
             (Id::GALLERY_ACTION_EMPTY_DELETED, ""),
+            (Id::GALLERY_SAVE_ALL, "Save All"),
         ]
         .map(|(id, label)| {
             let mut args = layer_ui::FluentArgs::new();
@@ -194,6 +198,7 @@ impl Bar {
             depth,
             expanded: None,
             is_add: false,
+            is_unsaved: false,
             is_trash: false,
             reconnect_label: "Reconnect",
         };
@@ -206,6 +211,7 @@ impl Bar {
         sidebar_items.extend([
             row(next_id, "Old sketches", Some("Not connected"), None, false, true, 0),
             GallerySidebarItemSpec { is_add: true, ..row(next_id + 1, "Add folder", None, None, false, false, 0) },
+            GallerySidebarItemSpec { is_unsaved: true, ..row(UNSAVED_ROW, "Unsaved", None, Some(2), false, false, 0) },
             GallerySidebarItemSpec { is_trash: true, ..row(next_id + 2, "Recently deleted", None, Some(3), false, false, 0) },
         ]);
         let drawing = |key, preview_texture| GalleryDrawingSpec {
@@ -216,7 +222,7 @@ impl Bar {
             preview_texture,
             paper_color: None,
             aspect_ratio: Some(1.5),
-            open: false,
+            status: self.status,
             in_fallback: false,
             cloud: CloudState::Local,
             selected: false,
@@ -225,12 +231,7 @@ impl Bar {
         };
         let items: Vec<GalleryItemSpec<'_>> = match self.grid {
             Grid::Drawings => (0..4u64).map(|i| GalleryItemSpec::Drawing(drawing(i + 1, None))).collect(),
-            Grid::Saving => vec![GalleryItemSpec::Saving(GalleryDrawingSpec {
-                paper_color: Some([1.0, 1.0, 1.0, 1.0]),
-                open: true,
-                ..drawing(7, None)
-            })],
-            Grid::Tiles => tiles_folders().into_iter().map(GalleryItemSpec::Stack).chain([
+            Grid::Tiles => tiles_folders().into_iter().map(|folder| GalleryItemSpec::Stack(GalleryStackSpec { status: self.status, ..folder })).chain([
                 GalleryItemSpec::Drawing(drawing(101, Some(13))),
                 GalleryItemSpec::Drawing(drawing(102, None)),
                 GalleryItemSpec::Importable(GalleryImportableSpec {
@@ -264,7 +265,7 @@ impl Bar {
             window_control_order: self.order,
             window_control_labels: &labels,
             path: &crumbs,
-            nested: self.path.iter().any(|(_, link)| *link),
+            nested: self.save_all.is_some() || self.path.iter().any(|(_, link)| *link),
             zen_icon: "capy-looking-up",
             back_label: "Back",
             more_label: "More",
@@ -276,7 +277,7 @@ impl Bar {
             empty_trash_enabled: false,
             select_mode: self.select_mode,
             select_label: &select,
-            files_label: (!files.is_empty()).then_some(&files),
+            files_label: (!files.is_empty() && self.save_all.is_none()).then_some(&files),
             done_label: &done,
             select_all_label: &select_all,
             selection_count_label: self.select_mode.then_some(&count),
@@ -293,10 +294,11 @@ impl Bar {
             can_duplicate_selection: true,
             can_stack_selection: true,
             can_move_selection: true,
-            can_import: true,
+            can_import: self.save_all.is_none(),
             import_menu: self.import_menu,
-            can_create: true,
+            can_create: self.save_all.is_none(),
             can_select: true,
+            save_all: self.save_all.map(|enabled| (save_all.as_str(), enabled)),
             banner: None,
             import_progress: None,
             empty_note: (self.grid == Grid::EmptyTrash).then_some("No drawings"),
@@ -320,6 +322,7 @@ impl Bar {
             a11y_grid_label: "Capy Canvas",
             a11y_busy: false,
             open_badge: "Open",
+            unsaved_badge: "Unsaved",
             device_badge: "App storage",
             cloud_badge: "Not downloaded",
             downloading_badge: "Downloading…",
@@ -378,6 +381,7 @@ fn assert_disjoint(parts: &[(GalleryPart, Rect)]) {
     }
 }
 
+const UNSAVED_ROW: u64 = 900;
 const ROOT: &[(&str, bool)] = &[("Documents", false), ("Capy Canvas", false)];
 const STACK: &[(&str, bool)] = &[("Documents", false), ("Capy Canvas", true), ("Sketchbook", false)];
 const LONG: &[(&str, bool)] = &[
@@ -522,10 +526,11 @@ fn is_wide(bar: &Bar, theme: &CapyTheme) -> bool {
     }
     let has = |part| part_rect(&mounted.bar_parts, part).is_some();
     let (wide, compact) = if bar.select_mode {
-        ([GalleryPart::SelectAll, GalleryPart::BulkDuplicate, GalleryPart::BulkUngroup, GalleryPart::BulkMoveToPrimary].map(has), has(GalleryPart::BulkMore))
+        ([GalleryPart::SelectAll, GalleryPart::BulkDuplicate, GalleryPart::BulkUngroup, GalleryPart::BulkMoveToPrimary].map(has), !has(GalleryPart::SelectAll))
     } else {
         ([GalleryPart::Files, GalleryPart::Import, GalleryPart::Files, GalleryPart::Import].map(has), has(GalleryPart::More))
     };
+    assert!(!bar.select_mode || has(GalleryPart::BulkMore), "{case}: a selection always has More");
     assert_eq!(wide, [!compact; 4], "{case}: one arrangement at a time: {:?}", mounted.bar_parts);
     if !bar.select_mode && !compact {
         let current = part_rect(&mounted.bar_parts, GalleryPart::Crumb(bar.path.len() as u64 - 1)).unwrap_or_else(|| panic!("{case}: the folder name"));
@@ -748,7 +753,7 @@ fn drawn_button(cmds: &[DrawCmd], rect: Rect) -> DrawnButton<'_> {
 #[test]
 fn bar_actions_share_the_bar_button_classes_and_new_is_primary_until_the_chrome_hides() {
     use ctk::ButtonCatalog;
-    const DESKTOP: [GalleryPart; 8] = [
+    const DESKTOP: [GalleryPart; 9] = [
         GalleryPart::BulkShare,
         GalleryPart::BulkDuplicate,
         GalleryPart::BulkStack,
@@ -756,6 +761,7 @@ fn bar_actions_share_the_bar_button_classes_and_new_is_primary_until_the_chrome_
         GalleryPart::BulkUngroup,
         GalleryPart::BulkDelete,
         GalleryPart::SelectAll,
+        GalleryPart::BulkMore,
         GalleryPart::SelectToggle,
     ];
     const PHONE: [GalleryPart; 5] =
@@ -805,7 +811,7 @@ fn bar_actions_share_the_bar_button_classes_and_new_is_primary_until_the_chrome_
             .map(|&part| part_rect(&selecting.bar_parts, part).unwrap_or_else(|| panic!("{part:?} missing from {:?}", selecting.bar_parts)))
             .collect();
         even(&rects, "desktop");
-        for (part, rect) in DESKTOP.into_iter().zip(rects) {
+        for (part, rect) in DESKTOP.into_iter().zip(rects).filter(|(part, _)| *part != GalleryPart::BulkMore) {
             let drawn = drawn_button(&scene.list.commands, rect);
             let case = format!("dark={} desktop {part:?}", c.dark);
             let (fill, fg) = ink(part);
@@ -978,7 +984,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
             preview_texture: None,
             paper_color: None,
             aspect_ratio: Some(1.5),
-            open: false,
+            status: None,
             in_fallback: false,
             cloud: CloudState::Local,
             selected: false,
@@ -1038,6 +1044,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     import_menu: false,
                     can_create: true,
                     can_select: true,
+                    save_all: None,
                     banner: None,
                     empty_note: None,
                     hidden_hero_index: None,
@@ -1060,6 +1067,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     a11y_grid_label: "Capy Canvas",
                     a11y_busy: false,
                     open_badge: "Open",
+                    unsaved_badge: "Unsaved",
                     device_badge: "App storage",
                     cloud_badge: "Not downloaded",
                     downloading_badge: "Downloading…",
@@ -1366,7 +1374,7 @@ fn add_folder_follows_the_last_row_and_sticks_to_the_list_bottom_only_on_overflo
         let trash = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarTrash).unwrap();
         assert_eq!(add, stuck, "Add folder pins to the list bottom while the folders scroll");
         assert!(add.max_y() < trash.y && trash.max_y() <= panel.max_y());
-        let listed = mounted.sidebar_parts.iter().filter(|(p, _)| matches!(p, GalleryPart::SidebarEntry(_)));
+        let listed = mounted.sidebar_parts.iter().filter(|(p, _)| matches!(p, GalleryPart::SidebarEntry(id) if *id != UNSAVED_ROW));
         assert!(listed.clone().all(|(_, r)| r.y >= panel.y && r.max_y() < add.y), "no row target hides under Add folder");
     }
     assert!(part_rect(&top.sidebar_parts, last).is_none(), "the last row starts below the list");
@@ -2175,13 +2183,13 @@ fn gallery_press_shrinks_drawing_stack_and_importable_pictures_and_badges_while_
     let items = [
         GalleryItemSpec::Drawing(GalleryDrawingSpec {
             id: GalleryCardId::from_raw(11), title: "Alpha", detail: "1,000 × 1,000", a11y_label: "Alpha",
-            preview_texture: Some(501), paper_color: None, aspect_ratio: Some(1.0), open: true, in_fallback: false,
+            preview_texture: Some(501), paper_color: None, aspect_ratio: Some(1.0), status: Some(GalleryStatus::Open), in_fallback: false,
             cloud: CloudState::Local, selected: true, has_import_notes: true, importing: false,
         }),
         GalleryItemSpec::Stack(GalleryStackSpec {
             id: GalleryCardId::from_raw(22).unwrap(), title: "Folder", detail: "2 drawings", a11y_label: "Folder", path: "Folder",
             cover: Some(picture(Some(502), Some(1.0))), behind: [Some(picture(Some(503), Some(1.0))), None],
-            has_open: true, in_fallback: false, selected: false,
+            status: Some(GalleryStatus::Open), in_fallback: false, selected: false,
         }),
         GalleryItemSpec::Importable(GalleryImportableSpec {
             id: GalleryCardId::from_raw(33), title: "Photo.png", badge: "PNG", a11y_label: "Photo.png",
@@ -2202,13 +2210,13 @@ fn gallery_press_shrinks_drawing_stack_and_importable_pictures_and_badges_while_
         import_label: "Import", share_label: None, duplicate_label: "Dup", stack_label: "Stack",
         move_to_primary_label: None, ungroup_label: None, delete_label: "Del",
         can_share_selection: false, can_duplicate_selection: false, can_stack_selection: false, can_move_selection: false, can_import: false, import_menu: false,
-        can_create: false, can_select: false, banner: None, import_progress: None, empty_note: None,
+        can_create: false, can_select: false, save_all: None, banner: None, import_progress: None, empty_note: None,
         hidden_hero_index: None, sidebar_progress: 0.0, sidebar_width: 0.0, sidebar_items: &[],
         sidebar_scroll_offset_y: 0.0, sidebar_drop_target: None, items: &items, rename: None,
         drop_target: None, drag_ghost: None, arrangement: None, scroll_key: ScrollAreaKey(1),
         scroll_offset_y: 0.0, scrollbar_presentation: None, sidebar_scrollbar_presentation: None,
         scroll_transforms: &pool, a11y_root_label: "Gallery", a11y_grid_label: "Grid", a11y_busy: false,
-        open_badge: "Open", device_badge: "Device", cloud_badge: "Cloud", downloading_badge: "DL",
+        open_badge: "Open", unsaved_badge: "Unsaved", device_badge: "Device", cloud_badge: "Cloud", downloading_badge: "DL",
         import_notes_badge: "Notes",
     };
 
@@ -2405,30 +2413,6 @@ fn phone_root_capy_title_is_one_capy_button_while_desktop_title_stays_window_dra
 }
 
 #[test]
-fn saving_tile_paints_actual_paper_color_in_dark_theme_with_no_controls_hits_or_a11y() {
-    let theme = CapyTheme::dark_default();
-    let white = [1.0_f32, 1.0, 1.0, 1.0];
-    let bar = Bar { grid: Grid::Saving, ..Bar::desktop(1280.0, &[("Capy Canvas", false)]) };
-    let (mounted, assembly, a11y) = bar.mount_scene_a11y(&theme);
-    let preview = mounted.item_rects[0].2;
-    let has_white = assembly.list.commands.iter().any(|cmd| {
-        matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. } if *fill == white && (rect.width - preview.width).abs() < 1.0)
-    });
-    assert!(has_white, "Saving tile must paint white paper in dark theme");
-    let has_open_badge = assembly.list.commands.iter().any(|cmd| {
-        matches!(cmd, DrawCmd::TextRun(run) if run.text.as_ref() == "Open")
-    });
-    assert!(!has_open_badge, "Saving tile must not paint an Open badge");
-    let item_node = GalleryPart::Item(GalleryCardId::from_raw(7).unwrap()).node();
-    assert!(a11y.nodes.iter().all(|(id, _)| *id != item_node), "Saving tile must declare no a11y node");
-    let hit = assembly.hits.hit_test([preview.x + preview.width * 0.5, preview.y + preview.height * 0.5]);
-    assert!(
-        hit.is_none_or(|(_, h, _)| h.part_key == GalleryPart::Background.key()),
-        "Saving tile preview must not register a tile hit: {hit:?}"
-    );
-}
-
-#[test]
 fn gallery_arrangement_and_locate_slot_keep_pinned_slots_and_respect_rtl_and_bounds() {
     let pinned = [0usize, 2, 5];
     assert_eq!(GalleryArrangement::movable_slot(&pinned, 0), None);
@@ -2472,5 +2456,111 @@ fn gallery_arrangement_and_locate_slot_keep_pinned_slots_and_respect_rtl_and_bou
         assert_eq!(spec.locate_slot::<u32, ()>(0.0, 6, &pinned, [center(c0)[0], c5.max_y() + 40.0], &arr), ctk::GridHit::RestBefore(None));
         let trail_x = if rtl { c3.x + 4.0 } else { c3.max_x() - 4.0 };
         assert_eq!(spec.locate_slot::<u32, ()>(0.0, 6, &pinned, [trail_x, center(c3)[1]], &arr), ctk::GridHit::RestBefore(Some(3)));
+    }
+}
+
+#[test]
+fn a_picture_shows_one_status_pill_blue_for_unsaved_and_quiet_for_open() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let tokens = theme.gallery_tokens();
+        for (status, shown) in [
+            (None, None),
+            (Some(GalleryStatus::Open), Some(("Open", tokens.device_pill_text))),
+            (Some(GalleryStatus::Unsaved), Some(("Unsaved", tokens.open_pill_text))),
+        ] {
+            for folder in [false, true] {
+                let grid = if folder { Grid::Tiles } else { Grid::Drawings };
+                let (mounted, scene) = Bar { status, grid, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
+                let picture = mounted.item_rects[0].2;
+                let pills: Vec<_> = scene.list.commands.iter().filter_map(|cmd| match cmd {
+                    DrawCmd::TextRun(run) if picture.contains([run.rect.x, run.rect.y]) && ["Open", "Unsaved"].contains(&run.text.as_ref()) => Some((run.text.as_ref().to_owned(), run.color)),
+                    _ => None,
+                }).collect();
+                assert_eq!(pills, shown.map(|(label, color)| (label.to_owned(), color.0)).into_iter().collect::<Vec<_>>(), "{status:?} folder={folder}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_unsaved_row_sits_directly_above_recently_deleted_and_stays_when_the_list_scrolls() {
+    for (folders, scroll) in [(1, 0.0), (40, 0.0), (40, 400.0)] {
+        for phone in [false, true] {
+            let bar = Bar { sidebar_progress: 1.0, sidebar_folders: folders, sidebar_scroll_y: scroll, phone, ..Bar::desktop(if phone { 390.0 } else { 1280.0 }, ROOT) };
+            let mounted = bar.mount(&CapyTheme::dark_default());
+            let unsaved = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarEntry(UNSAVED_ROW)).unwrap();
+            let trash = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarTrash).unwrap();
+            assert_eq!((unsaved.x, unsaved.width, unsaved.height), (trash.x, trash.width, trash.height));
+            assert_eq!(unsaved.max_y() + 4.0, trash.y, "{folders} folders, phone={phone}");
+        }
+    }
+}
+
+#[test]
+fn the_wide_selection_bar_ends_with_more_and_done_like_the_compact_one() {
+    let theme = CapyTheme::dark_default();
+    let bar = Bar { select_mode: true, ..Bar::desktop(1440.0, ROOT) };
+    let mut actions = bar.mount(&theme).bar_parts;
+    actions.retain(|(part, _)| !matches!(part, GalleryPart::WindowControl(_) | GalleryPart::Crumb(_) | GalleryPart::Capy));
+    actions.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    let order: Vec<_> = actions.iter().map(|(part, _)| *part).collect();
+    assert_eq!(order[order.len() - 3..], [GalleryPart::SelectAll, GalleryPart::BulkMore, GalleryPart::SelectToggle], "{order:?}");
+    let narrowest_wide = (600..1440).find(|&width| {
+        let parts = Bar { viewport: [width as f32, 900.0], ..bar.clone_shape() }.mount(&theme).bar_parts;
+        assert_disjoint(&parts);
+        part_rect(&parts, GalleryPart::BulkDuplicate).is_some()
+    });
+    assert!(narrowest_wide.is_some_and(|width| width > 600), "a narrow bar takes its compact form: {narrowest_wide:?}");
+}
+
+#[test]
+fn unsaved_keeps_select_and_puts_save_all_in_more_only_where_the_title_would_not_fit() {
+    use layer_ui::MessageId as Id;
+    let theme = CapyTheme::light_default();
+    let mut arrangements = std::collections::BTreeSet::new();
+    for &language in layer_ui::localization::SHIPPED_LANGUAGES {
+        let loc = layer_ui::Localizer::shared(language);
+        let mut args = layer_ui::FluentArgs::new();
+        args.set("count", 12);
+        let title: &'static str = Box::leak(loc.format(Id::GALLERY_UNSAVED_COUNT, &args).into_boxed_str());
+        let path = [(title, false)];
+        for (bar, wide) in [(Bar::desktop(1440.0, &path), true), (Bar::desktop(744.0, &path), true), (Bar::phone(390.0, &path), false), (Bar::phone(320.0, &path), false)] {
+            for rtl in [false, true] {
+                let bar = Bar { save_all: Some(true), language: Some(language), rtl, capabilities: NO_WINDOW_CONTROLS, ..bar.clone_shape() };
+                let case = format!("{language:?} at {} rtl={rtl}", bar.viewport[0]);
+                let parts = bar.mount(&theme).bar_parts;
+                assert_disjoint(&parts);
+                let shows = |part| part_rect(&parts, part).is_some();
+                assert!(shows(GalleryPart::SelectToggle), "{case}: Select stays");
+                assert!(shows(GalleryPart::SaveAll) != shows(GalleryPart::More), "{case}: Save All is on the bar or in More: {parts:?}");
+                assert!(!wide || shows(GalleryPart::SaveAll), "{case}: {parts:?}");
+                if !wide {
+                    let whole = part_rect(&Bar { viewport: [600.0, 780.0], ..bar.clone_shape() }.mount(&theme).bar_parts, GalleryPart::Folder).unwrap().width;
+                    let title = part_rect(&parts, GalleryPart::Folder).unwrap().width;
+                    assert!(title == whole || shows(GalleryPart::More), "{case}: Save All makes room for the title first: {title} of {whole}");
+                    arrangements.insert(shows(GalleryPart::SaveAll));
+                }
+                assert!(![GalleryPart::NewDrawing, GalleryPart::Import, GalleryPart::Files].into_iter().any(shows), "{case}: {parts:?}");
+
+                let selecting = Bar { select_mode: true, ..bar.clone_shape() }.mount(&theme);
+                let actions: Vec<_> = selecting.bar_parts.iter().chain(&selecting.bottom_bar_parts)
+                    .filter(|(part, _)| !matches!(part, GalleryPart::Crumb(_) | GalleryPart::Capy | GalleryPart::Back)).map(|(part, _)| *part).collect();
+                assert!(actions.contains(&GalleryPart::SelectToggle) && !actions.iter().any(|part| matches!(part, GalleryPart::SaveAll | GalleryPart::BulkDuplicate | GalleryPart::BulkDelete | GalleryPart::BulkShare)), "{case}: {actions:?}");
+            }
+        }
+    }
+    assert_eq!(arrangements.len(), 2, "phones need both arrangements");
+}
+
+#[test]
+fn save_all_takes_the_place_of_new_and_dims_when_nothing_is_unsaved() {
+    let theme = CapyTheme::dark_default();
+    let new = part_rect(&Bar::desktop(1440.0, ROOT).mount(&theme).bar_parts, GalleryPart::NewDrawing).unwrap();
+    for enabled in [true, false] {
+        let (mounted, _, tree) = Bar { save_all: Some(enabled), ..Bar::desktop(1440.0, ROOT) }.mount_scene_a11y(&theme);
+        let save_all = part_rect(&mounted.bar_parts, GalleryPart::SaveAll).unwrap();
+        assert_eq!((save_all.max_x(), save_all.y, save_all.height), (new.max_x(), new.y, new.height));
+        let node = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("gallery-save-all")).map(|(_, node)| node).unwrap();
+        assert_eq!((node.label(), node.is_disabled()), (Some("Save All"), !enabled));
     }
 }

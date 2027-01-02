@@ -53,7 +53,7 @@ mod handle_touch_zone_suite {
 
     fn make_doc_session(scale: u32, w: u32, h: u32, mode: FingerDrawing) -> Box<UiSession<Recorder>> {
         let doc = Document::new(layer_core::authored::PortableId::random(), w, h, DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
-        let mut s = Box::new(launched(UiSession::from_project(Recorder { tiled_sources: true, ..Default::default() }, doc, None, [1200 * scale, 800 * scale], Platform::Gtk).unwrap()));
+        let mut s = Box::new(launched(UiSession::from_project(Recorder { tiled_sources: true, ..Default::default() }, doc, crate::BeginSource::Clean, [1200 * scale, 800 * scale], Platform::Gtk).unwrap()));
         s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
         configure(&mut s, scale, mode);
         s

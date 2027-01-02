@@ -6,7 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
-import {gallerySettled, guarded} from './page.mjs';
+import {control, gallerySettled, guarded, pressAt} from './page.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -39,22 +39,7 @@ const until = async (expression, step, timeout = 90000) => {
   }
   assert.fail(`${step}: ${expression} never held`);
 };
-const control = (pattern, barOnly = true) => `(() => {
-  const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => {
-    const box = element.getBoundingClientRect();
-    return ${pattern}.test(element.getAttribute('aria-label')) && element.getAttribute('role') === 'button' && box.width > 0 && (${!barOnly} || box.y < 65);
-  });
-  if (!found) return null;
-  const box = found.getBoundingClientRect();
-  return [box.x + box.width / 2, box.y + box.height / 2];
-})()`;
-const mouse = params => cdp.call('Input.dispatchMouseEvent', params);
-const press = async ([x, y]) => {
-  await mouse({type: 'mouseMoved', x, y});
-  await mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
-  await new Promise(resolve => setTimeout(resolve, 60));
-  await mouse({type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1});
-};
+const press = async (pattern, step) => pressAt(cdp, await until(control(pattern), step));
 const starters = ['Architectonic.capy', 'Still life.capy', 'Suspension bridge.capy'];
 const drawings = `(async () => {
   const gallery = await (await navigator.storage.getDirectory()).getDirectoryHandle('capy-gallery');
@@ -63,28 +48,38 @@ const drawings = `(async () => {
     if (entry.kind === 'file' && name.endsWith('.capy') && (await entry.getFile()).size > 0) names.push(name);
   return names.sort();
 })().catch(() => [])`;
-const published = `${drawings}.then(names => names.find(name => !${JSON.stringify(starters)}.includes(name)) ?? null)`;
-try {
+const written = `${drawings}.then(names => names.filter(name => !${JSON.stringify(starters)}.includes(name)))`;
+const cards = `[...document.querySelectorAll('.ctk-a11y [role=gridcell]')].map(card => card.getAttribute('aria-label'))`;
+const load = async () => {
+  const loaded = cdp.once('Page.loadEventFired', 60000, cdp.session);
+  await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
+  await loaded;
+  await until(`!document.getElementById('launch') && !!document.querySelector('.ctk-a11y [role=button]')`, 'launch');
+  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
+};
+const openTab = async () => {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
   await cdp.call('Page.enable');
   await cdp.call('Page.bringToFront');
   await cdp.call('Emulation.setFocusEmulationEnabled', {enabled: true});
-  const loaded = cdp.once('Page.loadEventFired', 60000);
-  await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
-  await loaded;
-  await until(`!document.getElementById('launch') && !!document.querySelector('.ctk-a11y [role=button]')`, 'launch');
-  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
-  await until(`${drawings}.then(names => names.length === ${starters.length})`, 'a fresh gallery fills with the starter drawings');
-  assert.deepEqual(await cdp.evaluate(drawings), starters, 'the starter drawings keep their names');
-  const newDrawing = await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
+  await load();
+  return cdp.session;
+};
+const show = async tab => {
+  cdp.session = tab;
+  await cdp.call('Page.bringToFront');
+};
+const paintAndLeave = async () => {
+  const before = await cdp.evaluate(drawings);
+  await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
   await until(gallerySettled, 'the gallery reveal settles');
   await cdp.settle();
-  await press(newDrawing);
-  await press(await until(control(/^Create$/, false), 'New opens the New drawing dialog'));
-  await until(`[...document.querySelectorAll('.ctk-a11y [aria-label]')].some(element => element.getAttribute('aria-label') === 'Drawing canvas')`, 'New opens a canvas');
+  await press(/^New(?: drawing)?$/, 'the gallery still offers New');
+  await press(/^Create$/, 'New opens the New drawing dialog');
+  await until(control(/^Drawing canvas$/), 'New opens a canvas');
   await new Promise(resolve => setTimeout(resolve, 1000));
-  const [x, y] = [600, 400];
+  const [x, y] = [600, 400], mouse = params => cdp.call('Input.dispatchMouseEvent', params);
   await mouse({type: 'mouseMoved', x, y});
   await mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
   for (let step = 1; step <= 20; step++) {
@@ -94,11 +89,60 @@ try {
   await mouse({type: 'mouseReleased', x: x + 160, y: y + 80, button: 'left', buttons: 0, clickCount: 1});
   await until(guarded, 'the stroke is not yet in the recovery copy', 10000);
   await until(`!${guarded}`, 'the stroke moves into the recovery copy');
-  assert.equal(await cdp.evaluate(published), null, 'nothing is published before leaving');
-  await press(await until(control(/^Gallery(?:$|[ …(])/), 'the canvas offers Gallery'));
-  const name = await until(published, 'leaving publishes the drawing whose tiles are in the recovery copy', 30000);
+  await press(/^Gallery(?:$|[ …(])/, 'the canvas offers Gallery');
+  await until(`${cards}.some(card => /^Untitled 1, .*, Unsaved$/.test(card))`, 'the card of the drawing says Unsaved');
+  await new Promise(resolve => setTimeout(resolve, 5000));
+  assert.deepEqual(await cdp.evaluate(drawings), before, 'leaving the canvas writes no file');
+  assert.equal(await cdp.evaluate(guarded), false, 'the unsaved drawing is safe in the recovery copy');
+  await press(/^Unsaved$/, 'the gallery lists unsaved drawings');
+};
+const unsaved = async (count, step) => {
+  await until(control(new RegExp(`^Unsaved \\(${count}\\)$`)), step);
+  assert.equal(await cdp.evaluate(`${cards}.length`), count, step);
+};
+const saveAll = async (files, step) => {
+  await press(/^Save All$/, 'the unsaved drawings offer Save All');
+  await until(`${written}.then(names => names.length >= ${files})`, step, 30000);
+  await unsaved(0, 'a saved drawing leaves the unsaved ones');
+  assert.equal((await cdp.evaluate(written)).length, files, step);
+};
+try {
+  const first = await openTab();
+  await until(`${drawings}.then(names => names.length === ${starters.length})`, 'a fresh gallery fills with the starter drawings');
+  assert.deepEqual(await cdp.evaluate(drawings), starters, 'the starter drawings keep their names');
+  await paintAndLeave();
+  await unsaved(1, 'the first tab lists its drawing');
+  const second = await openTab();
+  await paintAndLeave();
+  await unsaved(1, 'the second tab lists only its own drawing');
+  await show(first);
+  await unsaved(1, 'the first tab still lists only its own drawing');
+
+  await show(second);
+  await saveAll(1, 'Save All in the second tab writes only its own drawing');
+  const [other] = await cdp.evaluate(written);
+  await show(first);
+  await unsaved(1, 'the drawing of the first tab stays unsaved');
+  await saveAll(2, 'Save All in the first tab writes its drawing, whose tiles are in the recovery copy');
+  const own = (await cdp.evaluate(written)).find(name => name !== other);
+
+  await load();
+  const card = new RegExp(`^${own.replace('.capy', '')}, (?!.*Unsaved$)`);
+  await until(gallerySettled, 'the gallery comes back after a reload');
+  await press(card, 'the saved drawing is in the gallery after a reload');
+  await until(control(/^Drawing canvas$/), 'the saved drawing opens');
+  const title = name => control(new RegExp(`^${name} — Capy Canvas$`));
+  await until(title(own.replace('.capy', '')), 'the opened drawing counts as saved');
+  await until(`document.querySelector('.ctk-a11y [aria-label^="Undo"]')?.getAttribute('aria-disabled') !== 'true'`, 'the undo steps come back after a reload', 20000);
+  await press(/^Undo/, 'the canvas offers Undo');
+  await until(title('• ' + own.replace('.capy', '')), 'undoing the stroke changes the saved drawing');
+  await cdp.evaluate(`navigator.storage.getDirectory().then(root => root.getDirectoryHandle('capy-gallery')).then(gallery => gallery.removeEntry(${JSON.stringify(own)}))`);
+  assert.deepEqual(await cdp.evaluate(written), [other], 'the file of the open drawing is gone');
+  for (const type of ['rawKeyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', {type, modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83});
+  await until(title(own.replace('.capy', '')), 'Ctrl+S saves a drawing whose file is gone');
+  assert.deepEqual(await cdp.evaluate(written), [other, own].sort(), 'the file is there again under its name');
   assert.deepEqual(cdp.errors, []);
-  console.log(`Gallery save smoke: a fresh gallery holds the starter drawings, and leaving publishes ${name} after its stroke moved into the recovery copy`);
+  console.log(`Gallery save smoke: leaving a canvas writes no file and its card says Unsaved, two tabs list and save only their own drawing (${other}, ${own}), after a reload the saved drawing opens with its undo, and a save makes its removed file again`);
 } finally {
   await cdp.close();
   server.close();

@@ -80,8 +80,9 @@ impl SnapshotRenderer {
 
     /// The composite averaged to fit `MAX_PREVIEW_DIMENSION`. Each row of
     /// pages is reduced on the GPU and read back once, at two or more samples
-    /// per preview pixel.
-    async fn area_preview(&mut self, check: impl Fn() -> Result<(), String>) -> Result<([u32; 2], Vec<[f32; 4]>), String> {
+    /// per preview pixel. `reduced` is called after each with the rows so far.
+    pub(super) async fn area_preview(&mut self, check: impl Fn() -> Result<(), String>,
+        mut reduced: impl FnMut(&layer_color::AreaPreview) -> Result<(), String>) -> Result<[u32; 2], String> {
         let extent = self.extent;
         let level = (extent[0].max(extent[1]) / (2 * MAX_PREVIEW_DIMENSION)).max(1).ilog2();
         let step = 1 << level;
@@ -116,8 +117,9 @@ impl SnapshotRenderer {
                 }
                 reduction.push(samples)?;
             }
+            reduced(&reduction)?;
         }
-        reduction.finish()
+        Ok(reduction.extent())
     }
 
     async fn read_back(&mut self, row: &mut Row<'_>) -> Result<bool, String> {
@@ -175,14 +177,18 @@ impl SnapshotGpu {
     }
 
     pub async fn package_preview_async(&self, capture: &ArtworkCapture, cancelled: &AtomicBool) -> Option<CapturedPreview> {
-        self.render_package_preview(capture, cancelled).await.ok()
+        let (size, bytes) = self.picture_async(capture, cancelled).await.ok()?;
+        let context = capture.artwork.outputs.get(capture.artwork.default_output)?.context.clone();
+        let preview = Preview::from_rgba(size, bytes.into()).ok()?;
+        (!cancelled.load(Ordering::Relaxed)).then_some(CapturedPreview { checkpoint: capture.checkpoint, context, preview })
     }
 
-    async fn render_package_preview(&self, capture: &ArtworkCapture, cancelled: &AtomicBool) -> Result<CapturedPreview, String> {
+    /// The size and straight-alpha sRGB bytes of the artwork, fitted to
+    /// `MAX_PREVIEW_DIMENSION`.
+    pub async fn picture_async(&self, capture: &ArtworkCapture, cancelled: &AtomicBool) -> Result<([u32; 2], Vec<u8>), String> {
         let check = || if cancelled.load(Ordering::Relaxed) { Err("Preview cancelled".to_string()) } else { Ok(()) };
         check()?;
         let artwork = &capture.artwork;
-        let output = artwork.outputs.get(artwork.default_output).ok_or("Missing default output")?;
         for raster in artwork.paint.iter().map(|(_,_,p)| &p.raster).chain(artwork.coverage.iter().map(|(_,_,p)| &p.raster)) {
             raster.wait_data_cancellable(cancelled)?;
         }
@@ -191,20 +197,23 @@ impl SnapshotGpu {
         let extent = renderer.extent;
         let working = renderer.color().space;
         let guide = if renderer.sdr_rendition.is_some() { Some(renderer.local_tone_guide_async().await?) } else { None };
-        let (size, mut pixels) = renderer.area_preview(check).await?;
-        check()?;
-        let space = if let (Some(rendition), Some(guide)) = (renderer.sdr_rendition, guide) {
-            let mapper = rendition.mapper(working, RgbSpace::Srgb);
-            for (index, pixel) in pixels.iter_mut().enumerate() {
-                let position = [index as u32 % size[0], index as u32 / size[0]];
-                *pixel = mapper.map_local_premultiplied(*pixel,
-                    std::array::from_fn(|i| (position[i] as f32 + 0.5) * extent[i] as f32 / size[i] as f32), &guide);
+        let tone = renderer.sdr_rendition.map(|rendition| rendition.mapper(working, RgbSpace::Srgb)).zip(guide);
+        let encoder = preview_encoder(if tone.is_some() { RgbSpace::Srgb } else { working }, RgbSpace::Srgb)?;
+        let mut bytes = Vec::new();
+        let size = renderer.area_preview(check, |reduced| {
+            let (size, first) = (reduced.extent(), bytes.len() / 4);
+            let mut pixels = reduced.finished(first);
+            if let Some((mapper, guide)) = &tone {
+                for (index, pixel) in (first as u32..).zip(&mut pixels) {
+                    let position = [index % size[0], index / size[0]];
+                    *pixel = mapper.map_local_premultiplied(*pixel,
+                        std::array::from_fn(|i| (position[i] as f32 + 0.5) * extent[i] as f32 / size[i] as f32), guide);
+                }
             }
-            RgbSpace::Srgb
-        } else { working };
-        let bytes = SnapshotPreview { extent: size, space, pixels }.srgb_bytes()?;
-        let preview = Preview::from_rgba(size, bytes.into())?;
+            bytes.resize((first + pixels.len()) * 4, 0);
+            encoder.encode_premultiplied(&pixels, &mut bytes[first * 4..], None, [0, 0]).map(drop)
+        }).await?;
         check()?;
-        Ok(CapturedPreview { checkpoint: capture.checkpoint, context: output.context.clone(), preview })
+        Ok((size, bytes))
     }
 }

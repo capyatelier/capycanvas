@@ -1,12 +1,13 @@
-use crate::session_stores::{CloseEnd, KeepCapture, SessionStores, StoreResult};
+use crate::session_stores::{CloseEnd, KeepCapture, SaveHold, SaveProof, SessionStores, StoreResult};
 use layer_core::{PortableId, ProjectLimits, package::session_store::{CopyOffer, HeadMark, Refusal, SessionStore, StoreHint, SweepClaim}};
-use layer_ui::{DestinationFingerprint, DocumentLocation, DocumentOrigin, gallery::GalleryRef, session_recovery::{MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest, SessionRecovery, SessionRestore, SessionStamp}};
+use layer_ui::{DestinationFingerprint, DocumentLocation, DocumentOrigin, DoubtTarget, Localizer, SessionDocumentState, gallery::{GALLERY_TRASH_RETENTION_MS, GalleryRef, capy_file_stem}, session_recovery::{MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest, SessionRecovery, SessionRestore, SessionStamp}};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 const REOPEN_BINDING: u64 = u64::MAX;
 const KEEP_FREE_SLOTS: usize = 64;
+const NO_COPIES: &str = "This window keeps no drawing copies";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionLayout { pub manifest: &'static str, pub lock: &'static str, pub per_window: bool }
@@ -46,10 +47,13 @@ pub struct Opening { pub set_aside: Vec<Notice>, pub unreadable: Vec<Notice>, pu
 #[derive(Debug)]
 pub struct OpenFailure { pub error: String, pub opening: Opening }
 pub struct Restored { pub drawing: SessionDrawing, pub restore: Box<SessionRestore>, pub recovered: bool }
+#[derive(Clone)]
 pub struct Capture { pub drawing: SessionDrawing, pub capture: SessionCapture, pub stamp: SessionStamp }
 #[derive(Clone, Debug)]
 pub struct ReopenQuery { pub file: DestinationFingerprint, pub location: Option<DocumentLocation>, pub origin: Option<DocumentOrigin>, pub gallery_entries: BTreeSet<GalleryRef> }
 pub struct Reopened { pub ticket: RestoreTicket, pub restore: Box<SessionRestore> }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Discarded { window: Option<String>, pub key: String, mark: StoreHint, pub at_ms: u64, pub name: Option<String>, pub size: Option<[u32; 2]>, pub bytes: u64 }
 pub type Pending<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,7 +77,12 @@ pub trait RecoverySession: SessionThread {
     fn end_unsaved<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<(), String>>;
     fn choose<'a>(&'a mut self, key: &'a str, choice: RestoreChoice) -> Pending<'a, Result<(), String>>;
     fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>>;
+    fn protect(&mut self, _hold: SaveHold, _target: DoubtTarget, _file: DestinationFingerprint, _capture: Capture) -> Pending<'_, Result<Option<SaveProof>, String>> { Box::pin(std::future::ready(Err(NO_COPIES.into()))) }
     fn close<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<(), String>>;
+    fn discard(&mut self, _drawing: SessionDrawing, _capture: Option<SessionCapture>, _at_ms: u64) -> Pending<'_, Result<(), String>> { Box::pin(std::future::ready(Err(NO_COPIES.into()))) }
+    fn discarded(&mut self) -> Pending<'_, Result<Vec<Discarded>, String>> { Box::pin(std::future::ready(Err(NO_COPIES.into()))) }
+    fn restore_discarded<'a>(&'a mut self, _entry: &'a Discarded, _id: u64, _agreed: Option<CopyOffer>, _localizer: &'a Localizer) -> Pending<'a, Result<SessionDrawing, Refusal>> { Box::pin(std::future::ready(Err(NO_COPIES.into()))) }
+    fn delete_discarded<'a>(&'a mut self, _entry: &'a Discarded) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Err(NO_COPIES.into()))) }
     fn settle<'a>(&'a mut self, report: Option<&'a str>) -> Pending<'a, Result<Option<String>, String>>;
     fn reopen<'a>(&'a mut self, query: ReopenQuery) -> Pending<'a, Option<Reopened>>;
     fn discard_set_aside<'a>(&'a self, list: &'a Path) -> Pending<'a, Result<(), String>>;
@@ -93,8 +102,19 @@ pub trait SweepTarget: SessionThread {
     fn destroy(self) -> Pending<'static, Result<(), String>>;
 }
 
+fn deletable(hint: &StoreHint) -> bool {
+    match hint {
+        StoreHint::Deletable | StoreHint::Unneeded => true,
+        StoreHint::Discarded { at_ms, .. } => {
+            let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+            now.saturating_sub(*at_ms) >= GALLERY_TRASH_RETENTION_MS
+        }
+        StoreHint::Saved { .. } | StoreHint::Keep => false,
+    }
+}
+
 impl SweepTarget for SessionStore {
-    fn is_deletable(&self) -> Pending<'_, Result<bool, String>> { Box::pin(SessionStore::is_deletable(self)) }
+    fn is_deletable(&self) -> Pending<'_, Result<bool, String>> { Box::pin(async { Ok(deletable(&self.hint().await?)) }) }
     fn destroy(self) -> Pending<'static, Result<(), String>> { Box::pin(SessionStore::destroy(self)) }
 }
 
@@ -147,15 +167,23 @@ impl CopyOps for SessionStores {
     fn write_captures<'a>(&'a self, live: &'a [SessionDrawing], captures: Vec<Capture>, clean_exit: bool) -> Pending<'a, Result<(), String>> {
         Box::pin(async move {
             let bound = self.bindings();
-            let mut saved = BTreeSet::new();
+            let (mut saved, mut first_error) = (BTreeSet::new(), None);
             for Capture { drawing, capture, stamp } in captures {
-                let binding = bound.iter().find(|(_, store)| store.key() == drawing.key)
-                    .map(|(_, store)| store).ok_or("A drawing is saved only into the store this window gave it")?;
-                if self.is_key_current(&drawing.key, &stamp)
-                    || matches!(self.checkpoint_bound(binding, capture, stamp, true)?.await?, StoreResult::Checkpoint(_)) {
-                    saved.insert(drawing.key);
+                let wrote = match bound.iter().find(|(_, store)| store.key() == drawing.key) {
+                    None => Err("A drawing is saved only into the store this window gave it".into()),
+                    Some(_) if self.is_key_current(&drawing.key, &stamp) => Ok(true),
+                    Some((_, binding)) => match self.checkpoint_bound(binding, capture, stamp, true) {
+                        Ok(reply) => reply.await.map(|result| matches!(result, StoreResult::Checkpoint(_))),
+                        Err(error) => Err(error),
+                    },
+                };
+                match wrote {
+                    Ok(true) => { saved.insert(drawing.key); }
+                    Ok(false) => {}
+                    Err(error) => { first_error.get_or_insert(error); }
                 }
             }
+            if let Some(error) = first_error { return Err(error); }
             if clean_exit && live.iter().any(|d| !saved.contains(&d.key)) {
                 return Err("The latest drawing changes were not saved before closing".into());
             }
@@ -221,6 +249,7 @@ pub trait WindowHost: SweepHost + SessionThread + Sized {
     fn unlisted_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>>;
     fn unclaimed_heads(&self) -> Pending<'_, Result<UnclaimedHeads, String>> { Box::pin(std::future::ready(Ok(Vec::new()))) }
     fn sweep_unclaimed<'a>(&'a self, _window: &'a str, _key: &'a str) -> Pending<'a, Result<SweepOutcome, String>> { Box::pin(std::future::ready(Ok(SweepOutcome::Kept))) }
+    fn claim_unclaimed<'a>(&'a self, _window: &'a str, _key: &'a str, _mark: &'a StoreHint) -> Pending<'a, Result<Option<Self::SweepClaim>, String>> { Box::pin(std::future::ready(Ok(None))) }
     fn place_still_holds(&self, location: Option<&DocumentLocation>, origin: Option<&DocumentOrigin>, query: &ReopenQuery) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = location.and_then(DocumentLocation::local_path) {
@@ -412,19 +441,21 @@ impl<H: WindowHost> RecoveryWindow<H> {
     }
 
     async fn try_put_away(&mut self, id: u64, key: &str, keep: <H::Copies as CopyOps>::Keep) -> Result<Option<String>, String> {
-        if !self.member(key) {
-            if self.recovery.manifest().drawings.len() + KEEP_FREE_SLOTS > MAX_SESSION_DRAWINGS {
-                return Err("Saved session list is reserved for unsaved drawings".into());
-            }
-            let mut staged = self.recovery.clone();
-            staged.stage(vec![SessionDrawing { id, key: key.to_owned() }], 0)?;
-            self.publish(staged, PublishKind::Keep).await?;
-        } else if !self.durable {
-            self.publish(self.recovery.clone(), PublishKind::Keep).await?;
+        if !self.member(key) && self.recovery.manifest().drawings.len() + KEEP_FREE_SLOTS > MAX_SESSION_DRAWINGS {
+            return Err("Saved session list is reserved for unsaved drawings".into());
         }
+        self.confirm_member(SessionDrawing { id, key: key.to_owned() }).await?;
         let mut candidate = self.recovery.clone();
         candidate.close(key)?;
         self.remove(candidate, key, Some(keep)).await
+    }
+
+    async fn confirm_member(&mut self, drawing: SessionDrawing) -> Result<(), String> {
+        let member = self.member(&drawing.key);
+        if member && self.durable { return Ok(()); }
+        let mut staged = self.recovery.clone();
+        if !member { staged.stage(vec![drawing], 0)?; }
+        self.publish(staged, PublishKind::Keep).await
     }
 
     async fn other_confirmed_list_names(&self, key: &str) -> bool {
@@ -527,13 +558,13 @@ impl<H: WindowHost> RecoveryWindow<H> {
         if all {
             match self.host.unlisted_heads(&own_live).await {
                 Ok(hints) => {
-                    pending.extend(hints.into_iter().filter_map(|(key, hint)| matches!(hint, StoreHint::Deletable | StoreHint::Unneeded).then_some(key)));
+                    pending.extend(hints.into_iter().filter_map(|(key, hint)| deletable(&hint).then_some(key)));
                     self.first_sweep_due = false;
                 }
                 Err(warning) => self.warnings.push(warning),
             }
             match self.host.unclaimed_heads().await {
-                Ok(hints) => self.unclaimed = hints.into_iter().filter(|(_, _, hint)| matches!(hint, StoreHint::Deletable | StoreHint::Unneeded)).map(|(window, key, _)| (window, key)).collect(),
+                Ok(hints) => self.unclaimed = hints.into_iter().filter(|(_, _, hint)| deletable(hint)).map(|(window, key, _)| (window, key)).collect(),
                 Err(warning) => self.warnings.push(warning),
             }
         }
@@ -575,7 +606,105 @@ pub async fn sweep_copy<H: SweepHost>(host: &H, key: &str, own_live: &BTreeSet<S
     }
 }
 
-impl<H: WindowHost<Copies = SessionStores>> RecoverySession for RecoveryWindow<H> {
+const LISTS_BUSY: &str = "Another window's drawings can't be checked now";
+const NOT_DISCARDED: &str = "This drawing is no longer among the deleted ones";
+
+pub async fn claim_marked<H: SweepHost<SweepClaim = SessionStore>>(host: &H, key: &str, mark: &StoreHint) -> Result<Option<SessionStore>, String> {
+    let SweepClaim::Claimed(store) = host.claim_for_sweep(key).await? else { return Ok(None) };
+    if store.hint().await? != *mark { return Ok(None); }
+    let gate = host.acquire_list_gate().await?.ok_or(LISTS_BUSY)?;
+    let ListCheck::Names(names) = host.confirmed_list_names(&gate, true).await? else { return Err(LISTS_BUSY.into()) };
+    Ok((!names.contains(key)).then_some(store))
+}
+
+impl<H: WindowHost<Copies = SessionStores, SweepClaim = SessionStore>> RecoveryWindow<H> {
+    async fn claim_discarded(&self, window: Option<&str>, key: &str, mark: &StoreHint) -> Result<Option<SessionStore>, String> {
+        match window {
+            Some(window) => self.host.claim_unclaimed(window, key, mark).await,
+            None if self.own_live().contains(key) => Ok(None),
+            None => claim_marked(&self.host, key, mark).await,
+        }
+    }
+
+    async fn release_discarded(&mut self, entry: &Discarded, mut source: SessionStore) -> Result<(), String> {
+        source.mark_unneeded().await?;
+        drop(source);
+        match &entry.window {
+            Some(window) => self.unclaimed.push((window.clone(), entry.key.clone())),
+            None => { self.sweep_retry.insert(entry.key.clone()); }
+        }
+        self.sweep(false).await;
+        Ok(())
+    }
+
+    async fn discard(&mut self, drawing: SessionDrawing, capture: Option<SessionCapture>, at_ms: u64) -> Result<(), String> {
+        let key = drawing.key.clone();
+        self.confirm_member(drawing).await?;
+        let mut candidate = self.recovery.clone();
+        candidate.close(&key)?;
+        CopyOps::close_copy(self.host.copies(), &key, CloseEnd::Discard { capture: capture.map(Box::new), at_ms }).await?;
+        self.pending_release.insert(key.clone());
+        if let Err(error) = self.publish(candidate, PublishKind::Attempt).await {
+            self.pending_release.remove(&key);
+            self.host.copies().keep_open(&key);
+            return Err(error);
+        }
+        self.sweep(self.first_sweep_due).await;
+        Ok(())
+    }
+
+    async fn discarded(&self) -> Result<Vec<Discarded>, String> {
+        let own = self.host.unlisted_heads(&self.own_live()).await?.into_iter().map(|(key, mark)| (None, key, mark));
+        let elsewhere = self.host.unclaimed_heads().await?.into_iter().map(|(window, key, mark)| (Some(window), key, mark));
+        let mut found = Vec::new();
+        for (window, key, mark) in own.chain(elsewhere) {
+            let StoreHint::Discarded { at_ms, .. } = mark else { continue };
+            let Ok(Some(mut store)) = self.claim_discarded(window.as_deref(), &key, &mark).await else { continue };
+            let Ok(bytes) = store.stored_bytes().await else { continue };
+            let (metadata, size) = store.describe().await.unwrap_or_default();
+            let name = serde_json::from_value::<SessionDocumentState>(metadata).ok().and_then(|state| match state.location {
+                Some(location) if state.gallery.is_some_and(|origin| origin.is_gallery()) => Some(capy_file_stem(&location.name).to_owned()),
+                Some(location) => Some(location.name),
+                None => state.unsaved_name,
+            });
+            found.push(Discarded { window, key, mark, at_ms, name, size, bytes });
+        }
+        Ok(found)
+    }
+
+    async fn restore_discarded(&mut self, entry: &Discarded, id: u64, agreed: Option<CopyOffer>, localizer: &Localizer) -> Result<SessionDrawing, Refusal> {
+        let mut source = self.claim_discarded(entry.window.as_deref(), &entry.key, &entry.mark).await?.ok_or(NOT_DISCARDED)?;
+        let (limits, cancelled, budget, check) = (ProjectLimits::for_import(), AtomicBool::new(false), layer_core::MemoryBudget::process(), SessionRestore::validate_core);
+        let open = match &agreed {
+            Some(agreed) => source.copy(agreed, limits, &cancelled, budget, check).await?,
+            None => source.load_checked(limits, &cancelled, budget, check).await?.ok_or(NOT_DISCARDED)?,
+        };
+        let mut copy = SessionRestore::from_core(open)?.into_copy(localizer);
+        copy.state.gallery = Some(DocumentOrigin::External);
+        let drawing = SessionDrawing { id, key: PortableId::random().to_string() };
+        if let Err(error) = self.write_restored(&drawing, copy).await {
+            let _ = self.close(&drawing.key).await;
+            return Err(error.into());
+        }
+        let _ = self.release_discarded(entry, source).await;
+        Ok(drawing)
+    }
+
+    async fn write_restored(&mut self, drawing: &SessionDrawing, copy: SessionRestore) -> Result<(), String> {
+        let metadata = serde_json::to_value(&copy.state).map_err(|error| error.to_string())?;
+        let artwork = copy.editor.capture(0, Default::default()).map_err(|error| error.to_string())?;
+        let capture = copy.editor.capture_session(artwork).map_err(|error| error.to_string())?;
+        self.confirm_member(drawing.clone()).await?;
+        self.host.copies().write_new(&drawing.key, &capture, metadata.into()).await
+    }
+
+    async fn delete_discarded(&mut self, entry: &Discarded) -> Result<(), String> {
+        let source = self.claim_discarded(entry.window.as_deref(), &entry.key, &entry.mark).await?.ok_or(NOT_DISCARDED)?;
+        self.release_discarded(entry, source).await
+    }
+}
+
+impl<H: WindowHost<Copies = SessionStores, SweepClaim = SessionStore>> RecoverySession for RecoveryWindow<H> {
     fn stores(&self) -> &SessionStores { self.host.copies() }
     fn active_key(&self) -> Option<String> { self.recovery.active_key().map(str::to_owned) }
     fn saved_keys(&self) -> Vec<String> { self.recovery.manifest().drawings.iter().map(|d| d.key.clone()).collect() }
@@ -591,7 +720,18 @@ impl<H: WindowHost<Copies = SessionStores>> RecoverySession for RecoveryWindow<H
     fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>> {
         Box::pin(RecoveryWindow::checkpoint(self, live, active, clean_exit, captures))
     }
+    fn protect(&mut self, hold: SaveHold, target: DoubtTarget, file: DestinationFingerprint, capture: Capture) -> Pending<'_, Result<Option<SaveProof>, String>> {
+        Box::pin(async move {
+            self.host.copies().check_captures(std::slice::from_ref(&capture.drawing), std::slice::from_ref(&capture))?;
+            self.confirm_member(capture.drawing.clone()).await?;
+            hold.protect(target, file, capture).await
+        })
+    }
     fn close<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<(), String>> { Box::pin(RecoveryWindow::close(self, key)) }
+    fn discard(&mut self, drawing: SessionDrawing, capture: Option<SessionCapture>, at_ms: u64) -> Pending<'_, Result<(), String>> { Box::pin(RecoveryWindow::discard(self, drawing, capture, at_ms)) }
+    fn discarded(&mut self) -> Pending<'_, Result<Vec<Discarded>, String>> { Box::pin(RecoveryWindow::discarded(self)) }
+    fn restore_discarded<'a>(&'a mut self, entry: &'a Discarded, id: u64, agreed: Option<CopyOffer>, localizer: &'a Localizer) -> Pending<'a, Result<SessionDrawing, Refusal>> { Box::pin(RecoveryWindow::restore_discarded(self, entry, id, agreed, localizer)) }
+    fn delete_discarded<'a>(&'a mut self, entry: &'a Discarded) -> Pending<'a, Result<(), String>> { Box::pin(RecoveryWindow::delete_discarded(self, entry)) }
     fn settle<'a>(&'a mut self, report: Option<&'a str>) -> Pending<'a, Result<Option<String>, String>> { Box::pin(RecoveryWindow::settle(self, report)) }
     fn reopen<'a>(&'a mut self, query: ReopenQuery) -> Pending<'a, Option<Reopened>> {
         Box::pin(async move { RecoveryWindow::reopen(self, query).await.map(|(ticket, restore)| Reopened { ticket, restore }) })

@@ -1332,6 +1332,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             && (matches!(event.phase, PenPhase::Down | PenPhase::Up) && self.engine.raster_backing_pending()
                 || event.phase==PenPhase::Down && self.fill_waits_for_commit())
     }
+    pub(super) fn paper_arrives(&self) -> bool {
+        self.papers.pending.as_ref().is_some_and(|pending| pending.image.is_some() || self.state.requests.iter().any(|request| matches!(&request.kind,
+            HostRequestKind::Paper { request: crate::paper_library::PaperRequest::Load { id } } if *id == pending.id)))
+    }
     pub(super) fn apply_loaded_paper(&mut self) -> u32 {
         if self.rendering_suspended || !self.deferred_edits.is_empty() || !self.canvas_idle() || self.engine.raster_backing_pending() { return 0; }
         let Some(crate::paper_library::PendingPaper { layer, epoch, trial_serial, image: Some(image), .. }) = self.papers.pending.take_if(|pending| pending.image.is_some()) else { return 0 };

@@ -385,6 +385,7 @@ fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
 fn quick_menu_spring_timer() -> u64 { ctk::hash_key("quick-menu-tab-spring-load") }
 fn brush_loading_timer() -> u64 { ctk::hash_key("brush-loading-bar") }
 fn job_timer() -> u64 { ctk::hash_key("running-job") }
+fn save_timer() -> u64 { ctk::hash_key("running-save") }
 
 fn brush_loading_key(snap: &UiSnapshot) -> u64 {
     ctk::hash_key((
@@ -565,6 +566,7 @@ impl ClosingDocument {
         presented.command_search = self.latest.command_search.clone();
         presented.preferences = self.latest.preferences.clone();
         presented.progress = self.latest.progress.clone();
+        presented.save_progress = self.latest.save_progress.clone();
         presented.application_menus = self.latest.application_menus.clone();
         Arc::new(presented)
     }
@@ -627,7 +629,7 @@ pub(crate) struct HostState {
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
     pub(crate) launch: layer_ui_kit::components::launch::LaunchTimeline,
-    pub(crate) workspace_close_recovery_open: bool,
+    pub(crate) window_question: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::WindowQuestion>>,
     pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) session_recovery: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>,
     pub(crate) command_search: SearchDialogState,
@@ -648,6 +650,8 @@ pub(crate) struct HostState {
     pub(crate) brush_loading_notice: LoadingNotice<layer_ui::BrushLoadingView, { layer_ui::BRUSH_LOADING_SHOW_DELAY_NS }>,
     running_job: Option<Arc<layer_ui::snapshot::RequestProgress>>,
     job_notice: LoadingNotice<Arc<layer_ui::snapshot::RequestProgress>, { layer_ui::snapshot::JOB_SHOW_DELAY_NS }>,
+    running_save: Option<Arc<layer_ui::snapshot::RequestProgress>>,
+    pub(crate) save_notice: LoadingNotice<Arc<layer_ui::snapshot::RequestProgress>, { layer_ui::snapshot::JOB_SHOW_DELAY_NS }>,
     pub(crate) settings_bar_morph: ctk::SurfaceMorph<SettingsBarFace>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
@@ -751,7 +755,7 @@ impl HostState {
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             launch: Default::default(),
-            workspace_close_recovery_open: false, copied: None, session_recovery: None,
+            window_question: None, copied: None, session_recovery: None,
             command_search: SearchDialogState::new(crate::panel_ctx::scroll_keys::OverlayScroll::CommandResults.key()).with_clear_on_escape(),
             set_list: ctk::SearchList::new(crate::panel_ctx::scroll_keys::OverlayScroll::SetList.key()),
             dialogs: Default::default(),
@@ -770,6 +774,8 @@ impl HostState {
             brush_loading_notice: LoadingNotice::Idle,
             running_job: None,
             job_notice: LoadingNotice::Idle,
+            running_save: None,
+            save_notice: LoadingNotice::Idle,
             settings_bar_morph: ctk::SurfaceMorph::default(),
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
@@ -863,7 +869,7 @@ impl HostState {
         pending_close_confirm(&self.snapshot.as_ref()?.host.requests)
     }
     pub(crate) fn front_modal_open(&self, snap: &UiSnapshot) -> bool {
-        self.workspace_close_recovery_open || snap.command_search.is_some()
+        self.window_question.is_some() || snap.command_search.is_some()
             || pending_close_confirm(&snap.host.requests).is_some() || crate::overlays::modal_open(snap)
     }
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
@@ -1626,7 +1632,7 @@ impl WorkspaceHost {
     pub fn menu_live(&self) -> bool { self.state.popups.root_menu().is_some() }
     pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, field)| field.text().to_owned()) }
     fn dialog_focus(&self) -> Option<(NodeId, bool)> {
-        if self.state.workspace_close_recovery_open
+        if self.state.window_question.is_some()
             || self.state.session_recovery.is_some()
             || self.state.pending_close_confirm().is_some()
         {
@@ -2168,7 +2174,7 @@ impl WorkspaceHost {
     pub fn set_gallery_thumb(&mut self, key: u64, stamp: u64, tex: u64, size: [u32; 2]) {
         if self.state.gallery_thumbs.insert(key, (stamp, tex, size)) {
             if let Some(pinned) = self.state.gallery_flight_thumb.as_ref()
-                && crate::textures::gallery_thumb_key(&pinned.id) == key && ctk::hash_key((pinned.modified_ms, pinned.bytes)) == stamp
+                && crate::textures::gallery_thumb_key(&pinned.id) == key && crate::textures::gallery_thumb_stamp(pinned.version) == stamp
                 && let Some(flight) = self.state.gallery_flight.as_mut()
                 && flight.whole.is_none()
             {
@@ -2244,7 +2250,7 @@ impl WorkspaceHost {
     }
 
     pub fn gallery_transition_thumb(&self) -> Option<&layer_ui::gallery::GalleryThumb> {
-        self.state.gallery_flight_thumb.as_ref()
+        self.state.gallery_flight_thumb.as_ref().filter(|thumb| thumb.version.file().is_some())
     }
 
     fn gallery_is_screen(&self) -> bool {
@@ -2479,20 +2485,14 @@ impl WorkspaceHost {
         let scrub_target = if outside_file { layer_ui::gallery::GalleryFlightTarget::LiveCanvas } else { active_key.map_or(layer_ui::gallery::GalleryFlightTarget::Missing, layer_ui::gallery::GalleryFlightTarget::Card) };
         let install_scrub_flight = |state: &mut HostState| -> Option<(u64, Option<Rect>)> {
             let Some(elem) = element else { state.retire_gallery_flight_serial(); state.clear_gallery_flight(); return None; };
-            let keep = state.screen_switch.is_scrubbing() || state.snapshot.as_deref().is_some_and(|s| {
-                !s.document.document_file.modified || active_key.and_then(|k| s.gallery.live_texture(k)).is_some()
-            });
+            let keep = state.screen_switch.is_scrubbing() || state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified);
             let matching = keep.then(|| state.gallery_flight.as_ref().filter(|f| !f.settled && f.key() == active_key)).flatten();
             let (whole, pinned, retain_gen) = match matching {
                 Some(f) if f.whole.is_some() => (f.whole, state.gallery_flight_thumb.clone(), f.retain_gen),
                 _ => active_key.and_then(|k| {
-                    let snap = state.snapshot.as_deref()?;
-                    snap.gallery.live_texture(k).map(|t| (Some(t), None, snap.gallery.texture_gen)).or_else(|| {
-                        (!snap.document.document_file.modified).then(|| {
-                            let (tex, _, thumb) = crate::gallery::item_picture(state, &snap.gallery, k, false);
-                            (tex, thumb.clone(), crate::gallery::ActiveGalleryFlight::retain_gen_for(tex.is_some(), thumb.is_some(), snap.gallery.texture_gen))
-                        })
-                    })
+                    let gallery = &state.snapshot.as_deref()?.gallery;
+                    let (tex, _, thumb) = crate::gallery::item_picture(state, gallery, k, false);
+                    Some((tex, thumb.clone(), crate::gallery::ActiveGalleryFlight::retain_gen_for(tex.is_some(), thumb.is_some(), gallery.texture_gen)))
                 }).unwrap_or((None, None, 0)),
             };
             state.retire_gallery_flight_serial();
@@ -2500,7 +2500,6 @@ impl WorkspaceHost {
             state.gallery_flight_thumb = pinned;
             state.gallery_flight = Some(crate::gallery::ActiveGalleryFlight {
                 whole,
-                clean_fallback: state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified),
                 paper_color: state.snapshot.as_deref().and_then(|s| s.gallery.active_paper_color), doc_aspect: hero_doc_aspect, retain_gen,
                 ..crate::gallery::ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Adopted, scrub_target, bounds)
             });
@@ -2553,11 +2552,10 @@ impl WorkspaceHost {
                         self.state.screen_switch_turns = snap.applied_quarter_turns;
                     }
                 }
-                let clean_fallback = self.state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified);
                 let paper_color = self.state.snapshot.as_deref().and_then(|s| s.gallery.active_paper_color);
                 self.state.retire_gallery_flight_serial();
                 let flight = self.state.gallery_flight.get_or_insert(crate::gallery::ActiveGalleryFlight {
-                    clean_fallback, paper_color, doc_aspect: hero_doc_aspect,
+                    paper_color, doc_aspect: hero_doc_aspect,
                     ..crate::gallery::ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Pending, scrub_target, bounds)
                 });
                 (flight.serial, flight.dispatch_seq, flight.direction, flight.phase, flight.target, flight.settled, flight.capture_pending, flight.reduced) = (None, Some(dispatch_seq), layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Pending, scrub_target, false, !reversing_open, immediate);
@@ -2599,8 +2597,9 @@ impl WorkspaceHost {
         if changed { self.state.pending_full_redraw = true; }
         changed
     }
-    pub fn set_workspace_close_recovery(&mut self, open: bool) -> bool {
-        let changed = std::mem::replace(&mut self.state.workspace_close_recovery_open, open) != open;
+    pub fn set_window_question(&mut self, question: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::WindowQuestion>>) -> bool {
+        let changed = self.state.window_question != question;
+        self.state.window_question = question;
         if changed { self.state.pending_full_redraw = true; }
         changed
     }
@@ -2647,7 +2646,7 @@ impl WorkspaceHost {
     fn popup_takes_keys(&self) -> bool { self.popup_owner().is_some() }
     fn popup_owner(&self) -> Option<ComponentKey> {
         let modal = self.active_menu_popup().is_some()
-            || self.state.workspace_close_recovery_open
+            || self.state.window_question.is_some()
             || self.state.session_recovery.is_some()
             || self.state.pending_close_confirm().is_some()
             || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some() || crate::overlays::modal_open(s));
@@ -3674,11 +3673,12 @@ impl WorkspaceHost {
 
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> UiEventOutcome {
         self.state.running_job = next.progress.clone();
-        let out = self.present_snapshot_raw(next, false, now_ns);
+        self.state.running_save = next.save_progress.clone();
+        let out = self.present_snapshot_raw(next, false, false, now_ns);
         self.finalize_batch(out, BatchEndCause::Other)
     }
 
-    fn present_snapshot_raw(&mut self, mut next: Arc<UiSnapshot>, job_due: bool, now_ns: u64) -> UiEventOutcome {
+    fn present_snapshot_raw(&mut self, mut next: Arc<UiSnapshot>, job_due: bool, save_due: bool, now_ns: u64) -> UiEventOutcome {
         let mut result = UiEventOutcome::default();
         self.canvas_text.sync(&next);
         let reading_scale = self.state.last_scale.max(0.5);
@@ -3703,20 +3703,32 @@ impl WorkspaceHost {
         }
         let asks = crate::dialogs::OpenDialog::of(&next).is_some() || pending_close_confirm(&next.host.requests).is_some();
         let running = self.state.running_job.clone();
-        let may_show = running.is_some() || !asks;
-        let wake = self.state.job_notice.step(0, running, |job| job, may_show, job_due, now_ns);
+        let wake = self.state.job_notice.step(0, running.clone(), |job| job, running.is_some() || !asks, job_due, now_ns);
         self.components.schedule(job_timer(), wake.map(|at| (at, ctk::Update::intent(AppIntent::JobNoticeDue))));
+        let save = self.state.running_save.clone();
+        let save_wake = self.state.save_notice.step(next.document.document_file.drawing, save.clone(), |job| job, save.is_some() || !asks, save_due, now_ns);
+        self.components.schedule(save_timer(), save_wake.map(|at| (at, ctk::Update::intent(AppIntent::SaveNoticeDue))));
         let shown = self.state.job_notice.shown();
         if next.progress != shown { Arc::make_mut(&mut next).progress = shown; }
         ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());
-        let notice = next.host.notice.as_ref();
+        let session_notice = next.host.notice.as_ref().filter(|notice| notice.id != 0);
         let due = self.state.notice.show(
-            notice.map(|notice| notice.id),
-            notice.map_or(0, layer_ui::Notice::timeout_ns),
+            session_notice.map(|notice| notice.id),
+            session_notice.map_or(0, layer_ui::Notice::timeout_ns),
             layer_ui::NOTICE_TIMEOUT_NS,
             now_ns,
         );
         self.components.schedule(notice_timer(), due.map(|at| (at, ctk::Update::intent(AppIntent::NoticeDue))));
+        if session_notice.is_none() {
+            let loc = &next.settings.localization;
+            let save_notice = next.progress.is_none().then(|| self.state.save_notice.shown()).flatten().map(|job| layer_ui::Notice {
+                id: 0,
+                name: loc.text(layer_ui::MessageId::OBJECTS_NOTICE_NAME).to_string(),
+                text: job.title.to_string(),
+                actions: job.cancellable.then(|| layer_ui::NoticeAction { id: layer_ui::NoticeActionId::Cancel, label: loc.text(layer_ui::MessageId::COMMON_CANCEL).to_string(), enabled: true, accent: false, reason: None }).into_iter().collect(),
+            });
+            if next.host.notice != save_notice { Arc::make_mut(&mut Arc::make_mut(&mut next).host).notice = save_notice; }
+        }
         for slot in layer_ui::CanvasBarSlot::ALL {
             self.schedule_bar_reveal(slot, &next, now_ns);
         }
@@ -4502,7 +4514,7 @@ impl WorkspaceHost {
                                 if source.surface == layer_ui::ControlSurface::CanvasBar as u32
                                     && !matches!(action.unscoped(), UiAction::Customize { .. } | UiAction::Invoke { command: CommandId::SelectionOutline })
                         );
-                        if matches!(command, SessionCommand::CancelRequest(_)) { self.state.job_notice.settle(); }
+                        if matches!(command, SessionCommand::CancelRequest(_)) { self.state.job_notice.settle(); self.state.save_notice.settle(); }
                         if let SessionCommand::Ui { surface: target, .. } = &mut command && target.is_none() {
                             *target = session_surface;
                         }
@@ -4556,10 +4568,11 @@ impl WorkspaceHost {
                             None => {}
                         }
                     }
-                    AppIntent::JobNoticeDue => {
+                    due @ (AppIntent::JobNoticeDue | AppIntent::SaveNoticeDue) => {
                         let latest = self.state.closing_document.as_ref().map(|closing| closing.latest.clone()).or_else(|| self.state.snapshot.clone());
                         if let Some(snap) = latest {
-                            let presented = self.present_snapshot_raw(snap, true, now_ns);
+                            let save_due = matches!(due, AppIntent::SaveNoticeDue);
+                            let presented = self.present_snapshot_raw(snap, !save_due, save_due, now_ns);
                             out.merge_changes(&presented);
                             out.ops.extend(presented.ops);
                         }

@@ -10,6 +10,10 @@ documents-text-layer-name = Texto
 documents-selection-name = Seleção { $number }
 documents-copy-name = Cópia de { $name }
 documents-close-confirm = Salvar alterações em “{ $name }”?
+documents-close-several = Salvar alterações em { $count } desenhos?
+documents-discarded = “{ $name }” foi movido para Excluídos recentemente.
+documents-discarded-count = { $count } desenhos foram movidos para Excluídos recentemente.
+documents-discard-refused = Não foi possível mover “{ $name }” para Excluídos recentemente. O desenho continua aberto. { $detail }
 documents-unsaved-description = As alterações serão perdidas se você fechar sem salvar.
 documents-discard = Descartar alterações
 documents-new = Novo desenho
@@ -170,6 +174,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (recuperado)
 documents-destination-changed = O desenho salvo mudou ou está indisponível. Use Salvar como para manter as duas cópias.
+documents-save-unprotected = Não foi possível manter uma cópia de segurança antes de salvar. Libere espaço de armazenamento e salve novamente.
+documents-save-open-first = “{ $name }” ainda não foi salvo. Abra-o e escolha Salvar.
 
 documents-drawing-name = Nome
 documents-size-heading = Tamanho

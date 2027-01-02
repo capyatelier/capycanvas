@@ -4920,8 +4920,8 @@ fn choosing_a_guide_works_without_undo_or_dirty_state_and_undo_removes_only_crea
     assert!(!guide_a.paused && !guide_b.paused);
     assert!(s.guide_works(&guide_b) && !s.guide_works(&guide_a));
 
-    s.files.saved_checkpoint = s.engine.checkpoint();
-    s.files.unpublished = false;
+    let work = s.saving_work();
+    s.files.saving = crate::session::saving::Saving::begin(&work, crate::BeginSource::Clean, false);
     s.refresh_file_state();
     let checkpoint = s.engine.checkpoint();
     assert!(!s.state.document_file.modified);
@@ -5077,7 +5077,7 @@ fn page_wide_competition_local_reach_rings_symmetry_none_and_reopen() {
 
     let reopened_doc = s.engine.document().clone();
     let mut fresh = page_session();
-    fresh.discard_closed_document(reopened_doc);
+    fresh.discard_closed_document(reopened_doc, crate::BeginSource::Clean, false);
     assert_eq!(fresh.engine.document().page_guide(fresh.active_guide()).map(|r| r.id), Some(persp.id), "reopening drawing without session picks sensible latest page-wide guide");
 
     s.rulers.choice = rulers::GuideChoice::None;
@@ -5105,7 +5105,7 @@ fn page_wide_competition_local_reach_rings_symmetry_none_and_reopen() {
     }
     let edit = paused_doc.ruler_edit(paused_rulers).unwrap();
     paused_doc.apply(edit).unwrap();
-    fresh.discard_closed_document(paused_doc);
+    fresh.discard_closed_document(paused_doc, crate::BeginSource::Clean, false);
     assert_eq!(fresh.engine.document().page_guide(fresh.active_guide()).map(|r| r.id), Some(radial.id), "paused guides stay paused on reopen");
 }
 
@@ -5278,8 +5278,8 @@ fn brush_guides_menu_switches_guides_none_perspective_directions_and_returns_to_
     let updated_persp = s.engine.document().rulers().find(|r| r.id == persp.id).unwrap();
     assert!(updated_persp.geometry.perspective().unwrap().off.contains(0));
 
-    s.files.saved_checkpoint = s.engine.checkpoint();
-    s.files.unpublished = false;
+    let work = s.saving_work();
+    s.files.saving = crate::session::saving::Saving::begin(&work, crate::BeginSource::Clean, false);
     s.refresh_file_state();
     let undo_before = s.engine.undo_len();
 

@@ -2488,13 +2488,12 @@ fn phone_recovery_restore_syncs_screen_fit_before_first_view_command() {
         let mut restored = UiSession::from_project(
             Recorder::default(),
             loaded.document().clone(),
-            None,
+            crate::BeginSource::Clean,
             [440, 956],
             Platform::Ios,
         ).unwrap();
         restored.frame(0, 0).unwrap();
-        let observed = loaded.state.destination.clone();
-        restored.restore_session(loaded, false, observed).unwrap();
+        restored.restore_session(loaded, false, false).unwrap();
         restored.inherit_restored_window_state(&window).unwrap();
 
         assert_eq!(restored.state.camera.fit, crate::Fit::Screen, "hidden={hidden}: fit before first view command");

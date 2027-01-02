@@ -10,6 +10,18 @@ documents-text-layer-name = Текст
 documents-selection-name = Выделение { $number }
 documents-copy-name = { $name } — копия
 documents-close-confirm = Сохранить изменения в «{ $name }»?
+documents-close-several = { $count ->
+    [one] Сохранить изменения в { $count } рисунке?
+    [few] Сохранить изменения в { $count } рисунках?
+   *[many] Сохранить изменения в { $count } рисунках?
+}
+documents-discarded = «{ $name }» теперь в папке «Недавно удалённые».
+documents-discarded-count = { $count ->
+    [one] { $count } рисунок теперь в папке «Недавно удалённые».
+    [few] { $count } рисунка теперь в папке «Недавно удалённые».
+   *[many] { $count } рисунков теперь в папке «Недавно удалённые».
+}
+documents-discard-refused = Не удалось переместить «{ $name }» в «Недавно удалённые», рисунок остаётся открытым. { $detail }
 documents-unsaved-description = Изменения будут потеряны, если закрыть без сохранения.
 documents-discard = Отбросить изменения
 documents-new = Новый рисунок
@@ -170,6 +182,8 @@ documents-package-choose-different = Choose a different file.
 
 documents-recovered-name = { $name } (восстановлено)
 documents-destination-changed = Сохранённый рисунок изменён или недоступен. Используйте «Сохранить как», чтобы оставить обе копии.
+documents-save-unprotected = Не удалось сохранить резервную копию перед сохранением. Освободите место в хранилище и сохраните снова.
+documents-save-open-first = Рисунок «{ $name }» ещё не сохранён. Откройте его и выберите «Сохранить».
 
 documents-drawing-name = Название
 documents-size-heading = Размер

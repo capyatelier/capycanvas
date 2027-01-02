@@ -320,6 +320,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(draft) = self.selection_masks.refine.take() else {
             return Ok(());
         };
+        self.selection_masks.refine_changed = true;
         if draft.job.is_some() {
             self.abandon_region();
         }
@@ -328,7 +329,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.show_refined_selection()?;
         } else if draft.shown.is_some() {
             self.show_refine_preview()?;
-            self.selection_masks.refine_changed = true;
         }
         Ok(())
     }

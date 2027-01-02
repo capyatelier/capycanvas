@@ -879,7 +879,7 @@ pub(super) async fn decode_open_response_async(
             source_name,
             saved_composite,
         }),
-        source: Some(layer_ui::ImportSource::Psd),
+        kind: super::OpenedKind::Import(layer_ui::ImportSource::Psd),
     })
 }
 
@@ -2253,7 +2253,7 @@ pub(super) mod tests {
             let Opened::Drawing(drawing) = opened else {
                 panic!("expected layered TIFF drawing");
             };
-            assert_eq!(drawing.source, Some(layer_ui::ImportSource::Psd));
+            assert_eq!(drawing.kind, crate::owner::requests::OpenedKind::Import(layer_ui::ImportSource::Psd));
             assert!(drawing.psd.is_some());
             assert_eq!(drawing.project.scene().order().len(), 2);
 
@@ -2274,7 +2274,7 @@ pub(super) mod tests {
             let Opened::Drawing(flat) = fallback else {
                 panic!("expected flat photo fallback");
             };
-            assert_eq!(flat.source, Some(layer_ui::ImportSource::Photo));
+            assert_eq!(flat.kind, crate::owner::requests::OpenedKind::Import(layer_ui::ImportSource::Photo));
             assert!(flat.psd.is_none());
             assert_eq!(flat.project.scene().order().len(), 1);
 

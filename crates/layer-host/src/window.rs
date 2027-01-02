@@ -212,15 +212,16 @@ struct CloseDocumentFence {
     unsaved_name: Option<String>,
     recovered: bool,
     destination: Option<layer_ui::DestinationFingerprint>,
+    doubt: Option<layer_ui::DestinationDoubt>,
     last_export: Option<layer_ui::session_recovery::SessionExport>,
 }
 impl CloseDocumentFence {
     fn capture(session: &UiSession<Renderer>) -> Self {
         let document = session.engine().document();
-        let layer_ui::SessionDocumentState {camera:_,location,unsaved_name,saved_checkpoint,unpublished,recovered,destination,last_export,saved_rasters:_,gallery:_,pending_import:_,pending_import_source:_,pending_import_mark_seen:_,guides_hidden:_,guides_unsnapped:_,active_guide:_} = session.session_stamp().state;
+        let layer_ui::SessionDocumentState {camera:_,location,unsaved_name,saved_checkpoint,unpublished,recovered,destination,doubt,last_export,saved_rasters:_,gallery:_,pending_import:_,pending_import_source:_,pending_import_mark_seen:_,guides_hidden:_,guides_unsnapped:_,active_guide:_} = session.session_stamp().state;
         Self {owner:document.owner,artwork:document.artwork.id,epoch:session.state().document_file.epoch,
             revision:document.revision,working:document.working.generation,checkpoint:session.engine().checkpoint(),
-            saved_checkpoint,unpublished,location,unsaved_name,recovered,destination,last_export}
+            saved_checkpoint,unpublished,location,unsaved_name,recovered,destination,doubt,last_export}
     }
 }
 
@@ -648,7 +649,6 @@ impl<P: Parked> DocumentWindow<P> {
             return Err(layer_ui::DocumentSessionError::MetadataBudgetExceeded.message(host.session.localization()));
         }
         for (id, candidate) in candidates.iter_mut() {
-            candidate.set_document_replacement(false);
             if *id != selected { candidate.park_document()?; }
             let inherited = candidate.inherit_restored_window_state(&host.session)?;
             host.publish_change(inherited);
@@ -713,7 +713,6 @@ impl<P: Parked> DocumentWindow<P> {
         if metadata.saturating_add(tiles.metadata_bytes) > self.documents.budget.metadata {
             return Err(layer_ui::DocumentSessionError::MetadataBudgetExceeded.message(host.session.localization()));
         }
-        next.set_document_replacement(false);
         next.park_document()?;
         let inherited = next.inherit_restored_window_state(&host.session)?;
         host.publish_change(inherited);
@@ -758,10 +757,6 @@ impl<P: Parked> DocumentWindow<P> {
         }
         self.documents
             .admit(&host.session.retained_document_tiles(), next.engine().document()).map_err(|reason| reason.message(host.session.localization()))?;
-        if !restored {
-            next.initialize_document_location(open.location)?;
-        }
-        next.set_document_replacement(false);
         let inherited = next.inherit_window_and_tools(&host.session)?;
         host.publish_change(inherited);
         if !restored { next.inherit_new_drawing_name(&host.session); }
@@ -870,7 +865,6 @@ mod tests {
         let mut host = NativeHost::new(platform).unwrap();
         *host.session = UiSession::new(Renderer(Some(gpu)), document, viewport, platform).unwrap();
         let mut host=crate::test_storage::StoredHost::new(host);
-        host.session.set_document_replacement(false);
         settle(&mut host);
         host
     }
@@ -999,7 +993,7 @@ mod tests {
         let source = layer_core::color::source::rgba8_source([7, 5], |_, _| [31, 72, 145, 90]);
         let project = layer_ui::clipboard_document(vec![("Clipboard".into(), std::sync::Arc::unwrap_or_clone(source))], Default::default(), host.session.localization()).unwrap();
         let environment = OpenEnvironment::capture(&host.session, window.documents.admission(&host.session.retained_document_tiles()), Default::default()).unwrap();
-        let mut next = Some(environment.prepare(project, || false).unwrap());
+        let mut next = Some(environment.prepare_with_source(project, layer_ui::BeginSource::Unowned, || false).unwrap());
         let adoption = opened(&host);
         assert!(window.adopt(&mut host, &mut next, adoption, || false, |s| s).is_err());
         assert!(next.is_some());
@@ -1070,7 +1064,7 @@ mod tests {
         assert_eq!(project.composition().color.space, layer_core::color::RgbSpace::DisplayP3);
         assert_eq!(*host.session.engine().document(), original);
         let environment = OpenEnvironment::capture(&host.session, window.documents.admission(&host.session.retained_document_tiles()), Default::default()).unwrap();
-        let mut next = Some(environment.prepare(project, || false).unwrap());
+        let mut next = Some(environment.prepare_with_source(project, layer_ui::BeginSource::Unowned, || false).unwrap());
         let adoption = opened(&host);
         assert!(window.adopt(&mut host, &mut next, adoption, || false, |s| s).is_err());
         task.validate(&host, false).unwrap();
@@ -1849,10 +1843,15 @@ mod tests {
     fn session_adoption_preserves_destination_camera_and_edit_history() {
         let mut host = host();
         let mut window = Window::default();
-        let mut next = candidate(&window, &host);
-        let session = next.as_mut().unwrap();
         let location = DocumentLocation { uri: "private:test-drawing".into(), name: "Drawing.capy".into() };
-        session.initialize_document_location(Some(location.clone())).unwrap();
+        let admission = window.documents.admission(&host.session.retained_document_tiles());
+        let environment = OpenEnvironment::capture(&host.session, admission, RendererOptions::default()).unwrap();
+        let mut next = Some(environment.prepare_with_source(
+            layer_ui::new_drawing(64, 48, host.session.localization()).unwrap(),
+            layer_ui::BeginSource::Bound { place: layer_ui::Place::Outside(location.clone()), fingerprint: layer_ui::DestinationFingerprint::read(&b"test"[..]).unwrap() },
+            || false,
+        ).unwrap());
+        let session = next.as_mut().unwrap();
         let count = session.engine().document().scene().order().len();
         session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
         session.dispatch(UiAction::SetZoom { zoom: 1.25 }).unwrap();
@@ -1880,7 +1879,6 @@ mod tests {
     fn startup_restore_keeps_approved_close_and_every_recovered_history() {
         let mut host = host();
         let mut window = Window::default();
-        host.session.set_document_replacement(true);
         let stamp = host.session.session_stamp();
         let mut selected = candidate(&window, &host).unwrap();
         let mut parked = candidate(&window, &host).unwrap();
@@ -1931,7 +1929,6 @@ mod tests {
     fn batch_restore_preserves_identity_order_and_rejects_changed_startup() {
         let mut host = host();
         let mut window = Window::default();
-        host.session.set_document_replacement(true);
         let stamp = host.session.session_stamp();
         let mut first = candidate(&window, &host).unwrap();
         let mut second = candidate(&window, &host).unwrap();
@@ -2101,12 +2098,12 @@ mod tests {
         let prepared = window.prepare_close(&mut source, Default::default()).unwrap();
         assert!(window.validate_close(&source, &prepared).is_ok());
         assert!(window.validate_close(&other, &prepared).is_err());
-        source.session.initialize_document_location(Some(DocumentLocation {uri:"private:changed.capy".into(),name:"Changed.capy".into()})).unwrap();
+        source.session.name_new_drawing("Changed.capy");
         assert!(window.validate_close(&source, &prepared).is_err());
         window.cancel_close(&mut source, prepared).unwrap();
         assert!(!source.document_close_prepared());
         assert!(!source.session.rendering_suspended());
-        assert_eq!(source.session.state().document_file.location.as_ref().unwrap().name,"Changed.capy");
+        assert_eq!(source.session.state().document_file.title(),"Changed.capy");
         assert_eq!(window.documents.order(), [1]);
         drop(other.session.renderer_mut().0.take());
         drop(other);
@@ -2322,14 +2319,15 @@ mod tests {
         invoke(&mut host, CommandId::SaveDocument);
         let request = host.session.state().requests[0].id;
         let location = DocumentLocation { uri: "save-result".into(), name: "Untitled.capy".into() };
-        host.session.capture_project_save(request, location.clone()).unwrap();
+        host.session.capture_project_save(request).unwrap();
         let epoch = host.session.state().document_file.epoch;
         let korean = Localizer::shared(UiLanguage::Korean);
         assert!(host.set_localization(korean.clone()));
         assert!(window.set_localization(korean.clone()));
         assert_eq!(host.session.state().document_file.epoch, epoch);
         assert_eq!(window.documents.parked_owner_mut(1).unwrap().localization().language(), UiLanguage::Japanese);
-        host.session.complete_document_request(request, Ok(true)).unwrap();
+        let fp = layer_ui::DestinationFingerprint::read(&b"saved"[..]).unwrap();
+        host.session.complete_save(request, Some(layer_ui::Place::Outside(location.clone())), layer_ui::FileOutcome::Verified(fp), None).unwrap();
         assert_eq!(host.session.state().document_file.location, Some(location));
         assert!(!host.session.state().document_file.modified);
         let titles = window.view(&host, 800.);

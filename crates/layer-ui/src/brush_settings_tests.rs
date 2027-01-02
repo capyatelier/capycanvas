@@ -4475,7 +4475,7 @@ fn paper_tooth_says_why_it_sleeps_and_which_paper_it_uses() {
 
     let mut no_texture_doc = s.engine.document().clone();
     no_texture_doc.set_paper_texture(None);
-    let mut s_none = crate::UiSession::from_project(Recorder::default(), no_texture_doc, None, [256, 256], Platform::Gtk).unwrap();
+    let mut s_none = crate::UiSession::from_project(Recorder::default(), no_texture_doc, crate::BeginSource::Clean, [256, 256], Platform::Gtk).unwrap();
     s_none.select_brush(preset).unwrap();
     s_none.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     s_none.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
@@ -4483,7 +4483,7 @@ fn paper_tooth_says_why_it_sleeps_and_which_paper_it_uses() {
     assert_eq!(&*reason(&s_none), "Uses Fine tooth when the drawing has no paper texture.");
 
     let no_paper_doc = s.engine.document().clone().without_paper().unwrap();
-    let mut s_no_paper = crate::UiSession::from_project(Recorder::default(), no_paper_doc, None, [256, 256], Platform::Gtk).unwrap();
+    let mut s_no_paper = crate::UiSession::from_project(Recorder::default(), no_paper_doc, crate::BeginSource::Clean, [256, 256], Platform::Gtk).unwrap();
     s_no_paper.select_brush(preset).unwrap();
     s_no_paper.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     s_no_paper.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();

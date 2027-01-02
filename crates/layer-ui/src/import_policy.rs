@@ -1375,7 +1375,7 @@ mod tests {
             let target = document.artwork.paint.iter().next().map(|(handle, _, _)| layer_core::SourceTarget::Paint(handle));
             if let Some(target) = target { assert_eq!(document.paper_binding(target), binding); }
             let renderer = Recorder { tiled_sources: true, color: document.composition().color, ..Default::default() };
-            let mut session = UiSession::from_project(renderer, document, None, [800, 600], Platform::Gtk).unwrap();
+            let mut session = UiSession::from_project(renderer, document, crate::BeginSource::Clean, [800, 600], Platform::Gtk).unwrap();
             let action = session.state().layer_tools.add_paper.as_ref().unwrap().action.clone();
             session.dispatch(UiAction::Effect { action }).unwrap();
             assert!(session.engine().document().bottom_paper().is_some());
@@ -2278,7 +2278,7 @@ mod tests {
                     ..Default::default()
                 },
                 doc.clone(),
-                None,
+                crate::BeginSource::Clean,
                 [800, 600],
                 crate::Platform::Gtk,
                 en.clone(),
@@ -2311,7 +2311,7 @@ mod tests {
         let reopened_session = crate::UiSession::from_project_localized(
             crate::session::test_support::Recorder { tiled_sources: true, ..Default::default() },
             reopened,
-            None,
+            crate::BeginSource::Clean,
             [800, 600],
             crate::Platform::Gtk,
             en.clone(),

@@ -769,6 +769,7 @@ impl ModelEnv {
             CloseEnd::Release => Ok(()),
             CloseEnd::Unneeded => self.mark_unneeded_inner(w, d),
             CloseEnd::Keep(keep) => self.checkpoint_marked_inner(w, d, *keep),
+            CloseEnd::Discard { .. } => unreachable!("the model discards only through the question"),
         };
         if result.is_err() {
             self.closing[w][d] = false;
@@ -1144,16 +1145,22 @@ impl CopyOps for ModelHost {
         Box::pin(async move {
             PausePoint::new(env.clone(), w).await;
             let mut locked = env.lock().unwrap();
-            let mut saved = BTreeSet::new();
+            let (mut saved, mut first_error) = (BTreeSet::new(), None);
             for (drawing, cap) in captures {
-                if !locked.bindings[w].values().any(|&bound| bound == cap.key_idx) {
-                    return Err("Unbound live drawing".into());
-                }
-                match locked.write_capture(w, cap) {
+                let wrote = if !locked.bindings[w].values().any(|&bound| bound == cap.key_idx) {
+                    Err("Unbound live drawing".into())
+                } else {
+                    locked.write_capture(w, cap)
+                };
+                match wrote {
                     Ok(true) => { saved.insert(drawing.key); }
                     Ok(false) => {}
-                    Err(error) => return Err(error),
+                    Err(error) if error == APP_ENDED => return Err(error),
+                    Err(error) => { first_error.get_or_insert(error); }
                 }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             if clean_exit && live.iter().any(|d| !saved.contains(&d.key)) {
                 return Err("The latest drawing changes were not saved before closing".into());

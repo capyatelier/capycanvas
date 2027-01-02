@@ -76,8 +76,8 @@ fn rect_selection(bounds: [f32; 4], inverted: bool) -> Selection {
 
 #[test]
 fn a_saved_drawing_stays_saved_while_its_picture_settles_the_view_moves_or_a_filter_is_cancelled() {
-    let mut s = sketch_session();
-    s.initialize_document_location(Some(DocumentLocation { uri: "file:///saved.capy".into(), name: "saved.capy".into() })).unwrap();
+    let doc = sketch_session().engine.document().clone();
+    let mut s = UiSession::from_project(Recorder::default(), doc, crate::BeginSource::Bound { place: crate::Place::Outside(DocumentLocation { uri: "file:///saved.capy".into(), name: "saved.capy".into() }), fingerprint: crate::DestinationFingerprint::read(&b"saved"[..]).unwrap() }, [256, 256], Platform::Gtk).unwrap();
     let stays_saved = |s: &mut UiSession<Recorder>, step: &str| {
         s.renderer_mut().settling = true;
         s.refresh_file_state();
@@ -590,7 +590,7 @@ fn m42_trial_exit_table_matches_baseline_without_trial() {
         }),
         ("save_request", |s| { invoke(s, CommandId::SaveDocument); }),
         ("export_request", |s| { invoke(s, CommandId::ExportDocument); }),
-        ("close_request", |s| { s.request_document_close().unwrap(); }),
+        ("close_request", |s| { s.request_document_close().unwrap(); s.poll_document_close(); }),
         ("session_close", |s| { s.request_session_close().unwrap(); }),
         ("discard_closed_document", |s| {
             let fresh = layer_core::Document::new(
@@ -599,7 +599,7 @@ fn m42_trial_exit_table_matches_baseline_without_trial() {
                 64,
                 layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
             );
-            s.discard_closed_document(fresh);
+            s.discard_closed_document(fresh, crate::BeginSource::Clean, false);
         }),
         ("hold_document_switch", |s| { let _ = s.hold_document_switch().unwrap(); }),
         ("park_document", |s| { let _ = s.park_document().unwrap(); }),
@@ -646,7 +646,7 @@ fn m42_trial_exit_table_matches_baseline_without_trial() {
     let mut clean_close = sketch_session();
     assert!(!clean_close.state.document_file.modified);
     try_filter(&mut clean_close, "gaussian_blur");
-    clean_close.request_document_close().unwrap();
+    clean_close.request_document_close().unwrap(); clean_close.poll_document_close();
     assert!(!clean_close.has_filter_trial());
     assert!(clean_close.state.document_file.close_ready);
 

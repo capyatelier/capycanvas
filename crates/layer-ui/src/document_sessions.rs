@@ -243,9 +243,7 @@ impl<T> DocumentSessions<T> {
                     let parked = self.parked.get(&id)?;
                     (file(&parked.owner), &parked.untitled)
                 };
-                let title = if state.location.is_none() && state.unsaved_name.is_none() {
-                    untitled.clone()
-                } else { state.title().into() };
+                let title = state.name().unwrap_or(untitled).to_owned();
                 Some(DocumentTabLabel::with_title(id, state, title, localization))
             })
             .collect()
@@ -476,9 +474,7 @@ pub struct DocumentTabLabel {
 }
 impl DocumentTabLabel {
     pub fn new(id: u64, file: &DocumentFileState, localization: &Localizer) -> Self {
-        let title = if file.location.is_none() && file.unsaved_name.is_none() {
-            Self::untitled(id, localization)
-        } else { file.title().into() };
+        let title = file.name().map_or_else(|| Self::untitled(id, localization), str::to_owned);
         Self::with_title(id, file, title, localization)
     }
     pub(crate) fn untitled(id: u64, localization: &Localizer) -> String {
@@ -489,7 +485,8 @@ impl DocumentTabLabel {
     pub fn location_for(file: &DocumentFileState, localization: &Localizer) -> String {
         file.location.as_ref().map(|location| {
             if location.uri.starts_with("browser:") { location.name.clone() } else { location.uri.clone() }
-        }).unwrap_or_else(|| localization.text(MessageId::DOCUMENTS_UNSAVED_DRAWING).to_string())
+        }).or_else(|| Some(file.origin.gallery_ref()?.entry.0))
+            .unwrap_or_else(|| localization.text(MessageId::DOCUMENTS_UNSAVED_DRAWING).to_string())
     }
     pub fn tooltip_text(title: &str, location: &str) -> String {
         format!("{title}\n{location}")
@@ -830,6 +827,14 @@ mod tests {
             assert_eq!(file.title(), name);
             file.location = None;
         }
+    }
+
+    #[test]
+    fn a_saved_gallery_drawing_without_a_path_shows_its_place_in_the_gallery() {
+        let mut file = DocumentFileState::localized(&english());
+        assert_eq!(DocumentTabLabel::location_for(&file, &english()), *english().text(MessageId::DOCUMENTS_UNSAVED_DRAWING));
+        file.origin = crate::DocumentOrigin::Gallery { folder: crate::gallery::FolderId::primary(), entry: crate::gallery::GalleryEntryId("Sea/Harbour.capy".into()) };
+        assert_eq!(DocumentTabLabel::location_for(&file, &english()), "Sea/Harbour.capy");
     }
 
     #[test]

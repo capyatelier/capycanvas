@@ -942,7 +942,7 @@ impl<'a> OpenDialog<'a> {
                 ] }),
                 None => (view.picker.dialog, &*view.title, layer_ui::PAPER_PICKER_DIALOG_SIZE, None, paper_picker_form(view, fields)),
             },
-            Self::ImportFile(view) => (view.dialog, view.title.as_str(), [0.0; 2], None, Form { blocks: vec![FormBlock::Note(view.message.as_str())] }),
+            Self::ImportFile(view) => (view.dialog, view.title.as_str(), [0.0; 2], None, Form { blocks: (!view.message.is_empty()).then_some(FormBlock::Note(view.message.as_str())).into_iter().collect() }),
             Self::ToolbarPrompt(view) => {
                 let mut blocks: Vec<_> = (!view.message.is_empty()).then_some(FormBlock::Note(view.message.as_str())).into_iter().collect();
                 blocks.extend(view.name.as_ref().map(|_| FormBlock::Row(FormRow { id: DialogItem::PromptName, label: "", description: "",
@@ -1176,7 +1176,7 @@ impl<'a> OpenDialog<'a> {
             (Self::ImportReport(view), _) => (&view.done_label, true, CapyButton::Standard),
             (Self::ImportSummary(view), _) => (&view.done_label, true, CapyButton::Accent),
             (Self::ImportFile(view), DialogHeaderAction::Cancel) => (&view.cancel_label, true, CapyButton::Standard),
-            (Self::ImportFile(view), _) => (&view.confirm_label, true, CapyButton::Accent),
+            (Self::ImportFile(view), _) => (&view.confirm_label, true, if view.destructive { CapyButton::Destructive } else { CapyButton::Accent }),
         }
     }
 }

@@ -1856,7 +1856,7 @@ impl RenderWorker {
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
             startup_generation: 0, startup_generations: Vec::new(), live_colors_requests: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, views: Vec::new(), artwork_captures: 0, artwork_capture_texture: None, held_barriers: None,
-            held_snapshots: None, publishes_backing: false, held_backing: None, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None, color_samples: Vec::new(),
+            held_snapshots: None, held_regions: None, held_selection_paints: None, snapshot_gpu: None, held_color_prepares: None, publishes_backing: false, held_backing: None, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None, color_samples: Vec::new(),
             showing: AtomicBool::new(false), hold_presented: AtomicBool::new(false), hold_whole: AtomicBool::new(false), last_document: std::sync::Mutex::new(None),
         };
         (worker, detached)
@@ -2225,6 +2225,8 @@ impl RenderWorker {
             && self.report.settled.load(Ordering::Acquire)
     }
     pub fn snapshot_gpu(&self) -> Result<layer_render_wgpu::snapshot::SnapshotGpu, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.thread.is_none() && let Some(gpu) = &self.snapshot_gpu { return Ok(gpu.clone()); }
         if self.thread.as_ref().is_none_or(|thread| thread.is_finished()) {
             return Err("Canvas renderer stopped".into());
         }
@@ -3001,6 +3003,10 @@ pub struct DetachedWorker {
     artwork_capture_texture: Option<wgpu::Texture>,
     held_barriers: Option<Vec<BarrierRequest>>,
     held_snapshots: Option<Vec<(layer_render::SnapshotRequest, SnapshotReply)>>,
+    held_regions: Option<Vec<(u64, layer_render::RegionTask)>>,
+    held_selection_paints: Option<Vec<(u64, layer_render::SelectionPaint)>>,
+    snapshot_gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
+    held_color_prepares: Option<Vec<mpsc::Sender<Result<(), String>>>>,
     publishes_backing: bool,
     held_backing: Option<Vec<Frame>>,
     live_frames: Option<Vec<detached_test_support::LoggedPacket>>,
@@ -3025,6 +3031,35 @@ impl DetachedWorker {
         for (request, sender) in &held { let _ = sender.send(Ok(layer_render_wgpu::snapshot::SnapshotJob::finished(answer(request)))); }
         held.len()
     }
+    pub fn hold_regions(&mut self) { self.held_regions.get_or_insert_with(Vec::new); }
+    pub fn answer_regions(&mut self, answer: impl Fn(&layer_render::RegionTask) -> Result<layer_render::RegionOutput, String>) -> usize {
+        let held = self.held_regions.as_mut().map(std::mem::take).unwrap_or_default();
+        for (generation, task) in &held { let _ = self.replies.send(Reply::Region(*generation, answer(task))); }
+        if !held.is_empty() { self.wake.wake_canvas(); }
+        held.len()
+    }
+    pub fn hold_selection_paint(&mut self) { self.held_selection_paints.get_or_insert_with(Vec::new); }
+    pub fn answer_selection_paint(&mut self, answer: impl Fn(&layer_render::SelectionPaint) -> Option<Result<layer_render::SelectionPaintResult, String>>) -> usize {
+        let held = self.held_selection_paints.as_mut().map(std::mem::take).unwrap_or_default();
+        for (generation, update) in &held {
+            let _ = self.replies.send(Reply::SelectionPaintAck(*generation, Ok(true)));
+            if let Some(result) = answer(update) { let _ = self.replies.send(Reply::SelectionPaint(*generation, result)); }
+        }
+        if !held.is_empty() { self.wake.wake_canvas(); }
+        held.len()
+    }
+    pub fn install_snapshot_gpu(&mut self, gpu: layer_render_wgpu::snapshot::SnapshotGpu) {
+        self.snapshot_gpu = Some(gpu.clone());
+        let _ = self.replies.send(Reply::Initialized(Default::default(), Default::default(), gpu, Default::default()));
+        self.wake.wake_canvas();
+    }
+    pub fn hold_color_prepare(&mut self) { self.held_color_prepares.get_or_insert_with(Vec::new); }
+    pub fn answer_color_prepare(&mut self, result: Result<(), String>) -> usize {
+        let held = self.held_color_prepares.as_mut().map(std::mem::take).unwrap_or_default();
+        for reply in &held { let _ = reply.send(result.clone()); }
+        if !held.is_empty() { self.wake.wake_canvas(); }
+        held.len()
+    }
     pub fn hold_barriers(&mut self) { self.held_barriers.get_or_insert_with(Vec::new); }
     pub fn release_barriers(&mut self) -> usize {
         let held = self.held_barriers.take().unwrap_or_default();
@@ -3041,6 +3076,17 @@ impl DetachedWorker {
                     reply.send(self.artwork_capture_texture.clone());
                 }
                 Command::Snapshot(request, sender) => if let Some(held) = &mut self.held_snapshots { held.push((request, sender)) },
+                Command::Region(generation, task) => if let Some(held) = &mut self.held_regions { held.push((generation, task)) },
+                Command::SelectionPaint(generation, update) => if let Some(held) = &mut self.held_selection_paints { held.push((generation, update)) },
+                Command::PrepareColor(request) => if let Some(held) = &mut self.held_color_prepares { held.push(request.reply) },
+                Command::AdoptColor(id) => if let Some(gpu) = self.snapshot_gpu.clone() {
+                    let _ = self.replies.send(Reply::ColorAdopted(id, Default::default(), gpu, Default::default()));
+                    self.wake.wake_canvas();
+                },
+                Command::DiscardColor(_, reply) => {
+                    let _ = reply.send(());
+                    self.wake.wake_canvas();
+                },
                 Command::Startup(generation, _) => {
                     self.startup_generation = generation;
                     self.startup_generations.push(generation);

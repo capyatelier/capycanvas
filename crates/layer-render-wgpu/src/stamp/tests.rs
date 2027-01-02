@@ -2308,13 +2308,13 @@ fn serialized_early_undo_during_gpu_merge_hides_immediately_and_preserves_redo_i
     let mut restored_session = UiSession::from_project(
         WgpuRasterizer::new_native_headless(color).unwrap(),
         restored.document().clone(),
-        None,
+        layer_ui::BeginSource::Clean,
         extent,
         Platform::Gtk,
     )
     .unwrap();
     settle_session(&mut restored_session, &mut restored_clock);
-    restored_session.restore_session(restored, true, None).unwrap();
+    restored_session.restore_session(restored, true, false).unwrap();
     settle_session(&mut restored_session, &mut restored_clock);
     assert_eq!(canonical_pixels(restored_session.renderer_mut()), blank_canonical);
     assert!(restored_session.engine().can_redo());

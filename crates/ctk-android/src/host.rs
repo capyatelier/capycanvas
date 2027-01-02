@@ -956,7 +956,7 @@ impl PlatformFile for ContentFile {
     fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
         Ok(Box::new(host().map_err(std::io::Error::other)?.open_content(&self.uri, "rwt")?))
     }
-    fn request_write_access(&self, done: Completion<()>) {
+    fn request_write_access(&self, _ask: bool, done: Completion<()>) {
         done(host().map_err(ServiceError::Failed).and_then(|host| if host.can_write_content(&self.uri) { Ok(()) } else { Err(ServiceError::Denied) }));
     }
     fn current(&self, done: Completion<FileHandle>) {

@@ -49,54 +49,15 @@ pub fn write_presets(path: &std::path::Path, expected: &layer_ui::ExportPresets,
         .map_err(ColorFeatureError::from)
 }
 
-pub use crate::delivery::CaptureDelivery;
-
-fn finish_atomic_publish(
-    outcome: Result<(), layer_core::package::session_store::AtomicReplaceError>,
-    clipped: u64,
-    write_error: Option<ColorFeatureError>,
-) -> Result<CaptureDelivery, ColorFeatureError> {
-    match outcome {
-        Ok(()) => Ok(CaptureDelivery {
-            clipped,
-            durability_warning: None,
-        }),
-        Err(error) if error.published => Ok(CaptureDelivery {
-            clipped,
-            durability_warning: Some(error.error),
-        }),
-        Err(error) => Err(write_error.unwrap_or_else(|| ColorFeatureError::from(error.error))),
-    }
-}
-
-/// Renders one frozen delivery and publishes it only after `publish` agrees.
-pub fn write_capture(
-    gpu: &SnapshotGpu,
-    capture: layer_core::authored::ArtworkCapture,
-    recipe: &ExportRecipe,
-    path: &std::path::Path,
-    control: CaptureControl,
-    publish: impl FnOnce() -> Result<(), String>,
-) -> Result<CaptureDelivery, ColorFeatureError> {
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stage_capture(gpu: &SnapshotGpu, capture: layer_core::authored::ArtworkCapture, recipe: &ExportRecipe, name: &str, control: CaptureControl) -> Result<crate::gallery::StagedStoreWrite, ColorFeatureError> {
     let mut renderer = prepare_capture_renderer(gpu, capture, recipe, control)?;
-    let mut clipped = 0;
     let mut write_error = None;
-    let outcome = layer_core::package::session_store::atomic_publish_checked(
-        path,
-        |file| match write_recipe(&mut renderer, file, recipe) {
-            Ok(stats) => {
-                clipped = stats.clipped_channels;
-                Ok(())
-            }
-            Err(reason) => {
-                let diagnostic = reason.diagnostic();
-                write_error = Some(reason);
-                Err(diagnostic)
-            }
-        },
-        publish,
-    );
-    finish_atomic_publish(outcome, clipped, write_error)
+    crate::gallery::StagedStoreWrite::stage_seek(name, |file| match write_recipe(&mut renderer, file, recipe) {
+        Ok(_) => Ok(()),
+        Err(reason) => { let msg = reason.diagnostic(); write_error = Some(reason); Err(msg) }
+    })
+    .map_err(|error| write_error.unwrap_or_else(|| ColorFeatureError::from(error)))
 }
 
 pub fn write_capture_to_bytes(
@@ -598,35 +559,4 @@ mod preset_tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    #[test]
-    fn atomic_publish_distinguishes_post_rename_durability_warning_from_failed_replace() {
-        let path = std::env::temp_dir().join(format!(
-            "capy-export-sf14-{}.psd",
-            layer_core::PortableId::random()
-        ));
-        std::fs::write(&path, b"original").unwrap();
-        let aborted = layer_core::package::session_store::atomic_publish_checked(
-            &path,
-            |file| file.write_all(b"replacement").map_err(|e| e.to_string()),
-            || Err("cancelled".into()),
-        )
-        .unwrap_err();
-        assert!(!aborted.published);
-        assert_eq!(std::fs::read(&path).unwrap(), b"original");
-        assert!(finish_atomic_publish(Err(aborted), 0, None).is_err());
-
-        let post_rename_warning = layer_core::package::session_store::AtomicReplaceError {
-            error: "directory sync failed".into(),
-            published: true,
-        };
-        let delivered = finish_atomic_publish(Err(post_rename_warning), 7, None).unwrap();
-        assert_eq!(
-            delivered,
-            CaptureDelivery {
-                clipped: 7,
-                durability_warning: Some("directory sync failed".into()),
-            }
-        );
-        std::fs::remove_file(path).unwrap();
-    }
 }

@@ -118,7 +118,7 @@ try {
     return [box.x + box.width / 2, box.y + box.height / 2];
   })()`;
   await until(tile, `the gallery keeps ${name}`);
-  await until(`!${guarded}`, `${name} is saved before the first reload`);
+  await until(`!${guarded}`, `${name} is in the recovery copy before the first reload`);
 
   const reloaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.reload', {ignoreCache: false});
@@ -136,8 +136,9 @@ try {
   await until(canvasPaintReady, `${name} is paint-ready after opening`);
   await paint([700, 450]);
   await until(`/^[*•]/.test(document.title)`, `${name} records the stroke`);
+  for (const type of ['rawKeyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', {type, modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83});
+  await until(`!/^[*•]/.test(document.title)`, `Ctrl+S saves ${name}`);
   await press(await until(control(/^Gallery(?:$|[ …(])/), 'the canvas still offers Gallery'));
-  await until(`!${guarded}`, `leaving for the gallery saves ${name}`);
   await press(await until(tile, `the gallery still keeps ${name}`));
   await until(`${canvasShown} && ${lastView} === 'canvas'`, `${name} opens again`);
   await until(canvasPaintReady, `${name} is paint-ready again`);
