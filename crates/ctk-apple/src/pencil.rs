@@ -221,6 +221,7 @@ impl PencilInput {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn take_side_button(&mut self, button: ctk::MouseButton, pressed: bool, over_ui: bool) -> bool {
         let button = PressButton::pen_side(
+            PressButton::Primary,
             button == ctk::MouseButton::Secondary,
             button == ctk::MouseButton::Middle,
             button == ctk::MouseButton::Other,

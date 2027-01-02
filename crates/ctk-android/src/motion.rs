@@ -76,13 +76,17 @@ pub(crate) fn mouse_contact(action: i32, flags: i32, pointer: usize) -> Option<C
     contact(action, flags, pointer).or(matches!(action & ACTION_MASK, ACTION_BUTTON_PRESS | ACTION_BUTTON_RELEASE).then_some(Contact::Move))
 }
 
-pub(crate) fn pen_contact(action: i32, flags: i32, pointer: usize, side_button: PressButton) -> Option<Contact> {
-    contact(action, flags, pointer).filter(|&contact| contact != Contact::Leave || side_button == PressButton::Primary)
+pub(crate) fn pen_contact(action: i32, flags: i32, pointer: usize, tip_down: bool) -> Option<Contact> {
+    contact(action, flags, pointer).or_else(|| {
+        matches!(action & ACTION_MASK, ACTION_BUTTON_PRESS | ACTION_BUTTON_RELEASE)
+            .then_some(if tip_down { Contact::Move } else { Contact::Hover })
+    })
 }
 
 pub(crate) fn pen_side_button(action: i32, button_state: i32, held: PressButton) -> PressButton {
     if action & ACTION_MASK == ACTION_HOVER_EXIT { return held; }
     PressButton::pen_side(
+        held,
         button_state & PEN_LOWER_BUTTONS != 0,
         button_state & PEN_UPPER_BUTTONS != 0,
         button_state & PEN_THIRD_BUTTONS != 0,
@@ -828,24 +832,37 @@ mod tests {
     }
 
     #[test]
-    fn a_held_pen_side_button_survives_the_hover_exit_before_a_touch_and_ends_when_the_pen_leaves() {
+    fn a_held_pen_side_button_sends_leave_and_routes_button_edges_without_motion() {
         let mut held = PressButton::Primary;
-        let mut pen = |action, button_state| {
+        let mut pen = |action, button_state, tip_down| {
             held = pen_side_button(action, button_state, held);
-            (pen_contact(action, 0, 0, held), held)
+            (pen_contact(action, 0, 0, tip_down), held)
         };
-        assert_eq!(pen(ACTION_HOVER_MOVE, 0), (Some(Contact::Hover), PressButton::Primary));
-        assert_eq!(pen(ACTION_HOVER_EXIT, 0), (Some(Contact::Leave), PressButton::Primary));
+        assert_eq!(pen(ACTION_HOVER_MOVE, 0, false), (Some(Contact::Hover), PressButton::Primary));
+        assert_eq!(pen(ACTION_HOVER_EXIT, 0, false), (Some(Contact::Leave), PressButton::Primary));
         for (state, button) in [(0x20, PressButton::Middle), (0x02, PressButton::Middle), (0x40, PressButton::Secondary), (0x04, PressButton::Other)] {
-            assert_eq!(pen(ACTION_HOVER_MOVE, state), (Some(Contact::Hover), button), "{state:#x}");
-            assert_eq!(pen(ACTION_BUTTON_PRESS, state), (None, button));
-            assert_eq!(pen(ACTION_HOVER_EXIT, state), (None, button), "the pen touches down next");
-            assert_eq!(pen(ACTION_DOWN, state), (Some(Contact::Down), button));
-            assert_eq!(pen(ACTION_UP, state), (Some(Contact::Up), button));
-            assert_eq!(pen(ACTION_HOVER_ENTER, state), (Some(Contact::Hover), button));
-            assert_eq!(pen(ACTION_BUTTON_RELEASE, 0), (None, PressButton::Primary));
-            assert_eq!(pen(ACTION_HOVER_EXIT, state), (Some(Contact::Leave), PressButton::Primary), "the pen leaves range");
+            assert_eq!(pen(ACTION_BUTTON_PRESS, state, false), (Some(Contact::Hover), button), "{state:#x}");
+            assert_eq!(pen(ACTION_HOVER_EXIT, state, false), (Some(Contact::Leave), button), "hover exit is never dropped while held");
+            assert_eq!(pen(ACTION_DOWN, state, false), (Some(Contact::Down), button));
+            assert_eq!(pen(ACTION_BUTTON_RELEASE, 0, true), (Some(Contact::Move), PressButton::Primary), "stationary release during stroke routes as move");
+            assert_eq!(pen(ACTION_BUTTON_PRESS, state, true), (Some(Contact::Move), button), "stationary press during stroke routes as move");
+            assert_eq!(pen(ACTION_UP, state, true), (Some(Contact::Up), button));
+            assert_eq!(pen(ACTION_HOVER_ENTER, state, false), (Some(Contact::Hover), button));
+            assert_eq!(pen(ACTION_BUTTON_RELEASE, 0, false), (Some(Contact::Hover), PressButton::Primary), "stationary hover release routes as hover");
+            assert_eq!(pen(ACTION_HOVER_EXIT, state, false), (Some(Contact::Leave), PressButton::Primary));
         }
+        assert_eq!(pen(ACTION_BUTTON_PRESS, 0x40, false).1, PressButton::Secondary);
+        assert_eq!(pen(ACTION_BUTTON_PRESS, 0x40 | 0x20, false).1, PressButton::Secondary);
+        assert_eq!(pen(ACTION_BUTTON_RELEASE, 0x40, false).1, PressButton::Secondary);
+        assert_eq!(pen(ACTION_BUTTON_RELEASE, 0, false).1, PressButton::Primary);
+        assert_eq!(pen(ACTION_BUTTON_PRESS, 0x20, false).1, PressButton::Middle);
+        assert_eq!(pen(ACTION_BUTTON_PRESS, 0x40 | 0x20, false).1, PressButton::Middle);
+        assert_eq!(pen(ACTION_BUTTON_RELEASE, 0x20, false).1, PressButton::Middle);
+        assert_eq!(pen(ACTION_BUTTON_RELEASE, 0, false).1, PressButton::Primary);
+        assert_eq!(pen(ACTION_BUTTON_PRESS, 0x40, false).1, PressButton::Secondary);
+        assert_eq!(pen(ACTION_BUTTON_PRESS, 0x40 | 0x20, false).1, PressButton::Secondary);
+        assert_eq!(pen(ACTION_BUTTON_RELEASE, 0x20, false).1, PressButton::Middle);
+        assert_eq!(pen(ACTION_BUTTON_RELEASE, 0, false).1, PressButton::Primary);
     }
 
     #[test]
@@ -1492,7 +1509,7 @@ mod tests {
                     match tool(ptr.tool_type) {
                         Tool::Pen | Tool::Eraser => {
                             self.pen_button = pen_side_button(event.action, 0, self.pen_button);
-                            let Some(contact) = pen_contact(event.action, event.flags, index, self.pen_button) else { continue };
+                            let Some(contact) = pen_contact(event.action, event.flags, index, self.pen.is_active()) else { continue };
                             let phase = match contact {
                                 Contact::Down => PenPhase::Down,
                                 Contact::Move => PenPhase::Move,
@@ -1520,7 +1537,7 @@ mod tests {
                             };
                             let batches = match (contact, event.predicted) {
                                 (Contact::Leave, _) => {
-                                    inputs.push(RouterInput::ContactLeave { contact: id, time_ns });
+                                    inputs.push(RouterInput::ContactHoverExit { contact: id, time_ns });
                                     Vec::new()
                                 }
                                 (_, true) => self.pen.normalize_predicted(meta, &[sample]),

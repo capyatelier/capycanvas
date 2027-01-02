@@ -122,7 +122,14 @@ pub enum PressButton {
 }
 
 impl PressButton {
-    pub fn pen_side(lower: bool, upper: bool, third: bool) -> Self {
+    pub fn pen_side(previous: Self, lower: bool, upper: bool, third: bool) -> Self {
+        let kept = match previous {
+            Self::Middle => lower,
+            Self::Secondary => upper,
+            Self::Other => third,
+            Self::Primary => false,
+        };
+        if kept { return previous; }
         if lower { Self::Middle } else if upper { Self::Secondary } else if third { Self::Other } else { Self::Primary }
     }
 }
@@ -908,5 +915,45 @@ mod tests {
         assert_eq!(corrections.len(), 1);
         assert_eq!(corrections[0].samples().len(), 1);
         assert_eq!(corrections[0].validate(), Ok(()));
+    }
+
+    #[test]
+    fn pen_side_keeps_reported_button_across_overlapped_presses_and_releases() {
+        let mut held = PressButton::Primary;
+        held = PressButton::pen_side(held, false, true, false);
+        assert_eq!(held, PressButton::Secondary);
+        held = PressButton::pen_side(held, true, true, false);
+        assert_eq!(held, PressButton::Secondary);
+        held = PressButton::pen_side(held, false, true, false);
+        assert_eq!(held, PressButton::Secondary);
+        held = PressButton::pen_side(held, false, false, false);
+        assert_eq!(held, PressButton::Primary);
+
+        held = PressButton::pen_side(held, true, false, false);
+        assert_eq!(held, PressButton::Middle);
+        held = PressButton::pen_side(held, true, true, false);
+        assert_eq!(held, PressButton::Middle);
+        held = PressButton::pen_side(held, true, false, false);
+        assert_eq!(held, PressButton::Middle);
+        held = PressButton::pen_side(held, false, false, false);
+        assert_eq!(held, PressButton::Primary);
+
+        held = PressButton::pen_side(held, false, true, false);
+        assert_eq!(held, PressButton::Secondary);
+        held = PressButton::pen_side(held, true, true, false);
+        assert_eq!(held, PressButton::Secondary);
+        held = PressButton::pen_side(held, true, false, false);
+        assert_eq!(held, PressButton::Middle);
+        held = PressButton::pen_side(held, false, false, false);
+        assert_eq!(held, PressButton::Primary);
+
+        held = PressButton::pen_side(held, true, false, false);
+        assert_eq!(held, PressButton::Middle);
+        held = PressButton::pen_side(held, true, true, false);
+        assert_eq!(held, PressButton::Middle);
+        held = PressButton::pen_side(held, false, true, false);
+        assert_eq!(held, PressButton::Secondary);
+        held = PressButton::pen_side(held, false, false, false);
+        assert_eq!(held, PressButton::Primary);
     }
 }

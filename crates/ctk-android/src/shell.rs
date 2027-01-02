@@ -412,6 +412,7 @@ impl ShellState {
             ctk_runtime::router::dispatch_content_action(sink, action);
         });
         self.pen_normalizer.reset();
+        self.pen_side_button = content_input::PressButton::Primary;
         self.trackpad.reset();
     }
 
@@ -456,7 +457,9 @@ impl ShellState {
                 Tool::Mouse => motion::mouse_contact(action, flags, pointer),
                 Tool::Pen | Tool::Eraser => {
                     self.pen_side_button = motion::pen_side_button(action, event.button_state(), self.pen_side_button);
-                    motion::pen_contact(action, flags, pointer, self.pen_side_button)
+                    let id = u64::from(event.device_id().unsigned_abs()).max(1);
+                    let tip_down = self.pen_normalizer.active_contact().is_some_and(|(active, _)| active == id);
+                    motion::pen_contact(action, flags, pointer, tip_down)
                 }
                 Tool::Finger | Tool::Palm => motion::contact(action, flags, pointer),
             };
@@ -506,7 +509,7 @@ impl ShellState {
     ) {
         if contact == Contact::Leave {
             let time_ns = samples.last().map_or(receipt_ns, |sample| sample.time_ns.min(receipt_ns));
-            self.route_input(RouterInput::ContactLeave { contact: device.id, time_ns });
+            self.route_input(RouterInput::ContactHoverExit { contact: device.id, time_ns });
             return;
         }
         let phase = match contact {
