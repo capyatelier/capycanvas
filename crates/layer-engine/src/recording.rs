@@ -107,6 +107,8 @@ pub enum Record {
         ink: layer_core::StrokeInk,
     },
     TimedInk { contact: u64, ordinal: u32, silence_micros: u32, entry: Option<layer_core::TimedInkChange> },
+    InkTip { contact: u64, ordinal: u32, ink: layer_core::StrokeInk, tip: layer_core::StrokeInkTip },
+    TimedInkTip { contact: u64, ordinal: u32, silence_micros: u32, entry: layer_core::TimedInkChange, tip: layer_core::StrokeInkTip },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -317,11 +319,22 @@ impl Recorder {
     }
     pub fn ink(&mut self, ordinal: u32, ink: layer_core::StrokeInk) {
         if self.live() && self.contact_start.is_some() {
-            self.append(Record::Ink { contact: self.contacts, ordinal, ink });
+            self.append(if ink.tip.is_empty() {
+                Record::Ink { contact: self.contacts, ordinal, ink }
+            } else {
+                Record::InkTip { contact: self.contacts, ordinal, ink, tip: ink.tip }
+            });
         }
     }
     pub fn timed_ink(&mut self, ordinal: u32, silence_micros: u32, entry: Option<layer_core::TimedInkChange>) {
-        if self.live() && self.contact_start.is_some() { self.append(Record::TimedInk { contact: self.contacts, ordinal, silence_micros, entry }); }
+        if self.live() && self.contact_start.is_some() {
+            self.append(match entry {
+                Some(entry) if !entry.ink.tip.is_empty() => Record::TimedInkTip {
+                    contact: self.contacts, ordinal, silence_micros, entry, tip: entry.ink.tip,
+                },
+                entry => Record::TimedInk { contact: self.contacts, ordinal, silence_micros, entry },
+            });
+        }
     }
     pub fn observe(&mut self, event: PenEvent) {
         if let Some(start) = self.contact_start {

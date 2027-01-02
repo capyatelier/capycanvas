@@ -2188,6 +2188,12 @@ impl BrushSnapshot {
         self.taper.for_input(pressure, self.fixed_auto_taper)
     }
 
+    pub fn supports_live_hardness(&self) -> bool {
+        self.execution != BrushExecution::Watercolor
+            && self.tip == BrushTip::AnalyticEllipse
+            && !self.contact.is_some_and(|c| c.dry.is_some())
+    }
+
     pub fn draws_vector_lines(&self) -> bool {
         let Some(contact) = &self.contact else { return false };
         contact.dry.is_none() && contact.paper == 0. && contact.edge_roughness == 0.
@@ -2831,8 +2837,32 @@ impl fmt::Display for BrushError {
 
 impl std::error::Error for BrushError {}
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StrokeInkTip { pub mask: u8, pub hardness: f32 }
+
+impl StrokeInkTip {
+    pub const HARDNESS: u8 = 1;
+    pub fn is_empty(self) -> bool { self.mask == 0 }
+    pub fn with_hardness(hardness: f32) -> Self { Self { mask: Self::HARDNESS, hardness } }
+    pub fn hardness(self) -> Option<f32> { (self.mask & Self::HARDNESS != 0).then_some(self.hardness) }
+    pub fn clear(self, bits: u8) -> Self {
+        let mask = self.mask & !bits;
+        Self { mask, hardness: if mask & Self::HARDNESS != 0 { self.hardness } else { 0.0 } }
+    }
+    pub fn normalize(self, brush: &BrushSnapshot) -> Self {
+        if self.mask & Self::HARDNESS != 0 && brush.supports_live_hardness() && self.hardness.is_finite() {
+            let hardness = self.hardness.clamp(0.0, 1.0);
+            if hardness != brush.hardness.clamp(0.0, 1.0) { return Self { mask: Self::HARDNESS, hardness }; }
+        }
+        Self::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct StrokeInk { pub diameter: f32, pub flow: f32, pub color: [f32; 4], pub secondary: [f32; 4] }
+pub struct StrokeInk {
+    pub diameter: f32, pub flow: f32, pub color: [f32; 4], pub secondary: [f32; 4],
+    #[serde(skip)] pub tip: StrokeInkTip,
+}
 
 fn mix_encoded_rgba(a: [f32; 4], b: [f32; 4], t: f32, space: color::RgbSpace) -> [f32; 4] {
     if a == b || t <= 0.0 { return a; }
@@ -2855,16 +2885,26 @@ impl StrokeInk {
         Self {
             diameter: brush.resolved_diameter(), flow: flow.clamp(0.0, 1.0),
             color: brush.color_rgba_linear, secondary: brush.color_dynamics.secondary_color_rgba_linear,
+            tip: StrokeInkTip::default(),
         }
     }
-    pub fn lerp(self, other: Self, t: f32, space: color::RgbSpace) -> Self {
+    pub fn lerp(self, other: Self, t: f32, space: color::RgbSpace, down_hardness: f32) -> Self {
         if self == other || t <= 0.0 { return self; }
         if t >= 1.0 { return other; }
+        let tip = match (self.tip.hardness(), other.tip.hardness()) {
+            (None, None) => StrokeInkTip::default(),
+            (a, b) => {
+                let dh = down_hardness.clamp(0.0, 1.0);
+                let h = (a.unwrap_or(dh) + (b.unwrap_or(dh) - a.unwrap_or(dh)) * t).clamp(0.0, 1.0);
+                if h == dh { StrokeInkTip::default() } else { StrokeInkTip::with_hardness(h) }
+            }
+        };
         Self {
             diameter: self.diameter + (other.diameter - self.diameter) * t,
             flow: self.flow + (other.flow - self.flow) * t,
             color: mix_encoded_rgba(self.color, other.color, t, space),
             secondary: mix_encoded_rgba(self.secondary, other.secondary, t, space),
+            tip,
         }
     }
 }
@@ -2976,6 +3016,12 @@ impl Stroke {
     }
 
     pub fn has_ink_changes(&self) -> bool { self.ink_changes.is_some() || self.timed_ink_changes.is_some() }
+
+    pub fn tip_variation_mask(&self) -> u8 {
+        let real = self.ink_changes.as_deref().unwrap_or(&[]).iter().fold(0u8, |m, (_, i)| m | i.tip.mask);
+        let timed = self.timed_ink_changes.as_deref().unwrap_or(&[]).iter().fold(0u8, |m, e| m | e.ink.tip.mask);
+        real | timed
+    }
 
     pub fn last_ink(&self) -> Option<StrokeInk> {
         let real = self.ink_changes.as_deref().and_then(|c| c.last()).map(|&(idx, i)| (idx.saturating_add(1), i));

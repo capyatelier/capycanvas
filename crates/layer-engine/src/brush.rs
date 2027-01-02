@@ -86,7 +86,7 @@ struct DynamicPoint {
 #[derive(Clone, Copy, Debug, Default)]
 struct InkCursor { next: usize, current: Option<StrokeInk> }
 impl InkCursor {
-    fn advance(&mut self, index: usize, changes: &[(u32, StrokeInk)], down: StrokeInk, space: RgbSpace) {
+    fn advance(&mut self, index: usize, changes: &[(u32, StrokeInk)], (down, down_hardness): (StrokeInk, f32), space: RgbSpace) {
         if changes.is_empty() { return; }
         let target = index.min(u32::MAX as usize) as u32;
         while self.next < changes.len() && changes[self.next].0 <= target { self.next += 1; }
@@ -95,7 +95,7 @@ impl InkCursor {
             else {
                 let ((a_idx, a_ink), (b_idx, b_ink)) = (changes[self.next - 1], changes[self.next]);
                 if target == a_idx || a_ink == b_ink { a_ink }
-                else { a_ink.lerp(b_ink, (target - a_idx) as f32 / (b_idx - a_idx) as f32, space) }
+                else { a_ink.lerp(b_ink, (target - a_idx) as f32 / (b_idx - a_idx) as f32, space, down_hardness) }
             };
         if self.current.is_some() || next != down {
             self.current = Some(next);
@@ -105,7 +105,7 @@ impl InkCursor {
 
 #[derive(Clone, Copy, Debug)]
 struct ChildInk {
-    join: layer_core::SecondBrushJoin, own_flow: f32, main_flow: Option<f32>, main_down: StrokeInk,
+    join: layer_core::SecondBrushJoin, own_flow: f32, main_flow: Option<f32>, main_down: StrokeInk, main_hardness: f32,
     size_ratio: f64, size_offset: f64, main_size: Option<f64>, own_bounds: (f32, f32),
 }
 
@@ -214,13 +214,13 @@ struct OrderedPath {
 }
 
 impl OrderedPath {
-    fn ink_at(&self, source: f32, down: StrokeInk, space: RgbSpace) -> Option<StrokeInk> {
+    fn ink_at(&self, source: f32, (down, down_hardness): (StrokeInk, f32), space: RgbSpace) -> Option<StrokeInk> {
         let &(first_i, first_v) = self.ink.first()?;
         if source <= first_i as f32 { return (first_v != down).then_some(first_v); }
         let pos = self.ink.partition_point(|&(idx, _)| (idx as f32) <= source);
         let (ai, av) = self.ink[pos - 1];
         Some(match self.ink.get(pos) {
-            Some(&(bi, bv)) if ai as f32 != source && av != bv => av.lerp(bv, ((source - ai as f32) / (bi - ai) as f32).clamp(0.0, 1.0), space),
+            Some(&(bi, bv)) if ai as f32 != source && av != bv => av.lerp(bv, ((source - ai as f32) / (bi - ai) as f32).clamp(0.0, 1.0), space, down_hardness),
             _ => av,
         })
     }
@@ -672,7 +672,8 @@ impl DabGenerator {
             let salt = if resolved.seed == brush.seed { SECOND_TIP_SEED } else { 0 };
             generator.reset_for_stroke_part(stroke_id, &resolved, ctx, salt);
             generator.child_ink = Some(ChildInk {
-                join: second.join, own_flow: second.brush.flow, main_flow: second.main_flow, main_down: StrokeInk::from_brush(brush),
+                join: second.join, own_flow: second.brush.flow, main_flow: second.main_flow,
+                main_down: StrokeInk::from_brush(brush), main_hardness: brush.hardness,
                 size_ratio: second.size_ratio, size_offset: second.size_offset,
                 main_size: second.main_size, own_bounds: second.brush.authored_size_range(),
             });
@@ -1330,8 +1331,15 @@ impl DabGenerator {
         [0, 1].map(|slot| shifts[slot].map_or(raw[slot], |shift| shift.apply(self.space, raw[slot])))
     }
 
-    pub(super) fn base_down_ink(&self, brush: &BrushSnapshot) -> StrokeInk {
-        self.child_ink.map_or_else(|| StrokeInk::from_brush(brush), |c| c.main_down)
+    pub(super) fn base_down_ink(&self, brush: &BrushSnapshot) -> (StrokeInk, f32) {
+        self.child_ink.map_or_else(|| (StrokeInk::from_brush(brush), brush.hardness), |c| (c.main_down, c.main_hardness))
+    }
+    fn pose_hardness(&self, point: DynamicPoint, brush: &BrushSnapshot) -> f32 {
+        if self.child_ink.is_none() && brush.supports_live_hardness() {
+            point.base_ink.and_then(|ink| ink.tip.hardness()).unwrap_or(brush.hardness)
+        } else {
+            brush.hardness
+        }
     }
     fn raw_diameter(&self, ink: Option<StrokeInk>, brush: &BrushSnapshot) -> f64 {
         match (self.child_ink, ink) {
@@ -1393,7 +1401,8 @@ impl DabGenerator {
     }
     fn is_live_silent(&self, ink: Option<StrokeInk>, brush: &BrushSnapshot) -> bool {
         self.local_flow(ink, brush) <= 0.0
-            && (brush.shape.amplitude_law != layer_core::AmplitudeLaw::OneSided || (ink.is_some() && self.follows_live_flow()))
+            && (brush.shape.amplitude_law != layer_core::AmplitudeLaw::OneSided
+                || (ink.is_some() && self.local_flow(None, brush) > 0.0 && self.follows_live_flow()))
     }
     fn has_live_second(&self) -> bool {
         self.second.as_ref().is_some_and(|s| s.join.paints_outside_main() && can_paint_dry_live(&s.brush))
@@ -1626,7 +1635,7 @@ impl DabGenerator {
 
     pub(crate) fn set_pending_held_ink(&mut self, ink: Option<StrokeInk>) {
         self.pending_held_ink = ink;
-        if let Some(second) = &mut self.second { second.generator.set_pending_held_ink(ink); }
+        if let Some(second) = &mut self.second { second.generator.set_pending_held_ink(ink.map(|i| StrokeInk { tip: Default::default(), ..i })); }
     }
 
     pub(crate) fn drain_recorded_timed(&mut self, out: &mut Vec<layer_core::TimedInkChange>) {
@@ -1672,7 +1681,7 @@ impl DabGenerator {
                 self.local_diameter(Some(cand), brush) != self.local_diameter(current, brush)
                     || self.local_flow(Some(cand), brush) != self.local_flow(current, brush)
             } else {
-                cand != current.unwrap_or_else(|| self.base_down_ink(brush))
+                cand != current.unwrap_or_else(|| self.base_down_ink(brush).0)
             };
             if !changed { return None; }
             let elapsed_micros = if brush.path.continuous_rate_hz > 0.0 {
@@ -1897,7 +1906,7 @@ impl DabGenerator {
         feed: fn(&mut Self, StrokePoint, &BrushSnapshot, &mut Vec<Dab>) -> Rect,
     ) -> Rect {
         let (prev_ink, curr_ink) = if let Some(curr) = self.ink_cursor.current {
-            (Some(self.stabilized_ink.replace(curr).unwrap_or_else(|| self.base_down_ink(brush))), Some(curr))
+            (Some(self.stabilized_ink.replace(curr).unwrap_or_else(|| self.base_down_ink(brush).0)), Some(curr))
         } else {
             (None, None)
         };
@@ -1937,7 +1946,7 @@ impl DabGenerator {
         let fraction = if duration == 0 { 0. } else { ((middle.time * 1e6 - f64::from(previous.elapsed_micros)) / f64::from(duration)) as f32 };
         let mut sample = interpolate_point(previous, current, fraction);
         (sample.position, sample.pressure) = field.map_or_else(|| self.input.causal().and_then(|s| s.curve_sample(middle.time)).unwrap(), |field| field.sample(middle.time));
-        self.sample_ink = prev_ink.zip(curr_ink).map(|(a, b)| if a == b { b } else { a.lerp(b, fraction, self.space) });
+        self.sample_ink = prev_ink.zip(curr_ink).map(|(a, b)| if a == b { b } else { a.lerp(b, fraction, self.space, self.base_down_ink(brush).1) });
         damage = damage.union(feed(self, sample, brush, output));
         damage.union(self.append_curve_interval(
             previous, current, prev_ink, curr_ink, middle, end, field, tolerance, brush, output, feed,
@@ -2111,11 +2120,11 @@ impl DabGenerator {
         if !is_swept_contact(brush) { return None; }
         if prev.base_ink.is_none() && next_ink.is_none() { return None; }
         let (a, b) = (pose_ink(prev, brush), next_ink.unwrap_or_else(|| StrokeInk::from_brush(brush)));
-        let width = a.diameter != b.diameter;
-        let changed = width
+        let anchor = a.diameter != b.diameter || (brush.supports_live_hardness() && a.tip != b.tip);
+        let changed = anchor
             || a.flow.clamp(0.0, 1.0) != b.flow.clamp(0.0, 1.0)
             || (self.allow_tip_colors && brush.follows_live_color() && !colors_equal(a, b, brush));
-        changed.then_some(width)
+        changed.then_some(anchor)
     }
 
     fn feed_point(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
@@ -2179,7 +2188,8 @@ impl DabGenerator {
                 {
                     if is_uniform_dry(brush) && !self.uniform_changing && current.base_ink.is_some()
                         && (pose_flow(current, brush) != brush.flow.clamp(0., 1.)
-                            || !colors_equal(pose_ink(current, brush), StrokeInk::from_brush(brush), brush))
+                            || !colors_equal(pose_ink(current, brush), StrokeInk::from_brush(brush), brush)
+                            || (brush.supports_live_hardness() && !pose_ink(current, brush).tip.is_empty()))
                     {
                         self.uniform_changing = true;
                     }
@@ -2356,6 +2366,10 @@ impl DabGenerator {
             let di = if last.stroke_distance <= start.stroke_distance { li } else { si };
             !colors_equal(ci, si, brush) || !colors_equal(ci, di, brush)
         };
+        let tip_changed = any_live_ink && brush.supports_live_hardness() && {
+            let (st, lt, ct) = (pose_ink(start, brush).tip, pose_ink(last, brush).tip, pose_ink(current, brush).tip);
+            ct != st || ct != lt
+        };
         let tilt_change = (current.point.tilt[0] - start.point.tilt[0])
             .hypot(current.point.tilt[1] - start.point.tilt[1]);
         let twist_change = (current.point.twist - start.point.twist + std::f32::consts::PI)
@@ -2364,6 +2378,7 @@ impl DabGenerator {
             || size_change > tolerance
             || flow_changed
             || color_changed
+            || tip_changed
             || tilt_change > 0.04
             || twist_change.abs() > 0.04;
         if (error2 > path_tolerance.powi(2) || pose_changed)
@@ -2410,9 +2425,10 @@ impl DabGenerator {
                 return;
             }
             if uniform && !self.uniform_changing && any_live_ink
-                && (flow_changed || color_changed
+                && (flow_changed || color_changed || tip_changed
                     || current_flow != brush.flow.clamp(0., 1.)
-                    || !colors_equal(pose_ink(current, brush), StrokeInk::from_brush(brush), brush))
+                    || !colors_equal(pose_ink(current, brush), StrokeInk::from_brush(brush), brush)
+                    || (brush.supports_live_hardness() && !pose_ink(current, brush).tip.is_empty()))
             {
                 self.uniform_changing = true;
             }
@@ -2918,7 +2934,7 @@ impl DabGenerator {
             diameter: inputs.diameter,
             opacity: 1.,
             flow: 1.,
-            hardness: brush.hardness,
+            hardness: self.pose_hardness(inputs.point, brush),
             spacing: brush.spacing,
             aspect: brush.aspect,
             rotation: brush.angle_radians,
@@ -3151,7 +3167,7 @@ impl DabGenerator {
         } else {
             (strength, point.point.pressure)
         };
-        let hardness = finite_or(values.hardness, brush.hardness)
+        let hardness = finite_or(values.hardness, self.pose_hardness(point, brush))
             .clamp(0., if liquify { layer_core::liquify::MAX_HARDNESS } else { 1. });
         let deformation = values.deform_strength.clamp(0., 1.);
         let [held_tilt, held_seed] = if self.contact_link == ContactLink::Motion { [0.; 2] }
@@ -3836,7 +3852,7 @@ fn chord_arc_length(
 ) -> (f32, f32) {
     let clen = (p2.position().x - p1.position().x).hypot(p2.position().y - p1.position().y);
     let pieces = if clen.is_finite() { ((clen / 4.0).ceil() as usize).clamp(1, 64) } else { 1 };
-    let (down, mut prev, mut prev_ink, mut arc, mut phase) =
+    let ((down, dh), mut prev, mut prev_ink, mut arc, mut phase) =
         (stroke.base_down_ink(brush), p1.position(), p1.base_ink, p1.stroke_distance, p1.stroke_diameters);
     for i in 1..=pieces {
         let t = i as f32 / pieces as f32;
@@ -3849,7 +3865,7 @@ fn chord_arc_length(
         arc += l;
         if stroke.size_changed {
             let to_ink = (p1.base_ink.is_some() || p2.base_ink.is_some())
-                .then(|| p1.base_ink.unwrap_or(down).lerp(p2.base_ink.unwrap_or(down), t, stroke.space));
+                .then(|| p1.base_ink.unwrap_or(down).lerp(p2.base_ink.unwrap_or(down), t, stroke.space, dh));
             phase += stroke.phase_credit(prev_ink, to_ink, l, brush);
             prev_ink = to_ink;
         }
@@ -4295,7 +4311,7 @@ fn lerp_stroke_point(a: StrokePoint, b: StrokePoint, t: f32, elapsed_micros: u32
     }
 }
 
-fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f32, dir: f32, (down, space): (StrokeInk, RgbSpace)) -> DynamicPoint {
+fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f32, dir: f32, ((down, dh), space): ((StrokeInk, f32), RgbSpace)) -> DynamicPoint {
     DynamicPoint {
         point: lerp_stroke_point(a.point, b.point, t, elapsed, twist),
         response_lanes: std::array::from_fn(|i| mix(a.response_lanes[i], b.response_lanes[i], t)),
@@ -4304,7 +4320,7 @@ fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f
         direction_unwrapped: mix(a.direction_unwrapped, b.direction_unwrapped, t),
         stroke_distance: mix(a.stroke_distance, b.stroke_distance, t),
         stroke_diameters: mix(a.stroke_diameters, b.stroke_diameters, t),
-        base_ink: if a.base_ink.is_none() && b.base_ink.is_none() { None } else { Some(a.base_ink.unwrap_or(down).lerp(b.base_ink.unwrap_or(down), t, space)) },
+        base_ink: if a.base_ink.is_none() && b.base_ink.is_none() { None } else { Some(a.base_ink.unwrap_or(down).lerp(b.base_ink.unwrap_or(down), t, space, dh)) },
     }
 }
 
@@ -4314,13 +4330,13 @@ pub(crate) fn interpolate_point(a: StrokePoint, b: StrokePoint, t: f32) -> Strok
     lerp_stroke_point(a, b, t, elapsed, mix_angle(a.twist, b.twist, t, std::f32::consts::TAU))
 }
 
-fn interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: StrokeInk, space: RgbSpace) -> DynamicPoint {
+fn interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: (StrokeInk, f32), space: RgbSpace) -> DynamicPoint {
     let elapsed = mix(a.point.elapsed_micros as f32, b.point.elapsed_micros as f32, t) as u32;
     lerp_dynamic(a, b, t, elapsed, mix_angle(a.point.twist, b.point.twist, t, std::f32::consts::TAU),
         mix_angle(a.direction_turns, b.direction_turns, t, 1.0), (down, space))
 }
 
-fn ordered_interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: StrokeInk, space: RgbSpace) -> DynamicPoint {
+fn ordered_interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: (StrokeInk, f32), space: RgbSpace) -> DynamicPoint {
     if t <= 0.0 { return a; }
     let (la, lb) = (a.point.tilt[0].hypot(a.point.tilt[1]), b.point.tilt[0].hypot(b.point.tilt[1]));
     let lean = mix(la, lb, t);
@@ -7882,7 +7898,7 @@ mod tests {
                 ink_map: Some(crate::live_edit::LiveInkMap {
                     ref_diameter: down.diameter, ref_flow: down.flow,
                     req_diameter: down.diameter, req_flow: down.flow,
-                    down_scale: 1.0, req_scale: 1.0,
+                    down_scale: 1.0, req_scale: 1.0, tip_overrides: 0,
                 }),
                 seed_stroke_id: StrokeId(530 + u64::from(with_secondary)),
                 brush: edited,

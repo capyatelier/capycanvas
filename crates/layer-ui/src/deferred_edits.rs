@@ -72,6 +72,7 @@ impl InkPatch {
         layer_core::StrokeInk {
             diameter: self.diameter.unwrap_or(base.diameter), flow: self.flow.unwrap_or(base.flow),
             color: self.color.unwrap_or(base.color), secondary: self.secondary.unwrap_or(base.secondary),
+            tip: base.tip,
         }
     }
 }
@@ -91,7 +92,7 @@ pub(super) fn selection_ink_field(canvas_tool: LayerCanvasTool, selection_mask: 
 }
 pub(super) fn paints_selection_mask(canvas_tool: LayerCanvasTool, selection_mask: bool) -> bool { canvas_tool == LayerCanvasTool::Paint && selection_mask }
 pub(super) fn selection_seed_ink(size: f32) -> layer_core::StrokeInk {
-    layer_core::StrokeInk { diameter: size, flow: 1.0, color: [1.; 4], secondary: [1.; 4] }
+    layer_core::StrokeInk { diameter: size, flow: 1.0, color: [1.; 4], secondary: [1.; 4], tip: Default::default() }
 }
 fn mask_seed_ink(brush: &layer_core::BrushSnapshot) -> layer_core::StrokeInk { layer_core::StrokeInk { color: [1.; 4], ..layer_core::StrokeInk::from_brush(brush) } }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1083,7 +1084,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let ink = layer_core::StrokeInk::from_brush(self.engine.configured_brush());
             (ink.diameter, ink.flow)
         } else { (base.diameter, base.flow) };
-        layer_core::StrokeInk { diameter, flow, color, secondary }
+        layer_core::StrokeInk { diameter, flow, color, secondary, tip: base.tip }
     }
     fn diff_composed_ink(&self, target: Option<(u32, bool)>, meta: StrokeInkMeta, obs: &mut layer_core::StrokeInk) -> InkPatch {
         let next = self.composed_ink(target, meta, &self.state.colors, *obs);

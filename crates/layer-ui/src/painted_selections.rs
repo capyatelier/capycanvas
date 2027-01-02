@@ -662,7 +662,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let sample_ink = (matches!(event.phase, PenPhase::Move | PenPhase::Up) && matched_live)
             .then_some(ink).flatten()
             .map(|mut v| {
-                if gesture.snap.is_some() { v.diameter = (v.diameter * painted_looks::PAINTED_SHARE).max(1.2); }
+                if gesture.snap.is_some() { v.diameter = (v.diameter * painted_looks::PAINTED_SHARE).max(1.2); v.tip = Default::default(); }
                 v
             });
         let areas = gesture.stroke.push_with_ink(event, dabs, sample_ink);

@@ -2351,7 +2351,7 @@ fn live_edit_rework_oversize_wet_tiny_flow_edge_on_lift_and_512_mask() {
         let renderer = WgpuRasterizer::new_native_headless(color).unwrap();
         let (producer, consumer) = input_queue(256);
         let engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
-        (producer, engine)
+        (producer, Box::new(engine))
     };
     let common_events = |pressures: &[f32]| -> Vec<PenEvent> {
         let last = pressures.len() - 1;
@@ -4787,7 +4787,7 @@ fn wet_stamp_live_size_strength_pigment_pickup_smear_secondary_frame_cut_mirror_
     set_brush_with_contact(&mut sme, smear.clone(), 13);
     for (i, (ph, y, ink)) in [
         (PenPhase::Down, 360.0, None),
-        (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { diameter: 64.0, flow: 0.9, color: red, secondary: green })),
+        (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { diameter: 64.0, flow: 0.9, color: red, secondary: green, tip: Default::default() })),
         (PenPhase::Up, 180.0, None),
     ].into_iter().enumerate() {
         let ev = ev_at(400 + i as u64, ph, 384.0, y, 100 + i as u64 * 16);
@@ -5242,4 +5242,128 @@ fn wet_second_live_split_tail_rebuild_worker_amendment_identity_cancel_undo_redo
     let re_target = SourceTarget::Paint(reopened.artwork.paint.iter().next().unwrap().0);
     let (_, re_eng) = make_engine(reopened);
     assert_tiles_eq(&settled_tiles(&re_eng, re_target), &after_gy, "reopen preserves shifted-onto-Down amendment");
+}
+
+#[test]
+fn live_hardness_gpen_and_selection_match_fixed_controls_across_tile_edge() {
+    use layer_core::{StrokeInk, StrokeInkTip};
+
+    let ev_at = |seq: u64, phase: PenPhase, x: f32, y: f32, ms: u64| PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ms * 1_000_000,
+        view_revision: 0,
+        surface_position: Point { x, y },
+        pressure: 1.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        phase,
+        tool: ToolKind::Pen,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    let mut gpen = default_brush(DefaultBrushPreset::GPen);
+    gpen.diameter = 48.0;
+    gpen.hardness = 1.0;
+    gpen.flow = 1.0;
+    gpen.stabilization.strength = 0.0;
+    gpen.taper.mode = layer_core::TaperMode::Off;
+    gpen.mappings = Arc::from([]);
+    gpen.color_rgba_linear = [0.0, 0.0, 0.0, 1.0];
+
+    let run_gpen = |hardness_mid: Option<f32>, base_h: f32| {
+        let mut b = gpen.clone();
+        b.hardness = base_h;
+        let down = StrokeInk::from_brush(&b);
+        let (mut prod, mut eng) = make_engine(empty_document(SampleDepth::U8));
+        let tid = eng.document().working.target.unwrap();
+        let now = drive_until_settled(&mut eng, 50_000_000);
+        set_brush_with_contact(&mut eng, b, 51);
+        for (i, (ph, x, tip)) in [
+            (PenPhase::Down, 100.0, None),
+            (PenPhase::Move, 180.0, None),
+            (PenPhase::Move, 210.0, hardness_mid.map(StrokeInkTip::with_hardness)),
+            (PenPhase::Move, 330.0, hardness_mid.map(StrokeInkTip::with_hardness)),
+            (PenPhase::Move, 380.0, hardness_mid.map(|_| StrokeInkTip::with_hardness(base_h))),
+            (PenPhase::Up, 480.0, hardness_mid.map(|_| StrokeInkTip::with_hardness(base_h))),
+        ].into_iter().enumerate() {
+            let ev = ev_at(900 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+            prod.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+            if let Some(t) = tip { eng.queue_ink_change(ev, StrokeInk { tip: t, ..down }); }
+        }
+        let _ = drive_until_settled(&mut eng, now + 200_000_000);
+        settled_tiles(&eng, tid)
+    };
+    let varied = run_gpen(Some(0.0), 1.0);
+    let fixed_hard = run_gpen(None, 1.0);
+    let fixed_soft = run_gpen(None, 0.0);
+    let alpha_at = |tiles: &BTreeMap<TileKey, Vec<u8>>, x: u32, y: u32| -> u8 {
+        let key = TileKey { plane: RasterPlane::Color, coordinate: [x / 256, y / 256] };
+        tiles.get(&key).map_or(0, |b| b[(((y % 256) * 256 + (x % 256)) * 4 + 3) as usize])
+    };
+    let rim_diff = |a: &BTreeMap<TileKey, Vec<u8>>, b: &BTreeMap<TileKey, Vec<u8>>, x: u32| -> u32 {
+        (220..292).map(|y| alpha_at(a, x, y).abs_diff(alpha_at(b, x, y)) as u32).sum()
+    };
+    assert!(rim_diff(&varied, &fixed_hard, 130) <= 4, "hard start matches fixed hard control");
+    assert!(rim_diff(&varied, &fixed_soft, 255) <= 4, "soft middle left of tile edge matches fixed soft control");
+    assert!(rim_diff(&varied, &fixed_soft, 256) <= 4, "soft middle right of tile edge matches fixed soft control");
+    assert!(rim_diff(&varied, &fixed_hard, 256) > 200, "soft middle differs clearly from fixed hard");
+    assert!(rim_diff(&varied, &fixed_hard, 430) <= 4, "returned hard end matches fixed hard control");
+
+    let run_sel = |mid_h: Option<f32>, base_h: f32| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let doc = empty_document(SampleDepth::U8);
+        crate::test_support::submit_settled(
+            &mut r,
+            layer_render::FramePacket {
+                reset_layers: true,
+                ..crate::test_support::packet(doc.scene(), EXTENT)
+            },
+        );
+        let mut sb = layer_core::BrushSnapshot { diameter: 48.0, hardness: base_h, flow: 1.0, spacing: 0.15, ..Default::default() };
+        sb.stabilization.strength = 0.0;
+        let sdown = StrokeInk::from_brush(&sb);
+        let mut stroke = layer_engine::SelectionStroke::new(51, sb, ViewTransform::IDENTITY, layer_engine::PressureCurve::default(), None, None);
+        let mut dabs = Vec::new();
+        for (i, (ph, x, tip)) in [
+            (PenPhase::Down, 100.0, None),
+            (PenPhase::Move, 180.0, None),
+            (PenPhase::Move, 210.0, mid_h.map(StrokeInkTip::with_hardness)),
+            (PenPhase::Move, 330.0, mid_h.map(StrokeInkTip::with_hardness)),
+            (PenPhase::Move, 380.0, mid_h.map(|_| StrokeInkTip::with_hardness(base_h))),
+            (PenPhase::Up, 480.0, mid_h.map(|_| StrokeInkTip::with_hardness(base_h))),
+        ].into_iter().enumerate() {
+            let ev = ev_at(950 + i as u64, ph, x, 256.0, 100 + i as u64 * 16);
+            stroke.push_with_ink(ev, &mut dabs, tip.map(|t| StrokeInk { tip: t, ..sdown }));
+        }
+        let req = layer_render::SelectionPaint {
+            id: 51,
+            before: Arc::new(layer_core::Selection::empty()),
+            mode: layer_render::SelectionPaintMode::Add,
+            opacity: 1.0,
+            gray: 1.0,
+            gradient: None,
+            style: stroke.style(),
+            dabs,
+            enclosed: None,
+            area: None,
+            finish: false,
+            restart: false,
+        };
+        assert!(crate::layer_tests::selection_painting::paint(&mut r, &req).unwrap());
+        crate::layer_tests::selection_painting::receive(&mut r, req)
+    };
+    let s_var = run_sel(Some(0.0), 1.0);
+    let s_hard = run_sel(None, 1.0);
+    let s_soft = run_sel(None, 0.0);
+    let sel_diff = |a: &layer_core::Selection, b: &layer_core::Selection, x: u32| -> u32 {
+        (220..292).map(|y| crate::layer_tests::selection_painting::value(a, x, y).abs_diff(crate::layer_tests::selection_painting::value(b, x, y)) as u32).sum()
+    };
+    assert!(sel_diff(&s_var, &s_hard, 130) <= 4, "selection hard start matches fixed hard");
+    assert!(sel_diff(&s_var, &s_soft, 255) <= 4, "selection soft middle left of tile edge matches fixed soft");
+    assert!(sel_diff(&s_var, &s_soft, 256) <= 4, "selection soft middle right of tile edge matches fixed soft");
+    assert!(sel_diff(&s_var, &s_hard, 256) > 200, "selection soft middle differs from fixed hard");
+    assert!(sel_diff(&s_var, &s_hard, 430) <= 4, "selection returned end matches fixed hard");
 }

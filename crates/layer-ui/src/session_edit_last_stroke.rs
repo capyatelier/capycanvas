@@ -10,6 +10,10 @@ const LAST_STROKE_OUTLINE_DURATION_NS: u64 = 450_000_000;
 const SESSION_GESTURE_PREFIX: u64 = 0x01 << 56;
 const ZERO_SETTING_STREAM: u64 = u64::MAX - 256;
 
+fn tip_override_mask<'a>(edits: impl IntoIterator<Item = &'a str>) -> u8 {
+    edits.into_iter().fold(0, |mask, id| mask | if id == "hardness" { layer_core::StrokeInkTip::HARDNESS } else { 0 })
+}
+
 type RulePlace = (TipTarget, layer_core::BrushTarget, layer_core::BrushSensor, usize);
 type ResolvedMappingCurve = (RulePlace, layer_core::BrushCurve);
 
@@ -462,6 +466,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let size_and_flow = ["size", "flow"].map(|id| {
             spec.edits.iter().rev().find(|(edited, _)| edited == id).map(|&(_, value)| value)
         });
+        let tip_overrides = tip_override_mask(spec.edits.iter().map(|(id, _)| id.as_str()));
         let delta = LiveBrushDelta {
             base_preset: self.state.brush.base,
             edits: spec.edits,
@@ -477,8 +482,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             resolved_curves: mapping_curves_from(configured),
         };
         let apply = Box::new(move |accepted: &BrushSnapshot| delta.apply(accepted));
-        let edit = if size_and_flow.iter().any(Option::is_some) {
-            LiveBrushEdit::Request { size_and_flow, apply }
+        let edit = if size_and_flow.iter().any(Option::is_some) || tip_overrides != 0 {
+            LiveBrushEdit::Request { size_and_flow, tip_overrides, apply }
         } else {
             LiveBrushEdit::Apply(apply)
         };
@@ -654,11 +659,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(if id == "size" { size } else { flow })
     }
 
+    pub(crate) fn live_edit_varies_tip(&self, id: &str) -> bool {
+        let bit = tip_override_mask([id]);
+        bit != 0
+            && self.edit_last_stroke.enabled
+            && self.engine.live_edit_preset_id() == Some(self.state.brush.preset)
+            && (bit & self.engine.live_edit_varying_tip_mask() != 0)
+    }
+
     fn live_brush_redraws(&self, setting_id: &str, before_value: f32, value: f32, target_generation: Option<u64>) -> bool {
         if target_generation.is_none() || self.engine.live_edit_target_generation() != target_generation { return false; }
         let Some(accepted) = self.engine.live_edit_accepted_brush() else { return true; };
         let drawn_value = tool_settings::value(accepted, setting_id).unwrap_or(before_value);
-        (value - drawn_value).abs() > f32::EPSILON || self.engine.live_edit_settle_pending()
+        (value - drawn_value).abs() > f32::EPSILON
+            || self.engine.live_edit_settle_pending()
+            || (tip_override_mask([setting_id]) & self.engine.live_edit_varying_tip_mask() != 0)
     }
 
     fn live_brush_edit_for(&self, preset: u32, edits: tool_settings::SettingEdits) -> Option<LiveBrushEdit> {
@@ -666,7 +681,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             let base_preset = self.state.brush.base;
             let resolved_curves = mapping_curves_from(self.engine.configured_brush());
             let size_and_flow = ["size", "flow"].map(|id| edits.iter().find(|(edited, _)| edited == id).map(|&(_, value)| value));
-            LiveBrushEdit::Request { size_and_flow, apply: Box::new(move |accepted| apply_setting_edits(base_preset, accepted, &edits, None, &resolved_curves)) }
+            let tip_overrides = tip_override_mask(edits.iter().map(|(id, _)| id.as_str()));
+            LiveBrushEdit::Request { size_and_flow, tip_overrides, apply: Box::new(move |accepted| apply_setting_edits(base_preset, accepted, &edits, None, &resolved_curves)) }
         })
     }
 

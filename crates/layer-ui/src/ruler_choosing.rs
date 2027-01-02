@@ -1941,7 +1941,7 @@ mod tests {
             ]);
             let mid = [start[0], 620.];
             let end = [start[0], 545.];
-            let wider = layer_core::StrokeInk { diameter: later_diameter, flow: 1., color: [0., 0., 0., 1.], secondary: [0., 0., 0., 1.] };
+            let wider = layer_core::StrokeInk { diameter: later_diameter, flow: 1., color: [0., 0., 0., 1.], secondary: [0., 0., 0., 1.], tip: Default::default() };
             ve.vector_erase_pen(pen_event_at(&ve, 20, PenPhase::Down, start, t0, 0.7, SampleFlags::PRIMARY), None, VectorEraser::WholePaths, None).unwrap();
             ve.vector_erase_pen(pen_event_at(&ve, 21, PenPhase::Move, mid, t0 + 10_000_000, 0.75, SampleFlags::PRIMARY), None, VectorEraser::WholePaths, None).unwrap();
             ve.sync_vector_erase().unwrap();

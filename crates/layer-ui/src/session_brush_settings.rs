@@ -253,7 +253,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     let default = tool_settings::value(&self.tools.defaults_of(preset, id, layer_core::color::RgbSpace::Srgb)?, id);
                     let resets_preset = edits.iter().any(|(edited, _)| edited == id);
-                    let drawn_default = default.filter(|default| !resets_preset && self.live_edit_requested_value(id).is_some_and(|cur| cur != *default));
+                    let drawn_default = default.filter(|default| !resets_preset
+                        && (self.live_edit_requested_value(id).is_some_and(|cur| cur != *default) || self.live_edit_varies_tip(id)));
                     self.edit_brush_with_curve_reset(
                         edits.iter().map(|(id, value)| (id.as_str(), *value)),
                         if curves_reset { curve_keys } else { Vec::new() },

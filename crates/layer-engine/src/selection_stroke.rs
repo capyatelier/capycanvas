@@ -113,6 +113,7 @@ impl SelectionStroke {
         if !self.brush.has_strength_scaled_cutoff() && raw.flow.is_finite() {
             next.flow = raw.flow.clamp(0.0, 1.0);
         }
+        next.tip = raw.tip.normalize(&self.brush);
         next
     }
     /// End taper depends on completed path length. The caller replaces the

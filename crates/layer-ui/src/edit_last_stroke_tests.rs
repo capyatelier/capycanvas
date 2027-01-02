@@ -3780,3 +3780,245 @@ fn edit_last_stroke_cutoff_strength_waits_for_next_stroke_and_fresh_edit_scales(
     drain_live_settle(&mut s, 260_000_000);
     assert_eq!(s.engine.backend().recorded_dabs, orig_dabs, "returning to 100% restores original dabs");
 }
+
+#[test]
+fn edit_last_stroke_hardness_variation_overrides_reset_cancel_mixed_and_deferred() {
+    use layer_core::{StrokeInk, StrokeInkTip};
+
+    let draw_varying = |s: &mut UiSession<Recorder>, base_seq: u64, t0: u64| {
+        let down = StrokeInk::from_brush(s.engine.configured_brush());
+        let mk = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2], ts: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: s.state.camera.revision,
+            surface_position: Point { x: pos[0], y: pos[1] }, pressure: 1.0,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+        };
+        s.engine.backend_mut().recorded_dabs.clear();
+        let d0 = mk(s, base_seq, PenPhase::Down, [80.0, 200.0], t0);
+        s.pen(d0);
+        let m1 = mk(s, base_seq + 1, PenPhase::Move, [180.0, 200.0], t0 + 10_000_000);
+        s.pen(m1);
+        s.engine.queue_ink_change(m1, StrokeInk { tip: StrokeInkTip::with_hardness(0.1), ..down });
+        let m1b = mk(s, base_seq + 2, PenPhase::Move, [240.0, 200.0], t0 + 20_000_000);
+        s.pen(m1b);
+        s.engine.queue_ink_change(m1b, StrokeInk { tip: StrokeInkTip::with_hardness(0.1), ..down });
+        let m2 = mk(s, base_seq + 3, PenPhase::Move, [300.0, 200.0], t0 + 30_000_000);
+        s.pen(m2);
+        s.engine.queue_ink_change(m2, StrokeInk { tip: StrokeInkTip::with_hardness(1.0), ..down });
+        let u3 = mk(s, base_seq + 4, PenPhase::Up, [360.0, 200.0], t0 + 40_000_000);
+        s.pen(u3);
+        live_frame(s, t0 + 60_000_000);
+        live_frame(s, t0 + 76_000_000);
+    };
+
+    let mut s = make_even_pen_session(false);
+    s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    let default_h = s.engine.configured_brush().hardness;
+    draw_varying(&mut s, 1, 10_000_000);
+    let orig = s.engine.backend().recorded_dabs.clone();
+    assert!(orig.iter().any(|d| (d.hardness - 0.1).abs() < 1e-3) && (orig.last().unwrap().hardness - 1.0).abs() < 1e-3);
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), StrokeInkTip::HARDNESS);
+
+    press_setting(&mut s, 601, "size");
+    move_setting(&mut s, 601, "size", 36.0);
+    release_setting(&mut s, 601, "size", Some(36.0));
+    s.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut s, 120_000_000);
+    let sized = s.engine.backend().recorded_dabs.clone();
+    assert!(sized.iter().any(|d| (d.hardness - 0.1).abs() < 1e-3) && sized.iter().any(|d| (d.radii[0] * 2.0 - 36.0).abs() < 1.0), "Size alone preserves hardness variation");
+
+    s.engine.backend_mut().recorded_dabs.clear();
+    s.engine.settle_last_stroke(layer_engine::LiveBrushEdit::ink_color(false, [0.1, 0.2, 0.9]));
+    drain_live_settle(&mut s, 200_000_000);
+    assert!(s.engine.backend().recorded_dabs.iter().any(|d| (d.hardness - 0.1).abs() < 1e-3), "wheel InkColor preserves hardness variation");
+
+    let settles_before_click = s.engine.backend().live_settle_submits;
+    press_setting(&mut s, 602, "hardness");
+    release_setting(&mut s, 602, "hardness", None);
+    drain_live_settle(&mut s, 260_000_000);
+    assert_eq!(s.engine.backend().live_settle_submits, settles_before_click, "click without value keeps variation");
+
+    press_setting(&mut s, 603, "hardness");
+    move_setting(&mut s, 603, "hardness", 0.4);
+    live_frame(&mut s, 280_000_000);
+    s.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(603))).unwrap();
+    live_frame(&mut s, 300_000_000);
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), StrokeInkTip::HARDNESS, "Cancel preview preserves varying bits");
+
+    s.engine.backend_mut().hold_captures = true;
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "hardness".into() } }).unwrap();
+    let now = run_until_settle_is_held(&mut s, 340_000_000);
+    answer_held_settle(&mut s, false);
+    drain_live_settle(&mut s, now);
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), StrokeInkTip::HARDNESS, "refused Reset preserves varying bits");
+
+    let history_before = s.brush_history.latest_step_id();
+    s.engine.backend_mut().recorded_dabs.clear();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "hardness".into() } }).unwrap();
+    drain_live_settle(&mut s, now + 120_000_000);
+    let after_reset = s.engine.backend().recorded_dabs.clone();
+    assert!(!after_reset.is_empty() && after_reset.iter().all(|d| (d.hardness - default_h).abs() < 1e-4), "Reset flattens varying hardness to default");
+    assert_eq!(s.brush_history.latest_step_id(), history_before, "Reset at preset default adds no brush history");
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), 0);
+
+    s.engine.backend_mut().recorded_dabs.clear();
+    s.engine.settle_last_stroke(layer_engine::LiveBrushEdit::ink_color(false, [0.9, 0.2, 0.1]));
+    drain_live_settle(&mut s, now + 220_000_000);
+    assert!(s.engine.backend().recorded_dabs.iter().all(|d| (d.hardness - default_h).abs() < 1e-4), "recolor after Reset keeps flattened hardness");
+
+    let mut s2 = make_even_pen_session(false);
+    s2.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    let default_h2 = s2.engine.configured_brush().hardness;
+    draw_varying(&mut s2, 10, 10_000_000);
+    let h_step = s2.brush_history.latest_step_id();
+    press_setting(&mut s2, 701, "hardness");
+    release_setting(&mut s2, 701, "hardness", Some(default_h2));
+    s2.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut s2, 120_000_000);
+    assert!(s2.engine.backend().recorded_dabs.iter().all(|d| (d.hardness - default_h2).abs() < 1e-4), "explicit equal value flattens varying hardness");
+    assert_eq!(s2.brush_history.latest_step_id(), h_step, "explicit equal value writes no preset history");
+
+    let mut s3 = make_even_pen_session(false);
+    s3.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    draw_varying(&mut s3, 20, 10_000_000);
+    press_setting(&mut s3, 710, "hardness");
+    move_setting(&mut s3, 710, "hardness", 0.35);
+    release_setting(&mut s3, 710, "hardness", Some(0.35));
+    drain_live_settle(&mut s3, 120_000_000);
+    press_setting(&mut s3, 711, "size");
+    move_setting(&mut s3, 711, "size", 28.0);
+    release_setting(&mut s3, 711, "size", Some(28.0));
+    s3.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut s3, 220_000_000);
+    assert!(s3.engine.backend().recorded_dabs.iter().all(|d| (d.hardness - 0.35).abs() < 1e-4), "Hardness then Size keeps accepted Hardness override");
+
+    let mut s4 = make_even_pen_session(false);
+    s4.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    draw_varying(&mut s4, 30, 10_000_000);
+    s4.engine.backend_mut().recorded_dabs.clear();
+    s4.on_live_brush_settings_and_curves_edited(vec![("size".into(), 30.0), ("hardness".into(), 0.5)], None, Vec::new());
+    assert_eq!(s4.live_edit_requested_value("size"), Some(30.0), "mixed Size+Hardness preserves Size hint");
+    drain_live_settle(&mut s4, 120_000_000);
+    assert!(s4.engine.backend().recorded_dabs.iter().all(|d| (d.hardness - 0.5).abs() < 1e-4), "mixed Size+Hardness overrides hardness");
+
+    let mut s5 = make_even_pen_session(false);
+    s5.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    draw_varying(&mut s5, 40, 10_000_000);
+    s5.engine.backend_mut().recorded_dabs.clear();
+    s5.on_live_brush_settings_edited(vec![("opacity".into(), 0.6)], None);
+    drain_live_settle(&mut s5, 120_000_000);
+    assert!(s5.engine.backend().recorded_dabs.iter().any(|d| (d.hardness - 0.1).abs() < 1e-3), "ordinary Apply keeps hardness variation");
+
+    s5.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.5 }).unwrap();
+    drain_live_settle(&mut s5, 160_000_000);
+    s5.engine.backend_mut().recorded_dabs.clear();
+    s5.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+    drain_live_settle(&mut s5, 180_000_000);
+    assert!(s5.engine.backend().recorded_dabs.iter().any(|d| (d.hardness - 0.1).abs() < 1e-3), "unrelated partial Undo keeps hardness variation");
+    s5.engine.backend_mut().recorded_dabs.clear();
+    s5.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo }).unwrap();
+    drain_live_settle(&mut s5, 200_000_000);
+    assert!(s5.engine.backend().recorded_dabs.iter().any(|d| (d.hardness - 0.1).abs() < 1e-3), "unrelated partial Redo keeps hardness variation");
+
+    s5.engine.backend_mut().recorded_dabs.clear();
+    let mut rep_b = s5.engine.configured_brush().clone();
+    rep_b.hardness = 0.7;
+    s5.engine.settle_last_stroke(layer_engine::LiveBrushEdit::replace(rep_b));
+    drain_live_settle(&mut s5, 220_000_000);
+    assert!(s5.engine.backend().recorded_dabs.iter().all(|d| (d.hardness - 0.7).abs() < 1e-4), "full Replace replaces hardness variation");
+
+    let mut s6 = make_even_pen_session(false);
+    select_dry_paintbrush(&mut s6);
+    s6.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+    s6.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    s6.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(crate::tool_settings::SECOND_MODE_WASH) }).unwrap();
+    draw_varying(&mut s6, 50, 10_000_000);
+    s6.engine.backend_mut().recorded_dabs.clear();
+    s6.on_live_brush_curve_edited(crate::BrushCurveKey::Input(crate::PenInput::Pressure), vec![[0.0, 0.0], [0.5, 0.7], [1.0, 1.0]], false, 901);
+    drain_live_settle(&mut s6, 120_000_000);
+    assert!(s6.engine.backend().recorded_dabs.iter().any(|d| !d.is_second_tip() && (d.hardness - 0.1).abs() < 1e-3), "curve edit alone keeps hardness variation");
+
+    s6.engine.backend_mut().recorded_dabs.clear();
+    s6.on_live_brush_settings_edited(vec![("second_hardness".into(), 0.2)], None);
+    drain_live_settle(&mut s6, 220_000_000);
+    assert!(s6.engine.backend().recorded_dabs.iter().any(|d| !d.is_second_tip() && (d.hardness - 0.1).abs() < 1e-3), "secondary hardness edit keeps primary variation");
+    assert!(s6.engine.backend().recorded_dabs.iter().any(|d| d.is_second_tip() && (d.hardness - 0.2).abs() < 1e-3), "secondary hardness edit updates second tip");
+
+    s6.engine.backend_mut().recorded_dabs.clear();
+    s6.on_live_brush_settings_and_curves_edited(
+        vec![("hardness".into(), 0.4)],
+        None,
+        vec![crate::BrushCurveKey::Input(crate::PenInput::Pressure)],
+    );
+    drain_live_settle(&mut s6, 320_000_000);
+    assert!(s6.engine.backend().recorded_dabs.iter().filter(|d| !d.is_second_tip()).all(|d| (d.hardness - 0.4).abs() < 1e-4), "curve plus primary tip overrides hardness");
+
+    let mut s7 = make_even_pen_session(false);
+    s7.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    draw_varying(&mut s7, 60, 10_000_000);
+    s7.engine.backend_mut().hold_captures = true;
+    press_setting(&mut s7, 720, "size");
+    release_setting(&mut s7, 720, "size", Some(28.0));
+    let t_hold = run_until_settle_is_held(&mut s7, 120_000_000);
+    press_setting(&mut s7, 721, "hardness");
+    move_setting(&mut s7, 721, "hardness", 0.3);
+    answer_held_settle(&mut s7, true);
+    s7.engine.backend_mut().hold_captures = false;
+    s7.engine.backend_mut().recorded_dabs.clear();
+    live_frame(&mut s7, t_hold + 16_000_000);
+    live_frame(&mut s7, t_hold + 32_000_000);
+    assert!(s7.engine.backend().recorded_dabs.iter().all(|d| (d.hardness - 0.3).abs() < 1e-4), "deferred preview carries hardness override");
+    s7.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(721))).unwrap();
+    live_frame(&mut s7, t_hold + 48_000_000);
+    assert_eq!(s7.engine.live_edit_varying_tip_mask(), StrokeInkTip::HARDNESS, "canceling deferred preview keeps accepted bits");
+
+    let mk = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2], ts: u64| PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: s.state.camera.revision,
+        surface_position: Point { x: pos[0], y: pos[1] }, pressure: 1.0,
+        tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+        tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+    };
+    let mut sv = make_even_pen_session(false);
+    sv.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    let def_h = sv.engine.configured_brush().hardness;
+    let down = StrokeInk::from_brush(sv.engine.configured_brush());
+    sv.pen(mk(&sv, 1, PenPhase::Down, [80.0, 200.0], 10_000_000));
+    let m1 = mk(&sv, 2, PenPhase::Move, [180.0, 200.0], 20_000_000);
+    sv.pen(m1);
+    sv.engine.queue_ink_change(m1, StrokeInk { tip: StrokeInkTip::with_hardness(0.1), ..down });
+    let m2 = mk(&sv, 3, PenPhase::Move, [280.0, 200.0], 30_000_000);
+    sv.pen(m2);
+    sv.engine.queue_ink_change(m2, StrokeInk { tip: StrokeInkTip::with_hardness(1.0), ..down });
+    sv.pen(mk(&sv, 4, PenPhase::Up, [340.0, 200.0], 40_000_000));
+    let sv_step = sv.brush_history.latest_step_id();
+    sv.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "hardness".into() } }).unwrap();
+    live_frame(&mut sv, 60_000_000);
+    sv.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut sv, 76_000_000);
+    let sv_dabs = sv.engine.backend().recorded_dabs.clone();
+    assert_eq!(sv.engine.backend().live_settle_submits, 1, "provisional Reset settles once");
+    assert!(!sv_dabs.is_empty() && sv_dabs.iter().all(|d| (d.hardness - def_h).abs() < 1e-4), "provisional Reset right after Up flattens varying line");
+    assert_eq!(sv.brush_history.latest_step_id(), sv_step);
+    assert_eq!(sv.engine.live_edit_varying_tip_mask(), 0);
+
+    let run_const = |do_reset: bool| {
+        let mut sc = make_even_pen_session(false);
+        sc.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        let step = sc.brush_history.latest_step_id();
+        sc.pen(mk(&sc, 1, PenPhase::Down, [80.0, 200.0], 10_000_000));
+        sc.pen(mk(&sc, 2, PenPhase::Move, [180.0, 200.0], 20_000_000));
+        sc.pen(mk(&sc, 3, PenPhase::Move, [280.0, 200.0], 30_000_000));
+        sc.pen(mk(&sc, 4, PenPhase::Up, [340.0, 200.0], 40_000_000));
+        if do_reset {
+            sc.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "hardness".into() } }).unwrap();
+        }
+        live_frame(&mut sc, 60_000_000);
+        drain_live_settle(&mut sc, 76_000_000);
+        let dabs = sc.engine.backend().recorded_dabs.clone();
+        (dabs, sc.engine.configured_brush().hardness, sc.brush_history.latest_step_id() == step, sc.engine.undo_len(), sc.tools.overrides.get(&sc.state.brush.preset).and_then(|m| m.get("hardness")).copied())
+    };
+    let (base_dabs, base_h, base_hist, base_undo, base_ov) = run_const(false);
+    let (rst_dabs, rst_h, rst_hist, rst_undo, rst_ov) = run_const(true);
+    assert!(rst_dabs.ends_with(&base_dabs), "provisional Reset on constant line leaves picture identical");
+    assert_eq!((rst_h, rst_hist, rst_undo, rst_ov), (base_h, base_hist, base_undo, base_ov), "provisional Reset on constant line leaves preset and Undo history unchanged");
+}

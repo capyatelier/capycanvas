@@ -198,12 +198,15 @@ fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
             }
             Record::Raw { delivery_ns, event, transform, .. } => raw.push((delivery_ns, event, transform)),
             Record::Ink { contact, ordinal, ink } => { inks.entry((contact, ordinal)).or_default().0 = Some(ink); }
+            Record::InkTip { contact, ordinal, ink, tip } => { inks.entry((contact, ordinal)).or_default().0 = Some(layer_core::StrokeInk { tip, ..ink }); }
             Record::TimedInk { contact, ordinal, silence_micros, entry } => {
                 if let Some(entry) = entry { contact_timed.entry(contact).or_default().push(entry); }
-                if silence_micros > 0 {
-                    let slot = &mut inks.entry((contact, ordinal)).or_default().1;
-                    *slot = (*slot).max(silence_micros);
-                }
+                if silence_micros > 0 { let s = &mut inks.entry((contact, ordinal)).or_default().1; *s = (*s).max(silence_micros); }
+            }
+            Record::TimedInkTip { contact, ordinal, silence_micros, mut entry, tip } => {
+                entry.ink.tip = tip;
+                contact_timed.entry(contact).or_default().push(entry);
+                if silence_micros > 0 { let s = &mut inks.entry((contact, ordinal)).or_default().1; *s = (*s).max(silence_micros); }
             }
             _ => {}
         }

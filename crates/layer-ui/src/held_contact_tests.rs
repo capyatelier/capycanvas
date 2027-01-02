@@ -5280,6 +5280,185 @@ fn queued_wash_uses_prepared_brush_and_down_load() {
 }
 
 #[test]
+fn hardness_profile_keeps_prepared_brush_and_worker_style() {
+    use layer_core::{StrokeInk, StrokeInkTip};
+    use layer_engine::{LiveEditDabJob, live_edit_dabs_worker_job};
+
+    let mk = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2], ts: u64| PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ts,
+        view_revision: s.state.camera.revision,
+        surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+        pressure: 1.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        phase,
+        tool: layer_engine::ToolKind::Pen,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    };
+
+    for undo_before_down in [true, false] {
+        let mut s = session(Platform::Gtk);
+        s.renderer_mut().tiled_sources = true;
+        s.engine.set_instant_feedback(layer_engine::InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+        s.frame(1, 1).unwrap();
+        s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 32.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 1.0 }).unwrap();
+        let prepared = s.engine.configured_brush().clone();
+        let prepared_key = layer_render_wgpu::ShaderBrushKey::new(s.engine.document(), &prepared);
+        s.renderer_mut().ready_brush = Some(prepared.clone());
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.4 }).unwrap();
+        settle(&mut s);
+
+        let target = s.engine.document().working.target.unwrap();
+        let before_a = s.engine.document().target_raster(target).unwrap().identity();
+        s.renderer_mut().hold_captures = true;
+        for (seq, ph, pos) in [(1, PenPhase::Down, [80., 120.]), (2, PenPhase::Move, [160., 120.]), (3, PenPhase::Up, [200., 120.])] {
+            let ev = mk(&s, seq, ph, pos, seq * 10_000_000);
+            s.pen(ev);
+        }
+        s.frame(50_000_000, 50_000_000).unwrap();
+        let (_, _, tile_a) = publish_unbacked_held(&mut s);
+        assert!(s.engine.settled_stamp_copy_pending());
+
+        s.renderer_mut().settling = true;
+        s.renderer_mut().painting_unready = true;
+        let expected_down = if undo_before_down { 1.0 } else { 0.7 };
+        if undo_before_down {
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+        } else {
+            s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.7 }).unwrap();
+        }
+        let mut down_brush = prepared.clone();
+        down_brush.hardness = expected_down;
+        let b_down_ink = StrokeInk::from_brush(&down_brush);
+        s.pen(mk(&s, 10, PenPhase::Down, [160., 220.], 400_000_000));
+        if undo_before_down {
+            s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.7 }).unwrap();
+        } else {
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+        }
+
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        s.renderer_mut().settling = false;
+        s.renderer_mut().painting_unready = false;
+        s.frame(420_000_000, 420_000_000).unwrap();
+        assert!(s.engine.has_active_stroke(), "undo_before_down={undo_before_down}: B started while A copy is held");
+        assert!((s.renderer_mut().recorded_dabs[0].hardness - expected_down).abs() < 1e-4, "initial held Down dab uses {expected_down}");
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        for (seq, ph, pos, tip) in [
+            (11, PenPhase::Move, [220., 220.], Some(StrokeInkTip::with_hardness(0.0))),
+            (12, PenPhase::Move, [270., 220.], Some(StrokeInkTip::with_hardness(0.0))),
+            (13, PenPhase::Move, [330., 220.], Some(StrokeInkTip::with_hardness(expected_down))),
+            (14, PenPhase::Move, [370., 220.], Some(StrokeInkTip::with_hardness(expected_down))),
+            (15, PenPhase::Up, [390., 220.], None),
+        ] {
+            let ev = mk(&s, seq, ph, pos, (35 + seq) * 10_000_000);
+            s.pen(ev);
+            if let Some(t) = tip { s.engine.queue_ink_change(ev, StrokeInk { tip: t, ..b_down_ink }); }
+        }
+        s.frame(520_000_000, 520_000_000).unwrap();
+        assert!(s.engine.has_active_stroke(), "undo_before_down={undo_before_down}: B sweeps while A copy is held");
+        assert!(s.engine.raster_backing_pending() && s.engine.metrics().committed_strokes == 1, "A copy stays held through B sweep");
+        let live_dabs = s.renderer_mut().recorded_dabs.clone();
+        let live_style = s.renderer_mut().canvas_batches.first().unwrap().1.clone();
+        assert!(live_dabs.len() >= 3);
+        assert!((live_dabs.first().unwrap().hardness - expected_down).abs() < 1e-4, "first dab uses Down hardness {expected_down}");
+        assert!(live_dabs.iter().any(|d| d.hardness <= 0.05), "live B swept to 0.0");
+        assert!((live_dabs.last().unwrap().hardness - expected_down).abs() < 1e-4, "live B returned to {expected_down}");
+        assert!(layer_render_wgpu::ShaderBrushKey::new(s.engine.document(), s.engine.configured_brush()) == prepared_key);
+
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        s.renderer_mut().reset_submits = 0;
+        s.renderer_mut().restored_rasters.clear();
+        tile_a.publish(Err("A copy failed".into())).unwrap();
+        s.renderer_mut().hold_captures = false;
+        settle(&mut s);
+        assert!(!s.engine.has_active_stroke() && s.deferred_edits.is_empty());
+        assert!(s.renderer_mut().reset_submits > 0 && s.renderer_mut().restored_rasters.contains(&(target, before_a)));
+        let rebuilt_dabs = s.renderer_mut().recorded_dabs.clone();
+        let rebuilt_style = s.renderer_mut().canvas_batches.first().unwrap().1.clone();
+        assert!(rebuilt_dabs.len() >= live_dabs.len());
+        assert_eq!(&rebuilt_dabs[..live_dabs.len()], live_dabs.as_slice(), "rebuilt prefix matches live sweep bitwise");
+        assert!((rebuilt_dabs.last().unwrap().hardness - expected_down).abs() < 1e-4);
+        assert!((rebuilt_style.diameter - live_style.diameter).abs() < 1e-4);
+        let expected_after = if undo_before_down { 0.7 } else { 1.0 };
+        assert!((s.engine.configured_brush().hardness - expected_after).abs() < 1e-4, "post-Down edit applied after B");
+
+        let cancel_down_ink = StrokeInk::from_brush(s.engine.configured_brush());
+        for (seq, ph, pos, tip) in [
+            (20, PenPhase::Down, [100., 300.], None),
+            (21, PenPhase::Move, [180., 300.], Some(StrokeInkTip::with_hardness(0.1))),
+            (22, PenPhase::Cancel, [180., 300.], None),
+        ] {
+            let ev = mk(&s, seq, ph, pos, (80 + seq) * 10_000_000);
+            s.pen(ev);
+            if let Some(t) = tip { s.engine.queue_ink_change(ev, StrokeInk { tip: t, ..cancel_down_ink }); }
+        }
+        settle(&mut s);
+
+        s.renderer_mut().recorded_dabs.clear();
+        for (seq, ph, pos) in [(30, PenPhase::Down, [100., 360.]), (31, PenPhase::Move, [200., 360.]), (32, PenPhase::Up, [240., 360.])] {
+            let ev = mk(&s, seq, ph, pos, (120 + seq) * 10_000_000);
+            s.pen(ev);
+        }
+        settle(&mut s);
+        let fresh = s.renderer_mut().recorded_dabs.clone();
+        assert!(!fresh.is_empty() && fresh.iter().all(|d| (d.hardness - expected_after).abs() < 1e-4), "fresh stroke after Cancel keeps clean Down hardness");
+
+        invoke(&mut s, CommandId::EditLastStroke);
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        let c_down_ink = StrokeInk::from_brush(s.engine.configured_brush());
+        for (seq, ph, pos, tip) in [
+            (40, PenPhase::Down, [160., 260.], None),
+            (41, PenPhase::Move, [220., 260.], Some(StrokeInkTip::with_hardness(0.0))),
+            (42, PenPhase::Move, [270., 260.], Some(StrokeInkTip::with_hardness(0.0))),
+            (43, PenPhase::Move, [330., 260.], Some(StrokeInkTip::with_hardness(expected_after))),
+            (44, PenPhase::Up, [380., 260.], None),
+        ] {
+            let ev = mk(&s, seq, ph, pos, (160 + seq) * 10_000_000);
+            s.pen(ev);
+            if let Some(t) = tip { s.engine.queue_ink_change(ev, StrokeInk { tip: t, ..c_down_ink }); }
+        }
+        settle(&mut s);
+        let c_dabs = s.renderer_mut().recorded_dabs.clone();
+        let c_style = s.renderer_mut().canvas_batches.first().unwrap().1.clone();
+        assert!(c_dabs.iter().any(|d| d.hardness <= 0.05) && (c_dabs.last().unwrap().hardness - expected_after).abs() < 1e-4);
+
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        s.engine.settle_last_stroke(layer_engine::LiveBrushEdit::Apply(Box::new(|b| Some(b.clone()))));
+        s.frame(2_500_000_000, 2_500_000_000).unwrap();
+        let job = s.engine.take_live_edit_dab_job().unwrap();
+        let worker_out = LiveEditDabJob::decode_reply(live_edit_dabs_worker_job(job.encode_request().unwrap()));
+        s.engine.complete_live_edit_dab_job(job.id, worker_out);
+        settle(&mut s);
+        let worker_dabs = s.renderer_mut().recorded_dabs.clone();
+        let worker_style = s.renderer_mut().canvas_batches.first().unwrap().1.clone();
+        assert_eq!(worker_dabs, c_dabs, "worker live edit matches original sweep bitwise");
+        assert!((worker_style.diameter - c_style.diameter).abs() < 1e-4);
+
+        s.renderer_mut().recorded_dabs.clear();
+        s.engine.settle_last_stroke(layer_engine::LiveBrushEdit::Apply(Box::new(|b| Some(b.clone()))));
+        s.frame(2_600_000_000, 2_600_000_000).unwrap();
+        let local_job = s.engine.take_live_edit_dab_job().unwrap();
+        let local_id = local_job.id;
+        s.engine.complete_live_edit_dab_job(local_id, local_job.run());
+        settle(&mut s);
+        assert_eq!(s.renderer_mut().recorded_dabs, worker_dabs, "local live edit matches worker bitwise");
+    }
+}
+
+#[test]
 fn first_paint_release_or_failure_keeps_order_before_queued_selection_and_return_clip() {
     let custom_px: Arc<[u8]> = vec![205u8; 16 * 16].into();
     let custom_id = layer_core::tip_masks::tip_identity(16, 16, &custom_px);
