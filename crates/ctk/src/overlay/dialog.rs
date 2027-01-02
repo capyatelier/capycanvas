@@ -602,7 +602,6 @@ impl<K: Eq + Hash> PageStack<'_, K> {
             page: self.page.key,
             motion: slide.unwrap_or(crate::PageLayerMotion::Still(live.unwrap_or(0.0))),
         });
-        let start = ctx.command_count();
         let (hit_start, a11y_start) = (ctx.out.hits.len(), ctx.out.a11y_len());
         let layer = live.map(|offset| {
             let layer = self.page_layer(ctx, self.page.key, offset);
@@ -616,6 +615,7 @@ impl<K: Eq + Hash> PageStack<'_, K> {
             }
             layer
         });
+        let start = ctx.command_count();
         PageScope {
             saved, start, hit_start, a11y_start, motion: page_motion, layer, clip,
             leaving: memory.leaving.filter(|_| matches!(page_motion, PageMotion::Uncover(_))),
@@ -629,25 +629,22 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         if scope.motion != PageMotion::Rest && let Some(layer) = scope.layer {
             ctx.out.record_transform_bands(scope.hit_start..ctx.out.hits.len(), scope.a11y_start..ctx.out.a11y_len(), layer, ctk_scene::ClipShape::rect(scope.pane));
         }
-        match scope.motion {
-            PageMotion::Rest => if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, scope.start, scope.pane); },
-            PageMotion::Slide { .. } | PageMotion::SwipeSlide { .. } => {
-                if !ctx.in_motion() && let Some(layer) = scope.layer {
-                    ctx.record_page_on(self.stack, self.page.key, scope.start, layer, scope.pane);
-                }
+        if !ctx.in_motion() {
+            match scope.layer {
+                Some(layer) => ctx.record_page_on(self.stack, self.page.key, scope.start, layer, scope.pane),
+                None => ctx.record_page(self.stack, self.page.key, scope.start, scope.pane),
             }
-            PageMotion::Uncover(progress) => if let Some((leaving_key, leaving)) = &scope.leaving {
-                let dir = if self.swipe.is_rtl() && !self.look.transition().vertical() { -1.0 } else { 1.0 };
-                ctx.with_clip_id(scope.clip, |ctx| {
-                    self.dim(ctx, scope.pane, 1.0 - progress);
-                    let at = self.page_layer(ctx, *leaving_key, dir * self.extent(scope.pane) * progress);
-                    if let Some(cover) = self.look.cover() {
-                        ctx.with_transform(at, |ctx| self.paint_cover(ctx, scope.pane, cover));
-                    }
-                    self.replay_page(ctx, leaving, *leaving_key, at);
-                });
-            },
-            PageMotion::Cover(_) => {}
+        }
+        if let PageMotion::Uncover(progress) = scope.motion && let Some((leaving_key, leaving)) = &scope.leaving {
+            let dir = if self.swipe.is_rtl() && !self.look.transition().vertical() { -1.0 } else { 1.0 };
+            ctx.with_clip_id(scope.clip, |ctx| {
+                self.dim(ctx, scope.pane, 1.0 - progress);
+                let at = self.page_layer(ctx, *leaving_key, dir * self.extent(scope.pane) * progress);
+                if let Some(cover) = self.look.cover() {
+                    ctx.with_transform(at, |ctx| self.paint_cover(ctx, scope.pane, cover));
+                }
+                self.replay_page(ctx, leaving, *leaving_key, at);
+            });
         }
     }
 }
@@ -1678,6 +1675,111 @@ mod tests {
         assert!(up.last().is_some_and(|(layer, _, _)| layer.is_none()), "and settles after 200 ms");
         let back: Vec<_> = (0..3).map(|step| frame(&slide, StackTransition::Slide { vertical: false }, 0, std::cmp::Ordering::Equal, 2000 * MS + step * 10 * MS)).collect();
         assert!(back[1].0.is_some_and(|layer| layer[0] < 0.0), "an equal-depth switch to an earlier page slides in from the start: {back:?}");
+    }
+
+    #[test]
+    fn page_stack_records_every_motion_without_cover_for_mid_slide_reopen_and_back() {
+        use std::cell::RefCell;
+        use ctk_scene::{Color, DrawCmd};
+        use crate::style::motion::ControlTransitions;
+
+        const MS: u64 = 1_000_000;
+        let pool = StableTransformPool::<u64>::default();
+        let pane = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let motion = crate::MotionTokens::DEFAULT;
+        let dim = Color::rgba(0.0, 0.0, 0.0, 0.3);
+        let cover_fill = Color::rgba(0.95, 0.95, 0.95, 1.0);
+        let page_color = |key: u64| match key {
+            1 => Color::rgba(0.1, 0.2, 0.9, 1.0),
+            2 => Color::rgba(0.1, 0.8, 0.2, 1.0),
+            _ => Color::rgba(0.9, 0.2, 0.1, 1.0),
+        };
+        let shadow = crate::style::BoxShadow { color: Color::rgba(0.0, 0.0, 0.0, 0.14), offset: [0.0, 0.0], blur: 16.0, spread: 0.0 };
+        let cover = StackCover::new(cover_fill, shadow, dim, Radii::ZERO);
+
+        let paint = |transitions: &RefCell<ControlTransitions<u8>>, transition: StackTransition, key: u64, direction: std::cmp::Ordering, now: u64| {
+            transitions.borrow_mut().set_current_owner(Some(7));
+            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
+            let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(transitions, now);
+            let stack = PageStack { stack: 1, page: DialogPage { key, direction, transform: TransformId::ROOT }, swipe: PageSwipe::Rest, look: transition.with_cover(cover), pool: &pool, key: |k| k };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| {
+                ctx.declare(Rect::new(20.0 * key as f32, 20.0, 60.0, 30.0)).fill(page_color(key)).finish();
+            });
+            out
+        };
+        let fill_positions = |out: &SubtreeBuilder<(), u8>, color: Color| -> Vec<usize> {
+            out.list.commands.iter().enumerate().filter_map(|(i, cmd)| match cmd {
+                DrawCmd::QuadSdf { fill: c, .. } if *c == color.to_array() => Some(i),
+                _ => None,
+            }).collect()
+        };
+        let shadow_count = |out: &SubtreeBuilder<(), u8>| {
+            out.list.commands.iter().filter(|cmd| matches!(cmd, DrawCmd::ShadowSdf { .. })).count()
+        };
+        let layer_offset = |out: &SubtreeBuilder<(), u8>, key: u64| {
+            let id = pool.id_for(crate::hash_key((1u64, "page", key)));
+            out.transforms.iter().find(|t| t.id == id).map(|t| t.translation)
+        };
+
+        for transition in [StackTransition::Over, StackTransition::Sheet] {
+            let axis = usize::from(transition.vertical());
+            let extent = if transition.vertical() { 300.0 } else { 400.0 };
+
+            let tr = RefCell::new(ControlTransitions::<u8>::new());
+            let _ = paint(&tr, transition, 1, std::cmp::Ordering::Equal, 0);
+            let _ = paint(&tr, transition, 2, std::cmp::Ordering::Greater, 100 * MS);
+            let _ = paint(&tr, transition, 2, std::cmp::Ordering::Greater, 1000 * MS);
+            let uncovering = paint(&tr, transition, 1, std::cmp::Ordering::Less, 1050 * MS);
+            assert!(layer_offset(&uncovering, 2).is_some(), "{transition:?}: leaving page starts uncovering");
+            let mid_uncover = paint(&tr, transition, 1, std::cmp::Ordering::Less, 1090 * MS);
+            assert!(layer_offset(&mid_uncover, 2).is_some_and(|t| t[axis] > 0.0 && t[axis] < extent), "{transition:?}: still mid-uncover");
+            let reopened = paint(&tr, transition, 2, std::cmp::Ordering::Greater, 1110 * MS);
+            let reopened_mid = paint(&tr, transition, 2, std::cmp::Ordering::Greater, 1150 * MS);
+            for (step, out) in [("start", &reopened), ("mid", &reopened_mid)] {
+                let p1 = fill_positions(out, page_color(1));
+                let p2 = fill_positions(out, page_color(2));
+                let covers = fill_positions(out, cover_fill);
+                assert_eq!(p1.len(), 1, "{transition:?} {step}: first page drawn once beneath reopened cover");
+                assert_eq!(p2.len(), 1, "{transition:?} {step}: reopened page drawn once");
+                assert_eq!(covers.len(), 1, "{transition:?} {step}: cover fill drawn once");
+                assert_eq!(shadow_count(out), 1, "{transition:?} {step}: cover shadow drawn once");
+                assert!(p1[0] < covers[0] && covers[0] < p2[0], "{transition:?} {step}: first page under cover under second page");
+                assert_eq!(layer_offset(out, 1), Some([0.0, 0.0]), "{transition:?} {step}: first page sits still beneath");
+                assert!(layer_offset(out, 2).is_some_and(|t| t[axis] > 0.0), "{transition:?} {step}: reopened page slides in");
+            }
+
+            let tr = RefCell::new(ControlTransitions::<u8>::new());
+            let _ = paint(&tr, transition, 1, std::cmp::Ordering::Equal, 0);
+            let covering = paint(&tr, transition, 2, std::cmp::Ordering::Greater, 100 * MS);
+            assert!(layer_offset(&covering, 2).is_some_and(|t| (t[axis] - extent).abs() < 0.5), "{transition:?}: cover begins");
+            let mid_cover = paint(&tr, transition, 2, std::cmp::Ordering::Greater, 140 * MS);
+            assert!(layer_offset(&mid_cover, 2).is_some_and(|t| t[axis] > 0.0 && t[axis] < extent), "{transition:?}: still mid-cover");
+            let back = paint(&tr, transition, 1, std::cmp::Ordering::Less, 160 * MS);
+            let back_mid = paint(&tr, transition, 1, std::cmp::Ordering::Less, 200 * MS);
+            for (step, out) in [("start", &back), ("mid", &back_mid)] {
+                let p1 = fill_positions(out, page_color(1));
+                let p2 = fill_positions(out, page_color(2));
+                let covers = fill_positions(out, cover_fill);
+                assert_eq!(p1.len(), 1, "{transition:?} {step}: first page drawn once beneath leaving page");
+                assert_eq!(p2.len(), 1, "{transition:?} {step}: leaving page drawn once over first page");
+                assert_eq!(covers.len(), 1, "{transition:?} {step}: leaving cover fill drawn once without double cover");
+                assert_eq!(shadow_count(out), 1, "{transition:?} {step}: leaving cover shadow drawn once without double shadow");
+                assert!(p1[0] < covers[0] && covers[0] < p2[0], "{transition:?} {step}: first page under leaving cover under leaving page");
+            }
+            assert!(layer_offset(&back_mid, 2).is_some_and(|t| t[axis] > 0.0 && t[axis] < extent), "{transition:?}: leaving page slides away");
+
+            let tr = RefCell::new(ControlTransitions::<u8>::new());
+            let _ = paint(&tr, transition, 1, std::cmp::Ordering::Equal, 0);
+            let _ = paint(&tr, transition, 2, std::cmp::Ordering::Greater, 100 * MS);
+            let _ = paint(&tr, transition, 2, std::cmp::Ordering::Greater, 140 * MS);
+            let push3 = paint(&tr, transition, 3, std::cmp::Ordering::Greater, 160 * MS);
+            let p2 = fill_positions(&push3, page_color(2));
+            let p3 = fill_positions(&push3, page_color(3));
+            let covers = fill_positions(&push3, cover_fill);
+            assert_eq!((p2.len(), p3.len(), covers.len(), shadow_count(&push3)), (1, 1, 1, 1),
+                "{transition:?}: pushing page 3 mid-cover draws page 2 once beneath a single cover");
+            assert!(p2[0] < covers[0] && covers[0] < p3[0]);
+        }
     }
 
     #[test]
