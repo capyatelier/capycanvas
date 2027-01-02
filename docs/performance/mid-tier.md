@@ -593,7 +593,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Marquee, Lasso or Polygon drag | 90 | | |
 | Enclose and Fill: loop drag and navigation during completion | 90 | Motion unmeasured on the reference tablet; completion checks do not qualify 90 Hz | [Reference Fill completion](#reference-fill-completion) |
 | Reference Fill completion, 24 MP | Cold and warm response | **Warm regression remains:** final three-reference ABBA is +10.23% versus M5. First-open results are on the low tier | [Reference Fill completion](#reference-fill-completion) |
-| Selection Brush or Quick Mask, 1536 px | 90 | | |
+| Selection Brush or Quick Mask, 1536 px | 90 | **Not met** on the TCL 9491G as a 60 Hz stand-in: G-Pen in Quick Mask 0.34 → 0.34 presented/s at 1536 px, 59.9 → 59.8/s at 64 px | 2027-01-01, `c1524d516e` → `a312bda889`, 3 passes each |
 | Grow, Shrink or Feather drag, full canvas | 90, soft | | |
 | Paper Scale drag with relief preview | 90 | Unmeasured on the reference tablet | Canvas-bar `paper-scale-drag`; [Paper rendering](../development/paper.md#rendering-and-performance) |
 | Pointwise adjustment slider: Levels, Curves, Exposure, Hue/Saturation, Color Balance, White Balance, Black & White | 90, soft | | |
@@ -631,6 +631,8 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Grouped tool menus, drawer switching and tile drag | 90 | Not measured on reference hardware | [Tool variations](../ui/panel-customization.md#tool-variations); desktop functional checks do not qualify this tier |
 | Colour wheel or picker drag | 90 | Not yet measured on the ctk client | |
 | Slider and value scrub: size, opacity, flow | 90 | **Not met.** Size 62.0 presented/s, p99 gap 22 ms, limited by the GPU; opacity and flow unmeasured | 2026-12-24, `c26b205ad4`, `bench_android.py --journeys size-slider`, 3 warm passes |
+| Size and Strength sliders moved while the pen draws, 32–128 px | 90 | **Not met** on the TCL 9491G as a 60 Hz stand-in: 58.5 → 58.4 presented/s, p99 gap 33 → 33 ms | 2027-01-01, `c1524d516e` → `a312bda889`, 3 passes each |
+| Edit Last Stroke, slider on a 128 px line | 90 | **Not met** on the TCL 9491G as a 60 Hz stand-in: Size 49.3 → 50.5 presented/s, p99 gap 50 → 33 ms; Strength 50.5 → 50.9/s, 33 → 33 ms | 2027-01-01, `c1524d516e` → `a312bda889`, 3 passes each |
 | Toolbar Size/Strength: Show value and Expand to fit | 90 | Unmeasured on reference hardware; functional platform journeys do not qualify this tier | [Slider display checks](../ui/toolbar-components.md#checks), 2026-10-25 |
 | Canvas action bar show, hide and move | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |
 | Tool Options or panel content change | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |

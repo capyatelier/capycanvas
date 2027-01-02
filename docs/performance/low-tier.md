@@ -578,7 +578,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Reference Fill M4b.1 warm completion, 12 MP | Within 5% of M4b | 4.083–4.275 → 4.127–4.300 s, **+0.83%** at bracket midpoints; screenshot upper bound **+5.32%**, qualification uncertified | [Reference Fill completion](#reference-fill-completion) |
 | Reference Fill warm regression check (M6), 12 MP | Scoped reference Fill response check | 4.062–4.291 → 4.113–4.292 s, **+0.63%** at bracket midpoints; screenshot upper bound **+5.673%**, qualification uncertified | [Reference Fill completion](#reference-fill-completion) |
 | Fill reveal while holding the pen, 12 MP | 60 | **Not met.** AB8 → AB9: moving viewport callbacks 46.2 → 57.3/s; largest start gap 38.5 → 37.4 ms. Scanout unobservable; no physical 60 Hz qualification | 2026-11-01; `artifacts/fill-tools/m5-reveal/damage-ab-results.json`; full matrix deferred |
-| Selection Brush or Quick Mask, 1024 px | 60 | | |
+| Selection Brush or Quick Mask, 1024 px | 60 | **Not met.** G-Pen in Quick Mask 0.84 → 0.85 presented/s at 1024 px. At 64 px **met**, 59.9 → 59.8/s, p99 gap 17 ms | 2027-01-01, `c1524d516e` → `a312bda889`, 3 passes each |
 | Paint selection with Snap to edges, 110 px, fitted 12 MP photo | 60 | **Met.** 59–60 presented/s. First outline 0.54–0.58 → 0.17–0.21 s after contact; final outline 5.2–6.1 → 1.8–2.3 s after the lift; pause at contact 42–50 → 33–39 ms. At 400% zoom **not met**: 29–30 → 30–31 presented/s, a shared miss | Goat photo in the app, `0df98582be` → this change, 2026-12-30 |
 | Grow, Shrink or Feather drag, full canvas | 60, soft | | |
 | Paper Scale drag with relief preview | 60 | Unmeasured on the reference tablet | Canvas-bar `paper-scale-drag`; [Paper rendering](../development/paper.md#rendering-and-performance) |
@@ -626,6 +626,8 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Grouped Drawing drawer scrolling | 60 | Not yet measured on the ctk client | |
 | Colour wheel or picker drag | 60 | Not yet measured on the ctk client | |
 | Slider and value scrub: size, opacity, flow | 60 | **Not met.** Size 45.8 presented/s, p99 gap 33 ms, limited by the GPU; opacity and flow unmeasured | 2026-12-24, `c26b205ad4`, `bench_android.py --journeys size-slider`, 3 warm passes |
+| Size and Strength sliders moved while the pen draws, 32–128 px | 60 | **Not met.** 45.8 → 47.4 presented/s, p99 gap 33 → 33 ms | 2027-01-01, `c1524d516e` → `a312bda889`, 3 passes each |
+| Edit Last Stroke, slider on a 128 px line | 60 | **Not met.** Size 27.4 → 27.7 presented/s, p99 gap 117 → 117 ms; Strength 29.7 → 30.0/s, 67 → 67 ms | 2027-01-01, `c1524d516e` → `a312bda889`, 3 passes each |
 | Toolbar Size/Strength: Show value and Expand to fit | 60 | Unmeasured on reference hardware; functional platform journeys do not qualify this tier | [Slider display checks](../ui/toolbar-components.md#checks), 2026-10-25 |
 | Canvas action bar show, hide and move | 60 | Not yet measured on the ctk client | |
 | Tool settings bar drag and settle | 60 | **Met.** Drag 60.0 fps from the first moving frame, no gap over 16.9 ms (24 drags); settle springs to rest in 213–312 ms (control 324–347 ms), p99 16.8 ms, one skipped frame in 2 of 20 settles (control 18 of 20). Pan 39.0 → 39.0 (shared miss), pen 60.7 → 60.6, hover 60.0 → 60.0 | 2026-12-19, `7b5df764c1` → `384e770ec6`; Sketch A4 drawing with both bars visible, debug APKs, 4 ABBA passes, finger drags and flicks |
