@@ -3370,11 +3370,17 @@ impl OwnerRuntime {
     fn sync_pen_side_button(&mut self, held: Option<layer_ui::PenButton>, origin: Option<[f32; 2]>) {
         if held == self.pen_side_button { return; }
         if let Some(button) = std::mem::replace(&mut self.pen_side_button, held) {
-            self.apply_input(layer_ui::UiInput::PenButton { button, pressed: false });
+            let position = if held.is_none() {
+                let scale = self.output_scale().factor().max(f32::EPSILON);
+                origin.map(|p| [p[0] * scale, p[1] * scale])
+            } else {
+                None
+            };
+            self.apply_input(layer_ui::UiInput::PenButton { button, pressed: false, position });
         }
         if let Some(button) = held {
             self.session.set_quick_menu_canvas_pointer(origin);
-            self.apply_input(layer_ui::UiInput::PenButton { button, pressed: true });
+            self.apply_input(layer_ui::UiInput::PenButton { button, pressed: true, position: None });
         }
     }
 
@@ -3433,6 +3439,9 @@ impl OwnerRuntime {
                         self.emit_pointer_pen(ContactPhase::Cancel, pos, now_ns, ToolKind::Finger);
                     }
                 }
+            }
+            if reply.change.needs_present() {
+                self.needs_present = true;
             }
             if reply.change.regions != 0 || reply.change.needs_present() {
                 self.publish_snapshot(reply.change, SnapshotSource::Action);
@@ -4531,8 +4540,9 @@ impl OwnerLoopState {
         }
         self.rt.session.register_pen_device(info);
         if batch.kind() == content_input::BatchKind::Real {
+            let canceled = batch.samples().iter().any(|s| s.phase == PenPhase::Cancel);
             let scale = self.rt.output_scale().factor().max(f32::EPSILON);
-            let origin = batch.samples().first().map(|s| [s.position[0] / scale, s.position[1] / scale]);
+            let origin = (!canceled).then(|| batch.samples().last().map(|s| [s.position[0] / scale, s.position[1] / scale])).flatten();
             self.rt.sync_pen_side_button(crate::capy_app::press_button_to_pen(batch.button()), origin);
         }
         if batch.device().features.contains(content_input::DeviceFeatures::PREDICTION) {
@@ -10583,6 +10593,9 @@ mod tests {
         use layer_ui::{CommandId, PreferenceAction};
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.turn();
         for action in [UiAction::Invoke { command: CommandId::KeyboardShortcuts },
             UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: "pen.button.primary".into() } },
             UiAction::Preferences { action: PreferenceAction::ChooseAction { id: "hold.eyedropper".into() } },
@@ -10597,7 +10610,7 @@ mod tests {
         });
         let info = Arc::new(crate::capy_app::headless_pen_device_info(&device));
         let mut normalizer = content_input::ContactNormalizer::new();
-        let mut hover = |button, time_ns| {
+        let mut hover = |owner: &mut super::fixture::OwnerFixture, button, time_ns| {
             let sample = content_input::Sample { position: [600., 400.], pressure: 0., tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase: PenPhase::Hover, estimate: None };
             let meta = content_input::BatchMeta::new(Arc::clone(&device), 4, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, time_ns).with_button(button);
             let batch = normalizer.normalize_real(meta, &[sample]).pop().unwrap();
@@ -10605,9 +10618,23 @@ mod tests {
             owner.turn();
             owner.session().command(CommandId::Eyedropper).selected
         };
-        assert!(!hover(content_input::PressButton::Primary, 1_000_000));
-        assert!(hover(content_input::PressButton::Middle, 2_000_000), "holding the lower side button samples colour");
-        assert!(!hover(content_input::PressButton::Primary, 3_000_000), "releasing it returns to the brush");
+        assert!(!hover(&mut owner, content_input::PressButton::Primary, 1_000_000));
+        assert!(hover(&mut owner, content_input::PressButton::Middle, 2_000_000), "holding the lower side button samples colour");
+        let _ = hover(&mut owner, content_input::PressButton::Primary, 3_000_000);
+        owner.worker.answer_color_samples([0.9, 0.9, 0.1, 1.0]);
+        owner.turn();
+        owner.worker.answer_color_samples([0.2, 0.7, 0.4, 1.0]);
+        owner.turn();
+        assert!(!owner.session().command(CommandId::Eyedropper).selected, "releasing over canvas finishes sampling and returns to the brush");
+        let after_pick = owner.session().state().colors.foreground;
+        let preview = owner.session().state().brush.color;
+        assert!(preview[1] > preview[0] && preview[1] > preview[2], "release picks the fresh release sample, not the stale preview: {preview:?}");
+        assert!(hover(&mut owner, content_input::PressButton::Middle, 4_000_000));
+        assert!(!hover(&mut owner, content_input::PressButton::Secondary, 5_000_000), "replacing the button ends the picker without sampling");
+        owner.worker.answer_color_samples([0.9, 0.1, 0.1, 1.0]);
+        owner.turn();
+        assert_eq!(owner.session().state().colors.foreground, after_pick, "replaced button picks nothing");
+        let _ = hover(&mut owner, content_input::PressButton::Primary, 6_000_000);
     }
 
     #[test]

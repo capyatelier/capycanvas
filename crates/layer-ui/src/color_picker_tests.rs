@@ -727,3 +727,298 @@ fn picker_preview_keeps_workspace_models_retained_on_supported_hosts() {
         assert!(s.state.layer_tools.tool.picks_color());
     }
 }
+
+#[test]
+fn pen_button_sample_color_picks_on_canvas_release_at_release_position_and_at_most_once() {
+    let pen_btn = |s: &mut UiSession<Recorder>, button, pressed, position| {
+        s.input(UiInput::PenButton { button, pressed, position }).unwrap()
+    };
+    let linear_of = |s: &UiSession<Recorder>| {
+        s.state.colors.definition().linear_in(s.engine.document().composition().color.space).unwrap()
+    };
+    let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+
+    let mut s = session(Platform::Gtk);
+    let original = s.state.colors.clone();
+    assert!(pen_btn(&mut s, PenButton::Primary, true, None).handled);
+    assert!(s.state.layer_tools.tool.picks_color());
+    let mut hover = event(&s, 1, PenPhase::Hover, 0.);
+    hover.surface_position = layer_core::Point { x: 240., y: 260. };
+    s.cursor_input(Some(hover));
+    s.frame(1, 1).unwrap();
+    picker_reply(&mut s, [0.1, 0.2, 0.9, 1.]);
+    assert_eq!(s.state.colors, original);
+    assert!(pen_btn(&mut s, PenButton::Primary, false, Some([420., 360.])).handled);
+    s.frame(12, 12).unwrap();
+    let aim = s.state.camera.input_transform().map(layer_core::Point { x: 420., y: 360. });
+    assert_eq!(s.renderer_mut().sample_requests.last().unwrap().position, [aim.x.floor() as u32, aim.y.floor() as u32]);
+    picker_reply(&mut s, [0.85, 0.2, 0.15, 1.]);
+    s.frame(13, 13).unwrap();
+    assert!(near(linear_of(&s), [0.85, 0.2, 0.15, 1.]));
+    assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Paint);
+
+    for tap_case in ["opaque", "transparent", "cancel", "button_lifts_first"] {
+        let mut s = session(Platform::Gtk);
+        let start = s.state.colors.clone();
+        pen_btn(&mut s, PenButton::Primary, true, None);
+        assert!(!picker_pointer(&mut s, 7, ContactPhase::Down, PointerKind::Pen, [300., 300.]).paint);
+        if tap_case == "button_lifts_first" {
+            pen_btn(&mut s, PenButton::Primary, false, Some([450., 350.]));
+            assert!(s.state.layer_tools.tool.picks_color());
+            picker_pointer(&mut s, 7, ContactPhase::Up, PointerKind::Pen, [320., 320.]);
+            s.frame(12, 12).unwrap();
+            let aim = s.state.camera.input_transform().map(layer_core::Point { x: 320., y: 320. });
+            assert_eq!(s.renderer_mut().sample_requests.last().unwrap().position, [aim.x.floor() as u32, aim.y.floor() as u32]);
+            picker_reply(&mut s, [0.2, 0.8, 0.3, 1.]);
+            s.frame(13, 13).unwrap();
+            assert!(near(linear_of(&s), [0.2, 0.8, 0.3, 1.]));
+            assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Paint);
+            continue;
+        }
+        let end_phase = if tap_case == "cancel" { ContactPhase::Cancel } else { ContactPhase::Up };
+        picker_pointer(&mut s, 7, end_phase, PointerKind::Pen, [300., 300.]);
+        s.frame(12, 12).unwrap();
+        if tap_case != "cancel" {
+            picker_reply(&mut s, if tap_case == "opaque" { [0.2, 0.7, 0.4, 1.] } else { [0.; 4] });
+            s.frame(13, 13).unwrap();
+        }
+        let after_tap = s.state.colors.clone();
+        if tap_case == "opaque" { assert_ne!(after_tap, start); } else { assert_eq!(after_tap, start); }
+        let reqs_before = s.renderer_mut().sample_requests.len();
+        pen_btn(&mut s, PenButton::Primary, false, Some([440., 360.]));
+        s.frame(20, 20).unwrap();
+        assert_eq!(s.renderer_mut().sample_requests.len(), reqs_before, "{tap_case}: release must not sample again");
+        assert_eq!(s.state.colors, after_tap, "{tap_case}: release must not pick again");
+        assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Paint);
+    }
+
+    for disqualify in ["during_stroke", "leave", "blur", "escape", "replaced", "panel", "quick_menu"] {
+        let mut s = session(Platform::Gtk);
+        let start = s.state.colors.clone();
+        if disqualify == "during_stroke" {
+            s.pen(event(&s, 1, PenPhase::Down, 1.));
+            pen_btn(&mut s, PenButton::Primary, true, None);
+            s.pen(event(&s, 2, PenPhase::Up, 1.));
+            s.frame(4, 4).unwrap();
+            assert!(s.state.layer_tools.tool.picks_color());
+        } else {
+            pen_btn(&mut s, PenButton::Primary, true, None);
+            assert!(s.state.layer_tools.tool.picks_color());
+        }
+        match disqualify {
+            "during_stroke" => {}
+            "leave" => { s.input(UiInput::CursorLeave).unwrap(); }
+            "blur" => { s.input(UiInput::Blur).unwrap(); }
+            "escape" => {
+                key(&mut s, "Escape", true, false, false);
+                s.frame(5, 5).unwrap();
+            }
+            "replaced" => {
+                pen_btn(&mut s, PenButton::Primary, false, None);
+                pen_btn(&mut s, PenButton::Secondary, true, None);
+                pen_btn(&mut s, PenButton::Secondary, false, Some([420., 360.]));
+                s.frame(10, 10).unwrap();
+                assert_eq!(s.state.colors, start);
+                continue;
+            }
+            "panel" => {}
+            "quick_menu" => {
+                s.dispatch(UiAction::QuickMenu { action: crate::QuickMenuAction::Toggle { menu: crate::STARTER_QUICK_MENU_ID, origin: None } }).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let release_pos = if disqualify == "panel" { None } else { Some([420., 360.]) };
+        pen_btn(&mut s, PenButton::Primary, false, release_pos);
+        s.frame(12, 12).unwrap();
+        if !s.renderer_mut().sample_requests.is_empty() && s.eyedropper.busy() {
+            picker_reply(&mut s, [0.9, 0.1, 0.2, 1.]);
+            s.frame(13, 13).unwrap();
+        }
+        assert_eq!(s.state.colors, start, "{disqualify}: disqualified press must not pick on release");
+    }
+
+    let mut kb = session(Platform::Gtk);
+    let kb_start = kb.state.colors.clone();
+    key(&mut kb, "Alt_L", true, false, false);
+    kb.cursor_input(Some(event(&kb, 1, PenPhase::Hover, 0.)));
+    kb.frame(1, 1).unwrap();
+    picker_reply(&mut kb, [0.1, 0.8, 0.2, 1.]);
+    key(&mut kb, "Alt_L", false, false, false);
+    kb.frame(2, 2).unwrap();
+    assert_eq!(kb.state.colors, kb_start, "Alt release never picks");
+
+    let mut rmb = session(Platform::Gtk);
+    let rmb_start = rmb.state.colors.clone();
+    let rmb_cam = rmb.state.camera.translation;
+    rmb.input(pointer_input(1, ContactPhase::Down, PointerKind::Mouse, PointerButton::Secondary, [300., 300.], 1)).unwrap();
+    rmb.input(pointer_input(1, ContactPhase::Move, PointerKind::Mouse, PointerButton::Secondary, [360., 320.], 2)).unwrap();
+    rmb.input(pointer_input(1, ContactPhase::Up, PointerKind::Mouse, PointerButton::Secondary, [360., 320.], 3)).unwrap();
+    rmb.frame(4, 4).unwrap();
+    assert_eq!(rmb.state.colors, rmb_start, "default right mouse stays pan and never picks");
+    assert_ne!(rmb.state.camera.translation, rmb_cam);
+
+    let mut rmb_csp = session(Platform::Gtk);
+    let mut settings = rmb_csp.state.settings.clone();
+    crate::keymaps::select(&mut settings, "clip-studio").unwrap();
+    rmb_csp.apply_settings(settings).unwrap();
+    let csp_start = rmb_csp.state.colors.clone();
+    rmb_csp.input(pointer_input(1, ContactPhase::Down, PointerKind::Mouse, PointerButton::Secondary, [300., 300.], 1)).unwrap();
+    rmb_csp.frame(1, 1).unwrap();
+    picker_reply(&mut rmb_csp, [0.9, 0.5, 0.1, 1.]);
+    rmb_csp.input(pointer_input(1, ContactPhase::Cancel, PointerKind::Mouse, PointerButton::Secondary, [300., 300.], 2)).unwrap();
+    rmb_csp.frame(2, 2).unwrap();
+    assert_eq!(rmb_csp.state.colors, csp_start, "right mouse cancel stays unchanged and picks nothing");
+
+    let mut clone = session(Platform::Gtk);
+    invoke(&mut clone, CommandId::Clone);
+    crate::shortcut_page::set_pen_button(&mut clone.state.settings, Platform::Gtk, "pen.button.primary", Some(ToolCategory::Retouching), "command.CloneSourceArm").unwrap();
+    let src_before = clone.engine.clone_source();
+    pen_btn(&mut clone, PenButton::Primary, true, None);
+    pen_btn(&mut clone, PenButton::Primary, false, Some([350., 350.]));
+    clone.frame(2, 2).unwrap();
+    assert_eq!(clone.engine.clone_source(), src_before, "Clone Stamp source on pen button never sets on release");
+
+    let mut ed = session(Platform::Gtk);
+    let ed_paint = ed.state.colors.clone();
+    let ed_hist = ed.state.color_library.history.clone();
+    let draft = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.9, 0.3, 1.]).unwrap();
+    ed.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Editor { original: draft } }).unwrap();
+    pen_btn(&mut ed, PenButton::Primary, true, None);
+    assert!(ed.state.color_picker.editor);
+    pen_btn(&mut ed, PenButton::Primary, false, Some([410., 330.]));
+    ed.frame(12, 12).unwrap();
+    picker_reply(&mut ed, [0.7, 0.3, 0.6, 1.]);
+    ed.frame(13, 13).unwrap();
+    let picked = ed.state.color_picker.picked.unwrap().linear_in(ed.engine.document().composition().color.space).unwrap();
+    assert!(near(picked, [0.7, 0.3, 0.6, 1.]), "Edit Color picker receives pen-button release pick");
+    assert_eq!(ed.state.colors, ed_paint);
+    assert_eq!(ed.state.color_library.history, ed_hist);
+
+    let mut qm = session(Platform::Gtk);
+    let artwork = qm.state.colors.clone();
+    invoke(&mut qm, CommandId::SelectAll);
+    invoke(&mut qm, CommandId::QuickMask);
+    qm.dispatch(UiAction::SetColor { rgba: [0., 1., 0., 1.] }).unwrap();
+    let mask_before = qm.state.display_colors().clone();
+    pen_btn(&mut qm, PenButton::Primary, true, None);
+    pen_btn(&mut qm, PenButton::Primary, false, Some([410., 330.]));
+    qm.frame(12, 12).unwrap();
+    picker_reply(&mut qm, [0.25, 0.45, 0.85, 1.]);
+    qm.frame(13, 13).unwrap();
+    assert_ne!(qm.state.display_colors(), &mask_before);
+    assert_eq!(qm.state.colors, artwork);
+}
+
+#[test]
+fn stroke_started_during_delayed_picker_readback_paints_in_order_with_picked_or_fallback_color() {
+    let pen_stroke_step = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2], time_ns: u64| {
+        let cp = match phase {
+            PenPhase::Down => ContactPhase::Down,
+            PenPhase::Move => ContactPhase::Move,
+            PenPhase::Up => ContactPhase::Up,
+            PenPhase::Cancel => ContactPhase::Cancel,
+            PenPhase::Hover => unreachable!(),
+        };
+        let reply = s.input(pointer_input(7, cp, PointerKind::Pen, PointerButton::Primary, pos, time_ns)).unwrap();
+        assert!(reply.paint, "stroke during finishing readback must not be swallowed ({phase:?})");
+        let mut ev = event(s, seq, phase, 0.8);
+        ev.device_id = 7;
+        ev.surface_position = layer_core::Point { x: pos[0], y: pos[1] };
+        ev.timestamp_ns = time_ns;
+        s.pen(ev);
+    };
+
+    for via_pen_button in [true, false] {
+        for lifted_before_reply in [true, false] {
+            let mut s = session(Platform::Gtk);
+            s.frame(1, 1).unwrap();
+            let picked_linear = [0.85_f32, 0.15, 0.25, 1.];
+            if via_pen_button {
+                s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true, position: None }).unwrap();
+                s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false, position: Some([300., 300.]) }).unwrap();
+            } else {
+                invoke(&mut s, CommandId::Eyedropper);
+                assert!(!picker_pointer(&mut s, 7, ContactPhase::Down, PointerKind::Pen, [300., 300.]).paint);
+                picker_pointer(&mut s, 7, ContactPhase::Up, PointerKind::Pen, [300., 300.]);
+            }
+            s.frame(10_000_000, 10_000_000).unwrap();
+            assert!(s.eyedropper.picking.finishing && s.eyedropper.busy());
+
+            pen_stroke_step(&mut s, 1, PenPhase::Down, [200., 220.], 15_000_000);
+            pen_stroke_step(&mut s, 2, PenPhase::Move, [320., 220.], 20_000_000);
+            if lifted_before_reply {
+                pen_stroke_step(&mut s, 3, PenPhase::Move, [440., 220.], 25_000_000);
+                pen_stroke_step(&mut s, 4, PenPhase::Up, [560., 220.], 30_000_000);
+            }
+            s.frame(35_000_000, 35_000_000).unwrap();
+            assert_eq!(s.renderer_mut().dabs, 0, "stroke waits until sample returns");
+
+            picker_reply(&mut s, picked_linear);
+            if !lifted_before_reply {
+                pen_stroke_step(&mut s, 3, PenPhase::Move, [440., 220.], 45_000_000);
+                pen_stroke_step(&mut s, 4, PenPhase::Up, [560., 220.], 50_000_000);
+            }
+            s.frame(60_000_000, 60_000_000).unwrap();
+            s.frame(70_000_000, 70_000_000).unwrap();
+
+            assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Paint);
+            assert!(s.renderer_mut().dabs > 0, "via_pen_button={via_pen_button} lifted={lifted_before_reply}: held stroke must paint");
+            let painted_rgb = s.renderer_mut().recorded_dabs[0].color_rgba_linear;
+            assert!(painted_rgb[..3].iter().zip(&picked_linear[..3]).all(|(a, b)| (a - b).abs() < 1e-3),
+                "via_pen_button={via_pen_button} lifted={lifted_before_reply}: painted with picked color {painted_rgb:?}");
+            let xs: Vec<f32> = s.renderer_mut().recorded_dabs.iter().map(|d| d.center.x).collect();
+            assert!(xs.windows(2).all(|w| w[0] <= w[1] + 1e-3), "dabs advance in order from Down to Up");
+            assert!(xs.last().unwrap() - xs.first().unwrap() > 100., "full stroke from Down through Up painted");
+        }
+    }
+
+    for outcome in ["transparent", "outside", "failed", "canceled"] {
+        let mut s = session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        let old_linear = s.state.colors.definition().linear_in(s.engine.document().composition().color.space).unwrap();
+        let release_pos = if outcome == "outside" { [-50., -50.] } else { [300., 300.] };
+        s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true, position: None }).unwrap();
+        s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false, position: Some(release_pos) }).unwrap();
+        if outcome != "outside" {
+            s.frame(10_000_000, 10_000_000).unwrap();
+            assert!(s.eyedropper.picking.finishing && s.eyedropper.busy());
+        }
+        pen_stroke_step(&mut s, 1, PenPhase::Down, [200., 260.], 15_000_000);
+        pen_stroke_step(&mut s, 2, PenPhase::Move, [360., 260.], 20_000_000);
+        pen_stroke_step(&mut s, 3, PenPhase::Up, [520., 260.], 25_000_000);
+        match outcome {
+            "transparent" => picker_reply(&mut s, [0.; 4]),
+            "outside" => { s.frame(30_000_000, 30_000_000).unwrap(); }
+            "failed" => {
+                s.renderer_mut().sample_error = Some("sample failed");
+                s.frame(30_000_000, 30_000_000).unwrap();
+            }
+            "canceled" => {
+                key(&mut s, "Escape", true, false, false);
+            }
+            _ => unreachable!(),
+        }
+        s.frame(40_000_000, 40_000_000).unwrap();
+        s.frame(50_000_000, 50_000_000).unwrap();
+        assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Paint, "{outcome}: tool restored");
+        assert!(s.renderer_mut().dabs > 0, "{outcome}: held stroke still paints");
+        let painted = s.renderer_mut().recorded_dabs[0].color_rgba_linear;
+        assert!(painted[..3].iter().zip(&old_linear[..3]).all(|(a, b)| (a - b).abs() < 1e-3),
+            "{outcome}: paints with old color ({painted:?} vs {old_linear:?})");
+        let xs: Vec<f32> = s.renderer_mut().recorded_dabs.iter().map(|d| d.center.x).collect();
+        assert!(xs.windows(2).all(|w| w[0] <= w[1] + 1e-3) && xs.last().unwrap() - xs.first().unwrap() > 100.,
+            "{outcome}: full stroke kept in order");
+    }
+
+    let mut held = session(Platform::Gtk);
+    held.frame(1, 1).unwrap();
+    held.input(UiInput::PenButton { button: PenButton::Primary, pressed: true, position: None }).unwrap();
+    assert!(!picker_pointer(&mut held, 7, ContactPhase::Down, PointerKind::Pen, [300., 300.]).paint,
+        "stroke started while button is still held stays a picking tap");
+    picker_pointer(&mut held, 7, ContactPhase::Up, PointerKind::Pen, [300., 300.]);
+    held.frame(10_000_000, 10_000_000).unwrap();
+    assert!(held.eyedropper.picking.finishing);
+    assert!(!picker_pointer(&mut held, 7, ContactPhase::Down, PointerKind::Pen, [340., 300.]).paint,
+        "another tip down while button is still held during readback stays consumed, not a paint stroke");
+    assert_eq!(held.renderer_mut().dabs, 0);
+}

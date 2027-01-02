@@ -1888,6 +1888,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match input {
             UiInput::CursorLeave => {
                 self.clear_pen_button_suppression();
+                self.interaction.pen_picker_release = None;
                 let preview = self.state.color_picker.preview.is_some();
                 self.cursor_input(None);
                 reply.change = self.changed(if preview { regions::COLOR_PREVIEW } else { 0 }, true);
@@ -2191,7 +2192,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
             }
-            UiInput::PenButton { button, pressed } => self.pen_button(button, pressed, &mut reply)?,
+            UiInput::PenButton { button, pressed, position } => self.pen_button(button, pressed, position, &mut reply)?,
             UiInput::PencilSettings { settings } => self.set_pencil_settings(settings, &mut reply),
             UiInput::PencilGesture { gesture, position } => self.pencil_gesture(gesture, position, &mut reply)?,
             UiInput::Axes { pan, zoom } => self.navigation_axes(pan, zoom, &mut reply)?,
@@ -2334,6 +2335,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiInput::Blur => {
                 self.interaction.capture_suppressed.clear();
+                self.interaction.pen_picker_release = None;
                 self.quick_menu_clear_pointer();
                 self.quick_menu_cancel_right_click();
                 let qm_held = self.release_held_quick_menu(|_| true)?;
@@ -7644,6 +7646,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.targeted_curve_busy()
             || self.auto_levels.is_some()
             || self.eyedropper.busy()
+            || self.eyedropper.picking.finishing
             || self.region_tools.runnable()
             || self.selection_masks.refine.as_ref().is_some_and(|d| d.unsettled())
             || self.vector_simplify.as_ref().is_some_and(|draft| draft.working())
@@ -7791,39 +7794,51 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= self.poll_auto_levels();
         changed |= self.poll_targeted_curve();
         let mut before_colors = self.vector_color_snapshot(None);
-        if !self.engine.has_pending_document_edits()
-            && let Some(outcome) = self.eyedropper.poll(self.engine.backend_mut(), sample_space)?
-        {
-            match outcome {
-                crate::eyedropper::SampleOutcome::Color(color) => {
-                    if self.eyedropper.picking.previous.is_some() {
-                        self.state.color_picker.preview = Some(color);
-                        changed |= regions::COLOR_PREVIEW;
-                    } else if !self.eyedropper.preview_only {
-                        let before = self.paint_before();
-                        self.state.colors.set_color(color)?;
-                        before_colors.picked = Some(self.state.colors.slot);
-                        self.record_paint(before, false);
-                        self.state.brush.color = self.state.colors.preview(self.state.colors.definition());
-                        self.apply_brush()?;
-                        changed |= regions::BRUSH;
+        let mut picker_finished = false;
+        if !self.engine.has_pending_document_edits() {
+            match self.eyedropper.poll(self.engine.backend_mut(), sample_space) {
+                Ok(Some(outcome)) => match outcome {
+                    crate::eyedropper::SampleOutcome::Color(color) => {
+                        if self.eyedropper.picking.previous.is_some() {
+                            self.state.color_picker.preview = Some(color);
+                            changed |= regions::COLOR_PREVIEW;
+                        } else if !self.eyedropper.preview_only {
+                            let before = self.paint_before();
+                            self.state.colors.set_color(color)?;
+                            before_colors.picked = Some(self.state.colors.slot);
+                            self.record_paint(before, false);
+                            self.state.brush.color = self.state.colors.preview(self.state.colors.definition());
+                            self.apply_brush()?;
+                            changed |= regions::BRUSH;
+                        }
+                    }
+                    crate::eyedropper::SampleOutcome::Layer(Some(handle))
+                        if self.engine.document().scene().occurrence(handle).is_some()
+                            && self.require_idle().is_ok() =>
+                    {
+                        let mut parent = self.engine.document().scene().parent(handle);
+                        while let Some(group) = parent {
+                            self.layer_interaction.collapsed.remove(&group);
+                            parent = self.engine.document().scene().parent(group);
+                        }
+                        self.layer_action(LayerAction::Select { id: occurrence_token(handle), mask: false })?;
+                        self.refresh_document();
+                        self.refresh_commands();
+                        changed |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
+                    }
+                    crate::eyedropper::SampleOutcome::Layer(_) => {}
+                },
+                Ok(None) => {}
+                Err(error) => {
+                    if self.eyedropper.picking.finishing && self.eyedropper.calibration.is_none() {
+                        self.cancel_picker();
+                        picker_finished = true;
+                        changed |= regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW;
+                        self.notify(error);
+                    } else {
+                        return Err(error);
                     }
                 }
-                crate::eyedropper::SampleOutcome::Layer(Some(handle))
-                    if self.engine.document().scene().occurrence(handle).is_some()
-                        && self.require_idle().is_ok() =>
-                {
-                    let mut parent = self.engine.document().scene().parent(handle);
-                    while let Some(group) = parent {
-                        self.layer_interaction.collapsed.remove(&group);
-                        parent = self.engine.document().scene().parent(group);
-                    }
-                    self.layer_action(LayerAction::Select { id: occurrence_token(handle), mask: false })?;
-                    self.refresh_document();
-                    self.refresh_commands();
-                    changed |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
-                }
-                crate::eyedropper::SampleOutcome::Layer(_) => {}
             }
         }
         if self.eyedropper.calibration.is_none() && self.eyedropper.picking.previous.is_some() && !self.eyedropper.busy()
@@ -7852,9 +7867,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.record_paint(before, false);
             }
             self.cancel_picker();
+            picker_finished = true;
             changed |= regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW;
         }
         changed |= self.recolor_selected_vector_paths(before_colors)?.0;
+        if picker_finished {
+            changed |= self.finish_pending_picker_holds()?;
+        }
         let quiet_preview = self.quiet_preview_active();
         let flushed = if quiet_preview {
             self.quiet_refresh_owed = true;
@@ -10185,10 +10204,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Whether a contact of `kind` pressed with `button` at surface
     /// `position` paints, rather than navigating or moving a canvas object.
     pub fn pointer_contact_paints(&self, kind: PointerKind, button: PointerButton, position: [f32; 2]) -> bool {
+        let tool = self.eyedropper.picking.previous.filter(|_| self.eyedropper.picking.finishing).unwrap_or(self.layer_interaction.tool);
         !self.trying()
             && button == PointerButton::Primary
             && self.interaction.navigation.as_ref().is_none_or(|(_, mode)| *mode == NavigationMode::StraightLine)
-            && self.layer_interaction.tool.navigation().is_none()
+            && tool.navigation().is_none()
             && !self.clone_source_contact(kind, position)
     }
 

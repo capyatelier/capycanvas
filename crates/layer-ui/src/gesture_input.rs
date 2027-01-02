@@ -203,13 +203,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(reply.change)
     }
 
-    pub(super) fn pen_button(&mut self, button: PenButton, pressed: bool, reply: &mut InputReply) -> Result<(), String> {
+    pub(super) fn pen_button(&mut self, button: PenButton, pressed: bool, position: Option<[f32; 2]>, reply: &mut InputReply) -> Result<(), String> {
         let trigger = button.trigger();
         if !pressed {
+            let pick_armed = self.interaction.pen_picker_release.take_if(|b| *b == button).is_some();
             let was_suppressed = self.release_suppressed_input(trigger);
             if was_suppressed {
                 reply.handled = true;
                 return Ok(());
+            }
+            if pick_armed
+                && let Some(pos) = position.filter(|p| p.iter().all(|v| v.is_finite()))
+                && self.eyedropper.picking.previous.is_some()
+                && !self.eyedropper.picking.finishing
+                && self.eyedropper.calibration.is_none()
+                && self.interaction.holds.last().map(|(t, _)| t.as_str()) == Some(trigger)
+            {
+                self.finish_picker(pos);
+                reply.change = reply.change.merged(self.changed(regions::COLOR_PREVIEW, true));
+                reply.handled = true;
             }
             if self.interaction.navigation.as_ref().map(|(token, _)| token.as_str()) == Some(trigger) {
                 self.interaction.navigation = None;
@@ -251,6 +263,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some() {
             return Ok(());
         }
+        self.interaction.pen_picker_release = None;
         if let Some(menu) = self.state.settings.quick_menu_for_gesture(trigger, self.state.platform) {
             reply.handled = true;
             let regions = self.trigger_quick_menu_opener(
@@ -276,7 +289,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.binding_enabled(&definition.action) {return Ok(());}
         match definition.action {
             ShortcutAction::Navigate { mode } => self.interaction.navigation = Some((trigger.into(), mode)),
-            ShortcutAction::Hold { action } => self.press_hold(trigger.into(), *action),
+            ShortcutAction::Hold { action } => {
+                if *action == (UiAction::Invoke { command: CommandId::Eyedropper })
+                    && self.canvas_idle()
+                    && !self.operation.active()
+                    && !self.interaction.pointer.is_some_and(|p| p.navigation.is_some())
+                {
+                    self.interaction.pen_picker_release = Some(button);
+                }
+                self.press_hold(trigger.into(), *action);
+            }
             ShortcutAction::Momentary { action } => {
                 let change = self.press_momentary(trigger.into(), *action)?;
                 reply.change = reply.change.merged(change);

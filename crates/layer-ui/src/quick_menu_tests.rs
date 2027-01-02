@@ -927,15 +927,15 @@ fn quick_menu_toggle_repeats_child_drawer_and_escape_order() {
     key(&mut s, "Escape", true, false, false);
     assert!(s.state.customization.quick_menu.is_none(), "second Escape closes quick menu");
 
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true , position: None }).unwrap();
     assert!(s.state.customization.quick_menu.as_ref().is_some_and(|d| d.quick_menu.as_ref().is_some_and(|q| !q.opened_by_keyboard)));
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false , position: None }).unwrap();
     assert!(s.state.customization.quick_menu.is_some(), "pen button release leaves quick menu open");
 
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Color, top_left: None } }).unwrap();
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true , position: None }).unwrap();
     assert!(s.state.customization.quick_menu.is_none(), "second pen button press closes menu even on another tab");
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false , position: None }).unwrap();
 
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Panel { panel: Panel::Palettes }), origin: None },
@@ -1141,9 +1141,9 @@ fn quick_menu_wins_consistently_on_key_tap_and_pen_button_clash() {
     assert!(s.state.customization.quick_menu.is_some(), "key clash opens quick menu");
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
 
-    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true , position: None }).unwrap();
     assert!(s.state.customization.quick_menu.is_some(), "pen button clash opens quick menu");
-    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false , position: None }).unwrap();
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
 
     let touch = |s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pos: [f32; 2], time_ns: u64| {
@@ -2688,27 +2688,27 @@ fn captured_key_pen_button_and_right_click_stay_suppressed_until_released_even_a
     s.dispatch(UiAction::Preferences {
         action: PreferenceAction::BeginQuickMenuOpener { menu: new_id, replace: None },
     }).unwrap();
-    let pen_press = s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true }).unwrap();
+    let pen_press = s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true , position: None }).unwrap();
     assert!(pen_press.handled);
     assert_eq!(s.state.settings.quick_menu_for_gesture("pen.button.tertiary", Platform::Gtk), Some(new_id));
     s.dispatch(UiAction::CloseSettings).unwrap();
 
-    let still_held = s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true }).unwrap();
+    let still_held = s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true , position: None }).unwrap();
     assert!(still_held.handled);
     assert!(!s.quick_menu_is_open(), "captured pen button stays quiet until released");
 
-    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: false , position: None }).unwrap();
     assert!(!s.quick_menu_is_open());
-    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true , position: None }).unwrap();
     assert_eq!(s.open_quick_menu_id(), Some(new_id), "pen button works after physical release");
-    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: false , position: None }).unwrap();
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
 
     invoke(&mut s, CommandId::QuickMenus);
     s.dispatch(UiAction::Preferences {
         action: PreferenceAction::BeginQuickMenuOpener { menu: new_id, replace: None },
     }).unwrap();
-    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true , position: None }).unwrap();
     assert!(s.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.is_some());
     s.input(UiInput::Key {
         key: "escape".into(),
@@ -2721,9 +2721,9 @@ fn captured_key_pen_button_and_right_click_stay_suppressed_until_released_even_a
     }).unwrap();
     s.dispatch(UiAction::CloseSettings).unwrap();
     s.input(UiInput::CursorLeave).unwrap();
-    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true , position: None }).unwrap();
     assert!(s.interaction.held_tool.is_some(), "CursorLeave clears pen button suppression");
-    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false , position: None }).unwrap();
 
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::RemoveOpener {
@@ -2735,14 +2735,14 @@ fn captured_key_pen_button_and_right_click_stay_suppressed_until_released_even_a
     s.dispatch(UiAction::Preferences {
         action: PreferenceAction::BeginQuickMenuOpener { menu: new_id, replace: None },
     }).unwrap();
-    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true , position: None }).unwrap();
     assert!(s.preferences().unwrap().quick_menus.opener_page.is_none());
     s.dispatch(UiAction::CloseSettings).unwrap();
     s.input(UiInput::CursorLeave).unwrap();
     s.set_quick_menu_canvas_pointer(Some([300.0, 300.0]));
-    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: true , position: None }).unwrap();
     assert_eq!(s.open_quick_menu_id(), Some(new_id), "pen button works after leave without release");
-    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Tertiary, pressed: false , position: None }).unwrap();
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
 
     s.dispatch(UiAction::QuickMenu {
@@ -3117,9 +3117,9 @@ fn quick_menu_while_held_session_lifecycle_keys_pen_buttons_picks_and_cancels() 
         (PenButton::Secondary, STARTER_QUICK_MENU_ID),
         (PenButton::Tertiary, LAYERS_QUICK_MENU_ID),
     ] {
-        s.input(UiInput::PenButton { button, pressed: true }).unwrap();
+        s.input(UiInput::PenButton { button, pressed: true , position: None }).unwrap();
         assert_eq!(s.open_quick_menu_id(), Some(expected_menu));
-        s.input(UiInput::PenButton { button, pressed: false }).unwrap();
+        s.input(UiInput::PenButton { button, pressed: false , position: None }).unwrap();
         assert_eq!(s.open_quick_menu_id(), Some(expected_menu));
         s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
     }
@@ -3144,9 +3144,9 @@ fn quick_menu_while_held_session_lifecycle_keys_pen_buttons_picks_and_cancels() 
         (PenButton::Secondary, STARTER_QUICK_MENU_ID),
         (PenButton::Tertiary, LAYERS_QUICK_MENU_ID),
     ] {
-        s.input(UiInput::PenButton { button, pressed: true }).unwrap();
+        s.input(UiInput::PenButton { button, pressed: true , position: None }).unwrap();
         assert_eq!(s.open_quick_menu_id(), Some(expected_menu));
-        let rel = s.input(UiInput::PenButton { button, pressed: false }).unwrap();
+        let rel = s.input(UiInput::PenButton { button, pressed: false , position: None }).unwrap();
         assert!(rel.handled);
         assert_eq!(s.open_quick_menu_id(), None);
     }
@@ -3194,7 +3194,7 @@ fn quick_menu_while_held_session_lifecycle_keys_pen_buttons_picks_and_cancels() 
 
     s.input(key_input("y", true, Modifiers::default())).unwrap();
     assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false , position: None }).unwrap();
     assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
     s.input(key_input("q", false, Modifiers::default())).unwrap();
     assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
@@ -3211,7 +3211,7 @@ fn quick_menu_while_held_session_lifecycle_keys_pen_buttons_picks_and_cancels() 
     s.input(UiInput::ReleaseKeys).unwrap();
     assert_eq!(s.open_quick_menu_id(), None);
 
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true , position: None }).unwrap();
     assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
     s.input(UiInput::Blur).unwrap();
     assert_eq!(s.open_quick_menu_id(), None);
@@ -3222,7 +3222,7 @@ fn quick_menu_while_held_session_lifecycle_keys_pen_buttons_picks_and_cancels() 
     }).unwrap();
     assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
     s.input(key_input("y", false, Modifiers::default())).unwrap();
-    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false , position: None }).unwrap();
     assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
 }
 

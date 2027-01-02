@@ -39,7 +39,7 @@ fn every_tool_brush_and_mode_can_be_held_by_a_button_or_modifier_key() {
 fn a_pen_button_holds_any_tool_or_brush_and_returns() {
     let mut s = session(Platform::Gtk);
     let preset = s.state.brush.preset;
-    let press = |s: &mut UiSession<Recorder>, button, pressed| s.input(UiInput::PenButton { button, pressed }).unwrap();
+    let press = |s: &mut UiSession<Recorder>, button, pressed| s.input(UiInput::PenButton { button, pressed, position: None }).unwrap();
     bind(&mut s, "pen.button.tertiary", "command.Pencil");
     assert_eq!(s.state.settings.gesture_binding("pen.button.tertiary"), "hold.command.Pencil");
     assert!(press(&mut s, PenButton::Tertiary, true).handled);
@@ -270,7 +270,7 @@ fn the_eraser_end_uses_its_own_tool_while_near_the_tablet() {
 fn pen_buttons_choose_hold_or_one_shot_actions_per_kind_of_tool() {
     let mut s = session(Platform::Gtk);
     let preset = s.state.brush.preset;
-    let press = |s: &mut UiSession<Recorder>, pressed| s.input(UiInput::PenButton { button: PenButton::Primary, pressed }).unwrap();
+    let press = |s: &mut UiSession<Recorder>, pressed| s.input(UiInput::PenButton { button: PenButton::Primary, pressed, position: None }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
     preference(&mut s, PreferenceAction::EditPenButton { trigger: "pen.button.primary".into() });
     let editor = s.preferences().unwrap().pen_button_editor.unwrap();

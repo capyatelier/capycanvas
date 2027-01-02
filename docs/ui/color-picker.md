@@ -209,7 +209,10 @@ The Sketch toolbar has a picker with a plain squircle icon between size and
 opacity, followed by Undo and Redo below opacity. Its tile uses the standard
 toolbar styling and joins the open drawer with square corners. Press it
 or **I** to enter temporary picking; mouse/pen hover previews, mouse press
-accepts, and pen contact previews until release accepts. The previous tool
+accepts, and pen contact previews until release accepts. Holding a pen button
+bound to Sample Color shows the same picker and picks at the pen's canvas
+position on release (or on tap while held, at most once per press); keyboard
+holds never pick on release. The previous tool
 returns. Press the button/I again, Escape, or tap with a finger to cancel.
 Pressing another tool cancels picking and activates the requested tool. Sketch uses
 a standalone Color Picker control that always starts the glass loupe; its

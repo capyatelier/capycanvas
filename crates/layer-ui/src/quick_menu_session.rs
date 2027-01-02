@@ -1164,6 +1164,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             opened_by_keyboard,
         );
         drop(menus);
+        self.interaction.pen_picker_release = None;
         self.quick_menu.held_opener = None;
         self.quick_menu.pre_drag_tab = None;
         self.quick_menu.top_left = None;

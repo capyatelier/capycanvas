@@ -325,8 +325,8 @@ mod clipboard_checks {
         button.frame(20_000_000, 20_000_000).unwrap();
         assert!(button.engine.has_active_stroke());
         pen_at(&mut button, 12, PenPhase::Up, [140., 100.]);
-        button.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
-        button.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+        button.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true , position: None }).unwrap();
+        button.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false , position: None }).unwrap();
         for tick in 4..14 { button.frame(tick * 10_000_000, tick * 10_000_000).unwrap(); }
         assert_eq!(button.engine.metrics().committed_strokes, 1);
         assert_eq!(button.engine.checkpoint(), checkpoint);

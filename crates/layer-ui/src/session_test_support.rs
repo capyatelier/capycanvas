@@ -54,6 +54,7 @@ pub(crate) struct Recorder {
     pub(crate) composites: usize,
     pub(crate) sample_requests: Vec<layer_render::ColorSampleRequest>,
     pub(crate) sample_reply: Option<layer_render::ColorSample>,
+    pub(crate) sample_error: Option<&'static str>,
     pub(crate) selection_updates: Vec<layer_render::SelectionPaint>,
     pub(crate) selection_reply: Option<layer_render::SelectionPaintResult>,
     pub(crate) selection_refusal: bool,
@@ -416,6 +417,9 @@ impl CanvasRenderer for Recorder {
         Ok(true)
     }
     fn take_color_sample(&mut self) -> Option<Result<layer_render::ColorSample, Self::Error>> {
+        if let Some(msg) = self.sample_error.take() {
+            return Some(Err(BackendError(msg)));
+        }
         self.sample_reply.take().map(Ok)
     }
     fn request_filter_previews(&mut self, request: FilterPreviewRequest) -> Result<bool, Self::Error> {

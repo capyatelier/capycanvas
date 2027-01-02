@@ -1031,11 +1031,11 @@ mod tests {
         m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
         let add_pen = m.click(D::QuickMenuOpeners, FormTarget::Activate);
         m.sync(add_pen);
-        let pen_add = m.session.input(layer_ui::UiInput::PenButton { button: layer_ui::PenButton::Tertiary, pressed: true }).unwrap();
+        let pen_add = m.session.input(layer_ui::UiInput::PenButton { button: layer_ui::PenButton::Tertiary, pressed: true, position: None }).unwrap();
         assert!(pen_add.handled);
         m.sync([]);
         assert!(m.session.preferences().unwrap().quick_menus.opener_page.is_none());
-        let _ = m.session.input(layer_ui::UiInput::PenButton { button: layer_ui::PenButton::Tertiary, pressed: false }).unwrap();
+        let _ = m.session.input(layer_ui::UiInput::PenButton { button: layer_ui::PenButton::Tertiary, pressed: false, position: None }).unwrap();
 
         let mut mac = Mounted::open(Platform::Mac, vp, false);
         mac.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);

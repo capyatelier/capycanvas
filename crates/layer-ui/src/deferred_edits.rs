@@ -716,6 +716,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         use crate::brush_library::QueuedBrushInput as Q;
         use control_offers::StartDeps as S;
         let mut deps = S::NONE;
+        if self.eyedropper.picking.finishing && !self.eyedropper.editor && self.eyedropper.calibration.is_none() {
+            deps = deps.union(S::DESTINATION).union(S::COLOR);
+        }
         if let Some(event) = event {
             if self.finger_tool_pending(event) { deps = deps.union(S::DESTINATION).union(S::BRUSH).union(S::SOURCE); }
             if self.eraser_end_changes_tool(event) { deps = deps.union(S::ALL); }
@@ -1347,7 +1350,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.deferred_edits.is_empty() { self.finger_tool_begin(&event); self.settle_front_eraser_end(&event, None, false); }
         let starts = starts_contact(&event);
         let immediate = starts && self.deferred_edits.is_empty() && self.queued_brush_inputs().next().is_none()
-            && !self.finger_tool_pending(&event) && !self.has_held_edit();
+            && !self.finger_tool_pending(&event) && !self.has_held_edit()
+            && !(self.eyedropper.picking.finishing && !self.eyedropper.editor && self.eyedropper.calibration.is_none());
         let mut start = (starts && !immediate).then(|| Box::new(self.capture_pen_start(&event)));
         if starts && self.deferred_edits.is_empty() && let Some(message) = self.contact_failure_for(&event, start.as_deref()) {
             self.discarded_contacts.push(event.device_id);
@@ -2196,7 +2200,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || self.input_pending || self.engine.has_pending_input() || self.engine.has_active_stroke()))
     }
     pub(super) fn deferred_edits_runnable(&self) -> bool {
-        if self.finger_tool_releasing() {
+        if self.finger_tool_releasing() || self.picker_hold_releasing() {
             return self.deferred_edits.front().is_some_and(|edit| self.deferred_edit_retired(edit)
                 || self.holds_ready(self.interaction.holds.last().map(|(_, a)| a), false, true));
         }
@@ -2220,6 +2224,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.finger_tool_releasing() {
                 self.settle_finger_tool(); changed |= self.finish_finger_tool();
                 if self.finger_tool_releasing() { break; }
+            }
+            if self.picker_hold_releasing() {
+                if let Ok(Some(change)) = self.settle_holds_with(true) { changed |= change.regions; }
+                if self.picker_hold_releasing() { break; }
             }
             let mut recaptured = false;
             if let EditInput::Pen { event, start, .. } = &mut edit.input {

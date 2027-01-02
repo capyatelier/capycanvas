@@ -496,10 +496,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         (releasing || !self.interaction.restores.is_empty()) && self.holds_ready(self.interaction.holds.last().map(|(_, a)| a), !releasing, false)
     }
 
+    pub(super) fn picker_hold_releasing(&self) -> bool {
+        self.eyedropper.picking.previous.is_none()
+            && self.interaction.held_tool == Some(UiAction::Invoke { command: CommandId::Eyedropper })
+            && self.interaction.holds.last().map(|(_, a)| a) != self.interaction.held_tool.as_ref()
+    }
+
+    pub(super) fn finish_pending_picker_holds(&mut self) -> Result<u32, String> {
+        let mut changed = 0;
+        if self.picker_hold_releasing()
+            && let Some(change) = self.settle_holds_with(true)?
+        {
+            changed |= change.regions;
+        }
+        changed |= self.poll_deferred_edits(true);
+        Ok(changed)
+    }
+
     pub(super) fn settle_holds(&mut self) -> Result<Option<UiChange>, String> {
+        self.settle_holds_with(false)
+    }
+
+    pub(super) fn settle_holds_with(&mut self, at_front: bool) -> Result<Option<UiChange>, String> {
         let target = self.interaction.holds.last().map(|(_, action)| action.clone());
         let settled = target == self.interaction.held_tool && target.as_ref().is_none_or(|a| self.hold_active(a));
-        if (settled && self.interaction.restores.is_empty()) || !self.holds_ready(target.as_ref(), settled, false) {
+        if (settled && self.interaction.restores.is_empty()) || !self.holds_ready(target.as_ref(), settled, at_front) {
             return Ok(None);
         }
         let mut change = UiChange::default();
@@ -587,7 +608,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.interaction.hold_base.is_none() {
                     self.interaction.hold_base = Some(self.current_tool_choice());
                 }
-                change = change.merged(self.dispatch(action.clone())?);
+                let reuse_picker = action == (UiAction::Invoke { command: CommandId::Eyedropper })
+                    && self.eyedropper.picking.previous.is_some()
+                    && !self.eyedropper.picking.finishing;
+                if !reuse_picker {
+                    change = change.merged(self.dispatch(action.clone())?);
+                }
                 self.interaction.held_tool = Some(action);
             }
             None => self.interaction.hold_base = None,

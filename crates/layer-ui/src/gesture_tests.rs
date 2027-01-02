@@ -1164,7 +1164,7 @@ fn tap_bindings_are_configurable_and_validated() {
 fn android_third_pen_button_binds_action_or_quick_menu_while_button_two_keeps_essentials() {
     let mut s = session(Platform::Android);
     let press = |s: &mut UiSession<Recorder>, button, pressed| {
-        s.input(UiInput::PenButton { button, pressed }).unwrap()
+        s.input(UiInput::PenButton { button, pressed, position: None }).unwrap()
     };
     assert!(!press(&mut s, PenButton::Tertiary, true).handled, "Pen button 3 has no default");
     assert!(s.state.customization.quick_menu.is_none());
@@ -1204,7 +1204,7 @@ fn pen_buttons_are_opt_in_and_use_the_hold_lifecycle() {
     let mut s = session(Platform::Gtk);
     let preset = s.state.brush.preset;
     let press = |s: &mut UiSession<Recorder>, button, pressed| {
-        s.input(UiInput::PenButton { button, pressed }).unwrap()
+        s.input(UiInput::PenButton { button, pressed, position: None }).unwrap()
     };
     assert!(press(&mut s, PenButton::Primary, true).handled, "the lower side button samples color by default");
     assert!(sampling(&s));
@@ -1282,7 +1282,7 @@ fn buttons_and_keys_preserve_an_owned_stroke() {
         assert!(!s.input(pointer_input(1,ContactPhase::Cancel,PointerKind::Mouse,
             PointerButton::Primary,[300.;2],30_000_000)).unwrap().paint);
         for button in [PenButton::Primary,PenButton::Secondary,PenButton::Tertiary] {
-            for pressed in [true,false] {s.input(UiInput::PenButton {button,pressed}).unwrap();}
+            for pressed in [true,false] {s.input(UiInput::PenButton {button,pressed, position: None }).unwrap();}
             assert!(painting_with(&s,preset),"{button:?}: the owned stroke keeps its tool");
         }
         for name in ["q","Shift","Control","Alt"," ","e","b","z","Escape"] {
@@ -1367,8 +1367,8 @@ fn stylus_actions_switch_to_the_eraser_or_the_previous_tool() {
     assert!(s.command(CommandId::Lasso).selected);
 
     bind(&mut s, "pen.button.primary", "hold.eyedropper");
-    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true }).unwrap();
-    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true , position: None }).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false , position: None }).unwrap();
     pencil(&mut s, PencilGesture::Squeeze);
     assert!(painting_with(&s, pen), "a held tool is not the previous tool");
 

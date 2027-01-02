@@ -7810,6 +7810,51 @@ mod tests {
                 origin: Some([640.0, 400.0]),
             }))
         )), "pen button over canvas forwards logical position");
+
+        let rel_canvas = app.handle_input(AppInput::PenButton {
+            button: content_input::PressButton::Primary,
+            pos: [640.0, 400.0],
+            canceled: false,
+            input_ns: 1_450_000_000,
+            now_ns: 1_450_000_000,
+        });
+        assert!(rel_canvas.ops.iter().any(|op| matches!(
+            op,
+            OutcomeOp::Action(CapyAction(OwnerMsg::PenButton {
+                held: None,
+                origin: Some([640.0, 400.0]),
+            }))
+        )), "physical release over canvas forwards logical position");
+
+        let rel_chrome = app.handle_input(AppInput::PenButton {
+            button: content_input::PressButton::Primary,
+            pos: [12.0, 12.0],
+            canceled: false,
+            input_ns: 1_460_000_000,
+            now_ns: 1_460_000_000,
+        });
+        assert!(rel_chrome.ops.iter().any(|op| matches!(
+            op,
+            OutcomeOp::Action(CapyAction(OwnerMsg::PenButton {
+                held: None,
+                origin: None,
+            }))
+        )), "release over chrome drops position");
+
+        let rel_canceled = app.handle_input(AppInput::PenButton {
+            button: content_input::PressButton::Primary,
+            pos: [640.0, 400.0],
+            canceled: true,
+            input_ns: 1_470_000_000,
+            now_ns: 1_470_000_000,
+        });
+        assert!(rel_canceled.ops.iter().any(|op| matches!(
+            op,
+            OutcomeOp::Action(CapyAction(OwnerMsg::PenButton {
+                held: None,
+                origin: None,
+            }))
+        )), "canceled release drops position");
     }
 
     #[test]
@@ -7855,13 +7900,14 @@ mod tests {
                     return;
                 }
                 if let Some(prev) = std::mem::replace(&mut self.owner_pen_button, held) {
-                    let change = self.session.input(layer_ui::UiInput::PenButton { button: prev, pressed: false }).unwrap().change;
+                    let position = if held.is_none() { origin } else { None };
+                    let change = self.session.input(layer_ui::UiInput::PenButton { button: prev, pressed: false, position }).unwrap().change;
                     self.seq += 1;
                     self.snap = self.snap.publish_session(&mut self.session, change, self.seq);
                 }
                 if let Some(next) = held {
                     self.session.set_quick_menu_canvas_pointer(origin);
-                    let change = self.session.input(layer_ui::UiInput::PenButton { button: next, pressed: true }).unwrap().change;
+                    let change = self.session.input(layer_ui::UiInput::PenButton { button: next, pressed: true, position: None }).unwrap().change;
                     self.seq += 1;
                     self.snap = self.snap.publish_session(&mut self.session, change, self.seq);
                 }

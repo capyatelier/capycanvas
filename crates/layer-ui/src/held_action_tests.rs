@@ -305,7 +305,7 @@ fn releasing_keys_preserves_pen_button_holds_and_navigation() {
     for target in ["brush.3", "command.Hand", "color.transparent"] {
         let mut s = session(Platform::Windows);
         bind(&mut s, "pen.button.primary", target);
-        s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true }).unwrap();
+        s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true , position: None }).unwrap();
         let held = (s.state.brush.preset, s.state.colors.slot, s.interaction.navigation.clone());
         s.input(UiInput::ReleaseKeys).unwrap();
         assert_eq!((s.state.brush.preset, s.state.colors.slot, s.interaction.navigation.clone()), held);

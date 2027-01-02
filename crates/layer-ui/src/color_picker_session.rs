@@ -82,6 +82,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.clear_picker_position();
         self.eyedropper.picking.touch = None;
         self.eyedropper.picking.finishing = false;
+        self.interaction.pen_picker_release = None;
         self.state.color_picker.preview = None;
         if self
             .state
@@ -158,7 +159,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && (picking.finishing || picking.touch.is_some() || picking.consumed.iter().any(|(kind, _)| *kind != PointerKind::Touch))
     }
 
-    fn finish_picker(&mut self, position: [f32; 2]) {
+    pub(super) fn finish_picker(&mut self, position: [f32; 2]) {
         if self.eyedropper.calibration.is_some() {
             self.eyedropper.picking.finishing = true;
             self.picker_position(position);
@@ -285,7 +286,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             } if key.eq_ignore_ascii_case("escape")
                 && self.eyedropper.picking.previous.is_some() =>
             {
+                let was_finishing = self.eyedropper.picking.finishing;
                 self.cancel_picker();
+                if was_finishing {
+                    changed |= self.finish_pending_picker_holds()?;
+                }
                 changed |= regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION;
             }
             UiInput::Pointer {
@@ -302,7 +307,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.eyedropper.picking.consumed.retain(|&p| p != contact);
                 }
                 let active = self.eyedropper.picking.previous.is_some();
-                if !consumed && (!active || button != PointerButton::Primary || self.navigation_mode().is_some()) {
+                let picker_held = self.interaction.holds.last().map(|(_, a)| a)
+                    == Some(&UiAction::Invoke { command: CommandId::Eyedropper });
+                let pass_finishing = !consumed
+                    && self.eyedropper.picking.finishing
+                    && !picker_held
+                    && !self.eyedropper.editor
+                    && self.eyedropper.calibration.is_none();
+                if !consumed && (!active || pass_finishing || button != PointerButton::Primary || self.navigation_mode().is_some()) {
                     return Ok(None);
                 }
                 if phase == ContactPhase::Down && !consumed {
@@ -347,7 +359,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     }
                     PointerKind::Pen | PointerKind::Mouse => match phase {
-                        ContactPhase::Down => self.picker_position(position),
+                        ContactPhase::Down => {
+                            self.interaction.pen_picker_release = None;
+                            self.picker_position(position);
+                        }
                         ContactPhase::Move if consumed => self.picker_position(position),
                         ContactPhase::Up if consumed => self.finish_picker(position),
                         ContactPhase::Cancel => {

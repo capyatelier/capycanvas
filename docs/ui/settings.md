@@ -365,7 +365,8 @@ Opens with sets it to Nothing rather than back to iPad setting.
 
 Each pen button opens its own page with an action per tool category, stored
 under `pen_buttons`. Tools, brushes and modes last while the button is held;
-other actions run once on press. The eraser end is a separate setting: it can
+Sample Color also picks at the pen's canvas position on release (or on tap while
+held, at most once per press), and other actions run once on press. The eraser end is a separate setting: it can
 keep the current tool or switch to a drawing tool group while that end is near
 the tablet, and it can paint with transparency. By default it erases with the
 current brush.

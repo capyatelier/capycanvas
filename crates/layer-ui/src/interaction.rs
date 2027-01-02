@@ -256,6 +256,8 @@ pub enum UiInput {
     PenButton {
         button: PenButton,
         pressed: bool,
+        #[serde(default)]
+        position: Option<[f32; 2]>,
     },
     PencilSettings {
         settings: PencilSettings,
@@ -392,6 +394,7 @@ pub(crate) struct Interaction {
     pub keys: std::collections::BTreeSet<String>,
     pub holds: Vec<(String, crate::UiAction)>,
     pub held_tool: Option<crate::UiAction>,
+    pub pen_picker_release: Option<PenButton>,
     pub momentary: Vec<(String, Restore)>,
     pub restores: Vec<Restore>,
     /// The eraser end's tool stays in use while that end is near the tablet.

@@ -112,7 +112,7 @@ fn set_source_follows_alt_its_button_and_a_barrel_button_but_never_a_finger() {
         "command.CloneSourceArm",
     )
     .unwrap();
-    let barrel = |s: &mut UiSession<Recorder>, pressed| s.input(UiInput::PenButton { button: PenButton::Primary, pressed }).unwrap();
+    let barrel = |s: &mut UiSession<Recorder>, pressed| s.input(UiInput::PenButton { button: PenButton::Primary, pressed, position: None }).unwrap();
     assert!(barrel(&mut s, true).handled);
     assert!(s.command(CommandId::CloneSourceArm).selected);
     let at = away(&s, -200.);

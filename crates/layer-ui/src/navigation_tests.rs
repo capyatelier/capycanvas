@@ -413,7 +413,7 @@ mod navigation_controls {
                 assert_ne!(s.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?} {command:?}");
                 modifier_keys(&mut s, held, false);
                 s.state.settings.gestures = [("pen.button.primary".to_string(), "canvas.brush_size".to_string())].into();
-                s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true }).unwrap();
+                s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true , position: None }).unwrap();
                 assert_ne!(s.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?} {command:?} pen button");
             }
             let mut s = session(platform);
