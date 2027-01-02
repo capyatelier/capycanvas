@@ -795,33 +795,66 @@ fn required_ink_on_stroke_preserves_locked_picture_and_paths() {
         put_varuint(&mut ink_payload, 0);
         for v in values { ink_payload.extend_from_slice(&v.to_le_bytes()); }
     }
-    let ink_bytes = with_stroke_unknown(tag_word(28, 0, ValueClass::Data), ink_payload);
+    assert_eq!(ink_payload.len(), 51);
+    let ink_bytes = with_stroke_unknown(tag_word(28, 0, ValueClass::Data), ink_payload.clone());
     let future_bytes = with_stroke_unknown(tag_word(904, 0, ValueClass::Data), vec![1, 2, 3]);
     let expected_affine = crate::authored::Affine64([1., 0., 0., 1., 40., 30.]);
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    for bytes in [&ink_bytes, &future_bytes] {
-        assert!(is_unsupported(decode_chunk(bytes, 1, &mut Reading::default())));
-        let check_preserved = |document: &crate::Document| {
-            assert!(document.artwork.vectors.is_empty());
-            let (_, _, object) = document.artwork.objects.iter().next().expect("fallback picture opens");
-            assert_eq!((object.image.extent, object.affine), ([32, 24], expected_affine));
-            let preserved = object.vector.as_ref().expect("paths stay preserved");
-            assert_eq!(preserved.0.len(), 1);
-            assert_eq!(&**preserved.0[0].1.storage(), &bytes[..]);
-            let occurrence = *document.scene().order().iter().find(|h| document.scene().object_layer(**h).is_some()).unwrap();
-            assert!(document.is_locked(occurrence));
-        };
-        let saved = save(&preserved_vector_layer(&image, bytes, 1));
-        let document = crate::Document::from_artwork(open(saved.clone())).unwrap();
-        check_preserved(&document);
-        let again = crate::Document::from_artwork(open(save(&crate::Editor::new(document)))).unwrap();
-        check_preserved(&again);
-        let editor = crate::Editor::new(crate::Document::from_artwork(open(saved)).unwrap());
-        let capture = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
-        let session = super::session_store::tests::SavedSession::new(&capture, serde_json::json!({}), &cancel).unwrap();
-        let restored = session.load().unwrap();
-        check_preserved(restored.editor.document());
-    }
+
+    let mut reading = Reading::default();
+    let decoded_ink = decode_chunk(&ink_bytes, 1, &mut reading).unwrap();
+    assert!(reading.uses_new_vocab);
+    assert_eq!(encode_chunk(&decoded_ink), ink_bytes);
+    let Record::Path(decoded_path) = &decoded_ink.records()[0] else { unreachable!() };
+    let decoded_stops = decoded_path.style.strokes().next().unwrap().ink_profile.as_deref().unwrap().stops();
+    assert_eq!(decoded_stops, &[
+        InkStop { segment: 0, t: 0.0, rgba: [1.0, 0.0, 0.0, 1.0], flow: 1.0 },
+        InkStop { segment: 0, t: 1.0, rgba: [0.0, 0.0, 1.0, 0.5], flow: 0.0 },
+    ]);
+    let check_editable = |document: &crate::Document| {
+        assert!(document.artwork.objects.is_empty());
+        let vo = vector(&document.artwork);
+        assert!(vo.uses_newer_required() && vo.needs_fallback());
+        assert_eq!(vo.chunks().len(), 1);
+        assert_eq!(encode_chunk(&vo.chunks()[0]), ink_bytes);
+    };
+    let saved_ink = save(&preserved_vector_layer(&image, &ink_bytes, 1));
+    let doc_ink = crate::Document::from_artwork(open(saved_ink.clone())).unwrap();
+    check_editable(&doc_ink);
+    let again_ink = crate::Document::from_artwork(open(save(&crate::Editor::new(doc_ink)))).unwrap();
+    check_editable(&again_ink);
+    let editor_ink = crate::Editor::new(crate::Document::from_artwork(open(saved_ink)).unwrap());
+    let cap_ink = editor_ink.capture_session(editor_ink.capture(1, Default::default()).unwrap()).unwrap();
+    let sess_ink = super::session_store::tests::SavedSession::new(&cap_ink, serde_json::json!({}), &cancel).unwrap();
+    check_editable(sess_ink.load().unwrap().editor.document());
+    let transfer_ink = super::transfer::PreparedTransfer::capture(&editor_ink.capture(1, Default::default()).unwrap(), &cancel).unwrap();
+    let desc_ink = serde_json::from_slice(&serde_json::to_vec(transfer_ink.descriptor()).unwrap()).unwrap();
+    let chunks_ink = (0..transfer_ink.payload_count()).map(|i| vec![Arc::from(transfer_ink.read_chunk(i, 0, transfer_ink.payload_len(i).unwrap() as usize).unwrap())]).collect();
+    let adopted_ink = pollster::block_on(super::transfer::PreparedTransfer::from_chunks(desc_ink, chunks_ink)).unwrap().adopt_verified(Default::default(), &cancel).unwrap();
+    check_editable(&crate::Document::from_artwork((*adopted_ink.artwork).clone()).unwrap());
+
+    assert!(is_unsupported(decode_chunk(&future_bytes, 1, &mut Reading::default())));
+    let check_preserved = |document: &crate::Document| {
+        assert!(document.artwork.vectors.is_empty());
+        let (_, _, object) = document.artwork.objects.iter().next().expect("fallback picture opens");
+        assert_eq!((object.image.extent, object.affine), ([32, 24], expected_affine));
+        let preserved = object.vector.as_ref().expect("paths stay preserved");
+        assert_eq!(preserved.0.len(), 1);
+        assert_eq!(&**preserved.0[0].1.storage(), &future_bytes[..]);
+        let occurrence = *document.scene().order().iter().find(|h| document.scene().object_layer(**h).is_some()).unwrap();
+        assert!(document.is_locked(occurrence));
+    };
+    let saved = save(&preserved_vector_layer(&image, &future_bytes, 1));
+    let document = crate::Document::from_artwork(open(saved.clone())).unwrap();
+    check_preserved(&document);
+    let again = crate::Document::from_artwork(open(save(&crate::Editor::new(document)))).unwrap();
+    check_preserved(&again);
+    let editor = crate::Editor::new(crate::Document::from_artwork(open(saved)).unwrap());
+    let capture = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+    let session = super::session_store::tests::SavedSession::new(&capture, serde_json::json!({}), &cancel).unwrap();
+    let restored = session.load().unwrap();
+    check_preserved(restored.editor.document());
+
     let plain_record = Record::Path(plain_line(1, [0., 0.], [10., 10.], 2.));
     let width_record = line(3, &[[0., 0.], [10., 10.]], 2.);
     assert!(!VectorObject::from_records(vec![plain_record.clone()]).uses_newer_required());
@@ -832,6 +865,191 @@ fn required_ink_on_stroke_preserves_locked_picture_and_paths() {
     let width_bytes = encode_chunk(&chunk(vec![width_record]));
     assert_eq!(plain_bytes, [16, 1, 50, 32, 11, 1, 2, 0, 0, 0, 0, 0, 128, 40, 128, 40, 108, 35, 48, 0, 32, 236, 1, 24, 64, 0, 21, 160, 3, 18, 0, 0, 205, 204, 204, 61, 0, 0, 128, 62, 0, 0, 0, 63, 0, 0, 128, 63, 128, 2, 2, 128, 4]);
     assert_eq!(width_bytes, [16, 3, 104, 32, 27, 1, 2, 0, 7, 0, 0, 255, 3, 128, 2, 128, 4, 255, 1, 7, 128, 40, 128, 40, 255, 3, 128, 2, 128, 4, 255, 1, 108, 73, 48, 0, 70, 236, 1, 24, 64, 0, 21, 160, 3, 18, 0, 0, 205, 204, 204, 61, 0, 0, 128, 62, 0, 0, 0, 63, 0, 0, 128, 63, 128, 2, 2, 128, 4, 160, 2, 1, 1, 192, 2, 1, 1, 128, 3, 27, 3, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63, 0, 0, 128, 63, 0, 0, 0, 63, 0, 6, 205, 204, 76, 62]);
+}
+
+#[test]
+fn ink_profile_wire_framing_validation_and_roundtrip() {
+    use crate::color::RgbSpace;
+    let stop_bytes = |stops: &[(u64, [f32; 6])]| {
+        let mut out = Vec::new();
+        put_varuint(&mut out, stops.len() as u64);
+        for &(delta, vals) in stops {
+            put_varuint(&mut out, delta);
+            for v in vals { out.extend_from_slice(&v.to_le_bytes()); }
+        }
+        out
+    };
+    let good_val = stop_bytes(&[
+        (0, [0.0, 0.9, 0.1, 0.1, 1.0, 1.0]),
+        (0, [1.0, 0.1, 0.1, 0.9, 0.5, 0.25]),
+    ]);
+    assert_eq!(good_val.len(), 51);
+    let mut framed = Vec::new();
+    put_varuint(&mut framed, INK_PROFILE);
+    put_varuint(&mut framed, good_val.len() as u64);
+    framed.extend_from_slice(&good_val);
+    assert_eq!(framed.len(), 54);
+
+    let path_with_stroke_tag = |tag: u64, value: Vec<u8>, segs: usize, gradient: bool| {
+        let anchors: Vec<_> = (0..=segs).map(|i| Anchor::corner([i as f64 * 10., 0.])).collect();
+        let geo = Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap());
+        let paint = if gradient {
+            Paint::Gradient {
+                gradient: Arc::new(crate::authored::text::Gradient {
+                    kind: crate::authored::text::GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+                    box_mode: crate::authored::text::GradientBox::Item,
+                    spread: crate::authored::text::GradientSpread::Pad,
+                    mix: crate::authored::text::GradientMix::Srgb,
+                    transform: Affine64::default(),
+                    stops: Box::from([(0., RgbColor::BLACK), (1., RgbColor::WHITE)]),
+                }),
+                unknown: None,
+            }
+        } else {
+            Paint::color(RgbColor::new(RgbSpace::Srgb, [0.2, 0.8, 0.2, 1.0]).unwrap())
+        };
+        let mut st = Stroke::new(paint, 2.0);
+        st.unknown = Some(Arc::from([UnknownProperty { tag, value: value.into() }]));
+        encode_chunk(&chunk(vec![Record::Path(PathItem::new(ItemId(1), geo, Arc::new(Style::new(vec![PaintEntry::Stroke(st)]))))]))
+    };
+
+    for cut in 0..good_val.len() {
+        assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, good_val[..cut].to_vec(), 1, false), 1, &mut Reading::default())), "cut={cut}");
+    }
+    let mut trailing = good_val.clone();
+    trailing.push(0);
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, trailing, 1, false), 1, &mut Reading::default())));
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, vec![0], 1, false), 1, &mut Reading::default())));
+    let mut too_many = good_val.clone();
+    too_many[0] = 3;
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, too_many, 1, false), 1, &mut Reading::default())));
+    let mut max_cnt = Vec::new();
+    put_varuint(&mut max_cnt, u64::MAX);
+    max_cnt.extend_from_slice(&good_val[1..]);
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, max_cnt, 1, false), 1, &mut Reading::default())));
+    let mut overlong_cnt = vec![0x82, 0x00];
+    overlong_cnt.extend_from_slice(&good_val[1..]);
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, overlong_cnt, 1, false), 1, &mut Reading::default())));
+    let mut overlong_delta = vec![2, 0x80, 0x00];
+    overlong_delta.extend_from_slice(&good_val[2..]);
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, overlong_delta, 1, false), 1, &mut Reading::default())));
+
+    let big_delta = stop_bytes(&[(u64::from(u32::MAX) + 1, [0.0, 1.0, 0.0, 0.0, 1.0, 1.0])]);
+    assert!(is_unsupported(decode_chunk(&path_with_stroke_tag(INK_PROFILE, big_delta, 2, false), 1, &mut Reading::default())));
+    let sum_overflow = stop_bytes(&[
+        (u64::from(u32::MAX), [0.0, 1.0, 0.0, 0.0, 1.0, 1.0]),
+        (1, [1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+    ]);
+    assert!(is_unsupported(decode_chunk(&path_with_stroke_tag(INK_PROFILE, sum_overflow, 2, false), 1, &mut Reading::default())));
+
+    let reordered = stop_bytes(&[
+        (0, [0.8, 1.0, 0.0, 0.0, 1.0, 1.0]),
+        (0, [0.2, 0.0, 0.0, 1.0, 1.0, 1.0]),
+    ]);
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, reordered, 1, false), 1, &mut Reading::default())));
+    let dup = stop_bytes(&[
+        (0, [0.5, 1.0, 0.0, 0.0, 1.0, 1.0]),
+        (0, [0.5, 0.0, 0.0, 1.0, 1.0, 1.0]),
+    ]);
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, dup, 1, false), 1, &mut Reading::default())));
+
+    for altered in [
+        tag_word(28, IGNORABLE, ValueClass::Data),
+        tag_word(28, COPY_SAFE, ValueClass::Data),
+        tag_word(28, 0, ValueClass::Nested),
+        tag_word(28, 16, ValueClass::Data),
+    ] {
+        assert!(is_invalid(decode_chunk(&path_with_stroke_tag(altered, good_val.clone(), 1, false), 1, &mut Reading::default())), "altered={altered}");
+    }
+
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, good_val.clone(), 1, true), 1, &mut Reading::default())));
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, good_val.clone(), 0, false), 1, &mut Reading::default())));
+    let oob_seg = stop_bytes(&[(1, [0.0, 1.0, 0.0, 0.0, 1.0, 1.0])]);
+    assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, oob_seg, 1, false), 1, &mut Reading::default())));
+
+    for bad_idx in 0..6 {
+        let mut vals = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+        vals[bad_idx] = f32::NAN;
+        assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, stop_bytes(&[(0, vals)]), 1, false), 1, &mut Reading::default())));
+        vals[bad_idx] = f32::INFINITY;
+        assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, stop_bytes(&[(0, vals)]), 1, false), 1, &mut Reading::default())));
+    }
+    for (idx, v) in [(0, -0.01), (0, 1.01), (4, -0.01), (4, 1.01), (5, -0.01), (5, 1.01)] {
+        let mut vals = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+        vals[idx] = v;
+        assert!(is_invalid(decode_chunk(&path_with_stroke_tag(INK_PROFILE, stop_bytes(&[(0, vals)]), 1, false), 1, &mut Reading::default())));
+    }
+
+    let on_path = record_bytes(PATH, 1, &[(GEOMETRY, geometry_bytes()), (INK_PROFILE, good_val.clone())]);
+    assert!(is_unsupported(decode_chunk(&on_path, 1, &mut Reading::default())));
+    let mut fill_path = plain_line(1, [0., 0.], [10., 0.], 2.);
+    fill_path.style = Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+        paint: Paint::color(RgbColor::BLACK),
+        unknown: Some(Arc::from([UnknownProperty { tag: INK_PROFILE, value: good_val.clone().into() }])),
+    })]));
+    assert!(is_unsupported(decode_chunk(&encode_chunk(&chunk(vec![Record::Path(fill_path)])), 1, &mut Reading::default())));
+    let mut stroke_only = Stroke::new(Paint::color(RgbColor::BLACK), 2.);
+    stroke_only.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        InkStop { segment: 0, t: 0., rgba: [1., 0., 0., 1.], flow: 1. },
+        InkStop { segment: 0, t: 1., rgba: [0., 0., 1., 1.], flow: 0.5 },
+    ]).unwrap()));
+    for ctx in [PaintStreamContext::TextSteps, PaintStreamContext::GroupSteps, PaintStreamContext::StoryCharPaint, PaintStreamContext::TreatmentPaints, PaintStreamContext::ResultPaint] {
+        let mut st = crate::authored::text::CheckState::default();
+        assert!(decode_paint_stream(&encode_style(&Style::new(vec![PaintEntry::Stroke(stroke_only.clone())])), 0, ctx, 0, &mut st).is_err(), "ctx={ctx:?}");
+    }
+
+    let uniform_val = stop_bytes(&[
+        (0, [-0.0, 0.9, 0.1, 0.1, 1.0, 1.0]),
+        (0, [1.0, 0.9, 0.1, 0.1, 1.0, 1.0]),
+    ]);
+    let uniform_bytes = path_with_stroke_tag(INK_PROFILE, uniform_val, 1, false);
+    let uniform_dec = decode_chunk(&uniform_bytes, 1, &mut Reading::default()).unwrap();
+    let Record::Path(up) = &uniform_dec.records()[0] else { unreachable!() };
+    let ust = up.style.strokes().next().unwrap();
+    assert_eq!(ust.paint.rgb().unwrap(), RgbColor::new(RgbSpace::Srgb, [0.2, 0.8, 0.2, 1.0]).unwrap());
+    let uip = ust.ink_profile.as_deref().unwrap();
+    assert_eq!(uip.stops().len(), 2);
+    assert_eq!(uip.stops()[0].t.to_bits(), 0.0f32.to_bits());
+    assert_eq!(uip.stops()[0].rgba, [0.9, 0.1, 0.1, 1.0]);
+    assert!(record_properties_fit(&Record::Path(up.clone())));
+
+    let huge_stops = (0..(MAX_PROPERTY_BYTES / 25 + 1)).map(|i| InkStop { segment: i as u32, t: 0., rgba: [0.; 4], flow: 1. }).collect();
+    assert!(InkProfile::new(huge_stops).is_err());
+
+    let geo = Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([10., 15.]), Anchor::corner([60., 15.])], false)]).unwrap());
+    let mut marked_stroke = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.0]).unwrap()), 6.0);
+    marked_stroke.set_ink(vec![
+        InkStop { segment: 0, t: 0.0, rgba: [0.9, 0.1, 0.1, 1.0], flow: 1.0 },
+        InkStop { segment: 0, t: 1.0, rgba: [0.1, 0.1, 0.9, 0.8], flow: 0.4 },
+    ], 1).unwrap();
+    let marked_path = PathItem::new(ItemId(1), geo, Arc::new(Style::new(vec![PaintEntry::Stroke(marked_stroke)])));
+    let w = Affine64([2., 0., 0., 1., 15., 7.]);
+    let j = Affine64([1., 0., 0., 1., 3., 2.]);
+    let bytes_anchor = encode_anchor(j, &None);
+    let bytes_items = encode_chunk(&VectorChunk::new(vec![Record::Path(marked_path.clone())]));
+    let mut old_obj = crate::authored::ImageObject::new(fallback_image([64, 26]));
+    old_obj.affine = w.compose(j).canonical();
+    old_obj.vector = Some(crate::authored::PreservedVector(
+        Arc::from([
+            (serde_json::json!({"records": 1}), crate::authored::Resource::new(Arc::from(bytes_anchor))),
+            (serde_json::json!({"records": 1}), crate::authored::Resource::new(Arc::from(bytes_items))),
+        ]),
+        Arc::from([]),
+        Some(2),
+    ));
+    let mut old_art = crate::Artwork::new([256, 192]).unwrap();
+    let oh = old_art.objects.insert(crate::PortableId::random(), old_obj).unwrap();
+    let occ = old_art.occurrences.insert(crate::PortableId::random(), crate::Occurrence::new(crate::OccurrenceContent::Objects(oh), "MarkedOld")).unwrap();
+    let stack = old_art.compositions.get(old_art.root).unwrap().result;
+    old_art.stacks.get_mut(stack).unwrap().entries.push(occ);
+    let mut old_ed = crate::Editor::new(crate::Document::from_artwork(old_art).unwrap());
+    let plan = old_ed.document().canvas_geometry_plan(&crate::CanvasGeometry::orient([256, 192], crate::ImageOrientation::FlipHorizontal), crate::ProjectLimits::default()).unwrap();
+    old_ed.perform(crate::Edit::Batch(plan.edits)).unwrap();
+    let round_art = open(save(&old_ed));
+    assert!(round_art.objects.is_empty());
+    let round_vec = vector(&round_art);
+    assert_eq!(round_vec.transform(), Affine64([-1., 0., 0., 1., 256., 0.]).compose(w).canonical());
+    assert_eq!(round_vec.paths().next().unwrap().1, &marked_path);
 }
 
 #[test]

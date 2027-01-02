@@ -585,8 +585,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(preview) = layer_engine::polyline(&samples) else { return };
         let Ok(paths) = path(ItemId(1), &line.paint, preview, &line.stroke, true).and_then(|item| drawn_paths(&item, line.symmetry)) else { return };
         let owner = line.layer;
-        line.shown = samples;
-        line.shown_paint = paint_rev;
         let paths = match self.engine.document().scene().vector_layer(owner) {
             Some(object) => {
                 let Ok(paths) = object.into_local_paths(paths) else { return };
@@ -594,6 +592,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             None => paths,
         };
+        line.shown = samples;
+        line.shown_paint = paint_rev;
         self.vector_lines.revision += 1;
         let preview = layer_render::VectorPreview { owner, paths: paths.into(), revision: self.vector_lines.revision };
         self.engine.backend_mut().set_vector_preview(Some(preview));
@@ -602,6 +602,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let active = self.vector_lines.active() || self.vector_lines.erasing();
         self.cancel_vector_line();
         self.cancel_vector_erase();
+        if active { self.clear_vector_live_stroke(); }
         active
     }
     pub(super) fn cancel_vector_line(&mut self) {

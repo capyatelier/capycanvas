@@ -6892,8 +6892,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 PenPhase::Down => {
                     if self.live_pen_contact() { self.live_pen_device = Some(event.device_id); }
                     if let Some(stroke) = self.live_stroke.filter(|s| s.key == (event.device_id, event.sequence)) {
-                        if stroke.meta.is_selection() {
-                            self.finish_confirmed_stroke(stroke.target, stroke.meta, stroke.effective, immediate);
+                        if stroke.meta.is_selection() || stroke.meta.is_vector() {
+                            let target = if stroke.meta.is_vector() { Some(stroke_target) } else { stroke.target };
+                            self.finish_confirmed_stroke(target, stroke.meta, stroke.effective, immediate);
                         } else {
                             let down = start.as_deref().and_then(|s| s.resolved.as_ref());
                             let b = down.map_or_else(|| self.engine.configured_brush(), |d| d.brush());
@@ -6974,6 +6975,32 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    fn paint_target_for(
+        &self,
+        event: &PenEvent,
+        down: Option<&layer_engine::ContactSettings>,
+        captured: Option<(&deferred_edits::CapturedBrushStart, Option<&ColorState>)>,
+    ) -> Option<ruler_choosing::RechooseTarget> {
+        use ruler_choosing::RechooseTarget as T;
+        if let Some(target) = self.rechoose_target(event) { return Some(target); }
+        if event.phase != PenPhase::Down {
+            return Some(if self.vector_lines.erasing() { T::VectorErase(self.state.settings.vector_eraser) }
+                else if self.vector_lines.active() { T::VectorLine }
+                else { T::Paint });
+        }
+        if let Some((bs, color)) = captured.filter(|_| down.is_none()) {
+            let vector = self.editing_vector_layer().is_some();
+            if vector && (self.erasing_event(event) || bs.brush_tool == Tool::Eraser || color.is_some_and(ColorState::transparent)) {
+                return Some(T::VectorErase(self.state.settings.vector_eraser));
+            }
+            if vector && color.is_none() { return None; }
+            return Some(if vector && bs.brush.draws_vector_lines() { T::VectorLine } else { T::Paint });
+        }
+        Some(if self.vector_erasing_layer_for(event, down).is_some() { T::VectorErase(self.state.settings.vector_eraser) }
+            else if self.vector_drawing_layer_for(down).is_some() { T::VectorLine }
+            else { T::Paint })
+    }
+
     fn pen_route(
         &self,
         event: &PenEvent,
@@ -7040,21 +7067,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if finger_object || self.layer_interaction.tool != LayerCanvasTool::Paint {
             return PenRoute::LayerTool;
         }
-        let target = self.rechoose_target(event).unwrap_or_else(|| {
-            if self.vector_lines.erasing()
-                || (event.phase == PenPhase::Down
-                    && self.vector_erasing_layer_for(event, down).is_some())
-            {
-                ruler_choosing::RechooseTarget::VectorErase(self.state.settings.vector_eraser)
-            } else if self.vector_lines.active()
-                || (event.phase == PenPhase::Down && self.vector_drawing_layer_for(down).is_some())
-            {
-                ruler_choosing::RechooseTarget::VectorLine
-            } else {
-                ruler_choosing::RechooseTarget::Paint
-            }
-        });
-        PenRoute::Paint(target)
+        PenRoute::Paint(self.paint_target_for(event, down, None).unwrap_or(ruler_choosing::RechooseTarget::Paint))
     }
 
     pub(super) fn contact_paints_current_layer(
@@ -7163,9 +7176,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.retire_paint_contact_if_held(&event);
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
             let result = if let ruler_choosing::RechooseTarget::VectorErase(eraser) = target {
-                self.vector_erase_pen(event, down, eraser, None)
+                self.vector_erase_pen(event, down, eraser, ink)
             } else {
-                self.vector_line_pen(event, down, None)
+                self.vector_line_pen(event, down, ink)
             };
             if let Err(error) = result { self.notify(error); }
             self.input_pending = true;
@@ -7945,6 +7958,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Err(error) = self.sync_vector_points().and_then(|()| self.sync_vector_correct()).and_then(|()| self.sync_vector_erase()) {
             let _ = self.cancel_layer_gesture();
             self.cancel_vector_erase();
+            self.clear_vector_live_stroke();
             self.notify(error);
         }
         if let Err(error) = self.apply_latest_effect() { self.notify(error); }

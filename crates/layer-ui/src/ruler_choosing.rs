@@ -256,6 +256,17 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.layer_interaction.changed = true;
         true
     }
+    fn confirm_paint_contact(
+        &mut self, target: RechooseTarget, event: &PenEvent,
+        down: Option<&layer_engine::ContactSettings>, delivered_key: Option<(u64, u64)>,
+    ) {
+        if target == RechooseTarget::Paint {
+            self.confirm_raster_paint(event, delivered_key);
+        } else {
+            let b = down.map_or_else(|| self.engine.configured_brush(), |d| d.brush());
+            if let Some(meta) = super::deferred_edits::StrokeInkMeta::for_vector(target, b) { self.confirm_selection_paint(event, None, meta, layer_core::StrokeInk::from_brush(b)); }
+        }
+    }
     pub(super) fn rechoose_pen(
         &mut self, target: RechooseTarget, event: PenEvent,
         down: Option<&layer_engine::ContactSettings>, ink: Option<layer_core::StrokeInk>,
@@ -294,17 +305,17 @@ impl<B: CanvasRenderer> UiSession<B> {
                     down: down.cloned().unwrap_or_else(|| self.engine.contact_settings()), phase: RechoosePhase::GridTap,
                 });
                 self.pen_contact = true;
-                if target == RechooseTarget::Paint { self.confirm_raster_paint(&event, None); }
+                self.confirm_paint_contact(target, &event, down, None);
                 self.layer_interaction.changed = true;
                 return Ok(());
             }
             self.deliver_paint_event(target, event, down, None)?;
-            if target == RechooseTarget::Paint && accepted { self.confirm_raster_paint(&event, Some((event.device_id, event.sequence))); }
             let started = match target {
                 RechooseTarget::Paint => accepted,
                 RechooseTarget::VectorLine => self.vector_lines.active(),
                 RechooseTarget::VectorErase(_) => self.vector_lines.erasing(),
             };
+            if started { self.confirm_paint_contact(target, &event, down, Some((event.device_id, event.sequence))); }
             if started && let Some(constraint) = constraint {
                 self.rulers.choosing.active = Some(PerspectiveRechoose {
                     device_id: event.device_id, first: event, orig_first_seq: event.sequence, active_down_seq: event.sequence,
@@ -1927,7 +1938,8 @@ mod tests {
             ve.pen(pen_event_at(&ve, 14, PenPhase::Up, end, t0 + 40_000_000, 0.8, SampleFlags::PRIMARY));
             settle_frames(&mut ve, t0 + 50_000_000);
             let remaining: Vec<_> = vector_paths_on(&ve, target).into_iter().map(|p| p.id.0).collect();
-            assert_eq!(remaining, [1], "redirected vector erase keeps Down mode and size (change_mode={change_mode}, blocked={blocked}): {remaining:?}");
+            let expected: &[u64] = if change_mode { &[1] } else { &[] };
+            assert_eq!(remaining, expected, "redirected vector erase keeps Down mode and follows live Size (change_mode={change_mode}, blocked={blocked}): {remaining:?}");
             let next_mode = if change_mode { VectorEraser::TouchedPart } else { VectorEraser::WholePaths };
             assert_eq!(ve.state.settings.vector_eraser, next_mode, "the next erase uses the chosen mode (blocked={blocked})");
         }

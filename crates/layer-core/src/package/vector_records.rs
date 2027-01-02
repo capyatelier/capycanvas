@@ -63,6 +63,7 @@ pub const ANCHOR_AFFINE: u64 = tag_word(23, 0, ValueClass::Data);
 pub const CLIP: u64 = tag_word(25, 0, ValueClass::Data);
 pub const GROUP_OPACITY: u64 = tag_word(26, 0, ValueClass::Data);
 pub const GRADIENT_VALUE: u64 = tag_word(27, 0, ValueClass::Data);
+pub const INK_PROFILE: u64 = tag_word(28, 0, ValueClass::Data);
 
 pub struct Number { pub word: u64, pub name: &'static str, pub on: &'static [u64], pub since: u32 }
 pub const KINDS: &[Number] = &[
@@ -103,6 +104,7 @@ pub const TAGS: &[Number] = &[
     Number { word: CLIP, name: "clip", on: &[PATH, GROUP], since: 3 },
     Number { word: GROUP_OPACITY, name: "group_opacity", on: &[GROUP], since: 3 },
     Number { word: GRADIENT_VALUE, name: "gradient", on: &[GRADIENT], since: 3 },
+    Number { word: INK_PROFILE, name: "ink_profile", on: &[STROKE], since: 4 },
 ];
 
 const SPACES: [RgbSpace; 4] = [RgbSpace::Srgb, RgbSpace::DisplayP3, RgbSpace::AdobeRgb, RgbSpace::ProPhoto];
@@ -120,6 +122,7 @@ pub const MAX_CHUNK_BYTES: usize = 64 << 20;
 pub const MAX_DEPTH: u32 = 64;
 const ANCHOR_BYTES: usize = 3;
 const KNOT_BYTES: usize = 6;
+const INK_STOP_BYTES: usize = 25;
 const UNITS: f64 = 256.;
 const MAX_UNITS: i64 = 1 << 31;
 const KNOT_START: u8 = 1;
@@ -247,6 +250,7 @@ fn properties(data: &[u8]) -> DecodeResult<Fields<'_>> {
         let length = bytes.length(MAX_PROPERTY_BYTES)?;
         bytes.take(length)?;
         if previous.is_some_and(|previous| previous >= tag >> TAG_FLAGS) { return Err(invalid("properties out of order")); }
+        if tag >> TAG_FLAGS == INK_PROFILE >> TAG_FLAGS && tag != INK_PROFILE { return Err(invalid("property with altered flags")); }
         previous = Some(tag >> TAG_FLAGS);
     }
     Ok(Fields(Bytes::new(data)))
@@ -416,6 +420,22 @@ fn decode_profile(value: &[u8]) -> DecodeResult<WidthProfile> {
     }
     exact(bytes, ())?;
     WidthProfile::new(knots).map_err(invalid)
+}
+fn decode_ink_profile(value: &[u8]) -> DecodeResult<InkProfile> {
+    let mut bytes = Bytes::new(value);
+    let count = bytes.varuint()?;
+    if count == 0 || count > ((value.len() - bytes.at) / INK_STOP_BYTES) as u64 { return Err(invalid("ink stop count")); }
+    let mut segment = 0u32;
+    let mut stops = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        segment = u32::try_from(bytes.varuint()?).ok().and_then(|d| segment.checked_add(d)).ok_or_else(|| unsupported("ink stop segment"))?;
+        let t = bytes.finite_f32()?;
+        let rgba = [bytes.finite_f32()?, bytes.finite_f32()?, bytes.finite_f32()?, bytes.finite_f32()?];
+        let flow = bytes.finite_f32()?;
+        stops.push(InkStop { segment, t, rgba, flow });
+    }
+    exact(bytes, ())?;
+    InkProfile::new(stops).map_err(invalid)
 }
 pub(crate) fn decode_color_checked(value: &[u8], alpha_err: CheckError, unsup_err: CheckError) -> CheckResult<RgbColor> {
     let mut bytes = Bytes::new(value);
@@ -664,6 +684,13 @@ impl LocalStream<'_, '_> {
                         DecodeError::Invalid(_) => CheckError::invalid(19, "invalid width profile"),
                         _ => CheckError { outcome: self.ctx.bad_outcome(), rule: 21, message: "unsupported width profile" },
                     })?)),
+                    INK_PROFILE if record.kind == STROKE && self.ctx.allow_profile() => {
+                        self.note_new_vocab();
+                        stroke.ink_profile = Some(Arc::new(decode_ink_profile(val).map_err(|e| match e {
+                            DecodeError::Invalid(_) => CheckError::invalid(19, "invalid ink profile"),
+                            _ => CheckError { outcome: self.ctx.bad_outcome(), rule: 21, message: "unsupported ink profile" },
+                        })?));
+                    }
                     _ => self.handle_unknown_prop(tag, val, depth, combined, &mut unknown)?,
                 }
             }
@@ -1110,6 +1137,19 @@ fn encode_profile(profile: &WidthProfile) -> Vec<u8> {
     }
     out
 }
+fn encode_ink_profile(profile: &InkProfile) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + profile.stops().len() * INK_STOP_BYTES);
+    put_varuint(&mut out, profile.stops().len() as u64);
+    let mut segment = 0;
+    for s in profile.stops() {
+        put_varuint(&mut out, u64::from(s.segment - segment));
+        segment = s.segment;
+        for v in [s.t, s.rgba[0], s.rgba[1], s.rgba[2], s.rgba[3], s.flow] {
+            out.extend_from_slice(&(if v == 0. { 0f32 } else { v }).to_le_bytes());
+        }
+    }
+    out
+}
 pub(crate) fn encode_color_bytes(color: &RgbColor) -> Vec<u8> {
     let space = code(&SPACES, &color.space);
     let (form, rgba) = match color.linear_rgb { Some([r, g, b]) => (1, [r, g, b, color.rgba[3]]), None => (0, color.rgba) };
@@ -1144,6 +1184,7 @@ fn encode_paint_entry(out: &mut Vec<u8>, entry: &PaintEntry) {
             if s.join != Join::Miter { p.put(JOIN, vec![code(&JOINS, &s.join)]); }
             if s.miter_limit != Stroke::DEFAULT_MITER_LIMIT { p.put(MITER_LIMIT, (if s.miter_limit == 0. { 0f64 } else { s.miter_limit }).to_le_bytes().to_vec()); }
             if let Some(profile) = &s.profile { p.put(PROFILE, encode_profile(profile)); }
+            if let Some(ink_profile) = &s.ink_profile { p.put(INK_PROFILE, encode_ink_profile(ink_profile)); }
             p.unknown(&s.unknown);
             put_record(out, STROKE, 0, &p.bytes());
         }

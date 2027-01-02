@@ -1862,7 +1862,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.painted_selections.has_contact() { self.cancel_selection_contact(); }
         self.cancel_visibility_sweep()?;
         self.cancel_targeted_contact()?;
-        self.cancel_vector_erase();
+        if self.vector_lines.erasing() { self.cancel_vector_erase(); self.clear_vector_live_stroke(); }
         self.cancel_provisional_vector_anchor()?;
         self.cancel_vector_move();
         if self.objects.dragging() { self.finish_object_gesture(false)?; }

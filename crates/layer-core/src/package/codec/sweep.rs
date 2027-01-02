@@ -169,7 +169,13 @@ pub(super) fn generate(directory: &Path) {
         let vector = layers.vectors.insert(PortableId::random(), VectorObject::from_records(vec![Record::Path(path)])).unwrap();
         let shape = occurrence(&mut layers, OccurrenceContent::Vector(vector), "Live shape, miter limit and Add (Glow)");
         layers.occurrences.get_mut(shape).unwrap().blend = crate::LayerBlend::AddGlow;
-        let anchored = VectorObject::from_records(vec![Record::Path(PathItem::new(ItemId(1), Arc::new(LiveShape {kind:ShapeKind::Ellipse, center:[16.;2], size:[12.,8.], rotation:0.}.geometry().unwrap()), Arc::new(Style::default())))])
+        let anchored_geo = Arc::new(LiveShape {kind:ShapeKind::Ellipse, center:[16.;2], size:[12.,8.], rotation:0.}.geometry().unwrap());
+        let mut anchored_stroke = Stroke::new(Paint::color(color(RgbColor::new(RgbSpace::Srgb, [0.,0.,0.,1.]).unwrap())), 2.);
+        anchored_stroke.set_ink(vec![
+            InkStop { segment: 0, t: 0., rgba: [0.9, 0.1, 0.1, 1.], flow: 1. },
+            InkStop { segment: 0, t: 1., rgba: [0.1, 0.1, 0.9, 0.6], flow: 0.5 },
+        ], anchored_geo.segment_count()).unwrap();
+        let anchored = VectorObject::from_records(vec![Record::Path(PathItem::new(ItemId(1), anchored_geo, Arc::new(Style::new(vec![PaintEntry::Stroke(anchored_stroke)]))))])
             .with_transform(crate::authored::Affine64([2., 0., 0., 1., 4., 0.])).unwrap()
             .with_captured_fallback(image(SourceChannels::Rgba, SampleDepth::U8, ColorProfile::Builtin(RgbSpace::Srgb), false), crate::authored::Affine64([1., 0., 0., 1., 0., 0.])).unwrap();
         let anchored = layers.vectors.insert(PortableId::random(), anchored).unwrap();

@@ -5814,10 +5814,123 @@ fn vector_line_live_size_ramps_previews_snaps_undoes_cancels_and_reopens() {
     fl.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.6 }).unwrap();
     send_line(&mut fl, 2, PenPhase::Move, [200., 200.], 20_000_000, Some(layer_core::StrokeInk { diameter: 20., flow: 0.6, ..fl_base }));
     send_line(&mut fl, 3, PenPhase::Up, [300., 200.], 30_000_000, None);
-    assert_eq!(fl.engine.document().scene().vector_layer(fl_layer).unwrap().path_count(), 1, "active line stays eligible after flow drop");
+    let fl_vec = fl.engine.document().scene().vector_layer(fl_layer).unwrap();
+    assert_eq!(fl_vec.path_count(), 1, "active line stays eligible after flow drop");
+    let fl_stops = fl_vec.paths().next().unwrap().1.style.strokes().next().unwrap().ink_profile.as_deref().unwrap().stops();
+    assert!((fl_stops.last().unwrap().flow - 0.6).abs() < 1e-4, "tail keeps 0.6 flow: {fl_stops:?}");
     draw_line(&mut fl, 10, 10);
     assert!(fl.state.notice.is_some(), "next Down is refused at flow 0.6");
     assert_eq!(fl.engine.document().scene().vector_layer(fl_layer).unwrap().path_count(), 1);
+
+    let (mut pub_s, pub_layer) = vector_session();
+    pub_s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+    pub_s.dispatch(UiAction::SetBrushSize { value: 8. }).unwrap();
+    pub_s.dispatch(UiAction::SetColor { rgba: [0.95, 0.08, 0.08, 1.] }).unwrap();
+    pub_s.frame(1_000_000, 1_000_000).unwrap();
+    let pub_pen = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pt: [f64; 2], ts: u64| {
+        let mut e = event(s, seq, phase, 0.8);
+        e.timestamp_ns = ts;
+        e.surface_position = surface_at(s, pt);
+        s.pen(e);
+    };
+    pub_pen(&mut pub_s, 1, PenPhase::Down, [100., 200.], 10_000_000);
+    pub_pen(&mut pub_s, 2, PenPhase::Move, [180., 200.], 20_000_000);
+    pub_s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.0 }).unwrap();
+    pub_s.dispatch(UiAction::SetColor { rgba: [0.08, 0.08, 0.95, 1.] }).unwrap();
+    pub_pen(&mut pub_s, 3, PenPhase::Move, [260., 200.], 30_000_000);
+    pub_s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 1.0 }).unwrap();
+    pub_s.dispatch(UiAction::SetBrushSize { value: 24. }).unwrap();
+    pub_pen(&mut pub_s, 4, PenPhase::Move, [340., 200.], 40_000_000);
+    pub_pen(&mut pub_s, 5, PenPhase::Up, [400., 200.], 50_000_000);
+    pub_s.frame(60_000_000, 60_000_000).unwrap();
+    let pv = pub_s.engine.document().scene().vector_layer(pub_layer).unwrap().clone();
+    assert_eq!(pv.path_count(), 1, "flow 1->0->1 keeps one line");
+    let pst = pv.paths().next().unwrap().1.style.strokes().next().unwrap();
+    let pstops = pst.ink_profile.as_deref().unwrap().stops();
+    assert!(pstops.iter().any(|st| st.flow < 0.05), "zero flow recorded: {pstops:?}");
+    assert!(pstops.last().unwrap().flow > 0.95 && pstops.last().unwrap().rgba[2] > 0.5, "returns to full flow and blue: {pstops:?}");
+    assert!(pst.width > 20., "live Size 24 applied via public input");
+    let pub_reopened = package_roundtrip(pub_s.engine.document());
+    let pub_re_layer = pub_reopened.scene().order().iter().copied().find(|h| pub_reopened.scene().vector_layer(*h).is_some()).unwrap();
+    assert_eq!(pub_reopened.scene().vector_layer(pub_re_layer).unwrap().paths().next().unwrap().1, pv.paths().next().unwrap().1);
+
+    let (mut stat, stat_layer) = vector_session();
+    stat.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+    stat.dispatch(UiAction::SetBrushSize { value: 6. }).unwrap();
+    stat.dispatch(UiAction::SetColor { rgba: [0.95, 0.1, 0.1, 1.] }).unwrap();
+    stat.frame(1_000_000, 1_000_000).unwrap();
+    pub_pen(&mut stat, 1, PenPhase::Down, [120., 200.], 10_000_000);
+    stat.dispatch(UiAction::SetBrushSize { value: 22. }).unwrap();
+    stat.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.4 }).unwrap();
+    stat.dispatch(UiAction::SetColor { rgba: [0.1, 0.85, 0.1, 1.] }).unwrap();
+    pub_pen(&mut stat, 2, PenPhase::Move, [280., 200.], 20_000_000);
+    pub_pen(&mut stat, 3, PenPhase::Up, [340., 200.], 30_000_000);
+    stat.frame(40_000_000, 40_000_000).unwrap();
+    let st_path = stat.engine.document().scene().vector_layer(stat_layer).unwrap().paths().next().unwrap().1.clone();
+    let st_stroke = st_path.style.strokes().next().unwrap();
+    assert!(st_stroke.width > 18. && st_stroke.ink_profile.as_deref().unwrap().stops().last().unwrap().rgba[1] > 0.5);
+    assert!((st_stroke.ink_profile.as_deref().unwrap().stops().last().unwrap().flow - 0.4).abs() < 0.05);
+
+    stat.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 1.0 }).unwrap();
+    pub_pen(&mut stat, 10, PenPhase::Down, [120., 300.], 100_000_000);
+    stat.dispatch(UiAction::SetColor { rgba: [0.1, 0.1, 0.95, 1.] }).unwrap();
+    pub_pen(&mut stat, 11, PenPhase::Move, [260., 300.], 110_000_000);
+    stat.sync_vector_line_preview(110_000_000, 110_000_000);
+    assert!(stat.renderer_mut().vector_preview.is_some());
+    for pressed in [true, false] { key(&mut stat, "escape", pressed, false, false); }
+    assert!(stat.renderer_mut().vector_preview.is_none());
+    assert!(stat.live_stroke.is_none());
+    assert_eq!(stat.engine.document().scene().vector_layer(stat_layer).unwrap().path_count(), 1);
+    pub_pen(&mut stat, 12, PenPhase::Up, [260., 300.], 120_000_000);
+    assert_eq!(stat.engine.document().scene().vector_layer(stat_layer).unwrap().path_count(), 1);
+
+    invoke(&mut stat, CommandId::Move);
+    stat.select_vector_items(stat_layer, [st_path.id].into()).unwrap();
+    stat.dispatch(UiAction::SetColor { rgba: [0.15, 0.2, 0.98, 1.] }).unwrap();
+    let recolored = stat.engine.document().scene().vector_layer(stat_layer).unwrap().paths().next().unwrap().1.style.strokes().next().unwrap();
+    let rec_stops = recolored.ink_profile.as_deref().unwrap().stops();
+    assert!(recolored.paint.rgb().unwrap().linear_in(layer_core::color::RgbSpace::Srgb).unwrap()[2] > 0.8);
+    assert!(rec_stops.iter().all(|st| st.rgba[2] > 0.8) && rec_stops[0].flow > 0.95 && (rec_stops.last().unwrap().flow - 0.4).abs() < 0.05);
+    invoke(&mut stat, CommandId::Undo);
+    assert_eq!(stat.engine.document().scene().vector_layer(stat_layer).unwrap().paths().next().unwrap().1, &st_path);
+    invoke(&mut stat, CommandId::Undo);
+    assert_eq!(stat.engine.document().scene().vector_layer(stat_layer).unwrap().path_count(), 0);
+    invoke(&mut stat, CommandId::Redo);
+    assert_eq!(stat.engine.document().scene().vector_layer(stat_layer).unwrap().paths().next().unwrap().1, &st_path);
+
+    let (mut sn, sn_layer) = vector_session();
+    sn.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+    sn.dispatch(UiAction::SetBrushSize { value: 10. }).unwrap();
+    sn.dispatch(UiAction::SetColor { rgba: [0.95, 0.05, 0.05, 1.] }).unwrap();
+    sn.frame(1_000_000, 1_000_000).unwrap();
+    let mut ts = 1_000_000_000u64;
+    let steps = 48u32;
+    for i in 0..steps {
+        let a = std::f64::consts::TAU * (f64::from(i) / f64::from(steps)) * 0.98;
+        let pt = [420. + 120. * a.cos(), 340. + 120. * a.sin()];
+        if i == steps / 2 {
+            sn.dispatch(UiAction::SetColor { rgba: [0.05, 0.05, 0.95, 1.] }).unwrap();
+            sn.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.45 }).unwrap();
+        }
+        pub_pen(&mut sn, i as u64 + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, pt, ts);
+        ts += 10_000_000;
+    }
+    sn.snap_held_vector_line(ts);
+    sn.snap_held_vector_line(ts + 550_000_000);
+    let end_pt = [420. + 120. * (std::f64::consts::TAU * 0.98).cos(), 340. + 120. * (std::f64::consts::TAU * 0.98).sin()];
+    pub_pen(&mut sn, 100, PenPhase::Up, end_pt, ts + 560_000_000);
+    sn.frame(ts + 570_000_000, ts + 570_000_000).unwrap();
+    let sn0 = sn.engine.document().scene().vector_layer(sn_layer).unwrap().paths().next().unwrap().1.clone();
+    assert!(sn0.style.strokes().next().unwrap().ink_profile.is_some());
+    sn.choose_snapped_shape(1).unwrap();
+    let sn1 = sn.engine.document().scene().vector_layer(sn_layer).unwrap().paths().next().unwrap().1.clone();
+    assert!(sn1.style.strokes().next().unwrap().ink_profile.is_some());
+    sn.choose_snapped_shape(0).unwrap();
+    let sn2 = sn.engine.document().scene().vector_layer(sn_layer).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(sn2, sn0);
+    let sn_re = package_roundtrip(sn.engine.document());
+    let sn_re_layer = sn_re.scene().order().iter().copied().find(|h| sn_re.scene().vector_layer(*h).is_some()).unwrap();
+    assert_eq!(sn_re.scene().vector_layer(sn_re_layer).unwrap().paths().next().unwrap().1, &sn0);
 
     for preset in [DefaultBrushPreset::Monoline, DefaultBrushPreset::GPen] {
         let (mut a, la) = vector_session();
@@ -6333,4 +6446,363 @@ fn vector_ink_reshape_closed_seam_reversed_snap_mirrored_continuation_and_dot() 
     assert!(dot_st.ink_profile.is_none(), "dot folds flow into plain Color");
     let dot_lin = dot_st.paint.rgb().unwrap().linear_in(RgbSpace::Srgb).unwrap();
     assert!((dot_lin[1] - 1.).abs() < 1e-4 && (dot_lin[3] - 0.1).abs() < 1e-4, "dot alpha = 0.5 * 0.4 * 0.5 = 0.1: {dot_lin:?}");
+}
+
+#[test]
+fn public_vector_live_input_queues_rulers_cancel_transparent_inverted_and_mask() {
+    use layer_core::authored::vector::{Anchor, ItemId, Record, VectorObject};
+    use layer_core::{Perspective, PerspectivePreset, Ruler, RulerGeometry};
+
+    let pen_pt = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pt: [f64; 2], ts: u64, flags: layer_engine::SampleFlags| {
+        let mut e = event(s, seq, phase, 0.9);
+        e.timestamp_ns = ts;
+        e.flags = flags;
+        e.surface_position = surface_at(s, pt);
+        s.pen(e);
+    };
+    let settle_vec = |s: &mut UiSession<Recorder>, start_ns: u64| {
+        for i in 0..24 {
+            let t = start_ns + i * 16_000_000;
+            s.frame(t, t).unwrap();
+        }
+    };
+
+    {
+        let (mut s, layer) = vector_session();
+        s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8. }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.1, 0.1, 1.] }).unwrap();
+        settle_vec(&mut s, 1_000_000);
+        s.renderer_mut().settling = true;
+        pen_pt(&mut s, 1, PenPhase::Down, [120., 200.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
+        let sz_cid = UiSession::<Recorder>::setting_contact_id(11).unwrap();
+        let fl_cid = UiSession::<Recorder>::setting_contact_id(12).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(24.), gesture_id: 11 }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Down, value: Some(0.4), gesture_id: 12 }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.1, 0.95, 1.] }).unwrap();
+        pen_pt(&mut s, 2, PenPhase::Move, [240., 200.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(ControlInput::cancel(sz_cid)).unwrap();
+        pen_pt(&mut s, 3, PenPhase::Move, [340., 200.], 30_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 4, PenPhase::Up, [380., 200.], 40_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(ControlInput::up(fl_cid, UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Up, value: Some(0.4), gesture_id: 12 })).unwrap();
+
+        invoke(&mut s, CommandId::Eraser);
+        invoke(&mut s, CommandId::EraseWholePaths);
+        s.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+        pen_pt(&mut s, 10, PenPhase::Down, [240., 224.], 100_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(UiAction::SetBrushSize { value: 64. }).unwrap();
+        pen_pt(&mut s, 11, PenPhase::Move, [260., 224.], 110_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 12, PenPhase::Up, [280., 224.], 120_000_000, layer_engine::SampleFlags::PRIMARY);
+
+        s.renderer_mut().settling = false;
+        settle_vec(&mut s, 200_000_000);
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().path_count(), 0, "queued line then widened erase removes line");
+        invoke(&mut s, CommandId::Undo);
+        let drawn = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1.clone();
+        let st = drawn.style.strokes().next().unwrap();
+        let stops = st.ink_profile.as_deref().unwrap().stops();
+        assert!(stops.last().unwrap().rgba[2] > 0.5 && (stops.last().unwrap().flow - 0.4).abs() < 0.06, "line kept color & strength after Size cancel: {stops:?}");
+        assert!(st.width > 18., "peak width reflects 24 before Size cancel: {}", st.width);
+    }
+
+    {
+        let (mut s, layer) = vector_session();
+        put_paths(&mut s, layer, vec![make_stroke_path(1, &[Anchor::corner([120., 200.]), Anchor::corner([340., 200.])], 4.)]);
+        invoke(&mut s, CommandId::Eraser);
+        invoke(&mut s, CommandId::EraseWholePaths);
+        s.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+        settle_vec(&mut s, 1_000_000);
+        s.renderer_mut().settling = true;
+        pen_pt(&mut s, 1, PenPhase::Down, [200., 222.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(UiAction::SetBrushSize { value: 60. }).unwrap();
+        pen_pt(&mut s, 2, PenPhase::Move, [240., 222.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 3, PenPhase::Up, [260., 222.], 30_000_000, layer_engine::SampleFlags::PRIMARY);
+
+        invoke(&mut s, CommandId::Brush);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 10. }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.1, 0.1, 1.] }).unwrap();
+        pen_pt(&mut s, 10, PenPhase::Down, [120., 320.], 100_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.85, 0.1, 1.] }).unwrap();
+        pen_pt(&mut s, 11, PenPhase::Move, [260., 320.], 110_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 12, PenPhase::Up, [320., 320.], 120_000_000, layer_engine::SampleFlags::PRIMARY);
+
+        s.renderer_mut().settling = false;
+        settle_vec(&mut s, 200_000_000);
+        let vo = s.engine.document().scene().vector_layer(layer).unwrap();
+        assert_eq!(vo.path_count(), 1, "erase then line leaves only the new line");
+        let p = vo.paths().next().unwrap().1;
+        assert_ne!(p.id, ItemId(1));
+        assert!(p.style.strokes().next().unwrap().ink_profile.as_deref().unwrap().stops().last().unwrap().rgba[1] > 0.5);
+    }
+
+    {
+        let (mut s, layer) = vector_session();
+        s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8. }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.1, 0.1, 1.] }).unwrap();
+        let [w, h] = s.engine.document().composition().size;
+        let persp = Perspective::preset(PerspectivePreset::TwoPoint, Point { x: w as f32, y: h as f32 }, None);
+        let ruler = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(persp));
+        s.layer_edit(s.engine.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective } } }).unwrap();
+        s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGrid { face: Some(layer_core::PerspectiveFace::Floor) } }).unwrap();
+        s.set_ruler_control("ruler_grid_size", 64., true).unwrap();
+        s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveGridSnap }).unwrap();
+        invoke(&mut s, CommandId::Brush);
+        s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+        s.sync_ruler_snapping();
+        settle_vec(&mut s, 1_000_000);
+
+        pen_pt(&mut s, 1, PenPhase::Down, [400., 400.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.1, 0.95, 1.] }).unwrap();
+        pen_pt(&mut s, 2, PenPhase::Up, [400., 400.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
+        settle_vec(&mut s, 30_000_000);
+        let dot_vo = s.engine.document().scene().vector_layer(layer).unwrap();
+        assert_eq!(dot_vo.path_count(), 1, "grid tap commits delayed dot");
+        assert!(dot_vo.paths().next().unwrap().1.style.strokes().next().unwrap().paint.rgb().unwrap().linear_in(layer_core::color::RgbSpace::Srgb).unwrap()[2] > 0.8);
+        assert!(s.live_stroke.is_none());
+
+        let plain_ruler = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(persp));
+        s.layer_edit(s.engine.document().ruler_edit(vec![plain_ruler]).unwrap()).unwrap();
+        s.sync_ruler_snapping();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.1, 0.1, 1.] }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 1.0 }).unwrap();
+        let unit = s.ruler_unit() as f64;
+        let start = [400., 700.];
+        pen_pt(&mut s, 10, PenPhase::Down, start, 200_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 11, PenPhase::Move, [start[0] + 10. * unit, start[1] - 3. * unit], 210_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.1, 0.95, 1.] }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.7 }).unwrap();
+        pen_pt(&mut s, 12, PenPhase::Move, [start[0] + 14. * unit, start[1] - 6. * unit], 220_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.9, 0.1, 1.] }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.4 }).unwrap();
+        pen_pt(&mut s, 13, PenPhase::Move, [start[0] + 3. * unit, start[1] - 42. * unit], 230_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 14, PenPhase::Move, [start[0], start[1] - 110. * unit], 240_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 15, PenPhase::Up, [start[0], start[1] - 110. * unit], 250_000_000, layer_engine::SampleFlags::PRIMARY);
+        settle_vec(&mut s, 260_000_000);
+        let vo = s.engine.document().scene().vector_layer(layer).unwrap();
+        assert_eq!(vo.path_count(), 2, "perspective redirect commits one redirected path");
+        let last = vo.paths().max_by_key(|(_, p)| p.id.0).unwrap().1;
+        let hull = last.geometry.hull();
+        assert!(hull[3] - hull[1] > 80. * unit && hull[2] - hull[0] < 10. * unit, "redirected onto vertical hook: {hull:?}");
+        let ip = last.style.strokes().next().unwrap().ink_profile.as_deref().unwrap();
+        let stops = ip.stops();
+        assert!(stops[0].rgba[0] > 0.5 && stops[0].flow > 0.95, "start keeps down ink: {stops:?}");
+        assert!(stops.iter().any(|st| st.rgba[2] > 0.5 && (st.flow - 0.7).abs() < 0.08), "replayed move keeps recorded ink: {stops:?}");
+        assert!(stops.last().unwrap().rgba[1] > 0.5 && (stops.last().unwrap().flow - 0.4).abs() < 0.06, "tail keeps redirected ink: {stops:?}");
+        assert!(s.live_stroke.is_none());
+    }
+
+    {
+        let (mut s, layer) = vector_session();
+        let doc = s.engine.document();
+        let mut occ = doc.scene().occurrence(layer).unwrap().clone();
+        occ.locked = true;
+        s.engine.apply_edit(layer_core::Edit::Occurrence(layer_core::authored::RecordChange::replace(&doc.artwork.occurrences, layer, Some(occ)).unwrap())).unwrap();
+        pen_pt(&mut s, 1, PenPhase::Down, [120., 200.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 2, PenPhase::Move, [240., 200.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 3, PenPhase::Up, [260., 200.], 30_000_000, layer_engine::SampleFlags::PRIMARY);
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().path_count(), 0);
+        assert!(s.live_stroke.is_none());
+    }
+
+    {
+        let (mut s, layer) = vector_session();
+        s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+        put_paths(&mut s, layer, vec![
+            make_stroke_path(1, &[Anchor::corner([100., 200.]), Anchor::corner([300., 200.])], 4.),
+            make_stroke_path(2, &[Anchor::corner([100., 350.]), Anchor::corner([300., 350.])], 4.),
+        ]);
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
+        invoke(&mut s, CommandId::EraseWholePaths);
+        pen_pt(&mut s, 1, PenPhase::Down, [200., 224.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
+        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, false, None), crate::session::deferred_edits::WorkingWrite::Feeds);
+        assert_eq!(s.working_write(Some("flow"), s.state.brush.preset, false, None), crate::session::deferred_edits::WorkingWrite::Ordinary);
+        s.dispatch(UiAction::SetBrushSize { value: 64. }).unwrap();
+        pen_pt(&mut s, 2, PenPhase::Move, [220., 224.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 3, PenPhase::Up, [240., 224.], 30_000_000, layer_engine::SampleFlags::PRIMARY);
+        settle_vec(&mut s, 40_000_000);
+        let rem1: Vec<_> = s.engine.document().scene().vector_layer(layer).unwrap().paths().map(|(_, p)| p.id.0).collect();
+        assert_eq!(rem1, [2], "Transparent widens radius erase under Brush preset ownership");
+
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+        let inv = layer_engine::SampleFlags(layer_engine::SampleFlags::PRIMARY.0 | layer_engine::SampleFlags::INVERTED.0);
+        pen_pt(&mut s, 10, PenPhase::Down, [200., 374.], 100_000_000, inv);
+        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, false, None), crate::session::deferred_edits::WorkingWrite::Feeds);
+        assert_eq!(s.working_write(Some("flow"), s.state.brush.preset, false, None), crate::session::deferred_edits::WorkingWrite::Ordinary);
+        s.dispatch(UiAction::SetBrushSize { value: 64. }).unwrap();
+        pen_pt(&mut s, 11, PenPhase::Move, [220., 374.], 110_000_000, inv);
+        pen_pt(&mut s, 12, PenPhase::Up, [240., 374.], 120_000_000, inv);
+        settle_vec(&mut s, 130_000_000);
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().path_count(), 0, "inverted pen widens radius erase under Brush preset ownership");
+    }
+
+    {
+        let (mut s, layer) = vector_session();
+        put_paths(&mut s, layer, vec![make_stroke_path(1, &[Anchor::corner([100., 200.]), Anchor::corner([300., 200.])], 4.)]);
+        invoke(&mut s, CommandId::Eraser);
+        invoke(&mut s, CommandId::EraseToIntersection);
+        s.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
+        pen_pt(&mut s, 1, PenPhase::Down, [200., 240.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
+        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, true, None), crate::session::deferred_edits::WorkingWrite::Ordinary);
+        s.dispatch(UiAction::SetBrushSize { value: 120. }).unwrap();
+        pen_pt(&mut s, 2, PenPhase::Move, [220., 240.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 3, PenPhase::Up, [240., 240.], 30_000_000, layer_engine::SampleFlags::PRIMARY);
+        settle_vec(&mut s, 40_000_000);
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().path_count(), 1, "Size leaves ToIntersection unchanged");
+    }
+
+    {
+        let (mut s, vec_layer) = vector_session();
+        layer(&mut s, LayerAction::AddMask { id: occurrence_token(vec_layer), replace: false });
+        s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 12. }).unwrap();
+        settle_vec(&mut s, 1_000_000);
+        s.renderer_mut().recorded_dabs.clear();
+        pen_pt(&mut s, 1, PenPhase::Down, [120., 200.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
+        s.dispatch(UiAction::SetBrushSize { value: 48. }).unwrap();
+        pen_pt(&mut s, 2, PenPhase::Move, [260., 200.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
+        pen_pt(&mut s, 3, PenPhase::Up, [300., 200.], 30_000_000, layer_engine::SampleFlags::PRIMARY);
+        settle_vec(&mut s, 40_000_000);
+        let dabs = &s.renderer_mut().recorded_dabs;
+        assert!(dabs.len() >= 2 && dabs.last().unwrap().radii[0] > dabs.first().unwrap().radii[0] * 2.0, "vector-layer mask keeps raster live Size");
+        let _ = (Record::End, VectorObject::default());
+    }
+}
+
+#[test]
+fn vector_line_keeps_panel_primary_and_ignores_tip_controls() {
+    use layer_core::color::RgbSpace;
+    let pen_pt = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pt: [f64; 2], ts: u64| {
+        let mut e = event(s, seq, phase, 0.8);
+        e.device_id = 1;
+        e.timestamp_ns = ts;
+        e.surface_position = surface_at(s, pt);
+        s.pen(e);
+    };
+    let settle_vec = |s: &mut UiSession<Recorder>, ts: u64| {
+        for i in 0..6 {
+            let t = ts + i * 16_000_000;
+            s.frame(t, t).unwrap();
+        }
+    };
+    let setup_panel_secondary = |select_bg: bool| {
+        let (mut s, layer) = vector_session();
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        let preset = s.state.brush.preset;
+        s.try_mutate_session(|m| {
+            m.tools.set_override(preset, tool_settings::SECOND_COLOR_SOURCE, f32::from(layer_core::SecondColorSource::ColorPanel as u8), m.localization)?;
+            m.tools.set_override(preset, "second_color_mix", 0.5, m.localization)
+        }).unwrap();
+        s.reconfigure_active_brush().unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8. }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.08, 0.08, 1.] }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.08, 0.08, 0.95, 1.] }).unwrap();
+        if !select_bg {
+            s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+        }
+        settle_vec(&mut s, 1_000_000);
+        (s, layer)
+    };
+    let pick_on_wheel = |s: &mut UiSession<Recorder>, cid_num: u64, point: [f32; 2]| {
+        let wheel_id = UiSession::<Recorder>::test_contact_id(cid_num);
+        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(wheel_id));
+        for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+            s.dispatch(UiAction::ScopedColorContact {
+                scope,
+                phase,
+                action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point, size: 160. }),
+            }).unwrap();
+        }
+    };
+    let ring_blue = [80.0 - 74.0 * 0.5, 80.0 + 74.0 * 0.866];
+    let ring_warm = [80.0 - 74.0 * 0.5, 80.0 - 74.0 * 0.866];
+
+    {
+        let (mut s, layer) = setup_panel_secondary(true);
+        pen_pt(&mut s, 1, PenPhase::Down, [100., 200.], 10_000_000);
+        pen_pt(&mut s, 2, PenPhase::Move, [200., 200.], 20_000_000);
+        s.dispatch(UiAction::SetBrushSize { value: 32. }).unwrap();
+        pen_pt(&mut s, 3, PenPhase::Move, [300., 200.], 30_000_000);
+        pen_pt(&mut s, 4, PenPhase::Up, [380., 200.], 40_000_000);
+        settle_vec(&mut s, 50_000_000);
+        let check = |path: &layer_core::authored::vector::PathItem, label: &str| {
+            let st = path.style.strokes().next().unwrap();
+            assert!(st.profile.is_some() && st.width > 24., "{label}: width varies: {}", st.width);
+            assert!(st.ink_profile.is_none(), "{label}: no ink profile: {:?}", st.ink_profile);
+            let rgb = st.paint.rgb().unwrap().linear_in(RgbSpace::Srgb).unwrap();
+            assert!(rgb[0] > 0.7 && rgb[2] < 0.1, "{label}: solid red: {rgb:?}");
+        };
+        let path = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1.clone();
+        check(&path, "before save");
+        let reopened = package_roundtrip(s.engine.document());
+        let re_layer = reopened.scene().order().iter().copied().find(|h| reopened.scene().vector_layer(*h).is_some()).unwrap();
+        let re_path = reopened.scene().vector_layer(re_layer).unwrap().paths().next().unwrap().1;
+        assert_eq!(re_path, &path);
+        check(re_path, "after reopen");
+    }
+
+    {
+        let (mut bg, bg_layer) = setup_panel_secondary(true);
+        pen_pt(&mut bg, 1, PenPhase::Down, [100., 200.], 10_000_000);
+        pen_pt(&mut bg, 2, PenPhase::Move, [200., 200.], 20_000_000);
+        let bg_before = bg.state.colors.background;
+        pick_on_wheel(&mut bg, 11, ring_warm);
+        assert_ne!(bg.state.colors.background, bg_before, "wheel moved Background color");
+        pen_pt(&mut bg, 3, PenPhase::Move, [300., 200.], 30_000_000);
+        pen_pt(&mut bg, 4, PenPhase::Up, [380., 200.], 40_000_000);
+        settle_vec(&mut bg, 50_000_000);
+        let bg_st = bg.engine.document().scene().vector_layer(bg_layer).unwrap().paths().next().unwrap().1.style.strokes().next().unwrap();
+        assert!(bg_st.ink_profile.is_none(), "wheel on Background keeps no ink profile");
+        let bg_rgb = bg_st.paint.rgb().unwrap().linear_in(RgbSpace::Srgb).unwrap();
+        assert!(bg_rgb[0] > 0.7 && bg_rgb[1] < 0.1 && bg_rgb[2] < 0.1, "wheel on Background keeps solid red: {bg_rgb:?}");
+
+        let (mut fg, fg_layer) = setup_panel_secondary(false);
+        pen_pt(&mut fg, 1, PenPhase::Down, [100., 200.], 10_000_000);
+        pen_pt(&mut fg, 2, PenPhase::Move, [200., 200.], 20_000_000);
+        pick_on_wheel(&mut fg, 12, ring_blue);
+        pen_pt(&mut fg, 3, PenPhase::Move, [300., 200.], 30_000_000);
+        pen_pt(&mut fg, 4, PenPhase::Up, [380., 200.], 40_000_000);
+        settle_vec(&mut fg, 50_000_000);
+        let fg_stops = fg.engine.document().scene().vector_layer(fg_layer).unwrap().paths().next().unwrap().1.style.strokes().next().unwrap().ink_profile.as_deref().unwrap().stops();
+        assert!(fg_stops[0].rgba[0] > 0.7 && fg_stops.last().unwrap().rgba[2] > 0.5, "wheel on Foreground changes line color: {fg_stops:?}");
+    }
+
+    {
+        let draw = |move_tip: bool| {
+            let (mut s, layer) = vector_session();
+            s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+            s.dispatch(UiAction::SetBrushSize { value: 10. }).unwrap();
+            s.dispatch(UiAction::SetColor { rgba: [0.95, 0.1, 0.1, 1.] }).unwrap();
+            settle_vec(&mut s, 1_000_000);
+            pen_pt(&mut s, 1, PenPhase::Down, [100., 200.], 10_000_000);
+            pen_pt(&mut s, 2, PenPhase::Move, [200., 200.], 20_000_000);
+            if move_tip {
+                s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.4 }).unwrap();
+                s.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 0.5 }).unwrap();
+            }
+            s.dispatch(UiAction::SetColor { rgba: [0.1, 0.1, 0.95, 1.] }).unwrap();
+            pen_pt(&mut s, 3, PenPhase::Move, [300., 200.], 30_000_000);
+            pen_pt(&mut s, 4, PenPhase::Up, [380., 200.], 40_000_000);
+            settle_vec(&mut s, 50_000_000);
+            let path = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1.clone();
+            (s, layer, path)
+        };
+        let (_, _, baseline) = draw(false);
+        let (mut moved, layer, changed) = draw(true);
+        assert_eq!(changed, baseline, "Hardness and Roundness during line leave path and ink identical");
+        assert!((moved.engine.configured_brush().hardness - 0.4).abs() < 1e-4);
+        assert!((moved.engine.configured_brush().aspect - 2.0).abs() < 1e-4);
+        assert!(!moved.engine.configured_brush().draws_vector_lines());
+        pen_pt(&mut moved, 10, PenPhase::Down, [100., 300.], 100_000_000);
+        pen_pt(&mut moved, 11, PenPhase::Move, [240., 300.], 110_000_000);
+        pen_pt(&mut moved, 12, PenPhase::Up, [280., 300.], 120_000_000);
+        settle_vec(&mut moved, 130_000_000);
+        assert_eq!(moved.engine.document().scene().vector_layer(layer).unwrap().path_count(), 1, "subsequent Down is refused after tip settings changed");
+        assert!(moved.state.notice.is_some());
+    }
 }
