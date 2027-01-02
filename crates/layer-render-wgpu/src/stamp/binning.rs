@@ -20,6 +20,7 @@ pub(crate) const FLAG_DIRECT_SEPARATE: u32 = 1024;
 pub(crate) const FLAG_ALPHA_LOCKED: u32 = 2048;
 pub(crate) const FLAG_FRACTIONAL_CEILING: u32 = 4096;
 pub(crate) const FLAG_PERCEPTUAL: u32 = 8192;
+pub(crate) const FLAG_SECOND_TAIL: u32 = 16384;
 
 const JOINS_CONTACT: u32 = 1;
 
@@ -866,6 +867,8 @@ pub(crate) struct BinnedBatch<T = std::ops::Range<u32>> {
     pub moving_grain: bool,
     pub fractional_ceiling: bool,
     pub tilt_fade: bool,
+    pub second_uniform: Option<[f32; 3]>,
+    pub second_tail: Vec<[f32; 4]>,
 }
 
 pub(crate) type WetBatch = BinnedBatch<u32>;
@@ -943,6 +946,10 @@ impl ColorRange {
     }
 }
 
+pub(crate) fn dab_second_color(style: &DabStyle, dab: &Dab) -> [f32; 3] {
+    dab.live.base_colors().map_or(style.second_color, |c| [c[1][0], c[1][1], c[1][2]])
+}
+
 pub(crate) fn classify_color_range(
     style: &DabStyle,
     dabs: &[Dab],
@@ -954,6 +961,7 @@ pub(crate) fn classify_color_range(
         range.include(rgb);
     }
     let rule = style.rendering.accumulation;
+    let two_ink = style.has_active_two_ink();
     for dab in dabs {
         if !dab_is_fed(rule, dab) {
             continue;
@@ -967,6 +975,13 @@ pub(crate) fn classify_color_range(
             style.blend_space,
             style.mode,
         ));
+        if two_ink && !dab.is_second_tip() && dab.live.has_colors {
+            let sec = dab_second_color(style, dab);
+            if sec != style.second_color {
+                range.include(encode_dab_rgb(sec, space, style.blend_space, style.mode));
+                range.include(sec);
+            }
+        }
     }
     range.mode()
 }
@@ -1479,11 +1494,13 @@ fn prepare_bins<T>(
     let copies = style.copies();
     let mut active_with_bounds = Vec::with_capacity(dabs.len());
     let mut sources = Vec::with_capacity(dabs.len());
+    let mut has_live_pairs = false;
     for (raw_idx, dab) in dabs.iter().enumerate() {
         if !dab_is_fed(rule, dab) { continue; }
         if layer_render::stamp_dab_full_pixel_bounds(dab, style, extent, display_shift).is_some_and(touches_clip) {
             let b = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift);
             let hit_id = first_stroke_dab.saturating_add((raw_idx / copies) as u64 + 1).min(u64::from(u32::MAX)) as u32;
+            has_live_pairs |= dab.live.has_colors;
             active_with_bounds.push((*dab, b, hit_id));
             sources.push(raw_idx as u32);
         }
@@ -1514,10 +1531,23 @@ fn prepare_bins<T>(
     } else {
         0
     };
-    let second_enc = if colored_slots {
+    let second_enc = if colored_slots || (has_live_pairs && moving_grain && strip_mode == 1) {
         crate::dry_material::encode_perceptual_rgb(style.second_color, space)
     } else {
         [0.0; 3]
+    };
+    let mut second_uniform = None;
+    let mut second_tail: Vec<[f32; 4]> = Vec::new();
+    let hit_second_enc = |dab: &Dab| {
+        if !has_live_pairs || !dab.live.has_colors {
+            return second_enc;
+        }
+        let sec = dab_second_color(style, dab);
+        if sec == style.second_color {
+            second_enc
+        } else {
+            crate::dry_material::encode_perceptual_rgb(sec, space)
+        }
     };
 
     for (dab, ink, hit_id) in &active_with_bounds {
@@ -1543,11 +1573,33 @@ fn prepare_bins<T>(
             let slot_mode = if colored_slots { tip.slot_mode_of(dab) } else { 0 };
             let rgb = match (slot_mode, strip_mode) {
                 (1 | 2, _) if lod < 0.0 => resolve_tiny_tip_rgb(
-                    slot_mode, dab_lin, second_enc, tip.mean_pigment_of(dab), space, style.blend_space,
+                    slot_mode,
+                    dab_lin,
+                    if slot_mode == 1 { hit_second_enc(dab) } else { second_enc },
+                    tip.mean_pigment_of(dab),
+                    space,
+                    style.blend_space,
                 ),
                 (1, _) | (0, 1) => crate::dry_material::encode_perceptual_rgb(dab_lin, space),
                 (2, _) => [0.0; 3],
                 _ => encode_dab_rgb(dab_lin, space, style.blend_space, style.mode),
+            };
+            let extra_hit_id = if has_live_pairs
+                && !style.ordered_stamp
+                && ((slot_mode == 1 && lod >= 0.0) || (moving_grain && strip_mode == 1))
+            {
+                let enc = hit_second_enc(dab);
+                let uniform = *second_uniform.get_or_insert(enc);
+                if enc == uniform {
+                    0
+                } else {
+                    if second_tail.last().is_none_or(|t| [t[0], t[1], t[2]] != enc) {
+                        second_tail.push([enc[0], enc[1], enc[2], 0.0]);
+                    }
+                    (5 * active_with_bounds.len() + second_tail.len() - 1) as u32
+                }
+            } else {
+                *hit_id
             };
             let (gd, grain_xform, goff, glod, softness, interior) = pack_dab_grain_frame(
                 style, dab, grain_tile, grain_axes, grain_extent, display_shift, grain_scale, [1.0, 1.0],
@@ -1576,7 +1628,7 @@ fn prepare_bins<T>(
                 grain_xform,
                 fade_grain_lod: fade,
                 post,
-                hit_id: *hit_id,
+                hit_id: extra_hit_id,
             });
             extra_idx
         } else {
@@ -1619,7 +1671,7 @@ fn prepare_bins<T>(
 
     (BinnedBatch {
         tile_size, dabs: Vec::new(), encoded, sources, extras, radii, touched_slots: Vec::new(), sub_tiles: Vec::new(),
-        has_extra, has_grain, moving_grain, fractional_ceiling, tilt_fade,
+        has_extra, has_grain, moving_grain, fractional_ceiling, tilt_fade, second_uniform, second_tail,
     }, bounds)
 }
 

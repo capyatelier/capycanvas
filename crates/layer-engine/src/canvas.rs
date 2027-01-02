@@ -27651,6 +27651,119 @@ mod tests {
     }
 
     #[test]
+    fn two_ink_shifted_return_to_down_keeps_explicit_mark_across_size_edit() {
+        let red = [0.85, 0.12, 0.15, 1.0];
+        let green = [0.1, 0.8, 0.2, 1.0];
+        let yellow = [0.95, 0.85, 0.08, 1.0];
+        let mk = |seq: u64, phase: PenPhase, x: f32| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: seq * 10_000_000, view_revision: 0,
+            surface_position: Point { x, y: 120.0 }, pressure: 1.0,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+
+        let mut tip_brush = default_brush(DefaultBrushPreset::Paintbrush);
+        tip_brush.diameter = 24.0;
+        tip_brush.spacing = 0.5;
+        tip_brush.tip = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:two-ink-shift-tip"));
+        tip_brush.tip_colors = Arc::from([Some(layer_core::PictureColor::SecondColor)]);
+        tip_brush.color_rgba_linear = red;
+        tip_brush.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        tip_brush.color_dynamics.secondary_color_rgba_linear = green;
+        tip_brush.stabilization.strength = 0.0;
+        tip_brush.taper.mode = layer_core::TaperMode::Off;
+        tip_brush.mappings = Arc::from([]);
+
+        let mut strip_brush = default_brush(DefaultBrushPreset::Paintbrush);
+        strip_brush.diameter = 24.0;
+        strip_brush.spacing = 0.5;
+        strip_brush.color_rgba_linear = red;
+        strip_brush.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        strip_brush.color_dynamics.secondary_color_rgba_linear = green;
+        strip_brush.grain = Some(layer_core::BrushGrain {
+            texture: Some(layer_core::AssetId::from("file:two-ink-shift-strip.png")),
+            placement: layer_core::GrainPlacement::FollowsStroke,
+            color: Some(layer_core::PictureColor::SecondColor),
+            depth: 1.0,
+            ..Default::default()
+        });
+        strip_brush.stabilization.strength = 0.0;
+        strip_brush.taper.mode = layer_core::TaperMode::Off;
+        strip_brush.mappings = Arc::from([]);
+
+        for (label, brush) in [("tip", tip_brush), ("strip", strip_brush)] {
+            assert!(brush.active_two_ink(), "{label} must be active_two_ink");
+            let (mut inp, mut eng) = engine(label, 512, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(brush.clone()).unwrap();
+            for (seq, phase, x) in [
+                (1, PenPhase::Down, 40.0),
+                (2, PenPhase::Move, 100.0),
+                (3, PenPhase::Move, 180.0),
+                (4, PenPhase::Up, 240.0),
+            ] {
+                let ev = mk(seq, phase, x);
+                inp.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+            }
+            eng.render_frame_at(60_000_000).unwrap();
+
+            let down = StrokeInk::from_brush(&brush);
+            let editable = eng.live_edit.editable.as_mut().expect("editable stroke");
+            let mut recorded = (*editable.stroke).clone();
+            recorded.ink_changes = Some(Arc::from([(2u32, StrokeInk { secondary: yellow, ..down })]));
+            editable.stroke = Arc::new(recorded);
+            editable.last_ink = Some([red, yellow]);
+            editable.accepted_secondary = Some(yellow);
+
+            let run = |cand: &BrushSnapshot| -> (layer_render::DabStyle, Vec<Dab>) {
+                let editable = eng.live_edit.editable.as_ref().unwrap();
+                let (resolved, style, _, ink_map) = crate::live_edit::resolve_live_brush_and_style(
+                    eng.backend(), eng.document(), editable, cand, None, 0,
+                ).unwrap();
+                let job = crate::LiveEditDabJob {
+                    id: 1,
+                    target_generation: editable.target_generation,
+                    is_settle: true,
+                    stroke: Arc::clone(&editable.stroke),
+                    live_holds: Arc::clone(&editable.live_holds),
+                    last_ink: editable.last_ink,
+                    ink_map,
+                    seed_stroke_id: editable.seed_stroke_id,
+                    brush: resolved,
+                    space: eng.document().composition().color.space,
+                    max_dabs: crate::MAX_LIVE_EDIT_DABS,
+                };
+                (style, job.run().0.unwrap().0)
+            };
+
+            let mut cand = brush.clone();
+            cand.color_dynamics.secondary_color_source = layer_core::SecondColorSource::Brush;
+            cand.color_dynamics.secondary_color_rgba_linear = green;
+            let (style1, dabs1) = run(&cand);
+            assert_ne!(style1.second_color, [green[0], green[1], green[2]], "{label}: rebuilt uniform must shift away from Down");
+            let first1 = dabs1.first().unwrap().live.base_colors().expect("shifted start carries explicit pair")[1];
+            let last1 = dabs1.last().unwrap().live.base_colors().expect("shifted return to Down must stay explicit")[1];
+            for c in 0..3 {
+                assert!((first1[c] - style1.second_color[c]).abs() < 1e-5, "{label}: start matches rebuilt uniform");
+                assert!((last1[c] - green[c]).abs() < 1e-5, "{label}: last lands explicitly on green Down");
+            }
+
+            let mut sized = cand.clone();
+            sized.diameter = 48.0;
+            let (style2, dabs2) = run(&sized);
+            assert_eq!(style2.second_color, style1.second_color, "{label}: size edit keeps rebuilt uniform");
+            assert!(dabs2.first().unwrap().radii[0] * 2.0 > 40.0, "{label}: size edit doubled diameter");
+            let first2 = dabs2.first().unwrap().live.base_colors().expect("sized start stays explicit")[1];
+            let last2 = dabs2.last().unwrap().live.base_colors().expect("sized return to Down stays explicit")[1];
+            for c in 0..3 {
+                assert!((first2[c] - first1[c]).abs() < 1e-5, "{label}: start color survives size edit");
+                assert!((last2[c] - green[c]).abs() < 1e-5, "{label}: returned green survives size edit");
+            }
+        }
+    }
+
+    #[test]
     fn liquify_live_size_strength_pressure_substeps_silent_gaps_and_all_zero_noop() {
         let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, pressure: f32, twist: f32, ms: u64| PenEvent {
             device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,

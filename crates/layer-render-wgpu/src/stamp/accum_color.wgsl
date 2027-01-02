@@ -30,7 +30,7 @@ fn eval_color_grain(
     );
     let strip_mode = u32(frame.tip_second_color.w);
     if moving_grain && strip_mode != 0u && gt.x > 0.0 {
-        *color = resolve_picture_pigment(strip_mode, raw, *color, flags);
+        *color = resolve_picture_pigment(strip_mode, raw, *color, flags, extra.hit_id);
     }
     return gt;
 }
@@ -119,7 +119,7 @@ struct LaidContact {
     claim: f32,
 }
 
-fn resolve_picture_pigment(mode: u32, raw: vec4<f32>, extra_rgb: vec3<f32>, flags: u32) -> vec3<f32> {
+fn resolve_picture_pigment(mode: u32, raw: vec4<f32>, extra_rgb: vec3<f32>, flags: u32, second_off: u32) -> vec3<f32> {
     if mode == 0u {
         return extra_rgb;
     }
@@ -127,8 +127,12 @@ fn resolve_picture_pigment(mode: u32, raw: vec4<f32>, extra_rgb: vec3<f32>, flag
     if mode == 1u {
         var c = extra_rgb;
         if raw.r > 0.0 {
+            var second_rgb = frame.tip_second_color.rgb;
+            if (flags & FLAG_SECOND_TAIL) != 0u && second_off != 0u {
+                second_rgb = bitcast<vec4<f32>>(dab_buf[frame.grain_sharp.w + second_off]).rgb;
+            }
             let g = clamp(raw.g / raw.r, 0.0, 1.0);
-            c = working_mix(extra_rgb, frame.tip_second_color.rgb, g);
+            c = working_mix(extra_rgb, second_rgb, g);
         }
         if perceptual { return c; }
         return sdr_decode(c, WORKING_SPACE);
@@ -145,14 +149,14 @@ fn resolve_picture_pigment(mode: u32, raw: vec4<f32>, extra_rgb: vec3<f32>, flag
     return lin;
 }
 
-fn resolve_tip_color(raw: vec4<f32>, lod: f32, edge: f32, extra_rgb: vec3<f32>, flags: u32) -> vec3<f32> {
+fn resolve_tip_color(raw: vec4<f32>, lod: f32, edge: f32, extra_rgb: vec3<f32>, flags: u32, second_off: u32) -> vec3<f32> {
     let modes = frame.blend_params.w;
     if modes == 0u || lod < 0.0 || raw.r <= 0.0 {
         return extra_rgb;
     }
     let layer = min(tip_layer(edge), 15u);
     let mode = (modes >> (layer * 2u)) & 3u;
-    return resolve_picture_pigment(mode, raw, extra_rgb, flags);
+    return resolve_picture_pigment(mode, raw, extra_rgb, flags, second_off);
 }
 
 fn accum_hit_pixel(
@@ -176,7 +180,7 @@ fn accum_hit_pixel(
         tip = apply_tip_no_aa(raw.r, extra.params.x, (flags & FLAG_NO_AA) != 0u);
         if (flags & FLAG_TILT_FADE) != 0u { tip *= tilt_fade(d, extra.fade_grain_lod.xy); }
         if !ACCUM_FAST && frame.blend_params.w != 0u && tip > 0.0 {
-            color = resolve_tip_color(raw, extra.params.x, extra.params.y, extra.color.rgb, flags);
+            color = resolve_tip_color(raw, extra.params.x, extra.params.y, extra.color.rgb, flags, extra.hit_id);
         }
     }
     if direct && tip * clamp(extra.params.w, 0.0, 1.0) <= 0.0 { return; }

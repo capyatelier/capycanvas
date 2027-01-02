@@ -1813,3 +1813,531 @@ fn colored_tip_pieces_finish_obeys_window_budget_switches_once_and_matches_refer
         assert_eq!(canonical_pixels(&mut r), before_s2, "{label}: undo must restore stroke 1");
     }
 }
+
+#[test]
+fn live_second_color_runs_mixed_array_strip_grain_tilt_fade_and_upload_bytes() {
+    let main_c = srgb_hex(0x2060C0);
+    let green = srgb_hex(0x18B838);
+    let yellow = srgb_hex(0xF0C010);
+    let cyan = srgb_hex(0x10C8D8);
+    let with_sec = |mut d: Dab, sec: Option<[f32; 4]>| {
+        if let Some(s) = sec {
+            d.live = d.live.with_base_colors(Some([d.color_rgba_linear, s]));
+        }
+        d
+    };
+    let strip_live = |mut d: Dab| {
+        d.live = d.live.with_base_colors(None);
+        d
+    };
+    let paint_fixed_ref = |r: &mut WgpuRasterizer, doc: &Document, base: &BrushSnapshot, dabs: &[Dab], extent: [u32; 2], seed: u64| -> Vec<[f32; 4]> {
+        let mut out = vec![[0.0f32; 4]; (extent[0] * extent[1]) as usize];
+        for (idx, dab) in dabs.iter().enumerate() {
+            let mut b = base.clone();
+            if let Some(pair) = dab.live.base_colors() {
+                b.color_dynamics.secondary_color_rgba_linear = pair[1];
+            }
+            let mut st = DabStyle::for_brush(&b, StrokeTool::Brush);
+            st.blend_space = doc.composition().blend;
+            st.grain_seed = Some(seed);
+            let px = paint_dabs(r, doc, st, &[strip_live(*dab)], extent, seed + 100 + idx as u64, true);
+            for (dst, src) in out.iter_mut().zip(px) {
+                if src[3] > 0.0 {
+                    *dst = src;
+                }
+            }
+        }
+        out
+    };
+
+    let extent = [320u32, 128];
+    let doc = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let ga_split: Vec<u8> = (0..64)
+        .flat_map(|y| (0..64).flat_map(move |x| [if x < 32 { 64u8 } else { 224u8 }, if y < 48 { 255u8 } else { 180u8 }]))
+        .collect();
+    let gray_solid = vec![255u8; 64 * 64];
+    let pic_red = [230u8, 40, 30, 255].repeat(64 * 64);
+    let a_gray = upload_tip_picture(&mut r, "test:lsc-gray", PixelFormat::R8Unorm, 64, 64, gray_solid.clone());
+    let a_ga = upload_tip_picture(&mut r, "test:lsc-ga", PixelFormat::GrayAlpha8, 64, 64, ga_split.clone());
+    let a_pic = upload_tip_picture(&mut r, "test:lsc-pic", PixelFormat::Rgba8Unorm, 64, 64, pic_red);
+    let a_grain = upload_tip_picture(
+        &mut r,
+        "test:lsc-grain",
+        PixelFormat::R8Unorm,
+        32,
+        32,
+        (0..32 * 32).map(|i| if ((i % 32) ^ (i / 32)) & 8 != 0 { 220 } else { 70 }).collect(),
+    );
+    let a_strip = upload_tip_picture(
+        &mut r,
+        "test:lsc-strip",
+        PixelFormat::GrayAlpha8,
+        32,
+        16,
+        (0..32 * 16).flat_map(|i| [if (i % 32) < 16 { 96u8 } else { 240u8 }, 255u8]).collect(),
+    );
+
+    let mut base_tip = colored_brush(vec![a_ga.clone()], vec![Some(PictureColor::SecondColor)], 32.0, BrushAccumulation::Flow);
+    base_tip.color_rgba_linear = main_c;
+    base_tip.color_dynamics.secondary_color_rgba_linear = green;
+    let tip_dabs = vec![
+        with_sec(make_dab([40.0, 64.0], 16.0, main_c, 1.0, 1.0), None),
+        with_sec(make_dab([110.0, 64.0], 16.0, main_c, 1.0, 1.0), Some(yellow)),
+        with_sec(make_dab([180.0, 64.0], 16.0, main_c, 1.0, 1.0), None),
+        with_sec(make_dab([250.0, 64.0], 16.0, main_c, 1.0, 1.0), Some(green)),
+    ];
+    let mut tip_style = DabStyle::for_brush(&base_tip, StrokeTool::Brush);
+    tip_style.blend_space = BlendSpace::Perceptual;
+    tip_style.grain_seed = Some(77);
+    let got_tip = paint_dabs(&mut r, &doc, tip_style, &tip_dabs, extent, 77, true);
+    let ref_tip = paint_fixed_ref(&mut r, &doc, &base_tip, &tip_dabs, extent, 77);
+    assert!(crate::test_support::max_error(&got_tip, &ref_tip) <= 1.0 / 255.0 + 1e-4, "green->yellow->green tip must match isolated fixed prints");
+    assert_ne!(linear_to_srgb_u8(pixel_at(&got_tip, extent[0], 48, 64)), linear_to_srgb_u8(pixel_at(&got_tip, extent[0], 118, 64)));
+    assert_eq!(linear_to_srgb_u8(pixel_at(&got_tip, extent[0], 48, 64)), linear_to_srgb_u8(pixel_at(&got_tip, extent[0], 188, 64)));
+    assert_eq!(linear_to_srgb_u8(pixel_at(&got_tip, extent[0], 48, 64)), linear_to_srgb_u8(pixel_at(&got_tip, extent[0], 258, 64)));
+
+    let mut mix_brush = colored_brush(
+        vec![a_gray.clone(), a_ga.clone(), a_pic.clone()],
+        vec![None, Some(PictureColor::SecondColor), Some(PictureColor::Picture)],
+        32.0,
+        BrushAccumulation::Flow,
+    );
+    mix_brush.color_rgba_linear = main_c;
+    mix_brush.color_dynamics.secondary_color_rgba_linear = green;
+    let slot_dab = |x: f32, rad: f32, slot: usize, sec: Option<[f32; 4]>| {
+        let mut d = make_dab([x, 64.0], rad, main_c, 1.0, 1.0);
+        d.previous[3] = slot as f32;
+        with_sec(d, sec)
+    };
+    let mix_dabs = vec![
+        slot_dab(32.0, 14.0, 0, Some(yellow)),
+        slot_dab(80.0, 14.0, 1, None),
+        slot_dab(128.0, 0.8, 1, Some(cyan)),
+        slot_dab(176.0, 14.0, 2, Some(cyan)),
+        slot_dab(224.0, 14.0, 1, Some(yellow)),
+        slot_dab(272.0, 14.0, 1, None),
+    ];
+    let mut mix_style = DabStyle::for_brush(&mix_brush, StrokeTool::Brush);
+    mix_style.blend_space = BlendSpace::Perceptual;
+    mix_style.grain_seed = Some(88);
+    let got_mix = paint_dabs(&mut r, &doc, mix_style.clone(), &mix_dabs, extent, 88, true);
+    let ref_mix = paint_fixed_ref(&mut r, &doc, &mix_brush, &mix_dabs, extent, 88);
+    assert!(crate::test_support::max_error(&got_mix, &ref_mix) <= 1.0 / 255.0 + 1e-4, "mixed Picture array with tiny and full mode-1 tips must match fixed prints");
+
+    let resolved_mix = resolve_tip_source(&mut r, &mix_style).unwrap();
+    let split_mix = binning::bin_dabs_shifted(
+        &mix_style, &mix_dabs, extent, resolved_mix.metrics_with_strip(0), RgbSpace::Srgb,
+        StorageMode::ColorSdr, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 40, None, None,
+    );
+    let n_mix = split_mix.extras.len() as u32;
+    assert_eq!(n_mix, 6);
+    assert_eq!(split_mix.second_tail.len(), 1);
+    assert_eq!(split_mix.extras[0].hit_id, 41, "mode-0 slot keeps real hit_id after split");
+    assert_eq!(split_mix.extras[1].hit_id, 0, "first mode-1 shader consumer starts at 0");
+    assert_eq!(split_mix.extras[2].hit_id, 43, "tiny mode-1 tip keeps real hit_id after split");
+    assert_eq!(split_mix.extras[3].hit_id, 44, "Picture mode-2 slot keeps real hit_id after split");
+    assert_eq!(split_mix.extras[4].hit_id, 5 * n_mix, "tail hit uses 5 * active + tail_idx");
+    assert_eq!(split_mix.extras[5].hit_id, 0, "unmarked return matches uniform at 0");
+
+    let mut strip_b = strip_brush(a_gray.clone(), a_strip.clone(), Some(PictureColor::SecondColor), 32.0, 1.0, 2.0);
+    strip_b.color_rgba_linear = main_c;
+    strip_b.color_dynamics.secondary_color_rgba_linear = green;
+    let strip_dabs = vec![
+        with_sec(make_dab([48.0, 64.0], 16.0, main_c, 1.0, 1.0), None),
+        with_sec(make_dab([128.0, 64.0], 16.0, main_c, 1.0, 1.0), Some(yellow)),
+        with_sec(make_dab([208.0, 64.0], 0.8, main_c, 1.0, 1.0), Some(cyan)),
+        with_sec(make_dab([272.0, 64.0], 16.0, main_c, 1.0, 1.0), None),
+    ];
+    let mut strip_style = DabStyle::for_brush(&strip_b, StrokeTool::Brush);
+    strip_style.blend_space = BlendSpace::Perceptual;
+    strip_style.grain_seed = Some(99);
+    let got_strip = paint_dabs(&mut r, &doc, strip_style.clone(), &strip_dabs, extent, 99, true);
+    let ref_strip = paint_fixed_ref(&mut r, &doc, &strip_b, &strip_dabs, extent, 99);
+    assert!(crate::test_support::max_error(&got_strip, &ref_strip) <= 1.0 / 255.0 + 1e-4, "strip alone including negative tip LOD must match fixed prints");
+
+    let mut analytic_strip_b = strip_b.clone();
+    analytic_strip_b.tip = BrushTip::AnalyticEllipse;
+    let mut analytic_strip_style = DabStyle::for_brush(&analytic_strip_b, StrokeTool::Brush);
+    analytic_strip_style.blend_space = BlendSpace::Perceptual;
+    analytic_strip_style.grain_seed = Some(101);
+    let got_astrip = paint_dabs(&mut r, &doc, analytic_strip_style, &strip_dabs, extent, 101, true);
+    let ref_astrip = paint_fixed_ref(&mut r, &doc, &analytic_strip_b, &strip_dabs, extent, 101);
+    assert!(crate::test_support::max_error(&got_astrip, &ref_astrip) <= 1.0 / 255.0 + 1e-4, "analytic negative-LOD tip with mode-1 strip must match fixed prints");
+
+    let mut mg_brush = base_tip.clone();
+    mg_brush.grain = Some(BrushGrain {
+        texture: Some(a_grain),
+        depth: 0.85,
+        placement: GrainPlacement::Moving,
+        mode: GrainBlendMode::Multiply,
+        ..Default::default()
+    });
+    let mg_dabs: Vec<Dab> = tip_dabs
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| {
+            let mut d = d;
+            d.material[0] = 0.85;
+            d.previous_contact = [0.45, -0.2, i as f32 * 0.3, 32.0];
+            d
+        })
+        .collect();
+    let mut mg_style = DabStyle::for_brush(&mg_brush, StrokeTool::Brush);
+    mg_style.blend_space = BlendSpace::Perceptual;
+    mg_style.grain_seed = Some(123);
+    let got_mg = paint_dabs(&mut r, &doc, mg_style, &mg_dabs, extent, 123, true);
+    let ref_mg = paint_fixed_ref(&mut r, &doc, &mg_brush, &mg_dabs, extent, 123);
+    assert!(crate::test_support::max_error(&got_mg, &ref_mg) <= 1.0 / 255.0 + 1e-4, "moving grain with tilt fade must match isolated fixed prints");
+
+    let make_run = |secs: &[Option<[f32; 4]>]| -> Vec<Dab> {
+        secs.iter()
+            .enumerate()
+            .map(|(i, &s)| with_sec(make_dab([24.0 + (i as f32) * 2.0, 64.0], 10.0, main_c, 0.5, 1.0), s))
+            .collect()
+    };
+    let const_unmarked = make_run(&vec![None; 60]);
+    let const_marked = make_run(&vec![Some(green); 60]);
+    let two_runs: Vec<Option<[f32; 4]>> = (0..120)
+        .map(|i| if (40..80).contains(&i) { Some(yellow) } else { None })
+        .collect();
+    let two_run_dabs = make_run(&two_runs);
+    let ramp_secs: Vec<Option<[f32; 4]>> = (0..24)
+        .map(|i| Some([0.05 + i as f32 * 0.035, 0.85 - i as f32 * 0.025, 0.15 + i as f32 * 0.02, 1.0]))
+        .collect();
+    let ramp_dabs = make_run(&ramp_secs);
+
+    let mut measure_upload = |dabs: &[Dab], id: u64| -> (usize, usize) {
+        let _ = crate::test_support::take_stamp_dab_bytes();
+        let mut st = DabStyle::for_brush(&base_tip, StrokeTool::Brush);
+        st.blend_space = BlendSpace::Perceptual;
+        let _ = paint_dabs(&mut r, &doc, st, dabs, extent, id, true);
+        let uploads = crate::test_support::take_stamp_dab_bytes();
+        assert_eq!(uploads.len(), 1, "expected one full upload");
+        uploads[0]
+    };
+    let (total_fixed, tail_fixed) = measure_upload(&const_unmarked, 201);
+    let (total_const, tail_const) = measure_upload(&const_marked, 202);
+    let (total_runs, tail_runs) = measure_upload(&two_run_dabs, 203);
+    let (_total_ramp, tail_ramp) = measure_upload(&ramp_dabs, 204);
+    assert_eq!(tail_fixed, 0);
+    assert_eq!(tail_const, 0, "constant live secondary costs zero extra bytes");
+    assert_eq!(total_const, total_fixed, "constant live secondary matches fixed upload bytes");
+    assert_eq!(tail_runs, 16, "two long runs (green->yellow->green) cost 16 bytes per full upload");
+    let runs_base = total_runs - tail_runs;
+    let tip_ref = resolve_tip_source(&mut r, &DabStyle::for_brush(&base_tip, StrokeTool::Brush)).unwrap();
+    let runs_bin = binning::bin_dabs_shifted(
+        &DabStyle::for_brush(&base_tip, StrokeTool::Brush), &two_run_dabs, extent, tip_ref.metrics_with_strip(0),
+        RgbSpace::Srgb, StorageMode::ColorSdr, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, None, None,
+    );
+    assert_eq!(runs_base, runs_bin.dabs.len() * 32 + runs_bin.extras.len() * 80, "upload bytes equal dabs + extras + 16-byte tail");
+    assert!(tail_ramp <= 16 * (ramp_dabs.len() - 1) && tail_ramp == 16 * (ramp_dabs.len() - 1), "ramp costs at most 16 per subsequent shader hit: {tail_ramp}");
+
+    let mut direct_b = base_tip.clone();
+    direct_b.rendering.accumulation = BrushAccumulation::Gradual;
+    direct_b.rendering.blend_mode = BrushBlendMode::Normal;
+    let mut direct_style = DabStyle::for_brush(&direct_b, StrokeTool::Brush);
+    direct_style.ordered_stamp = true;
+    direct_style.recursive_mixing = true;
+    assert!(direct_style.stamp_direct_feedback(false));
+    let direct_dabs = vec![
+        with_sec(make_dab([40.0, 64.0], 10.0, main_c, 0.8, 1.0), Some(yellow)),
+        with_sec(make_dab([64.0, 64.0], 10.0, main_c, 0.8, 1.0), Some(cyan)),
+    ];
+    let direct_bin = binning::bin_dabs_shifted(
+        &direct_style, &direct_dabs, extent, binning::TipMetrics { side: 64, coverage: &[1.0], slot_modes: 1, strip_mode: 1, ..Default::default() },
+        RgbSpace::Srgb, StorageMode::ColorF32, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 90, None, None,
+    );
+    assert!(direct_bin.second_tail.is_empty() && direct_bin.second_uniform.is_none());
+    assert_eq!(direct_bin.extras.iter().map(|e| e.hit_id).collect::<Vec<_>>(), vec![91, 92], "ordered direct dither preserves real hit_ids after splitting");
+}
+
+#[test]
+fn live_second_color_mirror_out_of_gamut_tile_dup_clip_bounded_preview_and_targets() {
+    let main_c = srgb_hex(0x2060C0);
+    let green = srgb_hex(0x18B838);
+    let yellow = srgb_hex(0xF0C010);
+    let hdr_sec = [2.4f32, 0.2, -0.1, 1.0];
+    let with_sec = |mut d: Dab, sec: Option<[f32; 4]>| {
+        if let Some(s) = sec {
+            d.live = d.live.with_base_colors(Some([d.color_rgba_linear, s]));
+        }
+        d
+    };
+    let strip_live = |mut d: Dab| {
+        d.live = d.live.with_base_colors(None);
+        d
+    };
+
+    let extent = [256u32, 128];
+    let ga_full = [255u8, 255].repeat(64 * 64);
+
+    let sym = layer_core::Symmetry {
+        center: Point { x: 64.0, y: 64.0 },
+        axis: Point { x: 0.0, y: 1.0 },
+        mode: layer_core::SymmetryMode::Mirror,
+        sections: 2,
+    };
+    let doc_u8 = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    let mut r_u8 = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let a_ga_u8 = upload_tip_picture(&mut r_u8, "test:lsc2-ga-u8", PixelFormat::GrayAlpha8, 64, 64, ga_full.clone());
+    let mut b_u8 = colored_brush(vec![a_ga_u8.clone()], vec![Some(PictureColor::SecondColor)], 32.0, BrushAccumulation::Flow);
+    b_u8.color_rgba_linear = main_c;
+    b_u8.color_dynamics.secondary_color_rgba_linear = green;
+    let mut sym_style_u8 = DabStyle::for_brush(&b_u8, StrokeTool::Brush);
+    sym_style_u8.blend_space = BlendSpace::Perceptual;
+    sym_style_u8.symmetry = Some(layer_render::DabSymmetry { guide: sym, placed: true });
+
+    let mirror_pair = |y: f32, sec: Option<[f32; 4]>| [
+        with_sec(make_dab([-48.0, y], 12.0, main_c, 1.0, 1.0), sec),
+        with_sec(make_dab([176.0, y], 12.0, main_c, 1.0, 1.0), sec),
+    ];
+    let off_both = [
+        with_sec(make_dab([-80.0, 64.0], 10.0, main_c, 1.0, 1.0), Some(hdr_sec)),
+        with_sec(make_dab([340.0, 64.0], 10.0, main_c, 1.0, 1.0), Some(hdr_sec)),
+    ];
+    assert_eq!(
+        binning::classify_batch_dabs(&sym_style_u8, &off_both, extent, false, RgbSpace::Srgb, SampleDepth::U8, None).storage,
+        StorageMode::ColorSdr,
+        "off-canvas copy group must not promote SDR storage"
+    );
+    let mir_dabs: Vec<Dab> = [
+        mirror_pair(24.0, None),
+        mirror_pair(56.0, Some(yellow)),
+        mirror_pair(88.0, Some(hdr_sec)),
+        mirror_pair(112.0, None),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_eq!(
+        binning::classify_batch_dabs(&sym_style_u8, &mir_dabs, extent, false, RgbSpace::Srgb, SampleDepth::U8, None).storage,
+        StorageMode::ColorHdr16,
+        "visible mirror copy with out-of-gamut secondary promotes to ColorHdr16"
+    );
+
+    let tid_u8 = target(&doc_u8);
+    submit_ready(
+        &mut r_u8,
+        FramePacket {
+            reset_layers: true,
+            dabs: &mir_dabs[..4],
+            dab_batches: &[make_batch(tid_u8, 1, DabBatchKind::Persistent, true, false, 0, 4, sym_style_u8.clone(), extent)],
+            ..packet(doc_u8.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r_u8.stamp.active.as_ref().unwrap().storage, StorageMode::ColorSdr, "prefix stays ColorSdr");
+    submit_ready(
+        &mut r_u8,
+        FramePacket {
+            dabs: &mir_dabs[4..6],
+            dab_batches: &[make_batch(tid_u8, 1, DabBatchKind::Persistent, false, false, 0, 2, sym_style_u8.clone(), extent)],
+            ..packet(doc_u8.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r_u8.stamp.active.as_ref().unwrap().storage, StorageMode::ColorHdr16, "late HDR secondary promotes active storage");
+    submit_ready(
+        &mut r_u8,
+        FramePacket {
+            dabs: &mir_dabs[6..8],
+            dab_batches: &[make_batch(tid_u8, 1, DabBatchKind::Persistent, false, false, 0, 2, sym_style_u8.clone(), extent)],
+            ..packet(doc_u8.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r_u8.stamp.active.as_ref().unwrap().storage, StorageMode::ColorHdr16, "return to SDR keeps existing higher rank");
+    let preview_mir_u8 = canonical_pixels(&mut r_u8);
+    submit_settled(
+        &mut r_u8,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid_u8, 1, DabBatchKind::Persistent, false, true, 0, 0, sym_style_u8.clone(), extent)],
+            ..packet(doc_u8.scene(), extent)
+        },
+    );
+    let finish_mir_u8 = canonical_pixels(&mut r_u8);
+    assert_eq!(preview_mir_u8, finish_mir_u8, "preview matches finish across late HDR promotion and return");
+
+    let doc_f32 = doc_color(extent, RgbSpace::Srgb, SampleDepth::F32, BlendSpace::Linear);
+    let mut r_f32 = WgpuRasterizer::new_native_headless(doc_f32.composition().color).unwrap();
+    let a_ga_f32 = upload_tip_picture(&mut r_f32, "test:lsc2-ga-f32", PixelFormat::GrayAlpha8, 64, 64, ga_full.clone());
+    let mut b_f32 = colored_brush(vec![a_ga_f32], vec![Some(PictureColor::SecondColor)], 32.0, BrushAccumulation::Flow);
+    b_f32.color_rgba_linear = main_c;
+    b_f32.color_dynamics.secondary_color_rgba_linear = green;
+    let mut sym_style_f32 = DabStyle::for_brush(&b_f32, StrokeTool::Brush);
+    sym_style_f32.blend_space = BlendSpace::Linear;
+    sym_style_f32.symmetry = Some(layer_render::DabSymmetry { guide: sym, placed: true });
+    let px_mir_f32 = paint_dabs(&mut r_f32, &doc_f32, sym_style_f32, &mir_dabs, extent, 2, true);
+    let p_hdr = pixel_at(&px_mir_f32, extent[0], 176, 88);
+    let p_ret = pixel_at(&px_mir_f32, extent[0], 176, 112);
+    let p_start = pixel_at(&px_mir_f32, extent[0], 176, 24);
+    assert!(p_hdr[0] > 2.2 && p_hdr[2] < -0.05, "mirror preserves late HDR out-of-gamut secondary: {p_hdr:?}");
+    assert!((p_ret[0] - p_start[0]).abs() < 1e-3 && (p_ret[1] - p_start[1]).abs() < 1e-3 && (p_ret[2] - p_start[2]).abs() < 1e-3, "mirror return restores green: {p_ret:?} vs {p_start:?}");
+
+    let dup_extent = [512u32, 256];
+    let doc_dup = doc_color(dup_extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    let mut r_dup = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let a_ga_dup = upload_tip_picture(&mut r_dup, "test:lsc2-ga-dup", PixelFormat::GrayAlpha8, 64, 64, ga_full.clone());
+    let mut b_dup = colored_brush(vec![a_ga_dup], vec![Some(PictureColor::SecondColor)], 160.0, BrushAccumulation::Flow);
+    b_dup.color_rgba_linear = main_c;
+    b_dup.color_dynamics.secondary_color_rgba_linear = green;
+    let mut style_dup = DabStyle::for_brush(&b_dup, StrokeTool::Brush);
+    style_dup.blend_space = BlendSpace::Perceptual;
+    let dup_dabs = vec![
+        with_sec(make_dab([96.0, 128.0], 80.0, main_c, 1.0, 1.0), None),
+        with_sec(make_dab([256.0, 128.0], 80.0, main_c, 1.0, 1.0), Some(yellow)),
+        with_sec(make_dab([416.0, 128.0], 80.0, main_c, 1.0, 1.0), None),
+    ];
+    let tip_dup = resolve_tip_source(&mut r_dup, &style_dup).unwrap();
+    let bin_dup = binning::bin_dabs_shifted(
+        &style_dup, &dup_dabs, dup_extent, tip_dup.metrics_with_strip(0), RgbSpace::Srgb,
+        StorageMode::ColorSdr, 0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, None, None,
+    );
+    assert!(bin_dup.dabs.len() > bin_dup.extras.len() * 2, "large dabs must duplicate across tiles: dabs={} extras={}", bin_dup.dabs.len(), bin_dup.extras.len());
+    let got_dup = paint_dabs(&mut r_dup, &doc_dup, style_dup.clone(), &dup_dabs, dup_extent, 10, true);
+    for (cx, want) in [(96u32, green), (256, yellow), (416, green)] {
+        let mut fb = b_dup.clone();
+        fb.color_dynamics.secondary_color_rgba_linear = want;
+        let mut fst = DabStyle::for_brush(&fb, StrokeTool::Brush);
+        fst.blend_space = BlendSpace::Perceptual;
+        let ref_one = paint_dabs(&mut r_dup, &doc_dup, fst, &[strip_live(make_dab([cx as f32, 128.0], 80.0, main_c, 1.0, 1.0))], dup_extent, 100 + u64::from(cx), true);
+        for dx in [-40i32, 0, 40] {
+            let x = (cx as i32 + dx) as u32;
+            assert_eq!(linear_to_srgb_u8(pixel_at(&got_dup, dup_extent[0], x, 128)), linear_to_srgb_u8(pixel_at(&ref_one, dup_extent[0], x, 128)), "tile-dup mismatch at x={x}");
+        }
+    }
+
+    let tid_dup = target(&doc_dup);
+    let mut r_clip = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let _ = upload_tip_picture(&mut r_clip, "test:lsc2-ga-dup", PixelFormat::GrayAlpha8, 64, 64, ga_full.clone());
+    for (is_first, is_last, clip) in [
+        (true, false, [192u32, 0, 320, 256]),
+        (false, false, [320, 0, 512, 256]),
+        (false, true, [0, 0, 192, 256]),
+    ] {
+        r_clip.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+            sub_range: Some(layer_render::StampSubRange { tile_clip: clip, is_first, is_last }),
+            tile_size: Some(64),
+            ..layer_render::LiveEditFrame::new(layer_core::StrokeId(20), 1, tid_dup, layer_render::LiveEditFrameMode::Settle)
+        }));
+        submit_ready(
+            &mut r_clip,
+            FramePacket {
+                reset_layers: is_first,
+                dabs: &dup_dabs,
+                dab_batches: &[make_batch(tid_dup, 20, DabBatchKind::Persistent, is_first, is_last, 0, dup_dabs.len() as u32, style_dup.clone(), dup_extent)],
+                ..packet(doc_dup.scene(), dup_extent)
+            },
+        )
+        .unwrap();
+    }
+    r_clip.set_live_edit_frame(None);
+    complete(&r_clip);
+    let clip_px = canonical_pixels(&mut r_clip);
+    assert!(crate::test_support::max_error(&got_dup, &clip_px) <= 1.0 / 255.0 + 1e-4, "clipped rebuild must match unclipped full stroke");
+
+    let orig_uniform = bin_dup.second_uniform;
+    let orig_tail = bin_dup.second_tail.clone();
+    let orig_extras = bin_dup.extras.len();
+    let orig_dabs = bin_dup.dabs.len();
+    let mut bounded_parts: VecDeque<SwatchWork> = VecDeque::new();
+    push_binned_bounded(SwatchPass::Primary, bin_dup, u64::MAX, 1, &mut bounded_parts);
+    assert!(bounded_parts.len() >= 2, "push_binned_bounded must split into multiple pieces");
+    for part in &bounded_parts {
+        let SwatchWork::Accum(_, part_bin, _) = part else { panic!("expected Accum piece") };
+        assert_eq!(part_bin.second_uniform, orig_uniform, "bounded piece keeps second_uniform");
+        assert_eq!(part_bin.second_tail, orig_tail, "bounded piece clones full second_tail");
+        assert_eq!(part_bin.extras.len(), orig_extras, "bounded piece clones full extras");
+        assert!(part_bin.dabs.len() < orig_dabs, "bounded piece slices compact dabs");
+    }
+
+    let swatch_dabs: Vec<Dab> = (0..180)
+        .map(|i| {
+            let x = 32.0 + (i as f32) * 2.5;
+            let sec = if (60..120).contains(&i) { Some(yellow) } else { None };
+            with_sec(make_dab([x, 128.0], 80.0, main_c, 0.5, 1.0), sec)
+        })
+        .collect();
+    let _ = crate::test_support::take_stamp_dab_bytes();
+    let swatch = stamp_preview_readback(
+        &mut r_dup,
+        BrushStampRequest {
+            style: style_dup.clone(),
+            dabs: swatch_dabs.clone(),
+            bounds: Rect::from_extent(dup_extent),
+            shape_strength: None,
+            size: dup_extent,
+            colored_ground: None,
+            pad: false,
+        },
+        3001,
+    );
+    let swatch_uploads = crate::test_support::take_stamp_dab_bytes();
+    assert!(swatch_uploads.len() >= 2, "dense swatch must split across multiple bounded uploads: {:?}", swatch_uploads);
+    assert!(swatch_uploads.iter().any(|&(_, tail)| tail == 16), "bounded uploads carry 16-byte tail: {:?}", swatch_uploads);
+    let canvas_sw = paint_dabs(&mut r_dup, &doc_dup, style_dup.clone(), &swatch_dabs, dup_extent, 30, true);
+    for x in [64u32, 256, 440] {
+        let off = (128 * dup_extent[0] + x) as usize * 4;
+        let got_sw = [swatch.bytes[off], swatch.bytes[off + 1], swatch.bytes[off + 2], swatch.bytes[off + 3]];
+        let want_sw = linear_to_srgb_u8(pixel_at(&canvas_sw, dup_extent[0], x, 128));
+        for c in 0..3 {
+            assert!(got_sw[c].abs_diff(want_sw[c]) <= 2, "bounded swatch piece at x={x}: got={got_sw:?} want={want_sw:?}");
+        }
+    }
+
+    let mut sel_style = style_dup.clone();
+    sel_style.selection = Some(Arc::new(
+        Selection::polygon(vec![
+            Point { x: 64.0, y: 0.0 },
+            Point { x: 320.0, y: 0.0 },
+            Point { x: 320.0, y: 256.0 },
+            Point { x: 64.0, y: 256.0 },
+        ])
+        .unwrap(),
+    ));
+    let px_sel = paint_dabs(&mut r_dup, &doc_dup, sel_style, &dup_dabs, dup_extent, 31, true);
+    assert_eq!(pixel_at(&px_sel, dup_extent[0], 416, 128)[3], 0.0, "outside selection stays empty");
+    let sel_g = linear_to_srgb_u8(pixel_at(&px_sel, dup_extent[0], 96, 128));
+    let sel_y = linear_to_srgb_u8(pixel_at(&px_sel, dup_extent[0], 256, 128));
+    assert!(sel_g[1] > sel_g[0] + 60 && sel_y[0] > sel_y[2] + 100, "through selection retains live green and yellow: g={sel_g:?} y={sel_y:?}");
+
+    let mut mask_doc = doc_color(extent, RgbSpace::Srgb, SampleDepth::U8, BlendSpace::Perceptual);
+    paint_mut(&mut mask_doc).base = Some(PaintBase::new(rgba8_source(extent, |_, _| [255, 255, 255, 255]).into()));
+    let mut mask = reveal_all(extent, [0; 2]);
+    mask.source.default_coverage = 0.0;
+    set_mask(&mut mask_doc, mask);
+    let mtid = SourceTarget::Coverage(mask_snapshot(&mask_doc).target);
+    let mask_style = DabStyle::for_brush(&b_u8.normalized_for_mask(), StrokeTool::Brush);
+    assert_eq!(binning::classify_batch_dabs(&mask_style, &dup_dabs, extent, true, RgbSpace::Srgb, SampleDepth::U8, None).storage, StorageMode::Scalar);
+    submit_settled(
+        &mut r_u8,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[with_sec(make_dab([64.0, 64.0], 20.0, [1.0; 4], 1.0, 1.0), Some(yellow))],
+            dab_batches: &[make_batch(mtid, 32, DabBatchKind::Persistent, true, true, 0, 1, mask_style, extent)],
+            ..packet(mask_doc.scene(), extent)
+        },
+    );
+    let px_mask = canonical_pixels(&mut r_u8);
+    assert!(pixel_at(&px_mask, extent[0], 64, 64)[3] > 0.99 && (pixel_at(&px_mask, extent[0], 64, 64)[0] - pixel_at(&px_mask, extent[0], 64, 64)[1]).abs() < 1e-4, "coverage target stays gray");
+
+    let shifted_down = srgb_hex(0xD03080);
+    let mut shifted_b = b_u8.clone();
+    shifted_b.color_dynamics.secondary_color_rgba_linear = shifted_down;
+    let mut shifted_style = DabStyle::for_brush(&shifted_b, StrokeTool::Brush);
+    shifted_style.blend_space = BlendSpace::Perceptual;
+    let paint_shifted = |r: &mut WgpuRasterizer, radius: f32, id: u64| {
+        let dabs = [
+            with_sec(make_dab([64.0, 64.0], radius, main_c, 1.0, 1.0), Some(shifted_down)),
+            with_sec(make_dab([192.0, 64.0], radius, main_c, 1.0, 1.0), Some(green)),
+        ];
+        paint_dabs(r, &doc_u8, shifted_style.clone(), &dabs, extent, id, true)
+    };
+    let px_small = paint_shifted(&mut r_u8, 12.0, 41);
+    let px_large = paint_shifted(&mut r_u8, 24.0, 42);
+    assert_eq!(linear_to_srgb_u8(pixel_at(&px_small, extent[0], 64, 64)), linear_to_srgb_u8(pixel_at(&px_large, extent[0], 64, 64)));
+    assert_eq!(linear_to_srgb_u8(pixel_at(&px_small, extent[0], 192, 64)), linear_to_srgb_u8(pixel_at(&px_large, extent[0], 192, 64)));
+    assert_ne!(linear_to_srgb_u8(pixel_at(&px_large, extent[0], 64, 64)), linear_to_srgb_u8(pixel_at(&px_large, extent[0], 192, 64)));
+}

@@ -157,6 +157,9 @@ pub(crate) fn take_brush_stamp_pairs()->Vec<u64> {BRUSH_STAMP_PAIRS.with(|record
 std::thread_local! {static ACCUM_VARIANTS:std::cell::RefCell<Vec<usize>>=const {std::cell::RefCell::new(Vec::new())};}
 pub(crate) fn record_accum_variant(variant:usize) {ACCUM_VARIANTS.with(|recorded|recorded.borrow_mut().push(variant));}
 pub(crate) fn take_accum_variants()->Vec<usize> {ACCUM_VARIANTS.with(|recorded|std::mem::take(&mut *recorded.borrow_mut()))}
+std::thread_local! {static STAMP_DAB_BYTES:std::cell::RefCell<Vec<(usize,usize)>>=const {std::cell::RefCell::new(Vec::new())};}
+pub(crate) fn record_stamp_dab_bytes(total:usize,tail:usize) {STAMP_DAB_BYTES.with(|recorded|recorded.borrow_mut().push((total,tail)));}
+pub(crate) fn take_stamp_dab_bytes()->Vec<(usize,usize)> {STAMP_DAB_BYTES.with(|recorded|std::mem::take(&mut *recorded.borrow_mut()))}
 std::thread_local! {static SOURCE_ARRAYS:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};}
 pub(crate) fn record_source_array() {SOURCE_ARRAYS.with(|created|created.set(created.get()+1));}
 pub(crate) fn source_arrays()->u64 {SOURCE_ARRAYS.with(std::cell::Cell::get)}

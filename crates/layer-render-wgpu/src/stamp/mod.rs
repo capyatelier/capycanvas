@@ -21,7 +21,7 @@ use binning::{
     FINISH_NO_AA, FINISH_ORDERED, FINISH_PER_STROKE_GRAIN, FINISH_SHARP_GRAIN, FLAG_ALPHA_LOCKED,
     FLAG_CLASSIC_LOD, FLAG_DIRECT_FEEDBACK, FLAG_DIRECT_SEPARATE, FLAG_FRACTIONAL_CEILING,
     FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN, FLAG_NO_AA,
-    FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, FinishSecondJob, FinishSecondParams,
+    FLAG_ORDERED_TIP, FLAG_SECOND_TAIL, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, FinishSecondJob, FinishSecondParams,
     PaperToothUniform, PodBytes, PreviewDab, PreviewParams,
     PromoteParams, PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED,
     RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
@@ -393,8 +393,8 @@ fn push_binned_bounded(
             .collect();
         out.push_back(SwatchWork::Accum(pass, BinnedBatch {
             dabs: binned.dabs[base as usize..end as usize].to_vec(),
-            extras: binned.extras.clone(), radii: binned.radii.clone(), encoded: Vec::new(), sources: Vec::new(),
-            touched_slots: touched, sub_tiles, ..binned
+            extras: binned.extras.clone(), radii: binned.radii.clone(), second_tail: binned.second_tail.clone(),
+            encoded: Vec::new(), sources: Vec::new(), touched_slots: touched, sub_tiles, ..binned
         }, part_pairs));
     }
 }
@@ -1604,6 +1604,7 @@ fn accum_flags<T>(style: &DabStyle, binned: &BinnedBatch<T>) -> u32 {
     if style.ordered_stamp { f |= FLAG_ORDERED_TIP; }
     if style.classic_tip_lod { f |= FLAG_CLASSIC_LOD; }
     if style.grain_eligibility().sharp { f |= FLAG_SHARP_GRAIN; }
+    if !binned.second_tail.is_empty() { f |= FLAG_SECOND_TAIL; }
     f
 }
 
@@ -5813,7 +5814,9 @@ impl WgpuRasterizer {
         };
         let tip_second_color = if tip_modes != 0 || strip_mode != 0 {
             let s = if tip_modes != 0 || strip_mode == 1 {
-                crate::dry_material::encode_perceptual_rgb(style.second_color, self.device.working_space())
+                binned.second_uniform.unwrap_or_else(|| {
+                    crate::dry_material::encode_perceptual_rgb(style.second_color, self.device.working_space())
+                })
             } else {
                 [0.0; 3]
             };
@@ -5846,7 +5849,7 @@ impl WgpuRasterizer {
             contact_params: contact_uniform(style),
             tip_second_color,
         };
-        let dab_bytes = [as_bytes(&binned.dabs), as_bytes(&binned.extras)].concat();
+        let dab_bytes = [as_bytes(&binned.dabs), as_bytes(&binned.extras), as_bytes(&binned.second_tail)].concat();
         let dabs_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("stamp dab stream"), contents: &dab_bytes, usage: wgpu::BufferUsages::STORAGE,
         });
@@ -5894,6 +5897,7 @@ impl WgpuRasterizer {
         #[cfg(test)] {
             let jobs: Vec<TileJob> = by_block.values().flatten().copied().collect();
             crate::test_support::record_stamp_job_pairs(encoder.submission(), &jobs, false);
+            crate::test_support::record_stamp_dab_bytes(dab_bytes.len(), as_bytes(&binned.second_tail).len());
         }
         let max_wg = self.device.limits().max_compute_workgroups_per_dimension.max(1);
         let pass = encoder.compute_pass();
