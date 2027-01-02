@@ -2175,14 +2175,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                             {
                                 if let UiAction::QuickMenu { action: QuickMenuAction::Toggle { menu, origin } } = *action {
                                     if !repeat {
-                                        let regions = self.trigger_quick_menu_opener(
+                                        let change = self.trigger_quick_menu_opener(
                                             menu,
                                             origin,
                                             true,
                                             &QuickMenuOpener::Key { chord },
                                             HeldQuickMenuOpener::Key(name.clone()),
                                         )?;
-                                        reply.change = reply.change.merged(self.changed(regions, false));
+                                        reply.change = reply.change.merged(change);
                                     }
                                 } else {
                                     reply.change = reply.change.merged(self.dispatch_spring(name.clone(), *action, repeat)?);
@@ -4683,15 +4683,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. }
         );
         let mut save_settings = matches!(&action, UiAction::SetTheme { .. } | UiAction::ZoomTool { .. } | UiAction::Ruler { action: RulerAction::Color { .. } });
-        let closes_quick_menu = self
-            .state
-            .customization
-            .quick_menu
-            .as_ref()
-            .and_then(|d| d.columns.first())
-            .and_then(|c| c.first())
-            .copied()
-            .is_some_and(|panel| crate::quick_menus::quick_menu_panel_pick_closes(panel, &action));
+        let closes_quick_menu = !self.quick_menu.shortcut_dispatch
+            && self
+                .state
+                .customization
+                .quick_menu
+                .as_ref()
+                .and_then(|d| d.columns.first())
+                .and_then(|c| c.first())
+                .copied()
+                .is_some_and(|panel| crate::quick_menus::quick_menu_panel_pick_closes(panel, &action));
         let mut changed_layer_rows: Option<Vec<layer_core::authored::OccurrenceHandle>> = None;
         let host_report=action.is_host_report();
         if self.action_settles_pending_text_edit(&action) {

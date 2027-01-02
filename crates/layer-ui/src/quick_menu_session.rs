@@ -1137,17 +1137,88 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(regions)
     }
 
+    pub(super) fn close_quick_menu_for_canvas_input(&mut self) -> Result<UiChange, String> {
+        let regions = self.close_quick_menu_internal(true)?;
+        Ok(if regions != 0 { self.changed(regions, false) } else { UiChange::default() })
+    }
+
+    pub(super) fn end_held_tools_for_quick_menu(&mut self) -> Result<UiChange, String> {
+        let mut change = UiChange::default();
+        let had_straight_line = self
+            .interaction
+            .navigation
+            .as_ref()
+            .is_some_and(|(_, mode)| *mode == NavigationMode::StraightLine);
+        let mut tokens = Vec::new();
+        if let Some((token, _)) = self.interaction.navigation.take() {
+            tokens.push(token);
+        }
+        self.interaction.navigation_tap = false;
+        if self.interaction.pointer.is_some_and(|pointer| pointer.navigation.is_some()) {
+            change = change.merged(self.cancel_navigation_contact()?);
+        }
+        tokens.extend(self.interaction.holds.drain(..).map(|(token, _)| token));
+        tokens.extend(self.interaction.modifier_holds.drain(..).map(|(token, _)| token));
+        let mut restores = Vec::new();
+        for (token, restore) in self.interaction.momentary.drain(..) {
+            tokens.push(token);
+            restores.push(restore);
+        }
+        self.interaction.pen_picker_release = None;
+        self.quick_menu.right_click = None;
+        let primary = if self.state.platform.apple() { "meta" } else { "control" };
+        for token in tokens {
+            if token.starts_with("pen.button.") {
+                self.suppress_input(&token);
+                continue;
+            }
+            for part in token.split('+') {
+                let key = if part == "primary" { primary } else { part };
+                if !key.is_empty() && !self.interaction.suppressed.iter().any(|s| s == key) {
+                    self.interaction.suppressed.push(key.to_owned());
+                }
+            }
+            if !self.interaction.suppressed.iter().any(|s| s == &token) {
+                self.interaction.suppressed.push(token);
+            }
+        }
+        let held_picker =
+            self.interaction.held_tool.take() == Some(UiAction::Invoke { command: CommandId::Eyedropper });
+        let cancel_picker = held_picker
+            || (self.eyedropper.picking.previous.is_some()
+                && !self.eyedropper.editor
+                && self.eyedropper.calibration.is_none());
+        if cancel_picker && self.cancel_picker() {
+            change = change.merged(self.changed(
+                regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW,
+                true,
+            ));
+        }
+        if let Some(choice) = self.interaction.hold_base.take() {
+            self.interaction.applying_hold = true;
+            let restored = self.restore(crate::interaction::Restore::Tool(choice));
+            self.interaction.applying_hold = false;
+            change = change.merged(restored?);
+        }
+        for restore in restores {
+            self.interaction.applying_hold = true;
+            let restored = self.restore(restore);
+            self.interaction.applying_hold = false;
+            change = change.merged(restored?);
+        }
+        if had_straight_line {
+            change = change.merged(self.changed(0, true));
+        }
+        Ok(change)
+    }
+
     pub(super) fn open_quick_menu(
         &mut self,
         menu_id: u32,
         tab: Option<QuickMenuTabKey>,
         origin: Option<[f32; 2]>,
         opened_by_keyboard: bool,
-    ) -> Result<u32, String> {
-        let mut regions = 0;
-        if self.open_quick_menu_id().is_some() {
-            regions |= self.close_quick_menu_internal(true)?;
-        }
+    ) -> Result<UiChange, String> {
         let menus = self.state.settings.effective_quick_menus();
         let menu = menus.iter().find(|m| m.id == menu_id).ok_or("Unknown quick menu")?;
         let key = tab
@@ -1164,7 +1235,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             opened_by_keyboard,
         );
         drop(menus);
-        self.interaction.pen_picker_release = None;
+        let mut change = self.end_held_tools_for_quick_menu()?;
+        let mut regions = 0;
+        if self.open_quick_menu_id().is_some() {
+            regions |= self.close_quick_menu_internal(true)?;
+        }
         self.quick_menu.held_opener = None;
         self.quick_menu.pre_drag_tab = None;
         self.quick_menu.top_left = None;
@@ -1175,7 +1250,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.project_quick_menu_panels();
         self.state.customization.quick_menu = Some(drawer);
         regions |= regions::CUSTOMIZATION | regions::LAYOUT | self.invalidate_controls(control_offers::SurfaceMask::WORKSPACE_TILES);
-        Ok(regions)
+        change = change.merged(self.changed(regions, false));
+        Ok(change)
     }
 
     pub(super) fn trigger_quick_menu(
@@ -1184,7 +1260,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         tab: Option<QuickMenuTabKey>,
         origin: Option<[f32; 2]>,
         opened_by_keyboard: bool,
-    ) -> Result<u32, String> {
+    ) -> Result<UiChange, String> {
         if self.open_quick_menu_id() == Some(menu) {
             if let Some(requested) = tab {
                 let valid = self
@@ -1198,10 +1274,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .iter()
                     .any(|t| t.key() == requested);
                 if valid && self.open_quick_menu_active_tab(menu) != Some(requested) {
-                    return Ok(self.quick_menu_switch_drawer_tab(menu, requested.panel(), None)?.1);
+                    let regions = self.quick_menu_switch_drawer_tab(menu, requested.panel(), None)?.1;
+                    return Ok(self.changed(regions, false));
                 }
             }
-            return self.close_quick_menu_internal(true);
+            let regions = self.close_quick_menu_internal(true)?;
+            return Ok(self.changed(regions, false));
         }
         self.open_quick_menu(menu, tab, origin, opened_by_keyboard)
     }
@@ -1213,16 +1291,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         opened_by_keyboard: bool,
         opener: &QuickMenuOpener,
         held: HeldQuickMenuOpener,
-    ) -> Result<u32, String> {
+    ) -> Result<UiChange, String> {
         let was_open = self.open_quick_menu_id() == Some(menu);
-        let regions = self.trigger_quick_menu(menu, None, origin, opened_by_keyboard)?;
+        let change = self.trigger_quick_menu(menu, None, origin, opened_by_keyboard)?;
         if !was_open
             && self.open_quick_menu_id() == Some(menu)
             && self.state.settings.quick_menu_opener_while_held(menu, opener, self.state.platform)
         {
             self.quick_menu.held_opener = Some((held, menu));
         }
-        Ok(regions)
+        Ok(change)
     }
 
     pub(super) fn release_held_quick_menu(
@@ -1459,16 +1537,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.retire_quick_menu_notice();
             return Ok(self.changed(regions::HOST, false));
         }
-        let mut regions = self.finish_quick_menu_mutation(None)?;
+        let regions = self.finish_quick_menu_mutation(None)?;
+        let mut change = self.changed(regions, false);
         if let Some((menu_id, tab_key)) = reopen {
             self.quick_menu.last_tabs.insert(menu_id, tab_key);
             if self.open_quick_menu_id() != Some(menu_id) {
-                regions |= self.open_quick_menu(menu_id, Some(tab_key), None, false)?;
+                change = change.merged(self.open_quick_menu(menu_id, Some(tab_key), None, false)?);
             } else {
-                regions |= self.sync_open_quick_menu();
+                let synced = self.sync_open_quick_menu();
+                change = change.merged(self.changed(synced, false));
             }
         }
-        Ok(self.changed(regions, false))
+        Ok(change)
     }
 
     fn build_new_tab(&self, new_tab: &QuickMenuNewTab, next_toolbar_id: u32) -> Result<QuickMenuTab, String> {
@@ -1542,15 +1622,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn quick_menu_action(&mut self, action: QuickMenuAction) -> GateResult<UiChange> {
         match action {
             QuickMenuAction::Toggle { menu, origin } => {
-                let regions = self.trigger_quick_menu(menu, None, origin, false)?;
-                Ok(self.changed(regions, false))
+                Ok(self.trigger_quick_menu(menu, None, origin, false)?)
             }
             QuickMenuAction::Open { menu, tab, origin } => {
                 if let Some(tab) = tab {
                     self.quick_menu.last_tabs.insert(menu, tab);
                 }
-                let regions = self.open_quick_menu(menu, tab, origin, false)?;
-                Ok(self.changed(regions, false))
+                Ok(self.open_quick_menu(menu, tab, origin, false)?)
             }
             QuickMenuAction::Close => {
                 let regions = self.close_quick_menu_internal(true)?;
@@ -1864,7 +1942,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let closed = self.dispatch(UiAction::CloseSettings)?;
                 self.quick_menu.last_tabs.insert(menu, tab);
                 let opened = self.open_quick_menu(menu, Some(tab), None, false)?;
-                Ok(closed.merged(self.changed(opened, false)))
+                Ok(closed.merged(opened))
             }
             QuickMenuAction::Resize { edge, phase, position, viewport } => {
                 self.quick_menu_resize(edge, phase, position, viewport)

@@ -266,14 +266,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.pen_picker_release = None;
         if let Some(menu) = self.state.settings.quick_menu_for_gesture(trigger, self.state.platform) {
             reply.handled = true;
-            let regions = self.trigger_quick_menu_opener(
+            let change = self.trigger_quick_menu_opener(
                 menu,
                 None,
                 false,
                 &QuickMenuOpener::Gesture { trigger: trigger.into() },
                 HeldQuickMenuOpener::PenButton(button),
             )?;
-            reply.change = reply.change.merged(self.changed(regions, false));
+            reply.change = reply.change.merged(change);
             return Ok(());
         }
         let category = self.binding_category();
@@ -288,8 +288,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         reply.handled = true;
         if !self.binding_enabled(&definition.action) {return Ok(());}
         match definition.action {
-            ShortcutAction::Navigate { mode } => self.interaction.navigation = Some((trigger.into(), mode)),
+            ShortcutAction::Navigate { mode } => {
+                let closed = self.close_quick_menu_for_canvas_input()?;
+                reply.change = reply.change.merged(closed);
+                self.interaction.navigation = Some((trigger.into(), mode));
+            }
             ShortcutAction::Hold { action } => {
+                let closed = self.close_quick_menu_for_canvas_input()?;
+                reply.change = reply.change.merged(closed);
                 if *action == (UiAction::Invoke { command: CommandId::Eyedropper })
                     && self.canvas_idle()
                     && !self.operation.active()
@@ -322,7 +328,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn run_trigger_action(&mut self, action: UiAction, allow_deferred: bool, reply: &mut InputReply) -> Result<(), String> {
         reply.handled = true;
         if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled && !(allow_deferred && self.defers(&action))) {
-            reply.change = reply.change.merged(self.dispatch(action)?);
+            let closes = crate::quick_menus::action_closes_quick_menu(&action);
+            let change = self.dispatch_shortcut(action, closes)?;
+            reply.change = reply.change.merged(change);
         }
         Ok(())
     }
@@ -371,6 +379,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (_, None) => return Ok(()),
                 };
                 reply.handled = true;
+                let closed = self.close_quick_menu_for_canvas_input()?;
+                reply.change = reply.change.merged(closed);
                 self.interaction.restores.push(restore);
                 self.settle_holds_into(reply)
             }
@@ -380,8 +390,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 reply.handled = true;
                 let origin = self.quick_menu_pencil_origin(position);
-                let regions = self.trigger_quick_menu(menu, tab, Some(origin), false)?;
-                reply.change = reply.change.merged(self.changed(regions, false));
+                let change = self.trigger_quick_menu(menu, tab, Some(origin), false)?;
+                reply.change = reply.change.merged(change);
                 Ok(())
             }
             PencilAction::Action { id, .. } => match self.trigger_action(&id) {

@@ -933,6 +933,7 @@ pub(crate) struct QuickMenuRuntime {
     pub tap_midpoint: Option<[f32; 2]>,
     pub tap_count: usize,
     pub interaction: Option<QuickMenuInteraction>,
+    pub shortcut_dispatch: bool,
 }
 
 pub fn quick_menu_tab_presentations(
@@ -968,6 +969,21 @@ pub(crate) fn control_closes_quick_menu(control: ToolbarControl) -> bool {
             | ToolbarControl::BrushStrengthSlider
             | ToolbarControl::ToolOptions { .. }
     )
+}
+
+pub(crate) fn action_closes_quick_menu(action: &UiAction) -> bool {
+    match action.unscoped() {
+        UiAction::QuickMenu { .. }
+        | UiAction::StepToolSetting { .. }
+        | UiAction::SetToolSetting { .. }
+        | UiAction::SetBrushSize { .. }
+        | UiAction::SetColor { .. } => false,
+        UiAction::Color { action } => match action {
+            ColorAction::Swap => control_closes_quick_menu(ToolbarControl::SwapColors),
+            _ => control_closes_quick_menu(ToolbarControl::Color),
+        },
+        _ => true,
+    }
 }
 
 pub(crate) fn quick_menu_panel_pick_closes(panel: Panel, action: &UiAction) -> bool {

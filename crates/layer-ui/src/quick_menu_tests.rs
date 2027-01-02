@@ -3355,3 +3355,267 @@ fn quick_menu_while_held_preferences_saving_conflicts_and_lenient_load() {
     assert!(!from_damaged.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &QuickMenuOpener::RightClick, Platform::Gtk));
     assert!(!from_damaged.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &tap2, Platform::Gtk));
 }
+
+#[test]
+fn quick_menu_and_held_tools_are_mutually_exclusive_in_both_orders() {
+    let key_ev = |s: &mut UiSession<Recorder>, k: &str, pressed: bool, repeat: bool, modifiers: Modifiers| {
+        s.input(UiInput::Key { key: k.into(), latin: None, pressed, repeat, modifiers, editing: false, divider: None }).unwrap()
+    };
+    let pen_btn = |s: &mut UiSession<Recorder>, button: PenButton, pressed: bool, position: Option<[f32; 2]>| {
+        s.input(UiInput::PenButton { button, pressed, position }).unwrap()
+    };
+
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let initial_brush = s.state.brush.preset;
+    let initial_color = s.state.colors.foreground;
+
+    pen_btn(&mut s, PenButton::Secondary, true, None);
+    pen_btn(&mut s, PenButton::Secondary, false, None);
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    pen_btn(&mut s, PenButton::Primary, true, None);
+    assert!(!s.quick_menu_is_open(), "pen button 1 closes open quick menu");
+    assert!(s.command(CommandId::Eyedropper).selected, "Sample Color starts immediately");
+    assert_eq!(s.state.brush.preset, initial_brush, "no quick menu tile was picked");
+    pen_btn(&mut s, PenButton::Primary, false, None);
+    assert!(!s.command(CommandId::Eyedropper).selected);
+
+    pen_btn(&mut s, PenButton::Primary, true, None);
+    assert!(s.command(CommandId::Eyedropper).selected);
+    let mut hover = event(&s, 1, PenPhase::Hover, 0.);
+    hover.surface_position = layer_core::Point { x: 400., y: 300. };
+    s.cursor_input(Some(hover));
+    s.frame(2, 2).unwrap();
+    pen_btn(&mut s, PenButton::Secondary, true, None);
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    assert!(!s.command(CommandId::Eyedropper).selected, "opening quick menu ends held Sample Color");
+    assert_eq!(s.state.colors.foreground, initial_color, "ending Sample Color for quick menu never picks");
+    pen_btn(&mut s, PenButton::Primary, false, Some([400., 300.]));
+    s.frame(3, 3).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "releasing suppressed button 1 keeps menu open");
+    assert_eq!(s.state.colors.foreground, initial_color, "releasing suppressed button 1 never picks");
+    pen_btn(&mut s, PenButton::Secondary, false, None);
+    pen_btn(&mut s, PenButton::Primary, true, None);
+    assert!(!s.quick_menu_is_open(), "fresh button 1 press after release closes menu and starts Sample Color");
+    assert!(s.command(CommandId::Eyedropper).selected);
+    pen_btn(&mut s, PenButton::Primary, false, None);
+
+    let open_y = |s: &mut UiSession<Recorder>| {
+        key_ev(s, "y", true, false, Modifiers::default());
+        key_ev(s, "y", false, false, Modifiers::default());
+        assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    };
+
+    open_y(&mut s);
+    key_ev(&mut s, "Alt", true, false, Modifiers { alt: true, ..Default::default() });
+    assert!(!s.quick_menu_is_open() && s.command(CommandId::Eyedropper).selected);
+    key_ev(&mut s, "y", true, false, Modifiers { alt: true, ..Default::default() });
+    key_ev(&mut s, "y", false, false, Modifiers { alt: true, ..Default::default() });
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    assert!(!s.command(CommandId::Eyedropper).selected, "opening menu ends Alt Sample Color without picking");
+    assert_eq!(s.state.colors.foreground, initial_color);
+    key_ev(&mut s, "f1", true, false, Modifiers { alt: true, ..Default::default() });
+    key_ev(&mut s, "f1", false, false, Modifiers { alt: true, ..Default::default() });
+    assert!(!s.command(CommandId::Eyedropper).selected, "Alt stays off across later sync_modifier_keys");
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    key_ev(&mut s, "Alt", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+
+    let space_reply = key_ev(&mut s, " ", true, false, Modifiers::default());
+    assert!(!s.quick_menu_is_open(), "Space closes quick menu");
+    assert_eq!(s.navigation_mode(), Some(NavigationMode::Pan));
+    assert!(space_reply.pan_cursor);
+    key_ev(&mut s, "y", true, false, Modifiers::default());
+    key_ev(&mut s, "y", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    assert_eq!(s.navigation_mode(), None, "opening menu ends Space pan");
+    key_ev(&mut s, " ", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+
+    for (keys, expected) in [
+        (vec![("Control", Modifiers { command: true, ..Default::default() }), (" ", Modifiers { command: true, ..Default::default() })], NavigationMode::Zoom),
+        (vec![("Shift", Modifiers { shift: true, ..Default::default() }), (" ", Modifiers { shift: true, ..Default::default() })], NavigationMode::Rotate),
+        (vec![("Alt", Modifiers { alt: true, ..Default::default() }), (" ", Modifiers { alt: true, ..Default::default() })], NavigationMode::ZoomOut),
+        (vec![("Control", Modifiers { command: true, ..Default::default() }), ("Alt", Modifiers { command: true, alt: true, ..Default::default() })], NavigationMode::BrushSize),
+        (vec![("Control", Modifiers { command: true, ..Default::default() }), ("Shift", Modifiers { command: true, shift: true, ..Default::default() })], NavigationMode::PickLayer),
+        (vec![("h", Modifiers::default())], NavigationMode::Pan),
+        (vec![("z", Modifiers::default())], NavigationMode::Zoom),
+        (vec![("r", Modifiers::default())], NavigationMode::Rotate),
+    ] {
+        if !s.quick_menu_is_open() { open_y(&mut s); }
+        for (k, m) in &keys {
+            key_ev(&mut s, k, true, false, *m);
+        }
+        assert!(!s.quick_menu_is_open(), "{keys:?} closes quick menu");
+        assert_eq!(s.navigation_mode(), Some(expected), "{keys:?} starts {expected:?}");
+        for (k, _) in keys.iter().rev() {
+            key_ev(&mut s, k, false, false, Modifiers::default());
+        }
+        if s.layer_interaction.tool != LayerCanvasTool::Paint {
+            invoke(&mut s, CommandId::Brush);
+        }
+    }
+
+    key_ev(&mut s, "Alt", true, false, Modifiers { alt: true, ..Default::default() });
+    key_ev(&mut s, " ", true, false, Modifiers { alt: true, ..Default::default() });
+    assert_eq!(s.navigation_mode(), Some(NavigationMode::ZoomOut));
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: None } }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    assert_eq!(s.navigation_mode(), None);
+    key_ev(&mut s, " ", false, false, Modifiers { alt: true, ..Default::default() });
+    assert!(!s.command(CommandId::Eyedropper).selected, "lifting Space from suppressed Alt+Space does not re-arm Alt");
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    key_ev(&mut s, "Alt", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+
+    key_ev(&mut s, "Shift", true, false, Modifiers { shift: true, ..Default::default() });
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "Shift alone keeps quick menu open");
+    assert_eq!(s.navigation_mode(), None, "Shift alone starts no straight line while menu is open");
+    assert!(s.interaction.modifiers.shift, "Shift stays active for fine slider adjustment");
+    key_ev(&mut s, "Shift", false, false, Modifiers::default());
+    assert!(!s.interaction.modifiers.shift);
+
+    let y = QuickMenuOpener::Key { chord: KeyChord::new("y", Modifiers::default()) };
+    let pen2 = QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() };
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+    invoke(&mut s, CommandId::QuickMenus);
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    for opener in [y.clone(), pen2.clone()] {
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: Some(opener) } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::CancelShortcut }).unwrap();
+    }
+    s.dispatch(UiAction::CloseSettings).unwrap();
+    key_ev(&mut s, "y", true, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    key_ev(&mut s, "Alt", true, false, Modifiers { alt: true, ..Default::default() });
+    assert!(!s.quick_menu_is_open() && s.command(CommandId::Eyedropper).selected);
+    key_ev(&mut s, "y", false, false, Modifiers { alt: true, ..Default::default() });
+    assert!(s.command(CommandId::Eyedropper).selected, "releasing old held opener never closes replacement tool");
+    key_ev(&mut s, "Alt", false, false, Modifiers::default());
+
+    key_ev(&mut s, "y", true, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    key_ev(&mut s, "c", true, false, Modifiers { shift: true, ..Default::default() });
+    key_ev(&mut s, "c", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(COLOR_QUICK_MENU_ID));
+    key_ev(&mut s, "y", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(COLOR_QUICK_MENU_ID), "releasing old held opener never closes replacement menu");
+    key_ev(&mut s, "Escape", true, false, Modifiers::default());
+    key_ev(&mut s, "Escape", false, false, Modifiers::default());
+    assert!(!s.quick_menu_is_open());
+
+    let alt_q = QuickMenuOpener::Key { chord: KeyChord::new("q", Modifiers { alt: true, ..Default::default() }) };
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddOpener { menu: STARTER_QUICK_MENU_ID, opener: alt_q, replace: true } }).unwrap();
+    key_ev(&mut s, "Alt", true, false, Modifiers { alt: true, ..Default::default() });
+    assert!(s.command(CommandId::Eyedropper).selected);
+    key_ev(&mut s, "q", true, false, Modifiers { alt: true, ..Default::default() });
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "Alt+Q chord opens menu");
+    assert!(!s.command(CommandId::Eyedropper).selected, "Alt+Q ends held Alt Sample Color without picking");
+    assert_eq!(s.state.colors.foreground, initial_color);
+    key_ev(&mut s, "q", false, false, Modifiers { alt: true, ..Default::default() });
+    assert!(!s.command(CommandId::Eyedropper).selected, "lifting Q keeps Alt suppressed until Alt lifts");
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    key_ev(&mut s, "Alt", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    key_ev(&mut s, "Alt", true, false, Modifiers { alt: true, ..Default::default() });
+    assert!(!s.quick_menu_is_open() && s.command(CommandId::Eyedropper).selected);
+    key_ev(&mut s, "Alt", false, false, Modifiers::default());
+}
+
+#[test]
+fn quick_menu_action_shortcuts_pencil_gestures_and_sizes_page_follow_tile_closing_rules() {
+    let key_ev = |s: &mut UiSession<Recorder>, k: &str, pressed: bool, repeat: bool, modifiers: Modifiers| {
+        s.input(UiInput::Key { key: k.into(), latin: None, pressed, repeat, modifiers, editing: false, divider: None }).unwrap()
+    };
+
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let open = |s: &mut UiSession<Recorder>| {
+        s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: None } }).unwrap();
+        assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    };
+
+    open(&mut s);
+    key_ev(&mut s, "z", true, false, Modifiers { command: true, ..Default::default() });
+    key_ev(&mut s, "z", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "disabled Ctrl+Z keeps menu open");
+
+    key_ev(&mut s, "b", true, true, Modifiers::default());
+    key_ev(&mut s, "b", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "repeat B does nothing");
+    key_ev(&mut s, "b", true, false, Modifiers::default());
+    key_ev(&mut s, "b", false, false, Modifiers::default());
+    assert!(!s.quick_menu_is_open(), "B closes menu");
+
+    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+    assert!(s.command(CommandId::Undo).enabled);
+    open(&mut s);
+    key_ev(&mut s, "z", true, true, Modifiers { command: true, ..Default::default() });
+    key_ev(&mut s, "z", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "repeat Ctrl+Z does nothing while menu is open");
+    key_ev(&mut s, "z", true, false, Modifiers { command: true, ..Default::default() });
+    key_ev(&mut s, "z", false, false, Modifiers::default());
+    assert!(!s.quick_menu_is_open(), "enabled Ctrl+Z closes menu and runs Undo");
+
+    open(&mut s);
+    let size_before = s.state.brush.diameter;
+    key_ev(&mut s, "]", true, false, Modifiers::default());
+    key_ev(&mut s, "]", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "] keeps quick menu open");
+    assert!(s.state.brush.diameter > size_before);
+    let size_after_inc = s.state.brush.diameter;
+    key_ev(&mut s, "[", true, false, Modifiers::default());
+    key_ev(&mut s, "[", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "[ keeps quick menu open");
+    assert!(s.state.brush.diameter < size_after_inc);
+
+    s.state.settings.shortcuts.insert("opacity.50".into(), vec![KeyChord::new("f4", Modifiers::default())]);
+    key_ev(&mut s, "f4", true, false, Modifiers::default());
+    key_ev(&mut s, "f4", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "strength/opacity key keeps menu open");
+    assert!((s.state.brush.opacity - 0.5).abs() < 1e-3);
+
+    key_ev(&mut s, "d", true, false, Modifiers::default());
+    key_ev(&mut s, "d", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "color reset keeps menu open");
+
+    key_ev(&mut s, "x", true, false, Modifiers::default());
+    key_ev(&mut s, "x", false, false, Modifiers::default());
+    assert!(!s.quick_menu_is_open(), "Swap Colors closes menu like the Swap Colors tile");
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddTab { menu: STARTER_QUICK_MENU_ID, tab: QuickMenuNewTab::Panel { panel: Panel::Sizes } } }).unwrap();
+    s.state.settings.shortcuts.insert("size.10".into(), vec![KeyChord::new("f5", Modifiers::default())]);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Panel { panel: Panel::Sizes }), origin: None } }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    key_ev(&mut s, "]", true, false, Modifiers::default());
+    key_ev(&mut s, "]", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "step size key keeps menu open on Sizes page");
+    key_ev(&mut s, "f5", true, false, Modifiers::default());
+    key_ev(&mut s, "f5", false, false, Modifiers::default());
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "direct size shortcut keeps menu open on Sizes page");
+    assert!((s.state.brush.diameter - 10.0).abs() < 1e-3);
+    s.dispatch(UiAction::SetBrushSize { value: 20.0 }).unwrap();
+    assert!(!s.quick_menu_is_open(), "picking a preset tile on the Sizes page still closes the menu");
+
+    let mut ipad = session(Platform::Ios);
+    ipad.frame(1, 1).unwrap();
+    ipad.input(UiInput::PencilSettings {
+        settings: PencilSettings { double_tap: PencilPreferredAction::SwitchEraser, squeeze: PencilPreferredAction::ShowToolPalette },
+    }).unwrap();
+    ipad.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: None } }).unwrap();
+    ipad.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert!(!ipad.quick_menu_is_open() && ipad.command(CommandId::Eraser).selected, "Pencil double tap SwitchEraser closes menu");
+
+    ipad.state.settings.gestures.insert(PENCIL_DOUBLE_TAP_TRIGGER.into(), "command.Brush".into());
+    ipad.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: None } }).unwrap();
+    ipad.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert!(!ipad.quick_menu_is_open() && !ipad.command(CommandId::Eraser).selected, "Pencil double tap Brush action closes menu");
+
+    ipad.state.settings.gestures.insert(PENCIL_DOUBLE_TAP_TRIGGER.into(), "tool_setting.size.increase".into());
+    ipad.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: None } }).unwrap();
+    let ipad_size = ipad.state.brush.diameter;
+    ipad.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert_eq!(ipad.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID), "Pencil double tap size step keeps menu open");
+    assert!(ipad.state.brush.diameter > ipad_size);
+}

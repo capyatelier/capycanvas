@@ -2653,8 +2653,21 @@ impl WorkspaceHost {
             || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some() || crate::overlays::modal_open(s));
         if modal { Some(ComponentKey::Popups) } else { self.state.set_list.is_open().then_some(ComponentKey::SetList) }
     }
+    fn quick_menu_space_passes_to_canvas(&self, key: &KeyPress) -> bool {
+        key.keysym == ctk::text_edit::KEYSYM_SPACE
+            && !key.modifiers.chorded()
+            && !self.components.focus_visible()
+            && self.state.snapshot.as_deref().is_some_and(|s| s.customization.quick_menu.is_some())
+            && self.components.focus().focused_entry().is_some_and(|entry| {
+                !entry.takes_text && entry.scope == crate::drawers::quick_menu_focus_scope()
+            })
+    }
     pub fn control_takes_key(&self, key: &KeyPress) -> bool {
-        if self.state.snapshot.as_deref().is_some_and(crate::overlays::key_capture) { return false; }
+        if self.state.snapshot.as_deref().is_some_and(crate::overlays::key_capture)
+            || self.quick_menu_space_passes_to_canvas(key)
+        {
+            return false;
+        }
         self.components.focus().control_takes_key(key) || self.text_input_active() || self.state.panels.inline_rename_editor().is_some() || self.popup_takes_keys()
     }
     pub fn has_active_drag(&self) -> bool {
@@ -3357,7 +3370,7 @@ impl WorkspaceHost {
             return out;
         }
         let context_menu = ctk::text_edit::context_menu_key(key);
-        if (context_menu || crate::panels::activation_key(key))
+        if (context_menu || (crate::panels::activation_key(key) && !self.quick_menu_space_passes_to_canvas(key)))
             && let Some(entry) = self.components.focus().focused_entry().copied().filter(|e| !e.takes_text)
         {
             let layout = self.presented_input_layout();

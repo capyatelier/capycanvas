@@ -51,6 +51,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.holds.push((token, action));
     }
 
+    pub(super) fn dispatch_shortcut(&mut self, action: UiAction, close_quick_menu: bool) -> Result<UiChange, String> {
+        let prev = std::mem::replace(&mut self.quick_menu.shortcut_dispatch, true);
+        let result = self.dispatch(action);
+        self.quick_menu.shortcut_dispatch = prev;
+        let mut change = result?;
+        if close_quick_menu {
+            change = change.merged(self.close_quick_menu_for_canvas_input()?);
+        }
+        Ok(change)
+    }
+
     pub(super) fn press_momentary(&mut self, token: String, action: UiAction) -> Result<UiChange, String> {
         let disabled = matches!(action, UiAction::Invoke { command } if !self.command(command).enabled);
         if disabled || self.interaction.momentary.iter().any(|(t, _)| *t == token) {
@@ -60,7 +71,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Invoke { command } => Restore::Toggle(command, self.command(command).selected),
             _ => Restore::Slot(self.state.colors.slot),
         };
-        let change = self.dispatch(action)?;
+        let change = self.dispatch_shortcut(action, true)?;
         self.interaction.momentary.push((token, restore));
         Ok(change)
     }
@@ -106,10 +117,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let UiAction::Invoke { command } = action
             && let Some(mode) = navigation::command_mode(command)
         {
-            if !repeat {
-                self.interaction.navigation = Some((key, mode));
-                self.interaction.navigation_tap = true;
+            if repeat {
+                return Ok(UiChange::default());
             }
+            let change = self.close_quick_menu_for_canvas_input()?;
+            self.interaction.navigation = Some((key, mode));
+            self.interaction.navigation_tap = true;
+            return Ok(change);
+        }
+        let closes = crate::quick_menus::action_closes_quick_menu(&action);
+        if repeat && self.quick_menu_is_open() && closes {
             return Ok(UiChange::default());
         }
         let restore = (!repeat).then(|| self.spring_restore(&action)).flatten();
@@ -117,7 +134,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(restore) = restore {
             self.interaction.spring = Some(crate::interaction::Spring { key, restore, used: false });
         }
-        match self.dispatch(action) {
+        match self.dispatch_shortcut(action, !repeat && closes) {
             Ok(change) => Ok(change),
             Err(error) => {
                 if started { self.interaction.spring = None; }
@@ -273,16 +290,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if target == crate::shortcuts::PICK_LAYER && self.cropping() { return None; }
                     if target == crate::shortcuts::STRAIGHT_LINE && !self.can_draw_straight_line() { return None; }
                     let keys = parts(&hold.key);
+                    if self.quick_menu_is_open() && keys.len() == 1 && keys[0] == "shift" { return None; }
                     keys.iter().all(|k| pressed.contains(k)).then(|| (keys, hold_token(&hold.key), target))
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        self.interaction.suppressed.retain(|token| active.iter().any(|(_, t, _)| t == token));
+        self.interaction.suppressed.retain(|token| {
+            active.iter().any(|(_, t, _)| t == token) || pressed.contains(token)
+        });
         active.retain(|(keys, token, _)| {
             !self.interaction.suppressed.contains(token)
-                && !keys.iter().any(|k| self.interaction.capture_suppressed.contains(k))
+                && !keys.iter().any(|k| {
+                    self.interaction.suppressed.contains(k)
+                        || self.interaction.capture_suppressed.contains(k)
+                })
         });
         let snapshot = active.clone();
         active.retain(|(keys, _, _)| {
@@ -314,8 +337,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             let Some(hold) = crate::shortcuts::hold_id(target) else { continue };
             let Some((definition, _)) = definitions.iter().find(|(d, _)| d.id == hold) else { continue };
             match &definition.action {
-                ShortcutAction::Navigate { mode } => { self.interaction.navigation = Some((token.clone(), *mode)); self.interaction.navigation_tap = false; },
-                ShortcutAction::Hold { action } => self.press_hold(token.clone(), (**action).clone()),
+                ShortcutAction::Navigate { mode } => {
+                    if !(token == crate::shortcuts::RIGHT_MOUSE_BUTTON
+                        && crate::quick_menus::is_pan_hold_target(target)
+                        && self.state.settings.quick_menu_for_right_click(platform).is_some())
+                    {
+                        change = change.merged(self.close_quick_menu_for_canvas_input()?);
+                    }
+                    self.interaction.navigation = Some((token.clone(), *mode));
+                    self.interaction.navigation_tap = false;
+                }
+                ShortcutAction::Hold { action } => {
+                    change = change.merged(self.close_quick_menu_for_canvas_input()?);
+                    self.press_hold(token.clone(), (**action).clone());
+                }
                 ShortcutAction::Momentary { action } => {
                     change = change.merged(self.press_momentary(token.clone(), (**action).clone())?);
                 }

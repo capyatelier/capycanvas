@@ -2982,6 +2982,14 @@ mod tests {
         assert_ne!(focused_open, crate::a11y::DRAWING_CANVAS_NODE_ID);
         assert!(!host.focus_visible(), "opening with key from canvas shows no focus ring yet");
 
+        let space_key = ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_SPACE,
+            utf8: " ".into(),
+            modifiers: ctk::KeyModifiers::default(),
+        };
+        assert!(!host.control_takes_key(&space_key), "Space passes to canvas while no focus ring is shown");
+        assert!(!host.key_press(&space_key, ctk::KeyPhase::Down(None), 5_500_000).consumed);
+
         let right_key = ctk::KeyPress {
             keysym: ctk::text_edit::KEYSYM_RIGHT,
             utf8: String::new(),
