@@ -44,8 +44,20 @@ impl From<PixelRect> for Damage {
 impl Damage {
     pub const EMPTY: Self = Self { regions: Vec::new() };
     pub fn from_regions(regions: impl IntoIterator<Item = PixelRect>) -> Self {
+        let mut raw: Vec<PixelRect> = regions.into_iter().filter(|r| !r.is_empty()).collect();
+        if raw.len() <= 1 { return Self { regions: raw }; }
+        raw.sort_unstable_by_key(|r| (r.min_y(), r.max_y(), r.min_x(), r.max_x()));
         let mut damage = Self::EMPTY;
-        for region in regions { damage.push(region); }
+        let mut current = raw[0];
+        for region in raw.into_iter().skip(1) {
+            if region.min_y() == current.min_y() && region.max_y() == current.max_y() && region.min_x() <= current.max_x() {
+                current = current.union(region);
+            } else {
+                damage.push(current);
+                current = region;
+            }
+        }
+        damage.push(current);
         damage
     }
     pub fn tile_region(tile: &brush_tiles::BrushTile) -> PixelRect {
@@ -55,7 +67,11 @@ impl Damage {
     pub fn is_empty(&self) -> bool { self.regions.is_empty() }
     pub fn bounds(&self) -> PixelRect { self.regions.iter().fold(PixelRect::EMPTY, |r, n| r.union(*n)) }
     pub fn intersects(&self, region: PixelRect) -> bool { self.regions.iter().any(|r| !r.intersect(region).is_empty()) }
-    pub fn extend(&mut self, other: &Self) { for &region in &other.regions { self.push(region); } }
+    pub fn extend(&mut self, other: &Self) {
+        if !other.is_empty() {
+            *self = Self::from_regions(self.regions.drain(..).chain(other.regions.iter().copied()));
+        }
+    }
     fn push(&mut self, mut region: PixelRect) {
         if region.is_empty() { return; }
         let mut index = 0;

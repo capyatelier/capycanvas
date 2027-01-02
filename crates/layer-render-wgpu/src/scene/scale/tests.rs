@@ -4160,3 +4160,84 @@ fn disjoint_reduction_dispatches_preserve_overlap_order_and_skip_barriers_on_sep
     ];
     assert_eq!(classify(&mixed), vec![false, true, true, false, false]);
 }
+
+#[test]
+fn damage_disc_of_2000_pages_coalesces_identically_by_row_across_shuffles() {
+    let mut pages = BTreeSet::new();
+    let mut rects = Vec::new();
+    for py in 0..=60u32 {
+        for px in 0..=60u32 {
+            let dx = px as i32 - 30;
+            let dy = py as i32 - 30;
+            if dx * dx + dy * dy <= 640 {
+                pages.insert([px, py]);
+                rects.push(page_rect([px, py]));
+            }
+        }
+    }
+    assert!(pages.len() >= 2000);
+    let shuffle = |mut v: Vec<PixelRect>, mut seed: u64| -> Vec<PixelRect> {
+        for i in (1..v.len()).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = ((seed >> 33) as usize) % (i + 1);
+            v.swap(i, j);
+        }
+        v
+    };
+    let s1 = shuffle(rects.clone(), 0x1234_5678);
+    let s2 = shuffle(rects.clone(), 0x9abc_def0);
+    let s3 = shuffle(rects, 0xfedc_ba98);
+    let d1 = Damage::from_regions(s1.iter().copied());
+    let d2 = Damage::from_regions(s2.iter().copied());
+    let d3 = Damage::from_regions(s3.iter().copied());
+    let mut ext = Damage::from_regions(s1.iter().copied().filter(|r| r.min_y() < 30 * PAGE_SIZE));
+    ext.extend(&Damage::from_regions(s1.iter().copied().filter(|r| r.min_y() >= 30 * PAGE_SIZE)));
+    let mut ext_split = Damage::from_regions(s1[..s1.len() / 2].iter().copied());
+    ext_split.extend(&Damage::from_regions(s1[s1.len() / 2..].iter().copied()));
+    assert_eq!(d1.regions, d2.regions);
+    assert_eq!(d1.regions, d3.regions);
+    assert_eq!(d1.regions, ext.regions);
+    assert_eq!(d1.pages(), pages);
+    assert_eq!(ext_split.pages(), pages);
+    let area: u64 = d1.regions.iter().map(|r| r.area()).sum();
+    assert_eq!(area, pages.len() as u64 * u64::from(PAGE_SIZE) * u64::from(PAGE_SIZE));
+    for py in 0..=60u32 {
+        let row = PixelRect::new(0, py * PAGE_SIZE, 62 * PAGE_SIZE, (py + 1) * PAGE_SIZE);
+        let hits = d1.regions.iter().filter(|r| !r.intersect(row).is_empty()).count();
+        assert!(hits <= 2, "row {py} split into {hits} regions");
+    }
+}
+
+#[test]
+fn damage_overlapping_non_page_rects_keep_exact_area() {
+    let input = [
+        PixelRect::new(13, 17, 113, 97),
+        PixelRect::new(60, 50, 180, 140),
+        PixelRect::new(13, 17, 70, 97),
+        PixelRect::new(100, 17, 210, 97),
+        PixelRect::new(60, 140, 180, 195),
+        PixelRect::new(25, 30, 80, 75),
+        PixelRect::new(150, 17, 230, 97),
+        PixelRect::new(240, 40, 240, 80),
+        PixelRect::new(170, 120, 245, 220),
+    ];
+    let occupancy = |rects: &[PixelRect]| -> Vec<bool> {
+        let mut grid = vec![false; 256 * 256];
+        for r in rects {
+            for y in r.min_y()..r.max_y() {
+                for x in r.min_x()..r.max_x() {
+                    grid[(y * 256 + x) as usize] = true;
+                }
+            }
+        }
+        grid
+    };
+    let expected = occupancy(&input);
+    let d1 = Damage::from_regions(input);
+    let d2 = Damage::from_regions(input.into_iter().rev());
+    let mut ext = Damage::from_regions(input[..4].iter().copied());
+    ext.extend(&Damage::from_regions(input[4..].iter().copied()));
+    assert_eq!(occupancy(&d1.regions), expected);
+    assert_eq!(occupancy(&d2.regions), expected);
+    assert_eq!(occupancy(&ext.regions), expected);
+}

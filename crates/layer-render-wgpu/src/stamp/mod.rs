@@ -2561,6 +2561,8 @@ struct MergingStampStroke {
     wait: MergeWait,
 }
 
+type FramePageDamage = (IdMap<[u32; 2], PixelRect>, std::cell::OnceCell<Vec<PixelRect>>);
+
 pub(crate) struct StampEngine {
     pools: [Option<BlockPool>; StorageMode::COUNT],
     preview_pools: [Option<SlotPool>; StorageMode::COUNT],
@@ -2574,7 +2576,7 @@ pub(crate) struct StampEngine {
     display_dirty: bool,
     frame_checkpoint: Option<FrameCheckpoint>,
     merge_checkpoint: Option<MergeCheckpoint>,
-    frame_page_damage: IdMap<SourceTarget, IdMap<[u32; 2], PixelRect>>,
+    frame_page_damage: IdMap<SourceTarget, FramePageDamage>,
     frame_page_slots: IdMap<SourceTarget, IdMap<[u32; 2], u16>>,
     keep_frame_damage: bool,
     resolve_staging: ResolveStaging,
@@ -2763,14 +2765,17 @@ impl StampEngine {
         if pages.is_empty() {
             return;
         }
-        let dst = self.frame_page_damage.entry(target).or_default();
+        let (dst, joined) = self.frame_page_damage.entry(target).or_default();
+        joined.take();
         for (&page, &rect) in pages {
             union_page_rect(dst, page, rect);
         }
     }
 
-    pub fn frame_page_damage(&self, target: SourceTarget) -> Option<&IdMap<[u32; 2], PixelRect>> {
-        self.frame_page_damage.get(&target).filter(|m| !m.is_empty())
+    pub fn frame_damage_regions(&self, target: SourceTarget) -> &[PixelRect] {
+        self.frame_page_damage.get(&target).map_or(&[], |(pages, joined)| {
+            joined.get_or_init(|| crate::scene::scale::Damage::from_regions(pages.values().copied()).regions)
+        })
     }
 
     fn bump_generation(&mut self) -> u64 {
@@ -5258,10 +5263,7 @@ impl WgpuRasterizer {
         &self,
         target: SourceTarget,
     ) -> impl Iterator<Item = PixelRect> + '_ {
-        self.stamp
-            .frame_page_damage(target)
-            .into_iter()
-            .flat_map(|pages| pages.values().copied())
+        self.stamp.frame_damage_regions(target).iter().copied()
     }
 
     pub(crate) fn stamp_frame_slot_mask(&self, target: SourceTarget, page: [u32; 2]) -> Option<u16> {
