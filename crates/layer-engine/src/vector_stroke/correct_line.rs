@@ -5,8 +5,8 @@ use super::{
 use layer_core::authored::{
     Affine64,
     vector::{
-        AnchorKind, Origin, PaintEntry, PathGeometry, PathItem, Segment, Stroke, Style, Subpath, WidthKnot,
-        WidthProfile, build_subpath, closest_segment, portion, remap_origin_knots,
+        AnchorKind, InkStop, Origin, PaintEntry, PathGeometry, PathItem, Segment, Stroke, Style, Subpath, WidthKnot,
+        WidthProfile, build_subpath, carry_ink, closest_segment, portion, remap_origin_knots,
     },
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -42,7 +42,7 @@ pub fn smoothstep_falloff(dist: f64, radius: f64) -> f64 {
 }
 
 fn seg_cubic(s: Segment) -> [[f64; 2]; 4] { [s.from, s.control[0], s.control[1], s.to] }
-fn cubic_seg(c: [[f64; 2]; 4]) -> Segment { Segment { from: c[0], control: [c[1], c[2]], to: c[3] } }
+pub(super) fn cubic_seg(c: [[f64; 2]; 4]) -> Segment { Segment { from: c[0], control: [c[1], c[2]], to: c[3] } }
 fn seg_start_dir(s: Segment) -> [f64; 2] { start_direction(&seg_cubic(s)) }
 fn seg_end_dir(s: Segment) -> [f64; 2] { end_direction(&seg_cubic(s)) }
 
@@ -640,7 +640,7 @@ fn boundary_tangent(outside_dir: Option<[f64; 2]>, trace_dir: [f64; 2], at_s: f6
     }
 }
 
-fn remap_profiles_after_splice(orig: &PathItem, curve: &SubpathCurve, emitted: &[OutSeg]) -> Arc<Style> {
+fn remap_profiles_after_splice(orig: &PathItem, curve: &SubpathCurve, emitted: &[OutSeg]) -> Option<Arc<Style>> {
     let old_count = curve.segment_count() as u32;
     let delta = emitted.len() as i64 - old_count as i64;
     let (sub_lo, sub_hi) = (curve.seg_base, curve.seg_base + old_count);
@@ -698,7 +698,44 @@ fn remap_profiles_after_splice(orig: &PathItem, curve: &SubpathCurve, emitted: &
             push(WidthKnot::new((k.segment() as i64 + delta).max(0) as u32, k.t(), k.left(), k.right()));
         }
         WidthProfile::new(knots).ok()
-    }, |ink| ink.stops().to_vec()).unwrap_or_else(|_| orig.style.clone())
+    }, |ip| {
+        let mut stops = ip.stops()[..ip.stops().partition_point(|s| s.segment < sub_lo)].to_vec();
+        if sub_lo > 0 && stops.last().is_none_or(|s| (s.segment, s.t) != (sub_lo - 1, 1.0)) { stops.push(InkStop { segment: sub_lo - 1, t: 1.0, ..ip.at(sub_lo - 1, 1.0) }); }
+        let (m, n, mut i) = (emitted.len(), curve.segments.len(), 0usize);
+        while i < m {
+            let i0 = i;
+            if matches!(emitted[i], OutSeg::Orig(_)) {
+                let mut run = Vec::new();
+                while let Some(OutSeg::Orig(o)) = emitted.get(i).copied() { run.push(o); i += 1; }
+                carry_ink(ip, &run, sub_lo + i0 as u32, None, &mut stops);
+            } else if let OutSeg::Fitted { s_a, span_len, .. } = emitted[i] {
+                let mut new_segs = Vec::new();
+                while let Some(OutSeg::Fitted { seg, s_a: sa, span_len: sl, .. }) = emitted.get(i).copied() && sa == s_a && sl == span_len { new_segs.push(seg); i += 1; }
+                let prev = if i0 > 0 { Some(emitted[i0 - 1]) } else if curve.closed && i < m { Some(emitted[m - 1]) } else { None };
+                let next = if i < m { Some(emitted[i]) } else if curve.closed && i0 > 0 { Some(emitted[0]) } else { None };
+                let (seg_a, t_a) = if let Some(OutSeg::Orig(o)) = prev { ((o.segment - sub_lo) as usize, o.to) } else { curve.seg_t_of(s_a) };
+                let (seg_b, t_b) = if let Some(OutSeg::Orig(o)) = next { ((o.segment - sub_lo) as usize, o.from) } else { curve.seg_t_of(s_a + span_len) };
+                let mut pieces = Vec::new();
+                if span_len <= 0.0 { pieces.push((seg_a, t_a, t_a)); }
+                else if seg_a == seg_b && t_a < t_b && (!curve.closed || span_len < curve.total_len - 1e-4) { pieces.push((seg_a, t_a, t_b)); }
+                else {
+                    if t_a < 1.0 { pieces.push((seg_a, t_a, 1.0)); }
+                    let mut cur = (seg_a + 1) % n;
+                    while cur != seg_b { pieces.push((cur, 0.0, 1.0)); cur = (cur + 1) % n; }
+                    if t_b > 0.0 { pieces.push((seg_b, 0.0, t_b)); }
+                    if pieces.is_empty() { pieces.push((seg_a, t_a, t_a)); }
+                }
+                let (old_src, old_segs): (Vec<_>, Vec<_>) = pieces.into_iter().map(|(l, a, b)| (Origin { segment: sub_lo + l as u32, from: a, to: b }, portion(curve.segments[l], a, b))).unzip();
+                carry_ink(ip, &old_src, sub_lo + i0 as u32, Some((&old_segs, &new_segs)), &mut stops);
+            }
+        }
+        if (sub_hi as usize) < orig.geometry.segment_count() {
+            let rest = &ip.stops()[ip.stops().partition_point(|s| s.segment < sub_hi)..];
+            if rest.first().is_none_or(|s| (s.segment, s.t) != (sub_hi, 0.0)) { stops.push(InkStop { segment: (sub_hi as i64 + delta).max(0) as u32, t: 0.0, ..ip.at(sub_hi, 0.0) }); }
+            stops.extend(rest.iter().map(|s| InkStop { segment: (s.segment as i64 + delta).max(0) as u32, ..*s }));
+        }
+        stops
+    }).ok()
 }
 
 pub(crate) fn splice_subpath_spans(orig: &PathItem, curve: &SubpathCurve, spans: &[ReplacementSpan], screen_scale: f64) -> Option<PathItem> {
@@ -770,7 +807,7 @@ pub(crate) fn splice_subpath_spans(orig: &PathItem, curve: &SubpathCurve, spans:
     let mut subpaths = orig.geometry.subpaths().to_vec();
     subpaths[curve.subpath_index] = next_sub;
     let next_geo = PathGeometry::new(subpaths).ok()?;
-    Some(PathItem { style: remap_profiles_after_splice(orig, curve, &emitted), ..orig.with_geometry(Arc::new(next_geo)) })
+    Some(PathItem { style: remap_profiles_after_splice(orig, curve, &emitted)?, ..orig.with_geometry(Arc::new(next_geo)) })
 }
 
 fn quadratic_fit_at_zero(samples: &[(f64, [f64; 2])]) -> Option<[f64; 2]> {
@@ -1697,5 +1734,201 @@ mod tests {
                 assert!(d < 1e-3, "90 degree arc corner (r={arc_r}) moved {d:.3} px at size {size}");
             }
         }
+    }
+
+    #[test]
+    fn correct_line_carries_ink_across_cuts_jumps_wraps_zero_segs_tiny_stops_curves_and_dense_zigzags() {
+        use layer_core::authored::vector::InkProfile;
+        use layer_core::color::RgbSpace;
+        use layer_core::package::vector_records::MAX_PROPERTY_BYTES;
+
+        let red = [1., 0., 0., 1.];
+        let blue = [0., 0., 1., 1.];
+        let green = [0., 1., 0., 1.];
+        let stop = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+        let make_ink = |id: u64, subpaths: Vec<Subpath>, width: f64, profile: Option<WidthProfile>, stops: Vec<InkStop>| {
+            let geom = PathGeometry::new(subpaths).unwrap();
+            let mut stroke = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, red).unwrap()), width);
+            stroke.profile = profile.map(Arc::new);
+            stroke.set_ink(stops, geom.segment_count()).unwrap();
+            PathItem::new(ItemId(id), Arc::new(geom), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])))
+        };
+        fn ink_of(p: &PathItem) -> &InkProfile { p.style.strokes().next().unwrap().ink_profile.as_deref().unwrap() }
+        let near = |actual: InkStop, rgba: [f32; 4], flow: f32| {
+            for i in 0..4 { assert!((actual.rgba[i] - rgba[i]).abs() < 2e-3, "ch {i}: actual={actual:?} want={rgba:?}"); }
+            assert!((actual.flow - flow).abs() < 2e-3, "flow: actual={actual:?} want={flow}");
+        };
+
+        let straight = Subpath::new(&[Anchor::corner([0.0, 0.0]), Anchor::corner([100.0, 0.0])], false);
+        let straight_curve = SubpathCurve::from_subpath(&straight, 0, 0, 1, Affine64::default()).unwrap();
+
+        let band_path = make_ink(1, vec![straight.clone()], 8.0, None, vec![
+            stop(0, 0.0, red, 1.0),
+            stop(0, 0.26, red, 1.0),
+            stop(0, 0.29, blue, 0.0),
+            stop(0, 0.32, red, 1.0),
+            stop(0, 1.0, red, 1.0),
+        ]);
+        let cut_band = apply_redraw(&band_path, &straight_curve, 25.0, RedrawEnd::FreeTip(GrabbedTip::End), &[[25.0, 0.0], [60.0, -20.0], [100.0, -30.0]], 1.0).unwrap();
+        let cb_ip = ink_of(&cut_band);
+        near(cb_ip.at(0, 1.0), red, 1.0);
+        assert!(cb_ip.segment_stops(1).iter().any(|s| s.rgba == blue && s.flow == 0.0 && s.t > 0.0 && s.t < 0.25), "band at .29 must survive on fitted side: {:?}", cb_ip.stops());
+
+        let fine_path = make_ink(2, vec![straight.clone()], 8.0, None, vec![
+            stop(0, 0.0, red, 1.0),
+            stop(0, 0.0005, red, 0.0),
+            stop(0, 1.0, red, 1.0),
+        ]);
+        let fine_refit = splice_subpath_spans(&fine_path, &straight_curve, &[ReplacementSpan {
+            s_a: 0.0, span_len: straight_curve.total_len, pts: vec![[0.0, 0.0], [100.0, 0.0]],
+            start_free: true, end_free: true, tangents: SpliceTangents::KeepOutsideSmooth, detect_corners: false,
+        }], 1.0).unwrap();
+        assert!(ink_of(&fine_refit).segment_stops(0).iter().any(|s| (s.t - 0.0005).abs() < 1e-6 && s.flow == 0.0), "{:?}", ink_of(&fine_refit).stops());
+        assert!((ink_of(&fine_refit).at(0, 0.5).flow - 0.5).abs() < 1e-2);
+
+        let two_seg = Subpath::new(&[Anchor::corner([0.0, 0.0]), Anchor::corner([100.0, 0.0]), Anchor::corner([200.0, 0.0])], false);
+        let jump_path = make_ink(3, vec![two_seg.clone()], 8.0, None, vec![
+            stop(0, 0.0, red, 1.0), stop(0, 1.0, red, 1.0),
+            stop(1, 0.0, blue, 0.25), stop(1, 1.0, blue, 0.25),
+        ]);
+        let two_curve = SubpathCurve::from_subpath(&two_seg, 0, 0, 2, Affine64::default()).unwrap();
+        let jump_e2e = splice_subpath_spans(&jump_path, &two_curve, &[ReplacementSpan {
+            s_a: 0.0, span_len: two_curve.total_len, pts: vec![[0.0, 0.0], [200.0, 0.0]],
+            start_free: true, end_free: true, tangents: SpliceTangents::KeepOutsideSmooth, detect_corners: false,
+        }], 1.0).unwrap();
+        near(ink_of(&jump_e2e).at(0, 0.25), red, 1.0);
+        near(ink_of(&jump_e2e).at(0, f64::from(0.5f32.next_down())), red, 1.0);
+        near(ink_of(&jump_e2e).at(0, 0.5), blue, 0.25);
+        near(ink_of(&jump_e2e).at(0, 0.75), blue, 0.25);
+
+        let loop_sub = Subpath::new(&[
+            Anchor::new([0.0, 0.0], [0.0, 0.0], [100.0, 100.0], AnchorKind::CORNER),
+            Anchor::new([10.0, 0.0], [-100.0, 100.0], [0.0, 0.0], AnchorKind::CORNER),
+        ], true);
+        let loop_curve = SubpathCurve::from_subpath(&loop_sub, 0, 0, 2, Affine64::default()).unwrap();
+        let cubic_len = loop_curve.seg_start_s[1];
+        let loop_path = make_ink(4, vec![loop_sub], 8.0, None, vec![
+            stop(0, 0.0, red, 1.0), stop(0, 1.0, red, 1.0),
+            stop(1, 0.0, red, 1.0), stop(1, 0.5, blue, 0.0), stop(1, 1.0, red, 1.0),
+        ]);
+        let s_start = cubic_len - 20.0;
+        let s_end = 20.0;
+        let wrapped_redraw = apply_redraw(
+            &loop_path, &loop_curve, s_start, RedrawEnd::Join { end_s: s_end },
+            &[loop_curve.point_at_s(s_start), loop_curve.point_at_s(s_end)], 1.0,
+        ).unwrap();
+        let wr_ip = ink_of(&wrapped_redraw);
+        assert!(wr_ip.stops().iter().any(|s| s.rgba == blue && s.flow == 0.0), "return dip must survive wrapped redraw: {:?}", wr_ip.stops());
+
+        let zero_sub = Subpath::new(&[Anchor::corner([0.0, 0.0]), Anchor::corner([100.0, 0.0]), Anchor::corner([100.0, 0.0]), Anchor::corner([200.0, 0.0])], false);
+        let zero_curve = SubpathCurve::from_subpath(&zero_sub, 0, 0, 3, Affine64::default()).unwrap();
+        let zero_path = make_ink(5, vec![zero_sub], 8.0, None, vec![
+            stop(0, 0.0, red, 1.0), stop(0, 1.0, red, 1.0),
+            stop(1, 0.0, green, 0.5), stop(1, 1.0, green, 0.5),
+            stop(2, 0.0, blue, 0.25), stop(2, 1.0, blue, 0.25),
+        ]);
+        let refit_first = splice_subpath_spans(&zero_path, &zero_curve, &[ReplacementSpan {
+            s_a: 0.0, span_len: 100.0, pts: vec![[0.0, 0.0], [50.0, 10.0], [100.0, 0.0]],
+            start_free: true, end_free: false, tangents: SpliceTangents::KeepOutsideSmooth, detect_corners: false,
+        }], 1.0).unwrap();
+        near(ink_of(&refit_first).at(0, 0.0), red, 1.0);
+        near(ink_of(&refit_first).at(0, 0.5), red, 1.0);
+        near(ink_of(&refit_first).at(0, f64::from(1.0f32.next_down())), red, 1.0);
+        near(ink_of(&refit_first).at(0, 1.0), green, 0.5);
+        let last_seg = refit_first.geometry.subpaths()[0].segment_count() as u32 - 1;
+        near(ink_of(&refit_first).at(last_seg, 0.0), blue, 0.25);
+
+        let zig_stops: Vec<_> = (0..20_000).map(|i| stop(0, i as f32 / 20_000., [i as f32 / 20_000., 0., 1. - i as f32 / 20_000., 1.], 1.)).collect();
+        let zig_path = make_ink(6, vec![straight.clone()], 8.0, None, zig_stops);
+        let mut zig_pts = vec![[0.0, 0.0]];
+        for leg in 0..1000 {
+            let dy = if leg % 2 == 0 { 4.0 } else { -4.0 };
+            for _ in 0..4 {
+                let p = *zig_pts.last().unwrap();
+                zig_pts.push([p[0] + 4.0, p[1] + dy]);
+            }
+        }
+        let zig_out = splice_subpath_spans(&zig_path, &straight_curve, &[ReplacementSpan {
+            s_a: 0.0, span_len: straight_curve.total_len, pts: zig_pts,
+            start_free: true, end_free: true, tangents: SpliceTangents::KeepOutsideSmooth, detect_corners: true,
+        }], 1.0).unwrap();
+        let zig_segs = zig_out.geometry.subpaths()[0].segment_count();
+        assert!(zig_segs >= 500, "zigzag should split into many fitted legs, got {zig_segs}");
+        assert!(ink_of(&zig_out).stops().len() >= 20_000);
+        let zig_mid = ink_of(&zig_out).at((zig_segs / 2) as u32, 0.0);
+        assert!((zig_mid.rgba[0] - 0.5).abs() < 0.02, "zigzag midpoint color: {zig_mid:?}");
+
+        let curved_sub = Subpath::new(&[
+            Anchor::new([0.0, 0.0], [0.0, 0.0], [0.0, 100.0], AnchorKind::CORNER),
+            Anchor::new([100.0, 0.0], [0.0, 100.0], [0.0, 0.0], AnchorKind::CORNER),
+        ], false);
+        let curved_curve = SubpathCurve::from_subpath(&curved_sub, 0, 0, 1, Affine64::default()).unwrap();
+        let curved_path = make_ink(7, vec![curved_sub.clone()], 8.0, None, vec![
+            stop(0, 0.0, red, 1.0), stop(0, 0.5, green, 0.25), stop(0, 1.0, blue, 1.0),
+        ]);
+        let mut unequal_pts: Vec<[f64; 2]> = (0..=12).map(|k| curved_sub.segment(0).point(k as f64 / 40.0)).collect();
+        unequal_pts.extend((1..=16).map(|k| {
+            let p = curved_sub.segment(0).point(0.3 + 0.7 * k as f64 / 16.0);
+            [p[0], p[1] + 20.0 * (std::f64::consts::PI * k as f64 / 16.0).sin()]
+        }));
+        let curved_out = splice_subpath_spans(&curved_path, &curved_curve, &[ReplacementSpan {
+            s_a: 0.0, span_len: curved_curve.total_len, pts: unequal_pts,
+            start_free: true, end_free: true, tangents: SpliceTangents::KeepOutsideSmooth, detect_corners: true,
+        }], 1.0).unwrap();
+        let co_sub = &curved_out.geometry.subpaths()[0];
+        let co_curve = SubpathCurve::from_subpath(co_sub, 0, 0, co_sub.segment_count() as u32, Affine64::default()).unwrap();
+        let (mid_seg, mid_t) = co_curve.seg_t_of(co_curve.total_len * 0.5);
+        near(ink_of(&curved_out).at(mid_seg as u32, mid_t), green, 0.25);
+
+        let prefix = Subpath::new(&[Anchor::corner([-300.0, 0.0]), Anchor::corner([-200.0, 0.0])], false);
+        let outer = Subpath::new(&[
+            Anchor::new([100.0, 0.0], [0.0, -55.228], [0.0, 55.228], AnchorKind::SYMMETRIC),
+            Anchor::new([0.0, 100.0], [55.228, 0.0], [-55.228, 0.0], AnchorKind::SYMMETRIC),
+            Anchor::new([-100.0, 0.0], [0.0, 55.228], [0.0, -55.228], AnchorKind::SYMMETRIC),
+            Anchor::new([0.0, -100.0], [-55.228, 0.0], [55.228, 0.0], AnchorKind::SYMMETRIC),
+        ], true);
+        let hole = Subpath::new(&[Anchor::corner([-20.0, -20.0]), Anchor::corner([-20.0, 20.0]), Anchor::corner([20.0, 20.0]), Anchor::corner([20.0, -20.0])], true);
+        let tail = Subpath::new(&[Anchor::corner([200.0, 0.0]), Anchor::corner([300.0, 0.0])], false);
+        let w_prof = WidthProfile::new(vec![
+            WidthKnot::new(0, 0.0, 1.2, 1.2), WidthKnot::new(1, 0.0, 1.5, 1.5),
+            WidthKnot::new(3, 0.5, 0.6, 0.6), WidthKnot::new(9, 0.0, 2.0, 0.7), WidthKnot::new(9, 1.0, 2.0, 0.7),
+        ]).unwrap();
+        let multi_stops = vec![stop(0, 0.0, red, 1.0), stop(2, 0.5, green, 0.0), stop(9, 1.0, blue, 0.5)];
+        let multi_plain_w = make_stroked_path(vec![prefix.clone(), outer.clone(), hole.clone(), tail.clone()], 8.0, Some(w_prof.clone()));
+        let multi_ink = make_ink(8, vec![prefix.clone(), outer.clone(), hole.clone(), tail.clone()], 8.0, Some(w_prof), multi_stops.clone());
+        let multi_ink_only = make_ink(9, vec![prefix.clone(), outer.clone(), hole.clone(), tail.clone()], 8.0, None, multi_stops);
+        let (orig_prefix_end, orig_tail_start, orig_tail_end) = (ink_of(&multi_ink_only).at(0, 1.0), ink_of(&multi_ink_only).at(9, 0.0), ink_of(&multi_ink_only).at(9, 1.0));
+        let ocurve = SubpathCurve::from_subpath(&outer, 1, 1, 10, Affine64::default()).unwrap();
+
+        for backwards in [true, false] {
+            let (start_s, end_s) = if backwards { (40.0, ocurve.total_len - 40.0) } else { (ocurve.total_len - 40.0, 40.0) };
+            let mut trace: Vec<[f64; 2]> = (0..=16).map(|i| {
+                let u = i as f64 / 16.0;
+                let a = if backwards { 0.4 - 0.8 * u } else { -0.4 + 0.8 * u };
+                let r = 100.0 + 18.0 * (std::f64::consts::PI * u).sin();
+                [r * a.cos(), r * a.sin()]
+            }).collect();
+            trace[0] = ocurve.point_at_s(start_s);
+            *trace.last_mut().unwrap() = ocurve.point_at_s(end_s);
+
+            let res_w = apply_redraw(&multi_plain_w, &ocurve, start_s, RedrawEnd::Join { end_s }, &trace, 1.0).unwrap();
+            let res_wi = apply_redraw(&multi_ink, &ocurve, start_s, RedrawEnd::Join { end_s }, &trace, 1.0).unwrap();
+            let res_io = apply_redraw(&multi_ink_only, &ocurve, start_s, RedrawEnd::Join { end_s }, &trace, 1.0).unwrap();
+
+            assert_eq!(res_wi.geometry, res_w.geometry);
+            assert!(res_io.style.strokes().next().unwrap().profile.is_none());
+            assert_eq!(res_wi.style.strokes().next().unwrap().profile.as_deref().unwrap().knots(), res_w.style.strokes().next().unwrap().profile.as_deref().unwrap().knots());
+            let tail_seg = (1 + res_io.geometry.subpaths()[1].segment_count() + hole.segment_count()) as u32;
+            near(ink_of(&res_io).at(0, 0.0), red, 1.0);
+            near(ink_of(&res_io).at(0, 1.0), orig_prefix_end.rgba, orig_prefix_end.flow);
+            near(ink_of(&res_io).at(tail_seg, 0.0), orig_tail_start.rgba, orig_tail_start.flow);
+            near(ink_of(&res_io).at(tail_seg, 1.0), orig_tail_end.rgba, orig_tail_end.flow);
+            assert!(ink_of(&res_io).stops().iter().any(|s| s.rgba == green && s.flow == 0.0), "edited subpath stop must survive");
+        }
+
+        let cap = MAX_PROPERTY_BYTES / 25;
+        let dense: Vec<_> = (0..cap).map(|i| stop(0, 0.8 * i as f32 / cap as f32, [i as f32 / cap as f32, 0., 1. - i as f32 / cap as f32, 1.], 1.)).collect();
+        let full = make_ink(10, vec![straight], 8.0, None, dense);
+        assert!(apply_redraw(&full, &straight_curve, 90.0, RedrawEnd::FreeTip(GrabbedTip::End), &[[90.0, 0.0], [100.0, 10.0]], 1.0).is_none());
     }
 }

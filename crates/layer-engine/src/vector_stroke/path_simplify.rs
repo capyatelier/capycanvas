@@ -1,5 +1,5 @@
 use super::{add, chord_parameters, distance, dot, end_direction, least_squares, project, scale, start_direction, sub, unit, worst};
-use layer_core::authored::vector::{Anchor, AnchorKind, AnchorRef, PaintEntry, PathGeometry, PathItem, Stroke, Style, Subpath, WidthKnot, WidthProfile};
+use layer_core::authored::vector::{Anchor, AnchorKind, AnchorRef, InkProfile, InkStop, Origin, PaintEntry, PathGeometry, PathItem, Stroke, Style, Subpath, WidthKnot, WidthProfile, carry_ink};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Arc;
@@ -333,12 +333,41 @@ impl PathSimplify {
             }
             WidthProfile::new(knots).ok().map(Arc::new)
         };
+        let ink = |ip: &InkProfile| {
+            let (mut stops, mut base) = (Vec::new(), 0u32);
+            let flush = |run: &mut Vec<Origin>, first: u32, stops: &mut Vec<InkStop>| if !run.is_empty() { carry_ink(ip, run, first, None, stops); run.clear(); };
+            for (thinned, part) in thinned.iter().zip(&self.parts) {
+                let (sub_base, n) = (part.places[0].0, part.subpath.len());
+                if let Some(thinned) = thinned {
+                    let (mut run, mut run_first) = (Vec::new(), 0u32);
+                    for (x, &(from, to, cubic)) in thinned.spans.iter().enumerate() {
+                        let dest = base + x as u32;
+                        if let Some(c) = cubic {
+                            flush(&mut run, run_first, &mut stops);
+                            let (src, old): (Vec<_>, Vec<_>) = (from..if to <= from { to + n } else { to }).map(|q| (Origin { segment: sub_base + (q % n) as u32, from: 0., to: 1. }, part.subpath.segment(q % n))).unzip();
+                            carry_ink(ip, &src, dest, Some((&old, &[super::correct_line::cubic_seg(c)])), &mut stops);
+                        } else { if run.is_empty() { run_first = dest; } run.push(Origin { segment: sub_base + from as u32, from: 0., to: 1. }); }
+                    }
+                    flush(&mut run, run_first, &mut stops);
+                    base += thinned.spans.len() as u32;
+                } else {
+                    let run: Vec<_> = (0..part.subpath.segment_count() as u32).map(|i| Origin { segment: sub_base + i, from: 0., to: 1. }).collect();
+                    carry_ink(ip, &run, base, None, &mut stops);
+                    base += run.len() as u32;
+                }
+            }
+            stops
+        };
         let entries = self.path.style.entries.iter().map(|entry| Some(match entry {
-            PaintEntry::Stroke(stroke @ Stroke { profile: Some(profile), .. }) => PaintEntry::Stroke(Stroke { profile: Some(widths(stroke, profile)?), ..stroke.clone() }),
+            PaintEntry::Stroke(stroke) if stroke.profile.is_some() || stroke.ink_profile.is_some() => {
+                let mut next = Stroke { profile: match stroke.profile.as_deref() { Some(p) => Some(widths(stroke, p)?), None => None }, ..stroke.clone() };
+                if let Some(ip) = stroke.ink_profile.as_deref() { next.set_ink(ink(ip), geometry.segment_count()).ok()?; }
+                PaintEntry::Stroke(next)
+            }
             other => other.clone(),
         })).collect::<Option<Vec<_>>>()?;
         let mut path = self.path.with_geometry(Arc::new(geometry));
-        if self.path.style.strokes().any(|stroke| stroke.profile.is_some()) { path = path.with_style(Arc::new(Style::new(entries))); }
+        if self.path.style.strokes().any(|s| s.profile.is_some() || s.ink_profile.is_some()) { path = path.with_style(Arc::new(Style::new(entries))); }
         path.validate().is_ok().then_some(path)
     }
 }
@@ -591,5 +620,137 @@ mod tests {
         let every = (0..60).map(|anchor| AnchorRef { subpath: 0, anchor }).collect();
         let edited = simplified(&live, Some(&every)).at(0.5).unwrap();
         assert!(edited.shape.is_none() && only(&edited).len() < 60);
+    }
+
+    #[test]
+    fn simplify_carries_ink_without_changing_geometry_or_widths_across_ramps_jumps_curves_and_dense_stops() {
+        use layer_core::package::vector_records::MAX_PROPERTY_BYTES;
+
+        let red = [1., 0., 0., 1.];
+        let blue = [0., 0., 1., 1.];
+        let green = [0., 1., 0., 1.];
+        let stop = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+        let ink_item = |subpaths: Vec<Subpath>, width: f64, widths: Option<WidthProfile>, stops: Vec<InkStop>| {
+            let geom = PathGeometry::new(subpaths).unwrap();
+            let mut stroke = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, red).unwrap()), width);
+            stroke.profile = widths.map(Arc::new);
+            stroke.set_ink(stops, geom.segment_count()).unwrap();
+            PathItem::new(ItemId(1), Arc::new(geom), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])))
+        };
+        fn ink_of(p: &PathItem) -> &InkProfile { p.style.strokes().next().unwrap().ink_profile.as_deref().unwrap() }
+        let near = |actual: InkStop, rgba: [f32; 4], flow: f32| {
+            for i in 0..4 { assert!((actual.rgba[i] - rgba[i]).abs() < 2e-3, "ch {i}: actual={actual:?} want={rgba:?}"); }
+            assert!((actual.flow - flow).abs() < 2e-3, "flow: actual={actual:?} want={flow}");
+        };
+        let t_at_frac = |f: f64| 0.5 - ((1.0 - 2.0 * f).asin() / 3.0).sin();
+
+        let two_eq = polygon(&[[0., 0.], [50., 0.], [100., 0.]], false);
+        let rising_w = WidthProfile::new(vec![WidthKnot::new(0, 0., 0., 0.), WidthKnot::new(1, 1., 2., 2.)]).unwrap();
+        let mut plain_w_stroke = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, red).unwrap()), 4.);
+        plain_w_stroke.profile = Some(Arc::new(rising_w.clone()));
+        let plain_w = PathItem::new(ItemId(1), Arc::new(PathGeometry::new(vec![two_eq.clone()]).unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(plain_w_stroke)])));
+        let with_contrast = ink_item(vec![two_eq], 4., Some(rising_w), vec![
+            stop(0, 0.0, red, 1.0),
+            stop(0, 0.5, blue, 0.0),
+            stop(1, 1.0, red, 1.0),
+        ]);
+        let sw_plain = simplified(&plain_w, None).at(1.).unwrap();
+        let sw_ink = simplified(&with_contrast, None).at(1.).unwrap();
+        assert_eq!(sw_ink.geometry, sw_plain.geometry);
+        assert_eq!(profile(&sw_ink).knots(), profile(&sw_plain).knots());
+        assert_eq!(profile(&sw_ink).knots().len(), 2);
+        near(ink_of(&sw_ink).at(0, t_at_frac(0.25)), blue, 0.0);
+
+        let sparse = ink_item(vec![polygon(&[[0., 0.], [10., 0.], [100., 0.]], false)], 10., None, vec![
+            stop(0, 0.0, red, 0.0),
+            stop(1, 1.0, red, 1.0),
+        ]);
+        let simp_sparse = simplified(&sparse, None).at(1.).unwrap();
+        assert_eq!(only(&simp_sparse).len(), 2);
+        assert!((ink_of(&simp_sparse).at(0, t_at_frac(0.1)).flow - 0.5).abs() < 2e-3, "{:?}", ink_of(&simp_sparse).at(0, t_at_frac(0.1)));
+
+        let pts_101: Vec<[f64; 2]> = (0..=100).map(|i| [i as f64, 0.]).collect();
+        let band_stops = vec![
+            stop(0, 0.0, red, 1.0),
+            stop(30, 0.0, red, 1.0),
+            stop(50, 0.0, blue, 0.0),
+            stop(70, 0.0, red, 1.0),
+            stop(99, 1.0, red, 1.0),
+        ];
+        let band_plain = item(vec![polygon(&pts_101, false)], None);
+        let band = ink_item(vec![polygon(&pts_101, false)], 10., None, band_stops);
+        let sb_plain = simplified(&band_plain, None).at(1.).unwrap();
+        let sb_ink = simplified(&band, None).at(1.).unwrap();
+        assert_eq!(sb_ink.geometry, sb_plain.geometry);
+        assert!(sb_ink.style.strokes().next().unwrap().profile.is_none());
+        near(ink_of(&sb_ink).at(0, t_at_frac(0.3)), red, 1.0);
+        near(ink_of(&sb_ink).at(0, t_at_frac(0.5)), blue, 0.0);
+        near(ink_of(&sb_ink).at(0, t_at_frac(0.7)), red, 1.0);
+
+        let jump_pts = [[0., 0.], [25., 0.], [50., 0.], [75., 0.], [100., 0.]];
+        let jump_plain = simplified(&item(vec![polygon(&jump_pts, false)], None), None).at(1.).unwrap();
+        let jump_ink = simplified(&ink_item(vec![polygon(&jump_pts, false)], 10., None, vec![
+            stop(0, 0.0, red, 1.0),
+            stop(1, 1.0, red, 1.0),
+            stop(2, 0.0, blue, 0.25),
+            stop(3, 1.0, blue, 0.25),
+        ]), None).at(1.).unwrap();
+        assert_eq!(jump_ink.geometry, jump_plain.geometry);
+        near(ink_of(&jump_ink).at(0, 0.25), red, 1.0);
+        near(ink_of(&jump_ink).at(0, f64::from(0.5f32.next_down())), red, 1.0);
+        near(ink_of(&jump_ink).at(0, 0.5), blue, 0.25);
+        near(ink_of(&jump_ink).at(0, 0.75), blue, 0.25);
+
+        let sq_pts = [[50., 0.], [100., 0.], [100., 100.], [0., 100.], [0., 0.]];
+        let sq_plain = simplified(&item(vec![polygon(&sq_pts, true)], None), None).at(1.).unwrap();
+        let sq_ink = simplified(&ink_item(vec![polygon(&sq_pts, true)], 10., None, vec![
+            stop(0, 0.0, red, 1.0),
+            stop(4, 1.0, blue, 0.25),
+        ]), None).at(1.).unwrap();
+        assert_eq!(sq_ink.geometry, sq_plain.geometry);
+        assert_eq!(only(&sq_ink).len(), 4);
+        let sq_ip = ink_of(&sq_ink);
+        near(sq_ip.at(3, f64::from(0.5f32.next_down())), blue, 0.25);
+        near(sq_ip.at(3, 0.5), red, 1.0);
+
+        let mut dense_stops: Vec<_> = (0..20_000).map(|i| stop(0, (i as f32 + 0.5) / 20_000., [i as f32 / 20_000., 0., 1. - i as f32 / 20_000., 1.], 1.)).collect();
+        dense_stops.push(stop(1, 1.0, green, 0.5));
+        let dense_line = ink_item(vec![polygon(&[[0., 0.], [50., 0.], [100., 0.]], false)], 10., None, dense_stops);
+        let simp_dense = simplified(&dense_line, None).at(1.).unwrap();
+        assert_eq!(only(&simp_dense).len(), 2);
+        assert!(ink_of(&simp_dense).stops().len() >= 20_000);
+        near(ink_of(&simp_dense).at(0, t_at_frac(0.25)), [0.5, 0., 0.5, 1.], 1.0);
+
+        let arc_pts: Vec<[f64; 2]> = [0.0f64, 0.2, 0.45, 0.8, 1.2, std::f64::consts::FRAC_PI_2].into_iter().map(|a| [100. * a.cos(), 100. * a.sin()]).collect();
+        let arc_path = ink_item(vec![polygon(&arc_pts, false)], 10., None, vec![
+            stop(0, 0.0, red, 1.0),
+            stop(2, 0.0, green, 0.5),
+            stop(4, 1.0, blue, 0.0),
+        ]);
+        let simp_arc = simplified(&arc_path, None).at(1.).unwrap();
+        let arc_seg = only(&simp_arc).segment(0);
+        let target_p = arc_pts[2];
+        let best_t = (0..=1000).map(|k| k as f64 / 1000.).min_by(|a, b| distance(arc_seg.point(*a), target_p).total_cmp(&distance(arc_seg.point(*b), target_p))).unwrap();
+        near(ink_of(&simp_arc).at(0, best_t), green, 0.5);
+
+        let untouched_line = polygon(&[[0., 0.], [100., 0.]], false);
+        let square_extra = polygon(&[[250., 0.], [300., 0.], [300., 100.], [200., 100.], [200., 0.]], true);
+        let two_sub = ink_item(vec![untouched_line, square_extra], 10., None, vec![
+            stop(0, 0.0, red, 0.25),
+            stop(0, 1.0, green, 0.75),
+            stop(1, 0.0, blue, 0.0),
+            stop(3, 0.5, red, 1.0),
+            stop(5, 1.0, blue, 0.0),
+        ]);
+        let simp_two = simplified(&two_sub, None).at(1.).unwrap();
+        assert_eq!(simp_two.geometry.subpaths()[1].len(), 4);
+        near(ink_of(&simp_two).at(0, 0.0), red, 0.25);
+        near(ink_of(&simp_two).at(0, 1.0), green, 0.75);
+        near(ink_of(&simp_two).at(4, 0.5), blue, 0.0);
+
+        let cap = MAX_PROPERTY_BYTES / 25;
+        let full_stops: Vec<_> = (0..cap).map(|i| stop(0, 0.8 * i as f32 / cap as f32, [i as f32 / cap as f32, 0., 1., 1.], 1.)).collect();
+        let full_path = ink_item(vec![polygon(&[[0., 0.], [50., 0.], [100., 0.]], false)], 10., None, full_stops);
+        assert!(simplified(&full_path, None).at(1.).is_none(), "admission overflow must return None");
     }
 }
