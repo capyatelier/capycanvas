@@ -246,7 +246,7 @@ fn unchanged_dry_preview_keeps_pages_and_encodes_no_gpu_work() {
             )
             .unwrap()
         };
-        submit(&mut r, &[cap], &[preview.clone()], 0.);
+        submit(&mut r, &[cap], &[preview.clone()], 0.06);
         assert!(r.preview_producer.is_some());
         let pages = |r: &WgpuRasterizer| {
             r.preview_pages_for(target)
@@ -261,7 +261,7 @@ fn unchanged_dry_preview_keeps_pages_and_encodes_no_gpu_work() {
         let count = r.metrics.command_passes;
         assert!(count > 0);
         for i in 1..=8 {
-            submit(&mut r, &[cap], &[preview.clone()], i as f32 * 0.016);
+            submit(&mut r, &[cap], &[preview.clone()], 0.06 + i as f32 * 0.016);
             assert_eq!(
                 r.metrics.command_passes, count,
                 "radius={radius}, frame={i}"
@@ -917,9 +917,9 @@ fn offscreen_preview(doc: &Document) -> (WgpuRasterizer, Dab, DabBatch) {
     submit_ready(&mut r, repeated(doc, &[body], std::slice::from_ref(&persistent))).unwrap();
     let ahead = contact(896., 3.);
     let preview = DabBatch { kind: DabBatchKind::Preview, stroke_start: false, damage: ahead.bounds(), ..persistent };
-    submit_ready(&mut r, repeated(doc, &[ahead], std::slice::from_ref(&preview))).unwrap();
+    submit_ready(&mut r, FramePacket { time_seconds: 0.06, ..repeated(doc, &[ahead], std::slice::from_ref(&preview)) }).unwrap();
     let count = r.metrics.command_passes;
-    submit_ready(&mut r, repeated(doc, &[ahead], std::slice::from_ref(&preview))).unwrap();
+    submit_ready(&mut r, FramePacket { time_seconds: 0.06, ..repeated(doc, &[ahead], std::slice::from_ref(&preview)) }).unwrap();
     assert_eq!(r.metrics.command_passes, count, "a repeated preview outside the canvas is reused");
     (r, ahead, preview)
 }

@@ -210,13 +210,13 @@ fn copied_retention_matches_full_repaints_and_shades_only_damage_into_fresh_targ
     for (i, (camera, ink, partial)) in [
         (square, None, false),
         (square, Some((365., 330.)), false),
-        (square, Some((95., 370.)), true),
+        (square, Some((420., 420.)), true),
         (panned, None, false),
         (panned, Some((360., 200.)), false),
-        (panned, Some((200., 360.)), true),
+        (panned, Some((430., 160.)), true),
         (resized, None, false),
         (resized, Some((250., 150.)), false),
-        (resized, Some((150., 300.)), true),
+        (resized, Some((170., 170.)), true),
     ].into_iter().enumerate() {
         let dabs: Vec<_> = ink.map(|(x, y)| Dab { center: Point { x, y }, radii: [24.; 2], previous: [24., 24., 1., 0.],
             contact: [1., 0., 0., 0.], ..dab([0.8, 0.1, 0.2, 0.7]) }).into_iter().collect();
