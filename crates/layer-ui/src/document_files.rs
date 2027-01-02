@@ -472,13 +472,16 @@ impl SavedRasters {
         self.settle();
         if let Some((revision, changed)) = self.checked && revision == document.revision { return changed; }
         let paint = || document.artwork.paint.iter();
-        let changed = match &self.state {
-            SavedState::Legacy => false,
-            SavedState::Unknown => true,
-            SavedState::Roots(roots) => !paint().map(|(_, id, source)| (id, source.raster.identity())).eq(roots.iter().map(|(id, raster)| (*id, raster.identity()))),
-            SavedState::Content(content) => Self::content_of(&document.artwork).is_none_or(|current| current != *content),
+        let (changed, cacheable) = match &self.state {
+            SavedState::Legacy => (false, true),
+            SavedState::Unknown => (true, true),
+            SavedState::Roots(roots) => (!paint().map(|(_, id, source)| (id, source.raster.identity())).eq(roots.iter().map(|(id, raster)| (*id, raster.identity()))), true),
+            SavedState::Content(content) => match Self::content_of(&document.artwork) {
+                Some(current) => (current != *content, true),
+                None => (true, false),
+            },
         };
-        self.checked = Some((document.revision, changed));
+        if cacheable { self.checked = Some((document.revision, changed)); }
         changed
     }
 }
@@ -2325,6 +2328,49 @@ mod capture_tests {
             save(&mut s, &mut frame);
             assert!(!s.state.document_file.modified, "a save after the wash ended holds what the layer shows");
         }
+    }
+
+    #[test]
+    fn displaced_unsubmitted_refresh_settles_and_unblocks_drawing_switch() {
+        use crate::session::test_support::pen_at;
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        let a_target = s.engine.document().working.target.unwrap();
+        let mut now = 0;
+        let mut frame = |s: &mut UiSession<Recorder>| { now += 16_000_000; s.frame(now, now).unwrap(); };
+        frame(&mut s);
+
+        s.renderer_mut().hold_captures = true;
+        for (seq, phase, pt) in [(1, PenPhase::Down, [100., 100.]), (2, PenPhase::Move, [180., 180.]), (3, PenPhase::Up, [180., 180.])] {
+            pen_at(&mut s, seq, phase, pt);
+            frame(&mut s);
+        }
+        for _ in 0..8 { frame(&mut s); }
+        let a_wash = s.engine.document().target_raster(a_target).unwrap().clone();
+        assert!(a_wash.try_data().is_none());
+
+        invoke(&mut s, CommandId::AddLayer);
+        let b_target = s.engine.document().working.target.unwrap();
+        assert_ne!(b_target, a_target);
+        for (seq, phase, pt) in [(10, PenPhase::Down, [120., 120.]), (11, PenPhase::Move, [200., 200.]), (12, PenPhase::Up, [200., 200.])] {
+            pen_at(&mut s, seq, phase, pt);
+            frame(&mut s);
+        }
+        for _ in 0..8 { frame(&mut s); }
+        let b_wash = s.engine.document().target_raster(b_target).unwrap().clone();
+        let _ = b_wash.publish(Ok(Default::default()));
+        assert!(a_wash.try_data().is_none() && b_wash.host_backed());
+
+        invoke(&mut s, CommandId::ClearLayer);
+        assert!(s.engine.wet_refresh_pending());
+        assert!(s.engine.document().target_raster(b_target).unwrap().try_data().is_none());
+
+        s.renderer_mut().wet.unowned.push(a_target);
+        s.renderer_mut().hold_captures = false;
+        for _ in 0..4 { frame(&mut s); }
+        assert!(!s.engine.wet_refresh_pending(), "displaced unsubmitted refresh must settle");
+        assert!(s.deferred_edits.is_empty(), "deferred ClearLayer settles instead of hanging");
+        assert!(s.painted_for_switch(true), "drawing switch is not blocked after displaced refresh fails");
     }
 
     #[test]

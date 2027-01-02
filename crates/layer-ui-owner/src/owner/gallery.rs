@@ -32041,4 +32041,104 @@ mod tests {
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn closing_a_saved_drawing_with_wet_paint_closes_it_with_and_without_private_storage() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        for with_storage in [true, false] {
+            for by_tab in [false, true] {
+                let tag = format!("with_storage={with_storage}/by_tab={by_tab}");
+                let (dir, roots) = temp_roots(&format!("close-saved-wet-{with_storage}-{by_tab}"));
+                let primary = dir.join("documents");
+                std::fs::create_dir_all(&primary).unwrap();
+                let mut owner = launch_with_recovery(&roots, &primary, false);
+                reveal_launch(&mut owner);
+                owner.publish_backing();
+                owner.worker.show_drawing();
+                let wet = create_saved_drawing(&mut owner, "Wet");
+                let tab = owner.runtime().drawing_tabs.selected();
+                owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 });
+                for _ in 0..8 { owner.turn(); }
+                owner.hold_backing(true);
+                crate::owner::tests::pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
+                assert!(settle_until(&mut owner, |o| o.session().engine().is_wet() && !o.session().engine().has_active_stroke() && !o.session().engine().has_pending_input() && o.session().engine().has_arriving_rasters()), "{tag}");
+                for (_, _, source) in owner.session().engine().document().artwork.paint.iter() {
+                    if source.raster.try_data().is_none() {
+                        let _ = source.raster.publish(Ok(Default::default()));
+                    }
+                }
+                owner.hold_backing(false);
+                assert!(settle_until(&mut owner, |o| {
+                    o.session().engine().is_wet() && !o.session().finishing_paint() && !o.session().engine().has_arriving_rasters()
+                }), "{tag}");
+                owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+                assert!(settle_until(&mut owner, |o| {
+                    !o.runtime().gallery_has_in_flight_writes() && !o.session().state().document_file.modified
+                }), "{tag}");
+                assert!(owner.session().engine().is_wet(), "{tag}");
+                assert!(!owner.session().save_status().unsaved(), "{tag}");
+                if !with_storage {
+                    assert!(settle_until(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())), "{tag}");
+                    owner.runtime().recovery.as_ref().unwrap().drop_window();
+                    owner.app_mut().rt.checkpoint_recovery();
+                    assert!(settle_until(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle()) && o.host_error().is_some()), "{tag}");
+                    owner.app_mut().rt.session.set_host_error(None);
+                }
+                if by_tab {
+                    owner.send(OwnerMsg::CloseDrawingTab(tab.to_string()));
+                } else {
+                    owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+                }
+                assert!(settle_until(&mut owner, |o| o.runtime().gallery_tab_for_ref(&wet).is_none()), "{tag}: err={:?} status={:?}", owner.host_error(), owner.session().save_status());
+                assert!(owner.host_error().is_none(), "{tag}");
+                drop(owner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_another_tab_works_after_displaced_wet_refresh_fails() {
+        let (dir, _, mut owner) = launched("switch-after-displaced-wet-refresh");
+        owner.publish_backing();
+        owner.worker.show_drawing();
+        let art_tab = create_unsaved_drawing(&mut owner, "Art", 1);
+        let other_tab = create_unsaved_drawing(&mut owner, "Other", 1);
+        select_tab(&mut owner, art_tab);
+        owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 });
+        for _ in 0..8 { owner.turn(); }
+
+        owner.hold_backing(true);
+        crate::owner::tests::pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
+        assert!(settle_until(&mut owner, |o| o.session().engine().is_wet() && !o.session().engine().has_active_stroke() && !o.session().engine().has_pending_input() && o.session().engine().has_arriving_rasters()));
+        let a_target = owner.session().engine().document().working.target.unwrap();
+        let a_wash = owner.session().engine().document().target_raster(a_target).unwrap().clone();
+        assert!(a_wash.try_data().is_none());
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().working.target != Some(a_target)));
+        let b_target = owner.session().engine().document().working.target.unwrap();
+        crate::owner::tests::pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
+        assert!(settle_until(&mut owner, |o| {
+            !o.session().engine().has_active_stroke()
+                && !o.session().engine().has_pending_input()
+                && o.session().engine().document().target_raster(b_target).is_some_and(|r| r.try_data().is_none())
+        }));
+        let b_wash = owner.session().engine().document().target_raster(b_target).unwrap().clone();
+        let _ = b_wash.publish(Ok(Default::default()));
+        assert!(a_wash.try_data().is_none() && b_wash.host_backed());
+
+        owner.app_mut().rt.session.dispatch(UiAction::Invoke { command: CommandId::ClearLayer }).unwrap();
+        assert!(owner.session().engine().wet_refresh_pending());
+        assert!(owner.session().engine().document().target_raster(b_target).unwrap().try_data().is_none());
+
+        a_wash.publish(Err("GPU lost".into())).unwrap();
+        owner.app_mut().rt.session.recover_failed_edits(false, None).unwrap();
+        owner.hold_backing(false);
+
+        owner.send(OwnerMsg::SelectDrawingTab(other_tab.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == other_tab), "switching tab must not wait forever after displaced refresh fails");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

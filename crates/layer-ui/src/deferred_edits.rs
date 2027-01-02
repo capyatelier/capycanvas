@@ -932,8 +932,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         result
     }
     pub(super) fn parking_capture_fresh(&self) -> bool {
-        !self.engine.is_wet() || self.wet_waits.parking.is_some_and(|(capture, generation)|
-            generation == self.engine.wet_generation() && capture.is_none_or(|capture| self.engine.wet_capture(capture) == Some(Ok(()))))
+        match self.wet_waits.parking {
+            Some((capture, generation)) if generation == self.engine.wet_generation() => {
+                capture.is_none_or(|capture| self.engine.wet_capture(capture) == Some(Ok(())))
+            }
+            _ => !self.engine.is_wet() && !self.engine.wet_refresh_pending(),
+        }
     }
     pub fn prepare_parking(&mut self) -> Result<(), String> {
         if self.rendering_suspended || self.state.document_file.close_ready { self.finish_parking_capture(); return Ok(()); }
