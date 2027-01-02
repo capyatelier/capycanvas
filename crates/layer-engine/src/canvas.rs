@@ -325,6 +325,11 @@ impl ActiveStroke {
                 sanitize(raw_ink.secondary, self.brush.color_dynamics.secondary_color_rgba_linear)
             } else { self.brush.color_dynamics.secondary_color_rgba_linear },
             tip: if self.wash_on_mask { layer_core::StrokeInkTip::default() } else { raw_ink.tip.normalize(&self.brush) },
+            linked: if self.wash_on_mask || raw_ink.linked.is_empty() {
+                layer_core::StrokeInkTip::default()
+            } else {
+                self.brush.active_second_brush().map_or_default(|s| raw_ink.linked.normalize(&s.resolved_brush(&self.brush)))
+            },
         })
     }
 }
@@ -5710,7 +5715,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     let changed = append_ink_change(&mut active.ink_changes, &self.builder, prev, len, &active.brush, next, space);
                     if changed {
                         let flow = if active.room.watercolor { next.flow } else { raw_ink.flow };
-                        self.recording.ink(ordinal, StrokeInk { flow, tip: next.tip, ..raw_ink });
+                        self.recording.ink(ordinal, StrokeInk { flow, tip: next.tip, linked: next.linked, ..raw_ink });
                     }
                     if active.held_ink.is_some() || active.held_ink_barrier.is_some() || !active.timed_ink_changes.is_empty() || self.dab_generator.timed_schedule().is_some() {
                         active.accepted_real_ink.push_back((len - 1, next, changed));
@@ -7409,7 +7414,14 @@ pub(crate) fn append_ink_change_with(
     brush: &BrushSnapshot, next: StrokeInk, space: layer_core::color::RgbSpace,
     fill_fraction: impl FnMut(usize) -> f32,
 ) -> bool {
-    append_change_with(changes, prev, len, StrokeInk::from_brush(brush), next, |a, b, u| a.lerp(b, u, space, brush.down_tip()), fill_fraction)
+    let (mut down_tip, mut linked_tip) = (None, None);
+    append_change_with(changes, prev, len, StrokeInk::from_brush(brush), next, |a, b, u| {
+        let mut out = a.lerp(b, u, space, *down_tip.get_or_insert_with(|| brush.down_tip()));
+        if let Some(lt) = *linked_tip.get_or_insert_with(|| brush.active_second_brush().map(|s| s.brush.down_tip())) {
+            out.linked = StrokeInk::lerp_tip(a.linked, b.linked, u, lt);
+        }
+        out
+    }, fill_fraction)
 }
 
 pub(crate) fn append_ink_change(
@@ -24350,7 +24362,7 @@ mod tests {
             eng.set_retouch(retouch);
             eng.set_brush(brush.clone()).unwrap();
             eng.render_frame().unwrap();
-            let changed = StrokeInk { diameter: 60.0, flow: 0.9, color: [0.1, 0.8, 0.2, 1.0], secondary: [0.2, 0.1, 0.9, 1.0], tip: Default::default() };
+            let changed = StrokeInk { diameter: 60.0, flow: 0.9, color: [0.1, 0.8, 0.2, 1.0], secondary: [0.2, 0.1, 0.9, 1.0], tip: Default::default(), linked: Default::default() };
             for (i, (phase, x)) in [(PenPhase::Down, 20.0), (PenPhase::Move, 60.0), (PenPhase::Move, 100.0), (PenPhase::Up, 140.0)].into_iter().enumerate() {
                 let ev = event(i as u64 + 1, phase, x);
                 input.push(ev).unwrap();
@@ -27069,7 +27081,7 @@ mod tests {
         seng.set_brush(smear.clone()).unwrap();
         for (seq, phase, x, ink) in [
             (1, PenPhase::Down, 40.0, None),
-            (2, PenPhase::Move, 100.0, Some(StrokeInk { diameter: 56.0, flow: 0.9, color: blue, secondary: yellow, tip: Default::default() })),
+            (2, PenPhase::Move, 100.0, Some(StrokeInk { diameter: 56.0, flow: 0.9, color: blue, secondary: yellow, tip: Default::default(), linked: Default::default() })),
             (3, PenPhase::Up, 180.0, None),
         ] {
             let ev = mk(seq, phase, x, 100.0, seq * 10);
@@ -28077,6 +28089,7 @@ mod tests {
                 color: [0.1, 0.2, 0.9, 1.0],
                 secondary: [0.9, 0.8, 0.1, 1.0],
                 tip: Default::default(),
+                linked: Default::default(),
             };
             eng.backend.persistent.clear();
             for (seq, phase, x, ink) in [
@@ -28582,7 +28595,7 @@ mod tests {
             let (mut inp, mut eng, brush) = setup(preset, needs_source);
             let target = eng.document().working.target;
             assert!(!crate::live_edit::is_live_edit_eligible(&brush, StrokeTool::Brush, target), "{preset:?} excluded from Edit Last Stroke");
-            let wide_lo = StrokeInk { diameter: 96., flow: 0.25, color: [0.9, 0.1, 0.1, 1.], secondary: [0.1, 0.9, 0.1, 1.], tip: Default::default() };
+            let wide_lo = StrokeInk { diameter: 96., flow: 0.25, color: [0.9, 0.1, 0.1, 1.], secondary: [0.1, 0.9, 0.1, 1.], tip: Default::default(), linked: Default::default() };
             let d1 = mk(1, PenPhase::Down, 60., 80., SampleFlags::PRIMARY, 10);
             inp.push(d1).unwrap();
             eng.capture_queued_contact(d1);
@@ -32454,7 +32467,7 @@ mod tests {
     fn live_hardness_sweep_reversal_thinning_destinations_child_timed_zoom_and_replay() {
         use layer_core::{DefaultBrushPreset, StrokeInkTip, default_brush};
 
-        assert_eq!(std::mem::size_of::<StrokeInk>(), 72);
+        assert_eq!(std::mem::size_of::<StrokeInk>(), 104);
 
         let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, p: f32, ms: u64| PenEvent {
             surface_position: layer_core::Point { x, y },
@@ -33493,5 +33506,639 @@ mod tests {
         }
         assert!(me.completed_stroke.as_ref().unwrap().ink_changes.as_deref().unwrap_or(&[]).iter().all(|(_, i)| i.tip.is_empty()),
             "WatercolorWash normalized on layer mask still rejects live placement");
+    }
+
+    #[test]
+    fn linked_second_tip_joins_ordered_taper_guides_timed_corrections_prediction_and_recording() {
+        use layer_core::{
+            BrushCombine, BrushCurve, BrushMapping, BrushSecond, BrushSensor, BrushTaper, BrushTarget, BrushTip,
+            DefaultBrushPreset, InputFilter, RulerGeometry, SecondBrushJoin, StrokeInkTip, TaperMode, default_brush,
+        };
+        let srgb = layer_core::color::RgbSpace::Srgb;
+        let pri = SampleFlags::PRIMARY;
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, p: f32, ms: u64, flags: SampleFlags| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y }, pressure: p, tilt_radians: [0.0; 2], twist_radians: 0.0,
+            distance: 0.0, phase, tool: ToolKind::Pen, flags,
+        };
+        let make_dual = |join: SecondBrushJoin, ordered: bool, child_texture: bool, main_rate: f32, child_rate: f32| {
+            let mut child = default_brush(DefaultBrushPreset::Airbrush);
+            child.tip = if child_texture { BrushTip::Mask(layer_core::AssetId::from("tip:child")) } else { BrushTip::AnalyticEllipse };
+            child.execution = BrushExecution::Dry;
+            child.contact = None;
+            child.diameter = 16.0;
+            child.hardness = 0.25;
+            child.aspect = 2.0;
+            child.angle_radians = -2.8;
+            child.spacing = 0.25;
+            child.flow = 1.0;
+            child.opacity = 1.0;
+            child.stamp_opacity = 1.0;
+            child.shape.follow_direction = 0.0;
+            child.path.jitter_along = 0.0;
+            child.path.jitter_across = 0.0;
+            child.path.shift = [0.0, 0.0];
+            child.path.continuous_rate_hz = child_rate;
+            child.stabilization.strength = 0.0;
+            child.stabilization.filter = if ordered { InputFilter::Ordered } else { InputFilter::Causal };
+            child.taper.mode = TaperMode::Off;
+            child.mappings = Arc::from([]);
+
+            let mut main = default_brush(DefaultBrushPreset::Airbrush);
+            main.tip = BrushTip::AnalyticEllipse;
+            main.contact = None;
+            main.diameter = 24.0;
+            main.hardness = 0.9;
+            main.aspect = 1.0;
+            main.angle_radians = 0.2;
+            main.spacing = 0.25;
+            main.flow = 1.0;
+            main.opacity = 1.0;
+            main.stamp_opacity = 1.0;
+            main.shape.follow_direction = 0.0;
+            main.path.jitter_along = 0.0;
+            main.path.jitter_across = 0.0;
+            main.path.shift = [0.0, 0.0];
+            main.path.continuous_rate_hz = main_rate;
+            main.stabilization.strength = 0.0;
+            main.stabilization.filter = if ordered { InputFilter::Ordered } else { InputFilter::Causal };
+            main.taper.mode = TaperMode::Off;
+            main.mappings = Arc::from([]);
+            main.second_brush = Some(BrushSecond {
+                brush: Box::new(child), join, strength: 1.0,
+                size_ratio: 16.0 / 24.0, size_offset: 0.0, main_size: Some(24.0), main_flow: Some(1.0),
+            });
+            main
+        };
+        let angle_of = |d: &Dab| d.rotation[1].atan2(d.rotation[0]);
+        let ang_diff = |a: f32, b: f32| (a - b).sin().atan2((a - b).cos()).abs();
+
+        for join in [SecondBrushJoin::Normal, SecondBrushJoin::Multiply] {
+            for ordered in [false, true] {
+                let b = make_dual(join, ordered, false, 0.0, 0.0);
+                let down = StrokeInk::from_brush(&b);
+                let m_tip = StrokeInkTip {
+                    mask: StrokeInkTip::HARDNESS | StrokeInkTip::ASPECT | StrokeInkTip::ANGLE | StrokeInkTip::SHIFT_ACROSS,
+                    hardness: 0.2, aspect: 3.0, angle: 1.0, scatter: [0.0; 2], shift: [0.0, 0.4],
+                };
+                let c_tip = StrokeInkTip {
+                    mask: StrokeInkTip::HARDNESS | StrokeInkTip::ASPECT | StrokeInkTip::ANGLE | StrokeInkTip::SHIFT_ACROSS,
+                    hardness: 0.85, aspect: 0.4, angle: 2.9, scatter: [0.0; 2], shift: [0.0, -0.5],
+                };
+                let c_tip2 = StrokeInkTip::with_hardness(0.6).merge(StrokeInkTip::with_aspect(0.5));
+                let script = [
+                    (1u64, PenPhase::Down, 40.0f32, None),
+                    (2, PenPhase::Move, 90.0, None),
+                    (3, PenPhase::Move, 140.0, Some(StrokeInk { tip: m_tip, linked: c_tip, ..down })),
+                    (4, PenPhase::Move, 200.0, Some(StrokeInk { tip: m_tip, linked: c_tip, ..down })),
+                    (5, PenPhase::Move, 250.0, Some(StrokeInk { tip: StrokeInkTip::with_hardness(0.45), linked: c_tip, ..down })),
+                    (6, PenPhase::Move, 300.0, Some(StrokeInk { tip: StrokeInkTip::with_hardness(0.45), linked: c_tip2, ..down })),
+                    (7, PenPhase::Move, 360.0, Some(StrokeInk { tip: StrokeInkTip::with_hardness(0.45), linked: c_tip2, ..down })),
+                    (8, PenPhase::Move, 410.0, Some(StrokeInk { tip: StrokeInkTip::with_hardness(0.45), ..down })),
+                    (9, PenPhase::Move, 460.0, Some(down)),
+                    (10, PenPhase::Up, 520.0, Some(down)),
+                ];
+                let (mut inp, mut eng) = engine("7b1-dual", 600, 320);
+                eng.set_brush(b.clone()).unwrap();
+                eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                eng.recording.lock().unwrap().start("test").unwrap();
+                eng.render_frame_at(1_000_000).unwrap();
+                for &(seq, ph, x, ink) in &script {
+                    let ev = mk(seq, ph, x, 160.0, 1.0, seq * 12, pri);
+                    inp.push(ev).unwrap();
+                    eng.capture_queued_contact(ev);
+                    if let Some(i) = ink { eng.queue_ink_change(ev, i); }
+                    eng.render_frame_at(seq * 12_000_000).unwrap();
+                }
+                eng.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+                let live_dabs = eng.backend().persistent.clone();
+                let main_dabs: Vec<_> = live_dabs.iter().copied().filter(|d| !d.is_second_tip()).collect();
+                let child_dabs: Vec<_> = live_dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+                assert!(main_dabs.iter().any(|d| (d.hardness - 0.2).abs() < 1e-3 && (d.radii[0] / d.radii[1] - 3.0).abs() < 0.1));
+                assert!(child_dabs.iter().any(|d| (d.hardness - 0.85).abs() < 1e-3 && (d.radii[1] / d.radii[0] - 2.5).abs() < 0.1 && ang_diff(angle_of(d), 2.9) < 0.08 && d.center.y < 154.0),
+                    "{join:?} ordered={ordered}: child must apply linked hardness/aspect/angle/shift");
+                assert!(child_dabs.iter().any(|d| (d.hardness - 0.6).abs() < 1e-3), "{join:?} ordered={ordered}: child-only update must apply");
+                assert!((child_dabs.last().unwrap().hardness - 0.25).abs() < 1e-3 && ang_diff(angle_of(child_dabs.last().unwrap()), -2.8) < 0.08,
+                    "{join:?} ordered={ordered}: exact return restores child Down pose");
+                assert!((main_dabs.last().unwrap().hardness - 0.9).abs() < 1e-3);
+
+                let stroke = eng.completed_stroke.clone().unwrap();
+                let mut rep = Vec::new();
+                DabGenerator::generate(&stroke, srgb, &mut rep);
+                let (rm, rc): (Vec<_>, Vec<_>) = rep.into_iter().partition(|d| !d.is_second_tip());
+                assert_eq!((rm, rc), (main_dabs.clone(), child_dabs.clone()), "{join:?} ordered={ordered}: replay matches live");
+
+                let recs = crate::recording::read(eng.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+                assert!(recs.iter().any(|r| matches!(r, crate::recording::Record::InkTips { linked, .. } if linked.hardness() == Some(0.85))));
+                assert!(recs.iter().any(|r| matches!(r, crate::recording::Record::InkTip { tip, .. } if tip.hardness() == Some(0.45))));
+                assert!(recs.iter().any(|r| matches!(r, crate::recording::Record::Ink { .. })));
+
+                let mut rec_map = std::collections::HashMap::new();
+                for r in &recs {
+                    match *r {
+                        crate::recording::Record::Ink { ordinal, ink, .. } => { rec_map.insert(ordinal, ink); }
+                        crate::recording::Record::InkTip { ordinal, ink, tip, .. } => { rec_map.insert(ordinal, StrokeInk { tip, ..ink }); }
+                        crate::recording::Record::InkTips { ordinal, ink, tip, linked, .. } => { rec_map.insert(ordinal, StrokeInk { tip, linked, ..ink }); }
+                        _ => {}
+                    }
+                }
+                let (mut r_inp, mut r_eng) = engine("7b1-rec-replay", 600, 320);
+                r_eng.set_brush(b.clone()).unwrap();
+                r_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                r_eng.render_frame_at(1_000_000).unwrap();
+                for &(seq, ph, x, _) in &script {
+                    let ev = mk(seq, ph, x, 160.0, 1.0, seq * 12, pri);
+                    r_inp.push(ev).unwrap();
+                    r_eng.capture_queued_contact(ev);
+                    if seq > 1 && let Some(&ink) = rec_map.get(&(seq as u32 - 1)) { r_eng.queue_ink_change(ev, ink); }
+                    r_eng.render_frame_at(seq * 12_000_000).unwrap();
+                }
+                assert_eq!(r_eng.backend().persistent, live_dabs, "{join:?} ordered={ordered}: recorded replay matches live");
+            }
+        }
+
+        let tex_b = make_dual(SecondBrushJoin::Normal, false, true, 0.0, 0.0);
+        let tex_down = StrokeInk::from_brush(&tex_b);
+        let (mut ti, mut te) = engine("7b1-tex-child", 400, 256);
+        te.set_brush(tex_b).unwrap();
+        te.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        te.render_frame_at(1_000_000).unwrap();
+        for (seq, ph, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 140.0, Some(StrokeInk { linked: StrokeInkTip::with_hardness(0.9).merge(StrokeInkTip::with_aspect(0.5)), ..tex_down })),
+            (3, PenPhase::Up, 240.0, None),
+        ] {
+            let ev = mk(seq, ph, x, 128.0, 1.0, seq * 12, pri);
+            ti.push(ev).unwrap();
+            te.capture_queued_contact(ev);
+            if let Some(i) = ink { te.queue_ink_change(ev, i); }
+            te.render_frame_at(seq * 12_000_000).unwrap();
+        }
+        let tex_ch = te.completed_stroke.as_ref().unwrap().ink_changes.as_deref().unwrap();
+        assert!(tex_ch.iter().all(|(_, i)| i.linked.hardness().is_none()), "Texture child rejects linked hardness");
+        assert!(tex_ch.iter().any(|(_, i)| i.linked.aspect() == Some(0.5)), "Texture child keeps linked aspect");
+
+        let guide_b = make_dual(SecondBrushJoin::Normal, false, false, 0.0, 0.0);
+        let gdown = StrokeInk::from_brush(&guide_b);
+        let eng_fb = InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() };
+        let (mut gi, mut ge) = engine("7b1-guide-preview", 512, 512);
+        ge.set_brush(guide_b).unwrap();
+        ge.set_instant_feedback(eng_fb).unwrap();
+        let ruler = layer_core::Ruler::new(
+            layer_core::authored::PortableId::random(),
+            RulerGeometry::Ellipse { center: Point { x: 256.0, y: 256.0 }, axis_a: Point { x: 120.0, y: 0.0 }, axis_b: Point { x: 0.0, y: 120.0 }, rings: false, wall_center: None },
+        );
+        let red = rulers_edit(ge.document(), vec![ruler]);
+        ge.apply_edit(red).unwrap();
+        ge.set_ruler_snapping(Some(64.0));
+        ge.render_frame_at(1_000_000).unwrap();
+        let g_link = StrokeInkTip::with_hardness(0.85).merge(StrokeInkTip::with_aspect(0.5)).merge(StrokeInkTip::with_angle(2.9));
+        let mut preview_saw_child = false;
+        for (seq, ph, x, y, ink) in [
+            (1, PenPhase::Down, 376.0, 256.0, None),
+            (2, PenPhase::Move, 256.0, 376.0, Some(StrokeInk { linked: g_link, ..gdown })),
+            (3, PenPhase::Move, 136.0, 256.0, Some(StrokeInk { linked: g_link, ..gdown })),
+            (4, PenPhase::Up, 171.0, 171.0, None),
+        ] {
+            let ev = mk(seq, ph, x, y, 1.0, seq * 12, pri);
+            gi.push(ev).unwrap();
+            ge.capture_queued_contact(ev);
+            if let Some(i) = ink { ge.queue_ink_change(ev, i); }
+            ge.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+            if ge.backend().preview.iter().any(|d| d.is_second_tip() && d.hardness > 0.7) { preview_saw_child = true; }
+        }
+        assert!(preview_saw_child, "guided preview projects child linked tip");
+        let gstroke = ge.completed_stroke.clone().unwrap();
+        let gch = gstroke.ink_changes.as_deref().unwrap();
+        let mid_c = gch.iter().filter_map(|(_, i)| i.linked.hardness().map(|h| (h, i.linked)))
+            .min_by(|a, b| (a.0 - 0.55).abs().total_cmp(&(b.0 - 0.55).abs())).expect("guide fill interpolates child linked tip").1;
+        assert!(ang_diff(mid_c.angle().unwrap(), std::f32::consts::PI) < 0.35, "guide fill shortest-turns child angle across ±π");
+        let mut grep = Vec::new();
+        DabGenerator::generate(&gstroke, srgb, &mut grep);
+        let (gm, gc): (Vec<_>, Vec<_>) = ge.backend().persistent.iter().copied().partition(|d| !d.is_second_tip());
+        let (rgm, rgc): (Vec<_>, Vec<_>) = grep.into_iter().partition(|d| !d.is_second_tip());
+        assert_eq!((rgm, rgc), (gm, gc), "guided dual replay matches live");
+
+        let mut tap_b = make_dual(SecondBrushJoin::Normal, false, false, 0.0, 0.0);
+        let tap_cfg = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [1.5, 1.5], ..Default::default() };
+        let diam_map = Arc::from([BrushMapping {
+            sensor: BrushSensor::Pressure, target: BrushTarget::Diameter, combine: BrushCombine::Multiply,
+            input_min: 0.0, input_max: 1.0, output_scale: 0.8, output_bias: 0.2, curve: BrushCurve::LINEAR, rule: None,
+        }]);
+        tap_b.taper = tap_cfg;
+        tap_b.mappings = Arc::clone(&diam_map);
+        {
+            let cb = &mut tap_b.second_brush.as_mut().unwrap().brush;
+            cb.hardness = 1.0;
+            cb.taper = tap_cfg;
+            cb.mappings = diam_map;
+        }
+        let tap_down = StrokeInk::from_brush(&tap_b);
+        let (mut tpi, mut tpe) = engine("7b1-taper-child", 512, 256);
+        tpe.set_brush(tap_b).unwrap();
+        tpe.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        tpe.render_frame_at(1_000_000).unwrap();
+        for seq in 1..=14u64 {
+            let ph = if seq == 1 { PenPhase::Down } else if seq == 14 { PenPhase::Up } else { PenPhase::Move };
+            let ev = mk(seq, ph, 40.0 + seq as f32 * 24.0, 128.0, 1.0, seq * 10, pri);
+            tpi.push(ev).unwrap();
+            tpe.capture_queued_contact(ev);
+            if seq == 5 { tpe.queue_ink_change(ev, StrokeInk { linked: StrokeInkTip::with_hardness(0.995), ..tap_down }); }
+            if seq == 6 { tpe.queue_ink_change(ev, tap_down); }
+            if seq == 9 { tpe.queue_ink_change(ev, StrokeInk { linked: StrokeInkTip::with_shift(1, 0.75), ..tap_down }); }
+            tpe.render_frame_at(seq * 10_000_000).unwrap();
+        }
+        let tc_dabs: Vec<_> = tpe.backend().persistent.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert!(tc_dabs.iter().any(|d| (d.hardness - 0.995).abs() < 1e-4), "child tiny hardness reversal survives taper thinning");
+        assert!(tc_dabs.iter().take(4).all(|d| (d.center.y - 128.0).abs() < 1e-2) && tc_dabs.iter().any(|d| d.center.y > 136.0),
+            "child taper breaks on linked placement without shifting earlier contacts");
+        let mut trep = Vec::new();
+        DabGenerator::generate(tpe.completed_stroke.as_ref().unwrap(), srgb, &mut trep);
+        let (tm, tc): (Vec<_>, Vec<_>) = tpe.backend().persistent.iter().copied().partition(|d| !d.is_second_tip());
+        let (rtm, rtc): (Vec<_>, Vec<_>) = trep.into_iter().partition(|d| !d.is_second_tip());
+        assert_eq!((rtm, rtc), (tm, tc), "tapered dual replay matches live");
+
+        for join in [SecondBrushJoin::Normal, SecondBrushJoin::Multiply] {
+            let spray_b = make_dual(join, false, false, 50.0, 100.0);
+            let sdown = StrokeInk::from_brush(&spray_b);
+            let held_pair = StrokeInk {
+                tip: StrokeInkTip::with_hardness(0.15),
+                linked: StrokeInkTip::with_hardness(0.85).merge(StrokeInkTip::with_aspect(0.4)),
+                ..sdown
+            };
+            let run_hold = |lift_ms: u64, ink: StrokeInk| {
+                let (mut hi, mut he) = engine("7b1-timed", 512, 256);
+                he.set_brush(spray_b.clone()).unwrap();
+                he.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                he.recording.lock().unwrap().start("test").unwrap();
+                he.render_frame_at(1_000_000).unwrap();
+                let d = mk(1, PenPhase::Down, 120.0, 128.0, 1.0, 1, pri);
+                hi.push(d).unwrap();
+                he.capture_queued_contact(d);
+                he.render_frame_at(1_000_000).unwrap();
+                he.render_frame_at(105_000_000).unwrap();
+                he.set_held_ink((d.device_id, d.sequence), ink);
+                he.render_frame_at(112_000_000).unwrap();
+                if lift_ms > 115 { he.render_frame_at(lift_ms * 1_000_000).unwrap(); }
+                let u = mk(2, PenPhase::Up, 120.0, 128.0, 1.0, lift_ms, pri);
+                hi.push(u).unwrap();
+                he.capture_queued_contact(u);
+                he.render_frame_at(lift_ms * 1_000_000).unwrap();
+                he.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+                let recs = crate::recording::read(he.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+                (he.completed_stroke.clone().unwrap(), he.backend().persistent.clone(), recs)
+            };
+            let (s_short, d_short, r_short) = run_hold(115, held_pair);
+            let t_short = s_short.timed_ink_changes.as_deref().unwrap();
+            assert_eq!(t_short.len(), 1, "{join:?}: only faster child clock ticks before parent");
+            assert!(t_short[0].second && t_short[0].ink.tip.hardness() == Some(0.85) && t_short[0].ink.linked.is_empty());
+            assert!(d_short.iter().filter(|d| d.is_second_tip()).any(|d| (d.hardness - 0.85).abs() < 1e-4));
+            assert!(d_short.iter().filter(|d| !d.is_second_tip()).all(|d| (d.hardness - 0.9).abs() < 1e-4));
+            assert!(r_short.iter().any(|r| matches!(r, crate::recording::Record::TimedInkTip { entry, tip, .. } if entry.second && tip.hardness() == Some(0.85))));
+            let mut rep_s = Vec::new();
+            DabGenerator::generate(&s_short, srgb, &mut rep_s);
+            let (sm, sc): (Vec<_>, Vec<_>) = d_short.iter().copied().partition(|d| !d.is_second_tip());
+            let (rsm, rsc): (Vec<_>, Vec<_>) = rep_s.into_iter().partition(|d| !d.is_second_tip());
+            assert_eq!((rsm, rsc), (sm, sc));
+
+            let (s_long, d_long, _) = run_hold(135, held_pair);
+            let t_long = s_long.timed_ink_changes.as_deref().unwrap();
+            assert!(t_long.iter().any(|e| e.second && e.ink.tip.hardness() == Some(0.85) && e.ink.linked.is_empty()));
+            assert!(t_long.iter().any(|e| !e.second && e.ink.tip.hardness() == Some(0.15) && e.ink.linked.is_empty()));
+            assert!(d_long.iter().filter(|d| !d.is_second_tip()).any(|d| (d.hardness - 0.15).abs() < 1e-4));
+            let mut rep_l = Vec::new();
+            DabGenerator::generate(&s_long, srgb, &mut rep_l);
+            let (lm, lc): (Vec<_>, Vec<_>) = d_long.iter().copied().partition(|d| !d.is_second_tip());
+            let (rlm, rlc): (Vec<_>, Vec<_>) = rep_l.into_iter().partition(|d| !d.is_second_tip());
+            assert_eq!((rlm, rlc), (lm, lc));
+
+            if join == SecondBrushJoin::Multiply {
+                let child_only = StrokeInk { linked: StrokeInkTip::with_hardness(0.8), ..sdown };
+                let (smul, _, _) = run_hold(135, child_only);
+                let tmul = smul.timed_ink_changes.as_deref().unwrap();
+                assert_eq!(tmul.len(), 1, "child-only tip spends only child tick, never parent");
+                assert!(tmul[0].second && tmul[0].ink.tip.hardness() == Some(0.8));
+            }
+        }
+
+        for (join, expect_stop) in [(SecondBrushJoin::Normal, true), (SecondBrushJoin::Multiply, false)] {
+            let pb = make_dual(join, false, false, 0.0, 0.0);
+            let pdown = StrokeInk::from_brush(&pb);
+            let wide_child = StrokeInk { tip: StrokeInkTip::with_scatter(1, 0.1), linked: StrokeInkTip::with_scatter(1, 1.2), ..pdown };
+            let (mut pi, mut pe) = engine("7b1-pred-real", 512, 256);
+            pe.set_brush(pb).unwrap();
+            pe.set_instant_feedback(eng_fb).unwrap();
+            pe.render_frame_at(1_000_000).unwrap();
+            for (seq, ph, x, ink) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 80.0, Some(wide_child)),
+                (3, PenPhase::Move, 120.0, Some(pdown)),
+            ] {
+                let ev = mk(seq, ph, x, 128.0, 1.0, seq * 12, pri);
+                pi.push(ev).unwrap();
+                pe.capture_queued_contact(ev);
+                if let Some(i) = ink { pe.queue_ink_change(ev, i); }
+                pe.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+            }
+            let b0 = pe.metrics().engine_prediction_frames;
+            for (seq, x) in [(4, 160.0), (5, 200.0)] {
+                let ev = mk(seq, PenPhase::Move, x, 128.0, 1.0, seq * 12, pri);
+                pi.push(ev).unwrap();
+                pe.capture_queued_contact(ev);
+                pe.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+            }
+            if expect_stop {
+                assert_eq!(pe.metrics().engine_prediction_frames, b0, "Normal child linked Spread > 0.5 disables prediction");
+                pe.build_full_scene();
+                let ev6 = mk(6, PenPhase::Move, 240.0, 128.0, 1.0, 72, pri);
+                pi.push(ev6).unwrap();
+                pe.capture_queued_contact(ev6);
+                pe.render_frame_for(72_000_000, 88_000_000).unwrap();
+                assert_eq!(pe.metrics().engine_prediction_frames, b0, "rebuild preserves Normal child wide placement");
+            } else {
+                assert!(pe.metrics().engine_prediction_frames > b0, "Multiply child linked Spread keeps prediction active");
+            }
+            pi.push(mk(7, PenPhase::Up, 260.0, 128.0, 1.0, 84, pri)).unwrap();
+            pe.render_frame_for(84_000_000, 100_000_000).unwrap();
+        }
+
+        let sp_dual = make_dual(SecondBrushJoin::Normal, false, false, 0.0, 20.0);
+        let spd = StrokeInk::from_brush(&sp_dual);
+        let (mut si, mut se) = engine("7b1-pred-timed", 512, 256);
+        se.set_brush(sp_dual).unwrap();
+        se.set_instant_feedback(eng_fb).unwrap();
+        se.render_frame_at(1_000_000).unwrap();
+        for (seq, ph, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 80.0), (3, PenPhase::Move, 120.0)] {
+            let ev = mk(seq, ph, x, 128.0, 1.0, seq * 12, pri);
+            si.push(ev).unwrap();
+            se.capture_queued_contact(ev);
+            se.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+        }
+        let m4 = mk(4, PenPhase::Move, 160.0, 128.0, 1.0, 48, pri);
+        si.push(m4).unwrap();
+        se.capture_queued_contact(m4);
+        se.set_held_ink((1, 1), StrokeInk { linked: StrokeInkTip::with_scatter(1, 1.2), ..spd });
+        let before_due = se.metrics().engine_prediction_frames;
+        se.render_frame_for(48_000_000, 64_000_000).unwrap();
+        assert!(se.metrics().engine_prediction_frames > before_due, "unconsumed child timed Spread keeps prediction active");
+        se.render_frame_for(220_000_000, 236_000_000).unwrap();
+        let after_due = se.metrics().engine_prediction_frames;
+        for (seq, x, ms) in [(5, 200.0, 240), (6, 240.0, 252)] {
+            let ev = mk(seq, PenPhase::Move, x, 128.0, 1.0, ms, pri);
+            si.push(ev).unwrap();
+            se.capture_queued_contact(ev);
+            se.render_frame_for(ms * 1_000_000, (ms + 16) * 1_000_000).unwrap();
+        }
+        assert_eq!(se.metrics().engine_prediction_frames, after_due, "consumed child timed Spread disables prediction");
+        si.push(mk(7, PenPhase::Up, 260.0, 128.0, 1.0, 264, pri)).unwrap();
+        se.render_frame_for(264_000_000, 280_000_000).unwrap();
+
+        let corr_b = make_dual(SecondBrushJoin::Normal, false, false, 0.0, 0.0);
+        let cdown = StrokeInk::from_brush(&corr_b);
+        let (mut ci, mut ce) = engine("7b1-corr", 512, 256);
+        ce.set_brush(corr_b).unwrap();
+        ce.set_instant_feedback(eng_fb).unwrap();
+        ce.render_frame_at(1_000_000).unwrap();
+        let cd0 = mk(1, PenPhase::Down, 40.0, 128.0, 0.6, 10, pri);
+        ci.push(cd0).unwrap();
+        ce.capture_queued_contact(cd0);
+        ce.render_frame_for(10_000_000, 26_000_000).unwrap();
+        let est_flags = SampleFlags(pri.0 | SampleFlags::ESTIMATED.0);
+        let cm1 = mk(2, PenPhase::Move, 140.0, 128.0, 0.4, 22, est_flags);
+        ci.push(cm1).unwrap();
+        ce.capture_queued_contact(cm1);
+        ce.queue_ink_change(cm1, StrokeInk { linked: StrokeInkTip::with_hardness(0.85).merge(StrokeInkTip::with_aspect(0.5)), ..cdown });
+        ce.render_frame_for(22_000_000, 38_000_000).unwrap();
+        let corr = PenEvent { pressure: 0.95, flags: SampleFlags(pri.0 | SampleFlags::CORRECTION.0), ..cm1 };
+        ci.push(corr).unwrap();
+        ce.render_frame_for(30_000_000, 46_000_000).unwrap();
+        let cu2 = mk(3, PenPhase::Up, 240.0, 128.0, 0.95, 42, pri);
+        ci.push(cu2).unwrap();
+        ce.capture_queued_contact(cu2);
+        ce.render_frame_for(42_000_000, 58_000_000).unwrap();
+        let c_child: Vec<_> = ce.backend().persistent.iter().copied().filter(|d| d.is_second_tip()).collect();
+        assert!(c_child.iter().any(|d| (d.hardness - 0.85).abs() < 1e-3 && (d.radii[1] / d.radii[0] - 2.0).abs() < 0.1),
+            "late sensor correction preserves child linked tip");
+        let mut crep = Vec::new();
+        DabGenerator::generate(ce.completed_stroke.as_ref().unwrap(), srgb, &mut crep);
+        let (cm, cc): (Vec<_>, Vec<_>) = ce.backend().persistent.iter().copied().partition(|d| !d.is_second_tip());
+        let (rcm, rcc): (Vec<_>, Vec<_>) = crep.into_iter().partition(|d| !d.is_second_tip());
+        assert_eq!((rcm, rcc), (cm, cc), "corrected dual replay matches live");
+
+        for (label, mut b, on_mask) in [
+            ("single", default_brush(DefaultBrushPreset::Airbrush), false),
+            ("wash", default_brush(DefaultBrushPreset::WatercolorWash), false),
+            ("mask", make_dual(SecondBrushJoin::Normal, false, false, 0.0, 0.0), true),
+        ] {
+            b.stabilization.strength = 0.0;
+            let down = StrokeInk::from_brush(&b);
+            let (mut xi, mut xe) = engine(label, 256, 256);
+            if on_mask {
+                let m = mask_edit(&mut xe, [0, 0]);
+                xe.apply_edit(m).unwrap();
+                let s = mask_target_edit(xe.document(), true);
+                xe.apply_edit(s).unwrap();
+            }
+            xe.set_brush(b).unwrap();
+            xe.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            xe.recording.lock().unwrap().start("test").unwrap();
+            xe.render_frame_at(1_000_000).unwrap();
+            for (seq, ph, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 120.0), (3, PenPhase::Up, 180.0)] {
+                let ev = mk(seq, ph, x, 128.0, 1.0, seq * 12, pri);
+                xi.push(ev).unwrap();
+                xe.capture_queued_contact(ev);
+                if seq == 2 {
+                    xe.queue_ink_change(ev, StrokeInk { linked: StrokeInkTip::with_hardness(0.1).merge(StrokeInkTip::with_aspect(3.0)), ..down });
+                }
+                xe.render_frame_at(seq * 12_000_000).unwrap();
+            }
+            xe.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+            assert!(xe.completed_stroke.as_ref().unwrap().ink_changes.is_none(), "{label}: linked tip rejected when no active second stamp");
+            let xrecs = crate::recording::read(xe.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+            assert!(!xrecs.iter().any(|r| matches!(r, crate::recording::Record::InkTips { .. })));
+        }
+    }
+
+    #[test]
+    fn linked_tip_held_spray_returns_on_other_tip_real_change() {
+        use layer_core::{
+            BrushSecond, BrushTip, DefaultBrushPreset, InputFilter, SecondBrushJoin, StrokeInkTip, TaperMode,
+            default_brush,
+        };
+        let srgb = layer_core::color::RgbSpace::Srgb;
+        let pri = SampleFlags::PRIMARY;
+        let mk = |seq: u64, phase: PenPhase, x: f32, ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y: 128.0 }, pressure: 1.0, tilt_radians: [0.0; 2], twist_radians: 0.0,
+            distance: 0.0, phase, tool: ToolKind::Pen, flags: pri,
+        };
+        let make_dual = |ordered: bool| {
+            let mut child = default_brush(DefaultBrushPreset::Airbrush);
+            child.tip = BrushTip::AnalyticEllipse;
+            child.execution = BrushExecution::Dry;
+            child.contact = None;
+            child.diameter = 16.0;
+            child.hardness = 0.25;
+            child.aspect = 1.0;
+            child.spacing = 0.25;
+            child.flow = 1.0;
+            child.opacity = 1.0;
+            child.stamp_opacity = 1.0;
+            child.shape.follow_direction = 0.0;
+            child.path.jitter_along = 0.0;
+            child.path.jitter_across = 0.0;
+            child.path.shift = [0.0, 0.0];
+            child.path.continuous_rate_hz = 100.0;
+            child.stabilization.strength = 0.0;
+            child.stabilization.filter = if ordered { InputFilter::Ordered } else { InputFilter::Causal };
+            child.taper.mode = TaperMode::Off;
+            child.mappings = Arc::from([]);
+
+            let mut main = child.clone();
+            main.diameter = 24.0;
+            main.hardness = 0.9;
+            main.path.continuous_rate_hz = 50.0;
+            main.second_brush = Some(BrushSecond {
+                brush: Box::new(child), join: SecondBrushJoin::Normal, strength: 1.0,
+                size_ratio: 16.0 / 24.0, size_offset: 0.0, main_size: Some(24.0), main_flow: Some(1.0),
+            });
+            main
+        };
+        let split_radii = |dabs: &[Dab]| -> (Vec<f32>, Vec<f32>) {
+            let (m, c): (Vec<_>, Vec<_>) = dabs.iter().copied().partition(|d| !d.is_second_tip());
+            (m.into_iter().map(|d| d.radii[0]).collect(), c.into_iter().map(|d| d.radii[0]).collect())
+        };
+
+        for ordered in [false, true] {
+            let b = make_dual(ordered);
+            let down = StrokeInk::from_brush(&b);
+            let held_big = StrokeInk { diameter: 48.0, ..down };
+
+            let (mut inp, mut eng) = engine("7b1-held-main-change", 512, 256);
+            eng.set_brush(b.clone()).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.render_frame_at(1_000_000).unwrap();
+            let d = mk(1, PenPhase::Down, 120.0, 1);
+            inp.push(d).unwrap();
+            eng.capture_queued_contact(d);
+            eng.render_frame_at(1_000_000).unwrap();
+            eng.render_frame_at(105_000_000).unwrap();
+            eng.set_held_ink((d.device_id, d.sequence), held_big);
+            eng.render_frame_at(112_000_000).unwrap();
+            let m = mk(2, PenPhase::Move, 120.01, 114);
+            inp.push(m).unwrap();
+            eng.capture_queued_contact(m);
+            eng.queue_ink_change(m, StrokeInk { tip: StrokeInkTip::with_hardness(0.45), ..down });
+            eng.render_frame_at(114_000_000).unwrap();
+            eng.render_frame_at(152_000_000).unwrap();
+            let u = mk(3, PenPhase::Up, 120.01, 153);
+            inp.push(u).unwrap();
+            eng.capture_queued_contact(u);
+            eng.render_frame_at(153_000_000).unwrap();
+
+            let stroke = eng.completed_stroke.clone().unwrap();
+            let timed = stroke.timed_ink_changes.as_deref().unwrap();
+            assert_eq!(timed.len(), 1, "ordered={ordered}: only child tick 0 records Size 48");
+            assert!(timed[0].second && (timed[0].ink.diameter - 48.0).abs() < 1e-4);
+            let live = eng.backend().persistent.clone();
+            let (live_m, live_c) = split_radii(&live);
+            assert_eq!(live_c, vec![8.0, 16.0, 8.0, 8.0, 8.0, 8.0], "ordered={ordered}: live child returns to 8 px");
+            assert_eq!(live_m, vec![12.0, 12.0, 12.0], "ordered={ordered}: live main stays 12 px");
+            assert!(live.iter().filter(|d| !d.is_second_tip()).skip(1).all(|d| (d.hardness - 0.45).abs() < 1e-4));
+            let mut rep = Vec::new();
+            DabGenerator::generate(&stroke, srgb, &mut rep);
+            let (rm, rc): (Vec<_>, Vec<_>) = rep.into_iter().partition(|d| !d.is_second_tip());
+            let (lm, lc): (Vec<_>, Vec<_>) = live.into_iter().partition(|d| !d.is_second_tip());
+            assert_eq!((rm, rc), (lm, lc), "ordered={ordered}: replay matches live for main-only real change");
+
+            let (mut ri, mut re) = engine("7b1-held-linked-change", 512, 256);
+            re.set_brush(b.clone()).unwrap();
+            re.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            re.render_frame_at(1_000_000).unwrap();
+            let rd = mk(1, PenPhase::Down, 120.0, 1);
+            ri.push(rd).unwrap();
+            re.capture_queued_contact(rd);
+            re.render_frame_at(1_000_000).unwrap();
+            re.render_frame_at(105_000_000).unwrap();
+            re.set_held_ink((rd.device_id, rd.sequence), held_big);
+            re.render_frame_at(122_000_000).unwrap();
+            let rm_ev = mk(2, PenPhase::Move, 120.01, 124);
+            ri.push(rm_ev).unwrap();
+            re.capture_queued_contact(rm_ev);
+            re.queue_ink_change(rm_ev, StrokeInk { linked: StrokeInkTip::with_hardness(0.45), ..down });
+            re.render_frame_at(124_000_000).unwrap();
+            re.render_frame_at(165_000_000).unwrap();
+            let ru = mk(3, PenPhase::Up, 120.01, 166);
+            ri.push(ru).unwrap();
+            re.capture_queued_contact(ru);
+            re.render_frame_at(166_000_000).unwrap();
+
+            let rstroke = re.completed_stroke.clone().unwrap();
+            let rlive = re.backend().persistent.clone();
+            let (rm_rad, rc_rad) = split_radii(&rlive);
+            assert_eq!(rm_rad, vec![12.0, 24.0, 12.0, 12.0], "ordered={ordered}: live main returns to 12 px on linked-only change");
+            assert_eq!(rc_rad, vec![8.0, 16.0, 16.0, 8.0, 8.0, 8.0, 8.0], "ordered={ordered}: live child returns to 8 px on linked-only change");
+            assert!(rlive.iter().filter(|d| d.is_second_tip()).skip(3).all(|d| (d.hardness - 0.45).abs() < 1e-4));
+            let mut rrep = Vec::new();
+            DabGenerator::generate(&rstroke, srgb, &mut rrep);
+            let (rrm, rrc): (Vec<_>, Vec<_>) = rrep.into_iter().partition(|d| !d.is_second_tip());
+            let (rlm, rlc): (Vec<_>, Vec<_>) = rlive.into_iter().partition(|d| !d.is_second_tip());
+            assert_eq!((rrm, rrc), (rlm, rlc), "ordered={ordered}: replay matches live for linked-only real change");
+
+            for with_earlier_change in [false, true] {
+                let run_unchanged = |with_hold: bool| {
+                    let (mut ui, mut ue) = engine("7b1-held-unchanged", 512, 256);
+                    ue.set_brush(b.clone()).unwrap();
+                    ue.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                    ue.render_frame_at(1_000_000).unwrap();
+                    let ud = mk(1, PenPhase::Down, 120.0, 1);
+                    ui.push(ud).unwrap();
+                    ue.capture_queued_contact(ud);
+                    ue.render_frame_at(1_000_000).unwrap();
+                    if with_earlier_change {
+                        let m0 = mk(2, PenPhase::Move, 120.005, 5);
+                        ui.push(m0).unwrap();
+                        ue.capture_queued_contact(m0);
+                        ue.queue_ink_change(m0, StrokeInk { tip: StrokeInkTip::with_hardness(0.6), ..down });
+                        ue.render_frame_at(5_000_000).unwrap();
+                    }
+                    ue.render_frame_at(105_000_000).unwrap();
+                    if with_hold { ue.set_held_ink((ud.device_id, ud.sequence), held_big); }
+                    ue.render_frame_at(122_000_000).unwrap();
+                    for (seq, x, ms) in [(3, 120.01, 125), (4, 120.02, 142)] {
+                        let ev = mk(seq, PenPhase::Move, x, ms);
+                        ui.push(ev).unwrap();
+                        ue.capture_queued_contact(ev);
+                        ue.render_frame_at(ms * 1_000_000).unwrap();
+                    }
+                    ue.render_frame_at(165_000_000).unwrap();
+                    let uu = mk(5, PenPhase::Up, 120.02, 166);
+                    ui.push(uu).unwrap();
+                    ue.capture_queued_contact(uu);
+                    if with_earlier_change {
+                        ue.queue_ink_change(uu, StrokeInk { tip: StrokeInkTip::with_hardness(0.4), ..down });
+                    }
+                    ue.render_frame_at(166_000_000).unwrap();
+                    (ue.completed_stroke.clone().unwrap(), ue.backend().persistent.clone())
+                };
+                let (base_s, base_d) = run_unchanged(false);
+                let (held_s, held_d) = run_unchanged(true);
+                let (bm, bc) = split_radii(&base_d);
+                let (hm, hc) = split_radii(&held_d);
+                assert_eq!((hm.len(), hc.len()), (bm.len(), bc.len()),
+                    "ordered={ordered} earlier={with_earlier_change}: both spray clocks stay unchanged");
+                assert_eq!(hm, vec![12.0, 24.0, 24.0, 24.0],
+                    "ordered={ordered} earlier={with_earlier_change}: held Size stays on main over unchanged Moves");
+                assert_eq!(hc, vec![8.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0],
+                    "ordered={ordered} earlier={with_earlier_change}: held Size stays on child over unchanged Moves");
+                let mut hrep = Vec::new();
+                DabGenerator::generate(&held_s, srgb, &mut hrep);
+                let (hrm, hrc): (Vec<_>, Vec<_>) = hrep.into_iter().partition(|d| !d.is_second_tip());
+                let (hlm, hlc): (Vec<_>, Vec<_>) = held_d.into_iter().partition(|d| !d.is_second_tip());
+                assert_eq!((hrm, hrc), (hlm, hlc),
+                    "ordered={ordered} earlier={with_earlier_change}: replay preserves held Size over unchanged Moves");
+                let _ = base_s;
+            }
+        }
     }
 }

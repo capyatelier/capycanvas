@@ -109,6 +109,7 @@ pub enum Record {
     TimedInk { contact: u64, ordinal: u32, silence_micros: u32, entry: Option<layer_core::TimedInkChange> },
     InkTip { contact: u64, ordinal: u32, ink: layer_core::StrokeInk, tip: layer_core::StrokeInkTip },
     TimedInkTip { contact: u64, ordinal: u32, silence_micros: u32, entry: layer_core::TimedInkChange, tip: layer_core::StrokeInkTip },
+    InkTips { contact: u64, ordinal: u32, ink: layer_core::StrokeInk, tip: layer_core::StrokeInkTip, linked: layer_core::StrokeInkTip },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -319,7 +320,9 @@ impl Recorder {
     }
     pub fn ink(&mut self, ordinal: u32, ink: layer_core::StrokeInk) {
         if self.live() && self.contact_start.is_some() {
-            self.append(if ink.tip.is_empty() {
+            self.append(if !ink.linked.is_empty() {
+                Record::InkTips { contact: self.contacts, ordinal, ink, tip: ink.tip, linked: ink.linked }
+            } else if ink.tip.is_empty() {
                 Record::Ink { contact: self.contacts, ordinal, ink }
             } else {
                 Record::InkTip { contact: self.contacts, ordinal, ink, tip: ink.tip }

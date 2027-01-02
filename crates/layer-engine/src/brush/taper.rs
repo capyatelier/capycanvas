@@ -489,7 +489,7 @@ fn between(from: DynamicPoint, to: DynamicPoint, t: f32, down: (StrokeInk, [f32;
     super::lerp_dynamic(from, to, t, elapsed, twist, dir, (down, space))
 }
 
-fn primary_tip(ink: Option<StrokeInk>) -> layer_core::StrokeInkTip {
+fn local_tip(ink: Option<StrokeInk>) -> layer_core::StrokeInkTip {
     ink.map_or_default(|i| i.tip)
 }
 
@@ -560,7 +560,7 @@ struct Outline {
 }
 
 impl Outline {
-    fn push(&mut self, record: &ContactRecord, dab: Option<Dab>, unit: f32, stamp: Option<StampThin>, primary: bool) {
+    fn push(&mut self, record: &ContactRecord, dab: Option<Dab>, unit: f32, stamp: Option<StampThin>) {
         let sequence = self.staged;
         self.staged += 1;
         self.multiple += usize::from(record.copies != 1);
@@ -591,11 +591,11 @@ impl Outline {
             let fits = self.run.len() < PREVIEW_RUN && match stamp {
                 Some(s) => {
                     let span = (sequence - anchor.2) as usize;
-                    let rt = primary_tip(record.pose.base_ink);
-                    (!primary || (!rt.has_placement() && primary_tip(anchor.4) == rt))
+                    let rt = local_tip(record.pose.base_ink);
+                    !rt.has_placement() && local_tip(anchor.4) == rt
                         && s.pair_fits((anchor.0, anchor.1, anchor.3), (dab, mark, record.copies), span)
                         && self.run.iter().all(|&(inner, _, copies, bi)| {
-                            (!primary || primary_tip(bi) == rt) && s.inner_ok((&anchor.0, &dab), &inner, copies, span, f32::INFINITY)
+                            local_tip(bi) == rt && s.inner_ok((&anchor.0, &dab), &inner, copies, span, f32::INFINITY)
                         })
                 }
                 None => latest.1 == before_mark && same_ink_tone(anchor.4, record.pose.base_ink)
@@ -917,14 +917,13 @@ impl HeldStroke {
         self.open.end = self.open.end.max(end);
         let unit = generator.taper.map_or(0.01, |plan| plan.unit);
         let stamp = generator.taper.and_then(|plan| plan.stamp);
-        let primary = generator.child_ink.is_none();
         let mut dab = before;
         for record in self.records.range(first..) {
             let copies = usize::from(record.copies);
             if copies == 0 {
-                self.outline.push(record, None, unit, stamp, primary);
+                self.outline.push(record, None, unit, stamp);
             } else if let Some(&first_copy) = self.dabs.get(dab) {
-                self.outline.push(record, Some(first_copy), unit, stamp, primary);
+                self.outline.push(record, Some(first_copy), unit, stamp);
             }
             if let Some(plan) = &generator.taper {
                 self.window.push(plan, record, self.dabs.range(dab.min(self.dabs.len())..(dab + copies).min(self.dabs.len())));
@@ -1226,13 +1225,12 @@ impl HeldStroke {
                     list.push((index, shaped, pinned));
                 }
                 kept = if let Some(stamp) = plan.stamp {
-                    let primary = tip.child_ink.is_none();
                     list.chunk_by(|_, b| !chain.get(b.0).run_start).flat_map(|sub| {
                         selection_by(sub.len(), |a, m, e| {
                             let ((ia, da, _), (im, dm, pin), (ie, de, _)) = (sub[a], sub[m], sub[e]);
                             let span = ie - ia;
-                            let mt = primary_tip(chain.get(im).pose.base_ink);
-                            !pin && (!primary || (!mt.has_placement() && primary_tip(chain.get(ia).pose.base_ink) == mt && primary_tip(chain.get(ie).pose.base_ink) == mt))
+                            let mt = local_tip(chain.get(im).pose.base_ink);
+                            !pin && !mt.has_placement() && local_tip(chain.get(ia).pose.base_ink) == mt && local_tip(chain.get(ie).pose.base_ink) == mt
                                 && stamp.pair_fits((da, chain.distance(ia), chain.get(ia).copies), (de, chain.distance(ie), chain.get(ie).copies), span)
                                 && stamp.inner_ok((&da, &de), &dm, chain.get(im).copies, span, scale)
                         }).into_iter().map(|pos| sub[pos].0)

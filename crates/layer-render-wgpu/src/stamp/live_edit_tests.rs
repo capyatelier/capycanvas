@@ -4787,7 +4787,7 @@ fn wet_stamp_live_size_strength_pigment_pickup_smear_secondary_frame_cut_mirror_
     set_brush_with_contact(&mut sme, smear.clone(), 13);
     for (i, (ph, y, ink)) in [
         (PenPhase::Down, 360.0, None),
-        (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { diameter: 64.0, flow: 0.9, color: red, secondary: green, tip: Default::default() })),
+        (PenPhase::Move, 260.0, Some(layer_core::StrokeInk { diameter: 64.0, flow: 0.9, color: red, secondary: green, tip: Default::default(), linked: Default::default() })),
         (PenPhase::Up, 180.0, None),
     ].into_iter().enumerate() {
         let ev = ev_at(400 + i as u64, ph, 384.0, y, 100 + i as u64 * 16);
@@ -5065,7 +5065,7 @@ fn wet_second_live_split_tail_rebuild_worker_amendment_identity_cancel_undo_redo
                 }
             }
             now = drive_until_settled(&mut e, now + 200_000_000);
-            (e, now)
+            (Box::new(e), now)
         };
         let drive_worker_settled = |e: &mut CanvasEngine<WgpuRasterizer>, start_ns: u64| -> u64 {
             let mut t = start_ns;

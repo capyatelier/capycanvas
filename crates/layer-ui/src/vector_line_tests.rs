@@ -5960,7 +5960,7 @@ fn vector_line_live_size_ramps_previews_snaps_undoes_cancels_and_reopens() {
 #[test]
 fn vector_erase_live_size_sweeps_drains_guides_transforms_symmetry_modes_cancel_and_undo() {
     use layer_core::authored::vector::{ItemId, Record, VectorObject};
-    let ink_d = |d: f32| layer_core::StrokeInk { diameter: d, flow: 1., color: [0., 0., 0., 1.], secondary: [0., 0., 0., 1.], tip: Default::default() };
+    let ink_d = |d: f32| layer_core::StrokeInk { diameter: d, flow: 1., color: [0., 0., 0., 1.], secondary: [0., 0., 0., 1.], tip: Default::default(), linked: Default::default() };
     let witness_paths = || vec![
         make_stroke_path(1, &[layer_core::authored::vector::Anchor::corner([10., 7.]), layer_core::authored::vector::Anchor::corner([10., 20.])], 0.5),
         make_stroke_path(2, &[layer_core::authored::vector::Anchor::corner([30., 3.]), layer_core::authored::vector::Anchor::corner([30., 20.])], 0.5),

@@ -199,6 +199,7 @@ fn recorded(path: &Path, lead: Duration) -> Result<Recorded, Box<dyn Error>> {
             Record::Raw { delivery_ns, event, transform, .. } => raw.push((delivery_ns, event, transform)),
             Record::Ink { contact, ordinal, ink } => { inks.entry((contact, ordinal)).or_default().0 = Some(ink); }
             Record::InkTip { contact, ordinal, ink, tip } => { inks.entry((contact, ordinal)).or_default().0 = Some(layer_core::StrokeInk { tip, ..ink }); }
+            Record::InkTips { contact, ordinal, ink, tip, linked } => { inks.entry((contact, ordinal)).or_default().0 = Some(layer_core::StrokeInk { tip, linked, ..ink }); }
             Record::TimedInk { contact, ordinal, silence_micros, entry } => {
                 if let Some(entry) = entry { contact_timed.entry(contact).or_default().push(entry); }
                 if silence_micros > 0 { let s = &mut inks.entry((contact, ordinal)).or_default().1; *s = (*s).max(silence_micros); }
@@ -601,5 +602,68 @@ mod tests {
         let [snapshot] = replayed("pair", scene, &["pair_t0.3.png"]).try_into().unwrap();
         let [red, blue] = [rgb(&snapshot, [96, 64]), rgb(&snapshot, [96, 192])];
         assert!(red[0] > red[2] + 20 && blue[2] > blue[0] + 20, "the first stroke stays red and the second blue: {red:?} {blue:?}");
+    }
+
+    #[test]
+    fn recorded_restores_paired_and_timed_linked_tips() {
+        use layer_core::{StrokeInk, StrokeInkTip, TimedInkChange};
+        use layer_engine::recording::{ContactTarget, Recorder, StopReason};
+
+        let doc = Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let capture = doc.artwork.capture(layer_core::authored::CaptureCheckpoint {
+            owner: 1, document: doc.artwork.id, session_generation: 0, artwork_generation: 0, working_generation: 0, edit_checkpoint: 0,
+        }).unwrap();
+        let mut pkg = Vec::new();
+        layer_core::package::codec::PreparedPackage::prepare(&capture, None, &cancel).unwrap().write(&mut pkg, &cancel).unwrap();
+
+        let brush = default_brush(Preset::Airbrush);
+        let down = StrokeInk::from_brush(&brush);
+        let paired = StrokeInk { tip: StrokeInkTip::with_hardness(0.2), linked: StrokeInkTip::with_aspect(0.5).merge(StrokeInkTip::with_angle(1.2)), ..down };
+        let child_timed = TimedInkChange {
+            rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 0, elapsed_micros: 10_000,
+            second: true, ink: StrokeInk { tip: StrokeInkTip::with_hardness(0.85), ..down },
+        };
+        let layer_id = doc.working.occurrence.and_then(|h| doc.artwork.occurrences.id(h));
+        let contact = recording::Contact {
+            stroke: 1, tool: StrokeTool::Brush, brush, second_flow: None, preset: None,
+            pressure: Default::default(), tilt: Default::default(), feedback: Default::default(),
+            ruler_snapping: None, retouch: None, clone_source: Default::default(), paint_color: None,
+            layer: layer_id, target: doc.working.target.and_then(|t| ContactTarget::of(&doc.artwork, t)),
+            selected_layers: layer_id.into_iter().collect(), selection: false,
+        };
+        let mut rec = Recorder::default();
+        rec.start("test").unwrap();
+        rec.picture(pkg);
+        let policy = Policy { config: Default::default(), transform: [1., 0., 0., 1., 0., 0.] };
+        let ev = |seq: u64, phase: PenPhase, x: f32, ts: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: 0,
+            surface_position: Point { x, y: 32.0 }, pressure: 0.8, tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        rec.raw(ev(1, PenPhase::Down, 10.0, 10_000_000), ViewTransform::IDENTITY, Default::default());
+        rec.begin(10_000_000, policy, || serde_json::to_string(&contact).unwrap());
+        rec.timed_ink(0, 120_000, Some(child_timed));
+        rec.raw(ev(2, PenPhase::Move, 30.0, 20_000_000), ViewTransform::IDENTITY, Default::default());
+        rec.ink(1, paired);
+        rec.raw(ev(3, PenPhase::Up, 50.0, 30_000_000), ViewTransform::IDENTITY, Default::default());
+        rec.ink(2, down);
+        rec.end(false);
+        rec.stop(StopReason::Manual);
+
+        let dir = std::env::temp_dir().join(format!("capy-replay-7b1-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("linked.capystrokes");
+        fs::write(&file, rec.bytes().unwrap()).unwrap();
+        let parsed = recorded(&file, Duration::ZERO).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(parsed.cues.len(), 3);
+        let Input::Recorded { timed: Some((t0, s0)), .. } = &parsed.cues[0].input else { panic!("opening cue keeps timed child tip") };
+        assert_eq!((t0.as_ref(), *s0), (&[child_timed][..], 120_000));
+        let Input::Recorded { ink: Some(i1), .. } = &parsed.cues[1].input else { panic!("move cue restores paired InkTips") };
+        assert_eq!(*i1, paired);
+        let Input::Recorded { ink: Some(i2), .. } = &parsed.cues[2].input else { panic!("up cue restores empty return") };
+        assert_eq!(*i2, down);
     }
 }

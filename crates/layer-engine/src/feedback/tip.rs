@@ -112,7 +112,13 @@ impl PreviewTip {
         if !*wide {
             let tail = input.ink_changes.get(self.checked_ink..).unwrap_or(input.ink_changes);
             self.checked_ink = input.ink_changes.len();
-            *wide = generator.has_wide_placement(input.brush) || tail.iter().any(|(_, i)| i.tip.has_placement() && scatters_clear_for_tip(input.brush, i.tip));
+            let child = input.brush.active_second_brush()
+                .filter(|s| s.join.paints_outside_main() && tail.iter().any(|(_, i)| i.linked.has_placement()))
+                .map(|s| s.resolved_brush(input.brush));
+            *wide = generator.has_wide_placement(input.brush) || tail.iter().any(|(_, i)| {
+                (i.tip.has_placement() && scatters_clear_for_tip(input.brush, i.tip))
+                    || child.as_ref().is_some_and(|c| i.linked.has_placement() && scatters_clear_for_tip(c, i.linked))
+            });
         }
         if *wide {
             self.predicted.clear();

@@ -61,7 +61,7 @@ struct Rest {
 #[derive(Clone, Copy, Debug)]
 struct SprayRest {
     anchor: Point, start_sample: u32, start_micros: u32, latest: StrokePoint, emitted: u32,
-    ink: Option<StrokeInk>, last_real_ink: Option<StrokeInk>,
+    ink: Option<StrokeInk>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,17 +83,26 @@ struct DynamicPoint {
     base_ink: Option<StrokeInk>,
 }
 
+fn project_ink(ink: StrokeInk, second: bool) -> StrokeInk {
+    StrokeInk { tip: if second { ink.linked } else { ink.tip }, linked: Default::default(), ..ink }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
-struct InkCursor { next: usize, current: Option<StrokeInk> }
+struct InkCursor { next: usize, current: Option<StrokeInk>, moved: bool }
 impl InkCursor {
-    fn advance(&mut self, index: usize, changes: &[(u32, StrokeInk)], (down, down_tip): (StrokeInk, [f32; 7]), space: RgbSpace) {
+    fn advance(&mut self, index: usize, changes: &[(u32, StrokeInk)], (down, down_tip): (StrokeInk, [f32; 7]), space: RgbSpace, second: bool) {
         if changes.is_empty() { return; }
         let target = index.min(u32::MAX as usize) as u32;
         while self.next < changes.len() && changes[self.next].0 <= target { self.next += 1; }
-        let next = if self.next == 0 { return; }
-            else if self.next >= changes.len() { changes[changes.len() - 1].1 }
+        if self.next == 0 { return; }
+        let end = if changes[self.next - 1].0 == target { self.next - 1 } else { self.next };
+        if let Some(&(_, end_raw)) = changes.get(end) {
+            self.moved |= end_raw != end.checked_sub(1).map_or(down, |i| changes[i].1);
+        }
+        let next = if self.next >= changes.len() { project_ink(changes[changes.len() - 1].1, second) }
             else {
-                let ((a_idx, a_ink), (b_idx, b_ink)) = (changes[self.next - 1], changes[self.next]);
+                let ((a_idx, a_raw), (b_idx, b_raw)) = (changes[self.next - 1], changes[self.next]);
+                let (a_ink, b_ink) = (project_ink(a_raw, second), project_ink(b_raw, second));
                 if target == a_idx || a_ink == b_ink { a_ink }
                 else { a_ink.lerp(b_ink, (target - a_idx) as f32 / (b_idx - a_idx) as f32, space, down_tip) }
             };
@@ -677,7 +686,6 @@ impl DabGenerator {
             let mut generator = Box::new(Self::new(self.space));
             let salt = if resolved.seed == brush.seed { SECOND_TIP_SEED } else { 0 };
             generator.reset_for_stroke_part(stroke_id, &resolved, ctx, salt);
-            generator.down_tip = self.down_tip;
             generator.child_ink = Some(ChildInk {
                 join: second.join, own_flow: second.brush.flow, main_flow: second.main_flow,
                 main_down: StrokeInk::from_brush(brush),
@@ -1346,7 +1354,7 @@ impl DabGenerator {
         (self.child_ink.map_or_else(|| StrokeInk::from_brush(brush), |c| c.main_down), self.down_tip)
     }
     fn live_tip(&self, point: DynamicPoint) -> Option<layer_core::StrokeInkTip> {
-        self.child_ink.is_none().then(|| point.base_ink.map(|i| i.tip)).flatten()
+        point.base_ink.map(|i| i.tip)
     }
     fn pose_hardness(&self, p: DynamicPoint, b: &BrushSnapshot) -> f32 { self.live_tip(p).filter(|_| b.supports_live_hardness()).and_then(layer_core::StrokeInkTip::hardness).unwrap_or(b.hardness) }
     fn pose_aspect(&self, p: DynamicPoint, b: &BrushSnapshot) -> f32 { self.live_tip(p).and_then(layer_core::StrokeInkTip::aspect).unwrap_or(b.aspect) }
@@ -1419,11 +1427,14 @@ impl DabGenerator {
     }
     fn advance_ink_self(&mut self, index: usize, changes: &[(u32, StrokeInk)], brush: &BrushSnapshot) {
         if !changes.is_empty() && !self.caches_ready { self.init_contact_caches(brush); }
-        self.ink_cursor.advance(index, changes, self.base_down_ink(brush), self.space);
+        let second = self.child_ink.is_some();
+        self.ink_cursor.advance(index, changes, self.base_down_ink(brush), self.space, second);
         if self.ink_cursor.current.is_some() { self.liquify_edited = true; }
         if self.is_ordered() {
             self.path.source_index = index;
-            if self.path.ink.len() < changes.len() { self.path.ink.extend_from_slice(&changes[self.path.ink.len()..]); }
+            if self.path.ink.len() < changes.len() {
+                self.path.ink.extend(changes[self.path.ink.len()..].iter().map(|&(i, v)| (i, project_ink(v, second))));
+            }
         }
     }
     pub(crate) fn advance_ink(&mut self, index: usize, changes: &[(u32, StrokeInk)], brush: &BrushSnapshot) {
@@ -1645,8 +1656,8 @@ impl DabGenerator {
     }
 
     pub(crate) fn set_pending_held_ink(&mut self, ink: Option<StrokeInk>) {
-        self.pending_held_ink = ink;
-        if let Some(second) = &mut self.second { second.generator.set_pending_held_ink(ink.map(|i| StrokeInk { tip: Default::default(), ..i })); }
+        self.pending_held_ink = ink.map(|i| project_ink(i, self.child_ink.is_some()));
+        if let Some(second) = &mut self.second { second.generator.set_pending_held_ink(ink); }
     }
 
     pub(crate) fn drain_recorded_timed(&mut self, out: &mut Vec<layer_core::TimedInkChange>) {
@@ -1671,7 +1682,9 @@ impl DabGenerator {
     }
 
     pub(crate) fn has_wide_placement(&self, brush: &BrushSnapshot) -> bool {
-        self.consumed_wide_placement || [self.last.and_then(|l| l.base_ink), self.path.rest_depart_ink.flatten()].into_iter().flatten().any(|i| i.tip.has_placement() && taper::scatters_clear_for_tip(brush, i.tip))
+        self.consumed_wide_placement
+            || [self.last.and_then(|l| l.base_ink), self.path.rest_depart_ink.flatten()].into_iter().flatten().any(|i| i.tip.has_placement() && taper::scatters_clear_for_tip(brush, i.tip))
+            || self.second.as_ref().is_some_and(|s| s.join.paints_outside_main() && s.generator.has_wide_placement(&s.brush))
     }
     fn apply_timed_ink(&mut self, ink: StrokeInk, brush: &BrushSnapshot) {
         self.liquify_edited = true;
@@ -1696,6 +1709,7 @@ impl DabGenerator {
                 let prev = current.unwrap_or(child.main_down);
                 self.local_diameter(Some(cand), brush) != self.local_diameter(current, brush)
                     || self.local_flow(Some(cand), brush) != self.local_flow(current, brush)
+                    || cand.tip != prev.tip
                     || (child.join.paints_outside_main() && (cand.color != prev.color || cand.secondary != prev.secondary))
             } else {
                 cand != current.unwrap_or_else(|| self.base_down_ink(brush).0)
@@ -1820,18 +1834,16 @@ impl DabGenerator {
 
     fn track_spray_rest(&mut self, point: StrokePoint, brush: &BrushSnapshot, schedule: Option<&[layer_core::TimedInkChange]>, output: &mut Vec<Dab>) -> Rect {
         if !supports_timed_emission(brush) || brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return Rect::EMPTY; }
-        let (sample_index, real_ink) = (self.spray_sample, self.ink_cursor.current);
+        let (sample_index, real_ink, moved) = (self.spray_sample, self.ink_cursor.current, std::mem::take(&mut self.ink_cursor.moved));
         self.spray_sample = self.spray_sample.saturating_add(1);
         let epsilon = rest_radius(brush);
         match &mut self.spray_rest {
             Some(rest) if (point.position.x - rest.anchor.x).hypot(point.position.y - rest.anchor.y) < epsilon => {
                 rest.latest = point;
-                if (real_ink.is_some() || rest.last_real_ink.is_some()) && real_ink != rest.last_real_ink {
-                    (rest.last_real_ink, rest.ink) = (real_ink, real_ink);
-                }
+                if moved { rest.ink = real_ink; }
             }
             slot => {
-                *slot = Some(SprayRest { anchor: point.position, start_sample: sample_index, start_micros: point.elapsed_micros, latest: point, emitted: 0, ink: real_ink, last_real_ink: real_ink });
+                *slot = Some(SprayRest { anchor: point.position, start_sample: sample_index, start_micros: point.elapsed_micros, latest: point, emitted: 0, ink: real_ink });
                 return Rect::EMPTY;
             }
         }

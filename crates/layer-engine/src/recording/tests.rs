@@ -252,7 +252,7 @@ fn timed_ink_records_preserve_multiple_entries_at_one_ordinal_and_final_silence(
     recorder.start("test").unwrap();
     let policy = Policy { config: Default::default(), transform: [1., 0., 0., 1., 0., 0.] };
     recorder.begin(100, policy, || r#"{"stroke":9}"#.into());
-    let ink = layer_core::StrokeInk { diameter: 40.0, flow: 0.5, color: [1.0; 4], secondary: [0.0; 4], tip: Default::default() };
+    let ink = layer_core::StrokeInk { diameter: 40.0, flow: 0.5, color: [1.0; 4], secondary: [0.0; 4], tip: Default::default(), linked: Default::default() };
     let e0 = layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 1, elapsed_micros: 20_000, second: false, ink };
     let e1 = layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 0, elapsed_micros: 20_000, second: true, ink };
     recorder.timed_ink(0, 120_000, Some(e0));
@@ -274,7 +274,7 @@ fn hardness_tip_records_preserve_old_bytes_round_trip_repeated_ordinals_and_sile
     old_rec.start("test").unwrap();
     let policy = Policy { config: Default::default(), transform: [1., 0., 0., 1., 0., 0.] };
     old_rec.begin(100, policy, || r#"{"stroke":11}"#.into());
-    let plain = layer_core::StrokeInk { diameter: 24.0, flow: 0.7, color: [0.2, 0.4, 0.6, 1.0], secondary: [0.0; 4], tip: Default::default() };
+    let plain = layer_core::StrokeInk { diameter: 24.0, flow: 0.7, color: [0.2, 0.4, 0.6, 1.0], secondary: [0.0; 4], tip: Default::default(), linked: Default::default() };
     let soft = layer_core::StrokeInk { tip: layer_core::StrokeInkTip::with_hardness(0.15), ..plain };
     old_rec.ink(1, plain);
     let e_plain = layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 110_000, ordinal: 0, elapsed_micros: 10_000, second: false, ink: plain };
@@ -329,4 +329,69 @@ fn hardness_tip_records_preserve_old_bytes_round_trip_repeated_ordinals_and_sile
     assert_eq!(silences, vec![(1, 120_000), (1, 120_000), (1, 130_000), (1, 140_000)]);
     assert_eq!(mix_records.iter().filter(|r| matches!(r, Record::InkTip { .. })).count(), 1);
     assert_eq!(mix_records.iter().filter(|r| matches!(r, Record::TimedInkTip { .. })).count(), 2);
+}
+
+#[test]
+fn linked_tip_records_preserve_old_variants_and_round_trip_pairs() {
+    let policy = Policy { config: Default::default(), transform: [1., 0., 0., 1., 0., 0.] };
+    let plain = layer_core::StrokeInk {
+        diameter: 24.0, flow: 0.7, color: [0.2, 0.4, 0.6, 1.0], secondary: [0.0; 4],
+        tip: Default::default(), linked: Default::default(),
+    };
+    let main_only = layer_core::StrokeInk { tip: layer_core::StrokeInkTip::with_hardness(0.2), ..plain };
+    let child_only = layer_core::StrokeInk { linked: layer_core::StrokeInkTip::with_aspect(2.5), ..plain };
+    let both = layer_core::StrokeInk {
+        tip: layer_core::StrokeInkTip::with_angle(0.4),
+        linked: layer_core::StrokeInkTip::with_angle(-0.8).merge(layer_core::StrokeInkTip::with_scatter(1, 0.6)),
+        ..plain
+    };
+    let timed_child = layer_core::TimedInkChange {
+        rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 1, elapsed_micros: 10_000,
+        second: true, ink: layer_core::StrokeInk { tip: layer_core::StrokeInkTip::with_hardness(0.8), ..plain },
+    };
+
+    let mut old_rec = Recorder::default();
+    old_rec.start("test").unwrap();
+    old_rec.begin(100, policy, || r#"{"stroke":21}"#.into());
+    old_rec.ink(1, plain);
+    old_rec.ink(2, main_only);
+    old_rec.end(false);
+    old_rec.stop(StopReason::Manual);
+    let old_records = read(old_rec.bytes().unwrap().as_slice()).unwrap();
+    assert!(!old_records.iter().any(|r| matches!(r, Record::InkTips { .. })));
+
+    let mut rec = Recorder::default();
+    rec.start("test").unwrap();
+    rec.begin(200, policy, || r#"{"stroke":22}"#.into());
+    rec.ink(1, plain);
+    rec.ink(2, main_only);
+    rec.ink(3, child_only);
+    rec.ink(4, both);
+    rec.ink(5, main_only);
+    rec.ink(6, plain);
+    rec.timed_ink(1, 120_000, Some(timed_child));
+    rec.end(false);
+    rec.stop(StopReason::Manual);
+    let records = read(rec.bytes().unwrap().as_slice()).unwrap();
+    let mut restored_real = Vec::new();
+    let mut restored_timed = Vec::new();
+    for r in &records {
+        match r {
+            Record::Ink { ordinal, ink, .. } => restored_real.push((*ordinal, *ink)),
+            Record::InkTip { ordinal, ink, tip, .. } => restored_real.push((*ordinal, layer_core::StrokeInk { tip: *tip, ..*ink })),
+            Record::InkTips { ordinal, ink, tip, linked, .. } => restored_real.push((*ordinal, layer_core::StrokeInk { tip: *tip, linked: *linked, ..*ink })),
+            Record::TimedInkTip { ordinal, entry, tip, .. } => {
+                let mut e = *entry;
+                e.ink.tip = *tip;
+                restored_timed.push((*ordinal, e));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(restored_real, vec![(1, plain), (2, main_only), (3, child_only), (4, both), (5, main_only), (6, plain)]);
+    assert_eq!(restored_timed, vec![(1, timed_child)]);
+    assert_eq!(records.iter().filter(|r| matches!(r, Record::Ink { .. })).count(), 2);
+    assert_eq!(records.iter().filter(|r| matches!(r, Record::InkTip { .. })).count(), 2);
+    assert_eq!(records.iter().filter(|r| matches!(r, Record::InkTips { .. })).count(), 2);
+    assert_eq!(records.iter().filter(|r| matches!(r, Record::TimedInkTip { .. })).count(), 1);
 }
