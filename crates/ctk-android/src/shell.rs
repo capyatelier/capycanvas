@@ -477,8 +477,9 @@ impl ShellState {
         }
         let pointers = (0..event.pointer_count()).map(|pointer| (event.pointer_id(pointer), event.tool_type(pointer)));
         let fingers = motion::finger_samples(action, flags, pointers, |pointer, contact| event.samples(pointer, contact));
-        let contacts = fingers.iter().map(|&(id, phase, sample)| self.touch_input(id, phase, &sample, event.receipt_ns)).collect();
-        if let Some(frame) = RouterInput::touch_frame(self.scale() as f32, contacts) {
+        let scale = self.scale() as f32;
+        let items: Vec<_> = fingers.iter().map(|&(id, phase, palm, sample)| (self.touch_input(id, phase, &sample, event.receipt_ns), palm)).collect();
+        for frame in motion::split_finger_frames(scale, items) {
             self.route_input_pinned(frame, pinned_snap);
         }
     }

@@ -45,7 +45,7 @@ pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{
     Axis as GestureAxis, CHORD_NS, DEFAULT_DOUBLE_TAP_NS, DEFAULT_HOLD_MS, DEFAULT_SLOP,
     EDGE_GRAB_DISTANCE, Intent as GestureIntent, MIN_DOUBLE_TAP_MS, MIN_DOUBLE_TAP_NS,
-    Phase as GesturePhase, Policy as GesturePolicy, SecondTap,
+    Phase as GesturePhase, Policy as GesturePolicy, SecondTap, TransformAccum,
 };
 pub use contact_gestures::{EDGE_REACH, EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, edge_claim, inward_edge_reach};
 pub use async_results::{AsyncResult, AsyncResults};

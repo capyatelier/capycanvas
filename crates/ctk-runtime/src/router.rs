@@ -488,6 +488,10 @@ pub enum RouterInput {
         scale: f32,
         contacts: Vec<TouchInput>,
     },
+    TouchPalmCancel {
+        scale: f32,
+        contacts: Vec<TouchInput>,
+    },
     TouchSample {
         scale: f32,
         contact: TouchInput,
@@ -674,6 +678,70 @@ impl EstimateRoutes {
     }
 }
 
+#[derive(Default)]
+struct ContentPair {
+    contacts: Vec<(u64, [f32; 2])>,
+    peak: usize,
+    slop: f32,
+    accum: ctk::TransformAccum,
+    moved: bool,
+    kept_cancel: bool,
+}
+
+impl ContentPair {
+    fn observe(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], slop: f32) {
+        match phase {
+            PointerPhase::Down => {
+                if self.contacts.is_empty() {
+                    *self = Self { slop: if slop.is_finite() && slop > 0.0 { slop } else { ctk::DEFAULT_SLOP }, ..Self::default() };
+                }
+                if let Some(entry) = self.contacts.iter_mut().find(|(cid, _)| *cid == id) { entry.1 = pos; }
+                else { self.contacts.push((id, pos)); }
+                self.peak = self.peak.max(self.contacts.len());
+                self.accum = ctk::TransformAccum::default();
+            }
+            PointerPhase::Move => {
+                let Some(i) = self.contacts.iter().position(|(cid, _)| *cid == id) else { return };
+                let prev = std::mem::replace(&mut self.contacts[i].1, pos);
+                if self.moved || self.peak >= 3 || self.contacts.len() < 2 || i >= 2 { return; }
+                let pair = [
+                    (if i == 0 { prev } else { self.contacts[0].1 }, self.contacts[0].1),
+                    (if i == 1 { prev } else { self.contacts[1].1 }, self.contacts[1].1),
+                ];
+                self.moved |= self.accum.step(pair, self.slop).is_some();
+            }
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
+                self.contacts.retain(|&(cid, _)| cid != id);
+                self.accum = ctk::TransformAccum::default();
+                if self.contacts.is_empty() { *self = Self::default(); }
+                else if !self.moved && self.peak >= 2 { self.peak = self.peak.max(3); }
+            }
+        }
+    }
+
+    fn is_moving_pair_driver(&self, id: u64) -> bool {
+        self.moved && self.contacts.len() >= 2 && self.contacts.iter().take(2).any(|&(cid, _)| cid == id)
+    }
+
+    fn keeps_view(&self, id: u64) -> bool {
+        self.is_moving_pair_driver(id) || (self.kept_cancel && self.contacts.iter().any(|&(cid, _)| cid == id))
+    }
+
+    fn cancel_keeps_view(&mut self, id: u64) -> bool {
+        if self.is_moving_pair_driver(id) { self.kept_cancel = true; return true; }
+        self.kept_cancel && self.contacts.iter().any(|&(cid, _)| cid == id)
+    }
+
+    fn poison_palm(&mut self, id: u64) {
+        self.moved = false;
+        self.kept_cancel = false;
+        self.peak = self.peak.max(3);
+        self.observe(id, PointerPhase::Cancel, [0.0; 2], 0.0);
+    }
+
+    fn clear(&mut self) { *self = Self::default(); }
+}
+
 pub struct InputRouter {
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
@@ -687,6 +755,7 @@ pub struct InputRouter {
     next_touch_id: u64,
     pending_touch: Vec<PendingTouchSample>,
     content_touch_candidate: Option<(u64, u64)>,
+    content_pair: ContentPair,
     pen_captures: HashMap<u64, ContactCapture>,
     pen_estimate_routes: EstimateRoutes,
     pen_over_chrome: bool,
@@ -729,6 +798,7 @@ impl InputRouter {
             next_touch_id: 1,
             pending_touch: Vec::new(),
             content_touch_candidate: None,
+            content_pair: ContentPair::default(),
             pen_captures: HashMap::new(),
             pen_estimate_routes: EstimateRoutes::default(),
             pen_over_chrome: false,
@@ -1694,7 +1764,7 @@ impl InputRouter {
 
     #[allow(clippy::too_many_arguments)]
     fn deliver_touch(
-        &self,
+        &mut self,
         target: CaptureTarget,
         id: u64,
         phase: PointerPhase,
@@ -1713,7 +1783,7 @@ impl InputRouter {
 
     #[allow(clippy::too_many_arguments)]
     fn deliver_touch_with_reason(
-        &self,
+        &mut self,
         target: CaptureTarget,
         id: u64,
         phase: PointerPhase,
@@ -1731,11 +1801,17 @@ impl InputRouter {
 
     #[allow(clippy::too_many_arguments)]
     fn deliver_touch_full(
-        &self, target: CaptureTarget, id: u64, phase: PointerPhase, position_logical: [f32; 2], scale: f32,
+        &mut self, target: CaptureTarget, id: u64, phase: PointerPhase, position_logical: [f32; 2], scale: f32,
         press_grant: Option<PressGrant>, presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         time: InputTimestamp, palm: PalmTouch, cancel_reason: TouchCancelReason,
         dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>, content: &mut Vec<ContentTouch>,
     ) {
+        if matches!(target, CaptureTarget::Content | CaptureTarget::ContentNav) {
+            let slop = if phase == PointerPhase::Down {
+                presentation.as_ref().map_or_else(|| self.shared.ui.presented_hits.load().regions.touch_slop(), |p| p.regions.touch_slop())
+            } else { 0.0 };
+            self.content_pair.observe(id, phase, position_logical, slop);
+        }
         match target {
             CaptureTarget::Ui | CaptureTarget::ExclusiveUi => self.deliver_ui_pointer_with(
                 phase, PointerSource::Touch { id }, position_logical, KeyModifiers::default(),
@@ -2007,7 +2083,7 @@ impl InputRouter {
     }
 
     fn replay_pending_to_content(
-        &self,
+        &mut self,
         target: CaptureTarget,
         record: &PendingTouchRecord,
         content: &mut Vec<ContentTouch>,
@@ -2231,6 +2307,7 @@ impl InputRouter {
         contact: TouchInput,
         snapshot: Option<&Arc<crate::state::PresentedHitSnapshot>>,
         scale: f32,
+        palm_cancel: bool,
         content: &mut Vec<ContentTouch>,
         emit: &mut impl FnMut(RouterAction),
     ) {
@@ -2486,8 +2563,22 @@ impl InputRouter {
                 if phase == PointerPhase::Up {
                     self.commit_pending_dismissal(capture.deferred, time.event_ns);
                 }
-                self.deliver_touch(
-                    capture.target, contact_id, phase, capture.pos, scale, None, None, time, PalmTouch::NONE, content,
+                let reason = if phase == PointerPhase::Cancel {
+                    if palm_cancel {
+                        self.content_pair.poison_palm(contact_id);
+                        TouchCancelReason::Rollback
+                    } else if matches!(capture.target, CaptureTarget::Content | CaptureTarget::ContentNav)
+                        && self.content_pair.cancel_keeps_view(contact_id)
+                    {
+                        TouchCancelReason::KeepView
+                    } else {
+                        TouchCancelReason::Rollback
+                    }
+                } else {
+                    TouchCancelReason::Rollback
+                };
+                self.deliver_touch_with_reason(
+                    capture.target, contact_id, phase, capture.pos, scale, None, None, time, PalmTouch::NONE, reason, content,
                 );
                 self.content_touch_candidate = None;
             }
@@ -2557,7 +2648,7 @@ impl InputRouter {
         let mut content = Vec::new();
         for sample in samples {
             let snapshot = sample.snapshot.as_ref().map(PinnedPresentation::snapshot);
-            self.route_touch(sample.contact, snapshot, sample.scale, &mut content, &mut |action| emit(action));
+            self.route_touch(sample.contact, snapshot, sample.scale, false, &mut content, &mut |action| emit(action));
         }
         if !content.is_empty() {
             emit(RouterAction::ContentTouch(content));
@@ -2568,13 +2659,14 @@ impl InputRouter {
         &mut self,
         scale: f32,
         contacts: Vec<TouchInput>,
+        palm_cancel: bool,
         snapshot: Option<&Arc<crate::state::PresentedHitSnapshot>>,
         emit: &mut impl FnMut(RouterAction),
     ) {
         self.flush_touch(emit);
         let mut content = Vec::new();
         for contact in contacts {
-            self.route_touch(contact, snapshot, scale, &mut content, emit);
+            self.route_touch(contact, snapshot, scale, palm_cancel, &mut content, emit);
         }
         if !content.is_empty() {
             emit(RouterAction::ContentTouch(content));
@@ -2881,7 +2973,10 @@ impl InputRouter {
                 });
             }
             RouterInput::Touch { scale, contacts } => {
-                self.route_touch_batch(scale, contacts, pinned, &mut emit);
+                self.route_touch_batch(scale, contacts, false, pinned, &mut emit);
+            }
+            RouterInput::TouchPalmCancel { scale, contacts } => {
+                self.route_touch_batch(scale, contacts, true, pinned, &mut emit);
             }
             RouterInput::TouchSample { .. } | RouterInput::TouchFrame | RouterInput::Tick { .. } => {}
             RouterInput::TouchCancelAll { scale, time } => {
@@ -2896,9 +2991,17 @@ impl InputRouter {
                     if target == CaptureTarget::EdgeBack {
                         self.cancel_edge_back(time.event_ns);
                     } else if !target.is_ignored() && !matches!(target, CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss) {
-                        self.deliver_touch(target, contact_id, PointerPhase::Cancel, pos, scale, None, None, time, PalmTouch::NONE, &mut content);
+                        let reason = if matches!(target, CaptureTarget::Content | CaptureTarget::ContentNav)
+                            && self.content_pair.cancel_keeps_view(contact_id)
+                        {
+                            TouchCancelReason::KeepView
+                        } else {
+                            TouchCancelReason::Rollback
+                        };
+                        self.deliver_touch_with_reason(target, contact_id, PointerPhase::Cancel, pos, scale, None, None, time, PalmTouch::NONE, reason, &mut content);
                     }
                 }
+                self.content_pair.clear();
                 self.content_touch_candidate = None;
                 if !content.is_empty() {
                     emit(RouterAction::ContentTouch(content));
@@ -3220,7 +3323,11 @@ impl InputRouter {
         } else {
             Vec::new()
         };
-        let actions = self.arbiter.on_pen_down_with(tool_id, position_logical, Some(tilt), geometry, &active, |id| spared.contains(&id));
+        let actions = self.arbiter.on_pen_down_with(
+            tool_id, position_logical, Some(tilt), geometry, &active,
+            |id| spared.contains(&id),
+            |id| self.content_pair.keeps_view(id),
+        );
         let has_survivor = actions.iter().any(|&(id, act)| act == ctk::PenTouchAction::Continue && spared.contains(&id));
         self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
         self.content_touch_candidate = None;
@@ -3441,7 +3548,8 @@ impl InputRouter {
                     return PenRoute::Consumed;
                 }
                 let geometry = self.shared.shell.layout.load().palm_geometry();
-                let active = self.active_touch_positions();
+                let mut active = self.active_touch_positions();
+                active.retain(|&(id, _)| !self.content_pair.is_moving_pair_driver(id));
                 let actions = self.arbiter.observe_pen_hover(Some((source, first_ns)), position_logical, Some(tilt), geometry, &active);
                 self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
                 if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
@@ -8187,6 +8295,127 @@ mod tests {
 
         let _ = f.send(touch(1, PointerPhase::Up, [790.0, 510.0], 120));
         let _ = f.send(touch(2, PointerPhase::Up, [460.0, 320.0], 125));
+    }
+
+    #[test]
+    fn moving_two_finger_pair_survives_pen_hover_and_ends_with_keep_view_on_pen_down_or_platform_cancel() {
+        let ms = 1_000_000u64;
+        let send_pen = |f: &mut RouterFixture, phase: PenPhase, pos: [f32; 2], t_ms: u64| {
+            let sample = content_input::Sample {
+                position: pos, pressure: if phase == PenPhase::Hover { 0.0 } else { 0.5 }, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2,
+                time_ns: t_ms * ms, phase, estimate: None,
+            };
+            let norm = f.normalizers.entry(7).or_default();
+            let batch = test_batch_with(norm, 7, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+            f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
+        };
+        let touch_one = |slot, phase, pos, t_ms| TouchInput {
+            slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms),
+        };
+        let setup_router = || {
+            let f = RouterFixture::new();
+            f.shared.ui.set_palm(crate::state::PresentedPalm {
+                policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
+                pen_seen: true,
+            });
+            f
+        };
+
+        let mut f = setup_router();
+        let d = content(&f.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Down, [660.0, 480.0], 10),
+            touch_one(2, PointerPhase::Down, [760.0, 520.0], 12),
+        ] }));
+        let (id1, id2) = (d[0].id, d[1].id);
+        let _ = content(&f.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Move, [640.0, 460.0], 20),
+            touch_one(2, PointerPhase::Move, [790.0, 540.0], 22),
+        ] }));
+        assert!(content(&send_pen(&mut f, PenPhase::Hover, [600.0, 450.0], 30)).is_empty(),
+            "hover entry leaves a moving pair inside the palm zone untouched");
+        let after_hover = content(&f.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Move, [620.0, 440.0], 40),
+            touch_one(2, PointerPhase::Move, [810.0, 560.0], 42),
+        ] }));
+        assert_eq!(after_hover.len(), 2, "both pair contacts continue moving during hover");
+        let down_cancel = content(&send_pen(&mut f, PenPhase::Down, [600.0, 450.0], 50));
+        assert_eq!(down_cancel.len(), 2);
+        assert!(down_cancel.iter().all(|c| c.phase == PointerPhase::Cancel && c.cancel_reason == TouchCancelReason::KeepView),
+            "pen down ends a moving pair inside the palm zone with KeepView: {down_cancel:?}");
+        assert!(down_cancel.iter().any(|c| c.id == id1) && down_cancel.iter().any(|c| c.id == id2));
+
+        let mut both = setup_router();
+        let _ = content(&both.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Down, [300.0, 300.0], 10),
+            touch_one(2, PointerPhase::Down, [500.0, 300.0], 12),
+        ] }));
+        let _ = content(&both.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Move, [280.0, 300.0], 20),
+            touch_one(2, PointerPhase::Move, [520.0, 300.0], 22),
+        ] }));
+        let cancel_both = content(&both.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Cancel, [280.0, 300.0], 30),
+            touch_one(2, PointerPhase::Cancel, [520.0, 300.0], 30),
+        ] }));
+        assert_eq!(cancel_both.len(), 2);
+        assert!(cancel_both.iter().all(|c| c.cancel_reason == TouchCancelReason::KeepView));
+
+        let mut seq = setup_router();
+        let _ = content(&seq.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Down, [300.0, 300.0], 10),
+            touch_one(2, PointerPhase::Down, [500.0, 300.0], 12),
+        ] }));
+        let _ = content(&seq.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Move, [300.0, 330.0], 20),
+            touch_one(2, PointerPhase::Move, [500.0, 270.0], 22),
+        ] }));
+        let c1 = content(&seq.send(RouterInput::Touch { scale: 1.0, contacts: vec![touch_one(1, PointerPhase::Cancel, [300.0, 330.0], 30)] }));
+        let c2 = content(&seq.send(RouterInput::Touch { scale: 1.0, contacts: vec![touch_one(2, PointerPhase::Cancel, [500.0, 270.0], 35)] }));
+        assert_eq!((c1[0].cancel_reason, c2[0].cancel_reason), (TouchCancelReason::KeepView, TouchCancelReason::KeepView),
+            "sequential platform cancels of a rotating pair both end with KeepView");
+
+        let mut all = setup_router();
+        let _ = content(&all.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Down, [300.0, 300.0], 10),
+            touch_one(2, PointerPhase::Down, [500.0, 300.0], 12),
+        ] }));
+        let _ = content(&all.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Move, [320.0, 300.0], 20),
+            touch_one(2, PointerPhase::Move, [520.0, 300.0], 22),
+        ] }));
+        let cancel_all = content(&all.send(RouterInput::TouchCancelAll { scale: 1.0, time: InputTimestamp::same(30 * ms) }));
+        assert_eq!(cancel_all.len(), 2);
+        assert!(cancel_all.iter().all(|c| c.cancel_reason == TouchCancelReason::KeepView));
+
+        let mut three = setup_router();
+        let _ = content(&three.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Down, [660.0, 480.0], 10),
+            touch_one(2, PointerPhase::Down, [720.0, 500.0], 11),
+            touch_one(3, PointerPhase::Down, [780.0, 520.0], 12),
+        ] }));
+        let _ = content(&three.send(RouterInput::Touch { scale: 1.0, contacts: vec![touch_one(3, PointerPhase::Up, [780.0, 520.0], 15)] }));
+        let _ = content(&three.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Move, [630.0, 460.0], 20),
+            touch_one(2, PointerPhase::Move, [750.0, 520.0], 22),
+        ] }));
+        let three_hover = content(&send_pen(&mut three, PenPhase::Hover, [600.0, 450.0], 30));
+        assert_eq!(three_hover.len(), 2);
+        assert!(three_hover.iter().all(|c| c.cancel_reason == TouchCancelReason::Rollback),
+            "a gesture that began with three fingers is never a pair");
+
+        let mut resting = setup_router();
+        let _ = content(&resting.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Down, [660.0, 480.0], 10),
+            touch_one(2, PointerPhase::Down, [720.0, 500.0], 12),
+        ] }));
+        let _ = content(&resting.send(RouterInput::Touch { scale: 1.0, contacts: vec![
+            touch_one(1, PointerPhase::Move, [663.0, 481.0], 20),
+            touch_one(2, PointerPhase::Move, [723.0, 501.0], 22),
+        ] }));
+        let rest_hover = content(&send_pen(&mut resting, PenPhase::Hover, [600.0, 450.0], 30));
+        assert_eq!(rest_hover.len(), 2);
+        assert!(rest_hover.iter().all(|c| c.cancel_reason == TouchCancelReason::Rollback),
+            "two resting palm contacts that never moved past slop still roll back");
     }
 
     #[test]

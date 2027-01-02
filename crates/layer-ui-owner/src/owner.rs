@@ -18732,7 +18732,8 @@ mod tests {
                     contacts: vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([720.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) }],
                 });
             }
-            assert_ne!(owner.session().state().camera.view(), cam0.view(), "precondition: palm gesture moved camera");
+            let moved_cam = owner.session().state().camera.clone();
+            assert_ne!(moved_cam.view(), cam0.view(), "precondition: palm gesture moved camera");
 
             let pen_pos_phys = [600.0 * scale, 450.0 * scale];
             let send_pen = |owner: &mut super::fixture::OwnerFixture, norm: &mut content_input::ContactNormalizer, router: &mut InputRouter, phase: PenPhase, pressure: f32, pos: [f32; 2], t: u64| {
@@ -18756,14 +18757,40 @@ mod tests {
 
             if hover_only {
                 send_pen(&mut owner, &mut norm, &mut router, PenPhase::Hover, 0.0, pen_pos_phys, t0 + 50 * ms);
-                assert_eq!(owner.session().state().camera.view(), cam0.view(),
-                    "hover arrival must restore camera (mode={mode:?}, two_finger={two_finger}, scale={scale})");
+                if two_finger {
+                    assert_eq!(owner.session().state().camera.view(), moved_cam.view(),
+                        "hover arrival keeps moving two-finger pinch (mode={mode:?}, scale={scale})");
+                    route(&mut owner, &mut router, RouterInput::Touch {
+                        scale,
+                        contacts: vec![
+                            TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([620.0, 440.0]), press_grant: None, time: InputTimestamp::same(t0 + 70 * ms) },
+                            TouchInput { slot: 2, phase: ctk::PointerPhase::Move, position_logical: Some([830.0, 580.0]), press_grant: None, time: InputTimestamp::same(t0 + 72 * ms) },
+                        ],
+                    });
+                    assert_ne!(owner.session().state().camera.view(), moved_cam.view(),
+                        "moving two-finger pinch continues moving after hover arrival");
+                    route(&mut owner, &mut router, RouterInput::Touch {
+                        scale,
+                        contacts: vec![
+                            TouchInput { slot: 1, phase: ctk::PointerPhase::Up, position_logical: Some([620.0, 440.0]), press_grant: None, time: InputTimestamp::same(t0 + 90 * ms) },
+                            TouchInput { slot: 2, phase: ctk::PointerPhase::Up, position_logical: Some([830.0, 580.0]), press_grant: None, time: InputTimestamp::same(t0 + 92 * ms) },
+                        ],
+                    });
+                } else {
+                    assert_eq!(owner.session().state().camera.view(), cam0.view(),
+                        "hover arrival must restore single-finger camera pan (mode={mode:?}, scale={scale})");
+                }
                 assert_eq!(owner.session().engine().checkpoint(), cp0);
                 assert_eq!(owner.session().engine().metrics().committed_strokes, strokes0);
             } else {
                 send_pen(&mut owner, &mut norm, &mut router, PenPhase::Down, 0.5, pen_pos_phys, t0 + 50 * ms);
-                assert_eq!(owner.session().state().camera.view(), cam0.view(),
-                    "pen Down without hover must restore camera before first pen dab (mode={mode:?}, two_finger={two_finger}, scale={scale})");
+                if two_finger {
+                    assert_eq!(owner.session().state().camera.view(), moved_cam.view(),
+                        "pen Down ends moving two-finger pinch with KeepView (mode={mode:?}, scale={scale})");
+                } else {
+                    assert_eq!(owner.session().state().camera.view(), cam0.view(),
+                        "pen Down without hover must restore single-finger pan before first pen dab (mode={mode:?}, scale={scale})");
+                }
                 send_pen(&mut owner, &mut norm, &mut router, PenPhase::Move, 0.5, [pen_pos_phys[0] + 40.0 * scale, pen_pos_phys[1]], t0 + 70 * ms);
                 send_pen(&mut owner, &mut norm, &mut router, PenPhase::Up, 0.0, [pen_pos_phys[0] + 40.0 * scale, pen_pos_phys[1]], t0 + 90 * ms);
                 owner.settle(32);
@@ -19131,7 +19158,14 @@ mod tests {
             let t0 = owner.clock.now_ns();
             let c0 = owner.session().state().camera.clone();
             let android = |owner: &mut super::fixture::OwnerFixture, router: &mut ctk_runtime::router::InputRouter, action, flags, pointers: &[(i32, i32, [f32; 2], u64)]| {
-                route_touch(owner, router, &sink, 1.0, ctk_android::finger_touch_inputs(action, flags, pointers));
+                for frame in ctk_android::finger_router_inputs(action, flags, 1.0, pointers) {
+                    router.handle(frame, |action| {
+                        if let RouterAction::ContentTouch(touches) = action {
+                            ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Touch(touches));
+                        }
+                    });
+                }
+                owner.turn();
             };
 
             android(&mut owner, &mut router, ACTION_DOWN, 0, &[(7, TOOL_TYPE_FINGER, [400.0, 350.0], t0 + 10 * ms)]);
@@ -19172,27 +19206,26 @@ mod tests {
                 (12, TOOL_TYPE_FINGER, [370.0, 330.0], t0 + 82 * ms),
                 (13, TOOL_TYPE_FINGER, [640.0, 390.0], t0 + 82 * ms),
             ]);
-            assert_eq!(owner.session().state().camera.view(), before_idx1_cancel.view(), "flagged nonzero pointer index cancel must leave survivor slot 12 alive");
+            assert_eq!(owner.session().state().camera.view(), before_idx1_cancel.view(), "flagged cancel on moving pair keeps view");
             android(&mut owner, &mut router, ACTION_MOVE, 0, &[
                 (12, TOOL_TYPE_FINGER, [335.0, 310.0], t0 + 90 * ms),
             ]);
-            assert_ne!(owner.session().state().camera.view(), before_idx1_cancel.view(), "survivor slot 12 must keep panning after nonzero index cancel");
-            assert_ne!(owner.session().state().camera.view(), c0.view());
+            assert_eq!(owner.session().state().camera.view(), before_idx1_cancel.view(), "survivor slot 12 does not pan after moving pair KeepView cancel");
             android(&mut owner, &mut router, ACTION_UP, FLAG_CANCELED, &[
                 (12, TOOL_TYPE_FINGER, [335.0, 310.0], t0 + 98 * ms),
             ]);
-            assert_eq!(owner.session().state().camera.view(), c0.view(), "flagged final ACTION_UP on survivor slot 12 must restore original view");
+            assert_eq!(owner.session().state().camera.view(), before_idx1_cancel.view(), "flagged final ACTION_UP on moving pair keeps view");
 
             android(&mut owner, &mut router, ACTION_DOWN, 0, &[(9, TOOL_TYPE_FINGER, [450.0, 400.0], t0 + 110 * ms)]);
             android(&mut owner, &mut router, ACTION_MOVE, 0, &[(9, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 130 * ms)]);
-            assert_ne!(owner.session().state().camera.view(), c0.view());
+            assert_ne!(owner.session().state().camera.view(), before_idx1_cancel.view());
             android(&mut owner, &mut router, ACTION_CANCEL, 0, &[(9, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 140 * ms)]);
-            assert_eq!(owner.session().state().camera.view(), c0.view(), "Android full ACTION_CANCEL must restore original view");
+            assert_eq!(owner.session().state().camera.view(), before_idx1_cancel.view(), "Android full ACTION_CANCEL must restore view before single-finger pan");
 
             android(&mut owner, &mut router, ACTION_DOWN, 0, &[(10, TOOL_TYPE_FINGER, [450.0, 400.0], t0 + 160 * ms)]);
             android(&mut owner, &mut router, ACTION_MOVE, 0, &[(10, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 180 * ms)]);
             let kept = owner.session().state().camera.clone();
-            assert_ne!(kept.view(), c0.view());
+            assert_ne!(kept.view(), before_idx1_cancel.view());
             android(&mut owner, &mut router, ACTION_UP, 0, &[(10, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 190 * ms)]);
             assert_eq!(owner.session().state().camera.view(), kept.view(), "Android ordinary ACTION_UP must keep moved view");
 

@@ -1003,10 +1003,10 @@ impl ContactArbiter {
         if !self.anchors.contains(&id) { self.anchors.push(id); }
     }
 
-    fn classify_active_touches(&mut self, cancel_outside: bool, geometry: PalmGeometry, touches: &[(u64, [f32; 2])], spare: impl Fn(u64) -> bool) -> Vec<(u64, PenTouchAction)> {
+    fn classify_active_touches(&mut self, cancel_outside: bool, geometry: PalmGeometry, touches: &[(u64, [f32; 2])], spare: impl Fn(u64) -> bool, keep_view: impl Fn(u64) -> bool) -> Vec<(u64, PenTouchAction)> {
         let mut actions = Vec::with_capacity(touches.len());
         for &(id, pos) in touches {
-            if self.in_palm_zone(pos, geometry) {
+            if !keep_view(id) && self.in_palm_zone(pos, geometry) {
                 self.anchor_touch(id);
                 actions.push((id, PenTouchAction::Cancel));
             } else if cancel_outside && !spare(id) {
@@ -1052,17 +1052,18 @@ impl ContactArbiter {
         };
         self.pen_hovering = true;
         self.record_pen_pose(pos, carried);
-        if entry { self.classify_active_touches(false, geometry, touches, |_| false) } else { Vec::new() }
+        if entry { self.classify_active_touches(false, geometry, touches, |_| false, |_| false) } else { Vec::new() }
     }
 
     pub fn on_pen_down(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
-        self.on_pen_down_with(tool_id, pos, tilt, geometry, touches, |_| false)
+        self.on_pen_down_with(tool_id, pos, tilt, geometry, touches, |_| false, |_| false)
     }
 
-    pub fn on_pen_down_with(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])], spare: impl Fn(u64) -> bool) -> Vec<(u64, PenTouchAction)> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_pen_down_with(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, geometry: PalmGeometry, touches: &[(u64, [f32; 2])], spare: impl Fn(u64) -> bool, keep_view: impl Fn(u64) -> bool) -> Vec<(u64, PenTouchAction)> {
         self.on_pen_event(tool_id, PointerPhase::Down, Some(pos), tilt, None);
         let allow_spare = !self.controls_ignored();
-        let actions = self.classify_active_touches(true, geometry, touches, |id| allow_spare && spare(id));
+        let actions = self.classify_active_touches(true, geometry, touches, |id| allow_spare && spare(id), keep_view);
         for &(id, act) in &actions {
             if act == PenTouchAction::Continue && let Some(i) = self.suppressed_touches.iter().position(|&k| k == id) {
                 self.suppressed_touches.swap_remove(i);

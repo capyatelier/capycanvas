@@ -405,7 +405,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiInput::Pointer { id, phase, kind, .. } if kind != PointerKind::Touch => {
                 if phase == ContactPhase::Down {
-                    let change = self.pinch_cancel(true)?;
+                    let change = if kind == PointerKind::Pen && self.pinch_live_edit() {
+                        self.pinch_commit_for_command()?
+                    } else {
+                        self.pinch_cancel(true)?
+                    };
                     reply.change = reply.change.merged(change);
                     self.withdraw_finger(reply)?;
                     self.finger.withdrawn = false;

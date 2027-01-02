@@ -22,7 +22,7 @@ mod shell;
 pub use display::{DisplayColor, current_display_color};
 pub use lifecycle::DrawableTarget;
 #[cfg(feature = "test-support")]
-pub use motion::finger_touch_inputs;
+pub use motion::finger_router_inputs;
 #[cfg(target_os = "android")]
 pub use host::{
     NativeWindow, OpenedFilesSink, forward_opened_files, gallery_has_saf_tree,

@@ -264,7 +264,7 @@ pub(crate) fn finger_samples(
     flags: i32,
     pointers: impl IntoIterator<Item = (i32, i32)>,
     samples: impl Fn(usize, Contact) -> Vec<Sample>,
-) -> Vec<(i32, ctk::PointerPhase, Sample)> {
+) -> Vec<(i32, ctk::PointerPhase, bool, Sample)> {
     let mut fingers = Vec::new();
     for (pointer, (id, tool_type)) in pointers.into_iter().enumerate() {
         let palm = match tool(tool_type) {
@@ -283,18 +283,31 @@ pub(crate) fn finger_samples(
         };
         let samples = samples(pointer, contact);
         let samples = if palm { &samples[samples.len().saturating_sub(1)..] } else { &samples[..] };
-        fingers.extend(samples.iter().map(|&sample| (id, phase, sample)));
+        fingers.extend(samples.iter().map(|&sample| (id, phase, palm, sample)));
     }
     fingers
 }
 
+pub(crate) fn split_finger_frames(scale: f32, items: impl IntoIterator<Item = (ctk_runtime::router::TouchInput, bool)>) -> Vec<RouterInput> {
+    let mut groups: Vec<(bool, Vec<ctk_runtime::router::TouchInput>)> = Vec::new();
+    for (contact, palm) in items {
+        if groups.last().is_some_and(|(p, _)| *p == palm) { groups.last_mut().unwrap().1.push(contact); }
+        else { groups.push((palm, vec![contact])); }
+    }
+    groups.into_iter().map(|(palm, mut contacts)| {
+        contacts.sort_by_key(|c| c.time.event_ns);
+        if palm { RouterInput::TouchPalmCancel { scale, contacts } } else { RouterInput::Touch { scale, contacts } }
+    }).collect()
+}
+
 #[cfg(any(test, feature = "test-support"))]
-pub fn finger_touch_inputs(
+pub fn finger_router_inputs(
     action: i32,
     flags: i32,
+    scale: f32,
     pointers: &[(i32, i32, [f32; 2], u64)],
-) -> Vec<ctk_runtime::router::TouchInput> {
-    finger_samples(
+) -> Vec<RouterInput> {
+    let items = finger_samples(
         action,
         flags,
         pointers.iter().map(|&(id, tool_type, _, _)| (id, tool_type)),
@@ -304,14 +317,17 @@ pub fn finger_touch_inputs(
         },
     )
     .into_iter()
-    .map(|(slot, phase, sample)| ctk_runtime::router::TouchInput {
-        slot,
-        phase,
-        position_logical: Some(sample.position),
-        press_grant: None,
-        time: ctk_runtime::router::InputTimestamp::same(sample.time_ns),
-    })
-    .collect()
+    .map(|(slot, phase, palm, sample)| (
+        ctk_runtime::router::TouchInput {
+            slot,
+            phase,
+            position_logical: Some(sample.position),
+            press_grant: None,
+            time: ctk_runtime::router::InputTimestamp::same(sample.time_ns),
+        },
+        palm,
+    ));
+    split_finger_frames(scale, items)
 }
 
 pub(crate) fn has_press_down(action: i32, button_state: i32, tool_types: impl IntoIterator<Item = i32>) -> bool {
@@ -781,19 +797,19 @@ mod tests {
             let x = 100. * pointer as f32;
             vec![at(x, 4), at(x + 1., 8)]
         });
-        assert_eq!(fingers.iter().map(|&(slot, phase, sample)| (slot, phase, sample.position[0], sample.time_ns / 1_000_000)).collect::<Vec<_>>(),
-            [(7, ctk::PointerPhase::Move, 0., 4), (7, ctk::PointerPhase::Move, 1., 8), (9, ctk::PointerPhase::Move, 100., 4), (9, ctk::PointerPhase::Move, 101., 8)]);
+        assert_eq!(fingers.iter().map(|&(slot, phase, palm, sample)| (slot, phase, palm, sample.position[0], sample.time_ns / 1_000_000)).collect::<Vec<_>>(),
+            [(7, ctk::PointerPhase::Move, false, 0., 4), (7, ctk::PointerPhase::Move, false, 1., 8), (9, ctk::PointerPhase::Move, false, 100., 4), (9, ctk::PointerPhase::Move, false, 101., 8)]);
         let pointer_down = ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT);
         let down = finger_samples(pointer_down, 0, [(7, 1), (9, 1)], |pointer, _| vec![at(100. * pointer as f32, 12)]);
-        assert_eq!(down.iter().map(|&(slot, phase, _)| (slot, phase)).collect::<Vec<_>>(), [(9, ctk::PointerPhase::Down)]);
+        assert_eq!(down.iter().map(|&(slot, phase, palm, _)| (slot, phase, palm)).collect::<Vec<_>>(), [(9, ctk::PointerPhase::Down, false)]);
     }
 
     #[test]
     fn mob_5_a_palm_cancels_its_contact_and_mouse_wheels_and_buttons_convert() {
         let at = |ms: u64| Sample { position: [5., 6.], pressure: 1., tilt: [0.; 2], distance: 0., time_ns: ms * 1_000_000 };
         let palm = finger_samples(ACTION_MOVE, 0, [(7, 1), (8, TOOL_TYPE_PALM)], |_, _| vec![at(1), at(2)]);
-        assert_eq!(palm.iter().map(|&(slot, phase, sample)| (slot, phase, sample.time_ns)).collect::<Vec<_>>(),
-            [(7, ctk::PointerPhase::Move, 1_000_000), (7, ctk::PointerPhase::Move, 2_000_000), (8, ctk::PointerPhase::Cancel, 2_000_000)]);
+        assert_eq!(palm.iter().map(|&(slot, phase, is_palm, sample)| (slot, phase, is_palm, sample.time_ns)).collect::<Vec<_>>(),
+            [(7, ctk::PointerPhase::Move, false, 1_000_000), (7, ctk::PointerPhase::Move, false, 2_000_000), (8, ctk::PointerPhase::Cancel, true, 2_000_000)]);
         assert_eq!(wheel(ACTION_SCROLL, [0.0, 1.0]), Some(ScrollMotion::wheel([0, -120])), "a wheel turned away scrolls up");
         assert_eq!(wheel(ACTION_SCROLL, [-0.5, 0.0]), Some(ScrollMotion::wheel([-60, 0])));
         assert_eq!(wheel(ACTION_HOVER_MOVE, [0.0, 1.0]), None);
@@ -883,7 +899,7 @@ mod tests {
 
     #[test]
     fn android_palm_and_canceled_motion_cases_route_as_rollback_cancellations() {
-        use ctk_runtime::router::{ContentTouch, InputRouter, RouterAction, RouterInput, TouchCancelReason, TouchInput};
+        use ctk_runtime::router::{ContentTouch, InputRouter, RouterAction, RouterInput, TouchCancelReason};
         use ctk_runtime::state::{CompMsg, CompSender, RuntimeCore, ShellUiSender};
         use std::sync::{Arc, mpsc};
 
@@ -901,9 +917,9 @@ mod tests {
             CompSender::new(comp_tx, Arc::new(NoopWaker)),
             ShellUiSender::from_channel(ui_tx),
         );
-        let feed = |router: &mut InputRouter, contacts: Vec<TouchInput>| -> Vec<ContentTouch> {
+        let feed = |router: &mut InputRouter, inputs: Vec<RouterInput>| -> Vec<ContentTouch> {
             let mut out = Vec::new();
-            if let Some(frame) = RouterInput::touch_frame(1.0, contacts) {
+            for frame in inputs {
                 router.handle(frame, |action| {
                     if let RouterAction::ContentTouch(touches) = action {
                         out.extend(touches);
@@ -914,43 +930,51 @@ mod tests {
         };
         let ms = 1_000_000u64;
 
-        let d1 = feed(&mut router, finger_touch_inputs(ACTION_DOWN, 0, &[(7, 1, [300., 300.], 10 * ms)]));
-        let d2 = feed(&mut router, finger_touch_inputs(ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT), 0, &[(7, 1, [300., 300.], 12 * ms), (8, 1, [500., 300.], 12 * ms)]));
+        let d1 = feed(&mut router, finger_router_inputs(ACTION_DOWN, 0, 1.0, &[(7, 1, [300., 300.], 10 * ms)]));
+        let d2 = feed(&mut router, finger_router_inputs(ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT), 0, 1.0, &[(7, 1, [300., 300.], 12 * ms), (8, 1, [500., 300.], 12 * ms)]));
         assert_eq!((d1.len(), d2.len()), (1, 1));
         let (id7, id8) = (d1[0].id, d2[0].id);
 
-        let moved = feed(&mut router, finger_touch_inputs(ACTION_MOVE, 0, &[(7, 1, [320., 300.], 16 * ms), (8, 1, [510., 300.], 16 * ms)]));
+        let moved = feed(&mut router, finger_router_inputs(ACTION_MOVE, 0, 1.0, &[(7, 1, [320., 300.], 16 * ms), (8, 1, [510., 300.], 16 * ms)]));
         assert_eq!(moved.len(), 2);
 
-        let palm = feed(&mut router, finger_touch_inputs(ACTION_MOVE, 0, &[(7, 1, [330., 300.], 20 * ms), (8, TOOL_TYPE_PALM, [520., 300.], 20 * ms)]));
+        let palm = feed(&mut router, finger_router_inputs(ACTION_MOVE, 0, 1.0, &[(7, 1, [330., 300.], 20 * ms), (8, TOOL_TYPE_PALM, [520., 300.], 20 * ms)]));
         assert!(palm.iter().any(|t| t.id == id7 && t.phase == ctk::PointerPhase::Move));
         assert!(palm.iter().any(|t| t.id == id8 && t.phase == ctk::PointerPhase::Cancel && t.cancel_reason == TouchCancelReason::Rollback));
 
-        let canceled_final_up = feed(&mut router, finger_touch_inputs(ACTION_UP, FLAG_CANCELED, &[(7, 1, [340., 300.], 30 * ms)]));
+        let canceled_final_up = feed(&mut router, finger_router_inputs(ACTION_UP, FLAG_CANCELED, 1.0, &[(7, 1, [340., 300.], 30 * ms)]));
         assert_eq!(canceled_final_up.len(), 1);
         assert_eq!((canceled_final_up[0].id, canceled_final_up[0].phase, canceled_final_up[0].cancel_reason), (id7, ctk::PointerPhase::Cancel, TouchCancelReason::Rollback));
 
-        let p1 = feed(&mut router, finger_touch_inputs(ACTION_DOWN, 0, &[(12, 1, [300., 300.], 35 * ms)]));
-        let p2 = feed(&mut router, finger_touch_inputs(ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT), 0, &[(12, 1, [300., 300.], 37 * ms), (13, 1, [500., 300.], 37 * ms)]));
-        let flagged_idx1 = feed(&mut router, finger_touch_inputs(ACTION_POINTER_UP | (1 << ACTION_POINTER_INDEX_SHIFT), FLAG_CANCELED, &[(12, 1, [310., 300.], 42 * ms), (13, 1, [510., 300.], 42 * ms)]));
+        let p1 = feed(&mut router, finger_router_inputs(ACTION_DOWN, 0, 1.0, &[(12, 1, [300., 300.], 35 * ms)]));
+        let p2 = feed(&mut router, finger_router_inputs(ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT), 0, 1.0, &[(12, 1, [300., 300.], 37 * ms), (13, 1, [500., 300.], 37 * ms)]));
+        let flagged_idx1 = feed(&mut router, finger_router_inputs(ACTION_POINTER_UP | (1 << ACTION_POINTER_INDEX_SHIFT), FLAG_CANCELED, 1.0, &[(12, 1, [310., 300.], 42 * ms), (13, 1, [510., 300.], 42 * ms)]));
         assert_eq!(flagged_idx1.len(), 1);
         assert_eq!((flagged_idx1[0].id, flagged_idx1[0].phase, flagged_idx1[0].cancel_reason), (p2[0].id, ctk::PointerPhase::Cancel, TouchCancelReason::Rollback));
-        let survivor_up = feed(&mut router, finger_touch_inputs(ACTION_UP, FLAG_CANCELED, &[(12, 1, [320., 300.], 46 * ms)]));
+        let survivor_up = feed(&mut router, finger_router_inputs(ACTION_UP, FLAG_CANCELED, 1.0, &[(12, 1, [320., 300.], 46 * ms)]));
         assert_eq!(survivor_up.len(), 1);
         assert_eq!((survivor_up[0].id, survivor_up[0].phase, survivor_up[0].cancel_reason), (p1[0].id, ctk::PointerPhase::Cancel, TouchCancelReason::Rollback));
 
-        let d3 = feed(&mut router, finger_touch_inputs(ACTION_DOWN, 0, &[(9, 1, [400., 300.], 50 * ms)]));
-        let cancel_all = feed(&mut router, finger_touch_inputs(ACTION_CANCEL, 0, &[(9, 1, [420., 300.], 60 * ms)]));
+        let mp1 = feed(&mut router, finger_router_inputs(ACTION_DOWN, 0, 1.0, &[(22, 1, [300., 300.], 47 * ms)]));
+        let mp2 = feed(&mut router, finger_router_inputs(ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT), 0, 1.0, &[(22, 1, [300., 300.], 47 * ms), (23, 1, [500., 300.], 47 * ms)]));
+        let _ = feed(&mut router, finger_router_inputs(ACTION_MOVE, 0, 1.0, &[(22, 1, [330., 300.], 48 * ms), (23, 1, [540., 300.], 48 * ms)]));
+        let cancel_first = feed(&mut router, finger_router_inputs(ACTION_POINTER_UP | (1 << ACTION_POINTER_INDEX_SHIFT), FLAG_CANCELED, 1.0, &[(22, 1, [330., 300.], 49 * ms), (23, 1, [540., 300.], 49 * ms)]));
+        assert_eq!((cancel_first[0].id, cancel_first[0].phase, cancel_first[0].cancel_reason), (mp2[0].id, ctk::PointerPhase::Cancel, TouchCancelReason::KeepView));
+        let cancel_second = feed(&mut router, finger_router_inputs(ACTION_UP, FLAG_CANCELED, 1.0, &[(22, 1, [330., 300.], 49 * ms)]));
+        assert_eq!((cancel_second[0].id, cancel_second[0].phase, cancel_second[0].cancel_reason), (mp1[0].id, ctk::PointerPhase::Cancel, TouchCancelReason::KeepView));
+
+        let d3 = feed(&mut router, finger_router_inputs(ACTION_DOWN, 0, 1.0, &[(9, 1, [400., 300.], 50 * ms)]));
+        let cancel_all = feed(&mut router, finger_router_inputs(ACTION_CANCEL, 0, 1.0, &[(9, 1, [420., 300.], 60 * ms)]));
         assert_eq!(cancel_all.len(), 1);
         assert_eq!((cancel_all[0].id, cancel_all[0].phase, cancel_all[0].cancel_reason), (d3[0].id, ctk::PointerPhase::Cancel, TouchCancelReason::Rollback));
 
-        let d4 = feed(&mut router, finger_touch_inputs(ACTION_DOWN, 0, &[(10, 1, [400., 300.], 70 * ms)]));
-        let up = feed(&mut router, finger_touch_inputs(ACTION_UP, 0, &[(10, 1, [440., 300.], 80 * ms)]));
+        let d4 = feed(&mut router, finger_router_inputs(ACTION_DOWN, 0, 1.0, &[(10, 1, [400., 300.], 70 * ms)]));
+        let up = feed(&mut router, finger_router_inputs(ACTION_UP, 0, 1.0, &[(10, 1, [440., 300.], 80 * ms)]));
         assert_eq!(up.len(), 1);
         assert_eq!((up[0].id, up[0].phase), (d4[0].id, ctk::PointerPhase::Up));
 
-        let d5 = feed(&mut router, finger_touch_inputs(ACTION_DOWN, 0, &[(11, 1, [400., 300.], 90 * ms)]));
-        let replaced = feed(&mut router, finger_touch_inputs(ACTION_DOWN, 0, &[(11, 1, [450., 300.], 100 * ms)]));
+        let d5 = feed(&mut router, finger_router_inputs(ACTION_DOWN, 0, 1.0, &[(11, 1, [400., 300.], 90 * ms)]));
+        let replaced = feed(&mut router, finger_router_inputs(ACTION_DOWN, 0, 1.0, &[(11, 1, [450., 300.], 100 * ms)]));
         assert_eq!(replaced.len(), 2);
         assert_eq!((replaced[0].id, replaced[0].phase, replaced[0].cancel_reason), (d5[0].id, ctk::PointerPhase::Cancel, TouchCancelReason::Rollback));
         assert_eq!(replaced[1].phase, ctk::PointerPhase::Down);
@@ -1030,7 +1054,7 @@ mod tests {
             let fingers = finger_samples(action, 0, [(0, 1)], |_, _| vec![sample]);
             let contacts: Vec<_> = fingers
                 .into_iter()
-                .map(|(slot, phase, s)| TouchInput {
+                .map(|(slot, phase, _, s)| TouchInput {
                     slot,
                     phase,
                     position_logical: Some(s.position),
@@ -1304,7 +1328,7 @@ mod tests {
         assert!(next_down.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: ctk::PointerPhase::Down, .. })), "next press after mismatch cancel must draw normally");
         let _ = feed_mouse(&mut router, 1, 1, ACTION_UP, 0, [300.0, 300.0], 90, None);
 
-        let down_touch = RouterInput::touch_frame(1.0, finger_touch_inputs(ACTION_DOWN, 0, &[(0, 1, [556.0, 1017.0], 100)])).unwrap();
+        let down_touch = finger_router_inputs(ACTION_DOWN, 0, 1.0, &[(0, 1, [556.0, 1017.0], 100)]).pop().unwrap();
         router.handle_pinned(down_touch, Some(&s2), |_| {});
         let mut touch_mismatch = Vec::new();
         assert!(!rotation_matches(3, 1));
@@ -1556,7 +1580,7 @@ mod tests {
                     }
                 }
                 let fingers: Vec<_> = event.active_pointers().iter().map(|p| (p.id, p.tool_type, p.position, time_ns)).collect();
-                inputs.extend(RouterInput::touch_frame(1.0, finger_touch_inputs(event.action, event.flags, &fingers)));
+                inputs.extend(finger_router_inputs(event.action, event.flags, 1.0, &fingers));
                 let mut actions = Vec::new();
                 for input in inputs {
                     self.router.handle_pinned(input, pin.as_ref().map(PinnedPresentation::snapshot), |action| actions.push(action));

@@ -11,7 +11,7 @@ pub use edge::{
 };
 pub use motion::{
     Axis, PairMotion, QUICK_PINCH_IN_MAX, QUICK_PINCH_LIFT_NS, QUICK_PINCH_MAX_NS,
-    QUICK_PINCH_MAX_SIN_TURN, QUICK_PINCH_OUT_MIN, ScaleQuickPinch, Transform,
+    QUICK_PINCH_MAX_SIN_TURN, QUICK_PINCH_OUT_MIN, ScaleQuickPinch, Transform, TransformAccum,
 };
 pub use surfaces::{
     CanvasSurfacePlan, DismissPhase, PopupDecision, PopupPressState, SteerKey, SteerKeys, SteerTarget, SurfaceDecision,
@@ -264,22 +264,6 @@ pub enum ControlMotion { Eligible, Left, Drag(Axis), Suppressed }
 
 #[derive(Clone, Copy)]
 enum SampleGate { Free(bool), Control(ControlMotion) }
-
-#[derive(Clone, Copy, Debug)]
-struct TransformAccum {
-    pan: [f64; 2],
-    zoom: f64,
-    rotation: f64,
-}
-impl Default for TransformAccum {
-    fn default() -> Self { Self { pan: [0.0; 2], zoom: 1.0, rotation: 0.0 } }
-}
-impl TransformAccum {
-    fn ending_at(self, to: [f32; 2]) -> Transform {
-        let from = [0, 1].map(|axis| (f64::from(to[axis]) - self.pan[axis]) as f32);
-        Transform { from, to, scale: self.zoom as f32, rotation: self.rotation as f32 }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Joinable { Nothing, Transform, AnyChord }
@@ -563,26 +547,19 @@ impl Contacts {
         }
         if let Some([a, b]) = self.driving_indices() {
             if self.chord.three_finger_gesture() || (index != a && index != b) { return None; }
-            let step = motion::reduce_transform([
+            let pair = [
                 (if a == index { previous } else { self.points[a].position }, self.points[a].position),
                 (if b == index { previous } else { self.points[b].position }, self.points[b].position),
-            ])?;
+            ];
             if self.chord.disposition == Disposition::Accepted(Intent::Transform) {
+                let step = motion::reduce_transform(pair)?;
                 if step.transform.is_non_identity() { self.transform = Some(step.transform); }
                 return None;
             }
-            self.chord.accum.pan[0] += step.pan[0];
-            self.chord.accum.pan[1] += step.pan[1];
-            self.chord.accum.zoom *= step.scale;
-            self.chord.accum.rotation += step.rotation;
-            let slop = f64::from(policy.slop);
-            let pan_motion = self.chord.accum.pan[0].hypot(self.chord.accum.pan[1]);
-            let zoom_motion = (1.0 - self.chord.accum.zoom).abs() * step.prev_radius;
-            let rotation_motion = self.chord.accum.rotation.abs() * step.prev_radius;
-            if pan_motion > slop || zoom_motion > slop || rotation_motion > slop {
+            if let Some(transform) = self.chord.accum.step(pair, policy.slop) {
                 self.chord.disposition = Disposition::Accepted(Intent::Transform);
                 self.chord.hold_ns = None;
-                self.transform = Some(self.chord.accum.ending_at(step.transform.to));
+                self.transform = Some(transform);
                 return Some(Intent::Transform);
             }
             return None;

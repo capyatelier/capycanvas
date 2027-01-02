@@ -588,7 +588,9 @@ fn pinch_lifecycle_quick_pinch_crossing_survivor_third_finger_and_cancel() {
         finger_sample(&mut s, 40, ContactPhase::Move, p1[0], 160);
         finger_sample(&mut s, 41, ContactPhase::Move, p1[1], 165);
         finger_frames(&mut s, 170);
-        assert_ne!(s.operation.quad(), quad0);
+        let moved_quad = s.operation.quad();
+        assert_ne!(moved_quad, quad0);
+        let undo_before = s.engine.undo_len();
         match cancel_mode {
             0 => {
                 finger_sample(&mut s, 41, ContactPhase::Cancel, p1[1], 200);
@@ -617,7 +619,15 @@ fn pinch_lifecycle_quick_pinch_crossing_survivor_third_finger_and_cancel() {
             }
         }
         finger_frames(&mut s, 260);
-        assert_eq!(s.operation.quad(), quad0, "cancel_mode={cancel_mode}: rolls back pinch");
+        if cancel_mode == 2 {
+            assert_eq!(s.operation.quad(), moved_quad, "pen Down commits moved element pinch at last shown pose");
+            assert_eq!(s.engine.undo_len(), undo_before, "ScaleRotate transform step stays open until applied");
+            assert!(s.command(CommandId::Undo).enabled);
+            invoke(&mut s, CommandId::Undo);
+            assert_eq!(s.operation.quad(), quad0, "one Undo reverses the pen-committed element pinch");
+        } else {
+            assert_eq!(s.operation.quad(), quad0, "cancel_mode={cancel_mode}: rolls back pinch");
+        }
         if cancel_mode < 4 {
             assert_eq!(s.state.camera.view(), cam0, "cancel_mode={cancel_mode}: camera stays put");
         }
@@ -2070,8 +2080,8 @@ fn pinch_rule_b_snapshot_restores_style_queue_empty_box_and_late_layout() {
     finger_sample(&mut s, 20, ContactPhase::Move, q_e[0], 240);
     finger_sample(&mut s, 21, ContactPhase::Move, q_e[1], 245);
     finger_frames(&mut s, 250);
-    s.input(UiInput::Pointer { id: 99, phase: ContactPhase::Down, kind: PointerKind::Pen, button: PointerButton::Primary, position: [in_e[0], in_e[1]], time_ns: 280_000_000 }).unwrap();
-    s.input(UiInput::Pointer { id: 99, phase: ContactPhase::Up, kind: PointerKind::Pen, button: PointerButton::Primary, position: [in_e[0], in_e[1]], time_ns: 290_000_000 }).unwrap();
+    finger_sample(&mut s, 20, ContactPhase::Cancel, q_e[0], 280);
+    finger_sample(&mut s, 21, ContactPhase::Cancel, q_e[1], 290);
     lay_out(&mut s);
     let (_, ec_after) = s.active_text_box().unwrap();
     let w_after = (ec_after[1][0] - ec_after[0][0]).hypot(ec_after[1][1] - ec_after[0][1]);
@@ -2128,9 +2138,11 @@ fn pinch_rule_c_typing_commits_pinch_save_refuses_and_late_layout_dropped() {
     assert!(s.take_text_layout().is_none(), "no text layout asked while typing.pinch is set");
     s.input(UiInput::Pointer { id: 90, phase: ContactPhase::Down, kind: PointerKind::Pen, button: PointerButton::Primary, position: p0[0], time_ns: 200_000_000 }).unwrap();
     s.input(UiInput::Pointer { id: 90, phase: ContactPhase::Up, kind: PointerKind::Pen, button: PointerButton::Primary, position: p0[0], time_ns: 210_000_000 }).unwrap();
-    assert_eq!(open_text_placement(&s), pl0);
+    assert_ne!(open_text_placement(&s), pl0);
     assert!(s.command(CommandId::SaveDocument).enabled);
     assert!(s.capture_session().is_ok());
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(open_text_placement(&s), pl0);
 
     let mut s = open_box_for_steady_test("KRAKOOM", TextFlow::Horizontal, [180., 200.], [560., 340.], 48.);
     s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
@@ -2661,4 +2673,90 @@ fn ink_vector_pinch_mirror_leave_copy_anchor_move_and_overlap_sharing() {
             assert_eq!(Arc::as_ptr(fp_ip), a_ip_ptr, "pinch and mirror of original and copy share InkProfile Arc");
         }
     }
+}
+
+#[test]
+fn keep_view_cancel_and_pen_down_commit_moved_element_pinch_once_without_tap_or_undo() {
+    use layer_core::authored::vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Stroke, Style, Subpath};
+    use layer_core::color::{RgbColor, RgbSpace};
+    let make_session = || {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+        invoke(&mut s, CommandId::FitCanvas);
+        s.state.settings.finger_drawing = FingerDrawing::Object;
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let rect_anchors = [[120., 120.], [340., 120.], [340., 320.], [120., 320.]].map(Anchor::corner);
+        let stroke = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, [0., 0., 0., 1.]).unwrap()), 8.0);
+        let path = PathItem::new(
+            ItemId(7),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&rect_anchors, true)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])),
+        );
+        put_paths(&mut s, layer, vec![path]);
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [ItemId(7)].into()).unwrap();
+        (s, layer)
+    };
+
+    let (mut ref_s, ref_layer) = make_session();
+    let b0 = ref_s.engine.document().scene().vector_layer(ref_layer).unwrap().item_bounds(ItemId(7)).unwrap();
+    let p0 = vector_inside_pair(&ref_s);
+    let moved = rotate_pair(p0, 1.5, 12_f32.to_radians(), [25., -15.]);
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
+        s.input_inner(
+            pointer_input(id, phase, PointerKind::Touch, PointerButton::Primary, pos, 1_000_000_000 + ms * 1_000_000),
+            reason,
+            &[],
+        ).unwrap();
+    };
+    touch(&mut ref_s, 10, ContactPhase::Down, p0[0], 100, TouchCancelReason::Rollback);
+    touch(&mut ref_s, 11, ContactPhase::Down, p0[1], 110, TouchCancelReason::Rollback);
+    touch(&mut ref_s, 10, ContactPhase::Move, moved[0], 150, TouchCancelReason::Rollback);
+    touch(&mut ref_s, 11, ContactPhase::Move, moved[1], 155, TouchCancelReason::Rollback);
+    finger_frames(&mut ref_s, 160);
+    touch(&mut ref_s, 10, ContactPhase::Up, moved[0], 170, TouchCancelReason::Rollback);
+    touch(&mut ref_s, 11, ContactPhase::Up, moved[1], 175, TouchCancelReason::Rollback);
+    finger_frames(&mut ref_s, 200);
+    let expected = ref_s.engine.document().scene().vector_layer(ref_layer).unwrap().item_bounds(ItemId(7)).unwrap();
+    assert_ne!(expected, b0);
+
+    let (mut s, layer) = make_session();
+    let cam0 = s.state.camera.view();
+    let undo0 = s.engine.undo_len();
+    touch(&mut s, 10, ContactPhase::Down, p0[0], 100, TouchCancelReason::Rollback);
+    touch(&mut s, 11, ContactPhase::Down, p0[1], 110, TouchCancelReason::Rollback);
+    touch(&mut s, 10, ContactPhase::Move, moved[0], 150, TouchCancelReason::Rollback);
+    touch(&mut s, 11, ContactPhase::Move, moved[1], 155, TouchCancelReason::Rollback);
+    finger_frames(&mut s, 160);
+    assert!(s.pinch_live_edit());
+    touch(&mut s, 10, ContactPhase::Cancel, moved[0], 170, TouchCancelReason::KeepView);
+    touch(&mut s, 11, ContactPhase::Move, [moved[1][0] + 60., moved[1][1] + 40.], 180, TouchCancelReason::Rollback);
+    touch(&mut s, 11, ContactPhase::Cancel, [moved[1][0] + 60., moved[1][1] + 40.], 190, TouchCancelReason::KeepView);
+    finger_frames(&mut s, 200);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(ItemId(7)).unwrap(), expected,
+        "KeepView cancel keeps element where last shown, identical to lifting");
+    assert_eq!(s.engine.undo_len(), undo0 + 1, "exactly one undo step on KeepView cancel");
+    assert_eq!(s.state.camera.view(), cam0, "surviving finger never pans camera");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(ItemId(7)).unwrap(), b0);
+
+    let (mut sp, layer_p) = make_session();
+    let undop0 = sp.engine.undo_len();
+    touch(&mut sp, 20, ContactPhase::Down, p0[0], 100, TouchCancelReason::Rollback);
+    touch(&mut sp, 21, ContactPhase::Down, p0[1], 110, TouchCancelReason::Rollback);
+    touch(&mut sp, 20, ContactPhase::Move, moved[0], 150, TouchCancelReason::Rollback);
+    touch(&mut sp, 21, ContactPhase::Move, moved[1], 155, TouchCancelReason::Rollback);
+    finger_frames(&mut sp, 160);
+    assert!(sp.pinch_live_edit());
+    sp.input(pointer_input(99, ContactPhase::Down, PointerKind::Pen, PointerButton::Primary, [10., 10.], 1_170_000_000)).unwrap();
+    sp.input(pointer_input(99, ContactPhase::Up, PointerKind::Pen, PointerButton::Primary, [10., 10.], 1_190_000_000)).unwrap();
+    touch(&mut sp, 20, ContactPhase::Up, moved[0], 200, TouchCancelReason::Rollback);
+    touch(&mut sp, 21, ContactPhase::Up, moved[1], 205, TouchCancelReason::Rollback);
+    finger_frames(&mut sp, 210);
+    assert_eq!(sp.engine.document().scene().vector_layer(layer_p).unwrap().item_bounds(ItemId(7)).unwrap(), expected,
+        "pen down commits moved element pinch at last shown pose");
+    assert_eq!(sp.engine.undo_len(), undop0 + 1, "exactly one undo step on pen down");
+    invoke(&mut sp, CommandId::Undo);
+    assert_eq!(sp.engine.document().scene().vector_layer(layer_p).unwrap().item_bounds(ItemId(7)).unwrap(), b0);
 }

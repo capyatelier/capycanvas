@@ -3876,3 +3876,28 @@ fn apple_pencil_absent_without_fact_and_settings_round_trip_every_platform() {
         assert!(!restored.gestures.contains_key(PENCIL_DOUBLE_TAP_TRIGGER) && !restored.gestures.contains_key(PENCIL_SQUEEZE_TRIGGER), "{bad}");
     }
 }
+
+#[test]
+fn keep_view_cancel_on_canvas_pinch_keeps_view_and_stops_surviving_finger_from_panning_or_undoing() {
+    let vp = [1000.0, 1000.0];
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
+        s.canvas_touch(id, phase, pos, vp, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+    };
+    let mut s = painted_session();
+    s.state.settings.finger_drawing = FingerDrawing::Off;
+    let cp0 = s.engine.checkpoint();
+    let cam0 = s.state.camera.clone();
+    touch(&mut s, 1, ContactPhase::Down, [350., 400.], 10, TouchCancelReason::Rollback);
+    touch(&mut s, 2, ContactPhase::Down, [550., 400.], 15, TouchCancelReason::Rollback);
+    touch(&mut s, 1, ContactPhase::Move, [300., 360.], 30, TouchCancelReason::Rollback);
+    touch(&mut s, 2, ContactPhase::Move, [620., 450.], 35, TouchCancelReason::Rollback);
+    let moved = s.state.camera.clone();
+    assert_ne!(moved.view(), cam0.view());
+    touch(&mut s, 1, ContactPhase::Cancel, [300., 360.], 40, TouchCancelReason::KeepView);
+    touch(&mut s, 2, ContactPhase::Move, [720., 550.], 50, TouchCancelReason::Rollback);
+    assert_eq!(s.state.camera.view(), moved.view(), "surviving finger does not pan after KeepView cancel");
+    touch(&mut s, 2, ContactPhase::Cancel, [720., 550.], 60, TouchCancelReason::KeepView);
+    assert_eq!(s.state.camera.view(), moved.view(), "canvas stays at last position after both pointers cancel");
+    assert_eq!(s.engine.checkpoint(), cp0, "no undo gesture fires from a canceled pair");
+    assert!(!s.animating_view(), "no quick-pinch or momentum animation starts from a canceled pair");
+}

@@ -1663,7 +1663,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
                 ContactPhase::Cancel if self.pinch_owns_touch() && self.touch.contacts.drives(id) => {
-                    let change = self.pinch_cancel(true)?;
+                    let change = if cancel_reason == TouchCancelReason::KeepView {
+                        self.pinch_commit_for_command()?
+                    } else {
+                        self.pinch_cancel(true)?
+                    };
                     reply.change = reply.change.merged(change);
                 }
                 _ => {}
@@ -1686,6 +1690,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => None,
         };
         let gesture = self.recognize_touch_gesture(&input);
+        if matches!(input, UiInput::Pointer { phase: ContactPhase::Cancel, kind: PointerKind::Touch, .. })
+            && cancel_reason == TouchCancelReason::KeepView
+            && self.touch.contacts.active()
+        {
+            self.touch.cancel_navigation();
+        }
         if self.touch.contacts.motion_withdrawn() && self.pinch_owns_touch() {
             let change = self.pinch_cancel(false)?;
             reply.change = reply.change.merged(change);

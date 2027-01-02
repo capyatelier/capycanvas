@@ -119,6 +119,36 @@ impl Transform {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TransformAccum {
+    pan: [f64; 2],
+    zoom: f64,
+    rotation: f64,
+}
+impl Default for TransformAccum {
+    fn default() -> Self { Self { pan: [0.0; 2], zoom: 1.0, rotation: 0.0 } }
+}
+impl TransformAccum {
+    pub fn step(&mut self, pair: [(Point, Point); 2], slop: f32) -> Option<Transform> {
+        let step = reduce_transform(pair)?;
+        self.pan[0] += step.pan[0];
+        self.pan[1] += step.pan[1];
+        self.zoom *= step.scale;
+        self.rotation += step.rotation;
+        let slop = f64::from(slop);
+        let pan_motion = self.pan[0].hypot(self.pan[1]);
+        let zoom_motion = (1.0 - self.zoom).abs() * step.prev_radius;
+        let rotation_motion = self.rotation.abs() * step.prev_radius;
+        (pan_motion > slop || zoom_motion > slop || rotation_motion > slop)
+            .then(|| self.ending_at(step.transform.to))
+    }
+
+    fn ending_at(self, to: Point) -> Transform {
+        let from = [0, 1].map(|axis| (f64::from(to[axis]) - self.pan[axis]) as f32);
+        Transform { from, to, scale: self.zoom as f32, rotation: self.rotation as f32 }
+    }
+}
+
 pub(super) struct TransformStep {
     pub transform: Transform,
     pub prev_radius: f64,
