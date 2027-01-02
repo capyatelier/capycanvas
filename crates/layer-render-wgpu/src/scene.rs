@@ -286,6 +286,17 @@ fn material_compute(jobs:&[Job],index:usize,unit_ends:&[usize])->bool {
 }
 #[derive(Default)]
 struct Touched {first_read:Option<usize>,stamped:bool,writes:Vec<(usize,PixelRect)>}
+fn overwritten_clear(jobs: &[Job], i: usize, unit_ends: &[usize]) -> bool {
+    let Job::Clear(target, _) = &jobs[i] else { return false; };
+    if !same_unit(unit_ends, i, i + 1) { return false; }
+    if matches!(jobs.get(i + 1), Some(Job::Fold(fold)) if fold.absorbs(target)) { return true; }
+    jobs.get(i + 1).is_some_and(|next|
+        matches!(next, Job::StampResolve(job) if job.output == *target)
+        || (matches!(next, Job::Draw { target: next, .. } | Job::Effect { target: next, .. }
+            | Job::Watercolor { target: next, .. } if next == target)
+        && (!is_compute(next) || matches!(next, Job::Draw { data, .. } | Job::Effect { data, .. }
+            if data[..2] == [0., 0.] && data[2..4] == data[4..6]))))
+}
 #[allow(clippy::mutable_key_type)]
 fn material_run_end(jobs:&[Job],start:usize,unit_ends:&[usize])->usize {
     let mut touched=std::collections::BTreeMap::<&wgpu::Texture,Touched>::new();
@@ -300,8 +311,7 @@ fn material_run_end(jobs:&[Job],start:usize,unit_ends:&[usize])->usize {
         let ends=index>start && match &jobs[index] {
             Job::Publish {..}=>!unit_ends.is_empty(),
             Job::DecodedTile(pending)=>touched.get(pending.texture.raw()).is_some_and(|earlier|earlier.first_read.is_some()),
-            Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..} | Job::StampResolve(_)))
-                || !same_unit(unit_ends,index,index+1) || !material_compute(jobs,index+1,unit_ends) || conflicts(&touched,index+1),
+            Job::Clear(..)=>!overwritten_clear(jobs,index,unit_ends) || !material_compute(jobs,index+1,unit_ends) || conflicts(&touched,index+1),
             _=>!material_compute(jobs,index,unit_ends) || conflicts(&touched,index),
         };
         if ends {return index;}
@@ -3152,25 +3162,14 @@ impl Scene {
                 self.pack_records(jobs,float_depth,job_grid,|offset,record|mapped.slice(offset..offset+RECORD_BYTES).copy_from_slice(record));
             })?;
         }
-        let overwritten_clear = |i: usize| {
-            let Job::Clear(target, _) = &jobs[i] else { return false; };
-            if !same_unit(unit_ends, i, i + 1) { return false; }
-            if matches!(jobs.get(i + 1), Some(Job::Fold(fold)) if fold.absorbs(target)) { return true; }
-            jobs.get(i + 1).is_some_and(|next|
-                matches!(next, Job::StampResolve(job) if job.output == *target)
-                || (matches!(next, Job::Draw { target: next, .. } | Job::Effect { target: next, .. }
-                    | Job::Watercolor { target: next, .. } if next == target)
-                && (!is_compute(next) || matches!(next, Job::Draw { data, .. } | Job::Effect {data,..}
-                    if data[..2] == [0., 0.] && data[2..4] == data[4..6]))))
-        };
         #[cfg(test)]
         crate::test_support::PassCounts {scene_dispatches:jobs.iter().enumerate().map(|(i,job)|match job {
-            Job::Clear(..)=>u64::from(!overwritten_clear(i)),
+            Job::Clear(..)=>u64::from(!overwritten_clear(jobs,i,unit_ends)),
             Job::Draw {..}|Job::Watercolor {..}=>1+u64::from(portable_draw(&r.device,jobs,i,unit_ends)),
             Job::Effect {..}|Job::Reduce {..}|Job::Compose {..}|Job::Resample {..}|Job::Placement(_)|Job::Fold(_)|Job::StampResolve(_)=>1,
             _=>0,
         }).sum(),fold_inputs:jobs.iter().map(|job|if let Job::Fold(fold)=job {fold.layers}else {0}).sum(),..Default::default()}.record();
-        let compute_clear = |i: usize| matches!(&jobs[i], Job::Clear(target, _) if !overwritten_clear(i) && {
+        let compute_clear = |i: usize| matches!(&jobs[i], Job::Clear(target, _) if !overwritten_clear(jobs, i, unit_ends) && {
             let texture = target.texture();
             texture.format() == wgpu::TextureFormat::Rgba32Float && texture.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
                 && texture.mip_level_count() == 1 && texture.depth_or_array_layers() == 1
@@ -3298,10 +3297,10 @@ impl Scene {
             }
             if is_compute(job) || compute_clear(i) {
                 let (layout, inputs, pipeline) = &r.scene_pipelines.constant;
-                let end = (i + 1..jobs.len()).find(|&j| !matches!(&jobs[j],Job::Publish {..}) && !is_compute(&jobs[j]) && !compute_clear(j) && !overwritten_clear(j))
+                let end = (i + 1..jobs.len()).find(|&j| !matches!(&jobs[j],Job::Publish {..}) && !is_compute(&jobs[j]) && !compute_clear(j) && !overwritten_clear(jobs,j,unit_ends))
                     .unwrap_or(jobs.len());
                 if let Some((watched, hit)) = watch.as_mut()
-                    && (i..end).any(|j| !overwritten_clear(j) && !matches!(&jobs[j], Job::Publish { .. }) && jobs[j].writes(watched))
+                    && (i..end).any(|j| !overwritten_clear(jobs, j, unit_ends) && !matches!(&jobs[j], Job::Publish { .. }) && jobs[j].writes(watched))
                 {
                     **hit = true;
                     watch = None;
@@ -3309,7 +3308,7 @@ impl Scene {
                 let pass = encoder.compute_pass();
                 self.effect_passes+=u64::from(jobs[i..end].iter().any(|job|matches!(job,Job::Effect {..})));
                 for (j, job) in jobs.iter().enumerate().take(end).skip(i) {
-                    if overwritten_clear(j) || matches!(job,Job::Publish {..}) { continue; }
+                    if overwritten_clear(jobs, j, unit_ends) || matches!(job,Job::Publish {..}) { continue; }
                     if let Job::Clear(target, _) = job {
                         let size = target.texture().size();
                         let empty = [r.empty_view.clone(), r.empty_view.clone(), r.empty_view.clone(), r.empty_paper_view.clone()];
@@ -3386,7 +3385,7 @@ impl Scene {
                 encoded_through = end;
                 continue;
             }
-            if matches!(job, Job::Clear(..)) && overwritten_clear(i) { continue; }
+            if matches!(job, Job::Clear(..)) && overwritten_clear(jobs, i, unit_ends) { continue; }
             if !matches!(job, Job::Transform(_)) && let Some((watched, hit)) = watch.as_mut() && job.writes(watched) {
                 **hit = true;
                 watch = None;
@@ -3965,8 +3964,7 @@ mod run_tests {
         (start+1..jobs.len()).find(|&index|match &jobs[index] {
             Job::Publish {..}=>!unit_ends.is_empty(),
             Job::DecodedTile(pending)=>(start..index).any(|earlier|reads(earlier,pending.texture.raw())),
-            Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..} | Job::StampResolve(_)))
-                || !same_unit(unit_ends,index,index+1) || !material_compute(jobs,index+1,unit_ends) || conflicts(index+1),
+            Job::Clear(..)=>!overwritten_clear(jobs,index,unit_ends) || !material_compute(jobs,index+1,unit_ends) || conflicts(index+1),
             _=>!material_compute(jobs,index,unit_ends) || conflicts(index),
         }).unwrap_or(jobs.len())
     }
@@ -4037,6 +4035,125 @@ mod run_tests {
             }
         }
         assert!(lengths.range(1..4).map(|(_,count)|count).sum::<usize>()>1000 && lengths.range(8..).map(|(_,count)|count).sum::<usize>()>1000,"{lengths:?}");
+    }
+
+    #[test]
+    fn watercolor_stamp_local_color_tile_clear_executes_and_painted_tiles_stay_in_one_run() {
+        let extent = [PAGE_SIZE, PAGE_SIZE];
+        let mut doc = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let handle = doc.scene().order()[0];
+        let target = doc.scene().source_target(handle).unwrap();
+        let SourceTarget::Paint(paint) = target else { unreachable!() };
+        let color = doc.composition().color;
+        let wc = layer_core::raster::RasterWatercolor { wet_edge: 0.9, burnt_edge: 0.6, edge_width: 12.0 };
+        let wet_tile = layer_core::raster::RasterTile::backed(
+            layer_core::raster::TileBlob::encode(
+                layer_core::raster::RasterPlane::WatercolorWetness.descriptor(color),
+                &vec![200u8; (PAGE_SIZE * PAGE_SIZE) as usize],
+            ).unwrap(),
+        );
+        doc.artwork.paint.get_mut(paint).unwrap().raster = layer_core::raster::RasterRevision::backed(
+            layer_core::raster::RasterData {
+                tiles: [(layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::WatercolorWetness, coordinate: [0, 0] }, wet_tile)].into_iter().collect(),
+                watercolor: Some(wc),
+            },
+        );
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::OpaqueGouache);
+        style.diameter = 32.0;
+        let dab = layer_render::Dab {
+            center: layer_core::Point { x: 128.0, y: 128.0 },
+            radii: [16.0; 2],
+            rotation: [1.0, 0.0],
+            color_rgba_linear: [1.0, 0.0, 0.0, 1.0],
+            flow: 1.0,
+            hardness: 1.0,
+            texture_sign: [1.0; 2],
+            material: [0.0, 0.0, 1.0, 0.0],
+            dilution: 0.0,
+            motion: [1.0, 0.0],
+            previous: [0.0; 4],
+            contact: [0.0; 4],
+            previous_contact: [0.0; 4],
+            live: Default::default(),
+        };
+        let mut batch = crate::test_support::dab_batch(target, style, layer_core::Rect::from_extent(extent));
+        batch.stroke_end = false;
+        let stroke_pkt = FramePacket { reset_layers: true, composite_all: false, dabs: &[dab], dab_batches: &[batch], ..crate::test_support::packet(doc.scene(), extent) };
+        crate::test_support::submit_ready(&mut r, stroke_pkt).unwrap();
+        crate::test_support::complete(&r);
+        assert!(r.stamp_overlay_touches(target, [0, 0]));
+
+        let pkt = crate::test_support::packet(doc.scene(), extent);
+        let mut init_enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.prepare_uploads(pkt, &mut [], &mut init_enc).unwrap();
+        r.uploads.finish(&init_enc);
+        init_enc.submit(&r.queue);
+        let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+
+        let mut scene = r.scene.take().unwrap();
+        let dummy = scene.reserve(&r).unwrap();
+        let _dummy = scene.own(dummy);
+        let dummy_view = scene.pool[dummy].view.clone();
+        let mut reduce_vals = [0u32; 24];
+        reduce_vals[..7].copy_from_slice(&[0, 0, 64, 64, PAGE_SIZE, PAGE_SIZE, 1]);
+        let declaration = scene.capture_declaration(&r, pkt).unwrap();
+        let mut accepted = scene.accept_traversal(&mut r, Default::default(), declaration, |scene, r, accepted| {
+            let material = r.paint_layers.iter().find(|l| l.id == target);
+            let p = scene.local_color_tile(r, pkt, handle, material, [0, 0], accepted)?;
+            let _h = scene.own(p);
+            Ok(())
+        }).unwrap();
+        scene.jobs.clear();
+        scene.jobs.push(Job::Reduce {
+            output: dummy_view,
+            sources: std::array::from_fn(|_| r.empty_view.clone()),
+            values: reduce_vals,
+            size: [64, 64],
+            kernel: Reduction::Pages,
+            format: r.device.working_format(),
+        });
+        let material = r.paint_layers.iter().find(|l| l.id == target);
+        let out = scene.local_color_tile(&r, pkt, handle, material, [0, 0], &mut accepted).unwrap();
+        let _out = scene.own(out);
+        let clear_idx = scene.jobs.iter().enumerate()
+            .position(|(i, j)| matches!(j, Job::Clear(t, _) if matches!(scene.jobs.get(i + 1), Some(Job::StampResolve(sr)) if sr.output != *t)))
+            .expect("local_color_tile emits Job::Clear(out) directly before watercolor_views StampResolve(page != out)");
+        let unit_ends = [scene.jobs.len()];
+        assert_eq!(material_run_end(&scene.jobs, 0, &unit_ends), clear_idx, "Clear(out) before StampResolve(page != out) must end the material run");
+        let mut dirty_enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        { let _ = dirty_enc.color_pass("dirty scratch", &scene.pool[out].view, wgpu::LoadOp::Clear(wgpu::Color::GREEN)); }
+        dirty_enc.submit(&r.queue);
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        accepted.clone().track(&mut enc);
+        pollster::block_on(scene.prepare_capture_work_async(&mut r)).unwrap();
+        pollster::block_on(r.compilation.prepare_all([
+            &r.scene_pipelines.constant.2,
+            &r.scene_pipelines.scale.output(r.device.working_format()).reduce,
+        ])).unwrap();
+        pollster::block_on(r.compilation.prepare_all([&r.pipelines.watercolor_composite])).unwrap();
+        scene.encode_jobs_with(&mut r, &mut enc, None, &unit_ends).unwrap();
+        r.uploads.finish(&enc);
+        enc.submit(&r.queue);
+        let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+        let px = crate::test_support::float_pixels(&r, &scene.pool[out].texture);
+        assert!(px[128 * PAGE_SIZE as usize + 128][0] > 0.5, "stamped dab must paint center: {:?}", px[128 * PAGE_SIZE as usize + 128]);
+        assert_eq!(px[16 * PAGE_SIZE as usize + 16], [0.0; 4], "untouched corner must be cleared transparent, not stale green");
+
+        let [a, b, s] = std::array::from_fn(|_| create_target(&r.device, [PAGE_SIZE; 2], r.device.working_format(), "wc run").1);
+        let wc_jobs = [
+            Job::Clear(a.clone(), wgpu::Color::TRANSPARENT),
+            Job::Watercolor { coordinates: (r.target_bind_group.clone(), 0), target: a, views: vec![s.clone()], record: 0 },
+            Job::Clear(b.clone(), wgpu::Color::TRANSPARENT),
+            Job::Watercolor { coordinates: (r.target_bind_group.clone(), 0), target: b, views: vec![s], record: 0 },
+        ];
+        assert_eq!(material_run_end(&wc_jobs, 1, &[4]), 4, "consecutive painted watercolor tiles must remain in one run");
+        r.scene = Some(scene);
     }
 }
 
