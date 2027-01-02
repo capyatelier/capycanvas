@@ -5052,6 +5052,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     /// Retired asynchronous frame producers have published their failures.
     /// Discard only the affected history suffix and restore the surviving roots.
     pub fn recover_failed_rasters(&mut self) -> Result<usize, DocumentError> {
+        let before = self.checkpoint();
+        fn op(doc: &Document, target: SourceTarget, i: u32) -> Option<&layer_core::RasterOperation> { doc.target_operations(target)?.get(i as usize) }
+        let before_ops: Vec<_> = self.batches.iter().map(|b| match b.kind {
+            DabBatchKind::RasterOperation(i) => op(self.document(), b.target, i).cloned(),
+            _ => None,
+        }).collect();
         let discarded = self.editor.recover_failed_rasters()?;
         if discarded > 0 {
             self.stamp_journal
@@ -5059,11 +5065,35 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.stamp_journal.take_closed();
             let drawing = self.stamp_journal.active_stroke_id();
             self.deferred_refusals.retain(|refusal| Some(refusal.stroke) == drawing);
-            if let Some(target) = self.active_stroke.as_ref().map(|active| active.target) {
-                self.rebase_active_stroke(target);
-            }
             self.invalidate_live_edit();
             self.recently_published_stamp = None;
+        }
+        if discarded > 0 || self.checkpoint() != before {
+            let mut removed = std::collections::BTreeSet::new();
+            let mut ops = before_ops.into_iter();
+            let doc = self.editor.document();
+            self.batches.retain(|b| {
+                let prior = ops.next().flatten();
+                let keep = match b.kind {
+                    DabBatchKind::RasterOperation(i) => prior.is_some() && op(doc, b.target, i) == prior.as_ref(),
+                    _ => doc.target_raster(b.target).is_some(),
+                };
+                if !keep { removed.insert(b.target); }
+                keep
+            });
+            if let Some(target) = self.active_stroke.as_ref().map(|a| a.target)
+                && !if discarded > 0 { self.rebase_active_stroke(target) } else { self.editor.document().target_raster(target).is_some() }
+            {
+                removed.insert(target);
+                self.cancel_active();
+            }
+            self.wet.fail_displaced_refresh(self.editor.document());
+            if !removed.is_empty() {
+                if self.batches.is_empty() { self.dabs.clear(); }
+                self.restore_rasters.retain(|(target, _)| !removed.contains(target));
+                self.wet.retain_restores(self.editor.document());
+                self.pending_frame = None;
+            }
         }
         self.rebuild_all = true;
         self.composite_all = true;
@@ -9434,6 +9464,11 @@ mod tests {
             }).collect();
             self.operation_batches.extend(packet.dab_batches.iter().filter_map(|batch| {
                 let DabBatchKind::RasterOperation(index) = batch.kind else { return None; };
+                assert!(
+                    packet.scene.operations(batch.target).is_some_and(|ops| (index as usize) < ops.len()),
+                    "submitted RasterOperation({index}) out of bounds for {:?}",
+                    batch.target,
+                );
                 Some((batch.target, index, batch.damage, packet.commit_rasters))
             }));
             self.visibility = packet.scene.order().iter().map(|h| (*h, packet.scene.occurrence(*h).unwrap().visible)).collect();

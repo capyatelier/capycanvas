@@ -1019,3 +1019,315 @@ fn cancelling_a_submitted_watercolor_stroke_waits_for_cancel_before_navigation_a
     engine.render_frame().unwrap();
     assert!(engine.is_wet(), "cancelling a second wet stroke preserves the earlier committed wash");
 }
+
+#[test]
+fn b2_on_unbacked_b1_tile_accepts_next_dab_after_unrelated_amendment_rollback() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey, TILE_SIZE};
+    let mut document = Document::new(
+        layer_core::authored::PortableId::random(),
+        512,
+        256,
+        layer_core::DocumentNames { paint: "Layer A".into(), paper: "Paper".into() },
+    );
+    let descriptor = document.composition().color.paint_descriptor();
+    let tile = RasterTile::backed(TileBlob::encode(descriptor, &vec![0; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap());
+    let side = layer_core::MAX_EXTENT / TILE_SIZE;
+    let filled = layer_core::ProjectLimits::default().tile_capacity() - document.saved_tiles() - 1;
+    let tiles = (0..filled as u32)
+        .map(|index| (TileKey { plane: RasterPlane::Color, coordinate: [index % side, index / side] }, tile.clone()))
+        .collect();
+    document.artwork.paint.insert(
+        layer_core::authored::PortableId::random(),
+        layer_core::authored::PaintSource {
+            domain: [layer_core::MAX_EXTENT; 2],
+            raster: RasterRevision::backed(RasterData { tiles, watercolor: None }),
+            base: None,
+            operations: Default::default(),
+        },
+    ).unwrap();
+    let (mut input, mut engine) = engine_with(RecordingRenderer::default(), document, view(512, 256), TRANSFORM);
+    let color = engine.document().composition().color;
+    let a_layer = engine.document().working.occurrence.unwrap();
+    let a_target = engine.document().working.target.unwrap();
+    let (b_layer, _b_target, edits) = paint_insert(engine.document(), empty_paint(engine.document()), "Layer B", 0);
+    engine.apply_edit(Edit::Batch(edits)).unwrap();
+    engine.set_active_layer(a_layer).unwrap();
+    engine.render_frame().unwrap();
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 24.0;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    engine.set_brush(brush).unwrap();
+    engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+    engine.set_active_layer(b_layer).unwrap();
+    engine.backend_mut().hold_captures = true;
+
+    for (seq, phase, x) in [(1, PenPhase::Down, 20.0), (2, PenPhase::Move, 40.0), (3, PenPhase::Up, 60.0)] {
+        input.push(event(seq, phase, x)).unwrap();
+    }
+    engine.render_frame().unwrap();
+    let pub1 = engine.stamp_journal.head().unwrap().publication.clone().unwrap();
+    let _tile1 = publish_unbacked(&pub1, color);
+    assert!(pub1.try_data().is_some() && !pub1.host_backed());
+
+    input.push(event(4, PenPhase::Down, 30.0)).unwrap();
+    engine.render_frame().unwrap();
+    assert!(engine.has_active_stroke());
+    assert_eq!(engine.active_stroke.as_ref().unwrap().room.free, 0);
+    assert!(!engine.active_stroke.as_ref().unwrap().room.refused);
+
+    let amend_rev = RasterRevision::pending();
+    engine.amend_edit(Edit::SetRaster { target: a_target, revision: amend_rev.clone() }).unwrap();
+    amend_rev.publish(Err("refused".into())).unwrap();
+    assert_eq!(engine.recover_failed_rasters().unwrap(), 0);
+
+    engine.backend_mut().persistent.clear();
+    input.push(event(5, PenPhase::Move, 80.0)).unwrap();
+    engine.render_frame().unwrap();
+    assert!(!engine.active_stroke.as_ref().unwrap().room.refused, "next dab on B1's tile must be accepted after unrelated amendment rollback");
+    assert_eq!(engine.metrics().saved_tile_refusals, 0);
+    assert!(!engine.backend().persistent.is_empty());
+}
+
+#[test]
+fn refused_watercolor_stack_fails_displaced_unsubmitted_refresh_on_other_layer() {
+    for ending in [true, false] {
+        let (mut input, mut engine, a_target) = watercolor_engine("Displaced unsubmitted refresh on B");
+        let a_layer = engine.document().working.occurrence.unwrap();
+        let (b_layer, b_target, edits) = paint_insert(engine.document(), empty_paint(engine.document()), "Layer B", 0);
+        engine.apply_edit(Edit::Batch(edits)).unwrap();
+        engine.set_active_layer(a_layer).unwrap();
+        engine.render_frame().unwrap();
+
+        engine.backend_mut().hold_captures = true;
+        wet_stroke(&mut input, &mut engine, 1);
+        assert!(engine.document().target_raster(a_target).unwrap().try_data().is_none());
+
+        engine.set_active_layer(b_layer).unwrap();
+        wet_stroke(&mut input, &mut engine, 10);
+        let b_wash = engine.document().target_raster(b_target).unwrap().clone();
+        publish_backed(&b_wash, layer_core::raster::RasterPlane::Color, engine.document().composition().color);
+
+        let capture = if ending {
+            engine.request_ending_capture(Some(&[b_target]), &[]).unwrap().expect("ending refresh waits for B")
+        } else {
+            engine.request_wet_capture(Some(&[b_target]), Some(1)).unwrap().expect("save waits for B refresh")
+        };
+        assert!(engine.wet_refresh_pending(), "ending={ending}");
+        assert!(engine.wet_capture(capture).is_none(), "ending={ending}");
+
+        engine.backend_mut().wet.unowned.push(a_target);
+        engine.render_frame().unwrap();
+        assert!(!engine.wet_refresh_pending(), "ending={ending}: displaced unsubmitted refresh must not hang");
+        assert!(matches!(engine.wet_capture(capture), Some(Err(_))), "ending={ending}: waiter receives failure instead of hanging");
+    }
+}
+
+#[test]
+fn refused_watercolor_stack_drops_rolled_back_fill_from_batches() {
+    let make_fill = |engine: &mut CanvasEngine<RecordingRenderer>| layer_core::RasterOperation {
+        placement: layer_core::Affine::IDENTITY,
+        coverage: layer_core::CoverageSnapshot::reveal_all(engine.allocate_coverage_handle(), [64, 64], [0; 2]),
+        kind: layer_core::RasterOperationKind::Fill {
+            color: [1.0, 0.0, 0.0, 1.0],
+            texture: Default::default(),
+            alpha_locked: false,
+            edges: None,
+            underfill: None,
+        },
+    };
+
+    let (mut input, mut engine, wet_target) = watercolor_engine("Unowned wet with sibling fill");
+    let wet_layer = engine.document().working.occurrence.unwrap();
+    let (_, fill_target, edits) = paint_insert(engine.document(), empty_paint(engine.document()), "Fill layer", 0);
+    engine.apply_edit(Edit::Batch(edits)).unwrap();
+    let empty_fill_root = engine.document().target_raster(fill_target).unwrap().clone();
+    let seed_fill = make_fill(&mut engine);
+    engine.append_raster_operation(fill_target, seed_fill).unwrap();
+    engine.set_active_layer(wet_layer).unwrap();
+    engine.render_frame().unwrap();
+    let surviving_fill_root = root(&engine, fill_target);
+    assert_ne!(surviving_fill_root, empty_fill_root.identity());
+
+    engine.backend_mut().hold_captures = true;
+    wet_stroke(&mut input, &mut engine, 1);
+    assert!(engine.document().target_raster(wet_target).unwrap().try_data().is_none());
+
+    engine.apply_edit(Edit::SetRaster { target: fill_target, revision: empty_fill_root.clone() }).unwrap();
+    assert!(engine.undo().unwrap());
+    assert!(engine.redo().unwrap());
+    let fill_op = make_fill(&mut engine);
+    engine.append_raster_operation(fill_target, fill_op).unwrap();
+    engine.backend_mut().operation_batches.clear();
+    engine.backend_mut().restored_rasters.clear();
+    engine.backend_mut().wet.unowned.push(wet_target);
+    engine.render_frame().unwrap();
+    assert_eq!(root(&engine, fill_target), surviving_fill_root);
+    assert!(engine.document().target_operations(fill_target).unwrap().is_empty());
+    assert!(engine.backend().operation_batches.is_empty());
+    assert!(!engine.backend().restored_rasters.contains(&(fill_target, empty_fill_root.identity())));
+
+    let (mut input, mut engine, target) = watercolor_engine("Unowned wet with fill on same layer");
+    wet_stroke(&mut input, &mut engine, 1);
+    engine.backend_mut().wet.quiet.push((target, 1));
+    engine.render_frame().unwrap();
+    engine.render_frame().unwrap();
+    assert!(!engine.wet_refresh_pending() && !engine.is_wet());
+    let washed = root(&engine, target);
+
+    let fill_op = make_fill(&mut engine);
+    engine.append_raster_operation(target, fill_op).unwrap();
+    engine.backend_mut().operation_batches.clear();
+    engine.backend_mut().wet.unowned.push(target);
+    engine.render_frame().unwrap();
+    assert_eq!(root(&engine, target), washed);
+    assert!(engine.document().target_operations(target).unwrap().is_empty());
+    assert!(engine.backend().operation_batches.is_empty());
+}
+
+#[test]
+fn refused_watercolor_stack_cancels_split_bake_between_tiles() {
+    let (mut input, mut engine) = engine("Split bake on sibling", 1280, 64);
+    engine.set_brush(default_brush(DefaultBrushPreset::WatercolorWash)).unwrap();
+    engine.render_frame().unwrap();
+    let wet_target = engine.document().working.target.unwrap();
+    let wet_layer = engine.document().working.occurrence.unwrap();
+    let (_, other_target, edits) = paint_insert(engine.document(), empty_paint(engine.document()), "Bake B", 0);
+    engine.apply_edit(Edit::Batch(edits)).unwrap();
+    engine.set_active_layer(wet_layer).unwrap();
+    engine.render_frame().unwrap();
+    let before_other = root(&engine, other_target);
+
+    engine.backend_mut().hold_captures = true;
+    wet_stroke(&mut input, &mut engine, 1);
+    assert!(engine.document().target_raster(wet_target).unwrap().try_data().is_none());
+
+    let bake = layer_core::RasterOperation {
+        placement: layer_core::Affine::IDENTITY,
+        coverage: layer_core::CoverageSnapshot::reveal_all(engine.allocate_coverage_handle(), [1280, 64], [0; 2]),
+        kind: layer_core::RasterOperationKind::Bake {
+            scene: engine.scene_snapshot(),
+            scope: layer_core::SceneScope::All,
+            offset: Point { x: 0., y: 0. },
+        },
+    };
+    engine.backend_mut().operation_batches.clear();
+    engine.append_raster_operation(other_target, bake).unwrap();
+    engine.render_frame().unwrap();
+    assert_eq!(engine.backend().operation_batches.len(), 1, "first tile of split bake submitted");
+    assert!(!engine.backend().operation_batches[0].3, "first tile leaves commit_rasters false");
+    assert!(engine.pending_frame.is_some());
+
+    engine.backend_mut().operation_batches.clear();
+    engine.backend_mut().saw_reset = false;
+    engine.backend_mut().wet.unowned.push(wet_target);
+    engine.render_frame().unwrap();
+    assert_eq!(root(&engine, other_target), before_other);
+    assert!(engine.document().target_operations(other_target).unwrap().is_empty());
+    assert!(engine.backend().operation_batches.is_empty());
+    assert!(engine.backend().saw_reset);
+}
+
+#[test]
+fn refused_watercolor_stack_cancels_active_contact_on_removed_layer() {
+    let (mut input, mut engine, wet_target) = watercolor_engine("Active wash on removed layer");
+    let wet_layer = engine.document().working.occurrence.unwrap();
+    engine.backend_mut().hold_captures = true;
+    wet_stroke(&mut input, &mut engine, 1);
+    assert!(engine.document().target_raster(wet_target).unwrap().try_data().is_none());
+
+    let (other_layer, other_target, edits) = paint_insert(engine.document(), empty_paint(engine.document()), "Layer B", 0);
+    engine.apply_edit(Edit::Batch(edits)).unwrap();
+    engine.set_active_layer(other_layer).unwrap();
+    for (seq, phase, x) in [(10, PenPhase::Down, 8.), (11, PenPhase::Move, 24.)] {
+        input.push(event(seq, phase, x)).unwrap();
+        engine.render_frame().unwrap();
+    }
+    assert!(engine.has_active_stroke());
+    assert_eq!(engine.active_stroke.as_ref().unwrap().target, other_target);
+
+    engine.backend_mut().persistent.clear();
+    engine.backend_mut().wet.unowned.push(wet_target);
+    engine.render_frame().unwrap();
+    assert!(engine.document().target_raster(other_target).is_none());
+    assert!(!engine.has_active_stroke());
+    assert!(engine.backend().persistent.is_empty(), "removed layer must not submit dabs");
+
+    input.push(event(12, PenPhase::Up, 30.)).unwrap();
+    engine.render_frame().unwrap();
+    assert!(engine.backend().persistent.is_empty());
+
+    engine.set_active_layer(wet_layer).unwrap();
+    engine.backend_mut().hold_captures = false;
+    let before_next = root(&engine, wet_target);
+    wet_stroke(&mut input, &mut engine, 20);
+    assert_ne!(root(&engine, wet_target), before_next);
+    assert!(engine.can_undo());
+}
+
+#[test]
+fn held_paintbrush_end_on_other_layer_survives_rolled_back_amendment() {
+    let mut paintbrush = default_brush(DefaultBrushPreset::Paintbrush);
+    paintbrush.diameter = 24.0;
+    paintbrush.stabilization.strength = 0.0;
+    paintbrush.taper.mode = layer_core::TaperMode::Off;
+    let make_fill = |engine: &mut CanvasEngine<RecordingRenderer>, color: [f32; 4]| layer_core::RasterOperation {
+        placement: layer_core::Affine::IDENTITY,
+        coverage: layer_core::CoverageSnapshot::reveal_all(engine.allocate_coverage_handle(), [64, 64], [0; 2]),
+        kind: layer_core::RasterOperationKind::Fill {
+            color,
+            texture: Default::default(),
+            alpha_locked: false,
+            edges: None,
+            underfill: None,
+        },
+    };
+
+    let (mut input, mut engine) = self::engine("Held Paintbrush end beside rolled-back amendment", 64, 64);
+    let a_layer = engine.document().working.occurrence.unwrap();
+    let a_target = engine.document().working.target.unwrap();
+    let (other_layer, other_target, edits) = paint_insert(engine.document(), empty_paint(engine.document()), "Layer B", 0);
+    engine.apply_edit(Edit::Batch(edits)).unwrap();
+    engine.set_active_layer(a_layer).unwrap();
+    engine.render_frame().unwrap();
+    let before_b = root(&engine, other_target);
+
+    let fill1 = make_fill(&mut engine, [1.0, 0.0, 0.0, 1.0]);
+    engine.append_raster_operation(a_target, fill1).unwrap();
+    engine.render_frame().unwrap();
+    let a_after_fill1 = root(&engine, a_target);
+    engine.set_active_layer(other_layer).unwrap();
+    let undo_after_fill = engine.undo_len();
+
+    engine.backend_mut().hold_captures = true;
+    engine.backend_mut().pending_preparation = true;
+    engine.set_brush(paintbrush).unwrap();
+    for (seq, phase, x) in [(20, PenPhase::Down, 12.), (21, PenPhase::Move, 28.), (22, PenPhase::Up, 44.)] {
+        input.push(event(seq, phase, x)).unwrap();
+    }
+    engine.render_frame().unwrap();
+    assert!(engine.pending_frame.is_some(), "Paintbrush end frame is held before submission");
+    assert!(engine.stamp_journal.closed().is_some_and(|h| !h.sealed), "stroke is closing but not yet sealed");
+
+    let amend_rev = layer_core::raster::RasterRevision::pending();
+    engine.amend_edit(Edit::SetRaster { target: a_target, revision: amend_rev.clone() }).unwrap();
+    amend_rev.publish(Err("refused".into())).unwrap();
+
+    assert_eq!(engine.recover_failed_rasters().unwrap(), 0);
+    assert!(engine.pending_frame.is_some(), "held Paintbrush end frame stays queued across unrelated amendment rollback");
+
+    engine.backend_mut().pending_preparation = false;
+    engine.render_frame().unwrap();
+    let sealed_pub = engine.stamp_journal.closed().filter(|h| h.sealed)
+        .and_then(|h| h.publication.clone())
+        .expect("held Paintbrush end frame submits and seals next turn");
+    publish_backed(&sealed_pub, layer_core::raster::RasterPlane::Color, engine.document().composition().color);
+    engine.render_frame().unwrap();
+
+    assert_eq!(root(&engine, a_target), a_after_fill1);
+    assert_eq!(root(&engine, other_target), sealed_pub.identity());
+    assert!(engine.undo().unwrap());
+    assert_eq!(root(&engine, other_target), before_b);
+    assert_eq!(engine.undo_len(), undo_after_fill);
+}

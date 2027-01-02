@@ -107,6 +107,17 @@ impl WetTargets {
     pub(super) fn awaits_restore(&self, target: SourceTarget, revision: layer_core::raster::RasterIdentity) -> bool {
         self.restoring.get(&target) == Some(&revision)
     }
+    pub(super) fn retain_restores(&mut self, document: &Document) {
+        self.restoring.retain(|target, revision| document.target_raster(*target).is_some_and(|raster| raster.identity() == *revision));
+    }
+    pub(super) fn fail_displaced_refresh(&mut self, document: &Document) {
+        let Some(refresh) = self.refresh.as_ref().filter(|refresh| !refresh.submitted) else { return };
+        for (target, root, _) in &refresh.roots {
+            if document.target_raster(*target).is_none_or(|current| current.identity() != root.identity()) {
+                let _ = root.publish(Err(DocumentError::WetLayer(*target).to_string()));
+            }
+        }
+    }
     pub(super) fn acknowledge(&mut self, restore: layer_render::WetRestore) {
         let layer_render::WetRestore { target, revision, wash } = restore;
         if !self.awaits_restore(target, revision) { return; }
