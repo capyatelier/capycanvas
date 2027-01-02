@@ -1365,11 +1365,14 @@ fn delayed_refresh_rejects_duplicates_and_switched_vector_paths_and_publishes_ac
     let mut entries = tp.entries.to_vec();
     let dup_entry: Offer = entries[tol_ref.slot as usize].clone();
     entries.push(dup_entry);
+    let mut downs = tp.downs.to_vec();
+    downs.push(crate::ControlRef { revision: tp.revision, surface: tp.surface, slot: (entries.len() - 1) as u32 });
     dup_controls.surfaces[ControlSurface::ToolPanel.index()] = Some(Arc::new(Offers {
         revision: tp.revision,
         surface: tp.surface,
         entries: entries.into_boxed_slice(),
         targets: tp.targets.clone(),
+        downs: downs.into_boxed_slice(),
     }));
     assert!(
         dup_controls.refresh_action_ref(&snap1.controls, ControlSurface::ToolPanel, None, &tol_down).is_none(),
@@ -1439,4 +1442,75 @@ fn delayed_refresh_rejects_duplicates_and_switched_vector_paths_and_publishes_ac
     assert_eq!(sealed_snap.controls.active_contacts_seq, 12);
     assert!(!sealed_snap.controls.active_contacts.contains(&id1), "sealed Up must remove id from active_contacts");
     assert!(s.has_active_contact(id1), "session still keeps the setting occupying its place until queued write runs");
+
+    let mut s2 = UiSession::blank_localized(
+        Recorder::default(),
+        [1400, 900],
+        Platform::Gtk,
+        Localizer::shared(UiLanguage::English),
+    )
+    .unwrap();
+    s2.set_host_attention(true);
+    for act in [
+        UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 },
+        UiAction::BrushSettings { action: crate::BrushSettingsAction::Open },
+        UiAction::BrushSettings { action: crate::BrushSettingsAction::Section { section: crate::BrushSettingsSection::Tip } },
+        UiAction::SetToolSetting { id: "size".into(), value: 60.0 },
+        UiAction::SetToolSetting { id: "roundness".into(), value: 0.28 },
+    ] {
+        s2.dispatch(act).unwrap();
+    }
+    let s2_base = UiSnapshot::from_state(s2.state(), Default::default(), 0);
+    let bs_a = publish(&mut s2, &s2_base, 1);
+    let an_down = UiAction::ToolSettingContact { id: "angle".into(), phase: ContactPhase::Down, value: Some(0.5), gesture_id: 0 };
+    let sz_down = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(120.0), gesture_id: 0 };
+    let an_ref_a = bs_a.controls.find_action(ControlSurface::BrushSettings, &an_down).unwrap();
+    let sz_ref_a = bs_a.controls.find_action(ControlSurface::BrushSettings, &sz_down).unwrap();
+    let undo_ref_a = bs_a.controls.find_action(ControlSurface::BrushSettings, &UiAction::BrushSettings { action: crate::BrushSettingsAction::Undo }).unwrap();
+
+    let aid1 = cid(92, 1);
+    assert!(s2.dispatch(ControlInput::down(an_ref_a, aid1, 0, an_down.clone())).unwrap().control_admitted);
+    let bs_held = publish(&mut s2, &bs_a, 2);
+    assert_ne!(bs_held.controls.surface_revision(ControlSurface::BrushSettings), bs_a.controls.surface_revision(ControlSurface::BrushSettings));
+    assert_eq!(bs_held.controls.find_action(ControlSurface::BrushSettings, &sz_down), Some(sz_ref_a), "surviving Down keeps canonical origin across Undo disappearing");
+    assert!(bs_held.controls.has_ref(sz_ref_a));
+    assert!(!bs_held.controls.has_ref(undo_ref_a), "disappeared Undo ref is no longer live");
+    assert!(!s2.dispatch(ControlInput::down(sz_ref_a, cid(92, 2), 99, sz_down.clone())).unwrap().control_admitted, "wrong turn still rejected");
+    let aid2 = cid(92, 3);
+    assert!(s2.dispatch(ControlInput::down(sz_ref_a, aid2, 0, sz_down.clone())).unwrap().control_admitted, "second Down with original triple admitted at new slot index");
+    assert!(s2.dispatch(ControlInput::up(aid1, UiAction::ToolSettingContact { id: "angle".into(), phase: ContactPhase::Up, value: Some(0.5), gesture_id: 0 })).unwrap().control_admitted);
+    assert!(s2.dispatch(ControlInput::up(aid2, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(120.0), gesture_id: 0 })).unwrap().control_admitted);
+
+    let show_angle = UiAction::BrushSettings { action: crate::BrushSettingsAction::ShowInToolPanel { setting: "angle".into() } };
+    s2.dispatch(show_angle.clone()).unwrap();
+    let tp_a = publish(&mut s2, &bs_held, 3);
+    let tp_an_a = tp_a.controls.find_action(ControlSurface::ToolPanel, &an_down).unwrap();
+    s2.dispatch(show_angle.clone()).unwrap();
+    let tp_b = publish(&mut s2, &tp_a, 4);
+    assert!(tp_b.controls.find_action(ControlSurface::ToolPanel, &an_down).is_none());
+    assert!(!tp_b.controls.has_ref(tp_an_a));
+    s2.dispatch(show_angle).unwrap();
+    let tp_a2 = publish(&mut s2, &tp_b, 5);
+    let tp_an_a2 = tp_a2.controls.find_action(ControlSurface::ToolPanel, &an_down).unwrap();
+    assert_ne!(tp_an_a2, tp_an_a, "same-target A -> B -> A must break Down continuity and start fresh");
+    assert!(tp_a2.controls.refresh_action_ref(&tp_a.controls, ControlSurface::ToolPanel, None, &an_down).is_none(), "A -> B -> A rejected by match_contact_down");
+    assert!(!tp_a2.controls.has_ref(tp_an_a), "A -> B -> A rejected by has_ref");
+    assert!(!s2.dispatch(ControlInput::down(tp_an_a, cid(92, 4), 0, an_down.clone())).unwrap().control_admitted, "A -> B -> A rejected at dispatch");
+    assert!(s2.dispatch(ControlInput::down(tp_an_a2, cid(92, 5), 0, an_down.clone())).unwrap().control_admitted, "fresh ref after A -> B -> A admitted");
+    let _ = s2.dispatch(ControlInput::cancel(cid(92, 5))).unwrap();
+
+    s2.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }).unwrap();
+    let bs_p = publish(&mut s2, &tp_a2, 6);
+    s2.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 }).unwrap();
+    let bs_g2 = publish(&mut s2, &bs_p, 7);
+    assert!(!bs_g2.controls.has_ref(an_ref_a), "preset A -> B -> A breaks Down continuity");
+    assert!(!s2.dispatch(ControlInput::down(an_ref_a, cid(92, 6), 0, an_down.clone())).unwrap().control_admitted);
+
+    let an_ref_g2 = bs_g2.controls.find_action(ControlSurface::BrushSettings, &an_down).unwrap();
+    s2.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Close }).unwrap();
+    let bs_closed = publish(&mut s2, &bs_g2, 8);
+    s2.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+    let bs_reopened = publish(&mut s2, &bs_closed, 9);
+    assert!(!bs_reopened.controls.has_ref(an_ref_g2), "close/reopen breaks Down continuity");
+    assert!(!s2.dispatch(ControlInput::down(an_ref_g2, cid(92, 7), 0, an_down)).unwrap().control_admitted, "pre-close Down rejected after reopen");
 }

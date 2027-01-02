@@ -16121,7 +16121,7 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let at = [bounds.x0 as f32 + 2.0, ((bounds.y0 + bounds.y1) * 0.5) as f32];
     let pressed: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 5_600_000).into_ui_actions().collect();
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 5_700_000);
-    let dyn_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: dynamic.into(), value: 0.0 });
+    let dyn_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::ToolSettingContact { id: dynamic.into(), phase: ContactPhase::Down, value: None, gesture_id: 0 });
     assert!(pressed.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { source, .. } } if Some(*source) == dyn_ref)), "{pressed:?}");
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 5_800_000);
     assert!(!escaped.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })), "Escape closes the pop-up first");
@@ -23295,7 +23295,7 @@ fn brush_settings_sliders_forward_tool_setting_contact_phases_commit_only_on_rel
     let tip_rect = node_bounds(&host, slider_node);
     let tip_y = tip_rect.y + tip_rect.height * 0.5;
     let tip_initial = session.state().brush_settings.as_ref().unwrap().row("hardness").unwrap().setting.value;
-    let tip_hard_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 });
+    let tip_hard_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::ToolSettingContact { id: "hardness".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 });
     let tip_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [tip_rect.x + tip_rect.width * 0.2, tip_y], viewport, now + 10_000_000);
     assert!(tip_down.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { source, .. } } if Some(*source) == tip_hard_ref)));
     for a in tip_down.into_ui_actions() { session.dispatch(a).unwrap(); }

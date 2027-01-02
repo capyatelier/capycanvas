@@ -110,18 +110,28 @@ impl ReproHarness {
         }
     }
 
-    pub(super) fn publish(&mut self) -> crate::UiEventOutcome {
+    pub(super) fn build_snapshot_from(&mut self, prev: &Arc<UiSnapshot>, ack: u64) -> Arc<UiSnapshot> {
         self.seq += 1;
-        let ack = self.acked_seq.unwrap_or(self.seq);
-        let mut snap = snap_from(&mut self.session, Some(&self.snap), ack);
+        let mut snap = snap_from(&mut self.session, Some(prev), ack);
         let loc = self.session.localization().clone();
         let label = layer_ui::DocumentTabLabel::new(1, &self.session.state().document_file, &loc);
         let selector = layer_ui::DrawingSelector::new(&[label], 1, &self.session.command(CommandId::NewDocument), &loc);
         Arc::make_mut(&mut snap).phone_menu = self.session.phone_menu()
             .filter(|_| self.session.state().phone.menu)
             .map(|menu| Arc::new(menu.view(&selector, self.platform, &loc)));
-        self.snap = snap;
-        self.host.update_snapshot(self.snap.clone(), self.now)
+        snap
+    }
+
+    pub(super) fn deliver_snapshot(&mut self, snap: Arc<UiSnapshot>) -> crate::UiEventOutcome {
+        self.snap = snap.clone();
+        self.host.update_snapshot(snap, self.now)
+    }
+
+    pub(super) fn publish(&mut self) -> crate::UiEventOutcome {
+        let ack = self.acked_seq.unwrap_or(self.seq + 1);
+        let prev = self.snap.clone();
+        let snap = self.build_snapshot_from(&prev, ack);
+        self.deliver_snapshot(snap)
     }
 
     pub(super) fn publish_ack(&mut self, ack: u64) -> crate::UiEventOutcome {
@@ -179,19 +189,30 @@ impl ReproHarness {
         if self.pending.len() >= 2 { self.pending[self.pending.len() - 2].0 } else { self.acked_seq.unwrap_or(0) }
     }
 
+    pub(super) fn dispatch_next_pending(&mut self) -> Option<(u64, Option<ContactId>, bool)> {
+        let (seq, cmd) = if self.pending.is_empty() { return None; } else { self.pending.remove(0) };
+        let (down_id, admitted) = match cmd {
+            crate::SessionCommand::Ui { action, .. } => {
+                let down = match &action {
+                    UiAction::Control { input: ControlInput::Down { id, .. } } => Some(*id),
+                    _ => None,
+                };
+                let ch = self.session.dispatch_user_action(action).unwrap();
+                (down, ch.control_admitted)
+            }
+            crate::SessionCommand::Proof(action) => {
+                let _ = layer_ui::proof_panel::apply(&mut self.session, action);
+                (None, false)
+            }
+            _ => (None, false),
+        };
+        Some((seq, down_id, admitted))
+    }
+
     pub(super) fn apply_pending_up_to(&mut self, max_seq: Option<u64>) -> u64 {
         let mut last = self.acked_seq.unwrap_or(0);
         while self.pending.first().is_some_and(|(seq, _)| max_seq.is_none_or(|limit| *seq <= limit)) {
-            let (seq, cmd) = self.pending.remove(0);
-            match cmd {
-                crate::SessionCommand::Ui { action, .. } => {
-                    self.dispatch_user(action);
-                }
-                crate::SessionCommand::Proof(action) => {
-                    let _ = layer_ui::proof_panel::apply(&mut self.session, action);
-                }
-                _ => {}
-            }
+            let (seq, _, _) = self.dispatch_next_pending().unwrap();
             last = seq;
         }
         self.publish_ack(last);
@@ -16769,58 +16790,199 @@ fn two_sliders_held_together_in_brush_settings_survive_undo_offer_revision_and_r
     };
     let target_angle = 86.0_f64.to_radians();
 
-    for angle_first in [true, false] {
-        let case = if angle_first { "angle_first" } else { "size_first" };
+    #[derive(Clone, Copy, Debug)]
+    enum Step { Down(u8), Sub(u8), Cross(u8), DispatchOne, DispatchToDown, Publish, Deliver, Present }
+
+    let run_interleaving = |label: &str, hold_stroke: bool, same_tick: bool, expect_rev_bump: bool, steps: &[Step]| {
         let mut h = setup();
         h.present(1);
+        if hold_stroke {
+            h.session.frame(h.now, h.now).unwrap();
+            pen_sample_in(&mut h, 1, layer_engine::PenPhase::Down, [100.0, 120.0]);
+            h.session.frame(h.now, h.now).unwrap();
+            h.publish();
+            h.present(2);
+            assert!(h.snap.brush_settings.as_ref().unwrap().can_undo, "{label}: brush Undo still enabled with held stroke");
+        }
         let rev0 = h.snap.controls.surface_revision(ControlSurface::BrushSettings);
         let (sz_r, sz_num) = find_brush_slider(&h, "size");
         let (an_r, an_num) = find_brush_slider(&h, "angle");
         let sz0 = slider_point_for(sz_r, &sz_num, 60.0);
         let an0 = slider_point_for(an_r, &an_num, 0.0);
+        let pt_for = |f: u8, dx: f32| if f == 0 { [an0[0] + dx, an0[1]] } else { [sz0[0] + dx, sz0[1]] };
+        let tid_for = |f: u8| if f == 0 { 1u64 } else { 2u64 };
 
-        assert_eq!(h.send_touch(1, PointerPhase::Down, an0, 10), 0, "{case}: angle Down waits for slop");
-        assert_eq!(h.send_touch(2, PointerPhase::Down, sz0, 10), 0, "{case}: size Down waits for slop");
-        if angle_first {
-            assert!(h.send_touch(1, PointerPhase::Move, [an0[0] + 10.0, an0[1]], 16) > 0, "{case}: angle crosses slop first");
-            assert_eq!(h.send_touch(2, PointerPhase::Move, [sz0[0] + 7.0, sz0[1]], 16), 0, "{case}: size still under slop");
-        } else {
-            assert!(h.send_touch(2, PointerPhase::Move, [sz0[0] + 10.0, sz0[1]], 16) > 0, "{case}: size crosses slop first");
-            assert_eq!(h.send_touch(1, PointerPhase::Move, [an0[0] + 7.0, an0[1]], 16), 0, "{case}: angle still under slop");
-        }
-        h.apply_pending_up_to(None);
-        h.present(2);
-        assert_ne!(
-            h.snap.controls.surface_revision(ControlSurface::BrushSettings), rev0,
-            "{case}: holding first slider must bump Brush Settings offer revision"
-        );
-        assert!(!h.snap.brush_settings.as_ref().unwrap().can_undo, "{case}: brush Undo disabled while held");
+        let mut published = h.snap.clone();
+        let mut saw_rev_bump = false;
+        let mut delivered_queue: std::collections::VecDeque<Arc<UiSnapshot>> = std::collections::VecDeque::new();
+        let mut dispatched_ack = h.acked_seq.unwrap_or(0);
+        let mut published_ack = dispatched_ack;
+        let mut down_ids: [Option<ContactId>; 2] = [None, None];
+        let mut admitted_downs = Vec::new();
+        let mut frame = 3u64;
+        let dt = |same: bool| if same { 0 } else { 10 };
 
-        if angle_first {
-            assert!(h.send_touch(2, PointerPhase::Move, [sz0[0] + 12.0, sz0[1]], 16) > 0, "{case}: late size drag admitted");
-        } else {
-            assert!(h.send_touch(1, PointerPhase::Move, [an0[0] + 12.0, an0[1]], 16) > 0, "{case}: late angle drag admitted");
+        let record_pending_downs = |pending: &[(u64, crate::SessionCommand)], down_ids: &mut [Option<ContactId>; 2]| {
+            for (_, cmd) in pending {
+                if let crate::SessionCommand::Ui { action: UiAction::Control { input: ControlInput::Down { id, action, .. } }, .. } = cmd {
+                    match action.as_ref() {
+                        UiAction::ToolSettingContact { id: sid, .. } if sid == "angle" => { down_ids[0] = Some(*id); }
+                        UiAction::ToolSettingContact { id: sid, .. } if sid == "size" => { down_ids[1] = Some(*id); }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        for (idx, &step) in steps.iter().enumerate() {
+            let step_dt = if same_tick && idx > 0 { 0 } else { dt(false) };
+            match step {
+                Step::Down(f) => {
+                    assert_eq!(h.send_touch(tid_for(f), PointerPhase::Down, pt_for(f, 0.0), step_dt), 0, "{label}: Down waits for slop");
+                }
+                Step::Sub(f) => {
+                    assert_eq!(h.send_touch(tid_for(f), PointerPhase::Move, pt_for(f, 6.0), step_dt), 0, "{label}: sub-slop stays quiet");
+                }
+                Step::Cross(f) => {
+                    assert!(h.send_touch(tid_for(f), PointerPhase::Move, pt_for(f, 11.0), step_dt) > 0, "{label}: crossing emits Down");
+                    record_pending_downs(&h.pending, &mut down_ids);
+                }
+                Step::DispatchOne => {
+                    if let Some((seq, maybe_down, admitted)) = h.dispatch_next_pending() {
+                        dispatched_ack = dispatched_ack.max(seq);
+                        if let Some(id) = maybe_down {
+                            assert!(admitted, "{label}: Down {id:?} must be admitted");
+                            admitted_downs.push(id);
+                        }
+                    }
+                }
+                Step::DispatchToDown => {
+                    let mut got_down = false;
+                    while let Some((seq, maybe_down, admitted)) = h.dispatch_next_pending() {
+                        dispatched_ack = dispatched_ack.max(seq);
+                        if let Some(id) = maybe_down {
+                            assert!(admitted, "{label}: Down {id:?} must be admitted");
+                            admitted_downs.push(id);
+                            got_down = true;
+                            break;
+                        }
+                    }
+                    assert!(got_down, "{label}: expected queued Down");
+                }
+                Step::Publish => {
+                    assert!(dispatched_ack > published_ack || published_ack == 0, "{label}: publish follows dispatch");
+                    published = h.build_snapshot_from(&published, dispatched_ack);
+                    if published.controls.surface_revision(ControlSurface::BrushSettings) != rev0 {
+                        saw_rev_bump = true;
+                    }
+                    published_ack = dispatched_ack;
+                    delivered_queue.push_back(published.clone());
+                }
+                Step::Deliver => {
+                    let snap = delivered_queue.pop_front().expect("{label}: published snapshot to deliver");
+                    let _ = h.deliver_snapshot(snap);
+                }
+                Step::Present => {
+                    h.present(frame);
+                    frame += 1;
+                }
+            }
         }
+        if expect_rev_bump {
+            assert!(saw_rev_bump, "{label}: Brush Settings offer revision must bump before second Down");
+        }
+
+        while let Some((seq, maybe_down, admitted)) = h.dispatch_next_pending() {
+            dispatched_ack = dispatched_ack.max(seq);
+            if let Some(id) = maybe_down {
+                assert!(admitted, "{label}: trailing Down {id:?} must be admitted");
+                admitted_downs.push(id);
+            }
+        }
+        while let Some(snap) = delivered_queue.pop_front() {
+            let _ = h.deliver_snapshot(snap);
+        }
+        if dispatched_ack > published_ack {
+            published = h.build_snapshot_from(&published, dispatched_ack);
+            let _ = h.deliver_snapshot(published.clone());
+        }
+        h.present(frame);
+        frame += 1;
+
+        let id_an = down_ids[0].unwrap_or_else(|| panic!("{label}: angle Down was not emitted"));
+        let id_sz = down_ids[1].unwrap_or_else(|| panic!("{label}: size Down was not emitted"));
+        assert!(admitted_downs.contains(&id_an) && admitted_downs.contains(&id_sz), "{label}: both Downs admitted");
+
         let an_end = slider_point_for(an_r, &an_num, target_angle);
         let sz_end = slider_point_for(sz_r, &sz_num, 185.0);
-        assert!(h.send_touch(1, PointerPhase::Move, an_end, 16) > 0);
-        assert!(h.send_touch(2, PointerPhase::Move, sz_end, 16) > 0);
-        h.apply_pending_up_to(None);
-        h.present(3);
+        assert!(h.send_touch(1, PointerPhase::Move, an_end, 16) > 0, "{label}: angle drag move");
+        assert!(h.send_touch(2, PointerPhase::Move, sz_end, 16) > 0, "{label}: size drag move");
+        while let Some((seq, _, _)) = h.dispatch_next_pending() {
+            dispatched_ack = dispatched_ack.max(seq);
+        }
+        published = h.build_snapshot_from(&published, dispatched_ack);
+        let _ = h.deliver_snapshot(published.clone());
+        h.present(frame);
+        frame += 1;
 
-        assert_eq!(h.snap.controls.active_contacts.len(), 2, "{case}: two active contacts while held");
-        assert!((h.session.state().brush.diameter - 185.0).abs() < 4.0, "{case}: held size ~185, got {}", h.session.state().brush.diameter);
-        assert!((h.session.engine().configured_brush().angle_radians - target_angle as f32).abs() < 0.08, "{case}: held angle ~86 deg, got {}", h.session.engine().configured_brush().angle_radians.to_degrees());
+        assert_eq!(h.snap.controls.active_contacts.len(), 2, "{label}: two active contacts while held");
+        assert!(h.snap.controls.active_contacts.contains(&id_an) && h.snap.controls.active_contacts.contains(&id_sz), "{label}: both IDs active");
+        assert!((h.session.state().brush.diameter - 185.0).abs() < 4.0, "{label}: held size ~185, got {}", h.session.state().brush.diameter);
+        assert!((h.session.engine().configured_brush().angle_radians - target_angle as f32).abs() < 0.08, "{label}: held angle ~86 deg, got {}", h.session.engine().configured_brush().angle_radians.to_degrees());
 
         let _ = h.send_touch(1, PointerPhase::Up, an_end, 16);
         let _ = h.send_touch(2, PointerPhase::Up, sz_end, 16);
-        h.apply_pending_up_to(None);
-        h.present(4);
+        while let Some((seq, _, _)) = h.dispatch_next_pending() {
+            dispatched_ack = dispatched_ack.max(seq);
+        }
+        published = h.build_snapshot_from(&published, dispatched_ack);
+        let _ = h.deliver_snapshot(published.clone());
+        h.present(frame);
+        if hold_stroke {
+            pen_sample_in(&mut h, 2, layer_engine::PenPhase::Move, [160.0, 120.0]);
+            pen_sample_in(&mut h, 3, layer_engine::PenPhase::Up, [200.0, 120.0]);
+            h.session.frame(h.now + 20 * MS, h.now + 20 * MS).unwrap();
+        }
 
-        assert!((h.session.state().brush.diameter - 185.0).abs() < 4.0, "{case}: persisted size ~185, got {}", h.session.state().brush.diameter);
-        assert!((h.session.engine().configured_brush().angle_radians - target_angle as f32).abs() < 0.08, "{case}: persisted angle ~86 deg, got {}", h.session.engine().configured_brush().angle_radians.to_degrees());
-        assert!(h.snap.controls.active_contacts.is_empty(), "{case}: both active contacts cleared after release");
-        assert!(!h.host.has_pointer_capture(), "{case}: no leaked pointer capture");
+        assert!((h.session.state().brush.diameter - 185.0).abs() < 4.0, "{label}: persisted size ~185, got {}", h.session.state().brush.diameter);
+        assert!((h.session.engine().configured_brush().angle_radians - target_angle as f32).abs() < 0.08, "{label}: persisted angle ~86 deg, got {}", h.session.engine().configured_brush().angle_radians.to_degrees());
+        assert!(h.snap.controls.active_contacts.is_empty(), "{label}: both active contacts cleared after release");
+        assert!(!h.host.has_pointer_capture(), "{label}: no leaked pointer capture");
+        assert!(!h.host.has_active_drag(), "{label}: no leaked active drag");
+    };
+
+    for hold_stroke in [false, true] {
+        for (a, b) in [(0u8, 1u8), (1u8, 0u8)] {
+            for (d0, d1) in [(a, b), (b, a)] {
+                let tag = format!("stroke={hold_stroke} phys={d0}{d1} cross={a}{b}");
+                run_interleaving(&format!("{tag} withhold_rprime_until_b_matches"), hold_stroke, false, true, &[
+                    Step::Down(d0), Step::Down(d1), Step::Sub(a), Step::Sub(b),
+                    Step::Cross(a), Step::DispatchToDown, Step::Publish,
+                    Step::Cross(b), Step::DispatchToDown, Step::Deliver, Step::Publish, Step::Deliver, Step::Present,
+                ]);
+                run_interleaving(&format!("{tag} withhold_rprime_same_tick"), hold_stroke, true, true, &[
+                    Step::Down(d0), Step::Down(d1), Step::Sub(a), Step::Sub(b),
+                    Step::Cross(a), Step::DispatchToDown, Step::Publish,
+                    Step::Cross(b), Step::DispatchToDown, Step::Deliver, Step::Publish, Step::Deliver, Step::Present,
+                ]);
+                run_interleaving(&format!("{tag} dispatch_both_before_publish"), hold_stroke, false, false, &[
+                    Step::Down(d0), Step::Down(d1), Step::Sub(a), Step::Sub(b),
+                    Step::Cross(a), Step::Cross(b), Step::DispatchToDown, Step::DispatchToDown,
+                    Step::Publish, Step::Deliver, Step::Present,
+                ]);
+                run_interleaving(&format!("{tag} split_after_each_command"), hold_stroke, false, true, &[
+                    Step::Down(d0), Step::Down(d1), Step::Sub(a), Step::Sub(b),
+                    Step::Cross(a), Step::Cross(b),
+                    Step::DispatchOne, Step::Publish, Step::DispatchOne, Step::Publish,
+                    Step::DispatchOne, Step::Publish, Step::Deliver, Step::Deliver, Step::Deliver, Step::Present,
+                ]);
+                run_interleaving(&format!("{tag} deliver_rprime_before_b"), hold_stroke, false, true, &[
+                    Step::Down(d0), Step::Down(d1), Step::Sub(a), Step::Sub(b),
+                    Step::Cross(a), Step::DispatchToDown, Step::Publish, Step::Deliver, Step::Present,
+                    Step::Cross(b), Step::DispatchToDown, Step::Publish, Step::Deliver, Step::Present,
+                ]);
+            }
+        }
     }
 
     let mut h = setup();
@@ -17006,4 +17168,199 @@ fn two_sliders_held_together_in_tool_panel_survive_offer_revision_and_refuse_pre
 #[test]
 fn two_sliders_held_together_in_canvas_bar_survive_offer_revision_and_refuse_preset_switch() {
     assert_two_sliders_across_offer_revision(true);
+}
+
+#[test]
+fn toolbar_size_a11y_increment_and_earlier_down_survive_second_tip_revision_bump() {
+    let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 900.0], WorkspacePreset::Painter);
+    h.apply_user([UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }]);
+    let rev0 = h.snap.controls.surface_revision(ControlSurface::Toolbar).expect("toolbar offers");
+    let early_ref = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).expect("toolbar size binding").edit;
+    assert_eq!(early_ref.revision, rev0);
+
+    h.apply_user([
+        UiAction::Invoke { command: CommandId::EditBrush },
+        UiAction::BrushSettings { action: BrushSettingsAction::Section { section: layer_ui::BrushSettingsSection::SecondTip } },
+    ]);
+    let normal_action = match &h.snap.brush_settings.as_deref().expect("brush settings open").choice("second_mode").expect("second_mode choice").option {
+        ToolOption::Choice { items, .. } => items.iter().find(|i| {
+            matches!(&i.action, UiAction::SetToolSetting { id, value } if id == "second_mode" && (*value - 1.0).abs() < 1e-4)
+        }).expect("Normal second tip mode").action.clone(),
+        _ => panic!("expected choice option for second_mode"),
+    };
+    let wrapped_normal = h.snap.controls.wrap_action(ControlSurface::BrushSettings, normal_action).expect("BrushSettings second_mode offer");
+    h.apply_user([
+        wrapped_normal,
+        UiAction::BrushSettings { action: BrushSettingsAction::Close },
+    ]);
+    assert!(h.session.state().brush_settings.is_none());
+
+    let rev1 = h.snap.controls.surface_revision(ControlSurface::Toolbar).expect("toolbar offers after second tip");
+    assert_ne!(rev1, rev0, "switching second tip Off -> Normal must bump Toolbar offer revision");
+    assert_eq!(
+        h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).expect("surviving toolbar size binding").edit,
+        early_ref,
+        "surviving toolbar Size binding keeps its carried Down identity",
+    );
+
+    let slider_node = h.host.build_accessibility_tree().nodes.into_iter()
+        .find_map(|(id, n)| n.author_id().is_some_and(|a| a.starts_with("toolbar-size-") && a.ends_with("-slider")).then_some(id))
+        .expect("mounted toolbar Size slider a11y node");
+    let size_before = h.session.state().brush.diameter;
+    h.now += MS;
+    let inc = h.host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Increment,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: slider_node,
+            data: None,
+        },
+        h.now,
+    );
+    let inc_actions: Vec<_> = inc.into_ui_actions().collect();
+    assert!(!inc_actions.is_empty(), "a11y Increment must emit toolbar Size action");
+    h.apply_user(inc_actions);
+    let size_after_inc = h.session.state().brush.diameter;
+    assert!(size_after_inc > size_before, "a11y Increment must change session Size (before={size_before}, after={size_after_inc})");
+
+    let target_size = (size_after_inc + 25.0).min(150.0);
+    let id = cid(9, 1);
+    let down = h.session.dispatch_user_action(ControlInput::down(
+        early_ref,
+        id,
+        h.snap.phone_turn_generation,
+        UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(target_size), gesture_id: 0 },
+    )).unwrap();
+    assert!(down.control_admitted, "earlier Down ref must still resolve after Toolbar revision bump");
+    let up = h.session.dispatch_user_action(ControlInput::up(
+        id,
+        UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(target_size), gesture_id: 0 },
+    )).unwrap();
+    assert!(up.control_admitted);
+    assert!((h.session.state().brush.diameter - target_size).abs() < 0.5, "earlier Down must update session Size to {target_size}, got {}", h.session.state().brush.diameter);
+}
+
+#[test]
+fn layer_opacity_ref_breaks_on_layer_add_and_survives_same_layer_property_list_change() {
+    let find_layers_opacity_slider = |h: &ReproHarness| -> (ctk_scene::Rect, layer_ui::NumericControl) {
+        let layout = h.host.latest_layout();
+        layout.hits.iter_owned().find_map(|(rect, _, hit)| match layout.parts.panel(*hit) {
+            Some((layer_ui::Panel::Layers, PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), track_offset, numeric, .. })) => {
+                Some((track_offset.translate(rect.x, rect.y), numeric.clone()))
+            }
+            _ => None,
+        }).expect("Layers panel header opacity slider")
+    };
+    let find_layers_opacity_readout = |h: &ReproHarness| -> ctk_scene::Rect {
+        let layout = h.host.latest_layout();
+        layout.hits.iter_owned().find_map(|(rect, _, hit)| match layout.parts.panel(*hit) {
+            Some((layer_ui::Panel::Layers, PanelPart::NumericReadout { id: crate::SliderId::LayerOpacity(_), .. })) => Some(*rect),
+            _ => None,
+        }).expect("Layers panel header opacity readout")
+    };
+    let layer_opacity = |h: &ReproHarness, id: u64| -> f32 {
+        h.session.state().layers.iter().find(|l| l.id == id).expect("layer present").opacity
+    };
+
+    let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 1000.0], WorkspacePreset::Illustrator);
+    h.present(1);
+    let layer_a = h.session.state().layer_tools.editing_layer.as_ref().expect("layer A").id;
+    let op_center = ReproHarness::center(find_layers_opacity_readout(&h));
+    let op_gesture = |layer, phase, opacity| UiAction::Effect {
+        action: EffectAction::Gesture { phase, action: Box::new(EffectAction::LayerOpacity { layer, opacity }) },
+    };
+    let old_ref = h.snap.controls.find_action(ControlSurface::LayerProperties, &op_gesture(layer_a, ContactPhase::Down, 1.0)).expect("layer A opacity offer");
+    h.now += MS;
+    let wheel_old: Vec<_> = h.host.scroll_event(op_center, [0.0, 1.0], h.now).into_ui_actions().collect();
+    assert!(
+        wheel_old.iter().any(|a| matches!(
+            a,
+            UiAction::Control { input: ControlInput::Activate { action, .. } }
+                if matches!(action.as_ref(), UiAction::Effect { action: EffectAction::LayerOpacity { layer, .. } } if *layer == layer_a)
+        )),
+        "wheel step over header opacity must emit Activate(LayerOpacity) for layer A, got {wheel_old:?}",
+    );
+
+    h.session.dispatch_user_action(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let prev_snap = h.snap.clone();
+    let snap_b = h.build_snapshot_from(&prev_snap, h.acked_seq.unwrap_or(0));
+    let layer_b = h.session.state().layer_tools.editing_layer.as_ref().expect("layer B").id;
+    assert_ne!(layer_b, layer_a);
+
+    for action in wheel_old {
+        let ch = h.session.dispatch_user_action(action).unwrap();
+        assert!(!ch.control_admitted, "old wheel Activate after AddLayer must be refused");
+    }
+    assert!((layer_opacity(&h, layer_a) - 1.0).abs() < 1e-3, "old wheel must not dim layer A");
+    assert!((layer_opacity(&h, layer_b) - 1.0).abs() < 1e-3, "old wheel must not dim layer B");
+
+    let down_old = h.session.dispatch_user_action(ControlInput::down(
+        old_ref,
+        cid(10, 1),
+        h.snap.phone_turn_generation,
+        op_gesture(layer_a, ContactPhase::Down, 0.4),
+    )).unwrap();
+    assert!(!down_old.control_admitted, "delayed Down with old opacity ref after AddLayer must be refused");
+    assert!((layer_opacity(&h, layer_a) - 1.0).abs() < 1e-3, "delayed Down must not dim layer A");
+    assert!((layer_opacity(&h, layer_b) - 1.0).abs() < 1e-3, "delayed Down must not dim layer B");
+
+    h.deliver_snapshot(snap_b);
+    h.settle();
+    h.present(2);
+    let op_readout_b = find_layers_opacity_readout(&h);
+    h.now += MS;
+    let wheel_b: Vec<_> = h.host.scroll_event(ReproHarness::center(op_readout_b), [0.0, 1.0], h.now).into_ui_actions().collect();
+    assert!(!wheel_b.is_empty());
+    h.apply_user(wheel_b);
+    assert!((layer_opacity(&h, layer_a) - 1.0).abs() < 1e-3, "fresh wheel on B must leave A untouched");
+    assert!(layer_opacity(&h, layer_b) < 0.995, "fresh wheel on B must dim layer B, got {}", layer_opacity(&h, layer_b));
+
+    let fresh_ref_b = h.snap.controls.find_action(ControlSurface::LayerProperties, &op_gesture(layer_b, ContactPhase::Down, 1.0)).expect("fresh layer B opacity offer");
+    let id_b = cid(10, 2);
+    assert!(h.session.dispatch_user_action(ControlInput::down(fresh_ref_b, id_b, h.snap.phone_turn_generation, op_gesture(layer_b, ContactPhase::Down, 0.55))).unwrap().control_admitted);
+    assert!(h.session.dispatch_user_action(ControlInput::up(id_b, op_gesture(layer_b, ContactPhase::Up, 0.55))).unwrap().control_admitted);
+    assert!((layer_opacity(&h, layer_a) - 1.0).abs() < 1e-3);
+    assert!((layer_opacity(&h, layer_b) - 0.55).abs() < 0.02);
+
+    h.apply_user([UiAction::Effect { action: EffectAction::Insert { effect: "paper".into() } }]);
+    let layer_p = h.session.state().layer_tools.editing_layer.as_ref().expect("paper layer").id;
+    let relief_action = |phase, value| UiAction::Effect {
+        action: EffectAction::Gesture {
+            phase,
+            action: Box::new(EffectAction::Number {
+                layer: layer_p,
+                key: "relief".into(),
+                operation: NumericOperation::Value { value },
+            }),
+        },
+    };
+    let relief_ref0 = h.snap.controls.find_action(ControlSurface::LayerProperties, &relief_action(ContactPhase::Down, 0.5)).expect("paper relief offer");
+    let id_init = cid(10, 3);
+    h.apply_user([
+        ControlInput::down(relief_ref0, id_init, h.snap.phone_turn_generation, relief_action(ContactPhase::Down, 0.5)),
+        ControlInput::up(id_init, relief_action(ContactPhase::Up, 0.5)),
+    ]);
+    h.present(3);
+
+    let rev_before = h.snap.controls.surface_revision(ControlSurface::LayerProperties).expect("paper LayerProperties rev");
+    let (op_rect_p, op_num_p) = find_layers_opacity_slider(&h);
+    let op_start = slider_point_for(op_rect_p, &op_num_p, 0.85);
+    let op_end = slider_point_for(op_rect_p, &op_num_p, 0.45);
+    assert_eq!(h.send_touch(2, PointerPhase::Down, op_start, 10), 0);
+    assert_eq!(h.send_touch(2, PointerPhase::Move, [op_start[0] - 5.0, op_start[1]], 16), 0);
+
+    let relief_ref1 = h.snap.controls.find_action(ControlSurface::LayerProperties, &relief_action(ContactPhase::Down, 0.0)).expect("paper relief offer before flat");
+    let id_flat = cid(10, 4);
+    h.apply_user([
+        ControlInput::down(relief_ref1, id_flat, h.snap.phone_turn_generation, relief_action(ContactPhase::Down, 0.0)),
+        ControlInput::up(id_flat, relief_action(ContactPhase::Up, 0.0)),
+    ]);
+    h.present(4);
+    let rev_after = h.snap.controls.surface_revision(ControlSurface::LayerProperties).expect("paper LayerProperties rev after relief");
+    assert_ne!(rev_after, rev_before, "changing paper relief to 0 must change LayerProperties offers while keeping the same layer active");
+
+    assert!(h.send_touch(2, PointerPhase::Move, op_end, 16) > 0, "second finger crossing slop on opacity must emit Down/Move");
+    let _ = h.send_touch(2, PointerPhase::Up, op_end, 16);
+    h.apply_pending_up_to(None);
+    assert!((layer_opacity(&h, layer_p) - 0.45).abs() < 0.06, "second finger on opacity must still apply after LayerProperties list change, got {}", layer_opacity(&h, layer_p));
 }

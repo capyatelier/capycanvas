@@ -143,7 +143,7 @@ pub(crate) enum ControlTarget {
     },
     SettingsBar { context: CanvasBarContext, toolbar: ToolbarContext, adoption_serial: u64, vector_paths: Option<VectorPathTarget> },
     FilterBar { context: CanvasBarContext, trial_serial: u64, plan_generation: u64, editor_epoch: u64, page: Option<String>, bw_channel: u8 },
-    LayerProperties { document: u64, layer: Option<(u64, u64)> },
+    LayerProperties { document: u64, active: Option<u64>, layer: Option<(u64, u64)> },
     PhoneMenu { adoption_serial: u64, document: u64, route: PhoneMenuRoute, menu_serial: u64 },
 }
 
@@ -185,21 +185,26 @@ impl OfferKind {
 pub struct Offer { pub(crate) target: u32, pub(crate) group: Option<u64>, pub(crate) kind: OfferKind }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Offers { pub revision: u64, pub surface: u32, pub(crate) entries: Box<[Offer]>, pub(crate) targets: Box<[ControlTarget]> }
+pub struct Offers { pub revision: u64, pub surface: u32, pub(crate) entries: Box<[Offer]>, pub(crate) targets: Box<[ControlTarget]>, pub(crate) downs: Box<[ControlRef]> }
 
 impl Offers {
     fn control_ref(&self, slot: usize) -> ControlRef { ControlRef { revision: self.revision, surface: self.surface, slot: slot as u32 } }
+    fn action_ref(&self, slot: usize, action: &UiAction) -> ControlRef { if action.is_contact_action() { self.downs[slot] } else { self.control_ref(slot) } }
+    pub(crate) fn down_slot(&self, source: ControlRef) -> Option<usize> {
+        (source.surface == self.surface).then(|| self.downs.iter().position(|&d| d == source)
+            .or_else(|| (self.revision == source.revision && (source.slot as usize) < self.entries.len()).then_some(source.slot as usize))).flatten()
+    }
     pub fn find_action(&self, action: &UiAction) -> Option<ControlRef> {
         let single = |e: &Offer| !matches!(e.kind, OfferKind::Tile { double_only: true, .. });
         self.entries.iter().position(|e| single(e) && e.kind.template_action() == Some(action))
             .or_else(|| self.entries.iter().position(|e| single(e) && e.kind.accepts(action)))
-            .map(|slot| self.control_ref(slot))
+            .map(|slot| self.action_ref(slot, action))
     }
     pub fn find_action_in_group(&self, group: u64, action: &UiAction) -> Option<ControlRef> {
         let single = |e: &Offer| e.group == Some(group) && !matches!(e.kind, OfferKind::Tile { double_only: true, .. });
         self.entries.iter().position(|e| single(e) && e.kind.template_action() == Some(action))
             .or_else(|| self.entries.iter().position(|e| single(e) && e.kind.accepts(action)))
-            .map(|slot| self.control_ref(slot))
+            .map(|slot| self.action_ref(slot, action))
     }
     pub fn find_tile_double_click(&self, anchor: DrawerAnchor, action: &UiAction) -> Option<ControlRef> {
         self.entries.iter().position(|e| matches!(&e.kind, OfferKind::Tile { anchor: a, action: act, double_only: true, .. } if *a == anchor && act == action)).map(|s| self.control_ref(s))
@@ -281,9 +286,7 @@ impl ControlOffers {
         (!action.is_contact_action()).then(|| self.find_action_in_group(surface, group, &action).map(|s| ControlInput::activate(s, action))).flatten()
     }
     pub fn has_ref(&self, source: ControlRef) -> bool {
-        ControlSurface::from_u32(source.surface)
-            .and_then(|s| self.surface(s))
-            .is_some_and(|o| o.revision == source.revision && (source.slot as usize) < o.entries.len())
+        ControlSurface::from_u32(source.surface).and_then(|s| self.surface(s)).is_some_and(|o| o.down_slot(source).is_some())
     }
     pub fn refresh_surface_action_ref(&self, cap_o: &Offers, surface: ControlSurface, group: Option<u64>, action: &UiAction) -> Option<ControlRef> {
         let live_o = self.surface(surface)?;
@@ -301,7 +304,8 @@ impl ControlOffers {
                 && e.kind.template_action().map(std::mem::discriminant) == cap.kind.template_action().map(std::mem::discriminant)
                 && ok(e)
         }).ok()??;
-        Some(live_o.control_ref(slot))
+        if action.is_contact_action() { (cap_o.downs[cap_slot] == live_o.downs[slot]).then_some(live_o.downs[slot]) }
+        else { Some(live_o.control_ref(slot)) }
     }
     pub fn refresh_action_ref(&self, captured: &Self, surface: ControlSurface, group: Option<u64>, action: &UiAction) -> Option<ControlRef> {
         self.refresh_surface_action_ref(captured.surface(surface)?, surface, group, action)
@@ -384,15 +388,40 @@ fn hash_of(v: impl std::hash::Hash) -> u64 {
 }
 
 impl Offer {
-    pub(crate) fn lookup_key(&self) -> u64 {
+    pub(crate) fn lookup_key(&self) -> u64 { self.lookup_key_for(self.target) }
+    pub(crate) fn lookup_key_for(&self, target: u32) -> u64 {
         let detail = match self.kind.template_action() {
             Some(UiAction::BrushSettings { action }) => Some(hash_of(action.lookup_key())),
             Some(UiAction::ChooseToolVariant { anchor, variant }) => Some(hash_of((anchor, variant))),
             _ => None,
         };
         let action = self.kind.template_action().map(|action| (std::mem::discriminant(action), action_control_key(action)));
-        hash_of((self.target, self.group, std::mem::discriminant(&self.kind), action, detail))
+        hash_of((target, self.group, std::mem::discriminant(&self.kind), action, detail))
     }
+}
+
+fn is_down_offer(offer: &Offer) -> bool {
+    matches!(&offer.kind, OfferKind::Action(UiAction::ToolSettingContact { .. }
+        | UiAction::Effect { action: EffectAction::Gradient { .. } | EffectAction::Number { .. } | EffectAction::LayerOpacity { .. } }
+        | UiAction::CurveEditor { target: CurveEditorTarget::Effect { .. } | CurveEditorTarget::BrushInput { .. }, .. }))
+}
+
+fn carry_down_refs(prev: &Offers, entries: &[Offer], targets: &[ControlTarget], buckets: &std::collections::HashMap<u64, Vec<usize>>, downs: &mut [ControlRef]) {
+    let target_map: Vec<_> = prev.targets.iter().map(|t| targets.iter().position(|nt| nt == t).map(|i| i as u32)).collect();
+    let mut claim: Vec<Option<Option<usize>>> = vec![None; entries.len()];
+    for (p_slot, p) in prev.entries.iter().enumerate().filter(|(_, e)| is_down_offer(e)) {
+        let Some(nt) = target_map.get(p.target as usize).copied().flatten() else { continue; };
+        let (Some(pa), Some(bucket)) = (p.kind.template_action(), buckets.get(&p.lookup_key_for(nt))) else { continue; };
+        let hits: Vec<usize> = bucket.iter().copied().filter(|&ns| {
+            let n = &entries[ns];
+            n.target == nt && n.group == p.group && is_down_offer(n)
+                && std::mem::discriminant(&p.kind) == std::mem::discriminant(&n.kind)
+                && n.kind.template_action().is_some_and(|na| std::mem::discriminant(pa) == std::mem::discriminant(na) && n.kind.accepts(pa) && p.kind.accepts(na))
+        }).collect();
+        if hits.len() == 1 { claim[hits[0]] = Some(if claim[hits[0]].is_none() { Some(p_slot) } else { None }); }
+        else { for ns in hits { claim[ns] = Some(None); } }
+    }
+    for (ns, p_slot) in claim.into_iter().enumerate() { if let Some(Some(ps)) = p_slot { downs[ns] = prev.downs[ps]; } }
 }
 
 fn control_instance_key(surface: ControlSurface, target: &ControlTarget, offer: &Offer) -> u64 {
@@ -690,11 +719,11 @@ impl ControlOfferStore {
         else { self.last_serial_by_stream.push((id.stream, id.serial.get())); }
     }
     pub fn offers(&self, surface: ControlSurface) -> Option<&Offers> { self.surfaces[surface.index()].as_deref() }
-    fn presented(&self, source: ControlRef) -> Option<&Arc<Offers>> {
-        self.surfaces.iter().flatten().chain(&self.pressed).find(|o| o.revision == source.revision && o.surface == source.surface)
+    fn presented_slot(&self, source: ControlRef) -> Option<(&Arc<Offers>, usize)> {
+        self.surfaces[ControlSurface::from_u32(source.surface)?.index()].iter().chain(&self.pressed).find_map(|o| o.down_slot(source).map(|slot| (o, slot)))
     }
     pub(crate) fn keep_pressed(&mut self, input: &ControlInput) {
-        let offers = input.source().filter(|source| source.surface != ControlSurface::LayerProperties as u32).and_then(|source| self.presented(source).cloned());
+        let offers = input.source().filter(|s| s.surface != ControlSurface::LayerProperties as u32).and_then(|s| self.presented_slot(s).map(|(o, _)| Arc::clone(o)));
         self.pressed.extend(offers);
     }
     fn commit_surface(&mut self, surface: ControlSurface, builder: Option<OfferBuilder>) -> Option<Arc<Offers>> {
@@ -704,7 +733,12 @@ impl ControlOfferStore {
         if self.revoked_mask & bit == 0 && let Some(prev) = &self.surfaces[idx] && prev.entries == entries && prev.targets == targets {
             return Some(Arc::clone(prev));
         }
-        let offers = Arc::new(Offers { revision: alloc_offer_revision(), surface: surface as u32, entries, targets });
+        let revision = alloc_offer_revision();
+        let mut downs: Box<[ControlRef]> = (0..entries.len()).map(|slot| ControlRef { revision, surface: surface as u32, slot: slot as u32 }).collect();
+        if self.revoked_mask & bit == 0 && let Some(prev) = self.surfaces[idx].as_deref() {
+            carry_down_refs(prev, &entries, &targets, &builder.slots, &mut downs);
+        }
+        let offers = Arc::new(Offers { revision, surface: surface as u32, entries, targets, downs });
         self.surfaces[idx] = Some(Arc::clone(&offers));
         self.revoked_mask &= !bit;
         Some(offers)
@@ -995,12 +1029,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn build_layer_properties_offers(&self) -> Option<OfferBuilder> {
         let mut builder = OfferBuilder::new();
-        let doc_target = builder.target(ControlTarget::LayerProperties { document: self.state.document_file.epoch, layer: None });
+        let doc_target = builder.target(ControlTarget::LayerProperties { document: self.state.document_file.epoch, active: self.state.layer_tools.editing_layer.as_ref().map(|l| l.id), layer: None });
         for layer in &self.state.layers { builder.push_action(doc_target, UiAction::Effect { action: EffectAction::LayerOpacity { layer: layer.id, opacity: 0.0 } }); }
         let props = &self.state.layer_properties;
         if props.enabled && (props.layer.is_some() || !props.controls.is_empty()) {
             let layer = props.layer.unwrap_or(0);
-            let prop_target = builder.target(ControlTarget::LayerProperties { document: self.state.document_file.epoch, layer: Some((layer, props.epoch)) });
+            let prop_target = builder.target(ControlTarget::LayerProperties { document: self.state.document_file.epoch, active: None, layer: Some((layer, props.epoch)) });
             for control in props.controls.iter().filter(|c| !c.disabled) { builder.push_property_control(prop_target, layer, control); }
             for a in &props.actions { builder.push_action(prop_target, UiAction::Effect { action: a.action.clone() }); }
             for part in props.header_parts() { if let Some((_, Some(menu))) = props.header_menu(part) { builder.push_menu_sections(prop_target, &menu.sections); } }
@@ -1314,15 +1348,15 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 self.state.settings_bar.as_ref().is_some_and(|b| b.context == *context)
                     && self.filter_trial.as_ref().is_some_and(|t| t.serial == *trial_serial && t.plan_generation == *plan_generation && t.editor.epoch == *editor_epoch && t.properties.page == *page && t.bw_channel == *bw_channel)
             }
-            ControlTarget::LayerProperties { document, layer } => self.state.document_file.epoch == *document && layer.is_none_or(|(l, ep)| self.state.layer_properties.enabled && self.state.layer_properties.layer == Some(l) && self.state.layer_properties.epoch == ep),
+            ControlTarget::LayerProperties { document, layer, .. } => self.state.document_file.epoch == *document && layer.is_none_or(|(l, ep)| self.state.layer_properties.enabled && self.state.layer_properties.layer == Some(l) && self.state.layer_properties.epoch == ep),
             ControlTarget::PhoneMenu { adoption_serial, document, route, menu_serial } => self.state.phone.menu && self.controls.adoption_serial == *adoption_serial && self.state.document_file.epoch == *document && self.state.phone.menu_navigation.current() == *route && self.state.phone.menu_serial == *menu_serial,
         }
     }
 
     fn presented_offer(&self, source: ControlRef) -> Option<(ControlSurface, &Offer, &ControlTarget)> {
         let surface = ControlSurface::from_u32(source.surface)?;
-        let offers = self.controls.presented(source)?;
-        let offer = offers.entries.get(source.slot as usize)?;
+        let (offers, slot) = self.controls.presented_slot(source)?;
+        let offer = offers.entries.get(slot)?;
         Some((surface, offer, offers.targets.get(offer.target as usize).filter(|t| self.target_is_live_on(surface, t))?))
     }
 
