@@ -134,15 +134,20 @@ Unless the hand is set in Settings, it is read from the pen: a sideways tilt of
 more than 10° says which side the hand is on. The radius is 120 mm or 40% of the
 window's shorter side, whichever is less.
 
+In Auto, each stroke keeps the last hand indicated by a clear tilt. The
+first hover inherits that hand only if its device, contact, tool and time
+match the lift. Leaving range clears the hand. A new stroke uses its own tilt.
+
 While the pen hovers, contacts that land in the sector are ignored and fingers
-elsewhere work. While it touches, every new contact is ignored. A contact caught
+elsewhere work. While it touches, only fingers on [live adjustments](../ui/drag-and-reorder.md#contact-matrix)
+outside the sector can start a drag. A contact caught
 in the sector stays ignored until it lifts, and keeps the sector in place if the
 pen leaves first. Fingers work as soon as the hand is gone, with no timer.
 
 A palm that lands before the pen is in range counts as a finger, and may have
 painted or moved the view by the time the pen arrives. Its contact is then
 canceled. That withdraws the stroke, as a second finger would, and puts the view
-back if only palms had moved it. Fingers outside the sector stop when the pen
+back if only palms had moved it. Fingers moving the view outside the sector stop when the pen
 touches down, but the view stays where they put it. Palms detected by the
 operating system also reach us as canceled contacts and are undone in the same
 way.

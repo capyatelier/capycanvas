@@ -17,7 +17,10 @@ entry without changing the effect application.
   character count.
 - Wider integers and continuous values: label left and a plain, tappable value
   right; a native slider underneath. Tapping the value enters text editing.
-  Pressing a slider moves it to the pointer at once. On touch devices, a touch or pen swipe that turns vertical before it moves sideways
+  A press on a slider normally moves it to the pointer at once. A finger
+  landing while the pen draws must move past touch slop. A resting finger
+  or pen keeps the slider in a scrolling panel or drawer. On touch devices,
+  a touch or pen swipe that turns vertical before it moves sideways
   scrolls the panel instead and restores the value from before the press.
   Panel values also accept vertical mouse, touch and pen drags: up increases,
   down decreases, four logical pixels equal one field step, and the value snaps

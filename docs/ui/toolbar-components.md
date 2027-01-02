@@ -69,7 +69,8 @@ touch and pen hold the cap. Holding the track keeps editing its value.
 Dragging opens a rounded floating glass stamp preview
 beside the slider, updates it continuously, and
 closes it on release or cancellation. A tap keeps the preview open until an
-outside tap or context change. Dragging passes through the preview; after a tap
+outside tap or context change. Dragging passes through the preview. A pen
+can start a stroke through its body while a finger holds the slider. After a tap
 its bookmark button accepts input. The preview has the toolbar's tile radius and
 no border. Its header is one row of that toolbar's tiles: the bookmark button
 is a full tile with the tile's icon size in the top-end corner, and the value

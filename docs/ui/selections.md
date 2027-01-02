@@ -114,6 +114,10 @@ the last supported brush, and exit restores the previous tool, target and colors
 - Brushes, the eraser, Fill, Fill mask and Gradient edit coverage. Brushes that
   mix pigment, smudge, move fluid or deform are disabled with a reason, and
   artwork filters and destructive layer commands are unavailable until exit.
+- In Quick Mask and on saved selections, dry brushes and the eraser follow
+  Size and Strength from the next sample. Only the main tip paints. If its
+  cutoff scales with Strength, the new Strength applies from the next stroke.
+  Gray and brush Opacity stay fixed for the stroke.
 - Escape cancels an unfinished gesture, otherwise it exits Quick Mask and keeps
   completed edits. Choosing an artwork row, a Selection Layer or a selection
   tool also exits, as does Save as Selection Layer…. Switching documents

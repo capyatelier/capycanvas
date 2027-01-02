@@ -558,7 +558,8 @@ WebP files; see [filter previews](../internals/rendering.md).
 
 Brush picker labels, preset identities, and size choices have one Rust source.
 Picker colors are display-encoded sRGB; Rust converts them to linear brush
-color. Tool selection and brush parameters apply to subsequent strokes. Layer
+color. Tool selection and brush Opacity apply to subsequent strokes. Size,
+Strength and color can change [while drawing](../internals/brushes.md#changes-during-a-stroke). Layer
 selection is navigation: it consumes no undo step and preserves redo history.
 Document mutations and camera gestures are rejected while pen input is pending
 or a stroke is active, keeping command ordering explicit.

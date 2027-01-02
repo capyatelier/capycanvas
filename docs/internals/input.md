@@ -27,6 +27,14 @@ leave the current contact alone.
 The ctk app routes a damaged current Move through its latest eligible valid historical
 sample and retains historical paint order.
 
+With the Android adjustment panel attached, convert both windows' samples
+to main-view coordinates. Pin the presented hits on press. `MotionJoin`
+releases through the previous event-time cutoff. For equal timestamps,
+`ctk-android/src/motion.rs` preserves each window's order and uses
+`motion_phase` to order the same device across windows. Keep predictions
+with their Move. Drop a hover exit only for a matching simultaneous enter
+in the other window.
+
 `PenEvent.tilt_radians` contains signed barrel angles projected onto the surface
 XZ and YZ planes, as in [Pointer Events](https://www.w3.org/TR/pointerevents/#converting-between-tiltx-tilty-and-altitudeangle-azimuthangle).
 Android converts its scalar inclination and tip orientation into those projected

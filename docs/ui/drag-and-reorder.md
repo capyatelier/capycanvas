@@ -335,10 +335,18 @@ Default policy rules:
   undone when every contact that made it ended in a rollback cancel; contacts
   outside the zone cancelled by the pen landing keep their movement.
 - **Pen and fingers on settings**: The two rules around this one spare a finger
-  that changes a setting marked as a live adjustment. Outside the palm zone,
+  on a live adjustment, even before the finger moves. Outside the palm zone,
   and unless fingers are ignored on controls, it works beside a pen that draws
   or holds another setting, in either landing order. A pen that takes a setting
   still ends a finger resting on the same setting and a finger scrolling a list.
+  A new finger on an enabled adjustment while the pen draws must pass touch
+  slop to change the value. Several fingers can adjust different settings.
+  A pen can draw on the canvas while a finger holds a slider in the settings
+  bar's **…** drawer. The drawer stays open.
+- **Document dials** finish on a real pen Down before drawing, including a
+  Shift line. This applies to Proof and installed effects such as Paper Light.
+  The dial change has its own Undo step. The finger must press again to
+  resume. View controls keep their gestures.
 - **Dropped values**: When the pen or the system interrupts a Touch or Pen drag
   on a slider, dial, readout, curve point or color, the value stays where it
   is, as if the contact had lifted. A contact that has not moved along the
@@ -378,7 +386,7 @@ Default policy rules:
 | 14 | Pen Down -> Touch Down/Move -> Pen Up | Pen: button/tab; Touch: any UI/canvas/nothing | Idle | During pen tap | Pen <= slop | Pen button/tab on Pen Up | Arriving touch suppressed (no capture, hover clear, or dismissal) | Pen keeps capture | No |
 | 15 | Pen Down -> Touch Down/Move -> Pen Move -> Pen Up | Pen: slider or drag source; Touch: anything but another setting | Drag in progress | During pen drag | Pen > slop | Pen drag completes cleanly | Arriving touch suppressed | Pen keeps capture | No |
 | 16 | Pen Hover -> Touch Down -> Pen Down -> Pen Up | Pen: popup item or button; Touch: outside popup, in the palm zone | Popup open | During pen hover | Pen <= slop | Popup item activates on Pen Up (drags scroll tall menus) | Touch in the palm zone suppressed while Pen hovers (popup stays open) | Pen owns hover then popup | No |
-| 17 | Pen stroke on canvas -> Touch Down/Move -> Pen Up -> Touch Up | Pen: canvas; Touch: canvas or UI | Stroke in progress | During pen stroke | Pen stroke | Stroke completes and commits; UI untouched | Arriving touch suppressed on both canvas and UI | Pen owns canvas stroke | Yes (`ContactHeld`) -> `Committing` -> `Idle` |
+| 17 | Pen stroke on canvas -> Touch Down/Move -> Pen Up -> Touch Up | Pen: canvas; Touch: canvas or UI | Stroke in progress | During pen stroke | Pen stroke | Stroke completes and commits; enabled live adjustments work outside the palm zone | Other arriving touches and stationary taps suppressed | Pen owns canvas stroke | Yes (`ContactHeld`) -> `Committing` -> `Idle` |
 | 18 | Touch Down -> Pen Down -> Touch Up -> Pen Up | Touch: UI or canvas; Pen: button/tab or slider | Idle | Lifted mid-tap | Pen <= slop (or drag) | Pen button/tab activates (or slider finishes) on Pen Up | Only Touch lane ends; Pen capture, pressed target, slop, and hit layout preserved | Pen retains capture across Touch Up | No |
 | 19 | Touch × 2 Down -> Pen Down -> Touch Up × 2 -> Pen Up | Touch: canvas/UI; Pen: button/tab | Idle | Before pen, lifted mid-tap | Pen <= slop | Pen button/tab activates on Pen Up | Touch chord cancelled on Pen Down; lifts ignored | Pen retains capture | No |
 | 20 | Touch Down -> Mouse Down -> Mouse Up -> Touch Up | Touch: UI or canvas; Mouse: button/tab | Idle | Touch resting | Mouse <= slop | Mouse button/tab activates on Mouse Up | Touch does not block or cancel Mouse; canvas touch withdrawn if Mouse acts | Mouse (Mouse lane) | No |

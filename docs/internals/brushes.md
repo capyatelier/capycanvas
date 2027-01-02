@@ -70,6 +70,22 @@ than receiving a separate platform callback for each mark.
 Pointwise paint packs each tile's intersecting dabs in stroke order. Revisiting a
 tile does not make it evaluate intervening contacts elsewhere on the canvas.
 
+## Changes during a stroke
+
+Size, Strength and color changes affect later samples on brushes that
+support them. Brush Opacity waits for the next stroke. If either active
+tip uses a Strength-scaled cutoff, a stamp keeps its starting Strength.
+
+**Update last stroke** uses the Size and Strength the brush painted with
+at pen lift, before pressure and taper. Each redraw starts from the original
+samples, including changes made while spraying in place.
+
+- Scale Size by the new end divided by the original end in control units,
+  within the brush’s limits.
+- Lowering Strength scales the whole stroke in proportion. Raising it
+  scales values below the original end in proportion and maps the range
+  from that end to 100% linearly onto the range from the new end to 100%.
+
 ## Stroke smoothing
 
 Smoothing is one control from 0 to 100, initially 10 for every brush

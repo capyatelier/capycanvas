@@ -18,6 +18,10 @@ Hosts lay out the view and forward slider drags through `ToolSettingContact`
 (Down, Move, Up and Cancel, committing on release and restoring on cancel) and
 discrete edits through `SetToolSetting` and `ResetToolSetting`.
 
+With **Update last stroke** on, Size and Strength stay where the painter
+left them. Continuing a drag after pen lift changes the next stroke.
+A new drag can [redraw the last stroke](../internals/brushes.md#changes-during-a-stroke).
+
 - **Frame.** Shared between the anchored Brush/Sculpt `ContentDrawer` (560 px
   wide at Small tiles, widening by scaled icon and padding deltas for larger
   opener tiles and clamped to the window, full usable height, anchored with its

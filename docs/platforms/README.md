@@ -110,3 +110,9 @@ wgpu's HAL are listed in [vendor/README.md](../../vendor/README.md).
 `ctk-android`; the Rust app runs on the `capy-gpu-app` thread. The system bars
 stay hidden, so their animations never resize the Vulkan buffer, and
 `surfaceDestroyed` returns only after the last present in flight has finished.
+
+On Android 15 and later, `CtkShell` can route touches on live controls
+through a transparent, nonfocusable panel. Both windows use split touch.
+The main view keeps focus, drawing and accessibility. Touch exploration
+stops new panel presses. The shell drains active input before removing
+the panel. See [input ordering](../internals/input.md#platform-records).
