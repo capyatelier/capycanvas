@@ -198,7 +198,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         // A late sensor update is not fresh pressure/motion. A moved
         // sample drops preview history instead of treating delivery as input.
         if moved && let Some(active) = self.active_stroke.as_mut() {
-            active.tip.prediction = crate::feedback::PredictionState::default();
+            active.tip.reset_prediction();
             self.recording.event(crate::recording::Event::Reset);
         }
         changed

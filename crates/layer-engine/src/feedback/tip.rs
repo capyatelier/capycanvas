@@ -1,7 +1,7 @@
 use super::{InstantFeedbackConfig, PredictionState, TipSource};
 use crate::brush::{
     CurvePreview, DabGenerator, HeldStroke, LiftPreview, PositionField, has_completions, is_swept_contact,
-    lock_dab_tail, scatters_clear_of_line, sharpens, taper_prediction,
+    lock_dab_tail, scatters_clear_for_tip, scatters_clear_of_line, sharpens, taper_prediction,
 };
 use layer_core::{BrushSnapshot, StrokePoint};
 use layer_render::Dab;
@@ -14,6 +14,7 @@ pub(crate) struct PreviewTip {
     pub frame_lift: Option<LiftPreview>,
     real: Option<f32>,
     real_only: Option<bool>,
+    checked_ink: usize,
     ordered_scratch: Option<Box<crate::brush::ordered_filter::OrderedInputPipeline>>,
     predicted: Vec<StrokePoint>,
 }
@@ -44,6 +45,9 @@ pub(crate) fn tip_times(feedback: InstantFeedbackConfig, latest: StrokePoint, el
 }
 
 impl PreviewTip {
+    pub fn reset_placement(&mut self) { self.real_only = None; self.checked_ink = 0; }
+    pub fn reset_prediction(&mut self) { self.prediction = PredictionState::default(); self.reset_placement(); }
+
     pub fn build(&mut self, generator: &DabGenerator, input: TipInput<'_>, start: usize, output: &mut Vec<Dab>) -> Option<TipSource> {
         if let (Some(ready), Some((landing, path_diameters))) = (input.ending, input.landing) {
             let hidden = generator.preview_model(input.brush, input.real, true).map_or(0., |model| {
@@ -104,7 +108,13 @@ impl PreviewTip {
     ) -> Option<TipSource> {
         let latest = *input.real.last()?;
         let pending_start = input.real.len().saturating_sub(input.pending.len());
-        if *self.real_only.get_or_insert_with(|| scatters_clear_of_line(input.brush)) {
+        let wide = self.real_only.get_or_insert_with(|| scatters_clear_of_line(input.brush));
+        if !*wide {
+            let tail = input.ink_changes.get(self.checked_ink..).unwrap_or(input.ink_changes);
+            self.checked_ink = input.ink_changes.len();
+            *wide = generator.has_wide_placement(input.brush) || tail.iter().any(|(_, i)| i.tip.has_placement() && scatters_clear_for_tip(input.brush, i.tip));
+        }
+        if *wide {
             self.predicted.clear();
             self.preview_taper = false;
             tip.append_points_with_ink_checked(input.pending, pending_start, input.ink_changes, &[], input.brush, false, output, |_, _| true);

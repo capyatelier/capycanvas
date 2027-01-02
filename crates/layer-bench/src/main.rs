@@ -292,7 +292,7 @@ struct BenchResult {
 struct Canvas {
     producer: InputProducer<PenEvent>,
     primary: OccurrenceHandle,
-    engine: CanvasEngine<WgpuRasterizer>,
+    engine: Box<CanvasEngine<WgpuRasterizer>>,
     sequence: u64,
     real_timestamp_ns: u64,
     submitted_events: u64,
@@ -350,7 +350,7 @@ impl Canvas {
         let mut canvas = Self {
             producer,
             primary,
-            engine,
+            engine: Box::new(engine),
             sequence: 0,
             real_timestamp_ns: 0,
             submitted_events: 0,

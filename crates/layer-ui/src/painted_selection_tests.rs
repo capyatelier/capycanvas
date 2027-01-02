@@ -4468,4 +4468,95 @@ mod painted_selection_checks {
             }
         }
     }
+
+    #[test]
+    fn mask_live_placement_quick_mask_saved_selection_and_asset_wait() {
+        let tip_px: std::sync::Arc<[u8]> = vec![210u8; 16 * 16].into();
+        let tip_id = layer_core::tip_masks::tip_identity(16, 16, &tip_px);
+        let tip_asset = layer_core::tip_masks::tip_asset_id(&tip_id);
+        let airbrush = layer_core::DefaultBrushPreset::Airbrush as u32;
+
+        for saved in [false, true] {
+            let tag = if saved { "saved" } else { "quick" };
+            let mut s = session(Platform::Gtk);
+            prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 40.0, 1.0);
+            s.dispatch(UiAction::SetToolSetting { id: "shift_across".into(), value: 0.0 }).unwrap();
+            s.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 0.0 }).unwrap();
+            let _ = enter_mask(&mut s, saved);
+            let start_gray = s.mask_paint_value(false);
+            pen_at(&mut s, 1, PenPhase::Down, [60., 220.]);
+            s.dispatch(UiAction::SetToolSetting { id: "shift_across".into(), value: 0.75 }).unwrap();
+            s.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 0.4 }).unwrap();
+            pen_at(&mut s, 2, PenPhase::Move, [180., 220.]);
+            pen_at(&mut s, 3, PenPhase::Up, [260., 220.]);
+            let mut tick = 1;
+            drain_mask_gestures(&mut s, &mut tick, 0x0000_00c0);
+            let u = s.engine.backend().selection_updates.last().unwrap().clone();
+            let dabs = mask_dabs_for(&s, u.id);
+            assert_eq!(u.gray, start_gray, "{tag}: gray unchanged");
+            assert_eq!(u.opacity, 1.0, "{tag}: opacity unchanged");
+            assert!(dabs.first().unwrap().center.y < 225.0 && dabs.iter().any(|d| d.center.y > 240.0), "{tag}: live shift/scatter applied");
+
+            let mut wait_s = session(Platform::Gtk);
+            prepare_flat_dry_brush(&mut wait_s, layer_core::DefaultBrushPreset::Airbrush, 40.0, 1.0);
+            wait_s.dispatch(UiAction::SetToolSetting { id: "shift_across".into(), value: 0.75 }).unwrap();
+            wait_s.try_mutate_session(|m| {
+                m.tools.set_tip(airbrush, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::image(tip_asset.clone()))
+            }).unwrap();
+            wait_s.dispatch(UiAction::SelectBrush { id: airbrush }).unwrap();
+            let _ = enter_mask(&mut wait_s, saved);
+            let wait_gray = wait_s.mask_paint_value(false);
+            pen_at(&mut wait_s, 10, PenPhase::Down, [80., 220.]);
+            wait_s.dispatch(UiAction::SetToolSetting { id: "shift_across".into(), value: 0.0 }).unwrap();
+            pen_at(&mut wait_s, 11, PenPhase::Move, [180., 220.]);
+            pen_at(&mut wait_s, 12, PenPhase::Up, [240., 220.]);
+            assert!(wait_s.holding_input(), "{tag}: waits for missing custom tip asset");
+            wait_s.tip_loaded(&tip_id, 16, 16, tip_px.clone()).unwrap();
+            let mut wt = 10;
+            drain_mask_gestures(&mut wait_s, &mut wt, 0x0000_00c0);
+            let wu = wait_s.engine.backend().selection_updates.last().unwrap().clone();
+            let wd = mask_dabs_for(&wait_s, wu.id);
+            assert_eq!(wu.gray, wait_gray, "{tag}: captured white parent keeps gray");
+            assert_eq!(wu.opacity, 1.0, "{tag}: captured white parent keeps opacity");
+            assert!(wd.first().unwrap().center.y > 240.0, "{tag}: captured Down shift (+0.75) preserved on white parent");
+            assert!((wd.last().unwrap().center.y - 220.0).abs() < 1e-2, "{tag}: post-Down return to 0.0 applied after release");
+
+            let run_unchanged_jitter = |delay_asset: bool| -> Vec<layer_render::Dab> {
+                let mut u_s = session(Platform::Gtk);
+                prepare_flat_dry_brush(&mut u_s, layer_core::DefaultBrushPreset::Airbrush, 40.0, 1.0);
+                u_s.try_mutate_session(|m| {
+                    m.tools.set_tip(airbrush, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::image(tip_asset.clone()))
+                }).unwrap();
+                if !delay_asset { u_s.tip_loaded(&tip_id, 16, 16, tip_px.clone()).unwrap(); }
+                u_s.dispatch(UiAction::SelectBrush { id: airbrush }).unwrap();
+                let mut custom = u_s.engine.configured_brush().clone();
+                custom.path.jitter_across = 0.4;
+                custom.mappings = std::sync::Arc::from([layer_core::BrushMapping::constant(
+                    layer_core::BrushTarget::ScatterAcross, layer_core::BrushCombine::Multiply, 0.5,
+                )]);
+                assert!((custom.path.jitter_across - 0.4).abs() < 1e-4 && custom.scatter_by_rule(layer_core::BrushTarget::ScatterAcross) && custom.starting_value(layer_core::BrushTarget::ScatterAcross).is_none());
+                u_s.engine.set_brush(custom.clone()).unwrap();
+                let _ = enter_mask(&mut u_s, saved);
+                pen_at(&mut u_s, 20, PenPhase::Down, [80., 220.]);
+                pen_at(&mut u_s, 21, PenPhase::Move, [180., 220.]);
+                pen_at(&mut u_s, 22, PenPhase::Up, [260., 220.]);
+                if delay_asset {
+                    assert!(u_s.holding_input(), "{tag}: waits for missing tip image");
+                    u_s.tip_loaded(&tip_id, 16, 16, tip_px.clone()).unwrap();
+                    u_s.engine.set_brush(custom).unwrap();
+                }
+                let mut ut = 20;
+                drain_mask_gestures(&mut u_s, &mut ut, 0x0000_00c0);
+                let id = u_s.engine.backend().selection_updates.last().unwrap().id;
+                mask_dabs_for(&u_s, id)
+            };
+            let imm_dabs = run_unchanged_jitter(false);
+            let del_dabs = run_unchanged_jitter(true);
+            assert!(!imm_dabs.is_empty() && imm_dabs.len() == del_dabs.len());
+            assert!(imm_dabs.iter().any(|d| (d.center.y - 220.0).abs() > 8.5), "{tag}: jitter 0.4 keeps full 16px reach instead of halved 8px");
+            for (a, b) in imm_dabs.iter().zip(del_dabs.iter()) {
+                assert_eq!(a.center, b.center, "{tag}: delayed mask stroke matches immediate centers bitwise");
+            }
+        }
+    }
 }

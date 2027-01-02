@@ -2194,7 +2194,9 @@ impl BrushSnapshot {
             && !self.contact.is_some_and(|c| c.dry.is_some())
     }
 
-    pub fn down_tip(&self) -> [f32; 3] { [self.hardness, self.aspect, self.angle_radians] }
+    pub fn scatter_by_rule(&self, target: BrushTarget) -> bool { self.mappings.iter().any(|r| r.target == target && r.combine != BrushCombine::Add) }
+    pub fn displayed_scatter(&self, axis: usize) -> f32 { let (t, j) = [(BrushTarget::ScatterAlong, self.path.jitter_along), (BrushTarget::ScatterAcross, self.path.jitter_across)][axis]; self.starting_value(t).unwrap_or(j) }
+    pub fn down_tip(&self) -> [f32; 7] { [self.hardness, self.aspect, self.angle_radians, self.displayed_scatter(0), self.displayed_scatter(1), self.path.shift[0], self.path.shift[1]] }
 
     pub fn draws_vector_lines(&self) -> bool {
         let Some(contact) = &self.contact else { return false };
@@ -2621,7 +2623,20 @@ impl BrushSnapshot {
         diameter
     }
 
-    pub fn conservative_radius(&self) -> f32 {
+    fn placement_radius(&self, extent: f32, p: [(f32, f32, f32); 2]) -> f32 {
+        let sh = p.map(|(_, _, s)| s.min(MAX_BRUSH_SHIFT_DIAMETERS) * extent);
+        let sc = if self.is_stamp() && self.shape.amplitude_law == AmplitudeLaw::OneSided {
+            let sq = if self.tip == BrushTip::AnalyticEllipse { extent / ANALYTIC_UNIT_SCALE } else { extent };
+            p.map(|(path, _, _)| (0.5 * sq * std::f32::consts::SQRT_2 + 1.0) * path)
+        } else {
+            let mut s = p.map(|(_, v, _)| v.clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
+            if self.path.scatter_radial { s = [s[0].max(s[1]); 2]; }
+            s.map(|v| v * extent)
+        };
+        (sc[0] + sh[0]).hypot(sc[1] + sh[1])
+    }
+    pub fn conservative_radius(&self) -> f32 { self.conservative_radius_with(None) }
+    fn conservative_radius_with(&self, placement: Option<[(f32, f32, f32); 2]>) -> f32 {
         let (_, diameter_max) = self.target_range(BrushTarget::Diameter);
         let (aspect_min, aspect_max) = self.target_range(BrushTarget::Aspect);
         let diameter = self.max_diameter_with_tilt(diameter_max);
@@ -2629,6 +2644,7 @@ impl BrushSnapshot {
         let aspect_max = aspect_max.clamp(0.02, 50.0);
         let extent = diameter * (1.0 / aspect_min).max(aspect_max).max(1.0);
         let shape_radius = extent * 0.5 * (1.0 + self.shape.size_jitter.abs());
+        let scatter_radius = placement.map_or_else(|| {
         let scatter = [
             (BrushTarget::ScatterAlong, self.path.jitter_along),
             (BrushTarget::ScatterAcross, self.path.jitter_across),
@@ -2638,7 +2654,8 @@ impl BrushSnapshot {
             let (back, ahead) = self.target_range(target);
             back.abs().max(ahead.abs()).min(MAX_BRUSH_SHIFT_DIAMETERS)
         });
-        let scatter_radius = (scatter[0] + shift[0]).hypot(scatter[1] + shift[1]) * extent;
+        (scatter[0] + shift[0]).hypot(scatter[1] + shift[1]) * extent
+        }, |p| self.placement_radius(extent, p));
         let contact_extent = self.contact.and_then(|c| c.dry).map_or(1.5, |m|
             m.poses.iter().flat_map(|p| p.radii).fold(1_f32, f32::max) * 1.5);
         let second = self.active_second_brush()
@@ -2677,14 +2694,27 @@ impl BrushSnapshot {
     }
 
     pub fn target_range(&self, target: BrushTarget) -> (f32, f32) {
-        self.target_range_impl(target, false, false)
+        self.target_range_impl(target, false, false, None, false)
     }
 
     pub fn mapped_target_range(&self, target: BrushTarget, tapered_diameter: bool) -> (f32, f32) {
-        self.target_range_impl(target, true, tapered_diameter)
+        self.target_range_impl(target, true, tapered_diameter, None, false)
     }
 
-    fn target_range_impl(&self, target: BrushTarget, natural: bool, tapered_diameter: bool) -> (f32, f32) {
+    pub fn placement_range_max(&self, axis: usize, natural: bool, scatter: Option<(f32, f32)>, shift: Option<(f32, f32)>, include_down: bool) -> (f32, f32, f32) {
+        let (sc_t, sh_t, base) = [(BrushTarget::ScatterAlong, BrushTarget::ShiftAlong, self.path.jitter_along), (BrushTarget::ScatterAcross, BrushTarget::ShiftAcross, self.path.jitter_across)][axis];
+        let (sc_hi, base_s) = (|(lo, hi): (f32, f32)| if lo.is_finite() && hi.is_finite() { hi } else { MAX_BRUSH_SCATTER_DIAMETERS }, if base.is_finite() { base.max(0.0) } else { MAX_BRUSH_SCATTER_DIAMETERS });
+        let unchanged = || sc_hi(self.target_range_impl(sc_t, natural, false, None, false));
+        let (path, spread) = match scatter {
+            None => (base_s, (base_s + unchanged()).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS)),
+            Some((_, hi)) if !self.scatter_by_rule(sc_t) => { let p = if include_down { base_s.max(hi) } else { hi }.clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS); (p, (p + unchanged()).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS)) }
+            Some(r) => { let rep = sc_hi(self.target_range_impl(sc_t, natural, false, Some(r), true)).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS); (if include_down { base_s } else { 0.0 }, if include_down { (base_s + unchanged()).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS).max(rep) } else { rep }) }
+        };
+        let (lo, hi) = self.target_range_impl(sh_t, natural, false, shift, false);
+        (path, spread, if lo.is_finite() && hi.is_finite() { lo.abs().max(hi.abs()).min(MAX_BRUSH_SHIFT_DIAMETERS) } else { MAX_BRUSH_SHIFT_DIAMETERS })
+    }
+
+    fn target_range_impl(&self, target: BrushTarget, natural: bool, tapered_diameter: bool, initial: Option<(f32, f32)>, skip_main_start: bool) -> (f32, f32) {
         let base = match target {
             BrushTarget::Diameter => self.resolved_diameter(),
             BrushTarget::Opacity => self.opacity,
@@ -2712,6 +2742,7 @@ impl BrushSnapshot {
             BrushTarget::ShiftAlong => self.path.shift[0],
             BrushTarget::ShiftAcross => self.path.shift[1],
         };
+        let start = initial.unwrap_or((base, base));
         let natural_set = (natural && self.curve_evaluator == CurveEvaluator::NaturalTable)
             .then_some(self.natural_curves.as_deref())
             .flatten();
@@ -2779,12 +2810,15 @@ impl BrushSnapshot {
             if mapping.when().is_empty() && mapping.scale().is_none() { return changed; }
             [either(changed[0], range), either(changed[1], extra)]
         };
-        let over = |range, rules: &[BrushMapping]| {
-            let [range, extra] = rules.iter().filter(|rule| rule.target == target).fold([range, (0.0, 0.0)], widened);
+        let over = |range, rules: &[BrushMapping], skip: bool| {
+            let mut first = true;
+            let [range, extra] = rules.iter().filter(|rule| rule.target == target).fold([range, (0.0, 0.0)], |acc, rule| {
+                if skip && std::mem::take(&mut first) && rule.is_starting_value() { acc } else { widened(acc, rule) }
+            });
             (range.0 + extra.0, range.1 + extra.1)
         };
-        let every_image = over((base, base), &self.mappings);
-        self.tip_images.iter().map(|image| over(every_image, &image.rules)).fold(every_image, either)
+        let every_image = over(start, &self.mappings, skip_main_start);
+        self.tip_images.iter().map(|image| over(every_image, &image.rules, false)).fold(every_image, either)
     }
 }
 
@@ -2840,24 +2874,34 @@ impl fmt::Display for BrushError {
 impl std::error::Error for BrushError {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct StrokeInkTip { pub mask: u8, pub hardness: f32, pub aspect: f32, pub angle: f32 }
+pub struct StrokeInkTip { pub mask: u8, pub hardness: f32, pub aspect: f32, pub angle: f32, pub scatter: [f32; 2], pub shift: [f32; 2] }
 
 impl StrokeInkTip {
-    pub const HARDNESS: u8 = 1; pub const ASPECT: u8 = 2; pub const ANGLE: u8 = 4; pub const ALL: u8 = 7;
+    pub const HARDNESS: u8 = 1; pub const ASPECT: u8 = 2; pub const ANGLE: u8 = 4;
+    pub const SCATTER_ALONG: u8 = 8; pub const SCATTER_ACROSS: u8 = 16; pub const SHIFT_ALONG: u8 = 32; pub const SHIFT_ACROSS: u8 = 64;
+    pub const PLACEMENT: u8 = Self::SCATTER_ALONG | Self::SCATTER_ACROSS | Self::SHIFT_ALONG | Self::SHIFT_ACROSS; pub const ALL: u8 = Self::HARDNESS | Self::ASPECT | Self::ANGLE | Self::PLACEMENT;
+    pub const fn scatter_bit(axis: usize) -> u8 { Self::SCATTER_ALONG << axis } pub const fn shift_bit(axis: usize) -> u8 { Self::SHIFT_ALONG << axis }
     pub fn is_empty(self) -> bool { self.mask == 0 }
+    pub fn has_placement(self) -> bool { self.mask & Self::PLACEMENT != 0 }
     pub fn with_hardness(hardness: f32) -> Self { Self { mask: Self::HARDNESS, hardness, ..Self::default() } }
     pub fn with_aspect(aspect: f32) -> Self { Self { mask: Self::ASPECT, aspect, ..Self::default() } }
     pub fn with_angle(angle: f32) -> Self { Self { mask: Self::ANGLE, angle, ..Self::default() } }
+    pub fn with_scatter(axis: usize, v: f32) -> Self { let mut o = Self { mask: Self::scatter_bit(axis), ..Self::default() }; o.scatter[axis] = v; o }
+    pub fn with_shift(axis: usize, v: f32) -> Self { let mut o = Self { mask: Self::shift_bit(axis), ..Self::default() }; o.shift[axis] = v; o }
     pub fn hardness(self) -> Option<f32> { (self.mask & Self::HARDNESS != 0).then_some(self.hardness) }
     pub fn aspect(self) -> Option<f32> { (self.mask & Self::ASPECT != 0).then_some(self.aspect) }
     pub fn angle(self) -> Option<f32> { (self.mask & Self::ANGLE != 0).then_some(self.angle) }
+    pub fn scatter(self, axis: usize) -> Option<f32> { (self.mask & Self::scatter_bit(axis) != 0).then_some(self.scatter[axis]) }
+    pub fn shift(self, axis: usize) -> Option<f32> { (self.mask & Self::shift_bit(axis) != 0).then_some(self.shift[axis]) }
     pub fn merge(self, o: Self) -> Self {
-        let pick = |b, a, c| if o.mask & b != 0 { c } else { a };
-        Self { mask: self.mask | o.mask, hardness: pick(Self::HARDNESS, self.hardness, o.hardness), aspect: pick(Self::ASPECT, self.aspect, o.aspect), angle: pick(Self::ANGLE, self.angle, o.angle) }
+        let p = |b, a, c| if o.mask & b != 0 { c } else { a };
+        Self { mask: self.mask | o.mask, hardness: p(Self::HARDNESS, self.hardness, o.hardness), aspect: p(Self::ASPECT, self.aspect, o.aspect), angle: p(Self::ANGLE, self.angle, o.angle),
+            scatter: [0, 1].map(|i| p(Self::scatter_bit(i), self.scatter[i], o.scatter[i])), shift: [0, 1].map(|i| p(Self::shift_bit(i), self.shift[i], o.shift[i])) }
     }
     pub fn clear(self, bits: u8) -> Self {
-        let m = self.mask & !bits;
-        Self { mask: m, hardness: if m & Self::HARDNESS != 0 { self.hardness } else { 0.0 }, aspect: if m & Self::ASPECT != 0 { self.aspect } else { 0.0 }, angle: if m & Self::ANGLE != 0 { self.angle } else { 0.0 } }
+        let (m, k) = (self.mask & !bits, |b, v| if self.mask & !bits & b != 0 { v } else { 0.0 });
+        Self { mask: m, hardness: k(Self::HARDNESS, self.hardness), aspect: k(Self::ASPECT, self.aspect), angle: k(Self::ANGLE, self.angle),
+            scatter: [0, 1].map(|i| k(Self::scatter_bit(i), self.scatter[i])), shift: [0, 1].map(|i| k(Self::shift_bit(i), self.shift[i])) }
     }
     pub fn normalize(self, brush: &BrushSnapshot) -> Self {
         if self.mask == 0 || brush.execution == BrushExecution::Watercolor { return Self::default(); }
@@ -2869,6 +2913,14 @@ impl StrokeInkTip {
             let a = a.clamp(0.02, 50.0); if a != brush.aspect.clamp(0.02, 50.0) { out.mask |= Self::ASPECT; out.aspect = a; }
         }
         if let Some(g) = self.angle().filter(|g| g.is_finite() && *g != brush.angle_radians) { out.mask |= Self::ANGLE; out.angle = g; }
+        if brush.is_stamp() {
+            for i in 0..2 {
+                if let Some(s) = self.scatter(i).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS))
+                    && s != brush.displayed_scatter(i).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS) { out.mask |= Self::scatter_bit(i); out.scatter[i] = s; }
+                if let Some(s) = self.shift(i).filter(|v| v.is_finite()).map(|v| v.clamp(-MAX_BRUSH_SHIFT_DIAMETERS, MAX_BRUSH_SHIFT_DIAMETERS))
+                    && s != brush.path.shift[i].clamp(-MAX_BRUSH_SHIFT_DIAMETERS, MAX_BRUSH_SHIFT_DIAMETERS) { out.mask |= Self::shift_bit(i); out.shift[i] = s; }
+            }
+        }
         out
     }
 }
@@ -2915,7 +2967,7 @@ impl StrokeInk {
             tip: StrokeInkTip::default(),
         }
     }
-    pub fn lerp(self, other: Self, t: f32, space: color::RgbSpace, down_tip: [f32; 3]) -> Self {
+    pub fn lerp(self, other: Self, t: f32, space: color::RgbSpace, down_tip: [f32; 7]) -> Self {
         if self == other || t <= 0.0 { return self; }
         if t >= 1.0 { return other; }
         let (any, mut tip) = (self.tip.mask | other.tip.mask, StrokeInkTip::default());
@@ -2934,6 +2986,18 @@ impl StrokeInk {
             let d = down_tip[2];
             let g = mix_angle_unwrapped(self.tip.angle().unwrap_or(d), other.tip.angle().unwrap_or(d), t, std::f32::consts::TAU);
             if g != d { tip.mask |= StrokeInkTip::ANGLE; tip.angle = g; }
+        }
+        if any & StrokeInkTip::PLACEMENT != 0 {
+            let lin = |a: Option<f32>, b: Option<f32>, d: f32, lo: f32, hi: f32| {
+                let d = d.clamp(lo, hi); let (a, b) = (a.unwrap_or(d), b.unwrap_or(d));
+                let v = if a == b { a } else { (a + (b - a) * t).clamp(lo, hi) };
+                (v != d).then_some(v)
+            };
+            for i in 0..2 {
+                let (sb, hb) = (StrokeInkTip::scatter_bit(i), StrokeInkTip::shift_bit(i));
+                if any & sb != 0 && let Some(v) = lin(self.tip.scatter(i), other.tip.scatter(i), down_tip[3 + i], 0.0, MAX_BRUSH_SCATTER_DIAMETERS) { tip.mask |= sb; tip.scatter[i] = v; }
+                if any & hb != 0 && let Some(v) = lin(self.tip.shift(i), other.tip.shift(i), down_tip[5 + i], -MAX_BRUSH_SHIFT_DIAMETERS, MAX_BRUSH_SHIFT_DIAMETERS) { tip.mask |= hb; tip.shift[i] = v; }
+            }
         }
         Self {
             diameter: self.diameter + (other.diameter - self.diameter) * t,
@@ -3021,13 +3085,23 @@ impl Stroke {
         let ink_changes = ink_changes.filter(|changes| !changes.is_empty());
         let timed_ink_changes = timed_ink_changes.filter(|changes| !changes.is_empty());
         let (base, base_a) = (brush.resolved_diameter(), brush.aspect);
-        let step = |(p, lo, hi): (f32, f32, f32), i: StrokeInk| i.tip.aspect().map_or((p.max(i.diameter), lo, hi), |a| (p.max(i.diameter), lo.min(a), hi.max(a)));
-        let acc = ink_changes.as_deref().map_or((base, base_a, base_a), |c| c.iter().fold((base, base_a, base_a), |a, &(_, i)| step(a, i)));
-        let (peak, lo_a, hi_a) = timed_ink_changes.as_deref().map_or(acc, |t| t.iter().fold(acc, |a, e| step(a, e.ink)));
-        let radius = if peak > base || lo_a != base_a || hi_a != base_a {
+        let (mut peak, mut lo_a, mut hi_a, mut sc_p, mut sh_p) = (base, base_a, base_a, [None::<f32>; 2], [None::<f32>; 2]);
+        for i in ink_changes.as_deref().unwrap_or(&[]).iter().map(|&(_, i)| i).chain(timed_ink_changes.as_deref().unwrap_or(&[]).iter().map(|e| e.ink)) {
+            peak = peak.max(i.diameter);
+            if let Some(a) = i.tip.aspect() { (lo_a, hi_a) = (lo_a.min(a), hi_a.max(a)); }
+            if i.tip.has_placement() {
+                for k in 0..2 {
+                    if let Some(s) = i.tip.scatter(k) { sc_p[k] = Some(sc_p[k].unwrap_or_else(|| brush.displayed_scatter(k).max(0.0)).max(s)); }
+                    if let Some(s) = i.tip.shift(k) { sh_p[k] = Some(sh_p[k].unwrap_or_else(|| brush.path.shift[k].abs()).max(s.abs())); }
+                }
+            }
+        }
+        let any_p = sc_p[0].is_some() || sc_p[1].is_some() || sh_p[0].is_some() || sh_p[1].is_some();
+        let radius = if peak > base || lo_a != base_a || hi_a != base_a || any_p {
+            let place = any_p.then(|| [0, 1].map(|k| brush.placement_range_max(k, false, sc_p[k].map(|p| (0.0, p)), sh_p[k].map(|p| (-p, p)), true)));
             let mut scratch = BrushSnapshot { diameter: peak, ..brush.clone() };
-            let mut r = scratch.conservative_radius();
-            for a in [lo_a, hi_a] { if a != base_a { scratch.aspect = a; r = r.max(scratch.conservative_radius()); } }
+            let mut r = scratch.conservative_radius_with(place);
+            for a in [lo_a, hi_a] { if a != base_a { scratch.aspect = a; r = r.max(scratch.conservative_radius_with(place)); } }
             r
         } else { brush.conservative_radius() };
         let mut bounds = Rect::EMPTY;
@@ -5985,10 +6059,10 @@ mod tests {
         let mut chisel = default_brush(DefaultBrushPreset::WatercolorWash);
         chisel.aspect = 3.0;
         chisel.wet_mix.dilution = 1.0;
-        assert!(StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 2.0, angle: 0.5 }.normalize(&chisel).is_empty());
+        assert!(StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 2.0, angle: 0.5, scatter: [0.5, 0.5], shift: [0.2, -0.2] }.normalize(&chisel).is_empty());
 
         let pencil = default_brush(DefaultBrushPreset::Pencil);
-        let norm_p = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.4 }.normalize(&pencil);
+        let norm_p = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.4, scatter: [0.5, 0.5], shift: [0.2, -0.2] }.normalize(&pencil);
         assert_eq!(norm_p.mask, StrokeInkTip::ASPECT | StrokeInkTip::ANGLE);
         assert_eq!(norm_p.hardness(), None);
         assert_eq!(norm_p.aspect(), Some(2.5));
@@ -6054,6 +6128,157 @@ mod tests {
             StrokeId(3), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, mapped, pts, None, Some(timed),
         ).unwrap();
         assert!((timed_stroke.bounds.max.y - 100.0 - expected_r).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stroke_ink_tip_placement_interpolation_and_bounds() {
+        let mut brush = default_brush(DefaultBrushPreset::Airbrush);
+        brush.tip = BrushTip::AnalyticEllipse;
+        brush.diameter = 40.0;
+        brush.aspect = 1.0;
+        brush.path.jitter_along = 0.25;
+        brush.path.jitter_across = 0.5;
+        brush.path.shift = [0.25, -0.25];
+        brush.mappings = Arc::from([]);
+
+        let full = StrokeInkTip {
+            mask: StrokeInkTip::ALL,
+            hardness: 0.4,
+            aspect: 2.0,
+            angle: 0.5,
+            scatter: [1.5, 2.5],
+            shift: [-0.75, 0.85],
+        };
+        assert!(full.has_placement());
+        let norm = full.normalize(&brush);
+        assert_eq!(norm.mask, StrokeInkTip::ALL);
+        assert_eq!(norm.scatter(0), Some(1.5));
+        assert_eq!(norm.scatter(1), Some(2.5));
+        assert_eq!(norm.shift(0), Some(-0.75));
+        assert_eq!(norm.shift(1), Some(0.85));
+
+        let clamped = StrokeInkTip::with_scatter(0, -1.0)
+            .merge(StrokeInkTip::with_scatter(1, MAX_BRUSH_SCATTER_DIAMETERS + 5.0))
+            .merge(StrokeInkTip::with_shift(0, -MAX_BRUSH_SHIFT_DIAMETERS - 3.0))
+            .merge(StrokeInkTip::with_shift(1, MAX_BRUSH_SHIFT_DIAMETERS + 3.0))
+            .normalize(&brush);
+        assert_eq!(clamped.scatter(0), Some(0.0));
+        assert_eq!(clamped.scatter(1), Some(MAX_BRUSH_SCATTER_DIAMETERS));
+        assert_eq!(clamped.shift(0), Some(-MAX_BRUSH_SHIFT_DIAMETERS));
+        assert_eq!(clamped.shift(1), Some(MAX_BRUSH_SHIFT_DIAMETERS));
+
+        let same_as_down = StrokeInkTip::with_scatter(0, 0.25)
+            .merge(StrokeInkTip::with_scatter(1, 0.8))
+            .merge(StrokeInkTip::with_shift(0, 0.25))
+            .merge(StrokeInkTip::with_shift(1, 0.5))
+            .normalize(&brush);
+        assert_eq!(same_as_down.mask, StrokeInkTip::SCATTER_ACROSS | StrokeInkTip::SHIFT_ACROSS);
+        assert_eq!(same_as_down.clear(StrokeInkTip::SCATTER_ACROSS).mask, StrokeInkTip::SHIFT_ACROSS);
+        assert!(StrokeInkTip::with_scatter(0, f32::NAN).merge(StrokeInkTip::with_shift(1, f32::INFINITY)).normalize(&brush).is_empty());
+
+        let gpen = default_brush(DefaultBrushPreset::GPen);
+        assert!(!gpen.is_stamp());
+        let gpen_norm = full.normalize(&gpen);
+        assert!(!gpen_norm.has_placement());
+        assert_eq!(gpen_norm.mask & StrokeInkTip::PLACEMENT, 0);
+
+        let down = StrokeInk::from_brush(&brush);
+        let dtip = brush.down_tip();
+        let p1 = StrokeInk { tip: StrokeInkTip::with_scatter(0, 1.25).merge(StrokeInkTip::with_shift(1, 0.75)), ..down };
+        let mid = down.lerp(p1, 0.5, color::RgbSpace::Srgb, dtip);
+        assert!((mid.tip.scatter(0).unwrap() - 0.75).abs() < 1e-5);
+        assert!((mid.tip.shift(1).unwrap() - 0.25).abs() < 1e-5);
+        assert_eq!(mid.tip.scatter(1), None);
+        assert_eq!(mid.tip.shift(0), None);
+        assert_eq!(down.lerp(p1, 0.0, color::RgbSpace::Srgb, dtip), down);
+        assert_eq!(down.lerp(p1, 1.0, color::RgbSpace::Srgb, dtip), p1);
+        assert_eq!(p1.lerp(p1, 0.5, color::RgbSpace::Srgb, dtip), p1);
+
+        let neg_shift = StrokeInk { tip: StrokeInkTip::with_shift(1, -0.75), ..down };
+        let pos_shift = StrokeInk { tip: StrokeInkTip::with_shift(1, 0.25), ..down };
+        let hit_down = neg_shift.lerp(pos_shift, 0.5, color::RgbSpace::Srgb, dtip);
+        assert_eq!(hit_down.tip.shift(1), None);
+
+        let pts = vec![
+            StrokePoint { position: Point { x: 100.0, y: 100.0 }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
+            StrokePoint { position: Point { x: 200.0, y: 100.0 }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 10_000 },
+        ];
+        let fixed = Stroke::new(StrokeId(10), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, brush.clone(), pts.clone()).unwrap();
+        assert!((fixed.bounds.max.y - 100.0 - brush.conservative_radius()).abs() < 1e-3);
+
+        let big_place = StrokeInk {
+            diameter: 60.0,
+            tip: StrokeInkTip::with_scatter(1, 2.0).merge(StrokeInkTip::with_shift(0, -1.5)).merge(StrokeInkTip::with_aspect(0.5)),
+            ..down
+        };
+        let varied = Stroke::new_with_ink(
+            StrokeId(11), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, brush.clone(), pts.clone(),
+            Some(Arc::from([(0, down), (1, big_place)])),
+        ).unwrap();
+        assert!(varied.bounds.max.y > fixed.bounds.max.y + 100.0);
+        let timed = Arc::from([TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 20_000, ordinal: 1, elapsed_micros: 10_000, second: false, ink: big_place }]);
+        let timed_s = Stroke::new_with_timed_ink(
+            StrokeId(12), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, brush.clone(), pts.clone(), None, Some(timed),
+        ).unwrap();
+        assert!((timed_s.bounds.max.y - varied.bounds.max.y).abs() < 1e-3);
+
+        let mut radial_b = brush.clone();
+        radial_b.path.jitter_along = 0.0;
+        radial_b.path.jitter_across = 0.0;
+        radial_b.path.shift = [0.0, 0.0];
+        radial_b.path.scatter_radial = true;
+        let rad_down = StrokeInk::from_brush(&radial_b);
+        let rad_ink = StrokeInk { tip: StrokeInkTip::with_scatter(1, 1.5), ..rad_down };
+        let rad_s = Stroke::new_with_ink(
+            StrokeId(13), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, radial_b.clone(), pts.clone(),
+            Some(Arc::from([(0, rad_down), (1, rad_ink)])),
+        ).unwrap();
+        let rad_r = rad_s.bounds.max.y - 100.0;
+        let mut nonrad_b = radial_b.clone();
+        nonrad_b.path.scatter_radial = false;
+        let nonrad_s = Stroke::new_with_ink(
+            StrokeId(14), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, nonrad_b, pts.clone(),
+            Some(Arc::from([(0, rad_down), (1, rad_ink)])),
+        ).unwrap();
+        assert!(rad_r > nonrad_s.bounds.max.y - 100.0 + 15.0);
+
+        let mut one_sided = default_brush(DefaultBrushPreset::Airbrush);
+        one_sided.tip = BrushTip::AnalyticEllipse;
+        one_sided.diameter = 10.0;
+        one_sided.aspect = 1.0;
+        one_sided.shape.amplitude_law = AmplitudeLaw::OneSided;
+        one_sided.path.jitter_along = 0.0;
+        one_sided.path.jitter_across = 0.0;
+        one_sided.path.shift = [0.0, 0.0];
+        one_sided.mappings = Arc::from([]);
+        let os_down = StrokeInk::from_brush(&one_sided);
+        let os_ink = StrokeInk { tip: StrokeInkTip::with_scatter(1, 4.0), ..os_down };
+        let os_s = Stroke::new_with_ink(
+            StrokeId(15), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, one_sided.clone(), pts.clone(),
+            Some(Arc::from([(0, os_down), (1, os_ink)])),
+        ).unwrap();
+        let sq = 10.0 / ANALYTIC_UNIT_SCALE;
+        let want_sc = (0.5 * sq * std::f32::consts::SQRT_2 + 1.0) * 4.0;
+        assert!(os_s.bounds.max.y - 100.0 >= 5.0 + want_sc - 1e-2);
+
+        let mut ruled = brush.clone();
+        ruled.path.jitter_across = 0.0;
+        ruled.path.shift = [0.0, 0.0];
+        ruled.mappings = Arc::from([
+            BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Replace, 0.3),
+            BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::ScatterAcross, combine: BrushCombine::Multiply, input_min: 0.0, input_max: 1.0, output_scale: 0.5, output_bias: 0.0, curve: BrushCurve::LINEAR, rule: None },
+            BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Add, 0.1),
+        ]);
+        let r_down = StrokeInk::from_brush(&ruled);
+        assert!((ruled.displayed_scatter(1) - 0.3).abs() < 1e-5);
+        let (_, spread_at_06, _) = ruled.placement_range_max(1, false, Some((0.0, 0.6)), None, true);
+        assert!((spread_at_06 - 0.4).abs() < 1e-4);
+        let r_ink = StrokeInk { tip: StrokeInkTip::with_scatter(1, 2.0), ..r_down };
+        let r_s = Stroke::new_with_ink(
+            StrokeId(16), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, ruled.clone(), pts,
+            Some(Arc::from([(0, r_down), (1, r_ink)])),
+        ).unwrap();
+        assert!(r_s.bounds.max.y - 100.0 >= 20.0 + 40.0 * 1.1 - 1e-2);
     }
 }
 #[cfg(test)]

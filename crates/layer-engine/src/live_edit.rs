@@ -1247,6 +1247,8 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
                     || (tip.mask & layer_core::StrokeInkTip::HARDNESS != 0 && !(0.0..=1.0).contains(&tip.hardness))
                     || (tip.mask & layer_core::StrokeInkTip::ASPECT != 0 && !(0.02..=50.0).contains(&tip.aspect))
                     || (tip.mask & layer_core::StrokeInkTip::ANGLE != 0 && !tip.angle.is_finite())
+                    || (0..2).any(|i| (tip.mask & layer_core::StrokeInkTip::scatter_bit(i) != 0 && !(0.0..=layer_core::MAX_BRUSH_SCATTER_DIAMETERS).contains(&tip.scatter[i]))
+                        || (tip.mask & layer_core::StrokeInkTip::shift_bit(i) != 0 && !(-layer_core::MAX_BRUSH_SHIFT_DIAMETERS..=layer_core::MAX_BRUSH_SHIFT_DIAMETERS).contains(&tip.shift[i])))
                 {
                     return Err("invalid tip suffix entry".into());
                 }
@@ -2375,8 +2377,8 @@ mod tests {
         let (flat_dabs, _) = override_job.run().0.unwrap();
         assert!(flat_dabs.iter().all(|d| (d.hardness - 0.65).abs() < 1e-4), "override clears both real and timed tip hardness");
 
-        let rich_a = layer_core::StrokeInk { tip: layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.6 }, ..down };
-        let rich_b = layer_core::StrokeInk { tip: layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ALL, hardness: 0.5, aspect: 0.5, angle: -0.6 }, ..down };
+        let rich_a = layer_core::StrokeInk { tip: layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.6, scatter: [0.3, 0.6], shift: [0.25, -0.5] }, ..down };
+        let rich_b = layer_core::StrokeInk { tip: layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ALL, hardness: 0.5, aspect: 0.5, angle: -0.6, scatter: [0.1, 0.2], shift: [-0.25, 0.5] }, ..down };
         let rich_pts: Vec<_> = (0..8u32).map(|i| layer_core::StrokePoint {
             position: layer_core::Point { x: 40.0 + i as f32 * 16.0, y: 80.0 },
             pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: i * 10_000,
@@ -2391,6 +2393,17 @@ mod tests {
             seed_stroke_id: StrokeId(962), brush: brush.clone(), space: layer_core::color::RgbSpace::Srgb, max_dabs: MAX_LIVE_EDIT_DABS,
         };
         assert_wire_matches_run("rich_tip_identity", rich_job.clone());
+        let (rich_dabs, _) = rich_job.clone().run().0.unwrap();
+        let mut bigger = brush.clone();
+        bigger.diameter = 48.0;
+        let size_amend = LiveEditDabJob {
+            brush: bigger,
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 48.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: 0 }),
+            ..rich_job.clone()
+        };
+        assert_wire_matches_run("rich_tip_size_preserves_placement", size_amend.clone());
+        let (sz_dabs, _) = size_amend.run().0.unwrap();
+        assert!(sz_dabs.iter().any(|d| (d.center.y - 80.0).abs() > 12.0), "Size amendment keeps live scatter/shift");
         let mut flat_aspect = brush.clone();
         flat_aspect.aspect = 1.5;
         let aspect_override = LiveEditDabJob {
@@ -2402,6 +2415,20 @@ mod tests {
         let (ao_dabs, _) = aspect_override.run().0.unwrap();
         assert!(ao_dabs.iter().all(|d| (d.radii[0] / d.radii[1] - 1.5).abs() < 1e-3));
         assert!(ao_dabs.iter().any(|d| (d.hardness - 0.2).abs() < 0.05) && ao_dabs.iter().any(|d| d.rotation[1].atan2(d.rotation[0]).abs() > 0.3));
+        assert!(ao_dabs.iter().any(|d| (d.center.y - 80.0).abs() > 6.0));
+        let mut flat_place = brush.clone();
+        flat_place.path.jitter_along = 0.0;
+        flat_place.path.jitter_across = 0.0;
+        flat_place.path.shift = [0.0, 0.0];
+        let place_override = LiveEditDabJob {
+            brush: flat_place,
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: layer_core::StrokeInkTip::PLACEMENT }),
+            ..rich_job.clone()
+        };
+        assert_wire_matches_run("rich_tip_placement_override", place_override.clone());
+        let (po_dabs, _) = place_override.run().0.unwrap();
+        assert!(po_dabs.iter().all(|d| (d.center.y - 80.0).abs() < 1e-3) && rich_dabs.iter().any(|d| (d.center.y - 80.0).abs() > 6.0));
+        assert!(po_dabs.iter().any(|d| (d.hardness - 0.2).abs() < 0.05) && po_dabs.iter().any(|d| d.rotation[1].atan2(d.rotation[0]).abs() > 0.3));
         assert_eq!(LiveBrushEdit::Replace(Box::new(brush.clone())).tip_overrides(), layer_core::StrokeInkTip::ALL);
 
         let (_, _, kept_arc) = scale_live_down(
@@ -2432,12 +2459,18 @@ mod tests {
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_hardness(0.5)), (1, layer_core::StrokeInkTip::with_hardness(0.4))] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 0, hardness: f32::NAN, ..Default::default() })] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 0, hardness: 0.5, ..Default::default() })] },
-            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 8, hardness: 0.5, ..Default::default() })] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 128, hardness: 0.5, ..Default::default() })] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_aspect(0.01))] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_aspect(60.0))] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_angle(f32::NAN))] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_hardness(f32::NAN))] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_hardness(1.5))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_scatter(0, -0.1))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_scatter(1, layer_core::MAX_BRUSH_SCATTER_DIAMETERS + 1.0))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_scatter(0, f32::NAN))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_shift(0, -layer_core::MAX_BRUSH_SHIFT_DIAMETERS - 1.0))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_shift(1, layer_core::MAX_BRUSH_SHIFT_DIAMETERS + 1.0))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_shift(1, f32::NAN))] },
         ] {
             let ext = bincode::serde::encode_to_vec(&bad, bincode::config::standard()).unwrap();
             assert!(live_edit_dabs_worker_job([prefix, ext.as_slice()].concat()).is_err(), "malformed tip suffix rejected");

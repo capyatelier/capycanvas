@@ -481,7 +481,7 @@ impl Profile {
     }
 }
 
-fn between(from: DynamicPoint, to: DynamicPoint, t: f32, down: (StrokeInk, [f32; 3]), space: RgbSpace) -> DynamicPoint {
+fn between(from: DynamicPoint, to: DynamicPoint, t: f32, down: (StrokeInk, [f32; 7]), space: RgbSpace) -> DynamicPoint {
     let elapsed = (f64::from(from.point.elapsed_micros)
         + (f64::from(to.point.elapsed_micros) - f64::from(from.point.elapsed_micros)) * f64::from(t)) as u32;
     let twist = super::mix_angle_unwrapped(from.point.twist, to.point.twist, t, std::f32::consts::TAU);
@@ -592,7 +592,7 @@ impl Outline {
                 Some(s) => {
                     let span = (sequence - anchor.2) as usize;
                     let rt = primary_tip(record.pose.base_ink);
-                    (!primary || primary_tip(anchor.4) == rt)
+                    (!primary || (!rt.has_placement() && primary_tip(anchor.4) == rt))
                         && s.pair_fits((anchor.0, anchor.1, anchor.3), (dab, mark, record.copies), span)
                         && self.run.iter().all(|&(inner, _, copies, bi)| {
                             (!primary || primary_tip(bi) == rt) && s.inner_ok((&anchor.0, &dab), &inner, copies, span, f32::INFINITY)
@@ -1232,7 +1232,7 @@ impl HeldStroke {
                             let ((ia, da, _), (im, dm, pin), (ie, de, _)) = (sub[a], sub[m], sub[e]);
                             let span = ie - ia;
                             let mt = primary_tip(chain.get(im).pose.base_ink);
-                            !pin && (!primary || (primary_tip(chain.get(ia).pose.base_ink) == mt && primary_tip(chain.get(ie).pose.base_ink) == mt))
+                            !pin && (!primary || (!mt.has_placement() && primary_tip(chain.get(ia).pose.base_ink) == mt && primary_tip(chain.get(ie).pose.base_ink) == mt))
                                 && stamp.pair_fits((da, chain.distance(ia), chain.get(ia).copies), (de, chain.distance(ie), chain.get(ie).copies), span)
                                 && stamp.inner_ok((&da, &de), &dm, chain.get(im).copies, span, scale)
                         }).into_iter().map(|pos| sub[pos].0)
@@ -1301,16 +1301,10 @@ const OFFSET_AXES: [(BrushTarget, BrushTarget); 2] = [
     (BrushTarget::ScatterAcross, BrushTarget::ShiftAcross),
 ];
 
-pub(crate) fn scatters_clear_of_line(brush: &BrushSnapshot) -> bool {
-    brush.is_stamp()
-        && OFFSET_AXES.into_iter().zip([brush.path.jitter_along, brush.path.jitter_across]).any(|((scatter, shift), base)| {
-            let added = brush.mapped_target_range(scatter, false).1;
-            let spread = (base + if added.is_finite() { added } else { 0. }).max(0.);
-            let (lo, hi) = brush.mapped_target_range(shift, false);
-            let shift = [lo, hi].into_iter().filter(|v| v.is_finite()).map(f32::abs).fold(0_f32, f32::max);
-            spread + shift > 0.5
-        })
+pub(crate) fn scatters_clear_for_tip(brush: &BrushSnapshot, tip: layer_core::StrokeInkTip) -> bool {
+    brush.is_stamp() && (0..2).any(|i| { let (_, spread, shift) = brush.placement_range_max(i, true, tip.scatter(i).map(|v| (v, v)), tip.shift(i).map(|v| (v, v)), false); spread + shift > 0.5 })
 }
+pub(crate) fn scatters_clear_of_line(brush: &BrushSnapshot) -> bool { scatters_clear_for_tip(brush, Default::default()) }
 
 fn varies(brush: &BrushSnapshot) -> bool {
     (supports_tip_variation(brush) && brush.shape.size_jitter != 0.)

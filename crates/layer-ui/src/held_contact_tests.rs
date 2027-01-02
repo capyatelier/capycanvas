@@ -5312,6 +5312,11 @@ fn hardness_profile_keeps_prepared_brush_and_worker_style() {
         let prepared_key = layer_render_wgpu::ShaderBrushKey::new(s.engine.document(), &prepared);
         s.renderer_mut().ready_brush = Some(prepared.clone());
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 0.6 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "shift_along".into(), value: 0.25 }).unwrap();
+        assert!(layer_render_wgpu::ShaderBrushKey::new(s.engine.document(), s.engine.configured_brush()) == prepared_key);
+        s.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "shift_along".into(), value: 0.0 }).unwrap();
         s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.4 }).unwrap();
         settle(&mut s);
 
@@ -5474,6 +5479,10 @@ fn hardness_profile_keeps_prepared_brush_and_worker_style() {
         sp.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.2 }).unwrap();
         sp.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 0.4 }).unwrap();
         sp.dispatch(UiAction::SetToolSetting { id: "angle".into(), value: 0.65 }).unwrap();
+        sp.dispatch(UiAction::SetToolSetting { id: "scatter_along".into(), value: 0.2 }).unwrap();
+        sp.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 0.4 }).unwrap();
+        sp.dispatch(UiAction::SetToolSetting { id: "shift_along".into(), value: 0.25 }).unwrap();
+        sp.dispatch(UiAction::SetToolSetting { id: "shift_across".into(), value: -0.3 }).unwrap();
         sp.frame(660_000_000, 660_000_000).unwrap();
         sp.pen(mk(&sp, 51, PenPhase::Up, [140., 220.], 700_000_000));
         sp.frame(720_000_000, 720_000_000).unwrap();
@@ -5481,6 +5490,7 @@ fn hardness_profile_keeps_prepared_brush_and_worker_style() {
         assert!(held_dabs.iter().any(|d| {
             let prop = d.radii[0].min(d.radii[1]) / d.radii[0].max(d.radii[1]);
             (d.hardness - 0.2).abs() < 1e-3 && prop < 0.6 && d.rotation[1].atan2(d.rotation[0]).abs() > 0.3
+                && (d.center.x - first_print.center.x).hypot(d.center.y - first_print.center.y) > 2.0
         }));
         sp.engine.recording.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
         let recs = layer_engine::recording::read(sp.engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
@@ -6078,4 +6088,188 @@ fn tip_places_allow_angle_with_size_refuse_second_hardness_and_keep_linked_round
     let pd = prs.renderer_mut().recorded_dabs.clone();
     assert!((prop(pd.first().unwrap()) - 0.3).abs() < 0.05, "opening dab uses 0.3 roundness");
     assert!((prop(pd.last().unwrap()) - default_r).abs() < 0.05, "post-reset dabs use default roundness {default_r}, got {}", prop(pd.last().unwrap()));
+}
+
+#[test]
+fn live_placement_places_multi_drag_masks_and_linked_toolbar() {
+    use crate::control_offers::EditPlaces;
+    use crate::{BrushSettingsAction, ControlSurface};
+
+    let act = |id: &str, phase: ContactPhase, value: Option<f32>| UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 };
+    let find_ref = |s: &mut UiSession<Recorder>, surface: ControlSurface, id: &str| {
+        s.test_controls().find_action(surface, &act(id, ContactPhase::Down, Some(0.0))).unwrap()
+    };
+
+    let mut places_s = session(Platform::Gtk);
+    places_s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    let pb_p = places_s.state.brush.preset;
+    assert_eq!(places_s.live_brush_setting_place("scatter_along", pb_p, false, None), Some(EditPlaces::SCATTER_ALONG));
+    assert_eq!(places_s.live_brush_setting_place("scatter_across", pb_p, false, None), Some(EditPlaces::SCATTER_ACROSS));
+    assert_eq!(places_s.live_brush_setting_place("shift_along", pb_p, false, None), Some(EditPlaces::SHIFT_ALONG));
+    assert_eq!(places_s.live_brush_setting_place("shift_across", pb_p, false, None), Some(EditPlaces::SHIFT_ACROSS));
+    assert_eq!(EditPlaces::SCATTER_ALONG.union(EditPlaces::SHIFT_ACROSS).tip_bit(), 0);
+    for (preset, name) in [
+        (DefaultBrushPreset::GPen, "GPen"),
+        (DefaultBrushPreset::Pencil, "Pencil"),
+        (DefaultBrushPreset::WatercolorWash, "WatercolorWash"),
+    ] {
+        places_s.select_brush(preset as u32).unwrap();
+        let p = places_s.state.brush.preset;
+        for id in ["scatter_along", "scatter_across", "shift_along", "shift_across"] {
+            assert_eq!(places_s.live_brush_setting_place(id, p, false, None), None, "{name} excludes {id}");
+        }
+    }
+    let occ0 = places_s.engine.document().working.occurrence.unwrap();
+    layer(&mut places_s, LayerAction::AddMask { id: occurrence_token(occ0), replace: false });
+    places_s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    let wash_p = places_s.state.brush.preset;
+    for id in ["scatter_along", "scatter_across", "shift_along", "shift_across"] {
+        assert_eq!(places_s.live_brush_setting_place(id, wash_p, false, None), None, "wash on layer mask excludes {id}");
+    }
+
+    for reverse_release in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 0.4 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "angle".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        settle(&mut s);
+        let controls = s.test_controls();
+        let sc_ref = controls.find_action(ControlSurface::BrushSettings, &act("scatter_across", ContactPhase::Down, Some(0.0))).unwrap();
+        let sh_ref = controls.find_action(ControlSurface::BrushSettings, &act("shift_across", ContactPhase::Down, Some(0.0))).unwrap();
+        let sz_ref = controls.find_action(ControlSurface::Toolbar, &act("size", ContactPhase::Down, Some(0.0))).unwrap();
+        let an_ref = controls.find_action(ControlSurface::BrushSettings, &act("angle", ContactPhase::Down, Some(0.0))).unwrap();
+        let (c1, c2, dup_c, c3, c4) = (
+            UiSession::<Recorder>::test_contact_id(950),
+            UiSession::<Recorder>::test_contact_id(951),
+            UiSession::<Recorder>::test_contact_id(952),
+            UiSession::<Recorder>::test_contact_id(953),
+            UiSession::<Recorder>::test_contact_id(954),
+        );
+
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 1, PenPhase::Down, [80., 220.]);
+        assert!(s.dispatch(ControlInput::down(sc_ref, c1, s.state.phone.turn_generation, act("scatter_across", ContactPhase::Down, Some(0.6)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(sh_ref, c2, s.state.phone.turn_generation, act("shift_across", ContactPhase::Down, Some(-0.75)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::down(sc_ref, dup_c, s.state.phone.turn_generation, act("scatter_across", ContactPhase::Down, Some(0.2)))).unwrap().control_admitted, "duplicate scatter_across refused");
+        assert!(s.dispatch(ControlInput::down(sz_ref, c3, s.state.phone.turn_generation, act("size", ContactPhase::Down, Some(52.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(an_ref, c4, s.state.phone.turn_generation, act("angle", ContactPhase::Down, Some(0.9)))).unwrap().control_admitted);
+        pen_at(&mut s, 2, PenPhase::Move, [200., 220.]);
+        let releases = [
+            (c1, "scatter_across", 0.6_f32),
+            (c2, "shift_across", -0.75_f32),
+            (c3, "size", 52.0_f32),
+            (c4, "angle", 0.9_f32),
+        ];
+        if reverse_release {
+            pen_at(&mut s, 3, PenPhase::Up, [260., 220.]);
+            settle(&mut s);
+            let commits_before = s.engine.metrics().committed_strokes;
+            for (cid, id, val) in releases.into_iter().rev() {
+                assert!(s.dispatch(ControlInput::up(cid, act(id, ContactPhase::Up, Some(val)))).unwrap().control_admitted);
+            }
+            settle(&mut s);
+            assert_eq!(s.engine.metrics().committed_strokes, commits_before, "releasing controls after pen lift triggers no redraw");
+        } else {
+            for (cid, id, val) in releases {
+                assert!(s.dispatch(ControlInput::up(cid, act(id, ContactPhase::Up, Some(val)))).unwrap().control_admitted);
+            }
+            pen_at(&mut s, 3, PenPhase::Up, [260., 220.]);
+            settle(&mut s);
+        }
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        assert!(dabs.iter().any(|d| d.radii[0].max(d.radii[1]) > 20.0), "size grew");
+        assert!(dabs.iter().any(|d| (d.center.y - 220.0).abs() > 12.0), "placement displaced dabs");
+        let a0 = dabs.first().unwrap().rotation[1].atan2(dabs.first().unwrap().rotation[0]);
+        let a1 = dabs.last().unwrap().rotation[1].atan2(dabs.last().unwrap().rotation[0]);
+        assert!((a1 - a0).abs() > 0.3, "angle turned");
+        assert!((s.engine.configured_brush().displayed_scatter(1) - 0.6).abs() < 1e-3);
+        assert!((s.engine.configured_brush().path.shift[1] + 0.75).abs() < 1e-3);
+    }
+
+    let mut cancel_s = session(Platform::Gtk);
+    cancel_s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    cancel_s.dispatch(UiAction::SetBrushSize { value: 32.0 }).unwrap();
+    cancel_s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    cancel_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    settle(&mut cancel_s);
+    let ctrls = cancel_s.test_controls();
+    let sc_r = ctrls.find_action(ControlSurface::BrushSettings, &act("scatter_across", ContactPhase::Down, Some(0.0))).unwrap();
+    let sh_r = ctrls.find_action(ControlSurface::BrushSettings, &act("shift_across", ContactPhase::Down, Some(0.0))).unwrap();
+    let (cc1, cc2) = (UiSession::<Recorder>::test_contact_id(960), UiSession::<Recorder>::test_contact_id(961));
+    pen_at(&mut cancel_s, 10, PenPhase::Down, [80., 220.]);
+    assert!(cancel_s.dispatch(ControlInput::down(sc_r, cc1, cancel_s.state.phone.turn_generation, act("scatter_across", ContactPhase::Down, Some(0.8)))).unwrap().control_admitted);
+    assert!(cancel_s.dispatch(ControlInput::down(sh_r, cc2, cancel_s.state.phone.turn_generation, act("shift_across", ContactPhase::Down, Some(0.5)))).unwrap().control_admitted);
+    assert!(cancel_s.dispatch(ControlInput::cancel(cc1)).unwrap().control_admitted);
+    pen_at(&mut cancel_s, 11, PenPhase::Move, [180., 220.]);
+    assert!(cancel_s.dispatch(ControlInput::up(cc2, act("shift_across", ContactPhase::Up, Some(0.5)))).unwrap().control_admitted);
+    cancel_s.dispatch(UiAction::ResetToolSetting { id: "shift_across".into() }).unwrap();
+    pen_at(&mut cancel_s, 12, PenPhase::Move, [260., 220.]);
+    pen_at(&mut cancel_s, 13, PenPhase::Up, [300., 220.]);
+    settle(&mut cancel_s);
+    assert_eq!(cancel_s.engine.configured_brush().displayed_scatter(1), 0.0);
+    assert_eq!(cancel_s.engine.configured_brush().path.shift[1], 0.0);
+    let cc3 = UiSession::<Recorder>::test_contact_id(962);
+    assert!(cancel_s.dispatch(ControlInput::down(sh_r, cc3, cancel_s.state.phone.turn_generation, act("shift_across", ContactPhase::Down, Some(-0.4)))).unwrap().control_admitted);
+    assert!(cancel_s.dispatch(ControlInput::up(cc3, act("shift_across", ContactPhase::Up, Some(-0.4)))).unwrap().control_admitted);
+    assert!((cancel_s.engine.configured_brush().path.shift[1] + 0.4).abs() < 1e-3);
+
+    for cancel in [false, true] {
+        let mut linked = session(Platform::Gtk);
+        linked.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+        linked.dispatch(UiAction::SetBrushSize { value: 32.0 }).unwrap();
+        linked.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        linked.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(layer_core::SecondBrushJoin::Normal as u8) }).unwrap();
+        linked.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        linked.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "scatter_across".into() } }).unwrap();
+        linked.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 0.0 }).unwrap();
+        linked.dispatch(UiAction::SetToolSetting { id: "second_scatter_across".into(), value: 0.0 }).unwrap();
+        settle(&mut linked);
+        assert_eq!(linked.live_brush_setting_place("scatter_across", linked.state.brush.preset, false, Some(ControlSurface::Toolbar)), None);
+        assert_eq!(linked.live_brush_setting_place("scatter_across", linked.state.brush.preset, false, Some(ControlSurface::BrushSettings)), Some(EditPlaces::SCATTER_ACROSS));
+        let tb_ref = find_ref(&mut linked, ControlSurface::Toolbar, "scatter_across");
+        let cid = UiSession::<Recorder>::test_contact_id(970);
+        linked.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut linked, 20, PenPhase::Down, [80., 220.]);
+        assert!(linked.dispatch(ControlInput::down(tb_ref, cid, linked.state.phone.turn_generation, act("scatter_across", ContactPhase::Down, Some(1.2)))).unwrap().control_admitted);
+        pen_at(&mut linked, 21, PenPhase::Move, [200., 220.]);
+        if cancel {
+            assert!(linked.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+        } else {
+            assert!(linked.dispatch(ControlInput::up(cid, act("scatter_across", ContactPhase::Up, Some(1.2)))).unwrap().control_admitted);
+        }
+        pen_at(&mut linked, 22, PenPhase::Up, [280., 220.]);
+        settle(&mut linked);
+        let run_dabs = linked.renderer_mut().recorded_dabs.clone();
+        assert!(run_dabs.iter().all(|d| (d.center.y - 220.0).abs() < 1e-2), "cancel={cancel}: linked toolbar scatter stays off running stroke");
+        if cancel {
+            assert_eq!(linked.engine.configured_brush().displayed_scatter(1), 0.0);
+            assert_eq!(linked.engine.configured_brush().active_second_brush().unwrap().brush.displayed_scatter(1), 0.0);
+        } else {
+            assert!(linked.engine.configured_brush().displayed_scatter(1) > 1.0);
+            assert!(linked.engine.configured_brush().active_second_brush().unwrap().brush.displayed_scatter(1) > 1.0);
+        }
+    }
+
+    for vector_mask in [false, true] {
+        let mut ms = session(Platform::Gtk);
+        if vector_mask {
+            ms.layer_action(LayerAction::NewVector).unwrap();
+        }
+        let occ = ms.engine.document().working.occurrence.unwrap();
+        layer(&mut ms, LayerAction::AddMask { id: occurrence_token(occ), replace: false });
+        ms.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+        ms.dispatch(UiAction::SetBrushSize { value: 40.0 }).unwrap();
+        settle(&mut ms);
+        ms.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut ms, 30, PenPhase::Down, [80., 220.]);
+        ms.dispatch(UiAction::SetToolSetting { id: "shift_across".into(), value: 0.75 }).unwrap();
+        pen_at(&mut ms, 31, PenPhase::Move, [200., 220.]);
+        pen_at(&mut ms, 32, PenPhase::Up, [260., 220.]);
+        settle(&mut ms);
+        let md = ms.renderer_mut().recorded_dabs.clone();
+        assert!(md.iter().any(|d| d.center.y > 240.0), "vector_mask={vector_mask}: layer mask applies live shift");
+    }
 }

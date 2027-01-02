@@ -553,18 +553,17 @@ impl EditPlaces {
     pub const HARDNESS: Self = Self(1 << 7);
     pub const ASPECT: Self = Self(1 << 8);
     pub const ANGLE: Self = Self(1 << 9);
-    pub const BRUSH: Self = Self(Self::SIZE.0 | Self::STRENGTH.0 | Self::HARDNESS.0 | Self::ASPECT.0 | Self::ANGLE.0);
+    pub const SCATTER_ALONG: Self = Self(1 << 10); pub const SCATTER_ACROSS: Self = Self(1 << 11);
+    pub const SHIFT_ALONG: Self = Self(1 << 12); pub const SHIFT_ACROSS: Self = Self(1 << 13);
+    const TIP: Self = Self(Self::HARDNESS.0 | Self::ASPECT.0 | Self::ANGLE.0 | Self::SCATTER_ALONG.0 | Self::SCATTER_ACROSS.0 | Self::SHIFT_ALONG.0 | Self::SHIFT_ACROSS.0);
+    pub const BRUSH: Self = Self(Self::SIZE.0 | Self::STRENGTH.0 | Self::TIP.0);
     pub const fn is_empty(self) -> bool { self.0 == 0 }
     pub const fn overlaps(self, other: Self) -> bool { (self.0 & other.0) != 0 }
     pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
     pub const fn without(self, other: Self) -> Self { Self(self.0 & !other.0) }
-    pub const fn is_live_brush(self) -> bool { matches!(self, Self::SIZE | Self::STRENGTH | Self::HARDNESS | Self::ASPECT | Self::ANGLE) }
-    pub const fn tip_bit(self) -> u8 {
-        match self { Self::HARDNESS => layer_core::StrokeInkTip::HARDNESS, Self::ASPECT => layer_core::StrokeInkTip::ASPECT, Self::ANGLE => layer_core::StrokeInkTip::ANGLE, _ => 0 }
-    }
-    pub const fn for_tip_bit(bit: u8) -> Option<Self> {
-        match bit { layer_core::StrokeInkTip::HARDNESS => Some(Self::HARDNESS), layer_core::StrokeInkTip::ASPECT => Some(Self::ASPECT), layer_core::StrokeInkTip::ANGLE => Some(Self::ANGLE), _ => None }
-    }
+    pub const fn is_live_brush(self) -> bool { self.0.count_ones() == 1 && self.overlaps(Self::BRUSH) }
+    pub const fn tip_bit(self) -> u8 { if self.0.count_ones() == 1 && self.overlaps(Self::TIP) { (self.0 >> 7) as u8 } else { 0 } }
+    pub const fn for_tip_bit(bit: u8) -> Option<Self> { if bit.count_ones() == 1 && bit <= layer_core::StrokeInkTip::ALL { Some(Self((bit as u16) << 7)) } else { None } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,10 +594,7 @@ impl StartDeps {
         let mut s = 0u8;
         if places.overlaps(EditPlaces::SIZE) { s |= Self::SIZE.0; }
         if places.overlaps(EditPlaces::STRENGTH) { s |= Self::STRENGTH.0; }
-        if places.overlaps(
-            EditPlaces::HARDNESS.union(EditPlaces::ASPECT).union(EditPlaces::ANGLE)
-                .union(EditPlaces::BRUSH_CURVE).union(EditPlaces::PRESSURE).union(EditPlaces::TILT),
-        ) { s |= Self::BRUSH.0; }
+        if places.overlaps(EditPlaces::TIP.union(EditPlaces::BRUSH_CURVE).union(EditPlaces::PRESSURE).union(EditPlaces::TILT)) { s |= Self::BRUSH.0; }
         if places.overlaps(EditPlaces::COLOR) { s |= Self::COLOR.0; }
         Self(s)
     }

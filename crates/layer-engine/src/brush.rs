@@ -34,7 +34,7 @@ pub use corners::can_sharpen;
 pub(crate) use corners::is_corner_dab;
 pub(crate) use corners::sharpens;
 pub use taper::{can_taper, shows_stroke_tail};
-pub(crate) use taper::{landing_preview, scatters_clear_of_line, tapers, HeldStroke, Release};
+pub(crate) use taper::{landing_preview, scatters_clear_for_tip, scatters_clear_of_line, tapers, HeldStroke, Release};
 use taper::{ContactRecord, TaperPlan, Transfer};
 
 const WEAKEST_CONTACT_LIFT: f32 = 0.25;
@@ -86,7 +86,7 @@ struct DynamicPoint {
 #[derive(Clone, Copy, Debug, Default)]
 struct InkCursor { next: usize, current: Option<StrokeInk> }
 impl InkCursor {
-    fn advance(&mut self, index: usize, changes: &[(u32, StrokeInk)], (down, down_tip): (StrokeInk, [f32; 3]), space: RgbSpace) {
+    fn advance(&mut self, index: usize, changes: &[(u32, StrokeInk)], (down, down_tip): (StrokeInk, [f32; 7]), space: RgbSpace) {
         if changes.is_empty() { return; }
         let target = index.min(u32::MAX as usize) as u32;
         while self.next < changes.len() && changes[self.next].0 <= target { self.next += 1; }
@@ -105,7 +105,7 @@ impl InkCursor {
 
 #[derive(Clone, Copy, Debug)]
 struct ChildInk {
-    join: layer_core::SecondBrushJoin, own_flow: f32, main_flow: Option<f32>, main_down: StrokeInk, main_tip: [f32; 3],
+    join: layer_core::SecondBrushJoin, own_flow: f32, main_flow: Option<f32>, main_down: StrokeInk,
     size_ratio: f64, size_offset: f64, main_size: Option<f64>, own_bounds: (f32, f32),
 }
 
@@ -136,6 +136,7 @@ struct Registers {
     deform_strength: f32,
     count: f32,
     shift: [f32; 2],
+    scatter_path: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -214,7 +215,7 @@ struct OrderedPath {
 }
 
 impl OrderedPath {
-    fn ink_at(&self, source: f32, (down, down_tip): (StrokeInk, [f32; 3]), space: RgbSpace) -> Option<StrokeInk> {
+    fn ink_at(&self, source: f32, (down, down_tip): (StrokeInk, [f32; 7]), space: RgbSpace) -> Option<StrokeInk> {
         let &(first_i, first_v) = self.ink.first()?;
         if source <= first_i as f32 { return (first_v != down).then_some(first_v); }
         let pos = self.ink.partition_point(|&(idx, _)| (idx as f32) <= source);
@@ -308,7 +309,7 @@ pub struct DabGenerator {
     uniform_changing: bool,
     liquify_edited: bool,
     liquify_terminal: Option<LiquifyTerminal>,
-    color_shift: Option<[Option<ColorSlotShift>; 2]>, child_ink: Option<ChildInk>, pending_run_start: bool, size_changed: bool,
+    color_shift: Option<[Option<ColorSlotShift>; 2]>, child_ink: Option<ChildInk>, pending_run_start: bool, size_changed: bool, consumed_wide_placement: bool, down_tip: [f32; 7],
     last_spacing_gap: f32, last_spacing_factor: f32, last_size_scale: f32, spacing_credit: Option<f64>,
     input: InputPipeline,
     path: OrderedPath,
@@ -486,7 +487,7 @@ impl Default for DabGenerator {
             stabilized_ink: None,
             sample_ink: None,
             ink_cursor: InkCursor::default(), uniform_changing: false, liquify_edited: false, liquify_terminal: None, color_shift: None, child_ink: None,
-            pending_run_start: false, size_changed: false,
+            pending_run_start: false, size_changed: false, consumed_wide_placement: false, down_tip: [0.0; 7],
             last_spacing_gap: 0.0, last_spacing_factor: 0.0, last_size_scale: 1.0, spacing_credit: None,
             input: InputPipeline::default(),
             path: OrderedPath::default(),
@@ -569,6 +570,7 @@ impl DabGenerator {
     fn init_contact_caches(&mut self, brush: &BrushSnapshot) {
         self.contact_link = ContactLink::of(brush);
         self.caches_ready = true;
+        self.down_tip = brush.down_tip();
         self.corners = sharpens(brush).then(corners::Corners::default);
         self.preview_flat = None;
     }
@@ -674,9 +676,10 @@ impl DabGenerator {
             let mut generator = Box::new(Self::new(self.space));
             let salt = if resolved.seed == brush.seed { SECOND_TIP_SEED } else { 0 };
             generator.reset_for_stroke_part(stroke_id, &resolved, ctx, salt);
+            generator.down_tip = self.down_tip;
             generator.child_ink = Some(ChildInk {
                 join: second.join, own_flow: second.brush.flow, main_flow: second.main_flow,
-                main_down: StrokeInk::from_brush(brush), main_tip: brush.down_tip(),
+                main_down: StrokeInk::from_brush(brush),
                 size_ratio: second.size_ratio, size_offset: second.size_offset,
                 main_size: second.main_size, own_bounds: second.brush.authored_size_range(),
             });
@@ -1336,8 +1339,8 @@ impl DabGenerator {
         [0, 1].map(|slot| shifts[slot].map_or(raw[slot], |shift| shift.apply(self.space, raw[slot])))
     }
 
-    pub(super) fn base_down_ink(&self, brush: &BrushSnapshot) -> (StrokeInk, [f32; 3]) {
-        self.child_ink.map_or_else(|| (StrokeInk::from_brush(brush), brush.down_tip()), |c| (c.main_down, c.main_tip))
+    pub(super) fn base_down_ink(&self, brush: &BrushSnapshot) -> (StrokeInk, [f32; 7]) {
+        (self.child_ink.map_or_else(|| StrokeInk::from_brush(brush), |c| c.main_down), self.down_tip)
     }
     fn live_tip(&self, point: DynamicPoint, brush: &BrushSnapshot) -> Option<layer_core::StrokeInkTip> {
         (self.child_ink.is_none() && brush.execution != layer_core::BrushExecution::Watercolor).then(|| point.base_ink.map(|i| i.tip)).flatten()
@@ -1412,6 +1415,7 @@ impl DabGenerator {
         self.second.as_ref().is_some_and(|s| s.join.paints_outside_main() && can_paint_dry_live(&s.brush))
     }
     fn advance_ink_self(&mut self, index: usize, changes: &[(u32, StrokeInk)], brush: &BrushSnapshot) {
+        if !changes.is_empty() && !self.caches_ready { self.init_contact_caches(brush); }
         self.ink_cursor.advance(index, changes, self.base_down_ink(brush), self.space);
         if self.ink_cursor.current.is_some() { self.liquify_edited = true; }
         if self.is_ordered() {
@@ -1663,8 +1667,12 @@ impl DabGenerator {
             || self.spray_rest.zip(self.last).is_some_and(|(r, l)| (l.position().x - r.anchor.x).hypot(l.position().y - r.anchor.y) > 1e-4))
     }
 
+    pub(crate) fn has_wide_placement(&self, brush: &BrushSnapshot) -> bool {
+        self.consumed_wide_placement || [self.last.and_then(|l| l.base_ink), self.path.rest_depart_ink.flatten()].into_iter().flatten().any(|i| i.tip.has_placement() && taper::scatters_clear_for_tip(brush, i.tip))
+    }
     fn apply_timed_ink(&mut self, ink: StrokeInk, brush: &BrushSnapshot) {
         self.liquify_edited = true;
+        self.consumed_wide_placement |= ink.tip.has_placement() && taper::scatters_clear_for_tip(brush, ink.tip);
         let d_ref = brush.resolved_diameter();
         if self.local_diameter(Some(ink), brush) != d_ref && !self.size_changed {
             self.size_changed = true;
@@ -2934,18 +2942,29 @@ impl DabGenerator {
     }
 
     fn mapped_values(&self, inputs: &RuleInputs<'_>, brush: &BrushSnapshot, transfer: Option<Transfer>) -> Registers {
-        let angle = self.pose_angle(inputs.point, brush);
+        let tip = self.live_tip(inputs.point, brush);
+        let (mut scatter_path, mut scatter_reg, mut skip_scatter, mut shift) =
+            ([brush.path.jitter_along, brush.path.jitter_across], [0.0; 2], 0u8, brush.path.shift);
+        if let Some(tip) = tip.filter(|t| brush.is_stamp() && t.has_placement()) {
+            for (i, t) in [BrushTarget::ScatterAlong, BrushTarget::ScatterAcross].into_iter().enumerate() {
+                if let Some(v) = tip.scatter(i) {
+                    if brush.scatter_by_rule(t) { (scatter_path[i], scatter_reg[i], skip_scatter) = (0.0, v, skip_scatter | (1 << i)); } else { scatter_path[i] = v; }
+                }
+                if let Some(v) = tip.shift(i) { shift[i] = v; }
+            }
+        }
+        let angle = tip.and_then(layer_core::StrokeInkTip::angle).unwrap_or(brush.angle_radians);
         let mut values = Registers {
             diameter: inputs.diameter,
             opacity: 1.,
             flow: 1.,
-            hardness: self.pose_hardness(inputs.point, brush),
+            hardness: tip.filter(|_| brush.supports_live_hardness()).and_then(layer_core::StrokeInkTip::hardness).unwrap_or(brush.hardness),
             spacing: brush.spacing,
-            aspect: self.pose_aspect(inputs.point, brush),
+            aspect: tip.and_then(layer_core::StrokeInkTip::aspect).unwrap_or(brush.aspect),
             rotation: angle,
             steady_rotation: angle,
-            scatter_along: 0.0,
-            scatter_across: 0.0,
+            scatter_along: scatter_reg[0],
+            scatter_across: scatter_reg[1],
             hue: 0.0,
             saturation: 0.0,
             lightness: 0.0,
@@ -2963,9 +2982,11 @@ impl DabGenerator {
             } else { brush.deform.strength })
                 * (1.0 - brush.deform.pressure + brush.deform.pressure * inputs.point.point.pressure),
             count: f32::from(brush.shape.count),
-            shift: brush.path.shift,
+            shift,
+            scatter_path,
         };
-        inputs.apply(brush, &brush.mappings, &mut values, transfer);
+        if skip_scatter == 0 { inputs.apply(brush, &brush.mappings, &mut values, transfer); }
+        else { inputs.apply_rules::<true>(brush, &brush.mappings, &mut values, transfer, skip_scatter); }
         values
     }
 
@@ -3547,17 +3568,20 @@ impl DabGenerator {
                     * brush.natural_curve_sample(rch, p)
             };
             (
-                axis(brush.path.jitter_along, Tc::ScatterAlong, Rc::PlotJitterLongitudinal),
-                axis(brush.path.jitter_across, Tc::ScatterAcross, Rc::PlotJitter),
+                axis(evaluated.values.scatter_path[0], Tc::ScatterAlong, Rc::PlotJitterLongitudinal),
+                axis(evaluated.values.scatter_path[1], Tc::ScatterAcross, Rc::PlotJitter),
             )
         } else {
             let spread = |j: f32, m: f32| if stamp { (j + finite_or(m, 0.0)).max(0.0) } else { 0.0 };
-            let (mut a, mut b) = (spread(brush.path.jitter_along, evaluated.values.scatter_along),
-                spread(brush.path.jitter_across, evaluated.values.scatter_across));
+            let (mut a, mut b) = (spread(evaluated.values.scatter_path[0], evaluated.values.scatter_along),
+                spread(evaluated.values.scatter_path[1], evaluated.values.scatter_across));
             if stamp && brush.path.scatter_radial {
-                let set = |j: f32, t| j > 0.0 || brush.changes(t);
-                let (sa, sb) = (set(brush.path.jitter_along, layer_core::BrushTarget::ScatterAlong),
-                    set(brush.path.jitter_across, layer_core::BrushTarget::ScatterAcross));
+                let tip = self.live_tip(evaluated.pose, brush).filter(|t| t.has_placement());
+                let set = |i: usize, t: layer_core::BrushTarget| match tip.and_then(|k| k.scatter(i)) {
+                    Some(v) if brush.scatter_by_rule(t) => { let mut m = brush.mappings.iter().filter(|r| r.target == t); v > 0.0 || m.next().is_some_and(|f| !f.is_starting_value() || m.next().is_some()) || brush.tip_images.iter().any(|g| g.rules.iter().any(|r| r.target == t)) }
+                    _ => evaluated.values.scatter_path[i] > 0.0 || brush.changes(t),
+                };
+                let (sa, sb) = (set(0, layer_core::BrushTarget::ScatterAlong), set(1, layer_core::BrushTarget::ScatterAcross));
                 if !sa && sb { a = b; } else if !sb && sa { b = a; }
             }
             ((a + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter,
@@ -4131,7 +4155,8 @@ struct RuleInputs<'a> {
 }
 
 impl RuleInputs<'_> {
-    fn apply(&self, brush: &BrushSnapshot, rules: &[BrushMapping], values: &mut Registers, transfer: Option<Transfer>) {
+    fn apply(&self, brush: &BrushSnapshot, rules: &[BrushMapping], values: &mut Registers, transfer: Option<Transfer>) { self.apply_rules::<false>(brush, rules, values, transfer, 0); }
+    fn apply_rules<const SKIP: bool>(&self, brush: &BrushSnapshot, rules: &[BrushMapping], values: &mut Registers, transfer: Option<Transfer>, skip_scatter: u8) {
         let rules = &rules[..rules.len().min(MAX_BRUSH_MAPPINGS)];
         let mut done = 0u32;
         for (start, first) in rules.iter().enumerate() {
@@ -4139,16 +4164,19 @@ impl RuleInputs<'_> {
             if done & (1 << target as u32) != 0 { continue; }
             done |= 1 << target as u32;
             if target == BrushTarget::Rotation && brush.mixes_stamp_paint() {
-                RuleInputs { steady: true, ..*self }.total(brush, rules, start, target, &mut values.steady_rotation, transfer);
+                RuleInputs { steady: true, ..*self }.total::<false>(brush, rules, start, target, &mut values.steady_rotation, transfer);
             }
-            self.total(brush, rules, start, target, values.at(target), transfer);
+            if SKIP && ((target == BrushTarget::ScatterAlong && skip_scatter & 1 != 0) || (target == BrushTarget::ScatterAcross && skip_scatter & 2 != 0)) {
+                self.total::<true>(brush, rules, start, target, values.at(target), transfer);
+            } else { self.total::<false>(brush, rules, start, target, values.at(target), transfer); }
         }
     }
 
     #[inline(always)]
-    fn total(&self, brush: &BrushSnapshot, rules: &[BrushMapping], start: usize, target: BrushTarget, slot: &mut f32, transfer: Option<Transfer>) {
+    fn total<const SKIP: bool>(&self, brush: &BrushSnapshot, rules: &[BrushMapping], start: usize, target: BrushTarget, slot: &mut f32, transfer: Option<Transfer>) {
         let mut sum = RuleSum::new(target, *slot);
         for (index, mapping) in rules.iter().enumerate().skip(start).filter(|(_, mapping)| mapping.target == target) {
+            if SKIP && index == start && mapping.is_starting_value() { continue; }
             self.take(&mut sum, brush, index, mapping, transfer);
         }
         *slot = sum.total();
@@ -4324,7 +4352,7 @@ fn lerp_stroke_point(a: StrokePoint, b: StrokePoint, t: f32, elapsed_micros: u32
     }
 }
 
-fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f32, dir: f32, ((down, down_tip), space): ((StrokeInk, [f32; 3]), RgbSpace)) -> DynamicPoint {
+fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f32, dir: f32, ((down, down_tip), space): ((StrokeInk, [f32; 7]), RgbSpace)) -> DynamicPoint {
     DynamicPoint {
         point: lerp_stroke_point(a.point, b.point, t, elapsed, twist),
         response_lanes: std::array::from_fn(|i| mix(a.response_lanes[i], b.response_lanes[i], t)),
@@ -4343,13 +4371,13 @@ pub(crate) fn interpolate_point(a: StrokePoint, b: StrokePoint, t: f32) -> Strok
     lerp_stroke_point(a, b, t, elapsed, mix_angle(a.twist, b.twist, t, std::f32::consts::TAU))
 }
 
-fn interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: (StrokeInk, [f32; 3]), space: RgbSpace) -> DynamicPoint {
+fn interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: (StrokeInk, [f32; 7]), space: RgbSpace) -> DynamicPoint {
     let elapsed = mix(a.point.elapsed_micros as f32, b.point.elapsed_micros as f32, t) as u32;
     lerp_dynamic(a, b, t, elapsed, mix_angle(a.point.twist, b.point.twist, t, std::f32::consts::TAU),
         mix_angle(a.direction_turns, b.direction_turns, t, 1.0), (down, space))
 }
 
-fn ordered_interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: (StrokeInk, [f32; 3]), space: RgbSpace) -> DynamicPoint {
+fn ordered_interpolate(a: DynamicPoint, b: DynamicPoint, t: f32, down: (StrokeInk, [f32; 7]), space: RgbSpace) -> DynamicPoint {
     if t <= 0.0 { return a; }
     let (la, lb) = (a.point.tilt[0].hypot(a.point.tilt[1]), b.point.tilt[0].hypot(b.point.tilt[1]));
     let lean = mix(la, lb, t);
@@ -9082,6 +9110,251 @@ mod tests {
             let at_200 = d_move.iter().find(|d| (d.center.x - 200.0).abs() < 1e-3 && d.motion[0] > 0.0).unwrap();
             assert!((at_200.previous[0] - full_r).abs() < 0.5 && at_200.radii[0] <= narrow_r + 0.5,
                 "{preset:?}: change in motion interpolates directly without rest anchor: {at_200:?}");
+        }
+    }
+
+    #[test]
+    fn live_placement_leafield_rules_radial_shift_onesided_and_child() {
+        use layer_core::{
+            AmplitudeLaw, BrushCombine, BrushCurve, BrushMapping, BrushSecond, BrushSensor, BrushTarget, BrushTip,
+            BrushTipImage, DefaultBrushPreset, SecondBrushJoin, StrokeInk, StrokeInkTip,
+            default_brush,
+        };
+
+        let pt = |x: f32, y: f32, pressure: f32, ms: u32| StrokePoint {
+            position: Point { x, y }, pressure, tilt: [0.0; 2], twist: 0.0, elapsed_micros: ms * 1_000,
+        };
+        let render = |brush: &BrushSnapshot, pts: &[StrokePoint], changes: Option<&[(u32, StrokeInk)]>| -> Vec<Dab> {
+            let mut g = DabGenerator::new(RgbSpace::Srgb);
+            let ctx = layer_core::OrderedStrokeContext::for_view(true, 1.0, 1.0);
+            g.reset_for_stroke_with_context(StrokeId(5201), brush, ctx);
+            let mut dabs = Vec::new();
+            g.append_points_with_ink_checked(pts, 0, changes.unwrap_or(&[]), &[], brush, true, &mut dabs, |_, _| true);
+            dabs
+        };
+        let set_fixed_scatter = |brush: &mut BrushSnapshot, target: BrushTarget, value: f32| {
+            let by_rule = brush.scatter_by_rule(target);
+            match target {
+                BrushTarget::ScatterAlong => brush.path.jitter_along = if by_rule { 0.0 } else { value },
+                BrushTarget::ScatterAcross => brush.path.jitter_across = if by_rule { 0.0 } else { value },
+                _ => {}
+            }
+            let mut rules = brush.mappings.to_vec();
+            let at = rules.iter().position(|r| r.target == target).unwrap_or(rules.len());
+            if brush.starting_value(target).is_some() { rules.remove(at); }
+            if by_rule && value != 0.0 { rules.insert(at, BrushMapping::constant(target, BrushCombine::Replace, value)); }
+            brush.mappings = rules.into();
+        };
+
+        let mut leaf = default_brush(DefaultBrushPreset::Leafield);
+        leaf.stabilization.strength = 0.0;
+        leaf.stabilization.pressure_smoothing = 0.0;
+        assert!((leaf.displayed_scatter(1) - 0.3).abs() < 1e-5);
+        let leaf_pts: Vec<_> = (0..=40u32).map(|i| pt(40.0 + i as f32 * 12.0, 200.0, 0.7, i * 10)).collect();
+        let leaf_down = StrokeInk::from_brush(&leaf);
+        let leaf_at = |v: f32| StrokeInk { tip: StrokeInkTip::with_scatter(1, v).normalize(&leaf), ..leaf_down };
+        let leaf_changes = [
+            (0u32, leaf_down),
+            (10, leaf_down), (11, leaf_at(0.5)),
+            (20, leaf_at(0.5)), (21, leaf_at(0.0)),
+            (30, leaf_at(0.0)), (31, leaf_at(0.3)),
+            (40, leaf_down),
+        ];
+        assert!(leaf_at(0.3).tip.is_empty());
+        let leaf_live = render(&leaf, &leaf_pts, Some(&leaf_changes));
+        let fixed_for = |v: f32| {
+            let mut b = leaf.clone();
+            set_fixed_scatter(&mut b, BrushTarget::ScatterAcross, v);
+            render(&b, &leaf_pts, None)
+        };
+        let (f03, f05, f00) = (fixed_for(0.3), fixed_for(0.5), fixed_for(0.0));
+        assert_eq!(leaf_live.len(), f03.len());
+        let mut seen = [0usize; 4];
+        for (i, d) in leaf_live.iter().enumerate() {
+            let x = f03[i].center.x;
+            if x < 40.0 + 9.0 * 12.0 { assert_eq!(d, &f03[i], "Leafield 0.3 opening #{i}"); seen[0] += 1; }
+            else if x > 40.0 + 12.0 * 12.0 && x < 40.0 + 19.0 * 12.0 { assert_eq!(d, &f05[i], "Leafield 0.5 #{i}"); seen[1] += 1; }
+            else if x > 40.0 + 22.0 * 12.0 && x < 40.0 + 29.0 * 12.0 { assert_eq!(d, &f00[i], "Leafield 0.0 #{i}"); seen[2] += 1; }
+            else if x > 40.0 + 32.0 * 12.0 { assert_eq!(d, &f03[i], "Leafield 0.3 return #{i}"); seen[3] += 1; }
+        }
+        assert!(seen.iter().all(|&n| n >= 4), "Leafield checked every segment: {seen:?}");
+
+        let base_stamp = || {
+            let mut b = default_brush(DefaultBrushPreset::Airbrush);
+            b.tip = BrushTip::AnalyticEllipse;
+            b.diameter = 40.0;
+            b.spacing = 0.5;
+            b.hardness = 1.0;
+            b.flow = 1.0;
+            b.taper.mode = layer_core::TaperMode::Off;
+            b.stabilization.strength = 0.0;
+            b.stabilization.pressure_smoothing = 0.0;
+            b.path = layer_core::BrushPath::default();
+            b.mappings = Arc::from([]);
+            b
+        };
+        let line_pts: Vec<_> = (0..=16u32).map(|i| pt(40.0 + i as f32 * 20.0, 200.0, 0.5, i * 10)).collect();
+        let compare_rule_case = |label: &str, brush: BrushSnapshot, target: BrushTarget, axis: usize, live_v: f32| {
+            let down = StrokeInk::from_brush(&brush);
+            let changed = StrokeInk { tip: StrokeInkTip::with_scatter(axis, live_v).normalize(&brush), ..down };
+            let live = render(&brush, &line_pts, Some(&[(0, down), (4, down), (5, changed), (16, changed)]));
+            let mut fixed_b = brush.clone();
+            set_fixed_scatter(&mut fixed_b, target, live_v);
+            let fixed = render(&fixed_b, &line_pts, None);
+            assert_eq!(live.len(), fixed.len(), "{label}: count");
+            let tail = live.iter().zip(fixed.iter()).enumerate().filter(|&(_, (a, _))| a.center.x >= 40.0 + 7.0 * 20.0).count();
+            assert!(tail >= 4, "{label}: enough tail dabs");
+            for (i, (a, b)) in live.iter().zip(fixed.iter()).enumerate() {
+                if a.center.x >= 40.0 + 7.0 * 20.0 { assert_eq!(a, b, "{label}: dab #{i}"); }
+            }
+        };
+
+        let mut formula = base_stamp();
+        formula.mappings = Arc::from([
+            BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Replace, 0.3),
+            BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::ScatterAcross, combine: BrushCombine::Multiply, input_min: 0.0, input_max: 1.0, output_scale: 1.0, output_bias: 0.0, curve: BrushCurve::LINEAR, rule: None },
+            BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Add, 0.1),
+        ]);
+        compare_rule_case("0.6*0.5+0.1=0.4", formula.clone(), BrushTarget::ScatterAcross, 1, 0.6);
+        let f_live = render(&formula, &line_pts, Some(&[(0, StrokeInk::from_brush(&formula)), (4, StrokeInk::from_brush(&formula)), (5, StrokeInk { tip: StrokeInkTip::with_scatter(1, 0.6), ..StrokeInk::from_brush(&formula) })]));
+        let mut f_plain = base_stamp();
+        f_plain.path.jitter_across = 0.4;
+        let f_plain_dabs = render(&f_plain, &line_pts, None);
+        for (a, b) in f_live.iter().zip(f_plain_dabs.iter()) {
+            if a.center.x >= 40.0 + 7.0 * 20.0 { assert!((a.center.y - b.center.y).abs() < 1e-4, "0.6*0.5+0.1 matches flat 0.4"); }
+        }
+
+        let mut add_only = base_stamp();
+        add_only.path.jitter_across = 0.2;
+        add_only.mappings = Arc::from([BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Add, 0.15)]);
+        compare_rule_case("add_only", add_only, BrushTarget::ScatterAcross, 1, 0.55);
+
+        let mut no_start = base_stamp();
+        no_start.mappings = Arc::from([
+            BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::ScatterAcross, combine: BrushCombine::Multiply, input_min: 0.0, input_max: 1.0, output_scale: 1.0, output_bias: 0.0, curve: BrushCurve::LINEAR, rule: None },
+        ]);
+        compare_rule_case("no_starting_constant", no_start, BrushTarget::ScatterAcross, 1, 0.8);
+
+        let mut later_rep = base_stamp();
+        later_rep.mappings = Arc::from([
+            BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Replace, 0.3),
+            BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Replace, 0.75),
+        ]);
+        compare_rule_case("later_replace", later_rep, BrushTarget::ScatterAcross, 1, 0.5);
+
+        let mut img_rep = base_stamp();
+        img_rep.tip = BrushTip::Masks {
+            assets: Arc::from([layer_core::AssetId::from("a"), layer_core::AssetId::from("b")]),
+            order: layer_core::BrushTipOrder::Repeat,
+        };
+        img_rep.mappings = Arc::from([BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Replace, 0.3)]);
+        img_rep.tip_images = Arc::from([
+            BrushTipImage { when: Vec::new(), weight: 1.0, rules: Arc::from([BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Replace, 0.9)]) },
+            BrushTipImage { when: Vec::new(), weight: 1.0, rules: Arc::from([]) },
+        ]);
+        compare_rule_case("image_replace", img_rep, BrushTarget::ScatterAcross, 1, 0.5);
+
+        let mut radial = base_stamp();
+        radial.path.scatter_radial = true;
+        radial.path.jitter_across = 0.5;
+        radial.mappings = Arc::from([BrushMapping::constant(BrushTarget::ScatterAlong, BrushCombine::Replace, 0.3)]);
+        compare_rule_case("radial_sole_constant_to_zero", radial.clone(), BrushTarget::ScatterAlong, 0, 0.0);
+        let rad_down = StrokeInk::from_brush(&radial);
+        let rad_zero = render(&radial, &line_pts, Some(&[(0, rad_down), (4, rad_down), (5, StrokeInk { tip: StrokeInkTip::with_scatter(0, 0.0), ..rad_down })]));
+        let mut rad_only_across = base_stamp();
+        rad_only_across.path.scatter_radial = true;
+        rad_only_across.path.jitter_across = 0.5;
+        let rad_ref = render(&rad_only_across, &line_pts, None);
+        for (a, b) in rad_zero.iter().zip(rad_ref.iter()) {
+            if a.center.x >= 40.0 + 7.0 * 20.0 { assert_eq!(a.center, b.center, "skipped sole constant at zero copies radial axis"); }
+        }
+
+        let mut rand_child = base_stamp();
+        rand_child.mappings = Arc::from([
+            BrushMapping::constant(BrushTarget::ScatterAcross, BrushCombine::Replace, 0.3),
+            BrushMapping { sensor: BrushSensor::Random, target: BrushTarget::Rotation, combine: BrushCombine::Add, input_min: 0.0, input_max: 1.0, output_scale: 1.5, output_bias: 0.0, curve: BrushCurve::LINEAR, rule: None },
+        ]);
+        let mut child_b = base_stamp();
+        child_b.diameter = 16.0;
+        child_b.path.jitter_across = 0.25;
+        rand_child.second_brush = Some(BrushSecond {
+            brush: Box::new(child_b), join: SecondBrushJoin::Normal, strength: 1.0,
+            size_ratio: 0.4, size_offset: 0.0, main_size: Some(40.0), main_flow: Some(1.0),
+        });
+        let rc_down = StrokeInk::from_brush(&rand_child);
+        let rc_base = render(&rand_child, &line_pts, None);
+        let rc_live = render(&rand_child, &line_pts, Some(&[(0, rc_down), (4, rc_down), (5, StrokeInk { tip: StrokeInkTip::with_scatter(1, 0.9), ..rc_down })]));
+        let prim_base: Vec<_> = rc_base.iter().filter(|d| !d.is_second_tip()).collect();
+        let prim_live: Vec<_> = rc_live.iter().filter(|d| !d.is_second_tip()).collect();
+        let sec_base: Vec<_> = rc_base.iter().filter(|d| d.is_second_tip()).collect();
+        let sec_live: Vec<_> = rc_live.iter().filter(|d| d.is_second_tip()).collect();
+        assert_eq!(prim_base.len(), prim_live.len());
+        assert_eq!(sec_base, sec_live, "child tip motion stays untouched by main placement");
+        for (a, b) in prim_base.iter().zip(prim_live.iter()) {
+            assert_eq!(a.rotation, b.rotation, "unrelated random rotation rule preserved");
+        }
+
+        let shift_b = base_stamp();
+        let sh_down = StrokeInk::from_brush(&shift_b);
+        let sh_ink = StrokeInk { tip: StrokeInkTip::with_shift(0, 0.25).merge(StrokeInkTip::with_shift(1, -0.5)), ..sh_down };
+        let right_pts = [pt(100.0, 200.0, 1.0, 0), pt(120.0, 200.0, 1.0, 10), pt(140.0, 200.0, 1.0, 20), pt(160.0, 200.0, 1.0, 30)];
+        let right_dabs = render(&shift_b, &right_pts, Some(&[(0, sh_down), (1, sh_ink), (3, sh_ink)]));
+        let last_r = right_dabs.last().unwrap();
+        assert!((last_r.center.x - (160.0 + 10.0)).abs() < 1e-3 && (last_r.center.y - (200.0 - 20.0)).abs() < 1e-3,
+            "rightward shift (+0.25, -0.5) at d=40 -> (+10, -20), got {:?}", last_r.center);
+        let down_pts = [pt(200.0, 100.0, 1.0, 0), pt(200.0, 120.0, 1.0, 10), pt(200.0, 140.0, 1.0, 20), pt(200.0, 160.0, 1.0, 30)];
+        let down_dabs = render(&shift_b, &down_pts, Some(&[(0, sh_down), (1, sh_ink), (3, sh_ink)]));
+        let last_d = down_dabs.last().unwrap();
+        assert!((last_d.center.x - (200.0 + 20.0)).abs() < 1e-3 && (last_d.center.y - (160.0 + 10.0)).abs() < 1e-3,
+            "downward shift (+0.25, -0.5) at d=40 -> (+20, +10), got {:?}", last_d.center);
+
+        let mut os = base_stamp();
+        os.shape.amplitude_law = AmplitudeLaw::OneSided;
+        os.path.jitter_across = 0.2;
+        compare_rule_case("onesided_reach", os, BrushTarget::ScatterAcross, 1, 1.2);
+
+        for target in [BrushTarget::ShiftAcross, BrushTarget::ScatterAcross] {
+            let mut ov = base_stamp();
+            ov.diameter = 40.0;
+            ov.aspect = 1.0;
+            ov.shape.size_jitter = 0.0;
+            ov.path.jitter_along = 0.0;
+            ov.path.jitter_across = 0.0;
+            ov.path.shift = [0.0, 0.0];
+            ov.path.continuous_rate_hz = 20.0;
+            ov.mappings = Arc::from((0..9).map(|_| BrushMapping::constant(target, BrushCombine::Multiply, 32768.0)).collect::<Vec<_>>());
+            let ov_down = StrokeInk::from_brush(&ov);
+            let ov_one = StrokeInk {
+                tip: if target == BrushTarget::ShiftAcross { StrokeInkTip::with_shift(1, 1.0) } else { StrokeInkTip::with_scatter(1, 1.0) },
+                ..ov_down
+            };
+            let ov_pts: Vec<_> = (0..=10u32).map(|i| pt(100.0 + i as f32 * 20.0, 100.0, 1.0, i * 10)).collect();
+            let real_s = Stroke::new_with_timed_ink(
+                StrokeId(5210), layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                layer_core::StrokeTool::Brush, ov.clone(), ov_pts.clone(),
+                Some(Arc::from([(0, ov_down), (2, ov_down), (3, ov_one), (6, ov_one), (7, ov_down), (10, ov_down)])),
+                None,
+            ).unwrap();
+            let mut real_dabs = Vec::new();
+            DabGenerator::generate(&real_s, RgbSpace::Srgb, &mut real_dabs);
+            assert!(real_dabs.iter().any(|d| (d.center.y - 100.0).abs() > 200.0), "{target:?} real overflow moves far");
+            assert!(real_dabs.iter().all(|d| d.center.y >= real_s.bounds.min.y && d.center.y <= real_s.bounds.max.y),
+                "{target:?} real bounds {:?} cover every dab center", real_s.bounds);
+
+            let timed_changes = Arc::from([
+                layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 160_000, ordinal: 0, elapsed_micros: 50_000, second: false, ink: ov_one },
+                layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 220_000, ordinal: 1, elapsed_micros: 100_000, second: false, ink: ov_down },
+            ]);
+            let timed_pts = vec![pt(100.0, 100.0, 1.0, 0), pt(100.0, 100.0, 1.0, 260)];
+            let timed_s = Stroke::new_with_timed_ink(
+                StrokeId(5211), layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                layer_core::StrokeTool::Brush, ov, timed_pts, None, Some(timed_changes),
+            ).unwrap();
+            let mut timed_dabs = Vec::new();
+            DabGenerator::generate(&timed_s, RgbSpace::Srgb, &mut timed_dabs);
+            assert!(timed_dabs.iter().any(|d| (d.center.y - 100.0).abs() > 200.0), "{target:?} timed overflow moves far");
+            assert!(timed_dabs.iter().all(|d| d.center.y >= timed_s.bounds.min.y && d.center.y <= timed_s.bounds.max.y),
+                "{target:?} timed bounds {:?} cover every dab center", timed_s.bounds);
         }
     }
 }

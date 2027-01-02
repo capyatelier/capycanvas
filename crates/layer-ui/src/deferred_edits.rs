@@ -57,24 +57,29 @@ pub(super) enum EditInput {
     },
 }
 pub(crate) fn tip_setting_bit(id: &str) -> u8 {
-    match id { "hardness" => layer_core::StrokeInkTip::HARDNESS, "roundness" | "thickness" => layer_core::StrokeInkTip::ASPECT, "angle" => layer_core::StrokeInkTip::ANGLE, _ => 0 }
+    use layer_core::StrokeInkTip as T;
+    match id { "hardness" => T::HARDNESS, "roundness" | "thickness" => T::ASPECT, "angle" => T::ANGLE, "scatter_along" => T::SCATTER_ALONG, "scatter_across" => T::SCATTER_ACROSS, "shift_along" => T::SHIFT_ALONG, "shift_across" => T::SHIFT_ACROSS, _ => 0 }
 }
 pub(crate) fn brush_live_tip_bit(brush: &layer_core::BrushSnapshot, id: &str) -> u8 {
+    use layer_core::StrokeInkTip as T;
     if brush.execution == layer_core::BrushExecution::Watercolor { return 0; }
-    let rect = brush.contact.is_some_and(|c| c.rectangular);
-    match id {
-        "hardness" if brush.supports_live_hardness() => layer_core::StrokeInkTip::HARDNESS,
-        "roundness" if !rect => layer_core::StrokeInkTip::ASPECT,
-        "thickness" if rect => layer_core::StrokeInkTip::ASPECT,
-        "angle" => layer_core::StrokeInkTip::ANGLE, _ => 0,
-    }
+    let bit = tip_setting_bit(id);
+    let ok = match bit { T::HARDNESS => brush.supports_live_hardness(), T::ASPECT => (id == "thickness") == brush.contact.is_some_and(|c| c.rectangular), T::ANGLE => true, b if b & T::PLACEMENT != 0 => brush.is_stamp(), _ => false };
+    if ok { bit } else { 0 }
 }
-pub(crate) fn tip_delta_from(before: [f32; 3], after: &layer_core::BrushSnapshot, mask: u8) -> layer_core::StrokeInkTip {
+pub(crate) fn tip_delta_from(before: [f32; 7], after: &layer_core::BrushSnapshot, mask: u8) -> layer_core::StrokeInkTip {
     use layer_core::StrokeInkTip as T;
     let mut out = T::default();
     if mask & T::HARDNESS != 0 && after.hardness != before[0] { out.mask |= T::HARDNESS; out.hardness = after.hardness; }
     if mask & T::ASPECT != 0 && after.aspect != before[1] { out.mask |= T::ASPECT; out.aspect = after.aspect; }
     if mask & T::ANGLE != 0 && after.angle_radians != before[2] { out.mask |= T::ANGLE; out.angle = after.angle_radians; }
+    if after.is_stamp() && mask & T::PLACEMENT != 0 {
+        for i in 0..2 {
+            let (sb, sc, hb, sh) = (T::scatter_bit(i), after.displayed_scatter(i), T::shift_bit(i), after.path.shift[i]);
+            if mask & sb != 0 && sc != before[3 + i] { out.mask |= sb; out.scatter[i] = sc; }
+            if mask & hb != 0 && sh != before[5 + i] { out.mask |= hb; out.shift[i] = sh; }
+        }
+    }
     if after.execution == layer_core::BrushExecution::Watercolor { T::default() } else if !after.supports_live_hardness() { out.clear(T::HARDNESS) } else { out }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

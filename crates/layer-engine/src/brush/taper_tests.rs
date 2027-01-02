@@ -995,10 +995,70 @@ fn a_held_stamp_preview_never_bypasses_span_on_narrow_bends_or_scatter() {
     assert!(ctrl_preview.len() * 2 < ctrl_staged.len(), "scatter control thins: {} of {}", ctrl_preview.len(), ctrl_staged.len());
     let scattered = BrushSnapshot {
         path: layer_core::BrushPath { jitter_along: 0.5, jitter_across: 0.6, ..Default::default() },
-        ..control
+        ..control.clone()
     };
     let (_, scatter_preview, scatter_staged, _) = run_held_stamp(&scattered, unit_ctx(), &scatter_pts, &[], None);
     assert_eq!(scatter_preview.len(), scatter_staged.len(), "scattered stamp keeps every source group across body and taper");
+
+    let live_pts = line(640., |_| 0.8);
+    let down = layer_core::StrokeInk::from_brush(&control);
+    let shifted = layer_core::StrokeInk { tip: layer_core::StrokeInkTip::with_shift(1, 0.35), ..down };
+    let mid_lo = live_pts.len() / 3;
+    let mid_hi = (live_pts.len() * 2) / 3;
+    let tail_split = live_pts.len() - 6;
+    let changes = vec![
+        (0u32, down),
+        (mid_lo as u32 - 1, down),
+        (mid_lo as u32, shifted),
+        (mid_hi as u32 - 1, shifted),
+        (mid_hi as u32, down),
+        (tail_split as u32 + 1, down),
+        (tail_split as u32 + 2, shifted),
+    ];
+    let mut generator = DabGenerator::new(RgbSpace::Srgb);
+    generator.reset_for_stroke_with_context(StrokeId(72), &control, unit_ctx());
+    assert!(generator.begin_taper(&control));
+    let (mut held, mut fed) = (HeldStroke::default(), Vec::new());
+    for (index, &pt) in live_pts[..tail_split].iter().enumerate() {
+        generator.advance_ink(index, &changes, &control);
+        generator.append(pt, &control, &mut fed);
+        held.stage(&mut generator, fed.drain(..), index as u32 + 1);
+    }
+    held.seal();
+    let mut tip = generator.preview();
+    let mut preview = Vec::new();
+    for (off, &pt) in live_pts[tail_split..].iter().enumerate() {
+        tip.advance_ink(tail_split + off, &changes, &control);
+        tip.append(pt, &control, &mut preview);
+    }
+    tip.flush_contact(&control, &mut preview);
+    let raw_tail = preview.clone();
+    let (mut last, mut staged_h, mut staged) = (tip.clone(), held.clone(), Vec::new());
+    staged_h.stage(&mut last, preview.iter().copied(), live_pts.len() as u32 + 1);
+    staged_h.seal();
+    staged_h.release(&last, &control, Release::All, |slice| staged.extend_from_slice(slice));
+    held.present(&mut tip, &control, 1., None, 0, &mut preview);
+    assert!(preview.len() < staged.len(), "unchanged prefix/suffix still thins: {} of {}", preview.len(), staged.len());
+    let tail_x = live_pts[tail_split].position.x;
+    let held_displaced_staged: Vec<_> = staged.iter().filter(|d| d.center.x < tail_x && d.center.y.abs() > 1.0).collect();
+    let held_displaced_preview: Vec<_> = preview.iter().filter(|d| d.center.x < tail_x && d.center.y.abs() > 1.0).collect();
+    assert!(!held_displaced_staged.is_empty());
+    assert_eq!(held_displaced_preview.len(), held_displaced_staged.len(), "every displaced print in held run is preserved");
+    for (a, b) in held_displaced_preview.iter().zip(held_displaced_staged.iter()) {
+        assert!((a.center.x - b.center.x).abs() < 1e-3 && (a.center.y - b.center.y).abs() < 1e-3, "held displaced center kept: {a:?} vs {b:?}");
+    }
+    let tail_displaced_raw: Vec<_> = raw_tail.iter().filter(|d| d.center.y.abs() > 1.0).collect();
+    let tail_displaced_preview: Vec<_> = preview.iter().filter(|d| d.center.x >= tail_x - 1e-3 && d.center.y.abs() > 1.0).collect();
+    assert!(!tail_displaced_raw.is_empty());
+    assert_eq!(tail_displaced_preview.len(), tail_displaced_raw.len(), "every displaced print in live tail is preserved");
+    for (a, b) in tail_displaced_preview.iter().zip(tail_displaced_raw.iter()) {
+        assert!((a.center.x - b.center.x).abs() < 1e-3 && (a.center.y - b.center.y).abs() < 1e-3, "live tail displaced center kept: {a:?} vs {b:?}");
+    }
+    let first_shift_idx = staged.iter().position(|d| d.center.y.abs() > 1.0).unwrap();
+    let last_held_shift_idx = staged.iter().rposition(|d| d.center.x < tail_x && d.center.y.abs() > 1.0).unwrap();
+    let has_center = |target: Point| preview.iter().any(|d| (d.center.x - target.x).abs() < 1e-3 && (d.center.y - target.y).abs() < 1e-3);
+    assert!(has_center(staged[first_shift_idx - 1].center), "left neighbor of placed run kept");
+    assert!(has_center(staged[last_held_shift_idx + 1].center), "right neighbor of placed run kept");
 }
 
 #[test]

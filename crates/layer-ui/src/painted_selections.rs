@@ -581,6 +581,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if brush.execution != layer_core::BrushExecution::Watercolor && bs.brush.execution != layer_core::BrushExecution::Watercolor {
                     if brush.supports_live_hardness() && bs.brush.supports_live_hardness() { brush.hardness = bs.brush.hardness; }
                     (brush.aspect, brush.angle_radians) = (bs.brush.aspect, bs.brush.angle_radians);
+                    if brush.is_stamp() && bs.brush.is_stamp() {
+                        (brush.path.jitter_along, brush.path.jitter_across, brush.path.shift, brush.mappings) = (bs.brush.path.jitter_along, bs.brush.path.jitter_across, bs.brush.path.shift, bs.brush.mappings.clone());
+                    }
                 }
             }
             let mask_ink = mask_paint.then(|| layer_core::StrokeInk::from_brush(&brush));

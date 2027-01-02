@@ -878,7 +878,7 @@ fn set_color_shift(brush: &mut BrushSnapshot, target: BrushTarget, value: f32) -
 
 fn set_scatter(brush: &mut BrushSnapshot, target: BrushTarget, field: fn(&mut layer_core::BrushPath) -> &mut f32, value: f32) -> bool {
     if !brush.is_stamp() { return false; }
-    let by_rule = brush.mappings.iter().any(|rule| rule.target == target && rule.combine != BrushCombine::Add);
+    let by_rule = brush.scatter_by_rule(target);
     *field(&mut brush.path) = if by_rule { 0. } else { value };
     set_starting_value(brush, target, if by_rule { value } else { 0. });
     true
@@ -3265,7 +3265,7 @@ const OWN_DEFINITIONS: &[Definition] = &[
         MessageId::BRUSH_SETTINGS_SCATTER_ALONG,
         SettingHome::Stroke,
         || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
-        |b| b.is_stamp().then(|| b.starting_value(BrushTarget::ScatterAlong).unwrap_or(b.path.jitter_along)),
+        |b| b.is_stamp().then(|| b.displayed_scatter(0)),
         |b, v| set_scatter(b, BrushTarget::ScatterAlong, |path| &mut path.jitter_along, v),
     ).editor().neutral(0.0),
     Definition::custom(
@@ -3273,7 +3273,7 @@ const OWN_DEFINITIONS: &[Definition] = &[
         MessageId::BRUSH_SETTINGS_SCATTER_ACROSS,
         SettingHome::Stroke,
         || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, mapping: crate::NumericMapping::LogMiddle { middle: 1. }, ..NumericControl::percent() },
-        |b| b.is_stamp().then(|| b.starting_value(BrushTarget::ScatterAcross).unwrap_or(b.path.jitter_across)),
+        |b| b.is_stamp().then(|| b.displayed_scatter(1)),
         |b, v| set_scatter(b, BrushTarget::ScatterAcross, |path| &mut path.jitter_across, v),
     ).editor().neutral(0.0),
     Definition::field(

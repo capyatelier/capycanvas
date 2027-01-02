@@ -320,7 +320,7 @@ impl ActiveStroke {
             secondary: if pigment && self.brush.follows_live_secondary() {
                 sanitize(raw_ink.secondary, self.brush.color_dynamics.secondary_color_rgba_linear)
             } else { self.brush.color_dynamics.secondary_color_rgba_linear },
-            tip: raw_ink.tip.normalize(&self.brush),
+            tip: if self.wash_on_mask { layer_core::StrokeInkTip::default() } else { raw_ink.tip.normalize(&self.brush) },
         })
     }
 }
@@ -6732,6 +6732,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 });
             }
         }
+        if let Some(active) = self.active_stroke.as_mut() { active.tip.reset_placement(); }
         if let Some(active) = self.active_stroke.as_ref() {
             let mut generator = DabGenerator::new(self.document().composition().color.space);
             generator.reset_for_stroke_with_context(active.id, &active.brush, active.ordered_context);
@@ -31867,7 +31868,7 @@ mod tests {
     fn live_hardness_sweep_reversal_thinning_destinations_child_timed_zoom_and_replay() {
         use layer_core::{DefaultBrushPreset, StrokeInkTip, default_brush};
 
-        assert_eq!(std::mem::size_of::<StrokeInk>(), 56);
+        assert_eq!(std::mem::size_of::<StrokeInk>(), 72);
 
         let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, p: f32, ms: u64| PenEvent {
             surface_position: layer_core::Point { x, y },
@@ -32552,7 +32553,7 @@ mod tests {
                 mi.push(ev).unwrap();
                 me.capture_queued_contact(ev);
                 if i == 2 {
-                    let tip = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.7 };
+                    let tip = StrokeInkTip { mask: StrokeInkTip::HARDNESS | StrokeInkTip::ASPECT | StrokeInkTip::ANGLE, hardness: 0.2, aspect: 2.5, angle: 0.7, ..Default::default() };
                     me.queue_ink_change(ev, StrokeInk { tip, ..b_down });
                     if mode == 3 { me.set_held_ink((1, 1), StrokeInk { tip, ..b_down }); }
                 }
@@ -32583,7 +32584,7 @@ mod tests {
             wi.push(ev).unwrap();
             we.capture_queued_contact(ev);
             if seq == 2 {
-                we.queue_ink_change(ev, StrokeInk { tip: StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 3.0, angle: 1.0 }, ..w_down });
+                we.queue_ink_change(ev, StrokeInk { tip: StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 3.0, angle: 1.0, scatter: [0.5, 0.5], shift: [0.2, -0.2] }, ..w_down });
             }
             we.render_frame_at(seq * 12_000_000).unwrap();
         }
@@ -32600,5 +32601,303 @@ mod tests {
             assert_eq!(pooled_contact_eligible(eng.document(), target, false, &gpen, &style, true, POOLED_ABOVE_PX), want_pooled);
             assert!(!pooled_contact_eligible(eng.document(), target, true, &gpen, &style, true, POOLED_ABOVE_PX));
         }
+    }
+
+    #[test]
+    fn live_placement_page_reverse_wet_prediction_spray_taper_correction_recording_and_undo() {
+        use layer_core::{DefaultBrushPreset, StrokeInkTip, default_brush};
+
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, p: f32, ms: u64, flags: SampleFlags| PenEvent {
+            surface_position: layer_core::Point { x, y },
+            pressure: p,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase,
+            tool: ToolKind::Pen,
+            flags,
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: ms * 1_000_000,
+            view_revision: 0,
+        };
+        let pri = SampleFlags::PRIMARY;
+
+        let mut pb = default_brush(DefaultBrushPreset::Paintbrush);
+        pb.diameter = 40.0;
+        pb.spacing = 0.25;
+        pb.stabilization.strength = 0.0;
+        pb.stabilization.pressure_smoothing = 0.0;
+        pb.path.jitter_along = 0.0;
+        pb.path.jitter_across = 0.0;
+        pb.path.shift = [0.0, 0.0];
+        let pb_down = StrokeInk::from_brush(&pb);
+        let pb_far = StrokeInk { tip: StrokeInkTip::with_shift(1, 1.5).merge(StrokeInkTip::with_scatter(1, 0.4)), ..pb_down };
+        let (mut pi, mut pe) = engine("52-page-wet", 512, 512);
+        pe.set_brush(pb.clone()).unwrap();
+        pe.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        pe.render_frame_at(1_000_000).unwrap();
+        pe.recording.lock().unwrap().start("52-rec").unwrap();
+        for (seq, ph, x, ink) in [
+            (1, PenPhase::Down, 210.0, None),
+            (2, PenPhase::Move, 240.0, Some(pb_far)),
+            (3, PenPhase::Move, 280.0, Some(pb_far)),
+            (4, PenPhase::Move, 240.0, Some(pb_down)),
+            (5, PenPhase::Up, 200.0, None),
+        ] {
+            let ev = mk(seq, ph, x, 240.0, 1.0, seq * 12, pri);
+            pi.push(ev).unwrap();
+            pe.capture_queued_contact(ev);
+            if let Some(i) = ink { pe.queue_ink_change(ev, i); }
+            pe.render_frame_at(seq * 12_000_000).unwrap();
+        }
+        let wet_dabs = pe.backend().persistent.clone();
+        let wet_stroke = pe.completed_stroke.clone().unwrap();
+        assert!(wet_dabs.iter().any(|d| d.center.y > 260.0), "shift/scatter crosses tile boundary y=256");
+        assert!(wet_dabs.iter().all(|d| d.center.x >= wet_stroke.bounds.min.x && d.center.x <= wet_stroke.bounds.max.x && d.center.y >= wet_stroke.bounds.min.y && d.center.y <= wet_stroke.bounds.max.y), "stroke bounds cover displaced dabs");
+        let mut wet_rep = Vec::new();
+        DabGenerator::generate(&wet_stroke, layer_core::color::RgbSpace::Srgb, &mut wet_rep);
+        assert_eq!(wet_rep, wet_dabs, "wet pickup page reversal matches replay bitwise");
+        pe.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+        let recs = crate::recording::read(pe.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+        assert!(recs.iter().any(|r| matches!(r, crate::recording::Record::InkTip { tip, .. } if tip.shift(1) == Some(1.5) && tip.scatter(1) == Some(0.4))));
+        assert!(pe.undo().unwrap() && pe.redo().unwrap());
+
+        let mut dry_stamp = default_brush(DefaultBrushPreset::Airbrush);
+        dry_stamp.diameter = 32.0;
+        dry_stamp.spacing = 0.25;
+        dry_stamp.stabilization.strength = 0.0;
+        dry_stamp.stabilization.pressure_smoothing = 0.0;
+        dry_stamp.path.jitter_along = 0.0;
+        dry_stamp.path.jitter_across = 0.0;
+        dry_stamp.path.shift = [0.0, 0.0];
+        let ds_down = StrokeInk::from_brush(&dry_stamp);
+        let eng_fb = InstantFeedbackConfig { enabled: true, use_platform_prediction: false, prediction_horizon_micros: 16_000, ..Default::default() };
+
+        let run_pred = |brush: &BrushSnapshot, seqs: &[(u64, PenPhase, f32, Option<StrokeInk>, bool)]| -> (u64, Vec<Dab>) {
+            let (mut i, mut e) = engine("52-pred", 512, 256);
+            e.set_brush(brush.clone()).unwrap();
+            e.set_instant_feedback(eng_fb).unwrap();
+            e.render_frame_at(1_000_000).unwrap();
+            let mut pred_after = 0u64;
+            for &(seq, ph, x, ink, check_pred) in seqs {
+                let ev = mk(seq, ph, x, 128.0, 1.0, seq * 12, pri);
+                i.push(ev).unwrap();
+                e.capture_queued_contact(ev);
+                if let Some(k) = ink { e.queue_ink_change(ev, k); }
+                let before = e.metrics().engine_prediction_frames;
+                e.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+                if check_pred { pred_after += e.metrics().engine_prediction_frames - before; }
+            }
+            (pred_after, e.backend().persistent.clone())
+        };
+
+        let edge_ok = StrokeInk { tip: StrokeInkTip::with_scatter(1, 0.3).merge(StrokeInkTip::with_shift(1, 0.2)), ..ds_down };
+        let edge_wide = StrokeInk { tip: StrokeInkTip::with_scatter(1, 0.3).merge(StrokeInkTip::with_shift(1, 0.21)), ..ds_down };
+        let (pred_ok, _) = run_pred(&dry_stamp, &[
+            (1, PenPhase::Down, 40.0, None, false),
+            (2, PenPhase::Move, 80.0, Some(edge_ok), false),
+            (3, PenPhase::Move, 120.0, None, true),
+            (4, PenPhase::Move, 160.0, None, true),
+            (5, PenPhase::Up, 200.0, None, false),
+        ]);
+        assert!(pred_ok > 0, "spread + |shift| == 0.5 keeps prediction active");
+
+        let (pred_wide, _) = run_pred(&dry_stamp, &[
+            (1, PenPhase::Down, 40.0, None, false),
+            (2, PenPhase::Move, 80.0, Some(edge_wide), false),
+            (3, PenPhase::Move, 120.0, Some(ds_down), true),
+            (4, PenPhase::Move, 160.0, None, true),
+            (5, PenPhase::Up, 200.0, None, false),
+        ]);
+        assert_eq!(pred_wide, 0, "spread + |shift| > 0.5 turns prediction off through lift even after return");
+
+        let (mut ri, mut re) = engine("52-ret-before-present", 512, 256);
+        re.set_brush(dry_stamp.clone()).unwrap();
+        re.set_instant_feedback(eng_fb).unwrap();
+        re.render_frame_at(1_000_000).unwrap();
+        for (seq, ph, x, ink) in [
+            (1, PenPhase::Down, 40.0, None),
+            (2, PenPhase::Move, 80.0, Some(edge_wide)),
+            (3, PenPhase::Move, 120.0, Some(ds_down)),
+        ] {
+            let ev = mk(seq, ph, x, 128.0, 1.0, seq * 12, pri);
+            ri.push(ev).unwrap();
+            re.capture_queued_contact(ev);
+            if let Some(k) = ink { re.queue_ink_change(ev, k); }
+        }
+        let b0 = re.metrics().engine_prediction_frames;
+        re.render_frame_for(36_000_000, 52_000_000).unwrap();
+        let ev4 = mk(4, PenPhase::Move, 160.0, 128.0, 1.0, 48, pri);
+        ri.push(ev4).unwrap();
+        re.capture_queued_contact(ev4);
+        re.render_frame_for(48_000_000, 64_000_000).unwrap();
+        assert_eq!(re.metrics().engine_prediction_frames, b0, "wide middle returning before presentation still disables prediction");
+        re.build_full_scene();
+        let ev5 = mk(5, PenPhase::Move, 200.0, 128.0, 1.0, 60, pri);
+        ri.push(ev5).unwrap();
+        re.capture_queued_contact(ev5);
+        re.render_frame_for(60_000_000, 76_000_000).unwrap();
+        assert_eq!(re.metrics().engine_prediction_frames, b0, "rebuild recomputes wide middle from ink_changes");
+        let corr = PenEvent { flags: SampleFlags(pri.0 | SampleFlags::CORRECTION.0), surface_position: layer_core::Point { x: 204.0, y: 128.0 }, ..ev5 };
+        ri.push(corr).unwrap();
+        re.render_frame_for(68_000_000, 84_000_000).unwrap();
+        assert_eq!(re.metrics().engine_prediction_frames, b0, "moved correction reset recomputes wide middle");
+        ri.push(mk(6, PenPhase::Up, 220.0, 128.0, 1.0, 72, pri)).unwrap();
+        re.render_frame_for(72_000_000, 88_000_000).unwrap();
+
+        let mut smooth_stamp = dry_stamp.clone();
+        smooth_stamp.stabilization.strength = 0.15;
+        let sm_down = StrokeInk::from_brush(&smooth_stamp);
+        let sm_wide = StrokeInk { tip: StrokeInkTip::with_shift(1, 0.75), ..sm_down };
+        let (mut smi, mut sme) = engine("52-pending-real", 512, 256);
+        sme.set_brush(smooth_stamp).unwrap();
+        sme.set_instant_feedback(eng_fb).unwrap();
+        sme.render_frame_at(1_000_000).unwrap();
+        for seq in 1..=6u64 {
+            let ph = if seq == 1 { PenPhase::Down } else { PenPhase::Move };
+            let ev = mk(seq, ph, 40.0 + (seq - 1) as f32 * 36.0, 128.0, 1.0, seq * 12, pri);
+            smi.push(ev).unwrap();
+            sme.capture_queued_contact(ev);
+            sme.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+        }
+        let before_pending = sme.metrics().engine_prediction_frames;
+        assert!(before_pending > 0, "smoothed stamp predicts before wide change");
+        let ev_m = mk(7, PenPhase::Move, 256.0, 128.0, 1.0, 84, pri);
+        smi.push(ev_m).unwrap();
+        sme.capture_queued_contact(ev_m);
+        sme.queue_ink_change(ev_m, sm_wide);
+        sme.render_frame_for(84_000_000, 100_000_000).unwrap();
+        assert!(sme.finalized_real_points < sme.builder.real_points().len(), "wide real sample is still pending");
+        assert_eq!(sme.metrics().engine_prediction_frames, before_pending, "accepted pending real wide input turns prediction off immediately");
+        smi.push(mk(8, PenPhase::Up, 280.0, 128.0, 1.0, 96, pri)).unwrap();
+        sme.render_frame_for(96_000_000, 112_000_000).unwrap();
+
+        let mut ord = default_brush(DefaultBrushPreset::Sketcher);
+        ord.stabilization.filter = layer_core::InputFilter::Ordered;
+        ord.stabilization.strength = 0.0;
+        ord.path.jitter_along = 0.0;
+        ord.path.jitter_across = 0.0;
+        ord.path.shift = [0.0, 0.0];
+        let ord_down = StrokeInk::from_brush(&ord);
+        let ord_wide = StrokeInk { tip: StrokeInkTip::with_shift(1, 0.8), ..ord_down };
+        let (mut oi, mut oe) = engine("52-ordered-depart", 512, 256);
+        oe.set_brush(ord).unwrap();
+        oe.set_instant_feedback(eng_fb).unwrap();
+        oe.render_frame_at(1_000_000).unwrap();
+        for seq in 1..=5u64 {
+            let ph = if seq == 1 { PenPhase::Down } else { PenPhase::Move };
+            let ev = mk(seq, ph, 40.0 + (seq - 1) as f32 * 36.0, 128.0, 1.0, seq * 12, pri);
+            oi.push(ev).unwrap();
+            oe.capture_queued_contact(ev);
+            oe.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+        }
+        assert!(oe.metrics().engine_prediction_frames > 0, "ordered stamp predicts before rest departure");
+        let ev_rest = mk(6, PenPhase::Move, 184.0, 128.0, 1.0, 72, pri);
+        oi.push(ev_rest).unwrap();
+        oe.capture_queued_contact(ev_rest);
+        oe.queue_ink_change(ev_rest, ord_wide);
+        oe.render_frame_for(72_000_000, 88_000_000).unwrap();
+        let before_ord = oe.metrics().engine_prediction_frames;
+        for (seq, x) in [(7, 220.0), (8, 256.0)] {
+            let ev = mk(seq, PenPhase::Move, x, 128.0, 1.0, seq * 12, pri);
+            oi.push(ev).unwrap();
+            oe.capture_queued_contact(ev);
+            oe.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+        }
+        assert_eq!(oe.metrics().engine_prediction_frames, before_ord, "ordered departure wide ink turns prediction off");
+        oi.push(mk(9, PenPhase::Up, 280.0, 128.0, 1.0, 108, pri)).unwrap();
+        oe.render_frame_for(108_000_000, 124_000_000).unwrap();
+
+        let mut spray = dry_stamp.clone();
+        spray.path.continuous_rate_hz = 20.0;
+        let sp_down = StrokeInk::from_brush(&spray);
+        let sp_mid = StrokeInk { tip: StrokeInkTip::with_shift(1, 0.3), ..sp_down };
+        let sp_wide = StrokeInk { tip: StrokeInkTip::with_shift(1, 0.8), ..sp_down };
+        let (mut si, mut se) = engine("52-spray", 512, 256);
+        se.set_brush(spray.clone()).unwrap();
+        se.set_instant_feedback(eng_fb).unwrap();
+        se.render_frame_at(1_000_000).unwrap();
+        for (seq, ph, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 80.0), (3, PenPhase::Move, 120.0)] {
+            let ev = mk(seq, ph, x, 128.0, 1.0, seq * 12, pri);
+            si.push(ev).unwrap();
+            se.capture_queued_contact(ev);
+            se.render_frame_for(seq * 12_000_000, (seq * 12 + 16) * 1_000_000).unwrap();
+        }
+        let m4 = mk(4, PenPhase::Move, 160.0, 128.0, 1.0, 48, pri);
+        si.push(m4).unwrap();
+        se.capture_queued_contact(m4);
+        se.set_held_ink((1, 1), sp_mid);
+        se.set_held_ink((1, 1), sp_wide);
+        let before_due = se.metrics().engine_prediction_frames;
+        se.render_frame_for(48_000_000, 64_000_000).unwrap();
+        assert!(se.metrics().engine_prediction_frames > before_due, "proposed timed tick alone does not turn prediction off");
+        assert!(se.active_stroke.as_ref().unwrap().timed_ink_changes.is_empty());
+        se.render_frame_for(220_000_000, 236_000_000).unwrap();
+        assert_eq!(se.active_stroke.as_ref().unwrap().timed_ink_changes.len(), 1, "due tick consumed wide placement");
+        let after_due = se.metrics().engine_prediction_frames;
+        se.set_held_ink((1, 1), sp_down);
+        se.render_frame_for(300_000_000, 316_000_000).unwrap();
+        assert_eq!(se.active_stroke.as_ref().unwrap().timed_ink_changes.len(), 2, "second due tick returned to Down");
+        for (seq, x, ms) in [(5, 200.0, 312), (6, 240.0, 324), (7, 280.0, 336), (8, 320.0, 348)] {
+            let ev = mk(seq, PenPhase::Move, x, 128.0, 1.0, ms, pri);
+            si.push(ev).unwrap();
+            se.capture_queued_contact(ev);
+            se.render_frame_for(ms * 1_000_000, (ms + 16) * 1_000_000).unwrap();
+        }
+        assert_eq!(se.metrics().engine_prediction_frames, after_due, "consumed timed wide placement turns prediction off through lift");
+        si.push(mk(9, PenPhase::Up, 340.0, 128.0, 1.0, 360, pri)).unwrap();
+        se.render_frame_for(368_000_000, 384_000_000).unwrap();
+        let sp_stroke = se.completed_stroke.clone().unwrap();
+        let timed = sp_stroke.timed_ink_changes.as_deref().unwrap();
+        assert!(timed.iter().any(|e| e.ink.tip.shift(1) == Some(0.8)), "second change before due tick won");
+        assert!(!timed.iter().any(|e| e.ink.tip.shift(1) == Some(0.3)), "superseded change before due tick was not recorded");
+        let mut sp_rep = Vec::new();
+        DabGenerator::generate(&sp_stroke, layer_core::color::RgbSpace::Srgb, &mut sp_rep);
+        assert_eq!(sp_rep, se.backend().persistent, "spray live matches replay");
+
+        let mut tap = dry_stamp.clone();
+        tap.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2.0, 2.0], ..Default::default() };
+        let tap_down = StrokeInk::from_brush(&tap);
+        let tap_shift = StrokeInk { tip: StrokeInkTip::with_shift(1, 0.75), ..tap_down };
+        let (mut ti, mut te) = engine("52-taper", 512, 256);
+        te.set_brush(tap.clone()).unwrap();
+        te.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        te.render_frame_at(1_000_000).unwrap();
+        for seq in 1..=12u64 {
+            let ph = if seq == 1 { PenPhase::Down } else if seq == 12 { PenPhase::Up } else { PenPhase::Move };
+            let ev = mk(seq, ph, 40.0 + seq as f32 * 24.0, 128.0, 1.0, seq * 12, pri);
+            ti.push(ev).unwrap();
+            te.capture_queued_contact(ev);
+            if seq == 6 { te.queue_ink_change(ev, tap_shift); }
+            te.render_frame_at(seq * 12_000_000).unwrap();
+        }
+        let tap_live = te.backend().persistent.clone();
+        assert!(tap_live.iter().take(4).all(|d| (d.center.y - 128.0).abs() < 1e-2), "earlier prints keep y=128 when taper rebuilds");
+        assert!(tap_live.iter().any(|d| d.center.y > 145.0), "later prints shifted by +0.75 * d");
+        let mut tap_rep = Vec::new();
+        DabGenerator::generate(te.completed_stroke.as_ref().unwrap(), layer_core::color::RgbSpace::Srgb, &mut tap_rep);
+        assert_eq!(tap_rep, tap_live);
+
+        let (mut mi, mut me) = engine("52-wash-mask", 256, 256);
+        let mask_ed = mask_edit(&mut me, [0; 2]);
+        me.apply_edit(mask_ed).unwrap();
+        let mut wash = default_brush(DefaultBrushPreset::WatercolorWash);
+        wash.stabilization.strength = 0.0;
+        let w_down = StrokeInk::from_brush(&wash);
+        me.set_brush(wash).unwrap();
+        me.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        me.render_frame_at(1_000_000).unwrap();
+        for (seq, ph, x) in [(1, PenPhase::Down, 40.0), (2, PenPhase::Move, 120.0), (3, PenPhase::Up, 180.0)] {
+            let ev = mk(seq, ph, x, 128.0, 1.0, seq * 12, pri);
+            mi.push(ev).unwrap();
+            me.capture_queued_contact(ev);
+            if seq == 2 {
+                me.queue_ink_change(ev, StrokeInk { tip: StrokeInkTip::with_shift(1, 1.0).merge(StrokeInkTip::with_scatter(1, 1.0)), ..w_down });
+            }
+            me.render_frame_at(seq * 12_000_000).unwrap();
+        }
+        assert!(me.completed_stroke.as_ref().unwrap().ink_changes.as_deref().unwrap_or(&[]).iter().all(|(_, i)| i.tip.is_empty()),
+            "WatercolorWash normalized on layer mask still rejects live placement");
     }
 }
