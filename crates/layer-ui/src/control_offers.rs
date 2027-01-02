@@ -539,7 +539,7 @@ pub(crate) enum EffectEditKind {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct EditPlaces(u8);
+pub(crate) struct EditPlaces(u16);
 
 impl EditPlaces {
     pub const NONE: Self = Self(0);
@@ -550,11 +550,21 @@ impl EditPlaces {
     pub const TILT: Self = Self(1 << 4);
     pub const BRUSH_CURVE: Self = Self(1 << 5);
     pub const STRENGTH: Self = Self(1 << 6);
-    pub const BRUSH: Self = Self(Self::SIZE.0 | Self::STRENGTH.0);
+    pub const HARDNESS: Self = Self(1 << 7);
+    pub const ASPECT: Self = Self(1 << 8);
+    pub const ANGLE: Self = Self(1 << 9);
+    pub const BRUSH: Self = Self(Self::SIZE.0 | Self::STRENGTH.0 | Self::HARDNESS.0 | Self::ASPECT.0 | Self::ANGLE.0);
     pub const fn is_empty(self) -> bool { self.0 == 0 }
     pub const fn overlaps(self, other: Self) -> bool { (self.0 & other.0) != 0 }
     pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
     pub const fn without(self, other: Self) -> Self { Self(self.0 & !other.0) }
+    pub const fn is_live_brush(self) -> bool { matches!(self, Self::SIZE | Self::STRENGTH | Self::HARDNESS | Self::ASPECT | Self::ANGLE) }
+    pub const fn tip_bit(self) -> u8 {
+        match self { Self::HARDNESS => layer_core::StrokeInkTip::HARDNESS, Self::ASPECT => layer_core::StrokeInkTip::ASPECT, Self::ANGLE => layer_core::StrokeInkTip::ANGLE, _ => 0 }
+    }
+    pub const fn for_tip_bit(bit: u8) -> Option<Self> {
+        match bit { layer_core::StrokeInkTip::HARDNESS => Some(Self::HARDNESS), layer_core::StrokeInkTip::ASPECT => Some(Self::ASPECT), layer_core::StrokeInkTip::ANGLE => Some(Self::ANGLE), _ => None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,7 +595,10 @@ impl StartDeps {
         let mut s = 0u8;
         if places.overlaps(EditPlaces::SIZE) { s |= Self::SIZE.0; }
         if places.overlaps(EditPlaces::STRENGTH) { s |= Self::STRENGTH.0; }
-        if places.overlaps(EditPlaces::BRUSH_CURVE.union(EditPlaces::PRESSURE).union(EditPlaces::TILT)) { s |= Self::BRUSH.0; }
+        if places.overlaps(
+            EditPlaces::HARDNESS.union(EditPlaces::ASPECT).union(EditPlaces::ANGLE)
+                .union(EditPlaces::BRUSH_CURVE).union(EditPlaces::PRESSURE).union(EditPlaces::TILT),
+        ) { s |= Self::BRUSH.0; }
         if places.overlaps(EditPlaces::COLOR) { s |= Self::COLOR.0; }
         Self(s)
     }
@@ -1451,19 +1464,27 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     pub(crate) fn mask_paint_dry(&self) -> bool {
         self.selection_masks.target().is_some() && self.layer_interaction.tool == LayerCanvasTool::Paint && self.engine.configured_brush().execution == layer_core::BrushExecution::Dry
     }
-    pub(crate) fn working_setting_narrow_place(&self, id: &str, surface: Option<ControlSurface>) -> Option<EditPlaces> {
-        if self.refining_edge() || self.setting_route(id) != crate::session::SettingRoute::Brush || !tool_settings::is_working_setting(id) { return None; }
-        let preset = self.state.brush.preset;
-        let linked = self.prepared_brush_in_for(preset, self.engine.document().composition().color.space, self.is_erasing()).ok().is_some_and(|b| {
-            self.brush_tip_link_origin(&b, preset, id, surface).is_some() || tool_settings::written(id, tool_settings::value(&b, id).unwrap_or(0.0), &b).len() != 1
-        });
-        (!linked).then_some(if id == "size" { EditPlaces::SIZE } else { EditPlaces::STRENGTH })
+    pub(crate) fn live_brush_setting_place(&self, id: &str, preset: u32, erasing: bool, surface: Option<ControlSurface>) -> Option<EditPlaces> {
+        if self.refining_edge() || self.setting_route(id) != crate::session::SettingRoute::Brush { return None; }
+        let working = tool_settings::is_working_setting(id);
+        if !working && crate::session::deferred_edits::tip_setting_bit(id) == 0 { return None; }
+        let b = self.prepared_brush_in_for(preset, self.engine.document().composition().color.space, erasing).ok()?;
+        let place = if working {
+            if id == "size" { EditPlaces::SIZE } else { EditPlaces::STRENGTH }
+        } else {
+            EditPlaces::for_tip_bit(crate::session::deferred_edits::brush_live_tip_bit(&b, id))?
+        };
+        if self.brush_tip_link_origin(&b, preset, id, surface).is_some()
+            || tool_settings::written(id, tool_settings::value(&b, id).unwrap_or(0.0), &b).len() != 1
+        { return None; }
+        Some(place)
     }
 
     pub(crate) fn setting_places_for(&self, id: &str, surface: Option<ControlSurface>) -> EditPlaces {
         use crate::session::SettingRoute::*;
         match (self.setting_route(id), id) {
             (SelectionBrush, "selection_brush_size") | (Region, "unfilled_size") if !self.refining_edge() => EditPlaces::SIZE,
+            (SelectionBrush, "selection_brush_hardness") if !self.refining_edge() => EditPlaces::HARDNESS,
             (RefineEdge, crate::session::refine_edge::EDGE_SIZE) => EditPlaces::SIZE,
             (Simplify | TextBend | OutlineWidth | TextSize | BalloonMargin | Liquify | Tonal | Transform | Crop | RefineEdge | GuideLook | Ruler, _) => EditPlaces::DRAWING,
             (FigurePen(_) | CorrectLine | DryingTime | Region | SelectionBrush | Selection | Figure, _) => {
@@ -1471,9 +1492,11 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             }
             (Brush, _) => {
                 if self.refining_edge() { return EditPlaces::DRAWING; }
-                let preset = self.state.brush.preset;
-                let narrow = self.working_setting_narrow_place(id, surface);
-                if let Some(place) = narrow && (self.mask_paint_dry() || self.working_write(None, preset, self.is_erasing(), None) != crate::session::deferred_edits::WorkingWrite::Ordinary) { return place; }
+                let (preset, erasing) = (self.state.brush.preset, self.is_erasing());
+                let narrow = self.live_brush_setting_place(id, preset, erasing, surface);
+                if let Some(place) = narrow
+                    && (self.mask_paint_dry() || self.working_write(Some(id), preset, erasing, surface) != crate::session::deferred_edits::WorkingWrite::Ordinary)
+                { return place; }
                 if self.edit_last_stroke.enabled && self.engine.live_edit_preset_id() == Some(preset) {
                     return EditPlaces::BRUSH.union(EditPlaces::DRAWING);
                 }

@@ -7342,7 +7342,7 @@ pub(crate) fn append_ink_change_with(
     let start = (prev - 1) as u32;
     if changes.last().is_none_or(|&(last, _)| last < start) { changes.push((start, current)); }
     for index in prev..len - 1 {
-        changes.push((index as u32, current.lerp(next, fill_fraction(index), space, brush.hardness)));
+        changes.push((index as u32, current.lerp(next, fill_fraction(index), space, brush.down_tip())));
     }
     changes.push(((len - 1) as u32, next));
     true
@@ -31849,7 +31849,7 @@ mod tests {
     fn live_hardness_sweep_reversal_thinning_destinations_child_timed_zoom_and_replay() {
         use layer_core::{DefaultBrushPreset, StrokeInkTip, default_brush};
 
-        assert_eq!(std::mem::size_of::<StrokeInk>(), 48);
+        assert_eq!(std::mem::size_of::<StrokeInk>(), 56);
 
         let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, p: f32, ms: u64| PenEvent {
             surface_position: layer_core::Point { x, y },
@@ -32334,5 +32334,253 @@ mod tests {
         assert!(long_dabs.iter().any(|d| !d.is_second_tip() && (d.hardness - 0.15).abs() < 1e-4));
         assert!(long_dabs.iter().filter(|d| d.is_second_tip()).all(|d| (d.hardness - 0.25).abs() < 1e-4));
         assert!(long_recs.iter().any(|r| matches!(r, crate::recording::Record::TimedInkTip { entry, tip, .. } if !entry.second && tip.hardness() == Some(0.15))));
+    }
+
+    #[test]
+    fn live_tip_shape_angle_child_timed_taper_ordered_guided_and_replay() {
+        use layer_core::{
+            AmplitudeLaw, BrushCombine, BrushCurve, BrushGrain, BrushMapping, BrushSecond, BrushSensor, BrushTaper,
+            BrushTarget, BrushTip, DefaultBrushPreset, GrainPlacement, RulerConstraint, SecondBrushJoin, StrokeInkTip,
+            TaperMode, default_brush,
+        };
+
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, p: f32, twist: f32, ms: u64| PenEvent {
+            surface_position: layer_core::Point { x, y },
+            pressure: p,
+            twist_radians: twist,
+            timestamp_ns: ms * 1_000_000,
+            ..event(seq, phase, x)
+        };
+
+        let mut sym = default_brush(DefaultBrushPreset::Airbrush);
+        sym.tip = BrushTip::AnalyticEllipse;
+        sym.diameter = 40.0;
+        sym.hardness = 0.8;
+        sym.aspect = 1.0;
+        sym.flow = 1.0;
+        sym.spacing = 0.25;
+        sym.stabilization.strength = 0.0;
+        sym.mappings = Arc::from([]);
+        let sym_down = StrokeInk::from_brush(&sym);
+        let pts = vec![
+            layer_core::StrokePoint { position: layer_core::Point { x: 40.0, y: 120.0 }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
+            layer_core::StrokePoint { position: layer_core::Point { x: 140.0, y: 120.0 }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 20_000 },
+            layer_core::StrokePoint { position: layer_core::Point { x: 240.0, y: 120.0 }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 40_000 },
+        ];
+        let s_1_4 = layer_core::Stroke::new_with_ink(
+            StrokeId(701), layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)), StrokeTool::Brush,
+            sym.clone(), pts.clone(), Some(Arc::from([(0, sym_down), (2, StrokeInk { tip: StrokeInkTip::with_aspect(4.0), ..sym_down })])),
+        ).unwrap();
+        let mut d_1_4 = Vec::new();
+        DabGenerator::generate(&s_1_4, layer_core::color::RgbSpace::Srgb, &mut d_1_4);
+        let mid_dab = d_1_4.iter().min_by(|a, b| (a.center.x - 140.0).abs().total_cmp(&(b.center.x - 140.0).abs())).unwrap();
+        assert!((mid_dab.radii[0] - 20.0).abs() < 1e-3 && (mid_dab.radii[1] - 12.5).abs() < 0.25, "aspect 1->4 midpoint radii={:?}", mid_dab.radii);
+        assert!(d_1_4.iter().all(|d| (d.radii[0] - 20.0).abs() < 1e-3));
+
+        let s_opp = layer_core::Stroke::new_with_ink(
+            StrokeId(702), layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)), StrokeTool::Brush,
+            sym.clone(), pts.clone(), Some(Arc::from([(0, sym_down), (2, StrokeInk { tip: StrokeInkTip::with_aspect(0.25), ..sym_down })])),
+        ).unwrap();
+        let mut d_opp = Vec::new();
+        DabGenerator::generate(&s_opp, layer_core::color::RgbSpace::Srgb, &mut d_opp);
+        let opp_mid = d_opp.iter().min_by(|a, b| (a.center.x - 140.0).abs().total_cmp(&(b.center.x - 140.0).abs())).unwrap();
+        assert!((opp_mid.radii[0] - 20.0).abs() < 1e-3 && (opp_mid.radii[1] - 32.0).abs() < 0.6, "opposite axis midpoint radii={:?}", opp_mid.radii);
+        assert!(d_opp.iter().all(|d| d.center.y - d.radii[1] >= s_opp.bounds.min.y - 1e-2 && d.center.y + d.radii[1] <= s_opp.bounds.max.y + 1e-2));
+
+        let mut rect = default_brush(DefaultBrushPreset::BlockEraser);
+        rect.diameter = 40.0;
+        rect.aspect = 1.0;
+        rect.stabilization.strength = 0.0;
+        rect.taper.mode = TaperMode::Off;
+        rect.mappings = Arc::from([]);
+        assert!(rect.contact.is_some_and(|c| c.rectangular));
+        let rect_down = StrokeInk::from_brush(&rect);
+        let (mut rinp, mut reng) = engine("51b-rect", 512, 256);
+        reng.set_brush(rect.clone()).unwrap();
+        reng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        reng.render_frame_at(1_000_000).unwrap();
+        for (seq, ph, x, tip) in [
+            (1, PenPhase::Down, 60.0, None),
+            (2, PenPhase::Move, 140.0, Some(StrokeInkTip::with_aspect(4.0))),
+            (3, PenPhase::Move, 220.0, Some(StrokeInkTip::with_aspect(4.0))),
+            (4, PenPhase::Up, 280.0, Some(StrokeInkTip::with_aspect(1.0))),
+        ] {
+            let ev = mk(seq, ph, x, 128.0, 1.0, 0.0, seq * 12);
+            rinp.push(ev).unwrap();
+            reng.capture_queued_contact(ev);
+            if let Some(t) = tip { reng.queue_ink_change(ev, StrokeInk { tip: t, ..rect_down }); }
+            reng.render_frame_at(seq * 12_000_000).unwrap();
+        }
+        let rect_live = reng.backend().persistent.clone();
+        assert!(rect_live.iter().any(|d| d.radii[1] < d.radii[0] * 0.4));
+        let mut rect_rep = Vec::new();
+        DabGenerator::generate(reng.completed_stroke.as_ref().unwrap(), layer_core::color::RgbSpace::Srgb, &mut rect_rep);
+        assert_eq!(rect_rep, rect_live);
+
+        let mut os = default_brush(DefaultBrushPreset::Pencil);
+        os.shape.amplitude_law = AmplitudeLaw::OneSided;
+        os.diameter = 30.0;
+        os.aspect = 1.0;
+        os.stabilization.strength = 0.0;
+        let os_down = StrokeInk::from_brush(&os);
+        let os_stroke = layer_core::Stroke::new_with_ink(
+            StrokeId(703), layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)), StrokeTool::Brush,
+            os.clone(), pts.clone(), Some(Arc::from([
+                (0, os_down),
+                (1, StrokeInk { tip: StrokeInkTip::with_aspect(4.0), ..os_down }),
+                (2, StrokeInk { tip: StrokeInkTip::with_aspect(50.0), ..os_down }),
+            ])),
+        ).unwrap();
+        let mut os_dabs = Vec::new();
+        DabGenerator::generate(&os_stroke, layer_core::color::RgbSpace::Srgb, &mut os_dabs);
+        assert!(os_dabs.first().unwrap().radii[1] > os_dabs.last().unwrap().radii[1]);
+        assert!(os_dabs.last().unwrap().radii[1] >= os_dabs.last().unwrap().radii[0] * 0.04);
+
+        let mut mapped = sym.clone();
+        mapped.mappings = Arc::from([BrushMapping {
+            sensor: BrushSensor::Pressure, target: BrushTarget::Aspect, combine: BrushCombine::Multiply,
+            input_min: 0.0, input_max: 1.0, output_scale: 0.5, output_bias: 0.5, curve: BrushCurve::LINEAR, rule: None,
+        }]);
+        let m_down = StrokeInk::from_brush(&mapped);
+        let m_stroke = layer_core::Stroke::new_with_ink(
+            StrokeId(704), layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)), StrokeTool::Brush,
+            mapped.clone(), pts, Some(Arc::from([(0, m_down), (1, StrokeInk { tip: StrokeInkTip::with_aspect(0.25), ..m_down })])),
+        ).unwrap();
+        let mut m_dabs = Vec::new();
+        DabGenerator::generate(&m_stroke, layer_core::color::RgbSpace::Srgb, &mut m_dabs);
+        assert!(m_dabs.iter().all(|d| {
+            let r = d.radii[0].max(d.radii[1]);
+            d.center.x - r >= m_stroke.bounds.min.x - 1.0 && d.center.x + r <= m_stroke.bounds.max.x + 1.0
+                && d.center.y - r >= m_stroke.bounds.min.y - 1.0 && d.center.y + r <= m_stroke.bounds.max.y + 1.0
+        }));
+
+        let mut child = sym.clone();
+        child.diameter = 10.0;
+        child.aspect = 2.0;
+        child.angle_radians = 0.35;
+        child.spacing = 0.35;
+        let mut ang_brush = default_brush(DefaultBrushPreset::Paintbrush);
+        ang_brush.diameter = 32.0;
+        ang_brush.aspect = 2.5;
+        ang_brush.angle_radians = 170_f32.to_radians();
+        ang_brush.spacing = 0.2;
+        ang_brush.stabilization.strength = 0.0;
+        ang_brush.shape.follow_twist = 1.0;
+        ang_brush.shape.rotation_jitter = 0.0;
+        ang_brush.grain = Some(BrushGrain { placement: GrainPlacement::Moving, ..BrushGrain::paper(1.0) });
+        ang_brush.second_brush = Some(BrushSecond { join: SecondBrushJoin::Normal, strength: 1.0, brush: Box::new(child), ..Default::default() });
+        let ang_down = StrokeInk::from_brush(&ang_brush);
+        let (mut ainp, mut aeng) = engine("51b-angle", 512, 256);
+        aeng.set_brush(ang_brush.clone()).unwrap();
+        aeng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        aeng.recording.lock().unwrap().start("ang").unwrap();
+        aeng.render_frame_at(1_000_000).unwrap();
+        for (seq, ph, x, twist, tip) in [
+            (1, PenPhase::Down, 60.0, 0.0, None),
+            (2, PenPhase::Move, 140.0, 0.1, Some(StrokeInkTip::with_angle(170_f32.to_radians()))),
+            (3, PenPhase::Move, 220.0, 0.2, Some(StrokeInkTip::with_angle((-170_f32).to_radians()))),
+            (4, PenPhase::Up, 300.0, 0.3, Some(StrokeInkTip::with_angle((-170_f32).to_radians()))),
+        ] {
+            let ev = mk(seq, ph, x, 128.0, 1.0, twist, seq * 12);
+            ainp.push(ev).unwrap();
+            aeng.capture_queued_contact(ev);
+            if let Some(t) = tip { aeng.queue_ink_change(ev, StrokeInk { tip: t, ..ang_down }); }
+            aeng.render_frame_at(seq * 12_000_000).unwrap();
+        }
+        let all_dabs = aeng.backend().persistent.clone();
+        let (child_dabs, primary_dabs): (Vec<_>, Vec<_>) = all_dabs.iter().copied().partition(|d| d.is_second_tip());
+        assert!(!primary_dabs.is_empty() && !child_dabs.is_empty());
+        assert!(primary_dabs.iter().all(|d| d.rotation[0] < -0.5), "170->-170 stays around 180 deg, never wraps through 0");
+        assert!(child_dabs.iter().all(|d| {
+            let ang = d.rotation[1].atan2(d.rotation[0]);
+            (ang - 0.35).abs() < 0.05 && (d.radii[0] / d.radii[1] - 2.0).abs() < 0.1
+        }), "child tip keeps its own angle and aspect");
+        let ang_stroke = aeng.completed_stroke.clone().unwrap();
+        let mut rep_all = Vec::new();
+        DabGenerator::generate(&ang_stroke, layer_core::color::RgbSpace::Srgb, &mut rep_all);
+        let (rep_c, rep_p): (Vec<_>, Vec<_>) = rep_all.into_iter().partition(|d| d.is_second_tip());
+        assert_eq!((rep_p, rep_c), (primary_dabs, child_dabs));
+        aeng.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+        let recs = crate::recording::read(aeng.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+        assert!(recs.iter().any(|r| matches!(r, crate::recording::Record::InkTip { tip, .. } if tip.angle().is_some())));
+
+        for mode in [0u8, 1, 2, 3, 4] {
+            let mut b = sym.clone();
+            b.aspect = 1.0;
+            b.angle_radians = 0.0;
+            b.contact = None;
+            match mode {
+                1 => { b.stabilization.strength = 0.5; }
+                2 => { b.stabilization.strength = 0.0; }
+                3 => { b.path.continuous_rate_hz = 60.0; }
+                4 => { b.taper = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [1.5, 1.5], ..Default::default() }; }
+                _ => {}
+            }
+            let b_down = StrokeInk::from_brush(&b);
+            let (mut mi, mut me) = engine(&format!("51b-mode-{mode}"), 512, 256);
+            me.set_brush(b.clone()).unwrap();
+            me.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            if mode == 2 {
+                me.set_ruler_snapping(Some(100.0));
+                me.set_ruler_override(1, RulerConstraint::single(layer_core::Point { x: 40.0, y: 128.0 }, Some(layer_core::Point { x: 1.0, y: 0.0 })));
+            }
+            me.render_frame_at(1_000_000).unwrap();
+            for i in 0..7u64 {
+                let ph = match i { 0 => PenPhase::Down, 6 => PenPhase::Up, _ => PenPhase::Move };
+                let x = if mode == 3 && i > 0 && i < 5 { 100.0 } else { 60.0 + i as f32 * 40.0 };
+                let y = if mode == 2 { 134.0 } else { 128.0 };
+                let dt = if mode == 3 { 80 } else { 35 };
+                let ev = mk(i + 1, ph, x, y, 1.0, 0.0, (i + 1) * dt);
+                mi.push(ev).unwrap();
+                me.capture_queued_contact(ev);
+                if i == 2 {
+                    let tip = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.7 };
+                    me.queue_ink_change(ev, StrokeInk { tip, ..b_down });
+                    if mode == 3 { me.set_held_ink((1, 1), StrokeInk { tip, ..b_down }); }
+                }
+                if i == 4 {
+                    me.queue_ink_change(ev, b_down);
+                    if mode == 3 { me.set_held_ink((1, 1), b_down); }
+                }
+                me.render_frame_at((i + 1) * dt * 1_000_000).unwrap();
+            }
+            let live = me.backend().persistent.clone();
+            assert!(live.iter().any(|d| d.radii[1] < d.radii[0] * 0.6), "mode={mode}: live aspect applied");
+            assert!(live.iter().any(|d| (d.hardness - 0.2).abs() < 0.05), "mode={mode}: live hardness applied");
+            let stroke = me.completed_stroke.clone().unwrap();
+            let mut rep = Vec::new();
+            DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut rep);
+            assert_eq!(rep, live, "mode={mode}: replay matches live");
+        }
+
+        let mut wash = default_brush(DefaultBrushPreset::WatercolorWash);
+        wash.stabilization.strength = 0.0;
+        let w_down = StrokeInk::from_brush(&wash);
+        let (mut wi, mut we) = engine("51b-wash", 512, 256);
+        we.set_brush(wash.clone()).unwrap();
+        we.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        we.render_frame_at(1_000_000).unwrap();
+        for (seq, ph, x) in [(1, PenPhase::Down, 60.0), (2, PenPhase::Move, 140.0), (3, PenPhase::Up, 220.0)] {
+            let ev = mk(seq, ph, x, 128.0, 1.0, 0.0, seq * 12);
+            wi.push(ev).unwrap();
+            we.capture_queued_contact(ev);
+            if seq == 2 {
+                we.queue_ink_change(ev, StrokeInk { tip: StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 3.0, angle: 1.0 }, ..w_down });
+            }
+            we.render_frame_at(seq * 12_000_000).unwrap();
+        }
+        assert!(we.completed_stroke.as_ref().unwrap().ink_changes.as_deref().unwrap_or(&[]).iter().all(|(_, i)| i.tip.is_empty()));
+
+        for (diam, want_pooled) in [(2048.0_f32, false), (2049.0_f32, true)] {
+            let mut gpen = default_brush(DefaultBrushPreset::GPen);
+            gpen.diameter = diam;
+            assert_eq!(gpen.tip, BrushTip::AnalyticEllipse);
+            assert!(gpen.supports_live_hardness());
+            let (_, eng) = engine("51b-pool", 512, 256);
+            let style = prepare_stroke_style(eng.backend(), &mut gpen, StrokeTool::Brush);
+            let target = eng.document().working.target.unwrap();
+            assert_eq!(pooled_contact_eligible(eng.document(), target, false, &gpen, &style, true, POOLED_ABOVE_PX), want_pooled);
+            assert!(!pooled_contact_eligible(eng.document(), target, true, &gpen, &style, true, POOLED_ABOVE_PX));
+        }
     }
 }

@@ -167,7 +167,7 @@ impl LiveBrushEdit {
     pub fn ink_color(secondary: bool, rgb: [f32; 3]) -> Self { Self::InkColor { secondary, rgb } }
     pub(crate) fn color_slot(&self) -> Option<bool> { match self { Self::InkColor { secondary, .. } => Some(*secondary), _ => None } }
     pub(crate) fn tip_overrides(&self) -> u8 {
-        match self { Self::Replace(_) => layer_core::StrokeInkTip::HARDNESS, Self::Request { tip_overrides, .. } => *tip_overrides, _ => 0 }
+        match self { Self::Replace(_) => layer_core::StrokeInkTip::ALL, Self::Request { tip_overrides, .. } => *tip_overrides, _ => 0 }
     }
 
     pub fn apply(self, base: &BrushSnapshot) -> Option<BrushSnapshot> {
@@ -606,7 +606,7 @@ impl LiveEditState {
     }
 
     pub fn varying_tip_mask(&self, latest_provisional: Option<&ProvisionalLiveContact>) -> u8 {
-        if latest_provisional.is_some() { return layer_core::StrokeInkTip::HARDNESS; }
+        if latest_provisional.is_some() { return layer_core::StrokeInkTip::ALL; }
         if let Some(p) = self.pending_original.as_ref() {
             return if !p.invalidated && self.contact_generation_valid(&p.contact) && p.original_complete {
                 p.stroke.as_deref().map_or(0, Stroke::tip_variation_mask)
@@ -1243,8 +1243,10 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
             for (pos, tip) in ext.tips {
                 let pos = pos as usize;
                 if pos >= total || prev.is_some_and(|p| pos <= p)
-                    || tip.mask != layer_core::StrokeInkTip::HARDNESS
-                    || !(0.0..=1.0).contains(&tip.hardness)
+                    || tip.mask == 0 || tip.mask & !layer_core::StrokeInkTip::ALL != 0
+                    || (tip.mask & layer_core::StrokeInkTip::HARDNESS != 0 && !(0.0..=1.0).contains(&tip.hardness))
+                    || (tip.mask & layer_core::StrokeInkTip::ASPECT != 0 && !(0.02..=50.0).contains(&tip.aspect))
+                    || (tip.mask & layer_core::StrokeInkTip::ANGLE != 0 && !tip.angle.is_finite())
                 {
                     return Err("invalid tip suffix entry".into());
                 }
@@ -2373,6 +2375,35 @@ mod tests {
         let (flat_dabs, _) = override_job.run().0.unwrap();
         assert!(flat_dabs.iter().all(|d| (d.hardness - 0.65).abs() < 1e-4), "override clears both real and timed tip hardness");
 
+        let rich_a = layer_core::StrokeInk { tip: layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.6 }, ..down };
+        let rich_b = layer_core::StrokeInk { tip: layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ALL, hardness: 0.5, aspect: 0.5, angle: -0.6 }, ..down };
+        let rich_pts: Vec<_> = (0..8u32).map(|i| layer_core::StrokePoint {
+            position: layer_core::Point { x: 40.0 + i as f32 * 16.0, y: 80.0 },
+            pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: i * 10_000,
+        }).collect();
+        let rich_stroke = Arc::new(Stroke::new_with_ink(
+            StrokeId(962), SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)), StrokeTool::Brush, brush.clone(), rich_pts,
+            Some(Arc::from([(0, down), (2, rich_a), (5, rich_b), (7, down)])),
+        ).unwrap());
+        let rich_job = LiveEditDabJob {
+            id: 3, target_generation: 1, is_settle: true, stroke: rich_stroke, live_holds: Arc::from([]), last_ink: None,
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: 0 }),
+            seed_stroke_id: StrokeId(962), brush: brush.clone(), space: layer_core::color::RgbSpace::Srgb, max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        assert_wire_matches_run("rich_tip_identity", rich_job.clone());
+        let mut flat_aspect = brush.clone();
+        flat_aspect.aspect = 1.5;
+        let aspect_override = LiveEditDabJob {
+            brush: flat_aspect,
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: layer_core::StrokeInkTip::ASPECT }),
+            ..rich_job.clone()
+        };
+        assert_wire_matches_run("rich_tip_aspect_override", aspect_override.clone());
+        let (ao_dabs, _) = aspect_override.run().0.unwrap();
+        assert!(ao_dabs.iter().all(|d| (d.radii[0] / d.radii[1] - 1.5).abs() < 1e-3));
+        assert!(ao_dabs.iter().any(|d| (d.hardness - 0.2).abs() < 0.05) && ao_dabs.iter().any(|d| d.rotation[1].atan2(d.rotation[0]).abs() > 0.3));
+        assert_eq!(LiveBrushEdit::Replace(Box::new(brush.clone())).tip_overrides(), layer_core::StrokeInkTip::ALL);
+
         let (_, _, kept_arc) = scale_live_down(
             &brush, down, None, &[], Some(&timed), [100.0, 0.0],
             LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: 0 },
@@ -2399,9 +2430,12 @@ mod tests {
         for bad in [
             LiveEditTipSuffix { overrides: 0, tips: vec![(99, layer_core::StrokeInkTip::with_hardness(0.5))] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_hardness(0.5)), (1, layer_core::StrokeInkTip::with_hardness(0.4))] },
-            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 0, hardness: f32::NAN })] },
-            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 0, hardness: 0.5 })] },
-            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 2, hardness: 0.5 })] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 0, hardness: f32::NAN, ..Default::default() })] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 0, hardness: 0.5, ..Default::default() })] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip { mask: 8, hardness: 0.5, ..Default::default() })] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_aspect(0.01))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_aspect(60.0))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_angle(f32::NAN))] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_hardness(f32::NAN))] },
             LiveEditTipSuffix { overrides: 0, tips: vec![(1, layer_core::StrokeInkTip::with_hardness(1.5))] },
         ] {

@@ -330,3 +330,85 @@ fn smoothed_corners_start_on_painted_ink_and_join_the_straight_edges() {
         }
     }
 }
+
+#[test]
+fn live_flattened_bend_finishes_and_resets_corners_across_packets_and_prediction() {
+    use layer_core::{BrushCombine, BrushCurve, BrushMapping, BrushSensor, BrushTarget, StrokeInk, StrokeInkTip};
+
+    let bend1 = corner_points(60.0, 0.0, 100.0, 2.0, |_| 1.0);
+    let last1 = bend1.last().unwrap().position;
+    let t1 = bend1.last().unwrap().elapsed_micros;
+    let bend2_raw = corner_points(60.0, 0.0, 100.0, 2.0, |_| 1.0);
+    let shift2 = [last1.x - bend2_raw[0].position.x + 2.0, last1.y - bend2_raw[0].position.y];
+    let mut pts = bend1.clone();
+    let bend2_start = pts.len();
+    for (i, p) in bend2_raw.iter().enumerate() {
+        pts.push(StrokePoint {
+            position: Point { x: p.position.x + shift2[0], y: p.position.y + shift2[1] },
+            elapsed_micros: t1 + (i as u32 + 1) * 4_000,
+            ..*p
+        });
+    }
+    let bend2_vertex = [200.0 + shift2[0], 200.0 + shift2[1]];
+
+    for taper in [TaperMode::Off, TaperMode::Fixed] {
+        let brush = solid_ink(1.0, taper);
+        assert!(can_sharpen(&brush));
+        let down = StrokeInk::from_brush(&brush);
+        let flat = StrokeInk { tip: StrokeInkTip::with_aspect(2.5), ..down };
+        let changes: Arc<[(u32, StrokeInk)]> = Arc::from([
+            (0, down),
+            ((bend2_start - 1) as u32, down),
+            (bend2_start as u32, flat),
+            ((pts.len() - 1) as u32, flat),
+        ]);
+        let stroke = Stroke::new_with_ink(
+            StrokeId(77),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            StrokeTool::Brush,
+            brush.clone(),
+            pts.clone(),
+            Some(changes.clone()),
+        ).unwrap();
+        let mut generated = Vec::new();
+        DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut generated);
+
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(77), &brush);
+        let tapered = generator.begin_taper(&brush);
+        let mut live = Vec::new();
+        for chunk_start in (0..pts.len()).step_by(7) {
+            let chunk_end = (chunk_start + 7).min(pts.len());
+            let ending = chunk_end == pts.len();
+            generator.append_points_with_ink_checked(&pts[chunk_start..chunk_end], chunk_start, &changes, &[], &brush, ending, &mut live, |_, _| true);
+            if taper == TaperMode::Off && chunk_end < pts.len() && chunk_end >= bend2_start {
+                let mut tip = generator.preview();
+                let mut prev_dabs = Vec::new();
+                tip.append_points_with_ink_checked(&pts[chunk_end..(chunk_end + 8).min(pts.len())], chunk_end, &changes, &[], &brush, false, &mut prev_dabs, |_, _| true);
+                generator.preview_corners(&mut tip, &prev_dabs, &brush);
+                let mut pc = Vec::new();
+                tip.drain_preview_corners(&mut pc);
+                assert!(pc.iter().all(|d| (d.center.x - bend2_vertex[0]).hypot(d.center.y - bend2_vertex[1]) > 15.0));
+            }
+        }
+        generator.finish(&brush, &mut live);
+        if tapered { generator.shape_final(&brush, &mut live, 0); }
+
+        let (gen_c, gen_b): (Vec<Dab>, Vec<Dab>) = generated.iter().copied().partition(is_corner_dab);
+        let (live_c, live_b): (Vec<Dab>, Vec<Dab>) = live.iter().copied().partition(is_corner_dab);
+        assert_eq!(live_b, gen_b, "taper={taper:?}: body dabs match across packets");
+        assert_eq!(live_c, gen_c, "taper={taper:?}: corner dabs match across packets");
+        assert!(live_b.iter().any(|d| d.radii[1] < d.radii[0] * 0.5), "flattened body dabs emitted");
+        let groups = corner_groups(&live);
+        assert_eq!(groups.len(), 1, "taper={taper:?}: only first circular bend gets corners");
+        assert!(groups[0].iter().all(|d| (d.center.x - 200.0).hypot(d.center.y - 200.0) < 35.0));
+    }
+
+    let mut fixed_mapped = solid_ink(1.0, TaperMode::Off);
+    fixed_mapped.mappings = Arc::from([BrushMapping {
+        sensor: BrushSensor::Pressure, target: BrushTarget::Aspect, combine: BrushCombine::Multiply,
+        input_min: 0.0, input_max: 1.0, output_scale: 0.5, output_bias: 0.5, curve: BrushCurve::LINEAR, rule: None,
+    }]);
+    let mapped_dabs = generate_dabs(&fixed_mapped, &corner_points(60.0, 0.0, 120.0, 2.0, |_| 0.5));
+    assert_eq!(corner_groups(&mapped_dabs).len(), 1, "fixed mapped aspect keeps corners");
+}

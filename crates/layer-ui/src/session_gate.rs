@@ -207,7 +207,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         _ => self.edit_action(action).places,
                     },
                 };
-                let stroke = if let Some((tag, carried)) = self.replaying_deferred_stroke.as_mut() {
+                let stroke = if let Some((tag, carried, _)) = self.replaying_deferred_stroke.as_mut() {
                     (*tag, carried.take())
                 } else {
                     (self.deferred_stroke_tag(action, self.deferred_action_preview(action), places), None)

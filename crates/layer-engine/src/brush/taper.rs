@@ -481,7 +481,7 @@ impl Profile {
     }
 }
 
-fn between(from: DynamicPoint, to: DynamicPoint, t: f32, down: (StrokeInk, f32), space: RgbSpace) -> DynamicPoint {
+fn between(from: DynamicPoint, to: DynamicPoint, t: f32, down: (StrokeInk, [f32; 3]), space: RgbSpace) -> DynamicPoint {
     let elapsed = (f64::from(from.point.elapsed_micros)
         + (f64::from(to.point.elapsed_micros) - f64::from(from.point.elapsed_micros)) * f64::from(t)) as u32;
     let twist = super::mix_angle_unwrapped(from.point.twist, to.point.twist, t, std::f32::consts::TAU);
@@ -1474,7 +1474,7 @@ impl DabGenerator {
         let diameter = self.mapped_diameter(brush, plan, pose, record, transfer) * jitter;
         if let Some(dry) = brush.contact.and_then(|c| c.dry) {
             let tilt = pose.point.tilt[0].hypot(pose.point.tilt[1]);
-            let radii = dry_radii([diameter * 0.5, diameter * 0.5 / brush.aspect], dry.pose(tilt));
+            let radii = dry_radii([diameter * 0.5, diameter * 0.5 / self.pose_aspect(pose, brush)], dry.pose(tilt));
             let base_flow = self.local_flow(pose.base_ink, brush);
             contact[0] = (shaped * brush.contact.unwrap().pressure_gain).clamp(0., 1.) * base_flow;
             return Dab { radii, contact, ..*template };

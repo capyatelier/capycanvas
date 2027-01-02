@@ -233,7 +233,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.finish_brush_definition_edit(preset)?;
                     }
                 } else {
-                    let id = if id == tool_settings::THINNEST_LINE { tool_settings::SIZE_BY_PRESSURE } else { id.as_str() };
+                    let raw_id = id.as_str();
+                    let id = if raw_id == tool_settings::THINNEST_LINE { tool_settings::SIZE_BY_PRESSURE } else { raw_id };
                     let (mut edits, mut curve_keys) = self.setting_reset(preset, id)?;
                     if let Some(other) = self.linked_tip(id) {
                         let (more, keys) = self.setting_reset(preset, other)?;
@@ -259,6 +260,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         edits.iter().map(|(id, value)| (id.as_str(), *value)),
                         if curves_reset { curve_keys } else { Vec::new() },
                         drawn_default.map(|default| (id.to_owned(), default)),
+                        Some(raw_id),
                     )?;
                 }
                 self.observe_brush_values(preset);

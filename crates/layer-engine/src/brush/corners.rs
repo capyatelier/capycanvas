@@ -92,7 +92,13 @@ impl CornerPoint {
 pub(super) struct Corners { path: Arc<VecDeque<Vertex>>, settled: f64 }
 
 impl Corners {
-    pub(super) fn append(&mut self, dab: Dab, record: Option<ContactRecord>, slider: f64, out: &mut Vec<CornerPoint>) {
+    pub(super) fn append(&mut self, dab: Dab, record: Option<ContactRecord>, live_flat: bool, slider: f64, out: &mut Vec<CornerPoint>) {
+        if live_flat && (dab.radii[0] - dab.radii[1]).abs() > 1e-4 * dab.radii[0].max(dab.radii[1]) {
+            self.finish(slider, out);
+            Arc::make_mut(&mut self.path).clear();
+            self.settled = 0.0;
+            return;
+        }
         let wide = width(&dab);
         if self.path.is_empty() {
             Arc::make_mut(&mut self.path).push_back(Vertex { dab, record, at: 0.0, turn: 0.0, anchor: dab.center });

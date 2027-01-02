@@ -11,7 +11,7 @@ const SESSION_GESTURE_PREFIX: u64 = 0x01 << 56;
 const ZERO_SETTING_STREAM: u64 = u64::MAX - 256;
 
 fn tip_override_mask<'a>(edits: impl IntoIterator<Item = &'a str>) -> u8 {
-    edits.into_iter().fold(0, |mask, id| mask | if id == "hardness" { layer_core::StrokeInkTip::HARDNESS } else { 0 })
+    edits.into_iter().fold(0, |mask, id| mask | deferred_edits::tip_setting_bit(id))
 }
 
 type RulePlace = (TipTarget, layer_core::BrushTarget, layer_core::BrushSensor, usize);
@@ -870,10 +870,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some((other, self.tip_link.as_ref().filter(|l| (l.preset, l.other, l.wrote) == (preset, other, now)).map_or(now, |l| l.from)))
     }
     pub(crate) fn brush_setting_amends_last_stroke(&self, id: &str, surface: Option<ControlSurface>) -> bool {
-        !(self.mask_paint_dry() && self.working_setting_narrow_place(id, surface).is_some())
-            && self.working_write(Some(id), self.state.brush.preset, self.is_erasing(), surface) == deferred_edits::WorkingWrite::Ordinary
+        let (preset, erasing) = (self.state.brush.preset, self.is_erasing());
+        let live = self.live_brush_setting_place(id, preset, erasing, surface).is_some();
+        !(self.mask_paint_dry() && live)
+            && self.working_write(Some(id), preset, erasing, surface) == deferred_edits::WorkingWrite::Ordinary
             && self.edit_last_stroke.enabled
-            && (!tool_settings::is_working_setting(id) || self.engine.live_edit_preset_id() == Some(self.state.brush.preset))
+            && ((!tool_settings::is_working_setting(id) && !live) || self.engine.live_edit_preset_id() == Some(preset))
     }
     pub(crate) fn has_brush_preview_for(&self, preset: u32, erasing: bool) -> bool {
         self.controls.active_settings.iter().any(|e| matches!(&e.kind, SettingEditKind::Brush(b) if b.preset == preset && b.erasing == erasing))
@@ -910,8 +912,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn sync_brush_preview_display(&mut self, preset: u32, erasing: bool) -> Result<(), String> {
-        if preset == self.state.brush.preset && erasing == self.is_erasing() { self.reconfigure_active_brush_with(false) } else { self.refresh_tools_inner(false); Ok(()) }
+    fn sync_brush_preview_display(&mut self, preset: u32, erasing: bool, tip_mask: u8) -> Result<(), String> {
+        if preset == self.state.brush.preset && erasing == self.is_erasing() { self.reconfigure_active_brush_with_tip(false, tip_mask) } else { self.refresh_tools_inner(false); Ok(()) }
     }
 
     pub(crate) fn revalidate_brush_previews(&mut self) -> bool {
@@ -1029,9 +1031,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     Some(v) => self.plan_brush_preview(None, preset, erasing, figure_outline, &setting_id, surface, link_origin, v)?,
                     None => (Vec::new(), None),
                 };
-                if let Some(v) = initial_value { self.note_brush_move_ui(&setting_id, v); brush_sync = Some((preset, erasing)); }
-                let participated = !figure_outline && matches!(places, control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH)
-                    && self.working_write(None, preset, erasing, None) != deferred_edits::WorkingWrite::Ordinary;
+                if let Some(v) = initial_value { self.note_brush_move_ui(&setting_id, v); brush_sync = Some((preset, erasing, places.tip_bit())); }
+                let participated = !figure_outline && places.is_live_brush()
+                    && self.working_write(Some(&setting_id), preset, erasing, Some(surface)) != deferred_edits::WorkingWrite::Ordinary;
                 (SettingEditKind::Brush(Box::new(BrushSettingPreview { preset, erasing, figure_outline, participated, range, link_origin, writes, tip_link })), UiChange::default())
             }
         } else {
@@ -1050,8 +1052,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.sync_phone_slider() && change.regions == 0 {
             change = self.changed(regions::BRUSH, false);
         }
-        if let Some((preset, erasing)) = brush_sync {
-            if let Err(err) = self.sync_brush_preview_display(preset, erasing) {
+        if let Some((preset, erasing, tip_mask)) = brush_sync {
+            if let Err(err) = self.sync_brush_preview_display(preset, erasing, tip_mask) {
                 let _ = self.controls.take_setting(id);
                 let _ = self.sync_phone_slider();
                 return Err(err.into());
@@ -1071,7 +1073,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !finish {
             let Some(v) = value else { return Ok(UiChange::default()); };
             let Some(edit) = self.controls.setting(key) else { return Ok(UiChange::default()); };
-            let (setting_id, surface) = (edit.setting_id.clone(), edit.surface);
+            let (setting_id, surface, places) = (edit.setting_id.clone(), edit.surface, edit.places);
             if let SettingEditKind::Brush(b) = &edit.kind {
                 let (preset, erasing, figure_outline, link_origin) = (b.preset, b.erasing, b.figure_outline, b.link_origin);
                 let (writes, tip_link) = self.plan_brush_preview(Some(key), preset, erasing, figure_outline, &setting_id, surface, link_origin, v)?;
@@ -1079,7 +1081,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (b.writes, b.tip_link) = (writes, tip_link);
                 }
                 self.note_brush_move_ui(&setting_id, v);
-                self.sync_brush_preview_display(preset, erasing)?;
+                self.sync_brush_preview_display(preset, erasing, places.tip_bit())?;
                 let r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
                 return Ok(self.changed(r, false));
             }
@@ -1113,8 +1115,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
         }
         let brush_commit = if let Some(edit) = self.controls.setting(key) && let SettingEditKind::Brush(b) = &edit.kind {
-            let (preset, erasing, figure_outline, participated, link_origin, setting_id, surface) =
-                (b.preset, b.erasing, b.figure_outline, b.participated, b.link_origin, edit.setting_id.clone(), edit.surface);
+            let (preset, erasing, figure_outline, participated, link_origin, setting_id, surface, places) =
+                (b.preset, b.erasing, b.figure_outline, b.participated, b.link_origin, edit.setting_id.clone(), edit.surface, edit.places);
             let saved = (b.writes.clone(), b.tip_link);
             let (writes, tip_link, err) = match value {
                 Some(v) => match self.plan_brush_preview(Some(key), preset, erasing, figure_outline, &setting_id, surface, link_origin, v) {
@@ -1130,7 +1132,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if writes != saved.0 || tip_link != saved.1 {
                     if let Some(ActiveSettingEdit { kind: SettingEditKind::Brush(b), .. }) = self.controls.setting_mut(key) { (b.writes, b.tip_link) = (writes, tip_link); }
                     if let Some(v) = value { self.note_brush_move_ui(&setting_id, v); }
-                    self.sync_brush_preview_display(preset, erasing)?;
+                    self.sync_brush_preview_display(preset, erasing, places.tip_bit())?;
                     r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
                 }
                 return if self.queue_outer_brush_end() { Ok(if r != 0 { self.changed(r, false) } else { UiChange::default() }) } else { Err(GateError::Deferred) };
@@ -1162,7 +1164,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(edit) = self.controls.take_setting(key) else { return Ok(UiChange::default()); };
         let cleared_rail = self.sync_phone_slider();
         if let Some((preset, erasing, figure_outline, participated, writes, tip_link, err)) = brush_commit {
-            if let Some(err) = err { let _ = self.sync_brush_preview_display(preset, erasing); self.refresh_commands(); return Err(err.into()); }
+            let tip_mask = edit.places.tip_bit();
+            if let Some(err) = err { let _ = self.sync_brush_preview_display(preset, erasing, tip_mask); self.refresh_commands(); return Err(err.into()); }
             if writes.is_empty() {
                 let mut r = if cleared_rail { regions::BRUSH } else { 0 };
                 self.refresh_tools_inner(false);
@@ -1173,7 +1176,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let mut single = self.tools.copy_preset(preset);
             for (id, v) in &writes {
                 if let Err(e) = single.set_override_for(preset, id, *v, erasing, &self.state.localization) {
-                    let _ = self.sync_brush_preview_display(preset, erasing);
+                    let _ = self.sync_brush_preview_display(preset, erasing, tip_mask);
                     return Err(e.into());
                 }
             }
@@ -1182,11 +1185,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             if !figure_outline {
                 let tip_image = writes.iter().find(|(id, _)| tool_settings::tip_image_of(id).is_some()).map(|(id, _)| id.clone());
                 let keep_live = participated
-                    || (matches!(edit.places, control_offers::EditPlaces::SIZE | control_offers::EditPlaces::STRENGTH)
-                        && self.working_write(None, preset, erasing, None) != deferred_edits::WorkingWrite::Ordinary);
+                    || (edit.places.is_live_brush()
+                        && self.working_write(Some(&edit.setting_id), preset, erasing, Some(edit.surface)) != deferred_edits::WorkingWrite::Ordinary);
                 self.finish_brush_edit_post(preset, tip_image.as_deref(), true, !keep_live);
             }
-            self.sync_brush_preview_display(preset, erasing)?;
+            self.sync_brush_preview_display(preset, erasing, tip_mask)?;
             let r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
             return Ok(self.changed(r, false));
         }
@@ -1258,7 +1261,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 regions::BRUSH
             }
             SettingEditKind::Brush(b) => {
-                let _ = self.sync_brush_preview_display(b.preset, b.erasing);
+                let _ = self.sync_brush_preview_display(b.preset, b.erasing, edit.places.tip_bit());
                 regions::BRUSH
             }
             SettingEditKind::Setting { before_value, .. } => {

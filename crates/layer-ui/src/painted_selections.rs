@@ -578,6 +578,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             let mask_target = mask_paint.then_some((self.state.brush.preset, self.is_erasing()));
             if mask_paint && let Some(bs) = start.filter(|bs| deferred_edits::paints_selection_mask(bs.canvas_tool, bs.selection_mask) && Some((bs.preset, bs.brush_tool == Tool::Eraser)) == mask_target) {
                 (brush.diameter, brush.flow) = (bs.brush.diameter, bs.brush.flow);
+                if brush.execution != layer_core::BrushExecution::Watercolor && bs.brush.execution != layer_core::BrushExecution::Watercolor {
+                    if brush.supports_live_hardness() && bs.brush.supports_live_hardness() { brush.hardness = bs.brush.hardness; }
+                    (brush.aspect, brush.angle_radians) = (bs.brush.aspect, bs.brush.angle_radians);
+                }
             }
             let mask_ink = mask_paint.then(|| layer_core::StrokeInk::from_brush(&brush));
             let stroke = SelectionStroke::new(

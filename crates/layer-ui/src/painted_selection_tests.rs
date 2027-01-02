@@ -3140,10 +3140,11 @@ mod painted_selection_checks {
             let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
             s.apply_accepted_brush_op(None, None, receipt).unwrap();
         };
-        let run = |deferred: bool, use_cancel: bool| -> Vec<(u32, u32, u32)> {
+        let run = |deferred: bool, use_cancel: bool| -> Vec<(u32, u32, u32, u32)> {
             let mut s = session(Platform::Gtk);
             s.selection_tools.options.brush.pressure_size = false;
             s.selection_tools.options.brush.size = 20.;
+            s.selection_tools.options.brush.hardness = 1.0;
             if deferred {
                 s.configure_workspace_manager(ManagedWorkspace {
                     id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
@@ -3155,23 +3156,29 @@ mod painted_selection_checks {
                 s.frame(1, 1).unwrap();
                 let old_id = s.engine.backend().selection_updates.last().unwrap().id;
                 invoke(&mut s, CommandId::Brush);
+                s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
                 s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
                 invoke(&mut s, CommandId::SelectionBrush);
 
                 pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
                 if use_cancel {
+                    s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_hardness".into(), phase: ContactPhase::Down, value: Some(0.25), gesture_id: 8 }).unwrap();
                     s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Down, value: Some(60.), gesture_id: 9 }).unwrap();
                 } else {
+                    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 0.25 }).unwrap();
                     s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 60. }).unwrap();
                 }
                 pen_at(&mut s, 11, PenPhase::Move, [200., 220.]);
+                pen_at(&mut s, 12, PenPhase::Move, [240., 220.]);
                 if use_cancel {
+                    s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_hardness".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 8 }).unwrap();
                     s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 9 }).unwrap();
                 } else {
+                    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 1.0 }).unwrap();
                     s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
                 }
-                pen_at(&mut s, 12, PenPhase::Move, [280., 220.]);
-                pen_at(&mut s, 13, PenPhase::Up, [320., 220.]);
+                pen_at(&mut s, 13, PenPhase::Move, [280., 220.]);
+                pen_at(&mut s, 14, PenPhase::Up, [320., 220.]);
 
                 pen_at(&mut s, 20, PenPhase::Down, [120., 360.]);
                 pen_at(&mut s, 21, PenPhase::Up, [160., 360.]);
@@ -3193,38 +3200,46 @@ mod painted_selection_checks {
                 }
                 assert_eq!(by_id.len(), 2, "reused device starts clean second gesture");
                 let second_dabs = by_id.values().nth(1).unwrap();
-                assert!(second_dabs.iter().all(|d| (d.radii[0] - 10.).abs() < 1e-3), "second gesture keeps 20px size");
-                by_id.into_values().next().unwrap().into_iter().map(|d| (d.center.x.to_bits(), d.center.y.to_bits(), d.radii[0].to_bits())).collect()
+                assert!(second_dabs.iter().all(|d| (d.radii[0] - 10.).abs() < 1e-3 && (d.hardness - 1.0).abs() < 1e-3), "second gesture keeps 20px size and 1.0 hardness");
+                by_id.into_values().next().unwrap().into_iter().map(|d| (d.center.x.to_bits(), d.center.y.to_bits(), d.radii[0].to_bits(), d.hardness.to_bits())).collect()
             } else {
                 invoke(&mut s, CommandId::SelectionBrush);
                 pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
                 if use_cancel {
+                    s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_hardness".into(), phase: ContactPhase::Down, value: Some(0.25), gesture_id: 8 }).unwrap();
                     s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Down, value: Some(60.), gesture_id: 9 }).unwrap();
                 } else {
+                    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 0.25 }).unwrap();
                     s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 60. }).unwrap();
                 }
                 pen_at(&mut s, 11, PenPhase::Move, [200., 220.]);
+                pen_at(&mut s, 12, PenPhase::Move, [240., 220.]);
                 if use_cancel {
+                    s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_hardness".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 8 }).unwrap();
                     s.dispatch(UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 9 }).unwrap();
                 } else {
+                    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 1.0 }).unwrap();
                     s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
                 }
-                pen_at(&mut s, 12, PenPhase::Move, [280., 220.]);
-                pen_at(&mut s, 13, PenPhase::Up, [320., 220.]);
+                pen_at(&mut s, 13, PenPhase::Move, [280., 220.]);
+                pen_at(&mut s, 14, PenPhase::Up, [320., 220.]);
                 s.frame(2, 2).unwrap();
                 s.engine.backend().selection_updates.iter().flat_map(|u| u.dabs.iter())
-                    .map(|d| (d.center.x.to_bits(), d.center.y.to_bits(), d.radii[0].to_bits())).collect()
+                    .map(|d| (d.center.x.to_bits(), d.center.y.to_bits(), d.radii[0].to_bits(), d.hardness.to_bits())).collect()
             }
         };
         for use_cancel in [false, true] {
             let imm = run(false, use_cancel);
             let def = run(true, use_cancel);
             assert!(!imm.is_empty());
-            assert_eq!(def, imm, "use_cancel={use_cancel}: deferred matches immediate geometry");
+            assert!(imm.iter().any(|&(_, _, _, h)| (f32::from_bits(h) - 0.25).abs() < 1e-3), "use_cancel={use_cancel}: mid-stroke hardness 0.25 emitted");
+            assert!(imm.iter().any(|&(_, _, _, h)| (f32::from_bits(h) - 1.0).abs() < 1e-3), "use_cancel={use_cancel}: returned hardness 1.0 emitted");
+            assert_eq!(def, imm, "use_cancel={use_cancel}: deferred matches immediate geometry and rims");
         }
 
         let mut s = session(Platform::Gtk);
         s.selection_tools.options.brush.pressure_size = false;
+        s.selection_tools.options.brush.hardness = 1.0;
         invoke(&mut s, CommandId::SelectionBrush);
         s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
         let eraser_down = PenEvent { tool: ToolKind::Eraser, ..crate::session::test_support::event(&s, 1, PenPhase::Down, 1.) };
@@ -3238,6 +3253,10 @@ mod painted_selection_checks {
         assert!(s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 80. }).is_err());
         s.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 0.4 }).unwrap();
         pen_at(&mut s, 11, PenPhase::Move, [180., 220.]);
+        pen_at(&mut s, 12, PenPhase::Move, [220., 220.]);
+        s.frame(3, 3).unwrap();
+        let before_blur: Vec<_> = s.engine.backend().selection_updates.iter().flat_map(|u| u.dabs.iter().copied()).collect();
+        assert!(before_blur.iter().any(|d| (d.hardness - 1.0).abs() < 1e-3) && before_blur.iter().any(|d| (d.hardness - 0.4).abs() < 1e-3), "selection rims soften before Blur");
         s.input(UiInput::Blur).unwrap();
         assert!(s.live_stroke.is_none(), "Lost/Blur clears selection live_stroke");
 
@@ -3246,7 +3265,66 @@ mod painted_selection_checks {
         pen_at(&mut s, 22, PenPhase::Up, [280., 300.]);
         s.frame(5, 5).unwrap();
         let next_dabs = &s.engine.backend().selection_updates.last().unwrap().dabs;
-        assert!(next_dabs.iter().all(|d| (d.radii[0] - 10.).abs() < 1e-3), "no stale marker on next contact");
+        assert!(next_dabs.iter().all(|d| (d.radii[0] - 10.).abs() < 1e-3 && (d.hardness - 0.4).abs() < 1e-3), "no stale marker on next contact");
+
+        let mut snap = session(Platform::Gtk);
+        snap.selection_tools.options.brush.pressure_size = false;
+        invoke(&mut snap, CommandId::SelectionBrush);
+        invoke(&mut snap, CommandId::SelectionSnap);
+        snap.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 20. }).unwrap();
+        pen_at(&mut snap, 30, PenPhase::Down, [120., 220.]);
+        let _ = snap.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 0.2 });
+        snap.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 50. }).unwrap();
+        pen_at(&mut snap, 31, PenPhase::Move, [220., 220.]);
+        pen_at(&mut snap, 32, PenPhase::Up, [260., 220.]);
+        snap.frame(6, 6).unwrap();
+        let snap_dabs: Vec<_> = snap.engine.backend().selection_updates.iter().flat_map(|u| u.dabs.iter().copied()).collect();
+        assert!(snap_dabs.iter().all(|d| (d.hardness - 1.0).abs() < 1e-3) && snap_dabs.iter().any(|d| d.radii[0] > 10.0), "Snap stays hard with Size scaling only");
+
+        let mut fr = session(Platform::Gtk);
+        fr.selection_tools.options.brush.pressure_size = false;
+        fr.selection_tools.options.brush.size = 20.;
+        fr.selection_tools.options.brush.hardness = 0.35;
+        invoke(&mut fr, CommandId::SelectionBrush);
+        pen_at(&mut fr, 35, PenPhase::Down, [40., 40.]);
+        pen_at(&mut fr, 36, PenPhase::Up, [50., 40.]);
+        fr.frame(1, 1).unwrap();
+        let hold_id = fr.engine.backend().selection_updates.last().unwrap().id;
+        fr.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 50. }).unwrap();
+        pen_at(&mut fr, 40, PenPhase::Down, [120., 220.]);
+        fr.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 0.9 }).unwrap();
+        pen_at(&mut fr, 41, PenPhase::Move, [220., 220.]);
+        pen_at(&mut fr, 42, PenPhase::Move, [260., 220.]);
+        pen_at(&mut fr, 43, PenPhase::Up, [300., 220.]);
+        reply(&mut fr, 0x0000_00ff);
+        for t in 2..8u64 { fr.frame(t, t).unwrap(); }
+        let fr_dabs: Vec<_> = fr.engine.backend().selection_updates.iter().filter(|u| u.id != hold_id).flat_map(|u| u.dabs.iter().copied()).collect();
+        assert!(!fr_dabs.is_empty());
+        assert!((fr_dabs[0].radii[0] - 25.0).abs() < 0.5 && (fr_dabs[0].hardness - 0.35).abs() < 1e-3, "frozen Hardness kept with waiting Size at Down");
+        assert!(fr_dabs.iter().any(|d| (d.hardness - 0.9).abs() < 1e-3), "post-Down Hardness applies on Move");
+
+        let mut both = session(Platform::Gtk);
+        both.selection_tools.options.brush.pressure_size = false;
+        both.selection_tools.options.brush.size = 20.;
+        both.selection_tools.options.brush.hardness = 1.0;
+        invoke(&mut both, CommandId::SelectionBrush);
+        let act = |id: &str, phase: ContactPhase, value: Option<f32>| UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 };
+        let controls = both.test_controls();
+        let sz_ref = controls.find_action(crate::ControlSurface::Toolbar, &act("selection_brush_size", ContactPhase::Down, Some(20.))).unwrap();
+        let h_ref = controls.find_action(crate::ControlSurface::Toolbar, &act("selection_brush_hardness", ContactPhase::Down, Some(1.))).unwrap();
+        let cid_s = UiSession::<Recorder>::test_contact_id(950);
+        let cid_h = UiSession::<Recorder>::test_contact_id(951);
+        pen_at(&mut both, 50, PenPhase::Down, [120., 220.]);
+        assert!(both.dispatch(crate::ControlInput::down(sz_ref, cid_s, both.state.phone.turn_generation, act("selection_brush_size", ContactPhase::Down, Some(48.)))).unwrap().control_admitted);
+        assert!(both.dispatch(crate::ControlInput::down(h_ref, cid_h, both.state.phone.turn_generation, act("selection_brush_hardness", ContactPhase::Down, Some(0.25)))).unwrap().control_admitted);
+        pen_at(&mut both, 51, PenPhase::Move, [200., 220.]);
+        assert!(both.dispatch(crate::ControlInput::up(cid_h, act("selection_brush_hardness", ContactPhase::Up, Some(0.25)))).unwrap().control_admitted);
+        assert!(both.dispatch(crate::ControlInput::up(cid_s, act("selection_brush_size", ContactPhase::Up, Some(48.)))).unwrap().control_admitted);
+        pen_at(&mut both, 52, PenPhase::Up, [260., 220.]);
+        both.frame(10, 10).unwrap();
+        let bd: Vec<_> = both.engine.backend().selection_updates.iter().flat_map(|u| u.dabs.iter().copied()).collect();
+        assert!(bd.iter().any(|d| d.radii[0] > 20.0) && bd.iter().any(|d| (d.hardness - 0.25).abs() < 1e-3));
+        assert!((both.selection_tools.options.brush.size - 48.0).abs() < 1e-3 && (both.selection_tools.options.brush.hardness - 0.25).abs() < 1e-3);
     }
 
     #[test]
@@ -4116,12 +4194,26 @@ mod painted_selection_checks {
         invoke(&mut s, CommandId::ResetMaskColors);
         let mut tick = 1;
         drain_mask_gestures(&mut s, &mut tick, 0x0000_00c0);
-        let u1 = s.engine.backend().selection_updates.last().unwrap();
+        let u1 = s.engine.backend().selection_updates.last().unwrap().clone();
+        let u1_dabs = mask_dabs_for(&s, u1.id);
+        assert!(u1_dabs.iter().any(|d| d.hardness < 0.2) && u1_dabs.iter().any(|d| (d.hardness - 0.9).abs() < 1e-3), "mask rims sharpen mid-stroke with frozen gray and opacity");
         assert_eq!(u1.gray, start_gray, "mask gray stays constant after admission");
         assert_eq!(u1.opacity, 1.0, "mask gesture opacity stays 1.0");
         assert!(s.engine.backend().recorded_dabs.is_empty(), "no artwork dabs");
         assert_eq!(s.state.colors, art_palette, "artwork palette unchanged");
         assert_eq!(s.state.layers.len(), layers_before, "no extra layer");
+
+        s.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 1.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "angle".into(), value: 0.0 }).unwrap();
+        pen_at(&mut s, 5, PenPhase::Down, [60., 230.]);
+        s.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 0.4 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "angle".into(), value: 0.6 }).unwrap();
+        pen_at(&mut s, 6, PenPhase::Move, [180., 230.]);
+        pen_at(&mut s, 7, PenPhase::Up, [260., 230.]);
+        drain_mask_gestures(&mut s, &mut tick, 0x0000_00c0);
+        let u_shape = s.engine.backend().selection_updates.last().unwrap().id;
+        let shape_dabs = mask_dabs_for(&s, u_shape);
+        assert!(shape_dabs.iter().any(|d| d.radii[1] < d.radii[0] * 0.6 && d.rotation[1].atan2(d.rotation[0]).abs() > 0.3), "saved selection paint follows live roundness and angle");
 
         let before_changed = s.engine.document().saved_selection(saved).unwrap();
         let erase_gray = s.mask_paint_value(true);

@@ -2194,6 +2194,8 @@ impl BrushSnapshot {
             && !self.contact.is_some_and(|c| c.dry.is_some())
     }
 
+    pub fn down_tip(&self) -> [f32; 3] { [self.hardness, self.aspect, self.angle_radians] }
+
     pub fn draws_vector_lines(&self) -> bool {
         let Some(contact) = &self.contact else { return false };
         contact.dry.is_none() && contact.paper == 0. && contact.edge_roughness == 0.
@@ -2838,24 +2840,49 @@ impl fmt::Display for BrushError {
 impl std::error::Error for BrushError {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct StrokeInkTip { pub mask: u8, pub hardness: f32 }
+pub struct StrokeInkTip { pub mask: u8, pub hardness: f32, pub aspect: f32, pub angle: f32 }
 
 impl StrokeInkTip {
-    pub const HARDNESS: u8 = 1;
+    pub const HARDNESS: u8 = 1; pub const ASPECT: u8 = 2; pub const ANGLE: u8 = 4; pub const ALL: u8 = 7;
     pub fn is_empty(self) -> bool { self.mask == 0 }
-    pub fn with_hardness(hardness: f32) -> Self { Self { mask: Self::HARDNESS, hardness } }
+    pub fn with_hardness(hardness: f32) -> Self { Self { mask: Self::HARDNESS, hardness, ..Self::default() } }
+    pub fn with_aspect(aspect: f32) -> Self { Self { mask: Self::ASPECT, aspect, ..Self::default() } }
+    pub fn with_angle(angle: f32) -> Self { Self { mask: Self::ANGLE, angle, ..Self::default() } }
     pub fn hardness(self) -> Option<f32> { (self.mask & Self::HARDNESS != 0).then_some(self.hardness) }
+    pub fn aspect(self) -> Option<f32> { (self.mask & Self::ASPECT != 0).then_some(self.aspect) }
+    pub fn angle(self) -> Option<f32> { (self.mask & Self::ANGLE != 0).then_some(self.angle) }
+    pub fn merge(self, o: Self) -> Self {
+        let pick = |b, a, c| if o.mask & b != 0 { c } else { a };
+        Self { mask: self.mask | o.mask, hardness: pick(Self::HARDNESS, self.hardness, o.hardness), aspect: pick(Self::ASPECT, self.aspect, o.aspect), angle: pick(Self::ANGLE, self.angle, o.angle) }
+    }
     pub fn clear(self, bits: u8) -> Self {
-        let mask = self.mask & !bits;
-        Self { mask, hardness: if mask & Self::HARDNESS != 0 { self.hardness } else { 0.0 } }
+        let m = self.mask & !bits;
+        Self { mask: m, hardness: if m & Self::HARDNESS != 0 { self.hardness } else { 0.0 }, aspect: if m & Self::ASPECT != 0 { self.aspect } else { 0.0 }, angle: if m & Self::ANGLE != 0 { self.angle } else { 0.0 } }
     }
     pub fn normalize(self, brush: &BrushSnapshot) -> Self {
-        if self.mask & Self::HARDNESS != 0 && brush.supports_live_hardness() && self.hardness.is_finite() {
-            let hardness = self.hardness.clamp(0.0, 1.0);
-            if hardness != brush.hardness.clamp(0.0, 1.0) { return Self { mask: Self::HARDNESS, hardness }; }
+        if self.mask == 0 || brush.execution == BrushExecution::Watercolor { return Self::default(); }
+        let mut out = Self::default();
+        if let Some(h) = self.hardness().filter(|h| brush.supports_live_hardness() && h.is_finite()) {
+            let h = h.clamp(0.0, 1.0); if h != brush.hardness.clamp(0.0, 1.0) { out.mask |= Self::HARDNESS; out.hardness = h; }
         }
-        Self::default()
+        if let Some(a) = self.aspect().filter(|a| a.is_finite()) {
+            let a = a.clamp(0.02, 50.0); if a != brush.aspect.clamp(0.02, 50.0) { out.mask |= Self::ASPECT; out.aspect = a; }
+        }
+        if let Some(g) = self.angle().filter(|g| g.is_finite() && *g != brush.angle_radians) { out.mask |= Self::ANGLE; out.angle = g; }
+        out
     }
+}
+
+pub fn mix_angle_unwrapped(a: f32, b: f32, t: f32, period: f32) -> f32 {
+    if a == b || t == 0.0 { return a; }
+    a + ((b - a + period * 0.5).rem_euclid(period) - period * 0.5) * t
+}
+
+fn mix_aspect(a: f32, b: f32, t: f32) -> f32 {
+    if a == b { return a; }
+    let s = |x: f32| { let x = f64::from(x.clamp(0.02, 50.0)); if x < 1.0 { x - 1.0 } else { 1.0 - 1.0 / x } };
+    let v = s(a) + (s(b) - s(a)) * f64::from(t);
+    if v == 0.0 { 1.0 } else if v < 0.0 { (1.0 + v).clamp(0.02, 1.0) as f32 } else { (1.0 / (1.0 - v).clamp(0.02, 1.0)).clamp(1.0, 50.0) as f32 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2888,17 +2915,26 @@ impl StrokeInk {
             tip: StrokeInkTip::default(),
         }
     }
-    pub fn lerp(self, other: Self, t: f32, space: color::RgbSpace, down_hardness: f32) -> Self {
+    pub fn lerp(self, other: Self, t: f32, space: color::RgbSpace, down_tip: [f32; 3]) -> Self {
         if self == other || t <= 0.0 { return self; }
         if t >= 1.0 { return other; }
-        let tip = match (self.tip.hardness(), other.tip.hardness()) {
-            (None, None) => StrokeInkTip::default(),
-            (a, b) => {
-                let dh = down_hardness.clamp(0.0, 1.0);
-                let h = (a.unwrap_or(dh) + (b.unwrap_or(dh) - a.unwrap_or(dh)) * t).clamp(0.0, 1.0);
-                if h == dh { StrokeInkTip::default() } else { StrokeInkTip::with_hardness(h) }
-            }
-        };
+        let (any, mut tip) = (self.tip.mask | other.tip.mask, StrokeInkTip::default());
+        if any & StrokeInkTip::HARDNESS != 0 {
+            let d = down_tip[0].clamp(0.0, 1.0);
+            let (a, b) = (self.tip.hardness().unwrap_or(d), other.tip.hardness().unwrap_or(d));
+            let h = if a == b { a } else { (a + (b - a) * t).clamp(0.0, 1.0) };
+            if h != d { tip.mask |= StrokeInkTip::HARDNESS; tip.hardness = h; }
+        }
+        if any & StrokeInkTip::ASPECT != 0 {
+            let d = down_tip[1].clamp(0.02, 50.0);
+            let a = mix_aspect(self.tip.aspect().unwrap_or(d), other.tip.aspect().unwrap_or(d), t);
+            if a != d { tip.mask |= StrokeInkTip::ASPECT; tip.aspect = a; }
+        }
+        if any & StrokeInkTip::ANGLE != 0 {
+            let d = down_tip[2];
+            let g = mix_angle_unwrapped(self.tip.angle().unwrap_or(d), other.tip.angle().unwrap_or(d), t, std::f32::consts::TAU);
+            if g != d { tip.mask |= StrokeInkTip::ANGLE; tip.angle = g; }
+        }
         Self {
             diameter: self.diameter + (other.diameter - self.diameter) * t,
             flow: self.flow + (other.flow - self.flow) * t,
@@ -2984,10 +3020,16 @@ impl Stroke {
         }
         let ink_changes = ink_changes.filter(|changes| !changes.is_empty());
         let timed_ink_changes = timed_ink_changes.filter(|changes| !changes.is_empty());
-        let base = brush.resolved_diameter();
-        let real_peak = ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)));
-        let peak = timed_ink_changes.as_deref().map_or(real_peak, |t| t.iter().fold(real_peak, |p, e| p.max(e.ink.diameter)));
-        let radius = if peak > base { BrushSnapshot { diameter: peak, ..brush.clone() }.conservative_radius() } else { brush.conservative_radius() };
+        let (base, base_a) = (brush.resolved_diameter(), brush.aspect);
+        let step = |(p, lo, hi): (f32, f32, f32), i: StrokeInk| i.tip.aspect().map_or((p.max(i.diameter), lo, hi), |a| (p.max(i.diameter), lo.min(a), hi.max(a)));
+        let acc = ink_changes.as_deref().map_or((base, base_a, base_a), |c| c.iter().fold((base, base_a, base_a), |a, &(_, i)| step(a, i)));
+        let (peak, lo_a, hi_a) = timed_ink_changes.as_deref().map_or(acc, |t| t.iter().fold(acc, |a, e| step(a, e.ink)));
+        let radius = if peak > base || lo_a != base_a || hi_a != base_a {
+            let mut scratch = BrushSnapshot { diameter: peak, ..brush.clone() };
+            let mut r = scratch.conservative_radius();
+            for a in [lo_a, hi_a] { if a != base_a { scratch.aspect = a; r = r.max(scratch.conservative_radius()); } }
+            r
+        } else { brush.conservative_radius() };
         let mut bounds = Rect::EMPTY;
         for point in points.iter() {
             bounds.include_circle(point.position, radius);
@@ -5924,6 +5966,94 @@ mod tests {
         let mut two_ink = default_brush(Paintbrush);
         two_ink.tip_colors = Arc::from([Some(PictureColor::SecondColor)]);
         assert!(two_ink.active_two_ink() && !two_ink.follows_live_color());
+    }
+
+    #[test]
+    fn stroke_ink_tip_shape_angle_interpolation_and_bounds() {
+        let mut brush = default_brush(DefaultBrushPreset::Airbrush);
+        brush.tip = BrushTip::AnalyticEllipse;
+        brush.diameter = 40.0;
+        brush.hardness = 0.8;
+        brush.aspect = 1.0;
+        brush.angle_radians = 0.0;
+        brush.mappings = Arc::from([]);
+
+        let wash = default_brush(DefaultBrushPreset::WatercolorWash);
+        assert!(StrokeInkTip::with_aspect(2.0).normalize(&wash).is_empty());
+        assert!(StrokeInkTip::with_angle(1.0).normalize(&wash).is_empty());
+        assert!(StrokeInkTip::with_hardness(0.2).normalize(&wash).is_empty());
+        let mut chisel = default_brush(DefaultBrushPreset::WatercolorWash);
+        chisel.aspect = 3.0;
+        chisel.wet_mix.dilution = 1.0;
+        assert!(StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 2.0, angle: 0.5 }.normalize(&chisel).is_empty());
+
+        let pencil = default_brush(DefaultBrushPreset::Pencil);
+        let norm_p = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.4 }.normalize(&pencil);
+        assert_eq!(norm_p.mask, StrokeInkTip::ASPECT | StrokeInkTip::ANGLE);
+        assert_eq!(norm_p.hardness(), None);
+        assert_eq!(norm_p.aspect(), Some(2.5));
+        assert_eq!(norm_p.angle(), Some(0.4));
+
+        let down = StrokeInk::from_brush(&brush);
+        let dtip = brush.down_tip();
+        let a4 = StrokeInk { tip: StrokeInkTip::with_aspect(4.0), ..down };
+        let mid_1_4 = down.lerp(a4, 0.5, color::RgbSpace::Srgb, dtip);
+        assert!((mid_1_4.tip.aspect().unwrap() - 1.6).abs() < 1e-5);
+        assert_eq!(down.lerp(a4, 0.0, color::RgbSpace::Srgb, dtip), down);
+        assert_eq!(down.lerp(a4, 1.0, color::RgbSpace::Srgb, dtip), a4);
+        assert_eq!(a4.lerp(a4, 0.5, color::RgbSpace::Srgb, dtip), a4);
+
+        let a_opp = StrokeInk { tip: StrokeInkTip::with_aspect(0.25), ..down };
+        let mid_opp = down.lerp(a_opp, 0.5, color::RgbSpace::Srgb, dtip);
+        assert!((mid_opp.tip.aspect().unwrap() - 0.625).abs() < 1e-5);
+        let back_to_circle = a_opp.lerp(down, 0.5, color::RgbSpace::Srgb, dtip);
+        assert!((back_to_circle.tip.aspect().unwrap() - 0.625).abs() < 1e-5);
+        let cross = a_opp.lerp(a4, 0.5, color::RgbSpace::Srgb, dtip);
+        assert_eq!(cross.tip.aspect(), None);
+        assert!((a_opp.lerp(a4, 0.25, color::RgbSpace::Srgb, dtip).tip.aspect().unwrap() - 0.625).abs() < 1e-5);
+        assert!((a_opp.lerp(a4, 0.75, color::RgbSpace::Srgb, dtip).tip.aspect().unwrap() - 1.6).abs() < 1e-5);
+
+        let g170 = StrokeInk { tip: StrokeInkTip::with_angle(170_f32.to_radians()), ..down };
+        let gm170 = StrokeInk { tip: StrokeInkTip::with_angle((-170_f32).to_radians()), ..down };
+        let mid_ang = g170.lerp(gm170, 0.5, color::RgbSpace::Srgb, dtip).tip.angle().unwrap();
+        assert!((mid_ang - std::f32::consts::PI).abs() < 1e-4, "170->-170 midpoint crosses 180 deg: {mid_ang}");
+        assert!((mix_angle_unwrapped(1.9, 0.1, 1.0, 1.0) - 2.1).abs() < 1e-5);
+        assert_eq!(mix_angle_unwrapped(0.7, 0.7, 0.3, std::f32::consts::TAU), 0.7);
+
+        let mut mapped = brush.clone();
+        mapped.aspect = 1.0;
+        mapped.mappings = Arc::from([BrushMapping {
+            sensor: BrushSensor::Pressure,
+            target: BrushTarget::Aspect,
+            combine: BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.5,
+            output_bias: 0.5,
+            curve: BrushCurve::LINEAR,
+            rule: None,
+        }]);
+        let pts = vec![
+            StrokePoint { position: Point { x: 100.0, y: 100.0 }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
+            StrokePoint { position: Point { x: 200.0, y: 100.0 }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 10_000 },
+        ];
+        let fixed = Stroke::new(StrokeId(1), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, mapped.clone(), pts.clone()).unwrap();
+        let wide_ink = StrokeInk { diameter: 60.0, tip: StrokeInkTip::with_aspect(0.25), ..StrokeInk::from_brush(&mapped) };
+        let varied = Stroke::new_with_ink(
+            StrokeId(2), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, mapped.clone(), pts.clone(),
+            Some(Arc::from([(0, StrokeInk::from_brush(&mapped)), (1, wide_ink)])),
+        ).unwrap();
+        let mut expected_brush = mapped.clone();
+        expected_brush.diameter = 60.0;
+        expected_brush.aspect = 0.25;
+        let expected_r = expected_brush.conservative_radius();
+        assert!((varied.bounds.max.y - 100.0 - expected_r).abs() < 1e-3);
+        assert!(varied.bounds.max.y > fixed.bounds.max.y);
+        let timed = Arc::from([TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 20_000, ordinal: 1, elapsed_micros: 10_000, second: false, ink: wide_ink }]);
+        let timed_stroke = Stroke::new_with_timed_ink(
+            StrokeId(3), SourceTarget::Paint(authored::PaintHandle::from_index(1)), StrokeTool::Brush, mapped, pts, None, Some(timed),
+        ).unwrap();
+        assert!((timed_stroke.bounds.max.y - 100.0 - expected_r).abs() < 1e-3);
     }
 }
 #[cfg(test)]
