@@ -2801,3 +2801,60 @@ fn a_planned_blur_lists_each_glass_area_once_while_the_canvas_keeps_changing() {
         assert_eq!(planner.valid, [panel], "frame {frame}");
     }
 }
+
+#[test]
+fn glass_keeps_its_straight_band_after_a_dropped_frame() {
+    let size = [256, 128];
+    let r = document(size);
+    let surround = [200u8, 40, 30].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+    let surround = [surround[0], surround[1], surround[2], 1.];
+    let base_pill = region([16., 16., 192., 48.], [24.; 4]).with_contrast(DARK, PROBED);
+    let elevated_pill = region([16., 72., 192., 48.], [24.; 4]).with_contrast(LIGHT, PROBED);
+    let mut failures = Vec::new();
+    for (name, base, elevated) in [
+        ("base glass", &[base_pill][..], &[][..]),
+        ("elevated glass", &[][..], &[vec![elevated_pill]][..]),
+        ("base and elevated glass", &[base_pill][..], &[vec![elevated_pill]][..]),
+    ] {
+        let configure = |presenter: &mut ViewportPresenter| {
+            presenter.set_backdrop(&r, base, Default::default(), false);
+            presenter.set_elevated_backdrop(&r, elevated, Default::default(), false);
+        };
+        let fresh_surface = texture(&r, size);
+        let fresh_view = fresh_surface.create_view(&Default::default());
+        let mut fresh = ViewportPresenter::for_renderer(&r, FORMAT);
+        configure(&mut fresh);
+        pollster::block_on(fresh.prepare(&r)).unwrap();
+        fresh.present(&r, &fresh_view, view(size, 0.), surround).unwrap();
+        let expected = crate::layer_tests::page_bytes(&r, &fresh_surface);
+
+        let surface = texture(&r, size);
+        let surface_view = surface.create_view(&Default::default());
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        configure(&mut presenter);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &surface_view, view(size, 0.), surround).unwrap();
+
+        let mut dropped = r.device().create_command_encoder(&Default::default());
+        presenter.encode(&r, &mut dropped, &surface_view, view(size, 0.), surround).unwrap();
+        drop(dropped);
+        presenter.commit_present(false);
+
+        presenter.present(&r, &surface_view, view(size, 0.), surround).unwrap();
+        let recovered = crate::layer_tests::page_bytes(&r, &surface);
+        if let Some((i, (got, want))) = recovered.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).enumerate()
+            .find(|(_, (got, want))| got != want)
+        {
+            failures.push(format!(
+                "{name}: pixel ({}, {}) got={got:?} want={want:?}",
+                i as u32 % size[0],
+                i as u32 / size[0],
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "frame after commit_present(false) differed from fresh presenter:\n{}",
+        failures.join("\n"),
+    );
+}

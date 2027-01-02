@@ -1364,6 +1364,7 @@ impl BackdropBlur {
         let drained: Vec<PixelRect> = self.drawn.drain(..).map(|(_, b)| b).collect();
         self.interiors.clear();
         self.solid.clear();
+        self.uploaded.store(false, Ordering::Release);
         self.planner.clear_all();
         self.rail_blur.clear();
         self.rail_uniform_cache.clear();
@@ -1701,7 +1702,6 @@ impl BackdropBlur {
         if self.turns != turns {
             self.turns = turns;
             self.invalidate();
-            self.uploaded.store(false, Ordering::Release);
         }
         let extent = if turns.is_multiple_of(2) { logical } else { [logical[1], logical[0]] };
         let size = logical.map(|v| v as f32);
