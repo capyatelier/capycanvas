@@ -1160,6 +1160,8 @@ impl WatercolorTip {
     }
 
     pub fn light_touch_share(self) -> f32 { self.half_width(0.0) / self.half_width(1.0) }
+
+    pub fn is_chisel(self) -> bool { matches!(self, Self::Flat | Self::Filbert) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2189,9 +2191,16 @@ impl BrushSnapshot {
     }
 
     pub fn supports_live_hardness(&self) -> bool {
-        self.execution != BrushExecution::Watercolor
-            && self.tip == BrushTip::AnalyticEllipse
-            && !self.contact.is_some_and(|c| c.dry.is_some())
+        self.execution == BrushExecution::Watercolor
+            || (self.tip == BrushTip::AnalyticEllipse && !self.contact.is_some_and(|c| c.dry.is_some()))
+    }
+
+    pub fn supports_live_aspect(&self) -> bool {
+        self.execution != BrushExecution::Watercolor || self.shape.watercolor_tip == WatercolorTip::Round
+    }
+
+    pub fn supports_live_angle(&self) -> bool {
+        self.execution != BrushExecution::Watercolor || self.shape.watercolor_tip.is_chisel()
     }
 
     pub fn scatter_by_rule(&self, target: BrushTarget) -> bool { self.mappings.iter().any(|r| r.target == target && r.combine != BrushCombine::Add) }
@@ -2904,15 +2913,15 @@ impl StrokeInkTip {
             scatter: [0, 1].map(|i| k(Self::scatter_bit(i), self.scatter[i])), shift: [0, 1].map(|i| k(Self::shift_bit(i), self.shift[i])) }
     }
     pub fn normalize(self, brush: &BrushSnapshot) -> Self {
-        if self.mask == 0 || brush.execution == BrushExecution::Watercolor { return Self::default(); }
+        if self.mask == 0 { return Self::default(); }
         let mut out = Self::default();
         if let Some(h) = self.hardness().filter(|h| brush.supports_live_hardness() && h.is_finite()) {
             let h = h.clamp(0.0, 1.0); if h != brush.hardness.clamp(0.0, 1.0) { out.mask |= Self::HARDNESS; out.hardness = h; }
         }
-        if let Some(a) = self.aspect().filter(|a| a.is_finite()) {
+        if let Some(a) = self.aspect().filter(|a| brush.supports_live_aspect() && a.is_finite()) {
             let a = a.clamp(0.02, 50.0); if a != brush.aspect.clamp(0.02, 50.0) { out.mask |= Self::ASPECT; out.aspect = a; }
         }
-        if let Some(g) = self.angle().filter(|g| g.is_finite() && *g != brush.angle_radians) { out.mask |= Self::ANGLE; out.angle = g; }
+        if let Some(g) = self.angle().filter(|g| brush.supports_live_angle() && g.is_finite() && *g != brush.angle_radians) { out.mask |= Self::ANGLE; out.angle = g; }
         if brush.is_stamp() {
             for i in 0..2 {
                 if let Some(s) = self.scatter(i).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS))
@@ -6053,13 +6062,32 @@ mod tests {
         brush.mappings = Arc::from([]);
 
         let wash = default_brush(DefaultBrushPreset::WatercolorWash);
-        assert!(StrokeInkTip::with_aspect(2.0).normalize(&wash).is_empty());
+        assert_eq!(StrokeInkTip::with_aspect(2.0).normalize(&wash), StrokeInkTip::with_aspect(2.0));
         assert!(StrokeInkTip::with_angle(1.0).normalize(&wash).is_empty());
-        assert!(StrokeInkTip::with_hardness(0.2).normalize(&wash).is_empty());
+        assert_eq!(StrokeInkTip::with_hardness(0.2).normalize(&wash), StrokeInkTip::with_hardness(0.2));
+        assert!(StrokeInkTip { mask: StrokeInkTip::PLACEMENT, scatter: [0.5, 0.5], shift: [0.2, -0.2], ..Default::default() }.normalize(&wash).is_empty());
         let mut chisel = default_brush(DefaultBrushPreset::WatercolorWash);
         chisel.aspect = 3.0;
         chisel.wet_mix.dilution = 1.0;
-        assert!(StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 2.0, angle: 0.5, scatter: [0.5, 0.5], shift: [0.2, -0.2] }.normalize(&chisel).is_empty());
+        let norm_round_dil = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 2.0, angle: 0.5, scatter: [0.5, 0.5], shift: [0.2, -0.2] }.normalize(&chisel);
+        assert_eq!(norm_round_dil.mask, StrokeInkTip::ASPECT | StrokeInkTip::HARDNESS);
+        assert_eq!(norm_round_dil.aspect(), Some(2.0));
+        assert_eq!(norm_round_dil.hardness(), Some(0.1));
+        assert_eq!(norm_round_dil.angle(), None);
+        for preset in [DefaultBrushPreset::FlatWash, DefaultBrushPreset::Filbert] {
+            let b = default_brush(preset);
+            assert!(b.shape.watercolor_tip.is_chisel());
+            let n = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 2.0, angle: 0.5, scatter: [0.5, 0.5], shift: [0.2, -0.2] }.normalize(&b);
+            assert_eq!(n.mask, StrokeInkTip::ANGLE | StrokeInkTip::HARDNESS, "{preset:?}");
+            assert_eq!(n.angle(), Some(0.5));
+            assert_eq!(n.hardness(), Some(0.1));
+        }
+        for preset in [DefaultBrushPreset::Mop, DefaultBrushPreset::Rigger] {
+            let b = default_brush(preset);
+            assert!(!b.shape.watercolor_tip.is_chisel());
+            let n = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.1, aspect: 2.0, angle: 0.5, scatter: [0.5, 0.5], shift: [0.2, -0.2] }.normalize(&b);
+            assert_eq!(n.mask, StrokeInkTip::HARDNESS, "{preset:?}");
+        }
 
         let pencil = default_brush(DefaultBrushPreset::Pencil);
         let norm_p = StrokeInkTip { mask: StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 0.4, scatter: [0.5, 0.5], shift: [0.2, -0.2] }.normalize(&pencil);

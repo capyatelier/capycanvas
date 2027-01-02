@@ -189,11 +189,12 @@ pub struct DabLive {
     pub colors: [[f32; 4]; 2],
     pub run_start: bool,
     pub has_colors: bool,
+    pub wash_tip: u8,
 }
 
 impl Default for DabLive {
     fn default() -> Self {
-        Self { size_scale: 1.0, strength: -1.0, colors: [[0.0; 4]; 2], run_start: false, has_colors: false }
+        Self { size_scale: 1.0, strength: -1.0, colors: [[0.0; 4]; 2], run_start: false, has_colors: false, wash_tip: 0 }
     }
 }
 

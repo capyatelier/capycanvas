@@ -97,6 +97,7 @@ pub(crate) struct StrokeRecord {
     pub tip_shape: u32,
     pub ridge_k: f32,
     pub shear_k: f32,
+    live_hardness: bool,
     last_tip: Option<[f32; 2]>,
     film_frame: Option<u64>,
     velocity: [f32; 2],
@@ -184,6 +185,7 @@ impl StrokeRecord {
             tip_shape,
             ridge_k,
             shear_k,
+            live_hardness: first_dab.live.wash_tip & layer_core::StrokeInkTip::HARDNESS != 0,
             last_tip: None,
             film_frame: None,
             velocity: [0.0; 2],
@@ -364,6 +366,10 @@ impl StrokeRecord {
             release_exposure = release_exposure.max(8.0 * distance / (radius(front) + radius(back)));
         }
         let exchange_rate = 0.12 * dab.flow / 0.54;
+        let wash_tip = dab.live.wash_tip;
+        let sharpness = if self.live_hardness || wash_tip & layer_core::StrokeInkTip::HARDNESS != 0 {
+            1.5 + 2.5 * dab.hardness.clamp(0.0, 1.0)
+        } else { 0.0 };
         let gpu_dab = Dab {
             centre,
             axis: self.axis,
@@ -384,7 +390,9 @@ impl StrokeRecord {
             reach_cells,
             contact_reach_cells,
             native_contact: half_width < 1.0 || (r_cells < 4.0 && half_width < 3.0),
+            wash_tip,
             r_cells,
+            sharpness,
             absorbance,
             pitch: self.pitch,
         };
@@ -455,6 +463,7 @@ impl Span {
     }
 
     fn joins(&self, next: &Dab) -> bool {
+        use layer_core::StrokeInkTip as T;
         let step = next.sweep[0].hypot(next.sweep[1]);
         let chord = self.dab.sweep;
         let along = chord[0] * next.sweep[0] + chord[1] * next.sweep[1];
@@ -465,6 +474,9 @@ impl Span {
             && next.release_exposure.is_sign_negative() == self.dab.release_exposure.is_sign_negative()
             && next.absorbance == self.dab.absorbance && next.exchange_rate == self.dab.exchange_rate
             && next.native_contact == self.dab.native_contact && next.r_cells == self.dab.r_cells
+            && next.wash_tip == self.dab.wash_tip && next.sharpness == self.dab.sharpness
+            && (next.wash_tip & T::ANGLE == 0 || next.chisel == self.dab.chisel)
+            && (next.wash_tip & T::ASPECT == 0 || (next.rb == self.dab.rb && next.lp == self.dab.lp))
             && self.arc + step <= Self::limit(self.narrowest.min(next.rb), self.dab.pitch)
             && self.dab.exposure + next.exposure <= SPAN_EXPOSURE
     }

@@ -173,7 +173,9 @@ pub(crate) struct Dab {
     pub reach_cells: f32,
     pub contact_reach_cells: f32,
     pub native_contact: bool,
+    pub wash_tip: u8,
     pub r_cells: f32,
+    pub sharpness: f32,
     pub absorbance: [f32; 3],
     pub pitch: CellPitch,
 }
@@ -213,7 +215,7 @@ impl Dab {
             self.rb, self.lp, self.elong_s, self.pressure,
             self.speed, self.travel, self.turn_bias, self.sweep[0],
             self.release_exposure, self.p_prev, self.exchange_rate, self.exposure,
-            self.chisel[0], self.chisel[1], self.r_cells.clamp(3.0, 4.0), 0.0,
+            self.chisel[0], self.chisel[1], self.r_cells.clamp(3.0, 4.0), if self.sharpness > 0.0 { -self.sharpness } else { 0.0 },
             self.absorbance[0], self.absorbance[1], self.absorbance[2], self.sweep[1],
         ]
     }

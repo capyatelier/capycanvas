@@ -5410,6 +5410,157 @@ fn queued_wash_uses_prepared_brush_and_down_load() {
     assert!(is_red(clean_next.color_rgba_linear) && clean_next.live.base_colors().is_none() && clean_next.live.base_strength().is_none());
     assert!((sc.renderer_mut().canvas_batches.first().unwrap().1.wet_mix.amount_of_paint - down_amt).abs() < 1e-4);
     assert!(is_green(sc.state.colors.primary_for(sc.engine.configured_brush()).linear_in(srgb).unwrap()));
+
+    let detach_controls = |s: &mut UiSession<Recorder>| -> u32 {
+        s.configure_workspace_manager(ManagedWorkspace {
+            id: "wash-tip".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+        }).unwrap();
+        let panel = s.layout([960., 720.]).groups.iter().flat_map(|g| g.panels.clone()).find(|p| p.kind() == crate::PanelKind::Tiles).unwrap();
+        let tile_id = s.try_mutate_session(|m| {
+            m.workspace.layout.insert_tools(panel, None, &[ToolbarControl::Command { command: CommandId::Brush }])?;
+            Ok(m.workspace.layout.panels.iter().find_map(|cfg| {
+                let crate::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+                (cfg.id == panel).then(|| tiles.last().map(|t| t.id)).flatten()
+            }).unwrap())
+        }).unwrap();
+        for (phase, position) in [(ContactPhase::Down, [40., 40.]), (ContactPhase::Move, [520., 360.]), (ContactPhase::Up, [520., 360.])] {
+            s.dispatch(UiAction::Bubble {
+                action: BubbleAction::Drag {
+                    grab: BubbleGrab::Tile { panel, tile: tile_id },
+                    phase, position, viewport: [960., 720.], velocity: None, drop_under: crate::DropSurface::Canvas,
+                },
+            }).unwrap();
+        }
+        s.bubbles().into_iter().last().unwrap().id
+    };
+    let ring_point = |s: &UiSession<Recorder>, bid: u32, id: &str, target: f64| -> [f32; 2] {
+        let b = s.bubbles().into_iter().find(|b| b.id == bid).unwrap();
+        let arc = b.rings.iter().find(|r| r.setting == id && r.enabled).unwrap().arc;
+        let n = &s.state.tool_settings.iter().find(|f| f.id == id).unwrap().numeric;
+        arc.point(n.resolve(target, crate::NumericOperation::Format).unwrap().fill as f32)
+    };
+    let act = |id: &str, phase: ContactPhase, value: Option<f32>| UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 };
+
+    for preset in [DefaultBrushPreset::FlatWash, DefaultBrushPreset::Filbert] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(preset as u32).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "follow_direction".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "angle".into(), value: 170_f32.to_radians() }).unwrap();
+        let bid = detach_controls(&mut s);
+        settle(&mut s);
+        assert!(s.bubbles().into_iter().find(|b| b.id == bid).unwrap().rings.iter().any(|r| r.setting == "angle" && r.enabled), "{preset:?}: Angle ring present");
+        let p_neg = ring_point(&s, bid, "angle", f64::from((-170_f32).to_radians()));
+        let cid = UiSession::<Recorder>::test_contact_id(710);
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 1, PenPhase::Down, [100., 180.]);
+        assert!(s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bid, phase: ContactPhase::Down, position: p_neg, contact: Some(cid) } }).unwrap().control_admitted);
+        pen_at(&mut s, 2, PenPhase::Move, [200., 180.]);
+        assert!(s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bid, phase: ContactPhase::Up, position: p_neg, contact: Some(cid) } }).unwrap().control_admitted);
+        pen_at(&mut s, 3, PenPhase::Up, [280., 180.]);
+        settle(&mut s);
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        assert!(dabs.iter().any(|d| d.live.wash_tip & layer_core::StrokeInkTip::ANGLE != 0), "{preset:?}: Angle ring sets ANGLE bit");
+        let end_ang = dabs.last().unwrap().rotation[1].atan2(dabs.last().unwrap().rotation[0]);
+        let target_ang = (-170_f32).to_radians();
+        assert!((end_ang - target_ang).sin().atan2((end_ang - target_ang).cos()).abs() < 0.2, "{preset:?}: Angle crossed ±π: {}", end_ang.to_degrees());
+
+        let committed_ang = s.engine.configured_brush().angle_radians;
+        let p_zero = ring_point(&s, bid, "angle", 0.0);
+        let cid2 = UiSession::<Recorder>::test_contact_id(711);
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 10, PenPhase::Down, [100., 260.]);
+        assert!(s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bid, phase: ContactPhase::Down, position: p_zero, contact: Some(cid2) } }).unwrap().control_admitted);
+        pen_at(&mut s, 11, PenPhase::Move, [180., 260.]);
+        assert!(s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bid, phase: ContactPhase::Cancel, position: p_zero, contact: Some(cid2) } }).unwrap().control_admitted);
+        pen_at(&mut s, 12, PenPhase::Move, [260., 260.]);
+        pen_at(&mut s, 13, PenPhase::Up, [300., 260.]);
+        settle(&mut s);
+        assert!((s.engine.configured_brush().angle_radians - committed_ang).abs() < 1e-4, "{preset:?}: Angle cancel restores committed angle");
+        assert_eq!(s.renderer_mut().recorded_dabs.last().unwrap().live.wash_tip & layer_core::StrokeInkTip::ANGLE, 0);
+
+        s.dispatch(UiAction::SetToolSetting { id: "watercolor_tip".into(), value: f32::from(layer_core::WatercolorTip::Round as u8) }).unwrap();
+        assert!(!s.bubbles().into_iter().find(|b| b.id == bid).unwrap().rings.iter().any(|r| r.setting == "angle"), "{preset:?}: switching to Round hides Angle ring");
+    }
+
+    for edge_lifts_first in [true, false] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "watercolor_edge_softness".into(), value: 0.1 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        let prepared = s.engine.configured_brush().clone();
+        s.renderer_mut().ready_brush = Some(prepared);
+        settle(&mut s);
+        let controls = s.test_controls();
+        let edge_ref = controls.find_action(ControlSurface::BrushSettings, &act("watercolor_edge_softness", ContactPhase::Down, Some(0.0))).unwrap();
+        let sz_ref = controls.find_action(ControlSurface::Toolbar, &act("size", ContactPhase::Down, Some(0.0))).unwrap();
+        let (c_e, c_s) = (UiSession::<Recorder>::test_contact_id(720), UiSession::<Recorder>::test_contact_id(721));
+
+        s.renderer_mut().settling = true;
+        s.renderer_mut().painting_unready = true;
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 1, PenPhase::Down, [100., 180.]);
+        assert!(s.dispatch(ControlInput::down(edge_ref, c_e, s.state.phone.turn_generation, act("watercolor_edge_softness", ContactPhase::Down, Some(0.8)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(sz_ref, c_s, s.state.phone.turn_generation, act("size", ContactPhase::Down, Some(56.0)))).unwrap().control_admitted);
+        pen_at(&mut s, 2, PenPhase::Move, [180., 180.]);
+        if edge_lifts_first {
+            assert!(s.dispatch(ControlInput::up(c_e, act("watercolor_edge_softness", ContactPhase::Up, Some(0.85)))).unwrap().control_admitted);
+            pen_at(&mut s, 3, PenPhase::Move, [250., 180.]);
+            assert!(s.dispatch(ControlInput::up(c_s, act("size", ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+        } else {
+            assert!(s.dispatch(ControlInput::up(c_s, act("size", ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+            pen_at(&mut s, 3, PenPhase::Move, [250., 180.]);
+            assert!(s.dispatch(ControlInput::up(c_e, act("watercolor_edge_softness", ContactPhase::Up, Some(0.85)))).unwrap().control_admitted);
+        }
+        pen_at(&mut s, 4, PenPhase::Up, [320., 180.]);
+        s.renderer_mut().settling = false;
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        assert!(dabs.len() >= 2 && (dabs.last().unwrap().hardness - 0.15).abs() < 0.05 && dabs.last().unwrap().live.wash_tip & layer_core::StrokeInkTip::HARDNESS != 0, "edge_lifts_first={edge_lifts_first}: edge softness applies with Size");
+        assert!((dabs.last().unwrap().live.size_scale - 64.0 / 24.0).abs() < 0.1);
+
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 20, PenPhase::Down, [100., 280.]);
+        pen_at(&mut s, 21, PenPhase::Up, [140., 280.]);
+        settle(&mut s);
+        assert!((s.renderer_mut().recorded_dabs[0].hardness - 0.15).abs() < 0.05 && s.renderer_mut().recorded_dabs[0].live.wash_tip == 0);
+    }
+
+    let mut rnd = session(Platform::Gtk);
+    rnd.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    rnd.dispatch(UiAction::SetBrushSize { value: 32.0 }).unwrap();
+    rnd.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    rnd.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 1.0 }).unwrap();
+    rnd.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    settle(&mut rnd);
+    let r_ref = rnd.test_controls().find_action(ControlSurface::BrushSettings, &act("roundness", ContactPhase::Down, Some(0.0))).unwrap();
+    let c_r = UiSession::<Recorder>::test_contact_id(730);
+    rnd.renderer_mut().recorded_dabs.clear();
+    pen_at(&mut rnd, 1, PenPhase::Down, [100., 180.]);
+    assert!(rnd.dispatch(ControlInput::down(r_ref, c_r, rnd.state.phone.turn_generation, act("roundness", ContactPhase::Down, Some(0.35)))).unwrap().control_admitted);
+    pen_at(&mut rnd, 2, PenPhase::Move, [200., 180.]);
+    rnd.frame(20_000_000, 20_000_000).unwrap();
+    let mid_r = rnd.renderer_mut().recorded_dabs.last().unwrap();
+    assert!(mid_r.live.wash_tip & layer_core::StrokeInkTip::ASPECT != 0 && mid_r.radii[1] < mid_r.radii[0] * 0.6);
+    assert!(rnd.dispatch(ControlInput::cancel(c_r)).unwrap().control_admitted);
+    pen_at(&mut rnd, 3, PenPhase::Move, [280., 180.]);
+    pen_at(&mut rnd, 4, PenPhase::Up, [320., 180.]);
+    settle(&mut rnd);
+    assert_eq!(rnd.renderer_mut().recorded_dabs.last().unwrap().live.wash_tip, 0);
+    assert!((rnd.engine.configured_brush().aspect - 1.0).abs() < 1e-4);
+
+    let mut mask_w = session(Platform::Gtk);
+    let layer_h = mask_w.engine.document().scene().order()[0];
+    mask_w.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: occurrence_token(layer_h), replace: false } }).unwrap();
+    mask_w.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    assert_eq!(mask_w.live_brush_setting_place("size", mask_w.state.brush.preset, false, None), Some(crate::control_offers::EditPlaces::SIZE));
+    for id in ["roundness", "watercolor_edge_softness", "angle"] {
+        assert_eq!(mask_w.live_brush_setting_place(id, mask_w.state.brush.preset, false, None), None, "wash on mask excludes {id}");
+    }
 }
 
 #[test]
@@ -6037,8 +6188,21 @@ fn live_tip_controls_drag_return_queues_rollback_cancellation_and_ownership() {
     assert_eq!(s.live_brush_setting_place("angle", s.state.brush.preset, false, None), Some(EditPlaces::ANGLE));
 
     s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
-    for id in ["hardness", "roundness", "thickness", "angle"] {
-        assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, false, None), None, "watercolor excludes {id}");
+    assert_eq!(s.live_brush_setting_place("roundness", s.state.brush.preset, false, None), Some(EditPlaces::ASPECT), "Round watercolor admits roundness");
+    assert_eq!(s.live_brush_setting_place("watercolor_edge_softness", s.state.brush.preset, false, None), Some(EditPlaces::HARDNESS), "Round watercolor admits edge softness");
+    for id in ["hardness", "thickness", "angle", "scatter_along", "scatter_across", "shift_along", "shift_across"] {
+        assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, false, None), None, "Round watercolor excludes {id}");
+    }
+    for id in ["roundness", "watercolor_edge_softness", "angle"] {
+        assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, true, None), None, "erasing watercolor excludes {id}");
+    }
+    for preset in [DefaultBrushPreset::FlatWash, DefaultBrushPreset::Filbert] {
+        s.select_brush(preset as u32).unwrap();
+        assert_eq!(s.live_brush_setting_place("angle", s.state.brush.preset, false, None), Some(EditPlaces::ANGLE), "{preset:?} admits angle");
+        assert_eq!(s.live_brush_setting_place("watercolor_edge_softness", s.state.brush.preset, false, None), Some(EditPlaces::HARDNESS), "{preset:?} admits edge softness");
+        for id in ["roundness", "hardness", "thickness"] {
+            assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, false, None), None, "{preset:?} excludes {id}");
+        }
     }
 
     s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();

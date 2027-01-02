@@ -405,7 +405,7 @@ impl Definition {
 const WATERCOLOR_HIDDEN: [&str; 5] = ["flow", "dilution", "paint", "hardness", "watercolor_character"];
 
 pub(crate) fn chisel(brush: &BrushSnapshot) -> bool {
-    matches!(brush.shape.watercolor_tip, WatercolorTip::Flat | WatercolorTip::Filbert)
+    brush.shape.watercolor_tip.is_chisel()
 }
 
 pub(super) fn texture_strength_control() -> NumericControl {

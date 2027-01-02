@@ -1536,7 +1536,7 @@ fn eval_share(bslot: u32, i: u32, global: vec2<i32>) -> f32 {
 }
 
 fn eval_dab_shape_of(bslot: u32, d: Dab, pos: vec2<f32>, bump: f32) -> vec2<f32> {
-    let sharp = brush_records[bslot].phys.w;
+    let sharp = select(brush_records[bslot].phys.w, -d.chisel.w, d.chisel.w < 0.0);
     if brush_records[bslot].aux_p.z == 0.0 {
         return round_teardrop(pos - d.pos.xy, d.dir.xy, d.geom.x, d.geom.y, d.geom.z, d.geom.w, bump, sharp);
     }

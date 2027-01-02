@@ -1345,12 +1345,12 @@ impl DabGenerator {
     pub(super) fn base_down_ink(&self, brush: &BrushSnapshot) -> (StrokeInk, [f32; 7]) {
         (self.child_ink.map_or_else(|| StrokeInk::from_brush(brush), |c| c.main_down), self.down_tip)
     }
-    fn live_tip(&self, point: DynamicPoint, brush: &BrushSnapshot) -> Option<layer_core::StrokeInkTip> {
-        (self.child_ink.is_none() && brush.execution != layer_core::BrushExecution::Watercolor).then(|| point.base_ink.map(|i| i.tip)).flatten()
+    fn live_tip(&self, point: DynamicPoint) -> Option<layer_core::StrokeInkTip> {
+        self.child_ink.is_none().then(|| point.base_ink.map(|i| i.tip)).flatten()
     }
-    fn pose_hardness(&self, p: DynamicPoint, b: &BrushSnapshot) -> f32 { self.live_tip(p, b).filter(|_| b.supports_live_hardness()).and_then(layer_core::StrokeInkTip::hardness).unwrap_or(b.hardness) }
-    fn pose_aspect(&self, p: DynamicPoint, b: &BrushSnapshot) -> f32 { self.live_tip(p, b).and_then(layer_core::StrokeInkTip::aspect).unwrap_or(b.aspect) }
-    fn pose_angle(&self, p: DynamicPoint, b: &BrushSnapshot) -> f32 { self.live_tip(p, b).and_then(layer_core::StrokeInkTip::angle).unwrap_or(b.angle_radians) }
+    fn pose_hardness(&self, p: DynamicPoint, b: &BrushSnapshot) -> f32 { self.live_tip(p).filter(|_| b.supports_live_hardness()).and_then(layer_core::StrokeInkTip::hardness).unwrap_or(b.hardness) }
+    fn pose_aspect(&self, p: DynamicPoint, b: &BrushSnapshot) -> f32 { self.live_tip(p).and_then(layer_core::StrokeInkTip::aspect).unwrap_or(b.aspect) }
+    fn pose_angle(&self, p: DynamicPoint, b: &BrushSnapshot) -> f32 { self.live_tip(p).and_then(layer_core::StrokeInkTip::angle).unwrap_or(b.angle_radians) }
     fn raw_diameter(&self, ink: Option<StrokeInk>, brush: &BrushSnapshot) -> f64 {
         match (self.child_ink, ink) {
             (Some(c), v) => { let d = v.unwrap_or(c.main_down).diameter; c.size_offset + c.size_ratio * c.main_size.filter(|&s| s as f32 == d).unwrap_or(f64::from(d)) }
@@ -2948,7 +2948,7 @@ impl DabGenerator {
     }
 
     fn mapped_values(&self, inputs: &RuleInputs<'_>, brush: &BrushSnapshot, transfer: Option<Transfer>) -> Registers {
-        let tip = self.live_tip(inputs.point, brush);
+        let tip = self.live_tip(inputs.point);
         let (mut scatter_path, mut scatter_reg, mut skip_scatter, mut shift) =
             ([brush.path.jitter_along, brush.path.jitter_across], [0.0; 2], 0u8, brush.path.shift);
         if let Some(tip) = tip.filter(|t| brush.is_stamp() && t.has_placement()) {
@@ -3220,8 +3220,9 @@ impl DabGenerator {
         if self.child_ink.is_none() {
             if brush.mixes_stamp_paint() && base_flow != brush.flow.clamp(0.0, 1.0) {
                 live.strength = base_flow;
-            } else if watercolor && let Some(ink) = point.base_ink && ink.flow != brush.wet_mix.amount_of_paint.clamp(0.0, 1.0) {
-                live.strength = ink.flow;
+            } else if watercolor && let Some(ink) = point.base_ink {
+                if ink.flow != brush.wet_mix.amount_of_paint.clamp(0.0, 1.0) { live.strength = ink.flow; }
+                live.wash_tip = ink.tip.mask;
             }
         }
         let dab = Dab {
@@ -3350,7 +3351,7 @@ impl DabGenerator {
         if count == 0 { return; }
         self.pending_run_start = false;
         self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count, opening);
-        let live_flat = self.live_tip(evaluated.pose, brush).and_then(layer_core::StrokeInkTip::aspect).is_some();
+        let live_flat = self.live_tip(evaluated.pose).and_then(layer_core::StrokeInkTip::aspect).is_some();
         if let Some(corners) = &mut self.corners && let Some(&dab) = output.last() {
             corners.append(dab, self.records.last().copied(), live_flat, f64::from(brush.corner_sharpness), &mut self.corner_points);
             self.flush_corner_points(output, damage);
@@ -3586,7 +3587,7 @@ impl DabGenerator {
             let (mut a, mut b) = (spread(evaluated.values.scatter_path[0], evaluated.values.scatter_along),
                 spread(evaluated.values.scatter_path[1], evaluated.values.scatter_across));
             if stamp && brush.path.scatter_radial {
-                let tip = self.live_tip(evaluated.pose, brush).filter(|t| t.has_placement());
+                let tip = self.live_tip(evaluated.pose).filter(|t| t.has_placement());
                 let set = |i: usize, t: layer_core::BrushTarget| match tip.and_then(|k| k.scatter(i)) {
                     Some(v) if brush.scatter_by_rule(t) => { let mut m = brush.mappings.iter().filter(|r| r.target == t); v > 0.0 || m.next().is_some_and(|f| !f.is_starting_value() || m.next().is_some()) || brush.tip_images.iter().any(|g| g.rules.iter().any(|r| r.target == t)) }
                     _ => evaluated.values.scatter_path[i] > 0.0 || brush.changes(t),

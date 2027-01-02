@@ -299,7 +299,8 @@ impl ActiveStroke {
             if raw.iter().all(|v| v.is_finite()) { [raw[0], raw[1], raw[2], raw[3].clamp(0.0, 1.0)] } else { fallback }
         };
         if self.room.watercolor {
-            let down = StrokeInk::from_brush(&self.brush);
+            let mut down = StrokeInk::from_brush(&self.brush);
+            down.tip = raw_ink.tip.normalize(&self.brush);
             if self.brush.wet_mix.dilution >= 1.0 { return Some(StrokeInk { diameter, ..down }); }
             let mut flow = if raw_ink.flow.is_finite() { raw_ink.flow.clamp(0.0, 1.0) } else { down.flow };
             if flow != down.flow && flow == layer_core::watercolor_paint_amount(layer_core::watercolor_strength(down.flow)) {
@@ -32289,6 +32290,128 @@ mod tests {
             assert!((last_d.live.size_scale - 3.0).abs() < 0.05, "{preset:?}: size_scale is 3x");
             assert_eq!(last_d.live.strength, -1.0, "{preset:?}: full dilution excludes Strength");
             assert_eq!(last_d.live.base_colors(), None, "{preset:?}: full dilution excludes color");
+
+            let tip_only = run_full_dil(StrokeInk {
+                diameter: 64.0,
+                tip: layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 1.0, scatter: [0.5, 0.5], shift: [0.2, -0.2] },
+                ..bd
+            });
+            let tip_and_pigment = run_full_dil(StrokeInk {
+                diameter: 64.0, flow: 0.9, color: blue,
+                tip: layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ALL, hardness: 0.2, aspect: 2.5, angle: 1.0, scatter: [0.5, 0.5], shift: [0.2, -0.2] },
+                ..bd
+            });
+            assert_eq!(tip_only, tip_and_pigment, "{preset:?}: full dilution accepts tip without pigment");
+            let lt = tip_only.last().unwrap();
+            assert_eq!(lt.live.wash_tip, layer_core::StrokeInkTip::ASPECT | layer_core::StrokeInkTip::HARDNESS);
+            assert!((lt.hardness - 0.2).abs() < 1e-3 && lt.radii[1] < lt.radii[0] * 0.5);
+            assert_eq!(lt.live.strength, -1.0);
+            assert_eq!(lt.live.base_colors(), None);
+        }
+
+        let circle_guide = || layer_core::Ruler::new(
+            layer_core::authored::PortableId::random(),
+            layer_core::RulerGeometry::Ellipse { center: Point { x: 256.0, y: 256.0 }, axis_a: Point { x: 120.0, y: 0.0 }, axis_b: Point { x: 0.0, y: 120.0 }, rings: false, wall_center: None },
+        );
+        for (preset, is_chisel) in [(DefaultBrushPreset::WatercolorWash, false), (DefaultBrushPreset::FlatWash, true), (DefaultBrushPreset::Filbert, true)] {
+            let mut b = default_brush(preset);
+            b.diameter = 48.0;
+            b.spacing = 0.25;
+            b.hardness = 0.8;
+            b.aspect = 1.0;
+            b.angle_radians = 170_f32.to_radians();
+            b.stabilization.strength = 0.0;
+            b.taper.mode = layer_core::TaperMode::Off;
+            b.mappings = Arc::from([]);
+            let bd = StrokeInk::from_brush(&b);
+            let changed_tip = if is_chisel {
+                layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ANGLE | layer_core::StrokeInkTip::HARDNESS, hardness: 0.2, angle: (-170_f32).to_radians(), ..Default::default() }
+            } else {
+                layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ASPECT | layer_core::StrokeInkTip::HARDNESS, hardness: 0.2, aspect: 4.0, ..Default::default() }
+            };
+            let (mut gi, mut ge) = engine("wc tip guide", 512, 512);
+            ge.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            ge.set_brush(b.clone()).unwrap();
+            ge.apply_edit(rulers_edit(ge.document(), vec![circle_guide()])).unwrap();
+            ge.render_frame().unwrap();
+            let p0 = [376.0, 256.0];
+            let p1 = [256.0, 376.0];
+            let p2 = [136.0, 256.0];
+            let d0 = mk(1, PenPhase::Down, p0[0], p0[1], 10);
+            ge.capture_queued_contact(d0);
+            gi.push(d0).unwrap();
+            ge.render_frame_at(10_000_000).unwrap();
+            let m1 = mk(2, PenPhase::Move, p1[0], p1[1], 20);
+            gi.push(m1).unwrap();
+            ge.queue_ink_change(m1, StrokeInk { tip: changed_tip, ..bd });
+            ge.render_frame_at(20_000_000).unwrap();
+            let m2 = mk(3, PenPhase::Move, p2[0], p2[1], 30);
+            gi.push(m2).unwrap();
+            ge.queue_ink_change(m2, bd);
+            ge.render_frame_at(30_000_000).unwrap();
+            let u3 = mk(4, PenPhase::Up, 171.0, 171.0, 40);
+            gi.push(u3).unwrap();
+            ge.render_frame_at(40_000_000).unwrap();
+            let gdabs = ge.backend().persistent.clone();
+            let gstroke = ge.completed_stroke.clone().unwrap();
+            let gch = gstroke.ink_changes.as_deref().unwrap();
+            let mid_tip = gch.iter().filter_map(|(_, ink)| ink.tip.hardness().map(|h| (h, ink.tip)))
+                .min_by(|a, b| (a.0 - 0.5).abs().total_cmp(&(b.0 - 0.5).abs()))
+                .expect("guide midpoint interpolates wash tip").1;
+            assert!((mid_tip.hardness().unwrap() - 0.5).abs() < 0.15);
+            if is_chisel {
+                let g_ang = mid_tip.angle().unwrap();
+                let diff = (g_ang - std::f32::consts::PI).sin().atan2((g_ang - std::f32::consts::PI).cos()).abs();
+                assert!(diff < 0.35, "{preset:?}: shortest turn across ±π crosses π, got {}", g_ang.to_degrees());
+            } else {
+                let g_asp = mid_tip.aspect().unwrap();
+                assert!((g_asp - 1.6).abs() < 0.3, "{preset:?}: midpoint aspect interpolated: {g_asp}");
+            }
+            assert_eq!(gdabs.last().unwrap().live.wash_tip, 0, "{preset:?}: exact return clears wash_tip");
+            let mut grep = Vec::new();
+            DabGenerator::generate(&gstroke, srgb, &mut grep);
+            assert_eq!(gdabs, grep, "{preset:?}: guided replay matches live");
+
+            let (mut pi, mut pe) = engine("wc tip prefix plain", 512, 512);
+            let (mut li, mut le) = engine("wc tip prefix live", 512, 512);
+            for e in [&mut pe, &mut le] {
+                e.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                e.set_brush(b.clone()).unwrap();
+                e.render_frame().unwrap();
+            }
+            for (seq, phase, x, y, ms) in [(1, PenPhase::Down, 80.0, 200.0, 10), (2, PenPhase::Move, 160.0, 200.0, 20)] {
+                let ev = mk(seq, phase, x, y, ms);
+                if phase == PenPhase::Down { pe.capture_queued_contact(ev); le.capture_queued_contact(ev); }
+                pi.push(ev).unwrap(); li.push(ev).unwrap();
+                pe.render_frame_at(ms * 1_000_000).unwrap();
+                le.render_frame_at(ms * 1_000_000).unwrap();
+            }
+            let prefix_len = le.backend().persistent.len();
+            let prefix_dabs = pe.backend().persistent.clone();
+            assert_eq!(prefix_dabs, le.backend().persistent);
+            let stat = mk(3, PenPhase::Move, 160.0, 200.0, 22);
+            pi.push(stat).unwrap();
+            li.push(stat).unwrap();
+            le.queue_ink_change(stat, StrokeInk { tip: changed_tip, ..bd });
+            pe.render_frame_at(22_000_000).unwrap();
+            le.render_frame_at(22_000_000).unwrap();
+            assert_eq!(le.backend().persistent.len(), pe.backend().persistent.len(), "{preset:?}: slider change emits no extra visit");
+            let m4 = mk(4, PenPhase::Move, 260.0, 200.0, 40);
+            li.push(m4).unwrap();
+            le.queue_ink_change(m4, StrokeInk { tip: changed_tip, ..bd });
+            le.render_frame_at(40_000_000).unwrap();
+            let m5 = mk(5, PenPhase::Move, 340.0, 200.0, 50);
+            li.push(m5).unwrap();
+            le.queue_ink_change(m5, bd);
+            le.render_frame_at(50_000_000).unwrap();
+            let u6 = mk(6, PenPhase::Up, 400.0, 200.0, 60);
+            li.push(u6).unwrap();
+            le.render_frame_at(60_000_000).unwrap();
+            assert_eq!(&le.backend().persistent[..prefix_len], prefix_dabs.as_slice(), "{preset:?}: prefix unchanged after live tip change");
+            assert_eq!(le.backend().persistent.last().unwrap().live.wash_tip, 0);
+            let mut lrep = Vec::new();
+            DabGenerator::generate(le.completed_stroke.as_ref().unwrap(), srgb, &mut lrep);
+            assert_eq!(le.backend().persistent, lrep);
         }
     }
 
@@ -32520,9 +32643,13 @@ mod tests {
         let sel_fin = sel.finished_replay().unwrap();
         assert!(sel_fin.iter().any(|d| (d.hardness - 0.1).abs() < 1e-4) && (sel_fin.last().unwrap().hardness - 1.0).abs() < 1e-4);
 
-        for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::Chalk, DefaultBrushPreset::WatercolorWash, DefaultBrushPreset::ClearWater] {
+        for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::Chalk] {
             let b = default_brush(preset);
             assert!(StrokeInkTip::with_hardness(0.1).normalize(&b).is_empty(), "{preset:?} rejects live hardness");
+        }
+        for preset in [DefaultBrushPreset::WatercolorWash, DefaultBrushPreset::ClearWater] {
+            let b = default_brush(preset);
+            assert_eq!(StrokeInkTip::with_hardness(0.1).normalize(&b).hardness(), Some(0.1), "{preset:?} accepts live hardness");
         }
         let mut wash_mask = default_brush(DefaultBrushPreset::WatercolorWash).normalized_for_mask();
         wash_mask.tip = layer_core::BrushTip::AnalyticEllipse;
@@ -33016,7 +33143,11 @@ mod tests {
             }
             we.render_frame_at(seq * 12_000_000).unwrap();
         }
-        assert!(we.completed_stroke.as_ref().unwrap().ink_changes.as_deref().unwrap_or(&[]).iter().all(|(_, i)| i.tip.is_empty()));
+        let wash_tips: Vec<_> = we.completed_stroke.as_ref().unwrap().ink_changes.as_deref().unwrap_or(&[]).iter().map(|(_, i)| i.tip).filter(|t| !t.is_empty()).collect();
+        assert!(!wash_tips.is_empty() && wash_tips.iter().all(|t| t.mask == (StrokeInkTip::ASPECT | StrokeInkTip::HARDNESS)));
+        assert_eq!(wash_tips.last().unwrap().aspect(), Some(3.0));
+        assert_eq!(wash_tips.last().unwrap().hardness(), Some(0.1));
+        assert_eq!(wash_tips.last().unwrap().angle(), None);
 
         for (diam, want_pooled) in [(2048.0_f32, false), (2049.0_f32, true)] {
             let mut gpen = default_brush(DefaultBrushPreset::GPen);

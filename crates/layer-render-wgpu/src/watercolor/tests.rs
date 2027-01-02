@@ -107,7 +107,9 @@ fn simple_brush_and_dabs(dabs: &[SimpleDab]) -> Option<(BrushRecordInit, [f32; 2
             reach_cells: (d.radii[0].max(d.radii[1]) * 1.07 + 4.0) / CELL_PIXELS as f32,
             contact_reach_cells: (d.radii[0].max(d.radii[1]) * 1.07 + 4.0) / CELL_PIXELS as f32,
             native_contact: 1.35 * r_cells < 3.0,
+            wash_tip: 0,
             r_cells,
+            sharpness: 0.0,
             absorbance: d.absorbance,
             pitch: CellPitch::Fine,
         }
@@ -553,6 +555,71 @@ fn every_watercolor_tip_follows_the_width_of_its_dab() {
             assert!((full - cells * tip.half_width(pressure)).abs() < 1e-4, "{tip:?} at {pressure}");
             assert!((half_width(0.5, pressure) - full * 0.5).abs() < 1e-4, "{tip:?} at {pressure} ignores the dab's width");
         }
+    }
+
+    let round_b = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    let round_style = layer_render::DabStyle::for_brush(&round_b, StrokeTool::Brush);
+    let mut round_dab = crate::tests::test_dab([128., 128.], [0.2, 0.3, 0.8, 1.0], round_b.flow);
+    round_dab.contact[0] = 0.7;
+    round_dab.radii = [round_b.diameter * 0.5, round_b.diameter * 0.25];
+    round_dab.live.wash_tip = layer_core::StrokeInkTip::ASPECT;
+    let round_live = wet::StrokeRecord::open(&round_dab, &round_style, CellPitch::Fine).0.advance(&round_dab, &round_style).unwrap().0;
+    let mut round_fixed_b = round_b.clone();
+    round_fixed_b.aspect = 2.0;
+    let round_fixed_style = layer_render::DabStyle::for_brush(&round_fixed_b, StrokeTool::Brush);
+    let mut round_fixed_dab = round_dab;
+    round_fixed_dab.live.wash_tip = 0;
+    let round_fixed = wet::StrokeRecord::open(&round_fixed_dab, &round_fixed_style, CellPitch::Fine).0.advance(&round_fixed_dab, &round_fixed_style).unwrap().0;
+    assert!((round_live.rb - round_fixed.rb).abs() < 1e-5 && (round_live.lp - round_fixed.lp).abs() < 1e-5);
+
+    for preset in [DefaultBrushPreset::FlatWash, DefaultBrushPreset::Filbert] {
+        let mut b = layer_core::default_brush(preset);
+        b.shape.follow_direction = 0.0;
+        let style = layer_render::DabStyle::for_brush(&b, StrokeTool::Brush);
+        let theta = 0.85_f32;
+        let mut dab = crate::tests::test_dab([128., 128.], [0.2, 0.3, 0.8, 1.0], b.flow);
+        dab.contact[0] = 0.7;
+        dab.rotation = [theta.cos(), theta.sin()];
+        dab.live.wash_tip = layer_core::StrokeInkTip::ANGLE;
+        let live = wet::StrokeRecord::open(&dab, &style, CellPitch::Fine).0.advance(&dab, &style).unwrap().0;
+        assert!((live.chisel[0] - theta.cos()).abs() < 1e-5 && (live.chisel[1] - theta.sin()).abs() < 1e-5, "{preset:?}");
+    }
+
+    for tip in WatercolorTip::ALL {
+        let mut b = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+        b.shape.watercolor_tip = tip;
+        b.hardness = 0.9;
+        let style = layer_render::DabStyle::for_brush(&b, StrokeTool::Brush);
+        let mut d0 = crate::tests::test_dab([128., 128.], [0.2, 0.3, 0.8, 1.0], b.flow);
+        d0.contact[0] = 0.7;
+        d0.hardness = 0.9;
+        let (mut rec, init, _) = wet::StrokeRecord::open(&d0, &style, CellPitch::Fine);
+        let g0 = rec.advance(&d0, &style).unwrap().0;
+        assert_eq!(g0.sharpness, 0.0);
+        assert_eq!(g0.words()[23].to_bits(), 0.0_f32.to_bits(), "{tip:?}: unchanged writes +0.0");
+        assert!((init.phys[3] - (1.5 + 2.5 * 0.9)).abs() < 1e-5);
+        let mut d1 = d0;
+        d1.center.x += 4.0;
+        d1.motion = [4.0, 0.0];
+        d1.hardness = 0.1;
+        d1.live.wash_tip = layer_core::StrokeInkTip::HARDNESS;
+        let g1 = rec.advance(&d1, &style).unwrap().0;
+        let want = 1.5 + 2.5 * 0.1;
+        assert!((g1.sharpness - want).abs() < 1e-5 && (g1.words()[23] + want).abs() < 1e-5, "{tip:?}: override writes negative sharpness");
+
+        let mut f0 = d0;
+        f0.hardness = 0.2;
+        f0.live.wash_tip = layer_core::StrokeInkTip::HARDNESS;
+        let (mut frec, _, _) = wet::StrokeRecord::open(&f0, &style, CellPitch::Fine);
+        let fg0 = frec.advance(&f0, &style).unwrap().0;
+        assert!((fg0.words()[23] + (1.5 + 2.5 * 0.2)).abs() < 1e-5);
+        let mut f1 = d0;
+        f1.center.x += 4.0;
+        f1.motion = [4.0, 0.0];
+        f1.hardness = 0.9;
+        f1.live.wash_tip = 0;
+        let fg1 = frec.advance(&f1, &style).unwrap().0;
+        assert!((fg1.words()[23] + (1.5 + 2.5 * 0.9)).abs() < 1e-5, "{tip:?}: first-dab live hardness keeps per-print return sharpness");
     }
 }
 
@@ -11150,6 +11217,250 @@ fn live_wash_size_compact_tip_word_edge_scale_and_packet_cuts() {
                 assert!(max_diff < 1e-4, "shear={shear}: scalar and ribbon must match on mixed compact_radius, max_diff={max_diff}");
             }
         }
+    }
+
+    let make_tip = |x: f32, r_px: [f32; 2], rot: [f32; 2], hardness: f32, motion: [f32; 2], flow: f32, wash_tip: u8| {
+        let mut d = crate::tests::test_dab([x, 128.0], [0.04, 0.04, 0.95, 1.0], flow);
+        d.radii = r_px;
+        d.rotation = rot;
+        d.hardness = hardness;
+        d.motion = motion;
+        d.contact = [0.7, 0.0, 0.0, 0.0];
+        d.previous_contact = [1.0 / 240.0, 0.7, 0.0, 0.0];
+        d.live = DabLive { wash_tip, ..Default::default() };
+        d
+    };
+    let span_breaks = |b: &layer_core::BrushSnapshot, pitch: CellPitch, d0: layer_render::Dab, d1: layer_render::Dab, d2: layer_render::Dab| {
+        let style = DabStyle::for_brush(b, StrokeTool::Brush);
+        let (mut rec, _, _) = super::wet::StrokeRecord::open(&d0, &style, pitch);
+        let g0 = rec.advance(&d0, &style).unwrap().0;
+        let g1 = rec.advance(&d1, &style).unwrap().0;
+        let g2 = rec.advance(&d2, &style).unwrap().0;
+        let mut out = Vec::new();
+        rec.admit(g0, &mut out);
+        rec.admit(g1, &mut out);
+        rec.admit(g2, &mut out);
+        rec.release(&mut out);
+        out.len()
+    };
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let step = 0.1 * pitch.cell_pixels() as f32;
+        let r_b = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+        let f_b = layer_core::default_brush(DefaultBrushPreset::FlatWash);
+        let flat_same = span_breaks(&f_b, pitch,
+            make_tip(64.0, [24.0, 24.0], [1.0, 0.0], 0.8, [0.0, 0.0], f_b.flow, 0),
+            make_tip(64.0 + step, [24.0, 24.0], [1.0, 0.0], 0.8, [step, 0.0], f_b.flow, 0),
+            make_tip(64.0 + 2.0 * step, [24.0, 24.0], [1.0, 0.0], 0.8, [step, 0.0], f_b.flow, 0),
+        );
+        assert_eq!(flat_same, 2, "{pitch:?}: unchanged wash joins consecutive steps");
+        let small_ang = 0.05_f32;
+        let flat_rot = span_breaks(&f_b, pitch,
+            make_tip(64.0, [24.0, 24.0], [1.0, 0.0], 0.8, [0.0, 0.0], f_b.flow, 0),
+            make_tip(64.0 + step, [24.0, 24.0], [small_ang.cos(), small_ang.sin()], 0.8, [step, 0.0], f_b.flow, layer_core::StrokeInkTip::ANGLE),
+            make_tip(64.0 + 2.0 * step, [24.0, 24.0], [(2.0 * small_ang).cos(), (2.0 * small_ang).sin()], 0.8, [step, 0.0], f_b.flow, layer_core::StrokeInkTip::ANGLE),
+        );
+        assert_eq!(flat_rot, 3, "{pitch:?}: small live chisel angle change breaks span");
+        let round_asp = span_breaks(&r_b, pitch,
+            make_tip(64.0, [24.0, 24.0], [1.0, 0.0], 0.8, [0.0, 0.0], r_b.flow, 0),
+            make_tip(64.0 + step, [24.0, 22.0], [1.0, 0.0], 0.8, [step, 0.0], r_b.flow, layer_core::StrokeInkTip::ASPECT),
+            make_tip(64.0 + 2.0 * step, [24.0, 20.0], [1.0, 0.0], 0.8, [step, 0.0], r_b.flow, layer_core::StrokeInkTip::ASPECT),
+        );
+        assert_eq!(round_asp, 3, "{pitch:?}: small live roundness change breaks span");
+        let round_edge = span_breaks(&r_b, pitch,
+            make_tip(64.0, [24.0, 24.0], [1.0, 0.0], 0.8, [0.0, 0.0], r_b.flow, 0),
+            make_tip(64.0 + step, [24.0, 24.0], [1.0, 0.0], 0.4, [step, 0.0], r_b.flow, layer_core::StrokeInkTip::HARDNESS),
+            make_tip(64.0 + 2.0 * step, [24.0, 24.0], [1.0, 0.0], 0.8, [step, 0.0], r_b.flow, 0),
+        );
+        assert_eq!(round_edge, 3, "{pitch:?}: live edge softness and return break span");
+    }
+
+    let tiles = [[0, 0], [1, 0]];
+    for (pitch, native, symmetry, shear, ridge) in [
+        (CellPitch::Fine, false, false, 1.0_f32, 1.0_f32),
+        (CellPitch::Fine, true, true, 0.0_f32, 1.0_f32),
+        (CellPitch::Coarse, false, false, 1.0_f32, 0.0_f32),
+    ] {
+        let mut b = layer_core::default_brush(DefaultBrushPreset::FlatWash);
+        b.diameter = if native { 10.0 } else { 40.0 };
+        b.hardness = 0.9;
+        b.shape.follow_direction = 0.0;
+        if let Some(c) = &mut b.contact {
+            c.hair_drag = shear;
+            c.ridge = ridge;
+        }
+        let mut style = DabStyle::for_brush(&b, StrokeTool::Brush);
+        if symmetry {
+            style.symmetry = Some(layer_render::DabSymmetry {
+                guide: layer_core::Symmetry {
+                    center: layer_core::Point { x: 256.0, y: 128.0 },
+                    axis: layer_core::Point { x: 0.0, y: 1.0 },
+                    mode: layer_core::SymmetryMode::Mirror,
+                    sections: 2,
+                },
+                placed: false,
+            });
+        }
+        let rad = b.diameter * 0.5;
+        let a1 = 0.6_f32;
+        let a2 = 1.2_f32;
+        let raw = [
+            make_tip(120.0, [rad, rad], [1.0, 0.0], 0.9, [0.0, 0.0], b.flow, 0),
+            make_tip(124.0, [rad, rad], [a1.cos(), a1.sin()], 0.2, [4.0, 0.0], b.flow, layer_core::StrokeInkTip::ANGLE | layer_core::StrokeInkTip::HARDNESS),
+            make_tip(128.0, [rad, rad], [a2.cos(), a2.sin()], 0.05, [4.0, 0.0], b.flow, layer_core::StrokeInkTip::ANGLE | layer_core::StrokeInkTip::HARDNESS),
+            make_tip(132.0, [rad, rad], [1.0, 0.0], 0.9, [4.0, 0.0], b.flow, 0),
+        ];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(&raw[0], &style, pitch);
+        let seq: Vec<_> = raw.iter().map(|d| rec.advance(d, &style).unwrap().0).collect();
+        if native { assert!(seq.iter().all(|d| d.native_contact)); }
+        let mut scalar = h.layer_at_pitch(pitch, &tiles, [512, 256]);
+        let mut ribbon = h.layer_at_pitch(pitch, &tiles, [512, 256]);
+        let mut ribbon_cut = h.layer_at_pitch(pitch, &tiles, [512, 256]);
+        h.run_with_uploads(|e, u| {
+            scalar.open_brush(e, u, 0, &init, tip).unwrap();
+            scalar.inject_stroke(e, u, 0, &seq, false, false).unwrap();
+        });
+        h.run_with_uploads(|e, u| {
+            ribbon.open_brush(e, u, 0, &init, tip).unwrap();
+            ribbon.inject_stroke(e, u, 0, &seq, true, true).unwrap();
+        });
+        h.run_with_uploads(|e, u| {
+            ribbon_cut.open_brush(e, u, 0, &init, tip).unwrap();
+            ribbon_cut.inject_stroke(e, u, 0, &seq[..2], true, true).unwrap();
+            ribbon_cut.inject_stroke(e, u, 0, &seq[2..], true, true).unwrap();
+        });
+        for &tile in &tiles {
+            let ss = h.tile_rgba(&scalar, 0, tile);
+            let rs = h.tile_rgba(&ribbon, 0, tile);
+            let rc = h.tile_rgba(&ribbon_cut, 0, tile);
+            assert_eq!(rs, rc, "pitch={pitch:?} native={native} sym={symmetry}: packet cut matches single packet");
+            let max_diff = ss.iter().zip(&rs).flat_map(|(a, b)| (0..4).map(move |k| (a[k] - b[k]).abs())).fold(0.0_f32, f32::max);
+            assert!(max_diff < 1e-4, "pitch={pitch:?} native={native} sym={symmetry}: scalar vs ribbon diff={max_diff}");
+        }
+    }
+
+    let mut soft_b = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    soft_b.diameter = 48.0;
+    soft_b.hardness = 0.0;
+    let soft_style = DabStyle::for_brush(&soft_b, StrokeTool::Brush);
+    let mut hard_b = soft_b.clone();
+    hard_b.hardness = 1.0;
+    let hard_style = DabStyle::for_brush(&hard_b, StrokeTool::Brush);
+    let soft_d = make_tip(128.0, [24.0, 24.0], [1.0, 0.0], 0.0, [0.0, 0.0], soft_b.flow, 0);
+    let live_soft_d = make_tip(128.0, [24.0, 24.0], [1.0, 0.0], 0.0, [0.0, 0.0], hard_b.flow, layer_core::StrokeInkTip::HARDNESS);
+    let (mut fix_rec, fix_init, fix_tip) = super::wet::StrokeRecord::open(&soft_d, &soft_style, CellPitch::Fine);
+    let fix_g = fix_rec.advance(&soft_d, &soft_style).unwrap().0;
+    let (mut live_rec, live_init, live_tip) = super::wet::StrokeRecord::open(&live_soft_d, &hard_style, CellPitch::Fine);
+    let live_g = live_rec.advance(&live_soft_d, &hard_style).unwrap().0;
+    let mut l_fix = h.layer_in(&[[0, 0]], [256, 256]);
+    let mut l_live = h.layer_in(&[[0, 0]], [256, 256]);
+    h.run_with_uploads(|e, u| {
+        l_fix.open_brush(e, u, 0, &fix_init, fix_tip).unwrap();
+        l_fix.inject_stroke(e, u, 0, &[fix_g], true, true).unwrap();
+        l_live.open_brush(e, u, 0, &live_init, live_tip).unwrap();
+        l_live.inject_stroke(e, u, 0, &[live_g], true, true).unwrap();
+    });
+    assert_eq!(h.tile_rgba(&l_fix, 0, [0, 0]), h.tile_rgba(&l_live, 0, [0, 0]), "live soft edge matches fixed soft edge identically");
+
+    {
+        use layer_core::{Document, StrokeInk};
+        use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ViewTransform, input_queue};
+        use layer_render::CanvasRenderer;
+        let extent = [256, 256];
+        let red = [0.95, 0.08, 0.08, 1.0];
+        let mut paint_b = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+        paint_b.diameter = 48.0;
+        paint_b.color_rgba_linear = red;
+        paint_b.stabilization.strength = 0.0;
+        let mut cw = layer_core::default_brush(DefaultBrushPreset::ClearWater);
+        cw.diameter = 48.0;
+        cw.hardness = 1.0;
+        cw.aspect = 1.0;
+        cw.stabilization.strength = 0.0;
+        let cw_down = StrokeInk::from_brush(&cw);
+        let run_clear = |change: Option<layer_core::StrokeInkTip>| -> Vec<[f32; 4]> {
+            let doc = Document::new(
+                layer_core::PortableId::random(),
+                extent[0],
+                extent[1],
+                layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+            );
+            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+            r.set_working_layer(doc.working.occurrence);
+            let mut init = crate::test_support::packet(doc.scene(), extent);
+            init.composite_all = true;
+            crate::test_support::submit_settled(&mut r, init);
+            let style = DabStyle::for_brush(&paint_b, StrokeTool::Brush);
+            let damage = layer_core::Rect { min: layer_core::Point { x: 1.0, y: 1.0 }, max: layer_core::Point { x: 12.0, y: 12.0 } };
+            let probe_batches = [crate::test_support::dab_batch(doc.drawing_target().unwrap(), style, damage)];
+            let probe = layer_render::FramePacket { dab_batches: &probe_batches, ..crate::test_support::packet(doc.scene(), extent) };
+            let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+            while !r.raster_dependencies_ready(probe, None) {
+                r.poll_startup().unwrap();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let (mut inp, consumer) = input_queue(64);
+            let mut eng = CanvasEngine::new(r, doc, consumer, crate::test_support::view(extent), ViewTransform::IDENTITY).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(paint_b.clone()).unwrap();
+            let settle_wet = |eng: &mut CanvasEngine<WgpuRasterizer>, clk: &mut u64| {
+                let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+                while eng.is_wet() || eng.wet_refresh_pending() || eng.has_pending_document_edits()
+                    || eng.backend().next_frame() == layer_render::FrameDemand::Work
+                {
+                    assert!(std::time::Instant::now() < deadline, "wet stroke did not settle");
+                    *clk += 16_000_000;
+                    eng.render_frame_at(*clk).unwrap();
+                    eng.backend_mut().wait_idle().unwrap();
+                }
+            };
+            let mut clk = 1_000_000_000_u64;
+            eng.render_frame_at(clk).unwrap();
+            eng.backend_mut().wait_idle().unwrap();
+            let clean_paper = crate::scene::scale::tests::display_pixels(eng.backend());
+            for (seq, ph, pos) in [(1, PenPhase::Down, [60.0, 128.0]), (2, PenPhase::Move, [180.0, 128.0]), (3, PenPhase::Up, [196.0, 128.0])] {
+                clk += 8_333_333;
+                let ev = PenEvent { timestamp_ns: clk, pressure: 0.9, ..crate::test_support::pen(seq, ph, pos, SampleFlags::PRIMARY) };
+                if ph == PenPhase::Down { eng.capture_queued_contact(ev); }
+                inp.push(ev).unwrap();
+                eng.render_frame_at(clk).unwrap();
+                eng.backend_mut().wait_idle().unwrap();
+            }
+            assert!(eng.is_wet());
+
+            eng.set_brush(cw.clone()).unwrap();
+            for (seq, ph, pos, tip) in [
+                (10, PenPhase::Down, [128.0, 70.0], None),
+                (11, PenPhase::Move, [128.0, 128.0], change),
+                (12, PenPhase::Up, [128.0, 186.0], None),
+            ] {
+                clk += 8_333_333;
+                let ev = PenEvent { timestamp_ns: clk, pressure: 0.9, ..crate::test_support::pen(seq, ph, pos, SampleFlags::PRIMARY) };
+                if ph == PenPhase::Down { eng.capture_queued_contact(ev); }
+                inp.push(ev).unwrap();
+                if let Some(t) = tip { eng.queue_ink_change(ev, StrokeInk { tip: t, ..cw_down }); }
+                eng.render_frame_at(clk).unwrap();
+                eng.backend_mut().wait_idle().unwrap();
+            }
+            settle_wet(&mut eng, &mut clk);
+            let after_cw = crate::scene::scale::tests::display_pixels(eng.backend());
+
+            assert!(eng.undo().unwrap());
+            settle_wet(&mut eng, &mut clk);
+            assert!(eng.undo().unwrap());
+            settle_wet(&mut eng, &mut clk);
+            clk += 16_000_000;
+            eng.render_frame_at(clk).unwrap();
+            eng.backend_mut().wait_idle().unwrap();
+            let after_undo = crate::scene::scale::tests::display_pixels(eng.backend());
+            let undo_diff = after_undo.iter().zip(&clean_paper).flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs())).fold(0.0_f32, f32::max);
+            assert!(undo_diff < 1e-4, "Undo after ClearWater tip settlement restores clean paper: {undo_diff}");
+            after_cw
+        };
+        let plain_cw = run_clear(None);
+        let live_cw = run_clear(Some(layer_core::StrokeInkTip { mask: layer_core::StrokeInkTip::ASPECT | layer_core::StrokeInkTip::HARDNESS, aspect: 4.0, hardness: 0.0, ..Default::default() }));
+        let cw_diff = plain_cw.iter().zip(&live_cw).flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs())).fold(0.0_f32, f32::max);
+        assert!(cw_diff > 1e-3, "live ClearWater roundness and soft edge changes water redistribution over existing paint: {cw_diff}");
     }
 }
 

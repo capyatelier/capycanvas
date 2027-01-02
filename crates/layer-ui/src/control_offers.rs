@@ -1502,6 +1502,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let place = if working {
             if id == "size" { EditPlaces::SIZE } else { EditPlaces::STRENGTH }
         } else {
+            if b.execution == layer_core::BrushExecution::Watercolor && (erasing || self.paints_coverage()) { return None; }
             EditPlaces::for_tip_bit(crate::session::deferred_edits::brush_live_tip_bit(&b, id))?
         };
         if self.brush_tip_link_origin(&b, preset, id, surface).is_some()

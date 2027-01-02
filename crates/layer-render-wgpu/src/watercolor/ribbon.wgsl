@@ -160,7 +160,7 @@ fn ribbon_dab_distance_buf(bslot: u32, i: u32, pos: vec2<f32>, scale: f32) -> f3
 }
 
 fn ribbon_eval_shape_buf(bslot: u32, i: u32, pos: vec2<f32>, bump: f32) -> vec2<f32> {
-    let sharp = brush_records[bslot].phys.w;
+    let sharp = select(brush_records[bslot].phys.w, -ribbon_meta.dabs[i].chisel.w, ribbon_meta.dabs[i].chisel.w < 0.0);
     let g = ribbon_meta.dabs[i].geom;
     if brush_records[bslot].aux_p.z == 0.0 {
         return round_teardrop(pos - ribbon_meta.dabs[i].pos.xy, ribbon_meta.dabs[i].dir.xy, g.x, g.y, g.z, g.w, bump, sharp);
