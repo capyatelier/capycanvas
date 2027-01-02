@@ -748,7 +748,9 @@ pub fn is_live_edit_eligible(
 }
 
 pub(crate) fn live_dab_is_fed(style: &DabStyle, dab: &Dab) -> bool {
-    if style.contact.is_some_and(|c| c.dry.is_some()) {
+    if style.execution == BrushExecution::Watercolor && style.mode == layer_render::DabMode::Paint {
+        dab.contact[0] > 0.0 && dab.flow > 0.0 && layer_render::watercolor_dab_load(style, dab) > 0.0
+    } else if style.contact.is_some_and(|c| c.dry.is_some()) {
         dab.contact[0] > 0.0 && dab.color_rgba_linear[3] > 0.0
     } else {
         layer_render::stamp_dab_is_fed(style.rendering.accumulation, dab)

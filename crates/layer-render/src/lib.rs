@@ -1593,6 +1593,11 @@ pub fn stamp_dab_is_fed(rule: layer_core::BrushAccumulation, dab: &Dab) -> bool 
     eff_flow > 0.0 && cap > 0.0
 }
 
+pub fn watercolor_dab_load(style: &DabStyle, dab: &Dab) -> f32 {
+    let amount = dab.live.base_strength().unwrap_or(style.wet_mix.amount_of_paint);
+    (dab.color_rgba_linear[3] * style.opacity * amount * style.wet_mix.density * (1.0 - style.wet_mix.dilution)).max(0.0)
+}
+
 fn stamp_thinnest_drawn(style: &DabStyle, display_shift: u32) -> f32 {
     let pixel = (1u32 << display_shift) as f32;
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);

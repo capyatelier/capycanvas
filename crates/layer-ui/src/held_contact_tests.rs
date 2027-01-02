@@ -5103,3 +5103,110 @@ fn bubble_rings_feed_live_dry_stroke_independently_across_cancel_and_rename_repl
         }
     }
 }
+
+#[test]
+fn queued_wash_uses_prepared_brush_and_down_load() {
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let blue = [0.1, 0.1, 0.9, 1.0];
+    let green = [0.1, 0.85, 0.15, 1.0];
+    let srgb = layer_core::color::RgbSpace::Srgb;
+    let lin = |rgba: [f32; 4]| layer_core::color::RgbColor::new(srgb, rgba).unwrap().linear_in(srgb).unwrap();
+
+    for strength_first in [true, false] {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: red }).unwrap();
+        let down_strength = 0.25_f32;
+        let next_strength = 0.85_f32;
+        let down_amount = layer_core::watercolor_paint_amount(down_strength);
+        let next_amount = layer_core::watercolor_paint_amount(next_strength);
+        s.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: down_strength }).unwrap();
+        let prepared = s.engine.configured_brush().clone();
+        s.renderer_mut().ready_brush = Some(prepared);
+        settle(&mut s);
+
+        pen_at(&mut s, 1, PenPhase::Down, [100., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [160., 120.]);
+        pen_at(&mut s, 3, PenPhase::Up, [200., 120.]);
+        s.frame(20_000_000, 20_000_000).unwrap();
+
+        s.renderer_mut().settling = true;
+        s.renderer_mut().painting_unready = true;
+        invoke(&mut s, CommandId::Undo);
+        if strength_first {
+            s.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: next_strength }).unwrap();
+        } else {
+            s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+        }
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
+        if strength_first {
+            s.dispatch(UiAction::SetColor { rgba: blue }).unwrap();
+        } else {
+            s.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: next_strength }).unwrap();
+        }
+        pen_at(&mut s, 11, PenPhase::Move, [240., 220.]);
+        pen_at(&mut s, 12, PenPhase::Up, [300., 220.]);
+        assert!(s.holding_input());
+
+        s.renderer_mut().settling = false;
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        assert!(s.deferred_edits.is_empty() && !s.holding_input(), "strength_first={strength_first}: queues must drain");
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        assert!(dabs.len() >= 2, "strength_first={strength_first}: stroke B must emit dabs");
+        let first = dabs.first().unwrap();
+        let last = dabs.last().unwrap();
+        let expected_down_rgb = if strength_first { lin(red) } else { lin(blue) };
+        let expected_down_amt = if strength_first { next_amount } else { down_amount };
+        let b_style = &s.renderer_mut().canvas_batches.first().unwrap().1;
+        assert!((b_style.wet_mix.amount_of_paint - expected_down_amt).abs() < 1e-4,
+            "strength_first={strength_first}: B opening style amount {} vs {expected_down_amt}", b_style.wet_mix.amount_of_paint);
+        assert!((first.color_rgba_linear[0] - expected_down_rgb[0]).abs() < 1e-3 && (first.color_rgba_linear[2] - expected_down_rgb[2]).abs() < 1e-3,
+            "strength_first={strength_first}: first dab color {:?} vs {expected_down_rgb:?}", first.color_rgba_linear);
+        assert_eq!(first.live.base_strength(), None, "strength_first={strength_first}: first dab uses Down load");
+        assert!((last.color_rgba_linear[2] - lin(blue)[2]).abs() < 1e-3, "strength_first={strength_first}: last dab blue");
+        if strength_first {
+            assert_eq!(last.live.base_strength(), None);
+        } else {
+            assert!((last.live.base_strength().unwrap() - next_amount).abs() < 1e-4, "strength_first={strength_first}: last dab load {next_amount}, got {:?}", last.live.base_strength());
+        }
+
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        pen_at(&mut s, 20, PenPhase::Down, [120., 300.]);
+        pen_at(&mut s, 21, PenPhase::Up, [140., 300.]);
+        settle(&mut s);
+        let next_down = s.renderer_mut().recorded_dabs[0];
+        let next_style = &s.renderer_mut().canvas_batches.first().unwrap().1;
+        assert!((next_style.wet_mix.amount_of_paint - next_amount).abs() < 1e-4,
+            "strength_first={strength_first}: next stroke opening amount {} vs {next_amount}", next_style.wet_mix.amount_of_paint);
+        assert_eq!(next_down.live.base_strength(), None);
+        assert!((next_down.color_rgba_linear[2] - lin(blue)[2]).abs() < 1e-3);
+    }
+
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    invoke(&mut s, CommandId::EditLastStroke);
+    s.dispatch(UiAction::SetColor { rgba: red }).unwrap();
+    pen_at(&mut s, 1, PenPhase::Down, [100., 100.]);
+    s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.4 }).unwrap();
+    pen_at(&mut s, 2, PenPhase::Move, [200., 100.]);
+    pen_at(&mut s, 3, PenPhase::Up, [220., 100.]);
+    settle(&mut s);
+    assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+
+    s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    let undo_before_wash = s.engine.undo_len();
+    pen_at(&mut s, 10, PenPhase::Down, [100., 220.]);
+    s.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: 0.9 }).unwrap();
+    s.dispatch(UiAction::SetColor { rgba: green }).unwrap();
+    pen_at(&mut s, 11, PenPhase::Move, [220., 220.]);
+    pen_at(&mut s, 12, PenPhase::Up, [260., 220.]);
+    settle(&mut s);
+    assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke, "wash stroke invalidates previous editable dry line");
+    assert_eq!(s.engine.undo_len(), undo_before_wash + 1);
+    assert!((s.state.tool_settings.iter().find(|f| f.id == "watercolor_strength").unwrap().value - 0.9).abs() < 1e-4);
+}

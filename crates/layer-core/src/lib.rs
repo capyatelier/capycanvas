@@ -2847,7 +2847,11 @@ fn mix_encoded_rgba(a: [f32; 4], b: [f32; 4], t: f32, space: color::RgbSpace) ->
 
 impl StrokeInk {
     pub fn from_brush(brush: &BrushSnapshot) -> Self {
-        let flow = if brush.execution == BrushExecution::Liquify { brush.deform.strength } else { brush.flow };
+        let flow = match brush.execution {
+            BrushExecution::Liquify => brush.deform.strength,
+            BrushExecution::Watercolor => brush.wet_mix.amount_of_paint,
+            _ => brush.flow,
+        };
         Self {
             diameter: brush.resolved_diameter(), flow: flow.clamp(0.0, 1.0),
             color: brush.color_rgba_linear, secondary: brush.color_dynamics.secondary_color_rgba_linear,

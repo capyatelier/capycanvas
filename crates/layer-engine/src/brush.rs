@@ -3080,7 +3080,8 @@ impl DabGenerator {
             brush.supports_native_stamp_grain(), Some(grain), true, false, brush.rendering.accumulation, false,
         ));
         let contact_grain = !one_sided && grain_eligibility.is_some_and(|eg| eg.contact);
-        let base_flow = if liquify { brush.flow.clamp(0.0, 1.0) } else { self.local_flow(point.base_ink, brush) };
+        let watercolor = brush.execution == layer_core::BrushExecution::Watercolor;
+        let base_flow = if liquify || watercolor { brush.flow.clamp(0.0, 1.0) } else { self.local_flow(point.base_ink, brush) };
         let live_silent = brush.is_stamp() && self.is_live_silent(point.base_ink, brush);
         let (strength, opacity, grad_tilt, grain_tilt, bleed) =
             if one_sided {
@@ -3162,8 +3163,12 @@ impl DabGenerator {
         } else {
             Default::default()
         };
-        if self.child_ink.is_none() && brush.mixes_stamp_paint() && base_flow != brush.flow.clamp(0.0, 1.0) {
-            live.strength = base_flow;
+        if self.child_ink.is_none() {
+            if brush.mixes_stamp_paint() && base_flow != brush.flow.clamp(0.0, 1.0) {
+                live.strength = base_flow;
+            } else if watercolor && let Some(ink) = point.base_ink && ink.flow != brush.wet_mix.amount_of_paint.clamp(0.0, 1.0) {
+                live.strength = ink.flow;
+            }
         }
         let dab = Dab {
             center,

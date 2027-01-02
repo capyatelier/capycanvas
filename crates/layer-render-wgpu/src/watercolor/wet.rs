@@ -325,8 +325,8 @@ impl StrokeRecord {
         }
         self.p_prev = p;
 
-        let [cr, cg, cb, alpha] = dab.color_rgba_linear;
-        let load = (alpha * style.opacity * style.wet_mix.amount_of_paint * style.wet_mix.density * (1.0 - style.wet_mix.dilution)).max(0.0);
+        let [cr, cg, cb, _] = dab.color_rgba_linear;
+        let load = layer_render::watercolor_dab_load(style, dab);
         let absorbance = [cr, cg, cb].map(|c| -c.clamp((-5f32).exp(), 1.0).ln() * load);
 
         let round = self.tip_shape == 0;

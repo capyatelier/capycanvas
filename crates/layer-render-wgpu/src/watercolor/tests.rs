@@ -10802,3 +10802,69 @@ fn ordered_indirect_bounds_cover_every_gpu_launched_dimension() {
     let zero_b = layer.indirect_bounds(&dab, &slots, true).expect("zero exchange bounds");
     assert_eq!((zero_b.chunks[0].contact, zero_b.chunks[0].suction, zero_b.chunks[0].ridge, zero_b.total_contact, zero_b.total_ridge), (1, 1, 1, 1, 1));
 }
+
+#[test]
+fn live_wash_strength_zero_water_and_pigment_load_across_wet_paint() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::{DabLive, DabStyle};
+
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let mut layer = h.layer_in(&tiles, [512, 256]);
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 48.0;
+    brush.wet_mix.amount_of_paint = 0.5;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+
+    let make = |x: f32, color: [f32; 4], strength: f32| {
+        let mut d = crate::tests::test_dab([x, 128.0], color, brush.flow);
+        d.radii = [24.0, 24.0];
+        d.contact = [1.0, 0.0, 0.0, 0.0];
+        d.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+        d.live = DabLive { strength, ..Default::default() };
+        d
+    };
+    let d_zero = make(64.0, [0.95, 0.04, 0.04, 1.0], 0.0);
+    let d_half = make(192.0, [0.04, 0.04, 0.95, 1.0], 0.5);
+    let d_full = make(384.0, [0.04, 0.04, 0.95, 1.0], 1.0);
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(&d_zero, &style, CellPitch::Fine);
+    let g_zero = rec.advance(&d_zero, &style).unwrap().0;
+    let g_half = rec.advance(&d_half, &style).unwrap().0;
+    let g_full = rec.advance(&d_full, &style).unwrap().0;
+    assert_eq!(g_zero.absorbance, [0.0; 3], "zero live strength must deposit zero pigment");
+    assert!(g_zero.exchange_rate > 0.0, "zero live strength must keep positive water exchange");
+    assert!((g_full.absorbance[0] - 2.0 * g_half.absorbance[0]).abs() < 1e-4, "live strength 1.0 must double load of 0.5");
+
+    h.run_with_uploads(|encoder, uploads| {
+        layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+        layer.inject_stroke(encoder, uploads, 0, &[g_zero], false, false).unwrap();
+        layer.inject_stroke(encoder, uploads, 0, &[g_half], false, false).unwrap();
+        layer.inject_stroke(encoder, uploads, 0, &[g_full], false, false).unwrap();
+    });
+    let st0 = h.tile_rgba(&layer, 0, [0, 0]);
+    let st1 = h.tile_rgba(&layer, 0, [1, 0]);
+    let zero_cell = st0[32 * 64 + 16];
+    let half_cell = st0[32 * 64 + 48];
+    let full_cell = st1[32 * 64 + 32];
+    assert!(zero_cell[0] > 0.05, "zero live strength must still exchange water onto paper: {zero_cell:?}");
+    assert!(zero_cell[1] < 1e-5 && zero_cell[2] < 1e-5 && zero_cell[3] < 1e-5, "zero live strength must deposit no pigment: {zero_cell:?}");
+    assert!(full_cell[1] > half_cell[1] * 1.5, "live strength 1.0 must deposit more blue pigment than 0.5: half={half_cell:?} full={full_cell:?}");
+
+    let mut wet_layer = h.layer_in(&tiles, [512, 256]);
+    let d_wet_red = make(192.0, [0.95, 0.04, 0.04, 1.0], 0.8);
+    let d_over_blue = make(192.0, [0.04, 0.04, 0.95, 1.0], 0.8);
+    let (mut wrec, winit, wtip) = super::wet::StrokeRecord::open(&d_wet_red, &style, CellPitch::Fine);
+    let g_red = wrec.advance(&d_wet_red, &style).unwrap().0;
+    let g_over_blue = wrec.advance(&d_over_blue, &style).unwrap().0;
+    h.run_with_uploads(|encoder, uploads| {
+        wet_layer.open_brush(encoder, uploads, 0, &winit, wtip).unwrap();
+        wet_layer.inject_stroke(encoder, uploads, 0, &[g_red], false, false).unwrap();
+    });
+    let red_before = h.tile_rgba(&wet_layer, 0, [0, 0])[32 * 64 + 48];
+    assert!(red_before[3] > 3.0 * red_before[1], "wet red base must have high B absorbance: {red_before:?}");
+    h.run_with_uploads(|encoder, uploads| {
+        wet_layer.inject_stroke(encoder, uploads, 0, &[g_over_blue], false, false).unwrap();
+    });
+    let mixed = h.tile_rgba(&wet_layer, 0, [0, 0])[32 * 64 + 48];
+    assert!(mixed[1] > red_before[1] * 4.0 && mixed[3] > 0.05, "blue over wet red must add R absorbance while keeping wet red: before={red_before:?} after={mixed:?}");
+}

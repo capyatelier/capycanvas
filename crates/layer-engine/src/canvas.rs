@@ -238,6 +238,7 @@ struct ActiveStroke {
     live_contact: Option<crate::live_edit::LiveContactMetadata>,
     live_provisional: Option<crate::live_edit::ProvisionalLiveContact>,
     raw_tool: StrokeTool,
+    wash_on_mask: bool,
     tool_is_pen: bool,
     effective_tilt: bool,
     input_scale: f32,
@@ -255,6 +256,9 @@ fn accepts_live_strength(brush: &BrushSnapshot, tool: StrokeTool, mask: bool) ->
 
 impl ActiveStroke {
     fn accepts_live_ink(&self) -> bool {
+        if self.room.watercolor {
+            return self.brush.wet_mix.dilution < 1.0;
+        }
         if self.brush.is_stamp() {
             return self.brush.execution == BrushExecution::Dry
                 && self.brush.transport.is_none()
@@ -283,15 +287,26 @@ impl ActiveStroke {
     }
     fn resolve_live_ink(&self, raw_ink: StrokeInk) -> Option<StrokeInk> {
         if !self.accepts_live_ink() { return None; }
-        let raw_d = if raw_ink.diameter.is_finite() { raw_ink.diameter * self.ink_scale } else { self.brush.resolved_diameter() };
-        let (lower, upper) = self.brush.size_bounds_for(raw_d);
         let sanitize = |raw: [f32; 4], fallback: [f32; 4]| {
             if raw.iter().all(|v| v.is_finite()) { [raw[0], raw[1], raw[2], raw[3].clamp(0.0, 1.0)] } else { fallback }
         };
+        if self.room.watercolor {
+            let down = StrokeInk::from_brush(&self.brush);
+            let mut flow = if raw_ink.flow.is_finite() { raw_ink.flow.clamp(0.0, 1.0) } else { down.flow };
+            if flow != down.flow && flow == layer_core::watercolor_paint_amount(layer_core::watercolor_strength(down.flow)) {
+                flow = down.flow;
+            }
+            return Some(StrokeInk { flow, color: sanitize(raw_ink.color, down.color), ..down });
+        }
+        let raw_d = if raw_ink.diameter.is_finite() { raw_ink.diameter * self.ink_scale } else { self.brush.resolved_diameter() };
+        let (lower, upper) = self.brush.size_bounds_for(raw_d);
         let pigment = self.accepts_live_pigment();
         Some(StrokeInk {
             diameter: raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER),
-            flow: if (!self.brush.is_stamp() || accepts_live_strength(&self.brush, self.tool, matches!(self.target, SourceTarget::Coverage(_)))) && raw_ink.flow.is_finite() {
+            flow: if !self.wash_on_mask
+                && (!self.brush.is_stamp() || accepts_live_strength(&self.brush, self.tool, matches!(self.target, SourceTarget::Coverage(_))))
+                && raw_ink.flow.is_finite()
+            {
                 raw_ink.flow.clamp(0.0, 1.0)
             } else { StrokeInk::from_brush(&self.brush).flow },
             color: if pigment { sanitize(raw_ink.color, self.brush.color_rgba_linear) } else { self.brush.color_rgba_linear },
@@ -5609,7 +5624,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     let down_key = active.down_key;
                     let space = self.editor.document().composition().color.space;
                     let changed = append_ink_change(&mut active.ink_changes, &self.builder, prev, len, &active.brush, next, space);
-                    if changed { self.recording.ink(ordinal, raw_ink); }
+                    if changed {
+                        self.recording.ink(ordinal, if active.room.watercolor { StrokeInk { flow: next.flow, ..raw_ink } } else { raw_ink });
+                    }
                     if active.held_ink.is_some() || active.held_ink_barrier.is_some() || !active.timed_ink_changes.is_empty() || self.dab_generator.timed_schedule().is_some() {
                         active.accepted_real_ink.push_back((len - 1, next, changed));
                     }
@@ -5802,6 +5819,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let mut feedback = self.settings.instant_feedback;
                 let live_eligible_brush =
                     crate::live_edit::is_live_edit_eligible(&brush, raw_tool, Some(target));
+                let wash_on_mask = is_mask && brush.execution == BrushExecution::Watercolor;
                 if is_mask {
                     feedback.enabled = false;
                 }
@@ -5963,6 +5981,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     live_contact: self.settings.live_contact,
                     live_provisional: None,
                     raw_tool,
+                    wash_on_mask,
                     tool_is_pen,
                     effective_tilt,
                     input_scale,
@@ -29440,6 +29459,113 @@ mod tests {
         assert_eq!(eng.undo_len(), undo_before + 1);
         assert!(!pub_rev.failed());
         assert_eq!(eng.document().target_raster(target).unwrap().identity(), pub_rev.identity());
+
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.1, 0.9, 1.0];
+        let red_color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, red).unwrap();
+        let (mut inp2, mut eng2) = engine("watercolor live refusal rest and used color", 512, 256);
+        eng2.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut wb = default_brush(DefaultBrushPreset::WatercolorWash);
+        wb.diameter = 40.0;
+        wb.spacing = 0.5;
+        wb.stabilization.strength = 0.0;
+        wb.taper.mode = layer_core::TaperMode::Off;
+        wb.color_rgba_linear = red;
+        eng2.set_paint_color(red_color);
+        eng2.set_brush(wb.clone()).unwrap();
+        eng2.render_frame().unwrap();
+        let _ = eng2.take_used_colors().count();
+        let t2 = eng2.document().working.target.unwrap();
+
+        let mk_wc = |seq: u64, phase: PenPhase, x: f32, ms: u64| PenEvent {
+            sequence: seq,
+            timestamp_ns: ms * 1_000_000,
+            phase,
+            surface_position: Point { x, y: 128.0 },
+            pressure: 0.8,
+            ..event(seq, phase, x)
+        };
+        let d0 = mk_wc(1, PenPhase::Down, 60.0, 10);
+        eng2.capture_queued_contact(d0);
+        inp2.push(d0).unwrap();
+        let m1 = mk_wc(2, PenPhase::Move, 64.0, 20);
+        inp2.push(m1).unwrap();
+        eng2.render_frame_at(20_000_000).unwrap();
+        let rest_ev = mk_wc(3, PenPhase::Move, 64.0, 30);
+        inp2.push(rest_ev).unwrap();
+        eng2.queue_ink_change(rest_ev, StrokeInk { flow: 0.0, color: blue, ..StrokeInk::from_brush(&wb) });
+        eng2.render_frame_at(30_000_000).unwrap();
+        assert!(eng2.backend().persistent.iter().any(|d| d.live.base_strength() == Some(0.0)), "rest dab must carry zero live strength");
+        assert_eq!(eng2.active_stroke.as_ref().unwrap().last_fed_ink.map(|p| p[0]), Some(red), "zero-load blue rest must not advance last_fed_ink");
+        let m2 = mk_wc(4, PenPhase::Move, 140.0, 40);
+        inp2.push(m2).unwrap();
+        eng2.queue_ink_change(m2, StrokeInk { flow: 0.8, color: blue, ..StrokeInk::from_brush(&wb) });
+        eng2.backend_mut().hold_captures = true;
+        let sid2 = eng2.active_stroke.as_ref().unwrap().id;
+        let prefix_dabs = eng2.backend().persistent.len() as u64;
+        eng2.render_frame_at(40_000_000).unwrap();
+        eng2.backend_mut().refusals.push(layer_render::Refusal { stroke: sid2, drawn: prefix_dabs, hits: 0 });
+        assert!(eng2.refuse_reported_edits().unwrap());
+        let used_refused: Vec<_> = eng2.take_used_colors().collect();
+        assert_eq!(used_refused, vec![red_color], "refused blue tail keeps red as last feeding color");
+
+        eng2.backend_mut().hold_captures = false;
+        eng2.render_frame_at(52_000_000).unwrap();
+        let _ = eng2.undo();
+        eng2.render_frame_at(55_000_000).unwrap();
+        assert!(eng2.undo().unwrap());
+        assert_eq!(eng2.undo_len(), 0);
+        assert!(eng2.redo().unwrap());
+        assert_eq!(eng2.undo_len(), 1);
+        let after_redo_id = eng2.document().target_raster(t2).unwrap().identity();
+
+        eng2.backend_mut().hold_captures = false;
+        let before_r0 = eng2.backend().persistent.len();
+        let r0 = mk_wc(6, PenPhase::Down, 60.0, 60);
+        eng2.capture_queued_contact(r0);
+        inp2.push(r0).unwrap();
+        let r1 = mk_wc(7, PenPhase::Move, 64.0, 70);
+        inp2.push(r1).unwrap();
+        eng2.render_frame_at(70_000_000).unwrap();
+        let r2 = mk_wc(8, PenPhase::Move, 140.0, 80);
+        inp2.push(r2).unwrap();
+        eng2.queue_ink_change(r2, StrokeInk { flow: 0.8, color: blue, ..StrokeInk::from_brush(&wb) });
+        let r3 = mk_wc(9, PenPhase::Up, 180.0, 90);
+        inp2.push(r3).unwrap();
+        eng2.render_frame_at(90_000_000).unwrap();
+        let mut replay_dabs = Vec::new();
+        DabGenerator::generate(eng2.completed_stroke.as_ref().unwrap(), layer_core::color::RgbSpace::Srgb, &mut replay_dabs);
+        assert_eq!(&eng2.backend().persistent[before_r0..], replay_dabs.as_slice(), "split-drain live dabs must match matched-tick replay");
+        let _ = eng2.take_used_colors().count();
+
+        let mut zero_wb = wb.clone();
+        zero_wb.wet_mix.amount_of_paint = 0.0;
+        eng2.set_brush(zero_wb.clone()).unwrap();
+        eng2.backend_mut().hold_captures = false;
+        let z0 = mk_wc(10, PenPhase::Down, 80.0, 100);
+        eng2.capture_queued_contact(z0);
+        inp2.push(z0).unwrap();
+        let z1 = mk_wc(11, PenPhase::Move, 140.0, 120);
+        inp2.push(z1).unwrap();
+        eng2.queue_ink_change(z1, StrokeInk { flow: 0.0, color: blue, ..StrokeInk::from_brush(&zero_wb) });
+        let z2 = mk_wc(12, PenPhase::Up, 180.0, 140);
+        inp2.push(z2).unwrap();
+        eng2.render_frame_at(140_000_000).unwrap();
+        assert_eq!(eng2.take_used_colors().count(), 0, "water-only stroke must record no used color");
+
+        eng2.set_brush(wb.clone()).unwrap();
+        let before_cancel_id = eng2.document().target_raster(t2).unwrap().identity();
+        assert_ne!(before_cancel_id, after_redo_id);
+        let c0 = mk_wc(20, PenPhase::Down, 90.0, 200);
+        eng2.capture_queued_contact(c0);
+        inp2.push(c0).unwrap();
+        let c1 = mk_wc(21, PenPhase::Move, 150.0, 220);
+        inp2.push(c1).unwrap();
+        eng2.queue_ink_change(c1, StrokeInk { flow: 0.9, color: blue, ..StrokeInk::from_brush(&wb) });
+        eng2.render_frame_at(220_000_000).unwrap();
+        inp2.push(mk_wc(22, PenPhase::Cancel, 150.0, 230)).unwrap();
+        eng2.render_frame_at(230_000_000).unwrap();
+        assert_eq!(eng2.document().target_raster(t2).unwrap().identity(), before_cancel_id, "Cancel restores exact pre-stroke state");
     }
 
     #[test]
@@ -31263,6 +31389,218 @@ mod tests {
                         main_dabs.iter().map(|d| d.flow).collect::<Vec<_>>());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn watercolor_live_strength_color_override_return_guide_and_dilution() {
+        let red = [0.9, 0.1, 0.1, 1.0];
+        let blue = [0.1, 0.1, 0.9, 1.0];
+        let srgb = layer_core::color::RgbSpace::Srgb;
+
+        let mut unit_wash = default_brush(DefaultBrushPreset::WatercolorWash);
+        unit_wash.diameter = 32.0;
+        unit_wash.spacing = 0.25;
+        unit_wash.opacity = 1.0;
+        unit_wash.wet_mix.density = 1.0;
+        unit_wash.wet_mix.dilution = 0.0;
+        unit_wash.wet_mix.amount_of_paint = 0.0;
+        unit_wash.color_rgba_linear = red;
+        unit_wash.stabilization.strength = 0.0;
+        unit_wash.taper.mode = layer_core::TaperMode::Off;
+        unit_wash.mappings = Arc::from([]);
+
+        let run_stroke = |brush: &BrushSnapshot, pts: &[(f32, f32, u64, Option<StrokeInk>)], curved: bool| {
+            let (mut input, mut eng) = engine("wc live", 512, 512);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(brush.clone()).unwrap();
+            eng.recording.lock().unwrap().start("wc").unwrap();
+            if curved {
+                let curve = layer_core::GuideCurve::Ellipse {
+                    center: Point { x: 256., y: 256. },
+                    axis_a: Point { x: 100., y: 0. },
+                    axis_b: Point { x: 0., y: 100. },
+                };
+                eng.set_ruler_override(1, layer_core::RulerConstraint::curved(Point { x: pts[0].0, y: pts[0].1 }, curve, Some(0.)));
+            }
+            for (idx, &(x, y, ms, change)) in pts.iter().enumerate() {
+                let phase = if idx == 0 { PenPhase::Down } else if idx + 1 == pts.len() { PenPhase::Up } else { PenPhase::Move };
+                let ev = PenEvent {
+                    sequence: idx as u64 + 1,
+                    timestamp_ns: ms * 1_000_000,
+                    phase,
+                    surface_position: Point { x, y },
+                    pressure: 1.0,
+                    ..event(idx as u64 + 1, phase, x)
+                };
+                if phase == PenPhase::Down { eng.capture_queued_contact(ev); }
+                input.push(ev).unwrap();
+                if let Some(ink) = change { eng.queue_ink_change(ev, ink); }
+            }
+            eng.render_frame_at(pts.last().unwrap().2 * 1_000_000).unwrap();
+            eng.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+            let bytes = eng.recording.lock().unwrap().bytes().unwrap();
+            let dabs = eng.backend().persistent.clone();
+            let stroke = eng.completed_stroke.clone().unwrap();
+            (dabs, stroke, bytes)
+        };
+
+        let down0 = StrokeInk::from_brush(&unit_wash);
+        assert_eq!(down0.flow, 0.0);
+        let one_amt = layer_core::watercolor_paint_amount(1.0);
+        let half_amt = layer_core::watercolor_paint_amount(0.5);
+        let (d01, s01, _) = run_stroke(&unit_wash, &[
+            (100.0, 200.0, 10, None),
+            (200.0, 200.0, 20, Some(StrokeInk { flow: one_amt, ..down0 })),
+            (200.0, 200.0, 30, None),
+        ], false);
+        let mid_dab = d01.iter().min_by(|a, b| (a.center.x - 150.0).abs().total_cmp(&(b.center.x - 150.0).abs())).unwrap();
+        assert!((mid_dab.live.base_strength().unwrap() - 0.5).abs() < 0.06, "0 -> 1 midpoint amount must be ~0.5, got {:?}", mid_dab.live.base_strength());
+        assert_eq!(d01[0].live.base_strength(), None);
+        assert!(d01.iter().all(|d| (d.flow - unit_wash.flow).abs() < 1e-6), "exchange flow stays at brush.flow");
+        assert!(!crate::live_edit::live_dab_is_fed(&DabStyle::for_brush(&unit_wash, StrokeTool::Brush), &d01[0]));
+        assert!(crate::live_edit::live_dab_is_fed(&DabStyle::for_brush(&unit_wash, StrokeTool::Brush), mid_dab));
+        let mut r01 = Vec::new();
+        DabGenerator::generate(&s01, srgb, &mut r01);
+        assert_eq!(d01, r01);
+
+        let (d_half, _, _) = run_stroke(&unit_wash, &[
+            (100.0, 200.0, 10, None),
+            (160.0, 200.0, 20, Some(StrokeInk { flow: half_amt, ..down0 })),
+            (220.0, 200.0, 30, None),
+        ], false);
+        assert!((d_half.last().unwrap().live.base_strength().unwrap() - half_amt).abs() < 1e-5);
+
+        let mut full_wash = unit_wash.clone();
+        full_wash.wet_mix.amount_of_paint = 1.0;
+        let down1 = StrokeInk::from_brush(&full_wash);
+        let (d10, _, _) = run_stroke(&full_wash, &[
+            (100.0, 200.0, 10, None),
+            (200.0, 200.0, 20, Some(StrokeInk { flow: 0.0, ..down1 })),
+            (200.0, 200.0, 30, None),
+        ], false);
+        let mid10 = d10.iter().min_by(|a, b| (a.center.x - 150.0).abs().total_cmp(&(b.center.x - 150.0).abs())).unwrap();
+        assert!((mid10.live.base_strength().unwrap() - 0.5).abs() < 0.06);
+        assert_eq!(d10.last().unwrap().live.base_strength(), Some(0.0));
+
+        let curve = layer_core::GuideCurve::Ellipse {
+            center: Point { x: 256., y: 256. },
+            axis_a: Point { x: 100., y: 0. },
+            axis_b: Point { x: 0., y: 100. },
+        };
+        let to = 3.5 / (100.0_f64 / (8. * layer_core::CURVE_FILL_TOLERANCE_PX)).sqrt();
+        let (p0, p1) = (curve.at(0.), curve.at(to));
+        let (_, sg, _) = run_stroke(&unit_wash, &[
+            (p0.x, p0.y, 10, None),
+            (p1.x, p1.y, 20, Some(StrokeInk { flow: 1.0, color: blue, ..down0 })),
+            (p1.x, p1.y, 30, None),
+        ], true);
+        let gch = sg.ink_changes.as_deref().unwrap();
+        assert_eq!(gch.len(), 5);
+        assert!((gch[2].1.flow - 0.5).abs() < 1e-4, "guide fill midpoint amount must be 0.5, got {}", gch[2].1.flow);
+
+        for preset in [DefaultBrushPreset::ClearWater, DefaultBrushPreset::LiftingBrush] {
+            let mut b = default_brush(preset);
+            b.stabilization.strength = 0.0;
+            b.taper.mode = layer_core::TaperMode::Off;
+            let bd = StrokeInk::from_brush(&b);
+            let (base_d, base_s, _) = run_stroke(&b, &[(100., 200., 10, None), (200., 200., 20, None), (200., 200., 30, None)], false);
+            let (prop_d, prop_s, _) = run_stroke(&b, &[(100., 200., 10, None), (200., 200., 20, Some(StrokeInk { flow: 0.9, color: blue, ..bd })), (200., 200., 30, None)], false);
+            assert_eq!(base_d, prop_d, "{preset:?}: full dilution ignores live ink");
+            assert!(base_s.ink_changes.is_none() && prop_s.ink_changes.is_none());
+        }
+
+        let mut ink_wash = default_brush(DefaultBrushPreset::InkWash);
+        assert!((ink_wash.wet_mix.amount_of_paint - 0.22).abs() < 1e-6 && (ink_wash.flow - 0.62).abs() < 1e-6);
+        ink_wash.wet_mix.amount_of_paint = 0.20;
+        ink_wash.color_rgba_linear = red;
+        ink_wash.diameter = 48.0;
+        ink_wash.spacing = 0.5;
+        ink_wash.stabilization.strength = 0.0;
+        ink_wash.taper.mode = layer_core::TaperMode::Off;
+        ink_wash.mappings = Arc::from([]);
+        let iw_down = StrokeInk::from_brush(&ink_wash);
+        assert_eq!(iw_down.flow.to_bits(), 0.20_f32.to_bits());
+
+        let (plain_d, plain_s, plain_b) = run_stroke(&ink_wash, &[
+            (80., 200., 10, None), (140., 200., 20, None), (200., 200., 30, None), (260., 200., 40, None),
+        ], false);
+        let (same_d, same_s, same_b) = run_stroke(&ink_wash, &[
+            (80., 200., 10, None),
+            (140., 200., 20, Some(iw_down)),
+            (200., 200., 30, Some(StrokeInk { diameter: 96.0, ..iw_down })),
+            (260., 200., 40, None),
+        ], false);
+        assert_eq!(plain_d, same_d, "identical/diameter-only wash proposals must match unchanged dabs bit for bit");
+        assert!(plain_s.ink_changes.is_none() && same_s.ink_changes.is_none(), "no sparse ink_changes on unchanged wash");
+        let norm_recs = |bytes: &[u8]| crate::recording::read(bytes).unwrap().into_iter().map(|r| match r {
+            crate::recording::Record::Raw { event, transform, pressure, .. } => format!("Raw({event:?},{transform:?},{pressure:?})"),
+            crate::recording::Record::Contact(json) => {
+                let c: crate::recording::Contact = serde_json::from_str(&json).unwrap();
+                format!("Contact({:?},{:?})", c.tool, c.brush)
+            }
+            crate::recording::Record::Footer { records, reason, .. } => format!("Footer({records},{reason:?})"),
+            other => format!("{other:?}"),
+        }).collect::<Vec<_>>();
+        assert_eq!(norm_recs(&plain_b), norm_recs(&same_b), "identical wash proposals must match recording records");
+
+        let round_tripped = layer_core::watercolor_paint_amount(layer_core::watercolor_strength(0.20));
+        assert_ne!(round_tripped.to_bits(), 0.20_f32.to_bits(), "0.20 override exercises f32 Strength round-trip");
+        for ret_flow in [0.20_f32, round_tripped] {
+            let (ret_d, ret_s, ret_b) = run_stroke(&ink_wash, &[
+                (80., 200., 10, None),
+                (140., 200., 20, None),
+                (200., 200., 30, Some(StrokeInk { diameter: 96.0, flow: 0.75, color: blue, ..iw_down })),
+                (260., 200., 40, Some(StrokeInk { diameter: 96.0, flow: ret_flow, color: red, ..iw_down })),
+                (320., 200., 50, None),
+            ], false);
+            let ch = ret_s.ink_changes.as_deref().unwrap();
+            assert_eq!(ch.last().unwrap().1.flow.to_bits(), 0.20_f32.to_bits(), "return sample must hold exact 0.20 bits");
+            assert_eq!(ret_d.last().unwrap().live.strength, -1.0, "returned print must clear live.strength to -1");
+            assert_eq!(ret_d.last().unwrap().live.base_colors(), None, "returned red print must clear live base_colors");
+            assert!(ret_d.iter().all(|d| (d.flow - 0.62).abs() < 1e-6), "Ink Wash exchange stays 0.62");
+            let mut rep = Vec::new();
+            DabGenerator::generate(&ret_s, srgb, &mut rep);
+            assert_eq!(ret_d, rep, "returned stroke replay must match live dabs");
+            let recs = crate::recording::read(ret_b.as_slice()).unwrap();
+            let rec_inks: Vec<_> = recs.iter().filter_map(|r| match r { crate::recording::Record::Ink { ink, .. } => Some(*ink), _ => None }).collect();
+            assert_eq!(rec_inks.len(), 2);
+            assert_eq!(rec_inks[1].flow.to_bits(), 0.20_f32.to_bits(), "recording must store exact accepted amount bits");
+            assert_eq!(rec_inks[1].diameter, 96.0, "recording must preserve raw diameter");
+        }
+
+        for (preset, expected_flow) in [(DefaultBrushPreset::InkWash, 0.62_f32), (DefaultBrushPreset::ClearWater, 0.54_f32)] {
+            let (mut inp, mut eng) = engine("wash on mask size", 512, 512);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let add = mask_edit(&mut eng, [0, 0]);
+            eng.apply_edit(add).unwrap();
+            let sel = mask_target_edit(eng.document(), true);
+            eng.apply_edit(sel).unwrap();
+            let mut b = default_brush(preset);
+            b.diameter = 24.0;
+            b.spacing = 0.25;
+            b.stabilization.strength = 0.0;
+            b.taper.mode = layer_core::TaperMode::Off;
+            b.mappings = Arc::from([]);
+            eng.set_brush(b.clone()).unwrap();
+            let mut sized = b.clone();
+            sized.diameter = 72.0;
+            let proposal = StrokeInk::from_brush(&sized);
+            let d0 = PenEvent { sequence: 1, timestamp_ns: 10_000_000, phase: PenPhase::Down, surface_position: Point { x: 80., y: 200. }, pressure: 1.0, ..event(1, PenPhase::Down, 80.) };
+            eng.capture_queued_contact(d0);
+            inp.push(d0).unwrap();
+            let m1 = PenEvent { sequence: 2, timestamp_ns: 20_000_000, phase: PenPhase::Move, surface_position: Point { x: 240., y: 200. }, pressure: 1.0, ..event(2, PenPhase::Move, 240.) };
+            inp.push(m1).unwrap();
+            eng.queue_ink_change(m1, proposal);
+            inp.push(PenEvent { sequence: 3, timestamp_ns: 30_000_000, phase: PenPhase::Up, surface_position: Point { x: 300., y: 200. }, pressure: 1.0, ..event(3, PenPhase::Up, 300.) }).unwrap();
+            eng.render_frame_at(30_000_000).unwrap();
+            let dabs = eng.backend().persistent.clone();
+            assert!(dabs.len() >= 2, "{preset:?} on mask must emit dabs");
+            assert!(dabs.iter().all(|d| (d.flow - expected_flow).abs() < 1e-6), "{preset:?} on mask must keep dry flow {expected_flow}, got {:?}", dabs.iter().map(|d| d.flow).collect::<Vec<_>>());
+            assert!((dabs.last().unwrap().radii[0] * 2.0 - 72.0).abs() < 1.0, "{preset:?} on mask must apply live Size 72");
+            let mut replay = Vec::new();
+            DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), srgb, &mut replay);
+            assert_eq!(dabs, replay, "{preset:?} on mask replay must equal live dabs");
         }
     }
 }
