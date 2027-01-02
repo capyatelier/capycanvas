@@ -6064,10 +6064,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     let guided = self.active_stroke.as_ref().unwrap().ordered_context.guided;
                     self.push_event_and_observe(event, transform, step.map(|s| s.translated(layer_core::Point { x: -offset.x, y: -offset.y })), ink);
                     self.ramp_estimates_to_lift(event);
+                    self.track_estimate(event, transform, prev_len, guided);
                     let active = self.active_stroke.as_ref().unwrap();
                     let settles = self.dab_generator.pen_up_settlement_micros(&active.brush, false) > 0
                         && active.tip.curve_preview.is_present();
-                    if self.frame_clock_ns.is_some() && (settles || !self.estimates.live.is_empty()) {
+                    if let Some(now) = self.frame_clock_ns && (settles || !self.estimates.live.is_empty()) {
                         let frozen = if crate::brush::has_completions(&active.brush) {
                             let real = self.builder.real_points();
                             let pending_start = self.finalized_real_points.min(real.len() - 1);
@@ -6088,8 +6089,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                             self.dab_generator.frozen()
                         };
                         if !frozen {
-                            self.track_estimate(event, transform, prev_len, guided);
-                            self.pending_up = Some((event, self.frame_clock_ns.unwrap()));
+                            self.pending_up = Some((event, now));
                             return Ok(());
                         }
                     }
@@ -16818,6 +16818,79 @@ mod tests {
                 "{preset:?} {diameter} {tool:?} {mode:?}: persistent wet dabs must emit during contact"
             );
             assert!(engine.backend().preview.is_empty());
+        }
+    }
+
+    #[test]
+    fn estimated_lift_waits_for_correction_without_a_preview_curve() {
+        for (preset, smoothing) in [
+            (DefaultBrushPreset::OpaqueGouache, 0.1),
+            (DefaultBrushPreset::GPen, 0.0),
+            (DefaultBrushPreset::WatercolorWash, 0.0),
+        ] {
+            let run = |up_pos: [f32; 2], corrected_pos: Option<[f32; 2]>| {
+                let mut brush = default_brush(preset);
+                brush.stabilization.strength = smoothing;
+                let (mut producer, mut engine) = engine("estimated-lift", 512, 256);
+                engine
+                    .set_instant_feedback(InstantFeedbackConfig { enabled: true, ..Default::default() })
+                    .unwrap();
+                engine.set_brush(brush).unwrap();
+                engine.render_frame_at(1).unwrap();
+                for (seq, phase, x, t_ms) in [
+                    (1u64, PenPhase::Down, 40.0, 16u64),
+                    (2, PenPhase::Move, 120.0, 32),
+                    (3, PenPhase::Move, 200.0, 48),
+                ] {
+                    let mut sample = event(seq, phase, x);
+                    sample.surface_position.y = 128.0;
+                    sample.timestamp_ns = t_ms * 1_000_000;
+                    sample.pressure = 0.75;
+                    producer.push(sample).unwrap();
+                    engine.render_frame_at((t_ms + 4) * 1_000_000).unwrap();
+                }
+                let mut up = event(4, PenPhase::Up, up_pos[0]);
+                up.surface_position.y = up_pos[1];
+                up.timestamp_ns = 64_000_000;
+                up.pressure = 0.0;
+                if corrected_pos.is_some() {
+                    up.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+                }
+                producer.push(up).unwrap();
+                engine.render_frame_at(68_000_000).unwrap();
+                if let Some(target) = corrected_pos {
+                    assert!(
+                        engine.pending_up.is_some() && engine.has_active_stroke(),
+                        "{preset:?} smoothing {smoothing}: estimated lift must wait for correction"
+                    );
+                    let mut fix = event(4, PenPhase::Up, target[0]);
+                    fix.surface_position.y = target[1];
+                    fix.timestamp_ns = 64_000_000;
+                    fix.pressure = 0.0;
+                    fix.flags = SampleFlags::CORRECTION;
+                    producer.push(fix).unwrap();
+                    engine.render_frame_at(72_000_000).unwrap();
+                    if engine.has_active_stroke() {
+                        engine.render_frame_at(120_000_000).unwrap();
+                    }
+                    assert!(
+                        !engine.has_active_stroke() && engine.pending_up.is_none(),
+                        "{preset:?} smoothing {smoothing}: corrected lift must finish"
+                    );
+                } else {
+                    assert!(
+                        !engine.has_active_stroke() && engine.pending_up.is_none(),
+                        "{preset:?} smoothing {smoothing}: confirmed lift without pending estimates must finish in the same frame"
+                    );
+                }
+                engine.backend().persistent.clone()
+            };
+
+            let reference = run([280.0, 128.0], None);
+            let uncorrected = run([230.0, 178.0], None);
+            let corrected = run([230.0, 178.0], Some([280.0, 128.0]));
+            assert_ne!(reference, uncorrected, "{preset:?} smoothing {smoothing}: test lift offset must affect dabs");
+            assert_eq!(corrected, reference, "{preset:?} smoothing {smoothing}: corrected lift must match reference dabs");
         }
     }
 
