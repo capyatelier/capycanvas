@@ -475,7 +475,6 @@ commands-create-a-selection-first = Trước tiên hãy tạo vùng chọn
 commands-leave-quick-mask-first = Trước tiên hãy thoát mặt nạ nhanh
 commands-this-layer-can-t-be-deleted = Không thể xóa lớp này
 commands-requires-a-high-dynamic-range-drawing = Cần bản vẽ dải động cao
-commands-requires-a-high-dynamic-range-display = Cần màn hình dải động cao
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Trước tiên hãy tắt mô phỏng màu và cảnh báo ngoài dải màu
 commands-set-up-soft-proofing-first = Trước tiên hãy thiết lập mô phỏng màu
 commands-the-layout-already-matches-its-starting-state = Bố cục đã khớp với trạng thái ban đầu

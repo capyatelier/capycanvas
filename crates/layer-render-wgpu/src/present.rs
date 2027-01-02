@@ -110,6 +110,14 @@ pub fn surface_supports_identity_transform(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrViewMode {
+    #[default]
+    Shoulder = 0,
+    SdrRendition = 1,
+    Compositor = 2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TargetRetention {
     #[default]
     Discarded,
@@ -823,42 +831,22 @@ impl ViewportPresenter {
         renderer: &WgpuRasterizer,
         rendition: Option<layer_core::color::hdr::SdrRendition>,
         headroom: f32,
-    ) -> Result<(), GpuRasterError> {
-        self.set_hdr_options(renderer, rendition, headroom, false)
-    }
-
-    /// Submit HDR to the host's tone mapper without the display-headroom shoulder.
-    /// PQ is absolute and bounded to BT.2020 / 10,000 cd/m²; WebGPU extended sRGB
-    /// is SDR-relative. Explicit print/gamut proof still takes precedence.
-    pub fn set_compositor_hdr_view(
-        &mut self,
-        renderer: &WgpuRasterizer,
-        rendition: layer_core::color::hdr::SdrRendition,
-    ) -> Result<(), GpuRasterError> {
-        if !matches!(self.color, SdrSurfaceColor::Bt2100Pq | SdrSurfaceColor::ExtendedSrgb) {
-            return Err(GpuRasterError::Color("Compositor HDR requires a PQ or extended sRGB surface".into()));
-        }
-        self.set_hdr_options(renderer, Some(rendition), 1., true)
-    }
-
-    fn set_hdr_options(
-        &mut self,
-        renderer: &WgpuRasterizer,
-        rendition: Option<layer_core::color::hdr::SdrRendition>,
-        headroom: f32,
-        compositor: bool,
+        mode: HdrViewMode,
     ) -> Result<(), GpuRasterError> {
         if !headroom.is_finite() || !(1. ..=100.).contains(&headroom) {
             return Err(GpuRasterError::Color("Invalid display HDR headroom".into()));
         }
         if let Some(r) = rendition {
+            if mode == HdrViewMode::Compositor
+                && !matches!(self.color, SdrSurfaceColor::Bt2100Pq | SdrSurfaceColor::ExtendedSrgb)
+            {
+                return Err(GpuRasterError::Color("Compositor HDR requires a PQ or extended sRGB surface".into()));
+            }
             r.validate().map_err(|e| GpuRasterError::Color(e.into()))?;
         }
         let options = rendition.map_or([0.; 8], |r| {
             let p = r.parameters();
-            [
-                p[0], p[1], p[2], p[3], headroom, p[4], p[5], u32::from(compositor) as f32,
-            ]
+            [p[0], p[1], p[2], p[3], headroom, p[4], p[5], mode as u8 as f32]
         });
         if options != self.hdr_options {
             self.hdr_uniform = immutable_uniform(
@@ -870,6 +858,10 @@ impl ViewportPresenter {
             self.bind_group = None;
         }
         Ok(())
+    }
+
+    fn supports_hdr_output(&self) -> bool {
+        !matches!(self.color, SdrSurfaceColor::Srgb | SdrSurfaceColor::DisplayP3)
     }
 
     /// Opt-in, bounded and nonblocking pass timings for benchmarks using
@@ -906,15 +898,32 @@ impl ViewportPresenter {
 
     /// Explicit viewport captures share immutable samples and the same viewing
     /// options; they do not allocate another LUT. Export never calls this path.
-    pub fn inherit_proof(&mut self, _renderer: &WgpuRasterizer, source: &Self) {
+    pub fn inherit_proof(&mut self, renderer: &WgpuRasterizer, source: &Self) {
         if self.local_buffer != source.local_buffer {
             self.local_buffer = source.local_buffer.clone();
             self.gpu_local_guide = source.gpu_local_guide.clone();
             self.bind_group = None;
         }
-        if self.hdr_uniform != source.hdr_uniform || self.hdr_options != source.hdr_options {
-            self.hdr_uniform = source.hdr_uniform.clone();
-            self.hdr_options = source.hdr_options;
+        let mut options = source.hdr_options;
+        if !self.supports_hdr_output() && options[3] != 0. {
+            options[4] = 1.;
+            if options[7] == HdrViewMode::Compositor as u8 as f32 {
+                options[7] = HdrViewMode::Shoulder as u8 as f32;
+            }
+        }
+        if options == source.hdr_options {
+            if self.hdr_uniform != source.hdr_uniform || self.hdr_options != options {
+                self.hdr_uniform = source.hdr_uniform.clone();
+                self.hdr_options = options;
+                self.bind_group = None;
+            }
+        } else if self.hdr_options != options {
+            self.hdr_uniform = immutable_uniform(
+                renderer.device(),
+                "HDR viewing options",
+                options.map(f32::to_ne_bytes).as_flattened(),
+            );
+            self.hdr_options = options;
             self.bind_group = None;
         }
         if self.proof_buffer == source.proof_buffer && self.proof_uniform == source.proof_uniform {
@@ -1263,6 +1272,7 @@ impl ViewportPresenter {
                 .is_float()
                 .then_some(Default::default()),
             1.,
+            HdrViewMode::Shoulder,
         )?;
         Ok(presenter)
     }
@@ -2319,9 +2329,12 @@ impl ViewportPresenter {
     ) -> Option<wgpu::Texture> {
         if renderer.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview)
             || !matches!(
-            self.format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        ) || !self.full_document_bound
+                self.format,
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+            )
+            || (self.hdr_options[3] != 0.
+                && (self.hdr_options[4] > 1. || self.hdr_options[7] > 1.5))
+            || !self.full_document_bound
             || !self.presented_drawing.is_some_and(|d| {
                 d.showing && d.document == renderer.presentation.document
             })
@@ -5448,7 +5461,7 @@ mod tests {
         crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
         now.store(3_000_000_000, Ordering::Release);
         let mut p_hdr = ViewportPresenter::for_renderer(&r, format);
-        p_hdr.set_hdr_view(&r, Some(SdrRendition { exposure: -3.0, ..Default::default() }), 1.0).unwrap();
+        p_hdr.set_hdr_view(&r, Some(SdrRendition { exposure: -3.0, ..Default::default() }), 1.0, HdrViewMode::SdrRendition).unwrap();
         p_hdr.adopt_held(Some(held_a.with_crossfade_distinct(true)));
         pollster::block_on(p_hdr.prepare(&r)).unwrap();
         p_hdr.present(&r, &target_b, view, surround).unwrap();
@@ -5460,7 +5473,7 @@ mod tests {
             "HDR rendition must visibly darken mid-fade B: hdr={hdr_mid:?} default={unproofed_mid:?}"
         );
 
-        p_hdr.set_hdr_view(&r, Some(SdrRendition { exposure: 2.0, ..Default::default() }), 1.0).unwrap();
+        p_hdr.set_hdr_view(&r, Some(SdrRendition { exposure: 2.0, ..Default::default() }), 1.0, HdrViewMode::SdrRendition).unwrap();
         now.store(3_075_000_000, Ordering::Release);
         let mut rej_hdr = r.device().create_command_encoder(&Default::default());
         p_hdr.encode(&r, &mut rej_hdr, &target_b, view, surround).unwrap();

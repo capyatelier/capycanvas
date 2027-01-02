@@ -200,6 +200,10 @@ impl<I> FormRow<'_, I> {
 pub struct FormSwatch { pub color: Color, pub aspect: Option<f32>, pub glass: Option<[f32; 2]> }
 
 impl FormSwatch {
+    pub fn preview(color: layer_core::color::RgbColor, display: super::charts::ColorDisplay, aspect: Option<f32>) -> Self {
+        Self { color: crate::theme::swatch_color(Some(color), display, 1.0), aspect, glass: None }
+    }
+
     pub fn rgb(color: layer_core::color::RgbColor, aspect: Option<f32>) -> Self {
         let [r, g, b, _] = color.rgba.map(f64::from);
         let [r, g, b] = color.space.convert(layer_core::color::RgbSpace::Srgb, [r, g, b]).map(|v| v as f32);
@@ -221,7 +225,6 @@ pub enum SwatchLayout { #[default] Grid, Inline, Below }
 pub struct ColorStage<'a> {
     pub colors: &'a layer_ui::ColorState,
     pub headroom: f32,
-    pub rendition: layer_core::color::hdr::SdrRendition,
     pub hdr_range: Option<[f32; 2]>,
     pub label: &'a str,
 }
@@ -1890,7 +1893,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 FormBlock::Picker { id, stage } => if let Some(picker) = ColorPanelStage::bare(area, stage.hdr_range.is_some()) {
                     let ev = stage.hdr_range.map_or(0.0, |_| stage.colors.hdr_intensity());
-                    picker.paint_picker(ctx, theme, stage.colors, stage.headroom, stage.rendition, ev, stage.hdr_range, super::charts::ColorWheelHold { key: 0, hold: None });
+                    picker.paint_picker(ctx, theme, stage.colors, stage.headroom, ev, stage.hdr_range, super::charts::ColorWheelHold { key: 0, hold: None });
                     let surface = Rect::new(area.x, area.y, area.width, area.height - m.gap);
                     bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Surface }, surface, true, MountedFocus::Button,
                         |r| labeled_node(Role::ColorWell, "", stage.label, Some(r)));

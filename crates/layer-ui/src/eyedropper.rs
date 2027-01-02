@@ -203,7 +203,7 @@ pub struct PickerPreview<'a> {
 impl<R: CanvasRenderer> crate::UiSession<R> {
     pub fn color_preview(&self) -> PickerPreview<'_> {
         let colors = self.state().preview_colors();
-        let view = colors.view_mapped(self.effective_sdr_rendition(), self.localization());
+        let view = colors.view_mapped(self.localization());
         let bubble_colors = self.bubble_color_previews(&colors);
         PickerPreview { fill_gesture:&self.state().fill_gesture, picker: &self.state().color_picker, colors, view, bubble_colors }
     }

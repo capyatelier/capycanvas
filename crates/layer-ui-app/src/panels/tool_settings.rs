@@ -1066,7 +1066,8 @@ impl ToolSettingsPanel {
                         let key = hash_key(("settings-bar-prop-color", *layer, control.key.as_str()));
                         let author = format!("settings-bar-{entry_id}");
                         let state = ctx.action_state(key, enabled);
-                        paint_canvas_bar_color_swatch(&mut ctx.paint, ctx.theme, slot_rect, color, state);
+                        let display = ctx.color_display();
+                        paint_canvas_bar_color_swatch(&mut ctx.paint, ctx.theme, slot_rect, color, display, state);
                         super::bind_panel_button(ctx, slot_rect, key, action, &control.label,
                             super::PanelButtonOptions { enabled, icon_only: true, author_id: Some(&author), ..Default::default() });
                     }

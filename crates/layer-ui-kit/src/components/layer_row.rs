@@ -432,7 +432,7 @@ impl<'a> LayerRowView<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn paint<T, O>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, loc: Option<&Localizer>, interaction: &LayerRowInteraction,
-        thumbnail: Option<u64>, mask_thumbnail: Option<u64>,
+        thumbnail: Option<u64>, mask_thumbnail: Option<u64>, color_display: super::charts::ColorDisplay,
         mut element: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use {LayerIconTone as Tone, LayerRowControl as C, super::ElementKind as E};
@@ -459,7 +459,7 @@ impl<'a> LayerRowView<'a> {
             let folder_icon = layer.group.then_some(if layer.collapsed { "layer-folder-symbolic" } else { "layer-folder-open-symbolic" });
             paint_layer_thumbnail(ctx, theme, &LayerThumbSpec {
                 rect: slots.thumb, texture_id: thumbnail,
-                fill_color: layer.fill_color.as_ref().map(|fc| crate::theme::srgb_from_rgb_color(fc.color)),
+                fill_color: layer.fill_color.as_ref().map(|fc| color_display.preview_srgb(fc.color)),
                 fallback_icon: (!wants_thumb).then(|| folder_icon.or(layer.content_icon.as_deref())).flatten(),
                 editing: layer.content_selected,
                 ring: (layer.id, C::Content),
@@ -1151,7 +1151,7 @@ mod tests {
             assert_eq!(layer_lock_a11y_label(&layer, &loc).as_deref(), a11y);
             let commands = paint_with(|ctx, theme| {
                 let view = LayerRowView::new(Rect::new(0.0, 0.0, 280.0, 36.0), &layer, &theme.metrics, None, None);
-                view.paint(ctx, theme, Some(&loc), &LayerRowInteraction::default(), None, None, |_, _, _| {});
+                view.paint(ctx, theme, Some(&loc), &LayerRowInteraction::default(), None, None, crate::components::charts::ColorDisplay::SDR, |_, _, _| {});
             });
             let painted = commands.iter().find_map(|c| match c {
                 DrawCmd::Icon { icon, .. } if matches!(icon.as_str(), "layer-lock-symbolic" | "layer-partial-lock-symbolic" | "layer-alpha-lock-symbolic") => Some(icon.as_str()),
@@ -1173,7 +1173,7 @@ mod tests {
             assert_eq!(geometry.row, row.translate(-52.0, -4.0));
             assert_eq!(geometry.thumb, view.slots.thumb.translate(-52.0, -4.0));
             assert_eq!(geometry.grip, view.slots.grip.map(|r| r.translate(-52.0, -4.0)));
-            view.paint(ctx, theme, Some(&Localizer::shared(layer_ui::UiLanguage::English)), &LayerRowInteraction::default(), None, None,
+            view.paint(ctx, theme, Some(&Localizer::shared(layer_ui::UiLanguage::English)), &LayerRowInteraction::default(), None, None, crate::components::charts::ColorDisplay::SDR,
                 |kind, rect, _| reported.push((kind, rect)));
         });
         assert!(!commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })));
@@ -1241,11 +1241,11 @@ mod tests {
         let layer = LayerState { has_thumbnail: true, group: false, ..group_row(7) };
         let normal = paint_scene_with(|ctx, t| {
             let view = LayerRowView::new(rect, &layer, &t.metrics, None, None);
-            view.paint(ctx, t, None, &LayerRowInteraction::default(), Some(5), None, |_, _, _| {});
+            view.paint(ctx, t, None, &LayerRowInteraction::default(), Some(5), None, crate::components::charts::ColorDisplay::SDR, |_, _, _| {});
         });
         let dragged = paint_scene_with(|ctx, t| {
             let view = LayerRowView::new(rect, &layer, &t.metrics, None, None);
-            view.paint(ctx, t, None, &LayerRowInteraction { lifted: true, ..Default::default() }, Some(5), None, |_, _, _| {});
+            view.paint(ctx, t, None, &LayerRowInteraction { lifted: true, ..Default::default() }, Some(5), None, crate::components::charts::ColorDisplay::SDR, |_, _, _| {});
         });
         let set_lifted = paint_scene_with(|ctx, t| {
             use crate::components::brush_library::{LibraryRow, RowCue, RowLead, RowTrailing};
@@ -1466,7 +1466,7 @@ mod tests {
                     let cmds = paint_with(|ctx, _| {
                         paint_layer_connections_mode(ctx, &theme, list, &layers, &[conn], 0..2, compact, |_| 0.0);
                         let view = LayerRowView::with_mode(row, &layers[0], m, None, None, compact);
-                        view.paint(ctx, &theme, None, &LayerRowInteraction::default(), None, None, |_, _, _| {});
+                        view.paint(ctx, &theme, None, &LayerRowInteraction::default(), None, None, crate::components::charts::ColorDisplay::SDR, |_, _, _| {});
                     });
                     let clip_rect = cmds.iter().find_map(|c| match c {
                         DrawCmd::QuadSdf { rect, fill, .. } if *fill == theme.palette.relationship.0 => Some(*rect),

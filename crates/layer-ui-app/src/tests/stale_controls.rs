@@ -11172,7 +11172,7 @@ fn run_rule_1_extra_cases(
         }
         let last_preview = h.session.effective_sdr_rendition();
         let started_id = ledger.down_order.first().map(|LiveEditKey::Control(id)| *id);
-        let preview_before_up = h.host.optimistic_sdr().is_some();
+        let active_before_up = h.host.has_active_drag();
         h.now += 10 * MS;
         let up_ev = PointerEvent::from_source(mouse, PointerPhase::Up, dial.pos, h.viewport, h.now).with_device_ns(h.now);
         let up_out = h.host.dispatch_pointer_for_scene(up_ev, u64::MAX, None);
@@ -11189,15 +11189,15 @@ fn run_rule_1_extra_cases(
             ))
         });
         ledger.drain_outcome(&mut h.session, up_out);
-        let preview_cleared_immediately = h.host.optimistic_sdr().is_none();
+        let active_cleared_immediately = !h.host.has_active_drag();
         publish_and_drain_live(&mut h, &mut ledger);
         let after = LiveDomainSnapshot::capture(&h.session, LiveEditDomain::Sdr);
         let after_recipe = h.session.effective_sdr_rendition();
         let label = "proof_sdr/unavailable_scene_up";
-        if let Some(err) = (!preview_before_up).then(|| format!("{label}: expected optimistic_sdr before Up"))
+        if let Some(err) = (!active_before_up).then(|| format!("{label}: expected active proof drag before Up"))
             .or_else(|| (!emitted_exact_lost).then(|| format!("{label}: expected exact Lost for {started_id:?}")))
-            .or_else(|| (!preview_cleared_immediately).then(|| format!("{label}: optimistic_sdr remained set after unavailable-scene Up")))
-            .or_else(|| h.host.optimistic_sdr().is_some().then(|| format!("{label}: optimistic_sdr remained set after publish")))
+            .or_else(|| (!active_cleared_immediately).then(|| format!("{label}: proof drag remained active after unavailable-scene Up")))
+            .or_else(|| h.host.has_active_drag().then(|| format!("{label}: proof drag remained active after publish")))
             .or_else(|| ledger.balance_error(label))
             .or_else(|| open_preview_error(&h, label))
             .or_else(|| (!after.value_changed_from(&before)).then(|| format!("{label}: moved Proof dial value was not kept")))

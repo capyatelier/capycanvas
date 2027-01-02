@@ -44,7 +44,7 @@ pub(super) fn paint_quick_menu_tab_preview<T, O>(
     let fitted = Rect::new(area.x + (area.width - width * s) * 0.5, area.y + (area.height - height * s) * 0.5, width * s, height * s);
     let drawing = fitted.expand(-DRAWING_MARGIN * s);
     let pt = theme.with_opaque_panels();
-    let pair = ColorPair::new(visuals.colors, visuals.headroom, visuals.rendition);
+    let pair = ColorPair::new(visuals.colors, visuals.headroom);
     let sep_ink = pt.palette.text.with_alpha(if pt.palette.dark { 0.22 } else { 0.14 });
     let soft_fill = pt.palette.text.with_alpha(if pt.palette.dark { 0.11 } else { 0.08 });
     match preview {
@@ -132,7 +132,7 @@ impl<'a> QuickMenuPicture<'a> {
         ctx.box_shadows(rect, radii, &[BoxShadow { color: theme.palette.shadow.with_alpha(0.27), offset: [0.0, 4.0 * scale], blur: 16.0 * scale, spread: 0.0 }]);
         ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).fill(pt.palette.panel_opaque).finish();
 
-        let pair = ColorPair::new(visuals.colors, visuals.headroom, visuals.rendition);
+        let pair = ColorPair::new(visuals.colors, visuals.headroom);
         let tab_h = if self.has_tabs() { (pt.metrics.tab_bar_height * scale).round().max(12.0).min(rect.height * 0.4) } else { 0.0 };
         if tab_h > 0.0 {
             let (strip, strip_radii) = (Rect::new(rect.x, rect.y, rect.width, tab_h), Radii::new(radius, radius, 0.0, 0.0));
@@ -307,7 +307,6 @@ mod tests {
     use accesskit::NodeId;
     use ctk::{Component, Components, LocalHit, PaintCtx, SceneAssembly, hash_key};
     use ctk_scene::{DrawCmd, Rect, TextWrap, TransformId, TransformTree};
-    use layer_core::color::hdr::SdrRendition;
     use layer_ui::{ColorState, Panel, QuickMenuListRow, QuickMenuListTab, QuickMenuTabPreview};
 
     use super::*;
@@ -357,7 +356,7 @@ mod tests {
             fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
                 let width = *inputs.current_frame();
                 let mount = out.mount_id(&1).unwrap();
-                let visuals = QuickMenuVisuals { colors: self.colors, headroom: 0.0, rendition: SdrRendition::default(), palette: &[], loc: self.loc, highlights: None };
+                let visuals = QuickMenuVisuals { colors: self.colors, headroom: 0.0, palette: &[], loc: self.loc, highlights: None };
                 let list = FormQuickMenus { menus: self.rows, opens_with: "Opens with", not_set: "Not set", visuals };
                 let form = Form { blocks: vec![FormBlock::QuickMenus { id: 1u8, list }] };
                 let layout = form.layout(out, self.theme, width, FormStyle::Preferences);
@@ -457,7 +456,7 @@ mod tests {
             fn key(&self) -> u8 { 1 }
             fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
                 let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
-                let visuals = QuickMenuVisuals { colors: &ColorState::default(), headroom: 0.0, rendition: SdrRendition::default(), palette: &[], loc: &loc, highlights: None };
+                let visuals = QuickMenuVisuals { colors: &ColorState::default(), headroom: 0.0, palette: &[], loc: &loc, highlights: None };
                 QuickMenuPicture { tabs: self.tabs }.paint(out, self.theme, self.rect, visuals);
             }
         }

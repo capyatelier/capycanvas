@@ -475,7 +475,6 @@ commands-create-a-selection-first = 请先创建选区
 commands-leave-quick-mask-first = 请先退出快速蒙版
 commands-this-layer-can-t-be-deleted = 无法删除此图层
 commands-requires-a-high-dynamic-range-drawing = 需要高动态范围绘画
-commands-requires-a-high-dynamic-range-display = 需要高动态范围显示器
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = 请先关闭电子校样和色域警告
 commands-set-up-soft-proofing-first = 请先设置电子校样
 commands-the-layout-already-matches-its-starting-state = 布局已经与初始状态一致

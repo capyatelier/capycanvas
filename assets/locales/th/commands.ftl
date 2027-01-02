@@ -475,7 +475,6 @@ commands-create-a-selection-first = สร้างพื้นที่เล�
 commands-leave-quick-mask-first = ออกจากมาสก์ด่วนก่อน
 commands-this-layer-can-t-be-deleted = ลบเลเยอร์นี้ไม่ได้
 commands-requires-a-high-dynamic-range-drawing = ต้องใช้ภาพวาดช่วงไดนามิกสูง
-commands-requires-a-high-dynamic-range-display = ต้องใช้จอช่วงไดนามิกสูง
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = ปิดปรู๊ฟสีและคำเตือนสีเกินขอบเขตก่อน
 commands-set-up-soft-proofing-first = ตั้งค่าปรู๊ฟสีก่อน
 commands-the-layout-already-matches-its-starting-state = ผังตรงกับสภาพเริ่มต้นแล้ว

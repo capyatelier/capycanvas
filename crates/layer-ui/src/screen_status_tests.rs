@@ -99,11 +99,17 @@ fn hdr_drawings_keep_their_presentation_label_until_proofed() {
     s.set_screen_report(screen_report(gnome("default")));
     assert_eq!(chip(&s), Some(("Showing SDR".into(), false)));
     let details = s.screen_details().unwrap();
-    assert_eq!(details.headline.as_ref(), "Showing the SDR version");
+    assert_eq!(details.headline.as_ref(), "Showing SDR");
     assert_eq!(
         details.body.as_deref(),
         Some("HDR is off for this screen. Turn it on in your operating system’s display settings to see HDR highlights.")
     );
+    s.state.preview_sdr = true;
+    assert_eq!(chip(&s), Some(("SDR preview".into(), false)));
+    let preview_details = s.screen_details().unwrap();
+    assert_eq!(preview_details.headline.as_ref(), "Showing the SDR version");
+    assert_eq!(preview_details.body.as_deref(), Some("This is the SDR version you’ll export. Select Off in the Proof panel to see HDR."));
+    s.state.preview_sdr = false;
     s.set_screen_report(screen_report(gnome("hdr")));
     assert_eq!(chip(&s), Some(("Showing SDR".into(), false)));
     assert_eq!(

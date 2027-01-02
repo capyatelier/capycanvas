@@ -68,7 +68,7 @@ impl ColorEditorSession {
     pub(super) fn problem(&self, l: &Localizer) -> Option<String> { self.error.as_ref().map(|(_, error)| error.message(l)) }
 
     pub(super) fn form(&self, l: &Localizer) -> Option<ColorEditorFormView> {
-        let editor = self.editor.view(RgbSpace::Srgb, None, l).ok()?;
+        let editor = self.editor.view(RgbSpace::Srgb, l).ok()?;
         let picker = self.editor.picker().clone();
         Some(ColorEditorFormView {
             hdr_range: editor.stops.map(|stops| HdrIntensityArc::range(stops, picker.hdr_depth())),

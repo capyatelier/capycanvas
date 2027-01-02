@@ -475,7 +475,6 @@ commands-create-a-selection-first = 請先建立選取範圍
 commands-leave-quick-mask-first = 請先離開快速遮罩
 commands-this-layer-can-t-be-deleted = 無法刪除此圖層
 commands-requires-a-high-dynamic-range-drawing = 需要高動態範圍繪畫
-commands-requires-a-high-dynamic-range-display = 需要高動態範圍顯示器
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = 請先關閉螢幕校樣與色域警告
 commands-set-up-soft-proofing-first = 請先設定螢幕校樣
 commands-the-layout-already-matches-its-starting-state = 版面配置已經與初始狀態一致

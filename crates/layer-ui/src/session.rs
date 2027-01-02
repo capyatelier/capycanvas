@@ -3608,7 +3608,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::EditLayerContent => idle && matches!(document.working.target, Some(SourceTarget::Coverage(_))),
             CommandId::DeleteLayer if self.selection_masks.quick() => false,
             CommandId::SdrRendition => document.composition().color.depth.is_float() && self.require_action_idle().is_ok() && !self.state.document_file.busy,
-            CommandId::PreviewSdr => document.composition().color.depth.is_float() && self.state.hdr_display_available() && !self.state.soft_proof && !self.state.gamut_warning && self.require_action_idle().is_ok() && !self.state.document_file.busy,
+            CommandId::PreviewSdr => document.composition().color.depth.is_float() && !self.state.soft_proof && !self.state.gamut_warning && self.require_action_idle().is_ok() && !self.state.document_file.busy,
             CommandId::SoftProofSetup => self.require_action_idle().is_ok() && !self.state.document_file.busy,
             CommandId::SoftProof => self.require_action_idle().is_ok() && !self.state.document_file.busy,
             CommandId::GamutWarning => document.output().proof.is_some(),

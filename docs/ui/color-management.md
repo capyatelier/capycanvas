@@ -416,7 +416,7 @@ approximation.
 
 Changes are live, saved document edits, with one undo step per slider gesture.
 **Off** restores normal viewing without discarding the saved SDR rendition.
-These settings are shared by SDR viewing, delivery and mapped print proofing;
+These settings are shared by Proof → SDR, SDR delivery and mapped print proofing;
 they never change HDR artwork. **View → Proof** (Ctrl+Alt+P) toggles Off and the
 last selected SDR/Print mode, revealing the panel when enabling. On first use,
 HDR artwork selects SDR; SDR artwork opens Print setup. Document Properties can
@@ -456,10 +456,11 @@ whose rows show the base color with an editable Intensity (EV) row, and whose
 Current and New compare the full colors. +2 EV
 multiplies the circle/square/triangle field and paint bubbles by four in linear
 light; black stays black and alpha is unchanged. Hue and field edits retain the
-chosen intensity, and EV edits retain the marker. The field, ramp and bubbles
-use managed half-float display textures on a capable HDR display, or the
-shared SDR appearance on an SDR-only display. The hue guide stays an SDR
-reference. SDR documents retain the existing picker/layout.
+chosen intensity, and EV edits retain the marker. With Proof Off, the canvas
+and color controls roll highlights above white into the screen's headroom
+(including 1× on an SDR screen) using the same shoulder, so chosen paint and
+opaque strokes match. The hue guide stays an SDR reference. SDR documents retain
+the existing picker/layout.
 Curves and the histogram mark SDR white. HDR curves use a log (EV) axis from
 8 stops below white to the HDR range above it, with a linear toe through zero.
 The curve space and HDR range sit directly below the curve.

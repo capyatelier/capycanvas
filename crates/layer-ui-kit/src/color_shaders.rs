@@ -38,6 +38,7 @@ struct GradientBarParams {
     interp_id: u32,
     checker_cell: f32,
     count: u32,
+    headroom: f32,
 }
 
 impl CustomParamData for GradientBarParams {
@@ -49,6 +50,7 @@ impl CustomParamData for GradientBarParams {
         w.write_u32(self.interp_id);
         w.write_f32(self.checker_cell);
         w.write_u32(self.count);
+        w.write_f32(self.headroom);
         w.finish()
     }
 
@@ -60,6 +62,7 @@ impl CustomParamData for GradientBarParams {
             interp_id: r.read_u32()?,
             checker_cell: r.read_f32()?,
             count: r.read_u32()?,
+            headroom: r.read_f32()?,
         })
     }
 }
@@ -183,6 +186,7 @@ pub struct GradientBarDraw<'a> {
     pub stops: &'a [GradientBarStop],
     pub interpolation: GradientInterpolation,
     pub checker_cell: f32,
+    pub headroom: f32,
     pub transform: TransformId,
     pub clip: Option<ClipId>,
     pub effect: EffectId,
@@ -195,6 +199,7 @@ pub fn gradient_bar_cmd(spec: GradientBarDraw<'_>) -> DrawCmd {
         stops,
         interpolation,
         checker_cell,
+        headroom,
         transform,
         clip,
         effect,
@@ -220,7 +225,7 @@ pub fn gradient_bar_cmd(spec: GradientBarDraw<'_>) -> DrawCmd {
         interp_id as f32,
         checker_cell,
         count as f32,
-        0.0,
+        headroom,
         0.0,
         0.0,
         0.0,
@@ -238,6 +243,7 @@ pub fn gradient_bar_cmd(spec: GradientBarDraw<'_>) -> DrawCmd {
         interp_id,
         checker_cell,
         count: count as u32,
+        headroom,
     };
     DrawCmd::Custom(CustomDraw {
         node: gradient_bar_node_id(),
@@ -300,29 +306,14 @@ fn map_hdr_shoulder(rgb: vec3<f32>, headroom: f32) -> vec3<f32> {
     return rgb * (mapped / peak);
 }
 
-fn map_picker_linear(rgb: vec3<f32>, headroom: f32, exposure_ev: f32, rendition_headroom: f32) -> vec3<f32> {
+fn map_picker_linear(rgb: vec3<f32>, headroom: f32) -> vec3<f32> {
     if headroom < 0.0 {
         return max(rgb, vec3<f32>(0.0));
     }
     if headroom == 0.0 {
         return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    if headroom > 1.0 {
-        return max(map_hdr_shoulder(rgb, headroom), vec3<f32>(0.0));
-    }
-    let exposed = max(rgb, vec3<f32>(0.0)) * exp2(exposure_ev);
-    let max_in = max(exp2(max(rendition_headroom, 0.5)), 1.5);
-    let peak = max(max(exposed.r, exposed.g), exposed.b);
-    if peak <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    let knee = 0.6;
-    let mapped = select(
-        knee + (1.0 - knee) * (peak - knee) / ((peak - knee) + (max_in - knee) * 0.35),
-        peak,
-        peak <= knee,
-    );
-    return clamp(exposed * (mapped / peak), vec3<f32>(0.0), vec3<f32>(1.0));
+    return max(map_hdr_shoulder(rgb, headroom), vec3<f32>(0.0));
 }
 
 fn checker_value(pt: vec2<f32>, cell: f32) -> f32 {
@@ -536,12 +527,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
 
         if field_cov > 0.0 {
-            let mapped = map_picker_linear(
-                base_lin * in.params0.z,
-                in.params0.w,
-                in.params2.x,
-                in.params2.y,
-            );
+            let mapped = map_picker_linear(base_lin * in.params0.z, in.params0.w);
             let field_out = linear_srgb_to_output(mapped, field_cov);
             out_col = field_out + out_col * (1.0 - field_out.a);
         }
@@ -567,7 +553,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
         let ev = mix(in.params0.w, in.params1.x, frac);
         let lin = in.params0.rgb * exp2(ev);
-        let mapped = map_picker_linear(lin, in.params2.z, in.extra.x, in.params2.w);
+        let mapped = map_picker_linear(lin, in.params2.z);
         return linear_srgb_to_output(mapped, cov * clip * opacity);
     }
 
@@ -581,7 +567,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
         let pt = in.local_p_and_t.xy + half;
         let chk = checker_value(pt, in.params1.w);
-        let mapped = map_picker_linear(in.params0.rgb, in.params1.z, in.params2.x, in.params2.y);
+        let mapped = map_picker_linear(in.params0.rgb, in.params1.z);
         let a = clamp(in.params0.a, 0.0, 1.0);
         let body_lin = mapped * a + vec3<f32>(chk) * (1.0 - a);
         return linear_srgb_to_output(body_lin, cov * clip * opacity);
@@ -594,7 +580,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(r), SHAPE_SQUIRCLE), 0.0, 1.0);
         let ev = mix(in.params0.w, in.params1.x, t);
         let lin = in.params0.rgb * exp2(ev);
-        let mapped = map_picker_linear(lin, in.params1.y, in.params2.x, in.params2.y);
+        let mapped = map_picker_linear(lin, in.params1.y);
         return linear_srgb_to_output(mapped, pill_cov * clip * opacity);
     }
 
@@ -602,7 +588,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(r), SHAPE_SQUIRCLE), 0.0, 1.0);
     let ty = clamp(in.local_p_and_t.w, 0.0, 1.0);
     let sv_lin = sdr_decode(hsv_to_rgb(fract(in.params0.x / 360.0), t, 1.0 - ty)) * max(in.params0.y, 0.0);
-    let mapped = map_picker_linear(sv_lin, in.params0.z, in.params1.x, in.params1.y);
+    let mapped = map_picker_linear(sv_lin, in.params0.z);
     return linear_srgb_to_output(mapped, pill_cov * clip * opacity);
 }
 "#;
@@ -715,7 +701,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    let mapped = map_picker_linear(sample_lin, in.params1.x, in.params1.y, in.params1.z);
+    let mapped = map_picker_linear(sample_lin, in.params1.x);
     let pt = in.local_p_and_t.xy + half;
     let chk = checker_value(pt, in.params0.w);
     let a = clamp(sample_a, 0.0, 1.0);
@@ -999,7 +985,7 @@ impl GradientBarNode {
         [
             b[0], b[1], b[2], b[3],
             stop_offset as f32, stop_count as f32, p.interp_id as f32, p.checker_cell * spec.scale,
-            -1.0, 0.0, 2.3, spec.opacity,
+            p.headroom, 0.0, 0.0, spec.opacity,
             radii[0], radii[1], radii[2], radii[3],
             cr[0], cr[1], cr[2], cr[3],
             rd[0], rd[1], rd[2], rd[3],
@@ -1575,6 +1561,7 @@ pub(crate) mod gpu_tests {
             stops: &stops,
             interpolation: GradientInterpolation::Oklab,
             checker_cell: layer_color::TRANSPARENCY_CHECKER_CELL,
+            headroom: 0.0,
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
@@ -1835,5 +1822,111 @@ pub(crate) mod gpu_tests {
             "cached PQ wheel outer edge showed stepped alpha: only {} distinct red levels",
             edge_levels.len()
         );
+    }
+
+    #[test]
+    fn unity_shoulder_matches_chip_marker_wheel_and_arc_ignores_recipe_exposure() {
+        let (device, queue) = headless_device();
+        let extent = [256u32, 256u32];
+        let mut renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+        register_capy_render_nodes(&mut renderer);
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let (tex, view) = create_target_with_format(&device, extent, wgpu::TextureFormat::Rgba8Unorm);
+
+        let base = layer_core::color::RgbColor::new(RgbSpace::Srgb, [1.0, 84.0 / 255.0, 63.0 / 255.0, 1.0]).unwrap();
+        let bl = base.linear_in(RgbSpace::Srgb).unwrap();
+        let red_plus_2 = layer_core::color::RgbColor::from_linear(RgbSpace::Srgb, [bl[0] * 4.0, bl[1] * 4.0, bl[2] * 4.0, 1.0]).unwrap();
+        let display = crate::components::charts::ColorDisplay::new(RgbSpace::Srgb, true, 1.0);
+        let chip_lin = display.preview_linear(red_plus_2);
+
+        let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+        list.push(color_control_cmd(
+            Rect::new(16.0, 16.0, 48.0, 48.0),
+            ColorControlKind::HdrSwatch,
+            [chip_lin[0], chip_lin[1], chip_lin[2], 1.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0],
+            TransformId::ROOT, None, EffectId::ROOT,
+        ));
+        list.push(color_control_cmd(
+            Rect::new(80.0, 16.0, 48.0, 48.0),
+            ColorControlKind::HdrSwatch,
+            [bl[0] * 4.0, bl[1] * 4.0, bl[2] * 4.0, 1.0, 0.0, 0.0, 1.0, 8.0, 0.0, 0.0, 0.0, 0.0],
+            TransformId::ROOT, None, EffectId::ROOT,
+        ));
+        for (idx, w) in [1.0f32, 2.0, 4.0, 8.0].into_iter().enumerate() {
+            list.push(color_control_cmd(
+                Rect::new(16.0 + idx as f32 * 40.0, 96.0, 32.0, 32.0),
+                ColorControlKind::HdrSwatch,
+                [w, w, w, 1.0, 0.0, 0.0, 1.0, 8.0, 0.0, 0.0, 0.0, 0.0],
+                TransformId::ROOT, None, EffectId::ROOT,
+            ));
+        }
+        list.push(color_control_cmd(
+            Rect::new(16.0, 160.0, 32.0, 32.0),
+            ColorControlKind::HdrSwatch,
+            [0.75, 0.25, 0.0, 1.0, 0.0, 0.0, 1.0, 8.0, 0.0, 0.0, 0.0, 0.0],
+            TransformId::ROOT, None, EffectId::ROOT,
+        ));
+        let tx = SceneTransaction {
+            display_list: Arc::new(list), transforms: TransformTree::new(), clips: Default::default(),
+            effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(), full_redraw: true,
+        };
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        let px = readback_bytes(&device, &queue, &tex, extent, 4);
+        let at = |x: usize, y: usize| -> [u8; 3] { let i = (y * 256 + x) * 4; [px[i], px[i + 1], px[i + 2]] };
+        let chip_px = at(40, 40);
+        let shader_px = at(104, 40);
+        for c in 0..3 {
+            assert!(chip_px[c].abs_diff([253, 83, 62][c]) <= 1, "chip={chip_px:?}");
+            assert!(shader_px[c].abs_diff([253, 83, 62][c]) <= 1, "shader={shader_px:?}");
+            assert!(chip_px[c].abs_diff(shader_px[c]) <= 1, "chip={chip_px:?} shader={shader_px:?}");
+        }
+        for (idx, expected) in [240u8, 250, 253, 254].into_iter().enumerate() {
+            let got = at(32 + idx * 40, 112);
+            assert!(got.into_iter().all(|v| v.abs_diff(expected) <= 1), "white[{idx}] got {got:?} want {expected}");
+        }
+        let knee_px = at(32, 176);
+        let want_075 = (RgbSpace::Srgb.encode(0.75) * 255.0).round() as u8;
+        assert!(knee_px[0].abs_diff(want_075) <= 1, "0.75 unchanged: {knee_px:?}");
+
+        let mut colors = layer_ui::ColorState::default();
+        colors.set_document_depth(layer_core::color::SampleDepth::F16).unwrap();
+        colors.set_color(red_plus_2).unwrap();
+        let stage = crate::components::panel_layout::ColorPanelStage::fit(Rect::new(0.0, 0.0, 224.0, 280.0), true, &crate::CAPY_METRICS).unwrap();
+        let theme = crate::theme::CapyTheme::dark_default();
+        let (_, stage_cmds) = crate::components::capture([256.0, 280.0], |ctx| {
+            stage.paint_picker(ctx, &theme, &colors, 1.0, colors.hdr_intensity(), Some([-2.0, 6.0]), crate::components::charts::ColorWheelHold { key: 0, hold: None });
+        });
+        let marker_cmd = stage_cmds.iter().find(|cmd| matches!(cmd, DrawCmd::QuadSdf { shape: ShapeKind::Circle, .. })).expect("field marker");
+        if let DrawCmd::QuadSdf { fill, .. } = marker_cmd {
+            let marker_u8 = [fill[0], fill[1], fill[2]].map(|v| (v * 255.0).round() as u8);
+            for c in 0..3 {
+                assert!(marker_u8[c].abs_diff([253, 83, 62][c]) <= 1, "field marker={marker_u8:?}");
+                assert!(marker_u8[c].abs_diff(chip_px[c]) <= 1, "field marker={marker_u8:?} chip={chip_px:?}");
+            }
+        }
+        let arc_cmd = stage_cmds.iter().find(|cmd| is_color_control_cmd(cmd, ColorControlKind::HdrArc)).expect("arc cmd");
+        let DrawCmd::Custom(arc_draw) = arc_cmd else { unreachable!() };
+        let arc_p = arc_draw.params.decode::<ColorControlParams>().unwrap().0;
+        assert_eq!([arc_p[3], arc_p[4]], [-2.0, 6.0], "panel arc range never shifts by recipe exposure");
+
+        let arc = layer_color::HdrIntensityArc::new(224.0).unwrap();
+        let render_arc = |driver: &mut CompositorDriver, extra_w: f32| -> Vec<u8> {
+            let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+            list.push(color_control_cmd(
+                Rect::new(16.0, 16.0, 224.0, 224.0),
+                ColorControlKind::HdrArc,
+                [bl[0], bl[1], bl[2], -2.0, 6.0, arc.radius, arc.width, arc.end_angle(), arc.center[0], arc.center[1], 1.0, extra_w],
+                TransformId::ROOT, None, EffectId::ROOT,
+            ));
+            let tx = SceneTransaction {
+                display_list: Arc::new(list), transforms: TransformTree::new(), clips: Default::default(),
+                effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(),
+                dirty_rects: Vec::new(), full_redraw: true,
+            };
+            driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+            readback_bytes(&device, &queue, &tex, extent, 4)
+        };
+        assert_eq!(render_arc(&mut driver, 4.0), render_arc(&mut driver, 2.3));
     }
 }

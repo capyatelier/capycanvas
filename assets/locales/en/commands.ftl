@@ -478,7 +478,6 @@ commands-create-a-selection-first = Create a selection first
 commands-leave-quick-mask-first = Leave Quick Mask first
 commands-this-layer-can-t-be-deleted = This layer can't be deleted
 commands-requires-a-high-dynamic-range-drawing = Requires a high dynamic range drawing
-commands-requires-a-high-dynamic-range-display = Requires a high dynamic range display
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Turn off soft proofing and the gamut warning first
 commands-set-up-soft-proofing-first = Set up soft proofing first
 commands-the-layout-already-matches-its-starting-state = The layout already matches its starting state

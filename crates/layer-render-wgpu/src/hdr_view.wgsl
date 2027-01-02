@@ -1,8 +1,8 @@
-// headroom.x>1 requires a host-negotiated linear HDR surface and compositor headroom.
-// headroom.w selects uncompressed HDR delivery to the host's tone mapper.
 struct HdrView { rendition: vec4<f32>, headroom: vec4<f32> }
 @group(0) @binding(9) var<uniform> hdr_view: HdrView;
-fn compositor_hdr()->bool {return (VIEW_PQ || VIEW_EXTENDED_SRGB) && hdr_view.headroom.w!=0.;}
+fn hdr_mode()->u32 {return u32(round(hdr_view.headroom.w));}
+fn hdr_sdr_rendition()->bool {return hdr_mode()==1u;}
+fn compositor_hdr()->bool {return (VIEW_PQ || VIEW_EXTENDED_SRGB) && hdr_mode()==2u;}
 struct LocalToneGuide { size:vec4<u32>, samples:array<vec4<f32>> }
 @group(0) @binding(10) var<storage,read> local_tone:LocalToneGuide;
 fn local_tone_artwork(paint:vec4<f32>,position:vec2<f32>)->vec4<f32> {
@@ -25,11 +25,9 @@ fn local_tone_artwork(paint:vec4<f32>,position:vec2<f32>)->vec4<f32> {
     return hdr_tone_sdr_base(paint,hdr_view.rendition,vec4(hdr_view.headroom.yz,0.,0.),base);
 }
 fn hdr_artwork(paint:vec4<f32>)->vec4<f32> {
+    if hdr_view.rendition.w==0. || paint.a<=0. {return paint;}
     if compositor_hdr() {return paint;}
-    if hdr_view.headroom.x<=1. {return hdr_map_sdr(paint,hdr_view.rendition,vec4(hdr_view.headroom.yz,0.,0.));}
-    if paint.a<=0. {return paint;}
-    // Signed scRGB channels carry wide-gamut colors outside the sRGB cube.
-    // Scale them together; clipping negative channels would change chromaticity.
+    if hdr_sdr_rendition() {return hdr_map_sdr(paint,hdr_view.rendition,vec4(hdr_view.headroom.yz,0.,0.));}
     let rgb=paint.rgb/paint.a;
     let magnitude=abs(rgb);
     let peak=max(magnitude.r,max(magnitude.g,magnitude.b));

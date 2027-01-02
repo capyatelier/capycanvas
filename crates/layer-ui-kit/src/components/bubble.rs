@@ -10,8 +10,7 @@ use ctk_scene::{
     Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
 };
 use layer_ui::{Bead, BubbleHit, BubbleKind, BubblePresentation, ChooserKind, ColorBubbleLayout, RING_TRACK, bubble_shadow};
-use layer_core::color::hdr::SdrRendition;
-use super::charts::{ColorWheelHold, paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
+use super::charts::{ColorDisplay, ColorWheelHold, paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
 use super::surface::dock_panel_shell;
 
 use crate::theme::{CapySurface, CapyTheme};
@@ -193,7 +192,7 @@ pub fn paint_bubble<T: PartialEq + Clone, O>(
     bubble: &BubblePresentation,
     textures: BubbleTextures,
     brush_swatch: impl Fn(u32) -> Option<super::controls::BrushSwatchTexture>,
-    wheel_display: (f32, SdrRendition),
+    headroom: f32,
     state: BubbleVisualState,
     motion: &BubbleMotionFrame<'_>,
     a11y: Option<BubbleA11y>,
@@ -202,7 +201,7 @@ pub fn paint_bubble<T: PartialEq + Clone, O>(
 ) -> BubblePaintResult {
     ctx.with_interactive(ctx.interactive && state.targetable, |ctx| {
         ctx.with_steer(Some(ctk_scene::SteerTarget::keep(layer_ui::steer_bubble(bubble.view.id))), |ctx| {
-            paint_bubble_parts(ctx, theme, bubble, textures, brush_swatch, wheel_display, state, motion, a11y, surfaces, hit)
+            paint_bubble_parts(ctx, theme, bubble, textures, brush_swatch, headroom, state, motion, a11y, surfaces, hit)
         })
     })
 }
@@ -221,7 +220,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
     bubble: &BubblePresentation,
     textures: BubbleTextures,
     brush_swatch: impl Fn(u32) -> Option<super::controls::BrushSwatchTexture>,
-    wheel_display: (f32, SdrRendition),
+    headroom: f32,
     state: BubbleVisualState,
     motion: &BubbleMotionFrame<'_>,
     a11y: Option<BubbleA11y>,
@@ -429,11 +428,11 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             }
         }
     } else if let (Some(layout), Some(colors)) = (color, &bubble.wheel) {
-        let (headroom, rendition) = wheel_display;
+        let display = ColorDisplay { space: colors.rgb_space(), headroom };
         let wheel_size = layout.wheel_size() * scale;
         let wheel = square_at([0.; 2], wheel_size);
         let hold = ColorWheelHold { key: ctk::hash_key(("bubble-wheel", id)), hold: bubble.hold.as_ref() };
-        let intensity_thumb = paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition, hold);
+        let intensity_thumb = paint_color_wheel(ctx, theme, wheel, colors, headroom, hold);
         ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), idle_cursor, hit(BubblePart::Wheel { id }));
         if let (Some(color), Some(arc)) = (&bubble.color, layout.intensity) {
             let intensity = &color.intensity;
@@ -443,14 +442,15 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             let rect = square_at([0.; 2], extent * 2.);
             let angle = arc.end_angle();
             let base = colors.picker_base();
-            let base = base.linear_in(layer_core::color::RgbSpace::Srgb).unwrap_or(base.rgba);
-            let shift = if headroom > 0. && headroom <= 1. { rendition.exposure } else { 0. };
-            paint_hdr_arc_cmd(ctx, rect, [base[0], base[1], base[2], intensity.range[0] + shift, intensity.range[1] + shift,
-                arc.radius * scale, arc.width * scale, angle, extent, extent, headroom, rendition.headroom]);
+            let base_srgb = base.linear_in(layer_core::color::RgbSpace::Srgb).unwrap_or(base.rgba);
+            paint_hdr_arc_cmd(ctx, rect, [base_srgb[0], base_srgb[1], base_srgb[2], intensity.range[0], intensity.range[1],
+                arc.radius * scale, arc.width * scale, angle, extent, extent, headroom, 0.]);
             paint_hdr_zero_tick_segment(ctx, theme, sp(zero[0]), sp(zero[1]));
             let gain = intensity.stops.exp2();
+            let doc_base = base.linear_in(display.space).unwrap_or(base.rgba);
+            let mapped = layer_core::color::hdr::preview_linear_srgb_channels([doc_base[0] * gain, doc_base[1] * gain, doc_base[2] * gain], display.space, headroom);
             paint_color_marker(ctx, theme, sp(marker), arc.marker_radius * scale * intensity_thumb,
-                [base[0] * gain, base[1] * gain, base[2] * gain, 1.], headroom, rendition);
+                [mapped[0], mapped[1], mapped[2], 1.], display.swatch_headroom());
             let b = layout.bounds();
             bounds = bounds.union(Rect::new(b.x, b.y, b.width, b.height).scale(scale));
             if intensity.enabled {
@@ -806,7 +806,7 @@ mod tests {
             let text = format!("Paint charge · {value} %");
             bubble.view.readout = Some(text.clone());
             let (_, cmds) = capture([240.0, 240.0], |ctx| {
-                paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, (0., SdrRendition::default()), state,
+                paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, 0., state,
                     &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit)
             });
             let width = crate::components::fitted_text_width(&cmds, &text);
@@ -835,7 +835,7 @@ mod tests {
                 &bubble,
                 BubbleTextures::default(),
                 |_| None,
-                (0., SdrRendition::default()),
+                0.,
                 state,
                 &BubbleMotionFrame::still(&bubble),
                 None,
@@ -889,7 +889,7 @@ mod tests {
             preview: None, selected: false, shown: false, enabled: true, tag: layer_ui::Bounds::default() }];
         let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: false,
             homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true };
-        let (_, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, (0., SdrRendition::default()),
+        let (_, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, 0.,
             state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
         let tag = Rect::new(-30., -100., 60., 26.);
         assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, radii, shape: ShapeKind::Circle, .. }
@@ -921,7 +921,7 @@ mod tests {
                 &bubble,
                 BubbleTextures::default(),
                 |_| None,
-                (0., SdrRendition::default()),
+                0.,
                 homing_state,
                 &BubbleMotionFrame::still(&bubble),
                 None,
@@ -952,7 +952,7 @@ mod tests {
                 &bubble,
                 BubbleTextures::default(),
                 |_| None,
-                (0., SdrRendition::default()),
+                0.,
                 lifted_state,
                 &BubbleMotionFrame::still(&bubble),
                 None,
@@ -988,7 +988,7 @@ mod tests {
         let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: true,
             homing: false, lift_scale: BUBBLE_LIFTED_SCALE, diameter, opacity: 1.0, targetable: true };
         let (_, cmds) = capture([800.0, 800.0], |ctx| paint_bubble(ctx, &theme, bubble, BubbleTextures::default(), |_| None,
-            (1., SdrRendition::default()), state, &BubbleMotionFrame::still(bubble), None, TEST_SLOTS, test_hit));
+            1., state, &BubbleMotionFrame::still(bubble), None, TEST_SLOTS, test_hit));
         cmds.iter().map(|c| match c {
             DrawCmd::QuadSdf { rect, .. } => (0, rect.to_array().to_vec()),
             DrawCmd::ShadowSdf { rect, offset, blur_radius, .. } => (1, [&rect.to_array()[..], offset, &[*blur_radius]].concat()),
@@ -1033,7 +1033,7 @@ mod tests {
                     homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true,
                 };
                 let (res, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
-                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
+                    0., state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
                 let glass = cmds.iter().find_map(|c| match *c {
                     DrawCmd::GlassPanel { rect, tint, contrast, .. } if rect == res.face_rect => Some((tint, contrast)),
                     _ => None,
@@ -1090,7 +1090,7 @@ mod tests {
                     homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true,
                 };
                 let (res, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
-                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
+                    0., state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
                 for (part, target) in [("face", res.face_rect), ("chooser item", item_rect)] {
                     let glass_bw = cmds.iter().find_map(|c| match *c {
                         DrawCmd::GlassPanel { rect, border_width, .. } if rect == target => Some(border_width),
@@ -1113,7 +1113,7 @@ mod tests {
                 bubble.view.selected = false;
                 bubble.view.chooser.clear();
                 let (rest_res, rest_cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
-                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
+                    0., state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
                 assert!(!rest_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, .. } if rect == rest_res.face_rect)),
                     "dark={dark} {transparency:?}: unselected rest face adds no extra QuadSdf command");
             }
@@ -1212,7 +1212,7 @@ mod tests {
                         &bubble,
                         BubbleTextures { stamp: Some((888, 1.0, untinted)), layer: None },
                         |_| Some(crate::components::controls::BrushSwatchTexture::Color(999)),
-                        (0., SdrRendition::default()),
+                        0.,
                         state,
                         &BubbleMotionFrame::still(&bubble),
                         None,

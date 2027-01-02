@@ -478,7 +478,6 @@ commands-create-a-selection-first = Zuerst eine Auswahl erstellen
 commands-leave-quick-mask-first = Zuerst die Schnellmaske verlassen
 commands-this-layer-can-t-be-deleted = Diese Ebene kann nicht gelöscht werden
 commands-requires-a-high-dynamic-range-drawing = Benötigt eine HDR-Zeichnung
-commands-requires-a-high-dynamic-range-display = Benötigt eine HDR-Anzeige
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Zuerst Softproof und Farbumfangswarnung deaktivieren
 commands-set-up-soft-proofing-first = Zuerst Softproof einrichten
 commands-the-layout-already-matches-its-starting-state = Das Layout entspricht bereits seinem Ausgangszustand

@@ -313,7 +313,7 @@ fn paint_icon_title<T, O>(
     let ty = row.y + (row.height + line) * 0.5 - th;
     if let Some(icon) = card.icon {
         let ir = Rect::new(ix, ty + (th - ic) * 0.5, ic, ic);
-        let glyph = ControlGlyph::for_icon(icon, ColorPair::new(visuals.colors, visuals.headroom, visuals.rendition));
+        let glyph = ControlGlyph::for_icon(icon, ColorPair::new(visuals.colors, visuals.headroom));
         glyph.paint_at(ctx, theme, ir, ink, Interaction::default());
     }
     ctx.declare(Rect::new(tx, ty, tw, th))

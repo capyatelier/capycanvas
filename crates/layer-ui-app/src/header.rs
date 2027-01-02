@@ -172,7 +172,7 @@ impl HeaderComponent {
         let color_pair = if tools.iter().any(|v| v.resolved_control == Some(layer_ui::ToolbarControl::Color)) {
             inputs.read(|ctx| {
                 let frame = ctx.frame();
-                frame.snapshot.map(|s| crate::panels::color::color_pair(s, frame.optimistic_sdr))
+                frame.snapshot.map(crate::panels::color::color_pair)
             })
         } else { None };
         let content = layout.as_deref().zip(settings.as_deref()).zip(geometry.as_ref()).map(|((layout, settings), geometry)| HeaderContent {

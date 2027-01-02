@@ -2,17 +2,15 @@ use std::cell::Cell;
 
 use ctk::{Border, PaintCtx, TypeStyle};
 use ctk_scene::{Color, IconId, PolylineVertex, Radii, Rect, ShapeKind, TextAlign};
-use layer_core::color::hdr::SdrRendition;
 use layer_ui::{ColorState, Localizer, MessageId, Panel, QuickMenuOpener, SavedColor};
 
-use super::charts::{ColorWheelHold, paint_color_wheel, paint_palette_swatch_tile};
-use crate::theme::{CapyTheme, linear_srgb_from_rgb_color};
+use super::charts::{ColorDisplay, ColorWheelHold, paint_color_wheel, paint_palette_swatch_tile};
+use crate::theme::CapyTheme;
 
 #[derive(Clone, Copy)]
 pub struct QuickMenuVisuals<'a> {
     pub colors: &'a ColorState,
     pub headroom: f32,
-    pub rendition: SdrRendition,
     pub palette: &'a [SavedColor],
     pub loc: &'a Localizer,
     pub highlights: Option<&'a Cell<u64>>,
@@ -116,15 +114,16 @@ pub(super) fn paint_panel_drawing<T, O>(
     let (soft, track, btn, loc) = (c.secondary_text.with_alpha(0.68), if c.dark { c.surround } else { Color::WHITE }, c.native_control_fill, visuals.loc);
     match panel {
         Panel::Color => {
-            let _ = paint_color_wheel(ctx, theme, rect, visuals.colors, visuals.headroom, visuals.rendition, ColorWheelHold { key: 0, hold: None });
+            let _ = paint_color_wheel(ctx, theme, rect, visuals.colors, visuals.headroom, ColorWheelHold { key: 0, hold: None });
         }
         Panel::Palettes => {
             let inset = theme.metrics.drawer.palette_tile_inset;
+            let display = ColorDisplay { space: visuals.colors.rgb_space(), headroom: visuals.headroom };
             let (sw, gap) = (44.0 / 3.0, 11.0 / 3.0);
             for (i, &fallback) in DEFAULT_SWATCHES.iter().enumerate() {
                 let cell = r(10.0 + (i % 5) as f32 * (sw + gap), 5.0 + (56.0 - (3.0 * sw + 2.0 * gap)) * 0.5 + (i / 5) as f32 * (sw + gap), sw, sw);
                 if let Some(swatch) = visuals.palette.get(i) {
-                    paint_palette_swatch_tile(ctx, theme, cell.expand(inset), Some(linear_srgb_from_rgb_color(swatch.color)), visuals.headroom, visuals.rendition, false, ctk::Interaction::default());
+                    paint_palette_swatch_tile(ctx, theme, cell.expand(inset), Some(swatch.color), display, false, ctk::Interaction::default());
                 } else {
                     ctx.declare(cell).radius(4.5 * s).shape(ShapeKind::Squircle).fill(hex(fallback, 1.0)).finish();
                 }

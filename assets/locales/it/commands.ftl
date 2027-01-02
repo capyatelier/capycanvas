@@ -478,7 +478,6 @@ commands-create-a-selection-first = Crea prima una selezione
 commands-leave-quick-mask-first = Esci prima dalla Maschera veloce
 commands-this-layer-can-t-be-deleted = Questo livello non può essere eliminato
 commands-requires-a-high-dynamic-range-drawing = Richiede un disegno ad alta gamma dinamica
-commands-requires-a-high-dynamic-range-display = Richiede uno schermo ad alta gamma dinamica
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Disattiva prima prova colore e avviso fuori gamma
 commands-set-up-soft-proofing-first = Imposta prima la prova colore
 commands-the-layout-already-matches-its-starting-state = La disposizione corrisponde già allo stato iniziale

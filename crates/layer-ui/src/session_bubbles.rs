@@ -148,7 +148,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn bubble_presentations(&self) -> Vec<BubblePresentation> {
         let colors = self.state.display_colors();
-        let map = |color| colors.mapped_swatch(color, self.effective_sdr_rendition());
+        let map = |color| colors.mapped_swatch(color);
         self.bubbles().into_iter().map(|view| BubblePresentation {
             color: view.color.and_then(|layout| self.bubble_color_presentation(view.id, layout, colors)),
             wheel: view.color.map(|_| colors.clone()),
@@ -181,7 +181,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let stops = colors.hdr_intensity();
             let range = self.bubble_intensity_range(id, colors);
             let end = geometry.point(1.);
-            let mut marker = colors.mapped_swatch(colors.definition(), self.effective_sdr_rendition());
+            let mut marker = colors.mapped_swatch(colors.definition());
             marker[3] = 1.;
             BubbleColorPresentation {
                 bounds: layout.bounds(), outline: layout.outline(0.),
@@ -189,7 +189,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 intensity: BubbleIntensityPresentation {
                     geometry, path: (0..=64).map(|i| geometry.point(i as f32 / 64.)).collect(),
                     point: geometry.point((stops - range[0]) / (range[1] - range[0])), zero: geometry.zero_tick(range), range, stops,
-                    ramp: colors.intensity_ramp(self.effective_sdr_rendition(), range), marker,
+                    ramp: colors.intensity_ramp(range), marker,
                     label: self.localization().text(MessageId::NATIVE_COLOR_INTENSITY).to_string(),
                     text: format!("{stops:+.2} EV"), enabled: colors.slot != ColorSlot::Transparent,
                 },

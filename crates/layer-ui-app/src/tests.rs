@@ -22969,7 +22969,7 @@ fn the_color_panel_offers_the_hdr_arc_only_for_paint_that_can_hold_it() {
         host.update_snapshot(Arc::new(snap.clone()), 0);
         host.build_scene([1600., 1000.], 1., Some(true), 0);
         assert_eq!(host.target_arr(TargetQuery::ColorHdrArc).is_some(), arc, "{depth:?} paint in a float drawing");
-        assert_eq!(crate::panels::color::snapshot_color_display(&snap, None).0, headroom, "{depth:?} paint keeps its own range");
+        assert_eq!(crate::panels::color::snapshot_color_display(&snap).headroom, headroom, "{depth:?} paint keeps its own range");
     }
 }
 

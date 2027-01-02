@@ -1057,7 +1057,8 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     let thumb_tex = view.wants_thumbnail().then(|| resolve_thumbnail(ctx, state.thumbnails, layer.id, layer.paint_revision, false)).flatten();
     let mask_tex = view.slots.mask.and_then(|_| layer.mask_id.and_then(|id| resolve_thumbnail(ctx, state.thumbnails, id, layer.mask_revision, true)));
     let loc = (!ctx.output.inventory.is_empty()).then_some(ctx.snapshot.settings.localization.as_ref());
-    ctx.with_inventory(|paint, theme, record| view.paint(paint, theme, loc, &interaction, thumb_tex, mask_tex, record));
+    let color_display = ctx.color_display();
+    ctx.with_inventory(|paint, theme, record| view.paint(paint, theme, loc, &interaction, thumb_tex, mask_tex, color_display, record));
 
     if idx < 512 && ctx.declares_a11y() && body_hit.is_some() {
         let ids = LayerRowSemantics { platform: ctx.snapshot.settings.platform, list: list_node, row: row_node, rename: rn };

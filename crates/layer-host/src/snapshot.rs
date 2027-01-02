@@ -369,13 +369,13 @@ impl NativeHost {
 
     fn color_view(&self, colors: &layer_ui::ColorState) -> layer_ui::ColorPanelView {
         match self.ui_color {
-            crate::UiColor::Mapped => colors.view_mapped(self.session.effective_sdr_rendition(), self.session.localization()),
+            crate::UiColor::Mapped => colors.view_mapped(self.session.localization()),
             crate::UiColor::Tagged(space) => colors.view_in_localized(space, self.session.localization()),
         }
     }
     pub(crate) fn swatch_preview(&self, colors: &layer_ui::ColorState, color: layer_core::color::RgbColor) -> [f32; 4] {
         match self.ui_color {
-            crate::UiColor::Mapped => colors.mapped_swatch(color, self.session.effective_sdr_rendition()),
+            crate::UiColor::Mapped => colors.mapped_swatch(color),
             crate::UiColor::Tagged(space) => colors.preview_in(color, space),
         }
     }
@@ -492,11 +492,11 @@ impl NativeHost {
         map.entry("color_panel", &self.color_view(colors))?;
         map.entry("color_edit_context", &self.session.color_edit_context())?;
         map.entry("color_wheel_context", &self.session.color_wheel_context())?;
-        let (display, rendition) = match self.ui_color {
-            crate::UiColor::Mapped => (layer_core::color::RgbSpace::Srgb, Some(self.session.effective_sdr_rendition())),
-            crate::UiColor::Tagged(space) => (space, None),
+        let display = match self.ui_color {
+            crate::UiColor::Mapped => layer_core::color::RgbSpace::Srgb,
+            crate::UiColor::Tagged(space) => space,
         };
-        map.entry("paint_pair", &colors.paint_pair(display, rendition))?;
+        map.entry("paint_pair", &colors.paint_pair(display))?;
         map.entry(
             "palette_panel",
             &self.palette_panel(""),

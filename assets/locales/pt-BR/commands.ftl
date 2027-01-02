@@ -478,7 +478,6 @@ commands-create-a-selection-first = Crie primeiro uma seleção
 commands-leave-quick-mask-first = Saia primeiro da Máscara rápida
 commands-this-layer-can-t-be-deleted = Esta camada não pode ser excluída
 commands-requires-a-high-dynamic-range-drawing = Requer um desenho de alto alcance dinâmico
-commands-requires-a-high-dynamic-range-display = Requer uma tela de alto alcance dinâmico
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Desative primeiro a prova de cores e o aviso de gama
 commands-set-up-soft-proofing-first = Configure primeiro a prova de cores
 commands-the-layout-already-matches-its-starting-state = O layout já corresponde ao seu estado inicial

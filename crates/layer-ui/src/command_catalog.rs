@@ -1300,7 +1300,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::SdrRendition | C::PreviewSdr if !document.composition().color.depth.is_float() => {
                 l.text(MessageId::COMMANDS_REQUIRES_A_HIGH_DYNAMIC_RANGE_DRAWING)
             }
-            C::PreviewSdr if !self.state.hdr_display_available() => l.text(MessageId::COMMANDS_REQUIRES_A_HIGH_DYNAMIC_RANGE_DISPLAY),
             C::PreviewSdr => l.text(MessageId::COMMANDS_TURN_OFF_SOFT_PROOFING_AND_THE_GAMUT_WARNING_FIRST),
             C::GamutWarning => l.text(MessageId::COMMANDS_SET_UP_SOFT_PROOFING_FIRST),
             C::ResetLayout if self.managed_workspace.is_some() => l.text(MessageId::COMMANDS_THE_LAYOUT_ALREADY_MATCHES_ITS_STARTING_STATE),

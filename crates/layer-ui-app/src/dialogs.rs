@@ -2,7 +2,7 @@ use ctk::text_edit::KeyModifiers;
 use ctk::{PointerPhase, StableTransformPool, TextFieldEvent};
 use ctk_scene::Rect;
 use layer_core::authored::ImportReportGroup;
-use layer_core::color::hdr::SdrRendition;
+use layer_ui_kit::components::charts::ColorDisplay;
 use layer_ui::{
     BrushLibraryAction, BrushLibrarySheetView, CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
     ColorLibraryAction, DialogIntent, DialogPrimary, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, NumericControl, NumericKind, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
@@ -116,7 +116,7 @@ pub fn page_dialog_dismissal(snap: &UiSnapshot) -> Option<UiAction> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenDialog<'a> {
-    NewDrawing(&'a NewDrawingDialogView, (f32, SdrRendition)),
+    NewDrawing(&'a NewDrawingDialogView, ColorDisplay),
     Preferences(&'a PreferencesView),
     ToolPicker(&'a ToolPickerView),
     ToolbarManager(&'a ToolbarManagerView),
@@ -125,7 +125,7 @@ pub(crate) enum OpenDialog<'a> {
     Export(&'a ExportDialogPublished),
     Properties(&'a DocumentPropertiesPublished),
     Workspace(&'a WorkspaceView),
-    ColorEditor(&'a ColorEditorDialogView, (f32, SdrRendition)),
+    ColorEditor(&'a ColorEditorDialogView, ColorDisplay),
     Refine(&'a SelectionRefineView),
     Separation(&'a FrequencySeparationView),
     ImportPrompt(&'a ImportPromptView),
@@ -196,10 +196,10 @@ impl<'a> OpenDialog<'a> {
             |snap| snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()).map(Self::BrushLibrarySheet),
             |snap| snap.toolbar_prompt.as_deref().map(Self::ToolbarPrompt),
             |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
-            |snap| snap.color_editor.as_deref().filter(|view| !view.picking).map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))),
+            |snap| snap.color_editor.as_deref().filter(|view| !view.picking).map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap))),
             |snap| snap.palette_prompt.as_deref().map(Self::PalettePrompt),
             |snap| snap.paper_picker.as_deref().map(Self::PaperPicker),
-            |snap| snap.document.new_drawing.as_ref().map(|view| Self::NewDrawing(view, crate::panels::color::snapshot_color_display(snap, None))),
+            |snap| snap.document.new_drawing.as_ref().map(|view| Self::NewDrawing(view, crate::panels::color::snapshot_color_display(snap))),
             |snap| snap.preferences.as_ref().as_ref().map(Self::Preferences),
             |snap| snap.tool_picker.as_deref().map(Self::ToolPicker),
             |snap| snap.toolbar_manager.as_deref().map(Self::ToolbarManager),
@@ -1677,11 +1677,11 @@ fn paper_picker_form<'a>(view: &'a PaperPickerDialogView, fields: &'a FormHost<D
     Form { blocks }
 }
 
-fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: (f32, SdrRendition), fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
+fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: ColorDisplay, fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
     use DialogItem as D;
     let (editor, copy) = (&view.form.editor, &view.form.copy);
     let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
-    let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::rgb(color, None), label, selected, icon: None, ink: None };
+    let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::preview(color, display, None), label, selected, icon: None, ink: None };
     if let Some(sheet) = view.sheet.as_ref().filter(|_| editor.route == ColorEditorRoute::Swatches) {
         let mut blocks = vec![cells(vec![cell(D::ColorSearch, &copy.swatch_search, field(D::ColorSearch, &copy.swatch_search), Caption::Hidden, 1.0)])];
         blocks.extend(sheet.empty.as_deref().map(FormBlock::Note));
@@ -1695,7 +1695,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: (f32, SdrRend
     let form = ColorForm { view: &view.form, edit: ColorFormEdit::ColorEditor(view.id), dialog: true, clear: None };
     let recent = (!view.recent.is_empty()).then(|| FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(),
         add: None, layout: SwatchLayout::Grid, editor: None });
-    Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, None, recent.into_iter().collect(), copied), minimum: layer_ui::COLOR_EDITOR_PANES }] }
+    Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(display, fields, None, recent.into_iter().collect(), copied), minimum: layer_ui::COLOR_EDITOR_PANES }] }
 }
 
 fn color_editor_footer(view: &ColorEditorDialogView) -> PageFooter<'_, DialogItem> {
@@ -1789,7 +1789,7 @@ pub(super) fn cell<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, 
 
 pub(super) fn cells(cells: Vec<FormCell<'_, DialogItem>>) -> FormBlock<'_, DialogItem> { FormBlock::Inline { cells, spacing: CellSpacing::Tight } }
 
-fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendition), fields: &'a FormHost<DialogItem>) -> (&'a str, Form<'a, DialogItem>) {
+fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: ColorDisplay, fields: &'a FormHost<DialogItem>) -> (&'a str, Form<'a, DialogItem>) {
     use DialogItem as D;
     let copy = &view.copy;
     let sheet = |extent: [u32; 2]| Some(extent[0] as f32 / extent[1].max(1) as f32);
@@ -1880,7 +1880,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendit
             let Some(form) = OpenDialog::NewDrawing(view, display).color_form() else {
                 return (&copy.paper_color, Form { blocks: std::iter::once(cells(vec![well])).chain(palette).collect() });
             };
-            (&copy.paper_color, Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, Some(well), palette.into(), None), minimum: layer_ui::COLOR_EDITOR_PANES }] })
+            (&copy.paper_color, Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(display, fields, Some(well), palette.into(), None), minimum: layer_ui::COLOR_EDITOR_PANES }] })
         }
     }
 }

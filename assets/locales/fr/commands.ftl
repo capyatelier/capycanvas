@@ -478,7 +478,6 @@ commands-create-a-selection-first = Créer d’abord une sélection
 commands-leave-quick-mask-first = Quitter d’abord le masque rapide
 commands-this-layer-can-t-be-deleted = Ce calque ne peut pas être supprimé
 commands-requires-a-high-dynamic-range-drawing = Nécessite un dessin à grande plage dynamique
-commands-requires-a-high-dynamic-range-display = Nécessite un écran à grande plage dynamique
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Désactiver d’abord l’épreuvage et l’avertissement de gamut
 commands-set-up-soft-proofing-first = Configurer d’abord l’épreuvage
 commands-the-layout-already-matches-its-starting-state = La disposition correspond déjà à son état initial

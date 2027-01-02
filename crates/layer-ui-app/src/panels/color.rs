@@ -2,13 +2,12 @@ use accesskit::{Action, Node, Role};
 use ctk::a11y::{SliderA11ySpec, ak_rect, keyed_node, slider_node};
 use ctk::{Interaction, PointerPhase, PressId, PressMap, Update};
 use ctk_scene::{CursorIcon, Rect};
-use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     ColorAction, ColorContactKind, ColorContactScope, ColorStageContact, ColorPanelLayout, ColorSlot, ContextTarget,
     ContactPhase, HdrIntensityArc, MessageId,
     UiAction, UiSnapshot,
 };
-use layer_ui_kit::components::charts::{ColorPanelButton, ColorPanelPaint, ColorWheelHold, HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile};
+use layer_ui_kit::components::charts::{ColorDisplay, ColorPanelButton, ColorPanelPaint, ColorWheelHold, HdrSwatchTileSpec, paint_hdr_swatch_tile};
 use layer_ui_kit::components::controls::ColorPair;
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 
@@ -22,24 +21,21 @@ use crate::panels::{
 
 pub(crate) fn hdr_paint(snapshot: &UiSnapshot) -> bool { snapshot.is_float_document && snapshot.brush.colors.hdr_depth().is_float() }
 
-pub(crate) fn snapshot_color_display(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> (f32, SdrRendition) {
-    (hdr_headroom(hdr_paint(snapshot), snapshot.display_headroom), optimistic.unwrap_or(snapshot.sdr_rendition))
+pub(crate) fn snapshot_color_display(snapshot: &UiSnapshot) -> ColorDisplay {
+    ColorDisplay::new(snapshot.brush.colors.rgb_space(), hdr_paint(snapshot), snapshot.display_headroom)
 }
 
-pub(crate) fn color_pair(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> ColorPair {
-    let (headroom, rendition) = snapshot_color_display(snapshot, optimistic);
-    ColorPair::new(&snapshot.brush.colors, headroom, rendition)
+pub(crate) fn color_pair(snapshot: &UiSnapshot) -> ColorPair {
+    ColorPair::new(&snapshot.brush.colors, snapshot_color_display(snapshot).headroom)
 }
 
 impl PanelContentContext<'_> {
-    pub(super) fn color_display(&self) -> (f32, SdrRendition) {
-        snapshot_color_display(self.snapshot, self.optimistic_sdr)
+    pub(crate) fn color_display(&self) -> ColorDisplay {
+        snapshot_color_display(self.snapshot)
     }
 
     pub(super) fn color_swatch(&mut self, rect: Rect, color: Option<layer_core::color::RgbColor>, key: u64, enabled: bool, label: &str) {
-        let (headroom, rendition) = self.color_display();
-        let rgba = color.map(layer_ui_kit::theme::linear_srgb_from_rgb_color);
-        let spec = HdrSwatchTileSpec::tile(rect, rgba, headroom, rendition, false, false, self.action_state(key, enabled));
+        let spec = HdrSwatchTileSpec::tile(rect, color, self.color_display(), false, false, self.action_state(key, enabled));
         paint_hdr_swatch_tile(&mut self.paint, self.theme, &spec);
         self.record(ElementKind::Button, rect, Some(label));
     }
@@ -124,7 +120,7 @@ impl PanelModule for ColorPanel {
 
         let wheel_r = stage.part(layout.wheel);
         let ev = if hdr { colors.hdr_intensity() } else { 0.0 };
-        let (headroom, rendition) = ctx.color_display();
+        let headroom = ctx.color_display().headroom;
         let hdr_range = hdr.then(|| HdrIntensityArc::range(ev, colors.hdr_depth()));
 
         let stage_part = PanelPart::ColorWheelStage {
@@ -162,7 +158,7 @@ impl PanelModule for ColorPanel {
 
         let hold = snapshot.color_hold.as_ref().filter(|(scope, _)| self.drag.values().any(|(held, _)| *held == scope.with_contact(None))).map(|(_, hold)| hold);
         let hold = ColorWheelHold { key: ctk::hash_key(("color-panel-wheel", ctx.panel_mount)), hold };
-        let caption = stage.paint_picker(&mut ctx.paint, ctx.theme, colors, headroom, rendition, ev, hdr_range, hold);
+        let caption = stage.paint_picker(&mut ctx.paint, ctx.theme, colors, headroom, ev, hdr_range, hold);
         ctx.record(ElementKind::CustomDrawing, wheel_r, None);
         if let Some((rect, text)) = caption {
             ctx.record(ElementKind::Slider, stage_r, None);
@@ -182,7 +178,7 @@ impl PanelModule for ColorPanel {
                 ctx.interaction_for_circle_action(key, None)
             } else { ctx.interaction_for_action(key, None) };
             let rect = item.rect;
-            match item.paint(&mut ctx.paint, ctx.theme, colors, headroom, rendition, snapshot.preview_sdr, state) {
+            match item.paint(&mut ctx.paint, ctx.theme, colors, headroom, snapshot.preview_sdr, state) {
                 ColorPanelPaint::Button(text) => ctx.record(ElementKind::Button, rect, text),
                 ColorPanelPaint::Readout(Some((caption, readings))) if ctx.declares_a11y() || !ctx.output.inventory.is_empty() => {
                     ctx.status_label(caption, ctk::hash_key("color-readout-caption"), || "color-readout-caption".into(), colors.readout_label());

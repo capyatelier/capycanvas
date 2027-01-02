@@ -555,16 +555,18 @@ impl ToolbarButton {
 pub struct ColorPair {
     colors: [layer_core::color::RgbColor; 2],
     background_on_top: bool,
-    headroom: f32,
-    rendition: layer_core::color::hdr::SdrRendition,
+    display: super::charts::ColorDisplay,
 }
 
 impl ColorPair {
     pub const NATURAL_SIZE: f32 = 16.;
 
-    pub fn new(colors: &layer_ui::ColorState, headroom: f32, rendition: layer_core::color::hdr::SdrRendition) -> Self {
-        Self { colors: [colors.foreground, colors.background], background_on_top: colors.front_swatch() == layer_ui::ColorSlot::Background,
-            headroom, rendition }
+    pub fn new(colors: &layer_ui::ColorState, headroom: f32) -> Self {
+        Self {
+            colors: [colors.foreground, colors.background],
+            background_on_top: colors.front_swatch() == layer_ui::ColorSlot::Background,
+            display: super::charts::ColorDisplay { space: colors.rgb_space(), headroom },
+        }
     }
 
     pub(super) fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon_size: f32, state: Interaction) -> Rect {
@@ -582,8 +584,7 @@ impl ColorPair {
             let offset = (centre - radius) * scale;
             let r = radius * scale;
             let disc = Rect::new(bounds.x + offset, bounds.y + offset, 2. * r, 2. * r);
-            let rgba = crate::theme::linear_srgb_from_rgb_color(self.colors[i]);
-            let spec = HdrSwatchTileSpec::circle(disc, Some(rgba), false, self.headroom, self.rendition, 0., false, state);
+            let spec = HdrSwatchTileSpec::circle(disc, Some(self.colors[i]), false, self.display, 0., false, state);
             paint_swatch_fill(ctx, theme, &spec);
             ctx.declare(disc).circle()
                 .stroke(theme.palette.text, scale, 0., ctk_scene::StrokeAlign::Center).finish();
@@ -1423,9 +1424,10 @@ pub fn paint_gradient_bar<T, O>(
     selected_stop: Option<usize>,
     interaction: Interaction,
 ) {
-    paint_gradient_bar_geometry(ctx, theme, GradientBarGeometry::new(rect), radii, gradient, selected_stop, interaction);
+    paint_gradient_bar_geometry(ctx, theme, GradientBarGeometry::new(rect), radii, gradient, selected_stop, super::charts::ColorDisplay::SDR, interaction);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_gradient_bar_geometry<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1433,6 +1435,7 @@ pub fn paint_gradient_bar_geometry<T, O>(
     radii: Radii,
     gradient: &GradientDefinition,
     selected_stop: Option<usize>,
+    display: super::charts::ColorDisplay,
     interaction: Interaction,
 ) {
     let rect = geometry.rect;
@@ -1457,6 +1460,7 @@ pub fn paint_gradient_bar_geometry<T, O>(
         stops: &stops,
         interpolation,
         checker_cell: TRANSPARENCY_CHECKER_CELL,
+        headroom: display.headroom,
         transform: ctx.transform,
         clip: ctx.clip,
         effect: ctx.effect,
@@ -1469,8 +1473,7 @@ pub fn paint_gradient_bar_geometry<T, O>(
             for i in order {
                 let stop = &gradient.stops[i];
                 let r = geometry.stop_rect(stops[i].position);
-                let fill = Color(crate::theme::srgb_from_rgb_color(stop.color))
-                    .with_alpha(stop.color.rgba[3].clamp(0.0, 1.0));
+                let fill = crate::theme::swatch_color(Some(stop.color), display, 1.0);
                 let is_sel = i == selected;
                 let outline = if is_sel {
                     if theme.high_contrast { theme.palette.text } else { theme.palette.accent }
@@ -2673,7 +2676,7 @@ mod tests {
                 colors.background = layer_core::color::RgbColor::new(RgbSpace::Srgb, bg).unwrap();
                 let slot = if background_active { layer_ui::ColorSlot::Background } else { layer_ui::ColorSlot::Foreground };
                 colors.apply(layer_ui::ColorAction::Select { slot }).unwrap();
-                let colors = ColorPair::new(&colors, headroom, Default::default());
+                let colors = ColorPair::new(&colors, headroom);
                 pair.paint(ctx, &theme, &layer_ui::canonical_tool_choice(ToolbarControl::Color), colors, |_, _, _| {});
             })
             .1
@@ -2991,7 +2994,7 @@ mod tests {
     fn labeled_toolbar_centers_the_lines_that_fit_the_label_column() {
         let theme = CapyTheme::light_default();
         let mut choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush });
-        let colors = ColorPair::new(&Default::default(), 0., Default::default());
+        let colors = ColorPair::new(&Default::default(), 0.);
         for style in [layer_ui::TileStyle::MediumLabeled, layer_ui::TileStyle::Labeled] {
             let [width, height] = style.size();
             let line_height = if style == layer_ui::TileStyle::Labeled {
@@ -3034,7 +3037,7 @@ mod tests {
                         key: 0, rect: Rect::new(0., 0., w, h), style,
                         state: Interaction::NONE, drawer_source: None,
                     };
-                    tile.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
+                    tile.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0.), |_, _, _| {});
                 });
                 let icon = cmds.iter().find_map(|cmd| match cmd {
                     DrawCmd::Icon { rect, icon, .. } if icon.as_str() == choice.icon => Some(*rect),
@@ -3070,7 +3073,7 @@ mod tests {
             let button = ToolbarButton { key: 0, rect: Rect::new(0.0, 0.0, 108.0, 54.0),
                 style: layer_ui::TileStyle::MediumLabeled,
                 state: Interaction::DISABLED, drawer_source: Some(layer_ui::DrawerSource { direction: layer_ui::Edge::Right, anchor: layer_ui::Bounds { x: 0., y: 0., width: 108., height: 54. } }) };
-            button.paint(ctx, &theme, &layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush }), ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
+            button.paint(ctx, &theme, &layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush }), ColorPair::new(&Default::default(), 0.), |_, _, _| {});
         });
         assert!(tile_cmds.iter().any(|c| matches!(
             c,
@@ -3087,7 +3090,7 @@ mod tests {
             let button = ToolbarButton { key: 0, rect: Rect::new(0., 0., 54., 54.), style: layer_ui::TileStyle::Large,
                 state: Interaction::DISABLED, drawer_source: None };
             let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Redo });
-            button.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
+            button.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0.), |_, _, _| {});
         });
         assert!(redo.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, tint, .. }
             if icon.as_str() == "redo" && tint[3] == disabled)));
@@ -3184,7 +3187,7 @@ mod tests {
             }).collect()
         };
         let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush });
-        let colors = ColorPair::new(&Default::default(), 0.0, Default::default());
+        let colors = ColorPair::new(&Default::default(), 0.0);
         for (theme, disabled) in [CapyTheme::light_default(), CapyTheme::dark_default()].into_iter().flat_map(|t| [(t, false), (t, true)]) {
             let state = Interaction::SELECTED.with(Interaction::DISABLED, disabled);
             let phone_tile = |kind| PhoneTileView { id: 3, kind, icon: Some("menu"), label: String::new(), selected: true, enabled: !disabled, sheet_open: false, tile: None };
@@ -3256,7 +3259,7 @@ mod tests {
         use ctk::{BuildInputs, Component, Components, CompositorMotionState, PodDamageTracker};
         let theme = CapyTheme::dark_default();
         let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush });
-        let colors = ColorPair::new(&Default::default(), 0.0, Default::default());
+        let colors = ColorPair::new(&Default::default(), 0.0);
         let tile = Rect::new(20.0, 20.0, 54.0, 54.0);
 
         struct Probe<'a> {
@@ -3343,7 +3346,7 @@ mod tests {
     fn constrained_toolbar_and_title_bar_cells_keep_their_own_glyph_and_swatch_fit() {
         use layer_ui::TileStyle::{Large, Medium, MediumLabeled, Small};
         let theme = CapyTheme::light_default();
-        let colors = ColorPair::new(&Default::default(), 0.0, Default::default());
+        let colors = ColorPair::new(&Default::default(), 0.0);
         let toolbar_glyph = |style, rect: Rect, control| {
             let choice = layer_ui::canonical_tool_choice(control);
             let mut glyphs = Vec::new();
@@ -3401,7 +3404,7 @@ mod tests {
         ]);
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let (_, cmds) = capture([160.0, 60.0], |ctx| {
-                paint_gradient_bar_geometry(ctx, &theme, inset, Radii::uniform(4.0), &grad, Some(1), Interaction::NONE);
+                paint_gradient_bar_geometry(ctx, &theme, inset, Radii::uniform(4.0), &grad, Some(1), crate::components::charts::ColorDisplay::SDR, Interaction::NONE);
             });
             for stop in &grad.stops {
                 let enc = stop.color.encoded_in(RgbSpace::Srgb).unwrap();
@@ -3416,7 +3419,7 @@ mod tests {
 
     #[test]
     fn shared_bar_toolbar_and_divider_painters_match_across_themes_and_sizes() {
-        let colors = ColorPair::new(&Default::default(), 0.0, Default::default());
+        let colors = ColorPair::new(&Default::default(), 0.0);
         let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Select });
         let styles = [
             layer_ui::TileStyle::Small,
@@ -3507,7 +3510,7 @@ mod tests {
 
     #[test]
     fn toolbar_and_floating_bar_preserve_disabled_fill_high_contrast_border_and_separator_x() {
-        let colors = ColorPair::new(&Default::default(), 0.0, Default::default());
+        let colors = ColorPair::new(&Default::default(), 0.0);
         let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Select });
         let rect = Rect::new(10.0, 10.0, 36.0, 36.0);
         let quad = |cmds: &[DrawCmd]| cmds.iter().find_map(|c| match c {
@@ -3825,7 +3828,7 @@ mod tests {
         let paint = |control: ToolbarControl| -> Vec<DrawCmd> {
             let theme = CapyTheme::light_default();
             let color_state = ColorState::default();
-            let colors = ColorPair::new(&color_state, 0.0, layer_core::color::hdr::SdrRendition::default());
+            let colors = ColorPair::new(&color_state, 0.0);
             let choice = ToolChoice {
                 control,
                 label: "Color".into(),

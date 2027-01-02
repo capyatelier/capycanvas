@@ -1,5 +1,4 @@
 use super::*;
-use layer_core::color::hdr::SdrRendition;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct PaintPairView {
@@ -20,16 +19,10 @@ pub struct PaintSwatchView {
 }
 
 impl ColorState {
-    pub fn paint_pair(&self, display: RgbSpace, rendition: Option<SdrRendition>) -> PaintPairView {
-        let mapper = rendition.filter(|_| self.hdr_picker.is_some()).map(|recipe| recipe.mapper(self.rgb_space, display));
+    pub fn paint_pair(&self, display: RgbSpace) -> PaintPairView {
+        let headroom = if self.hdr_picker.is_some() { 1. } else { 0. };
         let linear = |color: RgbColor| {
-            if let Some(mapper) = &mapper {
-                let p = color.linear_in(self.rgb_space).unwrap();
-                let rgb = mapper.map_rgb([p[0], p[1], p[2]]);
-                [rgb[0], rgb[1], rgb[2], p[3]]
-            } else {
-                color.linear_in(display).unwrap()
-            }
+            layer_core::color::hdr::preview_linear_in(color, self.rgb_space, display, headroom).unwrap()
         };
         let encode = |p: [f32; 4]| [
             (display.encode(p[0] as f64) as f32).clamp(0., 1.),
@@ -64,7 +57,7 @@ mod tests {
     use super::*;
 
     fn pair(colors: &ColorState) -> PaintPairView {
-        colors.paint_pair(RgbSpace::Srgb, Some(SdrRendition::default()))
+        colors.paint_pair(RgbSpace::Srgb)
     }
 
     #[test]
@@ -106,21 +99,22 @@ mod tests {
     }
 
     #[test]
-    fn paint_pair_tracks_hdr_rendition_without_changing_paint() {
+    fn paint_pair_uses_unity_shoulder_for_hdr_without_changing_paint() {
         let mut colors = ColorState::default();
         colors.set_hdr_enabled(true).unwrap();
-        colors.set_color(RgbColor::from_linear(RgbSpace::Srgb, [3., 1., 0.25, 0.5]).unwrap()).unwrap();
+        let base = RgbColor::new(RgbSpace::Srgb, [1., 84. / 255., 63. / 255., 1.]).unwrap().linear_in(RgbSpace::Srgb).unwrap();
+        colors.set_color(RgbColor::from_linear(RgbSpace::Srgb, [base[0] * 4., base[1] * 4., base[2] * 4., 1.]).unwrap()).unwrap();
         let original = colors.clone();
-        let initial = pair(&colors);
-        let recipe = SdrRendition { exposure: -2., ..Default::default() };
-        let changed = colors.paint_pair(RgbSpace::Srgb, Some(recipe));
-        assert_ne!(initial.rgba, changed.rgba);
-        assert_ne!(initial.swatches[0].checker, changed.swatches[0].checker);
-        let panel = colors.view_mapped(recipe, &crate::Localizer::shared(crate::UiLanguage::English));
-        for (actual, expected) in changed.swatches[0].rgba.into_iter().zip(panel.swatches[0].rgba) {
+        let view = pair(&colors);
+        let u8s = [view.rgba[0], view.rgba[1], view.rgba[2]].map(|v| (v * 255.).round() as u8);
+        for c in 0..3 {
+            assert!(u8s[c].abs_diff([253, 83, 62][c]) <= 1, "paint_pair={u8s:?}");
+        }
+        let panel = colors.view_mapped(&crate::Localizer::shared(crate::UiLanguage::English));
+        for (actual, expected) in view.swatches[0].rgba.into_iter().zip(panel.swatches[0].rgba) {
             assert!((actual - expected).abs() < 1e-6);
         }
-        assert_eq!(changed.definition, original.definition());
+        assert_eq!(view.definition, original.definition());
         assert_eq!(colors, original);
     }
 

@@ -271,12 +271,22 @@ struct HdrPresentation {
 }
 
 impl HdrPresentation {
+    fn view(self) -> (layer_render_wgpu::HdrViewMode, f32) {
+        use layer_render_wgpu::HdrViewMode as M;
+        if self.preview_sdr {
+            (M::SdrRendition, 1.)
+        } else {
+            match self.output {
+                Some(HdrOutput::SystemMapped(_)) => (M::Compositor, 1.),
+                Some(HdrOutput::ScreenHeadroom(_)) => (M::Shoulder, self.headroom),
+                None => (M::Shoulder, 1.),
+            }
+        }
+    }
+
     fn apply(self, presenter: &mut ViewportPresenter, renderer: &WgpuRasterizer, rendition: Option<layer_core::color::hdr::SdrRendition>) -> Result<(), String> {
-        match (self.output.filter(|_| !self.preview_sdr), rendition) {
-            (Some(HdrOutput::SystemMapped(_)), Some(rendition)) => presenter.set_compositor_hdr_view(renderer, rendition),
-            (Some(HdrOutput::ScreenHeadroom(_)), _) => presenter.set_hdr_view(renderer, rendition, self.headroom),
-            _ => presenter.set_hdr_view(renderer, rendition, 1.),
-        }.map_err(error)
+        let (mode, headroom) = self.view();
+        presenter.set_hdr_view(renderer, rendition, headroom, mode).map_err(error)
     }
 
     fn display_headroom(self) -> f32 {
@@ -5832,7 +5842,12 @@ impl Worker {
         let mut presenter = ViewportPresenter::for_surface(&self.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, color.surface()).map_err(error)?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
         presenter.inherit_backdrop(&self.renderer, &self.presenter);
-        presenter.set_hdr_view(&self.renderer, self.hdr_rendition, 1.).map_err(error)?;
+        let mode = if self.hdr.preview_sdr {
+            layer_render_wgpu::HdrViewMode::SdrRendition
+        } else {
+            layer_render_wgpu::HdrViewMode::Shoulder
+        };
+        presenter.set_hdr_view(&self.renderer, self.hdr_rendition, 1., mode).map_err(error)?;
         presenter.set_color_picker(self.picker);
         presenter.set_cursor(self.renderer.device(), &self.cursor, geometry.scale);
         presenter.set_overviews(&self.renderer, &self.overviews);

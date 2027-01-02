@@ -475,7 +475,6 @@ commands-create-a-selection-first = 먼저 선택 영역을 만드세요.
 commands-leave-quick-mask-first = 먼저 빠른 마스크를 종료하세요.
 commands-this-layer-can-t-be-deleted = 이 레이어는 삭제할 수 없습니다.
 commands-requires-a-high-dynamic-range-drawing = HDR 그림이 필요합니다.
-commands-requires-a-high-dynamic-range-display = HDR 디스플레이가 필요합니다.
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = 먼저 화면 교정과 색역 경고를 끄세요.
 commands-set-up-soft-proofing-first = 먼저 화면 교정을 설정하세요.
 commands-the-layout-already-matches-its-starting-state = 레이아웃이 이미 시작 상태와 같습니다.

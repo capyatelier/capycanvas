@@ -307,7 +307,6 @@ pub struct ColorPanelView {
     pub intensity: f32,
     pub base: RgbColor,
     pub intensity_ramp: Vec<[f32; 4]>,
-    pub rendition: Option<layer_core::color::hdr::SdrRendition>,
     pub rgb_space: RgbSpace,
     pub definition: RgbColor,
     pub space: ColorSpace,
@@ -451,7 +450,6 @@ impl ColorState {
             intensity: self.hdr_intensity(),
             base: self.picker_base(),
             intensity_ramp: Vec::new(),
-            rendition: None,
             rgb_space: self.rgb_space,
             definition: self.definition(),
             space: self.space(),
@@ -1845,7 +1843,7 @@ mod tests {
         colors.set_document_depth(layer_core::color::SampleDepth::F32).unwrap();
         colors.set_color(RgbColor::from_linear(RgbSpace::Srgb,[8.,2.,1.,1.]).unwrap()).unwrap();
         assert!(colors.view().out_of_gamut);
-        let view=colors.view_mapped(Default::default(),&crate::Localizer::shared(crate::UiLanguage::English));
+        let view=colors.view_mapped(&crate::Localizer::shared(crate::UiLanguage::English));
         assert!(!view.out_of_gamut);
         assert_eq!(view.intensity_range,HdrIntensityArc::range(colors.hdr_intensity(),colors.hdr_depth));
         colors.set_color(red).unwrap();

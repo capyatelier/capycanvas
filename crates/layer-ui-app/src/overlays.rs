@@ -1441,7 +1441,7 @@ fn build_phone_popup(
                     content_r, preview, max_cols, phone.landscape, phone.swapped, theme,
                 );
                 if let Some(prev_r) = prev_rect {
-                    let color_pair = frame.snapshot.map(|s| crate::panels::color::color_pair(s, None));
+                    let color_pair = frame.snapshot.map(crate::panels::color::color_pair);
                     let drag = preview_drag.filter(|drag| drag.picker == picker.id).map(|drag| layer_ui_kit::components::phone_sheet::PhoneGridPreviewDrag {
                         insert_index: drag.insert_index, offset: drag.reorder.drag.delta(),
                     });

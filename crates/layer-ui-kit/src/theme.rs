@@ -227,8 +227,12 @@ pub const LEVELS_MARKER_COLORS: [(Color, Color); 3] = [
     (rgb_color(0xf4f4f5), rgb_color(0x555555)),
 ];
 
-pub fn swatch_color(color: Option<layer_core::color::RgbColor>, alpha: f32) -> Color {
-    let [r, g, b, a] = color.map_or([0.5, 0.5, 0.5, 1.0], srgb_from_rgb_color);
+pub fn swatch_color(
+    color: Option<layer_core::color::RgbColor>,
+    display: crate::components::charts::ColorDisplay,
+    alpha: f32,
+) -> Color {
+    let [r, g, b, a] = color.map_or([0.5, 0.5, 0.5, 1.0], |c| display.preview_srgb(c));
     Color::rgba(r, g, b, a * alpha)
 }
 

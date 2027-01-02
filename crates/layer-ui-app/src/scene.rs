@@ -749,14 +749,12 @@ impl Component for CapyComponent {
                         (
                             ctx.frame().settings_bar_rect.map(|r| r.to_array().map(f32::to_bits)),
                             ctx.frame().settings_bar_fit.cloned(),
-                            ctx.frame().optimistic_sdr,
                             snap.map(|s| (
                                 s.settings.settings.language,
                                 s.settings.platform,
                                 s.brush.colors.clone(),
                                 s.histograms.tonal_histogram.clone(),
                                 s.application_menu(layer_ui::ApplicationMenu::Select).cloned(),
-                                s.sdr_rendition,
                                 s.is_float_document,
                                 s.display_headroom.to_bits(),
                                 s.preview_sdr,
@@ -1712,7 +1710,7 @@ pub(crate) fn build_scene_inner(
     }
     let (dark, colors_fp) = (theme.palette.dark, theme.colors_fingerprint());
     components.sync_transition_theme(colors_fp);
-    let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
+    let (mut header_geom, mut resolved_owned) = (None, None);
     let was_phone = state.layout.resolved.as_ref().map(|r| r.phone.is_some());
 
     let phone_flags = crate::phone::PhoneFrameFlags {
@@ -1727,7 +1725,6 @@ pub(crate) fn build_scene_inner(
         header_geom = state.layout.header_geometry.clone();
         resolved_owned = state.layout.resolved.clone();
         bridges = state.layout.bridges.clone();
-        optimistic_sdr = state.panels.optimistic_sdr();
         let phone = resolved_owned.as_deref().and_then(|r| r.phone.as_ref());
         let (sp, ps, tap_reset) = state.phone.step_frame(Some(snap), phone, phone_flags, now_ns, reduced, |h| handoff_phone_menu_swipe(components, h));
         if tap_reset { components.clear_double_click(); }
@@ -1769,7 +1766,6 @@ pub(crate) fn build_scene_inner(
         phone_sheet_progress = sp;
         motion_settled |= ps;
         let keys = scene_component_keys(state, snap, &resolved);
-        optimistic_sdr = state.panels.optimistic_sdr();
         resolved_owned = Some(Arc::new(resolved));
         keys
     } else {
@@ -1967,7 +1963,7 @@ pub(crate) fn build_scene_inner(
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, bridges: &bridges, splice_moved: &splice_moved,
         header_geometry: header_geom.as_deref(), theme, chrome,
-        zen_effect, zen_fading, zen_hidden, launch, optimistic_sdr, viewport, usable_viewport, dialog_visible, want_inventory: inventory.is_some(),
+        zen_effect, zen_fading, zen_hidden, launch, viewport, usable_viewport, dialog_visible, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.has_layout_motion(),
@@ -2592,7 +2588,6 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
     });
     let _theme = inputs.read(|ctx| ctx.frame().theme);
     let _scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
-    let _optimistic_sdr = inputs.read(|ctx| ctx.frame().optimistic_sdr);
     let _open_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
     let _panel_rev = inputs.read(|ctx| {
         ctx.state().panels.mount_for(PanelSlot::SettingsBarPopover, Panel::ToolSettings)

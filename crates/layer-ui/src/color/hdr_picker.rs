@@ -54,40 +54,45 @@ pub(super) fn validate_intensity(depth: layer_core::color::SampleDepth, stops: f
     Ok(())
 }
 impl ColorState {
-    pub fn mapped_swatch(&self, color: RgbColor, recipe: layer_core::color::hdr::SdrRendition) -> [f32; 4] {
+    pub fn mapped_swatch(&self, color: RgbColor) -> [f32; 4] {
         if self.hdr_picker.is_none() {
             return self.preview(color);
         }
-        super::form::mapped_preview(color, self.rgb_space, RgbSpace::Srgb, Some(recipe)).unwrap().rgba
+        layer_core::color::hdr::preview_srgb(color, self.rgb_space, true).unwrap()
     }
-    pub fn view_mapped(&self, recipe: layer_core::color::hdr::SdrRendition, localizer: &crate::Localizer) -> ColorPanelView {
-        let mut view=self.view_in_localized(RgbSpace::Srgb, localizer);
-        if self.hdr_picker.is_none() {return view;}
-        view.rendition=Some(recipe);
-        view.out_of_gamut=self.readout_out_of_gamut(RgbSpace::Srgb,true);
-        view.intensity_ramp=self.intensity_ramp(recipe, view.intensity_range);
-        let preview=|color| self.mapped_swatch(color,recipe);
-        view.marker_color=preview(self.definition())[..3].try_into().unwrap();
-        for swatch in &mut view.swatches {swatch.rgba=match swatch.slot {ColorSlot::Foreground=>preview(self.foreground),ColorSlot::Background=>preview(self.background),ColorSlot::Transparent=>[0.;4],ColorSlot::Temporary=>preview(self.temporary)};}
+    pub fn view_mapped(&self, localizer: &crate::Localizer) -> ColorPanelView {
+        let mut view = self.view_in_localized(RgbSpace::Srgb, localizer);
+        if self.hdr_picker.is_none() { return view; }
+        view.out_of_gamut = self.readout_out_of_gamut(RgbSpace::Srgb, true);
+        view.intensity_ramp = self.intensity_ramp(view.intensity_range);
+        let preview = |color| self.mapped_swatch(color);
+        view.marker_color = preview(self.definition())[..3].try_into().unwrap();
+        for swatch in &mut view.swatches {
+            swatch.rgba = match swatch.slot {
+                ColorSlot::Foreground => preview(self.foreground),
+                ColorSlot::Background => preview(self.background),
+                ColorSlot::Transparent => [0.; 4],
+                ColorSlot::Temporary => preview(self.temporary),
+            };
+        }
         view
     }
-    pub fn intensity_ramp(&self, recipe: layer_core::color::hdr::SdrRendition, range: [f32; 2]) -> Vec<[f32; 4]> {
-        let base=self.picker_base().linear_in(self.rgb_space).unwrap();
-        let mapper=recipe.mapper(self.rgb_space,RgbSpace::Srgb);
+    pub fn intensity_ramp(&self, range: [f32; 2]) -> Vec<[f32; 4]> {
+        let base = self.picker_base().linear_in(self.rgb_space).unwrap();
         (0..=64).map(|i| {
-            let gain=(f64::from(range[0])+f64::from(range[1]-range[0])*i as f64/64.).exp2();
-            let rgb=mapper.map_rgb([base[0],base[1],base[2]].map(|v|
-                (f64::from(v)*gain).clamp(-f64::from(f32::MAX),f64::from(f32::MAX)) as f32));
-            [RgbSpace::Srgb.encode(rgb[0] as f64) as f32,RgbSpace::Srgb.encode(rgb[1] as f64) as f32,RgbSpace::Srgb.encode(rgb[2] as f64) as f32,1.]
+            let gain = (f64::from(range[0]) + f64::from(range[1] - range[0]) * i as f64 / 64.).exp2();
+            let rgb = layer_core::color::hdr::preview_linear_srgb_channels(
+                [base[0], base[1], base[2]].map(|v| (f64::from(v) * gain).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32),
+                self.rgb_space,
+                1.,
+            );
+            [
+                RgbSpace::Srgb.encode(rgb[0].min(1.) as f64) as f32,
+                RgbSpace::Srgb.encode(rgb[1].min(1.) as f64) as f32,
+                RgbSpace::Srgb.encode(rgb[2].min(1.) as f64) as f32,
+                1.,
+            ]
         }).collect()
-    }
-    pub fn render_field_mapped(&self, side:u32, recipe:layer_core::color::hdr::SdrRendition, bytes:&mut [u8]) -> bool {
-        if self.validate().is_err() || recipe.validate().is_err() || bytes.len()!=side as usize*side as usize*4{return false;}
-        let mut pixels=vec![[0.;4];side as usize*side as usize];
-        if !self.render_field_linear(side,&mut pixels){return false;}
-        let mapper=recipe.mapper(self.rgb_space,RgbSpace::Srgb);
-        for (out,p) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(pixels){let rgb=mapper.map_rgb([p[0],p[1],p[2]]);for c in 0..3{out[c]=(RgbSpace::Srgb.encode(rgb[c] as f64).clamp(0.,1.)*255.).round() as u8;}out[3]=255;}
-        true
     }
     /// Called at document/workspace boundaries; changing mode never alters paint.
     pub fn set_document_depth(&mut self, depth: layer_core::color::SampleDepth) -> Result<(), String> {
@@ -369,7 +374,7 @@ mod float32_tests {
         let mut pixels = vec![[0.; 4]; 49];
         assert!(state.render_field_linear(7, &mut pixels));
         assert!(pixels.into_iter().flatten().all(f32::is_finite));
-        assert!(state.view_mapped(Default::default(), &crate::Localizer::shared(crate::UiLanguage::English)).intensity_ramp.into_iter().flatten().all(f32::is_finite));
+        assert!(state.view_mapped(&crate::Localizer::shared(crate::UiLanguage::English)).intensity_ramp.into_iter().flatten().all(f32::is_finite));
         state.set_hdr_intensity(-149.).unwrap();
         state.validate().unwrap();
         let before = state.clone();

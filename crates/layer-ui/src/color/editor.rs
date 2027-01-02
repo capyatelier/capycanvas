@@ -664,12 +664,13 @@ impl ColorEditor {
         }
         Ok(())
     }
-    pub fn view(&self, display: RgbSpace, rendition: Option<layer_core::color::hdr::SdrRendition>, localizer: &crate::Localizer) -> Result<ColorEditorView, String> {
+    pub fn view(&self, display: RgbSpace, localizer: &crate::Localizer) -> Result<ColorEditorView, String> {
         let space = self.space();
         let hdr = self.picker.hdr_picker.is_some();
-        let panel = match rendition {
-            Some(recipe) if hdr => self.picker.view_mapped(recipe, localizer),
-            _ => self.picker.view_in_localized(display, localizer),
+        let panel = if hdr && display == RgbSpace::Srgb {
+            self.picker.view_mapped(localizer)
+        } else {
+            self.picker.view_in_localized(display, localizer)
         };
         let base = self.base();
         let hex_note = if !base.in_gamut(RgbSpace::Srgb)? {
@@ -704,8 +705,8 @@ impl ColorEditor {
             route: self.route,
             panel,
             shapes: SHAPE_CHOICES.map(|(shape, label, name)| ColorShapeChoice { shape, label, name: localizer.text(name), selected: self.picker.shape == shape }),
-            current: form::mapped_preview(self.start.definition(), space, display, rendition)?,
-            new: form::mapped_preview(self.value(), space, display, rendition)?,
+            current: form::shoulder_preview(self.start.definition(), space, display, hdr)?,
+            new: form::shoulder_preview(self.value(), space, display, hdr)?,
             hex: ColorLibrary::hex_preview(base),
             hex_note,
             rows: [a?, b?, c?],
@@ -761,7 +762,7 @@ mod tests {
         let rgb = [16, 8, 0].map(|shift| ((hex >> shift) & 0xff) as f32 / 255.);
         ColorEditor::for_color(&colors(RgbSpace::Srgb), RgbColor::new(RgbSpace::Srgb, [rgb[0], rgb[1], rgb[2], 1.]).unwrap(), false).unwrap()
     }
-    fn view(editor: &ColorEditor) -> ColorEditorView { editor.view(RgbSpace::Srgb, None, &english()).unwrap() }
+    fn view(editor: &ColorEditor) -> ColorEditorView { editor.view(RgbSpace::Srgb, &english()).unwrap() }
     fn texts(row: &ColorRowView) -> [&str; 3] { [0, 1, 2].map(|i| row.values[i].text.as_str()) }
 
     #[test]
@@ -953,8 +954,16 @@ mod tests {
         hdr.set_document_depth(layer_core::color::SampleDepth::F16).unwrap();
         let bright = RgbColor::from_linear(RgbSpace::Srgb, [2., 1., 0.5, 1.]).unwrap();
         let mut editor = ColorEditor::for_color(&hdr, bright, false).unwrap();
-        let view = editor.view(RgbSpace::Srgb, None, &english()).unwrap();
+        let view = editor.view(RgbSpace::Srgb, &english()).unwrap();
         assert_eq!(view.hex_note.as_ref().map(|n| n.kind), Some(ColorHexNoteKind::Base));
+        let red_base = RgbColor::new(RgbSpace::Srgb, [1., 84. / 255., 63. / 255., 1.]).unwrap().linear_in(RgbSpace::Srgb).unwrap();
+        let red_plus_2 = RgbColor::from_linear(RgbSpace::Srgb, [red_base[0] * 4., red_base[1] * 4., red_base[2] * 4., 1.]).unwrap();
+        let hdr_editor = ColorEditor::for_color(&hdr, red_plus_2, false).unwrap();
+        let hdr_view = hdr_editor.view(RgbSpace::Srgb, &english()).unwrap();
+        for chip in [hdr_view.current.rgba, hdr_view.new.rgba] {
+            let u8s = [chip[0], chip[1], chip[2]].map(|v| (v * 255.).round() as u8);
+            for c in 0..3 { assert!(u8s[c].abs_diff([253, 83, 62][c]) <= 1, "editor chip={u8s:?}"); }
+        }
         assert_eq!(view.intensity.as_ref().unwrap().text, "+1.00 EV");
         editor.apply(ColorEditorAction::Text { text: "#FFFFFF".into(), row: None }).unwrap();
         assert_eq!(editor.intensity(), Some(1.));

@@ -151,7 +151,7 @@ pub(crate) fn paint_mounted_panel_with<'a>(
             panel_mount, slot,
             is_primary: s.panels.is_primary(panel_mount), panel, shared: &s.panels.shared,
             snapshot, group, theme, drawers: f.drawers,
-            optimistic_sdr: f.optimistic_sdr, scroll_state: None,
+            optimistic_sdr: None, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
             output, panel_clip: body, inner_content_clip: None, viewport: f.viewport, usable_viewport: f.usable_viewport, scrollbars: f.scrollbars,
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
@@ -789,7 +789,8 @@ impl<'a> PanelContentContext<'a> {
     pub fn gradient_bar_geometry(
         &mut self, geometry: GradientBarGeometry, radii: Radii, gradient: &GradientDefinition, selected_stop: Option<usize>, interaction: Interaction,
     ) {
-        paint_gradient_bar_geometry(&mut self.paint, self.theme, geometry, radii, gradient, selected_stop, interaction);
+        let display = self.color_display();
+        paint_gradient_bar_geometry(&mut self.paint, self.theme, geometry, radii, gradient, selected_stop, display, interaction);
     }
     pub fn numeric_slider(&mut self, id: SliderId, label: &str, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool) {
         if rect.width < slider::LABELED_MIN_WIDTH || rect.height < slider::LABELED_MIN_HEIGHT { return; }

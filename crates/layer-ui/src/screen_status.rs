@@ -65,10 +65,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn hdr_view_label(&self) -> MessageId {
-        match (self.state.hdr_display_available(), self.state.preview_sdr) {
-            (true, true) => MessageId::COMMON_SCREEN_CHIP_SDR_PREVIEW,
-            (true, false) => MessageId::COMMON_SCREEN_CHIP_HDR,
-            (false, _) => MessageId::COMMON_SCREEN_CHIP_SHOWING_SDR,
+        if self.state.preview_sdr {
+            MessageId::COMMON_SCREEN_CHIP_SDR_PREVIEW
+        } else if self.state.hdr_display_available() {
+            MessageId::COMMON_SCREEN_CHIP_HDR
+        } else {
+            MessageId::COMMON_SCREEN_CHIP_SHOWING_SDR
         }
     }
 
@@ -112,7 +114,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn hdr_view(&self, assessment: &ScreenAssessment, hdr_capable: Option<bool>) -> (MessageId, Option<std::sync::Arc<str>>) {
         let l = self.localization();
-        if self.state.hdr_display_available() && self.state.preview_sdr {
+        if self.state.preview_sdr {
             return (MessageId::COMMON_SCREEN_HEADLINE_SDR, Some(l.text(MessageId::COMMON_SCREEN_SDR_PREVIEW)));
         }
         if self.state.hdr_display_available() {
@@ -132,7 +134,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             None
         };
-        (MessageId::COMMON_SCREEN_HEADLINE_SDR, body.map(|id| l.text(id)))
+        (MessageId::COMMON_SCREEN_CHIP_SHOWING_SDR, body.map(|id| l.text(id)))
     }
 
     fn hdr_headroom_body(&self, headroom: f32) -> std::sync::Arc<str> {

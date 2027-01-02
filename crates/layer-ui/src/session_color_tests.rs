@@ -559,7 +559,7 @@ fn sdr_preview_follows_display_capability_and_rendition_edits_undo() {
     let renderer = Recorder { color: document.composition().color, ..Default::default() };
     let mut s = UiSession::new(renderer, document, [32, 32], Platform::Gtk).unwrap();
     let original = s.engine.document().clone();
-    assert!(!s.command(CommandId::PreviewSdr).enabled);
+    assert!(s.command(CommandId::PreviewSdr).enabled, "Preview SDR is enabled on float drawings even at 1x");
     let published = s.workspace_update().model_revision;
     s.set_display_headroom(4.);
     assert!(s.command(CommandId::PreviewSdr).enabled);
@@ -573,7 +573,7 @@ fn sdr_preview_follows_display_capability_and_rendition_edits_undo() {
     s.state.soft_proof = true; s.refresh_commands();
     assert!(!s.command(CommandId::PreviewSdr).enabled);
     s.state.soft_proof = false; s.set_display_headroom(1.);
-    assert!(!s.command(CommandId::PreviewSdr).enabled);
+    assert!(s.command(CommandId::PreviewSdr).enabled, "Preview SDR stays enabled when headroom returns to 1x");
 }
 
 #[test]
@@ -689,6 +689,94 @@ fn proof_toggle_remembers_mode_and_keeps_pending_setup_separate_from_rendering()
     toggle(&mut s);
     assert_eq!(s.proof_panel_mode(), ProofMode::Print, "SDR artwork opens Print setup");
     assert_eq!(s.proof_mode(), ProofMode::Off);
+}
+
+#[test]
+fn proof_transitions_keep_controls_on_unity_shoulder_at_one_and_four() {
+    use layer_core::color::{ColorProfile, ProofRecipe, RgbColor, RgbSpace, SampleDepth, hdr::{SdrRendition, map_display_premultiplied, preview_srgb}};
+    let base = RgbColor::new(RgbSpace::Srgb, [1., 84. / 255., 63. / 255., 1.]).unwrap().linear_in(RgbSpace::Srgb).unwrap();
+    let red_plus_2 = RgbColor::from_linear(RgbSpace::Srgb, [base[0] * 4., base[1] * 4., base[2] * 4., 1.]).unwrap();
+    let to_u8 = |rgba: [f32; 4]| [rgba[0], rgba[1], rgba[2]].map(|v| (v * 255.).round() as u8);
+
+    for headroom in [1.0f32, 4.0] {
+        let mut doc = Document::new(layer_core::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color = layer_core::color::DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F16 };
+        let mut s = UiSession::new(Recorder { color: doc.composition().color, ..Default::default() }, doc, [64, 64], Platform::Gtk).unwrap();
+        s.set_display_headroom(headroom);
+        s.dispatch(UiAction::Color { action: ColorAction::Definition { color: red_plus_2 } }).unwrap();
+        s.set_sdr_rendition(SdrRendition { exposure: -2., ..Default::default() }).unwrap();
+
+        let off = s.sync_hdr_view(headroom);
+        assert!(!off.preview_sdr);
+        assert_eq!(s.interface_headroom(), headroom);
+        assert!(s.command(CommandId::PreviewSdr).enabled);
+        assert_eq!(s.screen_chip().unwrap().label.as_ref(), if headroom > 1. { "HDR" } else { "Showing SDR" });
+        if headroom == 1. {
+            assert_eq!(s.screen_details().unwrap().headline.as_ref(), "Showing SDR");
+        }
+        for (name, got) in [
+            ("preview_srgb", to_u8(preview_srgb(red_plus_2, RgbSpace::Srgb, true).unwrap())),
+            ("mapped_swatch", to_u8(s.state.colors.mapped_swatch(red_plus_2))),
+            ("paint_pair", to_u8(s.state.colors.paint_pair(RgbSpace::Srgb).rgba)),
+        ] {
+            for c in 0..3 {
+                assert!(got[c].abs_diff([253, 83, 62][c]) <= 1, "H={headroom} {name}={got:?}");
+            }
+        }
+
+        s.select_proof_mode(ProofMode::Sdr).unwrap();
+        assert!(s.sync_hdr_view(headroom).preview_sdr);
+        assert_eq!(s.interface_headroom(), 1.);
+        assert_eq!(s.screen_chip().unwrap().label.as_ref(), "SDR preview");
+        assert_eq!(s.screen_details().unwrap().headline.as_ref(), "Showing the SDR version");
+        assert_eq!(s.state.colors.mapped_swatch(red_plus_2), preview_srgb(red_plus_2, RgbSpace::Srgb, true).unwrap());
+
+        s.select_proof_mode(ProofMode::Print).unwrap();
+        assert_eq!(s.proof_panel_mode(), ProofMode::Print);
+        assert!(s.sync_hdr_view(headroom).preview_sdr, "pending Print requests SDR rendition");
+        assert_eq!(s.interface_headroom(), 1.);
+
+        s.set_proof_recipe(Some(ProofRecipe::new("Printer".into(), ColorProfile::default()))).unwrap();
+        assert_eq!(s.proof_mode(), ProofMode::Print);
+        assert!(s.sync_hdr_view(headroom).preview_sdr);
+        assert_eq!(s.interface_headroom(), 1.);
+        assert!(!s.command(CommandId::PreviewSdr).enabled);
+
+        s.select_proof_mode(ProofMode::Off).unwrap();
+        assert!(!s.sync_hdr_view(headroom).preview_sdr);
+        assert_eq!(s.interface_headroom(), headroom);
+        assert!(s.command(CommandId::PreviewSdr).enabled);
+
+        s.dispatch(UiAction::Invoke { command: CommandId::Eyedropper }).unwrap();
+        picker_pointer(&mut s, 1, ContactPhase::Down, PointerKind::Mouse, [16., 16.]);
+        let _ = s.frame(2, 2);
+        let p = red_plus_2.linear_in(RgbSpace::Srgb).unwrap();
+        let expected_ring = map_display_premultiplied([p[0], p[1], p[2], 1.], headroom);
+        assert_eq!(s.color_picker_overlay().unwrap().original, [expected_ring[0], expected_ring[1], expected_ring[2], p[3]]);
+    }
+
+    for (depth, space, raw) in [
+        (SampleDepth::F16, RgbSpace::ProPhoto, [4., 1., 0., 1.]),
+        (SampleDepth::U8, RgbSpace::DisplayP3, [0.9, 0.2, 0.1, 1.]),
+    ] {
+        let mut doc = Document::new(layer_core::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color = layer_core::color::DocumentColor { space, depth };
+        let mut s = UiSession::new(Recorder { color: doc.composition().color, ..Default::default() }, doc, [64, 64], Platform::Gtk).unwrap();
+        s.set_display_headroom(4.);
+        let color = RgbColor::from_linear(space, raw).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Definition { color } }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::Eyedropper }).unwrap();
+        picker_pointer(&mut s, 1, ContactPhase::Down, PointerKind::Mouse, [16., 16.]);
+        let _ = s.frame(2, 2);
+        let p = color.linear_in(space).unwrap();
+        let expected = if depth.is_float() {
+            let m = map_display_premultiplied([p[0], p[1], p[2], 1.], 4.);
+            [m[0], m[1], m[2], p[3]]
+        } else {
+            p
+        };
+        assert_eq!(s.color_picker_overlay().unwrap().original, expected, "loupe ring stays in document space {space:?} {depth:?}");
+    }
 }
 
 #[test]

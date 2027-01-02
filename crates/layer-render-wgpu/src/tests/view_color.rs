@@ -411,7 +411,7 @@ fn retained_navigator_invalidates_inherited_proof_buffers_and_viewing_options() 
     assert!(first!=second,"equal proof option words must not hide replacement LUT samples");
     parent.set_proof(&r,Some(luts[1].clone()),false,false).unwrap();
     p.inherit_proof(&r,&parent);commit(&mut p);
-    parent.set_hdr_view(&r,Some(SdrRendition {exposure:1.,..Default::default()}),1.).unwrap();
+    parent.set_hdr_view(&r,Some(SdrRendition {exposure:1.,..Default::default()}),1.,crate::HdrViewMode::SdrRendition).unwrap();
     p.inherit_proof(&r,&parent);commit(&mut p);
     let check=crate::ScreenCheck {from_view:None,surface_clips:true,bounded:true,mark:true};
     p.set_screen_check(&r,Some(check));commit(&mut p);
@@ -998,7 +998,7 @@ fn check_hdr_renderer(mut make: impl FnMut(DocumentColor) -> WgpuRasterizer) {
         let lut=Arc::new(layer_color::ProofLut::build(space,&ProofRecipe::new("SDR proof".into(),ColorProfile::Builtin(RgbSpace::Srgb)),||false).unwrap());
         let target=texture(&r,wgpu::TextureFormat::Rgba32Float);
         let output=target.create_view(&Default::default());
-        for p in [[1.,1.,1.,1.],[8.,0.,0.,1.],[0.,0.,16.,1.],[8.,2.,-0.125,1.],[32.,4.,1.,0.5],[1.,1.,1.,1./65536.],[0.;4]] {
+        for p in [[1.,1.,1.,1.],[8.,0.,0.,1.],[0.,0.,16.,1.],[8.,2.,-0.125,1.],[32.,4.,1.,0.5],[-0.25,4.,1.,0.5],[1.,1.,1.,1./65536.],[0.;4]] {
             let bits=layer_core::color::hdr::encode_pixel(p).unwrap();
             let p=layer_core::color::hdr::decode_pixel(bits).unwrap();
             let mut builder=SourceBuilder::new([256;2],SourceInterpretation{channels:SourceChannels::Rgba,depth,profile:ColorProfile::Builtin(space),profile_assumed:false},8*1024*1024).unwrap();
@@ -1011,36 +1011,37 @@ fn check_hdr_renderer(mut make: impl FnMut(DocumentColor) -> WgpuRasterizer) {
             let mut presenter=ViewportPresenter::for_surface(&r,wgpu::TextureFormat::Rgba32Float,surface).unwrap();
             let mut capture=ViewportPresenter::for_surface(&r,wgpu::TextureFormat::Rgba32Float,surface).unwrap();
             for recipe in [SdrRendition::default(),SdrRendition{balance:-1.,contrast:0.5,..Default::default()},SdrRendition{balance:1.,contrast:2.,exposure:1.3,highlight_color:0.8,..Default::default()},SdrRendition{highlight_color:1.,headroom:4.,..Default::default()}] {
-                for headroom in [1.,4.] {
-                    for compositor in [false, true] {
-                        if compositor && (!matches!(surface, SdrSurfaceColor::Bt2100Pq | SdrSurfaceColor::ExtendedSrgb) || headroom != 1.) {continue;}
-                        for proof in [false,true] {
-                            if compositor {presenter.set_compositor_hdr_view(&r,recipe).unwrap();}
-                            else {presenter.set_hdr_view(&r,Some(recipe),headroom).unwrap();}
-                            presenter.set_proof(&r,Some(lut.clone()),proof,false).unwrap();
-                            // Retained captures share proof buffers. HDR uniforms must
-                            // still update when the proof inheritance shortcut applies.
-                            capture.inherit_proof(&r,&presenter);
-                            pollster::block_on(capture.prepare(&r)).unwrap();
-                            capture.present(&r,&output,view([256; 2]),[0.;4]).unwrap();
-                            let mut expected=if compositor && !proof {[p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]]}
-                            else if headroom==1. || proof {recipe.mapper(space,if proof {space} else {RgbSpace::Srgb}).map_premultiplied([p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]])}
-                            else {layer_core::color::hdr::map_display_premultiplied([p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]],headroom)};
-                            if proof {expected=apply_proof(&lut,expected,true,false);}
-                            let rgb=if headroom==1. && !proof && !compositor {[expected[0],expected[1],expected[2]].map(f64::from)} else {rgb::apply(space.linear_transform(RgbSpace::Srgb),[expected[0],expected[1],expected[2]].map(f64::from))};
-                            let expected=rgb.map(|v|v+1.*(1.-f64::from(p[3])));
-                            let expected = if surface == SdrSurfaceColor::WindowsScrgb { expected.map(|v| v*2.5375) }
-                            else if surface == SdrSurfaceColor::ExtendedLinearSrgb { expected }
-                            else if surface == SdrSurfaceColor::ExtendedSrgb { expected.map(|v| v.signum()*if v.abs()<=0.0031308 {12.92*v.abs()} else {1.055*v.abs().powf(1./2.4)-0.055}) }
-                            else { rgb::apply(layer_core::color::hdr::srgb_to_bt2020(), expected).map(|v| layer_core::color::hdr::pq_encode((v*203.).clamp(0.,10000.))) };
-                            let bytes=crate::layer_tests::page_bytes(&r,&target);let i=(16*256+16)*16;
-                            // PQ encode/decode uses hardware Float32 powers. The independent
-                            // Float64 oracle permits 0.00015 linear SDR; scRGB scales by
-                            // 203/80. Both tolerances remain well below one 8-bit code.
-                            let tolerance=if headroom==1. || proof {if surface==SdrSurfaceColor::WindowsScrgb{0.0004}else if surface==SdrSurfaceColor::ExtendedLinearSrgb{0.00015}else{0.00008}}else{0.};
-                            for c in 0..3 {let actual=f32::from_le_bytes(bytes[i+c*4..i+c*4+4].try_into().unwrap()) as f64;assert!((actual-expected[c]).abs()<=tolerance+2e-6+expected[c].abs()*2e-5,"{space:?} {p:?} {recipe:?} headroom={headroom} proof={proof}: {actual} != {}",expected[c]);}
-                            assert_eq!(crate::layer_tests::page_bytes(&r,crate::test_support::document_texture(&r)),original);
-                        }
+                let modes = [
+                    (crate::HdrViewMode::Shoulder, 1.),
+                    (crate::HdrViewMode::Shoulder, 1.02),
+                    (crate::HdrViewMode::Shoulder, 4.),
+                    (crate::HdrViewMode::SdrRendition, 1.),
+                    (crate::HdrViewMode::Compositor, 1.),
+                ];
+                for (mode, headroom) in modes {
+                    if mode == crate::HdrViewMode::Compositor && !matches!(surface, SdrSurfaceColor::Bt2100Pq | SdrSurfaceColor::ExtendedSrgb) {continue;}
+                    for proof in [false,true] {
+                        presenter.set_hdr_view(&r,Some(recipe),headroom,mode).unwrap();
+                        presenter.set_proof(&r,Some(lut.clone()),proof,false).unwrap();
+                        capture.inherit_proof(&r,&presenter);
+                        pollster::block_on(capture.prepare(&r)).unwrap();
+                        capture.present(&r,&output,view([256; 2]),[0.;4]).unwrap();
+                        let sdr_mapped = mode == crate::HdrViewMode::SdrRendition;
+                        let mut expected=if proof {recipe.mapper(space,space).map_premultiplied([p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]])}
+                        else if mode == crate::HdrViewMode::Compositor {[p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]]}
+                        else if sdr_mapped {recipe.mapper(space,RgbSpace::Srgb).map_premultiplied([p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]])}
+                        else {layer_core::color::hdr::map_display_premultiplied([p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]],headroom)};
+                        if proof {expected=apply_proof(&lut,expected,true,false);}
+                        let rgb=if sdr_mapped && !proof {[expected[0],expected[1],expected[2]].map(f64::from)} else {rgb::apply(space.linear_transform(RgbSpace::Srgb),[expected[0],expected[1],expected[2]].map(f64::from))};
+                        let expected=rgb.map(|v|v+1.*(1.-f64::from(p[3])));
+                        let expected = if surface == SdrSurfaceColor::WindowsScrgb { expected.map(|v| v*2.5375) }
+                        else if surface == SdrSurfaceColor::ExtendedLinearSrgb { expected }
+                        else if surface == SdrSurfaceColor::ExtendedSrgb { expected.map(|v| v.signum()*if v.abs()<=0.0031308 {12.92*v.abs()} else {1.055*v.abs().powf(1./2.4)-0.055}) }
+                        else { rgb::apply(layer_core::color::hdr::srgb_to_bt2020(), expected).map(|v| layer_core::color::hdr::pq_encode((v*203.).clamp(0.,10000.))) };
+                        let bytes=crate::layer_tests::page_bytes(&r,&target);let i=(16*256+16)*16;
+                        let tolerance=if sdr_mapped || proof {if surface==SdrSurfaceColor::WindowsScrgb{0.0004}else if surface==SdrSurfaceColor::ExtendedLinearSrgb{0.00015}else{0.00008}}else{0.};
+                        for c in 0..3 {let actual=f32::from_le_bytes(bytes[i+c*4..i+c*4+4].try_into().unwrap()) as f64;assert!((actual-expected[c]).abs()<=tolerance+2e-6+expected[c].abs()*2e-5,"{space:?} {p:?} {recipe:?} mode={mode:?} headroom={headroom} proof={proof}: {actual} != {}",expected[c]);}
+                        assert_eq!(crate::layer_tests::page_bytes(&r,crate::test_support::document_texture(&r)),original);
                     }
                 }
             }
@@ -1153,9 +1154,13 @@ fn local_sdr_spatial_guide_matches_cpu_and_preserves_master() {
                 highlight_color: 0.3,
                 ..Default::default()
             };
-            for headroom in [1., 4.] {
+            for (mode, headroom) in [
+                (crate::HdrViewMode::SdrRendition, 1.),
+                (crate::HdrViewMode::Shoulder, 1.),
+                (crate::HdrViewMode::Shoulder, 4.),
+            ] {
                 for proof in [false, true] {
-                    presenter.set_hdr_view(&r, Some(recipe), headroom).unwrap();
+                    presenter.set_hdr_view(&r, Some(recipe), headroom, mode).unwrap();
                     presenter
                         .set_proof(&r, Some(lut.clone()), proof, false)
                         .unwrap();
@@ -1163,9 +1168,10 @@ fn local_sdr_spatial_guide_matches_cpu_and_preserves_master() {
                     pollster::block_on(capture.prepare(&r)).unwrap();
                     capture.present(&r, &output, view([256; 2]), [0.; 4]).unwrap();
                     let actual = crate::layer_tests::page_bytes(&r, &target);
+                    let sdr_mapped = mode == crate::HdrViewMode::SdrRendition;
                     for (x, y) in [(30, 30), (126, 45), (129, 170), (203, 211)] {
                         let p = pixels[y * 256 + x];
-                        let mut expected = if headroom == 1. || proof {
+                        let mut expected = if sdr_mapped || proof {
                             recipe.mapper(space, if proof {space} else {RgbSpace::Srgb})
                                 .map_local_premultiplied(p,[x as f32+0.5,y as f32+0.5],&guide)
                         } else {
@@ -1174,7 +1180,7 @@ fn local_sdr_spatial_guide_matches_cpu_and_preserves_master() {
                         if proof {
                             expected = apply_proof(&lut, expected, true, false);
                         }
-                        let rgb = if headroom == 1. && !proof {
+                        let rgb = if sdr_mapped && !proof {
                             [expected[0], expected[1], expected[2]].map(f64::from)
                         } else {
                             rgb::apply(
@@ -1325,6 +1331,145 @@ fn surface_triangular_quantization_is_phase_stable_and_format_aware() {
                 assert!((0.20..0.30).contains(&variance),"{format:?} scale{scale} phase{} variance{variance}",code.fract());
                 assert!(samples.iter().all(|v|(*v-code).abs()<1.51));
             }
+        }
+    }
+}
+
+#[test]
+fn hdr_shoulder_at_unity_matches_shared_preview_for_opaque_strokes_and_prophoto() {
+    use layer_core::color::{RgbColor, hdr::{SdrRendition, preview_srgb}};
+    let paint_and_read = |space: RgbSpace, linear: [f32; 4], mode: crate::HdrViewMode, recipe: SdrRendition| -> [u8; 4] {
+        let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space, depth: SampleDepth::F16 }).unwrap();
+        let mut doc = document("HDR stroke");
+        let root = doc.artwork.root;
+        doc.artwork.compositions.get_mut(root).unwrap().color = r.document_color;
+        let target = doc.scene().source_target(owner(&doc)).unwrap();
+        let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        let dabs = [layer_render::Dab {
+            center: layer_core::Point { x: 128., y: 128. }, radii: [48.; 2], rotation: [1., 0.], dilution: 0., motion: [0.; 2],
+            color_rgba_linear: linear, flow: 1., hardness: 1., texture_sign: [1.; 2], material: [0., 0., 1., 0.],
+            previous: [0.; 4], contact: [0.; 4], previous_contact: [0.; 4], live: Default::default(),
+        }];
+        let batches = [layer_render::DabBatch {
+            preview_end: None, stroke_id: layer_core::StrokeId(1), target, kind: layer_render::DabBatchKind::Persistent,
+            stroke_start: true, stroke_end: true, held_preview: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+            style: layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush),
+            damage: layer_core::Rect::from_extent([256, 256]),
+        }];
+        let mut packet = crate::test_support::packet(doc.scene(), [256, 256]);
+        packet.dabs = &dabs;
+        packet.dab_batches = &batches;
+        crate::test_support::submit_settled(&mut r, packet);
+        let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
+        presenter.set_hdr_view(&r, Some(recipe), 1., mode).unwrap();
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        let out = texture(&r, wgpu::TextureFormat::Rgba8UnormSrgb);
+        presenter.present(&r, &out.create_view(&Default::default()), view([256; 2]), [0.; 4]).unwrap();
+        let bytes = crate::layer_tests::page_bytes(&r, &out);
+        let i = (128 * 256 + 128) * 4;
+        [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+    };
+
+    let base = RgbColor::new(RgbSpace::Srgb, [1., 84. / 255., 63. / 255., 1.]).unwrap();
+    let bl = base.linear_in(RgbSpace::Srgb).unwrap();
+    let red_plus_2 = [bl[0] * 4., bl[1] * 4., bl[2] * 4., 1.];
+    let stroke = paint_and_read(RgbSpace::Srgb, red_plus_2, crate::HdrViewMode::Shoulder, SdrRendition::default());
+    let chip = preview_srgb(RgbColor::from_linear(RgbSpace::Srgb, red_plus_2).unwrap(), RgbSpace::Srgb, true).unwrap();
+    let chip_u8 = [chip[0], chip[1], chip[2]].map(|v| (v * 255.).round() as u8);
+    for c in 0..3 {
+        assert!(stroke[c].abs_diff([253, 83, 62][c]) <= 1, "stroke={stroke:?}");
+        assert!(stroke[c].abs_diff(chip_u8[c]) <= 1, "stroke={stroke:?} chip={chip_u8:?}");
+    }
+    let proof_sdr = paint_and_read(RgbSpace::Srgb, red_plus_2, crate::HdrViewMode::SdrRendition, SdrRendition::default());
+    assert!(proof_sdr[1].abs_diff(stroke[1]) > 20, "Proof SDR differs from shoulder at 1x: proof={proof_sdr:?} shoulder={stroke:?}");
+
+    for (w, expected) in [(1., 240u8), (2., 250), (4., 253), (8., 254)] {
+        let px = paint_and_read(RgbSpace::Srgb, [w, w, w, 1.], crate::HdrViewMode::Shoulder, SdrRendition::default());
+        for c in 0..3 {
+            assert!(px[c].abs_diff(expected) <= 1, "white {w}x: got {px:?} want {expected}");
+        }
+    }
+    let below_knee = paint_and_read(RgbSpace::Srgb, [0.75, 0.25, 0., 1.], crate::HdrViewMode::Shoulder, SdrRendition::default());
+    let want_075 = (RgbSpace::Srgb.encode(0.75) * 255.).round() as u8;
+    assert!(below_knee[0].abs_diff(want_075) <= 1, "0.75 unchanged: {below_knee:?}");
+
+    for prophoto in [[0.8f32, 0.4, 0., 1.], [4., 1., 0., 1.]] {
+        let stroke = paint_and_read(RgbSpace::ProPhoto, prophoto, crate::HdrViewMode::Shoulder, SdrRendition::default());
+        let chip = preview_srgb(RgbColor::from_linear(RgbSpace::ProPhoto, prophoto).unwrap(), RgbSpace::ProPhoto, true).unwrap();
+        let chip_u8 = [chip[0], chip[1], chip[2]].map(|v| (v * 255.).round() as u8);
+        for c in 0..3 {
+            assert!(stroke[c].abs_diff(chip_u8[c]) <= 1, "ProPhoto {prophoto:?}: stroke={stroke:?} chip={chip_u8:?}");
+        }
+    }
+}
+
+#[test]
+fn eight_bit_navigator_and_gallery_capture_inherit_hdr_live_view_at_unity_headroom() {
+    use layer_core::color::{RgbColor, hdr::SdrRendition};
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F16 }).unwrap();
+    let mut doc = document("HDR copy");
+    let root = doc.artwork.root;
+    doc.artwork.compositions.get_mut(root).unwrap().color = r.document_color;
+    let target = doc.scene().source_target(owner(&doc)).unwrap();
+    let base = RgbColor::new(RgbSpace::Srgb, [1., 84. / 255., 63. / 255., 1.]).unwrap().linear_in(RgbSpace::Srgb).unwrap();
+    let red_plus_2 = [base[0] * 4., base[1] * 4., base[2] * 4., 1.];
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+    let dabs = [layer_render::Dab {
+        center: layer_core::Point { x: 128., y: 128. }, radii: [96.; 2], rotation: [1., 0.], dilution: 0., motion: [0.; 2],
+        color_rgba_linear: red_plus_2, flow: 1., hardness: 1., texture_sign: [1.; 2], material: [0., 0., 1., 0.],
+        previous: [0.; 4], contact: [0.; 4], previous_contact: [0.; 4], live: Default::default(),
+    }];
+    let batches = [layer_render::DabBatch {
+        preview_end: None, stroke_id: layer_core::StrokeId(1), target, kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: true, stroke_end: true, held_preview: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+        style: layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush),
+        damage: layer_core::Rect::from_extent([256, 256]),
+    }];
+    let mut packet = crate::test_support::packet(doc.scene(), [256, 256]);
+    packet.dabs = &dabs;
+    packet.dab_batches = &batches;
+    crate::test_support::submit_settled(&mut r, packet);
+
+    for (surface_color, mode, headroom) in [
+        (SdrSurfaceColor::ExtendedLinearSrgb, crate::HdrViewMode::Shoulder, 4.),
+        (SdrSurfaceColor::ExtendedSrgb, crate::HdrViewMode::Compositor, 1.),
+    ] {
+        let mut live = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba16Float, surface_color).unwrap();
+        live.set_hdr_view(&r, Some(SdrRendition::default()), headroom, mode).unwrap();
+        pollster::block_on(live.prepare(&r)).unwrap();
+        let live_tex = texture(&r, wgpu::TextureFormat::Rgba16Float);
+        live.present(&r, &live_tex.create_view(&Default::default()), view([256; 2]), [0.; 4]).unwrap();
+        assert!(live.capture_document_immediate(&r, 128).is_none());
+
+        let mut nav = ViewportPresenter::for_overview_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
+        nav.inherit_proof(&r, &live);
+        nav.set_overviews(&r, &[crate::OverviewPlacement {
+            bounds: [0., 0., 128., 128.], clip: None,
+            work_area: [[0., 0.], [128., 0.], [128., 128.], [0., 128.]],
+            outline_linear: [0.; 3], scale: 1., opacity: 1.,
+        }]);
+        pollster::block_on(nav.prepare(&r)).unwrap();
+        let nav_tex = r.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("nav hdr copy"), size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        nav.present_overviews(&r, &nav_tex.create_view(&Default::default()), [128, 128]).unwrap();
+        let nav_bytes = crate::layer_tests::page_bytes(&r, &nav_tex);
+        let nav_px = &nav_bytes[(64 * 128 + 64) * 4..][..3];
+        for c in 0..3 {
+            assert!(nav_px[c].abs_diff([253, 83, 62][c]) <= 1, "{surface_color:?} {mode:?} nav={nav_px:?}");
+        }
+
+        let mut cap = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
+        cap.inherit_proof(&r, &live);
+        let cap_tex = pollster::block_on(cap.capture_document_async(&mut r, 128)).unwrap().expect("capture texture");
+        let cap_bytes = crate::layer_tests::page_bytes(&r, &cap_tex);
+        let cap_px = &cap_bytes[(64 * 128 + 64) * 4..][..3];
+        for c in 0..3 {
+            assert!(cap_px[c].abs_diff([253, 83, 62][c]) <= 1, "{surface_color:?} {mode:?} cap={cap_px:?}");
         }
     }
 }

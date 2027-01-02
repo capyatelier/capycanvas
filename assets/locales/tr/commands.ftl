@@ -475,7 +475,6 @@ commands-create-a-selection-first = Önce bir seçim oluşturun
 commands-leave-quick-mask-first = Önce Hızlı maskeden çıkın
 commands-this-layer-can-t-be-deleted = Bu katman silinemez
 commands-requires-a-high-dynamic-range-drawing = Yüksek dinamik aralıklı bir çizim gerekir
-commands-requires-a-high-dynamic-range-display = Yüksek dinamik aralıklı bir ekran gerekir
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Önce ekranda renk provasını ve renk gamı uyarısını kapatın
 commands-set-up-soft-proofing-first = Önce ekranda renk provasını ayarlayın
 commands-the-layout-already-matches-its-starting-state = Düzen zaten başlangıç durumuyla eşleşiyor

@@ -15,7 +15,6 @@ use ctk::{
     SliderGroup, SliderHit, Update, controls_revision, hash_key,
 };
 use ctk_scene::{Rect, TransformId};
-use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     CloseDecision, ColorShape, ContactPhase, EffectAction,
     LayerAction, NumericControl, NumericOperation, Panel,
@@ -1181,9 +1180,6 @@ impl PanelRegistry {
             self.rename_owner = None;
         }
         changed
-    }
-    pub fn optimistic_sdr(&self) -> Option<SdrRendition> {
-        self.instances.values().find_map(|i| match &i.body { PanelBody::Proof(p) => p.optimistic_sdr(), _ => None })
     }
     fn rename_owner_layers(&self) -> Option<&LayersPanel> {
         self.layers(self.rename_owner?).filter(|l| l.inline_rename_editor().is_some())

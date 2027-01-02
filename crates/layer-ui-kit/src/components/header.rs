@@ -1529,6 +1529,7 @@ pub fn paint_canvas_bar_color_swatch<T, O>(
     theme: &CapyTheme,
     rect: Rect,
     color: Option<layer_core::color::RgbColor>,
+    display: super::charts::ColorDisplay,
     state: Interaction,
 ) {
     let c = &theme.palette;
@@ -1539,7 +1540,7 @@ pub fn paint_canvas_bar_color_swatch<T, O>(
     let alpha = if state.is_disabled() { DISABLED_BAR_ALPHA } else { 1.0 };
     ctx.declare(sw)
         .circle()
-        .fill(crate::theme::swatch_color(color, alpha))
+        .fill(crate::theme::swatch_color(color, display, alpha))
         .border(Border::new(c.text.with_alpha(0.32 * alpha), 1.0))
         .finish();
 }
@@ -1881,6 +1882,28 @@ mod tests {
         let mut target = assembly.splice_target();
         comps.build_scene(&(), viewport, 1.0, &mut target);
         assembly.list.commands
+    }
+
+    #[test]
+    fn canvas_bar_color_swatch_stays_on_unity_shoulder_at_headroom_one_and_four() {
+        use layer_core::color::{RgbColor, RgbSpace};
+        let theme = CapyTheme::dark_default();
+        let base = RgbColor::new(RgbSpace::Srgb, [1.0, 84.0 / 255.0, 63.0 / 255.0, 1.0]).unwrap().linear_in(RgbSpace::Srgb).unwrap();
+        let red_plus_2 = RgbColor::from_linear(RgbSpace::Srgb, [base[0] * 4.0, base[1] * 4.0, base[2] * 4.0, 1.0]).unwrap();
+        for headroom in [1.0, 4.0] {
+            let display = crate::components::charts::ColorDisplay::new(RgbSpace::Srgb, true, headroom);
+            let cmds = capture_cmds([120.0, 60.0], |ctx| {
+                paint_canvas_bar_color_swatch(ctx, &theme, Rect::new(8.0, 8.0, 36.0, 36.0), Some(red_plus_2), display, Interaction::NONE);
+            });
+            let swatch_fill = cmds.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { shape: ShapeKind::Circle, fill, .. } => Some(*fill),
+                _ => None,
+            }).expect("canvas bar swatch circle");
+            let u8s = [swatch_fill[0], swatch_fill[1], swatch_fill[2]].map(|v| (v * 255.0).round() as u8);
+            for c in 0..3 {
+                assert!(u8s[c].abs_diff([253, 83, 62][c]) <= 1, "headroom={headroom} swatch={u8s:?}");
+            }
+        }
     }
 
     #[test]
@@ -2426,7 +2449,7 @@ mod tests {
 
             let mut inventory = Vec::new();
             let cmds = capture_cmds(frame.viewport, |ctx| {
-                let colors = ColorPair::new(&Default::default(), 1., Default::default());
+                let colors = ColorPair::new(&Default::default(), 1.);
                 for (y, state) in [(48., Interaction::SELECTED), (90., Interaction::DISABLED)] {
                     let rect = Rect::new(6., y, 36., 36.);
                     let tile = ToolbarButton { key: 0, rect, style: layer_ui::TileStyle::Small, state, drawer_source: None };

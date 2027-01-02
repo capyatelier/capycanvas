@@ -393,8 +393,8 @@ fn hdr_bubble_eyedropper_preview_overrides_only_preview_presentations() {
             assert_eq!(intensity.stops, expected.hdr_intensity());
             assert_eq!(intensity.range, HdrIntensityArc::range(expected.hdr_intensity(), depth));
             assert_eq!(intensity.zero, intensity.geometry.zero_tick(intensity.range));
-            assert_eq!(intensity.ramp, expected.intensity_ramp(s.effective_sdr_rendition(), intensity.range));
-            let mapped = expected.mapped_swatch(expected.definition(), s.effective_sdr_rendition());
+            assert_eq!(intensity.ramp, expected.intensity_ramp(intensity.range));
+            let mapped = expected.mapped_swatch(expected.definition());
             assert_eq!(intensity.marker, [mapped[0], mapped[1], mapped[2], 1.]);
             assert_eq!(preview.colors.definition().linear_in(RgbSpace::Srgb).unwrap()[3], 0.37);
             assert_eq!(intensity.point, intensity.geometry.point((intensity.stops-intensity.range[0])/(intensity.range[1]-intensity.range[0])));
@@ -474,7 +474,7 @@ fn hdr_bubble_intensity_commits_cancels_and_retires_with_its_color_context() {
         let bubble = view(&s, id);
         let arc = bubble.color.unwrap().intensity.unwrap();
         let color = s.bubble_presentations().into_iter().find(|packet| packet.view.id == id).unwrap().color.unwrap();
-        let mapped = original.mapped_swatch(original.definition(), s.effective_sdr_rendition());
+        let mapped = original.mapped_swatch(original.definition());
         assert_eq!(color.intensity.marker, [mapped[0], mapped[1], mapped[2], 1.]);
         assert_eq!(s.state.colors.definition().linear_in(RgbSpace::Srgb).unwrap()[3], 0.37);
         let transported: BubbleHitGeometry = serde_json::from_value(serde_json::to_value(&bubble).unwrap()).unwrap();

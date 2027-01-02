@@ -2170,7 +2170,7 @@ impl PhoneComponent {
         let theme = inputs.read(|ctx| ctx.frame().theme);
         let chrome = inputs.read(|ctx| ctx.frame().chrome);
         let order = inputs.read(|ctx| ctx.frame().window_control_order);
-        let color_pair = inputs.read(|ctx| ctx.frame().snapshot.map(|s| crate::panels::color::color_pair(s, None)));
+        let color_pair = inputs.read(|ctx| ctx.frame().snapshot.map(crate::panels::color::color_pair));
         let unsaved = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.unsaved_mark(&[], None))) == Some(layer_ui::UnsavedMark::MainMenu);
         let pager_offset = f32::from_bits(inputs.read(|ctx| {
             let off = ctx.state().phone.pager.offset_px(ctx.frame().now_ns);

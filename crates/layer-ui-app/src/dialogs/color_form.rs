@@ -1,7 +1,7 @@
 use ctk::text_edit::KeyModifiers;
 use ctk::TextFieldEvent;
 use ctk_scene::Rect;
-use layer_core::color::hdr::SdrRendition;
+use layer_ui_kit::components::charts::ColorDisplay;
 use layer_ui::{ColorAction, ColorEditorAction, ColorEditorField, ColorEditorFormView, ColorEditorTarget, ColorScrubSpeed, UiAction};
 use layer_ui_kit::components::form::{
     Caption, ColorStage, Form, FormBlock, FormCell, FormControl, FormField, FormHost, FormIcon, FormOption, FormReadout, FormSwatch, FormTarget, FormValue, OptionFace,
@@ -47,10 +47,10 @@ fn speed(modifiers: KeyModifiers) -> ColorScrubSpeed {
 }
 
 impl<'a> ColorForm<'a> {
-    pub(super) fn lead(&self, (headroom, rendition): (f32, SdrRendition)) -> Form<'a, DialogItem> {
+    pub(super) fn lead(&self, display: ColorDisplay) -> Form<'a, DialogItem> {
         let (view, copy) = (self.view, &self.view.copy);
         self.fade(vec![
-            FormBlock::Picker { id: DialogItem::ColorWheel, stage: ColorStage { colors: &view.picker, headroom, rendition, hdr_range: view.hdr_range, label: &copy.wheel } },
+            FormBlock::Picker { id: DialogItem::ColorWheel, stage: ColorStage { colors: &view.picker, headroom: display.headroom, hdr_range: view.hdr_range, label: &copy.wheel } },
             cells(vec![cell(DialogItem::ColorShapes, &copy.wheel, FormControl::Options(view.editor.shapes.iter().map(|shape| FormOption { label: shape.label,
                 face: OptionFace::IconLabel(shape.shape.icon()), selected: shape.selected, enabled: true }).collect()), Caption::Hidden, 1.0)]),
         ])
@@ -60,7 +60,7 @@ impl<'a> ColorForm<'a> {
         Form { blocks: if self.clear.is_some() { vec![FormBlock::Faded(Form { blocks })] } else { blocks } }
     }
 
-    pub(super) fn values(&self, fields: &'a FormHost<DialogItem>, trailing: Option<FormCell<'a, DialogItem>>, tail: Vec<FormBlock<'a, DialogItem>>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
+    pub(super) fn values(&self, display: ColorDisplay, fields: &'a FormHost<DialogItem>, trailing: Option<FormCell<'a, DialogItem>>, tail: Vec<FormBlock<'a, DialogItem>>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
         use DialogItem as D;
         let (view, editor, copy) = (self.view, &self.view.editor, &self.view.copy);
         let invalid = |field| view.invalid == Some(field);
@@ -69,12 +69,12 @@ impl<'a> ColorForm<'a> {
         let note = editor.hex_note.as_ref().map_or("", |note| &note.text);
         let mut header = if self.dialog {
             vec![
-                cell(D::ColorPair, &copy.current, FormControl::Pair { swatches: [FormSwatch::rgb(editor.current_value, None), FormSwatch::rgb(editor.value, None)], captions: [&copy.current, &copy.new] },
+                cell(D::ColorPair, &copy.current, FormControl::Pair { swatches: [FormSwatch::preview(editor.current_value, display, None), FormSwatch::preview(editor.value, display, None)], captions: [&copy.current, &copy.new] },
                     Caption::Hidden, 0.0),
                 cell(D::ColorPick, &copy.pick_canvas, FormControl::Eyedropper(&copy.pick_canvas), Caption::Hidden, 0.0),
             ]
         } else {
-            let patch = if self.clear.is_some() { FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None, glass: None } } else { FormSwatch::rgb(editor.value, None) };
+            let patch = if self.clear.is_some() { FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None, glass: None } } else { FormSwatch::preview(editor.value, display, None) };
             vec![cell(D::ColorPair, &copy.new, FormControl::Patch(patch), Caption::Hidden, 0.0)]
         };
         header.extend([

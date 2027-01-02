@@ -480,7 +480,6 @@ commands-create-a-selection-first = Сначала создайте выделе
 commands-leave-quick-mask-first = Сначала выйдите из быстрой маски
 commands-this-layer-can-t-be-deleted = Этот слой нельзя удалить
 commands-requires-a-high-dynamic-range-drawing = Требуется рисунок с расширенным динамическим диапазоном
-commands-requires-a-high-dynamic-range-display = Требуется экран с расширенным динамическим диапазоном
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Сначала отключите цветопробу и предупреждение о цветовом охвате
 commands-set-up-soft-proofing-first = Сначала настройте цветопробу
 commands-the-layout-already-matches-its-starting-state = Расположение уже соответствует начальному

@@ -186,7 +186,7 @@ impl PanelModule for ToolbarPanel {
         let tile_style = tile_layout.tile_style;
         let mut preview_target = None;
         let mut strength_value = ctx.snapshot.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).map(|b| b.field.value);
-        let colors = super::color::color_pair(ctx.snapshot, ctx.optimistic_sdr);
+        let colors = super::color::color_pair(ctx.snapshot);
 
         for (tile, tb) in config.tiles().iter().zip(tile_layout.tiles.iter()) {
             let r = layer_ui_kit::bounds_to_rect(*tb).translate(body.x, body.y);

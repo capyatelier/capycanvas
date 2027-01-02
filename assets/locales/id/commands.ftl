@@ -862,7 +862,6 @@ commands-this-layer-can-t-be-deleted = Lapisan ini tidak dapat dihapus
 
 commands-requires-a-high-dynamic-range-drawing = Memerlukan gambar rentang dinamis tinggi
 
-commands-requires-a-high-dynamic-range-display = Memerlukan layar rentang dinamis tinggi
 
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = Nonaktifkan simulasi cetak dan peringatan gamut terlebih dahulu
 

@@ -418,7 +418,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (center, scale, classic) = self.loupe_geometry(position);
         let old = picking.original?;
         let new = self.state.color_picker.preview.unwrap_or(old);
-        let space = self.engine.document().composition().color.space;
+        let color = self.engine.document().composition().color;
+        let space = color.space;
+        let headroom = color.depth.is_float().then(|| self.interface_headroom());
+        let ring = |c: layer_core::color::RgbColor| {
+            let p = c.linear_in(space).ok()?;
+            Some(match headroom {
+                Some(h) => {
+                    let m = layer_core::color::hdr::map_display_premultiplied([p[0], p[1], p[2], 1.], h);
+                    [m[0], m[1], m[2], p[3]]
+                }
+                None => p,
+            })
+        };
         let full = ColorPickerOverlay {
             sample_color_only: self.eyedropper.calibration.is_some(),
             center,
@@ -427,8 +439,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             radius: crate::LOUPE_RADIUS,
             classic,
             layer: self.eyedropper.layer && self.picker_layer_available(),
-            original: if self.eyedropper.calibration.is_some() { self.state.color_picker.preview.map_or(Some([0.; 4]), |color| color.linear_in(space).ok())? } else { old.linear_in(space).ok()? },
-            candidate: if self.eyedropper.calibration.is_some() { self.state.color_picker.preview.map_or(Some([0.; 4]), |color| color.linear_in(space).ok())? } else { new.linear_in(space).ok()? },
+            original: if self.eyedropper.calibration.is_some() { self.state.color_picker.preview.map_or(Some([0.; 4]), |color| color.linear_in(space).ok())? } else { ring(old)? },
+            candidate: if self.eyedropper.calibration.is_some() { self.state.color_picker.preview.map_or(Some([0.; 4]), |color| color.linear_in(space).ok())? } else { ring(new)? },
         };
         Some(crate::ColorLoupe { full, finger: picking.touch.is_some() })
     }

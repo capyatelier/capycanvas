@@ -49,12 +49,11 @@ pub(super) fn form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields: 
     if !shown(view) {
         return None;
     }
-    let (headroom, rendition) = crate::panels::color::snapshot_color_display(snap, None);
+    let display = crate::panels::color::snapshot_color_display(snap);
     let palette = snap.brush.color_library.active_palette().swatches.as_slice();
     let visuals = QuickMenuVisuals {
         colors: &snap.brush.colors,
-        headroom,
-        rendition,
+        headroom: display.headroom,
         palette,
         loc: &snap.settings.localization,
         highlights: Some(fields.highlights()),

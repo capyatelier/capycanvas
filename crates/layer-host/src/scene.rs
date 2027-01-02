@@ -183,21 +183,17 @@ impl NativeHost {
             .depth
             .is_float()
             .then(|| session.effective_sdr_rendition());
-        if display.compositor_hdr {
-            let rendition = rendition.ok_or("HDR output requires HDR artwork")?;
-            presenter
-                .set_compositor_hdr_view(gpu, rendition)
-                .map_err(error)?;
+        let (mode, headroom) = if !session.hdr_presentation_allowed() {
+            (layer_render_wgpu::HdrViewMode::SdrRendition, 1.)
+        } else if display.compositor_hdr {
+            if rendition.is_none() { return Err("HDR output requires HDR artwork".into()); }
+            (layer_render_wgpu::HdrViewMode::Compositor, 1.)
         } else {
-            let headroom = if session.hdr_presentation_allowed() {
-                display.headroom.max(1.)
-            } else {
-                1.
-            };
-            presenter
-                .set_hdr_view(gpu, rendition, headroom)
-                .map_err(error)?;
-        }
+            (layer_render_wgpu::HdrViewMode::Shoulder, display.headroom.max(1.))
+        };
+        presenter
+            .set_hdr_view(gpu, rendition, headroom, mode)
+            .map_err(error)?;
         presenter
             .set_gpu_local_tone_guide(gpu, tone)
             .map_err(error)?;

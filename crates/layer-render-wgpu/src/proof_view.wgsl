@@ -13,7 +13,7 @@ fn proofing()->bool {return !PLAIN & (proof_options.x>=2u) & ((proof_options.z!=
 fn proof_artwork(source: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
     let proof=proofing();
     var paint=source;
-    if hdr_view.rendition.w!=0. && ((hdr_view.headroom.x<=1. && !compositor_hdr()) || proof) {
+    if hdr_view.rendition.w!=0. && (hdr_sdr_rendition() || proof) {
         let toned=local_tone_artwork(source,position);
         if proof {paint=hdr_gamut_proof(toned,hdr_view.headroom.y);}
         else {paint=hdr_gamut_sdr(toned,hdr_view.headroom.y);}

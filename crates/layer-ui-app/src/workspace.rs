@@ -1295,7 +1295,7 @@ impl MountedDockSurface {
                     paint_mounted_tabs(tabs, s, out, theme, surface, DockTabMount {
                         group: gid, parent: group_node_id, grip: Some((drag, grip)), grip_node: true, quick_menu: false,
                     }, DockTabFrame {
-                        colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
+                        colors: crate::panels::color::color_pair(snapshot),
                         rect, radii, glass, layout, localizer: loc,
                         panels: &g.panels, active, presentations: &g.tab_presentations,
                         drag: tab_drag, dragged_tab: s.workspace.dragged_tab(gid, drag_pres), translation,
@@ -1486,7 +1486,7 @@ pub(crate) fn build_drop_hint(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
                 .and_then(|r| r.groups.iter().find(|g| g.active == panel))
                 .and_then(|g| g.tiles.as_ref())
                 .map_or(panel_cfg.tile_style, |t| t.tile_style);
-            Some((style, snap.toolbar_tile(panel, tile, control)?, crate::panels::color::color_pair(snap, frame.optimistic_sdr)))
+            Some((style, snap.toolbar_tile(panel, tile, control)?, crate::panels::color::color_pair(snap)))
         });
         let removing = overlay.is_some_and(|d| d.bin_hovered);
         ctk::PickupGhost { rect, removing }.paint(out, &theme, |out, rect| if let Some((style, view, colors)) = tile_view {
@@ -1503,7 +1503,7 @@ pub(crate) fn build_drop_hint(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
             ctk::PickupGhost { rect, removing: false }.paint(out, &theme, |out, rect| {
                 if let Some(snap) = frame.snapshot {
                     let choice = layer_ui::tool_choice_localized(control, &snap.settings.localization);
-                    let colors = crate::panels::color::color_pair(snap, frame.optimistic_sdr);
+                    let colors = crate::panels::color::color_pair(snap);
                     ToolbarButton { key: 0, rect, style: layer_ui::TileStyle::Medium, state: ctk::Interaction::NONE, drawer_source: None }
                         .paint(out, &theme, &choice, colors, |_, _, _| {});
                 }

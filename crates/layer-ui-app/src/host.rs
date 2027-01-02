@@ -972,7 +972,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) theme: CapyTheme,
     pub(crate) chrome: WindowChromeState,
     pub(crate) zen_effect: EffectId, pub(crate) zen_fading: bool, pub(crate) zen_hidden: bool,
-    pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
+    pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>,
     pub(crate) viewport: [f32; 2],
     pub(crate) usable_viewport: Rect,
     pub(crate) dialog_visible: layer_ui::Bounds,
@@ -1554,8 +1554,6 @@ impl WorkspaceHost {
         hit_probe(layout, pts, &offsets)
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
-    #[cfg(test)]
-    pub(crate) fn optimistic_sdr(&self) -> Option<layer_core::color::hdr::SdrRendition> { self.state.panels.optimistic_sdr() }
     pub(crate) fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.top_menu() }
     #[cfg(test)]
     pub(crate) fn live_scroll_offsets(&self) -> Vec<f32> {

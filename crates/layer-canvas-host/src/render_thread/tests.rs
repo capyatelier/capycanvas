@@ -5734,6 +5734,102 @@ fn an_hdr_window_shows_highlights_above_white_as_far_as_the_screen_or_its_system
 }
 
 #[test]
+fn hdr_presentation_view_selects_exact_headroom_and_mode_across_outputs_and_proof() {
+    use layer_render_wgpu::{HdrViewMode as M, SdrSurfaceColor as S};
+    assert_eq!(HdrPresentation { output: None, headroom: 4., preview_sdr: false }.view(), (M::Shoulder, 1.));
+    assert_eq!(HdrPresentation { output: None, headroom: 4., preview_sdr: true }.view(), (M::SdrRendition, 1.));
+    for step in [1., 1.02, 4., 1.] {
+        let p = HdrPresentation { output: Some(HdrOutput::ScreenHeadroom(S::ExtendedLinearSrgb)), headroom: step, preview_sdr: false };
+        assert_eq!(p.view(), (M::Shoulder, step));
+    }
+    assert_eq!(
+        HdrPresentation { output: Some(HdrOutput::ScreenHeadroom(S::ExtendedLinearSrgb)), headroom: 4., preview_sdr: true }.view(),
+        (M::SdrRendition, 1.),
+    );
+    assert_eq!(
+        HdrPresentation { output: Some(HdrOutput::SystemMapped(S::ExtendedSrgb)), headroom: 4., preview_sdr: false }.view(),
+        (M::Compositor, 1.),
+    );
+    assert_eq!(
+        HdrPresentation { output: Some(HdrOutput::SystemMapped(S::ExtendedSrgb)), headroom: 4., preview_sdr: true }.view(),
+        (M::SdrRendition, 1.),
+    );
+}
+
+#[test]
+fn hdr_host_reports_exact_headroom_and_mode_without_output_across_headroom_steps_and_capture() {
+    use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
+    use layer_core::color::{DocumentColor, RgbColor, RgbSpace, SampleDepth, hdr::SdrRendition};
+
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F16 };
+    let base = RgbColor::new(RgbSpace::Srgb, [1., 84. / 255., 63. / 255., 1.]).unwrap().linear_in(RgbSpace::Srgb).unwrap();
+    let red_plus_2 = [base[0] * 4., base[1] * 4., base[2] * 4., 1.];
+
+    let capture = |w: &mut BrowserWorker| -> ReadbackImage {
+        let cap = w.worker.request_capture(crate::display_color::ViewColor::Srgb).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(image) = cap.0.try_recv() { return image.unwrap(); }
+            assert!(std::time::Instant::now() < deadline, "capture timed out");
+            let _ = w.body.render();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    {
+        let mut s = BrowserScene::new();
+        let root = s.document.artwork.root;
+        s.document.artwork.compositions.get_mut(root).unwrap().color = color;
+        let mut w = s.spawn(None, None);
+        w.worker.set_hdr_view(Some(SdrRendition::default()), false).unwrap();
+        s.prepare_doc(&mut w, true);
+        s.dab(&mut w, 1, [64.; 2], red_plus_2);
+        s.settle(&mut w);
+        assert_eq!(w.worker.display_headroom, 1.0);
+        let img_shoulder = capture(&mut w);
+        let px_idx = 64 * img_shoulder.stride as usize + 64 * 4;
+        let px = &img_shoulder.bytes[px_idx..px_idx + 3];
+        for c in 0..3 {
+            assert!(px[c].abs_diff([253, 83, 62][c]) <= 1, "capture follows shoulder at 1x: {px:?}");
+        }
+        w.worker.set_hdr_view(Some(SdrRendition::default()), true).unwrap();
+        s.settle(&mut w);
+        let img_sdr = capture(&mut w);
+        let px_sdr_idx = 64 * img_sdr.stride as usize + 64 * 4;
+        let px_sdr = &img_sdr.bytes[px_sdr_idx..px_sdr_idx + 3];
+        assert!(px_sdr[1].abs_diff(px[1]) > 20, "capture follows Proof SDR: sdr={px_sdr:?} shoulder={px:?}");
+        w.stop();
+    }
+
+    let screen = |headroom: f32| ScreenColor::Described(CompositorDescription {
+        primaries: Chromaticities::of(RgbSpace::Srgb), target: Chromaticities::of(RgbSpace::Srgb),
+        transfer: Transfer::Linear, reference_white: 203., target_peak: Some(203. * headroom),
+    });
+    let mut s = BrowserScene::new();
+    let root = s.document.artwork.root;
+    s.document.artwork.compositions.get_mut(root).unwrap().color = color;
+    let hdr = Arc::new(HdrScreen {
+        output: HdrOutput::ScreenHeadroom(layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb),
+        color: std::sync::Mutex::new((1, screen(1.))),
+        shown: Default::default(),
+    });
+    let mut w = s.spawn_on(HdrParent(s.presented_tx.clone(), hdr.clone()), None, None);
+    w.worker.set_hdr_view(Some(SdrRendition::default()), false).unwrap();
+    s.prepare_doc(&mut w, true);
+    s.dab(&mut w, 1, [64.; 2], red_plus_2);
+    s.settle(&mut w);
+    for (rev, step) in [(1u64, 1.0f32), (2, 1.02), (3, 4.0), (4, 1.0)] {
+        *hdr.color.lock().unwrap() = (rev, screen(step));
+        s.present_until(&mut w, "headroom step", |worker| (worker.display_headroom - step).abs() < 1e-5);
+        assert!((w.worker.display_headroom - step).abs() < 1e-5, "step {step}: headroom={}", w.worker.display_headroom);
+    }
+    w.worker.set_hdr_view(Some(SdrRendition::default()), true).unwrap();
+    s.settle(&mut w);
+    assert_eq!(w.worker.display_headroom, 1.0);
+    w.stop();
+}
+
+#[test]
 fn a_deferred_browser_present_records_the_newest_drawn_ink_once() {
     let mut s = BrowserScene::new();
     s.serial(true);

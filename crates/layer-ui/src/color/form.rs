@@ -7,12 +7,10 @@ use super::*;
 pub enum ColorUiRequest {
     PaletteGrid { width: i32 },
     ProfileEntries { entries: Vec<crate::profile_library::ProfileEntry>, #[serde(default)] query: String },
-    IntensityArc { size:f32, stops:f32, #[serde(default)] depth:Option<layer_core::color::SampleDepth>, base:RgbColor, document_space:RgbSpace, recipe:layer_core::color::hdr::SdrRendition, headroom:f32 },
     IntensityPoint {size:f32, point:[f32;2], minimum:f32, maximum:f32},
     IntensityCaption { size: f32, advances: Vec<f32> },
     PickerLayout { size: f32, #[serde(default)] hdr: bool },
     BareLayout { width: f32, height: f32, #[serde(default)] hdr: bool },
-    HdrPreview { color: RgbColor, document_space: RgbSpace, recipe: layer_core::color::hdr::SdrRendition, headroom: f32 },
     Layout { size: f32, #[serde(default)] hdr: bool },
     FitLayout { width: f32, height: Option<f32>, #[serde(default)] fixed_height: f32, #[serde(default)] hdr: bool },
     Arc { size: f32, point: Option<[f32;2]>, #[serde(default)] fraction: f32 },
@@ -30,7 +28,6 @@ pub enum ColorUiRequest {
         opaque: bool,
         #[serde(default)]
         display_space: RgbSpace,
-        rendition: Option<layer_core::color::hdr::SdrRendition>,
     },
     Editor {
         editor: ColorEditor,
@@ -38,7 +35,6 @@ pub enum ColorUiRequest {
         action: Option<ColorEditorAction>,
         #[serde(default)]
         display_space: RgbSpace,
-        rendition: Option<layer_core::color::hdr::SdrRendition>,
     },
     EditorStrip { editor: ColorEditor, sample: RgbColor },
     HueStops { shape: ColorShape, space: RgbSpace },
@@ -98,27 +94,11 @@ pub fn color_ui_localized(request: ColorUiRequest, localizer: &crate::localizati
             let a=HdrIntensityArc::new(size).ok_or("Invalid picker extent")?;
             return Ok(serde_json::json!(a.value(point,[minimum,maximum])));
         },
-        ColorUiRequest::IntensityArc {size,stops,depth,base,document_space,recipe,headroom} => {
-            super::hdr_picker::HdrPaint::validate_stops(stops).map_err(|reason|reason.message(localizer))?;
-            let a=HdrIntensityArc::new(size).ok_or("Invalid picker extent")?;
-            let [minimum,maximum]=HdrIntensityArc::range(stops,depth.unwrap_or(layer_core::color::SampleDepth::F16));
-            let linear=base.linear_in(document_space)?;
-            let sample=|stops|{
-                let p=super::hdr_picker::scale_linear(linear,stops).map(|c|c.clamp(-f32::MAX,f32::MAX));
-                let color=RgbColor::from_linear(document_space,p)?;
-                crate::color_management::picker_preview(color,document_space,recipe,headroom)
-            };
-            let samples=(0..=80).map(|i|sample(minimum+i as f32/80.*(maximum-minimum))).collect::<Result<Vec<_>,String>>()?;
-            return Ok(serde_json::json!({"minimum":minimum,"maximum":maximum,"colors":samples,"marker_color":sample(stops)?,"marker":a.point((stops-minimum)/(maximum-minimum)),"zero":a.point(-minimum/(maximum-minimum))}));
-        },
         ColorUiRequest::PickerLayout {size,hdr} => {
             let layout=if hdr {ColorPanelLayout::with_hdr(size)} else {ColorPanelLayout::new(size)}.ok_or("Invalid picker size")?;
             let arc=HdrIntensityArc::new(size).ok_or("Invalid picker size")?;
             return Ok(serde_json::json!({"layout":layout,"height":layout.height(),"arc":{"center":arc.center,"width":arc.width,"marker_radius":arc.marker_radius,
                 "points":(0..=80).map(|i|arc.point(i as f32/80.)).collect::<Vec<_>>()}}));
-        },
-        ColorUiRequest::HdrPreview {color,document_space,recipe,headroom} => {
-            return Ok(serde_json::json!({"linear":crate::color_management::picker_preview(color,document_space,recipe,headroom)?}));
         },
         ColorUiRequest::ProofDial {size,recipe,point,part} => return crate::proof_panel::sdr_dial(size,recipe,point,part),
         ColorUiRequest::ProofControl {recipe,part,edit} => return serde_json::to_value(crate::proof_panel::sdr_control(recipe,part,edit)?).map_err(|e|e.to_string()),
@@ -140,7 +120,7 @@ pub fn color_ui_localized(request: ColorUiRequest, localizer: &crate::localizati
             let arc=HdrIntensityArc::new(size).ok_or("Invalid HDR arc size")?;
             return Ok(serde_json::json!({"geometry":arc,"point":arc.point(fraction),"path":(0..=64).map(|i|arc.point(i as f32/64.)).collect::<Vec<_>>(),"hit":point.is_some_and(|p|arc.contains(p)),"fraction":point.map(|p|arc.fraction(p))}));
         }
-        ColorUiRequest::EditorOpen { colors, slot, color, opaque, display_space, rendition } => {
+        ColorUiRequest::EditorOpen { colors, slot, color, opaque, display_space } => {
             colors.validate()?;
             let editor = match (slot, color) {
                 (Some(slot), None) => ColorEditor::for_slot(&colors, slot),
@@ -148,11 +128,11 @@ pub fn color_ui_localized(request: ColorUiRequest, localizer: &crate::localizati
                 _ => return Err("Edit either a paint slot or a color".into()),
             }
             .map_err(|reason| reason.message(localizer))?;
-            editor_response(editor, None, display_space, rendition, localizer)
+            editor_response(editor, None, display_space, localizer)
         }
-        ColorUiRequest::Editor { editor, action, display_space, rendition } => {
+        ColorUiRequest::Editor { editor, action, display_space } => {
             editor.validate()?;
-            editor_response(editor, action, display_space, rendition, localizer)
+            editor_response(editor, action, display_space, localizer)
         }
         ColorUiRequest::EditorStrip { editor, sample } => {
             editor.validate()?;
@@ -211,11 +191,10 @@ fn editor_response(
     mut editor: ColorEditor,
     action: Option<ColorEditorAction>,
     display: RgbSpace,
-    rendition: Option<layer_core::color::hdr::SdrRendition>,
     localizer: &crate::Localizer,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let error = action.and_then(|action| editor.apply(action).err()).map(|reason| reason.message(localizer));
-    let view = editor.view(display, rendition, localizer).map_err(serde::ser::Error::custom)?;
+    let view = editor.view(display, localizer).map_err(serde::ser::Error::custom)?;
     Ok(serde_json::json!({"editor": editor, "view": view, "error": error}))
 }
 
@@ -230,6 +209,23 @@ pub fn color_preview(color: RgbColor, display_space: RgbSpace) -> Result<ColorPr
         space: display_space,
         rgba: color.encoded_in(display_space)?.map(|v| v.clamp(0., 1.)),
         in_gamut: color.in_gamut(display_space)?,
+    })
+}
+
+pub(super) fn shoulder_preview(color: RgbColor, document: RgbSpace, display: RgbSpace, hdr: bool) -> Result<ColorPreview, String> {
+    if !hdr {
+        return color_preview(color, display);
+    }
+    let p = layer_core::color::hdr::preview_linear_in(color, document, display, 1.)?;
+    Ok(ColorPreview {
+        space: display,
+        rgba: [
+            display.encode(p[0] as f64) as f32,
+            display.encode(p[1] as f64) as f32,
+            display.encode(p[2] as f64) as f32,
+            p[3],
+        ],
+        in_gamut: color.in_hdr_gamut(display)?,
     })
 }
 
@@ -380,22 +376,6 @@ mod tests {
             for point in points {
                 assert!(((point[0] - center[0]).hypot(point[1] - center[1]) - radius).abs() < 1e-4);
             }
-        }
-    }
-    #[test]
-    fn intensity_ramp_and_marker_follow_hdr_display_headroom() {
-        let base=RgbColor::new(RgbSpace::Srgb,[0.2,0.8,0.4,0.37]).unwrap();
-        for headroom in [1.,4.] {
-            let packet=editor_json(serde_json::json!({"type":"intensity_arc","size":230.,"stops":4.,"depth":"F32",
-                "base":base,"document_space":"Srgb","recipe":layer_core::color::hdr::SdrRendition::default(),"headroom":headroom}));
-            let colors:Vec<[f32;4]>=serde_json::from_value(packet["colors"].clone()).unwrap();
-            let marker:[f32;4]=serde_json::from_value(packet["marker_color"].clone()).unwrap();
-            assert_eq!(colors.len(),81);
-            assert_eq!(marker,colors[60]);
-            assert_eq!(marker[3],0.37);
-            let peak=colors.iter().flat_map(|color|&color[..3]).copied().fold(0.,f32::max);
-            if headroom>1. {assert!(peak>1. && marker[..3].iter().any(|v|*v>1.));}
-            else {assert!(peak<=1.00001 && marker[..3].iter().all(|v|*v<=1.00001));}
         }
     }
     #[test]

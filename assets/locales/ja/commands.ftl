@@ -475,7 +475,6 @@ commands-create-a-selection-first = 先に選択範囲を作成してくださ�
 commands-leave-quick-mask-first = 先にクイックマスクを終了してください。
 commands-this-layer-can-t-be-deleted = このレイヤーは削除できません。
 commands-requires-a-high-dynamic-range-drawing = HDRの作品が必要です。
-commands-requires-a-high-dynamic-range-display = HDRのディスプレイが必要です。
 commands-turn-off-soft-proofing-and-the-gamut-warning-first = 先にソフトプルーフと色域外警告をオフにしてください。
 commands-set-up-soft-proofing-first = 先にソフトプルーフを設定してください。
 commands-the-layout-already-matches-its-starting-state = レイアウトはすでに開始時の状態です。

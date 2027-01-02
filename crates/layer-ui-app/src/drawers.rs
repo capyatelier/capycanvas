@@ -363,7 +363,7 @@ impl MountedDockSurface {
                             paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
                                 group: tab_group, parent: drawer_parent, grip, grip_node: false, quick_menu: is_quick_menu,
                             }, DockTabFrame {
-                                colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
+                                colors: crate::panels::color::color_pair(snapshot),
                                 rect: content, radii, glass, layout: &snapshot.layout.workspace.layout, localizer: loc,
                                 panels: &tabs.panels, active: tabs.active, presentations: &placement.tab_presentations,
                                 drag: tab_drag, dragged_tab, translation: [0.0, 0.0],

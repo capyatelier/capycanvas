@@ -7,14 +7,14 @@ use ctk::{
     ScrollAreaKey, ScrollView, TextFieldEvent, Update, hash_key,
 };
 use ctk_scene::{CursorIcon, Rect};
-use layer_core::color::{RgbColor, hdr::SdrRendition};
+use layer_core::color::RgbColor;
 use layer_ui::{
     ColorAction, ColorLibrary, ColorLibraryAction, MessageId, PaletteMenuTarget, Panel,
     UiAction,
 };
 use layer_ui_kit::CapySeparator;
 use layer_ui_kit::components::charts::{
-    PalettePanelPaint, PalettePanelPaintSpec, PaletteCell, PaletteSwatchGeometry,
+    ColorDisplay, PalettePanelPaint, PalettePanelPaintSpec, PaletteCell, PaletteSwatchGeometry,
 };
 use layer_ui_kit::components::controls::paint_panel_menu;
 use super::text_input::PanelTextInput;
@@ -192,7 +192,7 @@ impl PalettesPanel {
     }
 
     fn paint_browser(&self, ctx: &mut PanelContentContext<'_>, list: layer_ui_kit::components::panel_layout::ListPanelLayout,
-        display: (f32, SdrRendition)) {
+        display: ColorDisplay) {
         use layer_ui_kit::components::charts::{paint_flat_icon_button, paint_palette_choice, palette_choice_rows};
         let (library, loc, m) = (&ctx.snapshot.brush.color_library, &ctx.snapshot.settings.localization, ctx.theme.metrics);
         let (search, add) = list.adjustment_fields(&m);
@@ -430,7 +430,7 @@ impl PanelModule for PalettesPanel {
 }
 
 fn paint_palette_cell(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, cell: PaletteCell<'_>, display: (f32, SdrRendition), drag_cursor: CursorIcon,
+    ctx: &mut PanelContentContext<'_>, rect: Rect, cell: PaletteCell<'_>, display: ColorDisplay, drag_cursor: CursorIcon,
 ) {
     let snapshot = ctx.snapshot;
     let (loc, colors, library) = (&snapshot.settings.localization, &snapshot.brush.colors, &snapshot.brush.color_library);

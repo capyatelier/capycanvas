@@ -94,6 +94,65 @@ pub fn map_display_premultiplied(p: [f32; 4], headroom: f32) -> [f32; 4] {
     [rgb[0], rgb[1], rgb[2], p[3]]
 }
 
+pub fn preview_linear_channels(
+    rgb: [f32; 3],
+    document: super::RgbSpace,
+    display: super::RgbSpace,
+    headroom: f32,
+) -> [f32; 3] {
+    let rgb = if headroom > 0. {
+        let m = map_display_premultiplied([rgb[0], rgb[1], rgb[2], 1.], headroom);
+        [m[0], m[1], m[2]]
+    } else {
+        rgb
+    };
+    let out = if document == display {
+        rgb
+    } else {
+        super::rgb::apply(document.linear_transform(display), rgb.map(f64::from))
+            .map(|v| v as f32)
+    };
+    let limit = if headroom > 0. { headroom } else { 1. };
+    out.map(|v| v.clamp(0., limit))
+}
+
+pub fn preview_linear_srgb_channels(rgb: [f32; 3], document: super::RgbSpace, headroom: f32) -> [f32; 3] {
+    preview_linear_channels(rgb, document, super::RgbSpace::Srgb, headroom)
+}
+
+pub fn preview_linear_in(
+    color: super::RgbColor,
+    document: super::RgbSpace,
+    display: super::RgbSpace,
+    headroom: f32,
+) -> Result<[f32; 4], String> {
+    let p = color.linear_in(document)?;
+    let rgb = preview_linear_channels([p[0], p[1], p[2]], document, display, headroom);
+    Ok([rgb[0], rgb[1], rgb[2], p[3].clamp(0., 1.)])
+}
+
+pub fn preview_linear_srgb(
+    color: super::RgbColor,
+    document: super::RgbSpace,
+    headroom: f32,
+) -> Result<[f32; 4], String> {
+    preview_linear_in(color, document, super::RgbSpace::Srgb, headroom)
+}
+
+pub fn preview_srgb(
+    color: super::RgbColor,
+    document: super::RgbSpace,
+    hdr: bool,
+) -> Result<[f32; 4], String> {
+    let p = preview_linear_srgb(color, document, if hdr { 1. } else { 0. })?;
+    Ok([
+        super::RgbSpace::Srgb.encode(f64::from(p[0])) as f32,
+        super::RgbSpace::Srgb.encode(f64::from(p[1])) as f32,
+        super::RgbSpace::Srgb.encode(f64::from(p[2])) as f32,
+        p[3],
+    ])
+}
+
 /// SMPTE ST 2084 (PQ), absolute luminance in cd/m². Float64 is used only at
 /// interchange boundaries, not as a separate document processing mode.
 pub fn pq_decode(code: f64) -> f64 {
@@ -132,5 +191,33 @@ mod tests {
                 code
             );
         }
+    }
+    #[test]
+    fn shared_hdr_preview_matches_shoulder_numbers_and_wide_gamut_order() {
+        use super::super::{RgbColor, RgbSpace};
+        let to_u8 = |rgba: [f32; 4]| [rgba[0], rgba[1], rgba[2]].map(|v| (v * 255.).round() as u8);
+        let base = RgbColor::new(RgbSpace::Srgb, [1., 84. / 255., 63. / 255., 1.]).unwrap();
+        let lin = base.linear_in(RgbSpace::Srgb).unwrap();
+        let plus_two = RgbColor::from_linear(RgbSpace::Srgb, [lin[0] * 4., lin[1] * 4., lin[2] * 4., 1.]).unwrap();
+        let got = to_u8(preview_srgb(plus_two, RgbSpace::Srgb, true).unwrap());
+        for (a, b) in got.into_iter().zip([253u8, 83, 62]) {
+            assert!(a.abs_diff(b) <= 1, "expected (253,83,62), got {got:?}");
+        }
+        for (w, expected) in [(1., 240u8), (2., 250), (4., 253), (8., 254)] {
+            let color = RgbColor::from_linear(RgbSpace::Srgb, [w, w, w, 1.]).unwrap();
+            assert_eq!(to_u8(preview_srgb(color, RgbSpace::Srgb, true).unwrap()), [expected; 3], "white {w}x");
+        }
+        for v in [0.0f32, 0.25, 0.5, 0.75] {
+            let color = RgbColor::from_linear(RgbSpace::Srgb, [v, v * 0.5, 0., 1.]).unwrap();
+            let lin_out = preview_linear_srgb(color, RgbSpace::Srgb, 1.).unwrap();
+            assert!((lin_out[0] - v).abs() < 1e-6 && (lin_out[1] - v * 0.5).abs() < 1e-6);
+        }
+        let int_white = preview_srgb(RgbColor::WHITE, RgbSpace::Srgb, false).unwrap();
+        assert_eq!(to_u8(int_white), [255, 255, 255], "integer drawings stay off the shoulder");
+        let prophoto = RgbColor::from_linear(RgbSpace::ProPhoto, [0.8, 0.4, 0.0, 1.]).unwrap();
+        let doc_order = preview_linear_srgb(prophoto, RgbSpace::ProPhoto, 1.).unwrap();
+        let srgb_first_lin = prophoto.linear_in(RgbSpace::Srgb).unwrap();
+        let wrong_order = map_display_premultiplied([srgb_first_lin[0].max(0.), srgb_first_lin[1].max(0.), srgb_first_lin[2].max(0.), 1.], 1.);
+        assert!((doc_order[1] - wrong_order[1]).abs() > 0.03, "document-space shoulder order must differ from sRGB-first: doc={doc_order:?} wrong={wrong_order:?}");
     }
 }

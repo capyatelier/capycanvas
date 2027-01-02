@@ -200,7 +200,7 @@ mod thumbnails;
 pub use thumbnails::ThumbnailBatch;
 mod source_thumbnails;
 pub use present::{
-    OverviewPlacement, TargetRetention, ViewportPresenter,
+    HdrViewMode, OverviewPlacement, TargetRetention, ViewportPresenter,
     surface_supports_identity_transform,
 };
 pub use present_screen::ScreenCheck;
