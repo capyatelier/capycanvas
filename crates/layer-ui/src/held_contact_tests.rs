@@ -5277,6 +5277,139 @@ fn queued_wash_uses_prepared_brush_and_down_load() {
     settle(&mut s);
     let cw = s.renderer_mut().recorded_dabs.clone();
     assert!(cw.len() >= 2 && (cw.last().unwrap().live.size_scale - 3.0).abs() < 0.05, "ClearWater widens 24 -> 72 (3x)");
+
+    let ring_blue = [80.0 - 74.0 * 0.5, 80.0 + 74.0 * 0.866];
+    let is_red = |c: [f32; 4]| c[0] > 0.6 && c[2] < 0.2;
+    let is_blue = |c: [f32; 4]| c[2] > 0.5 && c[0] < 0.25;
+    let is_green = |c: [f32; 4]| c[1] > 0.5 && c[0] < 0.2 && c[2] < 0.2;
+    let setup_sec_wash = || {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_color_mix".into(), value: 1.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: 0.3 }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: green }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.08, 0.08, 1.0] }).unwrap();
+        let prepared = s.engine.configured_brush().clone();
+        assert!(prepared.follows_live_secondary());
+        s.renderer_mut().ready_brush = Some(prepared);
+        settle(&mut s);
+        pen_at(&mut s, 1, PenPhase::Down, [100., 100.]);
+        pen_at(&mut s, 2, PenPhase::Up, [140., 100.]);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().canvas_batches.clear();
+        s
+    };
+
+    let mut sw = setup_sec_wash();
+    let down_amt = layer_core::watercolor_paint_amount(0.3);
+    let next_amt = layer_core::watercolor_paint_amount(0.85);
+    sw.renderer_mut().settling = true;
+    sw.renderer_mut().painting_unready = true;
+    sw.renderer_mut().live_colors_unready = true;
+    invoke(&mut sw, CommandId::Undo);
+    pen_at(&mut sw, 10, PenPhase::Down, [100., 220.]);
+    pen_at(&mut sw, 11, PenPhase::Move, [160., 220.]);
+    let wheel_id = UiSession::<Recorder>::test_contact_id(801);
+    let wheel_scope = ColorContactScope::new(1, sw.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(wheel_id));
+    let str_cid = UiSession::<Recorder>::setting_contact_id(802).unwrap();
+    sw.dispatch(UiAction::ToolSettingContact { id: "watercolor_strength".into(), phase: ContactPhase::Down, value: Some(0.85), gesture_id: 802 }).unwrap();
+    sw.dispatch(UiAction::ScopedColorContact {
+        scope: wheel_scope, phase: ContactPhase::Down,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160. }),
+    }).unwrap();
+    sw.dispatch(UiAction::ScopedColorContact {
+        scope: wheel_scope, phase: ContactPhase::Move,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160. }),
+    }).unwrap();
+    sw.dispatch(UiAction::ScopedColorContact {
+        scope: wheel_scope, phase: ContactPhase::Up,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160. }),
+    }).unwrap();
+    pen_at(&mut sw, 12, PenPhase::Move, [240., 220.]);
+    pen_at(&mut sw, 13, PenPhase::Move, [280., 220.]);
+    sw.renderer_mut().settling = false;
+    sw.renderer_mut().painting_unready = false;
+    settle(&mut sw);
+    let unready_dabs = sw.renderer_mut().recorded_dabs.clone();
+    assert!(unready_dabs.len() >= 2);
+    assert!(is_red(unready_dabs[0].color_rgba_linear) && unready_dabs[0].live.base_colors().is_none() && unready_dabs[0].live.base_strength().is_none());
+    assert!(unready_dabs.iter().all(|d| is_red(d.color_rgba_linear)), "unready live colors keep opening red: {unready_dabs:?}");
+    let unready_strength = unready_dabs.last().unwrap().live.base_strength();
+    assert!(unready_strength.is_some_and(|v| (v - next_amt).abs() < 1e-4), "Strength follows immediately while color is unready: got {unready_strength:?}, want {next_amt}");
+
+    sw.renderer_mut().live_colors_unready = false;
+    let before_ready = sw.renderer_mut().recorded_dabs.len();
+    pen_at(&mut sw, 14, PenPhase::Move, [340., 220.]);
+    pen_at(&mut sw, 15, PenPhase::Up, [380., 220.]);
+    sw.dispatch(ControlInput::up(str_cid, UiAction::ToolSettingContact { id: "watercolor_strength".into(), phase: ContactPhase::Up, value: Some(0.85), gesture_id: 802 })).unwrap();
+    settle(&mut sw);
+    let ready_dabs = &sw.renderer_mut().recorded_dabs[before_ready..];
+    let tail = ready_dabs.last().unwrap();
+    assert!(is_blue(tail.color_rgba_linear), "subsequent pigment turns blue once ready: {:?}", tail.color_rgba_linear);
+    let [tail_pri, tail_sec] = tail.live.base_colors().unwrap();
+    assert!(is_green(tail_pri) && is_blue(tail_sec), "primary stays independent foreground green while secondary is blue: pri={tail_pri:?} sec={tail_sec:?}");
+    assert!((tail.live.base_strength().unwrap() - next_amt).abs() < 1e-4);
+
+    sw.renderer_mut().recorded_dabs.clear();
+    sw.renderer_mut().canvas_batches.clear();
+    pen_at(&mut sw, 20, PenPhase::Down, [100., 320.]);
+    pen_at(&mut sw, 21, PenPhase::Move, [160., 320.]);
+    pen_at(&mut sw, 22, PenPhase::Up, [180., 320.]);
+    settle(&mut sw);
+    let next_dabs = sw.renderer_mut().recorded_dabs.clone();
+    assert!(!next_dabs.is_empty());
+    assert!(is_blue(next_dabs[0].color_rgba_linear) && next_dabs[0].live.base_colors().is_none() && next_dabs[0].live.base_strength().is_none());
+    assert!((sw.renderer_mut().canvas_batches.first().unwrap().1.wet_mix.amount_of_paint - next_amt).abs() < 1e-4);
+    assert!(is_green(sw.state.colors.primary_for(sw.engine.configured_brush()).linear_in(srgb).unwrap()));
+
+    let mut sc = setup_sec_wash();
+    sc.renderer_mut().settling = true;
+    sc.renderer_mut().painting_unready = true;
+    invoke(&mut sc, CommandId::Undo);
+    pen_at(&mut sc, 10, PenPhase::Down, [100., 220.]);
+    let wcid = UiSession::<Recorder>::test_contact_id(803);
+    let wscope = ColorContactScope::new(1, sc.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(wcid));
+    let scid = UiSession::<Recorder>::setting_contact_id(804).unwrap();
+    sc.dispatch(UiAction::ToolSettingContact { id: "watercolor_strength".into(), phase: ContactPhase::Down, value: Some(0.85), gesture_id: 804 }).unwrap();
+    sc.dispatch(UiAction::ScopedColorContact {
+        scope: wscope, phase: ContactPhase::Down,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160. }),
+    }).unwrap();
+    sc.dispatch(UiAction::ScopedColorContact {
+        scope: wscope, phase: ContactPhase::Move,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160. }),
+    }).unwrap();
+    pen_at(&mut sc, 11, PenPhase::Move, [200., 220.]);
+    pen_at(&mut sc, 12, PenPhase::Move, [240., 220.]);
+    sc.renderer_mut().settling = false;
+    sc.renderer_mut().painting_unready = false;
+    settle(&mut sc);
+    let mid_blue = sc.renderer_mut().recorded_dabs.last().unwrap().color_rgba_linear;
+    assert!(is_blue(mid_blue), "queued wheel drag turns wash blue before cancel: {mid_blue:?}");
+    sc.dispatch(ControlInput::cancel(wcid)).unwrap();
+    sc.dispatch(ControlInput::cancel(scid)).unwrap();
+    let before_cancel_tail = sc.renderer_mut().recorded_dabs.len();
+    pen_at(&mut sc, 13, PenPhase::Move, [300., 220.]);
+    pen_at(&mut sc, 14, PenPhase::Up, [340., 220.]);
+    settle(&mut sc);
+    let after_cancel = sc.renderer_mut().recorded_dabs[before_cancel_tail..].last().unwrap();
+    assert!(is_red(after_cancel.color_rgba_linear), "canceling held wheel restores red secondary: {:?}", after_cancel.color_rgba_linear);
+    assert_eq!(after_cancel.live.base_colors(), None);
+    assert_eq!(after_cancel.live.base_strength(), None);
+    sc.renderer_mut().recorded_dabs.clear();
+    sc.renderer_mut().canvas_batches.clear();
+    pen_at(&mut sc, 20, PenPhase::Down, [100., 320.]);
+    pen_at(&mut sc, 21, PenPhase::Move, [160., 320.]);
+    pen_at(&mut sc, 22, PenPhase::Up, [180., 320.]);
+    settle(&mut sc);
+    let clean_next = sc.renderer_mut().recorded_dabs[0];
+    assert!(is_red(clean_next.color_rgba_linear) && clean_next.live.base_colors().is_none() && clean_next.live.base_strength().is_none());
+    assert!((sc.renderer_mut().canvas_batches.first().unwrap().1.wet_mix.amount_of_paint - down_amt).abs() < 1e-4);
+    assert!(is_green(sc.state.colors.primary_for(sc.engine.configured_brush()).linear_in(srgb).unwrap()));
 }
 
 #[test]

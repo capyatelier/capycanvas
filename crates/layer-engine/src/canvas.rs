@@ -305,7 +305,10 @@ impl ActiveStroke {
             if flow != down.flow && flow == layer_core::watercolor_paint_amount(layer_core::watercolor_strength(down.flow)) {
                 flow = down.flow;
             }
-            return Some(StrokeInk { diameter, flow, color: sanitize(raw_ink.color, down.color), ..down });
+            let secondary = if raw_ink.secondary != down.secondary && self.brush.follows_live_secondary() {
+                sanitize(raw_ink.secondary, down.secondary)
+            } else { down.secondary };
+            return Some(StrokeInk { diameter, flow, color: sanitize(raw_ink.color, down.color), secondary, ..down });
         }
         let pigment = self.accepts_live_pigment();
         Some(StrokeInk {
@@ -32061,6 +32064,133 @@ mod tests {
             let mut replay = Vec::new();
             DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), srgb, &mut replay);
             assert_eq!(dabs, replay, "{preset:?} on mask replay must equal live dabs");
+        }
+
+        let green = [0.1, 0.85, 0.15, 1.0];
+        let yellow = [0.9, 0.9, 0.1, 1.0];
+        let sec_mapping = |amount: f32| layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::SecondaryColor,
+            combine: layer_core::BrushCombine::Add,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.0,
+            output_bias: amount,
+            curve: layer_core::BrushCurve::LINEAR,
+            rule: None,
+        };
+
+        let mut sec_wash = unit_wash.clone();
+        sec_wash.wet_mix.amount_of_paint = 0.5;
+        sec_wash.color_rgba_linear = green;
+        sec_wash.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        sec_wash.color_dynamics.secondary_color_rgba_linear = red;
+        sec_wash.mappings = Arc::from([sec_mapping(1.0)]);
+        assert!(sec_wash.follows_live_secondary());
+        let sec_down = StrokeInk::from_brush(&sec_wash);
+
+        let (sd, ss, sb) = run_stroke(&sec_wash, &[
+            (80., 200., 10, None),
+            (140., 200., 20, None),
+            (200., 200., 30, Some(StrokeInk { secondary: blue, ..sec_down })),
+            (260., 200., 40, Some(StrokeInk { secondary: red, ..sec_down })),
+            (320., 200., 50, None),
+        ], false);
+        assert_eq!(sd[0].live.base_colors(), None);
+        assert!((sd[0].color_rgba_linear[0] - red[0]).abs() < 1e-4 && (sd[0].color_rgba_linear[2] - red[2]).abs() < 1e-4);
+        let blue_dab = sd.iter().min_by(|a, b| (a.center.x - 200.0).abs().total_cmp(&(b.center.x - 200.0).abs())).unwrap();
+        assert!((blue_dab.color_rgba_linear[2] - blue[2]).abs() < 0.05 && blue_dab.color_rgba_linear[0] < 0.2, "expected blue fresh paint, got {:?}", blue_dab.color_rgba_linear);
+        assert_eq!(blue_dab.live.base_colors().unwrap()[0], green);
+        assert!(blue_dab.live.base_colors().unwrap()[1][2] > 0.8);
+        assert_eq!(sd.last().unwrap().live.base_colors(), None);
+        assert!((sd.last().unwrap().color_rgba_linear[0] - red[0]).abs() < 1e-4 && (sd.last().unwrap().color_rgba_linear[2] - red[2]).abs() < 1e-4);
+        let sec_rec_inks: Vec<_> = crate::recording::read(sb.as_slice()).unwrap().into_iter().filter_map(|r| match r {
+            crate::recording::Record::Ink { ink, .. } => Some(ink),
+            _ => None,
+        }).collect();
+        assert_eq!(sec_rec_inks.len(), 2);
+        assert_eq!(sec_rec_inks[0].color, green);
+        assert_eq!(sec_rec_inks[0].secondary, blue);
+        assert_eq!(sec_rec_inks[1].color, green);
+        assert_eq!(sec_rec_inks[1].secondary, red);
+        let mut sec_rep = Vec::new();
+        DabGenerator::generate(&ss, srgb, &mut sec_rep);
+        assert_eq!(sd, sec_rep);
+
+        let (_, sgc, _) = run_stroke(&sec_wash, &[
+            (p0.x, p0.y, 10, None),
+            (p1.x, p1.y, 20, Some(StrokeInk { secondary: blue, ..sec_down })),
+            (p1.x, p1.y, 30, None),
+        ], true);
+        let sgch = sgc.ink_changes.as_deref().unwrap();
+        assert_eq!(sgch.len(), 5);
+        assert_eq!(sgch[2].1.color, green);
+        for c in 0..3 {
+            let exp = srgb.decode(0.5 * (srgb.encode(f64::from(red[c])) + srgb.encode(f64::from(blue[c])))) as f32;
+            assert!((sgch[2].1.secondary[c] - exp).abs() < 1e-4, "guide secondary ch {c}: got {}, expected {exp}", sgch[2].1.secondary[c]);
+        }
+
+        let mut partial_wash = sec_wash.clone();
+        partial_wash.wet_mix.amount_of_paint = 0.25;
+        partial_wash.mappings = Arc::from([sec_mapping(0.5)]);
+        assert!(!partial_wash.color_dynamics.classic_second_color_mix);
+        let part_down = StrokeInk::from_brush(&partial_wash);
+        let (pd, ps, _) = run_stroke(&partial_wash, &[
+            (80., 200., 10, None),
+            (140., 200., 20, None),
+            (200., 200., 30, Some(StrokeInk { flow: 0.85, color: yellow, secondary: blue, ..part_down })),
+            (280., 200., 40, None),
+        ], false);
+        assert_eq!(pd[0].live.base_colors(), None);
+        assert_eq!(pd[0].live.base_strength(), None);
+        for c in 0..3 {
+            assert!((pd[0].color_rgba_linear[c] - 0.5 * (green[c] + red[c])).abs() < 1e-4);
+        }
+        let plast = pd.last().unwrap();
+        assert_eq!(plast.live.base_strength(), Some(0.85));
+        assert_eq!(plast.live.base_colors(), Some([yellow, blue]));
+        for c in 0..3 {
+            assert!((plast.color_rgba_linear[c] - 0.5 * (yellow[c] + blue[c])).abs() < 1e-4);
+        }
+        let mut part_rep = Vec::new();
+        DabGenerator::generate(&ps, srgb, &mut part_rep);
+        assert_eq!(pd, part_rep);
+
+        let (sc_plain_d, sc_plain_s, sc_plain_b) = run_stroke(&sec_wash, &[
+            (80., 200., 10, None), (160., 200., 20, None), (240., 200., 30, None),
+        ], false);
+        let (sc_same_d, sc_same_s, sc_same_b) = run_stroke(&sec_wash, &[
+            (80., 200., 10, None), (160., 200., 20, Some(sec_down)), (240., 200., 30, None),
+        ], false);
+        assert_eq!(sc_plain_d, sc_same_d);
+        assert!(sc_plain_s.ink_changes.is_none() && sc_same_s.ink_changes.is_none());
+        assert_eq!(norm_recs(&sc_plain_b), norm_recs(&sc_same_b));
+
+        let mut unused_wash = sec_wash.clone();
+        unused_wash.mappings = Arc::from([]);
+        assert!(!unused_wash.follows_live_secondary());
+        let mut fixed_wash = sec_wash.clone();
+        fixed_wash.color_dynamics.secondary_color_source = layer_core::SecondColorSource::Brush;
+        assert!(!fixed_wash.follows_live_secondary());
+        let mut cw_sec = default_brush(DefaultBrushPreset::ClearWater);
+        cw_sec.stabilization.strength = 0.0;
+        cw_sec.taper.mode = layer_core::TaperMode::Off;
+        cw_sec.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        cw_sec.color_dynamics.secondary_color_rgba_linear = red;
+        cw_sec.mappings = Arc::from([sec_mapping(1.0)]);
+        let mut lb_sec = default_brush(DefaultBrushPreset::LiftingBrush);
+        lb_sec.stabilization.strength = 0.0;
+        lb_sec.taper.mode = layer_core::TaperMode::Off;
+        lb_sec.color_dynamics.secondary_color_source = layer_core::SecondColorSource::ColorPanel;
+        lb_sec.color_dynamics.secondary_color_rgba_linear = red;
+        lb_sec.mappings = Arc::from([sec_mapping(1.0)]);
+        for (label, b) in [("unused", unused_wash), ("brush-fixed", fixed_wash), ("clear-water", cw_sec), ("lifting-brush", lb_sec)] {
+            let bd = StrokeInk::from_brush(&b);
+            let (base_d, base_s, base_b) = run_stroke(&b, &[(80., 200., 10, None), (160., 200., 20, None), (240., 200., 30, None)], false);
+            let (prop_d, prop_s, prop_b) = run_stroke(&b, &[(80., 200., 10, None), (160., 200., 20, Some(StrokeInk { secondary: blue, ..bd })), (240., 200., 30, None)], false);
+            assert_eq!(base_d, prop_d, "{label}: secondary proposal must match unchanged control");
+            assert!(base_s.ink_changes.is_none() && prop_s.ink_changes.is_none(), "{label}: no ink_changes");
+            assert_eq!(norm_recs(&base_b), norm_recs(&prop_b), "{label}: recording must match control");
         }
     }
 

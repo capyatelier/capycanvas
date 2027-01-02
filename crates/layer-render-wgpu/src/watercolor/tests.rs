@@ -10871,6 +10871,175 @@ fn live_wash_strength_zero_water_and_pigment_load_across_wet_paint() {
 }
 
 #[test]
+fn live_wash_secondary_color_two_stretches_settle_and_undo() {
+    use layer_core::{
+        BrushCurve, BrushCombine, BrushMapping, BrushSensor, BrushTarget, DefaultBrushPreset,
+        Document, SecondColorSource, StrokeInk,
+    };
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ViewTransform, input_queue};
+    use layer_render::CanvasRenderer;
+
+    let extent = [512, 256];
+    let green = [0.1, 0.85, 0.15, 1.0];
+    let red = [0.95, 0.04, 0.04, 1.0];
+    let blue = [0.04, 0.04, 0.95, 1.0];
+
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 48.0;
+    brush.spacing = 0.25;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    brush.wet_mix.amount_of_paint = 0.65;
+    brush.color_rgba_linear = green;
+    brush.color_dynamics.secondary_color_source = SecondColorSource::ColorPanel;
+    brush.color_dynamics.secondary_color_rgba_linear = red;
+    brush.mappings = Arc::from([BrushMapping {
+        sensor: BrushSensor::Pressure,
+        target: BrushTarget::SecondaryColor,
+        combine: BrushCombine::Add,
+        input_min: 0.0,
+        input_max: 1.0,
+        output_scale: 0.0,
+        output_bias: 1.0,
+        curve: BrushCurve::LINEAR,
+        rule: None,
+    }]);
+    let down = StrokeInk::from_brush(&brush);
+
+    let make_engine = || {
+        let doc = Document::new(
+            layer_core::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+        );
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        r.set_working_layer(doc.working.occurrence);
+        let mut init = crate::test_support::packet(doc.scene(), extent);
+        init.composite_all = true;
+        crate::test_support::submit_settled(&mut r, init);
+        let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        let damage = layer_core::Rect { min: layer_core::Point { x: 1.0, y: 1.0 }, max: layer_core::Point { x: 12.0, y: 12.0 } };
+        let probe_batches = [crate::test_support::dab_batch(doc.drawing_target().unwrap(), style, damage)];
+        let probe = layer_render::FramePacket { dab_batches: &probe_batches, ..crate::test_support::packet(doc.scene(), extent) };
+        let ready_deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+        while !r.raster_dependencies_ready(probe, None) {
+            r.poll_startup().unwrap();
+            assert!(std::time::Instant::now() < ready_deadline, "watercolor pipelines did not become ready");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (input, consumer) = input_queue(64);
+        let mut eng = CanvasEngine::new(r, doc, consumer, crate::test_support::view(extent), ViewTransform::IDENTITY).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        eng.set_brush(brush.clone()).unwrap();
+        (input, eng)
+    };
+
+    let (mut live_in, mut live_eng) = make_engine();
+    let (mut ctrl_in, mut ctrl_eng) = make_engine();
+    let mut clock = 1_000_000_000_u64;
+    let step_both = |a: &mut CanvasEngine<WgpuRasterizer>, b: &mut CanvasEngine<WgpuRasterizer>, clk: &mut u64| {
+        *clk += 8_333_333;
+        a.render_frame_at(*clk).unwrap();
+        a.backend_mut().wait_idle().unwrap();
+        b.render_frame_at(*clk).unwrap();
+        b.backend_mut().wait_idle().unwrap();
+    };
+    step_both(&mut live_eng, &mut ctrl_eng, &mut clock);
+    let before = crate::scene::scale::tests::display_pixels(live_eng.backend());
+    assert_eq!(before, crate::scene::scale::tests::display_pixels(ctrl_eng.backend()));
+
+    let pts = [
+        (PenPhase::Down, [64.0, 80.0], None),
+        (PenPhase::Move, [144.0, 80.0], None),
+        (PenPhase::Move, [256.0, 80.0], None),
+        (PenPhase::Move, [320.0, 176.0], Some(StrokeInk { secondary: blue, ..down })),
+        (PenPhase::Move, [400.0, 176.0], None),
+        (PenPhase::Up, [432.0, 176.0], None),
+    ];
+    for (idx, &(phase, pos, live_change)) in pts.iter().enumerate() {
+        clock += 8_333_333;
+        let ev = PenEvent {
+            timestamp_ns: clock,
+            pressure: 1.0,
+            ..crate::test_support::pen(idx as u64 + 1, phase, pos, SampleFlags::PRIMARY)
+        };
+        if phase == PenPhase::Down {
+            live_eng.capture_queued_contact(ev);
+            ctrl_eng.capture_queued_contact(ev);
+        }
+        live_in.push(ev).unwrap();
+        ctrl_in.push(ev).unwrap();
+        if let Some(ink) = live_change {
+            live_eng.queue_ink_change(ev, ink);
+        }
+        live_eng.render_frame_at(clock).unwrap();
+        live_eng.backend_mut().wait_idle().unwrap();
+        ctrl_eng.render_frame_at(clock).unwrap();
+        ctrl_eng.backend_mut().wait_idle().unwrap();
+    }
+
+    let sample_patch = |px: &[[f32; 4]], cx: usize, cy: usize| -> [f32; 3] {
+        let mut sum = [0.0_f64; 3];
+        let mut n = 0.0_f64;
+        for dy in -6_isize..=6 {
+            for dx in -6_isize..=6 {
+                let x = (cx as isize + dx) as usize;
+                let y = (cy as isize + dy) as usize;
+                let p = px[y * extent[0] as usize + x];
+                for c in 0..3 { sum[c] += f64::from(p[c]); }
+                n += 1.0;
+            }
+        }
+        [0, 1, 2].map(|c| (sum[c] / n) as f32)
+    };
+    let check_patches = |label: &str, live_px: &[[f32; 4]], ctrl_px: &[[f32; 4]]| {
+        let live_start = sample_patch(live_px, 104, 80);
+        let ctrl_start = sample_patch(ctrl_px, 104, 80);
+        let live_end = sample_patch(live_px, 384, 176);
+        let ctrl_end = sample_patch(ctrl_px, 384, 176);
+        let start_diff = (0..3).map(|c| (live_start[c] - ctrl_start[c]).abs()).fold(0.0_f32, f32::max);
+        assert!(start_diff < 5e-3, "{label}: start stretch must match unchanged control: live={live_start:?} ctrl={ctrl_start:?}");
+        assert!(live_start[0] > live_start[2] + 0.15, "{label}: start stretch must stay red: {live_start:?}");
+        assert!(live_end[2] > live_end[0] + 0.15, "{label}: new stretch must turn blue: {live_end:?}");
+        assert!(ctrl_end[0] > ctrl_end[2] + 0.15, "{label}: control second stretch stays red: {ctrl_end:?}");
+    };
+
+    assert!(live_eng.is_wet() && ctrl_eng.is_wet());
+    check_patches("wet-initial", &crate::scene::scale::tests::display_pixels(live_eng.backend()), &crate::scene::scale::tests::display_pixels(ctrl_eng.backend()));
+
+    let mut checked_mid = false;
+    let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+    for tick_idx in 1.. {
+        if !live_eng.is_wet() && !live_eng.wet_refresh_pending() && !ctrl_eng.is_wet() && !ctrl_eng.wet_refresh_pending() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "wet secondary stroke did not settle");
+        step_both(&mut live_eng, &mut ctrl_eng, &mut clock);
+        if tick_idx == 20 {
+            check_patches("wet-mid", &crate::scene::scale::tests::display_pixels(live_eng.backend()), &crate::scene::scale::tests::display_pixels(ctrl_eng.backend()));
+            checked_mid = true;
+        }
+    }
+    assert!(checked_mid);
+    check_patches("settled", &crate::scene::scale::tests::display_pixels(live_eng.backend()), &crate::scene::scale::tests::display_pixels(ctrl_eng.backend()));
+
+    assert!(live_eng.undo().unwrap() && ctrl_eng.undo().unwrap());
+    let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+    while live_eng.has_pending_document_edits() || ctrl_eng.has_pending_document_edits()
+        || live_eng.backend().next_frame() == layer_render::FrameDemand::Work
+        || ctrl_eng.backend().next_frame() == layer_render::FrameDemand::Work
+    {
+        assert!(std::time::Instant::now() < deadline, "undo did not settle");
+        step_both(&mut live_eng, &mut ctrl_eng, &mut clock);
+    }
+    step_both(&mut live_eng, &mut ctrl_eng, &mut clock);
+    let max_diff = |a: &[[f32; 4]], b: &[[f32; 4]]| a.iter().zip(b).flat_map(|(x, y)| (0..4).map(move |c| (x[c] - y[c]).abs())).fold(0.0_f32, f32::max);
+    assert!(max_diff(&crate::scene::scale::tests::display_pixels(live_eng.backend()), &before) < 1e-4, "live Undo must restore clean paper");
+    assert!(max_diff(&crate::scene::scale::tests::display_pixels(ctrl_eng.backend()), &before) < 1e-4, "control Undo must restore clean paper");
+}
+
+#[test]
 fn live_wash_size_compact_tip_word_edge_scale_and_packet_cuts() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::{DabLive, DabStyle};
