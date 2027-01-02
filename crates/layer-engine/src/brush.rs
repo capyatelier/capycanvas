@@ -7873,6 +7873,11 @@ mod tests {
                 stroke: std::sync::Arc::new(stroke),
                 live_holds: std::sync::Arc::from([]),
                 last_ink: Some([target_primary, if with_secondary { target_secondary } else { down.secondary }]),
+                ink_map: Some(crate::live_edit::LiveInkMap {
+                    ref_diameter: down.diameter, ref_flow: down.flow,
+                    req_diameter: down.diameter, req_flow: down.flow,
+                    down_scale: 1.0, req_scale: 1.0,
+                }),
                 seed_stroke_id: StrokeId(530 + u64::from(with_secondary)),
                 brush: edited,
                 space: RgbSpace::Srgb,

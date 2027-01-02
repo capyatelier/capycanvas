@@ -248,12 +248,12 @@ struct ActiveStroke {
     waiting_up_shown: bool,
 }
 
+fn accepts_live_strength(brush: &BrushSnapshot, tool: StrokeTool, mask: bool) -> bool {
+    !brush.has_strength_scaled_cutoff()
+        && !brush.second_brush_for(tool, mask).is_some_and(|s| s.brush.has_strength_scaled_cutoff())
+}
+
 impl ActiveStroke {
-    fn accepts_live_strength(&self) -> bool {
-        let mask = matches!(self.target, SourceTarget::Coverage(_));
-        !self.brush.has_strength_scaled_cutoff()
-            && !self.brush.second_brush_for(self.tool, mask).is_some_and(|s| s.brush.has_strength_scaled_cutoff())
-    }
     fn accepts_live_ink(&self) -> bool {
         if self.brush.is_stamp() {
             return self.brush.execution == BrushExecution::Dry
@@ -291,7 +291,7 @@ impl ActiveStroke {
         let pigment = self.accepts_live_pigment();
         Some(StrokeInk {
             diameter: raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER),
-            flow: if (!self.brush.is_stamp() || self.accepts_live_strength()) && raw_ink.flow.is_finite() {
+            flow: if (!self.brush.is_stamp() || accepts_live_strength(&self.brush, self.tool, matches!(self.target, SourceTarget::Coverage(_)))) && raw_ink.flow.is_finite() {
                 raw_ink.flow.clamp(0.0, 1.0)
             } else { StrokeInk::from_brush(&self.brush).flow },
             color: if pigment { sanitize(raw_ink.color, self.brush.color_rgba_linear) } else { self.brush.color_rgba_linear },
@@ -1187,10 +1187,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let started = self.live_edit.active_settle.as_ref().map(|settle| (settle.target_generation, &settle.brush))
             .or(self.live_edit.in_flight_settle.as_ref().map(|(_, settle)| (settle.target_generation, &settle.candidate_brush)))
             .or(self.live_edit.prepared_settle.as_ref().map(|(settle, _)| (settle.target_generation, &settle.candidate_brush)));
-        let brush = started.filter(|(generation, _)| *generation == target).map(|(_, brush)| brush).or(self.live_edit_accepted_brush())?;
+        let base = started
+            .filter(|(generation, _)| *generation == target)
+            .map(|(_, brush)| [brush.diameter, brush.flow])
+            .or_else(|| self.live_edit_accepted_brush().map(|brush| [brush.diameter, brush.flow]))
+            .or_else(|| self.latest_provisional_contact().filter(|p| p.target_generation == target).and_then(|p| p.end_ink))?;
         let queued = self.live_edit.accepted_settles.iter().filter(|settle| settle.target_generation == target);
-        Some(queued.fold([brush.diameter, brush.flow], |[size, flow], settle| match settle.edit {
+        Some(queued.fold(base, |[size, flow], settle| match &settle.edit {
             crate::live_edit::LiveBrushEdit::Request { size_and_flow: [next_size, next_flow], .. } => [next_size.unwrap_or(size), next_flow.unwrap_or(flow)],
+            crate::live_edit::LiveBrushEdit::Replace(brush) => [brush.diameter, brush.flow],
             _ => [size, flow],
         }))
     }
@@ -1540,12 +1545,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     #[allow(clippy::type_complexity)]
     fn queue_live_preview_job(&mut self, target_generation: u64, brush: &BrushSnapshot, color_slot: Option<bool>) -> Option<(u64, DabStyle, (f32, [[f32; 4]; 2]))> {
         let editable = self.live_edit.editable.as_ref()?;
-        let (brush, style, down_ink) = crate::live_edit::resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, brush, color_slot)?;
+        let (brush, style, down_ink, ink_map) = crate::live_edit::resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, brush, color_slot)?;
         let (stroke, live_holds, last_ink, seed_stroke_id) = (Arc::clone(&editable.stroke), Arc::clone(&editable.live_holds), editable.last_ink, editable.seed_stroke_id);
         let space = self.editor.document().composition().color.space;
         let id = self.live_edit.next_dab_job_id();
         let max_dabs = crate::live_edit::LIVE_PREVIEW_MAX_DABS;
-        self.live_edit.pending_dab_job = Some(crate::live_edit::LiveEditDabJob { id, target_generation, is_settle: false, stroke, live_holds, last_ink, seed_stroke_id, brush, space, max_dabs });
+        self.live_edit.pending_dab_job = Some(crate::live_edit::LiveEditDabJob { id, target_generation, is_settle: false, stroke, live_holds, last_ink, ink_map, seed_stroke_id, brush, space, max_dabs });
         Some((id, style, down_ink))
     }
 
@@ -2636,6 +2641,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 stroke,
                 live_holds: pending.live_holds,
                 last_ink,
+                down_diameter: pending.down_diameter,
+                ink_ref: pending.ink_ref,
+                ink_scale: pending.ink_scale,
                 accepted_brush: pending.chosen_brush,
                 accepted_secondary,
                 before: pending.before,
@@ -3706,7 +3714,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     self.live_edit.notices.push_back(LiveEditNotice::CouldNotRedraw);
                     continue;
                 };
-                let Some((resolved_brush, style, down_ink)) =
+                let Some((resolved_brush, style, down_ink, ink_map)) =
                     resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, &candidate_brush, color_slot)
                 else {
                     if color_slot.is_some() {
@@ -3736,11 +3744,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     Arc::clone(&editable.stroke),
                     Arc::clone(&editable.live_holds),
                     editable.last_ink,
+                    ink_map,
                     resolved_brush,
                     space,
                 )
             };
-            let (prep, seed_stroke_id, stroke, live_holds, last_ink, resolved_brush, space) = prepared_info;
+            let (prep, seed_stroke_id, stroke, live_holds, last_ink, ink_map, resolved_brush, space) = prepared_info;
             let job_id = self.live_edit.next_dab_job_id();
             self.live_edit.in_flight_settle = Some((job_id, prep));
             self.live_edit.pending_dab_job = Some(LiveEditDabJob {
@@ -3750,6 +3759,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 stroke,
                 live_holds,
                 last_ink,
+                ink_map,
                 seed_stroke_id,
                 brush: resolved_brush,
                 space,
@@ -4997,8 +5007,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.active_stroke.as_ref().map(|s| &s.brush).into_iter()
             .chain(self.queued_contacts.iter().map(|(_, s, _)| &s.brush))
     }
-    pub fn capture_queued_contact(&mut self, event: PenEvent) { self.capture_queued_contact_with(event, None); }
-    pub fn capture_queued_contact_with(&mut self, event: PenEvent, down: Option<ContactSettings>) {
+    pub fn capture_queued_contact(&mut self, event: PenEvent) { self.capture_queued_contact_with(event, None, None); }
+    pub fn capture_queued_contact_with(&mut self, event: PenEvent, down: Option<ContactSettings>, end_ink: Option<[f32; 2]>) {
         if event.flags.contains(SampleFlags::CORRECTION) || event.flags.contains(SampleFlags::PREDICTED) {
             return;
         }
@@ -5029,6 +5039,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     down_key: (event.device_id, event.sequence),
                     target_generation,
                     contact,
+                    end_ink: None,
                     eligible,
                     ended: false,
                     invalidated: false,
@@ -5037,15 +5048,23 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .push_back(((event.device_id, event.sequence), settings, provisional));
             }
             PenPhase::Up => {
-                if let Some(p) = self
-                    .queued_contacts
-                    .iter_mut()
-                    .rev()
-                    .filter_map(|(_, _, p)| p.as_mut())
-                    .chain(self.active_stroke.as_mut().and_then(|a| a.live_provisional.as_mut()))
-                    .find(|p| p.down_key.0 == event.device_id && !p.ended)
+                let queued_mask = matches!(self.document().try_drawing_target(), Ok(SourceTarget::Coverage(_)));
+                let flow_for = |brush: &BrushSnapshot, tool: StrokeTool, mask: bool| {
+                    (!brush.is_stamp() || accepts_live_strength(brush, tool, mask), StrokeInk::from_brush(brush).flow)
+                };
+                if let Some((p, (takes_strength, down_flow))) = self.queued_contacts.iter_mut().rev()
+                    .filter_map(|(_, s, p)| { let t = s.tool_for(&event); p.as_mut().map(|p| (p, flow_for(&s.brush, t, queued_mask))) })
+                    .chain(self.active_stroke.as_mut().and_then(|a| {
+                        let info = flow_for(&a.brush, a.tool, matches!(a.target, SourceTarget::Coverage(_)));
+                        a.live_provisional.as_mut().map(|p| (p, info))
+                    }))
+                    .find(|(p, _)| p.down_key.0 == event.device_id && !p.ended)
                 {
                     p.ended = true;
+                    if p.eligible {
+                        p.end_ink = end_ink.filter(|[d, f]| d.is_finite() && f.is_finite())
+                            .map(|[d, f]| [d, if takes_strength { f.clamp(0.0, 1.0) } else { down_flow }]);
+                    }
                 }
             }
             PenPhase::Cancel => {
@@ -6897,6 +6916,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 active.tool_is_pen,
                 active.effective_tilt,
                 active.input_scale,
+                active.ink_scale,
                 active.selection_version,
                 stroke_drawn_complete,
                 active.live_eligible_brush,
@@ -6967,6 +6987,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 active.tool_is_pen,
                 active.effective_tilt,
                 active.input_scale,
+                active.ink_scale,
                 active.selection_version,
                 stroke_drawn_complete,
                 active.live_eligible_brush,
@@ -7022,6 +7043,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         tool_is_pen: bool,
         effective_tilt: bool,
         input_scale: f32,
+        ink_scale: f32,
         selection_version: Option<layer_core::raster::ContentStamp>,
         stroke_drawn_complete: bool,
         live_eligible_brush: bool,
@@ -7030,17 +7052,29 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         publication: Option<layer_core::raster::RasterRevision>,
         provisional: Option<crate::live_edit::ProvisionalLiveContact>,
     ) -> CompletedStroke {
-        let last_ink = stroke.has_ink_changes().then(|| {
+        let eligible = live_eligible_brush
+            && crate::live_edit::is_live_edit_eligible(
+                &stroke.brush,
+                raw_tool,
+                Some(stroke.target),
+            );
+        let base_brush = chosen_brush.as_ref().unwrap_or(&stroke.brush);
+        let down_diameter = base_brush.resolved_diameter();
+        let down_flow = stroke.brush.flow.clamp(0.0, 1.0);
+        let [raw_d, raw_f] = provisional.as_ref().and_then(|p| p.end_ink).unwrap_or_else(|| {
+            stroke.last_ink().map_or([down_diameter, down_flow], |i| [i.diameter / ink_scale.max(f32::EPSILON), i.flow.clamp(0.0, 1.0)])
+        });
+        let (lo, hi) = base_brush.size_bounds_for(raw_d);
+        let ink_ref = [raw_d.clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER), raw_f.clamp(0.0, 1.0)];
+        let last_ink = (eligible && stroke.has_ink_changes()).then(|| {
             last_fed_ink.unwrap_or([stroke.brush.color_rgba_linear, stroke.brush.color_dynamics.secondary_color_rgba_linear])
         });
-        let chosen_brush = if let Some([last_primary, last_secondary]) = last_ink {
+        let chosen_brush = if eligible && (last_ink.is_some() || ink_ref != [down_diameter, down_flow]) {
             let mut chosen = chosen_brush.unwrap_or_else(|| stroke.brush.clone());
-            let scale = stroke.ordered_context.map_or(1.0, |ctx| ctx.diameter_scale(&chosen));
-            let (lo, hi) = chosen.resolved_size_bounds();
-            chosen.diameter = (stroke.peak_diameter() / scale).clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
-            chosen.flow = stroke.peak_flow().clamp(0.0, 1.0);
-            chosen.color_rgba_linear = last_primary;
-            chosen.color_dynamics.secondary_color_rgba_linear = last_secondary;
+            (chosen.diameter, chosen.flow) = (ink_ref[0], ink_ref[1]);
+            if let Some([last_primary, last_secondary]) = last_ink {
+                (chosen.color_rgba_linear, chosen.color_dynamics.secondary_color_rgba_linear) = (last_primary, last_secondary);
+            }
             Some(chosen)
         } else {
             chosen_brush
@@ -7051,12 +7085,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             primary_color_linear: stroke.brush.color_rgba_linear,
         });
         if let Some([last_primary, _]) = last_ink { live_contact.primary_color_linear = last_primary; }
-        let eligible = live_eligible_brush
-            && crate::live_edit::is_live_edit_eligible(
-                &stroke.brush,
-                raw_tool,
-                Some(stroke.target),
-            );
         let within_retention = stroke.points.len() <= crate::live_edit::MAX_EDITABLE_POINTS
             && stroke.taper_cuts.len() <= crate::live_edit::MAX_EDITABLE_TAPER_CUTS
             && !live_holds_overflow;
@@ -7101,6 +7129,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 tool_is_pen,
                 effective_tilt,
                 input_scale,
+                down_diameter,
+                ink_ref,
+                ink_scale,
                 selection_version,
                 original_complete,
                 too_long,
@@ -11283,6 +11314,7 @@ mod tests {
                 stroke: Arc::new((*stroke).clone()),
                 live_holds: Arc::from([]),
                 last_ink: None,
+                ink_map: None,
                 seed_stroke_id: stroke.id,
                 brush: stroke.brush.clone(),
                 space: layer_core::color::RgbSpace::Srgb,
@@ -12433,7 +12465,7 @@ mod tests {
         let mv = PenEvent { pressure: 1., ..event(2, PenPhase::Move, 26.) };
         let up = PenEvent { pressure: 1., ..event(3, PenPhase::Up, 26.) };
         input.push(down).unwrap();
-        engine.capture_queued_contact_with(down, Some(down_settings));
+        engine.capture_queued_contact_with(down, Some(down_settings), None);
         input.push(mv).unwrap();
         engine.capture_queued_contact(mv);
         engine.queue_ink_change(mv, StrokeInk { diameter: 24., flow: 1., ..StrokeInk::from_brush(&brush) });
@@ -15985,6 +16017,7 @@ mod tests {
                 stroke: std::sync::Arc::new((*stroke).clone()),
                 live_holds: std::sync::Arc::from([]),
                 last_ink: None,
+                ink_map: None,
                 seed_stroke_id: stroke.id,
                 brush: stroke.brush.clone(),
                 space: engine.document().composition().color.space,
@@ -21730,7 +21763,7 @@ mod tests {
 
         let mut live_edit_dabs = Vec::new();
         let editable = eng.live_edit.editable.as_ref().unwrap();
-        let (resolved_brush, _, _) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &brush, None).unwrap();
+        let (resolved_brush, _, _, _) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &brush, None).unwrap();
         let mut live_gen = DabGenerator::new(eng.document().composition().color.space);
         live_gen.reset_for_stroke_with_context(editable.seed_stroke_id, &resolved_brush, stroke.ordered_context.unwrap());
         live_gen.set_barrel_twist(stroke.barrel_twist);
@@ -22619,6 +22652,7 @@ mod tests {
             stroke: Arc::new((*stroke).clone()),
             live_holds: stroke.rests.clone(),
             last_ink: None,
+            ink_map: None,
             seed_stroke_id: stroke.id,
             brush: brush.clone(),
             space: layer_core::color::RgbSpace::Srgb,
@@ -22785,7 +22819,8 @@ mod tests {
                 &events,
                 4,
                 |engine, i, sample| {
-                    engine.capture_queued_contact(sample);
+                    let end = (repeat_same && sample.phase == PenPhase::Up).then_some([18.0, brush.flow]);
+                    engine.capture_queued_contact_with(sample, None, end);
                     if repeat_same && i > 0 { engine.queue_ink_change(sample, StrokeInk { diameter: 18.0, ..StrokeInk::from_brush(&brush) }); }
                 },
                 |_, _| {},
@@ -22793,6 +22828,12 @@ mod tests {
             engine.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
             let records = crate::recording::read(engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
             let stroke = engine.completed_stroke.clone().unwrap();
+            let editable = engine.live_edit.editable.as_ref().expect("constant editable");
+            assert!(editable.accepted_brush.is_none(), "repeat_same={repeat_same}: matching Up must not clone brush");
+            let (resolved_brush, _, _, ink_map) = crate::live_edit::resolve_live_brush_and_style(
+                engine.backend(), engine.document(), editable, &brush, None,
+            ).unwrap();
+            assert!(ink_map.is_none(), "repeat_same={repeat_same}: constant stroke has no ink suffix");
             let job = crate::LiveEditDabJob {
                 id: 1,
                 target_generation: 1,
@@ -22800,8 +22841,9 @@ mod tests {
                 stroke: Arc::new((*stroke).clone()),
                 live_holds: Arc::from([]),
                 last_ink: None,
+                ink_map,
                 seed_stroke_id: stroke.id,
-                brush,
+                brush: resolved_brush,
                 space: engine.document().composition().color.space,
                 max_dabs: crate::MAX_LIVE_EDIT_DABS,
             };
@@ -23245,6 +23287,9 @@ mod tests {
             stroke: Arc::new(z_stroke),
             live_holds: Arc::from([]),
             last_ink: None,
+            ink_map: Some(crate::live_edit::LiveInkMap {
+                ref_diameter: 20.0, ref_flow: 0.0, req_diameter: 20.0, req_flow: 0.5, down_scale: 1.0, req_scale: 1.0,
+            }),
             seed_stroke_id: StrokeId(1),
             brush: lifted_brush,
             space: z_engine.document().composition().color.space,
@@ -24107,8 +24152,8 @@ mod tests {
         mixing.wet_mix.pull = 0.6;
         let (wet_paint_s, wet_paint_d) = run_case(mixing.clone(), StrokeTool::Brush, false, None);
         assert!(wet_paint_s.ink_changes.is_some());
-        assert_eq!(wet_paint_s.peak_diameter(), 60.0);
-        assert_eq!(wet_paint_s.peak_flow(), 0.9);
+        assert_eq!(wet_paint_s.last_ink().unwrap().diameter, 60.0);
+        assert_eq!(wet_paint_s.last_ink().unwrap().flow, 0.9);
         assert!(wet_paint_d.last().unwrap().radii[0] * 2.0 > 55.0);
         assert_eq!(wet_paint_d.last().unwrap().live.base_strength(), Some(0.9));
         assert!(wet_paint_d.last().unwrap().flow > 0.4 && wet_paint_d.last().unwrap().flow > wet_paint_d.first().unwrap().flow);
@@ -24127,7 +24172,7 @@ mod tests {
         let (sc_s, sc_d) = run_case(second_color.clone(), StrokeTool::Brush, false, None);
         assert!(sc_s.ink_changes.is_some());
         assert_eq!(sc_s.ink_changes.as_deref().unwrap().last().unwrap().1.diameter, 60.0);
-        assert_eq!(sc_s.peak_flow(), 0.9);
+        assert_eq!(sc_s.last_ink().unwrap().flow, 0.9);
         assert_eq!(sc_d.last().unwrap().live.base_strength(), Some(0.9));
         assert_eq!(
             sc_d.last().unwrap().live.base_colors(),
@@ -24258,8 +24303,6 @@ mod tests {
             DabGenerator::generate(&restored_stroke, layer_core::color::RgbSpace::Srgb, &mut rec_dabs);
             assert_eq!(split_tips(&rec_dabs), split_tips(&clean_d));
 
-            let mut peak_brush = brush.clone();
-            peak_brush.flow = 0.8;
             let job = crate::LiveEditDabJob {
                 id: 1,
                 target_generation: 1,
@@ -24267,8 +24310,11 @@ mod tests {
                 stroke: Arc::new((*clean_s).clone()),
                 live_holds: Arc::from([]),
                 last_ink: None,
+                ink_map: Some(crate::live_edit::LiveInkMap {
+                    ref_diameter: brush.diameter, ref_flow: 0.8, req_diameter: brush.diameter, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0,
+                }),
                 seed_stroke_id: clean_s.id,
-                brush: peak_brush,
+                brush: brush.clone(),
                 space: layer_core::color::RgbSpace::Srgb,
                 max_dabs: crate::MAX_LIVE_EDIT_DABS,
             };
@@ -24280,8 +24326,14 @@ mod tests {
             assert_eq!(split_tips(&wire_id), split_tips(&clean_d), "worker identity matches live ({filter:?})");
 
             let mut half_brush = brush.clone();
-            half_brush.flow = 0.4;
-            let half_job = crate::LiveEditDabJob { brush: half_brush, ..job.clone() };
+            half_brush.flow = 0.1;
+            let half_job = crate::LiveEditDabJob {
+                brush: half_brush,
+                ink_map: Some(crate::live_edit::LiveInkMap {
+                    ref_diameter: brush.diameter, ref_flow: 0.8, req_diameter: brush.diameter, req_flow: 0.4, down_scale: 1.0, req_scale: 1.0,
+                }),
+                ..job.clone()
+            };
             let wire_half = crate::LiveEditDabJob::decode_reply(
                 crate::live_edit_dabs_worker_job(half_job.encode_request().unwrap()),
             ).0.unwrap().0;
@@ -24296,7 +24348,14 @@ mod tests {
             z_stroke.ink_changes = Some(Arc::from([(0, z_base), (3, z_base)]));
             let mut lift_brush = brush.clone();
             lift_brush.flow = 0.5;
-            let z_job = crate::LiveEditDabJob { stroke: Arc::new(z_stroke), brush: lift_brush, ..job };
+            let z_job = crate::LiveEditDabJob {
+                stroke: Arc::new(z_stroke),
+                brush: lift_brush,
+                ink_map: Some(crate::live_edit::LiveInkMap {
+                    ref_diameter: brush.diameter, ref_flow: 0.0, req_diameter: brush.diameter, req_flow: 0.5, down_scale: 1.0, req_scale: 1.0,
+                }),
+                ..job
+            };
             let z_wire = crate::LiveEditDabJob::decode_reply(
                 crate::live_edit_dabs_worker_job(z_job.encode_request().unwrap()),
             ).0.unwrap().0;
@@ -24689,8 +24748,6 @@ mod tests {
             DabGenerator::generate(&clean_s, layer_core::color::RgbSpace::Srgb, &mut replayed);
             assert_eq!(split_tips(&replayed), split_tips(&clean_d), "replay matches live ({filter:?} tapered={tapered})");
 
-            let mut peak_brush = brush.clone();
-            (peak_brush.diameter, peak_brush.flow) = (40.0, 0.8);
             let job = crate::LiveEditDabJob {
                 id: 1,
                 target_generation: 1,
@@ -24698,8 +24755,11 @@ mod tests {
                 stroke: Arc::new((*clean_s).clone()),
                 live_holds: Arc::from([]),
                 last_ink: None,
+                ink_map: Some(crate::live_edit::LiveInkMap {
+                    ref_diameter: 40.0, ref_flow: 0.8, req_diameter: 40.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0,
+                }),
                 seed_stroke_id: clean_s.id,
-                brush: peak_brush,
+                brush: brush.clone(),
                 space: layer_core::color::RgbSpace::Srgb,
                 max_dabs: crate::MAX_LIVE_EDIT_DABS,
             };
@@ -24711,8 +24771,14 @@ mod tests {
             assert_eq!(split_tips(&wire_id), split_tips(&clean_d), "worker identity matches live ({filter:?} tapered={tapered})");
 
             let mut half_brush = brush.clone();
-            (half_brush.diameter, half_brush.flow) = (20.0, 0.8);
-            let half_job = crate::LiveEditDabJob { brush: half_brush, ..job };
+            half_brush.diameter = 10.0;
+            let half_job = crate::LiveEditDabJob {
+                brush: half_brush,
+                ink_map: Some(crate::live_edit::LiveInkMap {
+                    ref_diameter: 40.0, ref_flow: 0.8, req_diameter: 20.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0,
+                }),
+                ..job
+            };
             let wire_half = crate::LiveEditDabJob::decode_reply(
                 crate::live_edit_dabs_worker_job(half_job.encode_request().unwrap()),
             ).0.unwrap().0;
@@ -24820,7 +24886,7 @@ mod tests {
         assert_eq!(live_main.len(), 13);
         let accepted = eng.live_edit.editable.as_ref().unwrap().accepted_brush().clone();
         let editable = eng.live_edit.editable.as_ref().unwrap();
-        let (resolved_brush, style, _) =
+        let (resolved_brush, style, _, _) =
             crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &accepted, None).unwrap();
         let child_style = &style.second_brush.as_deref().unwrap().style;
         let periods = |st: &DabStyle, list: &[Dab]| -> (f32, f32) {
@@ -24836,7 +24902,7 @@ mod tests {
         ).0.unwrap().0;
         assert_eq!(split_tips(&direct), (live_main.clone(), live_child.clone()));
         assert_eq!(split_tips(&worker), (live_main, live_child));
-        assert_eq!(resolved_brush.resolved_diameter(), 40.0);
+        assert_eq!(resolved_brush.resolved_diameter(), 20.0);
         let (worker_main, worker_child) = split_tips(&worker);
         let (m0, m1) = periods(&style, &worker_main);
         let (c0, c1) = periods(child_style, &worker_child);
@@ -24897,8 +24963,6 @@ mod tests {
         let (_, pred_d) = run(true);
         let mut replayed = Vec::new();
         DabGenerator::generate(&clean_s, layer_core::color::RgbSpace::Srgb, &mut replayed);
-        let mut peak = tapered.clone();
-        (peak.diameter, peak.flow) = (40.0, 0.8);
         let tjob = crate::LiveEditDabJob {
             id: 2,
             target_generation: 1,
@@ -24906,8 +24970,11 @@ mod tests {
             stroke: Arc::new((*clean_s).clone()),
             live_holds: Arc::from([]),
             last_ink: None,
+            ink_map: Some(crate::live_edit::LiveInkMap {
+                ref_diameter: 40.0, ref_flow: 0.8, req_diameter: 40.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0,
+            }),
             seed_stroke_id: clean_s.id,
-            brush: peak,
+            brush: tapered,
             space: layer_core::color::RgbSpace::Srgb,
             max_dabs: crate::MAX_LIVE_EDIT_DABS,
         };
@@ -24983,7 +25050,7 @@ mod tests {
 
         let stroke = eng.completed_stroke.clone().unwrap();
         assert!(stroke.ink_changes.is_none() && stroke.has_ink_changes());
-        assert_eq!(stroke.peak_diameter(), 40.0);
+        assert_eq!(stroke.last_ink().unwrap().diameter, 40.0);
         assert!(stroke.bounds.max.x - stroke.bounds.min.x > brush.conservative_radius() * 2.0);
         assert!(eng.live_edit.has_ink_profile(None));
         let split = |dabs: &[Dab]| -> (Vec<Dab>, Vec<Dab>) {
@@ -25005,7 +25072,7 @@ mod tests {
         let accepted = eng.live_edit.editable.as_ref().unwrap().accepted_brush().clone();
         assert_eq!(accepted.resolved_diameter(), 40.0);
         let editable = eng.live_edit.editable.as_ref().unwrap();
-        let (_, style, _) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &accepted, None).unwrap();
+        let (resolved_brush, style, _, ink_map) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), editable, &accepted, None).unwrap();
         assert_eq!(style.diameter, 20.0, "timed-only live-edit style uses scaled Down");
         assert_eq!(style.second_brush.as_deref().unwrap().style.diameter, 10.0);
 
@@ -25016,8 +25083,9 @@ mod tests {
             stroke: Arc::new((*stroke).clone()),
             live_holds: Arc::from([(1, 140_000)]),
             last_ink: None,
+            ink_map,
             seed_stroke_id: stroke.id,
-            brush: accepted.clone(),
+            brush: resolved_brush.clone(),
             space: layer_core::color::RgbSpace::Srgb,
             max_dabs: crate::MAX_LIVE_EDIT_DABS,
         };
@@ -25026,7 +25094,7 @@ mod tests {
         assert_eq!(split(&direct), (live_main.clone(), live_child.clone()));
         assert_eq!(split(&worker), (live_main, live_child));
 
-        let mut faster = accepted;
+        let mut faster = resolved_brush;
         faster.path.continuous_rate_hz = 200.0;
         let fast_job = crate::LiveEditDabJob { brush: faster, ..job };
         let fast_direct = fast_job.clone().run().0.unwrap().0;
@@ -25087,8 +25155,6 @@ mod tests {
         tgen.reset_for_replay(&tstroke);
         replay_tapered(&tstroke, &mut tgen, &DabStyle::for_brush(&tstroke.brush, tstroke.tool), None, &mut trep_dabs, &mut trep_batches);
         assert_eq!(split(&trep_dabs).1, before_rebuild, "replay_tapered preserves tapered child timed schedule");
-        let mut tpeak = tapered;
-        tpeak.diameter = 40.0;
         let tjob = crate::LiveEditDabJob {
             id: 2,
             target_generation: 1,
@@ -25096,8 +25162,11 @@ mod tests {
             stroke: Arc::new((*tstroke).clone()),
             live_holds: tstroke.rests.clone(),
             last_ink: None,
+            ink_map: Some(crate::live_edit::LiveInkMap {
+                ref_diameter: 40.0, ref_flow: 1.0, req_diameter: 40.0, req_flow: 1.0, down_scale: 1.0, req_scale: 1.0,
+            }),
             seed_stroke_id: tstroke.id,
-            brush: tpeak,
+            brush: tapered,
             space: layer_core::color::RgbSpace::Srgb,
             max_dabs: crate::MAX_LIVE_EDIT_DABS,
         };
@@ -25230,12 +25299,14 @@ mod tests {
         let mut rep2 = Vec::new();
         DabGenerator::generate(&s2, layer_core::color::RgbSpace::Srgb, &mut rep2);
         assert_eq!(split(&rep2), split(&d2_smooth));
-        let mut peak2 = b2.clone();
-        peak2.diameter = 40.0;
         let job2 = crate::LiveEditDabJob {
             id: 10, target_generation: 1, is_settle: true, stroke: Arc::new((*s2).clone()),
-            live_holds: Arc::from([(1, 130_000)]), last_ink: None, seed_stroke_id: s2.id,
-            brush: peak2, space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
+            live_holds: Arc::from([(1, 130_000)]), last_ink: None,
+            ink_map: Some(crate::live_edit::LiveInkMap {
+                ref_diameter: 40.0, ref_flow: 0.5, req_diameter: 40.0, req_flow: 0.5, down_scale: 1.0, req_scale: 1.0,
+            }),
+            seed_stroke_id: s2.id,
+            brush: b2.clone(), space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
         };
         let w2 = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job2.encode_request().unwrap())).0.unwrap().0;
         assert_eq!(split(&w2), split(&d2_smooth), "worker identity within 250 ms hold matches live");
@@ -25610,10 +25681,11 @@ mod tests {
         assert_eq!((m3_dabs.len(), c3_dabs.len()), (13, 22), "late idle frame adds no extra prints to recorded contact");
         let s3 = e3.completed_stroke.clone().unwrap();
         let ed3 = e3.live_edit.editable.as_ref().unwrap();
+        let (rb3, _, _, im3) = crate::live_edit::resolve_live_brush_and_style(&e3.backend, e3.document(), ed3, ed3.accepted_brush(), None).unwrap();
         let j3 = crate::LiveEditDabJob {
             id: 3, target_generation: 1, is_settle: true, stroke: Arc::new((*s3).clone()),
-            live_holds: ed3.live_holds.clone(), last_ink: None, seed_stroke_id: s3.id,
-            brush: ed3.accepted_brush().clone(), space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
+            live_holds: ed3.live_holds.clone(), last_ink: None, ink_map: im3, seed_stroke_id: s3.id,
+            brush: rb3, space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
         };
         let d3 = j3.clone().run().0.unwrap().0;
         let w3 = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(j3.encode_request().unwrap())).0.unwrap().0;
@@ -25807,10 +25879,11 @@ mod tests {
             let ed = eng.live_edit.editable.as_ref().unwrap();
             let mut doubled = ed.accepted_brush().clone();
             doubled.path.continuous_rate_hz = new_rate;
+            let (rb, _, _, im) = crate::live_edit::resolve_live_brush_and_style(&eng.backend, eng.document(), ed, &doubled, None).unwrap();
             let job = crate::LiveEditDabJob {
                 id: 99, target_generation: 1, is_settle: true, stroke: Arc::new((*stroke).clone()),
-                live_holds: ed.live_holds.clone(), last_ink: None, seed_stroke_id: stroke.id,
-                brush: doubled, space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
+                live_holds: ed.live_holds.clone(), last_ink: None, ink_map: im, seed_stroke_id: stroke.id,
+                brush: rb, space: layer_core::color::RgbSpace::Srgb, max_dabs: crate::MAX_LIVE_EDIT_DABS,
             };
             let direct = job.clone().run().0.unwrap().0;
             let worker = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
@@ -26284,7 +26357,7 @@ mod tests {
             assert_eq!(direct2, wire2);
             let last2 = direct2.iter().rev().find(|d| !d.is_second_tip()).copied().unwrap();
             assert_eq!(last2.color_rgba_linear[..3], yellow[..3]);
-            let (_, style2, _) = crate::live_edit::resolve_live_brush_and_style(
+            let (_, style2, _, _) = crate::live_edit::resolve_live_brush_and_style(
                 eng.backend(), eng.document(), eng.live_edit.editable.as_ref().unwrap(),
                 eng.live_edit_accepted_brush().unwrap(), None,
             ).unwrap();
@@ -26928,15 +27001,15 @@ mod tests {
         let live_dabs = weng.backend.persistent.clone();
         assert!(live_dabs.iter().any(|d| d.live.run_start), "zero dip < 1 spacing marks resumed print");
         let accepted = weng.live_edit_accepted_brush().unwrap().clone();
-        assert_eq!(accepted.resolved_diameter(), 64.0);
-        assert_eq!(accepted.flow, 0.8);
+        assert_eq!(accepted.resolved_diameter(), 48.0);
+        assert_eq!(accepted.flow, 0.7);
         assert_eq!(weng.preview_last_stroke(1, crate::LiveBrushEdit::replace(accepted.clone())), crate::LiveEditSubmitResult::Accepted);
         weng.render_frame_at(120_000_000).unwrap();
         let job = weng.take_live_edit_dab_job().expect("identity worker job");
         let direct = job.clone().run().0.unwrap().0;
         let wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
         assert_eq!(direct, wire, "worker round-trip matches direct raw wet dabs");
-        let (_, mut id_style, id_down) = crate::live_edit::resolve_live_brush_and_style(
+        let (_, mut id_style, id_down, _) = crate::live_edit::resolve_live_brush_and_style(
             weng.backend(), weng.document(), weng.live_edit.editable.as_ref().unwrap(), &accepted, None,
         ).unwrap();
         let (expanded_id, _) = weng.expand_live_edit_dabs(
@@ -26950,16 +27023,25 @@ mod tests {
         weng.cancel_live_edit_preview(None);
 
         let mut rescaled = accepted;
-        rescaled.diameter = 128.0;
-        rescaled.flow = 0.4;
+        rescaled.diameter = 96.0;
+        rescaled.flow = 0.35;
         assert_eq!(weng.settle_last_stroke(crate::LiveBrushEdit::replace(rescaled.clone())), crate::LiveEditSubmitResult::Accepted);
         weng.render_frame_at(160_000_000).unwrap();
         let rjob = weng.take_live_edit_dab_job().expect("rescale job");
         let rwire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(rjob.encode_request().unwrap())).0.unwrap().0;
-        assert!(rwire.first().unwrap().radii[0] * 2.0 > 30.0 && rwire.iter().any(|d| d.radii[0] * 2.0 > 120.0));
-        assert!(rwire.iter().filter(|d| !d.is_second_tip()).all(|d| d.live.base_strength().unwrap_or(0.3) <= 0.4 + 1e-4));
         weng.complete_live_edit_dab_job(rjob.id, crate::LiveEditDabOutput(Ok((rwire, Rect::EMPTY))));
+        weng.backend.persistent.clear();
         weng.render_frame_at(200_000_000).unwrap();
+        let rstyle = weng.backend.styles.last().expect("submitted rescale style");
+        assert!((rstyle.diameter - 32.0).abs() < 1e-2, "submitted style shifts Down 16->32, got {}", rstyle.diameter);
+        let rg = rstyle.grain.as_ref().expect("submitted hog flat grain");
+        let rfull = (rg.contact_gain * 0.9_f32).min(1.0) * rg.contact_fill;
+        let rlift = 0.25 * rfull.min(rg.contact_contrast);
+        let rstrength = |d: &Dab| if d.flow == 0.0 { 0.0 } else { (d.material[0] + rlift) / (rfull + rlift) };
+        let rsubmitted = &weng.backend.persistent;
+        assert!(!rsubmitted.is_empty());
+        assert!(rsubmitted.first().unwrap().radii[0] * 2.0 > 30.0 && rsubmitted.iter().any(|d| d.radii[0] * 2.0 > 120.0));
+        assert!(rsubmitted.iter().filter(|d| !d.is_second_tip()).all(|d| rstrength(d) <= 0.4 + 1e-4 && d.live.base_strength().unwrap_or_else(|| rstrength(d)) <= 0.4 + 1e-4));
 
         let captured = weng.capture_session(1).unwrap();
         assert!(weng.undo().unwrap());
@@ -27020,48 +27102,78 @@ mod tests {
         weng.render_frame_at(100_000_000).unwrap();
         let live_main_radii: Vec<[f32; 2]> = weng.backend.persistent.iter().filter(|d| !d.is_second_tip()).map(|d| d.radii).collect();
         let accepted = weng.live_edit_accepted_brush().unwrap().clone();
-        assert!((accepted.resolved_diameter() - 64.0).abs() < 1e-3 && (accepted.flow - 0.8).abs() < 1e-4);
+        assert!((accepted.resolved_diameter() - 48.0).abs() < 1e-3 && (accepted.flow - 0.7).abs() < 1e-4);
 
-        let mut run_and_check = |target_flow: f32, ts_ns: u64| -> Vec<Dab> {
+        let mut run_and_check = |target_flow: f32, ts_ns: u64| -> (Vec<Dab>, layer_render::DabStyle) {
             let mut next = weng.live_edit_accepted_brush().unwrap().clone();
             next.flow = target_flow;
-            assert_eq!(weng.settle_last_stroke(crate::LiveBrushEdit::replace(next.clone())), crate::LiveEditSubmitResult::Accepted);
+            assert_eq!(weng.preview_last_stroke(ts_ns, crate::LiveBrushEdit::replace(next.clone())), crate::LiveEditSubmitResult::Accepted);
             weng.render_frame_at(ts_ns).unwrap();
+            let pjob = weng.take_live_edit_dab_job().expect("hog flat preview job");
+            let pdabs = pjob.run().0.unwrap().0;
+            weng.cancel_live_edit_preview(Some(ts_ns));
+            assert_eq!(weng.settle_last_stroke(crate::LiveBrushEdit::replace(next)), crate::LiveEditSubmitResult::Accepted);
+            weng.render_frame_at(ts_ns + 10_000_000).unwrap();
             let job = weng.take_live_edit_dab_job().expect("hog flat worker job");
             let direct = job.clone().run().0.unwrap().0;
             let wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+            assert_eq!(pdabs, direct, "target_flow={target_flow}: preview and direct dabs match");
             assert_eq!(direct, wire, "target_flow={target_flow}: direct and worker dabs match");
             assert!(wire.iter().any(|d| d.live.run_start), "target_flow={target_flow}: zero-dip gap preserved");
-            let (_, mut style, down_ink) = crate::live_edit::resolve_live_brush_and_style(
-                weng.backend(), weng.document(), weng.live_edit.editable.as_ref().unwrap(), &next, None,
-            ).unwrap();
-            let (expanded, _) = weng.expand_live_edit_dabs(
-                weng.live_edit.editable.as_ref().unwrap().target, &mut style, down_ink, wire.clone(), Rect::EMPTY, crate::live_edit::MAX_LIVE_EDIT_DABS,
-            ).unwrap();
-            let main_radii: Vec<[f32; 2]> = expanded.iter().filter(|d| !d.is_second_tip()).map(|d| d.radii).collect();
-            assert_eq!(main_radii, live_main_radii, "target_flow={target_flow}: expanded Size changes stay identical bit-for-bit");
-            weng.complete_live_edit_dab_job(job.id, crate::LiveEditDabOutput(Ok((wire.clone(), Rect::EMPTY))));
+            weng.complete_live_edit_dab_job(job.id, crate::LiveEditDabOutput(Ok((wire, Rect::EMPTY))));
+            weng.backend.persistent.clear();
             weng.render_frame_at(ts_ns + 40_000_000).unwrap();
+            let submitted_style = weng.backend.styles.last().expect("submitted hog flat style").clone();
+            let submitted = weng.backend.persistent.clone();
+            let main_radii: Vec<[f32; 2]> = submitted.iter().filter(|d| !d.is_second_tip()).map(|d| d.radii).collect();
+            assert_eq!(main_radii, live_main_radii, "target_flow={target_flow}: submitted Size changes stay identical bit-for-bit");
+            assert!(submitted.iter().any(|d| d.live.run_start), "target_flow={target_flow}: submitted dabs preserve zero-dip gap");
             weng.render_frame_at(ts_ns + 60_000_000).unwrap();
             assert!((weng.live_edit_accepted_brush().unwrap().flow - target_flow).abs() < 1e-4);
-            wire
+            (submitted, submitted_style)
         };
 
-        let first = run_and_check(0.4, 140_000_000);
-        let main1: Vec<_> = first.iter().filter(|d| !d.is_second_tip()).collect();
-        let peak1 = main1.iter().filter_map(|d| d.live.base_strength()).fold(0.0_f32, f32::max);
-        let start1 = main1.first().unwrap().live.base_strength().unwrap_or(0.3);
-        let end1 = main1.last().unwrap().live.base_strength().unwrap();
-        assert!((start1 - 0.3).abs() < 1e-3 && (peak1 - 0.4).abs() < 1e-3 && (end1 - 0.35).abs() < 1e-3,
-            "first request 0.4 must scale 0.6->0.8->0->0.7 to 0.3->0.4->0->0.35, got start={start1} peak={peak1} end={end1}");
+        let contact_strength = |style: &layer_render::DabStyle, d: &Dab| -> f32 {
+            if d.flow == 0.0 { return 0.0; }
+            let g = style.grain.as_ref().expect("submitted hog flat grain");
+            let full = (g.contact_gain * 0.9_f32).min(1.0) * g.contact_fill;
+            let lift = 0.25 * full.min(g.contact_contrast);
+            (d.material[0] + lift) / (full + lift)
+        };
 
-        let second = run_and_check(0.6, 220_000_000);
+        let (first, style1) = run_and_check(0.35, 140_000_000);
+        assert!((style1.diameter - 16.0).abs() < 1e-3 && style1.stamp_wet_mix());
+        let main1: Vec<_> = first.iter().filter(|d| !d.is_second_tip()).collect();
+        let peak1 = main1.iter().map(|d| contact_strength(&style1, d)).fold(0.0_f32, f32::max);
+        let start1 = contact_strength(&style1, main1.first().unwrap());
+        let end1 = contact_strength(&style1, main1.last().unwrap());
+        assert!(main1.first().unwrap().live.base_strength().is_none());
+        assert!((main1.last().unwrap().live.base_strength().unwrap() - 0.35).abs() < 1e-3);
+        assert!((start1 - 0.3).abs() < 1e-3 && (peak1 - 0.4).abs() < 1e-3 && (end1 - 0.35).abs() < 1e-3,
+            "first request 0.35 must scale 0.6->0.8->0->0.7 to 0.3->0.4->0->0.35, got start={start1} peak={peak1} end={end1}");
+
+        let (second, style2) = run_and_check(0.85, 220_000_000);
+        assert!((style2.diameter - 16.0).abs() < 1e-3 && style2.stamp_wet_mix());
         let main2: Vec<_> = second.iter().filter(|d| !d.is_second_tip()).collect();
-        let peak2 = main2.iter().filter_map(|d| d.live.base_strength()).fold(0.0_f32, f32::max);
-        let start2 = main2.first().unwrap().live.base_strength().unwrap_or(0.45);
-        let end2 = main2.last().unwrap().live.base_strength().unwrap();
-        assert!((start2 - 0.45).abs() < 1e-3 && (peak2 - 0.6).abs() < 1e-3 && (end2 - 0.525).abs() < 1e-3,
-            "second request 0.6 against accepted 0.4 must give 0.45->0.6->0->0.525, got start={start2} peak={peak2} end={end2}");
+        let peak2 = main2.iter().map(|d| contact_strength(&style2, d)).fold(0.0_f32, f32::max);
+        let start2 = contact_strength(&style2, main2.first().unwrap());
+        let end2 = contact_strength(&style2, main2.last().unwrap());
+        let expected_start2 = 0.6 * (0.85 / 0.7);
+        let expected_peak2 = 0.85 + (0.8 - 0.7) * (1.0 - 0.85) / (1.0 - 0.7);
+        assert!(main2.first().unwrap().live.base_strength().is_none());
+        assert!((main2.last().unwrap().live.base_strength().unwrap() - 0.85).abs() < 1e-3);
+        assert!((start2 - expected_start2).abs() < 1e-3 && (peak2 - expected_peak2).abs() < 1e-3 && (end2 - 0.85).abs() < 1e-3,
+            "second request 0.85 against original ref 0.7 must give {expected_start2}->{expected_peak2}->0->0.85, got start={start2} peak={peak2} end={end2}");
+
+        let (returned, style3) = run_and_check(0.7, 300_000_000);
+        assert!((style3.diameter - 16.0).abs() < 1e-3 && style3.stamp_wet_mix());
+        let main3: Vec<_> = returned.iter().filter(|d| !d.is_second_tip()).collect();
+        let peak3 = main3.iter().map(|d| contact_strength(&style3, d)).fold(0.0_f32, f32::max);
+        let start3 = contact_strength(&style3, main3.first().unwrap());
+        let end3 = contact_strength(&style3, main3.last().unwrap());
+        assert!(main3.first().unwrap().live.base_strength().is_none() && (start3 - 0.6).abs() < 1e-3);
+        assert!((main3.last().unwrap().live.base_strength().unwrap() - 0.7).abs() < 1e-3);
+        assert!((peak3 - 0.8).abs() < 1e-3 && (end3 - 0.7).abs() < 1e-3, "return to 0.7 restores 0.6->0.8->0->0.7");
     }
 
     #[test]
@@ -27343,7 +27455,7 @@ mod tests {
                 let mut cand = editable.accepted_brush().clone();
                 if secondary { cand.color_dynamics.secondary_color_rgba_linear = [rgb[0], rgb[1], rgb[2], cand.color_dynamics.secondary_color_rgba_linear[3]]; }
                 else { cand.color_rgba_linear = [rgb[0], rgb[1], rgb[2], cand.color_rgba_linear[3]]; }
-                let (_, mut style, down_ink) = crate::live_edit::resolve_live_brush_and_style(
+                let (_, mut style, down_ink, _) = crate::live_edit::resolve_live_brush_and_style(
                     eng.backend(), eng.document(), editable, &cand, Some(secondary),
                 ).unwrap();
                 let (expanded, _) = eng.expand_live_edit_dabs(
@@ -30349,5 +30461,732 @@ mod tests {
         eng.process_input().unwrap();
         assert!(!eng.has_active_stroke(), "failed head still blocks eligible Down via can_admit_next");
         assert_eq!(eng.backend().supports_tiled_sources_calls.get(), 1);
+    }
+
+    #[test]
+    fn live_edit_last_value_reference_table_stops_zero_timed_ties_zoom_and_late_up() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, ts_ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y: 120.0 }, pressure: 1.0,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        let dry_brush = |diameter: f32, flow: f32| {
+            let mut b = default_brush(DefaultBrushPreset::GPen);
+            b.diameter = diameter;
+            b.flow = flow;
+            b.spacing = 0.25;
+            b.stabilization.strength = 0.0;
+            b.mappings = Arc::from([]);
+            b
+        };
+        let settle_and_dabs = |eng: &mut CanvasEngine<RecordingRenderer>, next: BrushSnapshot, ts_ns: u64| -> (Vec<Dab>, Option<layer_render::DabStyle>) {
+            assert_eq!(eng.preview_last_stroke(ts_ns, crate::LiveBrushEdit::replace(next.clone())), crate::LiveEditSubmitResult::Accepted);
+            eng.render_frame_at(ts_ns).unwrap();
+            let pjob = eng.take_live_edit_dab_job().expect("preview dab job");
+            let pdabs = pjob.run().0.unwrap().0;
+            eng.cancel_live_edit_preview(Some(ts_ns));
+            assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(next)), crate::LiveEditSubmitResult::Accepted);
+            eng.render_frame_at(ts_ns + 10_000_000).unwrap();
+            let job = eng.take_live_edit_dab_job().expect("settle dab job");
+            let direct = job.clone().run().0.unwrap().0;
+            let wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+            assert_eq!(pdabs, direct, "preview and direct dabs match");
+            assert_eq!(direct, wire, "direct and worker dabs match");
+            eng.complete_live_edit_dab_job(job.id, crate::LiveEditDabOutput(Ok((wire, Rect::EMPTY))));
+            eng.backend.persistent.clear();
+            eng.render_frame_at(ts_ns + 30_000_000).unwrap();
+            let style = eng.backend.styles.last().cloned();
+            let submitted = eng.backend.persistent.clone();
+            eng.render_frame_at(ts_ns + 50_000_000).unwrap();
+            (submitted, style)
+        };
+        let dab_at = |dabs: &[Dab], x: f32| -> Dab {
+            *dabs.iter().min_by(|a, b| (a.center.x - x).abs().total_cmp(&(b.center.x - x).abs())).unwrap()
+        };
+
+        for (label, sizes, req, expected) in [
+            ("40->8 at 12", vec![40.0, 8.0], 12.0, vec![60.0, 12.0]),
+            ("8->40 at 20", vec![8.0, 40.0], 20.0, vec![4.0, 20.0]),
+            ("8->40->15 at 30", vec![8.0, 40.0, 15.0], 30.0, vec![16.0, 80.0, 30.0]),
+        ] {
+            let b = dry_brush(sizes[0], 1.0);
+            let (mut input, mut eng) = engine("size-table", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            let down = StrokeInk::from_brush(&b);
+            let mut seq = 1u64;
+            let ev0 = mk(seq, PenPhase::Down, 40.0, seq * 10);
+            input.push(ev0).unwrap();
+            eng.capture_queued_contact(ev0);
+            seq += 1;
+            let ev1 = mk(seq, PenPhase::Move, 120.0, seq * 10);
+            input.push(ev1).unwrap();
+            eng.capture_queued_contact(ev1);
+            for (idx, &sz) in sizes.iter().enumerate().skip(1) {
+                seq += 1;
+                let x = 120.0 + idx as f32 * 140.0;
+                let ev = mk(seq, PenPhase::Move, x, seq * 10);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                eng.queue_ink_change(ev, StrokeInk { diameter: sz, ..down });
+                seq += 1;
+                let ev_hold = mk(seq, PenPhase::Move, x + 60.0, seq * 10);
+                input.push(ev_hold).unwrap();
+                eng.capture_queued_contact(ev_hold);
+            }
+            seq += 1;
+            let ev_up = mk(seq, PenPhase::Up, 120.0 + sizes.len() as f32 * 140.0, seq * 10);
+            input.push(ev_up).unwrap();
+            eng.capture_queued_contact(ev_up);
+            eng.render_frame_at(200_000_000).unwrap();
+            let accepted = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((accepted.diameter - *sizes.last().unwrap()).abs() < 1e-3, "{label}: accepted {} vs {}", accepted.diameter, sizes.last().unwrap());
+
+            let next = BrushSnapshot { diameter: req, ..accepted };
+            let (dabs, style) = settle_and_dabs(&mut eng, next, 300_000_000);
+            let style = style.expect("submitted size style");
+            assert!((style.diameter - expected[0]).abs() < 0.5, "{label}: style {} vs {}", style.diameter, expected[0]);
+            assert!((dabs.first().unwrap().radii[0] * 2.0 - expected[0]).abs() < 0.5, "{label}: start {} vs {}", dabs.first().unwrap().radii[0] * 2.0, expected[0]);
+            if expected.len() == 3 {
+                let mid = dab_at(&dabs, 320.0).radii[0] * 2.0;
+                assert!((mid - expected[1]).abs() < 0.5, "{label}: mid {mid} vs {}", expected[1]);
+            }
+            assert!((dabs.last().unwrap().radii[0] * 2.0 - *expected.last().unwrap()).abs() < 0.5, "{label}: end {} vs {}", dabs.last().unwrap().radii[0] * 2.0, expected.last().unwrap());
+        }
+
+        {
+            let b = dry_brush(20.0, 1.0);
+            let (mut input, mut eng) = engine("strength-100-70-40", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            let down = StrokeInk::from_brush(&b);
+            for (seq, phase, x, f) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 140.0, None),
+                (3, PenPhase::Move, 150.0, Some(0.7)),
+                (4, PenPhase::Move, 280.0, None),
+                (5, PenPhase::Move, 290.0, Some(0.4)),
+                (6, PenPhase::Up, 420.0, None),
+            ] {
+                let ev = mk(seq, phase, x, seq * 10);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(flow) = f { eng.queue_ink_change(ev, StrokeInk { flow, ..down }); }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((acc.flow - 0.4).abs() < 1e-4, "100->70->40 ends at 0.4, got {}", acc.flow);
+
+            let (d70, _) = settle_and_dabs(&mut eng, BrushSnapshot { flow: 0.7, ..acc.clone() }, 200_000_000);
+            assert!((dab_at(&d70, 50.0).flow - 1.0).abs() < 1e-3);
+            assert!((dab_at(&d70, 220.0).flow - 0.85).abs() < 1e-3, "mid 0.7->0.85 got {}", dab_at(&d70, 220.0).flow);
+            assert!((dab_at(&d70, 410.0).flow - 0.7).abs() < 1e-3);
+
+            let (d100, _) = settle_and_dabs(&mut eng, BrushSnapshot { flow: 1.0, ..acc.clone() }, 300_000_000);
+            assert!((dab_at(&d100, 50.0).flow - 1.0).abs() < 1e-3);
+            assert!((dab_at(&d100, 220.0).flow - 1.0).abs() < 1e-3);
+            assert!((dab_at(&d100, 410.0).flow - 1.0).abs() < 1e-3);
+
+            let (d40, _) = settle_and_dabs(&mut eng, BrushSnapshot { flow: 0.4, ..acc }, 400_000_000);
+            assert!((dab_at(&d40, 50.0).flow - 1.0).abs() < 1e-3);
+            assert!((dab_at(&d40, 220.0).flow - 0.7).abs() < 1e-3);
+            assert!((dab_at(&d40, 410.0).flow - 0.4).abs() < 1e-3);
+        }
+
+        {
+            let b = dry_brush(20.0, 0.6);
+            let (mut input, mut eng) = engine("strength-60-0-to-25", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            let down = StrokeInk::from_brush(&b);
+            for (seq, phase, x, f) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 140.0, None),
+                (3, PenPhase::Move, 150.0, Some(0.0)),
+                (4, PenPhase::Up, 320.0, None),
+            ] {
+                let ev = mk(seq, phase, x, seq * 10);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(flow) = f { eng.queue_ink_change(ev, StrokeInk { flow, ..down }); }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let orig = eng.backend.persistent.clone();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((acc.flow - 0.0).abs() < 1e-4, "60->0 ends at 0, got {}", acc.flow);
+
+            let (d25, _) = settle_and_dabs(&mut eng, BrushSnapshot { flow: 0.25, ..acc.clone() }, 200_000_000);
+            assert!((dab_at(&d25, 50.0).flow - 0.7).abs() < 1e-3, "60->70 got {}", dab_at(&d25, 50.0).flow);
+            assert!((dab_at(&d25, 300.0).flow - 0.25).abs() < 1e-3, "0->25 got {}", dab_at(&d25, 300.0).flow);
+
+            let (d0, _) = settle_and_dabs(&mut eng, BrushSnapshot { flow: 0.0, ..acc }, 300_000_000);
+            assert_eq!(d0, orig, "returning 60->0 to 0 restores exact original dabs");
+        }
+
+        for (label, flows, req, expected) in [
+            ("100->41% at 20%", vec![1.0, 0.41], 0.20, vec![0.20 / 0.41, 0.20]),
+            ("20->80% at 40%", vec![0.2, 0.8], 0.40, vec![0.1, 0.4]),
+            ("0->0% at 25%", vec![0.0, 0.0], 0.25, vec![0.25, 0.25]),
+        ] {
+            let b = if flows[0] == 0.0 {
+                let mut h = default_brush(DefaultBrushPreset::HogFlat);
+                h.diameter = 20.0;
+                h.flow = 0.0;
+                h.spacing = 0.25;
+                h.stabilization.strength = 0.0;
+                h.mappings = Arc::from([]);
+                h
+            } else {
+                dry_brush(20.0, flows[0])
+            };
+            let (mut input, mut eng) = engine("strength-extra-table", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            let down = StrokeInk::from_brush(&b);
+            for (seq, phase, x, f, d) in [
+                (1, PenPhase::Down, 40.0, None, None),
+                (2, PenPhase::Move, 140.0, None, None),
+                (3, PenPhase::Move, 150.0, Some(flows[1]), (flows[0] == 0.0).then_some(30.0)),
+                (4, PenPhase::Up, 320.0, None, None),
+            ] {
+                let ev = mk(seq, phase, x, seq * 10);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if f.is_some() || d.is_some() {
+                    eng.queue_ink_change(ev, StrokeInk { diameter: d.unwrap_or(down.diameter), flow: f.unwrap_or(down.flow), ..down });
+                }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((acc.flow - flows[1]).abs() < 1e-4, "{label}: accepted {}", acc.flow);
+            let next = BrushSnapshot { flow: req, ..acc.clone() };
+            let (sdabs, sstyle) = settle_and_dabs(&mut eng, next, 200_000_000);
+            let sstyle = sstyle.expect("submitted extra table style");
+            assert!((sstyle.diameter - 20.0).abs() < 1e-2);
+            let read_strength = |d: Dab| {
+                if flows[0] == 0.0 {
+                    if d.flow == 0.0 { return 0.0; }
+                    let g = sstyle.grain.as_ref().expect("submitted hog flat grain");
+                    let full = g.contact_gain.min(1.0) * g.contact_fill;
+                    let lift = 0.25 * full.min(g.contact_contrast);
+                    (d.material[0] + lift) / (full + lift)
+                } else {
+                    d.flow
+                }
+            };
+            let main_dabs: Vec<_> = sdabs.iter().copied().filter(|d| !d.is_second_tip()).collect();
+            assert!((read_strength(dab_at(&main_dabs, 50.0)) - expected[0]).abs() < 1e-2, "{label}: start");
+            assert!((read_strength(dab_at(&main_dabs, 310.0)) - expected[1]).abs() < 1e-2, "{label}: end");
+            if flows[1] == 0.0 {
+                let (back, _) = settle_and_dabs(&mut eng, BrushSnapshot { flow: 0.0, ..acc }, 300_000_000);
+                assert!(back.iter().filter(|d| !d.is_second_tip()).all(|d| d.flow == 0.0));
+            }
+        }
+
+        {
+            let b = dry_brush(0.25, 1.0);
+            let (mut input, mut eng) = engine("sub-half-px", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            let down = StrokeInk::from_brush(&b);
+            for (seq, phase, x, d) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 140.0, Some(0.5)),
+                (3, PenPhase::Move, 200.0, Some(0.25)),
+                (4, PenPhase::Up, 260.0, None),
+            ] {
+                let ev = mk(seq, phase, x, seq * 10);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact_with(ev, None, (phase == PenPhase::Up).then_some([0.25, 1.0]));
+                if let Some(diameter) = d { eng.queue_ink_change(ev, StrokeInk { diameter, ..down }); }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let orig = eng.backend.persistent.clone();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert_eq!(acc.diameter, 0.25);
+            let (d2, st2) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 2.0, ..acc.clone() }, 200_000_000);
+            assert!((st2.expect("st2").diameter - 2.0).abs() < 1e-3);
+            assert!((d2.first().unwrap().radii[0] * 2.0 - 2.0).abs() < 0.1);
+            assert!((dab_at(&d2, 170.0).radii[0] * 2.0 - 4.0).abs() < 0.1);
+            assert!((d2.last().unwrap().radii[0] * 2.0 - 2.0).abs() < 0.1);
+            let (back, st_back) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 0.25, ..acc }, 300_000_000);
+            assert_eq!(st_back.expect("st_back").diameter, 0.25);
+            assert_eq!(back, orig, "return to 0.25 px restores exact original dabs");
+        }
+
+        {
+            let b = dry_brush(20.0, 0.000_000_4);
+            let (mut input, mut eng) = engine("tiny-flow-late-up", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            for ev in [mk(1, PenPhase::Down, 40.0, 10), mk(2, PenPhase::Move, 180.0, 20), mk(3, PenPhase::Up, 180.0, 30)] {
+                input.push(ev).unwrap();
+                eng.capture_queued_contact_with(ev, None, (ev.phase == PenPhase::Up).then_some([20.0, 0.000_000_8]));
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let orig = eng.backend.persistent.clone();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert_eq!(acc.flow, 0.000_000_8);
+            let (d50, _) = settle_and_dabs(&mut eng, BrushSnapshot { flow: 0.5, ..acc.clone() }, 200_000_000);
+            assert!((d50.first().unwrap().flow - 0.25).abs() < 1e-3);
+            let (back, _) = settle_and_dabs(&mut eng, BrushSnapshot { flow: 0.000_000_8, ..acc }, 300_000_000);
+            assert_eq!(back, orig, "return to 0.0000008 restores exact original 0.0000004 dabs");
+        }
+
+        {
+            let b = dry_brush(40.0, 1.0);
+            let (mut input, mut eng) = engine("size-stops-and-over-2048", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            let down = StrokeInk::from_brush(&b);
+            for (seq, phase, x, d) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 140.0, None),
+                (3, PenPhase::Move, 150.0, Some(8.0)),
+                (4, PenPhase::Up, 320.0, None),
+            ] {
+                let ev = mk(seq, phase, x, seq * 10);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(diameter) = d { eng.queue_ink_change(ev, StrokeInk { diameter, ..down }); }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            let (big_dabs, big_style) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 3000.0, ..acc.clone() }, 200_000_000);
+            let big_style = big_style.expect("big_style");
+            assert!((big_style.diameter - 10_000.0).abs() < 1.0, "40*(3000/8)=15000 clamps to 10000, got {}", big_style.diameter);
+            assert!((big_dabs.last().unwrap().radii[0] * 2.0 - 3000.0).abs() < 2.0, "typed >2048 kept at 3000, got {}", big_dabs.last().unwrap().radii[0] * 2.0);
+            let (tiny_dabs, tiny_style) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 0.5, ..acc.clone() }, 300_000_000);
+            let tiny_style = tiny_style.expect("tiny_style");
+            assert!((tiny_style.diameter - 2.5).abs() < 0.1, "40*(0.5/8)=2.5, got {}", tiny_style.diameter);
+            assert!((tiny_dabs.last().unwrap().radii[0] * 2.0 - 0.5).abs() < 0.1);
+
+            let b2 = dry_brush(8.0, 1.0);
+            let (mut input2, mut eng2) = engine("size-low-stop", 1024, 256);
+            eng2.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng2.set_brush(b2.clone()).unwrap();
+            let down2 = StrokeInk::from_brush(&b2);
+            for (seq, phase, x, d) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 140.0, None),
+                (3, PenPhase::Move, 150.0, Some(40.0)),
+                (4, PenPhase::Up, 320.0, None),
+            ] {
+                let ev = mk(seq, phase, x, seq * 10);
+                input2.push(ev).unwrap();
+                eng2.capture_queued_contact(ev);
+                if let Some(diameter) = d { eng2.queue_ink_change(ev, StrokeInk { diameter, ..down2 }); }
+            }
+            eng2.render_frame_at(100_000_000).unwrap();
+            let acc2 = eng2.live_edit_accepted_brush().unwrap().clone();
+            let (low_dabs, low_style) = settle_and_dabs(&mut eng2, BrushSnapshot { diameter: 0.5, ..acc2 }, 200_000_000);
+            let low_style = low_style.expect("low_style");
+            assert!((low_style.diameter - 0.5).abs() < 0.05, "8*(0.5/40)=0.1 clamps to 0.5, got {}", low_style.diameter);
+            assert!((low_dabs.first().unwrap().radii[0] * 2.0 - 0.5).abs() < 0.05);
+        }
+
+        {
+            let b = dry_brush(20.0, 0.5);
+            let down = StrokeInk::from_brush(&b);
+            let real_ink = StrokeInk { diameter: 30.0, flow: 0.6, color: [0.9, 0.1, 0.1, 1.0], ..down };
+            let timed_ink = StrokeInk { diameter: 14.0, flow: 0.3, color: [0.1, 0.9, 0.1, 1.0], ..down };
+            let pts: Vec<_> = (0..4u32).map(|i| layer_core::StrokePoint {
+                position: Point { x: 20.0 + i as f32 * 10.0, y: 40.0 },
+                pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: i * 10_000,
+            }).collect();
+            let tie_stroke = Stroke::new_with_timed_ink(
+                StrokeId(701),
+                SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                StrokeTool::Brush,
+                b.clone(),
+                pts.clone(),
+                Some(Arc::from([(2u32, real_ink)])),
+                Some(Arc::from([layer_core::TimedInkChange {
+                    point_count: 3, rest_sample: 1, ordinal: 1, elapsed_micros: 25_000, silence_micros: 0, second: false, ink: timed_ink,
+                }])),
+            ).unwrap();
+            assert_eq!(tie_stroke.last_ink(), Some(timed_ink), "timed wins ties when point_count == real_idx + 1");
+            assert_eq!(tie_stroke.last_ink_colors(), Some([timed_ink.color, timed_ink.secondary]));
+            let real_later = Stroke::new_with_timed_ink(
+                StrokeId(702),
+                SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                StrokeTool::Brush,
+                b,
+                pts,
+                Some(Arc::from([(3u32, real_ink)])),
+                Some(Arc::from([layer_core::TimedInkChange {
+                    point_count: 3, rest_sample: 1, ordinal: 1, elapsed_micros: 25_000, silence_micros: 0, second: false, ink: timed_ink,
+                }])),
+            ).unwrap();
+            assert_eq!(real_later.last_ink(), Some(real_ink), "real wins when real_idx + 1 > timed.point_count");
+        }
+
+        {
+            let mut second = BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse,
+                diameter: 10.0,
+                flow: 0.6,
+                spacing: 0.25,
+                mappings: Arc::from([]),
+                ..Default::default()
+            };
+            second.stabilization.strength = 0.0;
+            let mut b = BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse,
+                diameter: 8.0,
+                flow: 0.8,
+                spacing: 0.25,
+                mappings: Arc::from([]),
+                ..Default::default()
+            };
+            b.stabilization.strength = 0.0;
+            b.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(second),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 1.0,
+                size_ratio: 0.5,
+                size_offset: 0.0,
+                main_size: None,
+                main_flow: None,
+            });
+            let (mut base_in, mut base_eng) = engine("late-change-baseline", 1024, 256);
+            base_eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            base_eng.set_brush(b.clone()).unwrap();
+            for ev in [mk(1, PenPhase::Down, 40.0, 10), mk(2, PenPhase::Move, 180.0, 20), mk(3, PenPhase::Up, 180.0, 30)] {
+                base_in.push(ev).unwrap();
+                base_eng.capture_queued_contact(ev);
+            }
+            base_eng.render_frame_at(100_000_000).unwrap();
+            let base_stroke = base_eng.completed_stroke.as_ref().unwrap();
+            let base_dabs = base_eng.backend.persistent.clone();
+
+            let (mut input, mut eng) = engine("late-change-constant-second-tip", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(b.clone()).unwrap();
+            for ev in [mk(1, PenPhase::Down, 40.0, 10), mk(2, PenPhase::Move, 180.0, 20), mk(3, PenPhase::Up, 180.0, 30)] {
+                input.push(ev).unwrap();
+                eng.capture_queued_contact_with(ev, None, (ev.phase == PenPhase::Up).then_some([12.0, 0.8]));
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            assert!(!eng.live_edit_has_ink_profile(), "late change without print must not invent an ink change");
+            let late_stroke = eng.completed_stroke.as_ref().unwrap();
+            assert_eq!(late_stroke.points.len(), base_stroke.points.len(), "late change adds no extra point");
+            assert_eq!(late_stroke.rests.len(), base_stroke.rests.len(), "late change adds no extra tick");
+            assert_eq!(eng.backend.persistent, base_dabs, "late change adds no extra dab");
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((acc.diameter - 12.0).abs() < 1e-3);
+
+            let mut req18 = acc.clone();
+            req18.diameter = 18.0;
+            req18.second_brush.as_mut().unwrap().brush.flow = 0.3;
+            let (_, _, _, im18) = crate::live_edit::resolve_live_brush_and_style(
+                eng.backend(), eng.document(), eng.live_edit.editable.as_ref().unwrap(), &req18, None,
+            ).unwrap();
+            assert!(im18.is_none(), "constant stroke with late Up emits no ink suffix");
+            let (d18, s18) = settle_and_dabs(&mut eng, req18, 200_000_000);
+            let s18 = s18.expect("s18");
+            assert!((s18.diameter - 12.0).abs() < 0.2, "8*(18/12)=12, got {}", s18.diameter);
+            let main18 = d18.iter().find(|d| !d.is_second_tip()).unwrap();
+            let child18 = d18.iter().find(|d| d.is_second_tip()).unwrap();
+            assert!((main18.radii[0] * 2.0 - 12.0).abs() < 0.5);
+            assert!((child18.flow - 0.3).abs() < 1e-3, "second tip own Strength 60%->30% preserved, got {}", child18.flow);
+
+            let (d12, s12) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 12.0, ..acc }, 300_000_000);
+            let s12 = s12.expect("s12");
+            assert!((s12.diameter - 8.0).abs() < 0.2);
+            let main12 = d12.iter().find(|d| !d.is_second_tip()).unwrap();
+            let child12 = d12.iter().find(|d| d.is_second_tip()).unwrap();
+            assert!((main12.radii[0] * 2.0 - 8.0).abs() < 0.5);
+            assert!((child12.flow - 0.6).abs() < 1e-3);
+        }
+
+        {
+            let mut second = BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse,
+                diameter: 10.0,
+                flow: 0.5,
+                spacing: 0.25,
+                mappings: Arc::from([]),
+                ..Default::default()
+            };
+            second.stabilization.strength = 0.0;
+            let mut two_tip = BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse,
+                diameter: 40.0,
+                flow: 1.0,
+                spacing: 0.25,
+                mappings: Arc::from([]),
+                ..Default::default()
+            };
+            two_tip.stabilization.strength = 0.0;
+            two_tip.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(second),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 1.0,
+                size_ratio: 0.5,
+                size_offset: 0.0,
+                main_size: None,
+                main_flow: Some(1.0),
+            });
+            let (mut input, mut eng) = engine("two-tip-last-value", 1024, 256);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(two_tip.clone()).unwrap();
+            let down = StrokeInk::from_brush(&two_tip);
+            for (seq, phase, x, d) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 140.0, None),
+                (3, PenPhase::Move, 150.0, Some(8.0)),
+                (4, PenPhase::Up, 300.0, None),
+            ] {
+                let ev = mk(seq, phase, x, seq * 10);
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(diameter) = d { eng.queue_ink_change(ev, StrokeInk { diameter, ..down }); }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((acc.diameter - 8.0).abs() < 1e-3);
+            let (d12, st12) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 12.0, ..acc }, 200_000_000);
+            let st12 = st12.expect("st12");
+            assert!((st12.diameter - 60.0).abs() < 0.5);
+            assert!((st12.second_brush.as_deref().unwrap().style.diameter - 30.0).abs() < 0.5);
+            let sec_first = d12.iter().find(|d| d.is_second_tip()).unwrap().radii[0] * 2.0;
+            let sec_last = d12.iter().rev().find(|d| d.is_second_tip()).unwrap().radii[0] * 2.0;
+            assert!((sec_first - 30.0).abs() < 0.5 && (sec_last - 6.0).abs() < 0.5, "second tip 20->4 scaled to 30->6, got {sec_first}->{sec_last}");
+        }
+
+        {
+            let mut second = BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse,
+                diameter: 100.0,
+                flow: 0.5,
+                spacing: 0.5,
+                mappings: Arc::from([]),
+                ..Default::default()
+            };
+            second.stabilization.strength = 0.0;
+            let mut zcap = BrushSnapshot {
+                tip: layer_core::BrushTip::AnalyticEllipse,
+                diameter: 8000.0,
+                flow: 1.0,
+                spacing: 0.5,
+                color_rgba_linear: [0.9, 0.1, 0.1, 1.0],
+                options: Some(Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() })),
+                mappings: Arc::from([]),
+                ..Default::default()
+            };
+            zcap.stabilization.strength = 0.0;
+            zcap.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(second),
+                join: layer_core::SecondBrushJoin::Multiply,
+                strength: 1.0,
+                size_ratio: 0.5,
+                size_offset: 100.0,
+                main_size: None,
+                main_flow: None,
+            });
+            let (mut input, mut eng) = engine("screen-size-50pct-cap-recolor", 2048, 1024);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_view(
+                ViewState { document_to_surface: [0.5, 0.0, 0.0, 0.5, 0.0, 0.0], ..view(2048, 1024) },
+                ViewTransform { revision: 2, surface_to_document: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0] },
+            );
+            eng.set_brush(zcap.clone()).unwrap();
+            let down = StrokeInk::from_brush(&zcap);
+            for (seq, phase, x, d) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 2000.0, Some(4000.0)),
+                (3, PenPhase::Up, 6000.0, None),
+            ] {
+                let ev = PenEvent { view_revision: 2, ..mk(seq, phase, x, seq * 10) };
+                input.push(ev).unwrap();
+                eng.capture_queued_contact_with(ev, None, (phase == PenPhase::Up).then_some([4000.0, 1.0]));
+                if let Some(diameter) = d { eng.queue_ink_change(ev, StrokeInk { diameter, ..down }); }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let orig_child_radii: Vec<[f32; 2]> = eng.backend.persistent.iter().filter(|d| d.is_second_tip()).map(|d| d.radii).collect();
+            let editable = eng.live_edit.editable.as_ref().unwrap();
+            assert!((editable.ink_scale - 1.25).abs() < 1e-4);
+            let mut recolor = editable.accepted_brush().clone();
+            recolor.color_rgba_linear = [0.1, 0.2, 0.9, 1.0];
+            let (resolved, style, _, im) = crate::live_edit::resolve_live_brush_and_style(
+                eng.backend(), eng.document(), editable, &recolor, Some(false),
+            ).unwrap();
+            assert!((im.unwrap().req_scale - 1.25).abs() < 1e-4);
+            assert!((resolved.second_brush.as_ref().unwrap().size_offset - 125.0).abs() < 1e-3);
+            assert!((style.diameter - 10_000.0).abs() < 1.0);
+            assert!((style.second_brush.as_deref().unwrap().style.diameter - 5125.0).abs() < 1.0);
+
+            assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::ink_color(false, [0.1, 0.2, 0.9])), crate::LiveEditSubmitResult::Accepted);
+            eng.render_frame_at(150_000_000).unwrap();
+            let job = eng.take_live_edit_dab_job().expect("recolor cap job");
+            let dabs = job.clone().run().0.unwrap().0;
+            let wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(job.encode_request().unwrap())).0.unwrap().0;
+            assert_eq!(dabs, wire);
+            let child_radii: Vec<[f32; 2]> = dabs.iter().filter(|d| d.is_second_tip()).map(|d| d.radii).collect();
+            assert_eq!(child_radii, orig_child_radii, "recolor keeps exact child geometry");
+            let child_first = child_radii.first().unwrap()[0] * 2.0;
+            let child_last = child_radii.last().unwrap()[0] * 2.0;
+            assert!((child_first - 5125.0).abs() < 1.0 && (child_last - 2625.0).abs() < 1.0, "50% cap recolor child {child_first}->{child_last}");
+        }
+
+        {
+            let mut mbrush = dry_brush(8.0, 1.0);
+            mbrush.options = Some(Arc::new(layer_core::BrushOptions { screen_size: false, ..Default::default() }));
+            let (mut input, mut eng) = engine("screen-size-2x-mode-switch", 1024, 512);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_view(
+                ViewState { document_to_surface: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0], ..view(1024, 512) },
+                ViewTransform { revision: 2, surface_to_document: [0.5, 0.0, 0.0, 0.5, 0.0, 0.0] },
+            );
+            eng.set_brush(mbrush.clone()).unwrap();
+            let down = StrokeInk::from_brush(&mbrush);
+            for (seq, phase, x, d) in [
+                (1, PenPhase::Down, 40.0, None),
+                (2, PenPhase::Move, 160.0, Some(24.0)),
+                (3, PenPhase::Up, 320.0, None),
+            ] {
+                let ev = PenEvent { view_revision: 2, ..mk(seq, phase, x, seq * 10) };
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(diameter) = d { eng.queue_ink_change(ev, StrokeInk { diameter, ..down }); }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            let mut toggled = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((toggled.diameter - 24.0).abs() < 1e-3);
+            toggled.options = Some(Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
+            let (dabs, style) = settle_and_dabs(&mut eng, toggled, 200_000_000);
+            let style = style.expect("toggled style");
+            assert!((style.diameter - 4.0).abs() < 0.1, "2x mode switch start 8->4, got {}", style.diameter);
+            assert!((dabs.first().unwrap().radii[0] * 2.0 - 4.0).abs() < 0.2);
+            assert!((dabs.last().unwrap().radii[0] * 2.0 - 12.0).abs() < 0.2, "2x mode switch end 24->12, got {}", dabs.last().unwrap().radii[0] * 2.0);
+        }
+
+        {
+            let mut zbrush = dry_brush(8.0, 1.0);
+            zbrush.options = Some(Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
+            let (mut input, mut eng) = engine("screen-size-zoom-033-last-value", 2048, 1024);
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let z = 0.33_f32;
+            let scale = 1.0 / z;
+            eng.set_view(
+                ViewState { document_to_surface: [z, 0.0, 0.0, z, 0.0, 0.0], ..view(2048, 1024) },
+                ViewTransform { revision: 2, surface_to_document: [scale, 0.0, 0.0, scale, 0.0, 0.0] },
+            );
+            eng.set_brush(zbrush.clone()).unwrap();
+            let down = StrokeInk::from_brush(&zbrush);
+            for (seq, phase, x, d) in [
+                (1, PenPhase::Down, 20.0, None),
+                (2, PenPhase::Move, 60.0, None),
+                (3, PenPhase::Move, 65.0, Some(24.0)),
+                (4, PenPhase::Up, 120.0, None),
+            ] {
+                let ev = PenEvent { view_revision: 2, ..mk(seq, phase, x, seq * 10) };
+                input.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                if let Some(diameter) = d { eng.queue_ink_change(ev, StrokeInk { diameter, ..down }); }
+            }
+            eng.render_frame_at(100_000_000).unwrap();
+            eng.render_frame_at(120_000_000).unwrap();
+            let orig = eng.backend.persistent.clone();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((acc.diameter - 24.0).abs() < 1e-3, "zoomed accepted diameter in control units is 24, got {}", acc.diameter);
+            let (d12, st12) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 12.0, ..acc.clone() }, 200_000_000);
+            let st12 = st12.expect("st12 zoomed");
+            assert!((st12.diameter - 4.0 * scale).abs() < 0.2, "zoomed start 8->4 * scale, got {}", st12.diameter);
+            assert!((d12.last().unwrap().radii[0] * 2.0 - 12.0 * scale).abs() < 0.5);
+            let (d24, _) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 24.0, ..acc }, 300_000_000);
+            assert_eq!(d24, orig, "returning zoomed stroke to 24 restores exact original dabs");
+        }
+    }
+
+    #[test]
+    fn live_edit_strength_cutoff_keeps_down_flow_in_end_ink() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, ts_ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y: 120.0 }, pressure: 1.0,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        let base_stamp = |alpha_threshold: f32| {
+            let mut b = default_brush(DefaultBrushPreset::Airbrush);
+            b.diameter = 24.0;
+            b.flow = 1.0;
+            b.spacing = 0.25;
+            b.path.continuous_rate_hz = 0.0;
+            b.stabilization.strength = 0.0;
+            b.mappings = Arc::from([]);
+            b.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+            b.rendering.alpha_threshold = alpha_threshold;
+            b
+        };
+        let with_second_cutoff = |join: layer_core::SecondBrushJoin, strength: f32| {
+            let mut b = base_stamp(0.0);
+            b.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(base_stamp(0.3)),
+                join,
+                strength,
+                size_ratio: 0.5,
+                size_offset: 0.0,
+                main_size: None,
+                main_flow: None,
+            });
+            b
+        };
+        let cases = [
+            ("main_cutoff", base_stamp(0.3), true),
+            ("active_second_cutoff", with_second_cutoff(layer_core::SecondBrushJoin::Multiply, 1.0), true),
+            ("inactive_second_off", with_second_cutoff(layer_core::SecondBrushJoin::Off, 1.0), false),
+            ("inactive_second_zero_strength", with_second_cutoff(layer_core::SecondBrushJoin::Multiply, 0.0), false),
+            ("removed_second", base_stamp(0.0), false),
+        ];
+        for (label, brush, keeps_down_flow) in cases {
+            for already_drawing in [false, true] {
+                let (mut input, mut eng) = engine("cutoff-end-ink", 512, 256);
+                eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                eng.set_brush(brush.clone()).unwrap();
+                let down = StrokeInk::from_brush(&brush);
+                let ev1 = mk(1, PenPhase::Down, 40.0, 10);
+                let ev2 = mk(2, PenPhase::Move, 120.0, 20);
+                input.push(ev1).unwrap();
+                eng.capture_queued_contact(ev1);
+                input.push(ev2).unwrap();
+                eng.capture_queued_contact(ev2);
+                if already_drawing {
+                    eng.render_frame_at(25_000_000).unwrap();
+                    assert!(eng.has_active_stroke(), "{label}: already drawing");
+                }
+                let ev3 = mk(3, PenPhase::Move, 200.0, 30);
+                let ev4 = mk(4, PenPhase::Up, 260.0, 40);
+                input.push(ev3).unwrap();
+                eng.capture_queued_contact(ev3);
+                eng.queue_ink_change(ev3, StrokeInk { diameter: 48.0, flow: 0.5, ..down });
+                input.push(ev4).unwrap();
+                eng.capture_queued_contact_with(ev4, None, Some([48.0, 0.5]));
+                eng.render_frame_at(80_000_000).unwrap();
+                let acc = eng.live_edit_accepted_brush().unwrap().clone();
+                let expected_flow = if keeps_down_flow { 1.0 } else { 0.5 };
+                assert!((acc.diameter - 48.0).abs() < 1e-3, "{label} drawing={already_drawing}: Size kept at 48, got {}", acc.diameter);
+                assert!((acc.flow - expected_flow).abs() < 1e-4, "{label} drawing={already_drawing}: flow {expected_flow}, got {}", acc.flow);
+                if keeps_down_flow {
+                    let mut next = acc.clone();
+                    next.flow = 0.75;
+                    assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(next)), crate::LiveEditSubmitResult::Accepted);
+                    eng.render_frame_at(120_000_000).unwrap();
+                    let job = eng.take_live_edit_dab_job().expect("cutoff 75% job");
+                    let job_id = job.id;
+                    let dabs = job.run().0.unwrap().0;
+                    eng.complete_live_edit_dab_job(job_id, crate::LiveEditDabOutput(Ok((dabs, Rect::EMPTY))));
+                    eng.backend.persistent.clear();
+                    eng.render_frame_at(150_000_000).unwrap();
+                    let main_dabs: Vec<_> = eng.backend.persistent.iter().filter(|d| !d.is_second_tip()).collect();
+                    assert!(!main_dabs.is_empty());
+                    assert!(main_dabs.iter().all(|d| (d.flow - 0.75).abs() < 1e-3),
+                        "{label} drawing={already_drawing}: fresh 75% scales whole line to 75%, got {:?}",
+                        main_dabs.iter().map(|d| d.flow).collect::<Vec<_>>());
+                }
+            }
+        }
     }
 }

@@ -6923,7 +6923,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.engine.has_active_stroke() || self.engine.has_pending_input() {
                 let cancel = PenEvent { phase: PenPhase::Cancel, ..*event };
                 if self.pen.push(cancel).is_ok() {
-                    self.engine.capture_queued_contact_with(cancel, None);
+                    self.engine.capture_queued_contact_with(cancel, None, None);
                     self.input_pending = true;
                 }
             }
@@ -7142,7 +7142,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let capture = (event.phase == PenPhase::Down && !predicted)
             .then(|| down.cloned())
             .flatten();
-        self.engine.capture_queued_contact_with(event, capture);
+        let end_ink = (!predicted && !correction && event.phase == PenPhase::Up)
+            .then(|| self.live_stroke.filter(|s| s.key.0 == event.device_id && s.meta.selection_field.is_none()))
+            .flatten()
+            .and_then(|_| ink.or_else(|| self.effective_stroke_ink(event.device_id, None)))
+            .map(|eff| [eff.diameter, eff.flow]);
+        self.engine.capture_queued_contact_with(event, capture, end_ink);
         if !predicted && !correction {
             match event.phase {
                 PenPhase::Down => {
@@ -9271,9 +9276,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn bound_brush_settings(&self) -> Vec<ToolSetting> {
         if self.layer_interaction.tool != LayerCanvasTool::Paint || self.cropping() || self.operation.active() { return Vec::new(); }
         let offers = self.offers();
-        let mut controls = tool_settings::applicable_that(self.state.brush.base, self.engine.configured_brush(), &self.state.localization, |id| self.paint_setting_applies(id, &offers));
-        self.project_live_edit_settings(&mut controls);
-        controls
+        tool_settings::applicable_that(self.state.brush.base, self.engine.configured_brush(), &self.state.localization, |id| self.paint_setting_applies(id, &offers))
     }
 
     fn size_setting(&self) -> &'static str {
@@ -9750,7 +9753,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (brush, offers) = (self.engine.configured_brush(), self.offers());
         let mut controls = tool_settings::controls_that(self.state.brush.base, brush, &self.state.localization,
             |id, _| (defaults.is_some() || !tool_settings::editor_only(id)) && self.paint_setting_applies(id, &offers));
-        self.project_live_edit_settings(&mut controls);
         if let Some(defaults) = &defaults {
             let shown = self.panel_settings(&controls);
             self.add_details(defaults, controls.iter_mut().filter(|control| shown.as_ref().is_none_or(|shown| shown.contains(&control.id))));
@@ -9995,7 +9997,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.operation.active() {
             self.transform_controls()
         } else if self.layer_interaction.tool == LayerCanvasTool::Paint {
-            self.edit_last_stroke.projection = self.live_edit_projection();
             self.paint_tool_settings(true)
         } else if let LayerCanvasTool::Figure { shape, paint } = self.layer_interaction.tool {
             let figure_width = self.editing_vector_layer().map(|_| self.vector_figure_width());

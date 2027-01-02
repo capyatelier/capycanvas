@@ -2973,26 +2973,18 @@ impl Stroke {
 
     pub fn has_ink_changes(&self) -> bool { self.ink_changes.is_some() || self.timed_ink_changes.is_some() }
 
-    pub fn last_ink_colors(&self) -> Option<[[f32; 4]; 2]> {
-        let real = self.ink_changes.as_deref().and_then(|c| c.last()).map(|&(idx, i)| (idx.saturating_add(1), [i.color, i.secondary]));
-        let timed = self.timed_ink_changes.as_deref().and_then(|c| c.last()).map(|e| (e.point_count, [e.ink.color, e.ink.secondary]));
+    pub fn last_ink(&self) -> Option<StrokeInk> {
+        let real = self.ink_changes.as_deref().and_then(|c| c.last()).map(|&(idx, i)| (idx.saturating_add(1), i));
+        let timed = self.timed_ink_changes.as_deref().and_then(|c| c.last()).map(|e| (e.point_count, e.ink));
         match (real, timed) {
-            (Some((ri, rc)), Some((ti, tc))) => Some(if ti >= ri { tc } else { rc }),
-            (Some((_, c)), None) | (None, Some((_, c))) => Some(c),
+            (Some((ri, r)), Some((ti, t))) => Some(if ti >= ri { t } else { r }),
+            (Some((_, i)), None) | (None, Some((_, i))) => Some(i),
             (None, None) => None,
         }
     }
 
-    pub fn peak_diameter(&self) -> f32 {
-        let base = self.brush.resolved_diameter();
-        let d = self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)));
-        self.timed_ink_changes.as_deref().map_or(d, |c| c.iter().fold(d, |p, e| p.max(e.ink.diameter)))
-    }
-
-    pub fn peak_flow(&self) -> f32 {
-        let base = self.brush.flow.clamp(0.0, 1.0);
-        let f = self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.flow)));
-        self.timed_ink_changes.as_deref().map_or(f, |c| c.iter().fold(f, |p, e| p.max(e.ink.flow)))
+    pub fn last_ink_colors(&self) -> Option<[[f32; 4]; 2]> {
+        self.last_ink().map(|i| [i.color, i.secondary])
     }
 }
 

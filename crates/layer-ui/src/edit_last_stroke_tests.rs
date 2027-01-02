@@ -2476,9 +2476,9 @@ fn make_size_peak_session(erasing: bool) -> UiSession<Recorder> {
     live_frame(&mut s, 92_000_000);
     s.brush_history = Default::default();
     assert!((s.engine.configured_brush().diameter - 12.0).abs() < 1e-3);
-    assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 24.0).abs() < 1e-3);
-    assert!((shown_val(&s, "size") - 24.0).abs() < 1e-3, "fresh display starts at peak 24");
-    assert!((brush_sliders(&s).into_iter().find(|f| f.id == "size").unwrap().value - 24.0).abs() < 1e-3);
+    assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 8.0).abs() < 1e-3);
+    assert!((shown_val(&s, "size") - 12.0).abs() < 1e-3, "fresh display stays at released value 12");
+    assert!((brush_sliders(&s).into_iter().find(|f| f.id == "size").unwrap().value - 12.0).abs() < 1e-3);
     s
 }
 
@@ -2501,7 +2501,8 @@ fn make_flow_peak_session() -> UiSession<Recorder> {
     release_setting(&mut s, 11, "flow", Some(0.5));
     live_frame(&mut s, 92_000_000);
     s.brush_history = Default::default();
-    assert_shown(&s, "flow", 0.8, "a line with changing Strength");
+    assert_shown(&s, "flow", 0.5, "a line with changing Strength");
+    assert_line(&s, "flow", 0.4, "a line with changing Strength");
     s
 }
 
@@ -2520,9 +2521,9 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         let mut s = make_size_peak_session(erasing);
         let draw_before = s.tools.brush_in_for(gpen, layer_core::color::RgbSpace::Srgb, false).unwrap().diameter;
         invoke(&mut s, CommandId::EditLastStroke);
-        assert!((shown_val(&s, "size") - 12.0).abs() < 1e-3, "toggle off immediately returns slider to 12");
+        assert!((shown_val(&s, "size") - 12.0).abs() < 1e-3, "toggle off leaves slider at 12");
         invoke(&mut s, CommandId::EditLastStroke);
-        assert!((shown_val(&s, "size") - 24.0).abs() < 1e-3, "toggle on immediately restores peak 24");
+        assert!((shown_val(&s, "size") - 12.0).abs() < 1e-3, "toggle on leaves slider at 12");
         assert_eq!(s.poll_edit_last_stroke_frame(100_000_000), 0, "no per-frame rebuild when steady");
 
         let settles_before = s.engine.backend().live_settle_submits;
@@ -2530,7 +2531,7 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         let sz_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
         let cid = UiSession::<Recorder>::test_contact_id(20);
         assert!(s.dispatch(ControlInput::down(sz_ref, cid, s.state.phone.turn_generation, valueless("size", ContactPhase::Down))).unwrap().control_admitted);
-        assert!((shown_val(&s, "size") - 24.0).abs() < 1e-3);
+        assert!((shown_val(&s, "size") - 12.0).abs() < 1e-3);
         assert!(s.dispatch(ControlInput::moved(cid, test_setting_action("size", ContactPhase::Move, 36.0))).unwrap().control_admitted);
         assert!((shown_val(&s, "size") - 36.0).abs() < 1e-3);
         assert!(s.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 36.0))).unwrap().control_admitted);
@@ -2538,8 +2539,8 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         assert_eq!(s.engine.backend().live_settle_submits, settles_before + 1, "erasing={erasing}: row 1 one settle");
         assert!((s.engine.configured_brush().diameter - 36.0).abs() < 1e-3);
         assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 36.0).abs() < 1e-3);
-        assert!((dabs.last().unwrap().radii[0] * 2.0 - 12.0).abs() < 0.5, "erasing={erasing}: last print scaled 8->12, got {}", dabs.last().unwrap().radii[0] * 2.0);
-        assert!(dabs.iter().any(|d| (d.radii[0] * 2.0 - 36.0).abs() < 0.5), "erasing={erasing}: peak scaled 24->36");
+        assert!((dabs.last().unwrap().radii[0] * 2.0 - 36.0).abs() < 0.8, "erasing={erasing}: last print scaled 8->36, got {}", dabs.last().unwrap().radii[0] * 2.0);
+        assert!(dabs.iter().any(|d| (d.radii[0] * 2.0 - 108.0).abs() < 1.5), "erasing={erasing}: middle scaled 24->108");
         assert!(s.brush_history.can(false));
         assert_ne!(s.engine.checkpoint(), doc_cp_before);
         if erasing {
@@ -2570,11 +2571,11 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         assert!(s2.dispatch(ControlInput::down(sz_ref2, cid2, s2.state.phone.turn_generation, valueless("size", ContactPhase::Down))).unwrap().control_admitted);
         assert!(s2.dispatch(ControlInput::moved(cid2, test_setting_action("size", ContactPhase::Move, 36.0))).unwrap().control_admitted);
         live_frame(&mut s2, 110_000_000);
-        assert!(s2.dispatch(ControlInput::moved(cid2, test_setting_action("size", ContactPhase::Move, 24.0))).unwrap().control_admitted);
-        assert!(!s2.engine.live_edit_preview_active(), "returning to peak 24 cancels in-flight preview");
-        assert!(s2.dispatch(ControlInput::up(cid2, test_setting_action("size", ContactPhase::Up, 24.0))).unwrap().control_admitted);
+        assert!(s2.dispatch(ControlInput::moved(cid2, test_setting_action("size", ContactPhase::Move, 8.0))).unwrap().control_admitted);
+        assert!(!s2.engine.live_edit_preview_active(), "returning to lift value 8 cancels in-flight preview");
+        assert!(s2.dispatch(ControlInput::up(cid2, test_setting_action("size", ContactPhase::Up, 8.0))).unwrap().control_admitted);
         drain_live_settle(&mut s2, 130_000_000);
-        assert!((s2.engine.configured_brush().diameter - 24.0).abs() < 1e-3, "row 2 preset written to 24");
+        assert!((s2.engine.configured_brush().diameter - 8.0).abs() < 1e-3, "row 2 preset written to 8");
         assert_eq!(s2.engine.backend().live_settle_submits, settles2, "row 2 stroke unchanged (0 settles)");
         assert_eq!(s2.engine.checkpoint(), cp2);
         assert!(s2.brush_history.can(false));
@@ -2583,7 +2584,7 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         assert!((s2.engine.configured_brush().diameter - 12.0).abs() < 1e-3);
         s2.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo }).unwrap();
         drain_live_settle(&mut s2, 250_000_000);
-        assert!((s2.engine.configured_brush().diameter - 24.0).abs() < 1e-3);
+        assert!((s2.engine.configured_brush().diameter - 8.0).abs() < 1e-3);
 
         let mut s3 = make_size_peak_session(erasing);
         let settles3 = s3.engine.backend().live_settle_submits;
@@ -2598,7 +2599,8 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         assert!(!s3.brush_history.can(false), "row 3 writes no preset / no brush undo");
         assert!((s3.engine.configured_brush().diameter - 12.0).abs() < 1e-3);
         assert!((s3.engine.live_edit_accepted_brush().unwrap().diameter - 12.0).abs() < 1e-3);
-        assert!((dabs3.last().unwrap().radii[0] * 2.0 - 4.0).abs() < 0.5, "row 3 last print scaled 8->4, got {}", dabs3.last().unwrap().radii[0] * 2.0);
+        assert!((dabs3.last().unwrap().radii[0] * 2.0 - 12.0).abs() < 0.8, "row 3 last print scaled 8->12, got {}", dabs3.last().unwrap().radii[0] * 2.0);
+        assert!(dabs3.iter().any(|d| (d.radii[0] * 2.0 - 36.0).abs() < 1.0), "row 3 middle scaled 24->36");
         let cp3_amended = s3.engine.checkpoint();
         invoke(&mut s3, CommandId::Undo);
         assert_ne!(s3.engine.checkpoint(), cp3_amended);
@@ -2626,21 +2628,21 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
             assert_eq!(s4.engine.checkpoint(), cp4);
             assert!(!s4.brush_history.can(false), "erasing={erasing} mode={mode}: preset unchanged");
             assert!((s4.engine.configured_brush().diameter - 12.0).abs() < 1e-3);
-            assert!((shown_val(&s4, "size") - 24.0).abs() < 1e-3);
+            assert!((shown_val(&s4, "size") - 12.0).abs() < 1e-3);
             if erasing {
                 assert!((s4.tools.brush_in_for(gpen, layer_core::color::RgbSpace::Srgb, false).unwrap().diameter - draw_before).abs() < 1e-3);
             }
         }
     }
 
-    for zero_peak in [false, true] {
+    for zero_ref in [false, true] {
         let mut s = session(Platform::Gtk);
-        let brush_id = if zero_peak { DefaultBrushPreset::HogFlat as u32 } else { gpen };
+        let brush_id = if zero_ref { DefaultBrushPreset::HogFlat as u32 } else { gpen };
         s.select_brush(brush_id).unwrap();
         let _ = s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 });
         let _ = s.dispatch(UiAction::SetToolSetting { id: "opacity@pressure".into(), value: 0.0 });
         s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
-        s.dispatch(UiAction::SetBrushStrength { value: if zero_peak { 0.0 } else { 0.4 } }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: if zero_ref { 0.0 } else { 0.4 } }).unwrap();
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
         invoke(&mut s, CommandId::EditLastStroke);
         let controls = s.test_controls();
@@ -2648,33 +2650,34 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         let fl_ref = controls.find_action(ControlSurface::Toolbar, &test_setting_action("flow", ContactPhase::Down, 0.0)).unwrap();
         let (c_fl, c_sz) = (UiSession::<Recorder>::test_contact_id(40), UiSession::<Recorder>::test_contact_id(41));
         assert!(s.dispatch(ControlInput::down(fl_ref, c_fl, s.state.phone.turn_generation, valueless("flow", ContactPhase::Down))).unwrap().control_admitted);
-        if zero_peak {
+        if zero_ref {
             assert!(s.dispatch(ControlInput::down(sz_ref, c_sz, s.state.phone.turn_generation, valueless("size", ContactPhase::Down))).unwrap().control_admitted);
         }
         pen_at_time(&mut s, 1, PenPhase::Down, [80.0, 200.0], 10_000_000);
-        if zero_peak {
+        if zero_ref {
             assert!(s.dispatch(ControlInput::moved(c_sz, test_setting_action("size", ContactPhase::Move, 24.0))).unwrap().control_admitted);
         } else {
             assert!(s.dispatch(ControlInput::moved(c_fl, test_setting_action("flow", ContactPhase::Move, 0.8))).unwrap().control_admitted);
         }
         pen_at_time(&mut s, 2, PenPhase::Move, [180.0, 200.0], 20_000_000);
-        if !zero_peak {
+        if !zero_ref {
             assert!(s.dispatch(ControlInput::moved(c_fl, test_setting_action("flow", ContactPhase::Move, 0.4))).unwrap().control_admitted);
         }
         pen_at_time(&mut s, 3, PenPhase::Move, [280.0, 200.0], 30_000_000);
         pen_at_time(&mut s, 4, PenPhase::Up, [320.0, 200.0], 40_000_000);
         live_frame(&mut s, 60_000_000);
         live_frame(&mut s, 76_000_000);
-        if zero_peak {
+        if zero_ref {
             assert!(s.dispatch(ControlInput::up(c_sz, test_setting_action("size", ContactPhase::Up, 12.0))).unwrap().control_admitted);
         }
         assert!(s.dispatch(ControlInput::up(c_fl, test_setting_action("flow", ContactPhase::Up, 0.5))).unwrap().control_admitted);
         live_frame(&mut s, 92_000_000);
         s.brush_history = Default::default();
 
-        let peak = if zero_peak { 0.0 } else { 0.8 };
+        let lift_flow = if zero_ref { 0.0 } else { 0.4 };
         assert!((s.engine.configured_brush().flow - 0.5).abs() < 1e-3);
-        assert!((shown_val(&s, "flow") - peak).abs() < 1e-3, "zero_peak={zero_peak}: flow shows peak {peak}");
+        assert!((shown_val(&s, "flow") - 0.5).abs() < 1e-3, "zero_ref={zero_ref}: flow shows working 0.5");
+        assert!((s.engine.live_edit_accepted_brush().unwrap().flow - lift_flow).abs() < 1e-3);
 
         let fl_ref2 = test_setting_ref(&mut s, ControlSurface::Toolbar, "flow");
         let settles_before = s.engine.backend().live_settle_submits;
@@ -2687,11 +2690,11 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         let c2 = UiSession::<Recorder>::test_contact_id(43);
         assert!(s.dispatch(ControlInput::down(fl_ref2, c2, s.state.phone.turn_generation, valueless("flow", ContactPhase::Down))).unwrap().control_admitted);
         assert!(s.dispatch(ControlInput::moved(c2, test_setting_action("flow", ContactPhase::Move, 0.9))).unwrap().control_admitted);
-        assert!(s.dispatch(ControlInput::moved(c2, test_setting_action("flow", ContactPhase::Move, peak))).unwrap().control_admitted);
-        assert!(s.dispatch(ControlInput::up(c2, test_setting_action("flow", ContactPhase::Up, peak))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(c2, test_setting_action("flow", ContactPhase::Move, lift_flow))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(c2, test_setting_action("flow", ContactPhase::Up, lift_flow))).unwrap().control_admitted);
         drain_live_settle(&mut s, 120_000_000);
-        assert!((s.engine.configured_brush().flow - peak).abs() < 1e-3);
-        assert_eq!(s.engine.backend().live_settle_submits, settles_before, "zero_peak={zero_peak}: return to peak settles nothing");
+        assert!((s.engine.configured_brush().flow - lift_flow).abs() < 1e-3);
+        assert_eq!(s.engine.backend().live_settle_submits, settles_before, "zero_ref={zero_ref}: return to lift value settles nothing");
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
         drain_live_settle(&mut s, 160_000_000);
         assert!((s.engine.configured_brush().flow - 0.5).abs() < 1e-3);
@@ -2699,10 +2702,10 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         let c3 = UiSession::<Recorder>::test_contact_id(44);
         let settles_req = s.engine.backend().live_settle_submits;
         assert!(s.dispatch(ControlInput::down(fl_ref2, c3, s.state.phone.turn_generation, valueless("flow", ContactPhase::Down))).unwrap().control_admitted);
-        assert!(s.dispatch(ControlInput::up(c3, test_setting_action("flow", ContactPhase::Up, 0.4))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(c3, test_setting_action("flow", ContactPhase::Up, 0.6))).unwrap().control_admitted);
         drain_live_settle(&mut s, 200_000_000);
-        assert!((s.engine.configured_brush().flow - 0.4).abs() < 1e-3);
-        assert!((s.engine.live_edit_accepted_brush().unwrap().flow - 0.4).abs() < 1e-3);
+        assert!((s.engine.configured_brush().flow - 0.6).abs() < 1e-3);
+        assert!((s.engine.live_edit_accepted_brush().unwrap().flow - 0.6).abs() < 1e-3);
         assert!(s.engine.backend().live_settle_submits > settles_req);
     }
 
@@ -2752,23 +2755,23 @@ fn edit_last_stroke_varied_stroke_peak_table_undo_redo_flow_zero_eraser_rename_r
         let now = run_until_settle_is_held(&mut s, 120_000_000);
         let sz_ref2 = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
         assert!(s.dispatch(ControlInput::down(sz_ref2, c2, s.state.phone.turn_generation, valueless("size", ContactPhase::Down))).unwrap().control_admitted);
-        assert!(s.dispatch(ControlInput::up(c2, test_setting_action("size", ContactPhase::Up, 24.0))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(c2, test_setting_action("size", ContactPhase::Up, 8.0))).unwrap().control_admitted);
         answer_held_settle(&mut s, true);
         drain_live_settle(&mut s, now + 16_000_000);
-        assert!((s.engine.configured_brush().diameter - 24.0).abs() < 1e-3);
-        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 24.0).abs() < 1e-3, "second quick release back to 24 settles after first");
+        assert!((s.engine.configured_brush().diameter - 8.0).abs() < 1e-3);
+        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 8.0).abs() < 1e-3, "second quick release back to 8 settles after first");
     }
 
     {
         let mut s = make_size_peak_session(false);
-        assert!((shown_val(&s, "size") - 24.0).abs() < 1e-3);
+        assert!((shown_val(&s, "size") - 12.0).abs() < 1e-3);
         s.engine.backend_mut().recorded_dabs.clear();
         pen_at_time(&mut s, 90, PenPhase::Down, [120.0, 320.0], 200_000_000);
         pen_at_time(&mut s, 91, PenPhase::Move, [200.0, 320.0], 210_000_000);
         pen_at_time(&mut s, 92, PenPhase::Up, [240.0, 320.0], 220_000_000);
         live_frame(&mut s, 240_000_000);
         live_frame(&mut s, 260_000_000);
-        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 12.0).abs() < 1e-3, "next pen Down takes stored setting 12, not peak 24");
+        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 12.0).abs() < 1e-3, "next pen Down takes stored setting 12");
     }
 }
 
@@ -2809,12 +2812,12 @@ fn edit_last_stroke_gpen_varied_size_amend_and_participating_slider_cancel_timin
         assert!(s.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 8.0))).unwrap().control_admitted);
         live_frame(&mut s, 110_000_000);
         live_frame(&mut s, 126_000_000);
-        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 24.0).abs() < 1e-3);
+        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 8.0).abs() < 1e-3);
 
         let sz_ref2 = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
         let cid2 = UiSession::<Recorder>::test_contact_id(101);
         assert!(s.dispatch(ControlInput::down(sz_ref2, cid2, s.state.phone.turn_generation, valueless(ContactPhase::Down))).unwrap().control_admitted);
-        assert!(s.dispatch(ControlInput::up(cid2, test_setting_action("size", ContactPhase::Up, 36.0))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(cid2, test_setting_action("size", ContactPhase::Up, 12.0))).unwrap().control_admitted);
         s.engine.backend_mut().recorded_dabs.clear();
         drain_live_settle(&mut s, 150_000_000);
         let dabs = s.engine.backend().recorded_dabs.clone();
@@ -2825,7 +2828,7 @@ fn edit_last_stroke_gpen_varied_size_amend_and_participating_slider_cancel_timin
         };
         let (d0, d1, d2, d3) = (at_frac(0.05), at_frac(0.38), at_frac(0.66), at_frac(0.95));
         assert!((d0 - 12.0).abs() < 1.0 && (d1 - 36.0).abs() < 1.0 && (d2 - 24.0).abs() < 1.0 && (d3 - 12.0).abs() < 1.0,
-            "amended G-Pen diameters must scale 8->24->16->8 to 12->36->24->12: got ({d0}, {d1}, {d2}, {d3})");
+            "amended G-Pen diameters must scale 8->24->16->8 at 12 to 12->36->24->12: got ({d0}, {d1}, {d2}, {d3})");
         let peak_t = (dabs.iter().max_by(|a, b| a.radii[0].total_cmp(&b.radii[0])).unwrap().center.x - x_min) / (x_max - x_min);
         assert!(peak_t > 0.2 && peak_t < 0.55, "peak stays on ordinal segment 24->36, peak_t={peak_t}");
     }
@@ -2844,8 +2847,8 @@ fn edit_last_stroke_gpen_varied_size_amend_and_participating_slider_cancel_timin
         live_frame(&mut s, 60_000_000);
         live_frame(&mut s, 76_000_000);
         assert!((s.engine.configured_brush().diameter - 8.0).abs() < 1e-3);
-        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 24.0).abs() < 1e-3, "painted 24 still counts as peak after mid-stroke cancel");
-        assert!((s.state.tool_settings.iter().find(|f| f.id == "size").unwrap().value - 24.0).abs() < 1e-3);
+        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 8.0).abs() < 1e-3, "mid-stroke cancel ends stroke at 8");
+        assert!((s.state.tool_settings.iter().find(|f| f.id == "size").unwrap().value - 8.0).abs() < 1e-3);
     }
 
     {
@@ -2860,7 +2863,7 @@ fn edit_last_stroke_gpen_varied_size_amend_and_participating_slider_cancel_timin
         pen_at_time(&mut s, 3, PenPhase::Up, [240.0, 200.0], 30_000_000);
         live_frame(&mut s, 60_000_000);
         live_frame(&mut s, 76_000_000);
-        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 8.0).abs() < 1e-3, "cancel before any sample takes 24 leaves no peak at 24");
+        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 8.0).abs() < 1e-3);
     }
 
     {
@@ -2877,40 +2880,64 @@ fn edit_last_stroke_gpen_varied_size_amend_and_participating_slider_cancel_timin
         assert!(s.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
         live_frame(&mut s, 92_000_000);
         assert!((s.engine.configured_brush().diameter - 8.0).abs() < 1e-3, "post-Up cancel restores setting");
-        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 24.0).abs() < 1e-3, "post-Up cancel leaves finished stroke peak at 24");
+        assert!((s.engine.live_edit_accepted_brush().unwrap().diameter - 24.0).abs() < 1e-3, "post-Up cancel leaves finished stroke at 24");
     }
 }
 
 #[test]
 fn edit_last_stroke_release_at_the_old_peak_redraws_a_line_changed_in_between() {
-    for (id, first, old_peak) in [("size", 36.0, 24.0), ("flow", 0.9, 0.8)] {
-        for renaming in [false, true] {
-            let label = format!("{id} renaming={renaming}");
-            let mut s = if id == "size" { make_size_peak_session(false) } else { make_flow_peak_session() };
-            s.engine.backend_mut().hold_captures = true;
-            press_setting(&mut s, 80, id);
-            release_setting(&mut s, 80, id, Some(first));
-            let now = run_until_settle_is_held(&mut s, 120_000_000);
-            let rename = renaming.then(|| request_library_rename(&mut s));
-            press_setting(&mut s, 81, id);
-            if renaming {
-                release_setting(&mut s, 81, id, Some(old_peak));
-                assert_eq!(s.queued_brush_actions().count(), 1, "{label}: the second release waits for the rename");
+    for (id, first, original) in [("size", 36.0, 8.0), ("flow", 0.9, 0.4)] {
+        for before_pub in [true, false] {
+            for rename_mode in [None, Some(false), Some(true)] {
+                let label = format!("{id} before_pub={before_pub} rename={rename_mode:?}");
+                let mut s = if id == "size" { make_size_peak_session(false) } else { make_flow_peak_session() };
+                s.engine.backend_mut().hold_captures = true;
+                press_setting(&mut s, 80, id);
+                release_setting(&mut s, 80, id, Some(first));
+                let now = run_until_settle_is_held(&mut s, 120_000_000);
+                if !before_pub {
+                    answer_held_settle(&mut s, true);
+                    drain_live_settle(&mut s, now);
+                    assert_line(&s, id, first, &label);
+                }
+                let rename = rename_mode.map(|_| request_library_rename(&mut s));
+                press_setting(&mut s, 81, id);
+                if rename.is_some() {
+                    release_setting(&mut s, 81, id, Some(original));
+                    assert_eq!(s.queued_brush_actions().count(), 1, "{label}: the second release waits for the rename");
+                }
+                if before_pub {
+                    answer_held_settle(&mut s, true);
+                    drain_live_settle(&mut s, now);
+                    assert_line(&s, id, first, &label);
+                }
+                if let Some(op) = rename {
+                    if rename_mode == Some(true) {
+                        let loc = s.localization().clone();
+                        let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+                        s.apply_accepted_brush_op(None, None, receipt).unwrap();
+                    } else {
+                        s.finish_rejected_brush_op(op.history_step_id());
+                    }
+                } else {
+                    move_setting(&mut s, 81, id, original);
+                    release_setting(&mut s, 81, id, Some(original));
+                }
+                drain_live_settle(&mut s, now + 320_000_000);
+                let stored = crate::tool_settings::value(s.engine.configured_brush(), id).unwrap();
+                assert!((stored - original).abs() < 1e-3, "{label}: the brush keeps {original}, got {stored}");
+                assert_line(&s, id, original, &label);
+                assert_shown(&s, id, original, &label);
+
+                s.engine.backend_mut().recorded_dabs.clear();
+                pen_at_time(&mut s, 90, PenPhase::Down, [80.0, 340.0], now + 400_000_000);
+                pen_at_time(&mut s, 91, PenPhase::Move, [200.0, 340.0], now + 410_000_000);
+                pen_at_time(&mut s, 92, PenPhase::Up, [260.0, 340.0], now + 420_000_000);
+                live_frame(&mut s, now + 440_000_000);
+                live_frame(&mut s, now + 460_000_000);
+                assert_line(&s, id, original, &format!("{label} next stroke"));
+                assert_shown(&s, id, original, &format!("{label} next stroke"));
             }
-            answer_held_settle(&mut s, true);
-            drain_live_settle(&mut s, now);
-            assert_line(&s, id, first, &label);
-            if let Some(op) = rename {
-                s.finish_rejected_brush_op(op.history_step_id());
-            } else {
-                move_setting(&mut s, 81, id, old_peak);
-                release_setting(&mut s, 81, id, Some(old_peak));
-            }
-            drain_live_settle(&mut s, now + 320_000_000);
-            let stored = crate::tool_settings::value(s.engine.configured_brush(), id).unwrap();
-            assert!((stored - old_peak).abs() < 1e-3, "{label}: the brush keeps {old_peak}, got {stored}");
-            assert_line(&s, id, old_peak, &label);
-            assert_shown(&s, id, old_peak, &label);
         }
     }
 }
@@ -2939,13 +2966,13 @@ fn edit_last_stroke_readouts_show_the_latest_request_until_the_line_answers() {
         let mut s = make_size_peak_session(false);
         s.engine.backend_mut().hold_captures = true;
         s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.35 }).unwrap();
-        assert_shown(&s, "size", 24.0, "another setting was changed");
+        assert_shown(&s, "size", 12.0, "another setting was changed");
         let now = run_until_settle_is_held(&mut s, 120_000_000);
-        assert_shown(&s, "size", 24.0, "another setting is being drawn");
+        assert_shown(&s, "size", 12.0, "another setting is being drawn");
         answer_held_settle(&mut s, true);
         drain_live_settle(&mut s, now);
         assert_line(&s, "hardness", 0.35, "another setting");
-        assert_shown(&s, "size", 24.0, "another setting is drawn");
+        assert_shown(&s, "size", 12.0, "another setting is drawn");
         assert!((s.engine.configured_brush().diameter - 12.0).abs() < 1e-3);
     }
 
@@ -2963,15 +2990,15 @@ fn edit_last_stroke_readouts_show_the_latest_request_until_the_line_answers() {
         assert_shown(&s, "size", 36.0, &label);
         assert_shown(&s, "flow", 0.5, &label);
         answer_held_settle(&mut s, drawn);
-        let size = if drawn { 36.0 } else { 24.0 };
+        let accepted_size = if drawn { 36.0 } else { 8.0 };
         s.frame(now, now).unwrap();
         assert!(s.engine.live_edit_settle_pending(), "{label}: Strength is still to draw");
-        assert_shown(&s, "size", size, &label);
+        assert_shown(&s, "size", 36.0, &label);
         assert_shown(&s, "flow", 0.5, &label);
         drain_live_settle(&mut s, now + 16_000_000);
-        assert_line(&s, "size", size, &label);
+        assert_line(&s, "size", accepted_size, &label);
         assert_line(&s, "flow", 0.5, &label);
-        assert_shown(&s, "size", size, &label);
+        assert_shown(&s, "size", 36.0, &label);
         assert_shown(&s, "flow", 0.5, &label);
     }
 
@@ -2987,46 +3014,138 @@ fn edit_last_stroke_readouts_show_the_latest_request_until_the_line_answers() {
         pen_at_time(&mut s, 4, PenPhase::Up, [320.0, 200.0], 40_000_000);
         live_frame(&mut s, 60_000_000);
         live_frame(&mut s, 76_000_000);
-        assert_line(&s, "size", 24.0, "held thumb");
+        assert_line(&s, "size", 12.0, "held thumb");
         assert_shown(&s, "size", 12.0, "held thumb keeps its own setting");
         release_setting(&mut s, 95, "size", None);
-        assert_shown(&s, "size", 24.0, "thumb released without a move");
+        assert_shown(&s, "size", 12.0, "thumb released without a move");
     }
 }
 
 #[test]
 fn edit_last_stroke_reset_returns_a_line_with_changing_size_to_the_default() {
-    let mut s = session(Platform::Gtk);
-    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-    invoke(&mut s, CommandId::EditLastStroke);
-    let default_size = s.engine.configured_brush().diameter;
-    let (blank, undo_before_line) = (s.engine.checkpoint(), s.engine.undo_len());
-    press_setting(&mut s, 96, "size");
-    pen_at_time(&mut s, 1, PenPhase::Down, [80.0, 200.0], 10_000_000);
-    move_setting(&mut s, 96, "size", default_size * 2.0);
-    pen_at_time(&mut s, 2, PenPhase::Move, [180.0, 200.0], 20_000_000);
-    move_setting(&mut s, 96, "size", default_size);
-    pen_at_time(&mut s, 3, PenPhase::Move, [280.0, 200.0], 30_000_000);
-    pen_at_time(&mut s, 4, PenPhase::Up, [320.0, 200.0], 40_000_000);
-    release_setting(&mut s, 96, "size", Some(default_size));
-    live_frame(&mut s, 60_000_000);
-    live_frame(&mut s, 76_000_000);
-    assert!((s.engine.configured_brush().diameter - default_size).abs() < 1e-3);
-    assert_line(&s, "size", default_size * 2.0, "before Reset");
-    assert_shown(&s, "size", default_size * 2.0, "before Reset");
+    {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        invoke(&mut s, CommandId::EditLastStroke);
+        let default_size = s.engine.configured_brush().diameter;
+        press_setting(&mut s, 96, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [80.0, 200.0], 10_000_000);
+        move_setting(&mut s, 96, "size", default_size * 2.0);
+        pen_at_time(&mut s, 2, PenPhase::Move, [180.0, 200.0], 20_000_000);
+        move_setting(&mut s, 96, "size", default_size);
+        pen_at_time(&mut s, 3, PenPhase::Move, [280.0, 200.0], 30_000_000);
+        pen_at_time(&mut s, 4, PenPhase::Up, [320.0, 200.0], 40_000_000);
+        release_setting(&mut s, 96, "size", Some(default_size));
+        live_frame(&mut s, 60_000_000);
+        live_frame(&mut s, 76_000_000);
+        assert_line(&s, "size", default_size, "at default before Reset");
+        assert_shown(&s, "size", default_size, "at default before Reset");
+        let settles = s.engine.backend().live_settle_submits;
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size".into() } }).unwrap();
+        drain_live_settle(&mut s, 120_000_000);
+        assert_eq!(s.engine.backend().live_settle_submits, settles, "already at default leaves 18->36->18 unchanged");
+    }
 
-    let (settles, brush_step) = (s.engine.backend().live_settle_submits, s.brush_history.latest_step_id());
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size".into() } }).unwrap();
-    drain_live_settle(&mut s, 120_000_000);
-    assert_eq!(s.engine.backend().live_settle_submits, settles + 1, "Reset redraws the line once");
-    assert_line(&s, "size", default_size, "after Reset");
-    assert_shown(&s, "size", default_size, "after Reset");
-    assert_eq!(s.brush_history.latest_step_id(), brush_step, "Reset changes nothing in the brush");
-    assert!(!s.tools.overrides.get(&s.state.brush.preset).is_some_and(|values| values.contains_key("size")));
-    assert_eq!(s.engine.undo_len(), undo_before_line + 1, "the line stays one Undo");
-    invoke(&mut s, CommandId::Undo);
-    assert_eq!(s.engine.checkpoint(), blank);
+    {
+        let mut s = make_even_pen_session(false);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        let default_size = s.tools.defaults_of(DefaultBrushPreset::GPen as u32, "size", layer_core::color::RgbSpace::Srgb).unwrap().diameter;
+        assert!((default_size - 18.0).abs() < 1e-3);
+        let (blank, undo_before_line) = (s.engine.checkpoint(), s.engine.undo_len());
+        press_setting(&mut s, 97, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [140.0, 200.0], 20_000_000);
+        move_setting(&mut s, 97, "size", 40.0);
+        pen_at_time(&mut s, 3, PenPhase::Move, [240.0, 200.0], 30_000_000);
+        move_setting(&mut s, 97, "size", 15.0);
+        pen_at_time(&mut s, 4, PenPhase::Move, [340.0, 200.0], 40_000_000);
+        pen_at_time(&mut s, 5, PenPhase::Up, [380.0, 200.0], 50_000_000);
+        release_setting(&mut s, 97, "size", Some(15.0));
+        live_frame(&mut s, 70_000_000);
+        live_frame(&mut s, 86_000_000);
+        press_setting(&mut s, 98, "size");
+        release_setting(&mut s, 98, "size", Some(30.0));
+        drain_live_settle(&mut s, 120_000_000);
+        assert_line(&s, "size", 30.0, "dragged to 30");
+
+        s.engine.backend_mut().recorded_dabs.clear();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size".into() } }).unwrap();
+        drain_live_settle(&mut s, 200_000_000);
+        let dabs = s.engine.backend().recorded_dabs.clone();
+        assert!((dabs.first().unwrap().radii[0] * 2.0 - 9.6).abs() < 0.8, "Reset 8->9.6, got {}", dabs.first().unwrap().radii[0] * 2.0);
+        assert!(dabs.iter().any(|d| (d.radii[0] * 2.0 - 48.0).abs() < 1.0), "Reset 40->48");
+        assert!((dabs.last().unwrap().radii[0] * 2.0 - 18.0).abs() < 0.8, "Reset 15->18, got {}", dabs.last().unwrap().radii[0] * 2.0);
+        assert_line(&s, "size", 18.0, "after Reset");
+        assert_shown(&s, "size", 18.0, "after Reset");
+        assert!(!s.tools.overrides.get(&s.state.brush.preset).is_some_and(|values| values.contains_key("size")));
+        assert_eq!(s.engine.undo_len(), undo_before_line + 1, "the line stays one Undo");
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.checkpoint(), blank);
+    }
+
+    {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        invoke(&mut s, CommandId::EditLastStroke);
+        s.brush_history = Default::default();
+        let default_size = s.tools.defaults_of(DefaultBrushPreset::GPen as u32, "size", layer_core::color::RgbSpace::Srgb).unwrap().diameter;
+        press_setting(&mut s, 99, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [80.0, 200.0], 10_000_000);
+        move_setting(&mut s, 99, "size", 15.0);
+        pen_at_time(&mut s, 2, PenPhase::Move, [200.0, 200.0], 20_000_000);
+        pen_at_time(&mut s, 3, PenPhase::Up, [280.0, 200.0], 30_000_000);
+        release_setting(&mut s, 99, "size", Some(15.0));
+        live_frame(&mut s, 60_000_000);
+        live_frame(&mut s, 76_000_000);
+        s.engine.backend_mut().hold_captures = true;
+        press_setting(&mut s, 199, "size");
+        release_setting(&mut s, 199, "size", Some(default_size));
+        let now = run_until_settle_is_held(&mut s, 100_000_000);
+        answer_held_settle(&mut s, false);
+        drain_live_settle(&mut s, now);
+        assert_line(&s, "size", 15.0, "refused redraw leaves drawing at 15");
+        assert_shown(&s, "size", default_size, "refused redraw keeps default visible");
+
+        let (settles, brush_step) = (s.engine.backend().live_settle_submits, s.brush_history.latest_step_id());
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size".into() } }).unwrap();
+        drain_live_settle(&mut s, now + 120_000_000);
+        assert_eq!(s.engine.backend().live_settle_submits, settles + 1, "drawing-only Reset after refusal redraws once");
+        assert_line(&s, "size", default_size, "after drawing-only Reset");
+        assert_eq!(s.brush_history.latest_step_id(), brush_step, "drawing-only Reset records no brush step");
+        assert!(!s.tools.overrides.get(&s.state.brush.preset).is_some_and(|values| values.contains_key("size")));
+    }
+
+    {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        invoke(&mut s, CommandId::EditLastStroke);
+        let default_size = s.tools.defaults_of(DefaultBrushPreset::GPen as u32, "size", layer_core::color::RgbSpace::Srgb).unwrap().diameter;
+        press_setting(&mut s, 198, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [80.0, 200.0], 10_000_000);
+        move_setting(&mut s, 198, "size", 15.0);
+        pen_at_time(&mut s, 2, PenPhase::Move, [200.0, 200.0], 20_000_000);
+        pen_at_time(&mut s, 3, PenPhase::Up, [280.0, 200.0], 30_000_000);
+        live_frame(&mut s, 60_000_000);
+        live_frame(&mut s, 76_000_000);
+        release_setting(&mut s, 198, "size", Some(default_size));
+        live_frame(&mut s, 92_000_000);
+        s.brush_history = Default::default();
+        s.engine.backend_mut().hold_captures = true;
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.35 }).unwrap();
+        let brush_step = s.brush_history.latest_step_id();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size".into() } }).unwrap();
+        assert_eq!(s.brush_history.latest_step_id(), brush_step, "drawing-only Reset after queued direct edit adds no brush step");
+        s.engine.backend_mut().hold_captures = false;
+        drain_live_settle(&mut s, 120_000_000);
+        assert_line(&s, "hardness", 0.35, "queued direct edit applied");
+        assert_line(&s, "size", default_size, "drawing-only Reset applied behind queued direct edit");
+        assert!(!s.tools.overrides.get(&s.state.brush.preset).is_some_and(|values| values.contains_key("size")));
+    }
 }
 
 #[test]
@@ -3044,8 +3163,8 @@ fn edit_last_stroke_keeps_a_newer_large_line_as_it_was_drawn() {
         s.frame(60_000_000, 60_000_000).unwrap();
         release_setting(&mut s, 100, id, Some(base));
         assert!(s.engine.raster_backing_pending(), "{id}: the first line waits for its copy");
-        assert_line(&s, id, peak, "first line");
-        assert_shown(&s, id, peak, "first line");
+        assert_line(&s, id, base, "first line");
+        assert_shown(&s, id, base, "first line");
         s
     };
     let run_frames = |s: &mut UiSession<Recorder>, start_ns: u64| {
@@ -3126,4 +3245,538 @@ fn edit_last_stroke_keeps_a_newer_large_line_as_it_was_drawn() {
         assert_line(&s, id, base, "second line");
         assert_shown(&s, id, base, "second line");
     }
+}
+
+fn dab_sample_diameter(dabs: &[layer_render::Dab], frac: f32) -> f32 {
+    let (x0, x1) = (dabs.first().unwrap().center.x, dabs.last().unwrap().center.x);
+    let x = x0 + (x1 - x0) * frac;
+    dabs.iter().min_by(|a, b| (a.center.x - x).abs().total_cmp(&(b.center.x - x).abs())).unwrap().radii[0] * 2.0
+}
+
+fn dab_sample_flow(dabs: &[layer_render::Dab], frac: f32) -> f32 {
+    let (x0, x1) = (dabs.first().unwrap().center.x, dabs.last().unwrap().center.x);
+    let x = x0 + (x1 - x0) * frac;
+    dabs.iter().min_by(|a, b| (a.center.x - x).abs().total_cmp(&(b.center.x - x).abs())).unwrap().flow
+}
+
+#[test]
+fn edit_last_stroke_held_thumb_after_lift_keeps_setting_and_leaves_end_value_for_fresh_edits() {
+    for transparent in [false, true] {
+        for after_pub in [false, true] {
+            let label = format!("transparent={transparent} after_pub={after_pub}");
+            let setup = || {
+                let mut s = make_even_pen_session(false);
+                s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+                if transparent {
+                    invoke(&mut s, CommandId::EditLastStroke);
+                    s.dispatch(UiAction::SetBrushSize { value: 60.0 }).unwrap();
+                    pen_at_time(&mut s, 1, PenPhase::Down, [40.0, 200.0], 1_000_000);
+                    pen_at_time(&mut s, 2, PenPhase::Move, [360.0, 200.0], 2_000_000);
+                    pen_at_time(&mut s, 3, PenPhase::Up, [360.0, 200.0], 3_000_000);
+                    live_frame(&mut s, 5_000_000);
+                    live_frame(&mut s, 6_000_000);
+                    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
+                    s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+                    invoke(&mut s, CommandId::EditLastStroke);
+                }
+                s.brush_history = Default::default();
+                press_setting(&mut s, 300, "size");
+                pen_at_time(&mut s, 10, PenPhase::Down, [60.0, 200.0], 10_000_000);
+                pen_at_time(&mut s, 11, PenPhase::Move, [140.0, 200.0], 20_000_000);
+                move_setting(&mut s, 300, "size", 24.0);
+                pen_at_time(&mut s, 12, PenPhase::Move, [200.0, 200.0], 30_000_000);
+                pen_at_time(&mut s, 13, PenPhase::Move, [240.0, 200.0], 35_000_000);
+                move_setting(&mut s, 300, "size", 8.0);
+                pen_at_time(&mut s, 14, PenPhase::Move, [320.0, 200.0], 40_000_000);
+                pen_at_time(&mut s, 15, PenPhase::Up, [340.0, 200.0], 50_000_000);
+                if after_pub {
+                    live_frame(&mut s, 70_000_000);
+                    live_frame(&mut s, 86_000_000);
+                }
+                let settles = s.engine.backend().live_settle_submits;
+                move_setting(&mut s, 300, "size", 12.0);
+                release_setting(&mut s, 300, "size", Some(12.0));
+                live_frame(&mut s, 110_000_000);
+                live_frame(&mut s, 126_000_000);
+                assert_eq!(s.engine.backend().live_settle_submits, settles, "{label}: moving held thumb leaves line alone");
+                assert_shown(&s, "size", 12.0, &label);
+                assert_line(&s, "size", 8.0, &label);
+                s
+            };
+
+            let mut next_run = setup();
+            next_run.engine.backend_mut().recorded_dabs.clear();
+            pen_at_time(&mut next_run, 20, PenPhase::Down, [60.0, 320.0], 200_000_000);
+            pen_at_time(&mut next_run, 21, PenPhase::Move, [200.0, 320.0], 210_000_000);
+            pen_at_time(&mut next_run, 22, PenPhase::Up, [260.0, 320.0], 220_000_000);
+            live_frame(&mut next_run, 240_000_000);
+            let next_dabs = &next_run.engine.backend().recorded_dabs;
+            assert!((dab_sample_diameter(next_dabs, 0.05) - 12.0).abs() < 0.6, "{label}: next Down uses 12");
+            assert!((dab_sample_diameter(next_dabs, 0.95) - 12.0).abs() < 0.6, "{label}: next stroke ends at 12");
+
+            let mut edit_run = setup();
+            press_setting(&mut edit_run, 301, "size");
+            release_setting(&mut edit_run, 301, "size", Some(18.0));
+            edit_run.engine.backend_mut().recorded_dabs.clear();
+            drain_live_settle(&mut edit_run, 200_000_000);
+            let d18 = edit_run.engine.backend().recorded_dabs.clone();
+            let (a18, m18, b18) = (dab_sample_diameter(&d18, 0.05), dab_sample_diameter(&d18, 0.55), dab_sample_diameter(&d18, 0.95));
+            assert!((a18 - 18.0).abs() < 0.8 && (m18 - 54.0).abs() < 1.2 && (b18 - 18.0).abs() < 0.8,
+                "{label}: fresh 18 gives 18->54->18, got ({a18}, {m18}, {b18})");
+
+            press_setting(&mut edit_run, 302, "size");
+            release_setting(&mut edit_run, 302, "size", Some(8.0));
+            edit_run.engine.backend_mut().recorded_dabs.clear();
+            drain_live_settle(&mut edit_run, 320_000_000);
+            let d8 = edit_run.engine.backend().recorded_dabs.clone();
+            let (a8, m8, b8) = (dab_sample_diameter(&d8, 0.05), dab_sample_diameter(&d8, 0.55), dab_sample_diameter(&d8, 0.95));
+            assert!((a8 - 8.0).abs() < 0.6 && (m8 - 24.0).abs() < 0.8 && (b8 - 8.0).abs() < 0.6,
+                "{label}: return to 8 restores 8->24->8, got ({a8}, {m8}, {b8})");
+        }
+    }
+}
+
+#[test]
+fn edit_last_stroke_held_thumb_cancel_and_explicit_drawing_only_return() {
+    {
+        let mut s = make_even_pen_session(false);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        press_setting(&mut s, 310, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [160.0, 200.0], 20_000_000);
+        move_setting(&mut s, 310, "size", 24.0);
+        pen_at_time(&mut s, 3, PenPhase::Move, [280.0, 200.0], 30_000_000);
+        pen_at_time(&mut s, 4, PenPhase::Up, [320.0, 200.0], 40_000_000);
+        live_frame(&mut s, 60_000_000);
+        live_frame(&mut s, 76_000_000);
+        let settles = s.engine.backend().live_settle_submits;
+        assert!(s.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(310))).unwrap().control_admitted);
+        live_frame(&mut s, 92_000_000);
+        assert_eq!(s.engine.backend().live_settle_submits, settles);
+        assert_shown(&s, "size", 8.0, "post-Up cancel restores setting to 8");
+        assert_line(&s, "size", 24.0, "post-Up cancel leaves 8->24 drawn");
+
+        press_setting(&mut s, 311, "size");
+        release_setting(&mut s, 311, "size", Some(12.0));
+        s.engine.backend_mut().recorded_dabs.clear();
+        drain_live_settle(&mut s, 140_000_000);
+        let d12 = &s.engine.backend().recorded_dabs;
+        let (a12, b12) = (dab_sample_diameter(d12, 0.05), dab_sample_diameter(d12, 0.95));
+        assert!((a12 - 4.0).abs() < 0.6 && (b12 - 12.0).abs() < 0.6, "fresh 12 gives 4->12, got ({a12}, {b12})");
+    }
+
+    {
+        let mut s = make_even_pen_session(false);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        press_setting(&mut s, 312, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [160.0, 200.0], 20_000_000);
+        move_setting(&mut s, 312, "size", 24.0);
+        pen_at_time(&mut s, 3, PenPhase::Move, [240.0, 200.0], 30_000_000);
+        assert!(s.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(312))).unwrap().control_admitted);
+        pen_at_time(&mut s, 4, PenPhase::Move, [300.0, 200.0], 40_000_000);
+        pen_at_time(&mut s, 5, PenPhase::Up, [320.0, 200.0], 50_000_000);
+        live_frame(&mut s, 70_000_000);
+        live_frame(&mut s, 86_000_000);
+        assert_shown(&s, "size", 8.0, "pre-Up cancel restores 8");
+        assert_line(&s, "size", 8.0, "pre-Up cancel gives ordered Up 8");
+    }
+
+    {
+        let mut s = make_even_pen_session(false);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        press_setting(&mut s, 313, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [140.0, 200.0], 20_000_000);
+        move_setting(&mut s, 313, "size", 24.0);
+        pen_at_time(&mut s, 3, PenPhase::Move, [220.0, 200.0], 30_000_000);
+        move_setting(&mut s, 313, "size", 8.0);
+        pen_at_time(&mut s, 4, PenPhase::Move, [300.0, 200.0], 40_000_000);
+        pen_at_time(&mut s, 5, PenPhase::Up, [340.0, 200.0], 50_000_000);
+        live_frame(&mut s, 70_000_000);
+        live_frame(&mut s, 86_000_000);
+        move_setting(&mut s, 313, "size", 12.0);
+        release_setting(&mut s, 313, "size", Some(12.0));
+        live_frame(&mut s, 102_000_000);
+        s.brush_history = Default::default();
+        let settles = s.engine.backend().live_settle_submits;
+
+        press_setting(&mut s, 314, "size");
+        move_setting(&mut s, 314, "size", 20.0);
+        move_setting(&mut s, 314, "size", 12.0);
+        release_setting(&mut s, 314, "size", Some(12.0));
+        s.engine.backend_mut().recorded_dabs.clear();
+        drain_live_settle(&mut s, 160_000_000);
+        assert_eq!(s.engine.backend().live_settle_submits, settles + 1);
+        assert!(!s.brush_history.can(false), "explicit 12 is drawing-only");
+        let d12 = &s.engine.backend().recorded_dabs;
+        let (a12, m12, b12) = (dab_sample_diameter(d12, 0.05), dab_sample_diameter(d12, 0.55), dab_sample_diameter(d12, 0.95));
+        assert!((a12 - 12.0).abs() < 0.8 && (m12 - 36.0).abs() < 1.0 && (b12 - 12.0).abs() < 0.8,
+            "explicit 12 gives 12->36->12, got ({a12}, {m12}, {b12})");
+    }
+}
+
+#[test]
+fn edit_last_stroke_flow_piecewise_map_recovers_after_clipping_and_matches_next_line() {
+    {
+        let mut s = make_even_pen_session(false);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 20.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        press_setting(&mut s, 320, "flow");
+        pen_at_time(&mut s, 1, PenPhase::Down, [100.0, 400.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [260.0, 400.0], 20_000_000);
+        move_setting(&mut s, 320, "flow", 0.7);
+        pen_at_time(&mut s, 3, PenPhase::Move, [300.0, 400.0], 30_000_000);
+        pen_at_time(&mut s, 4, PenPhase::Move, [520.0, 400.0], 40_000_000);
+        move_setting(&mut s, 320, "flow", 0.4);
+        pen_at_time(&mut s, 5, PenPhase::Move, [560.0, 400.0], 50_000_000);
+        pen_at_time(&mut s, 6, PenPhase::Move, [780.0, 400.0], 60_000_000);
+        pen_at_time(&mut s, 7, PenPhase::Up, [800.0, 400.0], 70_000_000);
+        release_setting(&mut s, 320, "flow", Some(0.4));
+        live_frame(&mut s, 90_000_000);
+        live_frame(&mut s, 106_000_000);
+
+        for (idx, (req, exp)) in [(0.7, [1.0, 0.85, 0.7]), (1.0, [1.0, 1.0, 1.0]), (0.4, [1.0, 0.7, 0.4])].into_iter().enumerate() {
+            press_setting(&mut s, 321 + idx as u64, "flow");
+            release_setting(&mut s, 321 + idx as u64, "flow", Some(req));
+            s.engine.backend_mut().recorded_dabs.clear();
+            drain_live_settle(&mut s, 160_000_000 + idx as u64 * 120_000_000);
+            let dabs = &s.engine.backend().recorded_dabs;
+            let (f0, f1, f2) = (dab_sample_flow(dabs, 0.05), dab_sample_flow(dabs, 0.50), dab_sample_flow(dabs, 0.95));
+            assert!((f0 - exp[0]).abs() < 1e-2 && (f1 - exp[1]).abs() < 1e-2 && (f2 - exp[2]).abs() < 1e-2,
+                "req={req}: got ({f0}, {f1}, {f2}) expected {exp:?}");
+        }
+    }
+
+    {
+        let mut s = make_even_pen_session(false);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 20.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        press_setting(&mut s, 330, "flow");
+        pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [160.0, 200.0], 20_000_000);
+        move_setting(&mut s, 330, "flow", 0.41);
+        pen_at_time(&mut s, 3, PenPhase::Move, [260.0, 200.0], 30_000_000);
+        pen_at_time(&mut s, 4, PenPhase::Up, [300.0, 200.0], 40_000_000);
+        release_setting(&mut s, 330, "flow", Some(0.41));
+        live_frame(&mut s, 60_000_000);
+        live_frame(&mut s, 76_000_000);
+        press_setting(&mut s, 331, "flow");
+        release_setting(&mut s, 331, "flow", Some(0.20));
+        s.engine.backend_mut().recorded_dabs.clear();
+        drain_live_settle(&mut s, 120_000_000);
+        let dabs = &s.engine.backend().recorded_dabs;
+        let expected_start = 0.20 / 0.41;
+        assert!((dab_sample_flow(dabs, 0.05) - expected_start).abs() < 1e-2, "100->48.78%, got {}", dab_sample_flow(dabs, 0.05));
+        assert!((dab_sample_flow(dabs, 0.95) - 0.20).abs() < 1e-2, "41->20%, got {}", dab_sample_flow(dabs, 0.95));
+
+        s.engine.backend_mut().recorded_dabs.clear();
+        pen_at_time(&mut s, 10, PenPhase::Down, [60.0, 320.0], 200_000_000);
+        pen_at_time(&mut s, 11, PenPhase::Move, [180.0, 320.0], 210_000_000);
+        pen_at_time(&mut s, 12, PenPhase::Up, [220.0, 320.0], 220_000_000);
+        live_frame(&mut s, 240_000_000);
+        assert!((dab_sample_flow(&s.engine.backend().recorded_dabs, 0.05) - 0.20).abs() < 1e-2, "next line starts at 20%");
+    }
+}
+
+#[test]
+fn edit_last_stroke_refusal_retry_borrowed_eraser_late_up_and_hog_flat_end_value() {
+    let gpen = DefaultBrushPreset::GPen as u32;
+
+    {
+        let mut s = make_even_pen_session(false);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        press_setting(&mut s, 400, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [140.0, 200.0], 20_000_000);
+        move_setting(&mut s, 400, "size", 24.0);
+        pen_at_time(&mut s, 3, PenPhase::Move, [220.0, 200.0], 30_000_000);
+        move_setting(&mut s, 400, "size", 8.0);
+        pen_at_time(&mut s, 4, PenPhase::Move, [300.0, 200.0], 40_000_000);
+        pen_at_time(&mut s, 5, PenPhase::Up, [340.0, 200.0], 50_000_000);
+        release_setting(&mut s, 400, "size", Some(8.0));
+        live_frame(&mut s, 70_000_000);
+        live_frame(&mut s, 86_000_000);
+
+        s.engine.backend_mut().hold_captures = true;
+        press_setting(&mut s, 401, "size");
+        release_setting(&mut s, 401, "size", Some(24.0));
+        let now = run_until_settle_is_held(&mut s, 120_000_000);
+        answer_held_settle(&mut s, false);
+        drain_live_settle(&mut s, now);
+        assert_shown(&s, "size", 24.0, "refusal keeps 24 visible");
+        assert_line(&s, "size", 8.0, "refusal keeps 8 drawn");
+
+        s.brush_history = Default::default();
+        let settles = s.engine.backend().live_settle_submits;
+        press_setting(&mut s, 402, "size");
+        move_setting(&mut s, 402, "size", 30.0);
+        move_setting(&mut s, 402, "size", 24.0);
+        release_setting(&mut s, 402, "size", Some(24.0));
+        s.engine.backend_mut().recorded_dabs.clear();
+        drain_live_settle(&mut s, now + 120_000_000);
+        assert_eq!(s.engine.backend().live_settle_submits, settles + 1);
+        assert!(!s.brush_history.can(false), "retrying 24 after refusal is drawing-only");
+        let d24 = &s.engine.backend().recorded_dabs;
+        let (a24, m24, b24) = (dab_sample_diameter(d24, 0.05), dab_sample_diameter(d24, 0.55), dab_sample_diameter(d24, 0.95));
+        assert!((a24 - 24.0).abs() < 0.8 && (m24 - 72.0).abs() < 1.2 && (b24 - 24.0).abs() < 0.8,
+            "retry 24 gives 24->72->24, got ({a24}, {m24}, {b24})");
+    }
+
+    {
+        let make_borrowed_eraser = || {
+            let mut s = session(Platform::Gtk);
+            s.select_brush_preserving_recent(gpen, false).unwrap();
+            s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 }).unwrap();
+            s.dispatch(UiAction::SetToolSetting { id: "opacity@pressure".into(), value: 0.0 }).unwrap();
+            s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+            s.dispatch(UiAction::SetBrushSize { value: 12.0 }).unwrap();
+            s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+            invoke(&mut s, CommandId::Eraser);
+            s.select_brush_preserving_recent(gpen, true).unwrap();
+            s.dispatch(UiAction::SetBrushSize { value: 48.0 }).unwrap();
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+            invoke(&mut s, CommandId::EditLastStroke);
+            s.brush_history = Default::default();
+            press_setting(&mut s, 410, "size");
+            pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+            pen_at_time(&mut s, 2, PenPhase::Move, [160.0, 200.0], 20_000_000);
+            move_setting(&mut s, 410, "size", 16.0);
+            pen_at_time(&mut s, 3, PenPhase::Move, [280.0, 200.0], 30_000_000);
+            pen_at_time(&mut s, 4, PenPhase::Up, [320.0, 200.0], 40_000_000);
+            live_frame(&mut s, 60_000_000);
+            live_frame(&mut s, 76_000_000);
+            move_setting(&mut s, 410, "size", 24.0);
+            release_setting(&mut s, 410, "size", Some(24.0));
+            live_frame(&mut s, 92_000_000);
+            s.brush_history = Default::default();
+            assert_shown(&s, "size", 24.0, "borrowed eraser held to 24");
+            assert_line(&s, "size", 16.0, "borrowed eraser ended at 16");
+            s
+        };
+
+        let mut s_next_er = make_borrowed_eraser();
+        s_next_er.engine.backend_mut().recorded_dabs.clear();
+        pen_at_time(&mut s_next_er, 20, PenPhase::Down, [60.0, 320.0], 200_000_000);
+        pen_at_time(&mut s_next_er, 21, PenPhase::Move, [200.0, 320.0], 210_000_000);
+        pen_at_time(&mut s_next_er, 22, PenPhase::Up, [260.0, 320.0], 220_000_000);
+        live_frame(&mut s_next_er, 240_000_000);
+        assert!((dab_sample_diameter(&s_next_er.engine.backend().recorded_dabs, 0.05) - 24.0).abs() < 0.8, "untouched next eraser starts at 24");
+
+        let mut s = make_borrowed_eraser();
+        let blank_cp = {
+            let mut tmp = make_borrowed_eraser();
+            invoke(&mut tmp, CommandId::Undo);
+            tmp.engine.checkpoint()
+        };
+        press_setting(&mut s, 411, "size");
+        release_setting(&mut s, 411, "size", Some(36.0));
+        s.engine.backend_mut().recorded_dabs.clear();
+        drain_live_settle(&mut s, 140_000_000);
+        let d36 = &s.engine.backend().recorded_dabs;
+        assert!((dab_sample_diameter(d36, 0.05) - 108.0).abs() < 1.5 && (dab_sample_diameter(d36, 0.95) - 36.0).abs() < 0.8,
+            "borrowed eraser 36 gives 108->36, got ({}, {})", dab_sample_diameter(d36, 0.05), dab_sample_diameter(d36, 0.95));
+
+        s.engine.backend_mut().recorded_dabs.clear();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+        drain_live_settle(&mut s, 220_000_000);
+        let d24 = &s.engine.backend().recorded_dabs;
+        assert!((dab_sample_diameter(d24, 0.05) - 72.0).abs() < 1.2 && (dab_sample_diameter(d24, 0.95) - 24.0).abs() < 0.8,
+            "borrowed eraser Undo gives 72->24, got ({}, {})", dab_sample_diameter(d24, 0.05), dab_sample_diameter(d24, 0.95));
+
+        s.engine.backend_mut().recorded_dabs.clear();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo }).unwrap();
+        drain_live_settle(&mut s, 300_000_000);
+        let d36b = &s.engine.backend().recorded_dabs;
+        assert!((dab_sample_diameter(d36b, 0.05) - 108.0).abs() < 1.5 && (dab_sample_diameter(d36b, 0.95) - 36.0).abs() < 0.8);
+
+        let settles_cancel = s.engine.backend().live_settle_submits;
+        press_setting(&mut s, 412, "size");
+        move_setting(&mut s, 412, "size", 60.0);
+        live_frame(&mut s, 340_000_000);
+        assert!(s.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(412))).unwrap().control_admitted);
+        drain_live_settle(&mut s, 360_000_000);
+        assert_eq!(s.engine.backend().live_settle_submits, settles_cancel);
+        assert_shown(&s, "size", 36.0, "cancel restores 36");
+        assert_line(&s, "size", 36.0, "cancel keeps 36 drawn");
+
+        s.engine.backend_mut().recorded_dabs.clear();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size".into() } }).unwrap();
+        drain_live_settle(&mut s, 420_000_000);
+        let d18 = &s.engine.backend().recorded_dabs;
+        assert!((dab_sample_diameter(d18, 0.05) - 54.0).abs() < 1.0 && (dab_sample_diameter(d18, 0.95) - 18.0).abs() < 0.8,
+            "borrowed eraser Reset gives 54->18, got ({}, {})", dab_sample_diameter(d18, 0.05), dab_sample_diameter(d18, 0.95));
+        assert!((s.tools.brush_in_for(gpen, layer_core::color::RgbSpace::Srgb, false).unwrap().diameter - 12.0).abs() < 1e-3, "pen stays 12");
+
+        let cp_final = s.engine.checkpoint();
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.checkpoint(), blank_cp);
+        assert_shown(&s, "size", 18.0, "drawing Undo leaves eraser at 18");
+        invoke(&mut s, CommandId::Redo);
+        assert_eq!(s.engine.checkpoint(), cp_final);
+        assert_shown(&s, "size", 18.0, "drawing Redo leaves eraser at 18");
+
+        s.engine.backend_mut().recorded_dabs.clear();
+        pen_at_time(&mut s, 30, PenPhase::Down, [60.0, 340.0], 500_000_000);
+        pen_at_time(&mut s, 31, PenPhase::Move, [200.0, 340.0], 510_000_000);
+        pen_at_time(&mut s, 32, PenPhase::Up, [260.0, 340.0], 520_000_000);
+        live_frame(&mut s, 540_000_000);
+        assert!((dab_sample_diameter(&s.engine.backend().recorded_dabs, 0.05) - 18.0).abs() < 0.8, "next eraser stroke uses 18");
+
+        invoke(&mut s, CommandId::DrawingBrush);
+        assert_eq!(s.state.brush.preset, gpen);
+        assert!(!s.is_erasing());
+        s.engine.backend_mut().recorded_dabs.clear();
+        pen_at_time(&mut s, 40, PenPhase::Down, [60.0, 400.0], 600_000_000);
+        pen_at_time(&mut s, 41, PenPhase::Move, [200.0, 400.0], 610_000_000);
+        pen_at_time(&mut s, 42, PenPhase::Up, [260.0, 400.0], 620_000_000);
+        live_frame(&mut s, 640_000_000);
+        assert!((dab_sample_diameter(&s.engine.backend().recorded_dabs, 0.05) - 12.0).abs() < 0.8, "next pen stroke uses 12");
+    }
+
+    {
+        let mut base = make_even_pen_session(false);
+        base.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        base.engine.backend_mut().recorded_dabs.clear();
+        pen_at_time(&mut base, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+        pen_at_time(&mut base, 2, PenPhase::Move, [220.0, 200.0], 20_000_000);
+        pen_at_time(&mut base, 3, PenPhase::Up, [220.0, 200.0], 30_000_000);
+        live_frame(&mut base, 50_000_000);
+        live_frame(&mut base, 66_000_000);
+        let base_dabs = base.engine.backend().recorded_dabs.clone();
+
+        let mut s = make_even_pen_session(false);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.engine.backend_mut().recorded_dabs.clear();
+        press_setting(&mut s, 420, "size");
+        pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [220.0, 200.0], 20_000_000);
+        move_setting(&mut s, 420, "size", 12.0);
+        pen_at_time(&mut s, 3, PenPhase::Up, [220.0, 200.0], 30_000_000);
+        release_setting(&mut s, 420, "size", Some(12.0));
+        live_frame(&mut s, 50_000_000);
+        live_frame(&mut s, 66_000_000);
+        assert_eq!(s.engine.backend().recorded_dabs, base_dabs, "late Up adds no new print");
+        assert_line(&s, "size", 12.0, "late Up sets reference to 12");
+        assert_shown(&s, "size", 12.0, "late Up shows 12");
+
+        press_setting(&mut s, 421, "size");
+        release_setting(&mut s, 421, "size", Some(18.0));
+        s.engine.backend_mut().recorded_dabs.clear();
+        drain_live_settle(&mut s, 120_000_000);
+        let d18 = &s.engine.backend().recorded_dabs;
+        assert!((dab_sample_diameter(d18, 0.05) - 12.0).abs() < 0.6 && (dab_sample_diameter(d18, 0.95) - 12.0).abs() < 0.6,
+            "late Up 12 on constant 8 requested at 18 gives 12");
+    }
+
+    {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::HogFlat as u32).unwrap();
+        let _ = s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 });
+        let _ = s.dispatch(UiAction::SetToolSetting { id: "opacity@pressure".into(), value: 0.0 });
+        let _ = s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 });
+        s.dispatch(UiAction::SetBrushSize { value: 16.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 0.6 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        invoke(&mut s, CommandId::EditLastStroke);
+        press_setting(&mut s, 430, "flow");
+        pen_at_time(&mut s, 1, PenPhase::Down, [40.0, 200.0], 10_000_000);
+        pen_at_time(&mut s, 2, PenPhase::Move, [80.0, 200.0], 20_000_000);
+        move_setting(&mut s, 430, "flow", 0.8);
+        pen_at_time(&mut s, 3, PenPhase::Move, [140.0, 200.0], 25_000_000);
+        pen_at_time(&mut s, 4, PenPhase::Move, [200.0, 200.0], 30_000_000);
+        move_setting(&mut s, 430, "flow", 0.0);
+        pen_at_time(&mut s, 5, PenPhase::Move, [210.0, 200.0], 40_000_000);
+        move_setting(&mut s, 430, "flow", 0.7);
+        pen_at_time(&mut s, 6, PenPhase::Move, [280.0, 200.0], 50_000_000);
+        pen_at_time(&mut s, 7, PenPhase::Up, [320.0, 200.0], 60_000_000);
+        let mut now = 80_000_000;
+        for _ in 0..16 {
+            live_frame(&mut s, now);
+            now += 16_000_000;
+            if matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }) { break; }
+        }
+        assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+        move_setting(&mut s, 430, "flow", 0.6);
+        release_setting(&mut s, 430, "flow", Some(0.6));
+        live_frame(&mut s, now);
+        assert_shown(&s, "flow", 0.6, "Hog Flat slider stays at 60%");
+        assert_line(&s, "flow", 0.7, "Hog Flat line ended at 70%");
+
+        assert_eq!(
+            s.engine.settle_last_stroke(layer_engine::LiveBrushEdit::ink_color(false, [0.1, 0.2, 0.9])),
+            layer_engine::LiveEditSubmitResult::Accepted,
+        );
+        s.engine.backend_mut().recorded_dabs.clear();
+        drain_live_settle(&mut s, now + 40_000_000);
+        let recolor_main: Vec<_> = s.engine.backend().recorded_dabs.iter().filter(|d| !d.is_second_tip()).collect();
+        assert!(recolor_main.iter().any(|d| d.live.run_start), "recolor preserves zero gap");
+        let rec_peak = recolor_main.iter().filter_map(|d| d.live.base_strength()).fold(0.0_f32, f32::max);
+        let rec_end = recolor_main.last().unwrap().live.base_strength().unwrap();
+        assert!((rec_peak - 0.8).abs() < 1e-3 && (rec_end - 0.7).abs() < 1e-3, "recolor preserves 80% span and 70% end, got peak={rec_peak} end={rec_end}");
+        assert_shown(&s, "flow", 0.6, "recolor leaves Strength slider at 60%");
+
+        press_setting(&mut s, 431, "size");
+        release_setting(&mut s, 431, "size", Some(32.0));
+        s.engine.backend_mut().recorded_dabs.clear();
+        drain_live_settle(&mut s, now + 200_000_000);
+        let size_main: Vec<_> = s.engine.backend().recorded_dabs.iter().filter(|d| !d.is_second_tip()).collect();
+        assert!(size_main.iter().any(|d| d.live.run_start), "Size edit preserves zero gap");
+        let sz_peak = size_main.iter().filter_map(|d| d.live.base_strength()).fold(0.0_f32, f32::max);
+        let sz_end = size_main.last().unwrap().live.base_strength().unwrap();
+        assert!((sz_peak - 0.8).abs() < 1e-3 && (sz_end - 0.7).abs() < 1e-3, "Size edit preserves 80% span and 70% end, got peak={sz_peak} end={sz_end}");
+        assert_shown(&s, "flow", 0.6, "Size edit leaves Strength slider at 60%");
+    }
+}
+
+#[test]
+fn edit_last_stroke_cutoff_strength_waits_for_next_stroke_and_fresh_edit_scales() {
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::Airbrush as u32).unwrap();
+    let _ = s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 });
+    let _ = s.dispatch(UiAction::SetToolSetting { id: "flow@pressure".into(), value: 0.0 });
+    let _ = s.dispatch(UiAction::SetToolSetting { id: "opacity@pressure".into(), value: 0.0 });
+    s.dispatch(UiAction::SetToolSetting { id: "overlap".into(), value: 1.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "alpha_threshold".into(), value: 0.3 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "timed_emission".into(), value: 0.0 }).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 24.0 }).unwrap();
+    s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    invoke(&mut s, CommandId::EditLastStroke);
+    assert!(s.engine.configured_brush().has_strength_scaled_cutoff());
+
+    s.engine.backend_mut().recorded_dabs.clear();
+    press_setting(&mut s, 500, "flow");
+    pen_at_time(&mut s, 1, PenPhase::Down, [60.0, 200.0], 10_000_000);
+    move_setting(&mut s, 500, "flow", 0.5);
+    pen_at_time(&mut s, 2, PenPhase::Move, [180.0, 200.0], 20_000_000);
+    pen_at_time(&mut s, 3, PenPhase::Up, [260.0, 200.0], 30_000_000);
+    live_frame(&mut s, 50_000_000);
+    live_frame(&mut s, 66_000_000);
+    let orig_dabs = s.engine.backend().recorded_dabs.clone();
+    assert!(!orig_dabs.is_empty());
+    assert!(orig_dabs.iter().all(|d| (d.flow - 1.0).abs() < 1e-3), "painted at 100%");
+    release_setting(&mut s, 500, "flow", Some(0.5));
+    live_frame(&mut s, 82_000_000);
+    assert_shown(&s, "flow", 0.5, "slider shows 50% after lift");
+    assert_line(&s, "flow", 1.0, "line keeps 100% end flow");
+
+    press_setting(&mut s, 501, "flow");
+    move_setting(&mut s, 501, "flow", 0.75);
+    release_setting(&mut s, 501, "flow", Some(0.75));
+    s.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut s, 120_000_000);
+    let d75 = s.engine.backend().recorded_dabs.clone();
+    assert!(!d75.is_empty());
+    assert!(d75.iter().all(|d| (d.flow - 0.75).abs() < 1e-3), "fresh 75% scales whole line to 75%");
+    assert_shown(&s, "flow", 0.75, "slider shows 75%");
+
+    press_setting(&mut s, 502, "flow");
+    move_setting(&mut s, 502, "flow", 1.0);
+    release_setting(&mut s, 502, "flow", Some(1.0));
+    s.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut s, 260_000_000);
+    assert_eq!(s.engine.backend().recorded_dabs, orig_dabs, "returning to 100% restores original dabs");
 }

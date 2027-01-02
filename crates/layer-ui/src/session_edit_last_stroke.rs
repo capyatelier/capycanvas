@@ -44,7 +44,7 @@ impl SettingStart {
 
 pub(crate) enum SettingEditKind {
     LiveBrush {
-        preset: u32, erasing: bool, before_value: f32, shown_value: f32, requested_value: Option<f32>,
+        preset: u32, erasing: bool, before_value: f32, requested_value: Option<f32>,
         before_values: Box<crate::brush_settings::BrushValues>, target_generation: Option<u64>, engine_gesture_id: u64,
     },
     Brush(Box<BrushSettingPreview>),
@@ -94,7 +94,6 @@ pub(super) struct EditLastStrokeSession {
     pub last_outlined_generation: Option<u64>,
     pub contact_generation: u64,
     pub reported_too_long_generation: Option<u64>,
-    pub projection: [Option<f32>; 2],
     next_gesture_id: u64,
 }
 
@@ -460,6 +459,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             std::collections::BTreeSet::new()
         };
+        let size_and_flow = ["size", "flow"].map(|id| {
+            spec.edits.iter().rev().find(|(edited, _)| edited == id).map(|&(_, value)| value)
+        });
         let delta = LiveBrushDelta {
             base_preset: self.state.brush.base,
             edits: spec.edits,
@@ -474,7 +476,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             own_overrides,
             resolved_curves: mapping_curves_from(configured),
         };
-        self.engine.settle_last_stroke(LiveBrushEdit::Apply(Box::new(move |accepted| delta.apply(accepted))));
+        let apply = Box::new(move |accepted: &BrushSnapshot| delta.apply(accepted));
+        let edit = if size_and_flow.iter().any(Option::is_some) {
+            LiveBrushEdit::Request { size_and_flow, apply }
+        } else {
+            LiveBrushEdit::Apply(apply)
+        };
+        self.engine.settle_last_stroke(edit);
     }
 
     pub(super) fn on_live_brush_settings_and_curves_edited(
@@ -638,40 +646,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
 
-    pub(crate) fn live_edit_peak_value(&self, id: &str) -> Option<f32> {
-        let ok = matches!(id, "size" | "flow") && self.edit_last_stroke.enabled
-            && self.engine.live_edit_preset_id() == Some(self.state.brush.preset)
-            && self.engine.live_edit_has_ink_profile();
+    pub(crate) fn live_edit_requested_value(&self, id: &str) -> Option<f32> {
+        let ok = matches!(id, "size" | "flow")
+            && self.edit_last_stroke.enabled
+            && self.engine.live_edit_preset_id() == Some(self.state.brush.preset);
         let [size, flow] = ok.then(|| self.engine.live_edit_requested_size_and_flow()).flatten()?;
         Some(if id == "size" { size } else { flow })
-    }
-
-    fn live_edit_projected_value(&self, id: &str) -> Option<f32> {
-        if let Some(edit) = self.controls.active_settings.iter().find(|e| e.setting_id == id) {
-            return match &edit.kind {
-                SettingEditKind::LiveBrush { shown_value, requested_value, .. } => Some(requested_value.unwrap_or(*shown_value)),
-                _ => None,
-            };
-        }
-        self.live_edit_peak_value(id)
-    }
-
-    pub(super) fn live_edit_projection(&self) -> [Option<f32>; 2] { ["size", "flow"].map(|id| self.live_edit_projected_value(id)) }
-
-    pub(crate) fn project_live_edit_settings(&self, controls: &mut [ToolSetting]) {
-        let flow_bound = ToolbarNumericBinding::BrushStrength.bound_setting(controls).is_some_and(|f| f.id == "flow");
-        for control in controls.iter_mut() {
-            if (control.id == "size" || (control.id == "flow" && flow_bound))
-                && let Some(value) = self.live_edit_projected_value(control.id)
-            {
-                control.value = value;
-            }
-        }
-    }
-
-    fn live_edit_projection_stale(&self) -> bool {
-        if self.layer_interaction.tool != LayerCanvasTool::Paint || self.cropping() || self.refining_edge() || self.operation.active() || self.finger_tool_borrowing() { return false; }
-        self.live_edit_projection() != self.edit_last_stroke.projection
     }
 
     fn live_brush_redraws(&self, setting_id: &str, before_value: f32, value: f32, target_generation: Option<u64>) -> bool {
@@ -1022,7 +1002,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let before_values = Box::new(self.tools.values(preset));
                 self.edit_last_stroke.outline = None;
                 if let Some(v) = initial_value { self.move_live_brush_edit(preset, &setting_id, before_value, v, target_generation, gid)?; }
-                (SettingEditKind::LiveBrush { preset, erasing, before_value, shown_value: shown.unwrap_or(before_value), requested_value: initial_value, before_values, target_generation, engine_gesture_id: gid }, self.changed(regions::BRUSH, true))
+                (SettingEditKind::LiveBrush { preset, erasing, before_value, requested_value: initial_value, before_values, target_generation, engine_gesture_id: gid }, self.changed(regions::BRUSH, true))
             } else {
                 let space = self.engine.document().composition().color.space;
                 let base_brush = self.prepared_brush_in_for(preset, space, erasing)?;
@@ -1167,7 +1147,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((preset, erasing, figure_outline, participated, writes, tip_link, err)) = brush_commit {
             if let Some(err) = err { let _ = self.sync_brush_preview_display(preset, erasing); self.refresh_commands(); return Err(err.into()); }
             if writes.is_empty() {
-                let mut r = if cleared_rail || self.live_edit_projection_stale() { regions::BRUSH } else { 0 };
+                let mut r = if cleared_rail { regions::BRUSH } else { 0 };
                 self.refresh_tools_inner(false);
                 if self.brush_settings.is_some() { self.refresh_brush_settings(); r |= regions::BRUSH; }
                 if self.refresh_commands() { r |= regions::COMMANDS; }
@@ -1388,11 +1368,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             changed |= regions::BRUSH;
         }
         if self.maybe_report_too_long() {
-            changed |= regions::BRUSH;
-        }
-        if self.live_edit_projection_stale() {
-            self.refresh_tools_inner(false);
-            self.refresh_brush_settings();
             changed |= regions::BRUSH;
         }
         if let Some(outline) = self.edit_last_stroke.outline {
