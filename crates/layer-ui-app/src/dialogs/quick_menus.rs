@@ -2001,10 +2001,9 @@ mod tests {
         let run_in_card = |m: &mut Mounted, text: &str, viewport, dark| {
             let card = m.hit(D::QuickMenuOpeners, FormTarget::Option(2)).expect("Pen button 2 card");
             let built = m.host.build_scene(viewport, 1.0, Some(dark), m.t + 1);
-            let run = built.scene.text_runs_in_view()
+            built.scene.text_runs_in_view()
                 .find(|(run, r)| run.text.as_ref() == text && r.x >= card.x - 0.5 && r.max_x() <= card.max_x() + 0.5)
-                .map(|(_, r)| (r.y - card.y, card.max_y() - r.max_y()));
-            run
+                .map(|(_, r)| (r.y - card.y, card.max_y() - r.max_y()))
         };
         for (platform, viewport) in [(Platform::Gtk, [1280.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
             for dark in [false, true] {
