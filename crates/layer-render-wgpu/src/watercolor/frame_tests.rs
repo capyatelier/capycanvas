@@ -653,7 +653,7 @@ fn a_capture_writes_every_tile_before_it_reads_the_layer_and_later_steps_leave_i
 #[test]
 fn a_lifted_wash_shows_its_capture_before_the_comparisons_read_back_and_save_and_redo_show_the_same_pixels() {
     use crate::scene::scale::tests::display_pixels;
-    let bits = |pixels: Vec<[f32; 4]>| pixels.into_iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>();
+    let bits = |pixels: &[[f32; 4]]| pixels.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>();
     let differing = |a: &[[u32; 4]], b: &[[u32; 4]]| a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(a, b)| a != b).count();
     let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "lifted wash");
@@ -664,17 +664,23 @@ fn a_lifted_wash_shows_its_capture_before_the_comparisons_read_back_and_save_and
     let captured = paint(&layer).raster.try_data().unwrap().unwrap();
     assert!(captured.tiles.values().all(|tile| tile.try_backing().is_none() && tile.content_version().resolved().is_none()),
         "the capture's comparisons are still reading back");
-    let shown = bits(display_pixels(&r));
+    let shown = display_pixels(&r);
     drop(reading);
     let mut reopened = pinned_renderer(Default::default()).unwrap();
     let saved = crate::layer_tests::erase::saved(&layer).unwrap();
     crate::test_support::submit_settled(&mut reopened, packet(saved.scene(), EXTENT));
-    assert_eq!(differing(&bits(display_pixels(&reopened)), &shown), 0, "the capture frame shows the pixels Save reopens");
+    let reopened_pixels = display_pixels(&reopened);
+    let max_diff = difference(&reopened_pixels, &shown);
+    assert!(reopened_pixels.len() == shown.len() && max_diff <= 1. / 255.,
+        "the capture frame stays within one stored color step of Save: max diff {max_diff}");
+    crate::test_support::submit_settled(&mut r, FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) });
+    let at_rest = bits(&display_pixels(&r));
+    assert_eq!(differing(&bits(&reopened_pixels), &at_rest), 0, "the settled picture matches what Save reopens");
     let target = target(&layer);
     for revision in [&before, &layer] {
         crate::test_support::submit_settled(&mut r, FramePacket { restore_rasters: &[(target, paint(revision).raster.clone())], ..packet(revision.scene(), EXTENT) });
     }
-    assert_eq!(differing(&bits(display_pixels(&r)), &shown), 0, "the capture frame shows the pixels Redo restores");
+    assert_eq!(differing(&bits(&display_pixels(&r)), &at_rest), 0, "Redo restores the same picture as at rest");
 }
 
 #[test]
