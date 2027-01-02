@@ -1,3 +1,4 @@
+use layer_core::{authored::SourceTarget, raster::{RasterData, RasterPlane, RasterTile, TILE_SIZE, TileBlob, TileKey}};
 use super::{BackendError, CanvasRenderer, DetachedWorker, Frame, FramePacket, LiveCandidatePresentation, MEMORY_REFUSED, Ordering, submit_frame};
 
 struct MemoryRefusal;
@@ -38,9 +39,18 @@ impl LoggedPacket {
 }
 
 fn back(frame: &Frame) {
-    for root in frame.pending_rasters.0.iter().map(|(root, _)| root).chain(frame.stamp_publication.iter().map(|(_, root)| root)) {
-        let _ = root.publish(Ok(Default::default()));
+    if let Some((target, stroke)) = &frame.stamp_publication {
+        let _ = stroke.publish(Ok(painted(*target, frame.scene.view().composition().color)));
     }
+    for (root, _) in &frame.pending_rasters.0 { let _ = root.publish(Ok(Default::default())); }
+}
+
+fn painted(target: SourceTarget, color: layer_core::color::DocumentColor) -> RasterData {
+    let plane = if matches!(target, SourceTarget::Coverage(_)) { RasterPlane::Mask } else { RasterPlane::Color };
+    let descriptor = plane.descriptor(color);
+    let pixels = vec![0xff; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
+    let tile = RasterTile::backed(TileBlob::encode(descriptor, &pixels).unwrap());
+    RasterData { tiles: [(TileKey { plane, coordinate: [0; 2] }, tile)].into_iter().collect(), watercolor: None }
 }
 
 impl DetachedWorker {
