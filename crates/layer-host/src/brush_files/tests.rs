@@ -316,6 +316,18 @@ fn a_photoshop_build_up_stroke_stays_within_the_opacity_of_its_stamps() {
 }
 
 #[test]
+fn a_photoshop_brush_that_draws_without_a_tail_starts_unsmoothed_unless_its_file_says_otherwise() {
+    let mixer = |name, options: Descriptor| photoshop_round(name).with("toolOptions", Value::Descriptor(options.with("wet", unit_f(b"#Prc", 45.0)).with("mix", unit_f(b"#Prc", 60.0))));
+    let smoothed = Descriptor::new("toolOptions").with("smoothing", Value::Boolean(true)).with("smoothingValue", unit_f(b"#Prc", 20.0));
+    let read = read_photoshop(&[photoshop_round("Plain"), mixer("Mixer", Descriptor::new("toolOptions")), mixer("Smoothed mixer", smoothed)]);
+    let painted = read.imported.pack.brushes.iter().map(|brush| brush.painted().unwrap());
+    let listed = read.manifest.brushes.iter().map(|brush| brush.to_snapshot().unwrap());
+    for (brush, expected) in painted.chain(listed).zip([(true, 0.1), (false, 0.0), (false, 0.2)].into_iter().cycle()) {
+        assert_eq!((layer_engine::shows_stroke_tail(&brush), brush.stabilization.strength), expected);
+    }
+}
+
+#[test]
 fn photoshop_controls_reach_the_pen_input_they_name_and_come_back_from_an_export() {
     let preset = |control| photoshop_round("Controlled")
         .with("useTipDynamics", Value::Boolean(true))
@@ -3259,6 +3271,7 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     ]);
     let sut = read_sut(&sut_db, "oil.sut", Some(300.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
     let sb = &sut.manifest.brushes[0];
+    assert_eq!(sut.imported.pack.brushes[0].painted().unwrap().stabilization.strength, 0.0);
     let mix = sb.to_snapshot().unwrap().wet_mix;
     assert_eq!((mix.average, sb.settings["overlap"]), (1.0, layer_core::BrushAccumulation::Flow as u8 as f32));
     assert!((sb.settings["blur"] - 0.30).abs() < 1e-5);

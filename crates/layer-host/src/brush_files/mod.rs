@@ -599,6 +599,9 @@ impl ReadBrushes {
         }
         let mut snapshot = brush.to_snapshot().map_err(|_| BrushImportRefusal::DamagedFile)?;
         adjust(&mut snapshot);
+        if !layer_engine::shows_stroke_tail(&snapshot) {
+            snapshot.stabilization.strength = *brush.settings.entry("smoothing_strength".into()).or_insert(0.0);
+        }
         let texture = snapshot.grain.as_ref().and_then(|grain| grain.texture.as_ref());
         let mut names = HashMap::new();
         for asset in snapshot.tip.assets().iter().chain(texture.filter(|asset| !is_builtin_paper_asset(&asset.0))) {
