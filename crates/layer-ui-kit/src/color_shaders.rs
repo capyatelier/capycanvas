@@ -1897,13 +1897,18 @@ pub(crate) mod gpu_tests {
         let (_, stage_cmds) = crate::components::capture([256.0, 280.0], |ctx| {
             stage.paint_picker(ctx, &theme, &colors, 1.0, colors.hdr_intensity(), Some([-2.0, 6.0]), crate::components::charts::ColorWheelHold { key: 0, hold: None });
         });
-        let marker_cmd = stage_cmds.iter().find(|cmd| matches!(cmd, DrawCmd::QuadSdf { shape: ShapeKind::Circle, .. })).expect("field marker");
-        if let DrawCmd::QuadSdf { fill, .. } = marker_cmd {
-            let marker_u8 = [fill[0], fill[1], fill[2]].map(|v| (v * 255.0).round() as u8);
-            for c in 0..3 {
-                assert!(marker_u8[c].abs_diff([253, 83, 62][c]) <= 1, "field marker={marker_u8:?}");
-                assert!(marker_u8[c].abs_diff(chip_px[c]) <= 1, "field marker={marker_u8:?} chip={chip_px:?}");
-            }
+        let wheel = stage.part(stage.layout.wheel);
+        let geometry = layer_ui::ColorWheelGeometry::new(wheel.width).unwrap();
+        let (spot, radius) = (colors.wheel_marker(&geometry), geometry.marker_radius());
+        let marker = Rect::new(wheel.x + spot[0] - radius, wheel.y + spot[1] - radius, radius * 2.0, radius * 2.0);
+        let fill = stage_cmds.iter().find_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, fill, .. } if *rect == marker => Some(*fill),
+            _ => None,
+        }).expect("field marker");
+        let marker_u8 = [fill[0], fill[1], fill[2]].map(|v| (v * 255.0).round() as u8);
+        for c in 0..3 {
+            assert!(marker_u8[c].abs_diff([253, 83, 62][c]) <= 1, "field marker={marker_u8:?}");
+            assert!(marker_u8[c].abs_diff(chip_px[c]) <= 1, "field marker={marker_u8:?} chip={chip_px:?}");
         }
         let arc_cmd = stage_cmds.iter().find(|cmd| is_color_control_cmd(cmd, ColorControlKind::HdrArc)).expect("arc cmd");
         let DrawCmd::Custom(arc_draw) = arc_cmd else { unreachable!() };
