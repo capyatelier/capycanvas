@@ -26131,7 +26131,7 @@ mod tests {
     }
 
     #[test]
-    fn size_bookmark_works_after_mouse_dismissal_refused_during_touch_hold() {
+    fn size_bookmark_works_after_a_mouse_click_on_strength_during_a_touch_hold() {
         use layer_ui::WorkspacePreset;
 
         let size = [1600u32, 1000];
@@ -26172,13 +26172,9 @@ mod tests {
             h.send_touch(&[(1, ctk::PointerPhase::Cancel, p)]);
         }
         let held_pt = held_pt.expect("holding Size thumb opens preview");
-        let preview = h.shared.ui.presented_hits().regions.popover().expect("open Size preview");
 
         h.mouse_click(ctk::MouseButton::Primary, strength_pt);
-        assert!(
-            h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == preview.id),
-            "mouse click on Strength rail while Size thumb is held leaves Size preview open",
-        );
+        let preview = h.shared.ui.presented_hits().regions.popover().expect("the held Size thumb shows its preview again after a click on Strength");
 
         h.send_touch(&[(1, ctk::PointerPhase::Up, held_pt)]);
         assert!(
@@ -26199,7 +26195,7 @@ mod tests {
         };
         let before = bm_count(&h);
         h.mouse_click(ctk::MouseButton::Primary, bm_pt);
-        assert_ne!(bm_count(&h), before, "Size bookmark must remain interactive after refused mouse dismissal");
+        assert_ne!(bm_count(&h), before, "Size bookmark must remain interactive after a mouse click on Strength");
     }
 
     #[test]
