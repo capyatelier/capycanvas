@@ -20,7 +20,7 @@ struct Line {
     surface_length: f32,
     last_surface: [f32; 2],
     still_anchor: [f32; 2],
-    still_event_ns: u64,
+    still_event_ns: Option<u64>,
     still_frame_ns: Option<u64>,
     snapped: Option<(SnappedShapeSet, Stroke, Option<Arc<PathGeometry>>)>,
     snapped_shown: bool,
@@ -32,6 +32,7 @@ impl Line {
             && !self.stroke.ruler().is_some_and(|r| r.is_perspective() || r.is_curved())
             && self.surface_length >= SNAP_MIN_LENGTH_PX
     }
+    fn restart_hold(&mut self, time_ns: Option<u64>) { (self.still_anchor, self.still_event_ns, self.still_frame_ns) = (self.last_surface, time_ns, None); }
 }
 
 pub(super) struct RecentSnap {
@@ -481,7 +482,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     surface_length: 0.,
                     last_surface: surface,
                     still_anchor: surface,
-                    still_event_ns: event.timestamp_ns,
+                    still_event_ns: Some(event.timestamp_ns),
                     still_frame_ns: None,
                     snapped: None,
                     snapped_shown: false,
@@ -490,6 +491,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Move => {
                 let surface = [event.surface_position.x, event.surface_position.y];
                 let mut should_snap = false;
+                let held_control = self.vector_line_control_held();
                 if let Some(line) = &mut self.vector_lines.line {
                     if line.snapped.is_some() {
                         return Ok(());
@@ -498,12 +500,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     line.surface_length += step;
                     line.last_surface = surface;
                     let drift = (surface[0] - line.still_anchor[0]).hypot(surface[1] - line.still_anchor[1]);
-                    if drift > SNAP_STILL_RADIUS_PX {
-                        line.still_anchor = surface;
-                        line.still_event_ns = event.timestamp_ns;
-                        line.still_frame_ns = None;
+                    if held_control {
+                        line.restart_hold(None);
+                    } else if drift > SNAP_STILL_RADIUS_PX {
+                        line.restart_hold(Some(event.timestamp_ns));
                     } else if line.allows_shape_snap()
-                        && event.timestamp_ns.saturating_sub(line.still_event_ns) >= SNAP_HOLD_NS
+                        && event.timestamp_ns.saturating_sub(*line.still_event_ns.get_or_insert(event.timestamp_ns)) >= SNAP_HOLD_NS
                     {
                         should_snap = true;
                     }
@@ -564,8 +566,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.backend_mut().set_vector_preview(Some(preview));
         true
     }
+    pub(super) fn restart_vector_line_hold(&mut self) { if let Some(l) = self.vector_lines.line.as_mut().filter(|l| l.snapped.is_none()) { l.restart_hold(None); } }
+    fn vector_line_control_held(&self) -> bool {
+        let Some(meta) = self.live_stroke.map(|s| s.meta).filter(|m| m.vector == Some(deferred_edits::VectorInk::Line)) else { return false };
+        self.held_edits().into_iter().filter(|e| e.id.is_none_or(|id| !self.deferred_contact_ended(id))).map(|e| e.places)
+            .chain(self.open_queued_downs().into_iter().map(|(_, _, p)| p))
+            .any(|places| meta.accepts_place(places))
+    }
     pub(super) fn snap_held_vector_line(&mut self, held_until_ns: u64) {
+        if self.live_stroke.is_some_and(|s| s.meta.vector == Some(deferred_edits::VectorInk::Line) && self.has_queued_pen_end(s.key.0)) { return; }
+        let held_control = self.vector_line_control_held();
         let should_snap = self.vector_lines.line.as_mut().is_some_and(|line| {
+            if held_control { if line.snapped.is_none() { line.restart_hold(None); } return false; }
             if !line.allows_shape_snap() {
                 return false;
             }

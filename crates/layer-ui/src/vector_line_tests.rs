@@ -6806,3 +6806,278 @@ fn vector_line_keeps_panel_primary_and_ignores_tip_controls() {
         assert!(moved.state.notice.is_some());
     }
 }
+
+#[test]
+fn vector_line_hold_snap_pauses_while_line_control_held() {
+    use crate::control_offers::EditPlaces;
+
+    let step_frame = |s: &mut UiSession<Recorder>, ms: u64| {
+        let t = (1_000 + ms) * 1_000_000;
+        s.input_complete_until(t);
+        s.frame(t, t).unwrap();
+    };
+    let pen_at = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pt: [f64; 2], ms: u64| {
+        let mut e = event(s, seq, phase, if phase == PenPhase::Up { 0.0 } else { 0.8 });
+        e.timestamp_ns = (1_000 + ms) * 1_000_000;
+        e.surface_position = surface_at(s, pt);
+        s.pen(e);
+        step_frame(s, ms);
+    };
+    let open_line_with = |smoothing: f32| {
+        let (mut s, layer) = vector_session();
+        s.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: smoothing }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushStrength { value: 1.0 }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.95, 0.1, 0.1, 1.0] }).unwrap();
+        step_frame(&mut s, 0);
+        for (i, pt) in [[120., 200.], [180., 200.], [240., 200.], [260., 240.], [260., 280.]].into_iter().enumerate() {
+            pen_at(&mut s, i as u64 + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, pt, (i as u64 + 1) * 20);
+        }
+        (s, layer)
+    };
+    let open_line = || open_line_with(0.0);
+    let last_pt = |p: &layer_core::authored::vector::PathItem| p.geometry.subpaths()[0].to_vec().last().unwrap().point();
+    let ring_blue = [80.0 - 74.0 * 0.5, 80.0 + 74.0 * 0.866];
+
+    for kind in ["size", "size_drag_then_rest", "strength", "wheel"] {
+        let (mut s, layer) = open_line();
+        step_frame(&mut s, 250);
+        let cid = UiSession::<Recorder>::test_contact_id(501);
+        let mut wheel_scope = None;
+        match kind {
+            "size" | "size_drag_then_rest" => {
+                let slider = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+                let init = if kind == "size_drag_then_rest" { Some(28.0) } else { Some(8.0) };
+                let act = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: init, gesture_id: 0 };
+                assert!(s.dispatch(ControlInput::down(slider, cid, s.state.phone.turn_generation, act)).unwrap().control_admitted);
+            }
+            "strength" => {
+                let slider = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().edit;
+                let act = UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Down, value: Some(1.0), gesture_id: 0 };
+                assert!(s.dispatch(ControlInput::down(slider, cid, s.state.phone.turn_generation, act)).unwrap().control_admitted);
+            }
+            _ => {
+                let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(cid));
+                s.dispatch(UiAction::ScopedColorContact {
+                    scope,
+                    phase: ContactPhase::Down,
+                    action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160.0 }),
+                }).unwrap();
+                wheel_scope = Some(scope);
+            }
+        }
+        for ms in (266..=1050).step_by(16) {
+            if ms == 602 {
+                match kind {
+                    "size" => {
+                        let act = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(28.0), gesture_id: 0 };
+                        assert!(s.dispatch(ControlInput::moved(cid, act)).unwrap().control_admitted);
+                    }
+                    "strength" => {
+                        let act = UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Move, value: Some(0.35), gesture_id: 0 };
+                        assert!(s.dispatch(ControlInput::moved(cid, act)).unwrap().control_admitted);
+                    }
+                    "wheel" => {
+                        s.dispatch(UiAction::ScopedColorContact {
+                            scope: wheel_scope.unwrap(),
+                            phase: ContactPhase::Move,
+                            action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160.0 }),
+                        }).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            step_frame(&mut s, ms);
+        }
+        match kind {
+            "size" => {
+                let act = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(28.0), gesture_id: 0 };
+                assert!(s.dispatch(ControlInput::up(cid, act)).unwrap().control_admitted);
+            }
+            "size_drag_then_rest" => {
+                let act = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: None, gesture_id: 0 };
+                assert!(s.dispatch(ControlInput::up(cid, act)).unwrap().control_admitted);
+            }
+            "strength" => {
+                let act = UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Up, value: Some(0.35), gesture_id: 0 };
+                assert!(s.dispatch(ControlInput::up(cid, act)).unwrap().control_admitted);
+            }
+            _ => {
+                s.dispatch(UiAction::ScopedColorContact {
+                    scope: wheel_scope.unwrap(),
+                    phase: ContactPhase::Up,
+                    action: Some(ColorAction::PickWheel { part: ColorWheelPart::Hue, point: ring_blue, size: 160.0 }),
+                }).unwrap();
+            }
+        }
+        pen_at(&mut s, 10, PenPhase::Move, [263., 280.], 1070);
+        for (i, x) in [300., 360., 420.].into_iter().enumerate() {
+            pen_at(&mut s, 11 + i as u64, PenPhase::Move, [x, 280.], 1250 + i as u64 * 20);
+        }
+        pen_at(&mut s, 20, PenPhase::Up, [420., 280.], 1310);
+        for i in 1..=6 { step_frame(&mut s, 1310 + i * 16); }
+
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        assert_eq!(obj.path_count(), 1, "{kind}: one vector path");
+        let path = obj.paths().next().unwrap().1;
+        let end = last_pt(path);
+        assert!((end[0] - 420.0).abs() < 2.0 && (end[1] - 280.0).abs() < 2.0, "{kind}: line reached [420, 280], got {end:?}");
+        let st = path.style.strokes().next().unwrap();
+        match kind {
+            "size" | "size_drag_then_rest" => assert!(st.width > 20.0 && st.profile.is_some(), "{kind} changed line width: {}", st.width),
+            "strength" => assert!(st.ink_profile.as_deref().unwrap().stops().last().unwrap().flow < 0.45, "strength changed line flow"),
+            "wheel" => assert!(st.ink_profile.as_deref().unwrap().stops().last().unwrap().rgba[2] > 0.5, "wheel changed line color"),
+            _ => {}
+        }
+    }
+
+    {
+        let (mut s, layer) = open_line();
+        step_frame(&mut s, 250);
+        let sz = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let fl = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().edit;
+        let (c1, c2) = (UiSession::<Recorder>::test_contact_id(510), UiSession::<Recorder>::test_contact_id(511));
+        assert!(s.dispatch(ControlInput::down(sz, c1, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 })).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(fl, c2, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 })).unwrap().control_admitted);
+        for ms in (266..=650).step_by(16) { step_frame(&mut s, ms); }
+        assert!(s.dispatch(ControlInput::up(c1, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: None, gesture_id: 0 })).unwrap().control_admitted);
+        for ms in (666..=1050).step_by(16) { step_frame(&mut s, ms); }
+        assert!(s.dispatch(ControlInput::up(c2, UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Up, value: None, gesture_id: 0 })).unwrap().control_admitted);
+        step_frame(&mut s, 1060);
+        for ms in (1076..=1540).step_by(16) { step_frame(&mut s, ms); }
+        assert!(s.vector_lines.recent_snap.is_none());
+        pen_at(&mut s, 30, PenPhase::Move, [262., 280.], 1550);
+        step_frame(&mut s, 1560);
+        pen_at(&mut s, 31, PenPhase::Move, [420., 280.], 1600);
+        pen_at(&mut s, 32, PenPhase::Up, [420., 280.], 1620);
+        for i in 1..=6 { step_frame(&mut s, 1620 + i * 16); }
+        let path = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1;
+        let end = last_pt(path);
+        assert!((end[0] - 260.0).abs() < 6.0, "staying still for 0.5 s after release snaps line at [260, 280], got {end:?}");
+    }
+
+    {
+        let (mut s, layer) = open_line();
+        let layer_id = occurrence_token(layer);
+        let op_ref = s.test_controls().find_action(
+            ControlSurface::LayerProperties,
+            &UiAction::Effect { action: EffectAction::LayerOpacity { layer: layer_id, opacity: 0.0 } },
+        ).unwrap();
+        let cid_op = UiSession::<Recorder>::test_contact_id(520);
+        let op_act = |phase, opacity| UiAction::Effect {
+            action: EffectAction::Gesture { phase, action: Box::new(EffectAction::LayerOpacity { layer: layer_id, opacity }) },
+        };
+        step_frame(&mut s, 250);
+        let _ = s.dispatch(ControlInput::down(op_ref, cid_op, s.state.phone.turn_generation, op_act(ContactPhase::Down, 0.8)));
+        for ms in (266..=850).step_by(16) { step_frame(&mut s, ms); }
+        let _ = s.dispatch(ControlInput::up(cid_op, op_act(ContactPhase::Up, 0.8)));
+        pen_at(&mut s, 40, PenPhase::Move, [420., 280.], 870);
+        pen_at(&mut s, 41, PenPhase::Up, [420., 280.], 890);
+        for i in 1..=6 { step_frame(&mut s, 890 + i * 16); }
+        let path = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1;
+        let end = last_pt(path);
+        assert!((end[0] - 260.0).abs() < 6.0, "layer opacity control still snaps at [260, 280], got {end:?}");
+    }
+
+    for (setting, expected_place) in [("opacity", EditPlaces::BRUSH), ("hardness", EditPlaces::HARDNESS)] {
+        let (mut s, layer) = open_line();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        let ctrl_ref = s.test_controls().find_action(
+            ControlSurface::BrushSettings,
+            &UiAction::ToolSettingContact { id: setting.into(), phase: ContactPhase::Down, value: Some(0.0), gesture_id: 0 },
+        ).unwrap();
+        let cid = UiSession::<Recorder>::test_contact_id(530);
+        let act = |phase, value| UiAction::ToolSettingContact { id: setting.into(), phase, value, gesture_id: 0 };
+        step_frame(&mut s, 250);
+        assert!(s.dispatch(ControlInput::down(ctrl_ref, cid, s.state.phone.turn_generation, act(ContactPhase::Down, None))).unwrap().control_admitted);
+        assert!(s.held_edits().iter().any(|e| e.places == expected_place), "{setting} is actively held with {expected_place:?}");
+        for ms in (266..=850).step_by(16) { step_frame(&mut s, ms); }
+        assert!(s.dispatch(ControlInput::up(cid, act(ContactPhase::Up, None))).unwrap().control_admitted);
+        pen_at(&mut s, 50, PenPhase::Move, [420., 280.], 870);
+        pen_at(&mut s, 51, PenPhase::Up, [420., 280.], 890);
+        for i in 1..=6 { step_frame(&mut s, 890 + i * 16); }
+        let path = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1;
+        let end = last_pt(path);
+        assert!((end[0] - 260.0).abs() < 6.0, "held {setting} ({expected_place:?}) does not affect line and still snaps at [260, 280], got {end:?}");
+    }
+
+    {
+        let (mut s, layer) = open_line();
+        step_frame(&mut s, 120);
+        step_frame(&mut s, 480);
+        let slider = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(540);
+        assert!(s.dispatch(ControlInput::down(slider, cid, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(8.0), gesture_id: 0 })).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(28.0), gesture_id: 0 })).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(28.0), gesture_id: 0 })).unwrap().control_admitted);
+        step_frame(&mut s, 520);
+        step_frame(&mut s, 650);
+        pen_at(&mut s, 60, PenPhase::Move, [263., 280.], 660);
+        for (i, x) in [300., 360., 420.].into_iter().enumerate() {
+            pen_at(&mut s, 61 + i as u64, PenPhase::Move, [x, 280.], 700 + i as u64 * 20);
+        }
+        pen_at(&mut s, 70, PenPhase::Up, [420., 280.], 760);
+        for i in 1..=6 { step_frame(&mut s, 760 + i * 16); }
+        let path = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1;
+        let end = last_pt(path);
+        assert!((end[0] - 420.0).abs() < 2.0 && (end[1] - 280.0).abs() < 2.0, "between-frame drag restarts both hold clocks: {end:?}");
+        assert!(path.style.strokes().next().unwrap().width > 20.0, "between-frame drag carries new Size");
+    }
+
+    {
+        let (mut s, layer) = open_line();
+        step_frame(&mut s, 250);
+        let slider = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(550);
+        assert!(s.dispatch(ControlInput::down(slider, cid, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(24.0), gesture_id: 0 })).unwrap().control_admitted);
+        s.renderer_mut().settling = true;
+        s.dispatch(UiAction::SetBrushOpacity { value: 0.9 }).unwrap();
+        let mut up = event(&s, 80, PenPhase::Up, 0.0);
+        up.timestamp_ns = 1_300_000_000;
+        up.surface_position = surface_at(&s, [260., 280.]);
+        s.pen(up);
+        assert!(s.has_queued_pen_end(1) && s.vector_lines.active(), "pen Up is queued while line is still active");
+        let preview_rev = s.engine.backend().vector_preview.as_ref().map(|p| p.revision);
+        assert!(s.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(24.0), gesture_id: 0 })).unwrap().control_admitted);
+        for ms in (316..=1000).step_by(16) { step_frame(&mut s, ms); }
+        assert_eq!(s.engine.backend().vector_preview.as_ref().map(|p| p.revision), preview_rev, "queued pen Up must not snap during later frames");
+        s.renderer_mut().settling = false;
+        for ms in (1016..=1120).step_by(16) { step_frame(&mut s, ms); }
+        assert!(!s.vector_lines.active() && s.vector_lines.recent_snap.is_none(), "queued pen Up finishes without snapping");
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        assert_eq!(obj.path_count(), 1);
+        let path = obj.paths().next().unwrap().1;
+        assert!(path.shape.is_none(), "queued pen Up commits drawn path, not a snapped shape");
+    }
+
+    for smoothing in [0.0, 0.1] {
+        for held_move_dx in [0.0, 12.0] {
+            let (mut s, layer) = open_line_with(smoothing);
+            step_frame(&mut s, 250);
+            let slider = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+            let cid = UiSession::<Recorder>::test_contact_id(560);
+            assert!(s.dispatch(ControlInput::down(slider, cid, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(24.0), gesture_id: 0 })).unwrap().control_admitted);
+            let held_x = 260.0 + held_move_dx;
+            let mut m1 = event(&s, 90, PenPhase::Move, 0.8);
+            m1.timestamp_ns = (1_000 + 630) * 1_000_000;
+            m1.surface_position = surface_at(&s, [held_x, 280.]);
+            s.pen(m1);
+            assert!(s.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(24.0), gesture_id: 0 })).unwrap().control_admitted);
+            let mut m2 = event(&s, 91, PenPhase::Move, 0.8);
+            m2.timestamp_ns = (1_000 + 1417) * 1_000_000;
+            m2.surface_position = surface_at(&s, [held_x + 3.0, 280.]);
+            s.pen(m2);
+            step_frame(&mut s, 1417);
+            for (i, x) in [320., 370., 420.].into_iter().enumerate() {
+                pen_at(&mut s, 92 + i as u64, PenPhase::Move, [x, 280.], 1440 + i as u64 * 20);
+            }
+            pen_at(&mut s, 98, PenPhase::Up, [420., 280.], 1500);
+            for i in 1..=6 { step_frame(&mut s, 1500 + i * 16); }
+            let path = s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1;
+            let end = last_pt(path);
+            assert!((end[0] - 420.0).abs() < 2.0 && (end[1] - 280.0).abs() < 2.0, "smoothing={smoothing} dx={held_move_dx}: held Move then release without frame must not snap, got {end:?}");
+            assert!(path.shape.is_none(), "smoothing={smoothing} dx={held_move_dx}: committed drawn path, not a snapped shape");
+        }
+    }
+}

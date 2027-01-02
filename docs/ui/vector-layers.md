@@ -42,7 +42,7 @@ On a vector layer, the Tool Set lists brushes that draw paths first and folds th
 variation there, and the eraser shows only its size (and hides size in **Erase up to intersection**), because nothing else
 shapes paths.
 
-Holding the pen still for about 0.5 s at the end of a vector stroke snaps it to the closest matching line, arc, circle, ellipse, rectangle, square, triangle, polygon or polyline. The snapped fit previews live and commits at pen-up in one undo step as a live shape (rectangle, ellipse or polygon) or plain path (line, arc or polyline). The **Edit shape ▾** canvas bar then lets you swap between close fits (such as circle and ellipse, or square and rectangle) in one undo step.
+Holding the pen still for about 0.5 s at the end of a vector stroke snaps it to the closest matching line, arc, circle, ellipse, rectangle, square, triangle, polygon or polyline; the hold pauses while another finger adjusts Size, Strength or color for the line and starts over once you let go. The snapped fit previews live and commits at pen-up in one undo step as a live shape (rectangle, ellipse or polygon) or plain path (line, arc or polyline). The **Edit shape ▾** canvas bar then lets you swap between close fits (such as circle and ellipse, or square and rectangle) in one undo step.
 A refused stroke shows the canvas cursor's refusal before contact and a notice
 naming the brush, such as "Pencil doesn't work on vector layers.", with **Use G-Pen** (the last pen that drew paths), **New Paint
 Layer** above it and **Rasterize Layer**. Choosing a brush, Sculpt tool or other

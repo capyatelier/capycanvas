@@ -1207,6 +1207,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn has_waiting_stroke_items(&self, key: (u64, u64)) -> bool {
         self.deferred_edits.iter().any(|e| match &e.input { EditInput::Pen { event, .. } => event.device_id == key.0, EditInput::Action(_) => e.stroke == Some(key) })
     }
+    pub(crate) fn has_queued_pen_end(&self, device_id: u64) -> bool { self.deferred_edits.iter().any(|e| matches!(&e.input, EditInput::Pen { event, .. } if event.device_id == device_id && real(event) && matches!(event.phase, PenPhase::Up | PenPhase::Cancel))) }
     pub(crate) fn gate_live_ink_color(
         &mut self,
         mut next: layer_core::StrokeInk,
@@ -1250,6 +1251,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (patch.tip, patch.linked) = (patch.tip.merge(tip), patch.linked.merge(linked));
             if !patch.is_empty() {
                 if let Some(s) = self.live_stroke.as_mut() { s.observed = patch.apply_to(s.observed); s.ordered_patch.merge(patch); }
+                if self.live_stroke.is_some_and(|s| s.meta.vector == Some(VectorInk::Line) && !s.meta.filter_patch(patch).is_empty()) { self.restart_vector_line_hold(); }
                 if let Some((_, _, Some(p))) = self.contact_samples.iter_mut().find(|(c, _, p)| *c == k.0 && p.is_some_and(|p| p.key == k)) { p.observed = p.observed.map(|o| patch.apply_to(o)); }
                 changed = true;
             }
@@ -1281,6 +1283,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if patch.is_empty() { return; }
         let (key, pending) = { let p = self.contact_samples[idx].2.as_mut().unwrap(); p.observed = Some(obs); p.pending.merge(patch); p.physical.merge(patch); (p.key, p.pending) };
         if let Some(s) = self.live_stroke.as_mut().filter(|s| s.key == key) { s.observed = patch.apply_to(s.observed); }
+        if self.live_stroke.is_some_and(|s| s.key == key && s.meta.vector == Some(VectorInk::Line) && !s.meta.filter_patch(patch).is_empty()) { self.restart_vector_line_hold(); }
         self.contact_samples[idx].2.as_mut().unwrap().held_dirty = !self.push_held_ink(key, pending);
     }
     fn flush_deferred_held_ink(&mut self) {
