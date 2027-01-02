@@ -2014,7 +2014,7 @@ mod tests {
         }
         assert!(s.engine.backend().live_settle_submits > settles_before, "previous amendment settled");
         assert!(s.rulers.choosing.active.is_some(), "grid tap accepted after settlement");
-        assert_eq!(s.working_write(None, pb, false, None), crate::session::deferred_edits::WorkingWrite::Feeds, "grid tap owns controls");
+        assert_eq!(s.working_write(None, pb, false), crate::session::deferred_edits::WorkingWrite::Feeds, "grid tap owns controls");
 
         let size_ref2 = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
         let cid2 = UiSession::<Recorder>::test_contact_id(502);

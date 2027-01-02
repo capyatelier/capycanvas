@@ -101,7 +101,7 @@ pub(crate) struct EditableStroke {
     pub ink_scale: f32,
     pub accepted_brush: Option<BrushSnapshot>,
     pub accepted_secondary: Option<[f32; 4]>,
-    pub accepted_tip_overrides: u8,
+    pub accepted_tip_overrides: u16,
     pub before: RasterRevision,
     pub last_good_revision: RasterRevision,
     pub selection_version: Option<ContentStamp>,
@@ -119,7 +119,7 @@ impl EditableStroke {
         self.accepted_brush.as_ref().unwrap_or(&self.stroke.brush)
     }
 
-    pub fn accept_settle(&mut self, revision: RasterRevision, brush: BrushSnapshot, color_slot: Option<bool>, tip_overrides: u8, visible_bounds: Rect) {
+    pub fn accept_settle(&mut self, revision: RasterRevision, brush: BrushSnapshot, color_slot: Option<bool>, tip_overrides: u16, visible_bounds: Rect) {
         self.last_good_revision = revision;
         if color_slot == Some(false) { self.contact.primary_color_linear = brush.color_rgba_linear; }
         else if color_slot == Some(true) { self.accepted_secondary = Some(brush.color_dynamics.secondary_color_rgba_linear); }
@@ -143,7 +143,7 @@ pub(crate) struct ActiveLiveSettle {
     pub attempt: StrokeId,
     pub brush: BrushSnapshot,
     pub color_slot: Option<bool>,
-    pub tip_overrides: u8,
+    pub tip_overrides: u16,
     pub visible_bounds: Rect,
     pub publication: RasterRevision,
     pub stage: AttemptStage,
@@ -155,7 +155,7 @@ pub type LiveBrushEditFn = Box<dyn FnOnce(&BrushSnapshot) -> Option<BrushSnapsho
 pub enum LiveBrushEdit {
     Replace(Box<BrushSnapshot>),
     Apply(LiveBrushEditFn),
-    Request { size_and_flow: [Option<f32>; 2], tip_overrides: u8, apply: LiveBrushEditFn },
+    Request { size_and_flow: [Option<f32>; 2], tip_overrides: u16, apply: LiveBrushEditFn },
     InkColor { secondary: bool, rgb: [f32; 3] },
 }
 
@@ -166,8 +166,8 @@ impl LiveBrushEdit {
 
     pub fn ink_color(secondary: bool, rgb: [f32; 3]) -> Self { Self::InkColor { secondary, rgb } }
     pub(crate) fn color_slot(&self) -> Option<bool> { match self { Self::InkColor { secondary, .. } => Some(*secondary), _ => None } }
-    pub(crate) fn tip_overrides(&self) -> u8 {
-        match self { Self::Replace(_) => layer_core::StrokeInkTip::ALL, Self::Request { tip_overrides, .. } => *tip_overrides, _ => 0 }
+    pub(crate) fn tip_overrides(&self) -> u16 {
+        match self { Self::Replace(_) => u16::from(layer_core::StrokeInkTip::ALL) * 0x101, Self::Request { tip_overrides, .. } => *tip_overrides, _ => 0 }
     }
 
     pub fn apply(self, base: &BrushSnapshot) -> Option<BrushSnapshot> {
@@ -194,7 +194,7 @@ pub(crate) struct AcceptedLiveSettle {
 pub(crate) struct LiveInkMap {
     pub ref_diameter: f32, pub ref_flow: f32, pub req_diameter: f32, pub req_flow: f32,
     pub down_scale: f32, pub req_scale: f32,
-    #[serde(skip)] pub tip_overrides: u8,
+    #[serde(skip)] pub tip_overrides: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -264,9 +264,11 @@ impl LiveEditDabJob {
             };
             bytes.extend(bincode::serde::encode_to_vec(&suffix, bincode::config::standard()).map_err(|e| e.to_string())?);
             let tips: Vec<_> = changes.iter().map(|(_, i)| i.tip).chain(timed.iter().map(|e| e.ink.tip))
+                .chain(changes.iter().map(|(_, i)| i.linked))
                 .enumerate().filter_map(|(pos, tip)| (!tip.is_empty()).then_some((pos as u32, tip))).collect();
             if !tips.is_empty() {
-                let ext = LiveEditTipSuffix { overrides: ink_map.tip_overrides, tips };
+                let has_second = tips.last().is_some_and(|&(p, _)| p as usize >= changes.len() + timed.len()) || timed.iter().any(|e| e.second && !e.ink.tip.is_empty());
+                let ext = LiveEditTipSuffix { overrides: ink_map.tip_overrides & if has_second { 0x7f7f } else { 0x7f }, tips };
                 bytes.extend(bincode::serde::encode_to_vec(&ext, bincode::config::standard()).map_err(|e| e.to_string())?);
             }
         }
@@ -290,7 +292,7 @@ pub(crate) struct SettlePrep {
     pub last_good: RasterRevision,
     pub candidate_brush: BrushSnapshot,
     pub color_slot: Option<bool>,
-    pub tip_overrides: u8,
+    pub tip_overrides: u16,
     pub style: DabStyle,
     pub down_ink: (f32, [[f32; 4]; 2]),
 }
@@ -319,7 +321,7 @@ pub(crate) struct ActiveLivePreview {
     pub pending_edit: Option<LiveBrushEdit>,
     pub brush: Option<BrushSnapshot>,
     pub color_slot: Option<bool>,
-    pub tip_overrides: u8,
+    pub tip_overrides: u16,
     pub pending_job_id: Option<u64>,
     pub pending_style: Option<DabStyle>,
     pub pending_down: (f32, [[f32; 4]; 2]),
@@ -605,8 +607,8 @@ impl LiveEditState {
         self.editable.as_ref().filter(|e| self.contact_generation_valid(&e.contact)).is_some_and(|e| e.stroke.has_ink_changes())
     }
 
-    pub fn varying_tip_mask(&self, latest_provisional: Option<&ProvisionalLiveContact>) -> u8 {
-        if latest_provisional.is_some() { return layer_core::StrokeInkTip::ALL; }
+    pub fn varying_tip_mask(&self, latest_provisional: Option<&ProvisionalLiveContact>) -> u16 {
+        if latest_provisional.is_some() { return u16::from(layer_core::StrokeInkTip::ALL) * 0x101; }
         if let Some(p) = self.pending_original.as_ref() {
             return if !p.invalidated && self.contact_generation_valid(&p.contact) && p.original_complete {
                 p.stroke.as_deref().map_or(0, Stroke::tip_variation_mask)
@@ -858,7 +860,7 @@ pub(crate) fn resolve_live_brush_and_style(
     editable: &EditableStroke,
     candidate_brush: &BrushSnapshot,
     color_slot: Option<bool>,
-    tip_overrides: u8,
+    tip_overrides: u16,
 ) -> Option<(BrushSnapshot, DabStyle, (f32, [[f32; 4]; 2]), Option<LiveInkMap>)> {
     if !is_live_edit_eligible(candidate_brush, editable.raw_tool, Some(editable.target)) {
         return None;
@@ -1062,20 +1064,21 @@ fn scale_live_down(
             layer_core::TimedInkChange { ordinal, ..e }
         }
     };
-    let (clears_real, slice) = (map.tip_overrides != 0 && changes.iter().any(|(_, i)| i.tip.mask & map.tip_overrides != 0), timed.map_or(&[][..], |t| t.as_ref()));
-    let clears_timed = map.tip_overrides != 0 && slice.iter().any(|e| e.ink.tip.mask & map.tip_overrides != 0);
+    let (m_ovr, l_ovr, slice) = (map.tip_overrides as u8, (map.tip_overrides >> 8) as u8, timed.map_or(&[][..], |t| t.as_ref()));
+    let clears_real = map.tip_overrides != 0 && changes.iter().any(|(_, i)| (i.tip.mask & m_ovr) | (i.linked.mask & l_ovr) != 0);
+    let clears_timed = map.tip_overrides != 0 && slice.iter().any(|e| e.ink.tip.mask & if e.second { l_ovr } else { m_ovr } != 0);
     if same_d && same_f && !clears_real && !clears_timed {
         let tm = timed.filter(|t| !t.is_empty()).map(|t| if orig_rates == new_rates { Arc::clone(t) } else { t.iter().copied().map(remap).collect() });
         return (down_brush, None, tm);
     }
-    let scale = |i: layer_core::StrokeInk| layer_core::StrokeInk {
+    let scale = |i: layer_core::StrokeInk, t_ovr: u8| layer_core::StrokeInk {
         diameter: if same_d { i.diameter } else { map_live_doc_diameter(brush, i.diameter, map) },
         flow: if same_f { i.flow } else { map_live_flow(i.flow, map.ref_flow, map.req_flow) },
-        tip: i.tip.clear(map.tip_overrides), ..i
+        tip: i.tip.clear(t_ovr), linked: i.linked.clear(l_ovr), ..i
     };
-    let scaled = (!changes.is_empty() && (!same_d || !same_f || clears_real)).then(|| changes.iter().map(|&(idx, i)| (idx, scale(i))).collect());
+    let scaled = (!changes.is_empty() && (!same_d || !same_f || clears_real)).then(|| changes.iter().map(|&(idx, i)| (idx, scale(i, m_ovr))).collect());
     let tm = (!slice.is_empty()).then(|| if same_d && same_f && !clears_timed && orig_rates == new_rates { Arc::clone(timed.unwrap()) }
-        else { slice.iter().copied().map(|e| { let e = remap(e); layer_core::TimedInkChange { ink: scale(e.ink), ..e } }).collect() });
+        else { slice.iter().copied().map(|e| { let e = remap(e); layer_core::TimedInkChange { ink: scale(e.ink, if e.second { l_ovr } else { m_ovr }), ..e } }).collect() });
     (down_brush, scaled, tm)
 }
 
@@ -1182,7 +1185,7 @@ struct LiveEditInkSuffix {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct LiveEditTipSuffix { overrides: u8, tips: Vec<(u32, layer_core::StrokeInkTip)> }
+struct LiveEditTipSuffix { overrides: u16, tips: Vec<(u32, layer_core::StrokeInkTip)> }
 
 type PackedDab = ([f32; 32], f32, f32, f32, bool, Option<[[f32; 4]; 2]>);
 
@@ -1235,8 +1238,8 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
             let (ext, ext_used): (LiveEditTipSuffix, _) =
                 bincode::serde::decode_from_slice(&input[tail..], bincode::config::standard())
                     .map_err(|e| e.to_string())?;
-            let total = s.changes.len() + s.timed.len();
-            if tail + ext_used != input.len() || ext.tips.len() > total {
+            let (main_len, total) = (s.changes.len() + s.timed.len(), 2 * s.changes.len() + s.timed.len());
+            if tail + ext_used != input.len() || ext.tips.len() > total || ext.overrides & !0x7f7f != 0 {
                 return Err("malformed tip suffix".into());
             }
             let mut prev = None;
@@ -1253,7 +1256,7 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
                     return Err("invalid tip suffix entry".into());
                 }
                 prev = Some(pos);
-                if pos < s.changes.len() { s.changes[pos].1.tip = tip; } else { s.timed[pos - s.changes.len()].ink.tip = tip; }
+                if pos < s.changes.len() { s.changes[pos].1.tip = tip; } else if pos < main_len { s.timed[pos - s.changes.len()].ink.tip = tip; } else { s.changes[pos - main_len].1.linked = tip; }
             }
             s.ink_map.tip_overrides = ext.overrides;
         }
@@ -2369,7 +2372,7 @@ mod tests {
             brush: flat_brush,
             ink_map: Some(LiveInkMap {
                 ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0,
-                tip_overrides: layer_core::StrokeInkTip::HARDNESS,
+                tip_overrides: u16::from(layer_core::StrokeInkTip::HARDNESS),
             }),
             ..base_job.clone()
         };
@@ -2408,7 +2411,7 @@ mod tests {
         flat_aspect.aspect = 1.5;
         let aspect_override = LiveEditDabJob {
             brush: flat_aspect,
-            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: layer_core::StrokeInkTip::ASPECT }),
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: u16::from(layer_core::StrokeInkTip::ASPECT) }),
             ..rich_job.clone()
         };
         assert_wire_matches_run("rich_tip_aspect_override", aspect_override.clone());
@@ -2422,14 +2425,14 @@ mod tests {
         flat_place.path.shift = [0.0, 0.0];
         let place_override = LiveEditDabJob {
             brush: flat_place,
-            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: layer_core::StrokeInkTip::PLACEMENT }),
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0, tip_overrides: u16::from(layer_core::StrokeInkTip::PLACEMENT) }),
             ..rich_job.clone()
         };
         assert_wire_matches_run("rich_tip_placement_override", place_override.clone());
         let (po_dabs, _) = place_override.run().0.unwrap();
         assert!(po_dabs.iter().all(|d| (d.center.y - 80.0).abs() < 1e-3) && rich_dabs.iter().any(|d| (d.center.y - 80.0).abs() > 6.0));
         assert!(po_dabs.iter().any(|d| (d.hardness - 0.2).abs() < 0.05) && po_dabs.iter().any(|d| d.rotation[1].atan2(d.rotation[0]).abs() > 0.3));
-        assert_eq!(LiveBrushEdit::Replace(Box::new(brush.clone())).tip_overrides(), layer_core::StrokeInkTip::ALL);
+        assert_eq!(LiveBrushEdit::Replace(Box::new(brush.clone())).tip_overrides(), u16::from(layer_core::StrokeInkTip::ALL) * 0x101);
 
         let (_, _, kept_arc) = scale_live_down(
             &brush, down, None, &[], Some(&timed), [100.0, 0.0],
@@ -2440,7 +2443,7 @@ mod tests {
             &brush, down, None, &[], Some(&timed), [100.0, 0.0],
             LiveInkMap {
                 ref_diameter: 24.0, ref_flow: 0.8, req_diameter: 24.0, req_flow: 0.8, down_scale: 1.0, req_scale: 1.0,
-                tip_overrides: layer_core::StrokeInkTip::HARDNESS,
+                tip_overrides: u16::from(layer_core::StrokeInkTip::HARDNESS) * 0x101,
             },
         );
         assert!(!Arc::ptr_eq(cleared_arc.as_ref().unwrap(), &timed));
@@ -2682,5 +2685,152 @@ mod tests {
         }
         assert_eq!(stroke.brush.color_rgba_linear, red);
         assert_eq!(stroke.brush.color_dynamics.secondary_color_rgba_linear, yellow);
+    }
+
+    #[test]
+    fn live_edit_linked_tips_worker_roundtrip_independent_overrides_byte_identity_and_malformed_refusal() {
+        use layer_core::{BrushSecond, BrushTip, DefaultBrushPreset, SecondBrushJoin, StrokeInk, StrokeInkTip, default_brush};
+
+        let mut child = default_brush(DefaultBrushPreset::Airbrush);
+        child.tip = BrushTip::AnalyticEllipse;
+        child.execution = layer_core::BrushExecution::Dry;
+        child.contact = None;
+        child.diameter = 16.0;
+        child.hardness = 0.3;
+        child.aspect = 2.0;
+        child.angle_radians = 0.2;
+        child.spacing = 0.25;
+        child.flow = 1.0;
+        child.opacity = 1.0;
+        child.stamp_opacity = 1.0;
+        child.path.continuous_rate_hz = 100.0;
+        child.stabilization.strength = 0.0;
+        child.mappings = Arc::from([]);
+
+        let mut brush = child.clone();
+        brush.diameter = 24.0;
+        brush.hardness = 0.9;
+        brush.aspect = 1.0;
+        brush.path.continuous_rate_hz = 50.0;
+        brush.second_brush = Some(BrushSecond {
+            brush: Box::new(child), join: SecondBrushJoin::Normal, strength: 1.0,
+            size_ratio: 16.0 / 24.0, size_offset: 0.0, main_size: Some(24.0), main_flow: Some(1.0),
+        });
+
+        let down = StrokeInk::from_brush(&brush);
+        let paired = StrokeInk {
+            tip: StrokeInkTip::with_hardness(0.15).merge(StrokeInkTip::with_aspect(2.5)),
+            linked: StrokeInkTip::with_hardness(0.85).merge(StrokeInkTip::with_aspect(0.4)),
+            ..down
+        };
+        let pts: Vec<_> = (0..6u32).map(|i| layer_core::StrokePoint {
+            position: layer_core::Point { x: 40.0 + i as f32 * 24.0, y: 90.0 },
+            pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: i * 10_000,
+        }).collect();
+        let changes: Arc<[(u32, StrokeInk)]> = Arc::from([(0, down), (2, paired), (4, down)]);
+        let timed: Arc<[layer_core::TimedInkChange]> = Arc::from([
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 0, elapsed_micros: 20_000, second: false, ink: StrokeInk { tip: StrokeInkTip::with_hardness(0.45), ..down } },
+            layer_core::TimedInkChange { rest_sample: 0, point_count: 1, silence_micros: 120_000, ordinal: 0, elapsed_micros: 10_000, second: true, ink: StrokeInk { tip: StrokeInkTip::with_hardness(0.75), ..down } },
+        ]);
+        let stroke = Arc::new(Stroke::new_with_timed_ink(
+            StrokeId(990), SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)), StrokeTool::Brush, brush.clone(), pts.clone(), Some(changes), Some(timed.clone()),
+        ).unwrap());
+        assert_eq!(stroke.tip_variation_mask(), u16::from(StrokeInkTip::HARDNESS | StrokeInkTip::ASPECT) * 0x101);
+
+        let base_job = LiveEditDabJob {
+            id: 10, target_generation: 1, is_settle: true, stroke, live_holds: Arc::from([(1, 130_000)]), last_ink: None,
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 1.0, req_diameter: 24.0, req_flow: 1.0, down_scale: 1.0, req_scale: 1.0, tip_overrides: 0 }),
+            seed_stroke_id: StrokeId(990), brush: brush.clone(), space: layer_core::color::RgbSpace::Srgb, max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        assert_wire_matches_run("linked_identity", base_job.clone());
+        let (id_dabs, _) = base_job.clone().run().0.unwrap();
+        let (id_m, id_c): (Vec<_>, Vec<_>) = id_dabs.into_iter().partition(|d| !d.is_second_tip());
+        assert!(id_m.iter().any(|d| (d.hardness - 0.15).abs() < 1e-3) && (id_m.last().unwrap().hardness - 0.9).abs() < 1e-3);
+        assert!(id_c.iter().any(|d| (d.hardness - 0.85).abs() < 1e-3) && (id_c.last().unwrap().hardness - 0.3).abs() < 1e-3);
+
+        let mut big = brush.clone();
+        big.diameter = 48.0;
+        let size_job = LiveEditDabJob {
+            brush: big,
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 1.0, req_diameter: 48.0, req_flow: 1.0, down_scale: 1.0, req_scale: 1.0, tip_overrides: 0 }),
+            ..base_job.clone()
+        };
+        assert_wire_matches_run("linked_size_preserves_both", size_job.clone());
+        let (sz_dabs, _) = size_job.run().0.unwrap();
+        assert!(sz_dabs.iter().any(|d| !d.is_second_tip() && (d.hardness - 0.15).abs() < 1e-3));
+        assert!(sz_dabs.iter().any(|d| d.is_second_tip() && (d.hardness - 0.85).abs() < 1e-3));
+
+        let mut main_ovr_b = brush.clone();
+        main_ovr_b.hardness = 0.6;
+        let main_ovr_job = LiveEditDabJob {
+            brush: main_ovr_b,
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 1.0, req_diameter: 24.0, req_flow: 1.0, down_scale: 1.0, req_scale: 1.0, tip_overrides: u16::from(StrokeInkTip::HARDNESS) }),
+            ..base_job.clone()
+        };
+        assert_wire_matches_run("linked_main_only_override", main_ovr_job.clone());
+        let (mo_dabs, _) = main_ovr_job.run().0.unwrap();
+        assert!(mo_dabs.iter().filter(|d| !d.is_second_tip()).all(|d| (d.hardness - 0.6).abs() < 1e-4), "main override flattens main");
+        assert!(mo_dabs.iter().any(|d| d.is_second_tip() && (d.hardness - 0.85).abs() < 1e-3), "main override preserves child real variation");
+        assert!(mo_dabs.iter().any(|d| d.is_second_tip() && (d.hardness - 0.75).abs() < 1e-3), "main override preserves child timed variation");
+
+        let mut child_ovr_b = brush.clone();
+        child_ovr_b.second_brush.as_mut().unwrap().brush.hardness = 0.5;
+        let child_ovr_job = LiveEditDabJob {
+            brush: child_ovr_b,
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 1.0, req_diameter: 24.0, req_flow: 1.0, down_scale: 1.0, req_scale: 1.0, tip_overrides: u16::from(StrokeInkTip::HARDNESS) << 8 }),
+            ..base_job.clone()
+        };
+        assert_wire_matches_run("linked_child_only_override", child_ovr_job.clone());
+        let (co_dabs, _) = child_ovr_job.run().0.unwrap();
+        assert!(co_dabs.iter().filter(|d| d.is_second_tip()).all(|d| (d.hardness - 0.5).abs() < 1e-4), "child override flattens child");
+        assert!(co_dabs.iter().any(|d| !d.is_second_tip() && (d.hardness - 0.15).abs() < 1e-3), "child override preserves main real variation");
+        assert!(co_dabs.iter().any(|d| !d.is_second_tip() && (d.hardness - 0.45).abs() < 1e-3), "child override preserves main timed variation");
+
+        let (_, _, m_timed) = scale_live_down(&brush, down, None, &[], Some(&timed), [50.0, 100.0], LiveInkMap {
+            ref_diameter: 24.0, ref_flow: 1.0, req_diameter: 24.0, req_flow: 1.0, down_scale: 1.0, req_scale: 1.0, tip_overrides: u16::from(StrokeInkTip::HARDNESS),
+        });
+        let m_timed = m_timed.unwrap();
+        assert!(m_timed[0].ink.tip.is_empty() && m_timed[1].ink.tip.hardness() == Some(0.75), "main override clears only main timed");
+        let (_, _, c_timed) = scale_live_down(&brush, down, None, &[], Some(&timed), [50.0, 100.0], LiveInkMap {
+            ref_diameter: 24.0, ref_flow: 1.0, req_diameter: 24.0, req_flow: 1.0, down_scale: 1.0, req_scale: 1.0, tip_overrides: u16::from(StrokeInkTip::HARDNESS) << 8,
+        });
+        let c_timed = c_timed.unwrap();
+        assert!(c_timed[0].ink.tip.hardness() == Some(0.45) && c_timed[1].ink.tip.is_empty(), "child override clears only child timed");
+
+        let single_stroke = Arc::new(Stroke::new_with_ink(
+            StrokeId(991), SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)), StrokeTool::Brush, brush.clone(), pts,
+            Some(Arc::from([(0, down), (2, StrokeInk { tip: StrokeInkTip::with_hardness(0.2), ..down }), (4, down)])),
+        ).unwrap());
+        let single_replace = LiveEditDabJob {
+            id: 11, stroke: single_stroke, live_holds: Arc::from([]),
+            ink_map: Some(LiveInkMap { ref_diameter: 24.0, ref_flow: 1.0, req_diameter: 24.0, req_flow: 1.0, down_scale: 1.0, req_scale: 1.0, tip_overrides: u16::from(StrokeInkTip::ALL) * 0x101 }),
+            ..base_job.clone()
+        };
+        let single_bytes = single_replace.encode_request().unwrap();
+        let (_, r_u): (LiveEditDabRequest, _) = bincode::serde::decode_from_slice(&single_bytes, bincode::config::standard()).unwrap();
+        let (_, s_u): (LiveEditInkSuffix, _) = bincode::serde::decode_from_slice(&single_bytes[r_u..], bincode::config::standard()).unwrap();
+        #[derive(serde::Serialize)]
+        struct OldTipSuffix { overrides: u8, tips: Vec<(u32, StrokeInkTip)> }
+        let expected_old = bincode::serde::encode_to_vec(&OldTipSuffix { overrides: StrokeInkTip::ALL, tips: vec![(1, StrokeInkTip::with_hardness(0.2))] }, bincode::config::standard()).unwrap();
+        assert_eq!(&single_bytes[r_u + s_u..], expected_old.as_slice(), "single-series Replace encodes byte-identically to u8 suffix");
+
+        let valid = base_job.encode_request().unwrap();
+        let (_, vr): (LiveEditDabRequest, _) = bincode::serde::decode_from_slice(&valid, bincode::config::standard()).unwrap();
+        let (_, vs): (LiveEditInkSuffix, _) = bincode::serde::decode_from_slice(&valid[vr..], bincode::config::standard()).unwrap();
+        let prefix = &valid[..vr + vs];
+        for bad in [
+            LiveEditTipSuffix { overrides: 0, tips: vec![(8, StrokeInkTip::with_hardness(0.5))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(6, StrokeInkTip::with_hardness(0.5)), (1, StrokeInkTip::with_hardness(0.5))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(6, StrokeInkTip::with_hardness(0.5)), (6, StrokeInkTip::with_hardness(0.4))] },
+            LiveEditTipSuffix { overrides: 0x0080, tips: vec![(6, StrokeInkTip::with_hardness(0.5))] },
+            LiveEditTipSuffix { overrides: 0x8000, tips: vec![(6, StrokeInkTip::with_hardness(0.5))] },
+            LiveEditTipSuffix { overrides: 0, tips: vec![(6, StrokeInkTip { mask: StrokeInkTip::HARDNESS, hardness: f32::NAN, ..Default::default() })] },
+        ] {
+            let enc = bincode::serde::encode_to_vec(&bad, bincode::config::standard()).unwrap();
+            assert!(live_edit_dabs_worker_job([prefix, enc.as_slice()].concat()).is_err(), "malformed second-series suffix must fail");
+        }
+        let mut extra = valid.clone();
+        extra.push(0);
+        assert!(live_edit_dabs_worker_job(extra).is_err(), "trailing byte after paired suffix must fail");
     }
 }

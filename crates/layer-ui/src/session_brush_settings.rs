@@ -236,7 +236,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let raw_id = id.as_str();
                     let id = if raw_id == tool_settings::THINNEST_LINE { tool_settings::SIZE_BY_PRESSURE } else { raw_id };
                     let (mut edits, mut curve_keys) = self.setting_reset(preset, id)?;
-                    if let Some(other) = self.linked_tip(id) {
+                    let other = self.linked_tip(id);
+                    if let Some(other) = other {
                         let (more, keys) = self.setting_reset(preset, other)?;
                         edits.extend(more);
                         curve_keys.extend(keys);
@@ -252,15 +253,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.brush_history.break_coalescing();
                         if edits.is_empty() { self.select_brush_preserving_use(preset)?; }
                     }
-                    let default = tool_settings::value(&self.tools.defaults_of(preset, id, layer_core::color::RgbSpace::Srgb)?, id);
-                    let resets_preset = edits.iter().any(|(edited, _)| edited == id);
-                    let drawn_default = default.filter(|default| !resets_preset
-                        && (self.live_edit_requested_value(id).is_some_and(|cur| cur != *default) || self.live_edit_varies_tip(id)));
+                    let mut drawn_default = Vec::new();
+                    for target in [Some(id), other].into_iter().flatten() {
+                        let d = tool_settings::value(&self.tools.defaults_of(preset, target, layer_core::color::RgbSpace::Srgb)?, target);
+                        if let Some(d) = d.filter(|d| !edits.iter().any(|(e, _)| e == target) && (self.live_edit_requested_value(target).is_some_and(|c| c != *d) || self.live_edit_varies_tip(target))) { drawn_default.push((target.to_owned(), d)); }
+                    }
                     self.edit_brush_with_curve_reset(
                         edits.iter().map(|(id, value)| (id.as_str(), *value)),
                         if curves_reset { curve_keys } else { Vec::new() },
-                        drawn_default.map(|default| (id.to_owned(), default)),
-                        Some(raw_id),
+                        drawn_default,
+                        Some((raw_id, self.reset_setting_places_and_start(raw_id, self.controls.acting).0)),
                     )?;
                 }
                 self.observe_brush_values(preset);

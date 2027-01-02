@@ -3817,7 +3817,7 @@ fn edit_last_stroke_hardness_variation_overrides_reset_cancel_mixed_and_deferred
     draw_varying(&mut s, 1, 10_000_000);
     let orig = s.engine.backend().recorded_dabs.clone();
     assert!(orig.iter().any(|d| (d.hardness - 0.1).abs() < 1e-3) && (orig.last().unwrap().hardness - 1.0).abs() < 1e-3);
-    assert_eq!(s.engine.live_edit_varying_tip_mask(), StrokeInkTip::HARDNESS);
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::HARDNESS));
 
     press_setting(&mut s, 601, "size");
     move_setting(&mut s, 601, "size", 36.0);
@@ -3843,14 +3843,14 @@ fn edit_last_stroke_hardness_variation_overrides_reset_cancel_mixed_and_deferred
     live_frame(&mut s, 280_000_000);
     s.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(603))).unwrap();
     live_frame(&mut s, 300_000_000);
-    assert_eq!(s.engine.live_edit_varying_tip_mask(), StrokeInkTip::HARDNESS, "Cancel preview preserves varying bits");
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::HARDNESS), "Cancel preview preserves varying bits");
 
     s.engine.backend_mut().hold_captures = true;
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "hardness".into() } }).unwrap();
     let now = run_until_settle_is_held(&mut s, 340_000_000);
     answer_held_settle(&mut s, false);
     drain_live_settle(&mut s, now);
-    assert_eq!(s.engine.live_edit_varying_tip_mask(), StrokeInkTip::HARDNESS, "refused Reset preserves varying bits");
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::HARDNESS), "refused Reset preserves varying bits");
 
     let history_before = s.brush_history.latest_step_id();
     s.engine.backend_mut().recorded_dabs.clear();
@@ -3970,7 +3970,7 @@ fn edit_last_stroke_hardness_variation_overrides_reset_cancel_mixed_and_deferred
     assert!(s7.engine.backend().recorded_dabs.iter().all(|d| (d.hardness - 0.3).abs() < 1e-4), "deferred preview carries hardness override");
     s7.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(721))).unwrap();
     live_frame(&mut s7, t_hold + 48_000_000);
-    assert_eq!(s7.engine.live_edit_varying_tip_mask(), StrokeInkTip::HARDNESS, "canceling deferred preview keeps accepted bits");
+    assert_eq!(s7.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::HARDNESS), "canceling deferred preview keeps accepted bits");
 
     let mk = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2], ts: u64| PenEvent {
         device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: s.state.camera.revision,
@@ -4021,4 +4021,138 @@ fn edit_last_stroke_hardness_variation_overrides_reset_cancel_mixed_and_deferred
     let (rst_dabs, rst_h, rst_hist, rst_undo, rst_ov) = run_const(true);
     assert!(rst_dabs.ends_with(&base_dabs), "provisional Reset on constant line leaves picture identical");
     assert_eq!((rst_h, rst_hist, rst_undo, rst_ov), (base_h, base_hist, base_undo, base_ov), "provisional Reset on constant line leaves preset and Undo history unchanged");
+}
+
+#[test]
+fn edit_last_stroke_linked_tips_independent_overrides_same_value_redraw_reset_and_undo() {
+    use layer_core::{SecondBrushJoin, StrokeInk, StrokeInkTip};
+
+    let mk = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, pos: [f32; 2], ts: u64| PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: s.state.camera.revision,
+        surface_position: Point { x: pos[0], y: pos[1] }, pressure: 1.0,
+        tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+        tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+    };
+    let prop = |d: &layer_render::Dab| d.radii[0].min(d.radii[1]) / d.radii[0].max(d.radii[1]);
+    let setup = || {
+        let mut s = make_even_pen_session(false);
+        select_dry_paintbrush(&mut s);
+        s.dispatch(UiAction::SetBrushSize { value: 28.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(SecondBrushJoin::Normal as u8) }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        for id in ["hardness", "roundness"] {
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: id.into() } }).unwrap();
+        }
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.8 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_hardness".into(), value: 0.6 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 0.9 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_roundness".into(), value: 0.8 }).unwrap();
+        live_frame(&mut s, 1_000_000);
+        s
+    };
+
+    let mut s = setup();
+    let down = StrokeInk::from_brush(s.engine.configured_brush());
+    let varied = StrokeInk {
+        tip: StrokeInkTip::with_hardness(0.15).merge(StrokeInkTip::with_aspect(2.5)),
+        linked: StrokeInkTip::with_hardness(0.95).merge(StrokeInkTip::with_aspect(2.5)),
+        ..down
+    };
+    s.pen(mk(&s, 1, PenPhase::Down, [60.0, 180.0], 10_000_000));
+    let m1 = mk(&s, 2, PenPhase::Move, [140.0, 180.0], 20_000_000);
+    s.pen(m1);
+    s.engine.queue_ink_change(m1, varied);
+    let m1b = mk(&s, 3, PenPhase::Move, [220.0, 180.0], 30_000_000);
+    s.pen(m1b);
+    s.engine.queue_ink_change(m1b, varied);
+    let m2 = mk(&s, 4, PenPhase::Move, [300.0, 180.0], 40_000_000);
+    s.pen(m2);
+    s.engine.queue_ink_change(m2, down);
+    s.pen(mk(&s, 5, PenPhase::Up, [360.0, 180.0], 50_000_000));
+    live_frame(&mut s, 70_000_000);
+    live_frame(&mut s, 86_000_000);
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::HARDNESS | StrokeInkTip::ASPECT) * 0x101);
+
+    let sz_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+    let cid_sz = UiSession::<Recorder>::test_contact_id(801);
+    s.dispatch(ControlInput::down(sz_ref, cid_sz, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 40.0))).unwrap();
+    s.dispatch(ControlInput::up(cid_sz, test_setting_action("size", ContactPhase::Up, 40.0))).unwrap();
+    s.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut s, 120_000_000);
+    assert!(s.engine.backend().recorded_dabs.iter().any(|d| !d.is_second_tip() && (d.hardness - 0.15).abs() < 1e-3));
+    assert!(s.engine.backend().recorded_dabs.iter().any(|d| d.is_second_tip() && (d.hardness - 0.95).abs() < 1e-3));
+
+    s.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.7 }).unwrap();
+    drain_live_settle(&mut s, 180_000_000);
+    s.engine.backend_mut().recorded_dabs.clear();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+    drain_live_settle(&mut s, 220_000_000);
+    assert!(s.engine.backend().recorded_dabs.iter().any(|d| d.is_second_tip() && (d.hardness - 0.95).abs() < 1e-3), "unrelated edit + Undo keeps child variation");
+
+    let h_bs = test_setting_ref(&mut s, ControlSurface::BrushSettings, "hardness");
+    let cid_h = UiSession::<Recorder>::test_contact_id(802);
+    s.dispatch(ControlInput::down(h_bs, cid_h, s.state.phone.turn_generation, test_setting_action("hardness", ContactPhase::Down, 0.5))).unwrap();
+    s.dispatch(ControlInput::up(cid_h, test_setting_action("hardness", ContactPhase::Up, 0.5))).unwrap();
+    s.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut s, 280_000_000);
+    assert!(s.engine.backend().recorded_dabs.iter().filter(|d| !d.is_second_tip()).all(|d| (d.hardness - 0.5).abs() < 1e-4), "BrushSettings main hardness flattens main");
+    assert!(s.engine.backend().recorded_dabs.iter().any(|d| d.is_second_tip() && (d.hardness - 0.95).abs() < 1e-3), "BrushSettings main hardness keeps child hardness variation");
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::ASPECT) | (u16::from(StrokeInkTip::HARDNESS | StrokeInkTip::ASPECT) << 8));
+
+    let sr_bs = test_setting_ref(&mut s, ControlSurface::BrushSettings, "second_roundness");
+    let cid_sr = UiSession::<Recorder>::test_contact_id(803);
+    s.dispatch(ControlInput::down(sr_bs, cid_sr, s.state.phone.turn_generation, test_setting_action("second_roundness", ContactPhase::Down, 0.6))).unwrap();
+    s.dispatch(ControlInput::up(cid_sr, test_setting_action("second_roundness", ContactPhase::Up, 0.6))).unwrap();
+    s.engine.backend_mut().recorded_dabs.clear();
+    drain_live_settle(&mut s, 340_000_000);
+    assert!(s.engine.backend().recorded_dabs.iter().filter(|d| d.is_second_tip()).all(|d| (prop(d) - 0.6).abs() < 0.05), "BrushSettings second_roundness flattens child");
+    assert!(s.engine.backend().recorded_dabs.iter().any(|d| !d.is_second_tip() && prop(d) < 0.45), "BrushSettings second_roundness keeps main roundness variation");
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::ASPECT) | (u16::from(StrokeInkTip::HARDNESS) << 8));
+
+    let h_tb = test_setting_ref(&mut s, ControlSurface::Toolbar, "hardness");
+    let cid_ht = UiSession::<Recorder>::test_contact_id(804);
+    let hist_before = s.brush_history.latest_step_id();
+    s.engine.backend_mut().recorded_dabs.clear();
+    s.dispatch(ControlInput::down(h_tb, cid_ht, s.state.phone.turn_generation, test_setting_action("hardness", ContactPhase::Down, 0.5))).unwrap();
+    s.dispatch(ControlInput::moved(cid_ht, test_setting_action("hardness", ContactPhase::Move, 0.5))).unwrap();
+    live_frame(&mut s, 380_000_000);
+    assert!(s.engine.backend().recorded_dabs.iter().filter(|d| d.is_second_tip()).all(|d| (d.hardness - 0.6).abs() < 1e-4), "linked Toolbar move at unchanged main value previews flattened child");
+    s.engine.backend_mut().recorded_dabs.clear();
+    s.dispatch(ControlInput::up(cid_ht, test_setting_action("hardness", ContactPhase::Up, 0.5))).unwrap();
+    drain_live_settle(&mut s, 420_000_000);
+    assert!(s.engine.backend().recorded_dabs.iter().filter(|d| d.is_second_tip()).all(|d| (d.hardness - 0.6).abs() < 1e-4), "linked Toolbar finish at unchanged main value flattens child");
+    assert_eq!(s.brush_history.latest_step_id(), hist_before, "same-value linked finish adds no preset history");
+    assert_eq!(s.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::ASPECT));
+
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.engine.can_redo());
+    invoke(&mut s, CommandId::Redo);
+
+    let mut s_rst = make_even_pen_session(false);
+    select_dry_paintbrush(&mut s_rst);
+    s_rst.dispatch(UiAction::SetBrushSize { value: 28.0 }).unwrap();
+    s_rst.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+    s_rst.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(SecondBrushJoin::Normal as u8) }).unwrap();
+    live_frame(&mut s_rst, 1_000_000);
+    let def_child_h = s_rst.engine.configured_brush().active_second_brush().unwrap().brush.hardness;
+    let rdown = StrokeInk::from_brush(s_rst.engine.configured_brush());
+    s_rst.pen(mk(&s_rst, 10, PenPhase::Down, [60.0, 180.0], 10_000_000));
+    let rm1 = mk(&s_rst, 11, PenPhase::Move, [160.0, 180.0], 20_000_000);
+    s_rst.pen(rm1);
+    s_rst.engine.queue_ink_change(rm1, StrokeInk { linked: StrokeInkTip::with_hardness(0.1), ..rdown });
+    let rm2 = mk(&s_rst, 12, PenPhase::Move, [260.0, 180.0], 30_000_000);
+    s_rst.pen(rm2);
+    s_rst.engine.queue_ink_change(rm2, rdown);
+    s_rst.pen(mk(&s_rst, 13, PenPhase::Up, [340.0, 180.0], 40_000_000));
+    live_frame(&mut s_rst, 60_000_000);
+    live_frame(&mut s_rst, 76_000_000);
+    assert_eq!(s_rst.engine.live_edit_varying_tip_mask(), u16::from(StrokeInkTip::HARDNESS) << 8);
+    let rst_hist = s_rst.brush_history.latest_step_id();
+    s_rst.engine.backend_mut().recorded_dabs.clear();
+    s_rst.dispatch(UiAction::ResetToolSetting { id: "hardness".into() }).unwrap();
+    drain_live_settle(&mut s_rst, 120_000_000);
+    assert!(s_rst.engine.backend().recorded_dabs.iter().filter(|d| d.is_second_tip()).all(|d| (d.hardness - def_child_h).abs() < 1e-4), "linked Reset at saved defaults flattens varying child");
+    assert_eq!(s_rst.brush_history.latest_step_id(), rst_hist, "linked Reset at saved defaults writes no brush history");
+    assert_eq!(s_rst.engine.live_edit_varying_tip_mask(), 0);
 }

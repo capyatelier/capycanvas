@@ -10,8 +10,8 @@ const LAST_STROKE_OUTLINE_DURATION_NS: u64 = 450_000_000;
 const SESSION_GESTURE_PREFIX: u64 = 0x01 << 56;
 const ZERO_SETTING_STREAM: u64 = u64::MAX - 256;
 
-fn tip_override_mask<'a>(edits: impl IntoIterator<Item = &'a str>) -> u8 {
-    edits.into_iter().fold(0, |mask, id| mask | deferred_edits::tip_setting_bit(id))
+fn tip_override_mask<'a>(edits: impl IntoIterator<Item = &'a str>) -> u16 {
+    edits.into_iter().fold(0u16, |m, id| match tool_settings::own_setting(id) { Some(o) => m | (u16::from(deferred_edits::tip_setting_bit(o)) << 8), None => m | u16::from(deferred_edits::tip_setting_bit(id)) })
 }
 
 type RulePlace = (TipTarget, layer_core::BrushTarget, layer_core::BrushSensor, usize);
@@ -667,13 +667,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             && (bit & self.engine.live_edit_varying_tip_mask() != 0)
     }
 
-    fn live_brush_redraws(&self, setting_id: &str, before_value: f32, value: f32, target_generation: Option<u64>) -> bool {
+    fn live_brush_redraws(&self, setting_id: &str, before_value: f32, edits: &[(String, f32)], target_generation: Option<u64>) -> bool {
         if target_generation.is_none() || self.engine.live_edit_target_generation() != target_generation { return false; }
         let Some(accepted) = self.engine.live_edit_accepted_brush() else { return true; };
-        let drawn_value = tool_settings::value(accepted, setting_id).unwrap_or(before_value);
-        (value - drawn_value).abs() > f32::EPSILON
+        edits.iter().any(|(id, v)| (*v - tool_settings::value(accepted, id).unwrap_or(if id == setting_id { before_value } else { *v })).abs() > f32::EPSILON)
             || self.engine.live_edit_settle_pending()
-            || (tip_override_mask([setting_id]) & self.engine.live_edit_varying_tip_mask() != 0)
+            || (tip_override_mask(edits.iter().map(|(id, _)| id.as_str())) & self.engine.live_edit_varying_tip_mask() != 0)
     }
 
     fn live_brush_edit_for(&self, preset: u32, edits: tool_settings::SettingEdits) -> Option<LiveBrushEdit> {
@@ -698,7 +697,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn move_live_brush_edit(&mut self, preset: u32, setting_id: &str, before_value: f32, value: f32, target_generation: Option<u64>, effective_id: u64) -> Result<(), String> {
         let edits = self.setting_edits(setting_id, value);
         self.apply_transient_brush_settings(&edits)?;
-        if self.live_brush_redraws(setting_id, before_value, value, target_generation) {
+        if self.live_brush_redraws(setting_id, before_value, &edits, target_generation) {
             if let Some(edit) = self.live_brush_edit_for(preset, edits) { self.engine.preview_last_stroke(effective_id, edit); }
         } else {
             self.engine.cancel_live_edit_preview(Some(effective_id));
@@ -713,7 +712,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         requested: Option<f32>, before_values: crate::brush_settings::BrushValues, effective_id: u64,
     ) -> GateResult<UiChange> {
         let needs_preset_write = changes_preset(before_value, requested);
-        let needs_drawing_settle = requested.is_some_and(|value| self.live_brush_redraws(setting_id, before_value, value, target_generation));
+        let needs_drawing_settle = requested.is_some_and(|v| self.live_brush_redraws(setting_id, before_value, &self.plan_setting_edits(self.engine.configured_brush(), preset, setting_id, v, self.controls.acting != Some(crate::ControlSurface::BrushSettings), None).0, target_generation));
         if !needs_preset_write && !needs_drawing_settle {
             self.engine.cancel_live_edit_preview(Some(effective_id));
             if self.state.brush.preset == preset && self.is_erasing() == erasing {
@@ -869,11 +868,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let now = tool_settings::value(brush, own).zip(tool_settings::value(brush, other)).map(|(a, b)| [a, b])?;
         Some((other, self.tip_link.as_ref().filter(|l| (l.preset, l.other, l.wrote) == (preset, other, now)).map_or(now, |l| l.from)))
     }
-    pub(crate) fn brush_setting_amends_last_stroke(&self, id: &str, surface: Option<ControlSurface>) -> bool {
+    pub(crate) fn brush_setting_amends_last_stroke(&self, id: &str) -> bool {
         let (preset, erasing) = (self.state.brush.preset, self.is_erasing());
-        let live = self.live_brush_setting_place(id, preset, erasing, surface).is_some();
+        let live = self.live_brush_setting_place(id, preset, erasing).is_some();
         !(self.mask_paint_dry() && live)
-            && self.working_write(Some(id), preset, erasing, surface) == deferred_edits::WorkingWrite::Ordinary
+            && self.working_write(Some(id), preset, erasing) == deferred_edits::WorkingWrite::Ordinary
             && self.edit_last_stroke.enabled
             && ((!tool_settings::is_working_setting(id) && !live) || self.engine.live_edit_preset_id() == Some(preset))
     }
@@ -989,7 +988,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, ring: Option<ActiveRing>, tap: crate::control_offers::BarTap, places: Option<crate::control_offers::EditPlaces>) -> GateResult<UiChange> {
-        let places = places.unwrap_or_else(|| self.setting_places_for(&setting_id, Some(surface)));
+        let places = places.unwrap_or_else(|| self.setting_places_for(&setting_id));
         let shown = self.shown_setting_value(&setting_id);
         let phone_rail = (surface == ControlSurface::PhoneRails)
             .then(|| shown.map(|before| (self.phone_rail_control(&setting_id), before, self.state.toolbar_context())))
@@ -1014,7 +1013,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (SettingEditKind::Liquify, self.changed(regions::BRUSH | regions::COMMANDS, true))
         } else if let Some((preset, erasing, figure_outline)) = brush_target {
             if route == Brush { self.require_setting_offered(route, &setting_id)?; }
-            if !figure_outline && self.brush_setting_amends_last_stroke(&setting_id, Some(surface)) {
+            if !figure_outline && self.brush_setting_amends_last_stroke(&setting_id) {
                 let before_value = tool_settings::value(self.engine.configured_brush(), &setting_id).ok_or("This setting is not used by the selected tool")?;
                 let target_generation = self.engine.live_edit_target_generation();
                 let gid = self.edit_last_stroke.alloc_gesture_id();
@@ -1033,7 +1032,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 if let Some(v) = initial_value { self.note_brush_move_ui(&setting_id, v); brush_sync = Some((preset, erasing, places.tip_bit())); }
                 let participated = !figure_outline && places.is_live_brush()
-                    && self.working_write(Some(&setting_id), preset, erasing, Some(surface)) != deferred_edits::WorkingWrite::Ordinary;
+                    && self.working_write(Some(&setting_id), preset, erasing) != deferred_edits::WorkingWrite::Ordinary;
                 (SettingEditKind::Brush(Box::new(BrushSettingPreview { preset, erasing, figure_outline, participated, range, link_origin, writes, tip_link })), UiChange::default())
             }
         } else {
@@ -1186,7 +1185,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let tip_image = writes.iter().find(|(id, _)| tool_settings::tip_image_of(id).is_some()).map(|(id, _)| id.clone());
                 let keep_live = participated
                     || (edit.places.is_live_brush()
-                        && self.working_write(Some(&edit.setting_id), preset, erasing, Some(edit.surface)) != deferred_edits::WorkingWrite::Ordinary);
+                        && self.working_write(Some(&edit.setting_id), preset, erasing) != deferred_edits::WorkingWrite::Ordinary);
                 self.finish_brush_edit_post(preset, tip_image.as_deref(), true, !keep_live);
             }
             self.sync_brush_preview_display(preset, erasing, tip_mask)?;

@@ -1494,7 +1494,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     pub(crate) fn mask_paint_dry(&self) -> bool {
         self.selection_masks.target().is_some() && self.layer_interaction.tool == LayerCanvasTool::Paint && self.engine.configured_brush().execution == layer_core::BrushExecution::Dry
     }
-    pub(crate) fn live_brush_setting_place(&self, id: &str, preset: u32, erasing: bool, surface: Option<ControlSurface>) -> Option<EditPlaces> {
+    pub(crate) fn live_brush_setting_place(&self, id: &str, preset: u32, erasing: bool) -> Option<EditPlaces> {
         if self.refining_edge() || self.setting_route(id) != crate::session::SettingRoute::Brush { return None; }
         let working = tool_settings::is_working_setting(id);
         if !working && crate::session::deferred_edits::tip_setting_bit(id) == 0 { return None; }
@@ -1505,13 +1505,11 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             if b.execution == layer_core::BrushExecution::Watercolor && (erasing || self.paints_coverage()) { return None; }
             EditPlaces::for_tip_bit(crate::session::deferred_edits::brush_live_tip_bit(&b, id))?
         };
-        if self.brush_tip_link_origin(&b, preset, id, surface).is_some()
-            || tool_settings::written(id, tool_settings::value(&b, id).unwrap_or(0.0), &b).len() != 1
-        { return None; }
+        if tool_settings::written(id, tool_settings::value(&b, id).unwrap_or(0.0), &b).len() != 1 { return None; }
         Some(place)
     }
 
-    pub(crate) fn setting_places_for(&self, id: &str, surface: Option<ControlSurface>) -> EditPlaces {
+    pub(crate) fn setting_places_for(&self, id: &str) -> EditPlaces {
         use crate::session::SettingRoute::*;
         match (self.setting_route(id), id) {
             (SelectionBrush, "selection_brush_size") | (Region, "unfilled_size") if !self.refining_edge() => EditPlaces::SIZE,
@@ -1524,9 +1522,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             (Brush, _) => {
                 if self.refining_edge() { return EditPlaces::DRAWING; }
                 let (preset, erasing) = (self.state.brush.preset, self.is_erasing());
-                let narrow = self.live_brush_setting_place(id, preset, erasing, surface);
+                let narrow = self.live_brush_setting_place(id, preset, erasing);
                 if let Some(place) = narrow
-                    && (self.mask_paint_dry() || self.working_write(Some(id), preset, erasing, surface) != crate::session::deferred_edits::WorkingWrite::Ordinary)
+                    && (self.mask_paint_dry() || self.working_write(Some(id), preset, erasing) != crate::session::deferred_edits::WorkingWrite::Ordinary)
                 { return place; }
                 if self.edit_last_stroke.enabled && self.engine.live_edit_preset_id() == Some(preset) {
                     return EditPlaces::BRUSH.union(EditPlaces::DRAWING);
@@ -1539,12 +1537,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     pub(crate) fn setting_start_deps(&self, id: &str, places: EditPlaces) -> StartDeps {
         if matches!(self.setting_route(id), crate::session::SettingRoute::Ruler) { StartDeps::GUIDE } else { StartDeps::from_places(places) }
     }
-    fn setting_edit_places_and_start(&self, id: &str, surface: Option<ControlSurface>) -> (EditPlaces, StartDeps) {
-        let p = self.setting_places_for(id, surface);
+    fn setting_edit_places_and_start(&self, id: &str) -> (EditPlaces, StartDeps) {
+        let p = self.setting_places_for(id);
         (p, self.setting_start_deps(id, p))
     }
-    fn reset_setting_places_and_start(&self, id: &str, surface: Option<ControlSurface>) -> (EditPlaces, StartDeps) {
-        if id == "liquify_amount" || id == text_balloon::BALLOON_MARGIN { return self.setting_edit_places_and_start(id, surface); }
+    pub(crate) fn reset_setting_places_and_start(&self, id: &str, surface: Option<ControlSurface>) -> (EditPlaces, StartDeps) {
+        if id == "liquify_amount" || id == text_balloon::BALLOON_MARGIN { return self.setting_edit_places_and_start(id); }
         let wide = EditPlaces::BRUSH.union(EditPlaces::BRUSH_CURVE);
         if crate::brush_settings::TipTarget::for_setting(id).is_some_and(|(_, order)| order)
             || crate::brush_settings::PictureColorTarget::for_setting(id).is_some()
@@ -1554,7 +1552,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         if stored == tool_settings::THINNEST_LINE
             || (surface != Some(ControlSurface::BrushSettings) && tool_settings::other_tip(stored, self.engine.configured_brush()).is_some())
         { return (wide, StartDeps::BRUSH); }
-        self.setting_edit_places_and_start(stored, surface)
+        self.setting_edit_places_and_start(stored)
     }
     fn color_places_for(&self, mask: bool) -> EditPlaces {
         if !mask && (self.restyling_vector_paths().is_some() || self.typing.open()) { EditPlaces::COLOR.union(EditPlaces::DRAWING) } else { EditPlaces::COLOR }
@@ -1615,7 +1613,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 let cid = Self::setting_contact_id(*gesture_id);
                 let (places, start) = session.map_or((P::NONE, S::NONE), |s| {
                     if p == Ep::Down {
-                        let (pl, st) = s.setting_edit_places_and_start(id, surface);
+                        let (pl, st) = s.setting_edit_places_and_start(id);
                         let down_places = if id == "liquify_amount" || s.tool_setting_offered(id) || s.bound_setting(id).is_some() { pl } else { P::NONE };
                         (down_places, st)
                     } else if let Some(edit) = s.controls.active_settings.iter().find(|e| e.ring.is_none() && e.setting_id == *id && cid.map_or(e.legacy_zero, |c| !e.legacy_zero && e.id == c)) {
@@ -1626,15 +1624,15 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 });
                 EditAction::contact(cid, p, places).with_start(start)
             }
-            A::SetToolSetting { id, .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| s.setting_edit_places_and_start(id, surface))),
+            A::SetToolSetting { id, .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| s.setting_edit_places_and_start(id))),
             A::ResetToolSetting { id } => write_ps(session.map_or((P::NONE, S::NONE), |s| s.reset_setting_places_and_start(id, surface))),
             A::StepToolSetting { id, .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| {
                 let r = s.step_tool_setting_target(id).or_else(|| (id != "strength").then(|| s.bound_setting(id)).flatten()).map_or(id.as_str(), |f| f.id);
-                s.setting_edit_places_and_start(r, surface)
+                s.setting_edit_places_and_start(r)
             })),
-            A::SetBrushSize { .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| s.setting_edit_places_and_start(s.size_setting(), None))),
-            A::SetBrushOpacity { .. } => write_ps(session.map_or((P::BRUSH, S::BRUSH), |s| s.setting_edit_places_and_start(if s.selection_brush_active() { "selection_brush_opacity" } else { "opacity" }, None))),
-            A::SetBrushStrength { .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| ToolbarNumericBinding::BrushStrength.field(&s.state).map_or((P::BRUSH, S::BRUSH), |f| s.setting_edit_places_and_start(f.id, None)))),
+            A::SetBrushSize { .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| s.setting_edit_places_and_start(s.size_setting()))),
+            A::SetBrushOpacity { .. } => write_ps(session.map_or((P::BRUSH, S::BRUSH), |s| s.setting_edit_places_and_start(if s.selection_brush_active() { "selection_brush_opacity" } else { "opacity" }))),
+            A::SetBrushStrength { .. } => write_ps(session.map_or((P::NONE, S::NONE), |s| ToolbarNumericBinding::BrushStrength.field(&s.state).map_or((P::BRUSH, S::BRUSH), |f| s.setting_edit_places_and_start(f.id)))),
             A::BrushSettings { action } => match action {
                 B::ResetSetting { .. } | B::ResetAll | B::SetPenCurve { .. } | B::ChooseCurve { .. } | B::UseSharedCurve { .. } | B::AddPenBinding { .. }
                 | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetType { .. } | B::UpdateDefault => EditAction::write(P::BRUSH.union(P::BRUSH_CURVE)),
@@ -1724,7 +1722,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     let (places, start) = session.map_or((P::NONE, S::NONE), |s| {
                         if p == Ep::Down {
                             match s.bubble_ring_setting(*id, *position) {
-                                Some(k) => s.setting_edit_places_and_start(k, None),
+                                Some(k) => s.setting_edit_places_and_start(k),
                                 None => (P::NONE, S::BRUSH),
                             }
                         } else if let Some(edit) = s.active_ring(*id, *contact) {
@@ -1891,7 +1889,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn resolve_down(&self, source: ControlRef, id: ContactId, turn: u64, action: &UiAction) -> Option<ResolvedDown> {
         let (surface, trial_serial, tap, known) = self.validate_down_in(source, id, turn, action, false)?;
-        let places = known.unwrap_or_else(|| self.setting_places_for(setting_parts(action).unwrap().0, Some(surface)));
+        let places = known.unwrap_or_else(|| self.setting_places_for(setting_parts(action).unwrap().0));
         Some(ResolvedDown { surface, trial_serial, tap, places })
     }
 

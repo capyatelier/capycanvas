@@ -1228,7 +1228,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn live_edit_has_ink_profile(&self) -> bool { self.live_edit.has_ink_profile(self.latest_provisional_contact()) }
-    pub fn live_edit_varying_tip_mask(&self) -> u8 { self.live_edit.varying_tip_mask(self.latest_provisional_contact()) }
+    pub fn live_edit_varying_tip_mask(&self) -> u16 { self.live_edit.varying_tip_mask(self.latest_provisional_contact()) }
     pub fn live_edit_target_generation(&self) -> Option<u64> { self.live_edit.active_target_generation(self.latest_provisional_contact()) }
 
     pub fn live_edit_requested_size_and_flow(&self) -> Option<[f32; 2]> {
@@ -1594,7 +1594,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn queue_live_preview_job(&mut self, target_generation: u64, brush: &BrushSnapshot, color_slot: Option<bool>, tip_overrides: u8) -> Option<(u64, DabStyle, (f32, [[f32; 4]; 2]))> {
+    fn queue_live_preview_job(&mut self, target_generation: u64, brush: &BrushSnapshot, color_slot: Option<bool>, tip_overrides: u16) -> Option<(u64, DabStyle, (f32, [[f32; 4]; 2]))> {
         let editable = self.live_edit.editable.as_ref()?;
         let (brush, style, down_ink, ink_map) = crate::live_edit::resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, brush, color_slot, tip_overrides)?;
         let (stroke, live_holds, last_ink, seed_stroke_id) = (Arc::clone(&editable.stroke), Arc::clone(&editable.live_holds), editable.last_ink, editable.seed_stroke_id);
@@ -32960,7 +32960,7 @@ mod tests {
         assert!(short_dabs.iter().filter(|d| !d.is_second_tip()).all(|d| (d.hardness - 0.9).abs() < 1e-4));
 
         let (long_stroke, long_dabs, long_recs) = run_rate_hold(130);
-        assert_eq!(long_stroke.tip_variation_mask(), StrokeInkTip::HARDNESS, "longer hold reaches main tick and takes Hardness");
+        assert_eq!(long_stroke.tip_variation_mask(), u16::from(StrokeInkTip::HARDNESS), "longer hold reaches main tick and takes Hardness");
         assert!(long_dabs.iter().any(|d| !d.is_second_tip() && (d.hardness - 0.15).abs() < 1e-4));
         assert!(long_dabs.iter().filter(|d| d.is_second_tip()).all(|d| (d.hardness - 0.25).abs() < 1e-4));
         assert!(long_recs.iter().any(|r| matches!(r, crate::recording::Record::TimedInkTip { entry, tip, .. } if !entry.second && tip.hardness() == Some(0.15))));

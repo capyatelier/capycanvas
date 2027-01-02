@@ -5990,7 +5990,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 NumericControl::brush_size().validate(value, MessageId::TOOL_SETTING_SIZE).map_err(|reason| reason.message(&self.state.localization))?;
                 let preset = self.state.brush.preset;
                 let erasing = self.is_erasing();
-                let ordinary = self.working_write(Some("size"), preset, erasing, None) == deferred_edits::WorkingWrite::Ordinary;
+                let ordinary = self.working_write(Some("size"), preset, erasing) == deferred_edits::WorkingWrite::Ordinary;
                 self.try_mutate_session(|m| m.tools.set_override_for(preset, "size", value, erasing, m.localization))?;
                 self.state.brush.diameter = value;
                 self.apply_brush_inner(false)?;
@@ -6898,7 +6898,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         } else {
                             let down = start.as_deref().and_then(|s| s.resolved.as_ref());
                             let b = down.map_or_else(|| self.engine.configured_brush(), |d| d.brush());
-                            let (meta, ink) = (deferred_edits::StrokeInkMeta::for_brush(down_tool, b), layer_core::StrokeInk::from_brush(b));
+                            let (meta, ink) = (deferred_edits::StrokeInkMeta::for_brush(down_tool, b, self.paints_coverage()), layer_core::StrokeInk::from_brush(b));
                             self.finish_confirmed_stroke(Some(stroke_target), meta, ink, immediate);
                         }
                     } else { self.clear_press_binding((event.device_id, event.sequence)); }
@@ -9234,13 +9234,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn reconfigure_active_brush_with(&mut self, refresh_faces: bool) -> Result<(), String> { self.reconfigure_active_brush_with_tip(refresh_faces, 0) }
     pub(super) fn reconfigure_active_brush_with_tip(&mut self, refresh_faces: bool, tip_mask: u8) -> Result<(), String> {
-        let before_tip = self.engine.configured_brush().down_tip();
+        let before_tip = deferred_edits::down_tips(self.engine.configured_brush());
         let mut brush = self.build_configured_brush_with(None)?;
         if !self.has_active_live_slider() { (self.state.brush.diameter, self.state.brush.opacity) = (brush.diameter, brush.opacity); }
         self.prepare_brush_tips(&mut brush, true)?;
         (brush.diameter, brush.opacity) = (self.state.brush.diameter, self.state.brush.opacity);
         self.engine.set_brush(brush).map_err(error)?;
-        self.apply_brush_with_tip(refresh_faces, deferred_edits::tip_delta_from(before_tip, self.engine.configured_brush(), tip_mask))
+        self.apply_brush_with_tip(refresh_faces, deferred_edits::tip_pair_delta_from(before_tip, self.engine.configured_brush(), tip_mask))
     }
 
     pub(super) fn select_brush_for_painting(&mut self, id: u32, erasing: bool) -> GateResult<()> {
@@ -9529,7 +9529,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_tools();
                 if id == "selection_brush_size" { self.record_composed_ink(); }
                 else if id == "selection_brush_hardness" && self.selection_tools.options.brush.hardness != before {
-                    self.record_composed_ink_with(layer_core::StrokeInkTip::with_hardness(self.selection_tools.options.brush.hardness), true);
+                    self.record_composed_ink_with([layer_core::StrokeInkTip::with_hardness(self.selection_tools.options.brush.hardness), Default::default()], true);
                 }
                 Ok((BRUSH, true, false))
             }
@@ -9550,8 +9550,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(entry) = tool_settings::dynamic(&id).filter(|_| value == 0.0) && let Some(session) = self.brush_settings.as_mut() {
                     session.held_responses.insert(entry.id);
                 }
-                let edits = self.setting_edits(&id, value);
-                let mode = self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), None, record_history, false, Some(id.as_str()))?;
+                let (edits, places) = (self.setting_edits(&id, value), self.setting_places_for(&id));
+                let mode = self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), None, record_history, false, Some((id.as_str(), places)))?;
                 Ok((BRUSH, self.edit_last_stroke.enabled && mode == deferred_edits::WorkingWrite::Ordinary, false))
             }
         }
@@ -9593,8 +9593,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self,
         edits: impl IntoIterator<Item = (&'a str, f32)>,
         reset_curve_keys: Vec<crate::BrushCurveKey>,
-        drawn_default: Option<(String, f32)>,
-        offered: Option<&str>,
+        drawn_default: Vec<(String, f32)>,
+        offered: Option<(&str, control_offers::EditPlaces)>,
     ) -> GateResult<()> {
         self.edit_brush_inner(edits, reset_curve_keys, drawn_default, true, true, offered).map(|_| ())
     }
@@ -9609,24 +9609,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self,
         edits: impl IntoIterator<Item = (&'a str, f32)>,
         reset_curve_keys: Vec<crate::BrushCurveKey>,
-        drawn_default: Option<(String, f32)>,
+        drawn_default: impl IntoIterator<Item = (String, f32)>,
         record_history: bool,
         expand: bool,
-        offered: Option<&str>,
+        offered: Option<(&str, control_offers::EditPlaces)>,
     ) -> GateResult<deferred_edits::WorkingWrite> {
         self.check_session_gate()?;
         let preset = self.state.brush.preset;
         let erasing = self.is_erasing();
         let space = self.engine.document().composition().color.space;
         let live_enabled = self.edit_last_stroke.enabled;
-        let before_tip = self.engine.configured_brush().down_tip();
+        let before_tip = deferred_edits::down_tips(self.engine.configured_brush());
         let mut applied = Vec::new();
         let mut edited_any = false;
         let raw: Vec<_> = edits.into_iter().map(|(id, value)| (id.to_owned(), value)).collect();
         let edits: Vec<_> = if expand { raw.into_iter().flat_map(|(id, v)| tool_settings::written(&id, v, self.engine.configured_brush())).collect() } else { raw };
-        let single_offered = offered.filter(|&id| reset_curve_keys.is_empty() && edits.len() == 1 && edits[0].0 == id);
-        let tip_mask = offered.map_or(0, |id| self.setting_places_for(id, self.controls.acting).tip_bit());
-        let mode = single_offered.map_or(deferred_edits::WorkingWrite::Ordinary, |id| self.working_write(Some(id), preset, erasing, self.controls.acting));
+        let single_offered = offered.filter(|&(id, p)| p.is_live_brush() && reset_curve_keys.is_empty() && !edits.is_empty() && edits[0].0 == id && (edits.len() == 1 || (edits.len() == 2 && self.linked_tip(id) == Some(edits[1].0.as_str()))));
+        let tip_mask = offered.map_or(0, |(_, p)| p.tip_bit());
+        let mode = single_offered.map_or(deferred_edits::WorkingWrite::Ordinary, |(id, _)| self.working_write(Some(id), preset, erasing));
         let tip_image = edits.iter().find(|(id, _)| tool_settings::tip_image_of(id).is_some()).map(|(id, _)| id.clone());
         for (id, value) in edits {
             let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
@@ -9643,7 +9643,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         self.finish_brush_edit_post(preset, tip_image.as_deref(), record_history, false);
-        self.apply_brush_with_tip(false, deferred_edits::tip_delta_from(before_tip, self.engine.configured_brush(), tip_mask))?;
+        self.apply_brush_with_tip(false, deferred_edits::tip_pair_delta_from(before_tip, self.engine.configured_brush(), tip_mask))?;
         if mode != deferred_edits::WorkingWrite::Ordinary { return Ok(mode); }
         if live_enabled {
             let second_tip_fallback = applied
@@ -9668,7 +9668,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn apply_brush_inner(&mut self, refresh_faces: bool) -> Result<(), String> { self.apply_brush_with_tip(refresh_faces, Default::default()) }
-    fn apply_brush_with_tip(&mut self, refresh_faces: bool, tip: layer_core::StrokeInkTip) -> Result<(), String> {
+    fn apply_brush_with_tip(&mut self, refresh_faces: bool, tip: [layer_core::StrokeInkTip; 2]) -> Result<(), String> {
         self.cursor.hover.reset();
         let state = &self.state.brush;
         let mut brush = self.engine.configured_brush().clone();

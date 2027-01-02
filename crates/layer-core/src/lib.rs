@@ -3165,9 +3165,9 @@ impl Stroke {
 
     pub fn has_ink_changes(&self) -> bool { self.ink_changes.is_some() || self.timed_ink_changes.is_some() }
 
-    pub fn tip_variation_mask(&self) -> u8 {
-        let real = self.ink_changes.as_deref().unwrap_or(&[]).iter().fold(0u8, |m, (_, i)| m | i.tip.mask);
-        let timed = self.timed_ink_changes.as_deref().unwrap_or(&[]).iter().fold(0u8, |m, e| m | e.ink.tip.mask);
+    pub fn tip_variation_mask(&self) -> u16 {
+        let real = self.ink_changes.as_deref().unwrap_or(&[]).iter().fold(0u16, |m, (_, i)| m | u16::from(i.tip.mask) | (u16::from(i.linked.mask) << 8));
+        let timed = self.timed_ink_changes.as_deref().unwrap_or(&[]).iter().fold(0u16, |m, e| m | (u16::from(e.ink.tip.mask) << if e.second { 8 } else { 0 }));
         real | timed
     }
 

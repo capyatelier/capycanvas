@@ -6618,8 +6618,8 @@ fn public_vector_live_input_queues_rulers_cancel_transparent_inverted_and_mask()
         s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
         invoke(&mut s, CommandId::EraseWholePaths);
         pen_pt(&mut s, 1, PenPhase::Down, [200., 224.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
-        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, false, None), crate::session::deferred_edits::WorkingWrite::Feeds);
-        assert_eq!(s.working_write(Some("flow"), s.state.brush.preset, false, None), crate::session::deferred_edits::WorkingWrite::Ordinary);
+        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, false), crate::session::deferred_edits::WorkingWrite::Feeds);
+        assert_eq!(s.working_write(Some("flow"), s.state.brush.preset, false), crate::session::deferred_edits::WorkingWrite::Ordinary);
         s.dispatch(UiAction::SetBrushSize { value: 64. }).unwrap();
         pen_pt(&mut s, 2, PenPhase::Move, [220., 224.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
         pen_pt(&mut s, 3, PenPhase::Up, [240., 224.], 30_000_000, layer_engine::SampleFlags::PRIMARY);
@@ -6631,8 +6631,8 @@ fn public_vector_live_input_queues_rulers_cancel_transparent_inverted_and_mask()
         s.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
         let inv = layer_engine::SampleFlags(layer_engine::SampleFlags::PRIMARY.0 | layer_engine::SampleFlags::INVERTED.0);
         pen_pt(&mut s, 10, PenPhase::Down, [200., 374.], 100_000_000, inv);
-        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, false, None), crate::session::deferred_edits::WorkingWrite::Feeds);
-        assert_eq!(s.working_write(Some("flow"), s.state.brush.preset, false, None), crate::session::deferred_edits::WorkingWrite::Ordinary);
+        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, false), crate::session::deferred_edits::WorkingWrite::Feeds);
+        assert_eq!(s.working_write(Some("flow"), s.state.brush.preset, false), crate::session::deferred_edits::WorkingWrite::Ordinary);
         s.dispatch(UiAction::SetBrushSize { value: 64. }).unwrap();
         pen_pt(&mut s, 11, PenPhase::Move, [220., 374.], 110_000_000, inv);
         pen_pt(&mut s, 12, PenPhase::Up, [240., 374.], 120_000_000, inv);
@@ -6647,7 +6647,7 @@ fn public_vector_live_input_queues_rulers_cancel_transparent_inverted_and_mask()
         invoke(&mut s, CommandId::EraseToIntersection);
         s.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
         pen_pt(&mut s, 1, PenPhase::Down, [200., 240.], 10_000_000, layer_engine::SampleFlags::PRIMARY);
-        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, true, None), crate::session::deferred_edits::WorkingWrite::Ordinary);
+        assert_eq!(s.working_write(Some("size"), s.state.brush.preset, true), crate::session::deferred_edits::WorkingWrite::Ordinary);
         s.dispatch(UiAction::SetBrushSize { value: 120. }).unwrap();
         pen_pt(&mut s, 2, PenPhase::Move, [220., 240.], 20_000_000, layer_engine::SampleFlags::PRIMARY);
         pen_pt(&mut s, 3, PenPhase::Up, [240., 240.], 30_000_000, layer_engine::SampleFlags::PRIMARY);

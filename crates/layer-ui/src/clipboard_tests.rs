@@ -625,7 +625,7 @@ mod clipboard_checks {
         let mut stray = queued_undo_session(false);
         let preset = stray.state.brush.preset;
         pen_at(&mut stray, 10, PenPhase::Move, [100., 100.]);
-        assert_eq!(stray.working_write(None, preset, false, None), crate::session::deferred_edits::WorkingWrite::Ordinary);
+        assert_eq!(stray.working_write(None, preset, false), crate::session::deferred_edits::WorkingWrite::Ordinary);
         stray.dispatch(UiAction::SetBrushSize { value: 43. }).unwrap();
         pen_at(&mut stray, 11, PenPhase::Up, [110., 100.]);
         assert_eq!(queue_kinds(&stray), vec!["undo", "move", "up", "size"]);

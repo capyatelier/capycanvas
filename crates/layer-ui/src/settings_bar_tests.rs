@@ -4200,7 +4200,7 @@ fn setting_route_places_and_edit_kind_cover_every_variant() {
         let mut s = make();
         let route = s.setting_route(id);
         assert_eq!(route, want_route, "{name}: route");
-        assert_eq!(s.setting_places_for(id, None), want_places, "{name}: places");
+        assert_eq!(s.setting_places_for(id), want_places, "{name}: places");
         seen[route_index(route)] = true;
         s.begin_setting_edit(ControlSurface::Toolbar, id.into(), cid, None, false, None, BarTap::default(), None).unwrap();
         let got_kind = match &s.controls.setting(cid).expect("active setting").kind {
@@ -4229,7 +4229,7 @@ fn setting_route_places_and_edit_kind_cover_every_variant() {
         assert!(s.edit_last_stroke.enabled);
         assert_eq!(s.engine.live_edit_preset_id(), Some(s.state.brush.preset));
         let broad = EditPlaces::BRUSH.union(EditPlaces::DRAWING);
-        assert_eq!(s.setting_places_for("size", None), broad, "real amendment takes BRUSH | DRAWING");
+        assert_eq!(s.setting_places_for("size"), broad, "real amendment takes BRUSH | DRAWING");
         assert_eq!(s.edit_action(&UiAction::SetBrushSize { value: 24.0 }).places, broad);
         assert_eq!(s.edit_action(&UiAction::SetBrushOpacity { value: 0.5 }).places, broad);
         assert_eq!(s.edit_action(&UiAction::SetBrushStrength { value: 0.5 }).places, broad);
@@ -4240,7 +4240,7 @@ fn setting_route_places_and_edit_kind_cover_every_variant() {
     scrub.layer_interaction.tool = LayerCanvasTool::Paint;
     assert!(scrub.selected_vector_outline_width().is_none());
     assert_eq!(scrub.setting_route("size"), SettingRoute::OutlineWidth);
-    assert_eq!(scrub.setting_places_for("size", None), EditPlaces::DRAWING);
+    assert_eq!(scrub.setting_places_for("size"), EditPlaces::DRAWING);
     scrub.begin_setting_edit(ControlSurface::Toolbar, "size".into(), cid, None, false, None, BarTap::default(), None).unwrap();
     assert!(matches!(scrub.controls.setting(cid).unwrap().kind, SettingEditKind::VectorWidth { .. }));
 }

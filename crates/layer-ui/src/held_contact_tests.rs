@@ -3180,30 +3180,30 @@ fn stroke_controls_participate_across_rename_replies_edit_last_stroke_and_detach
     let pencil = DefaultBrushPreset::Pencil as u32;
     manage(&mut detach);
     pen_at(&mut detach, 1, PenPhase::Down, [150., 150.]);
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Feeds);
     assert!(detach.dispatch(UiAction::SelectBrush { id: u32::MAX }).is_err());
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds, "rejected choice keeps attachment");
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Feeds, "rejected choice keeps attachment");
     detach.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds, "same-preset refresh keeps attachment");
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Feeds, "same-preset refresh keeps attachment");
     detach.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
     detach.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
     assert_eq!(detach.state.brush.preset, gpen);
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds, "delayed choice keeps attachment until installed");
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Feeds, "delayed choice keeps attachment until installed");
     answer_rename(&mut detach, true);
     assert_eq!(detach.state.brush.preset, pencil);
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Ordinary, "installed choice detaches without slider");
-    assert_eq!(detach.working_write(None, pencil, false, None), WorkingWrite::Ordinary, "installed choice detaches without slider");
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Ordinary, "installed choice detaches without slider");
+    assert_eq!(detach.working_write(None, pencil, false), WorkingWrite::Ordinary, "installed choice detaches without slider");
     detach.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Ordinary, "away and back does not reattach");
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Ordinary, "away and back does not reattach");
     pen_at(&mut detach, 2, PenPhase::Up, [160., 150.]);
     settle(&mut detach);
 
     pen_at(&mut detach, 3, PenPhase::Down, [150., 180.]);
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Feeds);
     invoke(&mut detach, CommandId::Lasso);
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Ordinary, "tool switch detaches");
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Ordinary, "tool switch detaches");
     detach.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
-    assert_eq!(detach.working_write(None, gpen, false, None), WorkingWrite::Ordinary, "tool switch away and back does not reattach");
+    assert_eq!(detach.working_write(None, gpen, false), WorkingWrite::Ordinary, "tool switch away and back does not reattach");
     pen_at(&mut detach, 4, PenPhase::Up, [160., 180.]);
     settle(&mut detach);
 
@@ -3213,7 +3213,7 @@ fn stroke_controls_participate_across_rename_replies_edit_last_stroke_and_detach
     let e_down = PenEvent { tool: layer_engine::ToolKind::Eraser, ..fixed_event(&eraser, 1, PenPhase::Down) };
     eraser.pen(e_down);
     let eraser_preset = eraser.state.brush.preset;
-    assert!(eraser.is_erasing() && eraser.working_write(None, eraser_preset, true, None) == WorkingWrite::Feeds);
+    assert!(eraser.is_erasing() && eraser.working_write(None, eraser_preset, true) == WorkingWrite::Feeds);
     eraser.dispatch(UiAction::SetBrushSize { value: 36.0 }).unwrap();
     eraser.pen(PenEvent { phase: PenPhase::Up, sequence: 2, ..e_down });
     settle(&mut eraser);
@@ -3281,7 +3281,7 @@ fn waiting_lasso_tap_keeps_next_pens_binding() {
         s.renderer_mut().settling = false;
         s.frame(40_000_000, 40_000_000).unwrap();
         s.frame(60_000_000, 60_000_000).unwrap();
-        assert_eq!(s.working_write(None, preset, false, None), WorkingWrite::Feeds);
+        assert_eq!(s.working_write(None, preset, false), WorkingWrite::Feeds);
 
         s.dispatch(UiAction::SetBrushSize { value: 43.0 }).unwrap();
         s.pen(fixed_event(&s, 11, PenPhase::Up));
@@ -3349,7 +3349,7 @@ fn failed_contact_stranded_working_writes_only_update_settings() {
             }
 
             pen_at(&mut s, 20, PenPhase::Down, [120., 260.]);
-            assert_eq!(s.working_write(None, preset, false, None), WorkingWrite::Feeds);
+            assert_eq!(s.working_write(None, preset, false), WorkingWrite::Feeds);
             s.dispatch(UiAction::SetBrushSize { value: 55.0 }).unwrap();
             pen_at(&mut s, 21, PenPhase::Move, [180., 260.]);
             pen_at(&mut s, 22, PenPhase::Up, [180., 260.]);
@@ -3415,7 +3415,7 @@ fn older_eraser_end_delivery_keeps_later_press_binding() {
                 assert!(s.contact_samples.iter().any(|(d, _, p)| *d == 1 && p.map(|p| (p.key, p.target, p.eligibility)) == Some(((1, 10), Some((gpen, false)), InkEligibility::Eligible))), "{label}");
                 assert_eq!(s.state.brush.preset, gpen, "{label}: installed preset during tip must be G-Pen");
                 assert!(!s.is_erasing(), "{label}: must not be erasing during tip");
-                assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds, "{label}");
+                assert_eq!(s.working_write(None, gpen, false), WorkingWrite::Feeds, "{label}");
 
                 pen_at(&mut s, 11, PenPhase::Move, [150.0, 220.0]);
                 s.frame(120_000_000, 120_000_000).unwrap();
@@ -3444,11 +3444,11 @@ fn older_eraser_end_delivery_keeps_later_press_binding() {
 
                 if delivery == 0 && with_setter && !with_hover {
                     s.pen(fixed_event(&s, 20, PenPhase::Down));
-                    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Feeds);
+                    assert_eq!(s.working_write(None, gpen, false), WorkingWrite::Feeds);
                     s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
-                    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Ordinary);
+                    assert_eq!(s.working_write(None, gpen, false), WorkingWrite::Ordinary);
                     s.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
-                    assert_eq!(s.working_write(None, gpen, false, None), WorkingWrite::Ordinary);
+                    assert_eq!(s.working_write(None, gpen, false), WorkingWrite::Ordinary);
                     s.pen(fixed_event(&s, 21, PenPhase::Up));
                     settle(&mut s);
                 }
@@ -5557,9 +5557,9 @@ fn queued_wash_uses_prepared_brush_and_down_load() {
     let layer_h = mask_w.engine.document().scene().order()[0];
     mask_w.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: occurrence_token(layer_h), replace: false } }).unwrap();
     mask_w.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
-    assert_eq!(mask_w.live_brush_setting_place("size", mask_w.state.brush.preset, false, None), Some(crate::control_offers::EditPlaces::SIZE));
+    assert_eq!(mask_w.live_brush_setting_place("size", mask_w.state.brush.preset, false), Some(crate::control_offers::EditPlaces::SIZE));
     for id in ["roundness", "watercolor_edge_softness", "angle"] {
-        assert_eq!(mask_w.live_brush_setting_place(id, mask_w.state.brush.preset, false, None), None, "wash on mask excludes {id}");
+        assert_eq!(mask_w.live_brush_setting_place(id, mask_w.state.brush.preset, false), None, "wash on mask excludes {id}");
     }
 }
 
@@ -6178,39 +6178,38 @@ fn live_tip_controls_drag_return_queues_rollback_cancellation_and_ownership() {
     settle(&mut s);
     assert!(s.renderer_mut().recorded_dabs.iter().any(|d| d.radii[1] < d.radii[0] * 0.4), "rectangular thickness applies live");
     use crate::control_offers::EditPlaces;
-    assert_eq!(s.live_brush_setting_place("roundness", s.state.brush.preset, true, None), None, "rectangular brush excludes roundness");
-    assert_eq!(s.live_brush_setting_place("thickness", s.state.brush.preset, true, None), Some(EditPlaces::ASPECT));
+    assert_eq!(s.live_brush_setting_place("roundness", s.state.brush.preset, true), None, "rectangular brush excludes roundness");
+    assert_eq!(s.live_brush_setting_place("thickness", s.state.brush.preset, true), Some(EditPlaces::ASPECT));
 
     s.select_brush(DefaultBrushPreset::Pencil as u32).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
-    assert_eq!(s.live_brush_setting_place("hardness", s.state.brush.preset, false, None), None, "dry media excludes hardness");
-    assert_eq!(s.live_brush_setting_place("roundness", s.state.brush.preset, false, None), Some(EditPlaces::ASPECT));
-    assert_eq!(s.live_brush_setting_place("angle", s.state.brush.preset, false, None), Some(EditPlaces::ANGLE));
+    assert_eq!(s.live_brush_setting_place("hardness", s.state.brush.preset, false), None, "dry media excludes hardness");
+    assert_eq!(s.live_brush_setting_place("roundness", s.state.brush.preset, false), Some(EditPlaces::ASPECT));
+    assert_eq!(s.live_brush_setting_place("angle", s.state.brush.preset, false), Some(EditPlaces::ANGLE));
 
     s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
-    assert_eq!(s.live_brush_setting_place("roundness", s.state.brush.preset, false, None), Some(EditPlaces::ASPECT), "Round watercolor admits roundness");
-    assert_eq!(s.live_brush_setting_place("watercolor_edge_softness", s.state.brush.preset, false, None), Some(EditPlaces::HARDNESS), "Round watercolor admits edge softness");
+    assert_eq!(s.live_brush_setting_place("roundness", s.state.brush.preset, false), Some(EditPlaces::ASPECT), "Round watercolor admits roundness");
+    assert_eq!(s.live_brush_setting_place("watercolor_edge_softness", s.state.brush.preset, false), Some(EditPlaces::HARDNESS), "Round watercolor admits edge softness");
     for id in ["hardness", "thickness", "angle", "scatter_along", "scatter_across", "shift_along", "shift_across"] {
-        assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, false, None), None, "Round watercolor excludes {id}");
+        assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, false), None, "Round watercolor excludes {id}");
     }
     for id in ["roundness", "watercolor_edge_softness", "angle"] {
-        assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, true, None), None, "erasing watercolor excludes {id}");
+        assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, true), None, "erasing watercolor excludes {id}");
     }
     for preset in [DefaultBrushPreset::FlatWash, DefaultBrushPreset::Filbert] {
         s.select_brush(preset as u32).unwrap();
-        assert_eq!(s.live_brush_setting_place("angle", s.state.brush.preset, false, None), Some(EditPlaces::ANGLE), "{preset:?} admits angle");
-        assert_eq!(s.live_brush_setting_place("watercolor_edge_softness", s.state.brush.preset, false, None), Some(EditPlaces::HARDNESS), "{preset:?} admits edge softness");
+        assert_eq!(s.live_brush_setting_place("angle", s.state.brush.preset, false), Some(EditPlaces::ANGLE), "{preset:?} admits angle");
+        assert_eq!(s.live_brush_setting_place("watercolor_edge_softness", s.state.brush.preset, false), Some(EditPlaces::HARDNESS), "{preset:?} admits edge softness");
         for id in ["roundness", "hardness", "thickness"] {
-            assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, false, None), None, "{preset:?} excludes {id}");
+            assert_eq!(s.live_brush_setting_place(id, s.state.brush.preset, false), None, "{preset:?} excludes {id}");
         }
     }
 
     s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(layer_core::SecondBrushJoin::Normal as u8) }).unwrap();
     let dual_preset = s.state.brush.preset;
-    assert_eq!(s.live_brush_setting_place("roundness", dual_preset, false, Some(ControlSurface::Toolbar)), None, "linked Toolbar roundness does not participate");
-    assert_eq!(s.live_brush_setting_place("roundness", dual_preset, false, Some(ControlSurface::BrushSettings)), Some(EditPlaces::ASPECT), "unlinked BrushSettings roundness participates");
-    assert_eq!(s.live_brush_setting_place("second_roundness", dual_preset, false, Some(ControlSurface::BrushSettings)), None, "secondary write never participates");
+    assert_eq!(s.live_brush_setting_place("roundness", dual_preset, false), Some(EditPlaces::ASPECT), "linked roundness participates");
+    assert_eq!(s.live_brush_setting_place("second_roundness", dual_preset, false), None, "secondary write never participates");
 
     let mut wrapped = session(Platform::Gtk);
     wrapped.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
@@ -6232,7 +6231,7 @@ fn live_tip_controls_drag_return_queues_rollback_cancellation_and_ownership() {
 }
 
 #[test]
-fn tip_places_allow_angle_with_size_refuse_second_hardness_and_keep_linked_roundness_off_live_stroke() {
+fn tip_places_allow_angle_with_size_refuse_second_hardness_and_move_linked_roundness_live() {
     use crate::{BrushSettingsAction, ControlSurface};
 
     let act = |id: &str, phase: ContactPhase, value: Option<f32>| UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 };
@@ -6330,13 +6329,17 @@ fn tip_places_allow_angle_with_size_refuse_second_hardness_and_keep_linked_round
         let prim: Vec<_> = running.iter().filter(|d| !d.is_second_tip()).collect();
         let sec: Vec<_> = running.iter().filter(|d| d.is_second_tip()).collect();
         assert!(!prim.is_empty() && !sec.is_empty());
-        assert!(prim.iter().all(|d| (prop(d) - 0.9).abs() < 0.05), "cancel={cancel}: running main tip stayed at 0.9");
-        assert!(sec.iter().all(|d| (prop(d) - 0.8).abs() < 0.05), "cancel={cancel}: running second tip stayed at 0.8");
+        assert!(prim.iter().any(|d| prop(d) < 0.4), "cancel={cancel}: running main tip moved during linked drag");
+        assert!(sec.iter().any(|d| prop(d) < 0.4), "cancel={cancel}: running second tip moved during linked drag");
 
         if cancel {
+            assert!((prop(prim.last().unwrap()) - 0.9).abs() < 0.05, "Cancel rolled running main tip back to 0.9");
+            assert!((prop(sec.last().unwrap()) - 0.8).abs() < 0.05, "Cancel rolled running second tip back to 0.8");
             assert!((s.engine.configured_brush().aspect - base_p).abs() < 1e-4, "Cancel restored main roundness");
             assert!((s.engine.configured_brush().active_second_brush().unwrap().brush.aspect - base_s).abs() < 1e-4, "Cancel restored second roundness");
         } else {
+            assert!(prop(prim.last().unwrap()) < 0.4, "committed main tip kept moved roundness");
+            assert!(prop(sec.last().unwrap()) < 0.4, "committed second tip kept moved roundness");
             s.renderer_mut().recorded_dabs.clear();
             pen_at(&mut s, 20, PenPhase::Down, [80., 260.]);
             pen_at(&mut s, 21, PenPhase::Move, [220., 260.]);
@@ -6400,10 +6403,10 @@ fn live_placement_places_multi_drag_masks_and_linked_toolbar() {
     let mut places_s = session(Platform::Gtk);
     places_s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
     let pb_p = places_s.state.brush.preset;
-    assert_eq!(places_s.live_brush_setting_place("scatter_along", pb_p, false, None), Some(EditPlaces::SCATTER_ALONG));
-    assert_eq!(places_s.live_brush_setting_place("scatter_across", pb_p, false, None), Some(EditPlaces::SCATTER_ACROSS));
-    assert_eq!(places_s.live_brush_setting_place("shift_along", pb_p, false, None), Some(EditPlaces::SHIFT_ALONG));
-    assert_eq!(places_s.live_brush_setting_place("shift_across", pb_p, false, None), Some(EditPlaces::SHIFT_ACROSS));
+    assert_eq!(places_s.live_brush_setting_place("scatter_along", pb_p, false), Some(EditPlaces::SCATTER_ALONG));
+    assert_eq!(places_s.live_brush_setting_place("scatter_across", pb_p, false), Some(EditPlaces::SCATTER_ACROSS));
+    assert_eq!(places_s.live_brush_setting_place("shift_along", pb_p, false), Some(EditPlaces::SHIFT_ALONG));
+    assert_eq!(places_s.live_brush_setting_place("shift_across", pb_p, false), Some(EditPlaces::SHIFT_ACROSS));
     assert_eq!(EditPlaces::SCATTER_ALONG.union(EditPlaces::SHIFT_ACROSS).tip_bit(), 0);
     for (preset, name) in [
         (DefaultBrushPreset::GPen, "GPen"),
@@ -6413,7 +6416,7 @@ fn live_placement_places_multi_drag_masks_and_linked_toolbar() {
         places_s.select_brush(preset as u32).unwrap();
         let p = places_s.state.brush.preset;
         for id in ["scatter_along", "scatter_across", "shift_along", "shift_across"] {
-            assert_eq!(places_s.live_brush_setting_place(id, p, false, None), None, "{name} excludes {id}");
+            assert_eq!(places_s.live_brush_setting_place(id, p, false), None, "{name} excludes {id}");
         }
     }
     let occ0 = places_s.engine.document().working.occurrence.unwrap();
@@ -6421,7 +6424,7 @@ fn live_placement_places_multi_drag_masks_and_linked_toolbar() {
     places_s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
     let wash_p = places_s.state.brush.preset;
     for id in ["scatter_along", "scatter_across", "shift_along", "shift_across"] {
-        assert_eq!(places_s.live_brush_setting_place(id, wash_p, false, None), None, "wash on layer mask excludes {id}");
+        assert_eq!(places_s.live_brush_setting_place(id, wash_p, false), None, "wash on layer mask excludes {id}");
     }
 
     for reverse_release in [false, true] {
@@ -6524,8 +6527,7 @@ fn live_placement_places_multi_drag_masks_and_linked_toolbar() {
         linked.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 0.0 }).unwrap();
         linked.dispatch(UiAction::SetToolSetting { id: "second_scatter_across".into(), value: 0.0 }).unwrap();
         settle(&mut linked);
-        assert_eq!(linked.live_brush_setting_place("scatter_across", linked.state.brush.preset, false, Some(ControlSurface::Toolbar)), None);
-        assert_eq!(linked.live_brush_setting_place("scatter_across", linked.state.brush.preset, false, Some(ControlSurface::BrushSettings)), Some(EditPlaces::SCATTER_ACROSS));
+        assert_eq!(linked.live_brush_setting_place("scatter_across", linked.state.brush.preset, false), Some(EditPlaces::SCATTER_ACROSS));
         let tb_ref = find_ref(&mut linked, ControlSurface::Toolbar, "scatter_across");
         let cid = UiSession::<Recorder>::test_contact_id(970);
         linked.renderer_mut().recorded_dabs.clear();
@@ -6537,11 +6539,17 @@ fn live_placement_places_multi_drag_masks_and_linked_toolbar() {
         } else {
             assert!(linked.dispatch(ControlInput::up(cid, act("scatter_across", ContactPhase::Up, Some(1.2)))).unwrap().control_admitted);
         }
-        pen_at(&mut linked, 22, PenPhase::Up, [280., 220.]);
+        pen_at(&mut linked, 22, PenPhase::Move, [260., 220.]);
+        pen_at(&mut linked, 23, PenPhase::Up, [320., 220.]);
         settle(&mut linked);
         let run_dabs = linked.renderer_mut().recorded_dabs.clone();
-        assert!(run_dabs.iter().all(|d| (d.center.y - 220.0).abs() < 1e-2), "cancel={cancel}: linked toolbar scatter stays off running stroke");
+        let prim: Vec<_> = run_dabs.iter().filter(|d| !d.is_second_tip()).collect();
+        let sec: Vec<_> = run_dabs.iter().filter(|d| d.is_second_tip()).collect();
+        assert!(prim.iter().any(|d| (d.center.y - 220.0).abs() > 8.0), "cancel={cancel}: linked toolbar scatter moves main tip");
+        assert!(sec.iter().any(|d| (d.center.y - 220.0).abs() > 8.0), "cancel={cancel}: linked toolbar scatter moves second tip");
         if cancel {
+            assert!((prim.last().unwrap().center.y - 220.0).abs() < 1e-2, "Cancel restores straight main line");
+            assert!((sec.last().unwrap().center.y - 220.0).abs() < 1e-2, "Cancel restores straight second line");
             assert_eq!(linked.engine.configured_brush().displayed_scatter(1), 0.0);
             assert_eq!(linked.engine.configured_brush().active_second_brush().unwrap().brush.displayed_scatter(1), 0.0);
         } else {
@@ -6568,5 +6576,311 @@ fn live_placement_places_multi_drag_masks_and_linked_toolbar() {
         settle(&mut ms);
         let md = ms.renderer_mut().recorded_dabs.clone();
         assert!(md.iter().any(|d| d.center.y > 240.0), "vector_mask={vector_mask}: layer mask applies live shift");
+    }
+}
+
+#[test]
+fn linked_tip_live_controls_verify_matrix() {
+    use crate::{BrushSettingsAction, ControlSurface};
+
+    let act = |id: &str, phase: ContactPhase, value: Option<f32>| UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 };
+    let find_ref = |s: &mut UiSession<Recorder>, surface: ControlSurface, id: &str| {
+        s.test_controls().find_action(surface, &act(id, ContactPhase::Down, Some(0.0))).unwrap()
+    };
+    let dual_session = |pin: &[&str]| {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 32.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(layer_core::SecondBrushJoin::Normal as u8) }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        for &id in pin {
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: id.into() } }).unwrap();
+        }
+        settle(&mut s);
+        s
+    };
+    let angle_of = |d: &layer_render::Dab| d.rotation[1].atan2(d.rotation[0]);
+    let ang_diff = |a: f32, b: f32| (a - b).sin().atan2((a - b).cos()).abs();
+    let prop = |d: &layer_render::Dab| d.radii[0].min(d.radii[1]) / d.radii[0].max(d.radii[1]);
+
+    {
+        let mut s = dual_session(&["roundness"]);
+        s.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 0.8 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "squash_direction".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_roundness".into(), value: 0.6 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_squash_direction".into(), value: 1.0 }).unwrap();
+        settle(&mut s);
+        let r_tb = find_ref(&mut s, ControlSurface::Toolbar, "roundness");
+        let r_bs = find_ref(&mut s, ControlSurface::BrushSettings, "roundness");
+        let cid1 = UiSession::<Recorder>::test_contact_id(1101);
+        let cid2 = UiSession::<Recorder>::test_contact_id(1102);
+
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 1, PenPhase::Down, [60., 180.]);
+        assert!(s.dispatch(ControlInput::down(r_tb, cid1, s.state.phone.turn_generation, act("roundness", ContactPhase::Down, Some(0.4)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::down(r_bs, cid2, s.state.phone.turn_generation, act("roundness", ContactPhase::Down, Some(0.9)))).unwrap().control_admitted, "same-field BrushSettings roundness refused while Toolbar roundness held");
+        pen_at(&mut s, 2, PenPhase::Move, [180., 180.]);
+        assert!(s.dispatch(ControlInput::up(cid1, act("roundness", ContactPhase::Up, Some(0.4)))).unwrap().control_admitted);
+        pen_at(&mut s, 3, PenPhase::Up, [260., 180.]);
+        settle(&mut s);
+
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        let prim: Vec<_> = dabs.iter().filter(|d| !d.is_second_tip()).collect();
+        let sec: Vec<_> = dabs.iter().filter(|d| d.is_second_tip()).collect();
+        assert!(prim.last().unwrap().radii[0] > prim.last().unwrap().radii[1] && (prop(prim.last().unwrap()) - 0.4).abs() < 0.05, "main keeps wide squash axis at 0.4");
+        assert!(sec.last().unwrap().radii[1] > sec.last().unwrap().radii[0] && (prop(sec.last().unwrap()) - 0.3).abs() < 0.05, "child keeps opposite tall squash axis scaled to 0.3");
+
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 4, PenPhase::Down, [60., 260.]);
+        pen_at(&mut s, 5, PenPhase::Move, [180., 260.]);
+        pen_at(&mut s, 6, PenPhase::Up, [260., 260.]);
+        settle(&mut s);
+        let next = s.renderer_mut().recorded_dabs.clone();
+        assert!(next.iter().filter(|d| !d.is_second_tip()).all(|d| d.radii[0] > d.radii[1] && (prop(d) - 0.4).abs() < 0.05));
+        assert!(next.iter().filter(|d| d.is_second_tip()).all(|d| d.radii[1] > d.radii[0] && (prop(d) - 0.3).abs() < 0.05));
+    }
+
+    {
+        let mut s = dual_session(&["angle"]);
+        s.dispatch(UiAction::SetToolSetting { id: "roundness".into(), value: 0.35 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_roundness".into(), value: 0.35 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "angle".into(), value: 2.8 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_angle".into(), value: -2.9 }).unwrap();
+        settle(&mut s);
+        let a_ref = find_ref(&mut s, ControlSurface::Toolbar, "angle");
+        let cid = UiSession::<Recorder>::test_contact_id(1110);
+
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 10, PenPhase::Down, [60., 180.]);
+        assert!(s.dispatch(ControlInput::down(a_ref, cid, s.state.phone.turn_generation, act("angle", ContactPhase::Down, Some(-2.6)))).unwrap().control_admitted);
+        pen_at(&mut s, 11, PenPhase::Move, [180., 180.]);
+        assert!(s.dispatch(ControlInput::up(cid, act("angle", ContactPhase::Up, Some(-2.6)))).unwrap().control_admitted);
+        pen_at(&mut s, 12, PenPhase::Up, [260., 180.]);
+        settle(&mut s);
+
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        let prim: Vec<_> = dabs.iter().filter(|d| !d.is_second_tip()).collect();
+        let sec: Vec<_> = dabs.iter().filter(|d| d.is_second_tip()).collect();
+        let want_child = (-2.9_f32 + (-2.6_f32 - 2.8_f32) + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        assert!(ang_diff(angle_of(prim.last().unwrap()), -2.6) < 0.08, "main wrapped across ±π");
+        assert!(ang_diff(angle_of(sec.last().unwrap()), want_child) < 0.08, "child wrapped across ±π to {want_child}, got {}", angle_of(sec.last().unwrap()));
+    }
+
+    {
+        let mut s = dual_session(&["hardness"]);
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.35 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_hardness".into(), value: 0.85 }).unwrap();
+        settle(&mut s);
+        let h_tb = find_ref(&mut s, ControlSurface::Toolbar, "hardness");
+        let h_bs = find_ref(&mut s, ControlSurface::BrushSettings, "hardness");
+        let cid_l = UiSession::<Recorder>::test_contact_id(1120);
+        let cid_m = UiSession::<Recorder>::test_contact_id(1121);
+
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 20, PenPhase::Down, [40., 180.]);
+        assert!(s.dispatch(ControlInput::down(h_tb, cid_l, s.state.phone.turn_generation, act("hardness", ContactPhase::Down, Some(0.65)))).unwrap().control_admitted);
+        pen_at(&mut s, 21, PenPhase::Move, [100., 180.]);
+        assert!(s.dispatch(ControlInput::moved(cid_l, act("hardness", ContactPhase::Move, Some(0.85)))).unwrap().control_admitted);
+        pen_at(&mut s, 22, PenPhase::Move, [160., 180.]);
+        pen_at(&mut s, 23, PenPhase::Move, [200., 180.]);
+        assert!(s.dispatch(ControlInput::moved(cid_l, act("hardness", ContactPhase::Move, Some(0.35)))).unwrap().control_admitted);
+        pen_at(&mut s, 24, PenPhase::Move, [250., 180.]);
+        pen_at(&mut s, 25, PenPhase::Move, [290., 180.]);
+        assert!(s.dispatch(ControlInput::up(cid_l, act("hardness", ContactPhase::Up, Some(0.55)))).unwrap().control_admitted);
+        pen_at(&mut s, 26, PenPhase::Move, [340., 180.]);
+        pen_at(&mut s, 27, PenPhase::Move, [380., 180.]);
+        assert!(s.dispatch(ControlInput::down(h_bs, cid_m, s.state.phone.turn_generation, act("hardness", ContactPhase::Down, Some(0.15)))).unwrap().control_admitted);
+        pen_at(&mut s, 28, PenPhase::Move, [430., 180.]);
+        assert!(s.dispatch(ControlInput::up(cid_m, act("hardness", ContactPhase::Up, Some(0.15)))).unwrap().control_admitted);
+        pen_at(&mut s, 29, PenPhase::Up, [470., 180.]);
+        settle(&mut s);
+
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        let prim: Vec<_> = dabs.iter().filter(|d| !d.is_second_tip()).collect();
+        let sec: Vec<_> = dabs.iter().filter(|d| d.is_second_tip()).collect();
+        assert!(sec.iter().any(|d| (d.hardness - 1.0).abs() < 1e-3), "child clamped at 1.0 during linked drag");
+        assert!(sec.iter().skip(1).any(|d| (d.hardness - 0.85).abs() < 1e-3) && prim.iter().any(|d| (d.hardness - 0.85).abs() < 1e-3), "explicit return restored opening child hardness");
+        assert!((prim.last().unwrap().hardness - 0.15).abs() < 1e-3, "main-only BrushSettings move changed main hardness");
+        assert!((sec.last().unwrap().hardness - 1.0).abs() < 1e-3, "main-only move kept child's moved hardness 1.0");
+        let child_only_patch = deferred_edits::InkPatch { linked: layer_core::StrokeInkTip::with_hardness(0.42), ..Default::default() };
+        assert!(!child_only_patch.is_empty(), "child-only tip delta counts as non-empty");
+    }
+
+    {
+        let mut s = dual_session(&["scatter_along", "scatter_across"]);
+        s.dispatch(UiAction::SetToolSetting { id: "scatter_along".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_scatter_along".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_scatter_across".into(), value: 0.0 }).unwrap();
+        settle(&mut s);
+        let sa_ref = find_ref(&mut s, ControlSurface::Toolbar, "scatter_along");
+        let sc_ref = find_ref(&mut s, ControlSurface::Toolbar, "scatter_across");
+        let sz_ref = find_ref(&mut s, ControlSurface::Toolbar, "size");
+        let (c1, c2, c3) = (
+            UiSession::<Recorder>::test_contact_id(1130),
+            UiSession::<Recorder>::test_contact_id(1131),
+            UiSession::<Recorder>::test_contact_id(1132),
+        );
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 30, PenPhase::Down, [60., 220.]);
+        assert!(s.dispatch(ControlInput::down(sa_ref, c1, s.state.phone.turn_generation, act("scatter_along", ContactPhase::Down, Some(1.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(sc_ref, c2, s.state.phone.turn_generation, act("scatter_across", ContactPhase::Down, Some(1.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(sz_ref, c3, s.state.phone.turn_generation, act("size", ContactPhase::Down, Some(64.0)))).unwrap().control_admitted);
+        pen_at(&mut s, 31, PenPhase::Move, [220., 220.]);
+        assert!(s.dispatch(ControlInput::up(c1, act("scatter_along", ContactPhase::Up, Some(1.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(c2, act("scatter_across", ContactPhase::Up, Some(1.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(c3, act("size", ContactPhase::Up, Some(64.0)))).unwrap().control_admitted);
+        pen_at(&mut s, 32, PenPhase::Up, [300., 220.]);
+        settle(&mut s);
+
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        let prim: Vec<_> = dabs.iter().filter(|d| !d.is_second_tip()).collect();
+        let sec: Vec<_> = dabs.iter().filter(|d| d.is_second_tip()).collect();
+        assert!(prim.iter().any(|d| d.radii[0] > 28.0) && prim.iter().any(|d| (d.center.y - 220.0).abs() > 10.0));
+        assert!(sec.iter().any(|d| (d.center.y - 220.0).abs() > 10.0));
+        assert!((s.engine.configured_brush().displayed_scatter(0) - 1.0).abs() < 1e-3);
+        assert!((s.engine.configured_brush().active_second_brush().unwrap().brush.displayed_scatter(0) - 1.0).abs() < 1e-3);
+        assert!((s.engine.configured_brush().displayed_scatter(1) - 1.0).abs() < 1e-3);
+        assert!((s.engine.configured_brush().active_second_brush().unwrap().brush.displayed_scatter(1) - 1.0).abs() < 1e-3);
+    }
+
+    for pen_lifts_first in [false, true] {
+        let mut s = dual_session(&["hardness"]);
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.9 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_hardness".into(), value: 0.7 }).unwrap();
+        settle(&mut s);
+        let h_ref = find_ref(&mut s, ControlSurface::Toolbar, "hardness");
+        let cid = UiSession::<Recorder>::test_contact_id(1140);
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 40, PenPhase::Down, [60., 180.]);
+        assert!(s.dispatch(ControlInput::down(h_ref, cid, s.state.phone.turn_generation, act("hardness", ContactPhase::Down, Some(0.5)))).unwrap().control_admitted);
+        pen_at(&mut s, 41, PenPhase::Move, [180., 180.]);
+        if pen_lifts_first {
+            pen_at(&mut s, 42, PenPhase::Up, [260., 180.]);
+            assert!(s.dispatch(ControlInput::up(cid, act("hardness", ContactPhase::Up, Some(0.4)))).unwrap().control_admitted);
+        } else {
+            assert!(s.dispatch(ControlInput::up(cid, act("hardness", ContactPhase::Up, Some(0.4)))).unwrap().control_admitted);
+            pen_at(&mut s, 42, PenPhase::Move, [240., 180.]);
+            pen_at(&mut s, 43, PenPhase::Up, [280., 180.]);
+        }
+        settle(&mut s);
+        let first_sec: Vec<_> = s.renderer_mut().recorded_dabs.iter().filter(|d| d.is_second_tip()).copied().collect();
+        assert!(first_sec.iter().any(|d| d.hardness < 0.35), "pen_lifts_first={pen_lifts_first}: child hardness moved live");
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 50, PenPhase::Down, [60., 260.]);
+        pen_at(&mut s, 51, PenPhase::Move, [180., 260.]);
+        pen_at(&mut s, 52, PenPhase::Up, [240., 260.]);
+        settle(&mut s);
+        assert!(s.renderer_mut().recorded_dabs.iter().filter(|d| !d.is_second_tip()).all(|d| (d.hardness - 0.4).abs() < 1e-3));
+        assert!(s.renderer_mut().recorded_dabs.iter().filter(|d| d.is_second_tip()).all(|d| (d.hardness - 0.2).abs() < 1e-3));
+    }
+
+    {
+        let mut s = dual_session(&["hardness"]);
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.9 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_hardness".into(), value: 0.7 }).unwrap();
+        settle(&mut s);
+        s.renderer_mut().recorded_dabs.clear();
+        pen_at(&mut s, 55, PenPhase::Down, [60., 180.]);
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.4 }).unwrap();
+        pen_at(&mut s, 56, PenPhase::Move, [180., 180.]);
+        pen_at(&mut s, 57, PenPhase::Up, [260., 180.]);
+        settle(&mut s);
+        assert!(s.renderer_mut().recorded_dabs.iter().filter(|d| !d.is_second_tip()).any(|d| (d.hardness - 0.4).abs() < 1e-3), "direct linked write moves main tip");
+        assert!(s.renderer_mut().recorded_dabs.iter().filter(|d| d.is_second_tip()).any(|d| (d.hardness - 0.2).abs() < 1e-3), "direct linked write moves child tip");
+    }
+
+    {
+        let mut s = dual_session(&["hardness"]);
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.9 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_hardness".into(), value: 0.8 }).unwrap();
+        settle(&mut s);
+        let h_ref = find_ref(&mut s, ControlSurface::Toolbar, "hardness");
+        let cid = UiSession::<Recorder>::test_contact_id(1150);
+        s.renderer_mut().recorded_dabs.clear();
+        s.renderer_mut().painting_unready = true;
+        pen_at(&mut s, 60, PenPhase::Down, [60., 180.]);
+        assert!(s.holding_input());
+        assert!(s.dispatch(ControlInput::down(h_ref, cid, s.state.phone.turn_generation, act("hardness", ContactPhase::Down, Some(0.4)))).unwrap().control_admitted);
+        pen_at(&mut s, 61, PenPhase::Move, [180., 180.]);
+        assert!(s.dispatch(ControlInput::up(cid, act("hardness", ContactPhase::Up, Some(0.4)))).unwrap().control_admitted);
+        pen_at(&mut s, 62, PenPhase::Up, [260., 180.]);
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+        let dabs = s.renderer_mut().recorded_dabs.clone();
+        assert!(dabs.iter().filter(|d| !d.is_second_tip()).any(|d| (d.hardness - 0.4).abs() < 1e-3), "queued Down applies main hardness");
+        assert!(dabs.iter().filter(|d| d.is_second_tip()).any(|d| (d.hardness - 0.3).abs() < 1e-3), "queued Down applies child hardness");
+    }
+
+    {
+        let mut s = dual_session(&["hardness"]);
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.9 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_hardness".into(), value: 0.8 }).unwrap();
+        settle(&mut s);
+        let vec_meta = deferred_edits::StrokeInkMeta { vector: Some(deferred_edits::VectorInk::Line), ..Default::default() };
+        let paired = deferred_edits::InkPatch {
+            diameter: Some(40.0),
+            tip: layer_core::StrokeInkTip::with_hardness(0.3),
+            linked: layer_core::StrokeInkTip::with_hardness(0.2),
+            ..Default::default()
+        };
+        let filtered_vec = vec_meta.filter_patch(paired);
+        assert!(filtered_vec.tip.is_empty() && filtered_vec.linked.is_empty() && filtered_vec.diameter == Some(40.0), "vector line clears both tips");
+        let erase_meta = deferred_edits::StrokeInkMeta { vector: Some(deferred_edits::VectorInk::RadiusErase), ..Default::default() };
+        let filtered_erase = erase_meta.filter_patch(paired);
+        assert!(filtered_erase.tip.is_empty() && filtered_erase.linked.is_empty() && filtered_erase.diameter == Some(40.0));
+        let cov_meta = deferred_edits::StrokeInkMeta { coverage: true, ..Default::default() };
+        let filtered_cov = cov_meta.filter_patch(paired);
+        assert!(!filtered_cov.tip.is_empty() && filtered_cov.linked.is_empty(), "layer mask keeps main tip and drops linked");
+        let qm_meta = deferred_edits::StrokeInkMeta::for_mask();
+        let filtered_qm = qm_meta.filter_patch(paired);
+        assert!(!filtered_qm.tip.is_empty() && filtered_qm.linked.is_empty(), "quick mask keeps main tip and drops linked");
+
+        let h_ref = find_ref(&mut s, ControlSurface::Toolbar, "hardness");
+        let sz_ref = find_ref(&mut s, ControlSurface::Toolbar, "size");
+        let cid_h = UiSession::<Recorder>::test_contact_id(1160);
+        let cid_sz = UiSession::<Recorder>::test_contact_id(1161);
+        assert!(s.dispatch(ControlInput::down(h_ref, cid_h, s.state.phone.turn_generation, act("hardness", ContactPhase::Down, None))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(sz_ref, cid_sz, s.state.phone.turn_generation, act("size", ContactPhase::Down, None))).unwrap().control_admitted);
+        let mut down_ev = event(&s, 70, PenPhase::Down, 1.0);
+        down_ev.surface_position = on_surface(&s, layer_core::Point { x: 80.0, y: 180.0 });
+        s.renderer_mut().painting_unready = true;
+        s.pen(down_ev);
+        assert!(s.dispatch(ControlInput::moved(cid_h, act("hardness", ContactPhase::Move, Some(0.4)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(cid_sz, act("size", ContactPhase::Move, Some(48.0)))).unwrap().control_admitted);
+        let before_retarget = s.contact_samples.iter().find_map(|(_, _, p)| *p).unwrap();
+        assert!(!before_retarget.pending.tip.is_empty() && !before_retarget.pending.linked.is_empty() && before_retarget.pending.diameter == Some(48.0), "queued press holds paired tips and size before retarget");
+        let base_ink = layer_core::StrokeInk::from_brush(s.engine.configured_brush());
+        s.confirm_raster_paint(&down_ev, None);
+        s.finish_confirmed_stroke(Some((s.state.brush.preset, false)), vec_meta, base_ink, false);
+        let after_retarget = s.contact_samples.iter().find_map(|(_, _, p)| *p).unwrap();
+        assert!(after_retarget.pending.tip.is_empty() && after_retarget.pending.linked.is_empty() && after_retarget.pending.diameter == Some(48.0), "retarget to vector line empties both tips and keeps size");
+        assert!(after_retarget.physical.tip.is_empty() && after_retarget.physical.linked.is_empty());
+        assert!(after_retarget.observed.unwrap().tip.is_empty() && after_retarget.observed.unwrap().linked.is_empty());
+        let composed_vec = s.effective_stroke_ink(down_ev.device_id, Some(paired)).unwrap();
+        assert!(composed_vec.tip.is_empty() && composed_vec.linked.is_empty() && (composed_vec.diameter - 40.0).abs() < 1e-4, "vector effective_stroke_ink clears both tips");
+        s.dispatch(ControlInput::cancel(cid_h)).unwrap();
+        s.dispatch(ControlInput::cancel(cid_sz)).unwrap();
+        s.renderer_mut().painting_unready = false;
+        settle(&mut s);
+    }
+
+    {
+        let mut s = dual_session(&["hardness"]);
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.9 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "second_hardness".into(), value: 0.8 }).unwrap();
+        let occ = s.engine.document().working.occurrence.unwrap();
+        layer(&mut s, LayerAction::AddMask { id: occurrence_token(occ), replace: false });
+        settle(&mut s);
+        let h_ref = find_ref(&mut s, ControlSurface::Toolbar, "hardness");
+        let cid = UiSession::<Recorder>::test_contact_id(1170);
+        pen_at(&mut s, 80, PenPhase::Down, [80., 180.]);
+        assert!(s.dispatch(ControlInput::down(h_ref, cid, s.state.phone.turn_generation, act("hardness", ContactPhase::Down, Some(0.3)))).unwrap().control_admitted);
+        let mask_press = s.contact_samples.iter().find_map(|(_, _, p)| *p).unwrap();
+        assert!(!mask_press.pending.tip.is_empty() && mask_press.pending.linked.is_empty(), "layer mask drops linked side while keeping main tip");
+        assert!(s.dispatch(ControlInput::up(cid, act("hardness", ContactPhase::Up, Some(0.3)))).unwrap().control_admitted);
+        pen_at(&mut s, 81, PenPhase::Up, [180., 180.]);
+        settle(&mut s);
     }
 }
