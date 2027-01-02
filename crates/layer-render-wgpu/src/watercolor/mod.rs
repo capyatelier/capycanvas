@@ -16,7 +16,7 @@ mod tests;
 pub(crate) use coarse::CoarseForce;
 pub(crate) use frame::{Legacy, WashBudget, WashFlights, WashWork};
 pub(crate) use timeline::{Tick, Timeline};
-pub(crate) use wet::{simulated, simulates, Lease, Op, Plan, Timing, Wet};
+pub(crate) use wet::{simulated, Lease, Op, Plan, Timing, Wet};
 
 pub(crate) const SLOT_CELLS: u32 = 64;
 pub(crate) const CELL_PIXELS: u32 = 4;

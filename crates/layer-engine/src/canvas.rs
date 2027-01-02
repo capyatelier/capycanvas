@@ -255,6 +255,11 @@ fn accepts_live_strength(brush: &BrushSnapshot, tool: StrokeTool, mask: bool) ->
 }
 
 impl ActiveStroke {
+    fn skips_preview(&self) -> bool {
+        matches!(self.target, SourceTarget::Paint(_))
+            && (self.style.stamp_wet_mix() || self.style.simulates_watercolor())
+    }
+
     fn accepts_live_ink(&self) -> bool {
         if self.room.watercolor {
             return true;
@@ -4513,7 +4518,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         };
         let real = self.builder.real_points();
-        let geometry = if active.feedback.enabled && !(active.style.stamp_wet_mix() && !active.target.is_coverage()) {
+        let geometry = if active.feedback.enabled && !active.skips_preview() {
             finalized_count_at(real, self.finalized_real_points, silence_micros)
         } else {
             real.len()
@@ -5922,7 +5927,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     free: free_tiles,
                     added: Default::default(),
                     refused: false,
-                    watercolor: !is_mask && style.execution == BrushExecution::Watercolor && style.mode == layer_render::DabMode::Paint,
+                    watercolor: !is_mask && style.simulates_watercolor(),
                 };
                 let input_scale = brush.stabilization.input_scale;
                 let track_seq = tracks_timed_ruler(&brush, ruler);
@@ -6446,13 +6451,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         boundary: bool,
     ) {
         self.batches.extend(self.liquify_preview.iter().cloned());
-        self.prepare_landing();
-        let Some(active) = self.active_stroke.as_mut() else {
-            return;
-        };
-        if active.style.stamp_wet_mix() && !active.target.is_coverage() {
+        if self.active_stroke.as_ref().is_none_or(ActiveStroke::skips_preview) {
             return;
         }
+        self.prepare_landing();
+        let active = self.active_stroke.as_mut().expect("active stroke checked above");
         let start = self.dabs.len();
         if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
             self.dabs.extend_from_slice(&self.pending_chunk_dabs);
@@ -9501,7 +9504,9 @@ mod tests {
                 }
             }
             self.drawn.record(packet);
-            self.operation = packet.operation();
+            if !packet.dab_batches.is_empty() || !packet.restore_rasters.is_empty() {
+                self.operation = packet.operation();
+            }
             Ok(())
         }
     }
@@ -16705,27 +16710,34 @@ mod tests {
     }
 
     #[test]
-    fn wet_stamp_commits_without_finalization_hold_or_preview_batch() {
+    fn wet_stamp_and_watercolor_commit_without_finalization_hold_or_preview_batch() {
         let period_ns = 16_666_667u64;
         let sample_ns = 4_166_667u64;
-        let run = |feedback: bool, with_estimate: bool| {
-            let brush = default_brush(DefaultBrushPreset::OpaqueGouache);
+        let run = |preset: DefaultBrushPreset, tool: StrokeTool, feedback: bool, with_estimate: bool| {
+            let brush = default_brush(preset);
             let doc = Document::new(
                 layer_core::authored::PortableId::random(),
                 4096,
                 512,
-                layer_core::DocumentNames { paint: "WetNoHold".into(), paper: "Paper".into() },
+                layer_core::DocumentNames { paint: "NoHold".into(), paper: "Paper".into() },
             );
             let (mut producer, mut engine) = engine_with(RecordingRenderer::default(), doc, view(4096, 512), TRANSFORM);
             engine
                 .set_instant_feedback(InstantFeedbackConfig { enabled: feedback, ..Default::default() })
                 .unwrap();
+            engine.set_tool(tool);
             engine.set_brush(brush).unwrap();
             engine.render_frame_at(1).unwrap();
             let mut seq = 1u64;
             let mut idx = 0u64;
             let mut max_pending_points = 0usize;
+            let mut preview_batches = 0usize;
             let mut preview_dabs = 0usize;
+            let mut render = |engine: &mut CanvasEngine<RecordingRenderer>, t_ns: u64| {
+                engine.render_frame_at(t_ns).unwrap();
+                preview_batches += engine.backend().preview_batches.len();
+                preview_dabs += engine.backend().preview.len();
+            };
             for frame in 0..6u64 {
                 for sub in 0..4u64 {
                     let t_ns = (frame + 1) * period_ns + sub * sample_ns;
@@ -16735,6 +16747,9 @@ mod tests {
                     sample.timestamp_ns = t_ns;
                     sample.pressure = 0.75;
                     if with_estimate && frame == 5 && sub == 3 {
+                        sample.surface_position.x -= 40.0;
+                        sample.surface_position.y += 60.0;
+                        sample.pressure = 0.25;
                         sample.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
                     }
                     producer.push(sample).unwrap();
@@ -16742,44 +16757,68 @@ mod tests {
                     idx += 1;
                 }
                 let frame_t = (frame + 1) * period_ns + 4 * sample_ns;
-                engine.render_frame_at(frame_t).unwrap();
+                render(&mut engine, frame_t);
                 let pending = engine.builder.real_points().len() - engine.finalized_real_points;
                 if !with_estimate {
                     max_pending_points = max_pending_points.max(pending);
                 }
-                preview_dabs += engine.backend().preview.len();
             }
             let end_pending = engine.builder.real_points().len() - engine.finalized_real_points;
             let last_x = engine.backend().persistent.last().map_or(0.0, |d| d.center.x);
+            let mut up = event(seq, PenPhase::Up, 200.0 + idx as f32 * (8000.0 / 240.0));
+            up.surface_position.y = 256.0;
+            up.timestamp_ns = 7 * period_ns;
+            up.pressure = 0.0;
+            producer.push(up).unwrap();
+            render(&mut engine, 7 * period_ns + sample_ns);
             if with_estimate {
+                assert!(engine.pending_up.is_some(), "{preset:?} lift must wait while Move estimate is unresolved");
+                assert!(
+                    engine.active_stroke.as_ref().unwrap().landing.is_none(),
+                    "{preset:?} without preview must not prepare an unused landing"
+                );
                 let mut fix = event(seq - 1, PenPhase::Move, 200.0 + (idx - 1) as f32 * (8000.0 / 240.0));
                 fix.surface_position.y = 256.0;
                 fix.timestamp_ns = 6 * period_ns + 3 * sample_ns;
                 fix.pressure = 0.75;
                 fix.flags = SampleFlags::CORRECTION;
                 producer.push(fix).unwrap();
+                render(&mut engine, 7 * period_ns + 2 * sample_ns);
+                render(&mut engine, 7 * period_ns + 2 * sample_ns + 40_000_000);
+            } else if engine.has_active_stroke() {
+                render(&mut engine, 7 * period_ns + sample_ns + 40_000_000);
             }
-            let mut up = event(seq, PenPhase::Up, 200.0 + idx as f32 * (8000.0 / 240.0));
-            up.surface_position.y = 256.0;
-            up.timestamp_ns = 7 * period_ns;
-            up.pressure = 0.0;
-            producer.push(up).unwrap();
-            engine.render_frame_at(7 * period_ns + sample_ns).unwrap();
-            (max_pending_points, end_pending, preview_dabs, last_x, engine.backend().persistent.clone())
+            assert!(!engine.has_active_stroke(), "{preset:?} {tool:?} stroke must finish");
+            (max_pending_points, end_pending, preview_batches, preview_dabs, last_x, engine.backend().persistent.clone())
         };
 
-        let (max_pending_on, _, preview_on, last_x_on, committed_on) = run(true, false);
-        let (_, _, preview_off, last_x_off, committed_off) = run(false, false);
-        let (_, est_pending, est_preview, _, committed_est) = run(true, true);
+        for preset in [DefaultBrushPreset::OpaqueGouache, DefaultBrushPreset::WatercolorWash] {
+            let (max_pending_on, _, preview_batches_on, preview_on, last_x_on, committed_on) =
+                run(preset, StrokeTool::Brush, true, false);
+            let (_, _, preview_batches_off, preview_off, last_x_off, committed_off) =
+                run(preset, StrokeTool::Brush, false, false);
+            let (_, est_pending, est_preview_batches, est_preview, _, committed_est) =
+                run(preset, StrokeTool::Brush, true, true);
 
-        assert_eq!(preview_on, 0, "wet-pickup stamps must not emit preview dabs");
-        assert_eq!(preview_off, 0);
-        assert_eq!(est_preview, 0);
-        assert_eq!(max_pending_on, 0, "wet-pickup stamps without preview must not hold back 8 ms of real input");
-        assert_eq!(last_x_on, last_x_off, "wet-pickup committed front must match feedback-off");
-        assert_eq!(committed_on, committed_off, "committed wet-pickup stroke must be identical");
-        assert_eq!(est_pending, 1, "unresolved estimated samples must still wait for correction");
-        assert_eq!(committed_est, committed_off);
+            assert_eq!(preview_batches_on, 0, "{preset:?} must not emit preview batches");
+            assert_eq!(preview_on, 0, "{preset:?} must not emit preview dabs");
+            assert_eq!(preview_batches_off, 0, "{preset:?}");
+            assert_eq!(preview_off, 0, "{preset:?}");
+            assert_eq!(est_preview_batches, 0, "{preset:?} must not emit preview batches with pending lift");
+            assert_eq!(est_preview, 0, "{preset:?}");
+            assert_eq!(max_pending_on, 0, "{preset:?} without preview must not hold back 8 ms of real input");
+            assert_eq!(last_x_on, last_x_off, "{preset:?} committed front must match feedback-off");
+            assert_eq!(committed_on, committed_off, "{preset:?} committed stroke must be identical");
+            assert_eq!(est_pending, 1, "{preset:?} unresolved estimated samples must still wait for correction");
+            assert_eq!(committed_est, committed_off, "{preset:?}");
+        }
+
+        let (eraser_pending, _, eraser_preview_batches, eraser_preview, _, _) =
+            run(DefaultBrushPreset::WatercolorWash, StrokeTool::Eraser, true, false);
+        assert!(
+            eraser_pending > 0 && eraser_preview_batches > 0 && eraser_preview > 0,
+            "Watercolor as eraser keeps its preview and hold"
+        );
     }
 
     #[test]
@@ -16827,6 +16866,7 @@ mod tests {
             (DefaultBrushPreset::OpaqueGouache, 0.1),
             (DefaultBrushPreset::GPen, 0.0),
             (DefaultBrushPreset::WatercolorWash, 0.0),
+            (DefaultBrushPreset::WatercolorWash, 0.1),
         ] {
             let run = |up_pos: [f32; 2], corrected_pos: Option<[f32; 2]>| {
                 let mut brush = default_brush(preset);

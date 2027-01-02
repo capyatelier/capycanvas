@@ -1,7 +1,7 @@
 use super::{BrushRecordInit, CellPitch, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, SAMPLES, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
-use layer_core::{raster::{RasterIdentity, RasterRevision}, BrushExecution, Point, SourceTarget, StrokeId, Symmetry, SymmetryCopy, WatercolorTip};
-use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
+use layer_core::{raster::{RasterIdentity, RasterRevision}, Point, SourceTarget, StrokeId, Symmetry, SymmetryCopy, WatercolorTip};
+use layer_render::{DabBatch, DabBatchKind, DabStyle, FramePacket, WetStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, OnceLock, Weak};
 
@@ -26,10 +26,8 @@ const DWELL_FULL_SECONDS: f32 = 0.05;
 const DEFAULT_SAMPLE_DT: f32 = 1.0 / 240.0;
 pub(crate) const PAGE_BYTES: u64 = (TILE_PIXELS * TILE_PIXELS * 16) as u64;
 
-pub(crate) fn simulates(style: &DabStyle) -> bool { style.execution == BrushExecution::Watercolor && style.mode == DabMode::Paint }
-
 pub(crate) fn simulated(batch: &DabBatch) -> bool {
-    simulates(&batch.style) && matches!(batch.target, SourceTarget::Paint(_)) && !matches!(batch.kind, DabBatchKind::RasterOperation(_))
+    batch.style.simulates_watercolor() && matches!(batch.target, SourceTarget::Paint(_)) && !matches!(batch.kind, DabBatchKind::RasterOperation(_))
 }
 
 pub(crate) fn painting<'a>(packet: FramePacket<'a>) -> impl Iterator<Item = &'a DabBatch> {

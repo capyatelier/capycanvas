@@ -36,9 +36,11 @@ sprays by time. A hold without new samples is timed on the frame clock, and its
 duration is recorded with the stroke so that a replay matches. The price of the
 scheme is that samples inside the window are painted again every frame.
 
-Stamps that pick up wet paint have no tail and commit every sample at once. A
-tail for them would need its own copy of the paint on the brush and on the
-canvas, and drawing it took 1.6 to 3 times the work of the paint it previewed.
+Stamps that pick up wet paint and simulated watercolor on a paint layer have no
+tail and commit every confirmed sample at once. A tail for wet stamps would
+need its own copy of the paint on the brush and on the canvas (1.6 to 3 times
+the work of the paint it previewed), and simulated watercolor has no preview of
+its own.
 
 ### Lifting the pen
 

@@ -410,7 +410,7 @@ impl Needs {
             }
             return;
         }
-        if watercolor::simulates(style) {
+        if style.simulates_watercolor() {
             self.compute.extend(watercolor::pipelines(r).required_kernels().iter().cloned());
             self.compute.extend(crate::frame_timing::MarkerPipeline::of(&r.device).map(|marker| marker.pipeline.clone()));
             return;
@@ -462,7 +462,7 @@ impl Needs {
         if style.selection.is_some() {
             self.compute.extend(r.selection_clip.pipelines().map(Clone::clone));
         }
-        if style.uses_stamp_storage() || mask || watercolor::simulates(style) { return; }
+        if style.uses_stamp_storage() || mask || style.simulates_watercolor() { return; }
         if style.execution == BrushExecution::Liquify {
             let pipelines = r.recipes.liquify.get().unwrap();
             let reconstruct = style.liquify.as_ref().map_or(&pipelines.reconstruct[..], |context| std::slice::from_ref(pipelines.reconstruct_for(context.current.domain)));
@@ -967,7 +967,7 @@ impl WgpuRasterizer {
             needs.style_helpers(self, style, mask, true);
         }
         strokes.require_generation(&startup.compiler, STARTUP_BRUSH, generation);
-        if !mask && watercolor::simulates(painting) {
+        if !mask && painting.simulates_watercolor() {
             for deferred in watercolor::pipelines(self).deferred_kernels() {
                 startup.compiler.warm(deferred, ORDERED, generation);
             }

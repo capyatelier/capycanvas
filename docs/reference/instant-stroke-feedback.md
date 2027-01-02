@@ -13,7 +13,8 @@ criteria.
 ## Implementation status
 
 The shared engine implements this model for every brush except stamps that mix
-wet paint, which commit each sample as it arrives and have no preview. Dry
+wet paint and simulated watercolor on a paint layer, which commit each
+confirmed sample as it arrives and have no preview. Dry
 source-over prediction uses a transparent sparse GPU overlay; dry erase,
 non-normal blend, smudge, and liquify use an exact copy-on-write branch of the
 touched sparse pages. Both paths invoke the same brush shaders as committed
@@ -70,8 +71,9 @@ preview state      = replay(provisional tail, fork(stable checkpoint))
 Each update discards the old branch, commits newly finalized contacts, and
 replays the bounded tail from the new checkpoint. Current destination-aware GPU
 preview reads committed coverage, carries color within the provisional batch,
-and writes only private color pages. Watercolor has no preview of its own: a predicted
-contact adds nothing to the [wash](../internals/watercolor.md), which keeps flowing.
+and writes only private color pages. Simulated watercolor on a paint layer has
+no preview of its own: the engine commits each confirmed sample directly to the
+[wash](../internals/watercolor.md) without an 8 ms hold or a preview batch.
 Preview deliberately does not advance the committed paint load or deposit
 persistent material state. Future time-evolving water/pigment fields must gain
 equivalent private preview state.

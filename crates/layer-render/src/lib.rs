@@ -608,6 +608,10 @@ impl DabStyle {
         self.is_stamp() && self.mode == DabMode::Paint && self.wet_mix.is_active()
     }
 
+    pub fn simulates_watercolor(&self) -> bool {
+        self.execution == BrushExecution::Watercolor && self.mode == DabMode::Paint
+    }
+
     pub fn has_active_tip_colors(&self) -> bool {
         self.mode == DabMode::Paint
             && self.is_stamp()
