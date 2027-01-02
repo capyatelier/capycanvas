@@ -4401,10 +4401,12 @@ mod tests {
             host.dispatch(UiAction::Invoke { command }).unwrap();
             frame(&mut host);
         }
-        host.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
-        host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ScaleRotate }).unwrap();
-        while host.session.engine().transform_preview().is_none() { frame(&mut host); }
-        host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::TransformDistort }).unwrap();
+        let open_distort = |host: &mut NativeHost| {
+            host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ScaleRotate }).unwrap();
+            while host.session.engine().transform_preview().is_none() { frame(host); }
+            host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::TransformDistort }).unwrap();
+        };
+        open_distort(&mut host);
         let surface = layer_core::Affine(host.session.state().camera.document_to_surface());
         let view_revision = host.session.state().camera.revision;
         let [corner, target] = [Point { x: 256., y: 0. }, Point { x: 216., y: 30. }].map(|p| surface.map(p));
@@ -4434,6 +4436,12 @@ mod tests {
         send_pen(&mut host, 1, &[(PenPhase::Cancel, corner)]);
         assert!(!host.session.holding_input() && saving(&host), "Cancel releases held Transform contact and Save");
 
+        while host.session.engine().raster_backing_pending() { frame(&mut host); }
+        host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::CancelTransform }).unwrap();
+        while host.session.engine().transform_preview().is_some() { frame(&mut host); }
+        let _held = host.session.engine().backend().0.as_ref().unwrap().hold_compiles();
+        host.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        open_distort(&mut host);
         while host.session.engine().raster_backing_pending() { frame(&mut host); }
         assert!(!host.session.paint_ready(), "underlying wash brush is still cold");
         send_pen(&mut host, 2, &[(PenPhase::Down, corner), (PenPhase::Move, target), (PenPhase::Up, target)]);
