@@ -234,8 +234,8 @@ impl MotionTokens {
 
     pub fn dialog(self, reduced: bool) -> SurfaceMotion {
         let (scale, damping_ratio) = if reduced { (1.0, 1.0) } else { (self.floating_sheet_scale, self.floating_sheet.damping_ratio) };
-        let hidden = SurfaceFrame { opacity: 0.0, scale, ..SurfaceFrame::SETTLED };
-        let spring = Transition::spring(AnimProp::Opacity, SpringParams { damping_ratio, ..self.floating_sheet }.curve());
+        let hidden = SurfaceFrame { scale, ..SurfaceFrame::SETTLED };
+        let spring = Transition::spring(AnimProp::Scale, SpringParams { damping_ratio, ..self.floating_sheet }.curve());
         let spring = if reduced { spring.for_reduced_motion() } else { spring };
         SurfaceMotion { from: hidden, enter: spring, to: hidden, exit: spring }
     }

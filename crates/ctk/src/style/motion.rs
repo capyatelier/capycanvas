@@ -68,6 +68,7 @@ impl SurfaceFrame {
 }
 
 pub(crate) fn exit_frame(to: SurfaceFrame, transition: Transition, elapsed_ns: u64) -> Option<SurfaceFrame> {
+    if to == SurfaceFrame::SETTLED { return None; }
     if transition.curve.spring_first_arrival().is_some_and(|arrival| elapsed_ns as f32 * 1e-9 >= arrival) { return None; }
     transition.progress(elapsed_ns).map(|progress| SurfaceFrame::SETTLED.lerp(to, progress.clamp(0.0, 1.0)))
 }

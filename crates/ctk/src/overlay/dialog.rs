@@ -1562,7 +1562,7 @@ mod tests {
     }
 
     #[test]
-    fn dlg_open_floating_dialogs_spring_about_the_window_centre_overshoot_settle_close_clamped_and_fade_under_reduced_motion() {
+    fn dlg_open_floating_dialogs_spring_solid_about_the_window_centre_while_the_scrim_fades_and_snap_under_reduced_motion() {
         use std::cell::RefCell;
         use crate::style::motion::{ControlTransitions, exit_frame};
         const MS: u64 = 1_000_000;
@@ -1572,43 +1572,81 @@ mod tests {
         let frame = DialogFrame { area: Rect::new(0.0, 0.0, viewport[0], viewport[1]), width: 320.0, align: DialogAlign::Top, inset: 24.0, gap: 0.0 };
         let layout = frame.layout([40.0, 100.0, 40.0]);
         let surface = ctk_scene::TransformIdAllocator::new().alloc();
+        let opacity_of = |effects: &[(ctk_scene::EffectId, f32)], mut id: ctk_scene::EffectId| {
+            let mut alpha = 1.0f32;
+            while let Some(idx) = id.local_index() {
+                let (parent, op) = effects[idx];
+                alpha *= op;
+                id = parent;
+            }
+            alpha
+        };
         let sample = |transitions: &RefCell<ControlTransitions<u8>>, now: u64| {
             transitions.borrow_mut().set_current_owner(Some(7));
             let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(transitions, now);
             DialogSurface {
                 class: DefaultDialogClass::Modal, viewport, layout, role: Role::Dialog, author: "", label: "Preferences", description: "", parent: NodeId(1),
-                dialog: NodeId(10), initial_focus: NodeId(10), modal: false, scrim: LocalHit::probe(mount, 1), card: LocalHit::probe(mount, 2), owner: 7,
+                dialog: NodeId(10), initial_focus: NodeId(10), modal: true, scrim: LocalHit::probe(mount, 1), card: LocalHit::probe(mount, 2), owner: 7,
                 motion: DialogMotion { transform: surface, present: Presented::Floating, pull: None },
             }.paint(&mut ctx, &theme, |_, _, _, _| {});
-            let opacity = out.effects.first().map_or(1.0, |(_, opacity)| *opacity);
-            (opacity, out.transforms.iter().find(|t| t.id == surface).map(|t| (t.scale[0], t.translation)))
+            let mut scrim_opacity = 1.0f32;
+            let mut card_min_opacity = 1.0f32;
+            for (index, cmd) in out.list.commands.iter().enumerate() {
+                let alpha = opacity_of(&out.effects, cmd.effect());
+                if index == 0 { scrim_opacity = alpha; } else { card_min_opacity = card_min_opacity.min(alpha); }
+            }
+            assert!(out.list.commands.len() > 1, "both scrim and card draw commands are present");
+            (scrim_opacity, card_min_opacity, out.transforms.iter().find(|t| t.id == surface).map(|t| (t.scale[0], t.translation)))
         };
         let centre = [viewport[0] * 0.5, viewport[1] * 0.5];
         let open = RefCell::new(ControlTransitions::<u8>::new());
-        let (mut peak, mut last) = (0.0f32, 0.0f32);
+        let (mut peak, mut last, mut scrim_faded) = (0.0f32, 0.0f32, false);
         for step in 0..=60 {
-            let (opacity, moved) = sample(&open, step * 10 * MS);
-            assert!((0.0..=1.0).contains(&opacity));
+            let (scrim_opacity, card_opacity, moved) = sample(&open, step * 10 * MS);
+            assert_eq!(card_opacity, 1.0, "card stays fully opaque in every opening frame (step {step})");
+            assert!((0.0..=1.0).contains(&scrim_opacity));
+            if scrim_opacity > 0.05 && scrim_opacity < 0.95 { scrim_faded = true; }
             let Some((scale, translation)) = moved else { assert!(step > 10, "the sheet moves until it settles"); break };
-            if step == 0 { assert_eq!((scale, opacity), (0.8, 0.0), "opens from 0.8 scale and transparent"); }
+            if step == 0 {
+                assert_eq!(scale, 0.8, "opens from 0.8 scale");
+                assert_eq!(scrim_opacity, 0.0, "scrim starts transparent");
+            }
             assert!((translation[0] - centre[0] * (1.0 - scale)).abs() < 1e-3 && (translation[1] - centre[1] * (1.0 - scale)).abs() < 1e-3,
                 "scales about the window centre, not the card's: {translation:?} at {scale}");
-            assert!((scale - (0.8 + 0.2 * opacity.min(1.0))).abs() < 1e-3 || opacity >= 1.0, "scale and opacity share one progress");
             (peak, last) = (peak.max(scale), scale);
         }
+        assert!(scrim_faded, "scrim still fades in while the card scales");
         assert!(peak > 1.01, "the 0.62-damped spring grows past full size: {peak}");
-        assert!(last > 0.99 && sample(&open, 2_000 * MS).1.is_none(), "and settles back to rest");
+        assert!(last > 0.99 && sample(&open, 2_000 * MS).2.is_none(), "and settles back to rest");
         let motion = theme.dialog_style(DefaultDialogClass::Modal, crate::SurfaceTone::default(), Interaction::NONE).motion.dialog(false);
         let closing: Vec<crate::SurfaceFrame> = (0..=60).map_while(|step| exit_frame(motion.to, motion.exit, step * 10 * MS)).collect();
-        assert!(closing.len() > 5 && closing.iter().all(|f| f.scale >= 0.8 - 1e-4 && f.scale <= 1.0 && (0.0..=1.0).contains(&f.opacity)), "the close is clamped: no undershoot past 0.8");
+        assert!(closing.len() > 5 && closing.iter().all(|f| f.scale >= 0.8 - 1e-4 && f.scale <= 1.0 && f.opacity == 1.0),
+            "closing card stays fully opaque and clamped at 0.8");
         assert!(closing.windows(2).all(|pair| pair[1].scale <= pair[0].scale + 1e-4), "and shrinks monotonically");
+        let scrim_motion = motion.faded();
+        let scrim_closing: Vec<crate::SurfaceFrame> = (0..=60).map_while(|step| exit_frame(scrim_motion.to, scrim_motion.exit, step * 10 * MS)).collect();
+        assert!(scrim_closing.iter().any(|f| f.opacity > 0.05 && f.opacity < 0.95), "closing scrim still fades out");
+        assert!(scrim_closing.windows(2).all(|pair| pair[1].opacity <= pair[0].opacity + 1e-4), "scrim fades out monotonically");
         let reduced = RefCell::new(ControlTransitions::<u8>::new());
         reduced.borrow_mut().set_reduced_motion(true);
-        let fading: Vec<(f32, bool)> = (0..=60).map(|step| sample(&reduced, step * 10 * MS)).map(|(opacity, moved)| (opacity, moved.is_some())).collect();
-        assert!(fading.iter().all(|(_, moved)| !moved), "reduced motion never scales or moves the sheet");
-        assert!(fading.iter().any(|(opacity, _)| *opacity > 0.05 && *opacity < 0.95), "but still fades it in");
-        assert!(fading.windows(2).all(|pair| pair[1].0 >= pair[0].0 - 1e-4), "on a critically damped spring that never overshoots");
+        let reduced_open: Vec<(f32, f32, bool)> = (0..=60).map(|step| sample(&reduced, step * 10 * MS))
+            .map(|(scrim, card, moved)| (scrim, card, moved.is_some())).collect();
+        assert!(reduced_open.iter().all(|&(_, card, moved)| card == 1.0 && !moved),
+            "reduced motion shows the card solid at once without scaling or moving");
+        assert!(reduced_open.iter().any(|&(scrim, _, _)| scrim > 0.05 && scrim < 0.95),
+            "reduced motion still fades the scrim in");
+        assert!(reduced_open.windows(2).all(|pair| pair[1].0 >= pair[0].0 - 1e-4),
+            "scrim opens on a critically damped spring that never overshoots");
+        let reduced_motion = theme.dialog_style(DefaultDialogClass::Modal, crate::SurfaceTone::default(), Interaction::NONE).motion.dialog(true);
+        assert!(exit_frame(reduced_motion.to, reduced_motion.exit, 0).is_none(), "reduced motion dismisses the card with no empty exit time");
+        let reduced_scrim = reduced_motion.faded();
+        let reduced_scrim_closing: Vec<crate::SurfaceFrame> = (0..=60)
+            .map_while(|step| exit_frame(reduced_scrim.to, reduced_scrim.exit, step * 10 * MS)).collect();
+        assert!(reduced_scrim_closing.iter().any(|f| f.opacity > 0.05 && f.opacity < 0.95),
+            "reduced motion still fades the scrim out");
+        assert!(reduced_scrim_closing.windows(2).all(|pair| pair[1].opacity <= pair[0].opacity + 1e-4),
+            "reduced motion scrim fades out monotonically");
     }
 
     #[test]

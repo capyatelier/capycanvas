@@ -32,7 +32,9 @@ fn params(curve: Curve) -> Option<SpringParams> {
 fn dialog_motion(open: bool, travel_opacity: bool) -> super::Have {
     let (normal, reduced) = (CAPY_METRICS.motion.dialog(false), CAPY_METRICS.motion.dialog(true));
     let transition = if open { normal.enter } else { normal.exit };
-    let fade_only = reduced.from.scale == 1.0 && reduced.enter.reduced && params(reduced.enter.curve).is_some_and(|p| p.damping_ratio >= 1.0);
+    let reduced_motion = if travel_opacity { reduced.faded() } else { reduced };
+    let fade_only = reduced_motion.from.scale == 1.0 && reduced_motion.from.opacity < 1.0
+        && reduced_motion.enter.reduced && params(reduced_motion.enter.curve).is_some_and(|p| p.damping_ratio >= 1.0);
     let reduced = if fade_only { Reduced::Fade } else { Reduced::Snap };
     let Some(spring_params) = params(transition.curve) else { return have(tween(transition.curve, transition.duration), T::Scale(normal.from.scale)) };
     if travel_opacity { return super::Have { reduced, ..have(spring(spring_params), T::Opacity) } }
@@ -88,13 +90,14 @@ fn menu_item() -> super::Have {
 }
 
 const OWNER_SPRINGS: &str = "owner 12-06: springs where a user expects them (spring-design.md, PAR-8..14)";
+const OWNER_SOLID_DIALOGS: &str = "owner 01-01: dialog cards stay opaque in every frame and appear at once under reduced motion";
 
 pub(super) fn all() -> Vec<Row> {
     vec![
         Row { id: "dialog.floating.open", gtk: "adw-floating-sheet.c:34,85,221 (AdwDialog floating sheet, libadwaita 1.9.4)", trigger: "present a dialog on a wide window",
-            want: SHEET_OPEN, ctk: C::Ctk("ctk MotionTokens::dialog on floating_sheet, DialogSurface pivots Floating on the window centre", || dialog_motion(true, false)) },
+            want: SHEET_OPEN, ctk: C::Deliberate(OWNER_SOLID_DIALOGS, || dialog_motion(true, false)) },
         Row { id: "dialog.floating.close", gtk: "adw-floating-sheet.c:485-489 (clamped close)", trigger: "close a floating dialog",
-            want: SHEET_CLOSE, ctk: C::Ctk("ctk MotionTokens::dialog exit, RetiredSurface::frame clamps", || dialog_motion(false, false)) },
+            want: SHEET_CLOSE, ctk: C::Deliberate(OWNER_SOLID_DIALOGS, || dialog_motion(false, false)) },
         Row { id: "dialog.floating.dimming", gtk: "adw-floating-sheet.c dimming opacity = clamp(progress)", trigger: "dialog open and close",
             want: with(want(adw(0.62, 1.0, 500.0), T::Opacity), Pivot::None, false, Reduced::Fade), ctk: C::Ctk("ctk DialogSurface scrim, MotionTokens::dialog faded", || dialog_motion(true, true)) },
         Row { id: "dialog.bottom.open", gtk: "adw-bottom-sheet.c:33-34,216 (AdwDialog bottom sheet at <= 450 wide or <= 360 tall; preview_dialog.rs:38 Refine and Frequency Separation)",

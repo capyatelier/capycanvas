@@ -14421,14 +14421,14 @@ fn dialogs_spring_in_with_live_input_then_settle_and_neither_scale_nor_move_unde
     show_job(&mut host, &saving, at);
     let opened = host.build_scene(viewport, 1.0, Some(true), at);
     assert!(opened.animating);
-    assert_eq!(surface_motion(&host, &opened, &dialog).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.floating_sheet_scale)));
+    assert_eq!(surface_motion(&host, &opened, &dialog).map(|(opacity, scale, _)| (opacity, scale)), Some((1.0, motion.floating_sheet_scale)));
     let cancel = node_center(&mut host, PROGRESS_CANCEL_NODE_ID);
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, viewport, at + 1);
     let released = host.pointer_event(ContactPhase::Up, PointerButton::Primary, cancel, viewport, at + 2);
     assert!(matches!(released.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]), "input never waits for the entrance");
     let emphasized = motion.emphasized.as_nanos() as u64;
     let (opacity, scale, _) = surface_motion_at(&mut host, at + emphasized / 2, &dialog).unwrap();
-    assert!(opacity > 0.5 && opacity < 1.0 && scale > motion.floating_sheet_scale && scale < 1.0, "{opacity} {scale}");
+    assert!(opacity == 1.0 && scale > motion.floating_sheet_scale && scale < 1.0, "{opacity} {scale}");
     assert_eq!(surface_motion_at(&mut host, at + dialog_spring_ns(true), &dialog), None);
     let closed = show(&mut host, &idle, at + 10 * ms);
     assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID));
@@ -14459,7 +14459,7 @@ fn alerts_rise_as_bottom_sheets_at_450_px_wide_or_360_px_tall_and_open_as_floati
         let opened = host.build_scene(viewport, 1.0, Some(true), at);
         let (opacity, scale, offset) = surface_motion(&host, &opened, &dialog).expect("the alert opens with motion");
         if !sheet {
-            assert_eq!((opacity, scale), (0.0, motion.floating_sheet_scale), "{viewport:?} floats");
+            assert_eq!((opacity, scale), (1.0, motion.floating_sheet_scale), "{viewport:?} floats");
             continue;
         }
         assert_eq!((opacity, scale, offset[0]), (1.0, 1.0, 0.0), "{viewport:?} rises as a bottom sheet");
@@ -15355,7 +15355,7 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     host.update_snapshot(snap.clone(), 0);
     let opened = host.build_scene(viewport, 1.0, Some(true), 0);
     let panel = PropertyTarget::Surface(floating);
-    assert_eq!(surface_motion(&host, &opened, &panel).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.floating_sheet_scale)));
+    assert_eq!(surface_motion(&host, &opened, &panel).map(|(opacity, scale, _)| (opacity, scale)), Some((1.0, motion.floating_sheet_scale)));
     for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
     assert_eq!(surface_motion_at(&mut host, dialog_spring_ns(true), &panel), None);
@@ -15384,15 +15384,25 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 30 * ms);
-    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + dialog_spring_ns(false) / 4), area));
+    let scaling_over = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| {
+        built.scene.transforms.world_scale(cmd.transform())[0] < 0.999
+            && built.scene.effects.effective_opacity(cmd.effect()) == 1.0
+            && !cmd.world_bounds(&built.scene.transforms).intersect(area).is_empty()
+    });
+    assert!(scaling_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + dialog_spring_ns(false) / 4)));
     let centre = [area.x + area.width * 0.5, area.y + area.height * 0.5];
     assert!(host.hit_probe(&[centre])[0].as_deref().is_none_or(|hit| !hit.contains("BrushSettings")), "the closing panel never takes input");
-    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + dialog_spring_ns(false)), area));
+    assert!(!scaling_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + dialog_spring_ns(false))));
 
     host.set_reduced_motion(true);
     session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 40 * ms);
     assert_eq!(surface_motion_at(&mut host, 40 * ms, &panel), None, "reduced motion opens at once");
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 50 * ms);
+    let closed_reduced = host.build_scene(viewport, 1.0, Some(true), 50 * ms);
+    assert!(!closed_reduced.animating && !scaling_over(&closed_reduced) && !fading_over(&closed_reduced, area),
+        "a closing panel without a scrim leaves nothing behind under reduced motion");
 }
 
 #[test]

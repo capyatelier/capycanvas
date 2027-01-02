@@ -132,7 +132,7 @@ fn known(disposition: &str, ids: &[&str], exclusions: &[&str]) -> bool {
 }
 
 const PINNED_FAILING: usize = 0;
-const PINNED_DELIBERATE: usize = 7;
+const PINNED_DELIBERATE: usize = 9;
 
 #[test]
 fn every_gtk_animation_row_matches_ctk_motion_or_is_pinned() {
