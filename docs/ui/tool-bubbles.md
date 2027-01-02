@@ -86,7 +86,7 @@ size between 198 and 544 px in one undo step. A ring saved smaller, down to
 128 px, keeps its size, and a pinch can only grow it. A finger on the hue ring or disc
 picks a color at once; once it moves more than a radius outside the wheel, the
 ring lets go of the pick, restores the color and follows the finger by the
-nearest point of its rim, easing to it instead of jumping.
+point first touched, easing to it instead of jumping.
 
 A dragged bubble pushes the bubbles it meets, keeping a 6 px gap. Pushed bubbles
 take 12% of the push as speed and slide with friction (0.86 per 60 Hz frame);
@@ -353,7 +353,7 @@ a host only presents it and captures native input.
   constraining those wrappers must not recenter their contents. Hosts measure
   text with their UI font and pass its width to `chooser_tag` and `count_badge`.
 - **Actions:** `UiAction::Bubble` with `BubbleAction::Drag` (grabs `Bubble`,
-  `Rim`, `Tile`, `Header`, `Variant`; phases Down, Move, Up, Cancel), `Tap`,
+  `Wheel`, `Tile`, `Header`, `Variant`; phases Down, Move, Up, Cancel), `Tap`,
   `Ring`, `ResetRing`, `Wheel`, `Intensity`, `SetIntensity`, `Beads`, `Choose`, `Palette`, `Resize`, `Properties`,
   `Close`, `MeasureCard`, `Option`, `SetOptions`, `ToggleRingSetting`,
   `PutBack` and `PutBackAll`. Drag positions use workspace coordinates; other
@@ -433,7 +433,7 @@ panels are absent from the dock.
   and handled `Card` points wait: a release without moving is `Tap`, moving is
   `Drag` with the `Bubble` grab. `Wheel` and `Pill` go to their own widgets; a
   wheel pick dragged past `color_drag_out` restores the color and becomes a
-  `Rim` drag. In the open card, layer rows and controls that drag
+  `Wheel` drag. In the open card, layer rows and controls that drag
   (sliders, number fields, curves, text) keep their contacts.
 - **Two fingers:** the second finger cancels the first contact (restoring its
   color or value) and drags the bubble by the midpoint; on a color ring the

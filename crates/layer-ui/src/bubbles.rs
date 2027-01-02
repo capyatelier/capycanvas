@@ -1155,7 +1155,7 @@ pub fn layers_card(viewport: [f32; 2], layers: usize, measured: Option<[f32; 2]>
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BubbleGrab {
     Bubble { id: u32 },
-    Rim { id: u32 },
+    Wheel { id: u32 },
     Tile { panel: Panel, tile: u32 },
     Header { id: u32 },
     Variant { variant: ToolVariant },

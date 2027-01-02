@@ -1508,7 +1508,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Gesture { Tap, DoubleTap, Hold, Nudge, Drag, DragOut, EdgeOut, Secondary, Pair(Spot) }
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Outcome { Taps, Picks, Adjusts, Resets, Moves, LiftsByRim, Resizes, Menu, PalettesMenu, Steps(i32), Nothing, Other }
+    enum Outcome { Taps, Picks, Adjusts, Resets, Moves, LiftsByWheel, Resizes, Menu, PalettesMenu, Steps(i32), Nothing, Other }
     type Spot = fn([f32; 2], &layer_ui::BubbleView, &WorkspaceHost) -> [f32; 2];
     type Row = (Device, Gesture, Spot, Outcome);
     const VIEW: [f32; 2] = [1600., 1000.];
@@ -1593,12 +1593,12 @@ mod tests {
 
     fn outcome(actions: &[UiAction], menu: Option<layer_ui::ContextTarget>, id: u32) -> Outcome {
         let mut flat: Vec<&BubbleAction> = Vec::new();
-        let mut cancelled_before_rim = false;
+        let mut cancelled_before_wheel = false;
         for a in actions {
             if let UiAction::Bubble { action } = a {
                 if let BubbleAction::AfterCancel { then, .. } = action {
-                    if matches!(then.as_ref(), BubbleAction::Drag { grab: BubbleGrab::Rim { id: bid }, phase: ContactPhase::Down, .. } if *bid == id) {
-                        cancelled_before_rim = true;
+                    if matches!(then.as_ref(), BubbleAction::Drag { grab: BubbleGrab::Wheel { id: bid }, phase: ContactPhase::Down, .. } if *bid == id) {
+                        cancelled_before_wheel = true;
                     }
                     flat.push(then);
                 } else {
@@ -1614,13 +1614,13 @@ mod tests {
         let wheel_raw: Vec<_> = flat.iter().filter_map(|a| match a {
             BubbleAction::Wheel { id: w, phase, .. } if *w == id => Some(*phase), _ => None,
         }).collect();
-        let wheel_cancelled_before_rim = wheel_raw.first() == Some(&ContactPhase::Down)
-            && (wheel_raw.last() == Some(&ContactPhase::Cancel) || cancelled_before_rim);
-        let wheel = if wheel_raw.last() == Some(&ContactPhase::Cancel) || cancelled_before_rim { Vec::new() } else { wheel_raw };
+        let wheel_cancelled_before_lift = wheel_raw.first() == Some(&ContactPhase::Down)
+            && (wheel_raw.last() == Some(&ContactPhase::Cancel) || cancelled_before_wheel);
+        let wheel = if wheel_raw.last() == Some(&ContactPhase::Cancel) || cancelled_before_wheel { Vec::new() } else { wheel_raw };
         let tap = flat.iter().any(|a| matches!(a, BubbleAction::Tap { id: t, .. } if *t == id));
         let resize = flat.iter().any(|a| matches!(a, BubbleAction::Resize { id: r, .. } if *r == id));
-        let (moved, rim) = (phases(BubbleGrab::Bubble { id }), phases(BubbleGrab::Rim { id }));
-        let still = moved.is_empty() && rim.is_empty();
+        let (moved, lifted) = (phases(BubbleGrab::Bubble { id }), phases(BubbleGrab::Wheel { id }));
+        let still = moved.is_empty() && lifted.is_empty();
         let picked = wheel.first() == Some(&ContactPhase::Down);
         let steps: Vec<_> = flat.iter().filter_map(|a| match a {
             BubbleAction::Palette { id: p, step } if *p == id => Some(*step), _ => None,
@@ -1629,10 +1629,10 @@ mod tests {
         if quiet && menu == Some(layer_ui::ContextTarget::Bubble { id }) { return Outcome::Menu; }
         if quiet && menu == Some(layer_ui::ContextTarget::BubblePalettes { id }) { return Outcome::PalettesMenu; }
         if let [step] = steps[..] && still && !tap && menu.is_none() { return Outcome::Steps(step); }
-        if ended(&rim) && moved.is_empty() && wheel_cancelled_before_rim {
-            return Outcome::LiftsByRim;
+        if ended(&lifted) && moved.is_empty() && wheel_cancelled_before_lift {
+            return Outcome::LiftsByWheel;
         }
-        if ended(&moved) && rim.is_empty() && !tap && wheel.is_empty() { return if resize { Outcome::Resizes } else { Outcome::Moves }; }
+        if ended(&moved) && lifted.is_empty() && !tap && wheel.is_empty() { return if resize { Outcome::Resizes } else { Outcome::Moves }; }
         if tap && still && wheel.is_empty() { return Outcome::Taps; }
         let ring: Vec<_> = flat.iter().filter_map(|a| match a {
             BubbleAction::Ring { id: r, phase, .. } if *r == id => Some(*phase), _ => None,
@@ -1762,7 +1762,7 @@ mod tests {
         for device in [Mouse, Touch, Pen] {
             rows.extend([
                 (device, Tap, wheel, Outcome::Picks), (device, Nudge, wheel, Outcome::Picks), (device, Drag, wheel, Outcome::Picks),
-                (device, DragOut, wheel, Outcome::LiftsByRim), (device, Drag, plate, Outcome::Moves), (device, Tap, plate, Outcome::Taps),
+                (device, DragOut, wheel, Outcome::LiftsByWheel), (device, Drag, plate, Outcome::Moves), (device, Tap, plate, Outcome::Taps),
                 (device, Hold, wheel, Outcome::Picks),
             ]);
         }
@@ -2191,7 +2191,7 @@ mod tests {
     }
 
     #[test]
-    fn every_bubble_pullout_face_and_rim_drag_follows_every_frame_and_glides_without_owner_acks() {
+    fn every_bubble_pullout_face_and_wheel_drag_follows_every_frame_and_glides_without_owner_acks() {
         use layer_ui::CommandId;
         const FRAME: u64 = 16_666_667;
         let vp = [1600., 1000.];
@@ -2333,7 +2333,9 @@ mod tests {
             t += FRAME;
             let _ = send(&mut host, device, ContactPhase::Move, lift_pt, t);
             let _ = host.build_scene(vp, 1., Some(true), t);
-            assert_moves_and_glides_unacked(&format!("rim-lift-{name}"), &mut host, device, id, lift_pt, [24., 6.], &mut t);
+            let first = center_of(&host, id);
+            assert!((first[0] - center[0]).abs() < 0.5 && (first[1] - center[1]).abs() < 0.5, "wheel-lift-{name}: first drawn position must stay at wheel center {center:?}, got {first:?}");
+            assert_moves_and_glides_unacked(&format!("wheel-lift-{name}"), &mut host, device, id, lift_pt, [24., 6.], &mut t);
         }
 
         let mut session = make_session();
@@ -3139,7 +3141,206 @@ mod tests {
     }
 
     #[test]
-    fn color_wheel_drag_over_rim_into_bubble_move_then_cancel_ends_at_last_position() {
+    fn dragging_out_of_color_wheel_keeps_touched_point_for_hue_ring_and_disc_across_devices() {
+        const FRAME: u64 = 16_666_667;
+        let vp = [1600.0, 1000.0];
+        let center_of = |host: &WorkspaceHost, id: u32| {
+            let r = host.target_rect(TargetQuery::Bubble(id)).expect("presented color bubble");
+            [r.x + r.width * 0.5, r.y + r.height * 0.5]
+        };
+
+        for (device_name, device) in [("finger", Device::Touch), ("pen", Device::Pen), ("mouse", Device::Mouse)] {
+            for (part_name, want_part, offset_fn) in [
+                ("hue", layer_ui::ColorWheelPart::Hue, (|geom: layer_ui::ColorWheelGeometry| {
+                    let r = (geom.inner + geom.outer) * 0.5;
+                    let a = 0.6_f32;
+                    [r * a.cos(), -r * a.sin()]
+                }) as fn(layer_ui::ColorWheelGeometry) -> [f32; 2]),
+                ("disc", layer_ui::ColorWheelPart::Field, (|geom: layer_ui::ColorWheelGeometry| {
+                    [geom.inner * 0.45, -geom.inner * 0.35]
+                }) as fn(layer_ui::ColorWheelGeometry) -> [f32; 2]),
+            ] {
+                let mut session = make_session();
+                session.set_viewport(vp, [1600, 1000]).unwrap();
+                let grab = color_tile(&mut session);
+                let id = spawn_bubble(&mut session, grab, [520.0, 460.0]);
+                let mut seq = 1u64;
+                let mut s = snap(&mut session, None, seq);
+                let pres = s.bubbles.iter().find(|b| b.view.id == id).unwrap();
+                let center0 = s.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+                let color_layout = pres.view.color.expect("color layout");
+                let geom = layer_ui::ColorWheelGeometry::new(color_layout.wheel_size()).unwrap();
+                let local_offset = offset_fn(geom);
+                assert_eq!(color_layout.wheel_hit(local_offset, pres.wheel.as_ref().unwrap().shape), Some(want_part), "{device_name}/{part_name}");
+                let origin = [center0[0] + local_offset[0], center0[1] + local_offset[1]];
+                let inside = [origin[0] + 18.0, origin[1] + 22.0];
+                let lift_target = [center0[0] + pres.view.diameter * 1.15, center0[1] + pres.view.diameter * 0.45];
+                let expected = [center0[0] + (lift_target[0] - origin[0]), center0[1] + (lift_target[1] - origin[1])];
+                let color_before = session.state().colors.clone();
+
+                let mut host = WorkspaceHost::new();
+                host.update_snapshot(s.clone(), 0);
+                let mut t = 1_000_000_000u64;
+                let _ = host.build_scene(vp, 1.0, Some(true), t);
+                let send = |host: &mut WorkspaceHost, phase: ContactPhase, pos: [f32; 2], at: u64| -> Vec<UiAction> {
+                    match device {
+                        Device::Touch => host.touch_event(1, phase, pos, vp, at),
+                        Device::Pen => host.pen_event_with_tool(0, phase, pos, vp, at),
+                        Device::Mouse => host.pointer_event(phase, PointerButton::Primary, pos, vp, at),
+                    }.into_ui_actions().collect()
+                };
+                for (phase, pos) in [(ContactPhase::Down, origin), (ContactPhase::Move, inside)] {
+                    t += FRAME;
+                    for a in send(&mut host, phase, pos, t) {
+                        seq = host.next_action_seq();
+                        session.dispatch(a).unwrap();
+                    }
+                    s = snap(&mut session, Some(&s), seq);
+                    host.update_snapshot(s.clone(), t);
+                    let _ = host.build_scene(vp, 1.0, Some(true), t);
+                }
+                assert_ne!(session.state().colors, color_before, "{device_name}/{part_name}: wheel picks before lifting");
+
+                t += FRAME;
+                let lift_actions = send(&mut host, ContactPhase::Move, lift_target, t);
+                let first_drawn = {
+                    let _ = host.build_scene(vp, 1.0, Some(true), t);
+                    center_of(&host, id)
+                };
+                assert!(
+                    (first_drawn[0] - center0[0]).abs() < 0.5 && (first_drawn[1] - center0[1]).abs() < 0.5,
+                    "{device_name}/{part_name}: first drawn position after letting go must be {center0:?}, got {first_drawn:?}",
+                );
+                for a in lift_actions {
+                    seq = host.next_action_seq();
+                    session.dispatch(a).unwrap();
+                }
+                assert_eq!(session.state().colors, color_before, "{device_name}/{part_name}: lifting out restores color");
+
+                for _ in 0..30 {
+                    t += FRAME;
+                    session.step_bubbles(t);
+                    s = snap(&mut session, Some(&s), seq);
+                    host.update_snapshot(s.clone(), t);
+                    let _ = host.build_scene(vp, 1.0, Some(true), t);
+                }
+                let settled_drawn = center_of(&host, id);
+                let settled_session = session.bubble_placements().into_iter().find(|p| p.id == id).unwrap().center;
+                for (where_name, got) in [("drawn", settled_drawn), ("session", settled_session)] {
+                    let touched_now = [got[0] + local_offset[0], got[1] + local_offset[1]];
+                    assert!(
+                        (touched_now[0] - lift_target[0]).abs() < 1.0 && (touched_now[1] - lift_target[1]).abs() < 1.0,
+                        "{device_name}/{part_name} ({where_name}): touched point {touched_now:?} must land under {lift_target:?} (center {got:?} vs {expected:?})",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_lift_gap_shrinks_under_moving_finger_flicks_without_jump_and_respects_reduced_motion() {
+        const FRAME: u64 = 16_666_667;
+        let vp = [1600.0, 1000.0];
+        let center_of = |host: &WorkspaceHost, id: u32| {
+            let r = host.target_rect(TargetQuery::Bubble(id)).expect("presented color bubble");
+            [r.x + r.width * 0.5, r.y + r.height * 0.5]
+        };
+        let setup = |reduced: bool| {
+            let mut session = make_session();
+            session.set_viewport(vp, [1600, 1000]).unwrap();
+            let grab = color_tile(&mut session);
+            let id = spawn_bubble(&mut session, grab, [420.0, 420.0]);
+            let s = snap(&mut session, None, 0);
+            let center0 = s.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            let diameter = s.bubbles.iter().find(|b| b.view.id == id).unwrap().view.diameter;
+            let mut host = WorkspaceHost::new();
+            host.set_reduced_motion(reduced);
+            host.update_snapshot(s, 0);
+            let t0 = 1_000_000_000u64;
+            let _ = host.build_scene(vp, 1.0, Some(true), t0);
+            (host, id, center0, diameter, t0)
+        };
+
+        {
+            let (mut host, id, center0, diameter, mut t) = setup(false);
+            let offset = [32.0, -28.0];
+            let origin = [center0[0] + offset[0], center0[1] + offset[1]];
+            let mut pos = [center0[0] + diameter * 1.1, center0[1] + diameter * 0.35];
+            let _ = host.touch_event(1, ContactPhase::Down, origin, vp, t);
+            t += FRAME;
+            let _ = host.touch_event(1, ContactPhase::Move, pos, vp, t);
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let initial_target = [center0[0] + (pos[0] - origin[0]), center0[1] + (pos[1] - origin[1])];
+            let initial_gap = [center0[0] - initial_target[0], center0[1] - initial_target[1]];
+            let mut prev_gap = initial_gap[0].hypot(initial_gap[1]);
+            for step in 1..=25 {
+                t += FRAME;
+                pos = [pos[0] + 10.0, pos[1] + 5.0];
+                let _ = host.touch_event(1, ContactPhase::Move, pos, vp, t);
+                let _ = host.build_scene(vp, 1.0, Some(true), t);
+                let target = [center0[0] + (pos[0] - origin[0]), center0[1] + (pos[1] - origin[1])];
+                let drawn = center_of(&host, id);
+                let gap = [drawn[0] - target[0], drawn[1] - target[1]];
+                let gap_len = gap[0].hypot(gap[1]);
+                let dot = gap[0] * initial_gap[0] + gap[1] * initial_gap[1];
+                assert!(gap_len <= prev_gap + 1e-3, "step {step}: gap grew from {prev_gap} to {gap_len}");
+                if prev_gap > 1.0 {
+                    assert!(gap_len < prev_gap - 0.1, "step {step}: gap failed to shrink ({prev_gap} -> {gap_len})");
+                }
+                assert!(dot >= -1e-2, "step {step}: ring passed finger's target (gap={gap:?}, initial={initial_gap:?})");
+                prev_gap = gap_len;
+            }
+            assert!(prev_gap < 1.0, "gap must close under moving finger, left {prev_gap}");
+        }
+
+        {
+            let (mut host, id, center0, diameter, mut t) = setup(false);
+            let offset = [32.0, -28.0];
+            let origin = [center0[0] + offset[0], center0[1] + offset[1]];
+            let lift = [center0[0] + diameter * 1.1, center0[1] + diameter * 0.35];
+            let flick = [lift[0] + 36.0, lift[1] + 14.0];
+            let _ = host.touch_event(1, ContactPhase::Down, origin, vp, t);
+            t += FRAME;
+            let _ = host.touch_event(1, ContactPhase::Move, lift, vp, t);
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let held0 = center_of(&host, id);
+            t += FRAME;
+            let _ = host.touch_event(1, ContactPhase::Move, flick, vp, t);
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let last_held = center_of(&host, id);
+            let held_step = (last_held[0] - held0[0]).hypot(last_held[1] - held0[1]);
+            let _ = host.touch_event(1, ContactPhase::Up, flick, vp, t);
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let first_released = center_of(&host, id);
+            let jump = (first_released[0] - last_held[0]).hypot(first_released[1] - last_held[1]);
+            assert!(jump < 0.5, "release must not jump from last held frame {last_held:?} to {first_released:?}");
+            t += FRAME;
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let next_released = center_of(&host, id);
+            let release_step = (next_released[0] - first_released[0]).hypot(next_released[1] - first_released[1]);
+            assert!(release_step > 1.0 && release_step < held_step * 2.0, "post-release motion stays smooth ({release_step} vs held {held_step})");
+        }
+
+        {
+            let (mut host, id, center0, diameter, mut t) = setup(true);
+            let offset = [32.0, -28.0];
+            let origin = [center0[0] + offset[0], center0[1] + offset[1]];
+            let lift = [center0[0] + diameter * 1.1, center0[1] + diameter * 0.35];
+            let expected = [center0[0] + (lift[0] - origin[0]), center0[1] + (lift[1] - origin[1])];
+            let _ = host.touch_event(1, ContactPhase::Down, origin, vp, t);
+            t += FRAME;
+            let _ = host.touch_event(1, ContactPhase::Move, lift, vp, t);
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let drawn = center_of(&host, id);
+            assert!(
+                (drawn[0] - expected[0]).abs() < 0.5 && (drawn[1] - expected[1]).abs() < 0.5,
+                "reduced motion must draw under finger at once: {drawn:?} vs {expected:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn color_wheel_drag_out_into_bubble_move_then_cancel_ends_at_last_position() {
         let vp = [1600.0, 1000.0];
         let mut session = make_session();
         let grab = color_tile(&mut session);
@@ -3150,8 +3351,8 @@ mod tests {
         let diameter = pres.view.diameter;
         let wheel_start = [center[0] + 6.0, center[1]];
         let wheel_q = [center[0] + 24.0, center[1]];
-        let over_rim = [center[0] + diameter + 20.0, center[1]];
-        let far_r = [over_rim[0] + 180.0, center[1] + 60.0];
+        let over_out = [center[0] + diameter + 20.0, center[1]];
+        let far_r = [over_out[0] + 180.0, center[1] + 60.0];
         let mut host = WorkspaceHost::new();
         host.update_snapshot(s0.clone(), 0);
         let _ = host.build_scene(vp, 1.0, Some(true), 0);
@@ -3168,18 +3369,18 @@ mod tests {
         };
         send(&mut session, ContactPhase::Down, wheel_start);
         send(&mut session, ContactPhase::Move, wheel_q);
-        send(&mut session, ContactPhase::Move, over_rim);
+        send(&mut session, ContactPhase::Move, over_out);
         for step in 1..=20 {
             let f = (step as f32 / 12.0).min(1.0);
-            let pos = [over_rim[0] + (far_r[0] - over_rim[0]) * f, over_rim[1] + (far_r[1] - over_rim[1]) * f];
+            let pos = [over_out[0] + (far_r[0] - over_out[0]) * f, over_out[1] + (far_r[1] - over_out[1]) * f];
             send(&mut session, ContactPhase::Move, pos);
         }
         let s_before = snap(&mut session, Some(&s0), 2);
         let before_cancel = s_before.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
         let cancel_actions = send(&mut session, ContactPhase::Cancel, [0.0, 0.0]);
         assert!(
-            cancel_actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Rim { id: bid }, phase: ContactPhase::Up, position, .. } } if *bid == id && *position == far_r)),
-            "OS cancel after wheel-over-rim drag must finish Rim drag at last position {far_r:?}, got {cancel_actions:?}",
+            cancel_actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Wheel { id: bid }, phase: ContactPhase::Up, position, .. } } if *bid == id && *position == far_r)),
+            "OS cancel after wheel lift-out drag must finish Wheel drag at last position {far_r:?}, got {cancel_actions:?}",
         );
         for _ in 0..30 {
             t += 16_000_000;
@@ -3187,10 +3388,10 @@ mod tests {
         }
         let s1 = snap(&mut session, Some(&s_before), 3);
         let after = s1.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
-        let expected_x = far_r[0] - diameter * 0.5;
+        let expected_x = far_r[0] - (wheel_start[0] - center[0]);
         assert!(
             before_cancel[0] > expected_x - 40.0 && (after[0] - before_cancel[0]).abs() < 20.0 && after[0] > expected_x - 40.0,
-            "color wheel drag over rim to far_r then system cancel must stay near {expected_x:.1} (before={before_cancel:?}, after={after:?})",
+            "color wheel drag out to far_r then system cancel must stay near {expected_x:.1} (before={before_cancel:?}, after={after:?})",
         );
     }
 

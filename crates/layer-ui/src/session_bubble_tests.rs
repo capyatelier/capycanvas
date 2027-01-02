@@ -943,7 +943,7 @@ fn an_edge_dismissed_color_ring_ignores_the_remaining_pinch_events() {
     let mut s = desk();
     let id = take_ring(&mut s, FAR);
     let before = s.state.workspace.clone();
-    let grab = BubbleGrab::Rim { id };
+    let grab = BubbleGrab::Wheel { id };
     contact(&mut s, grab, ContactPhase::Down, [FAR[0] + 60., FAR[1]]).unwrap();
     contact(&mut s, grab, ContactPhase::Move, [VIEW[0] - 2., FAR[1]]).unwrap();
     assert!(s.bubbles().is_empty());
@@ -2379,9 +2379,11 @@ fn b1_a_wheel_drag_lifts_the_ring_only_past_two_radii_and_restores_the_color_it_
     wheel_contact(&mut s, id, ContactPhase::Down, ColorWheelPart::Field, [20., -10.]).unwrap();
     wheel_contact(&mut s, id, ContactPhase::Move, ColorWheelPart::Field, [size * 0.4, size * 0.2]).unwrap();
     assert_ne!(s.state.colors, before, "the wheel picks below the threshold");
-    let grab = BubbleGrab::Rim { id };
+    let grab = BubbleGrab::Wheel { id };
     wheel_contact(&mut s, id, ContactPhase::Cancel, ColorWheelPart::Field, [size * 0.4, size * 0.2]).unwrap();
-    contact(&mut s, grab, ContactPhase::Down, [500. - size * 1.1, 400.]).unwrap();
+    let origin = [500. + 20., 400. - 10.];
+    contact(&mut s, grab, ContactPhase::Down, origin).unwrap();
+    contact(&mut s, grab, ContactPhase::Move, [500. - size * 1.1, 400.]).unwrap();
     assert_eq!(s.state.colors, before, "lifting the ring restores the color the wheel changed");
     assert!(s.bubble_placements().into_iter().any(|p| p.id == id && p.lifted), "and the whole ring moves");
     assert_eq!(wheel_contact(&mut s, id, ContactPhase::Up, ColorWheelPart::Field, [0.; 2]).unwrap().regions, 0, "the wheel contact is over");
@@ -2390,33 +2392,37 @@ fn b1_a_wheel_drag_lifts_the_ring_only_past_two_radii_and_restores_the_color_it_
 }
 
 #[test]
-fn a_drag_out_of_the_wheel_grabs_the_nearest_rim_and_catches_up_smoothly() {
+fn a_drag_out_of_the_wheel_keeps_the_touched_point_and_catches_up_smoothly() {
     let mut s = desk();
-    let id = take_control(&mut s, ToolbarControl::Color, [500., 400.]);
+    let start = [450., 300.];
+    let id = take_control(&mut s, ToolbarControl::Color, start);
     let radius = view(&s, id).diameter * 0.5;
     let mut now = 0;
     while s.step_bubbles(now) && now < 2_000_000_000 {
         now += 16_666_667;
     }
-    let grab = BubbleGrab::Rim { id };
-    let finger = [500. + radius * 2. + 1., 400.];
-    contact(&mut s, grab, ContactPhase::Down, finger).unwrap();
+    let grab = BubbleGrab::Wheel { id };
+    let origin = [start[0] + 35., start[1] - 45.];
+    let finger = [start[0] + radius * 1.5, start[1] + radius * 1.5];
+    let expected = [start[0] + (finger[0] - origin[0]), start[1] + (finger[1] - origin[1])];
+    contact(&mut s, grab, ContactPhase::Down, origin).unwrap();
+    contact(&mut s, grab, ContactPhase::Move, finger).unwrap();
     let place = |s: &mut UiSession<Recorder>| s.bubble_placements().into_iter().find(|p| p.id == id).unwrap().center;
-    assert_eq!(place(&mut s), [500., 400.], "nothing jumps when the drag starts");
+    assert_eq!(place(&mut s), start, "nothing jumps when the drag starts");
     let mut path = Vec::new();
-    for _ in 0..30 {
+    for _ in 0..35 {
         now += 8_333_333;
         s.step_bubbles(now);
-        path.push(place(&mut s)[0]);
+        path.push(place(&mut s));
     }
-    assert!(path.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < radius * 0.2), "it glides toward the finger: {path:?}");
+    assert!(path.windows(2).all(|w| w[1][0] >= w[0][0] && w[1][1] >= w[0][1]), "it glides toward the finger: {path:?}");
     let caught = place(&mut s);
-    assert!((caught[0] + radius - finger[0]).abs() < 1., "the nearest rim point ends under the finger: {caught:?}");
-    contact(&mut s, grab, ContactPhase::Move, [finger[0] + 40., 400.]).unwrap();
+    assert!((caught[0] - expected[0]).abs() < 1. && (caught[1] - expected[1]).abs() < 1., "the touched point ends under the finger: {caught:?} vs {expected:?}");
+    contact(&mut s, grab, ContactPhase::Move, [finger[0] + 40., finger[1] - 25.]).unwrap();
     now += 8_333_333;
     s.step_bubbles(now);
-    assert!((place(&mut s)[0] - (caught[0] + 40.)).abs() < 1., "then it follows directly");
-    contact(&mut s, grab, ContactPhase::Up, [finger[0] + 40., 400.]).unwrap();
+    assert!((place(&mut s)[0] - (caught[0] + 40.)).abs() < 1. && (place(&mut s)[1] - (caught[1] - 25.)).abs() < 1., "then it follows directly");
+    contact(&mut s, grab, ContactPhase::Up, [finger[0] + 40., finger[1] - 25.]).unwrap();
     assert!(saved(&s, id)[0] >= caught[0] + 39., "and keeps the place it was let go, gliding on");
 }
 

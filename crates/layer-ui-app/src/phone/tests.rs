@@ -18866,9 +18866,9 @@ fn a_menu_back_swipe_across_a_viewport_resize_takes_the_page_at_the_new_width() 
     assert!(
         crossed.actions.iter().any(|a| matches!(
             a,
-            UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab: layer_ui::BubbleGrab::Rim { id }, phase: layer_ui::ContactPhase::Cancel, .. } } if *id == bubble_id
+            UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab: layer_ui::BubbleGrab::Wheel { id }, phase: layer_ui::ContactPhase::Cancel, .. } } if *id == bubble_id
         )),
-        "crossing 480 phone line with no menu open must cancel active bubble rim drag: {:?}",
+        "crossing 480 phone line with no menu open must cancel active bubble wheel drag: {:?}",
         crossed.actions
     );
     for action in crossed.actions { let _ = session.dispatch(action); }

@@ -853,7 +853,7 @@ fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
     host.set_accessibility_active(true);
     host.update_snapshot(snap.clone(), 0);
     host.build_scene(viewport, 1., Some(true), 0);
-    let grab = BubbleGrab::Rim { id: bubble_id };
+    let grab = BubbleGrab::Wheel { id: bubble_id };
     let drop_at = |pos| host.drop_surface_at(pos, crate::host::DraggedSurface::Bubble(Some(bubble_id)));
     let rim_start = [start[0] + radius, start[1]];
     send(&mut session, grab, ContactPhase::Down, rim_start, drop_at(rim_start));

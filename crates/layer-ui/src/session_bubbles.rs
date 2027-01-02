@@ -274,7 +274,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleGrab::Header { id } => DrawerAnchor::Header { id },
             BubbleGrab::Tile { panel, tile } => DrawerAnchor::Tile { panel, tile },
             BubbleGrab::Variant { variant } => return BubbleSource::for_variant(variant).map(|_| grab),
-            BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } => return self.state.workspace.layout.bubbles.get(id).map(|_| grab),
+            BubbleGrab::Bubble { id } | BubbleGrab::Wheel { id } => return self.state.workspace.layout.bubbles.get(id).map(|_| grab),
         };
         self.state.workspace.layout.anchor_control(anchor)
             .filter(|control| if held { BubbleSource::for_control(*control).is_some() } else { BubbleSource::tears_without_hold(*control) })
@@ -1434,7 +1434,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let unavailable = || self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string();
         let control = |anchor| layout.anchor_control(anchor).and_then(BubbleSource::for_control).ok_or_else(unavailable);
         Ok(match grab {
-            BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } => (self.bubble(id)?.source, None),
+            BubbleGrab::Bubble { id } | BubbleGrab::Wheel { id } => (self.bubble(id)?.source, None),
             BubbleGrab::Tile { panel: Panel::QuickMenuToolbar(toolbar), tile } => (
                 control(DrawerAnchor::Tile { panel: Panel::QuickMenuToolbar(toolbar), tile })?,
                 self.quick_menu_current_bounds(viewport),
@@ -1465,7 +1465,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .layout
                 .anchor_control(DrawerAnchor::Header { id }),
             BubbleGrab::Variant { variant } => BubbleSource::for_variant(variant)?.control(),
-            BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } => self.bubble(id).ok()?.source.control(),
+            BubbleGrab::Bubble { id } | BubbleGrab::Wheel { id } => self.bubble(id).ok()?.source.control(),
         }
     }
 
@@ -1508,7 +1508,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Some(source) => self.step_quick_menu_drag(source, phase, position, viewport, true, drop_under, |_| Ok(()))? == QuickMenuDragOutcome::OverMenu,
                 None => false,
             };
-            if !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Rim { .. })
+            if !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Wheel { .. })
                 && (over_qm || !self.can_take_bubble_over(grab, position, viewport, drop_under))
             {
                 self.grab_source(grab, viewport)?;
@@ -1530,7 +1530,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(UiChange::default());
             }
         } else if let Some(drag) = self.bubble_state.drag {
-            if matches!(grab, BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } if id != drag.id) {
+            if matches!(grab, BubbleGrab::Bubble { id } | BubbleGrab::Wheel { id } if id != drag.id) {
                 return Ok(UiChange::default());
             }
         } else {
@@ -1652,7 +1652,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (source, bounds) = self.grab_source(grab, viewport)?;
         let desk = self.bubble_state.desk.clone();
         let existing = match grab {
-            BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } => Some(id),
+            BubbleGrab::Bubble { id } | BubbleGrab::Wheel { id } => Some(id),
             _ => self.state.workspace.layout.bubbles.find(source).map(|b| b.id),
         };
         let bubble_viewport = self.bubble_viewport();
@@ -1673,17 +1673,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         })?;
         let center = match grab {
-            BubbleGrab::Bubble { .. } => self.bubble_state.desk.center(id).unwrap_or(position),
-            BubbleGrab::Rim { .. } => {
-                let center = self.bubble_state.desk.center(id).unwrap_or(position);
-                let radius = self.bubble(id)?.diameter(self.narrow(), self.state.workspace.layout.bubbles.show_sliders) * 0.5;
-                let away = [position[0] - center[0], position[1] - center[1]];
-                let length = away[0].hypot(away[1]).max(1e-3);
-                [position[0] - away[0] / length * radius, position[1] - away[1] / length * radius]
-            }
+            BubbleGrab::Bubble { .. } | BubbleGrab::Wheel { .. } => self.bubble_state.desk.center(id).unwrap_or(position),
             _ => position,
         };
-        let pulled = !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Rim { .. });
+        let pulled = !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Wheel { .. });
         let mut closes = pulled && self.state.customization.drawer.take().is_some();
         if let BubbleGrab::Tile { panel, .. } = grab {
             self.state.customization.column_drawers.retain(|drawer| {
@@ -1701,7 +1694,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.bubble_state.drag = Some(BubbleDrag { id, offset: [center[0] - position[0], center[1] - position[1]], source: bounds, pulled, position, viewport });
         self.sync_bubbles();
         self.bubble_state.desk.grab(id);
-        if matches!(grab, BubbleGrab::Rim { .. }) {
+        if matches!(grab, BubbleGrab::Wheel { .. }) {
             self.bubble_state.desk.catch_up();
         }
         self.bubble_state.desk.drag(center);
