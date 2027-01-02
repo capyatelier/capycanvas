@@ -7351,20 +7351,25 @@ pub(crate) fn prepare_stroke_style(
     style
 }
 
-pub(crate) fn append_ink_change_with(
-    changes: &mut Vec<(u32, StrokeInk)>, prev: usize, len: usize,
-    brush: &BrushSnapshot, next: StrokeInk, space: layer_core::color::RgbSpace,
-    mut fill_fraction: impl FnMut(usize) -> f32,
+pub(crate) fn append_change_with<T: Copy + PartialEq>(
+    changes: &mut Vec<(u32, T)>, prev: usize, len: usize, base: T, next: T,
+    mut lerp: impl FnMut(T, T, f32) -> T, mut fill_fraction: impl FnMut(usize) -> f32,
 ) -> bool {
-    let current = changes.last().map_or_else(|| StrokeInk::from_brush(brush), |&(_, v)| v);
+    let current = changes.last().map_or(base, |&(_, v)| v);
     if next == current { return false; }
     let start = (prev - 1) as u32;
     if changes.last().is_none_or(|&(last, _)| last < start) { changes.push((start, current)); }
-    for index in prev..len - 1 {
-        changes.push((index as u32, current.lerp(next, fill_fraction(index), space, brush.down_tip())));
-    }
+    for index in prev..len - 1 { changes.push((index as u32, lerp(current, next, fill_fraction(index)))); }
     changes.push(((len - 1) as u32, next));
     true
+}
+
+pub(crate) fn append_ink_change_with(
+    changes: &mut Vec<(u32, StrokeInk)>, prev: usize, len: usize,
+    brush: &BrushSnapshot, next: StrokeInk, space: layer_core::color::RgbSpace,
+    fill_fraction: impl FnMut(usize) -> f32,
+) -> bool {
+    append_change_with(changes, prev, len, StrokeInk::from_brush(brush), next, |a, b, u| a.lerp(b, u, space, brush.down_tip()), fill_fraction)
 }
 
 pub(crate) fn append_ink_change(

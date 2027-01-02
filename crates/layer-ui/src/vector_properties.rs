@@ -1,7 +1,7 @@
 use super::*;
 use super::effects::{PropertyControl, PropertyKind};
 use super::text_layout_queue::TextEditMode;
-use layer_core::{EffectValue, authored::OccurrenceHandle, authored::vector::{Cap, Fill, FillRule, ItemId, Join, LiveShape, Paint, PaintEntry, PathItem, Position, ShapeKind, Stroke, Style, VectorObject}};
+use layer_core::{EffectValue, authored::OccurrenceHandle, authored::vector::{Cap, Fill, FillRule, InkStop, ItemId, Join, LiveShape, Paint, PaintEntry, PathItem, Position, ShapeKind, Stroke, Style, VectorObject, retained}};
 use std::{collections::{BTreeSet, HashMap, HashSet}, sync::Arc};
 
 const FILL: &str = "path_fill";
@@ -232,7 +232,31 @@ fn reshaped(shape: &LiveShape, key: &str, value: &EffectValue) -> Option<LiveSha
     (updated != *shape && updated.kind.valid()).then_some(updated)
 }
 
-fn restyled(style: &Style, key: &str, value: &EffectValue, defaults: (&Paint, &Paint, f64)) -> Option<Style> {
+fn assign_stroke_paint(stroke: &mut Stroke, paint: &Paint, segments: usize) -> Result<(), &'static str> {
+    let (Some(ip), Paint::Color { color, .. }) = (stroke.ink_profile.as_deref(), paint) else { stroke.paint = paint.clone(); return Ok(()); };
+    let rgba = color.linear_in(color.space).map_err(|_| "Ink color exceeds supported color range")?;
+    let stops: Vec<_> = ip.stops().iter().map(|s| InkStop { rgba, ..*s }).collect();
+    let base_changed = !matches!(&stroke.paint, Paint::Color { color: cur, .. } if cur == color);
+    if !base_changed && stops == ip.stops() { return stroke.set_ink(stops, segments); }
+    if let Paint::Color { color: cur, unknown } = &mut stroke.paint { if base_changed { (*cur, *unknown) = (*color, retained(unknown, true)); } } else { stroke.paint = paint.clone(); }
+    let had = stroke.ink_profile.as_ref().map(Arc::as_ptr);
+    stroke.set_ink(stops, segments)?;
+    if base_changed && stroke.ink_profile.as_ref().map(Arc::as_ptr) == had { stroke.unknown = retained(&stroke.unknown, true); }
+    Ok(())
+}
+
+fn cached_style(styles: &mut HashMap<usize, (Option<Arc<Style>>, usize)>, path: &PathItem, mut edit: impl FnMut(&Style, usize) -> Result<Option<Style>, &'static str>) -> Result<Option<Arc<Style>>, &'static str> {
+    let (key, segs) = (Arc::as_ptr(&path.style) as usize, path.geometry.segment_count());
+    if let Some((cached, checked)) = styles.get(&key) {
+        if segs < *checked && path.style.strokes().any(|s| s.ink_profile.is_some()) { edit(&path.style, segs)?; }
+        return Ok(cached.clone());
+    }
+    let edited = edit(&path.style, segs)?.map(Arc::new);
+    styles.insert(key, (edited.clone(), segs));
+    Ok(edited)
+}
+
+fn restyled(style: &Style, key: &str, value: &EffectValue, defaults: (&Paint, &Paint, f64), segments: usize) -> Result<Option<Style>, &'static str> {
     let (fill_paint, outline_paint, width) = defaults;
     let mut entries = style.entries.to_vec();
     let first_fill = entries.iter().position(|entry| matches!(entry, PaintEntry::Fill(_)));
@@ -249,40 +273,40 @@ fn restyled(style: &Style, key: &str, value: &EffectValue, defaults: (&Paint, &P
         (OUTLINE, EffectValue::Toggle(true)) if last_stroke.is_none() => entries.push(new_stroke(outline_paint.clone())),
         (OUTLINE, EffectValue::Toggle(false)) => entries.retain(|entry| !matches!(entry, PaintEntry::Stroke(_))),
         (OUTLINE_COLOR, EffectValue::Color(color)) => match last_stroke {
-            Some(at) => if let PaintEntry::Stroke(stroke) = &mut entries[at] { stroke.paint = Paint::color(*color); },
+            Some(at) => if let PaintEntry::Stroke(stroke) = &mut entries[at] { assign_stroke_paint(stroke, &Paint::color(*color), segments)?; },
             None => entries.push(new_stroke(Paint::color(*color))),
         },
         (WIDTH | ENDS | CORNERS | MITER, _) => {
-            let PaintEntry::Stroke(stroke) = &mut entries[last_stroke?] else { return None };
-            edit_stroke_property(stroke, key, value, PATH_OUTLINE)?;
+            let Some(PaintEntry::Stroke(stroke)) = last_stroke.and_then(|at| entries.get_mut(at)) else { return Ok(None) };
+            if edit_stroke_property(stroke, key, value, PATH_OUTLINE).is_none() { return Ok(None); }
         }
-        _ => return None,
+        _ => return Ok(None),
     }
     let edited = Style::new(entries);
-    (edited != *style).then_some(edited)
+    Ok((edited != *style).then_some(edited))
 }
 
-fn recolored_style(style: &Style, fg: &Paint, bg: &Paint, fg_changed: bool, bg_changed: bool) -> Option<Style> {
-    if !fg_changed && !bg_changed { return None; }
+fn recolored_style(style: &Style, fg: &Paint, bg: &Paint, fg_changed: bool, bg_changed: bool, segments: usize) -> Result<Option<Style>, &'static str> {
+    if !fg_changed && !bg_changed { return Ok(None); }
     let mut entries = style.entries.to_vec();
     let first_fill = entries.iter().position(|entry| matches!(entry, PaintEntry::Fill(_)));
     let last_stroke = entries.iter().rposition(|entry| matches!(entry, PaintEntry::Stroke(_)));
     let single = if fg_changed { fg } else { bg };
     match (first_fill, last_stroke) {
         (None, Some(at)) => {
-            if let PaintEntry::Stroke(stroke) = &mut entries[at] { stroke.paint = single.clone(); }
+            if let PaintEntry::Stroke(stroke) = &mut entries[at] { assign_stroke_paint(stroke, single, segments)?; }
         }
         (Some(at), None) => {
             if let PaintEntry::Fill(fill) = &mut entries[at] { fill.paint = single.clone(); }
         }
         (Some(fill_at), Some(stroke_at)) => {
-            if fg_changed && let PaintEntry::Stroke(stroke) = &mut entries[stroke_at] { stroke.paint = fg.clone(); }
+            if fg_changed && let PaintEntry::Stroke(stroke) = &mut entries[stroke_at] { assign_stroke_paint(stroke, fg, segments)?; }
             if bg_changed && let PaintEntry::Fill(fill) = &mut entries[fill_at] { fill.paint = bg.clone(); }
         }
-        (None, None) => return None,
+        (None, None) => return Ok(None),
     }
     let edited = Style::new(entries);
-    (edited != *style).then_some(edited)
+    Ok((edited != *style).then_some(edited))
 }
 
 fn resized_style(style: &Style, width: f64) -> Option<Style> {
@@ -333,16 +357,15 @@ impl VectorRestyleScrub {
         let positions = original.selected_paths(&items).into_iter().map(|(position, _)| position).collect();
         Self { layer, items, original, positions, latest: None, width: None, gesture_id: 0, fg_changed: false, bg_changed: false, with_texts: false, last_colors: None }
     }
-    fn apply(&mut self, mut transform: impl FnMut(&Style) -> Option<Style>) -> Arc<[PathItem]> {
-        let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();
+    fn apply(&mut self, mut transform: impl FnMut(&Style, usize) -> Result<Option<Style>, &'static str>) -> Result<Arc<[PathItem]>, String> {
+        let mut styles = HashMap::new();
         let mut preview = Vec::with_capacity(self.positions.len());
         let mut changes = Vec::new();
         for &position in &self.positions {
             let Some(path) = self.original.record(position).and_then(layer_core::authored::vector::Record::path) else { continue };
-            let style = styles.entry(Arc::as_ptr(&path.style) as usize)
-                .or_insert_with(|| transform(&path.style).map(Arc::new)).clone();
-            if let Some(style) = style {
+            if let Some(style) = cached_style(&mut styles, path, &mut transform).map_err(str::to_string)? {
                 let edited = path.with_style(style);
+                edited.validate().map_err(str::to_string)?;
                 preview.push(edited.clone());
                 changes.push((position, edited));
             } else {
@@ -350,7 +373,7 @@ impl VectorRestyleScrub {
             }
         }
         self.latest = Some(changes);
-        preview.into()
+        Ok(preview.into())
     }
 }
 
@@ -500,11 +523,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             if scrub.last_colors == Some(colors_now) {
                 return Ok((0, false));
             }
-            scrub.last_colors = Some(colors_now);
-            scrub.fg_changed |= fg_changed;
-            scrub.bg_changed |= bg_changed;
-            let (use_fg, use_bg, texts_shown) = (scrub.fg_changed, scrub.bg_changed, scrub.with_texts);
-            let preview = scrub.apply(|style| recolored_style(style, &fg, &bg, use_fg, use_bg));
+            let (use_fg, use_bg, texts_shown) = (scrub.fg_changed || fg_changed, scrub.bg_changed || bg_changed, scrub.with_texts);
+            let preview = scrub.apply(|style, segs| recolored_style(style, &fg, &bg, use_fg, use_bg, segs))?;
+            (scrub.last_colors, scrub.fg_changed, scrub.bg_changed) = (Some(colors_now), use_fg, use_bg);
             if use_fg && self.recolors_texts() {
                 if !texts_shown { self.settle_pending_text_edit()?; }
                 if self.recolor_texts(layer, &items, preview.clone(), TextEditMode::Preview)? {
@@ -518,7 +539,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok((doc, true));
         }
         let Some(mut restyle) = self.selected_restyle() else { return Ok((0, false)) };
-        let paths = restyle.apply(|style| recolored_style(style, &fg, &bg, fg_changed, bg_changed));
+        let paths = restyle.apply(|style, segs| recolored_style(style, &fg, &bg, fg_changed, bg_changed, segs))?;
         let committed = fg_changed && self.recolor_texts(layer, &items, paths, TextEditMode::Commit)? || self.commit_vector_restyle(restyle)?;
         Ok((if committed { regions::DOCUMENT } else { 0 }, committed))
     }
@@ -564,14 +585,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         if scrubbing {
             let scrub = self.vector_moves.width_scrub.as_mut().unwrap();
             scrub.width = Some(value);
-            let preview = scrub.apply(|style| resized_style(style, width));
+            let preview = scrub.apply(|style, _| Ok(resized_style(style, width)))?;
             self.preview_vector_paths(layer, items, preview);
             let doc = self.refresh_file_modified();
             self.refresh_tools();
             return Ok(doc);
         }
         let Some(mut restyle) = self.selected_restyle() else { return Ok(false) };
-        restyle.apply(|style| resized_style(style, width));
+        restyle.apply(|style, _| Ok(resized_style(style, width)))?;
         let committed = self.commit_vector_restyle(restyle)?;
         self.refresh_tools();
         Ok(committed)
@@ -584,24 +605,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         let defaults = (Paint::color(self.state.colors.background), Paint::color(self.state.colors.foreground), f64::from(self.vector_figure_width()));
         let rule = match (key, value) { (OVERLAPS, EffectValue::Choice(index)) => Some(*RULES.get(*index as usize).ok_or("Unknown choice")?), (OVERLAPS, _) => return Err("Unknown choice".into()), _ => None };
         let shape_key = matches!(key, SHAPE_CORNER_RADIUS | SHAPE_CORNERS | SHAPE_POINTS | SHAPE_INNER_RADIUS);
-        let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();
-        let mut restyle = |path: &PathItem| -> Option<PathItem> {
-            if let Some(rule) = rule { return (path.fill_rule != rule).then(|| PathItem { fill_rule: rule, ..path.clone() }); }
+        let mut styles = HashMap::new();
+        let mut restyle = |path: &PathItem| -> Result<Option<PathItem>, &'static str> {
+            if let Some(rule) = rule { return Ok((path.fill_rule != rule).then(|| PathItem { fill_rule: rule, ..path.clone() })); }
             if shape_key {
-                let shape = path.shape.as_deref()?;
-                let updated = reshaped(shape, key, value)?;
-                return path.with_shape(updated).ok();
+                let Some(updated) = path.shape.as_deref().and_then(|s| reshaped(s, key, value)) else { return Ok(None) };
+                return Ok(Some(path.with_shape(updated)?));
             }
-            let style = styles.entry(Arc::as_ptr(&path.style) as usize)
-                .or_insert_with(|| restyled(&path.style, key, value, (&defaults.0, &defaults.1, defaults.2)).map(Arc::new)).clone()?;
-            Some(path.with_style(style))
+            let edited = cached_style(&mut styles, path, |s, segs| restyled(s, key, value, (&defaults.0, &defaults.1, defaults.2), segs))?.map(|style| path.with_style(style));
+            if let Some(p) = &edited { p.validate()?; }
+            Ok(edited)
         };
         if let Some(gesture) = &self.effect_gesture {
-            let paths = gesture.paths.iter().filter_map(|position| object.record(*position)?.path()).map(|path| restyle(path).unwrap_or_else(|| path.clone())).collect();
-            self.preview_vector_paths(layer, selection.items, paths);
+            let paths: Vec<_> = gesture.paths.iter().filter_map(|position| object.record(*position)?.path()).map(|path| restyle(path).map(|e| e.unwrap_or_else(|| path.clone()))).collect::<Result<_, _>>().map_err(str::to_string)?;
+            self.preview_vector_paths(layer, selection.items, paths.into());
             return Ok(());
         }
-        let changes: Vec<(Position, PathItem)> = object.selected_paths(&selection.items).into_iter().filter_map(|(position, path)| restyle(path).map(|path| (position, path))).collect();
+        let changes: Vec<_> = object.selected_paths(&selection.items).into_iter().filter_map(|(position, path)| restyle(path).transpose().map(|r| r.map(|path| (position, path)))).collect::<Result<_, _>>().map_err(str::to_string)?;
         if changes.is_empty() { return Ok(()); }
         let edit = document.vector_object_edit(layer, object.with_paths(changes).map_err(str::to_string)?).map_err(|e| e.to_string())?;
         self.layer_edit(edit)

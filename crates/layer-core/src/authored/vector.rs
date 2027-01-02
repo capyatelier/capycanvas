@@ -24,7 +24,7 @@ mod tree;
 pub use balloon::{BalloonLinkSpec, BalloonMerge, OUTSIDE_CLIP, ResolvedAttachment, TextUpdate, baked_body_frame, clip_geometry_for_path, rect_clip};
 pub use tree::EncodedText;
 pub(crate) use tree::drawn_bounds;
-pub use erase::{EraseMode, Eraser, Origin, Painted, build_subpath, carry_ink, portion, remap_origin_knots};
+pub use erase::{EraseMode, Eraser, Origin, Painted, build_subpath, carry_ink, portion, remap_ink_to_geometry, remap_origin_knots};
 pub use faces::{FaceLine, SealId, VectorFace, vector_face, vector_faces};
 pub use outline::normalize_outline_points;
 pub use plan::{
@@ -813,7 +813,12 @@ impl PathItem {
         Self { geometry, shape: None, balloon: None, unknown: retained(&self.unknown, true), ..self.clone() }
     }
     pub fn with_shape(&self, shape: LiveShape) -> Result<Self, &'static str> {
-        Ok(Self { shape: Some(Arc::new(shape)), balloon: None, ..self.with_geometry(Arc::new(shape.geometry()?)) })
+        let geometry = Arc::new(shape.geometry()?);
+        let style = if self.style.strokes().any(|s| s.ink_profile.is_some()) {
+            for s in self.style.strokes() { if let Some(ip) = &s.ink_profile { ip.validate_for(self.geometry.segment_count())?; } }
+            self.restyled_profiles(geometry.segment_count(), |p| Some(p.clone()), |ip| remap_ink_to_geometry(&self.geometry, &geometry, ip))?
+        } else { self.style.clone() };
+        Ok(Self { shape: Some(Arc::new(shape)), balloon: None, style, ..self.with_geometry(geometry) })
     }
     pub fn detached(&self, slots: bool) -> Self {
         let keep = |unknown: &Unknown| -> Unknown {

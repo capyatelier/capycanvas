@@ -1,6 +1,6 @@
 use super::*;
 use super::{figures::drawn_paths, vector_moves::OpenLine};
-use layer_core::{Point, Symmetry, SymmetryCopy, authored::vector::{Cap, Eraser, ItemId, Join, Paint, PaintEntry, PathItem, Record, Stroke, Style, VectorObject}};
+use layer_core::{Point, Symmetry, SymmetryCopy, authored::vector::{Cap, Eraser, ItemId, Join, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, VectorObject, remap_ink_to_geometry}};
 use layer_engine::{SampleFlags, SnappedCandidate, SnappedShapeKind, SnappedShapeSet, VectorSample, VectorStroke};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -14,6 +14,7 @@ struct Line {
     stroke: VectorStroke,
     paint: Paint,
     shown: Vec<VectorSample>,
+    shown_paint: u64,
     continues: Option<OpenLine>,
     symmetry: Option<Symmetry>,
     surface_length: f32,
@@ -21,7 +22,7 @@ struct Line {
     still_anchor: [f32; 2],
     still_event_ns: u64,
     still_frame_ns: Option<u64>,
-    snapped: Option<(SnappedShapeSet, f64)>,
+    snapped: Option<(SnappedShapeSet, Stroke, Option<Arc<PathGeometry>>)>,
     snapped_shown: bool,
 }
 impl Line {
@@ -38,8 +39,8 @@ pub(super) struct RecentSnap {
     pub(super) items: BTreeSet<ItemId>,
     pub(super) revision: u64,
     pub(super) set: SnappedShapeSet,
-    paint: Paint,
-    width: f64,
+    stroke: Stroke,
+    source: Option<Arc<PathGeometry>>,
     symmetry: Option<Symmetry>,
 }
 
@@ -77,22 +78,35 @@ impl VectorLines {
     }
 }
 
-fn path(id: ItemId, paint: &Paint, line: (layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::WidthProfile>, f64)) -> PathItem {
+fn apply_vector_ink(stroke: &mut Stroke, geometry: &PathGeometry, live: &VectorStroke, preview: bool) -> Result<(), &'static str> {
+    let Some(stops) = live.ink_stops(geometry, preview) else { return Ok(()) };
+    let segs = geometry.segment_count();
+    if segs > 0 { return stroke.set_ink(stops, segs); }
+    if let (Some(last), Paint::Color { color, .. }) = (stops.last(), &mut stroke.paint) {
+        let rgba = [last.rgba[0], last.rgba[1], last.rgba[2], (f64::from(last.rgba[3]) * f64::from(last.flow)) as f32];
+        *color = layer_core::color::RgbColor::from_linear(color.space, rgba).map_err(|_| "Ink color exceeds supported color range")?;
+    }
+    Ok(())
+}
+
+fn path(id: ItemId, paint: &Paint, line: (PathGeometry, Option<layer_core::authored::vector::WidthProfile>, f64), live: &VectorStroke, preview: bool) -> Result<PathItem, &'static str> {
     let (geometry, profile, width) = line;
     let mut stroke = Stroke::new(paint.clone(), width);
     stroke.cap = Cap::Round;
     stroke.join = Join::Round;
     stroke.profile = profile.map(Arc::new);
-    PathItem::new(id, Arc::new(geometry), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])))
+    apply_vector_ink(&mut stroke, &geometry, live, preview)?;
+    Ok(PathItem::new(id, Arc::new(geometry), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)]))))
 }
 
-fn snapped_path(id: ItemId, paint: &Paint, width: f64, candidate: &SnappedCandidate) -> PathItem {
-    let mut stroke = Stroke::new(paint.clone(), width.max(0.5));
-    stroke.cap = Cap::Round;
-    stroke.join = Join::Round;
+fn snapped_path(id: ItemId, base: &Stroke, source: Option<&PathGeometry>, candidate: &SnappedCandidate) -> Result<PathItem, &'static str> {
+    let mut stroke = base.clone();
+    if let (Some(src), Some(ip)) = (source, stroke.ink_profile.as_deref()) {
+        stroke.set_ink(remap_ink_to_geometry(src, &candidate.geometry, ip), candidate.geometry.segment_count())?;
+    }
     let mut item = PathItem::new(id, Arc::new(candidate.geometry.clone()), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])));
     item.shape = candidate.shape.map(Arc::new);
-    item
+    Ok(item)
 }
 
 pub(super) fn snapped_kind_label(kind: SnappedShapeKind, l: &Localizer) -> Arc<str> {
@@ -461,6 +475,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     stroke,
                     paint: Paint::color(color),
                     shown: Vec::new(),
+                    shown_paint: 0,
                     continues,
                     symmetry: self.symmetry_within(offset),
                     surface_length: 0.,
@@ -527,8 +542,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             (2. * samples.iter().map(|s| s.1).sum::<f64>() / samples.len() as f64).clamp(0.5, max_width)
         };
+        let mut snap_stroke = Stroke::new(line.paint.clone(), width.max(0.5));
+        (snap_stroke.cap, snap_stroke.join) = (Cap::Round, Join::Round);
+        let source = if line.stroke.paint_revision() > 0 && let Some((src_geo, _, _)) = line.stroke.fitted().or_else(|| layer_engine::polyline(&samples)) {
+            if apply_vector_ink(&mut snap_stroke, &src_geo, &line.stroke, false).is_err() { return false; }
+            snap_stroke.ink_profile.is_some().then(|| Arc::new(src_geo))
+        } else { None };
         let owner = line.layer;
-        let Ok(paths) = drawn_paths(&snapped_path(ItemId(1), &line.paint, width, set.current()), line.symmetry) else { return false };
+        let Ok(paths) = snapped_path(ItemId(1), &snap_stroke, source.as_deref(), set.current()).and_then(|item| drawn_paths(&item, line.symmetry)) else { return false };
         let paths = match self.engine.document().scene().vector_layer(owner) {
             Some(object) => {
                 let Ok(paths) = object.into_local_paths(paths) else { return false };
@@ -536,7 +557,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             None => paths,
         };
-        line.snapped = Some((set, width));
+        line.snapped = Some((set, snap_stroke, source));
         line.snapped_shown = true;
         self.vector_lines.revision += 1;
         let preview = layer_render::VectorPreview { owner, paths: paths.into(), revision: self.vector_lines.revision };
@@ -559,11 +580,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             return;
         }
         let samples = line.stroke.preview(Some(now_ns), Some(presentation_ns));
-        if samples == line.shown { return; }
+        let paint_rev = line.stroke.paint_revision();
+        if samples == line.shown && paint_rev == line.shown_paint { return; }
         let Some(preview) = layer_engine::polyline(&samples) else { return };
-        let Ok(paths) = drawn_paths(&path(ItemId(1), &line.paint, preview), line.symmetry) else { return };
+        let Ok(paths) = path(ItemId(1), &line.paint, preview, &line.stroke, true).and_then(|item| drawn_paths(&item, line.symmetry)) else { return };
         let owner = line.layer;
         line.shown = samples;
+        line.shown_paint = paint_rev;
         let paths = match self.engine.document().scene().vector_layer(owner) {
             Some(object) => {
                 let Ok(paths) = object.into_local_paths(paths) else { return };
@@ -588,22 +611,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(line) = self.vector_lines.line.take() else { return Ok(()) };
         let result = (|| {
             let id = self.engine.document().scene().vector_layer(line.layer).ok_or("The vector layer was removed")?.allocate_id();
-            if let Some((set, width)) = line.snapped {
-                let items = self.add_paths(line.layer, snapped_path(id, &line.paint, width, set.current()), line.symmetry, None, false)?;
+            if let Some((set, stroke, source)) = line.snapped {
+                let item = snapped_path(id, &stroke, source.as_deref(), set.current()).map_err(str::to_string)?;
+                let items = self.add_paths(line.layer, item, line.symmetry, None, false)?;
                 self.vector_lines.recent_snap = (set.candidates.len() > 1).then(|| RecentSnap {
                     layer: line.layer,
                     items,
                     revision: self.engine.document().revision,
                     set,
-                    paint: line.paint,
-                    width,
+                    stroke,
+                    source,
                     symmetry: line.symmetry,
                 });
                 self.layer_interaction.changed = true;
                 return Ok(());
             }
             let Some(fitted) = line.stroke.fitted() else { return Ok(()) };
-            self.add_paths(line.layer, path(id, &line.paint, fitted), line.symmetry, line.continues, false)?;
+            let item = path(id, &line.paint, fitted, &line.stroke, false).map_err(str::to_string)?;
+            self.add_paths(line.layer, item, line.symmetry, line.continues, false)?;
             self.layer_interaction.changed = true;
             Ok(())
         })();
@@ -644,7 +669,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             if snap.set.chosen == index {
                 return Ok(());
             }
-            (snap.layer, snap.items.clone(), drawn_paths(&snapped_path(snap.items.first().copied().ok_or("The shape was removed")?, &snap.paint, snap.width, &candidate), snap.symmetry)?)
+            let item = snapped_path(snap.items.first().copied().ok_or("The shape was removed")?, &snap.stroke, snap.source.as_deref(), &candidate).map_err(str::to_string)?;
+            (snap.layer, snap.items.clone(), drawn_paths(&item, snap.symmetry)?)
         };
         let document = self.engine.document();
         let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;

@@ -2,7 +2,7 @@ use crate::input::{StrokeBuilder, to_stroke_point};
 use crate::feedback::{PredictionState, PreviewTip, TipInput, finalized_count, tip_times};
 use crate::{CanvasEngine, DabGenerator, InstantFeedbackConfig, PenEvent, PenPhase, PressureCurve, SampleFlags, ViewTransform};
 use crate::brush::tapers;
-use layer_core::authored::vector::{Anchor, AnchorKind, PathGeometry, Subpath, WidthKnot, WidthProfile};
+use layer_core::authored::{Affine64, vector::{Anchor, AnchorKind, InkStop, PathGeometry, Subpath, WidthKnot, WidthProfile}};
 use layer_core::{BrushSnapshot, RulerConstraint, StrokeId, StrokePoint};
 use layer_render::{CanvasRenderer, Dab};
 use std::collections::BTreeMap;
@@ -12,6 +12,14 @@ mod path_simplify;
 pub use path_simplify::PathSimplify;
 
 pub type Sample = ([f64; 2], f64);
+
+type PaintSample = ([f32; 4], f32);
+
+fn raw_paint(b: &BrushSnapshot) -> PaintSample { let [r, g, c, a] = b.color_rgba_linear; ([r, g, c, a.clamp(0., 1.)], b.flow.clamp(0., 1.)) }
+fn lerp_paint(a: PaintSample, b: PaintSample, u: f32) -> PaintSample {
+    let u = u.clamp(0., 1.);
+    (std::array::from_fn(|i| a.0[i] + (b.0[i] - a.0[i]) * u), a.1 + (b.1 - a.1) * u)
+}
 
 pub struct VectorStroke {
     brush: BrushSnapshot,
@@ -23,6 +31,10 @@ pub struct VectorStroke {
     curve_tol_doc: f64,
     builder: StrokeBuilder,
     ink_changes: Vec<(u32, layer_core::StrokeInk)>,
+    down_paint: PaintSample,
+    down_opacity: f32,
+    paint_changes: Vec<(u32, PaintSample)>,
+    paint_revision: u64,
     max_diameter: f32,
     finalized: usize,
     estimates: BTreeMap<(u64, u64), (Vec<usize>, ViewTransform, bool)>,
@@ -39,12 +51,13 @@ impl VectorStroke {
         let mut generator = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(id), &brush);
         let fit = LineFit::new(tolerance, (tolerance * 8.).max(f64::from(brush.diameter) * 0.5));
-        let max_diameter = brush.diameter;
-        Self { brush, generator, ordered_context: None, curve, offset: offset.map(|v| v as f32), ruler: None, curve_tol_doc: layer_core::CURVE_FILL_TOLERANCE_PX, builder: StrokeBuilder::default(), ink_changes: Vec::new(), max_diameter, finalized: 0, estimates: BTreeMap::new(),
+        let (max_diameter, down_paint, down_opacity) = (brush.diameter, raw_paint(&brush), brush.opacity.clamp(0., 1.));
+        Self { brush, generator, ordered_context: None, curve, offset: offset.map(|v| v as f32), ruler: None, curve_tol_doc: layer_core::CURVE_FILL_TOLERANCE_PX, builder: StrokeBuilder::default(), ink_changes: Vec::new(), down_paint, down_opacity, paint_changes: Vec::new(), paint_revision: 0, max_diameter, finalized: 0, estimates: BTreeMap::new(),
             tip: PreviewTip::default(), feedback, surface, dabs: Vec::new(), fit, id }
     }
     pub fn brush(&self) -> &BrushSnapshot { &self.brush }
     pub fn max_diameter(&self) -> f32 { self.max_diameter }
+    pub fn paint_revision(&self) -> u64 { self.paint_revision }
     pub fn ruler(&self) -> Option<RulerConstraint> { self.ruler }
     pub fn corrects(&self, event: &PenEvent) -> bool {
         event.flags.contains(SampleFlags::CORRECTION) && self.estimates.contains_key(&(event.device_id, event.sequence))
@@ -65,13 +78,21 @@ impl VectorStroke {
             && !event.flags.contains(SampleFlags::CORRECTION)
             && len > prev_len
             && prev_len > 0
-            && let Some(raw_d) = ink.map(|v| v.diameter).filter(|d| d.is_finite())
+            && let Some(raw) = ink
         {
-            let (lower, upper) = self.brush.size_bounds_for(raw_d);
-            let mut next = layer_core::StrokeInk::from_brush(&self.brush);
-            next.diameter = raw_d.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
-            if crate::canvas::append_ink_change(&mut self.ink_changes, &self.builder, prev_len, len, &self.brush, next, layer_core::color::RgbSpace::Srgb) {
-                self.max_diameter = self.max_diameter.max(next.diameter);
+            if raw.diameter.is_finite() {
+                let (lower, upper) = self.brush.size_bounds_for(raw.diameter);
+                let mut next = layer_core::StrokeInk::from_brush(&self.brush);
+                next.diameter = raw.diameter.clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
+                if crate::canvas::append_ink_change(&mut self.ink_changes, &self.builder, prev_len, len, &self.brush, next, layer_core::color::RgbSpace::Srgb) {
+                    self.max_diameter = self.max_diameter.max(next.diameter);
+                }
+            }
+            let cur = self.paint_changes.last().map_or(self.down_paint, |&(_, v)| v);
+            let rgba = if raw.color.iter().all(|v| v.is_finite()) { [raw.color[0], raw.color[1], raw.color[2], raw.color[3].clamp(0., 1.)] } else { cur.0 };
+            let flow = if raw.flow.is_finite() { raw.flow.clamp(0., 1.) } else { cur.1 };
+            if crate::canvas::append_change_with(&mut self.paint_changes, prev_len, len, self.down_paint, (rgba, flow), lerp_paint, |i| self.builder.filled_fraction(i).unwrap_or(0.)) {
+                self.paint_revision = self.paint_revision.wrapping_add(1);
             }
         }
         if self.feedback.enabled { self.tip.prediction.observe(event); }
@@ -115,7 +136,7 @@ impl VectorStroke {
             (changed, moved)
         };
         if !event.flags.contains(SampleFlags::ESTIMATED) { self.estimates.remove(&key); }
-        if moved { self.tip.prediction = PredictionState::default(); }
+        if moved { self.tip.prediction = PredictionState::default(); if !self.paint_changes.is_empty() { self.paint_revision = self.paint_revision.wrapping_add(1); } }
         if changed {
             if let Some(ctx) = self.ordered_context { self.generator.reset_for_stroke_with_context(StrokeId(self.id), &self.brush, ctx); }
             else { self.generator.reset_for_stroke(StrokeId(self.id), &self.brush); }
@@ -172,6 +193,44 @@ impl VectorStroke {
         shown
     }
     pub fn fitted(&self) -> Option<(PathGeometry, Option<WidthProfile>, f64)> { self.fit.fitted(&self.samples()) }
+    pub fn ink_stops(&self, geometry: &PathGeometry, preview: bool) -> Option<Vec<InkStop>> {
+        let real = self.builder.real_points();
+        if self.paint_changes.is_empty() || real.is_empty() { return None; }
+        let pt = |p: StrokePoint| [f64::from(p.position.x), f64::from(p.position.y)];
+        let (mut dist, mut prev, mut ci, mut events) = (0., pt(real[0]), 0usize, Vec::with_capacity(self.paint_changes.len()));
+        for (i, &p) in real.iter().enumerate() {
+            let q = pt(p);
+            if i > 0 { dist += distance(prev, q); prev = q; }
+            if ci < self.paint_changes.len() && self.paint_changes[ci].0 as usize == i { events.push((dist, q, self.paint_changes[ci].1)); ci += 1; }
+        }
+        let last_paint = self.paint_changes.last().unwrap().1;
+        let to_stop = |segment: u32, t: f32, p: PaintSample| InkStop { segment, t: t + 0., rgba: [p.0[0], p.0[1], p.0[2], (p.0[3] * self.down_opacity).clamp(0., 1.)], flow: p.1 };
+        let subpath = geometry.subpaths().first()?;
+        let segs = subpath.segment_count();
+        let Some(curve) = (segs > 0 && dist > 1e-9).then(|| correct_line::SubpathCurve::from_subpath(subpath, 0, 0, segs as u32, Affine64::default())).flatten() else {
+            return Some(vec![to_stop(0, 0., last_paint)]);
+        };
+        let reach = (18. / f64::from(self.surface[0].hypot(self.surface[1]).max(1e-6))).max(3. * dist / (real.len().saturating_sub(1).max(1)) as f64);
+        let track = |guess: f64, q: [f64; 2]| curve.track_along(guess, q, reach, reach).map_or(guess, |s| guess + curve.signed_arc_diff(guess, s));
+        let end_s = if preview { track(dist.min(curve.total_len), pt(*real.last().unwrap())).clamp(0., curve.total_len) } else { curve.total_len };
+        let (mut stops, mut floor_s) = (Vec::with_capacity(events.len() + 2), 0.);
+        let push = |stops: &mut Vec<InkStop>, seg: u32, t: f32, p: PaintSample| {
+            let next = to_stop(seg, t, p);
+            if let Some(last) = stops.last_mut() && last.segment == seg && last.t == next.t { *last = next; } else { stops.push(next); }
+        };
+        push(&mut stops, 0, 0., self.down_paint);
+        for (d, q, paint) in events {
+            floor_s = track((d / dist) * end_s, q).clamp(floor_s, end_s);
+            let (seg, t) = if floor_s <= 0. { (0, 0.) } else if floor_s >= curve.total_len { ((segs - 1) as u32, 1.) } else {
+                let (seg, raw_t) = curve.seg_t_of(floor_s);
+                let t = if subpath.segment(seg).is_line() && raw_t > 0. && raw_t < 1. { 0.5 - ((1. - 2. * raw_t).clamp(-1., 1.).asin() / 3.).sin() } else { raw_t };
+                (seg as u32, (t.clamp(0., 1.) as f32) + 0.)
+            };
+            push(&mut stops, seg, t, paint);
+        }
+        push(&mut stops, (segs - 1) as u32, 1., last_paint);
+        Some(stops)
+    }
     pub fn samples(&self) -> Vec<Sample> {
         if tapers(&self.brush) && !self.builder.real_points().is_empty()
             && let Ok(mut stroke) = layer_core::Stroke::new_with_ink(
@@ -225,8 +284,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let (ruler, step) = self.snap_to_ruler_with(&event, &mut transform, None, snap, guide, scale);
         let guided = ruler.is_some_and(|r| r.is_curved());
         let s = down.unwrap_or_else(|| self.contact_settings_ref());
+        let (down_paint, down_opacity) = (raw_paint(&s.brush), s.brush.opacity.clamp(0., 1.));
         let brush = self.stroke_brush_with(&s.brush, &event, guided);
         let mut stroke = VectorStroke::new(id, brush, s.pressure.clone(), offset, fb, self.view().document_to_surface, tolerance);
+        (stroke.down_paint, stroke.down_opacity) = (down_paint, down_opacity);
         if event.flags.contains(SampleFlags::EXACT) || guided {
             let mut ctx = layer_core::OrderedStrokeContext::for_view(true, stroke.brush.stabilization.input_scale, 1.0);
             (ctx.exact, ctx.guided) = (event.flags.contains(SampleFlags::EXACT), guided);
@@ -1285,6 +1346,20 @@ mod tests {
         }
         assert_eq!(stroke.max_diameter(), 24.);
         assert!(stroke.ink_changes.iter().all(|&(_, ink)| ink.flow == base_ink.flow && ink.color == base_ink.color && ink.secondary == base_ink.secondary));
+        let (ramp_geo, _, _) = stroke.fitted().unwrap();
+        let ramp_ip = layer_core::authored::vector::InkProfile::new(stroke.ink_stops(&ramp_geo, false).unwrap()).unwrap();
+        let ramp_curve = correct_line::SubpathCurve::from_subpath(&ramp_geo.subpaths()[0], 0, 0, ramp_geo.segment_count() as u32, Affine64::default()).unwrap();
+        let ink_at_x = |x: f64| {
+            let (s, _) = ramp_curve.nearest_point([x, 100.]);
+            let (seg, raw_t) = ramp_curve.seg_t_of(s);
+            let t = if ramp_geo.subpaths()[0].segment(seg).is_line() && raw_t > 0. && raw_t < 1. { 0.5 - ((1. - 2. * raw_t).clamp(-1., 1.).asin() / 3.).sin() } else { raw_t };
+            ramp_ip.at(seg as u32, t)
+        };
+        let at_200 = ink_at_x(200.);
+        assert!((at_200.rgba[1] - 1.).abs() < 1e-4 && at_200.rgba[0].abs() < 1e-4 && (at_200.flow - 0.2).abs() < 1e-4, "green at flow 0.2 through missing input at 200: {at_200:?}");
+        let at_260 = ink_at_x(260.);
+        assert!(at_260.rgba.iter().zip(base_ink.color).all(|(a, b)| (a - b).abs() < 1e-4), "Down color returns at 260 despite NaN diameter: {at_260:?}");
+        assert!((at_260.flow - base_ink.flow).abs() < 1e-4, "Down flow returns at 260: {at_260:?}");
         let samps = stroke.samples();
         let near_width = |target_x: f64| samps.iter().min_by(|a, b| (a.0[0] - target_x).abs().total_cmp(&(b.0[0] - target_x).abs())).unwrap().1 * 2.;
         assert!((near_width(50.) - 8.).abs() < 0.5, "early stays at Down: {}", near_width(50.));
@@ -1292,6 +1367,13 @@ mod tests {
         assert!((near_width(260.) - 24.).abs() < 0.5, "NaN keeps 24: {}", near_width(260.));
         assert!((near_width(350.) - 8.).abs() < 0.5, "return to Down reaches 8: {}", near_width(350.));
         assert_eq!(stroke.fitted(), LineFit::new(0.5, stroke.fit.reach).fitted(&samps));
+
+        let mut sec_only = VectorStroke::new(19, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        sec_only.push(mk(1, PenPhase::Down, 20., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        sec_only.push(mk(2, PenPhase::Move, 120., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { secondary: [1., 0., 0., 1.], tip: layer_core::StrokeInkTip::with_hardness(0.4), ..base_ink }));
+        sec_only.push(mk(3, PenPhase::Up, 220., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        assert!(sec_only.paint_changes.is_empty() && sec_only.paint_changes.capacity() == 0);
+        assert!(sec_only.ink_stops(&sec_only.fitted().unwrap().0, false).is_none());
 
         let mut stat = VectorStroke::new(11, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
         stat.push(mk(1, PenPhase::Down, 20., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
@@ -1346,6 +1428,30 @@ mod tests {
         let g_samps = guided.samples();
         let mid_w = g_samps.iter().min_by(|a, b| distance(a.0, [f64::from(mid_pt.x), f64::from(mid_pt.y)]).total_cmp(&distance(b.0, [f64::from(mid_pt.x), f64::from(mid_pt.y)]))).unwrap().1 * 2.;
         assert!((mid_w - 16.).abs() < 1.5, "guided midpoint width ~16: {mid_w}");
+        assert_eq!(guided.paint_changes.capacity(), 0, "Size-only guided stroke allocates no paint list");
+
+        let mut op_mono = mono.clone();
+        op_mono.color_rgba_linear = [1., 0., 0., 0.5];
+        op_mono.opacity = 0.4;
+        op_mono.flow = 1.0;
+        let op_base = layer_core::StrokeInk::from_brush(&op_mono);
+        let mut g_paint = VectorStroke::new(14, op_mono, PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        g_paint.ordered_context = Some(ctx);
+        g_paint.generator.reset_for_stroke_with_context(StrokeId(14), &g_paint.brush, ctx);
+        g_paint.push(mk(1, PenPhase::Down, p0.x, p0.y, 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, Some(crate::input::CurveStep { position: p0, fill: None }), None);
+        g_paint.push(
+            mk(2, PenPhase::Move, p1.x, p1.y, 0.8, SampleFlags::PRIMARY),
+            ViewTransform::IDENTITY,
+            Some(crate::input::CurveStep { position: p1, fill: Some((curve, t0, t1, tol)) }),
+            Some(layer_core::StrokeInk { color: [0., 0., 1., 0.5], flow: 0.6, ..op_base }),
+        );
+        g_paint.push(mk(3, PenPhase::Up, p1.x, p1.y, 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, Some(crate::input::CurveStep { position: p1, fill: None }), None);
+        let g_stops = g_paint.ink_stops(&g_paint.fitted().unwrap().0, false).unwrap();
+        assert_eq!(g_paint.paint_changes.len(), 3);
+        let mid_raw = g_paint.paint_changes[1].1;
+        assert!((mid_raw.0[0] - 0.5).abs() < 1e-5 && mid_raw.0[1].abs() < 1e-5 && (mid_raw.0[2] - 0.5).abs() < 1e-5);
+        let mid_stop = g_stops.iter().find(|s| (s.rgba[0] - 0.5).abs() < 1e-4 && (s.rgba[2] - 0.5).abs() < 1e-4).expect("midpoint stop (0.5, 0, 0.5)");
+        assert!((mid_stop.rgba[3] - 0.2).abs() < 1e-5 && (mid_stop.flow - 0.8).abs() < 1e-5, "Down Opacity 0.4 * alpha 0.5 = 0.2 before flow: {mid_stop:?}");
 
         let mut gpen = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
         gpen.diameter = 10.;
@@ -1402,5 +1508,169 @@ mod tests {
             assert_eq!(a.samples(), c.samples());
             assert_eq!(a.fitted(), c.fitted());
         }
+    }
+
+    #[test]
+    fn live_paint_projection_prediction_withdrawal_correction_taper_stationary_dot_crossing_and_straight() {
+        use layer_core::authored::vector::InkProfile;
+        let mut mono = layer_core::default_brush(layer_core::DefaultBrushPreset::Monoline);
+        mono.diameter = 10.;
+        mono.stabilization.strength = 0.;
+        mono.color_rgba_linear = [1., 0., 0., 1.];
+        mono.opacity = 1.;
+        mono.flow = 1.;
+        let base = layer_core::StrokeInk::from_brush(&mono);
+        let mk = |seq: u64, phase: PenPhase, x: f32, y: f32, pressure: f32, flags: SampleFlags| PenEvent {
+            surface_position: layer_core::Point { x, y },
+            pressure,
+            flags,
+            timestamp_ns: 1_000_000_000 + seq * 8_000_000,
+            ..crate::test_support::event(seq, phase, x)
+        };
+        let eval_at_pt = |geo: &PathGeometry, stops: Vec<InkStop>, pt: [f64; 2]| {
+            let ip = InkProfile::new(stops).unwrap();
+            let sub = &geo.subpaths()[0];
+            let curve = correct_line::SubpathCurve::from_subpath(sub, 0, 0, sub.segment_count() as u32, Affine64::default()).unwrap();
+            let (s, _) = curve.nearest_point(pt);
+            let (seg, raw_t) = curve.seg_t_of(s);
+            let t = if sub.segment(seg).is_line() && raw_t > 0. && raw_t < 1. { 0.5 - ((1. - 2. * raw_t).clamp(-1., 1.).asin() / 3.).sin() } else { raw_t };
+            ip.at(seg as u32, t)
+        };
+
+        let fb_pred = InstantFeedbackConfig { enabled: true, use_platform_prediction: true, ..Default::default() };
+        let mut pred_s = VectorStroke::new(30, mono.clone(), PressureCurve::default(), [0.; 2], fb_pred, [1., 0., 0., 1., 0., 0.], 0.5);
+        pred_s.push(mk(1, PenPhase::Down, 0., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        pred_s.push(mk(2, PenPhase::Move, 50., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 1., 0., 1.], flow: 0.4, ..base }));
+        pred_s.push(mk(3, PenPhase::Move, 100., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 0., 1., 1.], flow: 0.8, ..base }));
+        let pred_ev = mk(4, PenPhase::Move, 150., 50., 0.8, SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::PREDICTED.0));
+        pred_s.push(pred_ev, ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [1., 1., 0., 1.], flow: 0.1, ..base }));
+        let prev_samps = pred_s.preview(Some(1_000_000_000 + 24_000_000), Some(1_000_000_000 + 32_000_000));
+        assert!(prev_samps.last().unwrap().0[0] > 140., "preview extends through 50px prediction: {:?}", prev_samps.last());
+        let (prev_geo, _, _) = polyline(&prev_samps).unwrap();
+        let prev_stops = pred_s.ink_stops(&prev_geo, true).unwrap();
+        let at50_pred = eval_at_pt(&prev_geo, prev_stops.clone(), [50., 50.]);
+        let at100_pred = eval_at_pt(&prev_geo, prev_stops.clone(), [100., 50.]);
+        let at150_pred = eval_at_pt(&prev_geo, prev_stops, [150., 50.]);
+        assert!((at50_pred.rgba[1] - 1.).abs() < 0.05 && (at50_pred.flow - 0.4).abs() < 0.05, "halfway stays at 50px with prediction: {at50_pred:?}");
+        assert!((at100_pred.rgba[2] - 1.).abs() < 0.05 && (at100_pred.flow - 0.8).abs() < 0.05, "real end at 100px: {at100_pred:?}");
+        assert!((at150_pred.rgba[2] - 1.).abs() < 0.05 && (at150_pred.flow - 0.8).abs() < 0.05, "prediction holds last real paint: {at150_pred:?}");
+
+        pred_s.push(mk(5, PenPhase::Move, 100., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        let withdrawn_samps = pred_s.preview(Some(1_000_000_000 + 40_000_000), Some(1_000_000_000 + 40_000_000));
+        assert!((withdrawn_samps.last().unwrap().0[0] - 100.).abs() < 1., "withdrawn preview ends at 100px");
+        let (w_geo, _, _) = polyline(&withdrawn_samps).unwrap();
+        let at50_w = eval_at_pt(&w_geo, pred_s.ink_stops(&w_geo, true).unwrap(), [50., 50.]);
+        assert!((at50_w.rgba[1] - 1.).abs() < 0.05 && (at50_w.flow - 0.4).abs() < 0.05, "withdrawn preview keeps halfway at 50px: {at50_w:?}");
+
+        pred_s.push(mk(6, PenPhase::Up, 100., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        let (fit_geo, _, _) = pred_s.fitted().unwrap();
+        let at50_lift = eval_at_pt(&fit_geo, pred_s.ink_stops(&fit_geo, false).unwrap(), [50., 50.]);
+        assert!((at50_lift.rgba[1] - 1.).abs() < 0.05 && (at50_lift.flow - 0.4).abs() < 0.05, "lift keeps halfway at 50px: {at50_lift:?}");
+
+        let est = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        let cor = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0);
+        let mut cor_s = VectorStroke::new(31, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        cor_s.push(mk(1, PenPhase::Down, 0., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        cor_s.push(mk(2, PenPhase::Move, 40., 50., 0.8, est), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 1., 0., 1.], flow: 0.5, ..base }));
+        cor_s.push(mk(3, PenPhase::Up, 100., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 0., 1., 1.], flow: 1., ..base }));
+        let rev_before = cor_s.paint_revision();
+        assert!(cor_s.correct(mk(2, PenPhase::Move, 70., 50., 0.8, cor)));
+        assert!(cor_s.paint_revision() > rev_before, "moving correction bumps paint_revision");
+        let (c_geo, _, _) = cor_s.fitted().unwrap();
+        let at70 = eval_at_pt(&c_geo, cor_s.ink_stops(&c_geo, false).unwrap(), [70., 50.]);
+        assert!((at70.rgba[1] - 1.).abs() < 0.05 && (at70.flow - 0.5).abs() < 0.05, "correction moves green to 70px: {at70:?}");
+
+        let mut gpen = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        gpen.diameter = 12.;
+        gpen.color_rgba_linear = [1., 0., 0., 1.];
+        gpen.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2., 3.], pointiness: 1., ..Default::default() };
+        let gp_base = layer_core::StrokeInk::from_brush(&gpen);
+        let mut tap = VectorStroke::new(32, gpen, PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        for i in 0..=20 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 20 { PenPhase::Up } else { PenPhase::Move };
+            let ink = match i { 10 => Some(layer_core::StrokeInk { color: [0., 1., 0., 1.], flow: 0.3, ..gp_base }), 20 => Some(layer_core::StrokeInk { color: [0., 0., 1., 1.], flow: 1., ..gp_base }), _ => None };
+            tap.push(mk(i + 1, phase, i as f32 * 10., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, ink);
+        }
+        let (t_geo, _, _) = tap.fitted().unwrap();
+        let t_stops = tap.ink_stops(&t_geo, false).unwrap();
+        assert!(InkProfile::new(t_stops.clone()).unwrap().validate_for(t_geo.segment_count()).is_ok());
+        assert!((eval_at_pt(&t_geo, t_stops, [100., 50.]).rgba[1] - 1.).abs() < 0.15);
+
+        let mut stat = VectorStroke::new(33, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        stat.push(mk(1, PenPhase::Down, 0., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        stat.push(mk(2, PenPhase::Move, 50., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 1., 0., 1.], ..base }));
+        stat.push(mk(3, PenPhase::Move, 50., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 0., 1., 1.], flow: 0.25, ..base }));
+        stat.push(mk(4, PenPhase::Up, 100., 50., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [1., 0., 0., 1.], flow: 1., ..base }));
+        let (st_geo, _, _) = stat.fitted().unwrap();
+        let st_stops = stat.ink_stops(&st_geo, false).unwrap();
+        let at50_stat = eval_at_pt(&st_geo, st_stops.clone(), [50., 50.]);
+        let at100_stat = eval_at_pt(&st_geo, st_stops, [100., 50.]);
+        assert!((at50_stat.rgba[2] - 1.).abs() < 0.05 && (at50_stat.flow - 0.25).abs() < 0.05, "stationary replacement keeps last write blue: {at50_stat:?}");
+        assert!((at100_stat.rgba[0] - 1.).abs() < 0.05 && (at100_stat.flow - 1.).abs() < 0.05, "return restores red at end: {at100_stat:?}");
+
+        let mut dot_brush = mono.clone();
+        dot_brush.opacity = 0.4;
+        let dot_base = layer_core::StrokeInk::from_brush(&dot_brush);
+        let mut dot = VectorStroke::new(34, dot_brush, PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        dot.push(mk(1, PenPhase::Down, 40., 40., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        dot.push(mk(2, PenPhase::Up, 40., 40., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 1., 0., 0.5], flow: 0.5, ..dot_base }));
+        let dot_geo = PathGeometry::new(vec![Subpath::new(&[Anchor::corner([40., 40.])], false)]).unwrap();
+        let dot_stops = dot.ink_stops(&dot_geo, false).unwrap();
+        assert_eq!(dot_stops.len(), 1);
+        assert!((dot_stops[0].rgba[1] - 1.).abs() < 1e-5 && (dot_stops[0].rgba[3] - 0.2).abs() < 1e-5 && (dot_stops[0].flow - 0.5).abs() < 1e-5);
+
+        let mut cross_zero = VectorStroke::new(35, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        let mut cross_full = VectorStroke::new(35, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        let n_cross = 60usize;
+        for i in 0..=n_cross {
+            let phase = if i == 0 { PenPhase::Down } else if i == n_cross { PenPhase::Up } else { PenPhase::Move };
+            let a = std::f32::consts::TAU * (i as f32 / n_cross as f32);
+            let x = 200. + 80. * a.sin();
+            let y = 200. + 50. * (2. * a).sin();
+            let ev = mk(i as u64 + 1, phase, x, y, 0.8, SampleFlags::PRIMARY);
+            let ink_zero = match i {
+                0..=2 => None,
+                3..=30 if i == 30 => Some(layer_core::StrokeInk { color: [0., 1., 0., 1.], flow: 0., ..base }),
+                45 => Some(layer_core::StrokeInk { color: [0., 0., 1., 1.], flow: 1., ..base }),
+                60 => Some(layer_core::StrokeInk { color: [1., 0., 0., 1.], flow: 0.5, ..base }),
+                _ => None,
+            };
+            cross_zero.push(ev, ViewTransform::IDENTITY, None, ink_zero);
+            cross_full.push(ev, ViewTransform::IDENTITY, None, None);
+        }
+        assert_eq!(cross_zero.samples(), cross_full.samples(), "zero flow at crossing keeps byte-for-byte identical samples");
+        let (cz_fit, cf_fit) = (cross_zero.fitted().unwrap(), cross_full.fitted().unwrap());
+        assert_eq!(cz_fit, cf_fit, "zero flow at crossing keeps byte-for-byte identical geometry and widths");
+        let cz_stops = cross_zero.ink_stops(&cz_fit.0, false).unwrap();
+        let cz_ip = InkProfile::new(cz_stops.clone()).unwrap();
+        assert!(cz_ip.validate_for(cz_fit.0.segment_count()).is_ok());
+        assert!(cz_stops.iter().any(|s| s.flow == 0. && (s.rgba[1] - 1.).abs() < 1e-4));
+        assert!((cz_stops.last().unwrap().flow - 0.5).abs() < 1e-4);
+
+        let mut st_15625 = VectorStroke::new(36, mono.clone(), PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        st_15625.push(mk(1, PenPhase::Down, 0., 0., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, None);
+        st_15625.push(mk(2, PenPhase::Move, 25., 0., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 1., 0., 1.], flow: 0.5, ..base }));
+        st_15625.push(mk(3, PenPhase::Up, 160., 0., 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, Some(layer_core::StrokeInk { color: [0., 0., 1., 1.], flow: 1., ..base }));
+        let straight_geo = PathGeometry::new(vec![Subpath::new(&[Anchor::corner([0., 0.]), Anchor::corner([160., 0.])], false)]).unwrap();
+        let st_stops = st_15625.ink_stops(&straight_geo, false).unwrap();
+        let green_stop = st_stops.iter().find(|s| (s.rgba[1] - 1.).abs() < 1e-4).expect("green stop at 15.625%");
+        assert_eq!(green_stop.segment, 0);
+        assert!((green_stop.t - 0.25).abs() < 1e-5, "15.625% on straight maps to cubic t=0.25: {green_stop:?}");
+
+        let closed_sq = PathGeometry::new(vec![Subpath::new(&[Anchor::corner([0., 0.]), Anchor::corner([100., 0.]), Anchor::corner([100., 100.]), Anchor::corner([0., 100.])], true)]).unwrap();
+        let mut sq_s = VectorStroke::new(37, mono, PressureCurve::default(), [0.; 2], InstantFeedbackConfig::default(), [1., 0., 0., 1., 0., 0.], 0.5);
+        for (seq, phase, x, y, ink) in [
+            (1, PenPhase::Down, 0., 0., None),
+            (2, PenPhase::Move, 100., 0., None),
+            (3, PenPhase::Move, 100., 100., Some(layer_core::StrokeInk { color: [0., 1., 0., 1.], ..base })),
+            (4, PenPhase::Move, 0., 100., None),
+            (5, PenPhase::Up, 0., 0., Some(layer_core::StrokeInk { color: [0., 0., 1., 1.], flow: 0.25, ..base })),
+        ] {
+            sq_s.push(mk(seq, phase, x, y, 0.8, SampleFlags::PRIMARY), ViewTransform::IDENTITY, None, ink);
+        }
+        let sq_stops = sq_s.ink_stops(&closed_sq, false).unwrap();
+        let last = sq_stops.last().unwrap();
+        assert_eq!((last.segment, last.t), (3, 1.), "closed end pins (last_seg, 1.0) without wrapping: {sq_stops:?}");
+        assert!((last.rgba[2] - 1.).abs() < 1e-4 && (last.flow - 0.25).abs() < 1e-4);
     }
 }

@@ -6008,3 +6008,329 @@ fn vector_erase_live_size_sweeps_drains_guides_transforms_symmetry_modes_cancel_
         assert_eq!(opp.engine.document().scene().vector_layer(ol).unwrap().path_count(), expected, "later_d={later_d}: 4px misses where 60px cuts");
     }
 }
+
+#[test]
+fn selected_vector_ink_recolors_stops_folds_constants_shares_styles_and_validates_mixed_edits() {
+    use layer_core::authored::vector::{Fill, InkProfile, InkStop, ItemId, Paint, PaintEntry, PathItem, Stroke, Style, UnknownProperty, WidthKnot, WidthProfile, COPY_SAFE, IGNORABLE};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::EffectValue;
+
+    let (mut s, handle) = vector_session();
+    let red = RgbColor::new(RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap();
+    let green = RgbColor::new(RgbSpace::Srgb, [0., 1., 0., 1.]).unwrap();
+    let blue = RgbColor::new(RgbSpace::Srgb, [0., 0., 1., 1.]).unwrap();
+    let red_lin = red.linear_in(RgbSpace::Srgb).unwrap();
+    let green_lin = green.linear_in(RgbSpace::Srgb).unwrap();
+    let blue_lin = blue.linear_in(RgbSpace::Srgb).unwrap();
+    let st = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let geo2 = straight(1, &[[100., 100.], [200., 100.], [300., 100.]], false).geometry;
+    let keep_u = UnknownProperty { tag: 512 | COPY_SAFE | IGNORABLE, value: vec![7].into() };
+    let drop_u = UnknownProperty { tag: 516 | IGNORABLE, value: vec![9].into() };
+    let both_u: Option<Arc<[UnknownProperty]>> = Some(vec![keep_u.clone(), drop_u].into());
+
+    let mut varying = Stroke::new(Paint::Color { color: red, unknown: both_u.clone() }, 10.);
+    varying.profile = Some(Arc::new(WidthProfile::new(vec![WidthKnot::new(0, 0., 0.5, 0.5), WidthKnot::new(1, 1., 1., 1.)]).unwrap()));
+    varying.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        st(0, 0., red_lin, 1.), st(0, 0.5, [0.5, 0., 0.5, 1.], 0.6), st(1, 1., blue_lin, 0.25),
+    ]).unwrap()));
+    varying.unknown = both_u.clone();
+    let p1 = PathItem::new(ItemId(1), geo2.clone(), Arc::new(Style::new(vec![
+        PaintEntry::Fill(Fill { paint: Paint::color(blue), unknown: None }),
+        PaintEntry::Stroke(varying),
+    ])));
+
+    let mut const_flow = Stroke::new(Paint::color(red), 8.);
+    const_flow.ink_profile = Some(Arc::new(InkProfile::new(vec![st(0, 0., red_lin, 0.5), st(1, 1., blue_lin, 0.5)]).unwrap()));
+    let p2 = PathItem::new(ItemId(2), geo2.clone(), Arc::new(Style::new(vec![PaintEntry::Stroke(const_flow)])));
+
+    let mut shared_st = Stroke::new(Paint::color(red), 6.);
+    shared_st.ink_profile = Some(Arc::new(InkProfile::new(vec![st(0, 0., red_lin, 1.), st(1, 1., blue_lin, 0.4)]).unwrap()));
+    let shared_arc = Arc::new(Style::new(vec![PaintEntry::Stroke(shared_st)]));
+    let p3 = PathItem::new(ItemId(3), geo2.clone(), shared_arc.clone());
+    let p4 = PathItem::new(ItemId(4), straight(4, &[[100., 220.], [200., 220.], [300., 220.]], false).geometry, shared_arc);
+
+    let mut uniform_st = Stroke::new(Paint::Color { color: green, unknown: both_u.clone() }, 7.);
+    let uniform_ip = Arc::new(InkProfile::new(vec![st(0, 0., green_lin, 0.5), st(1, 1., green_lin, 0.5)]).unwrap());
+    uniform_st.ink_profile = Some(uniform_ip.clone());
+    uniform_st.unknown = both_u.clone();
+    let p5_style = Arc::new(Style::new(vec![PaintEntry::Stroke(uniform_st)]));
+    let p5 = PathItem::new(ItemId(5), geo2.clone(), p5_style.clone());
+
+    let mut diff_base_st = Stroke::new(Paint::Color { color: red, unknown: both_u.clone() }, 9.);
+    let diff_base_ip = Arc::new(InkProfile::new(vec![st(0, 0., green_lin, 1.), st(1, 1., green_lin, 0.25)]).unwrap());
+    diff_base_st.ink_profile = Some(diff_base_ip.clone());
+    diff_base_st.unknown = both_u;
+    let p6 = PathItem::new(ItemId(6), geo2.clone(), Arc::new(Style::new(vec![PaintEntry::Stroke(diff_base_st)])));
+
+    put_paths(&mut s, handle, vec![p1.clone(), p2.clone(), p3.clone(), p4.clone(), p5.clone(), p6.clone()]);
+    let original = s.engine.document().scene().vector_layer(handle).unwrap().clone();
+    let path_by = |s: &UiSession<Recorder>, id: u64| s.engine.document().scene().vector_layer(handle).unwrap().paths().find(|(_, p)| p.id == ItemId(id)).unwrap().1.clone();
+    invoke(&mut s, CommandId::Move);
+
+    s.select_vector_items(handle, [ItemId(5)].into()).unwrap();
+    let cp_u = s.engine.checkpoint();
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: red } }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: green } }).unwrap();
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Up }).unwrap();
+    assert_eq!(s.engine.checkpoint(), cp_u, "unchanged scrub on decoded uniform creates no undo");
+    let p5_after = path_by(&s, 5);
+    assert!(Arc::ptr_eq(&p5_after.style, &p5_style), "unchanged decoded uniform keeps original style Arc");
+    assert!(Arc::ptr_eq(p5_after.style.strokes().last().unwrap().ink_profile.as_ref().unwrap(), &uniform_ip), "unchanged decoded uniform keeps original ink Arc");
+
+    s.select_vector_items(handle, (1..=6).map(ItemId).collect()).unwrap();
+    let cp_all = s.engine.checkpoint();
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: green } }).unwrap();
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Cancel }).unwrap();
+    assert_eq!(s.engine.checkpoint(), cp_all, "Cancel keeps checkpoint unchanged");
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap(), &original);
+    assert!(Arc::ptr_eq(&path_by(&s, 5).style, &p5_style));
+
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: blue } }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: green } }).unwrap();
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Up }).unwrap();
+    assert_ne!(s.engine.checkpoint(), cp_all);
+
+    let a1 = path_by(&s, 1);
+    let a1_fill = match &a1.style.entries[0] { PaintEntry::Fill(f) => f.paint.rgb().unwrap(), _ => panic!() };
+    assert_eq!(a1_fill, blue, "unrelated fill entry preserved");
+    let a1_st = a1.style.strokes().last().unwrap();
+    assert_eq!(a1_st.paint.rgb(), Some(green));
+    assert_eq!(a1_st.width, 10.);
+    assert_eq!(a1_st.profile, p1.style.strokes().last().unwrap().profile);
+    assert_eq!(a1_st.unknown.as_deref(), Some(&[keep_u.clone()][..]));
+    let a1_stops = a1_st.ink_profile.as_deref().unwrap().stops();
+    assert_eq!(a1_stops, &[st(0, 0., green_lin, 1.), st(0, 0.5, green_lin, 0.6), st(1, 1., green_lin, 0.25)]);
+
+    let a2_st = path_by(&s, 2).style.strokes().last().unwrap().clone();
+    assert!(a2_st.ink_profile.is_none(), "new constant folds to plain Color");
+    let expected_folded = RgbColor::from_linear(RgbSpace::Srgb, [green_lin[0], green_lin[1], green_lin[2], 0.5]).unwrap();
+    assert_eq!(a2_st.paint.rgb(), Some(expected_folded));
+
+    let (a3, a4) = (path_by(&s, 3), path_by(&s, 4));
+    assert!(Arc::ptr_eq(&a3.style, &a4.style), "equivalent edit preserves style sharing");
+
+    let a5 = path_by(&s, 5);
+    assert!(Arc::ptr_eq(&a5.style, &p5_style), "unchanged decoded uniform in batch keeps original Arc");
+
+    let a6_st = path_by(&s, 6).style.strokes().last().unwrap().clone();
+    assert_eq!(a6_st.paint.rgb(), Some(green), "base-only change honored even when profile equals");
+    assert!(Arc::ptr_eq(a6_st.ink_profile.as_ref().unwrap(), &diff_base_ip));
+    assert_eq!(a6_st.unknown.as_deref(), Some(&[keep_u][..]));
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), cp_all);
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap(), &original);
+
+    let plain_p = PathItem::new(ItemId(7), straight(7, &[[100., 300.], [200., 300.]], false).geometry, Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(red), 6.))])));
+    put_paths(&mut s, handle, vec![plain_p.clone(), p1.clone()]);
+    let before_mixed = s.engine.document().scene().vector_layer(handle).unwrap().clone();
+    s.select_vector_items(handle, [ItemId(7), ItemId(1)].into()).unwrap();
+    let cp_bad = s.engine.checkpoint();
+    let overflow_color = RgbColor::new(RgbSpace::Srgb, [1e20, 0., 0., 1.]).unwrap();
+    assert!(s.set_path_property(handle, "path_outline_color", &EffectValue::Color(overflow_color)).is_err(), "failed mixed property edit returns Err");
+    assert_eq!(s.engine.checkpoint(), cp_bad, "failed mixed property edit publishes nothing");
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap(), &before_mixed);
+
+    let before_snap = s.vector_color_snapshot(Some(ColorSlot::Foreground));
+    s.state.colors.foreground = overflow_color;
+    assert!(s.recolor_selected_vector_paths(before_snap).is_err(), "failed mixed recolor returns Err");
+    assert_eq!(s.engine.checkpoint(), cp_bad, "failed mixed recolor publishes nothing");
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap(), &before_mixed);
+
+    s.state.colors.foreground = red;
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+    let scrub_snap = s.vector_color_snapshot(Some(ColorSlot::Foreground));
+    s.state.colors.foreground = overflow_color;
+    assert!(s.recolor_selected_vector_paths(scrub_snap).is_err(), "failed mixed scrub recolor returns Err");
+    assert!(s.renderer_mut().vector_motion_paths.is_none(), "failed mixed scrub publishes no preview");
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Cancel }).unwrap();
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap(), &before_mixed);
+}
+
+#[test]
+fn vector_ink_reshape_closed_seam_reversed_snap_mirrored_continuation_and_dot() {
+    use layer_core::authored::vector::{InkProfile, InkStop, ItemId, LiveShape, Paint, PaintEntry, PathItem, ShapeKind, Stroke, Style};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::EffectValue;
+
+    let (mut s, handle) = vector_session();
+    let red = RgbColor::new(RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap();
+    let red_lin = red.linear_in(RgbSpace::Srgb).unwrap();
+    let yellow_lin = [1., 1., 0., 1.];
+    let green_lin = [0., 1., 0., 1.];
+    let blue_lin = [0., 0., 1., 1.];
+    let purple_lin = [0.6, 0., 0.8, 1.];
+    let st = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+
+    let rect0 = LiveShape { kind: ShapeKind::Rectangle { radii: [0.; 4] }, center: [300., 300.], size: [200., 120.], rotation: 0. };
+    let mut rect_st = Stroke::new(Paint::color(red), 8.);
+    rect_st.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        st(0, 0., red_lin, 1.), st(1, 0.5, green_lin, 0.6), st(3, 1., blue_lin, 0.2),
+    ]).unwrap()));
+    let rect_item = PathItem::new(ItemId(1), Arc::new(rect0.geometry().unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(rect_st)]))).with_shape(rect0).unwrap();
+    put_paths(&mut s, handle, vec![rect_item.clone()]);
+    invoke(&mut s, CommandId::Move);
+    s.select_vector_items(handle, [ItemId(1)].into()).unwrap();
+    s.set_path_property(handle, "path_corner_radius", &EffectValue::Number(20.)).unwrap();
+    let r20 = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(r20.geometry.segment_count(), 8);
+    assert!(matches!(r20.shape.as_deref().map(|sh| sh.kind), Some(ShapeKind::Rectangle { radii: [20., 20., 20., 20.] })));
+    let r20_ip = r20.style.strokes().last().unwrap().ink_profile.as_deref().unwrap();
+    assert!(r20_ip.validate_for(8).is_ok());
+    assert!(r20_ip.stops().iter().any(|k| (k.rgba[0] - 1.).abs() < 1e-4 && (k.flow - 1.).abs() < 1e-4), "closed seam keeps red leaving side: {:?}", r20_ip.stops());
+    assert!(r20_ip.stops().iter().any(|k| (k.rgba[2] - 1.).abs() < 1e-4 && (k.flow - 0.2).abs() < 1e-4), "closed seam keeps blue arriving side: {:?}", r20_ip.stops());
+
+    s.set_path_property(handle, "path_corner_radius", &EffectValue::Number(40.)).unwrap();
+    let r40 = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(r40.geometry.segment_count(), 8);
+    assert_ne!(r40.style.strokes().last().unwrap().ink_profile, r20.style.strokes().last().unwrap().ink_profile, "equal segment count reshape still remaps ink");
+
+    let poly6 = LiveShape { kind: ShapeKind::Polygon { corners: 6 }, center: [300., 300.], size: [160., 160.], rotation: 0. };
+    let mut poly_st = Stroke::new(Paint::color(red), 6.);
+    poly_st.ink_profile = Some(Arc::new(InkProfile::new(vec![st(0, 0., red_lin, 1.), st(5, 1., blue_lin, 0.3)]).unwrap()));
+    let poly_item = PathItem::new(ItemId(2), Arc::new(poly6.geometry().unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(poly_st)]))).with_shape(poly6).unwrap();
+    put_paths(&mut s, handle, vec![poly_item]);
+    s.select_vector_items(handle, [ItemId(2)].into()).unwrap();
+    s.set_path_property(handle, "path_shape_corners", &EffectValue::Number(4.)).unwrap();
+    let poly4 = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(poly4.geometry.segment_count(), 4);
+    let poly4_ip = poly4.style.strokes().last().unwrap().ink_profile.as_deref().unwrap();
+    assert!(poly4_ip.validate_for(4).is_ok());
+    assert!((poly4_ip.at(0, 0.).rgba[0] - 1.).abs() < 1e-4 && (poly4_ip.at(3, 1.).rgba[2] - 1.).abs() < 1e-4);
+
+    let send_line = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, pt: [f64; 2], ts: u64, ink: Option<layer_core::StrokeInk>| {
+        let mut e = event(s, seq, phase, 0.8);
+        e.timestamp_ns = ts;
+        e.surface_position = surface_at(s, pt);
+        s.vector_line_pen(e, None, ink).unwrap();
+    };
+    let ink_near = |path: &PathItem, target: [f64; 2]| {
+        let ip = path.style.strokes().last().unwrap().ink_profile.as_deref().unwrap();
+        let hit = path.nearest_segment(target, 0.5).unwrap();
+        ip.at(hit.segment, hit.t)
+    };
+
+    for ccw in [false, true] {
+        let (mut snap, sl) = vector_session();
+        snap.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+        snap.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+        let base = layer_core::StrokeInk::from_brush(snap.engine.configured_brush());
+        let mut t = 1_000_000_000u64;
+        let n = 48u32;
+        for i in 0..n {
+            let frac = f64::from(i) / f64::from(n) * 0.98;
+            let a = std::f64::consts::FRAC_PI_2 + if ccw { -std::f64::consts::TAU * frac } else { std::f64::consts::TAU * frac };
+            let pt = [420. + 120. * a.cos(), 340. + 115. * a.sin()];
+            let ink = match i {
+                12 => Some(layer_core::StrokeInk { color: yellow_lin, flow: 0.8, ..base }),
+                24 => Some(layer_core::StrokeInk { color: green_lin, flow: 0.6, ..base }),
+                36 => Some(layer_core::StrokeInk { color: blue_lin, flow: 0.4, ..base }),
+                47 => Some(layer_core::StrokeInk { color: purple_lin, flow: 0.2, ..base }),
+                _ => None,
+            };
+            send_line(&mut snap, i as u64 + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, pt, t, ink);
+            t += 10_000_000;
+        }
+        snap.snap_held_vector_line(t);
+        snap.snap_held_vector_line(t + 550_000_000);
+        let end_a = std::f64::consts::FRAC_PI_2 + if ccw { -std::f64::consts::TAU * 0.98 } else { std::f64::consts::TAU * 0.98 };
+        send_line(&mut snap, 100, PenPhase::Up, [420. + 120. * end_a.cos(), 340. + 115. * end_a.sin()], t + 560_000_000, None);
+        let snapped = snap.engine.document().scene().vector_layer(sl).unwrap().paths().next().unwrap().1.clone();
+        let top = ink_near(&snapped, [420., 225.]);
+        assert!(top.rgba[1] > 0.7 && (top.flow - 0.6).abs() < 0.15, "ccw={ccw}: top stays green at seam: {top:?}");
+        let right = ink_near(&snapped, [540., 340.]);
+        let left = ink_near(&snapped, [300., 340.]);
+        if ccw {
+            assert!(right.rgba[0] > 0.6 && right.rgba[1] > 0.6, "reversed ccw snap keeps yellow on right: {right:?}");
+            assert!(left.rgba[2] > 0.6, "reversed ccw snap keeps blue on left: {left:?}");
+        } else {
+            assert!(left.rgba[0] > 0.6 && left.rgba[1] > 0.6, "cw snap keeps yellow on left: {left:?}");
+            assert!(right.rgba[2] > 0.6, "cw snap keeps blue on right: {right:?}");
+        }
+        let ip = snapped.style.strokes().last().unwrap().ink_profile.as_deref().unwrap();
+        assert!(ip.stops().iter().any(|k| (k.rgba[0] - 1.).abs() < 0.05 && k.rgba[2] < 0.05), "ccw={ccw}: keeps drawn start red at bottom seam");
+        assert!(ip.stops().iter().any(|k| (k.rgba[0] - 0.6).abs() < 0.05 && (k.rgba[2] - 0.8).abs() < 0.05), "ccw={ccw}: keeps drawn end purple at bottom seam");
+        snap.choose_snapped_shape(1).unwrap();
+        let swapped = snap.engine.document().scene().vector_layer(sl).unwrap().paths().next().unwrap().1.clone();
+        assert!(ink_near(&swapped, [420., 225.]).rgba[1] > 0.7, "ccw={ccw}: swap preserves remapped ink");
+    }
+
+    let (mut rline, rl) = vector_session();
+    rline.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+    rline.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    let rbase = layer_core::StrokeInk::from_brush(rline.engine.configured_brush());
+    let mut t = 1_000_000_000u64;
+    for i in 0..=20u32 {
+        let pt = [500. - f64::from(i) * 15., 240.];
+        let ink = (i == 20).then_some(layer_core::StrokeInk { color: blue_lin, flow: 0.25, ..rbase });
+        send_line(&mut rline, i as u64 + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, pt, t, ink);
+        t += 10_000_000;
+    }
+    rline.snap_held_vector_line(t);
+    rline.snap_held_vector_line(t + 550_000_000);
+    send_line(&mut rline, 30, PenPhase::Up, [200., 240.], t + 560_000_000, None);
+    let snapped_line = rline.engine.document().scene().vector_layer(rl).unwrap().paths().next().unwrap().1.clone();
+    assert!(ink_near(&snapped_line, [500., 240.]).rgba[0] > 0.9, "reversed open snap keeps red at right start");
+    let end_l = ink_near(&snapped_line, [200., 240.]);
+    assert!(end_l.rgba[2] > 0.9 && (end_l.flow - 0.25).abs() < 0.05, "reversed open snap keeps blue/0.25 at left end: {end_l:?}");
+
+    let (mut mir, ml) = vector_session();
+    mir.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+    mir.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    let mirror = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Symmetry { center: Point { x: 400., y: 300. }, end: Point { x: 400., y: 100. }, mode: layer_core::SymmetryMode::Mirror, sections: 2 },
+    );
+    mir.layer_edit(mir.engine.document().ruler_edit(vec![mirror]).unwrap()).unwrap();
+    let mbase = layer_core::StrokeInk::from_brush(mir.engine.configured_brush());
+    send_line(&mut mir, 1, PenPhase::Down, [160., 240.], 10_000_000, None);
+    send_line(&mut mir, 2, PenPhase::Move, [220., 240.], 20_000_000, Some(layer_core::StrokeInk { color: green_lin, flow: 0.5, ..mbase }));
+    send_line(&mut mir, 3, PenPhase::Up, [280., 240.], 30_000_000, None);
+    let ids: Vec<_> = mir.engine.document().scene().vector_layer(ml).unwrap().paths().map(|(_, p)| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    mir.select_vector_items(ml, ids.into_iter().collect()).unwrap();
+    let before_cont = mir.engine.document().scene().vector_layer(ml).unwrap().clone();
+    send_line(&mut mir, 10, PenPhase::Down, [280., 240.], 40_000_000, None);
+    send_line(&mut mir, 11, PenPhase::Move, [330., 240.], 50_000_000, Some(layer_core::StrokeInk { color: blue_lin, flow: 0.25, ..mbase }));
+    send_line(&mut mir, 12, PenPhase::Up, [370., 240.], 60_000_000, None);
+    let after_cont = mir.engine.document().scene().vector_layer(ml).unwrap().clone();
+    assert_eq!(after_cont.path_count(), 2, "mirrored continuation extends both halves");
+    for (_, p) in after_cont.paths() {
+        let ip = p.style.strokes().last().unwrap().ink_profile.as_deref().unwrap();
+        assert!(ip.validate_for(p.geometry.segment_count()).is_ok());
+        assert!(ip.stops().iter().any(|k| k.rgba[2] > 0.9 && (k.flow - 0.25).abs() < 0.05), "mirrored continuation carries new blue/0.25 tail: {:?}", ip.stops());
+    }
+    invoke(&mut mir, CommandId::Undo);
+    assert_eq!(mir.engine.document().scene().vector_layer(ml).unwrap(), &before_cont);
+
+    send_line(&mut mir, 20, PenPhase::Down, [280., 240.], 70_000_000, None);
+    send_line(&mut mir, 21, PenPhase::Move, [360., 240.], 80_000_000, Some(layer_core::StrokeInk { color: blue_lin, flow: 0.25, ..mbase }));
+    send_line(&mut mir, 22, PenPhase::Up, [420., 240.], 90_000_000, None);
+    let joined_cont = mir.engine.document().scene().vector_layer(ml).unwrap().clone();
+    assert_eq!(joined_cont.path_count(), 1, "overlapping mirrored translucent continuation joins into one compound path");
+    let joined_p = joined_cont.paths().next().unwrap().1;
+    assert_eq!(joined_p.geometry.subpaths().len(), 2);
+    assert!(joined_p.style.strokes().last().unwrap().ink_profile.as_deref().unwrap().validate_for(joined_p.geometry.segment_count()).is_ok());
+
+    let (mut ds, dl) = vector_session();
+    ds.select_brush(DefaultBrushPreset::Monoline as u32).unwrap();
+    ds.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    ds.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.4 }).unwrap();
+    let dbase = layer_core::StrokeInk::from_brush(ds.engine.configured_brush());
+    send_line(&mut ds, 1, PenPhase::Down, [200., 200.], 10_000_000, None);
+    ds.sync_vector_line_preview(10_000_000, 10_000_000);
+    let prev_rev0 = ds.renderer_mut().vector_preview.as_ref().unwrap().revision;
+    send_line(&mut ds, 2, PenPhase::Move, [200., 200.], 20_000_000, Some(layer_core::StrokeInk { color: [0., 1., 0., 0.5], flow: 0.5, ..dbase }));
+    ds.sync_vector_line_preview(20_000_000, 20_000_000);
+    assert!(ds.renderer_mut().vector_preview.as_ref().unwrap().revision > prev_rev0, "stationary paint change updates preview even with identical samples");
+    send_line(&mut ds, 3, PenPhase::Up, [200., 200.], 30_000_000, Some(layer_core::StrokeInk { color: [0., 1., 0., 0.5], flow: 0.5, ..dbase }));
+    let dot_path = ds.engine.document().scene().vector_layer(dl).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(dot_path.geometry.segment_count(), 0);
+    let dot_st = dot_path.style.strokes().last().unwrap();
+    assert!(dot_st.ink_profile.is_none(), "dot folds flow into plain Color");
+    let dot_lin = dot_st.paint.rgb().unwrap().linear_in(RgbSpace::Srgb).unwrap();
+    assert!((dot_lin[1] - 1.).abs() < 1e-4 && (dot_lin[3] - 0.1).abs() < 1e-4, "dot alpha = 0.5 * 0.4 * 0.5 = 0.1: {dot_lin:?}");
+}

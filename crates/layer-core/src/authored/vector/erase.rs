@@ -542,6 +542,47 @@ pub fn carry_ink(ip: &InkProfile, src: &[Origin], first: u32, fit: Option<(&[Seg
     }
 }
 
+pub fn remap_ink_to_geometry(old: &PathGeometry, new: &PathGeometry, ip: &InkProfile) -> Vec<InkStop> {
+    let area = |segs: &[Segment]| -> f64 {
+        let c = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+        segs.iter().map(|s| { let [p0, p1, p2, p3] = [s.from, s.control[0], s.control[1], s.to]; (6. * c(p0, p1) + 3. * c(p0, p2) + c(p0, p3) + 3. * c(p1, p2) + 3. * c(p1, p3) + 6. * c(p2, p3)) * 0.1 }).sum::<f64>()
+            + segs.last().zip(segs.first()).map_or(0., |(l, f)| c(l.to, f.from))
+    };
+    let (mut out, mut old_base, mut new_base) = (Vec::new(), 0u32, 0u32);
+    for (old_sub, new_sub) in old.subpaths().iter().zip(new.subpaths()) {
+        let (m, n) = (old_sub.segment_count(), new_sub.segment_count());
+        if m > 0 && n > 0 {
+            let (mut segs, dest): (Vec<_>, Vec<_>) = (old_sub.segments().collect(), new_sub.segments().collect());
+            let mut origins: Vec<_> = (0..m).map(|i| Origin { segment: old_base + i as u32, from: 0., to: 1. }).collect();
+            let rev = if new_sub.closed { area(&segs) * area(&dest) < 0. } else {
+                let d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+                d(segs[0].from, dest[n - 1].to) + d(segs[m - 1].to, dest[0].from) < d(segs[0].from, dest[0].from) + d(segs[m - 1].to, dest[n - 1].to)
+            };
+            if new_sub.closed {
+                let seam = dest[0].from;
+                let (idx, t, _) = segs.iter().enumerate().flat_map(|(i, &seg)| (0..8).map(move |k| { let (at, d) = closest_segment(seg, seam, k as f64 / 8., (k + 1) as f64 / 8.); (i, at, d) }))
+                    .min_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
+                if t <= 1e-6 || t >= 1. - 1e-6 {
+                    let k = if t <= 1e-6 { idx } else { (idx + 1) % m };
+                    segs.rotate_left(k); origins.rotate_left(k);
+                } else {
+                    let (seg, orig) = (segs[idx], origins[idx]);
+                    segs = [portion(seg, t, 1.)].into_iter().chain(segs[idx + 1..].iter().copied()).chain(segs[..idx].iter().copied()).chain([portion(seg, 0., t)]).collect();
+                    origins = [Origin { from: t, ..orig }].into_iter().chain(origins[idx + 1..].iter().copied()).chain(origins[..idx].iter().copied()).chain([Origin { to: t, ..orig }]).collect();
+                }
+            }
+            if rev {
+                segs.reverse(); origins.reverse();
+                for s in &mut segs { *s = Segment { from: s.to, control: [s.control[1], s.control[0]], to: s.from }; }
+                for o in &mut origins { std::mem::swap(&mut o.from, &mut o.to); }
+            }
+            carry_ink(ip, &origins, new_base, Some((&segs, &dest)), &mut out);
+        }
+        old_base += m as u32; new_base += n as u32;
+    }
+    out
+}
+
 pub fn remap_origin_knots(profile: &WidthProfile, origin: Origin, new_seg: u32, pin: bool, push: &mut impl FnMut(WidthKnot)) {
     let span = origin.to - origin.from;
     let pin = pin || origin.from > 0. || origin.to < 1.;
