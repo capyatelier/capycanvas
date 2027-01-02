@@ -370,8 +370,94 @@ fn sample_gradient_pixel(desc_idx: u32, records: array<Command, 4>, sample_xy: v
     return premul;
 }
 
-fn sample_paint(command: Command, sample_xy: vec2<f32>) -> vec4<f32> {
+fn pf(i: u32) -> f32 { return bitcast<f32>(pool[i]); }
+fn srgba(s: u32) -> vec4<f32> { return vec4<f32>(pf(s + 1u), pf(s + 2u), pf(s + 3u), pf(s + 4u)); }
+fn sample_ink_pixel(command: Command, p: vec2<f32>) -> vec4<f32> {
+    let h = command.start;
+    let run_start = h - pool[h + 1u];
+    let run_count = pool[h + 2u];
+    if run_count == 0u { return vec4<f32>(0.0); }
+    var best_cov = false;
+    var best_base = 0u;
+    var best_u = 0.0;
+    var best_d2 = -1.0;
+    for (var r = 0u; r < run_count; r++) {
+        let base0 = run_start - pool[run_start + r * 2u];
+        let count = pool[run_start + r * 2u + 1u];
+        for (var j = 0u; j < count; j++) {
+            let base = base0 + j * 8u;
+            let a = point(base);
+            let b = point(base + 3u);
+            let tag = pool[base + 7u];
+            let ab = b.xy - a.xy;
+            let len2 = dot(ab, ab);
+            let proj = dot(p - a.xy, ab);
+            let u = select(0.0, clamp(proj / len2, 0.0, 1.0), len2 > 0.0);
+            let d = p - (a.xy + ab * u);
+            let d2 = dot(d, d);
+            let rad = mix(a.z, b.z, u);
+            var cov = d2 <= rad * rad;
+            if len2 == 0.0 {
+                let cap = (tag >> 1u) & 3u;
+                cov = (cap == 0u && cov) || (cap == 2u && max(abs(d.x), abs(d.y)) <= a.z);
+            } else if proj < 0.0 || proj > len2 {
+                let cap = select((tag >> 3u) & 3u, (tag >> 1u) & 3u, proj < 0.0);
+                if cap == 3u {
+                    if proj > len2 {
+                        let na = point(base + 8u).xy;
+                        cov = cov && dot(p - na, point(base + 11u).xy - na) <= 0.0;
+                    } else { cov = false; }
+                } else if cap == 2u {
+                    let ov = select(proj - len2, proj, proj < 0.0);
+                    let c = d.x * ab.y - d.y * ab.x;
+                    let r2l = rad * rad * len2;
+                    cov = ov * ov <= r2l && c * c <= r2l;
+                } else if cap == 1u { cov = false; }
+            }
+            if best_d2 < 0.0 || (cov && !best_cov) || (cov == best_cov && d2 < best_d2) {
+                best_cov = cov; best_base = base; best_u = u; best_d2 = d2;
+            }
+        }
+    }
+    let stop_base = best_base - pool[best_base + 6u];
+    let tag = pool[best_base + 7u];
+    let stop_count = tag >> 5u;
+    let last_s = stop_base + (stop_count - 1u) * 6u;
+    let t0 = pf(stop_base);
+    let t1 = pf(last_s);
+    var t = select(select(mix(t0, t1, best_u), t1, best_u >= 1.0), t0, best_u <= 0.0);
+    if (tag & 1u) != 0u && t1 > t0 && best_u > 0.0 && best_u < 1.0 {
+        let f = mix(t0 * t0 * (3.0 - 2.0 * t0), t1 * t1 * (3.0 - 2.0 * t1), best_u);
+        t = clamp(0.5 - sin(asin(clamp(1.0 - 2.0 * f, -1.0, 1.0)) / 3.0), t0, t1);
+    }
+    var lo = 0u;
+    var hi = stop_count;
+    for (var halving = 0u; halving < 32u && lo < hi; halving++) {
+        let mid = lo + ((hi - lo) >> 1u);
+        if pf(stop_base + mid * 6u) <= t { lo = mid + 1u; } else { hi = mid; }
+    }
+    var rgba = srgba(last_s);
+    var flow = pf(last_s + 5u);
+    if lo > 0u && lo < stop_count {
+        let s0 = stop_base + (lo - 1u) * 6u;
+        let s1 = stop_base + lo * 6u;
+        let off0 = pf(s0);
+        let span = pf(s1) - off0;
+        let w = select(0.0, clamp((t - off0) / span, 0.0, 1.0), span > 0.0);
+        rgba = mix(srgba(s0), srgba(s1), w);
+        flow = mix(pf(s0 + 5u), pf(s1 + 5u), w);
+    }
+    let m0 = rich_color(command.color); let m1 = rich_color(command.color + 1u); let m2 = rich_color(command.color + 2u);
+    let lin = vec3<f32>(dot(m0.xyz, rgba.rgb), dot(m1.xyz, rgba.rgb), dot(m2.xyz, rgba.rgb));
+    let a = rgba.a * flow;
+    let premul = vec4<f32>(lin * a, a);
+    if m1.w > 0.5 { return to_perceptual_space(premul, u32(m0.w + 0.5)); }
+    return premul;
+}
+
+fn sample_paint(command: Command, sample_xy: vec2<f32>, world_xy: vec2<f32>) -> vec4<f32> {
     if (command.header & 128u) != 0u { return sample_gradient_pixel(command.color, gradient_records(command.color), sample_xy); }
+    if (command.header & 32u) != 0u { return sample_ink_pixel(command, world_xy); }
     return rich_color(command.color);
 }
 
@@ -503,17 +589,17 @@ fn replay_cut_pixel(
                     if inside_img {
                         cur = over(cur, sample_image_pixel(image_records(cmd.color), sub_texel), 1.0);
                     }
-                } else if kind == 3u {
-                    scov = stroke_point(cmd, cnt, sub_world, scov);
-                    if (cmd.header & 16u) != 0u {
-                        continue;
+                } else {
+                    var cov_cmd = cmd;
+                    if (cmd.header & 32u) != 0u { cov_cmd.start = cmd.start - pool[cmd.start]; }
+                    if kind == 3u {
+                        scov = stroke_point(cov_cmd, cnt, sub_world, scov);
+                        if (cmd.header & 16u) != 0u { continue; }
+                        if scov > 0.0 { cur = over(cur, sample_paint(cmd, sub_texel, sub_world), scov); }
+                        scov = 0.0;
+                    } else if kind == 0u || point_inside(cov_cmd, cnt, kind == 2u, sub_local) {
+                        cur = over(cur, sample_paint(cmd, sub_texel, sub_world), 1.0);
                     }
-                    if scov > 0.0 {
-                        cur = over(cur, sample_paint(cmd, sub_texel), scov);
-                    }
-                    scov = 0.0;
-                } else if kind == 0u || point_inside(cmd, cnt, kind == 2u, sub_local) {
-                    cur = over(cur, sample_paint(cmd, sub_texel), 1.0);
                 }
             }
             accum += cur;
@@ -698,21 +784,29 @@ fn rich(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
             coverage = vec4<f32>(0.0);
             continue;
         }
+        let ink = (command.header & 32u) != 0u;
+        var cov_cmd = command;
+        if ink { cov_cmd.start = command.start - pool[command.start]; }
         if kind == 3u {
-            coverage = stroke(command, count, first, coverage);
+            coverage = stroke(cov_cmd, count, first, coverage);
             if (command.header & 16u) != 0u { continue; }
         } else if kind == 0u {
             coverage = vec4<f32>(1.0);
         } else {
-            coverage = area(command, count, kind == 2u, xy);
+            coverage = area(cov_cmd, count, kind == 2u, xy);
         }
         coverage *= step(vec4<f32>(GRID_STEP), coverage);
-        if (command.header & 128u) != 0u {
-            let records = gradient_records(command.color);
+        let grad = (command.header & 128u) != 0u;
+        if grad || ink {
+            var records: array<Command, 4>;
+            if grad { records = gradient_records(command.color); }
             for (var lane = 0u; lane < 4u; lane++) {
                 var pixel = c0;
                 if coverage.x > 0.0 {
-                    pixel = over(c0, sample_gradient_pixel(command.color, records, texel_f + vec2<f32>(f32(lane) + 0.5, 0.5)), coverage.x);
+                    var paint = vec4<f32>(0.0);
+                    if grad { paint = sample_gradient_pixel(command.color, records, texel_f + vec2<f32>(f32(lane) + 0.5, 0.5)); }
+                    else { paint = sample_ink_pixel(command, first + vec2<f32>(f32(lane), 0.0)); }
+                    pixel = over(c0, paint, coverage.x);
                 }
                 c0 = c1;
                 c1 = c2;

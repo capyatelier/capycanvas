@@ -26,6 +26,7 @@ pub use tree::EncodedText;
 pub(crate) use tree::drawn_bounds;
 pub use erase::{EraseMode, Eraser, Origin, Painted, build_subpath, carry_ink, portion, remap_origin_knots};
 pub use faces::{FaceLine, SealId, VectorFace, vector_face, vector_faces};
+pub use outline::normalize_outline_points;
 pub use plan::{
     BindingId, CutMask, DrawPlan, ImageBinding, ItemEntry, Mask, MaskCache, MaskId, OutlineBudget,
     PlanOp, PlanStep, PlaybackRef, SuffixId, SuffixNode, chain_is_simple, chain_stretch,

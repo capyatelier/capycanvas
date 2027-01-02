@@ -4,10 +4,10 @@ use layer_core::authored::{
     Affine64, Image,
     text::{GradientBox, ImageSampling},
     vector::{
-        Cap, DrawPlan, FillRule, ItemId, Join, Mask, MaskCache, MaskId, OutlineBudget, Paint,
+        Cap, DrawPlan, FillRule, InkProfile, ItemId, Join, Mask, MaskCache, MaskId, OutlineBudget, Paint,
         PaintEntry, PathGeometry, PathItem, PlanOp, Stroke, Style, Subpath, chain_is_simple,
-        chain_stretch, map_rings_through_chain, region, resolve_mapped_mask, resolve_mask,
-        resolve_mask_rings, rings_bounds_opt,
+        chain_stretch, map_rings_through_chain, normalize_outline_points, region,
+        resolve_mapped_mask, resolve_mask, resolve_mask_rings, rings_bounds_opt,
     },
 };
 
@@ -25,9 +25,11 @@ pub(crate) const END: u32 = 5;
 pub(crate) const IMAGE: u32 = 6;
 
 pub(crate) const CONTINUE: u32 = 16;
+pub(crate) const INK_PAINT: u32 = 1 << 5;
 pub(crate) const CUT_NONZERO: u32 = 1 << 5;
 pub(crate) const CUT_EVEN_ODD: u32 = 2 << 5;
 pub(crate) const GRADIENT_PAINT: u32 = 1 << 7;
+pub(crate) fn is_ink_paint(kind: u32) -> bool { (kind & 15) <= STROKE && (kind & INK_PAINT) != 0 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PlannedImage {
@@ -128,7 +130,7 @@ pub(crate) fn derive_into(path: &PathItem, frame: &Frame, out: &mut LevelGeometr
         if is_fill {
             fill_geometry(out, tile_entry, &path.geometry, path.fill_rule, frame, &mut scratch.fill);
         } else if let Some(s) = stroke_ref {
-            self::stroke(out, tile_entry, path, s, frame, scratch);
+            stroke_with_ink(out, tile_entry, tile_start, path, s, frame, scratch);
         }
         if is_grad {
             for tile in &mut out.tiles[tile_start..] {
@@ -136,7 +138,7 @@ pub(crate) fn derive_into(path: &PathItem, frame: &Frame, out: &mut LevelGeometr
             }
         }
     }
-    out.tiles.sort_by_key(|t| (t.tile[1], t.tile[0], t.entry));
+    out.tiles.sort_by_key(|t| (t.tile[1], t.tile[0]));
 }
 
 fn frame_affine(frame: &Frame) -> Affine64 {
@@ -509,14 +511,16 @@ fn derive_plan_range_inner(
                 } else {
                     temp.tiles.clear();
                     temp.words.clear();
+                    temp.has_rich = false;
                     emit_plan_paint(&mut temp, plan, tile_entry, *mask, paint_stroke.as_ref(), opaque_direct, *suffix, frame, &mut scratch, &mut next_edge, &mut mask_cache, &mut budget);
                     if step_only && budget.incomplete {
                         out.incomplete_outline = true;
                         return out;
                     }
+                    out.has_rich |= temp.has_rich;
                     let word_base = out.words.len() as u32;
                     out.words.extend_from_slice(&temp.words);
-                    let tiles: Vec<ItemTile> = temp.tiles.iter().map(|tile| ItemTile { start: if tile.count > 0 { tile.start + word_base } else { tile.start }, ..*tile }).collect();
+                    let tiles: Vec<ItemTile> = temp.tiles.iter().map(|tile| ItemTile { start: if tile.count > 0 || is_ink_paint(tile.kind) { tile.start + word_base } else { tile.start }, ..*tile }).collect();
                     if paint_stroke.is_none() {
                         bin_cache.insert((*mask, *suffix, opaque_direct), tiles.clone());
                     }
@@ -767,7 +771,7 @@ fn emit_plan_paint(
                 geometry.clone(),
                 std::sync::Arc::new(Style::new(vec![PaintEntry::Stroke(st.clone())])),
             );
-            stroke(out, entry, &tmp, st, &op_frame, scratch);
+            stroke_with_ink(out, entry, out.tiles.len(), &tmp, st, &op_frame, scratch);
             return;
         }
         if let Mask::Path { geometry, rule } = plan.mask(mask) {
@@ -836,40 +840,163 @@ fn emit_plan_paint(
     bin_rings(out, entry, FillRule::NonZero, mapped_rings.iter().map(|ring| ring.points.iter().map(|&p| frame.map(p))), frame.clip, &mut scratch.fill);
 }
 
-fn stroke(out: &mut LevelGeometry, entry: u32, path: &PathItem, stroke: &Stroke, frame: &Frame, scratch: &mut Scratch) {
-    if frame.clip[0] >= frame.clip[2] || frame.clip[1] >= frame.clip[3] { return; }
+fn stroke_with_ink(out: &mut LevelGeometry, entry: u32, tile_start: usize, path: &PathItem, stroke: &Stroke, frame: &Frame, scratch: &mut Scratch) {
+    if let Some((color, ink)) = stroke.paint.rgb().zip(stroke.ink_profile.as_deref()) {
+        let mut ink_caps = Vec::new();
+        let cov = self::stroke::<true>(out, entry, path, stroke, frame, scratch, &mut ink_caps);
+        decorate_ink_slice(out, tile_start, cov, &ink_caps, path, stroke, color, ink, frame, scratch);
+    } else {
+        self::stroke::<false>(out, entry, path, stroke, frame, scratch, &mut Vec::new());
+    }
+}
+
+#[inline(always)]
+fn shifted_disk(line: &[([f64; 2], [f64; 2])], i: usize) -> ([f64; 2], f64, f64) {
+    let (p, [left, right]) = line[i];
+    let shift = (left - right) * 0.5;
+    let center = if shift == 0. { p } else {
+        let (before, after) = (line[i.saturating_sub(1)].0, line[(i + 1).min(line.len() - 1)].0);
+        let d = [after[0] - before[0], after[1] - before[1]];
+        let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        if length > 0. { [p[0] + d[1] / length * shift, p[1] - d[0] / length * shift] } else { p }
+    };
+    (center, (left + right) * 0.5, shift.abs())
+}
+
+#[expect(clippy::too_many_arguments, reason = "Ink decoration forwards target geometry, slice start, round coverage info, caps, path, stroke, color, profile, frame and scratch")]
+fn decorate_ink_slice(
+    out: &mut LevelGeometry, tile_start: usize, cov: Option<(u32, u32)>, ink_caps: &[(u32, u32, f64, bool)],
+    path: &PathItem, stroke: &Stroke, color: layer_core::color::RgbColor, ink: &InkProfile, frame: &Frame, scratch: &mut Scratch,
+) {
+    if out.tiles.len() == tile_start { return; }
+    let (dot_ink, space_code, scale, base_reach) = ((color.linear_in(color.space).unwrap_or([0.; 4]), 1.), color.space.shader_code(), frame.max_scale(), stroke.reach());
+    let cap_code = match stroke.cap { Cap::Round => 0u32, Cap::Butt => 1, Cap::Square => 2 };
+    let Scratch { touches, solids, centerline: line, .. } = scratch;
+    let push_stop = |out: &mut LevelGeometry, t: f32, rgba: [f32; 4], flow: f32| {
+        let pos = out.words.len() as u32;
+        out.words.extend_from_slice(&[t, rgba[0], rgba[1], rgba[2], rgba[3], flow].map(f32::to_bits));
+        pos
+    };
+    let mut chords = Vec::new();
+    let (mut cur_seg, mut stops, mut cursor, mut last_stop) = (u32::MAX, &[][..], 0usize, 0u32);
+    let mut add_chord = |out: &mut LevelGeometry, seg: u32, t_b: f64, is_line: bool, caps: u32, a: [f64; 3], b: [f64; 3], reach: f64| {
+        let (stop_pos, stop_count) = if seg == u32::MAX { (push_stop(out, 0., dot_ink.0, dot_ink.1), 1u32) } else {
+            if cur_seg != seg {
+                (cur_seg, stops) = (seg, ink.segment_stops(seg));
+                let s = ink.at(seg, 0.);
+                (last_stop, cursor) = (push_stop(out, 0., s.rgba, s.flow), stops.partition_point(|s| s.t <= 0.));
+            }
+            let (start_pos, mut count) = (last_stop, 1u32);
+            while cursor < stops.len() && f64::from(stops[cursor].t) < t_b {
+                let s = stops[cursor];
+                push_stop(out, s.t, s.rgba, s.flow);
+                (count, cursor) = (count + 1, cursor + 1);
+            }
+            let end = if cursor < stops.len() && f64::from(stops[cursor].t) == t_b { let s = stops[cursor]; cursor += 1; (s.rgba, s.flow) } else { let s = ink.at(seg, t_b); (s.rgba, s.flow) };
+            last_stop = push_stop(out, t_b as f32, end.0, end.1);
+            (start_pos, count + 1)
+        };
+        chords.push((a, b, stop_pos, u32::from(is_line) | (caps << 1) | (stop_count << 5), reach));
+    };
+    if let Some((cov_base, _)) = cov {
+        for &(cap, seg, t_b, is_line) in ink_caps {
+            let [ax, ay, ra, bx, by, rb] = std::array::from_fn(|i| f64::from(f32::from_bits(out.words[(cov_base + cap * 3) as usize + i])));
+            add_chord(out, seg, t_b, is_line, 0, [ax, ay, ra], [bx, by, rb], 0.);
+        }
+    } else {
+        let (local, tol, half, mut seg_base, mut disks, mut ink_params) = (Frame { scale: 1., origin: [0.; 2], transform: Affine64::default(), clip: frame.clip }, TOLERANCE / scale.max(1e-6), stroke.width * 0.5, 0u32, Vec::new(), Vec::new());
+        for subpath in path.geometry.subpaths() {
+            centerline::<true>(subpath, seg_base, stroke, half, &local, tol, line, &mut ink_params);
+            let segs = subpath.segment_count() as u32;
+            seg_base += segs;
+            let mut pts: Vec<_> = line.drain(..).enumerate().map(|(i, (p, w))| (p, w, i.checked_sub(1).map(|k| ink_params[k]))).collect();
+            let (closed, popped) = normalize_outline_points(&mut pts, subpath.closed, |pt| pt.0);
+            if pts.len() == 1 && stroke.cap == Cap::Butt { continue; }
+            line.extend(pts.iter().map(|&(p, w, _)| (p, w)));
+            disks.clear();
+            disks.extend((0..line.len()).map(|i| { let (c, r, sh) = shifted_disk(line, i); let p = frame.map(c); ([p[0], p[1], r * scale], sh) }));
+            if pts.len() == 1 { let (seg, t_b, l) = if segs == 0 { (u32::MAX, 0., false) } else { ink_params[0] }; add_chord(out, seg, t_b, l, cap_code | (cap_code << 2), disks[0].0, disks[0].0, (base_reach + disks[0].1) * scale); continue; }
+            let mut edges: Vec<_> = (0..pts.len() - 1).filter_map(|i| Some((disks[i], disks[i + 1], pts[i + 1].2?))).chain(closed.then(|| popped.and_then(|p| p.2).map(|p| (disks[pts.len() - 1], disks[0], p))).flatten()).filter(|(a, b, _)| a.0[0] as f32 != b.0[0] as f32 || a.0[1] as f32 != b.0[1] as f32).collect();
+            if edges.is_empty() { edges.push((disks[0], disks[0], ink_params[0])); }
+            let open_cap = if closed { 0 } else { cap_code };
+            for (idx, &(a, b, (seg, t_b, is_line))) in edges.iter().enumerate() {
+                let caps = (if idx == 0 { open_cap } else { 3 }) | ((if idx + 1 == edges.len() { open_cap } else { 3 }) << 2);
+                add_chord(out, seg, t_b, is_line, caps, a.0, b.0, (base_reach + a.1.max(b.1)) * scale);
+            }
+        }
+    }
+    let chords_base = out.words.len() as u32;
+    for &(a, b, stop_pos, meta, _) in &chords {
+        let p = out.words.len() as u32;
+        out.words.extend_from_slice(&[(a[0] as f32).to_bits(), (a[1] as f32).to_bits(), (a[2] as f32).to_bits(), (b[0] as f32).to_bits(), (b[1] as f32).to_bits(), (b[2] as f32).to_bits(), p - stop_pos, meta]);
+    }
+    let mut attach = |list: &[([i32; 2], u32)], word_of: &dyn Fn(u32) -> u32| {
+        let mut p_idx = 0usize;
+        for tile in &mut out.tiles[tile_start..] {
+            if (tile.kind & 15) == STROKE && (tile.kind & CONTINUE) != 0 { continue; }
+            let key = (tile.tile[1], tile.tile[0]);
+            while p_idx < list.len() && (list[p_idx].0[1], list[p_idx].0[0]) < key { p_idx += 1; }
+            let (cand_start, mut run_count, mut run_w, mut run_n) = (out.words.len() as u32, 0u32, 0u32, 0u32);
+            while p_idx < list.len() && (list[p_idx].0[1], list[p_idx].0[0]) == key {
+                let w = word_of(list[p_idx].1);
+                if run_n > 0 && run_w + run_n * 8 == w { run_n += 1; } else {
+                    if run_n > 0 { out.words.extend_from_slice(&[cand_start - run_w, run_n]); run_count += 1; }
+                    (run_w, run_n) = (w, 1);
+                }
+                p_idx += 1;
+            }
+            if run_n > 0 { out.words.extend_from_slice(&[cand_start - run_w, run_n]); run_count += 1; }
+            let header_pos = out.words.len() as u32;
+            out.words.extend_from_slice(&[if tile.count > 0 { header_pos - tile.start } else { 0 }, header_pos - cand_start, run_count, space_code]);
+            (tile.start, tile.kind) = (header_pos, tile.kind | INK_PAINT);
+        }
+    };
+    if let Some((_, point_count)) = cov {
+        let mut cap_word = vec![0u32; point_count as usize];
+        for (i, &(cap, ..)) in ink_caps.iter().enumerate() { cap_word[cap as usize] = chords_base + i as u32 * 8; }
+        attach(touches, &|cap| cap_word[cap as usize]);
+    } else {
+        let mut ink_touches = Vec::new();
+        for (i, &(a, b, _, _, reach)) in chords.iter().enumerate() {
+            solids.clear();
+            capsule_tiles(&[a[0], a[1], reach, b[0], b[1], reach].map(|v| (v as f32).to_bits()), chords_base + i as u32 * 8, frame.clip, &mut ink_touches, solids);
+        }
+        ink_touches.sort_unstable_by_key(|(t, w)| (t[1], t[0], *w));
+        attach(&ink_touches, &|w| w);
+    }
+    out.has_rich = true;
+}
+
+fn stroke<const COLLECT: bool>(out: &mut LevelGeometry, entry: u32, path: &PathItem, stroke: &Stroke, frame: &Frame, scratch: &mut Scratch, ink_caps: &mut Vec<(u32, u32, f64, bool)>) -> Option<(u32, u32)> {
+    if frame.clip[0] >= frame.clip[2] || frame.clip[1] >= frame.clip[3] { return None; }
     if stroke.join != Join::Round || stroke.cap != Cap::Round || !frame.transform.is_identity() {
         let outline = path.stroke_outline(stroke, TOLERANCE / frame.max_scale());
         bin_rings(out, entry, FillRule::NonZero, outline.iter().map(|ring| ring.iter().map(|&p| frame.map(p))), frame.clip, &mut scratch.fill);
-        return;
+        return None;
     }
     let half = stroke.width * 0.5 * frame.scale;
     let Scratch { touches, solids, runs, centerline: line, .. } = scratch;
     touches.clear();
     solids.clear();
+    let mut ink_params = Vec::new();
     let base = out.words.len() as u32;
     let mut point = 0u32;
     let mut segment_base = 0u32;
     for subpath in path.geometry.subpaths() {
-        centerline(subpath, segment_base, stroke, half, frame, line);
+        centerline::<COLLECT>(subpath, segment_base, stroke, half, frame, TOLERANCE, line, &mut ink_params);
         segment_base += subpath.segment_count() as u32;
         let first = point;
-        for (i, &(p, [left, right])) in line.iter().enumerate() {
-            let shift = (left - right) * 0.5;
-            let center = if shift == 0. { p } else {
-                let before = line[i.saturating_sub(1)].0;
-                let after = line[(i + 1).min(line.len() - 1)].0;
-                let d = [after[0] - before[0], after[1] - before[1]];
-                let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
-                let normal = if length > 0. { [d[1] / length, -d[0] / length] } else { [0.; 2] };
-                [p[0] + normal[0] * shift, p[1] + normal[1] * shift]
-            };
-            out.words.extend_from_slice(&[(center[0] as f32).to_bits(), (center[1] as f32).to_bits(), (((left + right) * 0.5) as f32).to_bits()]);
+        for i in 0..line.len() {
+            let (center, radius, _) = shifted_disk(line, i);
+            out.words.extend_from_slice(&[(center[0] as f32).to_bits(), (center[1] as f32).to_bits(), (radius as f32).to_bits()]);
             point += 1;
         }
         if line.len() == 1 {
             out.words.extend_from_within(out.words.len() - 3..);
             point += 1;
+            if COLLECT { ink_caps.push((first, u32::MAX, 0., false)); }
+        } else if COLLECT {
+            ink_caps.extend(ink_params.iter().enumerate().map(|(k, &(s, t, l))| (first + k as u32, s, t, l)));
         }
         for capsule in first..point - 1 { capsule_tiles(&out.words[(base + capsule * 3) as usize..], capsule, frame.clip, touches, solids); }
     }
@@ -894,15 +1021,23 @@ fn stroke(out: &mut LevelGeometry, entry: u32, path: &PathItem, stroke: &Stroke,
             out.tiles.push(ItemTile { tile, entry, kind: STROKE | if i < last { CONTINUE } else { 0 }, backdrop: 0, start: base + start * 3, count });
         }
     }
+    Some((base, point))
 }
 
-fn centerline(subpath: &Subpath, segment_base: u32, stroke: &Stroke, half: f64, frame: &Frame, points: &mut Vec<([f64; 2], [f64; 2])>) {
+#[expect(clippy::too_many_arguments, reason = "Centerline walk forwards subpath, segment base, stroke, half width, frame, tolerance and output buffers")]
+fn centerline<const COLLECT: bool>(subpath: &Subpath, segment_base: u32, stroke: &Stroke, half: f64, frame: &Frame, tolerance: f64, points: &mut Vec<([f64; 2], [f64; 2])>, params: &mut Vec<(u32, f64, bool)>) {
     let width = |segment: u32, t: f64| stroke.profile.as_ref().map_or([half; 2], |p| p.at(segment, t).map(|f| f * half));
     points.clear();
     points.push((frame.map(subpath.anchor(0).point()), width(segment_base, 0.)));
+    if COLLECT { params.clear(); }
     for (index, segment) in subpath.segments().enumerate() {
         let global = segment_base + index as u32;
-        stroke.flatten_segment(&segment.map(|p| frame.map(p)), global, TOLERANCE, frame.scale, |p, t| points.push((p, width(global, t))));
+        if COLLECT {
+            let line = segment.is_line();
+            stroke.flatten_segment(&segment.map(|p| frame.map(p)), global, tolerance, frame.scale, |p, t| { points.push((p, width(global, t))); params.push((global, t, line)); });
+        } else {
+            stroke.flatten_segment(&segment.map(|p| frame.map(p)), global, tolerance, frame.scale, |p, t| points.push((p, width(global, t))));
+        }
     }
 }
 

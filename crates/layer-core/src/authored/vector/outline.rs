@@ -125,6 +125,12 @@ fn cap(out: &mut Vec<[f64; 2]>, p: [f64; 2], [left, right]: [f64; 2], outward: [
     }
 }
 
+pub fn normalize_outline_points<T>(points: &mut Vec<T>, closed: bool, point_of: impl Fn(&T) -> [f64; 2]) -> (bool, Option<T>) {
+    points.dedup_by(|a, b| sub(point_of(a), point_of(b)).iter().all(|v| v.abs() < 1e-9));
+    let popped = if closed && points.len() > 2 && sub(point_of(&points[0]), point_of(&points[points.len() - 1])).iter().all(|v| v.abs() < 1e-9) { points.pop() } else { None };
+    (closed && points.len() > 2, popped)
+}
+
 pub(super) fn outline(path: &PathItem, stroke: &Stroke, tolerance: f64) -> Vec<Vec<[f64; 2]>> {
     let half = stroke.width * 0.5;
     let width = |segment: u32, t: f64| stroke.profile.as_ref().map_or([half; 2], |p| p.at(segment, t).map(|f| f * half));
@@ -138,8 +144,7 @@ pub(super) fn outline(path: &PathItem, stroke: &Stroke, tolerance: f64) -> Vec<V
             stroke.flatten_segment(&segment, global, tolerance, 1., |p, t| { let [left, right] = width(global, t); points.push(Point { p, left, right }); });
         }
         base += subpath.segment_count() as u32;
-        points.dedup_by(|a, b| sub(a.p, b.p).iter().all(|v| v.abs() < 1e-9));
-        if subpath.closed && points.len() > 2 && sub(points[0].p, points[points.len() - 1].p).iter().all(|v| v.abs() < 1e-9) { points.pop(); }
+        let (closed, _) = normalize_outline_points(&mut points, subpath.closed, |pt| pt.p);
         if points.len() == 1 {
             if stroke.cap == Cap::Butt { continue; }
             let p = &points[0];
@@ -154,7 +159,6 @@ pub(super) fn outline(path: &PathItem, stroke: &Stroke, tolerance: f64) -> Vec<V
             polygons.push(ring);
             continue;
         }
-        let closed = subpath.closed && points.len() > 2;
         let left = side(&points, closed, stroke, true, tolerance);
         let mut right = side(&points, closed, stroke, false, tolerance);
         right.reverse();

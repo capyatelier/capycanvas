@@ -2278,6 +2278,7 @@ impl Vectors {
         let drawn = self.preview_paths(paths, offset, transform, level, extent, palette);
         let layers: Vec<Layer> = drawn.iter().map(|(geometry, base, colors)| Layer { geometry, base: *base, colors }).collect();
         let mut batch = Batch::default();
+        batch.set_ink_palette(palette);
         batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
     }
@@ -2304,6 +2305,7 @@ impl Vectors {
         let layers: Vec<Layer> = paths.iter().rev().filter_map(|path| self.replacements.get(&(path.id, level)))
             .filter_map(|entry| Some(Layer { geometry: &entry.geometry, base: entry.base?, colors: &entry.colors })).collect();
         let mut batch = Batch::default();
+        batch.set_ink_palette(palette);
         batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
     }

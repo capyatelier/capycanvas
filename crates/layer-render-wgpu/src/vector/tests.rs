@@ -887,6 +887,503 @@ fn plain_colors_inside_a_cut_finish_beside_negative_colors_and_gradient_records(
 }
 
 #[test]
+fn direct_vector_ink_covers_blending_spaces_straights_outlines_jumps_and_crossings() {
+    let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let kernel = Kernel::new(&r.device);
+    pollster::block_on(r.compilation.prepare_all([kernel.pipeline_for(true)])).unwrap();
+
+    let s = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let corners = |pts: &[[f64; 2]], closed| Subpath::new(&pts.iter().copied().map(Anchor::corner).collect::<Vec<_>>(), closed);
+    let ink_entry = |space: RgbSpace, base: [f32; 4], width: f64, cap: Cap, join: Join, profile: Option<WidthProfile>, stops: Vec<InkStop>| {
+        let mut st = Stroke::new(Paint::color(RgbColor::new(space, base).unwrap()), width);
+        st.cap = cap;
+        st.join = join;
+        st.profile = profile.map(Arc::new);
+        st.ink_profile = Some(Arc::new(InkProfile::new(stops).unwrap()));
+        PaintEntry::Stroke(st)
+    };
+    let render = |layers: &[(&LevelGeometry, &[[f32; 4]])], origin: [i64; 2], size: [u32; 2], palette: (RgbSpace, layer_core::BlendSpace), pad_words: u32, limits: Option<(u32, u32)>| -> Vec<[f32; 4]> {
+        let mut pool = Pool::new(64 << 20);
+        if pad_words > 0 {
+            let dummy = Arc::new(LevelGeometry { words: vec![0xdead_beef; pad_words as usize], ..Default::default() });
+            pool.allocate(&dummy).unwrap();
+        }
+        let bases: Vec<u32> = layers.iter().map(|(g, _)| pool.allocate(&Arc::new((*g).clone())).unwrap()).collect();
+        if pad_words > 0 { assert!(bases.iter().all(|&b| b >= pad_words)); }
+        let bl: Vec<Layer> = layers.iter().zip(&bases).map(|((g, c), &base)| Layer { geometry: g, base, colors: c }).collect();
+        let mut batch = Batch::default();
+        batch.set_palette(palette);
+        batch.build(&bl, origin, size);
+        let (output, view) = crate::create_color_target(&r.device, size, "vector ink test");
+        let mut uploads = crate::Uploads::new(&r.device, 1 << 20);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut arena = Arena::default();
+        let buffer = pool.flush(&r.device, &mut encoder, &mut uploads).unwrap();
+        match limits {
+            Some((mc, ms)) => kernel.encode_rich_with_limits(&r.device, &mut encoder, &mut uploads, &mut arena, &batch, &buffer, &view, mc, ms).unwrap(),
+            None => kernel.encode(&r.device, &mut encoder, &mut uploads, &mut arena, &batch, &buffer, &view).unwrap(),
+        }
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::float_pixels(&r, &output)
+    };
+    let lin_srgb = (RgbSpace::Srgb, layer_core::BlendSpace::Linear);
+    let near = |a: [f32; 4], b: [f32; 4], tol: f32, msg: &str| {
+        for i in 0..4 { assert!((a[i] - b[i]).abs() <= tol, "{msg}: got {a:?} expected {b:?}"); }
+    };
+
+    let solid_path = path(
+        vec![corners(&[[139.5, 112.5], [299.5, 112.5]], false)],
+        vec![ink_entry(RgbSpace::Srgb, [1., 0., 0., 1.], 64., Cap::Round, Join::Round, None, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.),
+            s(0, 1., [0., 0., 1., 0.5], 0.),
+        ])],
+        FillRule::NonZero,
+    );
+    let off_origin = [112i64, 80i64];
+    let solid_geo = tiles::derive(&solid_path, &Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 32, 32] });
+    assert!(solid_geo.has_rich && solid_geo.tiles.iter().any(|t| t.kind == (tiles::SOLID | tiles::INK_PAINT) && t.count == 0));
+    let px_solid = render(&[(&solid_geo, &[[1., 0., 0., 1.]])], off_origin, [224, 96], lin_srgb, 137, None);
+    let px_solid_split = render(&[(&solid_geo, &[[1., 0., 0., 1.]])], off_origin, [224, 96], lin_srgb, 137, Some((32, 4096)));
+    assert!(crate::test_support::max_error(&px_solid, &px_solid_split) < 1e-5, "split dispatch matches unsplit");
+    let mid_px = px_solid[(112 - 80) * 224 + (219 - 112)];
+    near(mid_px, [0.1875, 0., 0.1875, 0.375], 2e-3, "red->blue a:1->0.5 flow:1->0 halfway");
+
+    let seam_path = path(
+        vec![corners(&[[20.5, 20.5], [100.5, 20.5], [100.5, 100.5], [20.5, 100.5]], true)],
+        vec![ink_entry(RgbSpace::Srgb, [1., 0., 0., 1.], 12., Cap::Round, Join::Round, None, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.),
+            s(3, 0., [0., 1., 0., 1.], 1.),
+            s(3, 1., [0., 0., 1., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let seam_geo = tiles::derive(&seam_path, &Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 16, 16] });
+    let px_seam = render(&[(&seam_geo, &[[1., 0., 0., 1.]])], [0, 0], [128, 128], lin_srgb, 0, None);
+    near(px_seam[60 * 128 + 20], [0., 0.5, 0.5, 1.], 2e-2, "closed seam midpoint");
+
+    let bg_path = path(vec![corners(&[[0., 0.], [200., 0.], [200., 80.], [0., 80.]], true)], vec![PaintEntry::Fill(Fill { paint: paint([0., 0.8, 0., 1.]), unknown: None })], FillRule::NonZero);
+    let trans_path = path(
+        vec![corners(&[[19.5, 40.5], [179.5, 40.5]], false)],
+        vec![ink_entry(RgbSpace::Srgb, [0., 0., 0., 0.], 16., Cap::Round, Join::Round, None, vec![
+            s(0, 0., [1., 0., 0., 1.], 0.),
+            s(0, 1., [0., 0., 1., 0.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let f200 = Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 16, 8] };
+    let bg_geo = tiles::derive(&bg_path, &f200);
+    let trans_geo = tiles::derive(&trans_path, &f200);
+    let px_trans = render(&[(&bg_geo, &[[0., 0.8, 0., 1.]]), (&trans_geo, &[[0.; 4]])], [0, 0], [200, 80], lin_srgb, 0, None);
+    near(px_trans[40 * 200 + 19], [0., 0.8, 0., 1.], 1e-3, "transparent start over paint");
+    near(px_trans[40 * 200 + 179], [0., 0.8, 0., 1.], 1e-3, "transparent end over paint");
+    near(px_trans[40 * 200 + 99], [0.125, 0.6, 0.125, 1.], 2e-3, "middle peak over paint");
+
+    let p3_path = path(
+        vec![corners(&[[19.5, 40.5], [179.5, 40.5]], false)],
+        vec![ink_entry(RgbSpace::DisplayP3, [1., 0., 0., 1.], 16., Cap::Round, Join::Round, None, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.),
+            s(0, 1., [0., 1., 0., 0.5], 0.5),
+        ])],
+        FillRule::NonZero,
+    );
+    let p3_geo = tiles::derive(&p3_path, &f200);
+    for blend in [layer_core::BlendSpace::Linear, layer_core::BlendSpace::Perceptual] {
+        let px_p3 = render(&[(&p3_geo, &[[1., 0., 0., 1.]])], [0, 0], [200, 80], (RgbSpace::Srgb, blend), 0, None);
+        let m = RgbSpace::DisplayP3.linear_transform(RgbSpace::Srgb);
+        let lin_rgb = [0.5_f64, 0.5, 0.];
+        let conv = [
+            (m[0][0] * lin_rgb[0] + m[0][1] * lin_rgb[1]) as f32,
+            (m[1][0] * lin_rgb[0] + m[1][1] * lin_rgb[1]) as f32,
+            (m[2][0] * lin_rgb[0] + m[2][1] * lin_rgb[1]) as f32,
+        ];
+        let a = 0.75_f32 * 0.75;
+        let expected = blend.composite(RgbSpace::Srgb, [conv[0] * a, conv[1] * a, conv[2] * a, a]);
+        near(px_p3[40 * 200 + 99], expected, 3e-3, "P3 into sRGB");
+    }
+
+    let plain_after = path(
+        vec![corners(&[[19.5, 24.5], [179.5, 24.5]], false)],
+        vec![
+            ink_entry(RgbSpace::Srgb, [1., 0., 0., 1.], 20., Cap::Round, Join::Round, None, vec![
+                s(0, 0., [1., 0., 0., 1.], 1.), s(0, 1., [0., 0., 1., 1.], 1.),
+            ]),
+            stroke(6., Cap::Round, Join::Round, None),
+        ],
+        FillRule::NonZero,
+    );
+    let pa_geo = tiles::derive(&plain_after, &f200);
+    let pa_cols = [[1., 0., 0., 1.], [0.1, 0.2, 0.9, 1.]];
+    let px_pa = render(&[(&pa_geo, &pa_cols)], [0, 0], [200, 80], lin_srgb, 33, None);
+    near(px_pa[24 * 200 + 40], [0.1, 0.2, 0.9, 1.], 1e-3, "plain paint after ink keeps its palette slot");
+    near(px_pa[30 * 200 + 19], [1., 0., 0., 1.], 1e-3, "ink paint beneath plain stroke still renders");
+
+    let straight_stops = vec![s(0, 0., [1., 0., 0., 1.], 1.), s(0, 1., [0., 0., 1., 1.], 1.)];
+    let width_split = WidthProfile::new(vec![WidthKnot::new(0, 0., 0.5, 0.5), WidthKnot::new(0, 0.4, 1., 1.), WidthKnot::new(0, 1., 0.5, 0.5)]).unwrap();
+    for (label, prof) in [("plain straight", None), ("width-split straight", Some(width_split))] {
+        let p = path(
+            vec![corners(&[[19.5, 40.5], [179.5, 40.5]], false)],
+            vec![ink_entry(RgbSpace::Srgb, [1., 0., 0., 1.], 16., Cap::Round, Join::Round, prof, straight_stops.clone())],
+            FillRule::NonZero,
+        );
+        let g = tiles::derive(&p, &f200);
+        let px = render(&[(&g, &[[1., 0., 0., 1.]])], [0, 0], [200, 80], lin_srgb, 0, None);
+        near(px[40 * 200 + 44], [0.75, 0., 0.25, 1.], 2e-3, label);
+    }
+
+    let rev_path = path(
+        vec![corners(&[[179.5, 40.5], [19.5, 40.5]], false)],
+        vec![ink_entry(RgbSpace::Srgb, [1., 0., 0., 1.], 16., Cap::Round, Join::Round, None, straight_stops.clone())],
+        FillRule::NonZero,
+    );
+    let px_rev = render(&[(&tiles::derive(&rev_path, &f200), &[[1., 0., 0., 1.]])], [0, 0], [200, 80], lin_srgb, 0, None);
+    near(px_rev[40 * 200 + 154], [0.75, 0., 0.25, 1.], 2e-3, "reversed straight t=0.25 at 15.625%");
+
+    let unequal = path(
+        vec![corners(&[[20.5, 24.5], [160.5, 24.5]], false), corners(&[[20.5, 36.5], [160.5, 36.5]], false)],
+        vec![ink_entry(
+            RgbSpace::Srgb, [1., 0., 0., 1.], 32., Cap::Round, Join::Round,
+            Some(WidthProfile::new(vec![WidthKnot::new(0, 0., 1., 1.), WidthKnot::new(0, 1., 1., 1.), WidthKnot::new(1, 0., 0.125, 0.125), WidthKnot::new(1, 1., 0.125, 0.125)]).unwrap()),
+            vec![s(0, 0., [1., 0., 0., 1.], 1.), s(0, 1., [1., 0., 0., 1.], 1.), s(1, 0., [0., 0., 1., 1.], 1.), s(1, 1., [0., 0., 1., 1.], 1.)],
+        )],
+        FillRule::NonZero,
+    );
+    let px_uneq = render(&[(&tiles::derive(&unequal, &f200), &[[1., 0., 0., 1.]])], [0, 0], [200, 80], lin_srgb, 0, None);
+    near(px_uneq[32 * 200 + 90], [1., 0., 0., 1.], 1e-3, "wide arm wins outside thin arm radius");
+    near(px_uneq[36 * 200 + 90], [0., 0., 1., 1.], 1e-3, "thin arm wins on its own centerline");
+
+    let miter = path(
+        vec![corners(&[[20.5, 70.5], [90.5, 40.5], [20.5, 10.5]], false)],
+        vec![ink_entry(RgbSpace::Srgb, [1., 0., 0., 1.], 14., Cap::Butt, Join::Miter, None, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.),
+            s(0, 1., [0., 1., 0., 1.], 1.),
+            s(1, 0., [0., 1., 0., 1.], 1.),
+            s(1, 1., [0., 0., 1., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_miter = render(&[(&tiles::derive(&miter, &f200), &[[1., 0., 0., 1.]])], [0, 0], [200, 80], lin_srgb, 0, None);
+    assert!(px_miter[40 * 200 + 104][1] > 0.8 && px_miter[40 * 200 + 104][3] > 0.8, "miter tip gets corner ink via fallback: {:?}", px_miter[40 * 200 + 104]);
+
+    let sparse = path(
+        vec![corners(&[[20.5, 40.5], [70.5, 40.5], [120.5, 40.5], [170.5, 40.5]], false)],
+        vec![ink_entry(RgbSpace::Srgb, [1., 0., 0., 1.], 12., Cap::Round, Join::Round, None, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.),
+            s(2, 1., [0., 0., 1., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_sparse = render(&[(&tiles::derive(&sparse, &f200), &[[1., 0., 0., 1.]])], [0, 0], [200, 80], lin_srgb, 0, None);
+    near(px_sparse[40 * 200 + 95], [0.5, 0., 0.5, 1.], 2e-2, "sparse ramp interpolates segment 1");
+
+    for (cap, expect_dot) in [(Cap::Round, true), (Cap::Square, true), (Cap::Butt, false)] {
+        let dot_and_line = path(
+            vec![corners(&[[24.5, 40.5]], false), corners(&[[60.5, 40.5], [160.5, 40.5]], false)],
+            vec![ink_entry(RgbSpace::Srgb, [0., 1., 0., 1.], 16., cap, Join::Round, None, vec![
+                s(0, 0., [1., 0., 0., 1.], 1.),
+                s(0, 1., [0., 0., 1., 1.], 1.),
+            ])],
+            FillRule::NonZero,
+        );
+        let px_dot = render(&[(&tiles::derive(&dot_and_line, &f200), &[[0., 1., 0., 1.]])], [0, 0], [200, 80], lin_srgb, 0, None);
+        if expect_dot { near(px_dot[40 * 200 + 24], [0., 1., 0., 1.], 1e-3, "open dot uses base color at unit flow"); }
+        else { near(px_dot[40 * 200 + 24], [0.; 4], 1e-3, "Butt omits open dot"); }
+        near(px_dot[40 * 200 + 62], [1., 0., 0., 1.], 0.1, "open dot consumes no segment");
+        near(px_dot[40 * 200 + 158], [0., 0., 1., 1.], 0.1, "line ends blue");
+    }
+
+    let jump = path(
+        vec![corners(&[[20.5, 40.5], [100.5, 40.5], [180.5, 40.5]], false)],
+        vec![ink_entry(RgbSpace::Srgb, [1., 0., 0., 1.], 16., Cap::Round, Join::Round, None, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.),
+            s(0, 0.5, [1., 0., 0., 1.], 1.),
+            s(0, 0.5_f32.next_up(), [0., 1., 0., 1.], 1.),
+            s(0, 1., [0., 1., 0., 1.], 1.),
+            s(1, 0., [0., 0., 1., 1.], 1.),
+            s(1, 1., [0., 0., 1., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_jump = render(&[(&tiles::derive(&jump, &f200), &[[1., 0., 0., 1.]])], [0, 0], [200, 80], lin_srgb, 0, None);
+    near(px_jump[40 * 200 + 58], [1., 0., 0., 1.], 1e-3, "before close-stop jump is red");
+    near(px_jump[40 * 200 + 63], [0., 1., 0., 1.], 1e-3, "after close-stop jump is green");
+    near(px_jump[40 * 200 + 98], [0., 1., 0., 1.], 1e-3, "before join jump is green");
+    near(px_jump[40 * 200 + 103], [0., 0., 1., 1.], 1e-3, "after join jump is blue");
+
+    let cross = path(
+        vec![corners(&[[8.5, 32.25], [56.5, 32.25]], false), corners(&[[32.5, 8.5], [32.5, 56.5]], false)],
+        vec![ink_entry(RgbSpace::Srgb, [1., 0., 0., 0.5], 16., Cap::Round, Join::Round, None, vec![
+            s(0, 0., [1., 0., 0., 0.5], 1.), s(0, 1., [1., 0., 0., 0.5], 1.),
+            s(1, 0., [0., 0., 1., 0.5], 1.), s(1, 1., [0., 0., 1., 0.5], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_cross = render(&[(&tiles::derive(&cross, &Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 4, 4] }), &[[0.5, 0., 0., 0.5]])], [0, 0], [64, 64], lin_srgb, 0, None);
+    near(px_cross[32 * 64 + 32], [0., 0., 0.5, 0.5], 1e-3, "quarter-pixel closer blue arm at full coverage keeps half alpha");
+    near(px_cross[32 * 64 + 28], [0.5, 0., 0., 0.5], 1e-3, "overlapping red arm at full coverage keeps half alpha");
+}
+
+#[test]
+fn direct_vector_ink_compact_stops_open_caps_and_paint_order() {
+    use layer_core::authored::text::{Gradient, GradientBox, GradientKind, GradientMix, GradientSpread};
+    use layer_core::authored::vector::{InkProfile, InkStop};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::BlendSpace;
+
+    let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let kernel = Kernel::new(&r.device);
+    pollster::block_on(r.compilation.prepare_all([kernel.pipeline_for(true)])).unwrap();
+
+    let s = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let corners = |pts: &[[f64; 2]], closed| Subpath::new(&pts.iter().copied().map(Anchor::corner).collect::<Vec<_>>(), closed);
+    let ink_entry = |rgba: [f32; 4], width: f64, cap: Cap, join: Join, stops: Vec<InkStop>| {
+        let mut st = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, rgba).unwrap()), width);
+        st.cap = cap;
+        st.join = join;
+        st.ink_profile = Some(Arc::new(InkProfile::new(stops).unwrap()));
+        PaintEntry::Stroke(st)
+    };
+    let render_with_pool = |g: &LevelGeometry, cols: &[[f32; 4]], size: [u32; 2], pool_bytes: u64| -> Vec<[f32; 4]> {
+        let mut pool = Pool::new(pool_bytes);
+        let base = pool.allocate(&Arc::new(g.clone())).expect("fits in pool");
+        let mut batch = Batch::default();
+        batch.set_ink_palette((RgbSpace::Srgb, BlendSpace::Linear));
+        batch.build(&[Layer { geometry: g, base, colors: cols }], [0, 0], size);
+        let (output, view) = crate::create_color_target(&r.device, size, "ink fix test");
+        let mut uploads = crate::Uploads::new(&r.device, 1 << 20);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut arena = Arena::default();
+        let buffer = pool.flush(&r.device, &mut encoder, &mut uploads).unwrap();
+        kernel.encode(&r.device, &mut encoder, &mut uploads, &mut arena, &batch, &buffer, &view).unwrap();
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::float_pixels(&r, &output)
+    };
+    let near = |got: [f32; 4], want: [f32; 4], tol: f32, msg: &str| {
+        for i in 0..4 { assert!((got[i] - want[i]).abs() <= tol, "{msg}[{i}]: got {got:?}, want {want:?}"); }
+    };
+
+    let f_wide = Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 14, 9] };
+    let alt_stops = |n: usize| -> Vec<InkStop> {
+        (0..=n).map(|i| s(0, i as f32 / n as f32, if i % 2 == 0 { [1., 0., 0., 1.] } else { [0., 0., 1., 1.] }, 1.)).collect()
+    };
+    let wide = |stops: Vec<InkStop>| path(
+        vec![corners(&[[20.5, 64.5], [180.5, 64.5]], false)],
+        vec![ink_entry([1., 0., 0., 1.], 96., Cap::Round, Join::Round, stops)],
+        FillRule::NonZero,
+    );
+    let g16 = tiles::derive(&wide(alt_stops(16)), &f_wide);
+    let g510 = tiles::derive(&wide(alt_stops(510)), &f_wide);
+    assert_eq!(g510.words.len() - g16.words.len(), (510 - 16) * 6, "words grow with stops alone, not tiles * stops");
+    assert!(g510.tiles.iter().any(|t| (t.kind & 15) == tiles::SOLID && tiles::is_ink_paint(t.kind)));
+    let px_many = render_with_pool(&g510, &[[1., 0., 0., 1.]], [200, 128], 64 << 10);
+    near(px_many[64 * 200 + 20], [1., 0., 0., 1.], 1e-3, "510-stop line starts red in 64 KiB pool");
+    near(px_many[64 * 200 + 100], [0., 0., 1., 1.], 1e-3, "510-stop line midpoint stop 255 is blue");
+    near(px_many[64 * 200 + 180], [1., 0., 0., 1.], 1e-3, "510-stop line ends red in 64 KiB pool");
+
+    let pts16: Vec<[f64; 2]> = (0..=16).map(|i| [20.5 + i as f64 * 10., 64.5]).collect();
+    let multi = path(
+        vec![corners(&pts16, false)],
+        vec![ink_entry([1., 0., 0., 1.], 96., Cap::Round, Join::Round, vec![s(0, 0., [1., 0., 0., 1.], 1.), s(15, 1., [0., 0., 1., 1.], 1.)])],
+        FillRule::NonZero,
+    );
+    let g_multi = tiles::derive(&multi, &f_wide);
+    assert!(g_multi.tiles.iter().all(|t| !tiles::is_ink_paint(t.kind) || g_multi.words[t.start as usize + 2] == 1), "consecutive segments collapse to one run per tile");
+
+    let f80 = Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 5, 5] };
+    for red_flow in [1.0f32, 0.0] {
+        for (label, red_pts, blue_seg) in [
+            ("single butt", vec![[8.5, 32.5], [32.5, 32.5]], 1u32),
+            ("short last butt", vec![[8.5, 32.5], [31.5, 32.5], [32.5, 32.5]], 2),
+            ("duplicate last butt", vec![[8.5, 32.5], [32.5, 32.5], [32.5, 32.5]], 2),
+        ] {
+            let mut stops = vec![s(0, 0., [1., 0., 0., 1.], red_flow), s(blue_seg - 1, 1., [1., 0., 0., 1.], red_flow)];
+            stops.extend([s(blue_seg, 0., [0., 0., 1., 1.], 1.), s(blue_seg, 1., [0., 0., 1., 1.], 1.)]);
+            let butt = path(
+                vec![corners(&red_pts, false), corners(&[[8.5, 38.5], [64.5, 38.5]], false)],
+                vec![ink_entry([1., 0., 0., 1.], 20., Cap::Butt, Join::Round, stops)],
+                FillRule::NonZero,
+            );
+            let px_butt = render_with_pool(&tiles::derive(&butt, &f80), &[[1., 0., 0., 1.]], [80, 80], 1 << 20);
+            near(px_butt[32 * 80 + 34], [0., 0., 1., 1.], 1e-3, label);
+            near(px_butt[32 * 80 + 20], [red_flow, 0., 0., red_flow], 1e-3, label);
+        }
+    }
+
+    let curved_end = Subpath::new(&[
+        Anchor::new([8.5, 32.5], [0., 0.], [8., -6.], layer_core::authored::vector::AnchorKind::CORNER),
+        Anchor::new([32.5, 32.5], [-8., 0.], [0., 0.], layer_core::authored::vector::AnchorKind::CORNER),
+    ], false);
+    let butt_curve = path(
+        vec![curved_end, corners(&[[8.5, 38.5], [64.5, 38.5]], false)],
+        vec![ink_entry([1., 0., 0., 1.], 20., Cap::Butt, Join::Round, vec![
+            s(0, 0., [1., 0., 0., 1.], 0.), s(0, 1., [1., 0., 0., 1.], 0.),
+            s(1, 0., [0., 0., 1., 1.], 1.), s(1, 1., [0., 0., 1., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_bc = render_with_pool(&tiles::derive(&butt_curve, &f80), &[[1., 0., 0., 1.]], [80, 80], 1 << 20);
+    near(px_bc[32 * 80 + 34], [0., 0., 1., 1.], 1e-3, "curved Butt end does not cut a hole in blue arm");
+
+    let arch = Subpath::new(&[
+        Anchor::new([10.5, 50.5], [0., 0.], [10., -32.], layer_core::authored::vector::AnchorKind::CORNER),
+        Anchor::new([70.5, 50.5], [-10., -32.], [0., 0.], layer_core::authored::vector::AnchorKind::CORNER),
+    ], false);
+    let smooth_cross = path(
+        vec![arch, corners(&[[8.5, 18.5], [72.5, 18.5]], false)],
+        vec![ink_entry([1., 0., 0., 1.], 20., Cap::Butt, Join::Round, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.), s(0, 1., [1., 0., 0., 1.], 1.),
+            s(1, 0., [0., 0., 1., 1.], 1.), s(1, 1., [0., 0., 1., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_arch = render_with_pool(&tiles::derive(&smooth_cross, &f80), &[[1., 0., 0., 1.]], [80, 80], 1 << 20);
+    for step in 30..=70 {
+        let t = step as f64 / 100.;
+        let u = 1. - t;
+        let cx = u.powi(3) * 10.5 + 3. * u * u * t * 20.5 + 3. * u * t * t * 60.5 + t.powi(3) * 70.5;
+        let cy = u.powi(3) * 50.5 + 3. * u * u * t * 18.5 + 3. * u * t * t * 18.5 + t.powi(3) * 50.5;
+        let (x, y) = (cx.round() as usize, (cy - 3.).round() as usize);
+        near(px_arch[y * 80 + x], [1., 0., 0., 1.], 1e-3, "outer side of smooth curve keeps red without blue rays");
+    }
+
+    let square = path(
+        vec![corners(&[[8.5, 32.5], [32.5, 32.5]], false), corners(&[[8.5, 38.5], [64.5, 38.5]], false)],
+        vec![ink_entry([1., 0., 0., 1.], 20., Cap::Square, Join::Round, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.), s(0, 1., [1., 0., 0., 1.], 1.),
+            s(1, 0., [0., 0., 1., 1.], 1.), s(1, 1., [0., 0., 1., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_sq = render_with_pool(&tiles::derive(&square, &f80), &[[1., 0., 0., 1.]], [80, 80], 1 << 20);
+    near(px_sq[32 * 80 + 34], [1., 0., 0., 1.], 1e-3, "inside Square extension keeps closer red arm");
+    near(px_sq[23 * 80 + 41], [1., 0., 0., 1.], 1e-3, "Square cap corner stays covered by red");
+    near(px_sq[32 * 80 + 44], [0., 0., 1., 1.], 1e-3, "past Square extension takes blue arm");
+
+    let closed_butt = path(
+        vec![corners(&[[20.5, 20.5], [60.5, 20.5], [60.5, 60.5], [20.5, 60.5]], true)],
+        vec![ink_entry([1., 0., 0., 1.], 14., Cap::Butt, Join::Miter, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.), s(0, 1., [1., 0., 0., 1.], 1.),
+            s(1, 0., [0., 1., 0., 1.], 1.), s(1, 1., [0., 1., 0., 1.], 1.),
+            s(2, 0., [0., 0., 1., 1.], 1.), s(2, 1., [0., 0., 1., 1.], 1.),
+            s(3, 0., [1., 1., 0., 1.], 1.), s(3, 1., [1., 1., 0., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_cl = render_with_pool(&tiles::derive(&closed_butt, &f80), &[[1., 0., 0., 1.]], [80, 80], 1 << 20);
+    assert!(px_cl[16 * 80 + 16][3] > 0.99 && px_cl[16 * 80 + 16][0] > 0.9, "closed seam miter corner keeps ink");
+    let closed_round_join = path(
+        vec![corners(&[[20.5, 20.5], [60.5, 20.5], [60.5, 60.5], [20.5, 60.5]], true), corners(&[[8.5, 16.5], [40.5, 16.5]], false)],
+        vec![ink_entry([1., 0., 0., 1.], 14., Cap::Butt, Join::Round, vec![
+            s(0, 0., [1., 0., 0., 1.], 1.), s(3, 1., [1., 0., 0., 1.], 1.),
+            s(4, 0., [0., 0., 1., 1.], 1.), s(4, 1., [0., 0., 1., 1.], 1.),
+        ])],
+        FillRule::NonZero,
+    );
+    let px_cr = render_with_pool(&tiles::derive(&closed_round_join, &f80), &[[1., 0., 0., 1.]], [80, 80], 1 << 20);
+    near(px_cr[19 * 80 + 18], [1., 0., 0., 1.], 1e-3, "closed seam disk stays covered over crossing blue arm");
+
+    let blue = RgbColor::new(RgbSpace::Srgb, [0., 0., 1., 1.]).unwrap();
+    let grad = Arc::new(Gradient {
+        kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Linear,
+        box_mode: GradientBox::Item,
+        transform: Default::default(),
+        stops: [(0., blue), (1., blue)].into(),
+    });
+    let mut grad_st = Stroke::new(Paint::Gradient { gradient: grad, unknown: None }, 8.);
+    grad_st.cap = Cap::Round;
+    grad_st.join = Join::Round;
+    let ordered = path(
+        vec![corners(&[[20.5, 20.5], [100.5, 20.5], [100.5, 60.5], [20.5, 60.5]], true)],
+        vec![
+            PaintEntry::Fill(Fill { paint: paint([0., 1., 0., 1.]), unknown: None }),
+            ink_entry([1., 0., 0., 1.], 24., Cap::Round, Join::Round, vec![
+                s(0, 0., [1., 0., 0., 1.], 1.), s(3, 1., [1., 0., 0., 1.], 1.),
+            ]),
+            PaintEntry::Stroke(grad_st),
+        ],
+        FillRule::NonZero,
+    );
+    let f128 = Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 8, 5] };
+    let px_ord = render_with_pool(&tiles::derive(&ordered, &f128), &[[0., 1., 0., 1.], [1., 0., 0., 1.], [0.; 4]], [128, 80], 1 << 20);
+    near(px_ord[40 * 128 + 60], [0., 1., 0., 1.], 1e-3, "fill stays underneath");
+    near(px_ord[13 * 128 + 60], [1., 0., 0., 1.], 1e-3, "marked stroke sits above fill");
+    near(px_ord[20 * 128 + 60], [0., 0., 1., 1.], 1e-3, "gradient stroke sits above marked stroke");
+}
+
+#[test]
+fn direct_vector_ink_matches_outline_dedup_and_two_point_closed_line() {
+    use layer_core::authored::vector::{InkProfile, InkStop, WidthKnot, WidthProfile};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::BlendSpace;
+
+    let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let kernel = Kernel::new(&r.device);
+    pollster::block_on(r.compilation.prepare_all([kernel.pipeline_for(true)])).unwrap();
+
+    let s = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let corners = |pts: &[[f64; 2]], closed| Subpath::new(&pts.iter().copied().map(Anchor::corner).collect::<Vec<_>>(), closed);
+    let render = |g: &LevelGeometry| -> Vec<[f32; 4]> {
+        let mut pool = Pool::new(1 << 20);
+        let base = pool.allocate(&Arc::new(g.clone())).unwrap();
+        let mut batch = Batch::default();
+        batch.set_ink_palette((RgbSpace::Srgb, BlendSpace::Linear));
+        batch.build(&[Layer { geometry: g, base, colors: &[[1., 0., 0., 1.]] }], [0, 0], [80, 80]);
+        let (output, view) = crate::create_color_target(&r.device, [80, 80], "ink outline dedup test");
+        let mut uploads = crate::Uploads::new(&r.device, 1 << 20);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut arena = Arena::default();
+        let buffer = pool.flush(&r.device, &mut encoder, &mut uploads).unwrap();
+        kernel.encode(&r.device, &mut encoder, &mut uploads, &mut arena, &batch, &buffer, &view).unwrap();
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::float_pixels(&r, &output)
+    };
+    let near = |got: [f32; 4], want: [f32; 4], tol: f32, msg: &str| {
+        for i in 0..4 { assert!((got[i] - want[i]).abs() <= tol, "{msg}[{i}]: got {got:?}, want {want:?}"); }
+    };
+    let f80 = Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 5, 5] };
+
+    let mut st1 = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap()), 20.);
+    st1.cap = Cap::Butt;
+    st1.join = Join::Round;
+    st1.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        s(0, 0., [1., 0., 0., 1.], 0.), s(1, 1., [1., 0., 0., 1.], 0.),
+        s(2, 0., [0., 0., 1., 1.], 1.), s(2, 1., [0., 0., 1., 1.], 1.),
+    ]).unwrap()));
+    let closed_two = path(
+        vec![corners(&[[8.5, 32.5], [32.5, 32.5]], true), corners(&[[8.5, 38.5], [64.5, 38.5]], false)],
+        vec![PaintEntry::Stroke(st1)],
+        FillRule::NonZero,
+    );
+    let px1 = render(&tiles::derive(&closed_two, &f80));
+    near(px1[32 * 80 + 34], [0., 0., 1., 1.], 1e-3, "closed two-point Butt line stays open so (34.5,32.5) is blue");
+
+    let mut st2 = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap()), 20.);
+    st2.cap = Cap::Butt;
+    st2.join = Join::Round;
+    st2.profile = Some(Arc::new(WidthProfile::new(vec![
+        WidthKnot::new(0, 0., 0.2, 0.2),
+        WidthKnot::new(0, 1., 1., 1.),
+        WidthKnot::new(1, 0., 1., 1.),
+        WidthKnot::new(2, 1., 1., 1.),
+    ]).unwrap()));
+    st2.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        s(0, 0., [1., 0., 0., 1.], 1.), s(1, 1., [1., 0., 0., 1.], 1.),
+        s(2, 0., [0., 0., 1., 1.], 1.), s(2, 1., [0., 0., 1., 1.], 1.),
+    ]).unwrap()));
+    let dup_start = path(
+        vec![corners(&[[8.5, 32.5], [8.5, 32.5], [32.5, 32.5]], false), corners(&[[8.5, 44.5], [64.5, 44.5]], false)],
+        vec![PaintEntry::Stroke(st2)],
+        FillRule::NonZero,
+    );
+    let px2 = render(&tiles::derive(&dup_start, &f80));
+    near(px2[37 * 80 + 11], [0., 0., 1., 1.], 1e-3, "duplicate start keeps first width factor so (11.5,37.5) is blue");
+}
+
+#[test]
 #[ignore = "writes SPIR-V of the vector coverage kernel for the Mali Offline Compiler"]
 fn coverage_kernel_spirv() {
     let out = std::env::var("CAPY_KERNEL_SPIRV").expect("CAPY_KERNEL_SPIRV names the output file");

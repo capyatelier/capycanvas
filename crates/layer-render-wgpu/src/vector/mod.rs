@@ -108,6 +108,7 @@ pub(crate) struct Batch {
     rich: bool,
     space: layer_core::color::RgbSpace,
     perceptual: bool,
+    ink_palette: Option<(layer_core::color::RgbSpace, bool)>,
     pub size: [u32; 2],
     pub origin: [i64; 2],
 }
@@ -117,6 +118,9 @@ impl Batch {
     pub fn set_palette(&mut self, palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
         self.space = palette.0;
         self.perceptual = palette.1 == layer_core::BlendSpace::Perceptual;
+    }
+    pub fn set_ink_palette(&mut self, palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
+        self.ink_palette = Some((palette.0, palette.1 == layer_core::BlendSpace::Perceptual));
     }
     pub fn build(&mut self, layers: &[Layer], origin: [i64; 2], size: [u32; 2]) { self.build_within(layers, origin, size, None) }
     pub fn build_within(&mut self, layers: &[Layer], origin: [i64; 2], size: [u32; 2], mask: Option<&[bool]>) {
@@ -179,11 +183,12 @@ impl Batch {
             self.starts.push(next);
         }
         self.commands.resize(self.starts[count] as usize, [0; 4]);
+        let (ink_space, ink_perceptual) = self.ink_palette.unwrap_or((self.space, self.perceptual));
+        let mut ink_spaces: [Option<u32>; 4] = [None; 4];
         let mut reference = 0u32;
         for layer in layers {
-            let palette = self.colors.len() as u32;
+            let mut palette: Option<u32> = None;
             let image_base = self.images.len() as u32;
-            let mut used = false;
             let mut used_images = false;
             let mut used_gradients: HashMap<u32, u32> = HashMap::new();
             for tile in layer.geometry.tile_range(t0[1]..t1[1], t0[0]..t1[0]) {
@@ -203,16 +208,28 @@ impl Batch {
                         self.gradients.push(layer.geometry.gradients[tile.entry as usize].clone());
                         self.gradients.len() as u32 - 1
                     })
+                } else if tiles::is_ink_paint(tile.kind) {
+                    let src_code = layer.geometry.words[tile.start as usize + 3].min(3) as usize;
+                    *ink_spaces[src_code].get_or_insert_with(|| {
+                        let base = self.colors.len() as u32;
+                        let m = layer_core::color::RgbSpace::ALL[src_code].linear_transform(ink_space);
+                        let dst = ink_space.shader_code() as f32;
+                        let perc = if ink_perceptual { 1. } else { 0. };
+                        self.colors.push([m[0][0] as f32, m[0][1] as f32, m[0][2] as f32, dst]);
+                        self.colors.push([m[1][0] as f32, m[1][1] as f32, m[1][2] as f32, perc]);
+                        self.colors.push([m[2][0] as f32, m[2][1] as f32, m[2][2] as f32, 0.]);
+                        base
+                    })
                 } else if kind == BEGIN || kind == END {
                     tile.entry
                 } else {
-                    used = true;
-                    palette + tile.entry
+                    *palette.get_or_insert_with(|| {
+                        let base = self.colors.len() as u32;
+                        self.colors.extend_from_slice(layer.colors);
+                        base
+                    }) + tile.entry
                 };
                 self.commands[at] = command(tile, layer.base, color);
-            }
-            if used {
-                self.colors.extend_from_slice(layer.colors);
             }
             if used_images {
                 for img in &layer.geometry.images {
@@ -244,7 +261,7 @@ fn command(tile: &ItemTile, base: u32, color: u32) -> [u32; 4] {
     if kind == BEGIN {
         return [BEGIN, 0, 0, 0];
     }
-    let start = if tile.count > 0 { base + tile.start } else { 0 };
+    let start = if tile.count > 0 || tiles::is_ink_paint(tile.kind) { base + tile.start } else { 0 };
     [tile.kind | (tile.count << 8), start, tile.backdrop as u32, color]
 }
 

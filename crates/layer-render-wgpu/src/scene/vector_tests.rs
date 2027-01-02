@@ -4042,28 +4042,70 @@ fn only_a_gradient_waits_for_the_rich_pipeline_behind_the_earlier_picture() {
         mix: GradientMix::Linear, transform: Default::default(), stops: stops.into() };
     path.style = Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::Gradient { gradient: Arc::new(gradient), unknown: None }, unknown: None })]));
     editor.perform(plain.vector_object_edit(layer, VectorObject::from_records(vec![Record::Path(path)])).unwrap()).unwrap();
-    let rich = editor.document();
+    let rich_grad = editor.document().clone();
+
+    let mut ink_stroke = Stroke::new(paint([1., 0., 0., 1.]), 48.);
+    ink_stroke.cap = Cap::Round;
+    ink_stroke.join = Join::Round;
+    ink_stroke.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        InkStop { segment: 0, t: 0., rgba: [1., 0., 0., 1.], flow: 1. },
+        InkStop { segment: 0, t: 1., rgba: [0., 0., 1., 1.], flow: 1. },
+    ]).unwrap()));
+    let marked_path = PathItem::new(
+        ItemId(1),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&[[776., 32.], [824., 32.]].map(Anchor::corner), false)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Stroke(ink_stroke)])),
+    );
+    editor.perform(editor.document().vector_object_edit(layer, VectorObject::from_records(vec![Record::Path(marked_path.clone())])).unwrap()).unwrap();
+    let rich_ink = editor.document().clone();
+
     let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    for first in [&plain, rich] {
-        let mut r = crate::test_support::staged_renderer(&reference, Default::default());
-        r.shader_idle(true, false);
-        crate::test_support::start_up(&mut r, first, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false);
-        let earlier = std::ptr::eq(first, &plain).then(|| { submit_ready(&mut r, packet(plain.scene(), extent)); display(&r) });
-        assert!(!r.scene_pipelines.vector.pipeline_for(true).ready(), "plain paths and an opening drawing never require the rich pipeline");
-        let frame = packet(rich.scene(), extent);
-        let held = r.compilation.batch();
-        for _ in 0..20 {
-            r.poll_pending(frame.view).unwrap();
-            if let std::task::Poll::Ready(result) = r.submit_when_ready(frame, None) { result.unwrap(); }
-            r.wait_idle().unwrap();
-            assert_eq!(r.presentation.showing.then(|| display(&r)), earlier);
+    for rich in [&rich_grad, &rich_ink] {
+        for first in [&plain, rich] {
+            let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+            r.shader_idle(true, false);
+            crate::test_support::start_up(&mut r, first, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false);
+            let earlier = std::ptr::eq(first, &plain).then(|| { submit_ready(&mut r, packet(plain.scene(), extent)); display(&r) });
+            assert!(!r.scene_pipelines.vector.pipeline_for(true).ready(), "plain paths and an opening drawing never require the rich pipeline");
+            let frame = packet(rich.scene(), extent);
+            let held = r.compilation.batch();
+            for _ in 0..20 {
+                r.poll_pending(frame.view).unwrap();
+                if let std::task::Poll::Ready(result) = r.submit_when_ready(frame, None) { result.unwrap(); }
+                r.wait_idle().unwrap();
+                assert_eq!(r.presentation.showing.then(|| display(&r)), earlier);
+            }
+            assert_eq!(crate::compile::tests::demands(&r.compilation, startup::DOCUMENT), [r.scene_pipelines.vector.pipeline_for(true).identity()].into());
+            drop(held);
+            submit_ready(&mut r, frame);
+            let pixels = display(&r);
+            assert!(r.showing_whole_drawing() && pixels[32 * 1024 + 780][0] > 0.8 && pixels[32 * 1024 + 820][2] > 0.8);
         }
-        assert_eq!(crate::compile::tests::demands(&r.compilation, startup::DOCUMENT), [r.scene_pipelines.vector.pipeline_for(true).identity()].into());
-        drop(held);
-        submit_ready(&mut r, frame);
-        let pixels = display(&r);
-        assert!(r.showing_whole_drawing() && pixels[32 * 1024 + 780][0] > 0.8 && pixels[32 * 1024 + 820][2] > 0.8);
     }
+
+    let mut r = crate::test_support::staged_renderer(&reference, Default::default());
+    r.shader_idle(true, false);
+    crate::test_support::start_up(&mut r, &plain, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false);
+    let frame = FramePacket { composite_all: false, ..packet(plain.scene(), extent) };
+    submit_ready(&mut r, packet(plain.scene(), extent));
+    let items: Arc<std::collections::BTreeSet<ItemId>> = Arc::new([ItemId(1)].into_iter().collect());
+    r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items, transform: translation([0.; 2]) }));
+    submit_ready(&mut r, frame);
+    assert!(!r.scene_pipelines.vector.pipeline_for(true).ready());
+    r.set_vector_motion_paths(Some(Arc::from([marked_path])));
+    let held = r.compilation.batch();
+    for _ in 0..20 {
+        r.poll_pending(frame.view).unwrap();
+        if let std::task::Poll::Ready(result) = r.submit_when_ready(frame, None) { result.unwrap(); }
+        r.wait_idle().unwrap();
+        assert!(!r.scene_pipelines.vector.pipeline_for(true).ready());
+    }
+    assert_eq!(crate::compile::tests::demands(&r.compilation, startup::DOCUMENT), [r.scene_pipelines.vector.pipeline_for(true).identity()].into());
+    drop(held);
+    submit_ready(&mut r, frame);
+    let shown = presented(&r, frame.view);
+    let px = |x: usize| &shown[(32 * 1024 + x) * 4..(32 * 1024 + x) * 4 + 4];
+    assert!(px(775)[0] > 240 && px(775)[2] < 20 && px(825)[2] > 240 && px(825)[0] < 20);
 }
 
 #[test]
@@ -5648,4 +5690,148 @@ fn ink_profile_invalidates_outline_reuse_and_preview_damage() {
     assert!(path_damage([0.; 2], Affine64::default(), &plain_r, &marked).is_none());
     assert!(path_damage([0.; 2], Affine64::default(), &marked, &marked_flow).is_none());
     assert!(path_damage([0.; 2], Affine64::default(), &marked, &marked_same).is_some());
+}
+
+#[test]
+fn marked_vector_ink_invalidates_incremental_previews_replacements_and_undo() {
+    use layer_core::color::RgbSpace;
+    let extent = [640u32, 160u32];
+    let s = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let geo = Arc::new(PathGeometry::new(vec![Subpath::new(&[[24., 80.], [200., 80.], [380., 80.], [600., 80.]].map(Anchor::corner), false)]).unwrap());
+    let mk_path = |space: RgbSpace, base: [f32; 4], width: f64, stops: Option<Vec<InkStop>>| {
+        let mut st = Stroke::new(Paint::color(RgbColor::new(space, base).unwrap()), width);
+        st.cap = Cap::Round;
+        st.join = Join::Round;
+        st.ink_profile = stops.map(|v| Arc::new(InkProfile::new(v).unwrap()));
+        PathItem::new(ItemId(1), geo.clone(), Arc::new(Style::new(vec![PaintEntry::Stroke(st)])))
+    };
+
+    let plain_p = mk_path(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.], 24., None);
+    let base_stops = vec![
+        s(0, 0., [1., 0., 0., 1.], 1.),
+        s(0, 0.5, [0.5, 0.5, 0., 1.], 1.),
+        s(0, 1., [0., 1., 0., 1.], 1.),
+        s(1, 0., [0., 0., 1., 1.], 1.),
+        s(1, 1., [0., 0., 1., 1.], 1.),
+    ];
+    let marked_p = mk_path(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.], 24., Some(base_stops.clone()));
+    let distant_p = mk_path(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.], 24., Some([base_stops.as_slice(), &[s(2, 1., [1., 1., 0., 1.], 0.4)]].concat()));
+    let mut arriving_stops = base_stops.clone();
+    arriving_stops[2] = s(0, 1., [1., 0., 1., 1.], 1.);
+    let arriving_p = mk_path(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.], 24., Some(arriving_stops));
+    let mut flow_stops = base_stops.clone();
+    flow_stops[1] = s(0, 0.5, [0.5, 0.5, 0., 1.], 0.15);
+    let flow_p = mk_path(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.], 24., Some(flow_stops));
+
+    let (mut editor, layer) = document(extent, vec![Record::Path(plain_p.clone())]);
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    fn inc_frame(doc: &layer_core::Document, extent: [u32; 2]) -> FramePacket<'_> {
+        FramePacket { composite_all: false, ..packet(doc.scene(), extent) }
+    }
+    submit_ready(&mut r, packet(editor.document().scene(), extent));
+    let check_matches_fresh = |r: &mut WgpuRasterizer, doc: &layer_core::Document, label: &str| {
+        submit_ready(r, inc_frame(doc, extent));
+        let inc = display(r);
+        let mut fresh = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        submit_ready(&mut fresh, packet(doc.scene(), extent));
+        let err = crate::test_support::max_error(&inc, &display(&fresh));
+        assert!(err < 1e-4, "{label}: incremental vs fresh max_error={err}");
+        inc
+    };
+
+    let apply_path = |editor: &mut layer_core::Editor, p: &PathItem| {
+        editor.perform(editor.document().vector_object_edit(layer, VectorObject::from_records(vec![Record::Path(p.clone())])).unwrap()).unwrap();
+    };
+    let px_plain = check_matches_fresh(&mut r, editor.document(), "initial plain");
+    for (rev, (label, next_p)) in (1u64..).zip([
+        ("None -> Some", &marked_p),
+        ("distant stop", &distant_p),
+        ("arriving-only", &arriving_p),
+        ("middle flow alone", &flow_p),
+        ("Some -> None", &plain_p),
+    ]) {
+        let before_px = display(&r);
+        r.set_vector_preview(Some(layer_render::VectorPreview { owner: layer, paths: Arc::from([next_p.clone()]), revision: rev }));
+        submit_ready(&mut r, inc_frame(editor.document(), extent));
+        let preview_px = display(&r);
+        assert!(crate::test_support::max_error(&preview_px, &before_px) > 0.05, "{label}: preview changes displayed pixels");
+        r.set_vector_preview(None);
+        submit_ready(&mut r, inc_frame(editor.document(), extent));
+        assert!(crate::test_support::max_error(&display(&r), &before_px) < 1e-4, "{label}: withdrawing preview restores pixels");
+
+        apply_path(&mut editor, next_p);
+        let after_px = check_matches_fresh(&mut r, editor.document(), label);
+        assert!(crate::test_support::max_error(&after_px, &before_px) > 0.05, "{label}: committed edit changes pixels");
+        editor.undo().unwrap();
+        let undone_px = check_matches_fresh(&mut r, editor.document(), &format!("{label} undo"));
+        assert!(crate::test_support::max_error(&undone_px, &before_px) < 1e-4, "{label}: undo restores pixels");
+        editor.redo().unwrap();
+        check_matches_fresh(&mut r, editor.document(), &format!("{label} redo"));
+    }
+    assert!(crate::test_support::max_error(&display(&r), &px_plain) < 1e-4);
+
+    let p3_path = mk_path(RgbSpace::DisplayP3, [1., 0., 0., 1.], 24., Some(vec![
+        s(0, 0., [1., 0., 0., 1.], 1.),
+        s(2, 1., [0., 1., 0., 1.], 0.5),
+    ]));
+    apply_path(&mut editor, &marked_p);
+    submit_ready(&mut r, inc_frame(editor.document(), extent));
+    let items: Arc<std::collections::BTreeSet<ItemId>> = Arc::new([ItemId(1)].into_iter().collect());
+    r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0.; 2]) }));
+    submit_ready(&mut r, inc_frame(editor.document(), extent));
+    let derived = |r: &WgpuRasterizer| r.scene.as_ref().unwrap().vectors.derived_paths();
+    let d0 = derived(&r);
+    r.set_vector_motion_paths(Some(Arc::from([flow_p.clone()])));
+    submit_ready(&mut r, inc_frame(editor.document(), extent));
+    assert!(derived(&r) > d0, "ink_profile replacement re-derives");
+    let d1 = derived(&r);
+    r.set_vector_motion_paths(Some(Arc::from([p3_path.clone()])));
+    submit_ready(&mut r, inc_frame(editor.document(), extent));
+    assert!(derived(&r) > d1, "marked RgbSpace replacement re-derives");
+    let d2 = derived(&r);
+    r.set_vector_motion_paths(Some(Arc::from([p3_path.clone()])));
+    submit_ready(&mut r, inc_frame(editor.document(), extent));
+    assert_eq!(derived(&r), d2, "identical marked replacement reuses derived geometry");
+    let rep_px = display(&r);
+    r.set_vector_motion_paths(None);
+    r.set_vector_motion(None);
+    submit_ready(&mut r, inc_frame(editor.document(), extent));
+    assert!(crate::test_support::max_error(&rep_px, &display(&r)) > 0.05, "withdrawing marked replacement restores committed line");
+
+    let mut p3_doc = layer_core::Document::from_artwork(layer_core::authored::Artwork::new(extent).unwrap()).unwrap();
+    let mut p3_color = p3_doc.composition().color;
+    p3_color.space = RgbSpace::DisplayP3;
+    p3_doc.artwork.compositions.get_mut(p3_doc.artwork.root).unwrap().color = p3_color;
+    p3_doc.artwork.compositions.get_mut(p3_doc.artwork.root).unwrap().blend = layer_core::BlendSpace::Perceptual;
+    let mut p3_editor = layer_core::Editor::new(p3_doc);
+    let (p3_layer, create) = p3_editor.document().create_vector_layer_edit("V", VectorObject::default(), None, 0).unwrap();
+    p3_editor.perform(create).unwrap();
+    let mut pr = WgpuRasterizer::new_native_headless(p3_editor.document().composition().color).unwrap();
+    let p3_frame = FramePacket { blend_space: layer_core::BlendSpace::Perceptual, ..packet(p3_editor.document().scene(), extent) };
+    submit_ready(&mut pr, p3_frame);
+    let srgb_ink = mk_path(RgbSpace::Srgb, [1., 0., 0., 1.], 24., Some(vec![
+        s(0, 0., [1., 0., 0., 1.], 1.),
+        s(2, 1., [0., 0., 1., 0.5], 0.5),
+    ]));
+    pr.set_vector_preview(Some(layer_render::VectorPreview { owner: p3_layer, paths: Arc::from([srgb_ink.clone()]), revision: 1 }));
+    submit_ready(&mut pr, FramePacket { composite_all: false, ..p3_frame });
+    let preview_p3 = display(&pr);
+    pr.set_vector_preview(None);
+    p3_editor.perform(p3_editor.document().vector_object_edit(p3_layer, VectorObject::from_records(vec![Record::Path(srgb_ink.clone())])).unwrap()).unwrap();
+    let mut fresh_p3 = WgpuRasterizer::new_native_headless(p3_editor.document().composition().color).unwrap();
+    let fresh_p3_frame = FramePacket { blend_space: layer_core::BlendSpace::Perceptual, ..packet(p3_editor.document().scene(), extent) };
+    submit_ready(&mut fresh_p3, fresh_p3_frame);
+    assert!(crate::test_support::max_error(&preview_p3, &display(&fresh_p3)) < 1e-3, "P3 perceptual ink preview matches committed render");
+    let expected_shown = presented(&fresh_p3, fresh_p3_frame.view);
+    let mut rep_editor = layer_core::Editor::new(p3_editor.document().clone());
+    rep_editor.perform(rep_editor.document().vector_object_edit(p3_layer, VectorObject::from_records(vec![Record::Path(plain_p)])).unwrap()).unwrap();
+    let mut rr = WgpuRasterizer::new_native_headless(rep_editor.document().composition().color).unwrap();
+    let rep_frame = FramePacket { blend_space: layer_core::BlendSpace::Perceptual, ..packet(rep_editor.document().scene(), extent) };
+    submit_ready(&mut rr, rep_frame);
+    rr.set_vector_motion(Some(layer_render::VectorMotion { owner: p3_layer, items, transform: translation([0.; 2]) }));
+    rr.set_vector_motion_paths(Some(Arc::from([srgb_ink])));
+    submit_ready(&mut rr, FramePacket { composite_all: false, ..rep_frame });
+    let rep_shown = presented(&rr, rep_frame.view);
+    let max_diff = expected_shown.iter().zip(&rep_shown).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(max_diff <= 1, "P3 perceptual ink replacement matches committed render: max_diff={max_diff}");
 }

@@ -168,7 +168,7 @@ fn fill(value:&Fill)->Changes<Fill> {
 }
 
 fn stroke(value:&Stroke)->Changes<Stroke> {
-    let Stroke {paint:ink,width,cap,join,miter_limit,profile,ink_profile:_,unknown:_}=value;
+    let Stroke {paint:ink,width,cap,join,miter_limit,profile,ink_profile,unknown:_}=value;
     let tapered=Arc::new(WidthProfile::new(vec![WidthKnot::new(0,0.,0.2,1.),WidthKnot::new(0,1.,1.,0.2)]).unwrap());
     let mut changes=vec![
         ("Stroke.width",Stroke {width:width*2.,..value.clone()}),
@@ -177,6 +177,14 @@ fn stroke(value:&Stroke)->Changes<Stroke> {
         ("Stroke.miter_limit",Stroke {miter_limit:if *miter_limit>1.5 {1.}else {8.},..value.clone()}),
         ("Stroke.profile",Stroke {profile:if profile.is_some() {None}else {Some(tapered)},..value.clone()}),
     ];
+    if matches!(ink,Paint::Color {..}) {
+        use layer_core::authored::vector::{InkProfile,InkStop};
+        let marked=Arc::new(InkProfile::new(vec![
+            InkStop {segment:0,t:0.,rgba:[0.9,0.1,0.2,1.],flow:1.},
+            InkStop {segment:0,t:1.,rgba:[0.1,0.8,0.2,0.5],flow:0.4},
+        ]).unwrap());
+        changes.push(("Stroke.ink_profile",Stroke {ink_profile:if ink_profile.is_some() {None}else {Some(marked)},..value.clone()}));
+    }
     changes.extend(within(paint(ink),|paint|Stroke {paint,..value.clone()}));
     changes
 }
