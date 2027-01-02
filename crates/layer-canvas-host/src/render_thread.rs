@@ -1440,6 +1440,12 @@ enum Reply {
 
 const MEMORY_REFUSED: BackendError = BackendError("Not enough memory to finish this edit");
 const WORKER_UNAVAILABLE: BackendError = BackendError("Selection worker unavailable");
+fn thumbnail_error_stops_worker(
+    failure: &layer_render_wgpu::GpuRasterError,
+    device_lost: bool,
+) -> bool {
+    WgpuRasterizer::is_renderer_unavailable(failure) || device_lost
+}
 fn selection_reply_error(err: <WgpuRasterizer as CanvasRenderer>::Error) -> String {
     if WgpuRasterizer::is_memory_refusal(&err) {
         MEMORY_REFUSED.0.into()
@@ -3682,13 +3688,20 @@ impl Worker {
                                 thumbnail_progress = !pending_thumbnails.is_empty();
                                 thumbnail_waiting = false;
                             }
-                            Err(layer_render_wgpu::GpuRasterError::ThumbnailUnavailable(_)) => {
+                            Err(failure)
+                                if thumbnail_error_stops_worker(
+                                    &failure,
+                                    self.renderer.is_device_lost() || self.watch.failure().is_some(),
+                                ) =>
+                            {
+                                return Err(error(failure));
+                            }
+                            Err(_) => {
                                 pending_thumbnails.pop_front();
                                 thumbnail_progress = !pending_thumbnails.is_empty();
                                 thumbnail_waiting = false;
                                 reply.send(Reply::ThumbnailCancelled(id)).map_err(error)?;
                             }
-                            Err(failure) => return Err(error(failure)),
                         }
                     }
                     if pending_selection_paint.is_some()

@@ -602,9 +602,14 @@ impl NativeHost {
                         if !retry { accepted.push(request); }
                         self.thumbnails.submitted(request, target, retry);
                     }
+                    Err(error) if layer_render_wgpu::WgpuRasterizer::is_renderer_unavailable(&error)
+                        || self.session.engine().backend().0.as_ref().is_some_and(|gpu| gpu.is_device_lost()) =>
+                    {
+                        return Err(error.to_string());
+                    }
                     Err(error) if retry => self.thumbnails.refused(&self.session, matches!(error, layer_render_wgpu::GpuRasterError::ThumbnailUnavailable(_))),
                     Err(layer_render_wgpu::GpuRasterError::ThumbnailUnavailable(_)) => (),
-                    Err(error) => return Err(error.to_string()),
+                    Err(_) => accepted.push(request),
                 }
             }
         }

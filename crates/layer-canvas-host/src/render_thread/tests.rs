@@ -3141,6 +3141,108 @@ fn worker_completes_thumbnail_while_frame_in_flight_with_no_admissible_frame() {
 }
 
 #[test]
+fn oversized_saved_selection_thumbnail_cancels_by_id_without_stopping_worker() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    let extent = [16_384, 16_384];
+    let mut doc = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    let paint_target = doc.working.target.unwrap();
+    let selection = layer_core::Selection::polygon(vec![
+        layer_core::Point { x: 0., y: 0. },
+        layer_core::Point { x: extent[0] as f32, y: 0. },
+        layer_core::Point { x: extent[0] as f32, y: extent[1] as f32 },
+        layer_core::Point { x: 0., y: extent[1] as f32 },
+    ]).unwrap();
+    let saved = layer_core::authored::RecordChange::insert(
+        &doc.artwork.selections,
+        layer_core::authored::SavedSelection { selection },
+    );
+    let saved_handle = saved.handle;
+    let occurrence = layer_core::authored::RecordChange::insert(
+        &doc.artwork.occurrences,
+        layer_core::authored::Occurrence::new(
+            layer_core::authored::OccurrenceContent::Selection(saved_handle),
+            "Huge selection",
+        ),
+    );
+    let stack = doc.composition().result;
+    let mut membership = doc.artwork.stacks.get(stack).unwrap().clone();
+    membership.entries.insert(0, occurrence.handle);
+    let membership = layer_core::authored::RecordChange::replace(&doc.artwork.stacks, stack, Some(membership)).unwrap();
+    doc.apply(layer_core::Edit::Batch(vec![
+        layer_core::Edit::SavedSelection(saved),
+        layer_core::Edit::Occurrence(occurrence),
+        layer_core::Edit::Stack(membership),
+    ])).unwrap();
+    harness.document = doc;
+    harness.target = paint_target;
+    harness.extent = extent;
+    let scale = 256. / extent[0] as f32;
+    harness.view = ViewState { width_px: 256, height_px: 256, document_to_surface: [scale, 0., 0., scale, 0., 0.] };
+    harness.submit_doc(&[], true);
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let _ = harness.worker.ready().unwrap();
+        if harness.worker.frames_idle() && harness.worker.next_frame() != FrameDemand::Work { break; }
+        if harness.worker.in_flight.load(Ordering::Acquire) == 0
+            && harness.worker.can_submit()
+            && harness.worker.next_frame() == FrameDemand::Work
+        {
+            harness.submit_doc(&[], false);
+            continue;
+        }
+        let remaining = settle_deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "large document did not settle");
+        let _ = harness.woke_rx.recv_timeout(remaining.min(Duration::from_millis(50)));
+        while harness.woke_rx.try_recv().is_ok() {}
+    }
+    let selection_target = layer_render::ThumbnailTarget::Source(SourceTarget::Selection(saved_handle));
+    let paint_thumb = layer_render::ThumbnailTarget::Source(paint_target);
+    harness.worker.request_thumbnail(1, selection_target).unwrap();
+    harness.worker.request_thumbnail(2, paint_thumb).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut cancelled = Vec::new();
+    let mut completed = Vec::new();
+    while cancelled.is_empty() || completed.is_empty() {
+        let _ = harness.worker.ready().expect("thumbnail overflow must not stop the GPU worker");
+        while let Some(id) = harness.worker.take_cancelled_thumbnail() {
+            cancelled.push(id);
+        }
+        while let Some(result) = harness.worker.take_thumbnail() {
+            completed.push(result.unwrap());
+        }
+        if !cancelled.is_empty() && !completed.is_empty() { break; }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for thumbnails: cancelled={cancelled:?}, completed={}", completed.len());
+        let _ = harness.woke_rx.recv_timeout(remaining.min(Duration::from_millis(50)));
+        while harness.woke_rx.try_recv().is_ok() {}
+    }
+    harness.stop();
+    assert_eq!(cancelled, vec![1]);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].request_id, 2);
+    assert_eq!([completed[0].width, completed[0].height], [32, 32]);
+}
+
+#[test]
+fn thumbnail_device_loss_still_stops_worker() {
+    assert!(!thumbnail_error_stops_worker(&layer_render_wgpu::GpuRasterError::SizeOverflow, false));
+    assert!(!thumbnail_error_stops_worker(
+        &layer_render_wgpu::GpuRasterError::ThumbnailUnavailable(layer_render::ThumbnailTarget::QuickMask),
+        false,
+    ));
+    assert!(thumbnail_error_stops_worker(&layer_render_wgpu::GpuRasterError::SizeOverflow, true));
+    assert!(thumbnail_error_stops_worker(
+        &layer_render_wgpu::GpuRasterError::WaitFailed("GPU device service retired".into()),
+        false,
+    ));
+}
+
+#[test]
 fn the_host_demand_reaches_the_owner_with_its_deadline_and_every_change_wakes_it() {
     let (worker, _commands, _chrome, _reply) = channels(Default::default());
     let wake: Arc<dyn WakeHost> = Arc::new(NoopWake);

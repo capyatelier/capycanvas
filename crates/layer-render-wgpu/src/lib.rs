@@ -3999,6 +3999,9 @@ impl WgpuRasterizer {
     }
     pub fn preparation_progress(&self) -> u64 { self.preparation_progress }
     fn wet_reports(&self) -> bool { self.wash_work.is_none() }
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost || self.device.loss().error().is_some()
+    }
     fn settle_device_loss(&mut self) {
         let Some(loss) = self.device.loss().error().filter(|_| !self.device_lost).cloned() else { return; };
         self.device_lost = true;
