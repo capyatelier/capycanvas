@@ -30,6 +30,7 @@ gallery-badge-on-device = アプリのストレージ
 gallery-badge-cloud = 未ダウンロード
 gallery-badge-downloading = ダウンロード中…
 gallery-action-open = 開く
+gallery-action-open-in-new-tab = 新しいタブで開く
 gallery-action-rename = 名前を変更
 gallery-action-duplicate = 複製
 gallery-action-new-drawing = 新規作成…

@@ -30,6 +30,7 @@ gallery-badge-on-device = Uygulama depolama alanı
 gallery-badge-cloud = İndirilmedi
 gallery-badge-downloading = İndiriliyor…
 gallery-action-open = Aç
+gallery-action-open-in-new-tab = Yeni sekmede aç
 gallery-action-rename = Yeniden adlandır
 gallery-action-duplicate = Çoğalt
 gallery-action-new-drawing = Yeni çizim…

@@ -38,6 +38,7 @@ gallery-badge-on-device = Хранилище приложения
 gallery-badge-cloud = Не загружен
 gallery-badge-downloading = Загрузка…
 gallery-action-open = Открыть
+gallery-action-open-in-new-tab = Открыть в новой вкладке
 gallery-action-rename = Переименовать
 gallery-action-duplicate = Дублировать
 gallery-action-new-drawing = Новый рисунок…

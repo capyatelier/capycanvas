@@ -30,6 +30,7 @@ gallery-badge-on-device = App 儲存空間
 gallery-badge-cloud = 未下載
 gallery-badge-downloading = 下載中…
 gallery-action-open = 開啟
+gallery-action-open-in-new-tab = 在新分頁中開啟
 gallery-action-rename = 重新命名
 gallery-action-duplicate = 複製
 gallery-action-new-drawing = 新增畫作…

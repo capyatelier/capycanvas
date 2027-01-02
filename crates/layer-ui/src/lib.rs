@@ -2514,7 +2514,7 @@ impl UiAction {
     pub fn closes_drawing(&self) -> bool { matches!(self.innermost(), Self::Invoke { command: CommandId::CloseDocument }) }
 
     pub fn leaves_drawing(&self) -> bool {
-        self.closes_drawing() || matches!(self.innermost(), Self::Gallery { action: gallery::GalleryAction::OpenScreen | gallery::GalleryAction::OpenDrawing { .. }
+        self.closes_drawing() || matches!(self.innermost(), Self::Gallery { action: gallery::GalleryAction::OpenScreen | gallery::GalleryAction::OpenDrawing { .. } | gallery::GalleryAction::OpenDrawingInNewTab { .. }
             | gallery::GalleryAction::OpenImportReport { .. } | gallery::GalleryAction::ImportSummaryOpenDrawing { .. }| gallery::GalleryAction::ConfirmDiscard { .. } })
     }
 

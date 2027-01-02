@@ -867,6 +867,7 @@ pub enum GalleryAction {
     OpenScreen,
     ReturnToCanvas,
     OpenDrawing { target: GalleryRef },
+    OpenDrawingInNewTab { target: GalleryRef },
     EnterStack { name: String },
     EnterUnsaved,
     EnterTrash,
@@ -1457,6 +1458,13 @@ impl GalleryView {
         if let GalleryItem::Drawing(drawing) = item && drawing.deleted_ms.is_none() {
             let unsaved = (self.status(item) == Some(GalleryStatus::Unsaved)).then(|| drawing.id.clone());
             menu.sections[0].extend(self.save_items(unsaved.as_slice(), localization));
+            if drawing.open_tab.is_none() {
+                menu.sections[0].push(gallery_command(
+                    localization.text(MessageId::GALLERY_ACTION_OPEN_IN_NEW_TAB),
+                    true,
+                    GalleryAction::OpenDrawingInNewTab { target: drawing.id.clone() },
+                ));
+            }
         }
         if self.select_mode
             && let GalleryItem::Stack(stack) = item

@@ -2191,7 +2191,7 @@ impl WorkspaceHost {
     pub fn bind_gallery_dispatch_seq(&mut self, action: &UiAction, seq: u64) {
         use layer_ui::gallery::{GalleryAction as GA, GalleryFlightDirection as Dir};
         let dir = match action {
-            UiAction::Gallery { action: GA::OpenDrawing { .. } | GA::ConfirmImportFile { .. } } => Dir::Open,
+            UiAction::Gallery { action: GA::OpenDrawing { .. } | GA::OpenDrawingInNewTab { .. } | GA::ConfirmImportFile { .. } } => Dir::Open,
             UiAction::Gallery { action: GA::OpenScreen } => Dir::Close,
             _ => return,
         };
@@ -4467,10 +4467,10 @@ impl WorkspaceHost {
                         out.ops.push(ui(a));
                     }
                     AppIntent::Session(SessionCommand::Ui { action: UiAction::Gallery {
-                        action: action @ (layer_ui::gallery::GalleryAction::OpenDrawing { .. } | layer_ui::gallery::GalleryAction::ConfirmImportFile { .. }),
+                        action: action @ (layer_ui::gallery::GalleryAction::OpenDrawing { .. } | layer_ui::gallery::GalleryAction::OpenDrawingInNewTab { .. } | layer_ui::gallery::GalleryAction::ConfirmImportFile { .. }),
                     }, .. }) => {
                         let ack_floor = self.ack_floor(out);
-                        if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ConfirmImportFile { target, .. } = &action {
+                        if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::OpenDrawingInNewTab { target } | layer_ui::gallery::GalleryAction::ConfirmImportFile { target, .. } = &action {
                             let press_scale = self.state.snapshot.as_deref().and_then(|s| s.gallery.key_for(target).map(|k| {
                                 self.components.press_scale_at(&crate::hit::ComponentKey::Gallery, ("gallery-item", layer_ui_kit::components::gallery::GalleryCardId::for_key(&s.gallery, k)), now_ns)
                             })).unwrap_or(1.0);

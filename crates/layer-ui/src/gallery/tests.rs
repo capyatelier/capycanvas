@@ -2165,6 +2165,64 @@ fn a_drawing_menu_offers_save_and_discard_only_for_unsaved_changes() {
 }
 
 #[test]
+fn open_in_new_tab_appears_only_on_closed_pictures_on_every_platform() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = gallery_with_open_drawings();
+    let mut deleted = drawing(FolderId::primary(), ".recently-deleted/Old.capy", "Old", None, 10);
+    deleted.deleted_ms = Some(100);
+    state.drawings.push(deleted);
+    state.importables.push(GalleryImportable {
+        id: GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Photo.png").unwrap() },
+        stack: None,
+        modified_ms: 50,
+        bytes: 128,
+        cloud: CloudState::Local,
+        preview_size: None,
+    });
+    let closed_id = state.drawings[3].id.clone();
+    state.route = GalleryRoute::Stack { name: "Jobs".into() };
+    for platform in [Platform::Gtk, Platform::Mac, Platform::Windows, Platform::Ios, Platform::Android, Platform::Web] {
+        let view = state.view(Default::default(), false, &en);
+        let closed_idx = view.items.iter().position(|item| item.name() == "Closed").unwrap();
+        let closed_menu = view.item_context_menu(closed_idx, platform, &en).unwrap();
+        assert_eq!(
+            labels(&closed_menu)[0],
+            [("Open", true), ("Save", false), ("Discard Changes", false), ("Open in New Tab", true)],
+            "{platform:?}"
+        );
+        assert_eq!(
+            closed_menu.sections[0][3].action,
+            Some(UiAction::Gallery { action: GalleryAction::OpenDrawingInNewTab { target: closed_id.clone() } }),
+            "{platform:?}"
+        );
+        let open_idx = view.items.iter().position(|item| item.name() == "Tree").unwrap();
+        let open_menu = view.item_context_menu(open_idx, platform, &en).unwrap();
+        assert!(!labels(&open_menu).concat().iter().any(|(label, _)| *label == "Open in New Tab"), "{platform:?}");
+    }
+
+    state.route = GalleryRoute::Root;
+    let view = state.view(Default::default(), false, &en);
+    for name in ["Clean", "Jobs", "Photo.png"] {
+        let idx = view.items.iter().position(|item| item.name() == name).unwrap();
+        let menu = view.item_context_menu(idx, Platform::Gtk, &en).unwrap();
+        assert!(!labels(&menu).concat().iter().any(|(label, _)| *label == "Open in New Tab"), "{name}");
+    }
+
+    state.route = GalleryRoute::Trash;
+    let trash_view = state.view(Default::default(), false, &en);
+    let trash_menu = trash_view.item_context_menu(0, Platform::Gtk, &en).unwrap();
+    assert!(!labels(&trash_menu).concat().iter().any(|(label, _)| *label == "Open in New Tab"));
+
+    state.route = GalleryRoute::Stack { name: "Jobs".into() };
+    state.select_mode = true;
+    state.selected.insert(state.drawings[2].id.clone());
+    state.selected.insert(closed_id);
+    let multi_view = state.view(Default::default(), false, &en);
+    let multi_menu = multi_view.item_context_menu(0, Platform::Gtk, &en).unwrap();
+    assert!(!labels(&multi_menu).concat().iter().any(|(label, _)| *label == "Open in New Tab"));
+}
+
+#[test]
 fn the_discard_question_names_one_drawing_or_counts_them_and_states_whether_work_is_kept() {
     let en = Localizer::shared(UiLanguage::English);
     let mut state = gallery_with_open_drawings();

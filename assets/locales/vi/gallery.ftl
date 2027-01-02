@@ -30,6 +30,7 @@ gallery-badge-on-device = Bộ nhớ ứng dụng
 gallery-badge-cloud = Chưa tải xuống
 gallery-badge-downloading = Đang tải xuống…
 gallery-action-open = Mở
+gallery-action-open-in-new-tab = Mở trong thẻ mới
 gallery-action-rename = Đổi tên
 gallery-action-duplicate = Nhân bản
 gallery-action-new-drawing = Bản vẽ mới…

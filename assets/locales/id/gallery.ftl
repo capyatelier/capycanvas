@@ -30,6 +30,7 @@ gallery-badge-on-device = Penyimpanan aplikasi
 gallery-badge-cloud = Belum diunduh
 gallery-badge-downloading = Mengunduh…
 gallery-action-open = Buka
+gallery-action-open-in-new-tab = Buka di tab baru
 gallery-action-rename = Ganti nama
 gallery-action-duplicate = Duplikat
 gallery-action-new-drawing = Gambar baru…

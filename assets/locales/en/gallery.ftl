@@ -36,6 +36,7 @@ gallery-badge-on-device = App storage
 gallery-badge-cloud = Not downloaded
 gallery-badge-downloading = Downloading…
 gallery-action-open = Open
+gallery-action-open-in-new-tab = Open in New Tab
 gallery-action-rename = Rename
 gallery-action-duplicate = Duplicate
 gallery-action-new-drawing = New drawing…

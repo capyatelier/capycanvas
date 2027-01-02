@@ -30,6 +30,7 @@ gallery-badge-on-device = พื้นที่จัดเก็บของแ
 gallery-badge-cloud = ยังไม่ได้ดาวน์โหลด
 gallery-badge-downloading = กำลังดาวน์โหลด…
 gallery-action-open = เปิด
+gallery-action-open-in-new-tab = เปิดในแท็บใหม่
 gallery-action-rename = เปลี่ยนชื่อ
 gallery-action-duplicate = ทำสำเนา
 gallery-action-new-drawing = ภาพวาดใหม่…

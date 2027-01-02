@@ -30,6 +30,7 @@ gallery-badge-on-device = 앱 저장 공간
 gallery-badge-cloud = 다운로드되지 않음
 gallery-badge-downloading = 다운로드 중…
 gallery-action-open = 열기
+gallery-action-open-in-new-tab = 새 탭에서 열기
 gallery-action-rename = 이름 바꾸기
 gallery-action-duplicate = 복제
 gallery-action-new-drawing = 새 그림…

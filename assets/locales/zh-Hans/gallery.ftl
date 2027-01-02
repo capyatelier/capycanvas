@@ -30,6 +30,7 @@ gallery-badge-on-device = 应用存储空间
 gallery-badge-cloud = 未下载
 gallery-badge-downloading = 正在下载…
 gallery-action-open = 打开
+gallery-action-open-in-new-tab = 在新标签页中打开
 gallery-action-rename = 重命名
 gallery-action-duplicate = 创建副本
 gallery-action-new-drawing = 新建画作…
