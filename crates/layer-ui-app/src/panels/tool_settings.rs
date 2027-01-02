@@ -7013,6 +7013,123 @@ mod tests {
     }
 
     #[test]
+    fn canvas_notice_clears_brush_loading_bar_and_transitions_on_phone_and_tablet() {
+        let notice = || layer_ui::Notice {
+            id: 77,
+            name: "Moved to Recently deleted".into(),
+            text: "Moved “Untitled 3” to Recently deleted.".into(),
+            actions: vec![layer_ui::NoticeAction {
+                id: layer_ui::NoticeActionId::Undo,
+                label: "Undo".into(),
+                enabled: true,
+                accent: true,
+                reason: None,
+            }],
+        };
+        let publish_with_notice = |rig: &mut BarRig, t: u64| {
+            let change = UiChange { revision: rig.s.state().revision + 1, regions: regions::SETTINGS_BAR, ..Default::default() };
+            let mut snap = rig.snap.publish_session(&mut rig.s, change, t);
+            Arc::make_mut(&mut snap.host).notice = Some(notice());
+            rig.snap = Arc::new(snap);
+            rig.host.update_snapshot(rig.snap.clone(), t);
+            let mut built = rig.build(t);
+            for step in 1..=3u64 {
+                if built.actions.is_empty() { break; }
+                for action in built.actions {
+                    let c = rig.s.dispatch(action).unwrap();
+                    let mut snap = rig.snap.publish_session(&mut rig.s, c, t + step);
+                    Arc::make_mut(&mut snap.host).notice = Some(notice());
+                    rig.snap = Arc::new(snap);
+                }
+                rig.host.update_snapshot(rig.snap.clone(), t + step);
+                built = rig.build(t + step);
+            }
+            built
+        };
+        let check_frame = |rig: &mut BarRig, label: &str, stage: &str, t: u64| {
+            let _ = rig.host.tick_timers(t);
+            let built = rig.build(t);
+            let (_, notice_rect) = a11y_bounds(&mut rig.host, "canvas-notice")
+                .unwrap_or_else(|| panic!("{label} {stage} t={t}: missing canvas-notice"));
+            let bar_rect = a11y_bounds(&mut rig.host, "brush-loading-bar")
+                .or_else(|| a11y_bounds(&mut rig.host, "settings-bar"))
+                .map(|(_, r)| r);
+            if let Some(bar_rect) = bar_rect {
+                assert!(
+                    notice_rect.intersect(bar_rect).is_empty(),
+                    "{label} {stage} t={t}: notice {notice_rect:?} overlaps bar {bar_rect:?}"
+                );
+            }
+            let scene = &built.scene;
+            for cmd in &scene.display_list.commands {
+                match cmd {
+                    ctk_scene::DrawCmd::GlassPanel { .. } => {
+                        let panel = cmd.world_bounds(&scene.transforms);
+                        if !same_rect(panel, notice_rect) && panel.y >= rig.vp[1] * 0.5 {
+                            assert!(
+                                notice_rect.intersect(panel).is_empty(),
+                                "{label} {stage} t={t}: notice {notice_rect:?} overlaps glass panel {panel:?}"
+                            );
+                        }
+                    }
+                    ctk_scene::DrawCmd::TextRun(run)
+                        if run.text.as_ref() == rig.loading_text
+                            && scene.effects.effective_opacity(cmd.effect()) > 0.0 =>
+                    {
+                        let text_rect = cmd.world_bounds(&scene.transforms);
+                        assert!(
+                            notice_rect.intersect(text_rect).is_empty(),
+                            "{label} {stage} t={t}: notice {notice_rect:?} overlaps loading text {text_rect:?}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
+        for (label, vp, bar_on, dark) in [
+            ("phone upright bar on", [390.0f32, 844.0], true, false),
+            ("phone upright bar off", [390.0, 844.0], false, true),
+            ("phone sideways bar on", [844.0, 390.0], true, true),
+            ("phone sideways bar off", [844.0, 390.0], false, false),
+            ("tablet upright bar on", [800.0, 1280.0], true, false),
+            ("tablet upright bar off", [800.0, 1280.0], false, true),
+            ("tablet sideways bar on", [1280.0, 800.0], true, true),
+            ("tablet sideways bar off", [1280.0, 800.0], false, false),
+        ] {
+            let mut rig = BarRig::new_for(Platform::Android, vp, bar_on, layer_ui::SettingsBarPosition::BottomCenter, dark, false);
+            let _ = publish_with_notice(&mut rig, 10_000_000);
+            check_frame(&mut rig, label, "baseline", 400_000_000);
+
+            let t0 = 1_000_000_000u64;
+            rig.s.renderer_mut().unready = true;
+            let _ = publish_with_notice(&mut rig, t0);
+            let shown_at = t0 + show;
+            let mut t = shown_at;
+            while t <= shown_at + 350_000_000 {
+                check_frame(&mut rig, label, "enter-and-loading", t);
+                t += 16_000_000;
+            }
+            assert!(
+                a11y_bounds(&mut rig.host, "brush-loading-bar").is_some(),
+                "{label}: brush-loading-bar must be shown while loading"
+            );
+
+            let ready_at = shown_at + 360_000_000;
+            rig.s.renderer_mut().unready = false;
+            let _ = publish_with_notice(&mut rig, ready_at);
+            let mut t = ready_at;
+            while t <= shown_at + min_shown + 350_000_000 {
+                check_frame(&mut rig, label, "hold-and-exit", t);
+                t += 16_000_000;
+            }
+            assert!(a11y_bounds(&mut rig.host, "brush-loading-bar").is_none(), "{label}: loading bar must clear after ready");
+            assert_eq!(a11y_bounds(&mut rig.host, "settings-bar").is_some(), bar_on, "{label}: settings bar returns iff enabled");
+        }
+    }
+
+    #[test]
     fn brush_loading_bar_waits_for_launch_fade_and_open_flight_and_resets_on_switches() {
         let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::LOADING_MIN_SHOWN_NS);
         let launch_fade = layer_ui::LAUNCH_REVEAL_MS * 1_000_000;

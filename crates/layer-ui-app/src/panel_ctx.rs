@@ -158,7 +158,7 @@ pub(crate) fn paint_mounted_panel_with<'a>(
             document_stand_in_texture: (panel == Panel::Navigator).then(|| s.document_stand_in_texture(snapshot)).flatten(),
             navigator_generation: s.navigator_generation,
             navigator_handoff: (panel == Panel::Navigator).then_some(s.navigator_handoff).flatten(),
-            settings_bar_fit: slot.is_settings_bar().then(|| f.settings_bar.map(|(_, fit)| fit)).flatten(),
+            settings_bar_fit: slot.is_settings_bar().then_some(f.settings_bar_fit).flatten(),
             settings_bar_area: slot.is_settings_bar().then(|| f.resolved.map(|r| layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(r)))).flatten(),
             settings_bar_floating: slot.is_settings_bar() && f.resolved.is_some_and(|r| r.phone.is_none()),
             bar_editor_generation: bar_editor.map(|(generation, _)| generation),

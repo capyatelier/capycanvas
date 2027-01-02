@@ -93,7 +93,7 @@ fn presented_bar_bounds(ctx: &CapyCtx<'_>) -> Vec<Bounds> {
     {
         bounds.push(layout.bounds);
     }
-    if !ctx.frame().settings_bar_zen_hidden && let Some((rect, _)) = ctx.frame().settings_bar {
+    if let Some(rect) = ctx.frame().settings_bar_rect {
         bounds.push(layer_ui_kit::rect_to_bounds(rect));
     }
     bounds

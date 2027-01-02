@@ -611,7 +611,7 @@ impl Component for CapyComponent {
             Self::Popups => live(popups_overlay_visible(ctx)),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
                 let popover = ctx.frame().snapshot.and_then(|snap| ctx.state().panels.bar_editor_target(snap));
-                let shown = ((ctx.state().settings_bar_morph.is_visible() && !ctx.frame().settings_bar_zen_hidden)
+                let shown = (ctx.frame().settings_bar_rect.is_some()
                     || popover.is_some_and(|(_, t)| t.slot() == layer_ui::CanvasBarSlot::Command || !ctx.frame().settings_bar_zen_hidden))
                     && !editing_title_bar;
                 if !shown { ctk::Presence::Hidden }
@@ -747,7 +747,8 @@ impl Component for CapyComponent {
                     let settings_key = has_settings.then(|| {
                         let snap = ctx.frame().snapshot;
                         (
-                            ctx.frame().settings_bar.map(|(r, fit)| (r.to_array().map(f32::to_bits), fit.clone())),
+                            ctx.frame().settings_bar_rect.map(|r| r.to_array().map(f32::to_bits)),
+                            ctx.frame().settings_bar_fit.cloned(),
                             ctx.frame().optimistic_sdr,
                             snap.map(|s| (
                                 s.settings.settings.language,
@@ -770,7 +771,7 @@ impl Component for CapyComponent {
                     let popover_key = ctx.frame().snapshot.and_then(|s| ctx.state().panels.bar_editor_target(s).map(|(g, target)| {
                         let slot = target.slot();
                         let opener = ctx.state().bar_more_rect(slot).map(|r| r.to_array().map(f32::to_bits));
-                        let overflow = crate::panels::tool_settings::bar_overflow_line(s, slot, ctx.frame().settings_bar.map(|(_, fit)| fit));
+                        let overflow = crate::panels::tool_settings::bar_overflow_line(s, slot, ctx.frame().settings_bar_fit);
                         let add_divider = s.bar_presentation(slot).and_then(|p| p.layout?.add_divider_before);
                         (g, target, s.revision, ctx.frame().usable_viewport.to_array().map(f32::to_bits),
                             s.controls.surface_revision(slot.control_surface()), opener, overflow, add_divider)
@@ -1931,7 +1932,7 @@ pub(crate) fn build_scene_inner(
         .or_else(|| brush_loading_bar.map(|(rect, loading)| crate::host::SettingsBarFace::Loading { rect, loading }))
         .or_else(|| snapshot.clone().zip(settings_bar).map(|(snapshot, (rect, fit))| crate::host::SettingsBarFace::Settings { snapshot, rect, fit: fit.clone() }));
     state.settings_bar_morph.sync(live_face, layer_ui_kit::CAPY_METRICS.motion.popup(), reduced, now_ns);
-    let settings_bar_rect = state.settings_bar_morph.bounds();
+    let settings_bar_rect = (!settings_bar_zen_hidden).then(|| state.settings_bar_morph.bounds()).flatten();
     let phone_settings_bar_opacity = if let Some(phone) = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()) {
         let covered = settings_bar_rect.is_some_and(|rect| {
             state.phone.sheet.current_visible_bounds(phone, phone_flags.kb, &theme, now_ns).is_some_and(|sheet| {
@@ -1972,7 +1973,8 @@ pub(crate) fn build_scene_inner(
         canvas_chrome_moving: switch_sample.has_layout_motion(),
         transition_backdrop, transition_backdrop_fill,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
-        settings_bar,
+        settings_bar_rect,
+        settings_bar_fit: settings_bar.map(|(_, fit)| fit),
         settings_bar_zen_hidden,
         phone_sheet_progress,
         phone_sliders_effect,
@@ -2384,8 +2386,8 @@ pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
 }
 
 fn settings_bar_translation(ctx: &CapyCtx<'_>) -> [f32; 2] {
-    let Some((rect, _)) = ctx.frame().settings_bar else { return [0.0, 0.0] };
-    ctx.state().settings_bar_motion.translation([rect.x, rect.y], ctx.frame().now_ns)
+    let Some(origin) = ctx.state().settings_bar_motion.layout_origin() else { return [0.0, 0.0] };
+    ctx.state().settings_bar_motion.translation(origin, ctx.frame().now_ns)
 }
 
 fn handle_settings_bar_drag(
@@ -2478,10 +2480,8 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
     let Some(snap) = f.snapshot else { return };
     let key = ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings);
     let mut output = PanelRenderOutput::default();
-    if !f.settings_bar_zen_hidden {
-        if let Some(bounds) = s.settings_bar_morph.bounds() {
-            out.set_base_rect(bounds, false);
-        }
+    if let Some(bounds) = f.settings_bar_rect {
+        out.set_base_rect(bounds, false);
         let block = out.mount_id(&key).map(|mount| LocalHit::probe(mount, 0));
         let phone_steer = f.resolved.is_some_and(|r| r.phone.is_some())
             .then(|| ctk_scene::SteerTarget::keep(layer_ui::steer_bar_strip(layer_ui::CanvasBarSlot::Settings)));
@@ -2503,7 +2503,7 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
                         ctk::a11y::labeled_node(accesskit::Role::Toolbar, "settings-bar", label.as_ref(), Some(*rect))
                     });
                     crate::panel_ctx::paint_mounted_panel(
-                        s, &BuildFrameCtx { settings_bar: Some((*rect, fit)), ..*f }, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
+                        s, &BuildFrameCtx { settings_bar_rect: Some(*rect), settings_bar_fit: Some(fit), ..*f }, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
                         (*rect, ctk_scene::Radii::ZERO), a11y::SETTINGS_BAR_NODE_ID, snapshot, None, &mut output,
                     );
                 }
@@ -2523,7 +2523,7 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
                 match slot {
                     layer_ui::CanvasBarSlot::Command
                         if snap.bar_view(slot).and_then(|b| snap.presented_canvas_bar(b.context)).is_some() => a11y::CANVAS_ACTION_BAR_NODE_ID,
-                    layer_ui::CanvasBarSlot::Settings if f.settings_bar.is_some() => a11y::SETTINGS_BAR_NODE_ID,
+                    layer_ui::CanvasBarSlot::Settings if f.settings_bar_rect.is_some() => a11y::SETTINGS_BAR_NODE_ID,
                     _ => a11y::WORKSPACE_CONTAINER_NODE_ID,
                 },
             ),
@@ -2583,7 +2583,7 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
     let _overflow = inputs.read(move |ctx| {
         let s = sheet_snap(ctx, kind)?;
         Some((
-            crate::panels::tool_settings::bar_overflow_line(s, slot, ctx.frame().settings_bar.map(|(_, fit)| fit)),
+            crate::panels::tool_settings::bar_overflow_line(s, slot, ctx.frame().settings_bar_fit),
             s.bar_presentation(slot).and_then(|p| p.layout?.add_divider_before),
         ))
     });
