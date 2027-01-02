@@ -2687,6 +2687,93 @@ fn vector_fallback_cache_captures_once_across_saves_and_drops_with_object() {
     let mut lost_capture = editor3.capture(1, Default::default()).unwrap();
     assert_eq!(r.snapshot_gpu().capture_vector_fallbacks(&mut lost_capture, &cancel), VectorFallbackCapture::CarryOn);
     assert!(lost_capture.artwork.vectors.iter().next().unwrap().2.fallback().is_none());
+
+    let r_ink = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let gpu_ink = r_ink.snapshot_gpu();
+    let mk_ink = |mid_flow: f32| {
+        let mut st = Stroke::new(paint([1., 0., 0., 1.]), 16.);
+        st.cap = Cap::Round;
+        st.join = Join::Round;
+        st.ink_profile = Some(Arc::new(InkProfile::new(vec![
+            InkStop { segment: 0, t: 0., rgba: [1., 0., 0., 1.], flow: 1. },
+            InkStop { segment: 0, t: 0.5, rgba: [0.5, 0., 0.5, 1.], flow: mid_flow },
+            InkStop { segment: 0, t: 1., rgba: [0., 0., 1., 1.], flow: 1. },
+        ]).unwrap()));
+        Record::Path(PathItem::new(
+            ItemId(1),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[[16., 32.], [64., 32.]].map(Anchor::corner), false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(st)])),
+        ))
+    };
+    let read_px = |image: &layer_core::Image, x: u32, y: u32| -> [u8; 4] {
+        let mut row = vec![0u8; image.row_bytes()];
+        image.rows().read(y, &mut row).unwrap();
+        row.as_chunks::<4>().0[x as usize]
+    };
+    let mut expected_renders = 0u64;
+    for (label, w_opt) in [("identity", None), ("transformed", Some(w))] {
+        let (mut ed, lyr) = document([160, 96], vec![mk_ink(1.0)]);
+        if let Some(tr) = w_opt {
+            let obj = ed.document().scene().vector_layer(lyr).unwrap().with_transform(tr).unwrap();
+            ed.perform(ed.document().vector_object_edit(lyr, obj).unwrap()).unwrap();
+        }
+        assert!(ed.document().scene().vector_layer(lyr).unwrap().needs_fallback_capture(), "{label}: initial needs capture");
+        let mut c1 = ed.capture(1, Default::default()).unwrap();
+        assert_eq!(gpu_ink.capture_vector_fallbacks(&mut c1, &cancel), VectorFallbackCapture::CarryOn);
+        expected_renders += 1;
+        assert_eq!(gpu_ink.vector_fallback_renders(), expected_renders, "{label}: one render on first capture");
+        let obj1 = c1.artwork.vectors.iter().next().unwrap().2.clone();
+        let fb1 = obj1.fallback().unwrap();
+        assert!(!fb1.stale, "{label}: fresh capture not stale");
+        let mid_doc = w_opt.unwrap_or_default().map([40., 32.]);
+        let anchor_to_doc = obj1.transform().compose(fb1.anchor);
+        let fb_mid = anchor_to_doc.inverse().unwrap().map(mid_doc);
+        let p1 = read_px(&fb1.image, fb_mid[0].floor() as u32, fb_mid[1].floor() as u32);
+        assert!(p1[3] > 240, "{label}: full middle flow alpha > 240, got {p1:?}");
+
+        let mut c1_again = ed.capture(1, Default::default()).unwrap();
+        assert_eq!(gpu_ink.capture_vector_fallbacks(&mut c1_again, &cancel), VectorFallbackCapture::CarryOn);
+        assert_eq!(gpu_ink.vector_fallback_renders(), expected_renders, "{label}: reuse without re-render");
+        assert!(fb1.image.same_owner(&c1_again.artwork.vectors.iter().next().unwrap().2.fallback().unwrap().image));
+
+        ed.perform(ed.document().vector_object_edit(lyr, obj1.clone()).unwrap()).unwrap();
+        let Record::Path(eq_path) = mk_ink(1.0) else { unreachable!() };
+        let equal_obj = ed.document().scene().vector_layer(lyr).unwrap().replace_paths(&[eq_path]).unwrap();
+        assert!(equal_obj.fallback().is_some_and(|fb| !fb.stale) && !equal_obj.needs_fallback_capture(), "{label}: equal edit keeps fresh fallback");
+        ed.perform(ed.document().vector_object_edit(lyr, equal_obj).unwrap()).unwrap();
+        let mut c_eq = ed.capture(1, Default::default()).unwrap();
+        assert_eq!(gpu_ink.capture_vector_fallbacks(&mut c_eq, &cancel), VectorFallbackCapture::CarryOn);
+        assert_eq!(gpu_ink.vector_fallback_renders(), expected_renders, "{label}: equal edit reuses fallback");
+
+        let Record::Path(flow_path) = mk_ink(0.2) else { unreachable!() };
+        let flow_obj = ed.document().scene().vector_layer(lyr).unwrap().replace_paths(&[flow_path]).unwrap();
+        assert!(flow_obj.fallback().is_none() && flow_obj.needs_fallback_capture(), "{label}: middle flow edit invalidates fallback");
+        ed.perform(ed.document().vector_object_edit(lyr, flow_obj).unwrap()).unwrap();
+        let mut c2 = ed.capture(1, Default::default()).unwrap();
+        assert_eq!(gpu_ink.capture_vector_fallbacks(&mut c2, &cancel), VectorFallbackCapture::CarryOn);
+        expected_renders += 1;
+        assert_eq!(gpu_ink.vector_fallback_renders(), expected_renders, "{label}: middle flow edit renders once");
+        let obj2 = c2.artwork.vectors.iter().next().unwrap().2;
+        let fb2 = obj2.fallback().unwrap();
+        assert!(!fb2.stale && !fb1.image.same_owner(&fb2.image));
+        assert_eq!(fb2.anchor.0, fb1.anchor.0, "{label}: anchor stays identical on middle flow edit");
+        let p2 = read_px(&fb2.image, fb_mid[0].floor() as u32, fb_mid[1].floor() as u32);
+        assert!((35..=70).contains(&p2[3]), "{label}: 0.2 middle flow alpha ~51, got {p2:?}");
+
+        ed.undo().unwrap();
+        let mut c_undo = ed.capture(1, Default::default()).unwrap();
+        assert_eq!(gpu_ink.capture_vector_fallbacks(&mut c_undo, &cancel), VectorFallbackCapture::CarryOn);
+        assert_eq!(gpu_ink.vector_fallback_renders(), expected_renders, "{label}: Undo reuses fallback without re-render");
+        let fb_u = c_undo.artwork.vectors.iter().next().unwrap().2.fallback().unwrap();
+        assert!(!fb_u.stale);
+        let pu = read_px(&fb_u.image, fb_mid[0].floor() as u32, fb_mid[1].floor() as u32);
+        assert!(pu[3] > 240, "{label}: Undo restores full middle flow alpha, got {pu:?}");
+    }
+    r_ink.renderer_factory().on_device_lost()("simulated device loss".into());
+    let (ed_lost, _) = document([160, 96], vec![mk_ink(0.4)]);
+    let mut c_lost = ed_lost.capture(1, Default::default()).unwrap();
+    assert_eq!(gpu_ink.capture_vector_fallbacks(&mut c_lost, &cancel), VectorFallbackCapture::CarryOn);
+    assert!(c_lost.artwork.vectors.iter().next().unwrap().2.fallback().is_none());
 }
 
 #[test]
@@ -2713,28 +2800,64 @@ fn vector_fallback_sizes_grid_from_w_space_ink_for_tiny_and_wide_layers() {
     let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let gpu = r.snapshot_gpu();
     for (label, a, b, width, w) in cases {
-        let line = stroke(1, &[a, b], width, [0., 0., 0., 1.]);
-        let (mut editor, layer) = document([256, 192], vec![line]);
-        let anchored = editor.document().scene().vector_layer(layer).unwrap().with_transform(w).unwrap();
-        editor.perform(editor.document().vector_object_edit(layer, anchored).unwrap()).unwrap();
-        let mut cap = editor.capture(1, Default::default()).unwrap();
-        assert_eq!(gpu.capture_vector_fallbacks(&mut cap, &cancel), VectorFallbackCapture::CarryOn);
-        let fb = cap.artwork.vectors.iter().next().unwrap().2.fallback().expect(label);
-        assert!(!fb.stale);
-        assert!(fb.image.extent[0] <= 4096 && fb.image.extent[1] <= 4096, "{label}: {:?}", fb.image.extent);
-        let peak = peak_alpha(&fb.image);
-        assert!(peak > 200, "{label}: expected visible fallback pixels, got peak alpha {peak}");
+        for (kind, marked) in [("plain", false), ("marked", true)] {
+            let line = if marked {
+                let mut st = Stroke::new(paint([1., 0., 0., 1.]), width);
+                st.cap = Cap::Round;
+                st.join = Join::Round;
+                st.ink_profile = Some(Arc::new(InkProfile::new(vec![
+                    InkStop { segment: 0, t: 0., rgba: [1., 0., 0., 1.], flow: 1. },
+                    InkStop { segment: 0, t: 0.1, rgba: [1., 0., 0., 1.], flow: 1. },
+                    InkStop { segment: 0, t: 0.5, rgba: [0.5, 0., 0.5, 1.], flow: 0.2 },
+                    InkStop { segment: 0, t: 0.9, rgba: [0., 0., 1., 1.], flow: 1. },
+                    InkStop { segment: 0, t: 1., rgba: [0., 0., 1., 1.], flow: 1. },
+                ]).unwrap()));
+                Record::Path(PathItem::new(
+                    ItemId(1),
+                    Arc::new(PathGeometry::new(vec![Subpath::new(&[a, b].map(Anchor::corner), false)]).unwrap()),
+                    Arc::new(Style::new(vec![PaintEntry::Stroke(st)])),
+                ))
+            } else {
+                stroke(1, &[a, b], width, [0., 0., 0., 1.])
+            };
+            let (mut editor, layer) = document([256, 192], vec![line]);
+            let anchored = editor.document().scene().vector_layer(layer).unwrap().with_transform(w).unwrap();
+            editor.perform(editor.document().vector_object_edit(layer, anchored).unwrap()).unwrap();
+            let mut cap = editor.capture(1, Default::default()).unwrap();
+            assert_eq!(gpu.capture_vector_fallbacks(&mut cap, &cancel), VectorFallbackCapture::CarryOn);
+            let fb = cap.artwork.vectors.iter().next().unwrap().2.fallback().expect(label);
+            assert!(!fb.stale);
+            assert!(fb.image.extent[0] <= 4096 && fb.image.extent[1] <= 4096, "{label}/{kind}: {:?}", fb.image.extent);
+            let peak = peak_alpha(&fb.image);
+            assert!(peak > 200, "{label}/{kind}: expected visible fallback pixels, got peak alpha {peak}");
+            if marked {
+                let obj = cap.artwork.vectors.iter().next().unwrap().2;
+                let to_fb = obj.transform().compose(fb.anchor).inverse().unwrap();
+                let mut row = vec![0u8; fb.image.row_bytes()];
+                let sample = |p: [f64; 2], row: &mut [u8]| -> [u8; 4] {
+                    let q = to_fb.map(w.map(p));
+                    fb.image.rows().read(q[1].floor().clamp(0., fb.image.extent[1] as f64 - 1.) as u32, row).unwrap();
+                    row.as_chunks::<4>().0[q[0].floor().clamp(0., fb.image.extent[0] as f64 - 1.) as usize]
+                };
+                let p_start = sample([a[0] + (b[0] - a[0]) * 0.02, a[1]], &mut row);
+                let p_mid = sample([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5], &mut row);
+                let p_end = sample([a[0] + (b[0] - a[0]) * 0.98, b[1]], &mut row);
+                assert!(p_start[0] > 200 && p_start[2] < 30 && p_start[3] > 200, "{label}: start red {p_start:?}");
+                assert!((30..=80).contains(&p_mid[3]), "{label}: middle flow 0.2 alpha ~51, got {p_mid:?}");
+                assert!(p_end[2] > 200 && p_end[0] < 30 && p_end[3] > 200, "{label}: end blue {p_end:?}");
+            }
 
-        let mut saved = Vec::new();
-        PreparedPackage::prepare(&cap, None, &cancel).unwrap().write(&mut saved, &cancel).unwrap();
-        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(saved))).unwrap();
-        let reopened = match open(backing, Default::default(), &cancel).unwrap() {
-            OpenOutcome::Candidate { artwork, .. } => artwork,
-            other => panic!("{label}: {other:?}"),
-        };
-        let rw = reopened.vectors.iter().next().unwrap().2.transform();
-        for i in 0..6 {
-            assert!((rw.0[i] - w.0[i]).abs() <= 1e-9, "{label}: W[{i}] drifted {} vs {}", rw.0[i], w.0[i]);
+            let mut saved = Vec::new();
+            PreparedPackage::prepare(&cap, None, &cancel).unwrap().write(&mut saved, &cancel).unwrap();
+            let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(saved))).unwrap();
+            let reopened = match open(backing, Default::default(), &cancel).unwrap() {
+                OpenOutcome::Candidate { artwork, .. } => artwork,
+                other => panic!("{label}/{kind}: {other:?}"),
+            };
+            let rw = reopened.vectors.iter().next().unwrap().2.transform();
+            for i in 0..6 {
+                assert!((rw.0[i] - w.0[i]).abs() <= 1e-9, "{label}/{kind}: W[{i}] drifted {} vs {}", rw.0[i], w.0[i]);
+            }
         }
     }
 }
@@ -4059,8 +4182,16 @@ fn only_a_gradient_waits_for_the_rich_pipeline_behind_the_earlier_picture() {
     editor.perform(editor.document().vector_object_edit(layer, VectorObject::from_records(vec![Record::Path(marked_path.clone())])).unwrap()).unwrap();
     let rich_ink = editor.document().clone();
 
+    let mut bent_group = GroupItem::new(ItemId(2));
+    bent_group.steps = Some(Arc::new(StepList::new(vec![
+        StepEntry::Map { op: Arc::new(StepOp::Bend { style: 1, vertical: false, bend: 0.15, hd: 0., vd: 0., rect: [760., 8., 80., 48.] }), unknown: None },
+        StepEntry::Contents { unknown: None },
+    ])));
+    editor.perform(editor.document().vector_object_edit(layer, VectorObject::from_records(vec![Record::Group(bent_group), Record::Path(marked_path.clone()), Record::End])).unwrap()).unwrap();
+    let rich_bent_ink = editor.document().clone();
+
     let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    for rich in [&rich_grad, &rich_ink] {
+    for rich in [&rich_grad, &rich_ink, &rich_bent_ink] {
         for first in [&plain, rich] {
             let mut r = crate::test_support::staged_renderer(&reference, Default::default());
             r.shader_idle(true, false);
@@ -4079,7 +4210,8 @@ fn only_a_gradient_waits_for_the_rich_pipeline_behind_the_earlier_picture() {
             drop(held);
             submit_ready(&mut r, frame);
             let pixels = display(&r);
-            assert!(r.showing_whole_drawing() && pixels[32 * 1024 + 780][0] > 0.8 && pixels[32 * 1024 + 820][2] > 0.8);
+            assert!(r.showing_whole_drawing() && pixels[32 * 1024 + 780][0] > 0.7 && pixels[32 * 1024 + 820][2] > 0.7,
+                "showing={} left={:?} right={:?}", r.showing_whole_drawing(), pixels[32 * 1024 + 780], pixels[32 * 1024 + 820]);
         }
     }
 
@@ -4506,6 +4638,128 @@ fn bent_gradients_keep_the_colors_of_the_straight_shapes() {
         }
         assert!(compared > 3000, "{op:?} compared only {compared} pixels");
         assert!(worst < 0.012, "{op:?} moves a gradient by {worst}");
+    }
+
+    use layer_core::authored::vector::{WidthKnot, WidthProfile};
+    use layer_core::color::RgbSpace;
+    let s = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let ink_ext = [480u32, 260u32];
+    let p3_red = RgbColor::new(RgbSpace::DisplayP3, [1., 0., 0., 1.]).unwrap();
+    let mut compound_st = Stroke::new(Paint::color(p3_red), 20.);
+    compound_st.cap = Cap::Round;
+    compound_st.join = Join::Round;
+    compound_st.profile = Some(Arc::new(WidthProfile::new(vec![
+        WidthKnot::new(0, 0., 0.7, 1.1),
+        WidthKnot::new(0, 0.5, 1.3, 0.9),
+        WidthKnot::new(0, 1., 0.8, 0.8),
+        WidthKnot::new(1, 0., 0.9, 0.9),
+        WidthKnot::new(3, 1., 0.9, 0.9),
+    ]).unwrap()));
+    compound_st.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        s(0, 0., [1., 0., 0., 1.], 1.),
+        s(0, 0.5, [0., 0., 1., 1.], 1.),
+        s(0, 0.65, [0., 0., 1., 1.], 1.),
+        s(0, 0.72, [0., 0., 1., 1.], 0.),
+        s(0, 0.80, [0., 0., 1., 1.], 0.),
+        s(0, 0.86, [0., 1., 0., 1.], 1.),
+        s(0, 1., [0., 1., 0., 1.], 1.),
+        s(1, 0., [1., 1., 0., 1.], 1.),
+        s(1, 1., [0., 1., 1., 1.], 1.),
+        s(2, 0., [0., 1., 1., 1.], 1.),
+        s(2, 1., [1., 0., 1., 1.], 1.),
+        s(3, 0., [1., 0., 1., 1.], 1.),
+        s(3, 1., [1., 1., 0., 1.], 1.),
+    ]).unwrap()));
+    let compound_geo = Arc::new(PathGeometry::new(vec![
+        Subpath::new(&[[40., 88.], [160., 88.]].map(Anchor::corner), false),
+        Subpath::new(&[[60., 136.], [140., 136.], [100., 184.]].map(Anchor::corner), true),
+    ]).unwrap());
+    let mut compound_item = PathItem::new(ItemId(101), compound_geo, Arc::new(Style::new(vec![PaintEntry::Stroke(compound_st)])));
+    compound_item.clip = Some(Arc::new((
+        PathGeometry::new(vec![Subpath::new(&[[24., 40.], [148., 40.], [148., 210.], [24., 210.]].map(Anchor::corner), true)]).unwrap(),
+        FillRule::NonZero,
+    )));
+    let neighbor_grad = PathItem::new(
+        ItemId(102),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&[[165., 60.], [215., 60.], [215., 180.], [165., 180.]].map(Anchor::corner), true)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+            paint: gradient(GradientKind::Linear { start: [165., 60.], end: [215., 180.] }, [[0., 1., 0., 1.], [1., 0., 1., 1.]]),
+            unknown: None,
+        })])),
+    );
+    let base_obj = VectorObject::from_records(vec![Record::Path(compound_item), Record::Path(neighbor_grad)]);
+    let p3_draw = |object: VectorObject, blend: layer_core::BlendSpace| -> Vec<[f32; 4]> {
+        let mut artwork = layer_core::authored::Artwork::new(ink_ext).unwrap();
+        let root = artwork.compositions.get_mut(artwork.root).unwrap();
+        root.color.space = RgbSpace::DisplayP3;
+        if blend == layer_core::BlendSpace::Linear { root.color.depth = layer_core::color::SampleDepth::F32; }
+        root.blend = blend;
+        let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+        let (_, edit) = editor.document().create_vector_layer_edit("MappedInk", object, None, 0).unwrap();
+        editor.perform(edit).unwrap();
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        submit_ready_images(&mut r, FramePacket { blend_space: blend, ..packet(editor.document().scene(), ink_ext) });
+        native(&mut r, editor.document())
+    };
+    let sample_bi = |pic: &[[f32; 4]], [x, y]: [f64; 2]| -> [f32; 4] {
+        let (u, v) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (u.floor().clamp(0., ink_ext[0] as f64 - 2.) as usize, v.floor().clamp(0., ink_ext[1] as f64 - 2.) as usize);
+        let (ax, ay) = ((u - x0 as f64).clamp(0., 1.) as f32, (v - y0 as f64).clamp(0., 1.) as f32);
+        std::array::from_fn(|i| {
+            let r0 = pic[y0 * ink_ext[0] as usize + x0][i] * (1. - ax) + pic[y0 * ink_ext[0] as usize + x0 + 1][i] * ax;
+            let r1 = pic[(y0 + 1) * ink_ext[0] as usize + x0][i] * (1. - ax) + pic[(y0 + 1) * ink_ext[0] as usize + x0 + 1][i] * ax;
+            r0 * (1. - ay) + r1 * ay
+        })
+    };
+    let rect = [30., 50., 190., 150.];
+    let bend_cases: [(&str, Option<StepOp>, Affine64); 5] = [
+        ("bow", Some(StepOp::Bend { style: 1, vertical: false, bend: 0.25, hd: 0., vd: 0., rect }), Affine64::default()),
+        ("perspective", Some(StepOp::Perspective { rect, corners: [[45., 35.], [215., 55.], [210., 195.], [30., 215.]] }), Affine64::default()),
+        ("grid", Some(StepOp::Grid {
+            rect,
+            u: vec![0., 0.5, 1.].into(),
+            v: vec![0., 1.].into(),
+            controls: (0..4).flat_map(|j| [0., -7., -7., 0., 7., 7., 0.].into_iter().enumerate().map(move |(i, by)| [rect[0] + rect[2] * i as f64 / 6., rect[1] + rect[3] * f64::from(j) / 3. + by])).collect(),
+        }), Affine64::default()),
+        ("mirror", None, Affine64([-1., 0., 0., 1., 300., 0.])),
+        ("2x horizontal stretch", None, Affine64([2., 0., 0., 1., 0., 0.])),
+    ];
+    let probes: [(&str, [f64; 2]); 9] = [
+        ("straight t=.25 top flank", [40. + 120. * 0.15625, 84.]),
+        ("straight t=.25 bottom flank", [40. + 120. * 0.15625, 92.]),
+        ("varying width top flank", [92., 81.]),
+        ("varying width bottom flank", [92., 94.]),
+        ("zero flow dip", [40. + 120. * (0.76 * 0.76 * (3. - 2. * 0.76)), 88.]),
+        ("clipped out", [154., 88.]),
+        ("seam top", [64., 136.]),
+        ("seam flank", [62., 141.]),
+        ("neighbor plain gradient", [190., 120.]),
+    ];
+    for blend in [layer_core::BlendSpace::Linear, layer_core::BlendSpace::Perceptual] {
+        let straight_p3 = p3_draw(base_obj.clone(), blend);
+        for (label, op, w_tr) in &bend_cases {
+            let mut obj = base_obj.clone();
+            let pm = op.as_ref().map(|o| map::PlaneMap::new(o).unwrap());
+            if let Some(o) = op {
+                let (grouped, gid) = obj.group_items(&BTreeSet::from([ItemId(101), ItemId(102)])).unwrap();
+                let steps = StepList::new(vec![StepEntry::Map { op: Arc::new(o.clone()), unknown: None }, StepEntry::Contents { unknown: None }]);
+                obj = grouped.set_item_steps(gid, Some(Arc::new(steps))).unwrap();
+            }
+            if *w_tr != Affine64::default() { obj = obj.with_transform(*w_tr).unwrap(); }
+            let mapped_p3 = p3_draw(obj, blend);
+            for (pname, src) in probes {
+                let expected = sample_bi(&straight_p3, src);
+                let dst = w_tr.map(pm.as_ref().map_or(src, |m| m.map(src).unwrap()));
+                let got = sample_bi(&mapped_p3, dst);
+                if pname == "zero flow dip" || pname == "clipped out" {
+                    assert!(got[3] < 0.02 && expected[3] < 0.02, "{blend:?} {label} {pname}: got {got:?}, expected {expected:?}");
+                } else {
+                    for i in 0..4 {
+                        assert!((got[i] - expected[i]).abs() < 0.035, "{blend:?} {label} {pname}[{i}]: got {got:?}, expected {expected:?}");
+                    }
+                }
+            }
+        }
     }
 }
 

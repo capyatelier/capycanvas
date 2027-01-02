@@ -372,11 +372,24 @@ fn sample_gradient_pixel(desc_idx: u32, records: array<Command, 4>, sample_xy: v
 
 fn pf(i: u32) -> f32 { return bitcast<f32>(pool[i]); }
 fn srgba(s: u32) -> vec4<f32> { return vec4<f32>(pf(s + 1u), pf(s + 2u), pf(s + 3u), pf(s + 4u)); }
+fn map_ink_point(h: u32, p: vec2<f32>) -> vec2<f32> {
+    let f = pool[h + 3u];
+    if (f & 4u) == 0u { return p; }
+    let mode = (f >> 3u) & 3u;
+    let a = pf(h + 4u); let b = pf(h + 5u); let c = pf(h + 6u); let d = pf(h + 7u);
+    let tx = pf(h + 8u); let ty = pf(h + 9u); let t0 = pf(h + 10u); let t1 = pf(h + 11u);
+    if mode == 0u { return vec2<f32>((a + t0 * p.y) * p.x + c * p.y + tx, (b + t1 * p.y) * p.x + d * p.y + ty); }
+    var w = t0 * p.x + t1 * p.y + 1.0;
+    if mode == 2u { w = p.x + t0 * p.y + t1; } else if mode == 3u { w = t0 * p.x + p.y + t1; }
+    let s = select(0.0, 1.0 / w, abs(w) > 1.0e-12);
+    return vec2<f32>(a * p.x + c * p.y + tx, b * p.x + d * p.y + ty) * s;
+}
 fn sample_ink_pixel(command: Command, p: vec2<f32>) -> vec4<f32> {
     let h = command.start;
     let run_start = h - pool[h + 1u];
     let run_count = pool[h + 2u];
     if run_count == 0u { return vec4<f32>(0.0); }
+    let q = map_ink_point(h, p);
     var best_cov = false;
     var best_base = 0u;
     var best_u = 0.0;
@@ -391,9 +404,9 @@ fn sample_ink_pixel(command: Command, p: vec2<f32>) -> vec4<f32> {
             let tag = pool[base + 7u];
             let ab = b.xy - a.xy;
             let len2 = dot(ab, ab);
-            let proj = dot(p - a.xy, ab);
+            let proj = dot(q - a.xy, ab);
             let u = select(0.0, clamp(proj / len2, 0.0, 1.0), len2 > 0.0);
-            let d = p - (a.xy + ab * u);
+            let d = q - (a.xy + ab * u);
             let d2 = dot(d, d);
             let rad = mix(a.z, b.z, u);
             var cov = d2 <= rad * rad;
@@ -405,7 +418,7 @@ fn sample_ink_pixel(command: Command, p: vec2<f32>) -> vec4<f32> {
                 if cap == 3u {
                     if proj > len2 {
                         let na = point(base + 8u).xy;
-                        cov = cov && dot(p - na, point(base + 11u).xy - na) <= 0.0;
+                        cov = cov && dot(q - na, point(base + 11u).xy - na) <= 0.0;
                     } else { cov = false; }
                 } else if cap == 2u {
                     let ov = select(proj - len2, proj, proj < 0.0);

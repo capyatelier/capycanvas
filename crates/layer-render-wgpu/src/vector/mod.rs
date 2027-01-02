@@ -209,7 +209,7 @@ impl Batch {
                         self.gradients.len() as u32 - 1
                     })
                 } else if tiles::is_ink_paint(tile.kind) {
-                    let src_code = layer.geometry.words[tile.start as usize + 3].min(3) as usize;
+                    let src_code = (layer.geometry.words[tile.start as usize + 3] & 3) as usize;
                     *ink_spaces[src_code].get_or_insert_with(|| {
                         let base = self.colors.len() as u32;
                         let m = layer_core::color::RgbSpace::ALL[src_code].linear_transform(ink_space);

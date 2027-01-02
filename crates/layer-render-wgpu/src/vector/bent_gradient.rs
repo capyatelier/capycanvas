@@ -246,7 +246,7 @@ impl BendField {
         }
     }
 
-    fn record(&self, block: [i32; 2], gradient: &Arc<Gradient>, from_source: Affine64) -> PlannedGradient {
+    pub fn block_inverse(&self, block: [i32; 2], from_source: Affine64) -> (Affine64, [f64; 2]) {
         let corner = |x: i32, y: i32| {
             let [column, row] = [(0, x), (1, y)].map(|(axis, by)| (block[axis] - self.first[axis] + by).clamp(0, self.counts[axis] as i32 - 1) as usize);
             from_source.map(self.hits[row * self.counts[0] + column].source)
@@ -258,7 +258,16 @@ impl BendField {
         let across = [0, 1].map(|i| (b[i] - a[i]) / side - twist[i] * y);
         let down = [0, 1].map(|i| (c[i] - a[i]) / side - twist[i] * x);
         let start = [0, 1].map(|i| a[i] - across[i] * x - down[i] * y - twist[i] * x * y);
-        PlannedGradient { gradient: gradient.clone(), inverse: Affine64([across[0], across[1], down[0], down[1], start[0], start[1]]), twist }
+        (Affine64([across[0], across[1], down[0], down[1], start[0], start[1]]), twist)
+    }
+
+    pub fn tile_inverse(&self, tile: [i32; 2]) -> (Affine64, [f64; 2]) {
+        self.block_inverse(tile.map(|v| v.div_euclid(self.tiles_across)), Affine64::default())
+    }
+
+    fn record(&self, block: [i32; 2], gradient: &Arc<Gradient>, from_source: Affine64) -> PlannedGradient {
+        let (inverse, twist) = self.block_inverse(block, from_source);
+        PlannedGradient { gradient: gradient.clone(), inverse, twist }
     }
 
     pub fn paint(&self, tiles: &mut [ItemTile], gradient: &Arc<Gradient>, from_source: Affine64, out: &mut Vec<PlannedGradient>) {

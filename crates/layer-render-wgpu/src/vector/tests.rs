@@ -1384,6 +1384,292 @@ fn direct_vector_ink_matches_outline_dedup_and_two_point_closed_line() {
 }
 
 #[test]
+fn mapped_vector_ink_groups_cuts_nonzero_pool_off_origin_and_mask_only() {
+    use layer_core::authored::{Affine64, text::{Gradient, GradientBox, GradientKind, GradientMix, GradientSpread, GroupItem, StepEntry, StepList}};
+    use layer_core::authored::vector::{InkProfile, InkStop};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::BlendSpace;
+
+    let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let kernel = Kernel::new(&r.device);
+    pollster::block_on(r.compilation.prepare_all([kernel.pipeline_for(false), kernel.pipeline_for(true)])).unwrap();
+
+    let s = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let corners = |pts: &[[f64; 2]], closed| Subpath::new(&pts.iter().copied().map(Anchor::corner).collect::<Vec<_>>(), closed);
+    let premul = |rgba: [f32; 4]| [rgba[0] * rgba[3], rgba[1] * rgba[3], rgba[2] * rgba[3], rgba[3]];
+    let plan_cols = |plan: &DrawPlan, range: std::ops::Range<u32>| -> Vec<[f32; 4]> {
+        plan.ops[range.start as usize..range.end as usize].iter().filter_map(|op| match op {
+            PlanOp::Paint { paint, .. } => Some(paint.rgb().map_or([0.; 4], |c| premul(c.rgba))),
+            _ => None,
+        }).collect()
+    };
+    let run_gpu = |geo: &LevelGeometry, cols: &[[f32; 4]], origin: [i64; 2], size: [u32; 2], pad_words: u32| -> Vec<[f32; 4]> {
+        let mut pool = Pool::new(64 << 20);
+        if pad_words > 0 {
+            let dummy = Arc::new(LevelGeometry { words: vec![0xdead_beef; pad_words as usize], ..Default::default() });
+            pool.allocate(&dummy).unwrap();
+        }
+        let base = pool.allocate(&Arc::new(geo.clone())).unwrap();
+        assert!(base >= pad_words);
+        let mut batch = Batch::default();
+        batch.set_palette((RgbSpace::Srgb, BlendSpace::Linear));
+        batch.build(&[Layer { geometry: geo, base, colors: cols }], origin, size);
+        let (output, view) = crate::create_color_target(&r.device, size, "mapped ink test");
+        let mut uploads = crate::Uploads::new(&r.device, 1 << 20);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut arena = Arena::default();
+        let buffer = pool.flush(&r.device, &mut encoder, &mut uploads).unwrap();
+        kernel.encode(&r.device, &mut encoder, &mut uploads, &mut arena, &batch, &buffer, &view).unwrap();
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::float_pixels(&r, &output)
+    };
+    let near = |got: [f32; 4], want: [f32; 4], tol: f32, msg: &str| {
+        for i in 0..4 { assert!((got[i] - want[i]).abs() <= tol, "{msg}[{i}]: got {got:?}, want {want:?}"); }
+    };
+
+    let mut ink_st = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap()), 20.);
+    ink_st.cap = Cap::Round;
+    ink_st.join = Join::Round;
+    ink_st.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        s(0, 0., [1., 0., 0., 1.], 1.),
+        s(0, 1., [0., 0., 1., 1.], 1.),
+    ]).unwrap()));
+    let line_item = PathItem::new(
+        ItemId(1),
+        Arc::new(PathGeometry::new(vec![corners(&[[20.5, 56.5], [108.5, 56.5]], false)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Stroke(ink_st.clone())])),
+    );
+    let f128 = Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 8, 8] };
+
+    let alone_obj = VectorObject::from_records(vec![Record::Path(line_item.clone())]);
+    let alone_plan = alone_obj.draw_plan();
+    let alone_range = alone_plan.item(ItemId(1)).unwrap().op_range.clone();
+    let alone_geo = tiles::derive_plan_range(&alone_plan, alone_range.clone(), &f128);
+    let alone_px = run_gpu(&alone_geo, &plan_cols(&alone_plan, alone_range), [0, 0], [128, 128], 0);
+
+    let grad = Arc::new(Gradient {
+        kind: GradientKind::Linear { start: [0., 0.], end: [1., 0.] },
+        box_mode: GradientBox::Item,
+        spread: GradientSpread::Pad,
+        mix: GradientMix::Linear,
+        transform: Default::default(),
+        stops: [(0., RgbColor::new(RgbSpace::Srgb, [0., 1., 0., 1.]).unwrap()), (1., RgbColor::new(RgbSpace::Srgb, [1., 1., 0., 1.]).unwrap())].into(),
+    });
+    let grad_item = PathItem::new(
+        ItemId(2),
+        Arc::new(PathGeometry::new(vec![corners(&[[16., 8.], [112., 8.], [112., 24.], [16., 24.]], true)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::Gradient { gradient: grad, unknown: None }, unknown: None })])),
+    );
+    let grp_obj = VectorObject::from_records(vec![
+        Record::Group(GroupItem::new(ItemId(10))),
+        Record::Path(line_item),
+        Record::Path(grad_item),
+        Record::End,
+    ]);
+    let grp_plan = grp_obj.draw_plan();
+    let grp_range = grp_plan.item(ItemId(10)).unwrap().op_range.clone();
+    let grp_geo = tiles::derive_plan_range(&grp_plan, grp_range.clone(), &f128);
+    let grp_px = run_gpu(&grp_geo, &plan_cols(&grp_plan, grp_range), [0, 0], [128, 128], 0);
+    let diff = crate::test_support::max_error(&alone_px[36 * 128..80 * 128], &grp_px[36 * 128..80 * 128]);
+    assert!(diff < 1e-4, "marked path alone vs inside gradient group differs by {diff}");
+
+    let mut solid_st = ink_st.clone();
+    solid_st.width = 96.;
+    let solid_item = PathItem::new(
+        ItemId(3),
+        Arc::new(PathGeometry::new(vec![corners(&[[16., 16.], [112., 16.], [112., 112.], [16., 112.]], true)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([0., 1., 0., 1.]), unknown: None })])),
+    );
+    let solid_line = PathItem::new(
+        ItemId(4),
+        Arc::new(PathGeometry::new(vec![corners(&[[20.5, 64.5], [108.5, 64.5]], false)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Stroke(solid_st)])),
+    );
+    let solid_obj = VectorObject::from_records(vec![
+        Record::Group(GroupItem::new(ItemId(11))),
+        Record::Path(solid_line),
+        Record::Path(solid_item),
+        Record::End,
+    ]);
+    let solid_plan = solid_obj.draw_plan();
+    let solid_range = solid_plan.item(ItemId(11)).unwrap().op_range.clone();
+    let solid_geo = tiles::derive_plan_range(&solid_plan, solid_range.clone(), &f128);
+    assert!(solid_geo.tiles.iter().any(|t| (t.kind & 15) == tiles::SOLID && t.count == 0 && tiles::is_ink_paint(t.kind)));
+    let solid_px = run_gpu(&solid_geo, &plan_cols(&solid_plan, solid_range), [0, 0], [128, 128], 1024);
+    near(solid_px[64 * 128 + 20], [1., 0., 0., 1.], 1e-3, "zero-count SOLID interior start with nonzero pool base");
+    near(solid_px[64 * 128 + 64], [0.5, 0., 0.5, 1.], 1e-2, "zero-count SOLID interior midpoint with nonzero pool base");
+    near(solid_px[64 * 128 + 108], [0., 0., 1., 1.], 1e-3, "zero-count SOLID interior end with nonzero pool base");
+
+    for (label, transform, clip_x, probe_x) in [
+        ("identity off-origin cut", Affine64::default(), 220.5, 220usize),
+        ("2x stretched off-origin cut", Affine64([2., 0., 0., 1., -160., 0.]), 220.25, 280usize),
+    ] {
+        let mut clipped = PathItem::new(
+            ItemId(5),
+            Arc::new(PathGeometry::new(vec![corners(&[[180.5, 120.5], [260.5, 120.5]], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(ink_st.clone())])),
+        );
+        clipped.clip = Some(Arc::new((
+            PathGeometry::new(vec![corners(&[[160., 96.], [clip_x, 96.], [clip_x, 160.], [160., 160.]], true)]).unwrap(),
+            FillRule::NonZero,
+        )));
+        let cut_obj = VectorObject::from_records(vec![Record::Path(clipped)]);
+        let cut_plan = cut_obj.draw_plan();
+        let cut_range = cut_plan.item(ItemId(5)).unwrap().op_range.clone();
+        let f_off = Frame { scale: 1., origin: [0.; 2], transform, clip: [10, 6, 26, 10] };
+        let cut_geo = tiles::derive_plan_range(&cut_plan, cut_range.clone(), &f_off);
+        let cut_px = run_gpu(&cut_geo, &plan_cols(&cut_plan, cut_range), [160, 96], [256, 64], 512);
+        let px = |wx: usize, wy: usize| cut_px[(wy - 96) * 256 + (wx - 160)];
+        assert!(px(probe_x - 16, 120)[3] > 0.99 && px(probe_x - 16, 120)[0] > 0.5, "{label} inside cut: {:?}", px(probe_x - 16, 120));
+        near(px(probe_x + 16, 120), [0.; 4], 1e-3, label);
+        near(px(probe_x, 120), [0.25, 0., 0.25, 0.5], 0.04, label);
+    }
+
+    let mask_child = PathItem::new(
+        ItemId(6),
+        Arc::new(PathGeometry::new(vec![corners(&[[20.5, 56.5], [108.5, 56.5]], false)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Stroke(ink_st)])),
+    );
+    let mut mask_group = GroupItem::new(ItemId(12));
+    mask_group.steps = Some(Arc::new(StepList::new(vec![
+        StepEntry::Paint(PaintEntry::Fill(Fill { paint: paint([0., 1., 0., 1.]), unknown: None })),
+    ])));
+    let mask_obj = VectorObject::from_records(vec![Record::Group(mask_group), Record::Path(mask_child), Record::End]);
+    let mask_plan = mask_obj.draw_plan();
+    let mask_range = mask_plan.item(ItemId(12)).unwrap().op_range.clone();
+    let mask_geo = tiles::derive_plan_range(&mask_plan, mask_range.clone(), &f128);
+    assert!(!mask_geo.has_rich && mask_geo.tiles.iter().all(|t| !tiles::is_ink_paint(t.kind)), "mask-only PathStroke must stay plain");
+    let mask_px = run_gpu(&mask_geo, &plan_cols(&mask_plan, mask_range), [0, 0], [128, 128], 0);
+    near(mask_px[56 * 128 + 64], [0., 1., 0., 1.], 1e-3, "mask-only PathStroke draws plain green fill");
+}
+
+#[test]
+fn perspective_vector_ink_places_color_stops_exactly() {
+    use layer_core::authored::{Affine64, text::{GroupItem, StepEntry, StepList, StepOp}};
+    use layer_core::authored::vector::{InkProfile, InkStop};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::BlendSpace;
+
+    let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let kernel = Kernel::new(&r.device);
+    pollster::block_on(r.compilation.prepare_all([kernel.pipeline_for(false), kernel.pipeline_for(true)])).unwrap();
+
+    let s = |segment, t, rgba, flow| InkStop { segment, t, rgba, flow };
+    let corners = |pts: &[[f64; 2]], closed| Subpath::new(&pts.iter().copied().map(Anchor::corner).collect::<Vec<_>>(), closed);
+    let premul = |rgba: [f32; 4]| [rgba[0] * rgba[3], rgba[1] * rgba[3], rgba[2] * rgba[3], rgba[3]];
+    let plan_cols = |plan: &DrawPlan, range: std::ops::Range<u32>| -> Vec<[f32; 4]> {
+        plan.ops[range.start as usize..range.end as usize].iter().filter_map(|op| match op {
+            PlanOp::Paint { paint, .. } => Some(paint.rgb().map_or([0.; 4], |c| premul(c.rgba))),
+            _ => None,
+        }).collect()
+    };
+    let run_gpu = |geo: &LevelGeometry, cols: &[[f32; 4]], origin: [i64; 2], size: [u32; 2]| -> Vec<[f32; 4]> {
+        let mut pool = Pool::new(64 << 20);
+        let base = pool.allocate(&Arc::new(geo.clone())).unwrap();
+        let mut batch = Batch::default();
+        batch.set_palette((RgbSpace::Srgb, BlendSpace::Linear));
+        batch.build(&[Layer { geometry: geo, base, colors: cols }], origin, size);
+        let (output, view) = crate::create_color_target(&r.device, size, "perspective ink test");
+        let mut uploads = crate::Uploads::new(&r.device, 1 << 20);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut arena = Arena::default();
+        let buffer = pool.flush(&r.device, &mut encoder, &mut uploads).unwrap();
+        kernel.encode(&r.device, &mut encoder, &mut uploads, &mut arena, &batch, &buffer, &view).unwrap();
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::float_pixels(&r, &output)
+    };
+    let near = |got: [f32; 4], want: [f32; 4], tol: f32, msg: &str| {
+        for i in 0..4 { assert!((got[i] - want[i]).abs() <= tol, "{msg}[{i}]: got {got:?}, want {want:?}"); }
+    };
+
+    let red = RgbColor::new(RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap();
+    let mut ink_st = Stroke::new(Paint::color(red), 16.);
+    ink_st.cap = Cap::Butt;
+    ink_st.join = Join::Round;
+    ink_st.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        s(0, 0., [1., 0., 0., 1.], 1.),
+        s(0, 0.75, [1., 0., 0., 1.], 1.),
+        s(0, 0.77, [1., 0., 0., 1.], 0.),
+        s(0, 1., [1., 0., 0., 1.], 0.),
+    ]).unwrap()));
+    let line_geo = Arc::new(PathGeometry::new(vec![corners(&[[32., 72.], [224., 72.]], false)]).unwrap());
+    let ink_item = PathItem::new(ItemId(1), line_geo.clone(), Arc::new(Style::new(vec![PaintEntry::Stroke(ink_st.clone())])));
+
+    let persp = StepOp::Perspective {
+        rect: [32., 64., 192., 16.],
+        corners: [[80., 64.], [176., 64.], [224., 80.], [32., 80.]],
+    };
+    let mut grp = GroupItem::new(ItemId(10));
+    grp.steps = Some(Arc::new(StepList::new(vec![StepEntry::Map { op: Arc::new(persp.clone()), unknown: None }, StepEntry::Contents { unknown: None }])));
+    let obj = VectorObject::from_records(vec![Record::Group(grp), Record::Path(ink_item.clone()), Record::End]);
+    let plan = obj.draw_plan();
+    let range = plan.item(ItemId(10)).unwrap().op_range.clone();
+    let f = Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 0, 16, 8] };
+    let geo = tiles::derive_plan_range(&plan, range.clone(), &f);
+    let px = run_gpu(&geo, &plan_cols(&plan, range), [0, 0], [256, 128]);
+    near(px[71 * 256 + 175], [1., 0., 0., 1.], 1e-3, "perspective ink keeps red at (175.5, 71.5)");
+    near(px[75 * 256 + 190], [0.; 4], 1e-3, "perspective ink fades to zero past t=0.77 at (190.5, 75.5)");
+
+    let mut plain_st = ink_st.clone();
+    plain_st.ink_profile = None;
+    let plain_item = PathItem::new(ItemId(2), line_geo, Arc::new(Style::new(vec![PaintEntry::Stroke(plain_st)])));
+    let mut plain_grp = GroupItem::new(ItemId(11));
+    plain_grp.steps = Some(Arc::new(StepList::new(vec![StepEntry::Map { op: Arc::new(persp), unknown: None }, StepEntry::Contents { unknown: None }])));
+    let plain_obj = VectorObject::from_records(vec![Record::Group(plain_grp), Record::Path(plain_item), Record::End]);
+    let plain_plan = plain_obj.draw_plan();
+    let plain_range = plain_plan.item(ItemId(11)).unwrap().op_range.clone();
+    let plain_geo = tiles::derive_plan_range(&plain_plan, plain_range.clone(), &f);
+    assert!(!plain_geo.has_rich && plain_geo.tiles.iter().all(|t| !tiles::is_ink_paint(t.kind)), "plain line in perspective stays plain");
+    let plain_px = run_gpu(&plain_geo, &plan_cols(&plain_plan, plain_range), [0, 0], [256, 128]);
+    near(plain_px[71 * 256 + 175], [1., 0., 0., 1.], 1e-3, "plain line in perspective red at (175.5, 71.5)");
+    near(plain_px[75 * 256 + 190], [1., 0., 0., 1.], 1e-3, "plain line in perspective stays red at (190.5, 75.5)");
+
+    let aff = Affine64([0.75, 0.1, -0.05, 0.9, 20., 12.]);
+    let mut aff_grp = GroupItem::new(ItemId(12));
+    aff_grp.steps = Some(Arc::new(StepList::new(vec![StepEntry::Map { op: Arc::new(StepOp::Affine(aff)), unknown: None }, StepEntry::Contents { unknown: None }])));
+    let aff_obj = VectorObject::from_records(vec![Record::Group(aff_grp), Record::Path(ink_item.clone()), Record::End]);
+    let aff_plan = aff_obj.draw_plan();
+    let aff_range = aff_plan.item(ItemId(12)).unwrap().op_range.clone();
+    let aff_geo = tiles::derive_plan_range(&aff_plan, aff_range.clone(), &f);
+    let aff_px = run_gpu(&aff_geo, &plan_cols(&aff_plan, aff_range), [0, 0], [256, 128]);
+    let direct_geo = tiles::derive(&ink_item, &Frame { transform: aff, ..f });
+    let direct_px = run_gpu(&direct_geo, &[[1., 0., 0., 1.]], [0, 0], [256, 128]);
+    let diff = crate::test_support::max_error(&aff_px, &direct_px);
+    assert!(diff < 1e-5, "affine group ink matches direct affine frame: max diff {diff}");
+
+    let mut zero_i_st = Stroke::new(Paint::color(red), 20.);
+    zero_i_st.cap = Cap::Butt;
+    zero_i_st.join = Join::Round;
+    zero_i_st.ink_profile = Some(Arc::new(InkProfile::new(vec![
+        s(0, 0., [1., 0., 0., 1.], 1.),
+        s(0, 0.49, [1., 0., 0., 1.], 1.),
+        s(0, 0.51, [0., 0., 1., 1.], 1.),
+        s(0, 1., [0., 0., 1., 1.], 1.),
+    ]).unwrap()));
+    let zero_i_item = PathItem::new(
+        ItemId(3),
+        Arc::new(PathGeometry::new(vec![corners(&[[0., 50.], [100., 50.]], false)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Stroke(zero_i_st)])),
+    );
+    let zero_i_persp = StepOp::Perspective {
+        rect: [0., 0., 100., 100.],
+        corners: [[10., 400.], [90., 400.], [100., 500.], [0., 500.]],
+    };
+    let mut zero_i_grp = GroupItem::new(ItemId(13));
+    zero_i_grp.steps = Some(Arc::new(StepList::new(vec![StepEntry::Map { op: Arc::new(zero_i_persp), unknown: None }, StepEntry::Contents { unknown: None }])));
+    let zero_i_obj = VectorObject::from_records(vec![Record::Group(zero_i_grp), Record::Path(zero_i_item), Record::End]);
+    let zero_i_plan = zero_i_obj.draw_plan();
+    let zero_i_range = zero_i_plan.item(ItemId(13)).unwrap().op_range.clone();
+    let f400 = Frame { scale: 1., origin: [0.; 2], transform: Default::default(), clip: [0, 24, 8, 32] };
+    let zero_i_geo = tiles::derive_plan_range(&zero_i_plan, zero_i_range.clone(), &f400);
+    let zero_i_px = run_gpu(&zero_i_geo, &plan_cols(&zero_i_plan, zero_i_range), [0, 384], [128, 128]);
+    near(zero_i_px[(444 - 384) * 128 + 30], [1., 0., 0., 1.], 1e-3, "vanishing-line-at-origin perspective stays red on left");
+    near(zero_i_px[(444 - 384) * 128 + 70], [0., 0., 1., 1.], 1e-3, "vanishing-line-at-origin perspective stays blue on right");
+}
+
+#[test]
 #[ignore = "writes SPIR-V of the vector coverage kernel for the Mali Offline Compiler"]
 fn coverage_kernel_spirv() {
     let out = std::env::var("CAPY_KERNEL_SPIRV").expect("CAPY_KERNEL_SPIRV names the output file");
