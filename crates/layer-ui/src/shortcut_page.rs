@@ -271,7 +271,7 @@ pub(crate) fn triggers(platform: Platform) -> impl Iterator<Item = &'static Gest
                 platform.touch_gestures()
             }
         })
-        .filter(move |t| t.id != "pen.button.tertiary" || platform == Platform::Gtk)
+        .filter(move |t| t.id != "pen.button.tertiary" || matches!(platform, Platform::Gtk | Platform::Android | Platform::Mac))
         .filter(move |t| t.id != "pen.button.secondary" || platform != Platform::Windows)
 }
 

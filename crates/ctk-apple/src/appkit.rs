@@ -621,7 +621,7 @@ impl CtkView {
         let position = self.location(event);
         let over_ui = with_state(|state| state.hits_ui(position)).unwrap_or(false);
         let pen = event.subtype() == NSEventSubtype::TabletPoint
-            && self.ivars().tablet.borrow_mut().take_side_button(button == MouseButton::Secondary, pressed, over_ui);
+            && self.ivars().tablet.borrow_mut().take_side_button(button, pressed, over_ui);
         if !(pen && self.pen_moved(event)) {
             self.pointer_button(event, button, pressed);
         }

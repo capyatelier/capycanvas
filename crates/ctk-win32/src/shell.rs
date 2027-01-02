@@ -1574,7 +1574,7 @@ impl ShellState {
                     | if has_rotation { content_input::SampleFlags::BARREL_TWIST.0 } else { 0 },
             );
             let tool = if is_eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
-            let button = content_input::PressButton::pen_side((pen.penFlags & PEN_FLAG_BARREL) != 0, false);
+            let button = content_input::PressButton::pen_side((pen.penFlags & PEN_FLAG_BARREL) != 0, false, false);
             let joins = pending.as_mut().filter(|run| {
                 run.in_contact == contact_active
                     && run.tool == tool

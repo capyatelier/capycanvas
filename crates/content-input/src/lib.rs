@@ -122,8 +122,8 @@ pub enum PressButton {
 }
 
 impl PressButton {
-    pub fn pen_side(lower: bool, upper: bool) -> Self {
-        if lower { Self::Middle } else if upper { Self::Secondary } else { Self::Primary }
+    pub fn pen_side(lower: bool, upper: bool, third: bool) -> Self {
+        if lower { Self::Middle } else if upper { Self::Secondary } else if third { Self::Other } else { Self::Primary }
     }
 }
 

@@ -219,8 +219,15 @@ impl PencilInput {
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn take_side_button(&mut self, lower: bool, pressed: bool, over_ui: bool) -> bool {
-        let button = PressButton::pen_side(lower, true);
+    pub(crate) fn take_side_button(&mut self, button: ctk::MouseButton, pressed: bool, over_ui: bool) -> bool {
+        let button = PressButton::pen_side(
+            button == ctk::MouseButton::Secondary,
+            button == ctk::MouseButton::Middle,
+            button == ctk::MouseButton::Other,
+        );
+        if button == PressButton::Primary {
+            return false;
+        }
         let taken = if pressed { self.drawing() || !over_ui } else { self.side_button == button };
         if taken { self.side_button = if pressed { button } else { PressButton::Primary }; }
         taken
@@ -340,22 +347,32 @@ mod tests {
 
     #[test]
     fn tablet_side_buttons_ride_on_pen_samples_over_the_canvas_and_stay_mouse_clicks_over_panels() {
+        use ctk::MouseButton;
+
         let mut tablet = PencilInput::default();
         let hover = |tablet: &mut PencilInput, time_ns| tablet.hover(&touch(10., time_ns, None, 0), 2., time_ns).unwrap().button();
         assert_eq!(hover(&mut tablet, 1), PressButton::Primary);
-        assert!(!tablet.take_side_button(true, true, true), "a press over a panel stays a right click");
-        assert!(!tablet.take_side_button(true, false, false), "and so does its release, wherever the pen is by then");
+        assert!(!tablet.take_side_button(MouseButton::Secondary, true, true), "a press over a panel stays a right click");
+        assert!(!tablet.take_side_button(MouseButton::Secondary, false, false), "and so does its release, wherever the pen is by then");
         assert_eq!(hover(&mut tablet, 2), PressButton::Primary);
-        assert!(tablet.take_side_button(true, true, false));
+        assert!(tablet.take_side_button(MouseButton::Secondary, true, false));
         assert_eq!(hover(&mut tablet, 3), PressButton::Middle, "the lower side button");
         for (phase, time_ns) in [(PenPhase::Down, 4), (PenPhase::Move, 5), (PenPhase::Up, 6)] {
             let batches = send(&mut tablet, phase, &[touch(10. + time_ns as f64, time_ns, None, 0)], &[]);
             assert!(!batches.is_empty() && batches.iter().all(|batch| batch.button() == PressButton::Middle), "{phase:?}");
         }
-        assert!(tablet.take_side_button(true, false, true), "a held button is released over a panel too");
+        assert!(tablet.take_side_button(MouseButton::Secondary, false, true), "a held button is released over a panel too");
         assert_eq!(hover(&mut tablet, 7), PressButton::Primary);
-        assert!(tablet.take_side_button(false, true, false));
+        assert!(tablet.take_side_button(MouseButton::Middle, true, false));
         assert_eq!(hover(&mut tablet, 8), PressButton::Secondary, "the upper side button");
+        assert!(tablet.take_side_button(MouseButton::Middle, false, false));
+        assert_eq!(hover(&mut tablet, 9), PressButton::Primary);
+        assert!(tablet.take_side_button(MouseButton::Other, true, false));
+        assert_eq!(hover(&mut tablet, 10), PressButton::Other, "the third side button");
+        assert!(!tablet.take_side_button(MouseButton::Middle, false, false), "releasing another button does not clear the third");
+        assert!(tablet.take_side_button(MouseButton::Other, false, false));
+        assert_eq!(hover(&mut tablet, 11), PressButton::Primary);
+        assert!(tablet.take_side_button(MouseButton::Other, true, false));
         tablet.leave_hover();
         assert!(!tablet.holds_side_button(), "a pen out of range holds nothing");
     }

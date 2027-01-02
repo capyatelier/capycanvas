@@ -30,7 +30,8 @@ const MOUSE_BUTTONS: [(i32, MouseButton); 5] = [
     (0x01, MouseButton::Primary), (0x02, MouseButton::Secondary), (0x04, MouseButton::Middle), (0x08, MouseButton::Other), (0x10, MouseButton::Other),
 ];
 const PEN_LOWER_BUTTONS: i32 = 0x20 | 0x02;
-const PEN_UPPER_BUTTONS: i32 = 0x40 | 0x04;
+const PEN_UPPER_BUTTONS: i32 = 0x40;
+const PEN_THIRD_BUTTONS: i32 = 0x04;
 const META_SHIFT_ON: i32 = 0x1;
 const META_ALT_ON: i32 = 0x2;
 const META_CTRL_ON: i32 = 0x1000;
@@ -81,7 +82,11 @@ pub(crate) fn pen_contact(action: i32, flags: i32, pointer: usize, side_button: 
 
 pub(crate) fn pen_side_button(action: i32, button_state: i32, held: PressButton) -> PressButton {
     if action & ACTION_MASK == ACTION_HOVER_EXIT { return held; }
-    PressButton::pen_side(button_state & PEN_LOWER_BUTTONS != 0, button_state & PEN_UPPER_BUTTONS != 0)
+    PressButton::pen_side(
+        button_state & PEN_LOWER_BUTTONS != 0,
+        button_state & PEN_UPPER_BUTTONS != 0,
+        button_state & PEN_THIRD_BUTTONS != 0,
+    )
 }
 
 pub(crate) fn mouse_buttons(contact: Contact, button_state: i32) -> i32 {
@@ -831,7 +836,7 @@ mod tests {
         };
         assert_eq!(pen(ACTION_HOVER_MOVE, 0), (Some(Contact::Hover), PressButton::Primary));
         assert_eq!(pen(ACTION_HOVER_EXIT, 0), (Some(Contact::Leave), PressButton::Primary));
-        for (state, button) in [(0x20, PressButton::Middle), (0x02, PressButton::Middle), (0x40, PressButton::Secondary), (0x04, PressButton::Secondary)] {
+        for (state, button) in [(0x20, PressButton::Middle), (0x02, PressButton::Middle), (0x40, PressButton::Secondary), (0x04, PressButton::Other)] {
             assert_eq!(pen(ACTION_HOVER_MOVE, state), (Some(Contact::Hover), button), "{state:#x}");
             assert_eq!(pen(ACTION_BUTTON_PRESS, state), (None, button));
             assert_eq!(pen(ACTION_HOVER_EXIT, state), (None, button), "the pen touches down next");

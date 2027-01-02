@@ -248,7 +248,7 @@ impl WebPointerNormalizer {
         let parent_clock_valid = parent_checked_ns.is_some();
         let parent_ns = parent_checked_ns.map_or(event.receipt_ns, |ns| ns.min(event.receipt_ns));
 
-        self.side_button = PressButton::pen_side(event.sample.buttons & 2 != 0, event.sample.buttons & 4 != 0);
+        self.side_button = PressButton::pen_side(event.sample.buttons & 2 != 0, event.sample.buttons & 4 != 0, false);
         let kind = self.pen_kind(event);
         match kind {
             WebPointerKind::Leave => {

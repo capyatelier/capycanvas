@@ -1136,19 +1136,67 @@ fn tap_bindings_are_configurable_and_validated() {
     assert_eq!(serde_json::from_value::<Settings>(saved).unwrap(), settings);
     assert!(serde_json::to_value(Settings::default()).unwrap().get("gestures").is_none());
     let triggers = |platform| crate::shortcut_page::triggers(platform).map(|t| t.id).collect::<Vec<_>>();
-    assert_eq!(triggers(Platform::Mac), ["pen.button.primary", "pen.button.secondary"], "macOS reports tablet side buttons, not finger taps");
+    assert_eq!(triggers(Platform::Mac), ["pen.button.primary", "pen.button.secondary", "pen.button.tertiary"], "macOS reports tablet side buttons, not finger taps");
     assert_eq!(
         triggers(Platform::Ios),
         ["touch.tap.2", "touch.tap.3", "touch.tap.4", "pencil.double_tap", "pencil.squeeze"],
         "iPadOS reports finger taps and Apple Pencil gestures, not pen side buttons"
     );
-    assert_eq!(triggers(Platform::Android).len(), 5, "only Linux reports a third side button");
+    assert_eq!(
+        triggers(Platform::Android),
+        ["touch.tap.2", "touch.tap.3", "touch.tap.4", "pen.button.primary", "pen.button.secondary", "pen.button.tertiary"],
+        "Android reports three side buttons and finger taps"
+    );
+    assert_eq!(
+        triggers(Platform::Web),
+        ["touch.tap.2", "touch.tap.3", "touch.tap.4", "pen.button.primary", "pen.button.secondary"],
+        "Web reports two pen side buttons and finger taps"
+    );
     assert_eq!(
         triggers(Platform::Windows),
         ["touch.tap.2", "touch.tap.3", "touch.tap.4", "pen.button.primary"],
         "Windows Ink reports one barrel button, and touchscreens report finger taps"
     );
     assert_eq!(triggers(Platform::Gtk).len(), 6);
+}
+
+#[test]
+fn android_third_pen_button_binds_action_or_quick_menu_while_button_two_keeps_essentials() {
+    let mut s = session(Platform::Android);
+    let press = |s: &mut UiSession<Recorder>, button, pressed| {
+        s.input(UiInput::PenButton { button, pressed }).unwrap()
+    };
+    assert!(!press(&mut s, PenButton::Tertiary, true).handled, "Pen button 3 has no default");
+    assert!(s.state.customization.quick_menu.is_none());
+    assert!(press(&mut s, PenButton::Secondary, true).handled, "Pen button 2 opens Essentials");
+    assert_eq!(s.state.customization.quick_menu.as_ref().and_then(|d| d.quick_menu.as_ref()).map(|q| q.menu), Some(STARTER_QUICK_MENU_ID));
+    press(&mut s, PenButton::Secondary, false);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    bind(&mut s, "pen.button.tertiary", "command.Eraser");
+    assert!(press(&mut s, PenButton::Tertiary, true).handled);
+    assert!(s.command(CommandId::Eraser).selected, "Pen button 3 runs its bound action");
+    press(&mut s, PenButton::Tertiary, false);
+    assert!(!s.command(CommandId::Eraser).selected);
+    assert!(press(&mut s, PenButton::Secondary, true).handled);
+    assert_eq!(s.state.customization.quick_menu.as_ref().and_then(|d| d.quick_menu.as_ref()).map(|q| q.menu), Some(STARTER_QUICK_MENU_ID));
+    press(&mut s, PenButton::Secondary, false);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: COLOR_QUICK_MENU_ID,
+            opener: QuickMenuOpener::Gesture { trigger: "pen.button.tertiary".into() },
+            replace: true,
+        },
+    }).unwrap();
+    assert!(press(&mut s, PenButton::Tertiary, true).handled);
+    assert_eq!(s.state.customization.quick_menu.as_ref().and_then(|d| d.quick_menu.as_ref()).map(|q| q.menu), Some(COLOR_QUICK_MENU_ID));
+    press(&mut s, PenButton::Tertiary, false);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+    assert!(press(&mut s, PenButton::Secondary, true).handled);
+    assert_eq!(s.state.customization.quick_menu.as_ref().and_then(|d| d.quick_menu.as_ref()).map(|q| q.menu), Some(STARTER_QUICK_MENU_ID));
+    press(&mut s, PenButton::Secondary, false);
 }
 
 #[test]
