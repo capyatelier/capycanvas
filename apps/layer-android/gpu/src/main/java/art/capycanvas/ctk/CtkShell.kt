@@ -25,6 +25,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.AttachedSurfaceControl
+import android.view.Display
 import android.view.DragEvent
 import android.view.Gravity
 import android.view.InputDevice
@@ -35,6 +36,7 @@ import android.view.MotionPredictor
 import android.view.RoundedCorner
 import android.view.Surface
 import android.view.SurfaceControl
+import android.view.SurfaceControlViewHost
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -62,6 +64,7 @@ import android.window.OnBackInvokedDispatcher
 import art.capycanvas.gpu.R
 import java.io.File
 import java.util.TimeZone
+import java.util.function.Consumer
 
 object CtkShell {
     private val layerNames = arrayOf("ctk-canvas", "ctk-tooltip")
@@ -78,6 +81,14 @@ object CtkShell {
     @Volatile private var pictureOuter: SurfaceControl? = null
     @Volatile private var pictureInner: SurfaceControl? = null
     @Volatile private var layers: Array<SurfaceControl>? = null
+    private var canvasHost: SurfaceControlViewHost? = null
+    private var canvasSurfacePackage: SurfaceControlViewHost.SurfacePackage? = null
+    private var hostedCanvasView: SurfaceView? = null
+    @Volatile private var hostedCanvasActive = false
+    @Volatile private var hostedDisplayId = -1
+    @Volatile private var desiredHdrHeadroom = 1f
+    private val hostedResize = HostedCanvasResize()
+    private val hdrRatioBinding = HdrRatioBinding<Display, Consumer<Display>>()
     private var rootView: FrameLayout? = null
     @Volatile private var exclusionCoords = IntArray(0)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -214,6 +225,7 @@ object CtkShell {
             }
         }
         val replaced = host
+        unbindRatioListener()
         host = view
         replaced?.syncPanel()
         adjustmentBounds.bind(presence) { mainHandler.post(it) }
@@ -493,6 +505,7 @@ object CtkShell {
             }
             accessibilityManager.removeTouchExplorationStateChangeListener(touchExplorationListener)
             controlPanel.retire()
+            unbindRatioListener(presence)
             nativeRevoke(presence, false)
             adjustmentBounds.clear(presence)
             super.onDetachedFromWindow()
@@ -505,12 +518,12 @@ object CtkShell {
             if (pictureInner == null) {
                 pictureInner = SurfaceControl.Builder().setName(INNER_PARENT_NAME).build()
             }
-            val existing = layers
-            val created = existing ?: Array(layerNames.size) { index ->
-                SurfaceControl.Builder().setName(layerNames[index]).setBufferSize(1, 1).setOpaque(index == 0).build()
-            }
-            if (existing == null) {
+            if (layers == null && canvasHost == null && !hostCanvas(this)) {
+                val created = Array(layerNames.size) { index ->
+                    SurfaceControl.Builder().setName(layerNames[index]).setBufferSize(1, 1).setOpaque(index == 0).build()
+                }
                 layers = created
+                reportDisplay(this)
                 nativeAttach(Array(created.size) { Surface(created[it]) })
                 reportTouchSettings(this)
                 reportAppearance(this)
@@ -524,7 +537,7 @@ object CtkShell {
             val display = if (width > 0 && height > 0) this.display else null
             surfaceRotation = display?.rotation ?: -1
             sampleInts[0] = display?.displayId ?: -1
-            reportDisplay(this)
+            if (host === this) reportDisplay(this)
             reportTouchSettings(this)
             reportAppearance(this)
             rootView?.invalidate()
@@ -533,6 +546,7 @@ object CtkShell {
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             surfaceRotation = -1
             sampleInts[0] = -1
+            unbindRatioListener(presence)
             val current = nativeRevoke(presence, true)
             adjustmentBounds.clear(presence)
             if (current) {
@@ -634,7 +648,14 @@ object CtkShell {
             val flags = cmd[1]
             val natW = cmd[2].toInt()
             val natH = cmd[3].toInt()
-            if ((flags and FLAG_RESIZE_CANVAS) != 0L) {
+            if (hostedCanvasActive) {
+                val step = hostedResize.preparePlacement(natW, natH)
+                if (step.relayout) relayoutHostedCanvas(natW.coerceAtLeast(1), natH.coerceAtLeast(1))
+                if (!step.ready) {
+                    if (step.retryInvalidate) mainHandler.post { host?.invalidate(); rootView?.invalidate() }
+                    return false
+                }
+            } else if ((flags and FLAG_RESIZE_CANVAS) != 0L) {
                 SurfaceControl.Transaction().use {
                     it.setBufferSize(created[0], natW.coerceAtLeast(1), natH.coerceAtLeast(1))
                     it.apply()
@@ -976,17 +997,134 @@ object CtkShell {
         )
     }
 
-    private fun reportDisplay(view: SurfaceView) {
-        val capabilities = view.display?.hdrCapabilities
+    @SuppressLint("NewApi")
+    private fun hostCanvas(view: InputView): Boolean {
+        if (Build.VERSION.SDK_INT < 35) return false
+        val display = view.display ?: return false
+        val token = view.rootSurfaceControl?.inputTransferToken ?: return false
         @Suppress("DEPRECATION")
-        val hdrTypes = capabilities?.supportedHdrTypes ?: IntArray(0)
-        nativeDisplay(Build.VERSION.SDK_INT, view.resources.configuration.isScreenWideColorGamut, hdrTypes, capabilities?.desiredMaxLuminance ?: 0f)
+        val hdrTypes = display.hdrCapabilities?.supportedHdrTypes ?: IntArray(0)
+        val ratioAvailable = display.isHdrSdrRatioAvailable
+        val highestRatio = if (Build.VERSION.SDK_INT >= 36 && ratioAvailable) display.highestHdrSdrRatio else 0f
+        if (!shouldHostHdrCanvas(Build.VERSION.SDK_INT, hdrTypes, ratioAvailable, highestRatio)) return false
+        var hosted: SurfaceControlViewHost? = null
+        return try {
+            val canvasContext = view.context.applicationContext.createDisplayContext(display)
+            val canvas = SurfaceView(canvasContext).apply {
+                setZOrderOnTop(true)
+                setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                setDesiredHdrHeadroom(1f)
+            }
+            val displayId = display.displayId
+            val createdHost = SurfaceControlViewHost(canvasContext, display, token).also { hosted = it }
+            canvas.holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(created: SurfaceHolder) {
+                    canvas.rootSurfaceControl?.setTouchableRegion(Region())
+                    if (layers == null) {
+                        val pkg = createdHost.surfacePackage ?: return
+                        canvasSurfacePackage = pkg
+                        val tooltip = SurfaceControl.Builder().setName(layerNames[1]).setBufferSize(1, 1).build()
+                        layers = arrayOf(pkg.surfaceControl, tooltip)
+                        hostedDisplayId = displayId
+                        hostedCanvasActive = true
+                        host?.let { reportDisplay(it) }
+                        nativeAttach(arrayOf(created.surface, Surface(tooltip)))
+                        host?.let { current ->
+                            reportTouchSettings(current); reportAppearance(current)
+                            nativeRevoke(current.presence, false); current.invalidate()
+                        }
+                        rootView?.invalidate()
+                        activity?.window?.decorView?.requestApplyInsets()
+                    } else {
+                        hostedResize.onSurfaceLost()
+                        canvas.setDesiredHdrHeadroom(desiredHdrHeadroom)
+                        nativeReplaceCanvasSurface(created.surface)
+                        host?.invalidate(); rootView?.invalidate()
+                    }
+                }
+
+                override fun surfaceChanged(created: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    if (!hostedResize.onSurfaceChanged(width, height)) nativeRevokeCanvas(false)
+                    host?.invalidate(); rootView?.invalidate()
+                }
+
+                override fun surfaceDestroyed(created: SurfaceHolder) {
+                    hostedResize.onSurfaceLost()
+                    nativeRevokeCanvas(true)
+                }
+            })
+            val initW = display.mode.physicalWidth.coerceAtLeast(1)
+            val initH = display.mode.physicalHeight.coerceAtLeast(1)
+            hostedResize.onInitialRequest(initW, initH)
+            if (Build.VERSION.SDK_INT >= 37) createdHost.setView(canvas, SurfaceControlViewHost.LayoutParams(initW, initH, false))
+            else createdHost.setView(canvas, initW, initH)
+            canvasHost = createdHost; hostedCanvasView = canvas; hostedDisplayId = displayId
+            true
+        } catch (_: Throwable) {
+            runCatching { hosted?.release() }
+            canvasHost = null; canvasSurfacePackage = null; hostedCanvasView = null
+            hostedCanvasActive = false; hostedDisplayId = -1
+            false
+        }
+    }
+
+    @SuppressLint("NewApi")
+    private fun relayoutHostedCanvas(width: Int, height: Int) {
+        val hosted = canvasHost ?: return
+        if (Build.VERSION.SDK_INT >= 37) hosted.relayout(SurfaceControlViewHost.LayoutParams(width, height, false))
+        else hosted.relayout(width, height)
+    }
+
+    @JvmStatic
+    @SuppressLint("NewApi")
+    fun setDesiredHdrHeadroom(headroom: Float) {
+        if (Build.VERSION.SDK_INT < 35) return
+        desiredHdrHeadroom = if (headroom.isFinite() && headroom > 1f) headroom else 1f
+        mainHandler.post { hostedCanvasView?.setDesiredHdrHeadroom(desiredHdrHeadroom) }
+    }
+
+    @SuppressLint("NewApi")
+    private fun unbindRatioListener(presence: Int? = null) {
+        val unregister: (Display, Consumer<Display>) -> Unit = { d, l ->
+            if (Build.VERSION.SDK_INT >= 35) d.unregisterHdrSdrRatioChangedListener(l)
+        }
+        if (presence == null) hdrRatioBinding.unbind(unregister) else hdrRatioBinding.unbindIfPresence(presence, unregister)
+    }
+
+    @SuppressLint("NewApi")
+    private fun reportDisplay(view: InputView) {
+        val display = view.display
+        val wideGamut = view.resources.configuration.isScreenWideColorGamut
+        if (display == null) {
+            unbindRatioListener(view.presence)
+            nativeDisplay(Build.VERSION.SDK_INT, wideGamut, IntArray(0), false, 1f, 0f, -1, hostedCanvasActive, hostedDisplayId)
+            return
+        }
+        @Suppress("DEPRECATION")
+        val hdrTypes = display.hdrCapabilities?.supportedHdrTypes ?: IntArray(0)
+        val ratioAvailable = Build.VERSION.SDK_INT >= 35 && display.isHdrSdrRatioAvailable
+        if (ratioAvailable) {
+            val executor = view.context.mainExecutor
+            hdrRatioBinding.bind(
+                view.presence, display.displayId, display,
+                register = { d, cb -> Consumer<Display> { cb(it) }.also { d.registerHdrSdrRatioChangedListener(executor, it) } },
+                unregister = { d, l -> d.unregisterHdrSdrRatioChangedListener(l) },
+                onChanged = { p, d -> host?.takeIf { it.presence == p && it.display?.displayId == d }?.let { reportDisplay(it) } },
+            )
+        } else {
+            unbindRatioListener(view.presence)
+        }
+        val ratio = if (ratioAvailable) display.hdrSdrRatio else 1f
+        val highestRatio = if (Build.VERSION.SDK_INT >= 36 && ratioAvailable) display.highestHdrSdrRatio else 0f
+        nativeDisplay(Build.VERSION.SDK_INT, wideGamut, hdrTypes, ratioAvailable, ratio, highestRatio, display.displayId, hostedCanvasActive, hostedDisplayId)
     }
 
     fun started(presence: Int) = nativeLifecycle(presence, 1)
     fun resumed(presence: Int) {
         nativeLifecycle(presence, 2)
         host?.takeIf { it.presence == presence }?.let { view ->
+            reportDisplay(view)
             reportTouchSettings(view)
             reportAppearance(view)
         }
@@ -1206,6 +1344,8 @@ object CtkShell {
 
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
     @JvmStatic private external fun nativeRevoke(presence: Int, detached: Boolean): Boolean
+    @JvmStatic private external fun nativeRevokeCanvas(wait: Boolean)
+    @JvmStatic private external fun nativeReplaceCanvasSurface(surface: Surface)
     @JvmStatic private external fun nativeSample(presence: Int, ints: IntArray, floats: FloatArray, barsVisible: Boolean): LongArray?
     @JvmStatic private external fun nativeCommitPlacement(presence: Int, generation: Long, applied: Boolean): Boolean
     @JvmStatic private external fun nativeMotion(
@@ -1231,7 +1371,7 @@ object CtkShell {
     @JvmStatic private external fun nativeFocusChanged(presence: Int, focused: Boolean)
     @JvmStatic private external fun nativeBackGesture(phase: Int, progress: Float)
     @JvmStatic private external fun nativeGalleryChanged()
-    @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, maxLuminance: Float)
+    @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, ratioAvailable: Boolean, ratio: Float, highestRatio: Float, displayId: Int, hosted: Boolean, hostDisplayId: Int)
     @JvmStatic private external fun nativeTouchSettings(presence: Int, scaledTouchSlopPx: Float, density: Float, longPressMs: Int, doubleTapMs: Int)
     @JvmStatic private external fun nativeAppearance(presence: Int, uiMode: Int)
 }
@@ -1522,4 +1662,65 @@ internal class ControlPanel<Panel : Any>(
         join.detach()
         remove(retired)
     }
+}
+
+internal fun shouldHostHdrCanvas(sdkInt: Int, hdrTypes: IntArray, ratioAvailable: Boolean, highestRatio: Float): Boolean =
+    sdkInt >= 35 && ratioAvailable && hdrTypes.any { it == 2 || it == 4 } && (sdkInt < 36 || (highestRatio.isFinite() && highestRatio > 1f))
+
+internal data class ResizeStep(val relayout: Boolean, val ready: Boolean, val retryInvalidate: Boolean)
+
+internal class HostedCanvasResize {
+    var requestedWidth = 0; private set
+    var requestedHeight = 0; private set
+    var confirmedWidth = 0; private set
+    var confirmedHeight = 0; private set
+
+    fun onInitialRequest(width: Int, height: Int) {
+        requestedWidth = width.coerceAtLeast(1); requestedHeight = height.coerceAtLeast(1)
+        confirmedWidth = 0; confirmedHeight = 0
+    }
+
+    fun onSurfaceLost() { confirmedWidth = 0; confirmedHeight = 0 }
+
+    fun onSurfaceChanged(width: Int, height: Int): Boolean {
+        confirmedWidth = width.coerceAtLeast(0); confirmedHeight = height.coerceAtLeast(0)
+        return confirmedWidth == requestedWidth && confirmedHeight == requestedHeight
+    }
+
+    fun preparePlacement(natWidth: Int, natHeight: Int): ResizeStep {
+        val w = natWidth.coerceAtLeast(1); val h = natHeight.coerceAtLeast(1)
+        val relayout = requestedWidth != w || requestedHeight != h
+        if (relayout) { requestedWidth = w; requestedHeight = h }
+        val confirmed = confirmedWidth == w && confirmedHeight == h
+        return ResizeStep(relayout, !relayout && confirmed, relayout && confirmed)
+    }
+}
+
+internal class HdrRatioBinding<D : Any, L : Any> {
+    private var presence = 0
+    private var displayId = -1
+    private var display: D? = null
+    private var listener: L? = null
+    private var generation = 0L
+
+    fun isBoundTo(presence: Int, displayId: Int): Boolean = listener != null && this.presence == presence && this.displayId == displayId
+
+    fun bind(presence: Int, displayId: Int, display: D, register: (D, (D) -> Unit) -> L?, unregister: (D, L) -> Unit, onChanged: (Int, Int) -> Unit) {
+        if (listener != null && this.presence == presence && this.displayId == displayId && this.display === display) return
+        unbind(unregister)
+        val token = ++generation
+        val registered = runCatching {
+            register(display) { if (listener != null && generation == token && this.presence == presence && this.displayId == displayId) onChanged(presence, displayId) }
+        }.getOrNull() ?: return
+        this.presence = presence; this.displayId = displayId; this.display = display; this.listener = registered
+    }
+
+    fun unbind(unregister: (D, L) -> Unit) {
+        generation++
+        val prevDisplay = display; val prevListener = listener
+        presence = 0; displayId = -1; display = null; listener = null
+        if (prevDisplay != null && prevListener != null) runCatching { unregister(prevDisplay, prevListener) }
+    }
+
+    fun unbindIfPresence(presence: Int, unregister: (D, L) -> Unit) { if (this.presence == presence) unbind(unregister) }
 }

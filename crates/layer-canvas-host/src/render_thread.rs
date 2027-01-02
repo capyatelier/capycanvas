@@ -3336,6 +3336,7 @@ struct Worker {
     sdr_described: bool,
     hdr_attempted: bool,
     hdr_rendition: Option<layer_core::color::hdr::SdrRendition>,
+    hdr_headroom_active: Option<bool>,
     screen_reported: Option<u64>,
     last_canvas_draw: Option<web_time::Instant>,
     deferred_chrome_deadline: Option<web_time::Instant>,
@@ -3445,6 +3446,7 @@ impl Worker {
             }
             self.child.dispatch()?;
             self.sync_compilation_hidden();
+            self.sync_hdr_headroom_request();
             if let Some(frame) = self.launch_frame.take_presented() {
                 reply.send(Reply::LaunchPresented(frame)).map_err(error)?;
             }
@@ -3805,6 +3807,7 @@ impl Worker {
                     if rendition.is_some() && !self.hdr_attempted { self.enable_hdr()?; }
                     self.hdr_rendition = rendition;
                     self.hdr.preview_sdr = preview_sdr;
+                    self.sync_hdr_headroom_request();
                     self.renderer.set_ui_rendition(rendition).map_err(error)?;
                     self.show_hdr_view(reply)?;
                 }
@@ -4040,6 +4043,7 @@ impl Worker {
                     if hidden { self.clock.release_presentations(); }
                     self.hidden = hidden;
                     self.sync_compilation_hidden();
+                    self.sync_hdr_headroom_request();
                 }
                 Command::Navigator(target) => {
                     let generation_changed = self.navigator.target.map(|t| t.generation)
@@ -4303,6 +4307,7 @@ impl Worker {
             sdr_described,
             hdr_attempted: color.depth.is_float(),
             hdr_rendition: color.depth.is_float().then_some(Default::default()),
+            hdr_headroom_active: None,
             screen_reported: None,
             last_canvas_draw: None,
             deferred_chrome_deadline: None,
@@ -4765,6 +4770,20 @@ impl Worker {
             released(report, &self.wake, &self.presented_chrome);
         }
     }
+    fn hdr_headroom_wanted(&self) -> bool {
+        self.hdr.output.is_some()
+            && self.hdr_rendition.is_some()
+            && !self.hdr.preview_sdr
+            && !self.hidden
+            && self.chrome_layer.as_ref().is_none_or(|chrome| !chrome.canvas_hidden() && !chrome.canvas_idle())
+    }
+    fn sync_hdr_headroom_request(&mut self) {
+        let wanted = self.hdr_headroom_wanted();
+        if self.hdr_headroom_active != Some(wanted) {
+            self.hdr_headroom_active = Some(wanted);
+            self.child.set_hdr_headroom_active(wanted);
+        }
+    }
     fn report_display(&self, reply: &Replies) -> Result<(), String> {
         reply.send(Reply::DisplayHeadroom(self.hdr.display_headroom())).map_err(error)
     }
@@ -4810,6 +4829,14 @@ impl Worker {
             })
             && self.renderer.can_submit()
     }
+    fn bind_child_wake(&mut self) {
+        let wake_canvas = Arc::clone(&self.wake);
+        let worker_waker = self.preparation.as_ref().map(|p| Arc::clone(&p.waker));
+        self.child.set_wake(Arc::new(move || {
+            if let Some(waker) = &worker_waker { waker.wake(); }
+            wake_canvas.wake_canvas();
+        }));
+    }
     fn bind_preparation(&mut self, preparation: Arc<PreparationSignal>) {
         let signal = preparation.clone();
         let wake = layer_host::PreparationWake::new(Arc::new(move || signal.notify()));
@@ -4817,6 +4844,7 @@ impl Worker {
         self.device_failure = Some(self.watch.wake_on_failure(wake.signal()));
         self.preparation_wake = Some(wake);
         self.preparation = Some(preparation);
+        self.bind_child_wake();
     }
     fn preparation_notices(&self) -> u64 {
         self.preparation.as_ref().map_or(0, |preparation| preparation.notices.load(Ordering::Acquire))
@@ -5378,13 +5406,14 @@ impl Worker {
             if let Some(mut native) = native {
                 self.clock.release_presentations();
                 native.child.set_clock(self.clock.clone());
-                let wake_canvas = Arc::clone(&self.wake);
-                native.child.set_wake(Arc::new(move || wake_canvas.wake_canvas()));
                 if self.hdr.output.is_some() { let _ = native.child.describe_hdr()?; }
                 else if self.sdr_described { let _ = native.child.describe_sdr()?; }
                 self.surface = native.surface;
                 self.instance = native.instance;
                 self.child = native.child;
+                self.bind_child_wake();
+                self.hdr_headroom_active = None;
+                self.sync_hdr_headroom_request();
                 self.surface_configured = false;
                 self.awaiting_switch_handoff = native.intent.captures_held();
                 self.presenter.adopt_held(
@@ -5442,6 +5471,21 @@ impl Worker {
             return Ok(false);
         }
         handoff(child)?;
+        Ok(true)
+    }
+
+    fn use_window_if_permitted(
+        child: &mut dyn CanvasSurface,
+        expected: DrawableTarget,
+        mut work: impl FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if let Some(res) = child.use_window_if_permitted(expected, &mut work) {
+            return res;
+        }
+        if child.drawable_target() != Some(expected) {
+            return Ok(false);
+        }
+        work(child)?;
         Ok(true)
     }
 
@@ -5577,50 +5621,82 @@ impl Worker {
         drawable: DrawableTarget,
         present_mode: wgpu::PresentMode,
     ) -> Result<Option<AcquiredCanvasTarget>, String> {
-        if self.drawable_target() != Some(drawable) {
-            return Ok(None);
-        }
         let expected = ViewportPresenter::buffer_extent(view, drawable.quarter_turns);
         let target_extent = self.target_extent(expected);
         let desired_usage = self.desired_usage(present_mode);
-        if !self.surface_configured
+        let needs_configure = !self.surface_configured
             || [self.config.width, self.config.height] != target_extent
             || self.config.present_mode != present_mode
-            || self.config.usage != desired_usage
-        {
-            self.config.present_mode = present_mode;
-            self.config.width = target_extent[0];
-            self.config.height = target_extent[1];
-            self.configure_surface();
-        }
-        let acquired = match &mut self.surface {
-            WorkerSurface::Surface(surface) => match surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(target)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(target) => {
-                    Some(AcquiredCanvasTarget::Surface(target))
-                }
-                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
-                wgpu::CurrentSurfaceTexture::Outdated => {
-                    self.configure_surface();
-                    None
-                }
-                wgpu::CurrentSurfaceTexture::Lost => {
-                    self.shown_chrome = 0;
-                    self.presented_view = None;
-                    self.presenter.commit_present(false);
-                    self.presenter.set_target_retention(TargetRetention::Discarded);
-                    surface.reopen(&self.instance, self.child.target())?;
-                    self.child.check_identity_transform(surface, self.renderer.adapter())?;
-                    self.configure_surface();
-                    None
-                }
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    return Err(surface_validation_failure(&self.watch));
-                }
-            },
-            WorkerSurface::Offscreen { texture, .. } => {
-                texture.clone().map(AcquiredCanvasTarget::Offscreen)
+            || self.config.usage != desired_usage;
+        let acquired = if matches!(self.surface, WorkerSurface::Offscreen { .. }) {
+            if self.drawable_target() != Some(drawable) {
+                return Ok(None);
             }
+            if needs_configure {
+                self.config.present_mode = present_mode;
+                self.config.width = target_extent[0];
+                self.config.height = target_extent[1];
+                self.configure_surface();
+            }
+            match &self.surface {
+                WorkerSurface::Offscreen { texture, .. } => texture.clone().map(AcquiredCanvasTarget::Offscreen),
+                WorkerSurface::Surface(_) => unreachable!(),
+            }
+        } else {
+            let shared = present_mode == wgpu::PresentMode::SharedDemandRefresh;
+            let next_latency = if shared { 1 } else { self.platform.frames_in_flight as u32 };
+            let (mut configured, mut lost, mut swap_chain_addresses, mut acquired) = (false, false, Vec::new(), None);
+            let permitted = Self::use_window_if_permitted(self.child.as_mut(), drawable, |child| {
+                let WorkerSurface::Surface(surface) = &mut self.surface else { unreachable!() };
+                let mut configure = |surface: &mut crate::surface::NativeSurface, config: &wgpu::SurfaceConfiguration, child: &mut dyn CanvasSurface| {
+                    surface.configure(self.renderer.device(), config);
+                    child.on_surface_configured();
+                    swap_chain_addresses = (self.platform.swap_chain_addresses)(surface);
+                    configured = true;
+                };
+                if child.take_surface_replaced() {
+                    surface.reopen(&self.instance, child.target())?;
+                    child.check_identity_transform(surface, self.renderer.adapter())?;
+                    lost = true;
+                }
+                if lost || needs_configure {
+                    (self.config.present_mode, self.config.width, self.config.height) = (present_mode, target_extent[0], target_extent[1]);
+                    (self.config.usage, self.config.desired_maximum_frame_latency) = (desired_usage, next_latency);
+                    configure(surface, &self.config, child);
+                }
+                if lost { return Ok(()); }
+                match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                        acquired = Some(AcquiredCanvasTarget::Surface(t));
+                    }
+                    wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {}
+                    wgpu::CurrentSurfaceTexture::Outdated => configure(surface, &self.config, child),
+                    wgpu::CurrentSurfaceTexture::Lost => {
+                        surface.reopen(&self.instance, child.target())?;
+                        child.check_identity_transform(surface, self.renderer.adapter())?;
+                        configure(surface, &self.config, child);
+                        lost = true;
+                    }
+                    wgpu::CurrentSurfaceTexture::Validation => return Err(surface_validation_failure(&self.watch)),
+                }
+                Ok(())
+            })?;
+            if !permitted {
+                return Ok(None);
+            }
+            if lost {
+                self.shown_chrome = 0;
+                self.presented_view = None;
+                self.presenter.commit_present(false);
+                self.presenter.set_target_retention(TargetRetention::Discarded);
+            }
+            if configured {
+                self.record_probe([self.config.width, self.config.height], swap_chain_addresses);
+                self.clock.set_present_timing(PresentTiming::for_surface(self.config.present_mode, self.platform.ink));
+                self.surface_configured = true;
+                self.presenter.set_target_retention(TargetRetention::for_surface(&self.config));
+            }
+            acquired
         };
         let Some(target) = acquired else {
             return Ok(None);

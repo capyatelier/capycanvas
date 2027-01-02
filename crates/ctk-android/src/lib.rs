@@ -19,7 +19,10 @@ mod looper;
 #[cfg(target_os = "android")]
 mod shell;
 
-pub use display::{DisplayColor, current_display_color};
+pub use display::{
+    DisplayColor, current_display_color, desired_hdr_headroom, effective_headroom,
+    hdr_host_eligible, set_display_wake,
+};
 pub use lifecycle::DrawableTarget;
 #[cfg(feature = "test-support")]
 pub use motion::finger_router_inputs;
@@ -27,7 +30,8 @@ pub use motion::finger_router_inputs;
 pub use host::{
     NativeWindow, OpenedFilesSink, forward_opened_files, gallery_has_saf_tree,
     gallery_list, gallery_mkdir, gallery_open_read, gallery_remove,
-    gallery_rename, gallery_write_from_file, set_starting_window_dark, watch_gallery,
+    gallery_rename, gallery_write_from_file, set_desired_hdr_headroom,
+    set_starting_window_dark, watch_gallery,
 };
 #[cfg(target_os = "android")]
 pub use pacing::FrameTimeline;

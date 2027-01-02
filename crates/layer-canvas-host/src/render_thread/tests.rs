@@ -5553,7 +5553,18 @@ impl RuntimeClock for BrowserWorkerClock {
     fn host_frame(&self) -> Option<HostFrame> { Some(self.0.lock().unwrap().1) }
 }
 
-struct ManualLoopHost { clock: Arc<BrowserWorkerClock>, threads: ctk_loop::ThreadLoopHost, starts: Arc<std::sync::Mutex<Vec<ctk_loop::LoopStart>>> }
+struct SharedCountingWaker(Arc<AtomicUsize>);
+impl LoopWaker for SharedCountingWaker {
+    fn wake(&self) { self.0.fetch_add(1, Ordering::AcqRel); }
+    fn wait_until(&self, _: Option<u64>) {}
+}
+
+struct ManualLoopHost {
+    clock: Arc<BrowserWorkerClock>,
+    threads: ctk_loop::ThreadLoopHost,
+    starts: Arc<std::sync::Mutex<Vec<ctk_loop::LoopStart>>>,
+    wakes: Arc<AtomicUsize>,
+}
 struct ManualJoin;
 impl ShellJoin for ManualJoin {
     fn join(self: Box<Self>) {}
@@ -5563,7 +5574,8 @@ impl LoopHost for ManualLoopHost {
     fn clock(&self) -> Arc<dyn RuntimeClock> { self.clock.clone() }
     fn register(&self, _: LoopStage, _: &'static str) -> Result<ctk_loop::LoopSlot, String> {
         let starts = self.starts.clone();
-        Ok(ctk_loop::LoopSlot::new(Arc::new(CountingWaker(AtomicUsize::new(0))), move |start| {
+        let wakes = self.wakes.clone();
+        Ok(ctk_loop::LoopSlot::new(Arc::new(SharedCountingWaker(wakes)), move |start| {
             starts.lock().unwrap().push(start);
             Ok(Box::new(ManualJoin))
         }))
@@ -5604,7 +5616,7 @@ impl BrowserScene {
     fn new() -> Self {
         let now = 1_000_000_000u64;
         let clock = BrowserWorkerClock::new(now, BROWSER_PERIOD_NS);
-        let host = ManualLoopHost { threads: ctk_loop::ThreadLoopHost::with_condvars(clock.clone()), clock, starts: Arc::default() };
+        let host = ManualLoopHost { threads: ctk_loop::ThreadLoopHost::with_condvars(clock.clone()), clock, starts: Arc::default(), wakes: Arc::default() };
         let (presented_tx, presented_rx) = mpsc::channel();
         let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
         let document = layer_ui::new_drawing(128, 128, &loc).unwrap();
@@ -5826,6 +5838,143 @@ fn hdr_host_reports_exact_headroom_and_mode_without_output_across_headroom_steps
     w.worker.set_hdr_view(Some(SdrRendition::default()), true).unwrap();
     s.settle(&mut w);
     assert_eq!(w.worker.display_headroom, 1.0);
+    w.stop();
+}
+
+#[test]
+fn hdr_headroom_request_tracks_visibility_proof_depth_gallery_and_wakes_idle_screen() {
+    use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
+    use layer_core::color::{DocumentColor, RgbSpace, SampleDepth, hdr::SdrRendition};
+
+    struct GalleryChrome {
+        hidden: AtomicBool,
+        present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+    }
+    impl ComposedLayer for GalleryChrome {
+        fn composes(&self) -> bool { false }
+        fn canvas_hidden(&self) -> bool { self.hidden.load(Ordering::Acquire) }
+        fn latest(&self) -> Option<ComposedFrame> { None }
+        fn damage_since(&self, _: u64, _: &ComposedFrame) -> ComposedDamage { ComposedDamage::default() }
+        fn commit(&self, _: &ComposedFrame, _: [u32; 2]) {}
+        fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
+        fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> { Box::new(UncoveredOverlay) }
+        fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+        fn canvas_gpu_failed(&self, _: &str) {}
+    }
+
+    type WakeSlot = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+    struct TrackedHdrSurface {
+        inner: QuietSurface,
+        requests: Arc<std::sync::Mutex<Vec<bool>>>,
+        wake: WakeSlot,
+    }
+    impl CanvasSurface for TrackedHdrSurface {
+        fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { self.inner.offscreen_format() }
+        fn on_offscreen_frame(&mut self, d: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture, e: [u32; 2]) { self.inner.on_offscreen_frame(d, q, t, e); }
+        fn on_offscreen_present(&mut self, e: [u32; 2]) { self.inner.on_offscreen_present(e); }
+        fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) { *self.wake.lock().unwrap() = Some(wake); }
+        fn set_hdr_headroom_active(&mut self, active: bool) { self.requests.lock().unwrap().push(active); }
+        fn compositor_gpu(&mut self) -> Result<Option<String>, String> { self.inner.compositor_gpu() }
+        fn target(&self) -> wgpu::SurfaceTargetUnsafe { self.inner.target() }
+        fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> { self.inner.describe_hdr() }
+        fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { self.inner.compositor_describes_wide_color() }
+        fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { self.inner.describe_sdr() }
+        fn dispatch(&mut self) -> Result<(), String> { self.inner.dispatch() }
+        fn take_initial_commit(&mut self) -> bool { self.inner.take_initial_commit() }
+        fn screen_color(&self) -> (u64, ScreenColor) { self.inner.screen_color() }
+        fn feedback_pending(&self) -> bool { self.inner.feedback_pending() }
+        fn watching_display(&self) -> bool { self.inner.watching_display() }
+        fn set_clock(&mut self, clock: Arc<FrameClock>) { self.inner.set_clock(clock); }
+        fn has_viewport(&self) -> bool { self.inner.has_viewport() }
+        fn geometry(&mut self, g: Geometry) -> bool { self.inner.geometry(g) }
+        fn initial_commit(&self) { self.inner.initial_commit(); }
+        fn launch_frame(&self, c: Arc<LaunchCompletion>) { self.inner.launch_frame(c); }
+        fn feedback(&mut self, id: u64, f: FrameFeedback) { self.inner.feedback(id, f); }
+        fn set_viewport_crop(&mut self, p: [u32; 2], s: OutputScale) { self.inner.set_viewport_crop(p, s); }
+    }
+    struct TrackedHdrParent {
+        presented: mpsc::Sender<()>,
+        hdr: Arc<HdrScreen>,
+        requests: Arc<std::sync::Mutex<Vec<bool>>>,
+        wake: WakeSlot,
+    }
+    impl CanvasParent for TrackedHdrParent {
+        fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+            Ok(Box::new(TrackedHdrSurface {
+                inner: QuietSurface {
+                    presented: self.presented.clone(), pause_before_sleep: Arc::default(), present_ms: Arc::default(),
+                    initial_applied: false, initial_pending: AtomicBool::new(false), native_initial_callback: true,
+                    texels: Arc::default(), hdr: Some(self.hdr.clone()),
+                },
+                requests: self.requests.clone(),
+                wake: self.wake.clone(),
+            }))
+        }
+    }
+
+    let screen = |headroom: f32| ScreenColor::Described(CompositorDescription {
+        primaries: Chromaticities::of(RgbSpace::Srgb), target: Chromaticities::of(RgbSpace::Srgb),
+        transfer: Transfer::Linear, reference_white: 203., target_peak: Some(203. * headroom),
+    });
+    let mut s = BrowserScene::new();
+    let root = s.document.artwork.root;
+    s.document.artwork.compositions.get_mut(root).unwrap().color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F16 };
+    let hdr = Arc::new(HdrScreen {
+        output: HdrOutput::ScreenHeadroom(layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb),
+        color: std::sync::Mutex::new((1, screen(4.))),
+        shown: Default::default(),
+    });
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wake = Arc::new(std::sync::Mutex::new(None));
+    let chrome = Arc::new(GalleryChrome { hidden: AtomicBool::new(false), present: Default::default() });
+    let mut w = s.spawn_on(
+        TrackedHdrParent { presented: s.presented_tx.clone(), hdr: hdr.clone(), requests: requests.clone(), wake: wake.clone() },
+        None,
+        Some(chrome.clone()),
+    );
+    w.worker.set_hdr_view(Some(SdrRendition::default()), false).unwrap();
+    s.prepare_doc(&mut w, true);
+    s.dab(&mut w, 1, [64.; 2], [4., 4., 4., 1.]);
+    s.settle(&mut w);
+    let last_req = || requests.lock().unwrap().last().copied();
+    assert_eq!(last_req(), Some(true), "visible float artwork with Proof Off requests HDR");
+
+    w.worker.set_hdr_view(Some(SdrRendition::default()), true).unwrap();
+    s.settle(&mut w);
+    assert_eq!(last_req(), Some(false), "Proof SDR/Print/gamut warning releases HDR request");
+
+    w.worker.set_hdr_view(Some(SdrRendition::default()), false).unwrap();
+    s.settle(&mut w);
+    assert_eq!(last_req(), Some(true), "returning to Proof Off re-requests HDR");
+
+    w.worker.set_hdr_view(None, false).unwrap();
+    s.settle(&mut w);
+    assert_eq!(last_req(), Some(false), "integer drawing releases HDR request");
+
+    w.worker.set_hdr_view(Some(SdrRendition::default()), false).unwrap();
+    s.settle(&mut w);
+    assert_eq!(last_req(), Some(true), "float drawing re-requests HDR");
+
+    chrome.hidden.store(true, Ordering::Release);
+    if let Some(present) = chrome.present.lock().unwrap().clone() { present(); }
+    s.present_until(&mut w, "gallery hides canvas", |_| last_req() == Some(false));
+
+    chrome.hidden.store(false, Ordering::Release);
+    if let Some(present) = chrome.present.lock().unwrap().clone() { present(); }
+    s.present_until(&mut w, "gallery closes", |_| last_req() == Some(true));
+
+    w.worker.set_hidden(true);
+    s.present_until(&mut w, "app hidden", |_| last_req() == Some(false));
+
+    w.worker.set_hidden(false);
+    s.present_until(&mut w, "app visible", |_| last_req() == Some(true));
+
+    s.settle(&mut w);
+    let wakes_before = s.host.wakes.load(Ordering::Acquire);
+    *hdr.color.lock().unwrap() = (2, screen(7.99988));
+    (wake.lock().unwrap().as_ref().expect("display wake registered"))();
+    assert!(s.host.wakes.load(Ordering::Acquire) > wakes_before, "display update wakes the paced worker while idle");
+    s.present_until(&mut w, "idle headroom climb", |worker| (worker.display_headroom - 7.99988).abs() < 1e-4);
     w.stop();
 }
 

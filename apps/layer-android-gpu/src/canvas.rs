@@ -18,7 +18,7 @@ pub fn platform() -> CanvasPlatform {
             descriptor.backends = wgpu::Backends::VULKAN;
             descriptor
         },
-        hdr_color_space: (wgpu::SurfaceColorSpaces::BT2100_PQ, wgpu::SurfaceColorSpace::Bt2100Pq),
+        hdr_color_space: (wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR, wgpu::SurfaceColorSpace::ExtendedSrgbLinear),
         presentation_refusal: |_| None,
         configure_surface: |config, caps| {
             config.alpha_mode = [wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::Inherit]
@@ -51,6 +51,10 @@ impl CanvasParent for AndroidCanvasParent {
             initial_commit_requested: AtomicBool::new(false),
             initial_applied: false,
             pending_launch: Mutex::new(VecDeque::new()),
+            last_window_gen: self.window.generation(),
+            hdr_request_active: false,
+            last_sent_request: 1.0,
+            request_revision: 0,
         };
         surface.observe_target();
         Ok(Box::new(surface))
@@ -65,12 +69,26 @@ struct AndroidCanvasSurface {
     initial_commit_requested: AtomicBool,
     initial_applied: bool,
     pending_launch: Mutex<VecDeque<Arc<LaunchCompletion>>>,
+    last_window_gen: u64,
+    hdr_request_active: bool,
+    last_sent_request: f32,
+    request_revision: u32,
 }
 
 impl AndroidCanvasSurface {
     fn observe_target(&self) {
         if let Some(target) = self.frame_timeline.target() {
             self.clock.observe_target(target.expected_present_ns, target.deadline_ns, target.period_ns);
+        }
+    }
+
+    fn sync_hdr_headroom(&mut self) {
+        let (_, display) = ctk_android::current_display_color();
+        let request = ctk_android::desired_hdr_headroom(self.hdr_request_active, display);
+        if request != self.last_sent_request {
+            self.last_sent_request = request;
+            self.request_revision = self.request_revision.wrapping_add(1);
+            ctk_android::set_desired_hdr_headroom(request);
         }
     }
 }
@@ -89,7 +107,23 @@ impl CanvasSurface for AndroidCanvasSurface {
     }
 
     fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.window.set_wake(wake);
+        self.window.set_wake(Arc::clone(&wake));
+        ctk_android::set_display_wake(wake);
+    }
+
+    fn take_surface_replaced(&mut self) -> bool {
+        let current = self.window.generation();
+        if current != self.last_window_gen {
+            self.last_window_gen = current;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_hdr_headroom_active(&mut self, active: bool) {
+        self.hdr_request_active = active;
+        self.sync_hdr_headroom();
     }
 
     fn check_identity_transform(
@@ -116,8 +150,24 @@ impl CanvasSurface for AndroidCanvasSurface {
         Some(result.map(|()| ok))
     }
 
+    fn use_window_if_permitted(
+        &mut self,
+        expected: DrawableTarget,
+        work: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
+    ) -> Option<Result<bool, String>> {
+        let mut result = Ok(());
+        let ok = Arc::clone(&self.window).use_window_if_permitted(expected, &mut || {
+            result = work(self);
+        });
+        Some(result.map(|()| ok))
+    }
+
     fn describe_hdr(&mut self) -> Result<Option<layer_canvas_host::surface::HdrOutput>, String> {
-        Ok(ctk_android::current_display_color().1.hdr10.then_some(layer_canvas_host::surface::HdrOutput::SystemMapped(layer_render_wgpu::SdrSurfaceColor::Bt2100Pq)))
+        Ok(ctk_android::current_display_color().1.hosted_hdr.then_some(
+            layer_canvas_host::surface::HdrOutput::ScreenHeadroom(
+                layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb,
+            ),
+        ))
     }
 
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {
@@ -130,6 +180,7 @@ impl CanvasSurface for AndroidCanvasSurface {
 
     fn dispatch(&mut self) -> Result<(), String> {
         self.observe_target();
+        self.sync_hdr_headroom();
         if self.initial_commit_requested.swap(false, Ordering::AcqRel) {
             self.initial_applied = true;
         }
@@ -144,17 +195,21 @@ impl CanvasSurface for AndroidCanvasSurface {
     }
 
     fn screen_color(&self) -> (u64, ScreenColor) {
-        let (revision, display) = ctk_android::current_display_color();
+        let (display_rev, display) = ctk_android::current_display_color();
+        let revision = (u64::from(self.request_revision) << 32) | (display_rev & 0xFFFF_FFFF);
         let gamut = Chromaticities::of(if display.wide_gamut { RgbSpace::DisplayP3 } else { RgbSpace::Srgb });
-        let screen = match (display.hdr10, display.peak_nits) {
-            (true, Some(peak)) => ScreenColor::Described(CompositorDescription {
-                primaries: Chromaticities::BT2020,
+        let screen = if display.hosted_hdr {
+            let request = ctk_android::desired_hdr_headroom(self.hdr_request_active, display);
+            let headroom = ctk_android::effective_headroom(request, display);
+            ScreenColor::Described(CompositorDescription {
+                primaries: Chromaticities::of(RgbSpace::Srgb),
                 target: gamut,
-                transfer: Transfer::Pq,
+                transfer: Transfer::Linear,
                 reference_white: layer_core::color::hdr::REFERENCE_WHITE_NITS,
-                target_peak: Some(peak),
-            }),
-            _ => ScreenColor::Unreported,
+                target_peak: Some(layer_core::color::hdr::REFERENCE_WHITE_NITS * headroom),
+            })
+        } else {
+            ScreenColor::Unreported
         };
         (revision + 1, screen)
     }

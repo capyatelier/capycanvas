@@ -2,7 +2,7 @@ use crate::a11y::AccessibilityState;
 use crate::drag;
 use crate::ime::EditorState;
 use crate::insets::RawInsets;
-use crate::lifecycle::{AndroidSample, Attachment, CurrentActivity, DrawableTarget, PlacementGeometry, PublishedView, SampleAction, SampleTracker, ViewEvent, encode_sample_action};
+use crate::lifecycle::{AndroidSample, Attachment, CurrentActivity, DrawableTarget, PlacementGeometry, PublishedView, SampleAction, SampleTracker, ViewEvent, WindowSlot, encode_sample_action};
 use crate::motion::{EventQueue, JoinedView, MotionEvent};
 use crate::services::{ChooserIntent, ClipContents};
 use ctk::ModifierReports;
@@ -32,7 +32,7 @@ impl Layer {
 }
 
 pub struct NativeWindow {
-    window: NonNull<ndk_sys::ANativeWindow>,
+    window: WindowSlot<NonNull<ndk_sys::ANativeWindow>>,
     attachment: Arc<Attachment>,
 }
 
@@ -43,8 +43,18 @@ impl NativeWindow {
     pub fn target(&self) -> wgpu::SurfaceTargetUnsafe {
         wgpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())),
-            raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(self.window.cast())),
+            raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(self.window.current().cast())),
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.window.generation()
+    }
+
+    pub(crate) fn replace(&self, next: NonNull<ndk_sys::ANativeWindow>) {
+        self.attachment.revoke();
+        let old = self.attachment.with_window_idle(|| self.window.replace(next).0);
+        unsafe { ndk_sys::ANativeWindow_release(old.as_ptr()) };
     }
 
     pub fn drawable_target(&self) -> Option<DrawableTarget> {
@@ -58,11 +68,15 @@ impl NativeWindow {
     pub fn present_if_permitted(&self, expected: DrawableTarget, present: &mut dyn FnMut()) -> bool {
         self.attachment.present_if_permitted(expected, present)
     }
+
+    pub fn use_window_if_permitted(&self, expected: DrawableTarget, work: &mut dyn FnMut()) -> bool {
+        self.attachment.use_window_if_permitted(expected, work)
+    }
 }
 
 impl Drop for NativeWindow {
     fn drop(&mut self) {
-        unsafe { ndk_sys::ANativeWindow_release(self.window.as_ptr()) };
+        unsafe { ndk_sys::ANativeWindow_release(self.window.current().as_ptr()) };
     }
 }
 
@@ -132,6 +146,12 @@ impl Drop for AndroidGalleryWatchGuard {
 pub fn set_starting_window_dark(dark: bool) {
     if let Ok(host) = host() {
         host.call_static("setStartingWindowDark", "(Z)V", &[JValue::Bool(dark.into())]);
+    }
+}
+
+pub fn set_desired_hdr_headroom(headroom: f32) {
+    if let Ok(host) = host() {
+        host.call_static("setDesiredHdrHeadroom", "(F)V", &[JValue::Float(headroom)]);
     }
 }
 
@@ -744,7 +764,7 @@ fn attach(env: &mut JNIEnv, class: &JClass, surfaces: &JObjectArray) -> Result<(
         let surface = env.get_object_array_element(surfaces, layer.index() as jint).map_err(error)?;
         let window = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_native_interface().cast(), surface.as_raw().cast()) };
         let window = NonNull::new(window).ok_or("Android did not provide a layer surface")?;
-        windows.push(Arc::new(NativeWindow { window, attachment: Arc::clone(&attachment) }));
+        windows.push(Arc::new(NativeWindow { window: WindowSlot::new(window), attachment: Arc::clone(&attachment) }));
     }
     let host = Host {
         attachment,
@@ -793,6 +813,50 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeRevoke(
         };
         if let Some(wake) = wake { wake.wake(); }
         JNI_TRUE
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeRevokeCanvas(
+    _: JNIEnv,
+    _: JClass,
+    wait: jboolean,
+) {
+    crate::jni_entry((), || {
+        let Some(host) = HOST.get() else { return };
+        let wake = {
+            let mut inbox = host.inbox.lock().unwrap();
+            inbox
+                .tracker
+                .revoke(&host.attachment, false)
+                .and_then(|event| Host::push_view_event(&mut inbox, event))
+        };
+        if wait != JNI_FALSE {
+            host.attachment.wait_window_idle();
+        }
+        if let Some(wake) = wake { wake.wake(); }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeReplaceCanvasSurface<'local>(
+    env: JNIEnv<'local>,
+    _: JClass<'local>,
+    surface: JObject<'local>,
+) {
+    crate::jni_entry((), || {
+        let Some(host) = HOST.get() else { return };
+        let window = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_native_interface().cast(), surface.as_raw().cast()) };
+        let Some(window) = NonNull::new(window) else { return };
+        let wake = {
+            let mut inbox = host.inbox.lock().unwrap();
+            inbox
+                .tracker
+                .revoke(&host.attachment, false)
+                .and_then(|event| Host::push_view_event(&mut inbox, event))
+        };
+        host.windows[Layer::Canvas.index()].replace(window);
+        if let Some(wake) = wake { wake.wake(); }
     })
 }
 
@@ -1077,7 +1141,12 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDisplay<'local>(
     sdk: jint,
     wide_gamut: jboolean,
     hdr_types: jni::objects::JIntArray<'local>,
-    max_luminance: jfloat,
+    ratio_available: jboolean,
+    ratio: jfloat,
+    highest_ratio: jfloat,
+    display_id: jint,
+    hosted: jboolean,
+    host_display_id: jint,
 ) {
     crate::jni_entry((), || {
         let length = env.get_array_length(&hdr_types).unwrap_or(0).max(0) as usize;
@@ -1085,7 +1154,17 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDisplay<'local>(
         if env.get_int_array_region(&hdr_types, 0, &mut types).is_err() {
             types.clear();
         }
-        crate::display::publish(crate::display::display_color(sdk, wide_gamut != 0, &types, max_luminance));
+        crate::display::publish(crate::display::display_color(
+            sdk,
+            wide_gamut != 0,
+            &types,
+            ratio_available != 0,
+            ratio,
+            highest_ratio,
+            display_id,
+            hosted != 0,
+            host_display_id,
+        ));
     })
 }
 

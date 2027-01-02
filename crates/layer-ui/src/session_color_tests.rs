@@ -780,6 +780,37 @@ fn proof_transitions_keep_controls_on_unity_shoulder_at_one_and_four() {
 }
 
 #[test]
+fn hdr_presentation_view_turns_off_for_sdr_print_pending_print_gamut_warning_and_integer_drawings() {
+    use layer_core::color::{ColorProfile, ProofRecipe, SampleDepth};
+    let mut doc = Document::new(layer_core::PortableId::random(), 32, 32, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color.depth = SampleDepth::F16;
+    let mut s = UiSession::new(Recorder { color: doc.composition().color, ..Default::default() }, doc, [64, 64], Platform::Android).unwrap();
+    let wants = |s: &mut UiSession<Recorder>| {
+        let v = s.sync_hdr_view(4.);
+        v.rendition.is_some() && !v.preview_sdr
+    };
+    assert!(wants(&mut s), "float + Proof Off");
+    s.select_proof_mode(ProofMode::Sdr).unwrap();
+    assert!(!wants(&mut s), "Proof SDR");
+    s.select_proof_mode(ProofMode::Off).unwrap();
+    assert!(wants(&mut s), "back to Proof Off");
+    s.select_proof_mode(ProofMode::Print).unwrap();
+    assert!(!wants(&mut s), "pending Print");
+    s.set_proof_recipe(Some(ProofRecipe::new("Printer".into(), ColorProfile::default()))).unwrap();
+    assert!(!wants(&mut s), "active Print");
+    s.select_proof_mode(ProofMode::Off).unwrap();
+    assert!(wants(&mut s), "Off after Print");
+    s.dispatch(UiAction::Invoke { command: CommandId::GamutWarning }).unwrap();
+    assert!(!wants(&mut s), "gamut warning");
+    s.dispatch(UiAction::Invoke { command: CommandId::GamutWarning }).unwrap();
+    assert!(wants(&mut s), "gamut warning off");
+
+    let int_doc = Document::new(layer_core::PortableId::random(), 32, 32, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+    let mut int_s = UiSession::new(Recorder { color: int_doc.composition().color, ..Default::default() }, int_doc, [64, 64], Platform::Android).unwrap();
+    assert!(!wants(&mut int_s), "integer drawing");
+}
+
+#[test]
 fn float32_bundled_effect_ranges_preserve_history_and_embedded_programs() {
     use layer_core::{EffectInstance, EffectValue};
     use layer_core::color::SampleDepth;

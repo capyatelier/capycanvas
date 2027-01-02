@@ -33,8 +33,8 @@ Two more results:
   with a 131,072 × 8,192 panorama. Two Windows laptops reach only
   [6–20 fps](history/perf_followups/renderer-followups.md) on the same picture.
 - **Panels.** Dragging the hue ring in the Color panel runs at 119 fps on the
-  MovinkPad Pro 14. Panning the same HDR drawing runs at
-  [94 fps](performance/top-tier.md#operations).
+  MovinkPad Pro 14. Panning an HDR drawing runs at
+  [113 fps](performance/top-tier.md#operations).
 
 The largest gaps:
 

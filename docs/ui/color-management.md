@@ -550,17 +550,18 @@ Web uses extended-range `rgba16float` WebGPU canvases when the browser accepts
 extended tone mapping and the display reports HDR support. Canvas and Navigator
 pass signed, above-white sRGB values to the browser; the browser and system
 choose display brightness. Web admits HDR documents up to 12 MP and rejects
-larger ones while keeping the open artwork. Android 15 and later use a
-floating-point BT.2100 PQ surface for HDR artwork with Proof Off when both the
-HDR10 display and the Vulkan format support it; Android chooses brightness and
-tone mapping, and reported headroom does not precompress the artwork. SDR, Print,
-gamut warning and appearance drafts use the shared SDR mapping on the SDR
-surface, Display P3 when Android offers wide color and sRGB otherwise, and
-unsupported hosts keep mapped SDR. PQ output is bounded to BT.2020
-and 0–10,000 cd/m² at the 203 cd/m² reference white. Color controls and layer
-thumbnails remain SDR previews. The left footer chip matches the zoom readout
-and opens the screen details described above; **HDR** describes the active
-output route, not measured screen brightness.
+larger ones while keeping the open artwork. Android 15 and later use an extended-range floating-point linear sRGB surface
+(`EXTENDED_SRGB_LINEAR`) inside a passive `SurfaceControlViewHost` for HDR
+artwork when the display supports HDR10/HDR10+ and HDR/SDR ratio reporting (and
+reports a highest ratio above 1× on Android 16+). The canvas requests up to 8×
+headroom (capped by the display's highest ratio on Android 16+) while HDR
+artwork is visible with Proof Off, and requests 1× for Proof SDR, Print, pending
+Print, gamut warning, integer drawings, the gallery, a hidden app, or another
+display. Highlights roll smoothly into `min(request, max(1, ratio))` while white
+and the interface stay at linear 1. Devices that do not qualify keep the direct
+SDR surface with the shared 1× shoulder. The left footer chip matches the zoom
+readout and opens the screen details described above; **HDR** describes the
+active output route, not measured screen brightness.
 
 ## Export Again
 

@@ -57,7 +57,10 @@ impl NativeSurface {
 
     pub(crate) fn reopen(&mut self, instance: &wgpu::Instance, target: wgpu::SurfaceTargetUnsafe) -> Result<(), String> {
         self.surface = None;
+        self._claim = WindowClaim(None);
+        let claim = WindowClaim::of(&target)?;
         self.surface = Some(unsafe { instance.create_surface_unsafe(target) }.map_err(|error| error.to_string())?);
+        self._claim = claim;
         Ok(())
     }
 }
@@ -146,6 +149,10 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
         Some(DrawableTarget::default())
     }
     fn set_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+    fn take_surface_replaced(&mut self) -> bool {
+        false
+    }
+    fn set_hdr_headroom_active(&mut self, _active: bool) {}
     fn check_identity_transform(
         &self,
         _surface: &wgpu::Surface<'_>,
@@ -157,6 +164,13 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
         &mut self,
         _expected: DrawableTarget,
         _handoff: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
+    ) -> Option<Result<bool, String>> {
+        None
+    }
+    fn use_window_if_permitted(
+        &mut self,
+        _expected: DrawableTarget,
+        _work: &mut dyn FnMut(&mut dyn CanvasSurface) -> Result<(), String>,
     ) -> Option<Result<bool, String>> {
         None
     }

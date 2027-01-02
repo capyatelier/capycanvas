@@ -44,24 +44,27 @@ struct AttachmentState {
 }
 
 #[derive(Default)]
-pub(crate) struct Attachment(Mutex<AttachmentState>);
+pub(crate) struct Attachment {
+    state: Mutex<AttachmentState>,
+    window_use: Mutex<()>,
+}
 
 impl Attachment {
     pub(crate) fn drawable_target(&self) -> Option<DrawableTarget> {
-        self.0.lock().unwrap().drawable
+        self.state.lock().unwrap().drawable
     }
 
     pub(crate) fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.0.lock().unwrap().wake = Some(wake);
+        self.state.lock().unwrap().wake = Some(wake);
     }
 
     pub(crate) fn revoke(&self) -> bool {
-        self.0.lock().unwrap().drawable.take().is_some()
+        self.state.lock().unwrap().drawable.take().is_some()
     }
 
     pub(crate) fn permit(&self, target: DrawableTarget) {
         let wake = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.drawable = Some(target);
             state.wake.clone()
         };
@@ -71,7 +74,7 @@ impl Attachment {
     }
 
     pub(crate) fn present_if_permitted(&self, expected: DrawableTarget, present: &mut dyn FnMut()) -> bool {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         if state.drawable == Some(expected) {
             present();
             true
@@ -81,13 +84,56 @@ impl Attachment {
     }
 
     pub(crate) fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         if state.drawable.is_some() {
             present();
             true
         } else {
             false
         }
+    }
+
+    pub(crate) fn use_window_if_permitted(&self, expected: DrawableTarget, work: &mut dyn FnMut()) -> bool {
+        let _window = self.window_use.lock().unwrap();
+        if self.state.lock().unwrap().drawable != Some(expected) {
+            return false;
+        }
+        work();
+        true
+    }
+
+    pub(crate) fn wait_window_idle(&self) {
+        self.with_window_idle(|| {});
+    }
+
+    pub(crate) fn with_window_idle<R>(&self, work: impl FnOnce() -> R) -> R {
+        let _window = self.window_use.lock().unwrap();
+        work()
+    }
+}
+
+pub(crate) struct WindowSlot<T: Copy> {
+    state: Mutex<(T, u64)>,
+}
+
+impl<T: Copy> WindowSlot<T> {
+    pub(crate) fn new(initial: T) -> Self {
+        Self { state: Mutex::new((initial, 0)) }
+    }
+
+    pub(crate) fn current(&self) -> T {
+        self.state.lock().unwrap().0
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.lock().unwrap().1
+    }
+
+    pub(crate) fn replace(&self, next: T) -> (T, u64) {
+        let mut state = self.state.lock().unwrap();
+        let prev = std::mem::replace(&mut state.0, next);
+        state.1 += 1;
+        (prev, state.1)
     }
 }
 
@@ -962,5 +1008,138 @@ mod tests {
         let revoked = tracker.begin_sample(&attachment, incomplete);
         assert!(matches!(revoked, SampleAction::Event(ViewEvent::Revoked { .. })));
         assert_eq!(encode_sample_action(revoked), Some(vec![0]));
+    }
+
+    #[test]
+    fn window_slot_and_attachment_revoke_before_replacing_native_window() {
+        let attachment = Attachment::default();
+        let slot = WindowSlot::new(101usize);
+        let first = DrawableTarget { generation: 1, quarter_turns: 0 };
+        attachment.permit(first);
+        let mut ran = 0;
+        assert!(attachment.present_if_permitted(first, &mut || ran += 1));
+        assert_eq!((ran, slot.current(), slot.generation()), (1, 101, 0));
+
+        assert!(attachment.revoke());
+        let (old, generation) = slot.replace(202usize);
+        assert_eq!((old, generation, slot.current(), slot.generation()), (101, 1, 202, 1));
+        assert!(!attachment.present_if_permitted(first, &mut || ran += 1));
+        assert_eq!(ran, 1);
+
+        let second = DrawableTarget { generation: 2, quarter_turns: 1 };
+        attachment.permit(second);
+        assert!(attachment.present_if_permitted(second, &mut || ran += 1));
+        assert_eq!(ran, 2);
+    }
+
+    #[test]
+    fn window_use_does_not_block_sampling_permit_or_revoke_while_revoke_and_wait_drains_in_flight_work() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let attachment = Arc::new(Attachment::default());
+        let mut tracker = SampleTracker::default();
+        let SampleAction::Place(cmd1) = tracker.begin_sample(&attachment, sample_portrait()) else {
+            panic!("initial sample places");
+        };
+        let pub1 = expect_published(tracker.commit_placement(&attachment, cmd1.generation, true));
+        let t1 = DrawableTarget { generation: pub1.generation, quarter_turns: 0 };
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn({
+            let (attachment, events) = (Arc::clone(&attachment), Arc::clone(&events));
+            move || {
+                attachment.use_window_if_permitted(t1, &mut || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    events.lock().unwrap().push("window-end");
+                })
+            }
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (ui_done_tx, ui_done_rx) = mpsc::channel();
+        let ui_thread = std::thread::spawn({
+            let attachment = Arc::clone(&attachment);
+            move || {
+                assert_eq!(attachment.drawable_target(), Some(t1));
+                let SampleAction::Place(cmd2) = tracker.begin_sample(&attachment, sample_landscape(1)) else {
+                    panic!("landscape sample places");
+                };
+                assert!(attachment.drawable_target().is_none());
+                let pub2 = expect_published(tracker.commit_placement(&attachment, cmd2.generation, true));
+                let t2 = DrawableTarget { generation: pub2.generation, quarter_turns: 1 };
+                assert_eq!(attachment.drawable_target(), Some(t2));
+                assert!(attachment.revoke());
+                assert!(attachment.drawable_target().is_none());
+                let t3 = DrawableTarget { generation: pub2.generation + 1, quarter_turns: 1 };
+                attachment.permit(t3);
+                assert_eq!(attachment.drawable_target(), Some(t3));
+                ui_done_tx.send(t3).unwrap();
+            }
+        });
+        let t3 = ui_done_rx.recv_timeout(Duration::from_secs(2)).expect("sampling, drawable_target, permit, and revoke must not wait on window_use");
+        ui_thread.join().unwrap();
+
+        let (revoked_tx, revoked_rx) = mpsc::channel();
+        let (wait_done_tx, wait_done_rx) = mpsc::channel();
+        let waiter = std::thread::spawn({
+            let (attachment, events) = (Arc::clone(&attachment), Arc::clone(&events));
+            move || {
+                assert!(attachment.revoke());
+                revoked_tx.send(()).unwrap();
+                attachment.wait_window_idle();
+                events.lock().unwrap().push("wait-returned");
+                wait_done_tx.send(()).unwrap();
+            }
+        });
+        revoked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(wait_done_rx.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+
+        release_tx.send(()).unwrap();
+        assert!(worker.join().unwrap());
+        wait_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), ["window-end", "wait-returned"]);
+        assert!(!attachment.use_window_if_permitted(t1, &mut || panic!("old target must not start after revoke-and-wait")));
+        assert!(!attachment.use_window_if_permitted(t3, &mut || panic!("revoked target must not start after revoke-and-wait")));
+
+        let slot = Arc::new(WindowSlot::new(101usize));
+        let t4 = DrawableTarget { generation: t3.generation + 1, quarter_turns: 1 };
+        attachment.permit(t4);
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel::<()>();
+        let worker2 = std::thread::spawn({
+            let (attachment, slot) = (Arc::clone(&attachment), Arc::clone(&slot));
+            move || {
+                let mut seen = None;
+                let ran = attachment.use_window_if_permitted(t4, &mut || {
+                    entered2_tx.send(()).unwrap();
+                    release2_rx.recv().unwrap();
+                    seen = Some(slot.current());
+                });
+                (ran, seen)
+            }
+        });
+        entered2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (replace_done_tx, replace_done_rx) = mpsc::channel();
+        let replacer = std::thread::spawn({
+            let (attachment, slot) = (Arc::clone(&attachment), Arc::clone(&slot));
+            move || {
+                assert!(attachment.revoke());
+                let (old, generation) = attachment.with_window_idle(|| slot.replace(202usize));
+                replace_done_tx.send((old, generation)).unwrap();
+            }
+        });
+        assert_eq!(replace_done_rx.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+        release2_tx.send(()).unwrap();
+        assert_eq!(worker2.join().unwrap(), (true, Some(101usize)));
+        assert_eq!(replace_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), (101usize, 1));
+        replacer.join().unwrap();
+        assert_eq!((slot.current(), slot.generation()), (202usize, 1));
+        assert!(!attachment.use_window_if_permitted(t4, &mut || panic!("replaced target must not start")));
     }
 }
